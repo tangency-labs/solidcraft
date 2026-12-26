@@ -268,6 +268,11 @@ pub struct DocumentUnitsResult {
     /// The unit-less parameters now written with the old unit, so the lengths that read them
     /// stay where they were. Empty when nothing needed it, or the units didn't change.
     pub kept: Vec<String>,
+    /// Model feature control frames that need attention now: the design's units give their
+    /// component another standard (ASME in inches and feet, ISO in any other), which refuses them.
+    /// They are kept. A component that has chosen its standard (`annotation.standard`) keeps it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub needs_attention: Vec<u64>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

@@ -216,6 +216,23 @@ impl Annotations {
         })
     }
 
+    /// The frames `after` refuses in a design in `units_after` that these annotations don't in one
+    /// in `units`: what another standard, or other units, leave needing attention. In plane then id
+    /// order.
+    pub fn newly_refused(&self, units: &str, after: &Annotations, units_after: &str) -> Vec<u64> {
+        let refused = |a: &Annotations, units: &str| -> Vec<u64> {
+            a.findings(units)
+                .into_iter()
+                .filter_map(|f| match f {
+                    Attention::InvalidFrame { frame, .. } => Some(frame),
+                    _ => None,
+                })
+                .collect()
+        };
+        let before: BTreeSet<u64> = refused(self, units).into_iter().collect();
+        refused(after, units_after).into_iter().filter(|id| !before.contains(id)).collect()
+    }
+
     /// Every id the annotations use: planes, frames and datums.
     pub fn ids(&self) -> impl Iterator<Item = u64> + '_ {
         self.planes.iter().flat_map(|p| std::iter::once(p.id).chain(p.frames.iter().map(|f| f.id)).chain(p.datums.iter().map(|d| d.id)))

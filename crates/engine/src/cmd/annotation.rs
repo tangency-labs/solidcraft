@@ -109,7 +109,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("datum: id → the saved record, its references, its status, the frames that name its letters. Read-only."),
     CommandSpec::new(STANDARD, "Set Annotation Standard", crate::checked!("annotation.standard", standard))
         .icon("edit").doc_only().contract(&STANDARD_CONTRACT).output(output_schema_for::<StandardResult>)
-        .params("component?: id (default 0); standard: iso|asme → the component's GD&T standard, and needs_attention: frames it now refuses. Unset, a design in inches or feet reads as ASME and any other as ISO. One undo step if changed."),
+        .params("component?: id (default 0); standard: iso|asme|automatic; dry_run? → {component, standard, editions, source: chosen|units, changed, needs_attention}: the standard the component's annotations read in, whether it has chosen it or it goes with the design's units, and the frames it now refuses, which are kept. automatic takes the choice away: a design in inches or feet then reads as ASME and any other as ISO. dry_run says what would need attention and changes nothing. annotation.list and annotation.check name each component's standard the same way, under standards. One undo step if changed."),
     CommandSpec::new(CHOICES, "Annotation Choices", crate::checked!("annotation.choices", choices_of))
         .icon("inspect").noundo().read_only().contract(&CHOICES_CONTRACT).output(output_schema_for::<ChoicesResult>)
         .params("component?: id; pick: surface (a face or an edge) | size (a size dimension); characteristic → as drawing.gdt.choices: the component's standard, each characteristic with why_not, the options with why_not, needs_datum, the component's datum letters and the next free one. Or, in place of pick, plane: id; controls (as annotation.frame.add); datums?: [{letters}], in the frame's order (default: whichever of the component's fits) → the same for the picked face, edge or dimension itself, read off the exact model: shape (flat_face|cylinder_face|cone_face|sphere_face|torus_face|freeform_face|straight_edge|round_edge|diameter|width|unknown), and on a choice that doesn't fit it why_not and rule (shape_mismatch|self_datum|angle_mismatch|no_datum_axis|zone_shape, as annotation.check names them), or unchecked: why that can't be told. annotation.frame.add still accepts a choice a rule objects to; it refuses only a why_not without a rule. Read-only."),
@@ -656,27 +656,26 @@ fn datum_item<'n>(
 
 fn standard(s: &mut Session, p: &Value) -> Result<Value> {
     let request: StandardParams = crate::schema::read(STANDARD, p)?;
-    let (component, wanted) = (request.component, request.standard.0);
+    let component = request.component;
     if !has_component(&s.doc, component) {
         return Err(bad(STANDARD, format!("no component {component}")));
     }
-    let changed = s.doc.annotations.standards.get(&component) != Some(&wanted);
-    let refused = |a: &solidcraft_doc::annotations::Annotations, units: &str| -> Vec<u64> {
-        a.findings(units)
-            .into_iter()
-            .filter_map(|f| match f {
-                Attention::InvalidFrame { frame, .. } => Some(frame),
-                _ => None,
-            })
-            .collect()
+    let mut after = s.doc.annotations.clone();
+    match request.standard {
+        Some(wanted) => after.standards.insert(component, wanted.0),
+        None => after.standards.remove(&component),
     };
-    let before = refused(&s.doc.annotations, &s.doc.units);
-    if changed {
-        s.doc_mut().annotations.standards.insert(component, wanted);
+    let changed = after.standards != s.doc.annotations.standards;
+    let reply = StandardResult {
+        now: crate::schema::annotation_standard::StandardInUse::of(&after, component, &s.doc.units),
+        changed,
+        needs_attention: s.doc.annotations.newly_refused(&s.doc.units, &after, &s.doc.units),
+        dry_run: request.dry_run,
+    };
+    if changed && !request.dry_run {
+        s.doc_mut().annotations = after;
     }
-    let after = refused(&s.doc.annotations, &s.doc.units);
-    let needs_attention = after.into_iter().filter(|id| !before.contains(id)).collect();
-    json(StandardResult { component, standard: standard_word(wanted).into(), changed, needs_attention })
+    json(reply)
 }
 
 fn choices_of(s: &mut Session, p: &Value) -> Result<Value> {
@@ -819,7 +818,12 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
-    json(ListResult { items })
+    let asked = |component: u64| {
+        request.component.is_none_or(|c| c == component)
+            && request.plane.is_none_or(|id| annotations.plane(id).is_some_and(|p| p.component == component))
+    };
+    let standards = crate::schema::annotation_standard::StandardInUse::each(annotations, &s.doc.units, asked);
+    json(ListResult { standards, items })
 }
 
 /// An annotation plane's sketch as the model is now (RFC 0025: worked out when read): its links found

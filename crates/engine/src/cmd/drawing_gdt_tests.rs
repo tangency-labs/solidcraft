@@ -2578,6 +2578,110 @@ fn a_sketch_dimension_carries_a_tolerance_typed_once() {
     assert!(refused(&mut s, "sketch.dimension_tolerance", json!({"dimension": "nope", "tolerance": null})).contains("no dimension"));
 }
 
+/// Datum A on the plate's bottom, and on the plate's height a symmetry of 0.1 to A, which ISO
+/// takes and ASME refuses: the frame's id.
+fn symmetry_on_the_height(s: &mut Session) -> u64 {
+    let plane = run(s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    run(s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": [40, 20, 0]}, "at": [0, -10]}));
+    run(
+        s,
+        "sketch.dimension",
+        json!({"sketch": plane, "entities": [{"vertex": [0, 0, 0], "body": "Box"}, {"vertex": [0, 0, 30], "body": "Box"}], "type": "vertical", "text_at": [-20, 15]}),
+    );
+    let height = run(s, "annotation.list", json!({"kind": "dimension"}))["items"][0]["id"].clone();
+    let frame = json!({"plane": plane, "controls": {"dimension": height}, "at": [-40, 20], "characteristic": "symmetry", "tolerance_mm": 0.1, "datums": [{"letters": "A"}]});
+    run(s, "annotation.frame.add", frame)["id"].as_u64().unwrap()
+}
+
+#[test]
+fn a_components_standard_goes_back_to_automatic_and_says_what_it_would_refuse_first() {
+    let mut s = model_fixture();
+    let frame = symmetry_on_the_height(&mut s);
+    let file = |s: &Session| serde_json::to_string(&*s.doc).unwrap();
+    let automatic = file(&s);
+    let steps = s.undo.len();
+
+    // Asked first: ASME would refuse the symmetry. Nothing is changed and no undo step is made.
+    let asked = run(&mut s, "annotation.standard", json!({"standard": "asme", "dry_run": true}));
+    assert_eq!(
+        asked,
+        json!({"component": 0, "standard": "asme", "editions": ["ASME Y14.5-2018"], "source": "chosen", "changed": true, "needs_attention": [frame], "dry_run": true})
+    );
+    assert_eq!((file(&s), s.undo.len()), (automatic.clone(), steps));
+
+    // Chosen, and taken away again: the design is what it was before the choice.
+    let chosen = run(&mut s, "annotation.standard", json!({"standard": "asme"}));
+    assert_eq!((chosen["source"].as_str(), chosen["needs_attention"].clone()), (Some("chosen"), json!([frame])), "{chosen}");
+    assert_ne!(file(&s), automatic);
+    let back = run(&mut s, "annotation.standard", json!({"standard": "automatic"}));
+    assert_eq!(
+        back,
+        json!({"component": 0, "standard": "iso", "editions": ["ISO 1101:2017", "ISO 5459:2024"], "source": "units", "changed": true, "needs_attention": []})
+    );
+    assert_eq!((file(&s), s.undo.len()), (automatic.clone(), steps + 2));
+    let again = run(&mut s, "annotation.standard", json!({"standard": "automatic"}));
+    assert_eq!((again["changed"].as_bool(), s.undo.len()), (Some(false), steps + 2), "{again}");
+    // One undo brings the choice back, the next takes it away.
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.annotations.standards.contains_key(&0));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(file(&s), automatic);
+
+    for standard in [json!("jis"), json!(null), json!(5)] {
+        assert!(!refused(&mut s, "annotation.standard", json!({"standard": standard})).is_empty());
+    }
+    assert!(refused(&mut s, "annotation.standard", json!({"standard": "jis"})).contains("automatic"));
+    assert_eq!(file(&s), automatic);
+    // A drawing names one of the two, and has no automatic.
+    let (mut drawing, ..) = fixture();
+    assert!(refused(&mut drawing, "drawing.gdt.standard", json!({"standard": "automatic"})).contains("`iso` or `asme`"));
+}
+
+#[test]
+fn a_change_of_units_names_the_frames_an_automatic_standard_then_refuses() {
+    let mut s = model_fixture();
+    let plate = run(&mut s, "component.create", json!({"name": "Plate"}))["component"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let frame = symmetry_on_the_height(&mut s);
+    let standards = |s: &mut Session, params: Value| run(s, "annotation.list", params)["standards"].clone();
+    let iso = |component: u64, source: &str| json!({"component": component, "standard": "iso", "editions": ["ISO 1101:2017", "ISO 5459:2024"], "source": source});
+    let asme = json!({"component": 0, "standard": "asme", "editions": ["ASME Y14.5-2018"], "source": "units"});
+    assert_eq!(standards(&mut s, json!({})), json!([iso(0, "units")]), "the plate has no annotations and has chosen none");
+    run(&mut s, "annotation.standard", json!({"component": plate, "standard": "iso"}));
+    assert_eq!(standards(&mut s, json!({})), json!([iso(0, "units"), iso(plate, "chosen")]));
+
+    // Millimetres to centimetres keeps the rules. To inches, the root's go to ASME, which refuses
+    // the symmetry; the plate has chosen ISO and keeps it. The list and the check say the same.
+    let before = serde_json::to_string(&*s.doc).unwrap();
+    assert!(run(&mut s, "document.units", json!({"units": "cm"})).get("needs_attention").is_none());
+    run(&mut s, "edit.undo", json!({}));
+    let inches = run(&mut s, "document.units", json!({"units": "in"}));
+    assert_eq!(inches["needs_attention"], json!([frame]), "{inches}");
+    assert_eq!(standards(&mut s, json!({})), json!([asme, iso(plate, "chosen")]));
+    let checked = run(&mut s, "annotation.check", json!({}));
+    assert_eq!(checked["standards"], json!([asme, iso(plate, "chosen")]), "{checked}");
+    assert_eq!((checked["findings"][0]["kind"].as_str(), checked["findings"][0]["object"]["id"].as_u64()), (Some("invalid_frame"), Some(frame)));
+    // One component's, or one plane's, is that component's only.
+    let plane = s.doc.annotations.planes[0].id;
+    assert_eq!(standards(&mut s, json!({"component": plate})), json!([iso(plate, "chosen")]));
+    assert_eq!(standards(&mut s, json!({"plane": plane})), json!([asme]));
+    assert_eq!(run(&mut s, "annotation.check", json!({"component": plate}))["standards"], json!([iso(plate, "chosen")]));
+    // One undo puts the units, the rules and the frame back.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(serde_json::to_string(&*s.doc).unwrap(), before);
+    assert_eq!(run(&mut s, "annotation.check", json!({}))["findings"], json!([]));
+
+    // With ISO chosen for the root too, the units change nothing for its annotations.
+    run(&mut s, "annotation.standard", json!({"standard": "iso"}));
+    let inches = run(&mut s, "document.units", json!({"units": "in"}));
+    assert!(inches.get("needs_attention").is_none(), "{inches}");
+    assert_eq!(standards(&mut s, json!({"component": 0})), json!([iso(0, "chosen")]));
+    assert_eq!(run(&mut s, "annotation.check", json!({}))["findings"], json!([]));
+    // Taking the choice away in the inch design names the symmetry again.
+    let automatic = run(&mut s, "annotation.standard", json!({"standard": "automatic"}));
+    assert_eq!((automatic["standard"].as_str(), automatic["needs_attention"].clone()), (Some("asme"), json!([frame])), "{automatic}");
+}
+
 #[test]
 fn a_plane_dimension_is_a_driven_sketch_dimension_and_a_position_frame_goes_on_its_size() {
     // RFC 0025's S1a plate: datums A, B and C, a ⌀12 ±0.05 hole dimension on the Front plane, and
