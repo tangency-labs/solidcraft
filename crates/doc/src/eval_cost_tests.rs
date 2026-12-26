@@ -7972,6 +7972,59 @@ fn a_heal_that_ends_after_the_preference_turned_off_leaves_no_healed_note() {
 /// keeps the cache, and turning off the heal preference or re-evaluating the import itself drops
 /// the digest cleanly.
 #[test]
+fn a_saved_import_report_keeps_what_came_of_the_files_check_values() {
+    let doc = placed_imports(1);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let import = doc.features[0].id;
+    let issue = kernel::ImportIssue {
+        kind: kernel::IssueKind::StatedDiffers,
+        item: None,
+        part: String::new(),
+        paths: Vec::new(),
+        faces: 0,
+        times: 1,
+        detail: "part 'Plate': the file states another volume".into(),
+    };
+    let row = kernel::StatedCheck {
+        scope: kernel::StatedScope::Part,
+        path: vec!["Plate".into()],
+        quantity: kernel::StatedQuantity::Volume,
+        name: String::new(),
+        stated: Some(kernel::StatedValue::Number(1100.0)),
+        measured: Some(kernel::StatedValue::Number(1000.0)),
+        deviation: Some(100.0),
+        limit: Some(1.1),
+        status: kernel::StatedStatus::Differs,
+        reason: None,
+        count: 1,
+    };
+    let unread = kernel::StatedCheck {
+        quantity: kernel::StatedQuantity::Centre,
+        stated: None,
+        measured: None,
+        deviation: None,
+        limit: None,
+        status: kernel::StatedStatus::NotChecked,
+        reason: Some(kernel::StatedReason::UnitNotRead),
+        count: 3,
+        ..row.clone()
+    };
+    let stated = kernel::StatedChecks { rows: vec![row, unread], not_stated: 1 };
+    let report = kernel::ImportReport { parts: 2, solids: 2, issues: vec![issue], stated: Some(stated), ..Default::default() };
+    model.results.iter_mut().find(|r| r.id == import).unwrap().import_report = Some(Arc::new(report.clone()));
+
+    let mut saved = model.saved_if_checked(&doc).expect("the import has no check left to run");
+    let opened = |saved: &SavedModel| Model::adopt(&doc, saved).expect("the saved model opens").result(import).unwrap().import_report.clone();
+    assert_eq!(opened(&saved).as_deref(), Some(&report));
+
+    // A report saved before the values were kept says that none were looked at.
+    let record = saved.records["features"][0]["import_report"].as_object_mut().unwrap();
+    assert!(record.remove("stated").is_some());
+    assert_eq!(opened(&saved).as_deref(), Some(&kernel::ImportReport { stated: None, ..report }));
+}
+
+#[test]
 fn a_healed_import_keeps_its_model_cache_across_save_and_open() {
     let _on = kernel::heal_preference_for_tests(true);
     let mut doc = placed_imports(1);
