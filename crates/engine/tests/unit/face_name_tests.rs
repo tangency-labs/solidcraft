@@ -1352,3 +1352,27 @@ fn a_faces_centroid_is_of_its_exact_area() {
     s.execute("solid.move", &json!({"bodies": ["Plate"], "translate": [200, 0, 0]})).unwrap();
     check(&mut s, 200.0);
 }
+
+/// Replacing a straight side by a bent pair removes its swept face and the filleted
+/// top edge. The refusal must identify the named source and tell us how to repair it.
+#[test]
+fn a_lost_fillet_edge_names_its_source_faces_after_an_upstream_edit() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "name": "Extrude3"}));
+    let id = run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 10]], "radius": 1, "name": "Fillet1"}))["feature"].as_u64().unwrap();
+    assert_eq!(shell_error(&s, id), None);
+    run(&mut s, "sketch.edit", json!({"sketch": "S1"}));
+    run(&mut s, "sketch.delete", json!({"entities": ["l1"]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 6], [40, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let error = shell_error(&s, id).expect("the original straight edge is gone");
+    let lost = solidcraft_doc::reselect_lost(&error).expect("the message says what is gone");
+    assert!(error.contains("Fillet1") && error.contains("reselect"), "{error}");
+    assert!(lost.contains("side face of \"Extrude3\""), "{error}");
+    for feature in &s.doc.features {
+        assert!(!lost.contains(&format!("F{}:", feature.id)), "{error}");
+    }
+}
