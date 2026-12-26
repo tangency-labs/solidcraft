@@ -1534,7 +1534,8 @@ fn edge_uv_trim_on_face(b: &Brep, e: EdgeId, f: FaceId) -> Result<Option<&Curve>
 }
 
 /// The seam of `surface` in `dir` over seam edge `e`'s stretch, on the edge's own interval, where
-/// the edge's ends and middle lie within its tolerance of it; else `None`.
+/// its ends lie within the edge's tolerance of the edge's and the two curves are proved to stay
+/// within that tolerance of each other all along ([`Curve::proved_together`]); else `None`.
 fn curve_on_seam(
     k: &Kernel,
     b: &Brep,
@@ -1585,7 +1586,7 @@ fn curve_on_seam(
         seam.reverse_parameterization(k, &whole)?;
     }
     seam.edit_parameterization_exactly(k, &interval)?;
-    for t in [interval.min(), interval.mid(), interval.max()] {
+    for t in [interval.min(), interval.max()] {
         let gap = seam
             .evaluate_point(k, t)?
             .distance(curve.evaluate_point(k, t)?);
@@ -1593,7 +1594,8 @@ fn curve_on_seam(
             return Ok(None);
         }
     }
-    Ok(Some(seam))
+    let together = curve.proved_together(k, &interval, &seam, &interval, edge.tolerance, &[])?;
+    Ok(together.then_some(seam))
 }
 
 fn seam_edge_param(
@@ -2332,6 +2334,62 @@ mod tests {
         assert!(healed.refused_faces.is_empty());
         let report = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
         assert_eq!(report.failures().count(), 0);
+    }
+
+    /// A seam edge is put on the seam only where all of it is within its tolerance of the seam:
+    /// a wave that is near at both ends and the middle, and too far between, is left alone.
+    #[test]
+    fn a_seam_edge_is_seated_only_where_all_of_it_is_near_the_seam() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::CPoint;
+
+        let mut k = Kernel::default();
+        let mut b = create_cylinder(&mut k, Point3::ZERO, 10.0, 20.0).unwrap();
+        let (f, e) = b
+            .edge_list()
+            .iter()
+            .find_map(|&e| {
+                let f = eu1::face(&b, *b.edge(e).ok()?.edgeuses.first()?).ok()??;
+                matches!(edge::face_on_both_sides(&b, e, f), Ok(true)).then_some((f, e))
+            })
+            .unwrap();
+        let surface = b.face(f).unwrap().surface.clone().unwrap();
+        let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
+        let (interval, tolerance) = {
+            let edge = b.edge(e).unwrap();
+            (edge.interval, edge.tolerance)
+        };
+        let straight = b.edge(e).unwrap().curve.clone().unwrap();
+        let (from, to) = (
+            straight.evaluate_point(&k, interval.min()).unwrap(),
+            straight.evaluate_point(&k, interval.max()).unwrap(),
+        );
+        // the edge moved sideways by a cubic with these Bernstein coefficients, in tolerances
+        let mut seated = |offsets: [f64; 4]| {
+            let points = [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0]
+                .into_iter()
+                .zip(offsets)
+                .map(|(t, off)| {
+                    let p = from + (to - from) * t;
+                    CPoint::new(p.x, p.y + off * tolerance, p.z, NOW)
+                })
+                .collect();
+            let (a, z) = (interval.min(), interval.max());
+            let nurb = NurbCurve::new(points, 3, vec![a, a, a, a, z, z, z, z]).unwrap();
+            b.edge_mut(e).unwrap().curve =
+                Some(Curve::from(BSplineCurve::from_nurb(nurb, 3, false)));
+            curve_on_seam(&k, &b, f, &surface, e, SurfParamType::U, &domain)
+                .unwrap()
+                .is_some()
+        };
+        // a slant from one side of the seam to the other
+        assert!(seated([-0.5, -0.5 / 3.0, 0.5 / 3.0, 0.5]));
+        // 0.25 + 32 t (t - 1/2) (t - 1): 0.25 at t = 0, 1/2 and 1, and 1.75 at t = 1/4
+        let wave = 32.0 / 6.0;
+        assert!(!seated([0.25, 0.25 + wave, 0.25 - wave, 0.25]));
+        // and one end too far
+        assert!(!seated([0.0, 0.5, 1.0, 1.5]));
     }
 
     #[test]

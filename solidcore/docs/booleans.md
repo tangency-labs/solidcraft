@@ -1060,9 +1060,9 @@ one operand's surface. Their two seam edges are joined into one line through bot
 runs at a slant from one seam to the other, and the seam test refuses the face ("Face Near missing
 Seam") wherever the axes part across the seam. After the merge such an edge is put on the surface's
 seam (`seam_edge_beside_seam`, `move_seams_of`, `heal/periodic_seams.rs`). It moves within its own
-tolerance, and no vertex and no tolerance changes. A sketch makes such a pair when a hole's centre
+tolerance, proved over the whole edge (`Curve::proved_together`), and no vertex and no tolerance changes. A sketch makes such a pair when a hole's centre
 is taken from an arc's computed centre: a ring joined under a rod's end failed at most angles of the
-rod (tangency-labs/solidcraft#24636, `stacked_bores_a_hair_apart_join_into_one`).
+rod (`stacked_bores_a_hair_apart_join_into_one`).
 
 The region depends on what fixes the curve. An edge's curve is given: it is known to its
 tolerance. An intersection curve of two surfaces is known across itself only to
