@@ -541,7 +541,10 @@ fn prepare_until(
                 Analytic::Cone { apex, a, .. } => Some((apex, a)),
                 _ => None,
             };
-            let mut h = [0., 0.];
+            let mut h = match analytic {
+                Analytic::Torus { major, minor, .. } => surface::outer_tube(major, minor),
+                _ => [0., 0.],
+            };
             if let Some((p, a)) = axis {
                 let along = trim::uses(f)
                     .filter_map(|u| local_curves.get(u.edge as usize))
@@ -1618,7 +1621,7 @@ fn lines_of_within(
                         },
                         samples: Vec::new(),
                         sags: Vec::new(),
-                        splits: Vec::new(),
+                        splits: s.turns.clone(),
                     });
                 }
             }

@@ -10,9 +10,14 @@ use solidcore::boolean::api_brep::boolean_difference;
 use solidcore::geom::certified::Verdict;
 use solidcore::kernel::{CancelToken, Kernel};
 use solidcore::math::det;
-use solidcore::primitive::api_primitives::{create_box, create_cylinder, create_sphere};
+use solidcore::primitive::api_primitives::{
+    create_box, create_cylinder, create_cylinder_surface, create_planar_circle, create_plane,
+    create_sphere,
+};
 use solidcore::query::contact::{boundary_distance, meets, penetration};
+use solidcore::surface::surface::Surface;
 use solidcore::topology::brep::mirror::transform_matrix;
+use solidcore::topology::brep::sheet::sheet_on;
 use solidcore::{Brep, Point3};
 
 fn k() -> Kernel {
@@ -197,7 +202,114 @@ fn a_peg_through_a_hole_it_clears_does_not_meet_the_plate() {
     let mut plate = boolean_difference(&mut k, plate, hole).unwrap();
     let mut peg = create_cylinder(&mut k, Point3::new(2.0, 2.0, -2.0), 0.75, 5.0).unwrap();
     verdict_is(&k, &mut plate, &mut peg, 0.1, Verdict::No);
-    holds(&k, &mut plate, &mut peg, 0.25);
+    // the wall runs round the peg at 0.25 all the way, nearest everywhere: the pieces close
+    // in on that gap only as they shrink each way, so a 1e-6 bracket lies past the pair
+    // limit; a coarse one does not
+    let c = boundary_distance(&k, &mut plate, &mut peg, 0.1).unwrap();
+    assert_eq!(c.verdict, Verdict::Yes, "{c:?}");
+    assert!(c.lower <= 0.25 && 0.25 <= c.upper, "{c:?}");
+}
+
+#[test]
+fn a_centred_shaft_with_a_small_gap_is_apart_before_the_pair_limit() {
+    let mut k = k();
+    // a shaft of radius 5 through a sleeve bored to 5.01: a gap of 0.2 % of the radius all
+    // round, a normal running fit (#34448)
+    let sleeve = create_cylinder(&mut k, Point3::ZERO, 8.0, 20.0).unwrap();
+    let bore = create_cylinder(&mut k, Point3::new(0.0, 0.0, -1.0), 5.01, 22.0).unwrap();
+    let mut sleeve = boolean_difference(&mut k, sleeve, bore).unwrap();
+    let mut shaft = create_cylinder(&mut k, Point3::new(0.0, 0.0, -5.0), 5.0, 30.0).unwrap();
+    let count = CancelToken::after_polls(u64::MAX);
+    k.set_cancel_token(count.clone());
+    verdict_is(&k, &mut shaft, &mut sleeve, 1e-3, Verdict::No);
+    // the radial gap is tried after the first 4096 pairs, not once the 262144 are used up
+    let polls = count.polls().unwrap();
+    assert!(polls < 1 << 16, "{polls} polls");
+}
+
+/// An open tube about the z axis moved by `x`, from `z` up by `height`: one face, no material.
+fn tube(k: &mut Kernel, x: f64, z: f64, radius: f64, height: f64) -> Brep {
+    let wall = create_cylinder_surface(k, Point3::new(x, 0.0, z), radius, height).unwrap();
+    let (b, _) = sheet_on(k, Surface::from(wall), 1e-6).unwrap();
+    assert_eq!((b.regions().len(), b.face_list().len()), (1, 1));
+    b
+}
+
+/// A sleeve about the z axis, 20 high and 8 in radius, bored through at radius `bore`.
+fn sleeve(k: &mut Kernel, bore: f64) -> Brep {
+    let body = create_cylinder(k, Point3::ZERO, 8.0, 20.0).unwrap();
+    let bore = create_cylinder(k, Point3::new(0.0, 0.0, -1.0), bore, 22.0).unwrap();
+    boolean_difference(k, body, bore).unwrap()
+}
+
+/// Asserts that `a` and `b` are proved apart at 1e-3, in either order, well before the pair
+/// limit.
+fn apart_before_the_pair_limit(k: &mut Kernel, a: &mut Brep, b: &mut Brep) {
+    for swap in [false, true] {
+        let count = CancelToken::after_polls(u64::MAX);
+        k.set_cancel_token(count.clone());
+        let (first, second) = if swap {
+            (&mut *b, &mut *a)
+        } else {
+            (&mut *a, &mut *b)
+        };
+        verdict_is(k, first, second, 1e-3, Verdict::No);
+        let polls = count.polls().unwrap();
+        assert!(polls < 1 << 16, "{polls} polls, swapped: {swap}");
+    }
+}
+
+#[test]
+fn an_open_tube_with_a_small_gap_is_apart_before_the_pair_limit() {
+    for (gap, x) in [(0.25, 0.0), (0.05, 0.0), (0.0125, 0.0), (0.05, 0.02)] {
+        let mut k = k();
+        let mut shaft = tube(&mut k, x, -5.0, 5.0, 30.0);
+        let mut sleeve = sleeve(&mut k, 5.0 + gap);
+        apart_before_the_pair_limit(&mut k, &mut shaft, &mut sleeve);
+    }
+    // the open tube as the outer body, about a solid shaft and about another open tube
+    let mut k = k();
+    let mut outer = tube(&mut k, 0.0, 0.0, 5.0125, 20.0);
+    let mut shaft = create_cylinder(&mut k, Point3::new(0.0, 0.0, -5.0), 5.0, 30.0).unwrap();
+    apart_before_the_pair_limit(&mut k, &mut shaft, &mut outer);
+    let mut inner = tube(&mut k, 0.0, -5.0, 5.0, 30.0);
+    apart_before_the_pair_limit(&mut k, &mut inner, &mut outer);
+}
+
+#[test]
+fn an_open_surface_that_reaches_the_sleeve_meets_it() {
+    let mut k = k();
+    // on the bore's wall all round, and moved aside until it crosses the wall
+    let mut flush = tube(&mut k, 0.0, -5.0, 5.0, 30.0);
+    let mut fitted = sleeve(&mut k, 5.0);
+    verdict_is(&k, &mut flush, &mut fitted, 1e-3, Verdict::Yes);
+    let mut crossing = tube(&mut k, 1.0, -5.0, 5.0, 30.0);
+    let mut loose = sleeve(&mut k, 5.05);
+    verdict_is(&k, &mut crossing, &mut loose, 1e-3, Verdict::Yes);
+    // flat across the bore half way up: a strip partly inside the bore's cylinder, a disc
+    // whose rim alone passes it, and a disc that stays clear of the wall: no contact is
+    // reported for that one, though the search ends undecided
+    let mid = Point3::new(0.0, 0.0, 10.0);
+    let mut strip = create_plane(&mut k, mid, 12.0, 2.0).unwrap();
+    verdict_is(&k, &mut strip, &mut loose, 1e-3, Verdict::Yes);
+    let mut wide = create_planar_circle(&mut k, mid, 5.2).unwrap();
+    verdict_is(&k, &mut wide, &mut loose, 1e-3, Verdict::Yes);
+    let mut clear = create_planar_circle(&mut k, mid, 4.9).unwrap();
+    let c = meets(&k, &mut clear, &mut loose, 1e-3).unwrap();
+    assert_ne!(c.verdict, Verdict::Yes, "{c:?}");
+}
+
+#[test]
+fn an_open_tube_inside_a_solids_material_is_not_apart() {
+    let mut k = k();
+    // no wall is nearer than 3
+    let mut rod = create_cylinder(&mut k, Point3::ZERO, 8.0, 20.0).unwrap();
+    let mut held = tube(&mut k, 0.0, 5.0, 5.0, 10.0);
+    verdict_is(&k, &mut held, &mut rod, 1e-3, Verdict::Yes);
+    // in the sleeve's wall, 0.05 outside its bore: a radial gap to the bore, but in material
+    let mut sleeve = sleeve(&mut k, 4.95);
+    let c = meets(&k, &mut held, &mut sleeve, 1e-3).unwrap();
+    assert_ne!(c.verdict, Verdict::No, "{c:?}");
 }
 
 #[test]

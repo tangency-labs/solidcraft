@@ -118,6 +118,11 @@ pub enum EndEdges {
     /// Not the fork's: the end rib was deleted where the end face runs on tangentially past
     /// the side edge's far end; the executive does a global merge (as WR-303's end rib).
     GlobalMerge,
+    /// Not the fork's (tangency-labs/solidcraft#38477): the End's rail rolls over its face's
+    /// tangent edge before the end face, and its end is not placed yet: the side edge it missed
+    /// is curved, so there is no line past its end to place it on. The end rib waits for the
+    /// rails' rollover, which finds that end, this fillet vertex, on the face beyond.
+    AwaitsRollover(VertexId),
     /// The End is refused.
     Refused(EndRefusal),
 }
@@ -3796,6 +3801,24 @@ pub fn place_rolled_rail_end(
     {
         return Ok(false);
     }
+    place_at_traced_end(k, target, pseudo, corner, fv)
+}
+
+/// Not the fork's: gives rail end `fv` its rail's traced end nearer the corner's vertex, for
+/// now: the point the rails' rollover starts from, which skips a rail's last piece where its
+/// end has none ([`place_rolled_rail_end`]; an End that waits as [`EndEdges::AwaitsRollover`],
+/// tangency-labs/solidcraft#38477). False, and nothing set, where its rail is not traced.
+///
+/// # Errors
+/// `SM_ERR_NULL_POINTER` without the corner's vertex; those of the topology queries and
+/// evaluations.
+pub fn place_at_traced_end(
+    k: &Kernel,
+    target: &Brep,
+    pseudo: &mut FilletBrep,
+    corner: &FilletCorner,
+    fv: VertexId,
+) -> Result<bool> {
     let mut rail = None;
     for e in vertex::edges(pseudo.brep(), fv, None)? {
         if pseudo.fillet_edge(e)?.fillet_edge_type() == FilletEdgeType::Rail {
@@ -4291,6 +4314,41 @@ pub fn calc_end_edge_geom(
             &mut services,
         )?
         .is_some();
+    if !runs_on
+        && cliff_overflow
+        && mixed_rib.is_none()
+        && !both_miss
+        && !concave_passes_over
+        && overflow_end_turns_back_short_of_rail(
+            k,
+            target,
+            pseudo,
+            corner,
+            solvers,
+            fil_eu,
+            miss_fv,
+            side_eu,
+            other_face,
+            rail_face(fil_faces, side_faces),
+        )?
+    {
+        // Not the fork's (#36005): the overflow's open end is cut by its end face continued,
+        // which never closes where the side edge turns back short of the rail: the rail would
+        // stop inside its face, and what the blend takes off would run round its end over the
+        // whole body. The End is capped where the two come nearest, as without an overflow.
+        match cap_end_whose_rail_misses_side_edge(
+            k, target, pseudo, corner, solvers, fil_eu, miss_fv, side_eu,
+        )? {
+            MissedEnd::Capped => {
+                return Ok(EndEdges::of(calc_end_cap_edges(
+                    k, target, pseudo, corner, solvers,
+                )?));
+            }
+            MissedEnd::Snapped => return Ok(EndEdges::Built),
+            // the corner is as it was: left open below
+            MissedEnd::Refused(_) | MissedEnd::NotTaken => {}
+        }
+    }
     if !runs_on && cliff_overflow {
         // The end face: the side edge's face that is neither of the fillet's side faces.
         let [first, second] = side_faces;
@@ -4380,8 +4438,14 @@ pub fn calc_end_edge_geom(
         // Not the fork's (#15767): the rail runs past P because the rail's face runs on
         // tangentially there; it rolls over that edge onto the face beyond and ends on its
         // edge with the end face, which `ProcessRollOver` solves after the corners' edges
-        // (the TangentRollover corner vertex, recomputed there)
-        return Ok(EndEdges::Built);
+        // (the TangentRollover corner vertex, recomputed there). A straight side edge gives
+        // the rail an end on its line past P until then, and the end rib is built to it; a
+        // curved one gives none (`NoIntRailEu`, no point), and the rib waits (#38477)
+        return Ok(if pseudo.fillet_vertex(miss_fv)?.is_processed() {
+            EndEdges::Built
+        } else {
+            EndEdges::AwaitsRollover(miss_fv)
+        });
     } else if !runs_on && !both_miss {
         // Not the fork's (#24374): a rail rolled onto a sharp edge R of its face (#24403's
         // edge contact) ends where R ends on the end face, at the side edge's far end P
@@ -4744,6 +4808,62 @@ fn rail_edge_at(pseudo: &FilletBrep, fv: VertexId) -> Result<EdgeId> {
         }
     }
     Err(nul())
+}
+
+/// Not the fork's (#36005): whether an End of a cliff overflow is one that
+/// [`cap_end_whose_rail_misses_side_edge`] ends: its rail misses its side edge without running
+/// past that edge's far end, the side edge turning back short of the rail (its point nearest
+/// the rail lies inside it, as a straight side beside an arc's rail has it), and neither the
+/// blended edge, the end face nor the rail's face runs on tangentially there. An End another
+/// blend's End faces is left to the overflow's open end, as is one whose rail cannot be placed
+/// and one whose side edge is nearest the rail at one of its ends (an earlier chamfer's edge
+/// beside a chamfer's rail, `neighbouring_unequal_chamfers_build_in_either_history_order`).
+///
+/// # Errors
+/// Those of the topology walks and the tangency tests; a cancelled or unported rail solve.
+#[allow(clippy::too_many_arguments)] // the End's topology, as `calc_end_edge_geom` holds it
+fn overflow_end_turns_back_short_of_rail(
+    k: &Kernel,
+    target: &mut Brep,
+    pseudo: &FilletBrep,
+    corner: &FilletCorner,
+    solvers: &dyn SweptSolvers,
+    fil_eu: EdgeuseId,
+    miss_fv: VertexId,
+    side_eu: EdgeuseId,
+    other_face: FaceId,
+    rail_face: FaceId,
+) -> Result<bool> {
+    if pseudo.fillet_vertex(miss_fv)?.facing_end.is_some() {
+        return Ok(false);
+    }
+    // Q, the side edge's point nearest the rail, inside the edge: not one of its ends
+    let side_edge = eu1::edge(target, side_eu)?.ok_or_else(nul)?;
+    let rail_curve = edge::curve(pseudo.brep(), rail_edge_at(pseudo, miss_fv)?)?
+        .ok_or_else(nul)?
+        .clone();
+    let side_curve = edge::evaluation_curve(target, side_edge)?.ok_or_else(nul)?;
+    let side_ivl = edge::interval(target, side_edge)?;
+    let Some((_, t_q)) = nearest_approach(k, &rail_curve, &side_curve, &side_ivl)? else {
+        return Ok(false);
+    };
+    let q = side_curve.evaluate_point(k, t_q)?;
+    for end in [side_ivl.min(), side_ivl.max()] {
+        if side_curve.evaluate_point(k, end)?.distance(q) <= corner.approx_tol_3d {
+            return Ok(false);
+        }
+    }
+    if blend_runs_out_past_vertex(k, target, corner)?
+        || end_face_runs_on_past_side_edge(k, target, corner, side_eu, rail_face)?
+        || rail_rolls_on_past_side_edge(k, target, corner, side_eu, rail_face)?
+    {
+        return Ok(false);
+    }
+    match radius_reaching_side_edge_end(k, target, corner, solvers, fil_eu, side_eu, other_face) {
+        Ok((past, _)) => Ok(!past),
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Err(_) => Ok(false),
+    }
 }
 
 /// What [`cap_end_whose_rail_misses_side_edge`] made of the End.

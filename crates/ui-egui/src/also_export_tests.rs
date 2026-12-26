@@ -67,6 +67,30 @@ fn each_format_the_design_ticked_is_written_beside_it() {
     assert!(!h.app.status.as_ref().is_some_and(|s| s.2), "{:?}", h.app.status);
 }
 
+/// Quitting just after a save: what the app runs as it closes (`save_job::tick` with `wait`)
+/// writes the Also save as files before it returns, the save still being written or already
+/// taken up.
+#[test]
+fn closing_the_app_writes_the_copies_of_the_last_save() {
+    let mut h = harness();
+    choose(&mut h, &["stl", "step"]);
+    let design = h.dir.join("Quit.sc");
+    crate::save_job::start(&mut h.app, "file.save_as", json!({"path": design.to_string_lossy()}));
+    crate::save_job::tick(&mut h.app, true);
+    assert!(h.app.also_exports.is_empty(), "still writing as the app ends");
+    assert!(beside(&design, "stl").is_file() && beside(&design, "step").is_file());
+
+    // The save taken up on an earlier frame, its copies still being written.
+    std::fs::remove_file(beside(&design, "stl")).unwrap();
+    let mut copy = h.app.session.scratch();
+    copy.path = h.app.session.path.clone();
+    super::after_save(&mut h.app, copy, None);
+    assert!(h.app.saving.is_none() && !h.app.also_exports.is_empty());
+    crate::save_job::tick(&mut h.app, true);
+    assert!(h.app.also_exports.is_empty(), "still writing as the app ends");
+    assert!(beside(&design, "stl").is_file());
+}
+
 /// An export that can't be written leaves the save done and says which format and why,
 /// without a dialog.
 #[test]
