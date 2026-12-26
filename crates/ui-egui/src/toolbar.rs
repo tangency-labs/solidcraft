@@ -1476,12 +1476,18 @@ fn say_pmi_left_out(app: &mut SolveApp, language: solidcraft_ui_text::Locale, it
 /// After a STEP file is opened or inserted with its GD&T: what came in on the status line, and each
 /// item that did not in Messages. `joins`: the status line is about this file, and keeps its text,
 /// its error and what it offers (Undo) with the counts added.
-pub(crate) fn say_pmi_read(app: &mut SolveApp, reply: &Value, joins: bool) {
+fn say_pmi_read(app: &mut SolveApp, reply: &Value, joins: bool) {
     let Some(pmi) = reply.get("pmi").filter(|pmi| pmi.is_object()) else { return };
     let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
     let count = |key: &str| pmi.get(key).and_then(Value::as_u64).unwrap_or(0).to_string();
     let mut line = tr!(language, "ui.imported_pmi", datums = &count("datums"), tolerances = &count("tolerances"));
     say_pmi_left_out(app, language, pmi.get("not_read"), &mut line, "ui.pmi_not_read");
+    say_with_status(app, line, joins);
+}
+
+/// `line` as the status line, or with `joins` added to the status there, which keeps its error and
+/// what it offers.
+fn say_with_status(app: &mut SolveApp, line: String, joins: bool) {
     match app.status.as_mut().filter(|_| joins) {
         Some((text, ..)) => {
             text.push_str(" · ");
@@ -1490,6 +1496,71 @@ pub(crate) fn say_pmi_read(app: &mut SolveApp, reply: &Value, joins: bool) {
         }
         None => app.set_localized_status(line, false),
     }
+}
+
+/// The kinds of information `not_used` names, with the message that says each and its count.
+const NOT_USED_KINDS: &[(&str, &str)] = &[
+    ("constructed_solid", "import_not_used.constructed_solid"),
+    ("unsupported_surface", "import_not_used.unsupported_surface"),
+    ("joint", "import_not_used.joint"),
+    ("hole_feature", "import_not_used.hole_feature"),
+    ("form_feature", "import_not_used.form_feature"),
+    ("wire_harness", "import_not_used.wire_harness"),
+    ("ply_table", "import_not_used.ply_table"),
+    ("additive_setup", "import_not_used.additive_setup"),
+    ("process_plan", "import_not_used.process_plan"),
+    ("requirement", "import_not_used.requirement"),
+    ("point_cloud", "import_not_used.point_cloud"),
+    ("analysis_model", "import_not_used.analysis_model"),
+    ("analysis_volume", "import_not_used.analysis_volume"),
+    ("saved_view", "import_not_used.saved_view"),
+    ("document", "import_not_used.document"),
+    ("pmi", "import_not_used.pmi"),
+    ("other", "import_not_used.other"),
+];
+
+/// How many of them the status line names; Messages has them all.
+const NOT_USED_SHOWN: usize = 4;
+
+/// After a STEP file is opened or inserted: what else it holds that the import did not use, by
+/// kind on the status line, and under which record names in Messages. `joins` as in
+/// [`say_pmi_read`].
+fn say_not_used(app: &mut SolveApp, reply: &Value, joins: bool) {
+    let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
+    let listed = reply.get("not_used").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let mut kinds = Vec::new();
+    let mut details = Vec::new();
+    for entry in listed {
+        let Some((_, message)) = NOT_USED_KINDS.iter().find(|(kind, _)| entry["kind"].as_str() == Some(kind)) else { continue };
+        let kind = language.format(message, &[("count", &entry["count"].as_u64().unwrap_or(0).to_string())]);
+        let names: Vec<&str> = entry["records"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let mut names = names.join(", ");
+        if let Some(more) = entry["more_records"].as_u64() {
+            names = tr!(language, "import_not_used.more_names", names = &names, count = &more.to_string());
+        }
+        details.push(if names.is_empty() { kind.clone() } else { format!("{kind}: {names}") });
+        kinds.push(kind);
+    }
+    if kinds.is_empty() {
+        return;
+    }
+    app.messages.push(&tr!(language, "import_not_used.records", records = &details.join("; ")), false, crate::now_ms());
+    let more = kinds.len().saturating_sub(NOT_USED_SHOWN);
+    kinds.truncate(NOT_USED_SHOWN);
+    let kinds = kinds.join(", ");
+    let line = if more > 0 {
+        tr!(language, "import_not_used.status_more", kinds = &kinds, count = &more.to_string())
+    } else {
+        tr!(language, "import_not_used.status", kinds = &kinds)
+    };
+    say_with_status(app, line, joins);
+}
+
+/// After a STEP file is opened or inserted: the GD&T that came in ([`say_pmi_read`]), then what
+/// was not used of the file. `joins`: the status line is about this file already.
+pub(crate) fn say_step_read(app: &mut SolveApp, reply: &Value, joins: bool) {
+    say_pmi_read(app, reply, joins);
+    say_not_used(app, reply, joins || reply.get("pmi").is_some_and(Value::is_object));
 }
 
 fn persistent_available(app: &SolveApp, id: &str) -> bool {
@@ -4788,6 +4859,46 @@ mod header_report_tests {
         assert_eq!(app.status.as_ref().map(|s| (s.0.as_str(), s.2)), Some((counts, false)));
         say_pmi_read(&mut app, &json!({}), false);
         assert_eq!(app.status.as_ref().map(|s| s.0.as_str()), Some(counts), "a file read without its GD&T says nothing of it");
+    }
+
+    /// #39233: what a STEP file holds that the import did not use joins the status about the file:
+    /// the first kinds with their counts, and Messages names the records of all of them.
+    #[test]
+    fn what_a_step_import_did_not_use_joins_the_status_by_kind() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        let said = |app: &SolveApp| app.status.as_ref().map(|s| (s.0.clone(), s.2));
+        let entry = |kind: &str, count: u64, records: &[&str]| json!({"kind": kind, "name": kind, "count": count, "records": records});
+        app.set_status("Opened hinge", false);
+        say_step_read(&mut app, &json!({"path": "hinge.step"}), true);
+        assert_eq!(said(&app), Some(("Opened hinge".into(), false)), "a file with nothing left says nothing");
+
+        let mut reply = json!({"not_used": [entry("joint", 1, &["KINEMATIC_PAIR"]), entry("pmi", 2, &[])]});
+        say_step_read(&mut app, &reply, true);
+        let line = "Not used from the file: joints (1), PMI items (2).";
+        assert_eq!(said(&app), Some((format!("Opened hinge · {line}"), false)));
+        let messages: Vec<&str> = app.messages.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(messages[messages.len() - 2..], ["STEP records not used: joints (1): KINEMATIC_PAIR; PMI items (2).", line]);
+
+        // Beside the GD&T read in, and as a status of its own where none was about the file.
+        reply["pmi"] = json!({"datums": 2, "tolerances": 3});
+        reply["not_used"].as_array_mut().unwrap().truncate(1);
+        say_step_read(&mut app, &reply, false);
+        assert_eq!(said(&app), Some(("GD&T read in: datums 2, tolerances 3. · Not used from the file: joints (1).".into(), false)));
+
+        // Every kind the engine names is said in words, a few of them on the status line.
+        let every: Vec<Value> = NOT_USED_KINDS.iter().map(|(kind, _)| entry(kind, 7, &["A_RECORD"])).collect();
+        say_step_read(&mut app, &json!({"not_used": every}), false);
+        assert_eq!(
+            said(&app).unwrap().0,
+            "Not used from the file: solids given by how they are made (7), surfaces of unsupported kinds (7), joints (7), hole features (7), further kinds: 13."
+        );
+        let details = app.messages.iter().map(|m| m.text.clone()).rfind(|text| text.starts_with("STEP records")).unwrap();
+        assert_eq!(details.matches("(7): A_RECORD").count(), 17, "{details}");
+        let mut other = entry("other", 9, &["A", "B", "C"]);
+        other["more_records"] = json!(4);
+        say_step_read(&mut app, &json!({"not_used": [other]}), false);
+        let details = app.messages.iter().map(|m| m.text.clone()).rfind(|text| text.starts_with("STEP records")).unwrap();
+        assert_eq!(details, "STEP records not used: other records (9): A, B, C, further names: 4.");
     }
 
     /// File › Export MJCF… offers the usual `.xml` name and writes MuJoCo's format there, which a
