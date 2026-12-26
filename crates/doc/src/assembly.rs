@@ -1705,21 +1705,28 @@ impl Document {
         path
     }
 
-    /// Whether a component's first placement ([`Self::first_path`]) is known to be the one it was made
-    /// with, so that its bodies' own names (`Pin`, [`Self::world_body_name`]) never meant another
-    /// placement's. [`Self::add_component`] gives that one the id after the component's, and no id is given
-    /// twice. With another id it follows one that was deleted, or was made apart from its component, as in a
-    /// linked or copied assembly: the design doesn't keep which.
-    pub(crate) fn has_its_original_placement(&self, component: u64) -> bool {
-        let mut c = component;
-        for _ in 0..1000 {
-            if c == 0 {
-                return true;
-            }
-            let Some(o) = self.occurrence_of(c).filter(|o| c.checked_add(1) == Some(o.id)) else { return false };
-            c = o.parent;
-        }
-        false
+    /// Whether the world's name `name` for the body `source` of `component` ([`Self::world_body_name`]) can
+    /// have meant another placement before. A placement that is deleted passes its name on: the next one gets
+    /// the part's own names (`Pin`) from the first, and the next one made can get its number (`Pin (Part:2)`).
+    ///
+    /// Ids are given in order and none twice, so the deleted placement's id was between its component's and
+    /// that of the placement with the name now. While the design has an item for every id between, on each
+    /// level of the path, none was deleted. For an id that is missing there it doesn't keep what the item was,
+    /// so that can have been a placement.
+    pub(crate) fn world_name_may_have_passed(&self, name: &str, source: &str, component: u64) -> bool {
+        let by_id: std::collections::HashMap<u64, &Occurrence> = self.occurrences.iter().map(|o| (o.id, o)).collect();
+        let path = if name == source {
+            Some(self.first_path(component))
+        } else {
+            self.placements().into_iter().filter(|(c, ..)| *c == component).map(|(_, path, _)| path).find(|path| {
+                let names: Vec<&str> = path.iter().filter_map(|id| by_id.get(id)).map(|o| o.name.as_str()).collect();
+                labelled_name(source, &names) == name
+            })
+        };
+        // Any other name has the ids of its placement in it, so it is never another's.
+        let Some(path) = path else { return false };
+        let kept: std::collections::HashSet<u64> = self.item_ids().collect();
+        !path.iter().all(|id| by_id.get(id).is_some_and(|o| o.component < o.id && (o.component..o.id).all(|id| kept.contains(&id))))
     }
 
     /// The occurrence path of the first placement of a component that is placed now: the one
@@ -2538,6 +2545,11 @@ impl NameLookup for WorldNames<'_> {
     }
 }
 
+/// `Pin (Part:2)`: the body `source` with the names of the occurrences it is placed through.
+fn labelled_name(source: &str, names: &[&str]) -> String {
+    format!("{source} ({})", names.join("/"))
+}
+
 /// The world name of the body `source` of `component` placed through `path` (see
 /// [`Document::world_body_name`]).
 fn placed_name(l: &impl NameLookup, source: &str, component: u64, path: &[u64]) -> String {
@@ -2556,8 +2568,7 @@ fn placed_name(l: &impl NameLookup, source: &str, component: u64, path: &[u64]) 
         return source.to_string();
     }
     let names: Vec<&str> = path.iter().filter_map(|id| l.occurrence(*id)).map(|o| o.name.as_str()).collect();
-    let label = names.join("/");
-    let candidate = format!("{source} ({label})");
+    let candidate = labelled_name(source, &names);
     let mut counts = std::collections::BTreeMap::from([(0, 1usize)]);
     for name in &names {
         let mut next = std::collections::BTreeMap::<u64, usize>::new();
