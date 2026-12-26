@@ -99,7 +99,7 @@ The status line names the first four kinds. Messages lists all of them with the 
 
 The key is absent when there is nothing to say. A thing written as several records counts once when they refer to each other, such as a pair and its joint. Geometry, units, contexts, the styles of bodies and faces and the file's papers (approvals, people, dates) are never listed, nor is what already has a warning of its own, such as free curves. A read with `body_index` lists nothing, as the rest was left out on purpose.
 
-A file can give one of several equal parts a colour of its own, or hide it (`CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM`, `INVISIBILITY` and `CONTEXT_DEPENDENT_INVISIBILITY`). SolidCraft does not take these over yet: every placement comes in with the colour of the part, and shown or hidden as the part is. In a nested assembly a placement is told apart by the whole way to it, as the file writes it. A style that only repeats what it replaces, or that names a placement the file does not have, is not counted. A style for a saved view belongs to that view.
+A file can give one of several equal parts a colour of its own, or hide it (`CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM`, `INVISIBILITY` and `CONTEXT_DEPENDENT_INVISIBILITY`). SolidCraft does not take these over yet: every placement comes in with the colour of the part, and shown or hidden as the part is. In a nested assembly a placement is told apart by the whole way to it, as the file writes it. When several styles replace each other at one placement, the last one counts. A placement that ends with the look the part has anyway is not counted, nor is one the file does not have. A style for a saved view belongs to that view.
 
 ## Files from other CAD systems
 
