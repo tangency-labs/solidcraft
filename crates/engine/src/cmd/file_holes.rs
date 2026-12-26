@@ -50,14 +50,26 @@ impl Held<'_> {
         affine::carried_axis(&moved, placement.point, placement.axis)
     }
 
-    /// The hole on `to`, which took up faces of its body `from`. `gained`: those faces.
-    fn taken_up(&self, from: &ModelBody, to: &ModelBody, gained: &[u64]) -> Self {
-        let frame = || {
-            let known = self.frame.as_ref().filter(|_| in_place(self.of, from, to, gained))?;
-            let shown = affine::then(known, &from.support_frame()).ok()?;
-            affine::then(&shown, &affine::inverse(&to.support_frame()).ok()?).ok()
-        };
-        Held { frame: frame(), ..self.clone() }
+    /// The hole on another body, whose frame `between` takes its own to where that is known.
+    fn on_another(&self, between: Option<&Mat>) -> Self {
+        let frame = self.frame.as_ref().zip(between).and_then(|(own, between)| affine::then(own, between).ok());
+        Held { frame, ..self.clone() }
+    }
+}
+
+/// A body a feature made or changed, with the faces it had before and has now.
+struct Changed<'a> {
+    body: &'a ModelBody,
+    had: Faces,
+    has: Faces,
+}
+
+impl Changed<'_> {
+    /// The faces of the solid `of` it has more of than before.
+    fn gained(&self, of: Solid) -> Vec<u64> {
+        let count = |faces: &Faces, face: u64| faces.get(&of).and_then(|f| f.get(&face)).map_or(0, Vec::len);
+        let has = self.has.get(&of).into_iter().flat_map(BTreeMap::keys).copied();
+        has.filter(|face| count(&self.has, *face) > count(&self.had, *face)).collect()
     }
 }
 
@@ -171,97 +183,111 @@ impl<'a> Followed<'a> {
                 }
             }
         }
-        let mut pieces: BTreeMap<&str, Vec<&'a ModelBody>> = BTreeMap::new();
-        let mut others: Vec<(&'a ModelBody, Faces)> = Vec::new();
+        let mut pieces: BTreeMap<&str, Vec<Changed<'a>>> = BTreeMap::new();
+        let mut copies: Vec<Changed<'a>> = Vec::new();
         for body in now.bodies.iter().filter(|b| !was.contains_key(b.name.as_str())) {
-            match body.split_from.as_deref().filter(|from| self.on.contains_key(from)) {
-                Some(from) => pieces.entry(from).or_default().push(body),
-                None => others.push((body, faces_of(body))),
+            let made = Changed { body, had: Faces::new(), has: faces_of(body) };
+            // Off a body that says so, or that changed while this one has faces where it had them.
+            let from = |b: &&'a ModelBody| {
+                let (Some(held), Some(now)) = (self.on.get(b.name.as_str()), is.get(b.name.as_str())) else { return false };
+                let mut solids = held.iter().map(|h| h.of).filter(|of| made.has.contains_key(of));
+                !b.body.same_shape(&now.body) && solids.next().is_some_and(|of| between(of, b, &made, &made.gained(of)).is_some())
+            };
+            let named = body.split_from.as_deref().filter(|from| self.on.contains_key(from));
+            match named.or_else(|| before.bodies.iter().find(from).map(|b| b.name.as_str())) {
+                Some(from) => pieces.entry(from).or_default().push(made),
+                None => copies.push(made),
             }
         }
-        others.retain(|(_, faces)| faces.keys().any(|solid| self.solids.contains_key(solid)));
+        copies.retain(|copy| copy.has.keys().any(|solid| self.solids.contains_key(solid)));
         // Who had the holes a copy has too.
-        let had = if others.is_empty() { HashMap::new() } else { self.on.clone() };
+        let had = if copies.is_empty() { HashMap::new() } else { self.on.clone() };
         for (from, pieces) in pieces {
-            self.split(is.get(from).copied().into_iter().chain(pieces).collect(), from);
+            if let Some(whole) = was.get(from) {
+                self.split(whole, is.get(from).copied(), pieces);
+            }
         }
         let mut gone: Vec<&str> = self.on.keys().copied().filter(|name| !is.contains_key(name)).collect();
         gone.sort_unstable();
-        for name in gone {
-            let held = self.take(name);
-            if let Some(from) = was.get(name) {
-                self.joined(from, held, &was, now);
+        if !gone.is_empty() {
+            let before = |b: &ModelBody| was.get(b.name.as_str()).copied();
+            let changed = now.bodies.iter().filter(|b| before(b).is_none_or(|a| !a.body.same_shape(&b.body)));
+            let changed: Vec<Changed> =
+                changed.map(|body| Changed { body, had: before(body).map(faces_of).unwrap_or_default(), has: faces_of(body) }).collect();
+            for name in gone {
+                let held = self.take(name);
+                if let Some(from) = was.get(name) {
+                    self.joined(from, held, &changed);
+                }
             }
         }
-        for (copy, faces) in others {
-            if !self.on.contains_key(copy.name.as_str()) {
-                self.copied(copy, &faces, before, &had);
+        for copy in copies {
+            if !self.on.contains_key(copy.body.name.as_str()) {
+                self.copied(&copy, before, &had);
             }
         }
     }
 
-    /// The body called `from` is in `pieces` now: each has the holes it has faces of, and one no
-    /// piece has a face of stays with the first.
-    fn split(&mut self, pieces: Vec<&'a ModelBody>, from: &str) {
-        let held = self.take(from);
-        let faces: Vec<Faces> = pieces.iter().map(|piece| faces_of(piece)).collect();
+    /// `whole` is now what `stays` of it and `pieces`: each has the holes it has faces of, and one
+    /// that none has a face of stays with the first.
+    fn split(&mut self, whole: &ModelBody, stays: Option<&'a ModelBody>, pieces: Vec<Changed<'a>>) {
+        let held = self.take(&whole.name);
+        let stays = stays.map(|body| Changed { body, had: Faces::new(), has: faces_of(body) });
+        let pieces: Vec<Changed<'a>> = stays.into_iter().chain(pieces).collect();
+        // A piece that says what it is off is in the frame of that body.
+        let same_frame = |piece: &ModelBody| piece.name == whole.name || piece.split_from.as_ref() == Some(&whole.name);
+        let mut frames: HashMap<(usize, Solid), Option<Mat>> = HashMap::new();
         for same in same_hole(&held) {
-            let shares: Vec<Vec<Vec<usize>>> = pieces.iter().zip(&faces).map(|(piece, faces)| shares(piece, faces, &same)).collect();
+            let shares: Vec<Vec<Vec<usize>>> = pieces.iter().map(|piece| shares(piece.body, &piece.has, &same)).collect();
             for (i, held) in same.into_iter().enumerate() {
                 let has = |share: &Vec<Vec<usize>>| share.get(i).is_some_and(|faces| !faces.is_empty());
                 let nowhere = !shares.iter().any(has);
                 for (n, (piece, share)) in pieces.iter().zip(&shares).enumerate() {
                     if has(share) || (nowhere && n == 0) {
-                        self.give(&piece.name, held.clone());
+                        let frame = frames.entry((n, held.of)).or_insert_with(|| match same_frame(piece.body) {
+                            true => Some(IDENTITY),
+                            false => between(held.of, whole, piece, &piece.gained(held.of)),
+                        });
+                        self.give(&piece.body.name, held.on_another(frame.as_ref()));
                     }
                 }
             }
         }
     }
 
-    /// The body `from` is no longer there: its holes are the body's that took up its faces, if one
-    /// did.
-    fn joined(&mut self, from: &'a ModelBody, held: Vec<Held<'a>>, was: &HashMap<&str, &'a ModelBody>, now: &'a ModelState) {
-        let changed: Vec<(&'a ModelBody, Faces, Faces)> = now
-            .bodies
-            .iter()
-            .filter(|b| was.get(b.name.as_str()).is_none_or(|a| !a.body.same_shape(&b.body)))
-            .map(|b| (b, was.get(b.name.as_str()).map(|a| faces_of(a)).unwrap_or_default(), faces_of(b)))
-            .collect();
-        let mut takers: HashMap<Solid, Option<(&'a ModelBody, Vec<u64>)>> = HashMap::new();
+    /// The body `from` is no longer there: its holes are the one's of `changed` that took up its
+    /// faces, if one did.
+    fn joined(&mut self, from: &ModelBody, held: Vec<Held<'a>>, changed: &[Changed<'a>]) {
+        let mut takers: HashMap<Solid, Option<(&'a ModelBody, Option<Mat>)>> = HashMap::new();
         for held in held {
             let taker = takers.entry(held.of).or_insert_with(|| {
-                changed.iter().find_map(|(body, had, has)| {
-                    let count = |faces: &Faces, face: u64| faces.get(&held.of).and_then(|f| f.get(&face)).map_or(0, Vec::len);
-                    let gained: Vec<u64> = has.get(&held.of)?.keys().copied().filter(|face| count(has, *face) > count(had, *face)).collect();
-                    (!gained.is_empty()).then_some((*body, gained))
-                })
+                let (to, gained) = changed.iter().map(|to| (to, to.gained(held.of))).find(|(_, gained)| !gained.is_empty())?;
+                Some((to.body, between(held.of, from, to, &gained)))
             });
-            if let Some((to, gained)) = taker {
-                let held = held.taken_up(from, to, gained);
-                self.give(&to.name, held);
+            if let Some((to, between)) = taker {
+                self.give(&to.name, held.on_another(between.as_ref()));
             }
         }
     }
 
     /// `copy` is a new body with faces of imported solids: it has the holes those are of.
-    fn copied(&mut self, copy: &'a ModelBody, faces: &Faces, before: &'a ModelState, had: &HashMap<&'a str, Vec<Held<'a>>>) {
-        let mut solids: Vec<Solid> = faces.keys().copied().filter(|solid| self.solids.contains_key(solid)).collect();
+    fn copied(&mut self, copy: &Changed<'a>, before: &'a ModelState, had: &HashMap<&'a str, Vec<Held<'a>>>) {
+        let mut solids: Vec<Solid> = copy.has.keys().copied().filter(|solid| self.solids.contains_key(solid)).collect();
         solids.sort_unstable();
         for of in solids {
-            let Some(found) = faces.get(&of) else { continue };
-            let here = |hole: &StatedHole| hole.faces.iter().any(|face| found.contains_key(face));
-            let gained: Vec<u64> = found.keys().copied().collect();
-            let from = before.bodies.iter().find_map(|b| Some((b, had.get(b.name.as_str())?))).filter(|(_, held)| held.iter().any(|h| h.of == of));
-            match from {
+            let gained = copy.gained(of);
+            let here = |hole: &StatedHole| hole.faces.iter().any(|face| gained.binary_search(face).is_ok());
+            let holders = before.bodies.iter().filter_map(|b| Some((b, had.get(b.name.as_str())?)));
+            match holders.into_iter().find(|(_, held)| held.iter().any(|h| h.of == of)) {
                 Some((from, held)) => {
+                    let between = between(of, from, copy, &gained);
                     for held in held.iter().filter(|h| h.of == of && here(h.hole)) {
-                        self.give(&copy.name, held.taken_up(from, copy, &gained));
+                        self.give(&copy.body.name, held.on_another(between.as_ref()));
                     }
                 }
                 None => {
                     let Some(entry) = self.solids.get(&of).copied() else { continue };
-                    entry.holes.iter().filter(|h| here(h)).for_each(|hole| self.give(&copy.name, Held { of, hole, frame: None }));
+                    entry.holes.iter().filter(|h| here(h)).for_each(|hole| self.give(&copy.body.name, Held { of, hole, frame: None }));
                 }
             }
         }
@@ -279,27 +305,28 @@ fn faces_of(body: &ModelBody) -> Faces {
     faces
 }
 
-/// Whether the faces `gained` of the solid `of` are on `to` where `from` had them.
-fn in_place(of: Solid, from: &ModelBody, to: &ModelBody, gained: &[u64]) -> bool {
-    let Ok(region) = from.body.exact_bounds() else { return false };
-    let (had, has) = (faces_of(from), faces_of(to));
+/// From the frame of `from` to that of `to`, which `gained` faces of the solid `of` it had: `None`
+/// where they are not in the same place on both.
+fn between(of: Solid, from: &ModelBody, to: &Changed, gained: &[u64]) -> Option<Mat> {
+    let region = from.body.exact_bounds().ok()?;
+    let had = faces_of(from);
     let surfaces = |body: &ModelBody, faces: &Faces, face: u64| -> Vec<FaceSurface> {
         let faces = faces.get(&of).and_then(|f| f.get(&face)).into_iter().flatten();
         faces.take(MAX_COMPARED).filter_map(|f| solidcraft_kernel::face_surface(&body.body, *f)).collect()
     };
     let mut compared = 0;
     for face in gained {
-        let (a, b) = (surfaces(from, &had, *face), surfaces(to, &has, *face));
-        let Some(a) = a.first() else { continue };
-        if !b.iter().any(|b| solidcraft_kernel::same_surface(a, b, ON_AXIS_MM, &region)) {
-            return false;
+        let Some(a) = surfaces(from, &had, *face).into_iter().next() else { continue };
+        if !surfaces(to.body, &to.has, *face).iter().any(|b| solidcraft_kernel::same_surface(&a, b, ON_AXIS_MM, &region)) {
+            return None;
         }
         compared += 1;
         if compared == MAX_COMPARED {
             break;
         }
     }
-    compared > 0
+    let into = affine::inverse(&to.body.support_frame()).ok().filter(|_| compared > 0)?;
+    affine::then(&from.support_frame(), &into).ok()
 }
 
 /// `held` by hole: a part the file repeats, joined to one body, has each of its holes there as
