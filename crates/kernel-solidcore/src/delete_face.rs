@@ -1282,7 +1282,7 @@ fn heal_selection_joining(body: &Body, faces: &[usize], cone: bool, join: Join<'
             return Err(refused());
         }
         if let Some((f, by)) = patch {
-            return match guard("delete face", || later_round::heal_through_later_round(body, &rec, &del, f))? {
+            return match guard("delete face", || later_round::heal_through_later_round(body, &rec, &del))? {
                 Some(healed) => Ok(healed),
                 None => match guard("delete face", || heal_extending_curved(body, &rec, &del)) {
                     Ok(Some(healed)) => without_slits(body, healed)?.ok_or_else(|| corner_patch_refusal(&rec, by, f)),

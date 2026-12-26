@@ -170,6 +170,42 @@ fn the_floor_rounds_0_70_0_refused_beside_a_curved_wall_come_off_when_rebuilt() 
     is(&mut opened, want, "rebuilt");
 }
 
+/// #39963: three upright corners of a pocket, or of a boss, rounded, then a smaller round all the
+/// way round the pocket's floor or the boss's top. The three uprights come off together and the
+/// later round stays, mitred at the four sharp corners. At a height where a round of `r` stands `d`
+/// off the walls the section is `(60 - 2 d)(40 - 2 d)`, so the round fills, or takes off,
+/// `200 (1 - pi/4) r^2 - 4 (5/3 - pi/2) r^3`.
+#[test]
+fn three_corner_rounds_come_off_under_a_later_round_all_the_way_round() {
+    let pi = std::f64::consts::PI;
+    let r = 2.32;
+    let round = 200.0 * (1.0 - pi / 4.0) * r * r - 4.0 * (5.0 / 3.0 - pi / 2.0) * r * r * r;
+    for (boss, want) in [(false, 96_000.0 + round), (true, 96_000.0 - round)] {
+        // `uprights`: with the three corner rounds, or never made
+        let part = |uprights: bool| {
+            let mut s = crate::session();
+            let (base, tool, level) = if boss { (10, "join", 30) } else { (30, "cut", 10) };
+            run(&mut s, "solid.box", json!({"length": 80, "width": 60, "height": base, "body_name": "P"}));
+            run(&mut s, "solid.box", json!({"corner": [10, 10, 10], "length": 60, "width": 40, "height": 20, "operation": tool, "targets": ["P"]}));
+            if uprights {
+                run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[70, 10, 20], [10, 10, 20], [10, 50, 20]], "radius": 6.04}));
+            }
+            let along = [[40, 10, level], [40, 50, level], [10, 30, level], [70, 30, level]];
+            run(&mut s, "solid.fillet", json!({"body": "P", "edges": along, "radius": r}));
+            s
+        };
+        let count = faces(&part(false), "P");
+        let mut s = part(true);
+        // Halfway round each upright: 6.04 (1 - 1/sqrt 2) off both walls.
+        let h = 6.04 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+        let picks = [[70.0 - h, 10.0 + h, 20.0], [10.0 + h, 10.0 + h, 20.0], [10.0 + h, 50.0 - h, 20.0]];
+        run(&mut s, "face.delete", json!({"body": "P", "faces": picks}));
+        let v = volume(&mut s, "P");
+        assert!((v - want).abs() < 1e-7 * want, "boss {boss}: {v}, want {want}");
+        assert_eq!(faces(&s, "P"), count, "boss {boss}");
+    }
+}
+
 /// A face whose neighbours can't close the gap is refused, and the design is unchanged.
 #[test]
 fn a_box_face_cannot_be_deleted() {
@@ -805,4 +841,208 @@ fn step_imported_chain_round_and_ball_corner_cap_flat_when_one_stretch_is_delete
     let vol2 = volume(&mut s2, "B");
     assert!((vol2 - want2).abs() < 1e-3, "STEP ball corner vol={vol2:.6} vs {want2:.6}");
     assert_eq!(faces(&s2, "B"), 19, "STEP ball corner face count");
+}
+
+/// Regression tests for curved-wall pockets/bosses and partial later rounds (#40026):
+/// 1. Deleting an upright round in a curved-wall pocket under a closed floor round (stored as
+///    `Surface::Blend` / `Torus`) keeps the exact sharp-corner result (`419,410.963 mm³` / 21 faces
+///    and `412,134.265 mm³` / 15 faces).
+/// 2. Deleting upright rounds under a partial later round (a triangular boss with `tangent_chain:
+///    false`, a 4-sided boss/pocket with 2 of 4 edges rounded) or a curved-wall boss from STEP
+///    (`207,144.295 mm³` / 19 faces) either produces the exact sharp-corner result or refuses
+///    cleanly, never returning a wrong shape with extra faces.
+#[test]
+fn deleting_upright_rounds_under_curved_wall_or_partial_later_round_matches_or_refuses() {
+    // 1a. Curved-wall pocket, 2 upright rounds (7.7), full floor round (2.18), delete 1 upright.
+    {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"corner": [-30, -30, 0], "length": 130, "width": 120, "height": 30, "operation": "new", "body_name": "P"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10, "name": "K"}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [0, 0], "end": [64, 0], "through": [32.0, -4.18]}));
+        run(&mut s, "sketch.line", json!({"points": [[64, 0], [64, 25.51]]}));
+        run(&mut s, "sketch.line", json!({"points": [[64, 25.51], [27.4, 25.51]]}));
+        run(&mut s, "sketch.line", json!({"points": [[27.4, 25.51], [27.4, 48]]}));
+        run(&mut s, "sketch.line", json!({"points": [[27.4, 48], [0, 48]]}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 48], [0, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "K", "distance": 21, "operation": "cut", "targets": ["P"]}));
+        run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[27.4, 25.51, 20], [27.4, 48, 20]], "radius": 7.7}));
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"body": "P", "edges": [[32.0, -4.18, 10], [64.0, 12.755, 10], [45.7, 25.51, 10], [27.4, 36.755, 10], [13.7, 48.0, 10], [0.0, 24.0, 10]], "radius": 2.18}),
+        );
+        run(&mut s, "face.delete", json!({"body": "P", "faces": [[25.144722215136415, 45.74472221513641, 20]]}));
+        let v = volume(&mut s, "P");
+        assert!((v - 419_410.963).abs() < 1e-2, "1a volume mismatch: got {v:.6}, want 419410.963");
+        assert_eq!(faces(&s, "P"), 21, "1a face count mismatch");
+    }
+
+    // 1b. Curved-wall pocket, 1 upright round (7.15), full floor round (1.84), delete the upright.
+    {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"corner": [-30, -30, 0], "length": 130, "width": 120, "height": 30, "operation": "new", "body_name": "P"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10, "name": "K"}));
+        run(&mut s, "sketch.line", json!({"points": [[-2.22, 0.32], [56.75, -3.32]]}));
+        run(
+            &mut s,
+            "sketch.arc.three_point",
+            json!({"start": [56.75, -3.32], "end": [63.42, 43.02], "through": [68.3795191720217, 18.65611905745825]}),
+        );
+        run(&mut s, "sketch.line", json!({"points": [[63.42, 43.02], [3.95, 39.5]]}));
+        run(&mut s, "sketch.line", json!({"points": [[3.95, 39.5], [-2.22, 0.32]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "K", "distance": 21, "operation": "cut", "targets": ["P"]}));
+        run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[3.95, 39.5, 20]], "radius": 7.15}));
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"body": "P", "edges": [[27.265, -1.5, 10], [68.3795191720217, 18.65611905745825, 10], [33.685, 41.260000000000005, 10], [0.865, 19.91, 10]], "radius": 1.84}),
+        );
+        run(&mut s, "face.delete", json!({"body": "P", "faces": [[5.313104689288261, 37.99770670896968, 20]]}));
+        let v = volume(&mut s, "P");
+        assert!((v - 412_134.265).abs() < 1e-2, "1b volume mismatch: got {v:.6}, want 412134.265");
+        assert_eq!(faces(&s, "P"), 15, "1b face count mismatch");
+    }
+
+    // 2a-chained. Drawn triangular boss, 2 upright rounds (6.93), `solid.fillet` with default
+    // `tangent_chain: true` on 2 top edges chains across both uprights onto all 3 top edges;
+    // deleting both uprights preserves all 3 top rounds, matching the 3-edge reference
+    // (`186,828.525 mm³`, 13 faces).
+    {
+        let mut s_ref = crate::session();
+        run(
+            &mut s_ref,
+            "solid.box",
+            json!({"corner": [-30, -30, 0], "length": 130, "width": 120, "height": 10, "operation": "new", "body_name": "P"}),
+        );
+        run(&mut s_ref, "sketch.create", json!({"plane": "XY", "offset": 10, "name": "K"}));
+        run(&mut s_ref, "sketch.line", json!({"points": [[0, 0], [66.32, 0.08]]}));
+        run(&mut s_ref, "sketch.line", json!({"points": [[66.32, 0.08], [40.56, 46.76]]}));
+        run(&mut s_ref, "sketch.line", json!({"points": [[40.56, 46.76], [0, 0]]}));
+        run(&mut s_ref, "sketch.finish", json!({}));
+        run(&mut s_ref, "solid.extrude", json!({"sketch": "K", "distance": 20, "operation": "join", "targets": ["P"]}));
+        run(
+            &mut s_ref,
+            "solid.fillet",
+            json!({"body": "P", "edges": [[33.16, 0.04, 30], [53.44, 23.419999999999998, 30], [20.28, 23.38, 30]], "radius": 1.99}),
+        );
+        let ref_vol = volume(&mut s_ref, "P");
+        let ref_faces = faces(&s_ref, "P");
+
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"corner": [-30, -30, 0], "length": 130, "width": 120, "height": 10, "operation": "new", "body_name": "P"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10, "name": "K"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [66.32, 0.08]]}));
+        run(&mut s, "sketch.line", json!({"points": [[66.32, 0.08], [40.56, 46.76]]}));
+        run(&mut s, "sketch.line", json!({"points": [[40.56, 46.76], [0, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "K", "distance": 20, "operation": "join", "targets": ["P"]}));
+        run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[40.56, 46.76, 20], [0, 0, 20]], "radius": 6.93}));
+        run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[33.16, 0.04, 30], [53.44, 23.419999999999998, 30]], "radius": 1.99}));
+        run(
+            &mut s,
+            "face.delete",
+            json!({"body": "P", "faces": [[40.016678301600855, 41.61089467531927, 20], [8.898095874418901, 4.067338589952911, 20]]}),
+        );
+        let v = volume(&mut s, "P");
+        assert!((v - ref_vol).abs() < 1e-2, "2a-chained volume mismatch: got {v:.6}, want {ref_vol:.6}");
+        assert_eq!(faces(&s, "P"), ref_faces, "2a-chained face count mismatch");
+    }
+
+    // 2a-partial. Same triangular boss with `tangent_chain: false` so only 2 of 3 top edges are
+    // rounded: deleting both uprights must match `186,878.857 mm³` / 12 faces or refuse cleanly.
+    {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"corner": [-30, -30, 0], "length": 130, "width": 120, "height": 10, "operation": "new", "body_name": "P"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10, "name": "K"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [66.32, 0.08]]}));
+        run(&mut s, "sketch.line", json!({"points": [[66.32, 0.08], [40.56, 46.76]]}));
+        run(&mut s, "sketch.line", json!({"points": [[40.56, 46.76], [0, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "K", "distance": 20, "operation": "join", "targets": ["P"]}));
+        run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[40.56, 46.76, 20], [0, 0, 20]], "radius": 6.93}));
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"body": "P", "edges": [[33.16, 0.04, 30], [53.44, 23.419999999999998, 30]], "radius": 1.99, "tangent_chain": false}),
+        );
+        if s.execute(
+            "face.delete",
+            &json!({"body": "P", "faces": [[40.016678301600855, 41.61089467531927, 20], [8.898095874418901, 4.067338589952911, 20]]}),
+        )
+        .is_ok()
+        {
+            let v = volume(&mut s, "P");
+            assert!((v - 186_878.857).abs() < 1e-2, "2a-partial volume mismatch: got {v:.6}, want 186878.857");
+            assert_eq!(faces(&s, "P"), 12, "2a-partial face count mismatch");
+        }
+    }
+
+    // 2b. Curved-wall boss from STEP, 3 upright rounds (5.13), full top round (0.84), delete all 3
+    // uprights: must match `207,144.295 mm³` / 19 faces or refuse cleanly (never 20 faces).
+    {
+        let path = std::env::temp_dir().join(format!("solidcraft-delete-face-step-curved-{}.step", std::process::id()));
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"corner": [-30, -30, 0], "length": 130, "width": 120, "height": 10, "operation": "new", "body_name": "P"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10, "name": "K"}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [0, 0], "end": [64, 0], "through": [32.0, -7.12]}));
+        run(&mut s, "sketch.line", json!({"points": [[64, 0], [64, 24.16]]}));
+        run(&mut s, "sketch.line", json!({"points": [[64, 24.16], [29.61, 24.16]]}));
+        run(&mut s, "sketch.line", json!({"points": [[29.61, 24.16], [29.61, 48]]}));
+        run(&mut s, "sketch.line", json!({"points": [[29.61, 48], [0, 48]]}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 48], [0, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "K", "distance": 20, "operation": "join", "targets": ["P"]}));
+        run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[29.61, 24.16, 20], [64, 24.16, 20], [0, 48, 20]], "radius": 5.13}));
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"body": "P", "edges": [[32.0, -7.12, 30], [64.0, 12.08, 30], [46.805, 24.16, 30], [29.61, 36.08, 30], [14.805, 48.0, 30], [0.0, 24.0, 30]], "radius": 0.84}),
+        );
+        run(&mut s, "file.export_step", json!({"path": path.to_string_lossy(), "bodies": ["P"]}));
+        let mut s = crate::session();
+        run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+        let _ = std::fs::remove_file(&path);
+        if s.execute(
+            "face.delete",
+            &json!({"body": "P", "faces": [[1.5025422125130117, 46.49745778748699, 20], [31.112542212513013, 25.66254221251301, 20], [62.49745778748699, 22.65745778748699, 20]]}),
+        )
+        .is_ok()
+        {
+            let v = volume(&mut s, "P");
+            assert!((v - 207_144.295).abs() < 1e-2, "2b STEP volume mismatch: got {v:.6}, want 207144.295");
+            assert_eq!(faces(&s, "P"), 19, "2b STEP face count mismatch");
+        }
+    }
+
+    // 2c. Genuine partial later round on a 4-sided boss (2 of 4 top edges rounded, 1 upright
+    // deleted) and a 4-sided pocket (2 of 4 floor edges rounded, 1 upright deleted): exact match
+    // against the same part drawn without the upright round.
+    for (op, height, z_round) in [("join", 10.0, 30.0), ("cut", 30.0, 10.0)] {
+        let mut s_ref = crate::session();
+        run(
+            &mut s_ref,
+            "solid.box",
+            json!({"corner": [-20, -20, 0], "length": 100, "width": 100, "height": height, "operation": "new", "body_name": "P"}),
+        );
+        run(&mut s_ref, "solid.box", json!({"corner": [0, 0, 10], "length": 60, "width": 50, "height": 25, "operation": op, "body_name": "P"}));
+        run(&mut s_ref, "solid.fillet", json!({"body": "P", "edges": [[30, 0, z_round], [0, 25, z_round]], "radius": 2.0}));
+        let ref_vol = volume(&mut s_ref, "P");
+        let ref_faces = faces(&s_ref, "P");
+
+        let mut s = crate::session();
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [-20, -20, 0], "length": 100, "width": 100, "height": height, "operation": "new", "body_name": "P"}),
+        );
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 10], "length": 60, "width": 50, "height": 25, "operation": op, "body_name": "P"}));
+        run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[0, 0, 20]], "radius": 6.0}));
+        run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[30, 0, z_round], [0, 25, z_round]], "radius": 2.0}));
+        run(&mut s, "face.delete", json!({"body": "P", "faces": [[1.7573593128807148, 1.7573593128807148, 20]]}));
+        let v = volume(&mut s, "P");
+        assert!((v - ref_vol).abs() < 1e-2, "2c ({op}) volume mismatch: got {v:.6}, want {ref_vol:.6}");
+        assert_eq!(faces(&s, "P"), ref_faces, "2c ({op}) face count mismatch");
+    }
 }
