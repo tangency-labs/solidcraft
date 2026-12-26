@@ -2340,7 +2340,10 @@ fn close_spline_in(s: &BSurface, tol: f64, d: usize, known: Option<bool>, apart:
     // is exact, while the weight differences and the arithmetic round outward here.
     let weight_movement = if weights == 0.0 { 0.0 } else { next_up(weights * size) };
     let movement = next_up(moved + weight_movement);
-    let bounded = (positions_differ || (known.is_some() && weights > 0.0)) && width > 10.0 * tol && movement <= tol;
+    // Even at identical Cartesian controls, nonproportional weights change
+    // the boundary curve. An explicit seam edge needs the two curves to agree.
+    let weights_differ = weights > 0.0 && (known.is_some() || !proportional(a, b));
+    let bounded = (positions_differ || weights_differ) && width > 10.0 * tol && movement <= tol;
     if !(gap <= tol && movement.is_finite() && (bounded || compatible)) {
         return None;
     }
