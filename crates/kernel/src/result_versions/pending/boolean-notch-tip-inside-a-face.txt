@@ -1,0 +1,1 @@
+boolean: a body that touches itself along a line inside one of its faces (the tip of a notch that ends inside the bottom face) is two solids once a cut or an intersect separates its sides there, not one (#38620)
