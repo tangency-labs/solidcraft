@@ -1609,9 +1609,41 @@ impl<O: ClassObject> CurveClassification<O> {
         uv_space_okay: bool,
         face_index: Option<u64>,
     ) -> Result<()> {
+        self.classify_face_interval_mut_cached(
+            k,
+            geometry,
+            index,
+            do_point_classify,
+            face,
+            old_face,
+            uv_space_okay,
+            face_index,
+            None,
+        )
+    }
+
+    /// [`Self::classify_face_interval_mut`] with what the caller keeps of `face` for its points
+    /// (not upstream): the same answers, without a walk over every loop of the face for each.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::classify_face_interval_mut`].
+    #[allow(clippy::too_many_arguments)] // upstream's arguments
+    pub(crate) fn classify_face_interval_mut_cached(
+        &mut self,
+        k: &Kernel,
+        geometry: &mut impl ClassGeometryMut<O>,
+        index: usize,
+        do_point_classify: bool,
+        face: O,
+        old_face: Option<O>,
+        uv_space_okay: bool,
+        face_index: Option<u64>,
+        points: Option<&qf2::FacePointCache>,
+    ) -> Result<()> {
         self.classify_face_interval_with(
             k,
-            &mut Mutable(geometry),
+            &mut Mutable(geometry, points),
             index,
             do_point_classify,
             face,
@@ -1835,7 +1867,8 @@ pub fn set_do_filleting_geometry_mut<O: ClassObject>(
     other: Option<&CurveClassification<O>>,
     todo: u64,
 ) -> Result<()> {
-    set_do_filleting_geometry_with(k, &mut Mutable(geometry), index, this, other, todo, false)
+    let access = &mut Mutable(geometry, None);
+    set_do_filleting_geometry_with(k, access, index, this, other, todo, false)
 }
 
 /// The same operation with an explicitly linked, actual local peer.
@@ -1873,7 +1906,7 @@ pub(super) fn set_do_filleting_geometry_mut_linked<O: ClassObject>(
 ) -> Result<()> {
     set_do_filleting_geometry_with(
         k,
-        &mut Mutable(geometry),
+        &mut Mutable(geometry, None),
         index,
         this,
         Some(other),
@@ -3166,8 +3199,9 @@ impl<O: ClassObject, G: ClassGeometry<O>> FaceQueries<O> for ReadOnly<'_, G> {
 
 /// A mutable adapter: the face queries run on the B-rep that
 /// [`ClassGeometryMut::topology_entity_mut`] resolves the face handle to. A face handle
-/// it cannot resolve falls back to [`ReadOnly`].
-struct Mutable<'g, G>(&'g mut G);
+/// it cannot resolve falls back to [`ReadOnly`]. The second member is what the caller keeps
+/// of the classified face for the points asked of it (not upstream).
+struct Mutable<'g, G>(&'g mut G, Option<&'g qf2::FacePointCache>);
 
 impl<O: ClassObject, G: ClassGeometryMut<O>> FaceQueries<O> for Mutable<'_, G> {
     type Geometry = G;
@@ -3312,13 +3346,16 @@ impl<O: ClassObject, G: ClassGeometryMut<O>> FaceQueries<O> for Mutable<'_, G> {
                 point_class,
             );
         };
-        let r = qf2::point_classify(
+        let r = qf2::point_classify_live_cached(
             k,
-            b,
+            b.into(),
             f,
             uv,
             &mut pc,
             point_classify_options(src_zone_tol_3d, do_xsects, use_uv),
+            None,
+            self.1,
+            None,
         );
         let geometry = &*self.0;
         let (b, _) = resolve_face(geometry, face).ok_or_else(unresolved_uv)?;
@@ -3352,7 +3389,7 @@ impl<O: ClassObject, G: ClassGeometryMut<O>> FaceQueries<O> for Mutable<'_, G> {
                 point_class,
             );
         };
-        let r = qf1::point_3d_classify(
+        let r = qf1::point_3d_classify_cached(
             k,
             b,
             f,
@@ -3361,6 +3398,7 @@ impl<O: ClassObject, G: ClassGeometryMut<O>> FaceQueries<O> for Mutable<'_, G> {
             do_xsects,
             &mut pc,
             qf1::Point3dClassifyOptions::default(),
+            self.1,
         );
         let geometry = &*self.0;
         let (b, _) = resolve_face(geometry, face).ok_or_else(unresolved_3d)?;

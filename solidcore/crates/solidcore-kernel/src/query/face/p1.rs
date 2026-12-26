@@ -1596,11 +1596,13 @@ fn point_3d_classify_edit_cached(
     opts: Point3dClassifyOptions<'_>,
     point_cache: Option<&super::p2::FacePointCache>,
 ) -> Result<Option<Point2>> {
+    let point_cache = point_cache.filter(|c| c.face() == f);
     // HANG-29: refuse coordinates the point classification cannot handle
     // (nothing below is read before it but the face's domain, whose lookup fails first)
     fp2::uv_domain(&b, f)?;
     if !point_cache.is_some_and(|c| c.coords_verified_fresh(&b)) {
-        crate::query::face::p3::check_face_coordinates(k, &b, f, OP_POINT)?;
+        let boundary = point_cache.is_some_and(|c| c.boundary_coords_verified(&b));
+        crate::query::face::p3::check_face_coordinates_checked(k, &b, f, boundary, OP_POINT)?;
     }
     point_3d_classify_with(
         k,

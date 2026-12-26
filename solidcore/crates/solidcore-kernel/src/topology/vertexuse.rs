@@ -652,12 +652,13 @@ pub fn calc_vertex_face_gap(
     let v = vertex(b, vu)?;
     let siblings = vertexuses_of_face(b, v, face)?;
 
-    // when asked - clear cache
+    // when asked - clear cache (not upstream: one that is clear is not written, #36542)
     if cache {
-        b.vertexuse_mut(vu)?.vertex_face_gap.reset();
         // keep equivalent vertexuses synchronized
-        for &x in &siblings {
-            b.vertexuse_mut(x)?.vertex_face_gap.reset();
+        for &x in core::iter::once(&vu).chain(&siblings) {
+            if b.vertexuse(x)?.vertex_face_gap != VertexFaceGap::new() {
+                b.vertexuse_mut(x)?.vertex_face_gap.reset();
+            }
         }
     }
 
@@ -672,7 +673,7 @@ pub fn calc_vertex_face_gap(
     }
     if cache {
         let g = set_vertex_face_gap(k, b, vu, uv)?;
-        b.vertexuse_mut(vu)?.vertex_face_gap = g;
+        b.store_vertex_face_gap(vu, g)?;
     }
 
     // all done

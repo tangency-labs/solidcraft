@@ -35,6 +35,7 @@ impl SessionObjects<'_> {
         }
         let mut context = SessionRollOver {
             corners: &mut self.corners,
+            faces: &mut self.rail_faces,
             executive,
             extended: None,
         };

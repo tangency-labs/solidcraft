@@ -297,6 +297,75 @@ fn rims_that_cannot_cut_or_break_through_run_no_intersection() {
     assert!(k.work_counters.band_face_solves() > 0);
 }
 
+/// #36542: one ray answers for all 32 sections of a rim, since no face of the plate comes
+/// between the middles of two neighbouring ones; before, each section fired its own, through
+/// all the holes of the plate. Rims of holes of several sizes, one of them beside a hole whose
+/// wall stands 0.3 off the band, rounded and chamfered 0.5: one ray each, and the volume is that of
+/// the plate less each rim's by Pappus, as in
+/// [`rims_that_cannot_cut_or_break_through_run_no_intersection`].
+///
+/// A band that does reach through the part is still found: over the slot of the bridged block
+/// the run ends at the slot's wall, the sections there fire their own rays, and the chamfer is
+/// refused.
+#[test]
+fn one_ray_answers_for_a_rim_that_no_face_comes_between() {
+    use std::f64::consts::PI;
+    let holes = [
+        (10.0, 10.0, 2.0),
+        (30.0, 10.0, 5.0),
+        (10.0, 30.0, 0.5),
+        (28.0, 28.0, 8.0),
+    ];
+    for xsect in [1, 0] {
+        let mut k = kernel();
+        let mut b = create_box(&mut k, Point3::ZERO, 40.0, 40.0, 10.0).unwrap();
+        // a hole of its own rim, 0.8 off the first one's: 0.3 off its band
+        let beside = create_cylinder(&mut k, Point3::new(14.3, 10.0, -1.0), 1.5, 12.0).unwrap();
+        b = boolean_difference(&mut k, b, beside).unwrap();
+        let mut want = 16000.0 - PI * 1.5 * 1.5 * 10.0;
+        let mut rims = Vec::new();
+        for (x, y, r) in holes {
+            let hole = create_cylinder(&mut k, Point3::new(x, y, -1.0), r, 12.0).unwrap();
+            b = boolean_difference(&mut k, b, hole).unwrap();
+            rims.push(Point3::new(x, y + r, 10.0));
+            let rim = if xsect == 1 {
+                (1.0 - PI / 4.0)
+                    * 0.25
+                    * 2.0
+                    * PI
+                    * (r + 0.5 * (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI))
+            } else {
+                0.125 * 2.0 * PI * (r + 0.5 / 3.0)
+            };
+            want -= PI * r * r * 10.0 + rim;
+        }
+        let edges: Vec<EdgeId> = rims.iter().map(|&q| pick(&k, &b, q)).collect();
+        k.work_counters.reset();
+        let mut session = FilletSession::new(&mut k, &mut b).unwrap();
+        session
+            .prepare_constant_radius_edges(&mut k, &edges, 0.5, xsect, 2, 0.0)
+            .unwrap();
+        let done = session.do_fillet(&mut k);
+        assert!(done.is_ok(), "{done:?}: {}", session.error_info().comment);
+        drop(session);
+        assert_eq!(
+            k.work_counters.band_middles_classified(),
+            4,
+            "xsect {xsect}"
+        );
+        let v = volume(&k, &mut b);
+        assert!(
+            (v - want).abs() <= 1e-7 * want,
+            "xsect {xsect}: {v} vs {want}"
+        );
+    }
+    let mut k = kernel();
+    let mut b = bridged_block(&mut k);
+    k.work_counters.reset();
+    assert!(blend(&mut k, &mut b, Point3::new(2.0, 0.0, 10.0), 6.0, 0).is_err());
+    assert!(k.work_counters.band_middles_classified() > 1);
+}
+
 /// Tangency tests of rims chamfered 0.5 on a 40 x 40 x 10 plate with `n` x `n` holes of
 /// radius 2 at pitch `40 / n`, and the chamfered volume against Pappus's (as above).
 fn holed_plate_rim_tangency_tests(n: u32) -> u64 {

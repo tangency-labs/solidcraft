@@ -79,7 +79,9 @@ use crate::surface::surface::Surface;
 use crate::topology::brep::validation::spatial::SpatialIndex;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::loopuse::{uv_corner_boundaries_with_topology, QueryTopology};
-use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, FaceTopologyStamps, LoopId, LoopuseId};
+use crate::topology::{
+    Brep, EdgeId, EdgeuseId, FaceId, FaceTopologyStamps, FaceuseId, LoopId, LoopuseId,
+};
 
 mod face_index;
 
@@ -1816,6 +1818,7 @@ pub(crate) struct FaceLoopIndex {
     buckets: Vec<LoopBucket>,
     tail: Vec<IndexedInnerLoop>,
     all_have_trims: bool,
+    faceuse: FaceuseId,
     stamps: FaceTopologyStamps,
 }
 
@@ -1862,6 +1865,7 @@ impl FaceLoopIndex {
             buckets,
             tail: Vec::new(),
             all_have_trims,
+            faceuse: up_fu,
             stamps: b.face_topology_stamps(),
         })
     }
@@ -1891,9 +1895,15 @@ impl FaceLoopIndex {
         self.all_have_trims
     }
 
+    /// Whether the loops, edges, trims and vertices this index was built or last synced from
+    /// are untouched: a write to face records alone (a surface's owner cleared for a
+    /// classification and put back) changes none of them while the face keeps its face use
+    /// and has a surface.
     #[must_use]
     pub(crate) fn is_fresh(&self, b: &Brep) -> bool {
-        self.stamps.matches_all(b)
+        self.stamps.matches_boundary(b)
+            && b.face(self.face)
+                .is_ok_and(|f| f.faceuse == Some(self.faceuse) && f.surface.is_some())
     }
 
     #[cfg(test)]
