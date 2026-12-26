@@ -570,6 +570,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 of: Vec<Sel>,
                 /// The design the cells were found in ([`measured_design`]).
                 at: Option<(String, usize, u64)>,
+                /// The tool bodies the command refuses, which make no cells (#39213).
+                refused: FillRefused,
             },
             /// Move bodies or component occurrences so a face or point meets another.
             Align {
@@ -1829,7 +1831,7 @@ impl Dialog {
             ),
             "face.delete" => Dialog::new(Kind::DeleteFaces { heal: true }, vec![SelInput::new("Faces", FACES, true)]),
             "solid.boundary_fill" => Dialog::new(
-                Kind::BoundaryFill { operation: 0, cells: Vec::new(), of: Vec::new(), at: None },
+                Kind::BoundaryFill { operation: 0, cells: Vec::new(), of: Vec::new(), at: None, refused: Default::default() },
                 vec![SelInput::new("Tools", FILL_TOOLS, true)],
             ),
             "solid.align" | "occurrence.align" => {
@@ -7176,10 +7178,15 @@ fn missing_pick(error: &str) -> bool {
 }
 
 /// A refusal that is guidance, not a failure of the design, so the dialog offers nothing to
-/// report (#10181): the command is not available here, the pick is in the sketch already, or
-/// Frame Member took back a pick that would make it fail.
+/// report (#10181): the command is not available here, the pick is in the sketch already,
+/// Frame Member took back a pick that would make it fail, or Boundary Fill has a tool that is no
+/// closed solid.
 fn context_refusal(app: &SolveApp, d: &Dialog, error: &str) -> bool {
-    already_linked(error) || command_disabled(app, d, error) || crate::dialogs_frame::refused_pick(error) || feature_pick_refusal(error)
+    already_linked(error)
+        || command_disabled(app, d, error)
+        || crate::dialogs_frame::refused_pick(error)
+        || feature_pick_refusal(error)
+        || matches!(&d.kind, Kind::BoundaryFill { refused, .. } if refused.lines().iter().any(|line| line == error))
 }
 
 /// A body-or-feature input's refusal of a feature that produces no bodies or comes at or after the
@@ -7866,7 +7873,7 @@ pub(crate) fn measured_design(s: &solidcraft_engine::Session) -> (String, usize,
 fn update_fill_cells(app: &SolveApp, d: &mut Dialog) {
     let tools: Vec<Sel> = sels(d, 0).to_vec();
     let now = Some(measured_design(&app.session));
-    let Kind::BoundaryFill { cells, of, at, .. } = &mut d.kind else { return };
+    let Kind::BoundaryFill { cells, of, at, refused, .. } = &mut d.kind else { return };
     if *of == tools && *at == now {
         return;
     }
@@ -7878,7 +7885,8 @@ fn update_fill_cells(app: &SolveApp, d: &mut Dialog) {
         }
         None => crate::open_meshing::session_world(&app.session),
     };
-    let names = resolve_sel_body_names(&app.session.doc, &st, &tools);
+    let (names, unusable) = fill_tools(&st, resolve_sel_body_names(&app.session.doc, &st, &tools));
+    *refused = unusable;
     let planes = fill_planes(&app.session, &tools);
     let found = fill_cells(&st, &names, &planes);
     // A cell still there keeps its tick or untick. A new one is ticked while none was.
@@ -8002,6 +8010,43 @@ pub(crate) fn resolve_sel_body_names(doc: &solidcraft_engine::doc::Document, st:
         }
     }
     out
+}
+
+/// The tool bodies Boundary Fill refuses, by name: it combines closed solids only (#39213).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FillRefused {
+    surfaces: Vec<String>,
+    meshes: Vec<String>,
+}
+
+impl FillRefused {
+    /// What the dialog says about them, a line for each kind of body; none when every tool is
+    /// usable.
+    pub(crate) fn lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if !self.surfaces.is_empty() {
+            lines.push(tr!("boundary_fill.surface_tools", names = &self.surfaces.join(", ")));
+        }
+        if !self.meshes.is_empty() {
+            lines.push(tr!("boundary_fill.mesh_tools", names = &self.meshes.join(", ")));
+        }
+        lines
+    }
+}
+
+/// The tools among `names` that make cells, and those the command refuses: the same test as the
+/// Boundary Fill feature's own.
+fn fill_tools(st: &solidcraft_engine::doc::ModelState, names: Vec<String>) -> (Vec<String>, FillRefused) {
+    let mut usable = Vec::new();
+    let mut refused = FillRefused::default();
+    for name in names {
+        match st.body(&name) {
+            Some(b) if b.body.is_mesh() => refused.meshes.push(name),
+            Some(b) if b.body.is_surface() => refused.surfaces.push(name),
+            _ => usable.push(name),
+        }
+    }
+    (usable, refused)
 }
 
 /// The cells a set of tool bodies makes: each region inside some of them and outside the rest,
@@ -9681,7 +9726,11 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
             *of = fresh_of.clone();
             *side = fresh_side.clone();
         }
-        (Kind::BoundaryFill { cells, of, at, .. }, Kind::BoundaryFill { cells: fresh_cells, of: fresh_of, at: fresh_at, .. }) => {
+        (
+            Kind::BoundaryFill { cells, of, at, refused, .. },
+            Kind::BoundaryFill { cells: fresh_cells, of: fresh_of, at: fresh_at, refused: fresh_refused, .. },
+        ) => {
+            *refused = fresh_refused.clone();
             *cells = fresh_cells.clone();
             *of = fresh_of.clone();
             *at = fresh_at.clone();
@@ -13623,8 +13672,11 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             p.insert("operation".into(), json!(OPS.get(*operation).copied().unwrap_or("new")));
             (cmd, Value::Object(p))
         }
-        Kind::BoundaryFill { operation, cells, .. } => {
+        Kind::BoundaryFill { operation, cells, refused, .. } => {
             need(0, "the tool bodies")?;
+            if let Some(why) = refused.lines().into_iter().next() {
+                return Err(why);
+            }
             let picked: Vec<Value> = cells.iter().filter(|c| c.2).map(|c| pt(c.0)).collect();
             if picked.is_empty() {
                 return Err("tick the cells to fill".into());
@@ -16673,7 +16725,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 PlaneRef::Datum { datum } => Some(Sel::Plane { name: datum.key(), feature: None }),
                 other => plane_sel(s, other),
             }));
-            let tool_names = resolve_sel_body_names(&s.doc, &before, &items);
+            let (tool_names, refused) = fill_tools(&before, resolve_sel_body_names(&s.doc, &before, &items));
             let fill_on = fill_planes(s, &items);
             let found = fill_cells(&before, &tool_names, &fill_on);
             // The stored points are in the first tool's frame.
@@ -16692,6 +16744,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 cells: found.into_iter().map(|(p, l)| (p, l.clone(), filled.contains(&l))).collect(),
                 of: items.clone(),
                 at: Some(measured_design(s)),
+                refused,
             };
             if let Some(inp) = d.inputs.first_mut() {
                 inp.items = items;

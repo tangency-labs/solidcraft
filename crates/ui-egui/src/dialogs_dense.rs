@@ -2362,10 +2362,20 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         // The angle turns the plane from its reference, so it shows once one is picked.
         // Its rows are drawn with its picks (`align_rows`).
         Kind::Align { .. } => {}
-        Kind::BoundaryFill { operation, cells, .. } => {
+        Kind::BoundaryFill { operation, cells, refused, .. } => {
+            // Tools it cannot use, said before OK (#39213). After Enter the same line stands under
+            // the form as the refusal, so it is not said twice.
+            let unusable = refused.lines();
+            for (id, line) in ["refused_tools", "refused_tools_more"].into_iter().zip(&unusable) {
+                if d.error.as_ref() != Some(line) {
+                    render(host, [Field::warning(id, line)]);
+                }
+            }
             render(host, [Field::value("cell_count", "Cells", &cells.len().to_string())]);
             if cells.is_empty() {
-                render(host, [Field::hint("cells", "Pick the tool bodies")]);
+                if unusable.is_empty() {
+                    render(host, [Field::hint("cells", "Pick the tool bodies")]);
+                }
             } else {
                 let labels: Vec<_> = cells
                     .iter()

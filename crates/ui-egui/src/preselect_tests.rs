@@ -3449,6 +3449,70 @@ fn boundary_fill_finds_the_cells_and_fills_the_ticked_ones() {
     assert!(vols.len() == 3 && vols.iter().any(|v| (v - 2000.0).abs() < 1.0), "{vols:?}");
 }
 
+/// A surface or mesh body among the tools is named as unusable and makes no cells, as the command
+/// refuses it (#39213). The solids keep theirs, and OK waits until the body is taken out.
+#[test]
+fn boundary_fill_names_surface_and_mesh_tools_and_lists_no_cells_for_them() {
+    use solidcraft_engine::doc::{Document, FeatureKind, MeshData};
+    let cube = solidcraft_engine::kernel::box_solid(Vec3::new(100.0, 0.0, 0.0), Vec3::new(120.0, 20.0, 20.0)).unwrap();
+    let mesh = cube.mesh(&solidcraft_engine::kernel::MeshTolerance::chord(0.01)).unwrap();
+    let mut doc = Document::default();
+    doc.add_feature(
+        FeatureKind::MeshImport {
+            file: "scan.stl".into(),
+            meshes: vec![MeshData {
+                name: "Scan".into(),
+                positions: mesh.positions.iter().flat_map(|p| [p.x, p.y, p.z]).collect(),
+                triangles: mesh.triangles.iter().flatten().copied().collect(),
+                color: None,
+                corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
+            }],
+        },
+        Some("Imported mesh"),
+    )
+    .unwrap();
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.session = solidcraft_engine::Session::new(doc);
+    // A 20 mm cube, an open square tube around part of it, and the mesh of a cube beside them.
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Cube"})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "S"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [10, 10], "p1": [30, 30]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("surface.extrude", json!({"sketch": "S", "distance": 20, "body_name": "Tube"})).unwrap();
+    let state = h.app.session.model.state();
+    assert!(state.body("Tube").unwrap().body.is_surface() && state.body("Scan").unwrap().body.is_mesh());
+    let labels = |h: &crate::scenario::Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::BoundaryFill { cells, .. }) => cells.iter().map(|c| c.1.clone()).collect::<Vec<_>>(),
+        _ => panic!("open"),
+    };
+    let shown = |line: &str| crate::scenario::rect_of(&format!("dialog:status:{line}")).is_some();
+    let surface = "Boundary Fill can't use surface bodies. Remove from Tools: Tube";
+    let mesh = "Boundary Fill can't use mesh bodies. Remove from Tools: Scan";
+
+    let d = start(&mut h.app, vec![], "solid.boundary_fill");
+    h.app.dialog = Some(d);
+    let pick = |h: &mut crate::scenario::Harness, tools: &[&str]| {
+        h.app.dialog.as_mut().unwrap().inputs[0].items = tools.iter().map(|name| Sel::Body { name: (*name).into() }).collect();
+        h.frames(2);
+    };
+    // The sheet on its own: its name and why, and nothing to tick.
+    pick(&mut h, &["Tube"]);
+    assert_eq!(labels(&h), Vec::<String>::new());
+    assert!(shown(surface) && !shown(mesh));
+    // With a solid and a mesh: only the solid's cell, and both others named.
+    pick(&mut h, &["Cube", "Tube", "Scan"]);
+    assert_eq!(labels(&h), ["Inside Cube"]);
+    assert!(shown(surface) && shown(mesh));
+    assert_eq!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err(), surface, "OK waits, and says why");
+    // Taken out: the solid alone fills as before.
+    pick(&mut h, &["Cube"]);
+    assert_eq!(labels(&h), ["Inside Cube"]);
+    assert!(!shown(surface) && !shown(mesh));
+    assert_eq!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["tools"], json!(["Cube"]));
+}
+
 /// The tools move apart under the open dialog (a script, an agent, a parameter): the cells are
 /// found again, so OK never fills a cell of the tools as they were.
 #[test]
