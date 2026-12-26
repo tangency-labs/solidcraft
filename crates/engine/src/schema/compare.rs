@@ -8,23 +8,25 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
 use super::check::whole;
+use super::compare_curves::CompareItem;
 use super::compare_map::{CompareMap, DistanceMap};
 use super::types::Point3;
 
 /// Compare two bodies laid over each other, in world placement: measure both, sample each
 /// surface's distance to the other, and find, measure and (with `color`) colour the places where
 /// only one of them has material. It works from the two surfaces, without a boolean of the
-/// bodies, so near-identical bodies compare too.
+/// bodies, so near-identical bodies compare too. Two edges or sketch curves in their place: the
+/// distance from the first to the second along its length, the largest and the mean, in `curves`.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct CompareParams {
-    /// The first body, by name. Give both `a` and `b`, or neither: then the two selected bodies,
-    /// or the design's only two.
-    #[serde(default, deserialize_with = "body_name")]
-    pub a: Option<String>,
-    /// The second body, by name.
-    #[serde(default, deserialize_with = "body_name")]
-    pub b: Option<String>,
+    /// The first body, by name, or curve. Give both `a` and `b`, or neither: then the two selected
+    /// bodies, with `map` the two selected edges or sketch curves, or the design's only two bodies.
+    #[serde(default)]
+    pub a: Option<CompareItem>,
+    /// The second body or curve.
+    #[serde(default)]
+    pub b: Option<CompareItem>,
     /// Surfaces closer than this agree, in mm: 0.001 to 10 (default 0.01).
     #[serde(default, deserialize_with = "tolerance")]
     #[schemars(schema_with = "tolerance_schema")]
@@ -80,15 +82,6 @@ fn measure_regions<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::E
         Value::Null => Ok(None),
         Value::Bool(b) => Ok(Some(b)),
         _ => Err(D::Error::custom(whole(MEASURE_REGIONS_MESSAGE))),
-    }
-}
-
-/// A body name, with the handler's message for anything else; `null` is none.
-fn body_name<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-    match Value::deserialize(d)? {
-        Value::Null => Ok(None),
-        Value::String(s) => Ok(Some(s)),
-        _ => Err(D::Error::custom("must be a body name")),
     }
 }
 

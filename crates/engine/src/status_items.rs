@@ -4,6 +4,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::schema::compare_curves::Compared;
 use crate::{Session, SurfaceAnalysis};
 
 /// Stable identity of an effect slot, retained when its analysis is replaced.
@@ -74,12 +75,12 @@ pub enum StatusSetting {
         #[serde(default)]
         edge_margin_mm: f64,
     },
-    /// Compare Bodies' map: one body coloured by its distance to another.
+    /// Compare Bodies' map: one body, or one curve, coloured by its distance to another.
     Distance {
-        /// The body coloured.
-        body: String,
-        /// The body measured to.
-        to: String,
+        /// The body or curve coloured.
+        body: Compared,
+        /// The one measured to.
+        to: Compared,
         /// The distances the colours run between; `None` while they are fitted to a measurement
         /// still under way.
         range_mm: Option<[f64; 2]>,
@@ -87,7 +88,8 @@ pub enum StatusSetting {
         fitted: bool,
         /// The farthest that counts as opposite, if it has a limit.
         within_mm: Option<f64>,
-        /// How far past a free edge of the other body a point still counts as opposite it.
+        /// How far past a free edge of the other body, or an end of the other curve, a point still
+        /// counts as opposite it.
         tolerance_mm: f64,
         /// How far apart the points measured are.
         spacing_mm: f64,
@@ -322,18 +324,19 @@ impl Session {
         items
     }
 
-    /// The setting of a Compare Bodies map in `range`.
+    /// The setting of a Compare Bodies map in `range`: an edge at the point where it is now, one that
+    /// is gone where it was picked.
     fn distance_setting(&self, range: Option<[f64; 2]>) -> StatusSetting {
-        let asked = self.distances_asked().cloned().unwrap_or_default();
-        StatusSetting::Distance {
-            body: asked.a,
-            to: asked.b,
-            range_mm: self.distance_range(),
-            fitted: range.is_none(),
-            within_mm: asked.within,
-            tolerance_mm: asked.tolerance,
-            spacing_mm: asked.spacing,
-        }
+        let nothing = || Compared::Body(String::new());
+        let (body, to, [tolerance_mm, spacing_mm], within_mm) = match self.compare_map_asked() {
+            Some(crate::CompareMapAsked::Bodies(m)) => (Compared::Body(m.a.clone()), Compared::Body(m.b.clone()), [m.tolerance, m.spacing], m.within),
+            Some(crate::CompareMapAsked::Curves(m)) => {
+                let [a, b] = self.curves_compared().unwrap_or_else(|| [m.a.named(), m.b.named()]);
+                (a, b, [m.tolerance, m.spacing], m.within)
+            }
+            None => (nothing(), nothing(), [0.0; 2], None),
+        };
+        StatusSetting::Distance { body, to, range_mm: self.distance_range(), fitted: range.is_none(), within_mm, tolerance_mm, spacing_mm }
     }
 
     /// Most recently activated effect among the caller's currently presented slots.

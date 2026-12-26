@@ -760,7 +760,7 @@ pub enum NotExact {
 ///
 /// # Errors
 /// A curve with no length, or with numbers that are not finite.
-pub(crate) fn exact_sketch_curve(ss: &crate::SolvedSketch, curve: &str) -> Result<std::result::Result<Vec<(Curve, [f64; 2])>, NotExact>> {
+pub fn exact_sketch_curve(ss: &crate::SolvedSketch, curve: &str) -> Result<std::result::Result<Vec<(Curve, [f64; 2])>, NotExact>> {
     if !ss.sketch.wires.iter().any(|wire| wire.id == curve) && ss.sketch.curve_index(curve).is_none() {
         return Ok(Err(NotExact::Missing));
     }

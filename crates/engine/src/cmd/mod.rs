@@ -532,7 +532,7 @@ mod split_files;
 pub mod state;
 mod surface;
 mod surface_analysis;
-pub use compare_map::{DistanceJob, MapAsked, ShownDistances};
+pub use compare_map::{Asked as CompareMapAsked, CurvePick, CurveShade, DistanceEnd, DistanceJob, MapAsked, ShownCurves, ShownDistances};
 pub use surface_analysis::ThicknessJob;
 pub use surface_tspline::{
     feature_after as tspline_feature_after, made_after as tspline_made_after, net as tspline_net, weight_range as tspline_weight_range,

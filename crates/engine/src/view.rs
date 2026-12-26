@@ -52,6 +52,10 @@ pub(crate) struct OverhangPlate {
     level: Option<f64>,
 }
 
+/// How wide the curve Compare Bodies colours is drawn, in pixels: over an edge's own line, so that
+/// its colours read.
+pub const COMPARED_CURVE_PX: f64 = 4.0;
+
 impl Session {
     /// The requested surface shading with the current geometry it needs.
     pub fn analysis_mode(&self) -> Option<AnalysisMode> {
@@ -1053,8 +1057,7 @@ fn sketch_lines_in(
         }
     }
     // 3D curves are in world coordinates already.
-    let hidden_link = |w: &solidcraft_sketch::Wire| w.link.as_deref().and_then(|l| sk.link(l)).is_some_and(|l| l.hidden);
-    for w in sk.wires.iter().filter(|w| w.ink_diameter.is_none() && (!w.fit.is_empty() || !sk.view.hide_projected) && !hidden_link(w)) {
+    for w in sk.wires.iter().filter(|w| w.ink_diameter.is_none() && wire_visible(sk, w)) {
         // Curves drawn in a 3D sketch look like the sketch's own; included ones are references.
         let col = if w.fit.is_empty() {
             p.sketch_projected
@@ -1080,6 +1083,21 @@ fn sketch_lines_in(
 /// screen is never clickable, and geometry on screen always is.
 pub fn sketch_curve_visible(sk: &Sketch, i: usize) -> bool {
     curve_visible_with(sk, i, || sk.cut_source_of(i))
+}
+
+/// Whether 3D curve `w` of a sketch is drawn: one projected into it follows Projected Geometries,
+/// and a hidden link is left out.
+fn wire_visible(sk: &Sketch, w: &solidcraft_sketch::Wire) -> bool {
+    (!w.fit.is_empty() || !sk.view.hide_projected) && !w.link.as_deref().and_then(|l| sk.link(l)).is_some_and(|l| l.hidden)
+}
+
+/// [`sketch_curve_visible`] of the curve with the id `id`, or whether the 3D curve of that id is
+/// drawn; `false` for neither.
+pub(crate) fn sketch_item_visible(sk: &Sketch, id: &str) -> bool {
+    match sk.curves.iter().position(|c| c.id == id) {
+        Some(i) => sketch_curve_visible(sk, i),
+        None => sk.wires.iter().find(|w| w.id == id).is_some_and(|w| wire_visible(sk, w)),
+    }
 }
 
 /// [`sketch_curve_visible`] for every curve at once (by index): the hidden cut sources are found
@@ -1645,8 +1663,9 @@ fn build_scene(
             out
         };
         // A see-through appearance is drawn see-through, as the viewport draws it; a selected
-        // body is drawn solid but for its display opacity, so the selection colour reads.
-        let opacity = if selected { 1.0 } else { s.doc.model_body_opacity(body) as f32 };
+        // body is drawn solid but for its display opacity, so the selection colour reads, and so
+        // is one in the colours of its distances.
+        let opacity = if selected || distances.is_some() { 1.0 } else { s.doc.model_body_opacity(body) as f32 };
         // The body's finish (metallic, roughness, IOR), if its appearance has one: the picture
         // shades the body with it, as the modelling viewport does. A body drawn in another
         // colour (a selection, a coloured component) or drawn see-through has none.
@@ -1726,6 +1745,16 @@ fn build_scene(
     for line in s.isocurve_lines(solidcraft_doc::display_quality::current()).iter().flat_map(|lines| lines.iter()) {
         tracked_ok = false;
         sc.lines.push(SceneLine { points: line.points.clone(), color: p.isocurve, alpha: 1.0, width: 1.4, on_top: false, motion_slot: 0 });
+    }
+    // Compare Bodies on two curves: the first in the colours of its distance to the second, over
+    // whatever lies in front of it.
+    for line in s.compared_curve(&p.analysis) {
+        tracked_ok = false;
+        let color = line.color.map_or(p.body, |c| {
+            let [r, g, b] = c.map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8);
+            Rgb(r, g, b)
+        });
+        sc.lines.push(SceneLine { points: line.points, color, alpha: 1.0, width: COMPARED_CURVE_PX, on_top: true, motion_slot: 0 });
     }
     for ss in &st.sketches {
         let active = s.active_sketch == Some(ss.feature);

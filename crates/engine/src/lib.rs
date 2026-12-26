@@ -134,7 +134,7 @@ pub use cmd::sketch_join_target;
 pub use cmd::sketch_selection;
 pub use cmd::standard_view;
 pub use cmd::use_import_cache_dir;
-pub use cmd::{DistanceJob, MapAsked, ShownDistances};
+pub use cmd::{CompareMapAsked, CurvePick, CurveShade, DistanceEnd, DistanceJob, MapAsked, ShownCurves, ShownDistances};
 pub use cmd::{use_step_import_store, wait_for_kept_designs};
 pub use edit_start::EditStart;
 pub use edit_start::RefreshedSketchModel;
@@ -6652,8 +6652,10 @@ impl Session {
         }
         let scope = crash::Scope::enter();
         self.refreshed_doc = None;
-        let before_inspection_picks =
-            outermost.then(|| (self.control_nets.clone(), self.comb.clone(), (self.analysis, self.distances.ask().cloned(), self.analysis_choice)));
+        let before_inspection_picks = outermost.then(|| {
+            let curves = (self.comb.clone(), self.isocurves.clone(), self.continuity.clone());
+            (self.control_nets.clone(), curves, (self.analysis, self.distances.clone(), self.analysis_choice))
+        });
         let track_copy_appearances = outermost
             && live.is_none()
             && spec.effect == craft_plugin::Effect::Edit
@@ -7075,16 +7077,20 @@ impl Session {
                         self.refresh();
                     }
                 }
-                if let Some((nets, comb, (analysis, compared, choice))) = before_inspection_picks
+                if let Some((nets, (comb, isocurves, continuity), (analysis, compared, choice))) = before_inspection_picks
                     && self.replacements == replacements
                 {
                     self.control_nets = nets;
                     self.comb = comb;
                     // The bodies compared under their names before, or the map there was before one
-                    // that was turned on and then stopped.
-                    if self.distances.ask() != compared.as_ref() {
-                        self.distances.show(compared);
+                    // that was turned on, or shown in another range, and then stopped: with the
+                    // analyses that one turned off.
+                    let map = |analysis: Option<SurfaceAnalysis>| matches!(analysis, Some(SurfaceAnalysis::Distance { .. }));
+                    if self.distances.ask() != compared.ask() || (self.analysis != analysis && (map(self.analysis) || map(analysis))) {
+                        self.distances = compared;
                         self.analysis = analysis;
+                        self.isocurves = isocurves;
+                        self.continuity = continuity;
                         self.status_analysis_changed(None);
                         self.analysis_choice = choice;
                     }

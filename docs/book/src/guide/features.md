@@ -899,6 +899,24 @@ colours alone. A mesh body has no exact faces, so `map` refuses it. `clear` turn
 An agent's comparison shows in the window once it has succeeded, unless another analysis was chosen
 there meanwhile.
 
+Two curves compare the same way: select two edges, or curves of a sketch or 3D sketch, in any mix,
+and start **Compare Bodies**. The first is coloured along its length by its distance to the second,
+and a label at the largest distance gives that and the mean. A curve in space has no side, so the
+distances have no sign and the colours run from zero to the largest. What lies past an end of the
+second curve, or further away than the limit, is not compared: it is drawn in the plain body colour
+and counts in neither number. For a command, `a` and `b` name the curves:
+
+```json
+{"command": "inspect.compare", "params": {"a": {"edge": [20, 0, 10.3], "body": "Rebuilt"}, "b": {"sketch": "Outline", "curve": "w1"}, "map": true}}
+```
+
+`edge` is a point on or near the edge; without `body` the nearest edge of any body is taken. The
+reply has `curves`: the largest distance with its point (`at`) and the nearest point of the other
+curve (`closest`), the mean by length, the length compared and the length that is not. Without `map`
+it gives the numbers alone and leaves the view as it is. The distances are measured between the
+exact curves, about `spacing` apart. An edge or sketch curve without an exact form, such as one
+traced where two free-form faces meet, is refused.
+
 When editing an Extrude in the UI, the Browser's bodies, sketches, construction objects and
 feature rows follow the history marker before that feature. Later objects return when editing
 ends. Rolling back manually keeps feature rows listed, so they remain available to edit.

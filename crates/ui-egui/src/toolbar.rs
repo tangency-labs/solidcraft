@@ -4130,7 +4130,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 }
                 if app.dialog.is_some() || app.pending_feature_edit.is_some() {
                     crate::dialogs::cancel(app);
-                } else if crate::thickness_job::cancel(app) || crate::distance_map::cancel(app) {
+                } else if crate::distance_map::cancel_shown(app) {
                     // A Thickness analysis measuring beside the window stops (T-4815), once
                     // nothing in front takes the press; the bodies it measured stay coloured.
                     // So does Compare Bodies' map.

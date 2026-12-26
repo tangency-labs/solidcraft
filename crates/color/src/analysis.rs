@@ -28,6 +28,15 @@ impl AnalysisColors {
         thickness_clip: [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]],
         hatch: false,
     };
+
+    /// The curvature colours at `t` (0 to 1): flat, through the middle colour, to tight, as the
+    /// viewport's shader blends them.
+    #[must_use]
+    pub fn ramp(&self, t: f32) -> [f32; 3] {
+        let [flat, middle, tight] = self.curvature;
+        let (from, to, t) = if t < 0.5 { (flat, middle, t * 2.0) } else { (middle, tight, t * 2.0 - 1.0) };
+        std::array::from_fn(|k| from.get(k).zip(to.get(k)).map_or(0.0, |(a, b)| a + (b - a) * t))
+    }
 }
 
 impl Default for AnalysisColors {

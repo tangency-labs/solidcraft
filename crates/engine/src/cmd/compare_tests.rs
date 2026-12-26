@@ -4,7 +4,7 @@ use std::time::Duration;
 use serde_json::Value;
 use solidcraft_derive::json;
 
-use crate::Session;
+use crate::{Sel, Session};
 
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
     match s.execute(id, &p) {
@@ -225,6 +225,202 @@ fn a_map_leaves_the_design_and_the_reply_as_they_are() {
     assert!(s.analysis.is_some());
 }
 
+/// A 3D sketch `name` with one curve drawn by `command`; the reference to it.
+fn wire(s: &mut Session, name: &str, command: &str, p: Value) -> Value {
+    run(s, "sketch.create3d", json!({"name": name}));
+    let curve = run(s, command, p)["curves"][0].clone();
+    run(s, "sketch.finish", json!({}));
+    json!({"sketch": name, "curve": curve})
+}
+
+/// The reply for curve `a` against curve `b`, with the settings `map`.
+fn curves(s: &mut Session, a: &Value, b: &Value, map: Value) -> Value {
+    let r = run(s, "inspect.compare", json!({"a": a, "b": b, "map": map}));
+    assert_eq!(r.as_object().map(serde_json::Map::len), Some(1), "the curves alone: {r}");
+    r["curves"].clone()
+}
+
+/// The largest distance, the mean, the length compared and the length not compared.
+fn apart(m: &Value) -> [f64; 4] {
+    let m = &m["measured"];
+    [f(&m["largest"]["distance_mm"]), f(&m["mean_mm"]), f(&m["compared_length_mm"]), f(&m["not_compared_length_mm"])]
+}
+
+fn assert_apart(m: &Value, want: [f64; 4]) {
+    let got = apart(m);
+    assert!(got.iter().zip(want).all(|(got, want)| (got - want).abs() < 1e-6), "{got:?} is not {want:?}: {m}");
+}
+
+/// #40207, step 5: the distances of two curves worked out by hand. Two parallel lines 0.3 mm
+/// apart; a line that rises by 0.4 mm over 40 mm against a level one that reaches past it, whose
+/// distance is the height, 0.2 mm in the mean; two quarter circles round one centre with radii of
+/// 10 and 10.1 mm; and a line twice as long as the other, whose far half has nothing opposite it
+/// but for the tolerance past the end.
+#[test]
+fn two_curves_measure_the_distances_worked_out_by_hand() {
+    let mut s = Session::default();
+    let s = &mut s;
+    let line = |s: &mut Session, name: &str, from: [f64; 3], to: [f64; 3]| wire(s, name, "sketch.line3d", json!({"points": [from, to]}));
+    let level = line(s, "Level", [0.0, 0.0, 0.0], [40.0, 0.0, 0.0]);
+    let up = line(s, "Up", [0.0, 0.0, 0.3], [40.0, 0.0, 0.3]);
+    let m = curves(s, &up, &level, json!(true));
+    assert_apart(&m, [0.3, 0.3, 40.0, 0.0]);
+    assert!((f(&m["range_mm"][0])).abs() < 1e-12 && (f(&m["range_mm"][1]) - 0.3).abs() < 1e-6, "from none to the largest: {m}");
+
+    let long = line(s, "Long", [-10.0, 0.0, 0.0], [50.0, 0.0, 0.0]);
+    let tilted = line(s, "Tilted", [0.0, 0.0, 0.0], [40.0, 0.0, 0.4]);
+    let whole = cad_geom::det::hypot(40.0, 0.4);
+    let m = curves(s, &tilted, &long, json!(true));
+    assert_apart(&m, [0.4, 0.2, whole, 0.0]);
+    let at: [f64; 3] = std::array::from_fn(|k| f(&m["measured"]["largest"]["at"][k]));
+    let closest: [f64; 3] = std::array::from_fn(|k| f(&m["measured"]["largest"]["closest"][k]));
+    assert!((at[0] - 40.0).abs() < 1e-6 && (closest[0] - 40.0).abs() < 1e-6 && closest[2].abs() < 1e-9, "{m}");
+    // Nothing further than 0.2 mm counts: the half that is lower.
+    assert_apart(&curves(s, &tilted, &long, json!({"within_mm": 0.2})), [0.2, 0.1, 0.5 * whole, 0.5 * whole]);
+
+    let arc = |s: &mut Session, name: &str, r: f64| {
+        let through = [r * 0.6, r * 0.8, 0.0];
+        wire(s, name, "sketch.arc3d", json!({"start": [r, 0, 0], "through": through, "end": [0, r, 0]}))
+    };
+    let (inner, outer) = (arc(s, "Inner", 10.0), arc(s, "Outer", 10.1));
+    let quarter = std::f64::consts::FRAC_PI_2;
+    assert_apart(&curves(s, &outer, &inner, json!(true)), [0.1, 0.1, 10.1 * quarter, 0.0]);
+    assert_apart(&curves(s, &inner, &outer, json!(true)), [0.1, 0.1, 10.0 * quarter, 0.0]);
+
+    let half = line(s, "Half", [0.0, 0.0, 0.0], [20.0, 0.0, 0.0]);
+    assert_apart(&curves(s, &up, &half, json!(true)), [0.3, 0.3, 20.01, 19.99]);
+    assert_apart(&curves(s, &half, &up, json!(true)), [0.3, 0.3, 20.0, 0.0]);
+    // Without `map` the same numbers, and nothing is shown.
+    run(s, "inspect.compare", json!({"clear": true}));
+    let r = run(s, "inspect.compare", json!({"a": up, "b": half}))["curves"].clone();
+    assert_apart(&r, [0.3, 0.3, 20.01, 19.99]);
+    assert!(r["range_mm"].is_null() && s.analysis.is_none(), "{r}");
+}
+
+/// Edges of bodies compare as sketch curves do, and with them: the top front edges of two boxes
+/// 0.3 mm apart, the same edge against a line, the rim of a cylinder, whole though its record may
+/// hold it in pieces, and the ellipse of a slanted cut. An edge that has moved with its body is
+/// still the one compared.
+#[test]
+fn edges_of_bodies_are_compared_as_curves() {
+    let mut s = Session::default();
+    let s = &mut s;
+    run(s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Low"}));
+    run(s, "solid.box", json!({"length": 40, "width": 30, "height": 10.3, "operation": "new", "body_name": "High"}));
+    let (low, high) = (json!({"edge": [20, 0, 10], "body": "Low"}), json!({"edge": [20, 0, 10.3]}));
+    let m = curves(s, &high, &low, json!(true));
+    assert_apart(&m, [0.3, 0.3, 40.0, 0.0]);
+    assert_eq!((&m["a"]["body"], &m["b"]["body"]), (&json!("High"), &json!("Low")), "{m}");
+    let line = wire(s, "Line", "sketch.line3d", json!({"points": [[0, 0, 11], [40, 0, 11]]}));
+    assert_apart(&curves(s, &low, &line, json!(true)), [1.0, 1.0, 40.0, 0.0]);
+
+    // The edge follows its body: 5 mm up, the point it was picked at lies on no edge any more.
+    curves(s, &high, &low, json!({"range_mm": [0, 10]}));
+    run(s, "solid.move", json!({"bodies": ["High"], "translate": [0, 0, 5]}));
+    let now = s.curves_compared().expect("both edges are there");
+    let now = serde_json::to_value(now).unwrap();
+    assert!((f(&now[0]["edge"][2]) - 15.3).abs() < 1e-9 && now[0]["body"] == "High", "{now}");
+    let (doc, undo) = (s.doc.clone(), s.undo.len());
+    let status = run(s, "view.status_items", json!({}))["items"][0]["setting"].clone();
+    assert_eq!((&status["body"], &status["to"]), (&now[0], &now[1]), "where the edges are now: {status}");
+    assert!(std::sync::Arc::ptr_eq(&doc, &s.doc) && s.undo.len() == undo, "only read");
+    assert_apart(&curves(s, &now[0], &now[1], json!(true)), [5.3, 5.3, 40.0, 0.0]);
+    let shown = s.curves_kept().expect("measured");
+    assert_eq!(shown.measured.largest.as_ref().map(|l| l.at[2]), Some(15.3));
+
+    run(s, "solid.cylinder", json!({"base": [100, 0, 0], "diameter": 20, "height": 30, "operation": "new", "body_name": "Rod"}));
+    run(s, "solid.cylinder", json!({"base": [100, 0, 30], "diameter": 20.2, "height": 5, "operation": "new", "body_name": "Cap"}));
+    let m = curves(s, &json!({"edge": [110.1, 0, 30], "body": "Cap"}), &json!({"edge": [110, 0, 30], "body": "Rod"}), json!(true));
+    assert_apart(&m, [0.1, 0.1, std::f64::consts::TAU * 10.1, 0.0]);
+    assert_eq!(m["measured"]["not_compared_length_mm"], 0.0, "no rounding left over, which the key would show as not compared: {m}");
+    // Stopped by hand once it is measured, as a late Esc does, it keeps its colours.
+    s.stop_distances();
+    assert!(s.curves_kept().is_some() && !s.distances_stopped());
+}
+
+/// The colours run along the curve from the range's low end to its high one, as the shader blends
+/// them on a face, and stop where nothing is opposite; the picture has them over the model. View
+/// state only, as for bodies.
+#[test]
+fn a_curve_is_drawn_in_its_colours() {
+    let mut s = Session::default();
+    let s = &mut s;
+    let tilted = wire(s, "Tilted", "sketch.line3d", json!({"points": [[0, 0, 0], [40, 0, 0.4]]}));
+    let half = wire(s, "Half", "sketch.line3d", json!({"points": [[-10, 0, 0], [20, 0, 0]]}));
+    let (doc, undo) = (s.doc.clone(), s.undo.len());
+    let colors = solidcraft_color::AnalysisColors::DEFAULT;
+    assert!(s.compared_curve(&colors).is_empty());
+    curves(s, &tilted, &half, json!({"range_mm": [0, 0.4]}));
+    let lines = s.compared_curve(&colors);
+    let (grey, coloured): (Vec<_>, Vec<_>) = lines.iter().partition(|l| l.color.is_none());
+    assert!(coloured.len() >= 30, "half the range's colours, not a few steps: {}", coloured.len());
+    for line in &coloured {
+        let middle = 0.5 * (line.points[0].x + line.points.last().unwrap().x) / 40.0;
+        let want = colors.ramp(middle as f32);
+        let got = line.color.unwrap();
+        assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.03), "{got:?} is not {want:?} at {middle}");
+    }
+    let grey: Vec<f64> = grey.iter().flat_map(|l| &l.points).map(|p| p.x).collect();
+    let (from, to) = grey.iter().fold((f64::MAX, f64::MIN), |(a, b), x| (a.min(*x), b.max(*x)));
+    assert!((from - 20.01).abs() < 1e-3 && (to - 40.0).abs() < 1e-9, "past the end of the other: {from} to {to}");
+    // Gone once the colours are turned off, and the design is as it was.
+    assert_eq!(run(s, "inspect.compare", json!({"clear": true})), json!({"map": null}));
+    assert!(s.compared_curve(&colors).is_empty() && s.analysis.is_none());
+    assert!(std::sync::Arc::ptr_eq(&doc, &s.doc) && s.undo.len() == undo);
+    // Hidden with its sketch.
+    curves(s, &tilted, &half, json!(true));
+    run(s, "browser.visibility", json!({"items": ["Tilted"], "visible": false}));
+    assert!(s.compared_curve(&colors).is_empty());
+    run(s, "browser.visibility", json!({"items": ["Tilted"], "visible": true}));
+    assert!(!s.compared_curve(&colors).is_empty());
+    // Hidden on its own, by what its sketch leaves out of the view.
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Flat"}));
+    let axis = run(s, "sketch.line", json!({"points": [[0, 5], [20, 5]], "construction": true}))["curves"][0].clone();
+    run(s, "sketch.finish", json!({}));
+    curves(s, &json!({"sketch": "Flat", "curve": axis}), &tilted, json!(true));
+    assert!(!s.compared_curve(&colors).is_empty());
+    for (shown, drawn) in [(false, false), (true, true)] {
+        run(s, "sketch.edit", json!({"sketch": "Flat"}));
+        run(s, "sketch.options", json!({"show_construction": shown}));
+        run(s, "sketch.finish", json!({}));
+        assert_eq!((s.compared_curve_visible(), !s.compared_curve(&colors).is_empty()), (drawn, drawn), "construction geometry shown: {shown}");
+        assert!(s.curves_kept().is_some(), "only what is drawn changes");
+    }
+}
+
+/// Two edges or sketch curves selected are what a map is of when it names nothing, two bodies go
+/// first; and what cannot be compared is refused with the reason.
+#[test]
+fn curves_are_picked_and_refused() {
+    let mut s = two_boxes();
+    let s = &mut s;
+    let line = wire(s, "Line", "sketch.line3d", json!({"points": [[0, 0, 11], [40, 0, 11]]}));
+    let edge = json!({"edge": [20, 0, 10], "body": "A"});
+    let (sketch, id) = (s.doc.find_feature("Line").expect("the sketch").id, line["curve"].as_str().expect("its id").to_string());
+    let st = s.world_state().unwrap();
+    let (_, index) = solidcraft_kernel::comb_edge_near(&st.body("A").unwrap().body, [20.0, 0.0, 10.0].into()).unwrap().unwrap();
+    s.selection = vec![crate::Sel::Edge { body: "A".into(), index, point: [20.0, 0.0, 10.0].into() }, crate::Sel::ExternalSketchCurve { sketch, id }];
+    let r = run(s, "inspect.compare", json!({"map": {"only": true}}));
+    assert_apart(&r["curves"], [1.0, 1.0, 40.0, 0.0]);
+    // Without `map` nothing changes: the design's only two bodies are compared.
+    assert_eq!(run(s, "inspect.compare", json!({}))["identical"], true);
+    s.selection = ["A", "A (2)"].map(|name| crate::Sel::Body { name: name.into() }).to_vec();
+    assert_eq!(run(s, "inspect.compare", json!({"map": {"only": true}}))["map"]["body"], "A");
+
+    let mut refused = |p: Value, why: &str| {
+        let e = s.execute("inspect.compare", &p).expect_err("refused").to_string();
+        assert!(e.contains(why), "{p}: {e}");
+    };
+    refused(json!({"a": "A", "b": line}), "not one of each");
+    refused(json!({"a": edge}), "give both `a` and `b`");
+    refused(json!({"a": edge, "b": edge}), "two different curves");
+    refused(json!({"a": edge, "b": line, "color": true}), "`color` colours the faces of bodies");
+    refused(json!({"a": edge, "b": {"edge": [20, 0, 200]}}), "`b`: no edge at 20, 0, 200");
+    refused(json!({"a": edge, "b": {"edge": [20, 0, 10], "body": "C"}}), "no body `C`");
+    refused(json!({"a": edge, "b": {"sketch": "Line", "curve": "nope"}}), "has no curve `nope`");
+    refused(json!({"a": edge, "b": {"sketch": "Nope", "curve": "w1"}}), "no sketch `Nope`");
+}
+
 /// The bodies of the map on, while it colours the first.
 fn coloured(s: &Session) -> Option<[&str; 2]> {
     let asked = s.distances_asked()?;
@@ -279,6 +475,74 @@ fn a_map_follows_the_names_of_placed_bodies() {
     renamed(&mut s, "edit.redo", json!({}), ["Plate (K:2)", "Plate"]);
 }
 
+/// A map of two edges stays on them as one of two bodies does: through renames of their bodies and
+/// of a component, undo and redo, in a view that was not shown meanwhile too, without measuring
+/// them again. One that is refused or stopped leaves the view as it was, and what a copy answered
+/// shows under the names of now.
+#[test]
+fn a_map_of_two_edges_follows_their_bodies() {
+    let mut s = Session::default();
+    let s = &mut s;
+    let component = run(s, "component.create", json!({"name": "K"}))["component"].clone();
+    run(s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "A"}));
+    run(s, "occurrence.copy", json!({"component": component, "translate": [0, 0, 0.3]}));
+    let (up, low) = (json!({"edge": [20, 0, 10.3], "body": "A (K:2)"}), json!({"edge": [20, 0, 10], "body": "A"}));
+    assert_apart(&curves(s, &up, &low, json!(true)), [0.3, 0.3, 40.0, 0.0]);
+    let measured = s.curves_kept().expect("measured");
+    let left = s.inspect();
+    let of = |s: &Session| {
+        let kept = s.curves_kept().expect("kept");
+        assert!(std::sync::Arc::ptr_eq(&measured, &kept), "the same measurement");
+        let asked = s.curves_asked().expect("on");
+        let bodies =
+            s.curves_compared().expect("both edges are there").map(|c| serde_json::to_value(c).unwrap()["body"].as_str().unwrap().to_owned());
+        let st = s.world_state().unwrap();
+        for (body, z) in bodies.iter().zip([10.3, 10.0]) {
+            let point = cad_values::Vec3::new(20.0, 0.0, z);
+            let index = solidcraft_kernel::comb_edge_near(&st.body(body).unwrap().body, point).unwrap().unwrap().1;
+            assert!(kept.compares(asked, &Sel::Edge { body: body.clone(), index, point }), "`{body}` is known by its name now");
+        }
+        bodies
+    };
+    for (id, p, bodies) in [
+        ("body.rename", json!({"body": "A", "name": "Plate"}), ["Plate (K:2)", "Plate"]),
+        ("component.rename", json!({"component": component, "name": "Spare"}), ["Plate (Spare:2)", "Plate"]),
+        ("edit.undo", json!({}), ["Plate (K:2)", "Plate"]),
+        ("edit.undo", json!({}), ["A (K:2)", "A"]),
+        ("edit.redo", json!({}), ["Plate (K:2)", "Plate"]),
+        ("edit.undo", json!({}), ["A (K:2)", "A"]),
+    ] {
+        run(s, id, p.clone());
+        assert_eq!(of(s), bodies, "{id} {p}");
+        let shown = s.inspect();
+        s.set_inspect(left.clone());
+        assert_eq!(of(s), bodies, "{id} {p}, not shown meanwhile");
+        s.set_inspect(shown);
+    }
+    // A move is measured again, and undoing it shows what was measured before.
+    run(s, "solid.move", json!({"bodies": ["A"], "translate": [0, 0, 1]}));
+    assert!(s.curves_kept().is_none() && s.distances_failed().is_none(), "{:?}", s.distances_failed());
+    run(s, "edit.undo", json!({}));
+    assert_eq!(of(s), ["A (K:2)", "A"]);
+
+    run(s, "inspect.zebra", json!({}));
+    let zebra = s.analysis;
+    assert!(s.execute("inspect.compare", &json!({"a": up, "b": {"edge": [20, 0, 200]}, "map": true})).is_err());
+    let asked = json!({"a": up, "b": low, "map": true, "spacing": 0.1});
+    let progress = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
+    progress.cancel();
+    let stopped = solidcraft_doc::progress::watch(progress, || s.execute("inspect.compare", &asked));
+    assert!(stopped.is_err() && s.analysis == zebra, "{stopped:?}");
+    let choice = Session::next_analysis_choice();
+    let mut copy = s.scratch();
+    run(&mut copy, "inspect.compare", asked.clone());
+    run(s, "body.rename", json!({"body": "A", "name": "Old"}));
+    s.show_compared(&asked, &copy.inspect(), choice);
+    let now = s.curves_compared().map(|both| serde_json::to_value(both).unwrap()).expect("shown");
+    assert_eq!((&now[0]["body"], &now[1]["body"]), (&json!("Old (K:2)"), &json!("Old")));
+    assert!(s.curves_kept().is_some(), "as the copy measured it");
+}
+
 /// Each view of a design keeps the two bodies it compares, under the names they get while another
 /// view is shown.
 #[test]
@@ -321,6 +585,23 @@ fn the_second_body_is_left_out_only_while_the_first_is_drawn() {
     assert_eq!(drawn(&s), ["A (2)"]);
 }
 
+/// A picture draws a compared body solid, as the window does, however see-through its appearance
+/// is: only its display opacity lets what is behind it show through its colours.
+#[test]
+fn a_picture_draws_the_colours_solid() {
+    let mut s = two_boxes();
+    run(&mut s, "appearance.assign", json!({"bodies": ["A"], "color": "#123456", "opacity": 0.4}));
+    let drawn = |s: &Session| {
+        let scene = crate::view::scene(s, &solidcraft_viewport::Camera::default()).unwrap();
+        scene.meshes.iter().map(|m| (m.opacity, m.shown, m.values.is_some())).collect::<Vec<_>>()
+    };
+    assert_eq!(drawn(&s)[0], (0.4, 1.0, false));
+    map(&mut s, "A", "A (2)", json!({}));
+    assert_eq!(drawn(&s), [(1.0, 1.0, true)]);
+    run(&mut s, "browser.opacity", json!({"percent": 50, "bodies": ["A"]}));
+    assert_eq!(drawn(&s)[0], (1.0, 0.5, true));
+}
+
 /// The first picture of a map nothing has measured yet has the range fitted to what it measures.
 #[test]
 fn the_first_picture_has_the_fitted_range() {
@@ -356,6 +637,53 @@ fn a_refused_or_stopped_map_leaves_the_view_as_it_was() {
     map(&mut s, "A", "A (2)", json!({}));
     fails(&mut s);
     assert_eq!(coloured(&s), Some(["A", "A (2)"]));
+    // The same two bodies in another range, whose map is measured already: it is on when the
+    // regions are stopped, and goes back to the range, or the analysis, there was.
+    let stopped = |s: &mut Session| {
+        let progress = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
+        progress.cancel();
+        let again = json!({"a": "A", "b": "A (2)", "map": {"range_mm": [-2, 2]}});
+        let stopped = solidcraft_doc::progress::watch(progress, || s.execute("inspect.compare", &again));
+        assert!(stopped.is_err(), "{stopped:?}");
+    };
+    map(&mut s, "A", "A (2)", json!({"range_mm": [-1, 1]}));
+    stopped(&mut s);
+    assert_eq!(s.distance_range(), Some([-1.0, 1.0]));
+    run(&mut s, "inspect.zebra", json!({}));
+    let zebra = s.analysis;
+    stopped(&mut s);
+    assert_eq!(s.analysis, zebra);
+    // So do the isocurves and the continuity of seams, which a map turns off as well.
+    run(&mut s, "inspect.isocurve", json!({"faces": [[20, 15, 10]], "count": 3}));
+    let isocurves = s.isocurves.clone();
+    stopped(&mut s);
+    assert!(!isocurves.is_empty() && s.isocurves == isocurves && s.distances_asked().is_none());
+    run(&mut s, "inspect.continuity", json!({"body": "A", "edges": [[20, 0, 10]]}));
+    let continuity = s.continuity.clone();
+    stopped(&mut s);
+    assert!(!continuity.is_empty() && s.continuity == continuity && s.distances_asked().is_none());
+}
+
+/// A mesh body has no exact faces to measure between: `map` with one is refused before anything is
+/// worked out or coloured: here with the work stopped from the start, which any of it would say.
+#[test]
+fn a_map_of_a_mesh_body_is_refused_at_once() {
+    let path = std::env::temp_dir().join(format!("solidcraft-compare-mesh-{}.stl", std::process::id()));
+    let mut s = two_boxes();
+    run(&mut s, "file.export", json!({"path": path.to_string_lossy()}));
+    run(&mut s, "file.insert_mesh", json!({"path": path.to_string_lossy()}));
+    let _ = std::fs::remove_file(&path);
+    let mesh = s.world_state().unwrap().bodies.iter().find(|b| b.body.is_mesh()).map(|b| b.name.clone()).expect("a mesh body");
+    let undo = s.undo.len();
+    for (a, b) in [("A", mesh.as_str()), (mesh.as_str(), "A")] {
+        let progress = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
+        progress.cancel();
+        let asked = json!({"a": a, "b": b, "map": true, "color": true});
+        let refused = solidcraft_doc::progress::watch(progress, || super::compare_bodies(&mut s, &asked)).unwrap_err().to_string();
+        assert!(refused.contains(&format!("`{mesh}` is a mesh body")), "{refused}");
+    }
+    assert!(s.undo.len() == undo && s.analysis.is_none());
+    assert_eq!(run(&mut s, "inspect.compare", json!({"a": "A", "b": mesh}))["b"]["name"], mesh.as_str(), "its regions are found");
 }
 
 /// What a copy of the session answered shows in it afterwards, on the same bodies though they were
@@ -384,6 +712,21 @@ fn an_answer_shows_unless_another_analysis_was_chosen_since() {
     let zebra = s.analysis;
     s.show_compared(&late.0, &late.1, late.2);
     assert_eq!(s.analysis, zebra, "chosen since");
+    // To clear the map is a choice though none is on: it leaves the other analysis on, and an
+    // answer still under way turns none on.
+    let late = answered(&s, "Old", "A (2)");
+    run(&mut s, "inspect.compare", json!({"clear": true}));
+    assert_eq!(s.analysis, zebra, "another analysis stays on");
+    s.show_compared(&late.0, &late.1, late.2);
+    assert_eq!(s.analysis, zebra, "cleared since");
+    run(&mut s, "inspect.zebra", json!({"clear": true}));
+    let late = answered(&s, "Old", "A (2)");
+    run(&mut s, "inspect.compare", json!({"clear": true}));
+    s.show_compared(&late.0, &late.1, late.2);
+    assert!(s.analysis.is_none(), "cleared since, with nothing on");
+    let after = answered(&s, "Old", "A (2)");
+    s.show_compared(&after.0, &after.1, after.2);
+    assert_eq!(coloured(&s), Some(["Old", "A (2)"]), "asked for after it");
 }
 
 #[test]

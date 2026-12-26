@@ -13,6 +13,7 @@ pub mod continuity;
 pub mod curve;
 pub mod curve_folds;
 pub mod curve_surface_gap;
+pub mod curves_apart;
 pub mod deviation;
 pub mod distance_bound;
 pub mod edge;

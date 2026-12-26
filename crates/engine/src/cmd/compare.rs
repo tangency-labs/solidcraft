@@ -31,7 +31,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.compare", "Com
     .contract(&CONTRACT)
     .output(output_schema_for::<CompareReply>)
     .params(
-    "a, b: body names (default: the two selected bodies, or the design's only two), in world placement; tolerance?: mm (0.001 to 10, default 0.01): \
+    "a, b: body names (default: the two selected bodies, or the design's only two), in world placement, or two curves (below); tolerance?: mm (0.001 to 10, default 0.01): \
      surfaces closer than this agree; spacing?: mm (0.01 to 1000, default 0.5): the largest piece of a face sampled as one point, coarser for a body that \
      would need more than max_points? (10 000 to 50 million, default 8 million) samples; max_regions? (1 to 1000, default 50): the most regions listed \
      and measured, chosen by the volume their surfaces suggest; the rest are counted in unlisted_regions; color?: true | {only_in_a?, only_in_b?: \"#rrggbb\"} \
@@ -57,7 +57,10 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.compare", "Com
      where the colours end (default: the largest distance, both ways); within_mm: further than this counts as nothing opposite; only: true skips the regions \
      and replies map alone → map: range_mm, measuring (the desktop app is still at it: call again), measured: largest_positive and largest_negative \
      (distance_mm, at, closest, face), mean_mm (signed, by area), compared_area_mm2, not_compared (area_mm2, faces: grey, past a free edge of b or beyond \
-     within_mm), points, spacing_mm; clear?: true turns the colours off and replies map: null",
+     within_mm), points, spacing_mm; clear?: true turns the colours off and replies map: null. Two curves: a, b: {edge: [x, y, z], body?} | {sketch, curve} (with map, default: the two \
+     selected edges or sketch curves) measures along a how far it lies from b, on the exact curves and without a sign (a curve in space has no side) → \
+     curves: a, b, measured: largest (distance_mm, at, closest), mean_mm (by length), compared_length_mm, not_compared_length_mm (past an end of b by more \
+     than tolerance, or beyond within_mm), points, spacing_mm; map colours a along its length",
 )];
 
 /// Default colours: red for material only `a` has, green for material only `b` has.
@@ -99,7 +102,7 @@ pub(super) fn pair(s: &Session, st: &solidcraft_doc::ModelState, p: &Value, cmd:
             let all: Vec<String> = st.bodies.iter().map(|b| b.name.clone()).collect();
             match (selected.as_slice(), all.as_slice()) {
                 ([a, b], _) | (_, [a, b]) => (a.clone(), b.clone()),
-                _ => return Err(bad(cmd, "give `a` and `b` (or select two bodies)")),
+                _ => return Err(bad(cmd, "give `a` and `b` (or select two bodies, or with `map` two edges or sketch curves)")),
             }
         }
         _ => return Err(bad(cmd, "give both `a` and `b`")),
@@ -568,6 +571,7 @@ fn compare_bodies(s: &mut Session, p: &Value, line_up: Option<LineUp>) -> Result
     let st = s.world_state()?;
     let (na, nb) = pair(s, &st, p, cmd)?;
     let (Some(ba), Some(bb)) = (st.body(&na), st.body(&nb)) else { return Err(bad(cmd, "no such body")) };
+    super::compare_map::check(p, [(&na, ba), (&nb, bb)])?;
     let copy = line_up.as_ref().map(|l| l.copy(bb)).transpose()?;
     let bb = copy.as_ref().unwrap_or(bb);
     // Meshed within a quarter of the tolerance (the kernel goes no finer than a millionth of a

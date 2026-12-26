@@ -4647,6 +4647,21 @@ fn isocurves(sc: &mut GpuScene, app: &SolveApp) {
     }
 }
 
+/// Compare Bodies on two curves: the first in the colours of its distance to the second, over
+/// whatever lies in front of it. Part of the highlight: that is drawn over the sketches too, whose
+/// curves it may be.
+fn compared_curve(sc: &mut GpuScene, app: &SolveApp) {
+    let t = Tokens::get();
+    for line in app.session.compared_curve(&t.analysis) {
+        let col = sc.color(c4(line.color.map_or(t.body, solidcraft_theme::srgb)));
+        for w in line.points.windows(2) {
+            if let [a, b] = w {
+                sc.line(a.to_f32(), b.to_f32(), col, solidcraft_engine::view::COMPARED_CURVE_PX as f32, true);
+            }
+        }
+    }
+}
+
 /// How wide Control Net Analysis draws a net's polygon, and how large its point markers, in px.
 const NET_LINE_PX: f32 = 1.2;
 const NET_POINT_PX: f32 = 6.0;
@@ -11138,6 +11153,12 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     for item in selected {
         hash_sel(item, &mut h);
     }
+    // The first of two curves compared is drawn in the colours themselves, so its range draws it
+    // again, as does the end of its measuring.
+    if app.session.compared_curve_visible() {
+        app.session.curves_kept().map(|m| std::sync::Arc::as_ptr(&m) as usize).hash(&mut h);
+        app.session.distance_range().map(|range| range.map(f64::to_bits)).hash(&mut h);
+    }
     // The brush lights the whole body. A different face on it draws the same highlight.
     if !matches!(&app.viewport.hover, Some(Hit::Face { .. })) || !brush_face_hover(app) {
         hover_drawn(&app.viewport.hover).hash(&mut h);
@@ -11823,6 +11844,10 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     let gpu_lit = |b: &solidcraft_engine::doc::ModelBody| !dragged.contains(b.name.as_str());
     // Faces lit over the model use the triangles the model shows them with.
     let product = crate::render_workspace::active(app);
+    // First, so that what is lit under the pointer shows over it.
+    if !product {
+        compared_curve(&mut sc, app);
+    }
     let outlines = image_target_outlines(app);
     // Bodies a Move dialog moves are lit where they stand (as they are picked). While its triad
     // is dragged they aren't lit at all, so the highlight is built again once, when it lets go,

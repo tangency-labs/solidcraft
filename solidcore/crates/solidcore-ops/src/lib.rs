@@ -60,6 +60,7 @@ pub mod curve_gap;
 pub mod curve_knots;
 pub mod curve_plane;
 pub mod curve_sweep;
+pub mod curves_apart;
 pub mod cylinder_circle;
 pub mod cylinder_wall;
 pub mod datum;
