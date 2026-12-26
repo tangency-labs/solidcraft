@@ -1148,9 +1148,8 @@ fn join(up: &mut [usize], i: usize, j: usize) {
     }
 }
 
-/// The faces of a rounded body besides its rounds, in the pieces they make: faces that share an
-/// edge are in one piece, so a surface of several faces is one piece, and the rounds between two
-/// surfaces part them. Union-find over the record's edges: linear in its edges and faces.
+/// Faces connected across edges with two uses, leaving out any rounds supplied. A fold stays
+/// in one piece, while a shared vertex alone leaves two sheets apart.
 struct Pieces {
     /// Each face's piece (numbered from 0 in the order of each piece's first face), `None` for a
     /// round.
@@ -2107,9 +2106,13 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
         return Err(invalid("thicken: the thickness must be at most 1000000 mm either way"));
     }
     if body.is_surface() {
+        let sheets = Pieces::of(body.record(), &[]);
         let meetings = meetings(body)?;
-        if let Some(first) = meetings.first() {
-            return thicken_sheet_by_sheet(body, &meetings, first.at, thickness, symmetric);
+        if let Some(m) = meetings.iter().find(|m| m.others.iter().any(|&o| sheets.piece_of(o) == sheets.piece_of(m.face))) {
+            return Err(refused_where_sheets_meet(m.at, "a sheet that comes back to the place"));
+        }
+        if sheets.count > 1 {
+            return thicken_sheet_by_sheet(body, &sheets, thickness, symmetric);
         }
     }
     imp::thicken(body, thickness, symmetric)
@@ -2261,22 +2264,18 @@ fn refused_where_sheets_meet(at: Vec3, why: &str) -> KernelError {
     ))
 }
 
-/// [`thicken`] of a body with [`meetings`]: SMLib's thicken of the whole body can leave a wall out
-/// there, or turn one inside out, and say nothing (#37023), so each sheet ([`sheets_of`]) is
-/// thickened on its own and the walls are united. Refused, naming the edge, where a sheet itself
-/// comes back to meet it.
-fn thicken_sheet_by_sheet(body: &Body, meetings: &[Meeting], at: Vec3, thickness: f64, symmetric: bool) -> Result<Body> {
+/// A sheet continues across an edge shared by two faces. Stitch can put several sheets in
+/// one shell at a shared vertex. Thickening them together can turn one wall inside out, so
+/// thicken each sheet on its own and unite the walls where they overlap.
+fn thicken_sheet_by_sheet(body: &Body, sheets: &Pieces, thickness: f64, symmetric: bool) -> Result<Body> {
     let r = body.record();
-    let sheet = sheets_of(r);
-    if let Some(m) = meetings.iter().find(|m| m.others.iter().any(|&o| sheet.get(o) == sheet.get(m.face))) {
-        return Err(refused_where_sheets_meet(m.at, "a sheet that comes back to the place"));
-    }
-    let mut sheets: std::collections::BTreeMap<usize, Vec<(usize, bool)>> = std::collections::BTreeMap::new();
-    for (f, &of) in sheet.iter().enumerate() {
-        sheets.entry(of).or_default().push((f, false));
+    let mut groups = vec![Vec::new(); sheets.count];
+    for (f, piece) in sheets.piece.iter().enumerate() {
+        let group = piece.and_then(|i| groups.get_mut(i)).ok_or_else(|| invalid("thicken: a face has no sheet"))?;
+        group.push((f, false));
     }
     let mut made: Option<Body> = None;
-    for picked in sheets.values() {
+    for picked in &groups {
         let part = taken(body, r, picked)?;
         let wall = thicken(&part, thickness, symmetric)?;
         // The wall's history over `body`, through the sheet taken from it.
@@ -2285,8 +2284,8 @@ fn thicken_sheet_by_sheet(body: &Body, meetings: &[Meeting], at: Vec3, thickness
         made = Some(match made {
             None => wall,
             Some(so_far) => {
-                let joined = crate::boolean(&so_far, &wall, crate::BoolOp::Union)?
-                    .ok_or_else(|| refused_where_sheets_meet(at, "sheets whose walls do not join"))?;
+                let joined =
+                    crate::boolean(&so_far, &wall, crate::BoolOp::Union)?.ok_or_else(|| invalid("thicken: the union of the sheet walls is empty"))?;
                 let history = joined.history().cloned().zip(so_far.history()).zip(wall.history()).and_then(|((mut h, a), b)| {
                     h.substitute(1, b).ok()?;
                     h.substitute(0, a).ok()?;
@@ -8132,6 +8131,41 @@ mod tests {
         let t = thicken(&s, 2.0, true).unwrap();
         let m = measure(&t).unwrap();
         assert!(rel(m.volume, 200.0) < 1e-9 && (m.bbox.min.z + 1.0).abs() < 1e-9, "{:?}", m.bbox);
+    }
+
+    /// Opposite L sections, each 20 high. Their four legs total 105. Each inside mitre
+    /// subtracts a square of side t, each outside mitre adds one, and a centred wall has
+    /// neither correction. Where the heights overlap, the two outside walls share two
+    /// such squares, the centred walls share one and the inside walls share no area.
+    #[test]
+    fn thicken_stitched_folded_sheets_keeps_both_walls() {
+        let folded = |x, y, z| {
+            let plane = Plane { origin: Vec3::new(0.0, 0.0, z), ..Plane::XY };
+            let lines = vec![Seg2::Line { a: Vec2::new(x, 0.0), b: Vec2::ZERO }, Seg2::Line { a: Vec2::ZERO, b: Vec2::new(0.0, y) }];
+            extrude_sheet(&plane, &[lines], 0.0, 20.0).unwrap()
+        };
+        let a = folded(30.0, 25.0, 0.0);
+        for z in [20.0, -20.0, 10.0, 15.0, 25.0] {
+            let b = folded(-28.0, -22.0, z);
+            let sheet = stitch(&[&a, &b], 1e-3).unwrap();
+            let overlap = (20.0 - z.abs()).max(0.0);
+            for t in [1.0, 2.0] {
+                let straight = 20.0 * 105.0 * t;
+                for (d, symmetric, want) in [
+                    (t, false, straight - 40.0 * t * t),
+                    (-t, false, straight + (40.0 - 2.0 * overlap) * t * t),
+                    (t, true, straight - overlap * t * t),
+                ] {
+                    let case = format!("z={z}, thickness={d}, symmetric={symmetric}");
+                    let wall = thicken(&sheet, d, symmetric).unwrap_or_else(|e| panic!("{case}: {e}"));
+                    let got = measure(&wall).unwrap().volume;
+                    assert!(rel(got, want) < 1e-9, "{case}: {got} vs {want}");
+                    assert!(wall.validity().is_empty(), "{case}: {:?}", wall.validity());
+                    let joined = z.abs() <= 20.0 && (symmetric || d < 0.0);
+                    assert_eq!(wall.material_region_count(), if joined { 1 } else { 2 }, "{case}");
+                }
+            }
+        }
     }
 
     /// Three 40 × 20 sheets on the Z axis, 120° apart, stitched and thickened by 1 half each way
