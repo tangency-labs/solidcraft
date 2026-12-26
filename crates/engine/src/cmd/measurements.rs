@@ -96,7 +96,7 @@ impl Scene {
         let own = s.model.state();
         let world = s.world_state()?;
         let placed: Vec<Placed> = s
-            .placed_document()
+            .shown_document()
             .body_frames_with_source(&own)
             .into_iter()
             .map(|(world, body, component, path, frame)| Placed { world, body, component, path, frame })
