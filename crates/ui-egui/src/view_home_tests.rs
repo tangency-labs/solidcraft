@@ -164,7 +164,11 @@ fn view_bar_json_commands_apply_ui_state_without_dialogs_or_undo() {
         assert_eq!(r["ok"], true, "{r}");
         assert_eq!(h.app.viewport.nav, mode);
     }
-    for (index, style) in ["shaded_with_edges", "shaded", "wireframe", "shaded_with_hidden_edges"].into_iter().enumerate() {
+    for (index, style) in
+        ["shaded_with_edges", "shaded", "wireframe", "shaded_with_hidden_edges", "shaded_with_sharp_edges", "shaded_with_faint_tangents"]
+            .into_iter()
+            .enumerate()
+    {
         let r = h.call("engine.execute", json!({"command":"view.visual_style","params":{"style":style}}));
         assert_eq!(r["ok"], true, "{r}");
         assert_eq!(usize::from(h.app.ui.visual_style), index);
@@ -325,6 +329,14 @@ fn navigation_bar_buttons_run_registered_commands() {
     let echo = solidcraft_ui_text::Locale::for_language(&h.app.preferences.language).format("ui.command_done", &[("command", label)]);
     assert!(h.app.session.log.iter().skip(log).any(|line| line == &echo));
     assert_eq!(h.app.ui.visual_style, 1);
+    for (style, index) in [("shaded_with_sharp_edges", 4), ("shaded_with_faint_tangents", 5)] {
+        h.step(&json!({"click":{"handle":"nav:slot:visual_style"}})).unwrap();
+        h.step(&json!({"click":{"handle":format!("nav:style:{style}")}})).unwrap();
+        assert_eq!(h.app.ui.visual_style, index);
+        let mut restored = crate::SolveApp::new(Default::default(), Default::default());
+        restored.load_prefs(&h.app.prefs());
+        assert_eq!(restored.ui.visual_style, index);
+    }
     assert_eq!(h.app.session.undo.len(), undo);
 }
 

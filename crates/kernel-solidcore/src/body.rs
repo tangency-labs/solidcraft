@@ -4556,7 +4556,7 @@ impl Body {
     pub fn flag_mesh_edges(&self, mesh: &mut Mesh) {
         if !self.is_mesh() {
             mesh.seams = crate::topo::seam_flags(self, mesh);
-            (mesh.smooth_edges, mesh.sharp_edges) = crate::smooth_edges::flags(self, mesh);
+            (mesh.smooth_edges, mesh.sharp_edges, mesh.tangent_edges) = crate::smooth_edges::flags(self, mesh);
         }
     }
 

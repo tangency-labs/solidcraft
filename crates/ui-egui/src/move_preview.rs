@@ -546,11 +546,13 @@ fn draw(scene: &mut GpuScene, mesh: &Mesh, look: &Look, m: &Mat, colors: Colors,
     let edge = scene.color(if wireframe { colors.wire_edge } else { colors.edge });
     for (ei, e) in mesh.edges.iter().enumerate() {
         // Wireframe shows the smooth edges too, as it does where the body stands.
-        if !(if wireframe { mesh.edge_visible(ei) } else { mesh.shaded_edge_visible(ei) }) {
+        let Some((ink, width)) =
+            (if wireframe { mesh.edge_visible(ei).then_some((edge, 1.3)) } else { colors.shaded_edges().preview_line(scene, mesh, ei, edge) })
+        else {
             continue;
-        }
+        };
         for w in e.windows(2) {
-            scene.line(apply_point(m, w[0]).to_f32(), apply_point(m, w[1]).to_f32(), edge, 1.3, false);
+            scene.line(apply_point(m, w[0]).to_f32(), apply_point(m, w[1]).to_f32(), ink, width, false);
         }
     }
     if let Some(hidden_edges) = outline {

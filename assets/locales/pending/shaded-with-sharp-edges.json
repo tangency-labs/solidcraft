@@ -1,0 +1,34 @@
+{
+  "ar": {
+    "navbar.style.shaded_with_faint_tangents": "مظلل مع حواف تماس خافتة",
+    "navbar.style.shaded_with_sharp_edges": "مظلل مع الحواف الحادة"
+  },
+  "de": {
+    "navbar.style.shaded_with_faint_tangents": "Schattiert mit dezenten Tangentialkanten",
+    "navbar.style.shaded_with_sharp_edges": "Schattiert mit scharfen Kanten"
+  },
+  "en": {
+    "navbar.style.shaded_with_faint_tangents": "Shaded with faint tangents",
+    "navbar.style.shaded_with_sharp_edges": "Shaded with sharp edges"
+  },
+  "he": {
+    "navbar.style.shaded_with_faint_tangents": "מוצלל עם קצוות משיקים חלשים",
+    "navbar.style.shaded_with_sharp_edges": "מוצלל עם מקצועות חדים"
+  },
+  "ja": {
+    "navbar.style.shaded_with_faint_tangents": "接線エッジを薄く表示したシェーディング",
+    "navbar.style.shaded_with_sharp_edges": "鋭いエッジ付きシェーディング"
+  },
+  "ko": {
+    "navbar.style.shaded_with_faint_tangents": "접선 모서리가 흐린 음영",
+    "navbar.style.shaded_with_sharp_edges": "날카로운 모서리 포함 음영"
+  },
+  "vi": {
+    "navbar.style.shaded_with_faint_tangents": "Tô bóng với cạnh tiếp tuyến mờ",
+    "navbar.style.shaded_with_sharp_edges": "Tô bóng có cạnh sắc"
+  },
+  "zh": {
+    "navbar.style.shaded_with_faint_tangents": "带淡显相切边的着色",
+    "navbar.style.shaded_with_sharp_edges": "带锐边着色"
+  }
+}

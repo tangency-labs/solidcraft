@@ -1666,7 +1666,13 @@ mod tests {
         let before = h.app.session.doc.clone();
         let camera = h.app.cam;
         let tab = h.app.ui.tab.clone();
-        for (style, index) in [("shaded_with_edges", 0), ("shaded", 1), ("shaded_with_hidden_edges", 3)] {
+        for (style, index) in [
+            ("shaded_with_edges", 0),
+            ("shaded", 1),
+            ("shaded_with_hidden_edges", 3),
+            ("shaded_with_sharp_edges", 4),
+            ("shaded_with_faint_tangents", 5),
+        ] {
             h.app.run("view.visual_style", json!({"style":style})).unwrap();
             h.call("ui.key", json!({"key":"E","shift":true}));
             assert_eq!(h.app.ui.visual_style, 2);

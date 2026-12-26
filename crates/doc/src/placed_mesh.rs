@@ -225,6 +225,7 @@ impl PlacedMesh {
             edge_faces: source.edge_faces.clone(),
             seams: source.seams.clone(),
             smooth_edges: source.smooth_edges.clone(),
+            tangent_edges: source.tangent_edges.clone(),
             sharp_edges: source.sharp_edges.clone(),
         }
     }

@@ -718,6 +718,7 @@ mod tests {
             display_only_edges: false,
             seams: vec![],
             smooth_edges: vec![],
+            tangent_edges: vec![],
             sharp_edges: vec![],
             edge_faces: vec![],
         };

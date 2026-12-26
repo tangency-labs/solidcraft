@@ -200,6 +200,7 @@ pub(super) fn validate_display_mesh(mesh: &Mesh) -> Result<(), String> {
         || mesh.edge_faces.len() > MAX_DISPLAY_POINTS
         || mesh.seams.len() > MAX_DISPLAY_POINTS
         || mesh.smooth_edges.len() > MAX_DISPLAY_POINTS
+        || mesh.tangent_edges.len() > MAX_DISPLAY_POINTS
         || mesh.sharp_edges.len() > MAX_DISPLAY_POINTS
     {
         return Err("Form display geometry budget exceeded".into());

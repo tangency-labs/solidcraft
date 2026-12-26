@@ -204,7 +204,14 @@ fn the_selection_mode_slot_shows_each_modes_icon_and_name() {
 fn slot_icons_follow_current_style_and_display_toggle_meanings() {
     crate::navigation_slots::install();
     let slot = find("visual_style").unwrap();
-    for (style, icon) in [(0, "style_shaded_edges"), (1, "style_shaded"), (2, "style_wireframe"), (3, "style_hidden_edges")] {
+    for (style, icon) in [
+        (0, "style_shaded_edges"),
+        (1, "style_shaded"),
+        (2, "style_wireframe"),
+        (3, "style_hidden_edges"),
+        (4, "style_sharp_edges"),
+        (5, "style_faint_tangents"),
+    ] {
         assert_eq!(slot.current_icon(style), icon);
         let resolved = crate::icon_svg::resolve(icon);
         assert!(!resolved.placeholder, "{style}: {icon}");

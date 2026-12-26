@@ -28,16 +28,25 @@ macro_rules! slot {
     };
 }
 
-/// The engine's style ids in index order (`ui.visual_style` 0..3), with the English menu label.
-pub(crate) const VISUAL_STYLES: [(&str, &str); 4] = [
+/// The engine's style ids in index order (`ui.visual_style` 0..5), with the menu label.
+/// The legacy labels and the new message ids both resolve through `tr_label`.
+pub(crate) const VISUAL_STYLES: [(&str, &str); 6] = [
     ("shaded_with_edges", "Shaded with edges"),
     ("shaded", "Shaded"),
     ("wireframe", "Wireframe"),
     ("shaded_with_hidden_edges", "Shaded with hidden edges"),
+    ("shaded_with_sharp_edges", "navbar.style.shaded_with_sharp_edges"),
+    ("shaded_with_faint_tangents", "navbar.style.shaded_with_faint_tangents"),
 ];
 
 /// Each visual style's icon, in [`VISUAL_STYLES`] order.
-const VISUAL_STYLE_ICONS: [&str; 4] = ["style_shaded_edges", "style_shaded", "style_wireframe", "style_hidden_edges"];
+const VISUAL_STYLE_ICONS: [&str; VISUAL_STYLES.len()] =
+    ["style_shaded_edges", "style_shaded", "style_wireframe", "style_hidden_edges", "style_sharp_edges", "style_faint_tangents"];
+
+/// The translated labels and icons of the Visual style dropdown.
+pub(crate) fn visual_style_options() -> [(&'static str, &'static str); VISUAL_STYLES.len()] {
+    std::array::from_fn(|i| (solidcraft_ui_text::tr_label(VISUAL_STYLES[i].1), VISUAL_STYLE_ICONS[i]))
+}
 
 /// The icon of visual style `style`; the first style's for an unknown one.
 pub(crate) fn visual_style_icon(style: u8) -> &'static str {

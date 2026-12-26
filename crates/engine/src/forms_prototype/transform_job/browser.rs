@@ -92,6 +92,7 @@ struct Display {
     // Mesh intentionally omits these presentation fields from its own serde.
     display_only_edges: bool,
     smooth_edges: Vec<bool>,
+    tangent_edges: Vec<bool>,
     sharp_edges: Vec<bool>,
 }
 
@@ -162,6 +163,7 @@ fn bounded_display(display: &Display, logical: &Cage, unowned_face: Option<u32>)
         && display.boundaries.iter().fold(0usize, |n, (_, curve)| n.saturating_add(curve.len())) <= MAX_DISPLAY_STATIONS
         && display.boundaries.iter().all(|(edge, curve)| edge.iter().all(|&id| id < logical.points.len()) && finite(curve))
         && display.smooth_edges.len() <= display.mesh.edges.len()
+        && display.tangent_edges.len() <= display.mesh.edges.len()
         && display.sharp_edges.len() <= display.mesh.edges.len()
 }
 
@@ -256,6 +258,7 @@ impl BrowserTransform {
                 index: surface.index.to_wire(),
                 display_only_edges: surface.mesh.display_only_edges,
                 smooth_edges: surface.mesh.smooth_edges.clone(),
+                tangent_edges: surface.mesh.tangent_edges.clone(),
                 sharp_edges: surface.mesh.sharp_edges.clone(),
             };
             if !bounded_display(&display, &form.logical, form.profile.as_ref().filter(|profile| !profile.partition).map(|_| u32::MAX)) {
@@ -339,9 +342,10 @@ impl FormTransformJob {
                 return Err(error("browser Form transform changed its source ownership or display structure"));
             }
             data.definition.placement.validate()?;
-            let Display { mut mesh, vertices, boundaries, index, display_only_edges, smooth_edges, sharp_edges } = data.surface;
+            let Display { mut mesh, vertices, boundaries, index, display_only_edges, smooth_edges, tangent_edges, sharp_edges } = data.surface;
             mesh.display_only_edges = display_only_edges;
             mesh.smooth_edges = smooth_edges;
+            mesh.tangent_edges = tangent_edges;
             mesh.sharp_edges = sharp_edges;
             let index = MeshIndex::from_wire(index, &mesh).ok_or_else(|| error("invalid browser Form display index"))?;
             let params: schema::forms_prototype::SetVertices = serde_json::from_value(self.params.clone()).map_err(error)?;

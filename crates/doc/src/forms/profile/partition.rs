@@ -78,6 +78,7 @@ pub(super) fn display_mesh(
     let mut guides = Vec::with_capacity(edges.len());
     let mut routes = Vec::with_capacity(edges.len());
     let mut smooth = Vec::with_capacity(edges.len());
+    let mut tangent = Vec::with_capacity(edges.len());
     let mut sharp = Vec::with_capacity(edges.len());
     let mut used = BTreeSet::new();
     for &[a, b] in &edges {
@@ -128,9 +129,11 @@ pub(super) fn display_mesh(
         });
         guides.push(curve);
         smooth.push(mesh.smooth_edges.get(*id).copied().unwrap_or(false));
+        tangent.push(mesh.tangent_edges.get(*id).copied().unwrap_or(false));
         sharp.push(mesh.sharp_edges.get(*id).copied().unwrap_or(false));
     }
     mesh.smooth_edges = smooth;
+    mesh.tangent_edges = tangent;
     mesh.sharp_edges = sharp;
     Ok((mesh, Some(DisplayGuides { samples: guides, exact: super::super::NativeGuides { body: native, edges: routes } })))
 }

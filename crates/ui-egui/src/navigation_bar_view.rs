@@ -344,6 +344,8 @@ pub(crate) fn current_style(app: &SolveApp) -> &str {
         1 => "navbar.style.shaded",
         2 => "navbar.style.wireframe",
         3 => "navbar.style.shaded_with_hidden_edges",
+        4 => "navbar.style.shaded_with_sharp_edges",
+        5 => "navbar.style.shaded_with_faint_tangents",
         _ => "navbar.style.shaded_with_edges",
     })
 }

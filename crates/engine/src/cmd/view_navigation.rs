@@ -125,7 +125,7 @@ CommandSpec::new("view.spin", "Continuous Orbit", crate::checked!("view.spin", s
 CommandSpec::new("view.visual_style", "Visual Style", crate::checked!("view.visual_style", visual_style))
     .icon("style").noundo().doc_only()
     .contract(&VISUAL_STYLE_CONTRACT).output(output_schema_for::<VisualStyleResult>)
-    .params("style: shaded_with_edges|shaded|wireframe|shaded_with_hidden_edges → style, index (0..3 in that order)"),
+    .params("style: shaded_with_edges|shaded|wireframe|shaded_with_hidden_edges|shaded_with_sharp_edges|shaded_with_faint_tangents → style, index (0..5 in that order)"),
 CommandSpec::new("view.wireframe", "Toggle Wireframe", crate::checked!("view.wireframe", wireframe))
     .icon("style_wireframe").noundo().doc_only()
     .contract(&DISPLAY_TOGGLE_CONTRACT).output(output_schema_for::<DisplayToggleResult>)
@@ -464,7 +464,14 @@ fn visual_style(_s: &mut Session, p: &Value) -> Result<Value> {
         Some("shaded") => VisualStyle::Shaded,
         Some("wireframe") => VisualStyle::Wireframe,
         Some("shaded_with_hidden_edges") => VisualStyle::ShadedWithHiddenEdges,
-        _ => return Err(bad(cmd, "style must be shaded_with_edges, shaded, wireframe or shaded_with_hidden_edges")),
+        Some("shaded_with_sharp_edges") => VisualStyle::ShadedWithSharpEdges,
+        Some("shaded_with_faint_tangents") => VisualStyle::ShadedWithFaintTangents,
+        _ => {
+            return Err(bad(
+                cmd,
+                "style must be shaded_with_edges, shaded, wireframe, shaded_with_hidden_edges, shaded_with_sharp_edges or shaded_with_faint_tangents",
+            ));
+        }
     };
     typed_reply(cmd, VisualStyleResult { style, index: style.index(), param_warnings: Vec::new() })
 }
@@ -903,7 +910,11 @@ mod tests {
         for tool in ["orbit", "pan", "zoom", "none"] {
             assert_eq!(s.execute("view.tool", &json!({"tool":tool})).unwrap(), json!({"tool":tool}));
         }
-        for (index, style) in ["shaded_with_edges", "shaded", "wireframe", "shaded_with_hidden_edges"].into_iter().enumerate() {
+        for (index, style) in
+            ["shaded_with_edges", "shaded", "wireframe", "shaded_with_hidden_edges", "shaded_with_sharp_edges", "shaded_with_faint_tangents"]
+                .into_iter()
+                .enumerate()
+        {
             assert_eq!(s.execute("view.visual_style", &json!({"style":style})).unwrap(), json!({"style":style,"index":index}));
         }
         for (id, key) in [("view.tool", "tool"), ("view.visual_style", "style")] {

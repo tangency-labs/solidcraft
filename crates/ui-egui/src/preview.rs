@@ -38,6 +38,7 @@ use solidcraft_engine::kernel::history::Change;
 
 use crate::SolveApp;
 use crate::gpu::{GpuScene, SceneSlot};
+use crate::viewport::ShadedEdges;
 use solidcraft_theme::Tokens;
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -82,8 +83,9 @@ pub struct Colors {
     /// (Ghost Frame Members: this Frame Member's own new members, #15705).
     pub glass_new: bool,
     /// The view's display style (`app.ui.visual_style`: 0 shaded with edges, 1 shaded, 2
-    /// wireframe, 3 shaded with hidden edges). In wireframe, what a Move moves is drawn by its
-    /// edges alone (`move_preview`), with no faces (where it has edges) and no ghost, so what is
+    /// wireframe, 3 shaded with hidden edges, 4 shaded with sharp edges, 5 shaded with faint tangents).
+    /// In wireframe, a Move draws the moving body by its edges alone (`move_preview`),
+    /// with no faces (where it has edges) and no ghost, so what is
     /// behind it stays in sight to align with. A part a joint poses is drawn in the style
     /// whatever it is ([`build_motion`]), as the view draws it before and after (#32861).
     pub style: u8,
@@ -128,6 +130,11 @@ impl Colors {
     /// The view style is wireframe: bodies are drawn by their edges alone.
     pub fn wireframe(&self) -> bool {
         self.style == 2
+    }
+
+    /// A preview keeps its outlines, but omits tangent joins when the view shows only sharp edges.
+    pub(crate) fn shaded_edges(&self) -> ShadedEdges {
+        ShadedEdges::from_style(self.style)
     }
 
     fn for_tool(t: &Tokens, tab: &str, active: bool) -> Colors {
@@ -2216,7 +2223,7 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
     let was = by_name(before);
     for a in after.bodies.iter().filter(|a| !was.contains_key(a.name.as_str())) {
         let m = a.mesh();
-        ghost_mesh(&mut sc, &m, fill, edge, |corners| !kept.iter().any(|k| on_surface(k, corners)));
+        ghost_mesh(&mut sc, &m, fill, edge, c.shaded_edges(), |corners| !kept.iter().any(|k| on_surface(k, corners)));
     }
     Built {
         interaction: None,
@@ -2256,7 +2263,14 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
 /// Draws `m` as a see-through ghost in `fill`, its triangles `keep` passes, with its edges in
 /// `edge`: depth-tested, as a body's own edges, since the renderer draws no on-top line of a
 /// preview.
-fn ghost_mesh(sc: &mut GpuScene, m: &Mesh, fill: crate::gpu::PaletteIndex, edge: crate::gpu::PaletteIndex, keep: impl Fn([Vec3; 3]) -> bool) {
+fn ghost_mesh(
+    sc: &mut GpuScene,
+    m: &Mesh,
+    fill: crate::gpu::PaletteIndex,
+    edge: crate::gpu::PaletteIndex,
+    edges: ShadedEdges,
+    keep: impl Fn([Vec3; 3]) -> bool,
+) {
     for t in &m.triangles {
         let Some(corners) = m.tri(t) else { continue };
         if !keep(corners) {
@@ -2270,9 +2284,9 @@ fn ghost_mesh(sc: &mut GpuScene, m: &Mesh, fill: crate::gpu::PaletteIndex, edge:
         }
     }
     for (ei, e) in m.edges.iter().enumerate() {
-        if m.shaded_edge_visible(ei) {
+        if let Some((ink, width)) = edges.preview_line(sc, m, ei, edge) {
             for w in e.windows(2) {
-                sc.line(w[0].to_f32(), w[1].to_f32(), edge, 1.3, false);
+                sc.line(w[0].to_f32(), w[1].to_f32(), ink, width, false);
             }
         }
     }
@@ -2315,9 +2329,9 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
             }
         }
         for (ei, e) in m.edges.iter().enumerate() {
-            if m.shaded_edge_visible(ei) {
+            if let Some((ink, width)) = c.shaded_edges().preview_line(&mut sc, &m, ei, edge) {
                 for w in e.windows(2) {
-                    sc.line(w[0].to_f32(), w[1].to_f32(), edge, 1.3, op != "join");
+                    sc.line(w[0].to_f32(), w[1].to_f32(), ink, width, op != "join");
                 }
             }
         }
@@ -2500,7 +2514,7 @@ fn ghost_kept(b: &mut Built, before: &ModelState, after: &ModelState, name: &str
     let m = kept.mesh();
     let fill = b.scene.color([c.body[0], c.body[1], c.body[2], c.removed[3]]);
     let edge = b.scene.color(c.edge);
-    ghost_mesh(&mut b.scene, &m, fill, edge, |_| true);
+    ghost_mesh(&mut b.scene, &m, fill, edge, c.shaded_edges(), |_| true);
     // Hovered, the ghost is outlined by its own shape.
     b.outlines.push((name.to_string(), m.clone()));
     b.replaced.push(name.to_string());
@@ -2743,11 +2757,16 @@ fn build_scene(
         }
         let line = if style.faces { edge } else { wire_edge };
         for (ei, e) in am.edges.iter().enumerate() {
-            if !style.edges || !(if style.faces { am.shaded_edge_visible(ei) } else { am.edge_visible(ei) }) {
+            if !style.edges {
                 continue;
             }
+            let Some((ink, width)) =
+                (if style.faces { c.shaded_edges().preview_line(&mut sc, &am, ei, line) } else { am.edge_visible(ei).then_some((line, 1.3)) })
+            else {
+                continue;
+            };
             for w in e.windows(2) {
-                sc.line(w[0].to_f32(), w[1].to_f32(), line, 1.3, false);
+                sc.line(w[0].to_f32(), w[1].to_f32(), ink, width, false);
                 if style.hidden_edges {
                     sc.hidden_line(w[0].to_f32(), w[1].to_f32(), hidden_edge, 1.0);
                 }
@@ -2828,9 +2847,9 @@ fn build_scene(
                 // edges (the renderer draws no on-top line of a preview).
                 let edge = sc.color([colour[0], colour[1], colour[2], 255]);
                 for (ei, e) in m.edges.iter().enumerate() {
-                    if m.shaded_edge_visible(ei) {
+                    if let Some((ink, width)) = c.shaded_edges().preview_line(&mut sc, &m, ei, edge) {
                         for w in e.windows(2) {
-                            sc.line(w[0].to_f32(), w[1].to_f32(), edge, 1.3, false);
+                            sc.line(w[0].to_f32(), w[1].to_f32(), ink, width, false);
                         }
                     }
                 }
@@ -4785,13 +4804,18 @@ mod tests {
             )
         };
         // (faces, edges, wireframe edges, hidden edges) for each style.
-        for (style, expected) in
-            [(0, (true, true, false, false)), (1, (true, false, false, false)), (2, (false, false, true, false)), (3, (true, true, false, true))]
-        {
+        for (style, expected) in [
+            (0, (true, true, false, false)),
+            (1, (true, false, false, false)),
+            (2, (false, false, true, false)),
+            (3, (true, true, false, true)),
+            (4, (true, true, false, false)),
+            (5, (true, true, false, false)),
+        ] {
             let posed = build_motion(&before, &after, Colors { style, ..c });
             assert_eq!(drawn(&posed), expected, "style {style}");
         }
-        for style in 0..4 {
+        for style in 0..=5 {
             assert_eq!(drawn(&build(&before, &after, Colors { style, ..c })), (true, true, false, false), "a feature's preview in style {style}");
         }
     }
@@ -4890,6 +4914,21 @@ mod tests {
         assert!(b.scene.ghost.is_empty() && b.scene.xray.is_empty());
         assert_eq!(s.revision, rev);
         assert_eq!(s.undo.len(), undo);
+    }
+
+    #[test]
+    fn sharp_edges_hide_the_tangent_joins_in_a_fillet_preview() {
+        let s = plate();
+        let cmds = [("solid.fillet".to_string(), json!({"edges": [[0, 0, 10]], "radius": 3}))];
+        let p = s.preview(&cmds).unwrap();
+        let ordinary = build(&p.before, &p.after, colors()).scene;
+        let sharp = build(&p.before, &p.after, Colors { style: 4, ..colors() }).scene;
+        assert_eq!(sharp.tris, ordinary.tris, "the round is shaded as before");
+        assert!(!sharp.lines.is_empty(), "the plate's corners and the ends of the round remain");
+        assert!(sharp.lines.len() < ordinary.lines.len(), "the two tangent sides of the round disappear");
+        let faint = build(&p.before, &p.after, Colors { style: 5, ..colors() }).scene;
+        assert_eq!(faint.lines.len(), ordinary.lines.len());
+        assert_ne!(faint.lines, ordinary.lines, "the preview draws the tangent sides with the faint line");
     }
 
     /// Scale's preview hides the old body and draws no ghost of it, so a body scaled down is not

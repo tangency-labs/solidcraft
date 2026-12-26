@@ -89,7 +89,7 @@ pub enum Target {
         path: String,
         sketches: Vec<(u64, String)>,
     },
-    /// View › Visual style: the four styles, the current one marked (#8868).
+    /// View › Visual style: the styles, the current one marked (#8868).
     VisualStyle,
     /// Drag scope started from command search: what a drag on a part moves, the current choice
     /// marked (the Navigation Bar's Drag menu has the same rows).
@@ -5226,7 +5226,7 @@ mod tests {
     }
 
     #[test]
-    fn visual_style_toolbar_start_offers_the_four_styles_not_an_error() {
+    fn visual_style_toolbar_start_offers_the_styles_not_an_error() {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         let error = |h: &crate::scenario::Harness| h.app.status.as_ref().is_some_and(|(_, _, error)| *error);
@@ -5237,7 +5237,10 @@ mod tests {
         assert!(h.app.viewport.context_menu.is_some());
         let menu = describe(&h.app);
         let labels: Vec<_> = menu["items"].as_array().unwrap().iter().map(|i| i["label"].as_str().unwrap().to_owned()).collect();
-        assert_eq!(labels, ["Shaded with edges", "Shaded", "Wireframe", "Shaded with hidden edges"]);
+        assert_eq!(
+            labels,
+            ["Shaded with edges", "Shaded", "Wireframe", "Shaded with hidden edges", "Shaded with sharp edges", "Shaded with faint tangents"]
+        );
         let rows = items(&h.app, &Target::VisualStyle);
         assert_eq!(rows.iter().filter(|i| i.checked == Some(true)).map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Shaded with edges"]);
         h.call("ui.menuPick", json!({"item":"Wireframe"}));

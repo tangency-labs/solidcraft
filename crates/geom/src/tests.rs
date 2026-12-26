@@ -18,6 +18,7 @@ fn cube_mesh(s: f64) -> Mesh {
         display_only_edges: false,
         seams: vec![],
         smooth_edges: vec![],
+        tangent_edges: vec![],
         sharp_edges: vec![],
         edge_faces: vec![],
     }
@@ -94,6 +95,7 @@ fn display_edge_masks_keep_identity_and_break_only_certified_sharp_patches() {
     let stored = serde_json::to_value(&mesh).unwrap();
     assert_eq!(mesh.surface_patch(0), vec![0, 1, 2]);
     mesh.smooth_edges = vec![true, false];
+    mesh.tangent_edges = vec![false, true];
     assert_eq!(mesh.surface_patch(0), vec![0, 1, 2]);
     assert!(!mesh.shaded_edge_visible(0));
     mesh.smooth_edges[0] = false;
@@ -111,6 +113,7 @@ fn display_edge_masks_keep_identity_and_break_only_certified_sharp_patches() {
     assert_eq!(serde_json::to_value(&mesh).unwrap(), stored);
     let reopened: Mesh = serde_json::from_value(stored).unwrap();
     assert!(reopened.smooth_edges.is_empty() && reopened.sharp_edges.is_empty());
+    assert!(reopened.tangent_edges.is_empty());
     assert!(Mesh::default().shaded_edge_visible(0));
 }
 

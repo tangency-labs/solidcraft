@@ -218,10 +218,8 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             let label_width = (t.form_label_width + t.space_24).max(ui_kit::ContentWidth::label(ui, shadow_style) + t.space_4);
             ui_kit::settings_form(ui, label_width, |ui| {
                 ui_kit::row(ui, app.tr_label("Visual style"), |ui| {
-                    let options = crate::navigation_slots::VISUAL_STYLES.map(|(_, label)| solidcraft_ui_text::tr_label(label));
-                    let choices: Vec<_> =
-                        options.into_iter().zip(["style_shaded_edges", "style_shaded", "style_wireframe", "style_hidden_edges"]).collect();
-                    let mut selected = usize::from(app.ui.visual_style.min(3));
+                    let choices = crate::navigation_slots::visual_style_options();
+                    let mut selected = usize::from(app.ui.visual_style).min(choices.len() - 1);
                     let before = selected;
                     let response = ui
                         .allocate_ui_with_layout(

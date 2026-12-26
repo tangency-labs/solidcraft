@@ -810,7 +810,7 @@ fn the_mode_commands_publish_contracts_and_schemas() {
         assert!(tools.contains(&format!("\"{name}\"")), "tool {name}: {tools}");
     }
     let styles = serde_json::to_string(&described("view.visual_style")["input"]).unwrap();
-    for name in ["shaded_with_edges", "shaded", "wireframe", "shaded_with_hidden_edges"] {
+    for name in ["shaded_with_edges", "shaded", "wireframe", "shaded_with_hidden_edges", "shaded_with_sharp_edges", "shaded_with_faint_tangents"] {
         assert!(styles.contains(&format!("\"{name}\"")), "style {name}: {styles}");
     }
 }
@@ -830,7 +830,14 @@ fn mode_replies_are_todays_json() {
         assert!(conforms(tool, tool, &reply), "{reply} doesn't match {tool}");
         assert!(reply.get("param_warnings").is_none(), "{p}: {reply}");
     }
-    for (name, index) in [("shaded_with_edges", 0), ("shaded", 1), ("wireframe", 2), ("shaded_with_hidden_edges", 3)] {
+    for (name, index) in [
+        ("shaded_with_edges", 0),
+        ("shaded", 1),
+        ("wireframe", 2),
+        ("shaded_with_hidden_edges", 3),
+        ("shaded_with_sharp_edges", 4),
+        ("shaded_with_faint_tangents", 5),
+    ] {
         let p = json!({"style": name});
         let reply = s.execute("view.visual_style", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
         assert_eq!(reply, json!({"style": name, "index": index}), "{p}");

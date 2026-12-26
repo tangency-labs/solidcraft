@@ -1506,6 +1506,7 @@ fn base_scene_key_with_names(
 ) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     app.ui.visual_style.hash(&mut h);
+    ShadedEdges::of(app).hash(&mut h);
     app.preferences.weld_section_lines.hash(&mut h);
     app.preferences.vertex_markers.hash(&mut h);
     // The cached ground AO receiver and the ellipse share the selected ground plane.
@@ -2452,11 +2453,77 @@ pub(crate) fn ao_settled(app: &SolveApp, ctx: &egui::Context) -> bool {
         && (fine_already || ctx.input(|i| i.time) - app.viewport.ss_view.1 >= SS_SETTLE)
 }
 
-/// Whether the visual style draws placements' edges from their shared edges, whose level
-/// [`edge_px`] picks: the shaded styles with edges. Shaded draws no edges, and wireframe draws
-/// no instances ([`Instances::new`]), so its edges are the bodies' own lines.
+/// Whether [`edge_px`] controls the detail of shared edges. Faint tangents need two
+/// line colours, so each placement draws its own edges ([`Instances::new`]).
 fn draws_instanced_edges(app: &SolveApp) -> bool {
-    matches!(app.ui.visual_style, 0 | 3)
+    matches!(app.ui.visual_style, 0 | 3 | 4)
+}
+
+/// The face shader draws silhouettes even when each placement draws its own faint tangents.
+fn draws_silhouettes(app: &SolveApp) -> bool {
+    matches!(app.ui.visual_style, 0 | 3 | 4 | 5)
+}
+
+/// Which lines a shaded body draws. The choice follows the edge buffers through
+/// background preparation, caching and highlighting. Picking always sees the full mesh.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum ShadedEdges {
+    #[default]
+    Standard,
+    Sharp,
+    Faint,
+}
+
+impl ShadedEdges {
+    const FAINT_WIDTH: f32 = 1.0;
+
+    fn faint_color([r, g, b, a]: [u8; 4]) -> [u8; 4] {
+        [r, g, b, (f32::from(a) * 0.35).round() as u8]
+    }
+
+    pub(crate) fn from_style(style: u8) -> Self {
+        use solidcraft_engine::schema::view_navigation::VisualStyle;
+        if style == VisualStyle::ShadedWithSharpEdges.index() {
+            Self::Sharp
+        } else if style == VisualStyle::ShadedWithFaintTangents.index() {
+            Self::Faint
+        } else {
+            Self::Standard
+        }
+    }
+
+    pub(crate) fn of(app: &SolveApp) -> Self {
+        Self::from_style(app.ui.visual_style)
+    }
+
+    pub(crate) fn visible(self, mesh: &solidcraft_engine::geom::Mesh, index: usize) -> bool {
+        match self {
+            Self::Standard | Self::Faint => mesh.shaded_edge_visible(index),
+            Self::Sharp => mesh.sharp_edge_visible(index),
+        }
+    }
+
+    fn faint(self, mesh: &solidcraft_engine::geom::Mesh, index: usize) -> bool {
+        self == Self::Faint && mesh.tangent_edges.get(index) == Some(&true)
+    }
+
+    pub(crate) fn preview_line(
+        self,
+        scene: &mut GpuScene,
+        mesh: &solidcraft_engine::geom::Mesh,
+        index: usize,
+        edge: crate::gpu::PaletteIndex,
+    ) -> Option<(crate::gpu::PaletteIndex, f32)> {
+        if !self.visible(mesh, index) {
+            return None;
+        }
+        if self.faint(mesh, index)
+            && let Some(color) = scene.palette.get(edge)
+        {
+            return Some((scene.color(Self::faint_color(color)), Self::FAINT_WIDTH));
+        }
+        Some((edge, 1.3))
+    }
 }
 
 /// Whether the view (its view-projection and pixels) has held still for [`SS_SETTLE`]. Until it
@@ -3274,7 +3341,10 @@ pub(crate) fn warm_shared_tris(mesh: &std::sync::Arc<solidcraft_engine::geom::Me
 /// large assembly). Each part is made once while the design is open, the triangles and edges
 /// shared with the scenes once one takes them.
 #[derive(Clone, Default)]
-pub(crate) struct WarmedParts(std::sync::Arc<std::sync::Mutex<std::collections::HashMap<usize, WarmSlot>>>);
+pub(crate) struct WarmedParts {
+    slots: Arc<std::sync::Mutex<std::collections::HashMap<usize, WarmSlot>>>,
+    style: ShadedEdges,
+}
 
 /// One part's slot in [`WarmedParts`]: its mesh, and what is made of it (`None`: taken by a
 /// scene). The first placement to reach the part makes it; the others wait for that one.
@@ -3291,10 +3361,14 @@ pub(crate) type WarmedPart =
     (std::sync::Arc<solidcraft_engine::geom::Mesh>, std::sync::Arc<crate::gpu::SharedTris>, Option<std::sync::Arc<crate::gpu::SharedEdges>>);
 
 impl WarmedParts {
+    pub(crate) fn new(style: ShadedEdges) -> Self {
+        Self { style, ..Self::default() }
+    }
+
     /// The parts made and not taken yet.
     #[cfg(test)]
     pub(crate) fn ready(&self) -> Vec<WarmedPart> {
-        let Ok(p) = self.0.lock() else { return Vec::new() };
+        let Ok(p) = self.slots.lock() else { return Vec::new() };
         p.values().filter_map(|s| s.made.as_ref()?.get().map(|(t, e)| (s.mesh.clone(), t.clone(), e.clone()))).collect()
     }
 }
@@ -3311,7 +3385,7 @@ pub(crate) fn warm_part(
 ) {
     let key = std::sync::Arc::as_ptr(mesh) as usize;
     let once = {
-        let Ok(mut p) = parts.0.lock() else { return };
+        let Ok(mut p) = parts.slots.lock() else { return };
         match p.get(&key).filter(|s| std::sync::Arc::ptr_eq(&s.mesh, mesh)) {
             Some(slot) => match &slot.made {
                 Some(once) => once.clone(),
@@ -3324,14 +3398,14 @@ pub(crate) fn warm_part(
             }
         }
     };
-    once.get_or_init(|| (build_shared_tris(mesh, body), edges.then(|| make_shared_edges(mesh))));
+    once.get_or_init(|| (build_shared_tris(mesh, body), edges.then(|| make_shared_edges(mesh, parts.style))));
 }
 
 /// `mesh`'s part made ahead, if the design being opened has it made, taken: the scenes keep it
 /// from then on, so the parts made ahead hold nothing once all are shown (the slot stays, so the
 /// part is not made again).
 fn taken_part(parts: Option<&WarmedParts>, mesh: &std::sync::Arc<solidcraft_engine::geom::Mesh>) -> Option<WarmedPart> {
-    let mut p = parts?.0.lock().ok()?;
+    let mut p = parts?.slots.lock().ok()?;
     let slot = p.get_mut(&(std::sync::Arc::as_ptr(mesh) as usize)).filter(|s| std::sync::Arc::ptr_eq(&s.mesh, mesh))?;
     let (tris, edges) = slot.made.as_ref()?.get()?.clone();
     slot.made = None;
@@ -3522,6 +3596,7 @@ struct BodyDraw {
     simplified: SimplifiedEdges,
     /// Its edges are drawn from its instanced mesh's shared edges ([`shared_edges`]), not here.
     edges_shared: bool,
+    shaded_edges: ShadedEdges,
     /// Drawn as its edges alone, whatever the style: what an Isolate hid, shown as wireframe.
     wire: bool,
     /// Drawn without its edge lines in every style (`body.edge_lines`): an overlay body such as
@@ -3570,6 +3645,7 @@ impl BodyDraw {
         self.thin.hash(&mut h);
         self.triangle_edge.map(|s| s.0).hash(&mut h);
         self.shaded_bead.hash(&mut h);
+        self.shaded_edges.hash(&mut h);
         // The block holds the slot its box is tested under: another slot is another block.
         self.motion.hash(&mut h);
         self.values.as_ref().map(|v| std::sync::Arc::as_ptr(v) as usize).hash(&mut h);
@@ -3623,11 +3699,14 @@ impl BodyDraw {
         let bead_lines =
             (shaded && edges && self.shaded_bead && !self.edges_shared).then(|| solidcraft_engine::doc::weld_contact::shaded_bead_edges(m));
         for (ei, e) in m.edges.iter().enumerate().filter(|_| edges && !self.edges_shared) {
-            if !m.edge_visible(ei) || (shaded && !m.shaded_edge_visible(ei)) || bead_lines.as_ref().is_some_and(|visible| !visible[ei]) {
+            if !m.edge_visible(ei) || (shaded && !self.shaded_edges.visible(m, ei)) || bead_lines.as_ref().is_some_and(|visible| !visible[ei]) {
                 continue;
             }
+            // Hidden lines and faint tangent lines are mutually exclusive. Both
+            // use the body's second line colour, but only hidden lines bypass depth.
+            let (ink, width) = if shaded && self.shaded_edges.faint(m, ei) { (self.hidden_edge, ShadedEdges::FAINT_WIDTH) } else { (self.edge, 1.3) };
             let mut emit = |a: [f32; 3], b: [f32; 3]| {
-                out.line(a, b, self.edge, 1.3);
+                out.line(a, b, ink, width);
                 if hidden_edges {
                     out.hidden_line(a, b, self.hidden_edge, 1.0);
                 }
@@ -3879,6 +3958,7 @@ struct Instances {
     /// Where the instances' edges are drawn from each mesh's shared edges (`None`: from the
     /// blocks, as the bodies' own lines).
     edges: Option<SharedEdgesCache>,
+    shaded_edges: ShadedEdges,
     /// The parts the design being opened made ahead ([`WarmedParts`]).
     warmed: Option<WarmedParts>,
 }
@@ -3912,7 +3992,11 @@ impl Instances {
         }
         let parts = app.viewport.look_parts.lock().map(|p| p.clone()).unwrap_or_default();
         // The renderer draws the instances' edges from each mesh's shared edges, where it can.
-        let edges = (edges && app.viewport.gpu.is_some_and(|g| g.edges)).then(|| app.viewport.instanced_edges.clone());
+        // Shared lines have a single width and ink. A two-ink view keeps shared
+        // triangles and draws lines from each placement's block.
+        let shaded_edges = ShadedEdges::of(app);
+        let edges =
+            (edges && shaded_edges != ShadedEdges::Faint && app.viewport.gpu.is_some_and(|g| g.edges)).then(|| app.viewport.instanced_edges.clone());
         Instances {
             candidates,
             meshes: Vec::new(),
@@ -3924,6 +4008,7 @@ impl Instances {
             parts_used: std::collections::HashSet::new(),
             waiting: Vec::new(),
             edges,
+            shaded_edges,
             warmed: crate::open_meshing::warmed_parts(app),
         }
     }
@@ -4041,12 +4126,12 @@ impl Instances {
                 }
                 // A look part's edges are its body's, drawn with the body's other lines.
                 // Edges made ahead join the cache, taken or not by this look.
-                if let (Some(cache), Some((_, _, Some(e)))) = (&self.edges, warmed)
+                if let (Some(cache), Some(parts), Some((_, _, Some(e)))) = (&self.edges, &self.warmed, warmed)
                     && let Ok(mut c) = cache.lock()
                 {
-                    c.insert(key, (mesh.clone(), e));
+                    c.insert((key, parts.style), (mesh.clone(), e));
                 }
-                let edges = if shared_edges_too { self.edges.as_ref().map(|cache| shared_edges(cache, &mesh)) } else { None };
+                let edges = if shared_edges_too { self.edges.as_ref().map(|cache| shared_edges(cache, &mesh, self.shaded_edges)) } else { None };
                 self.meshes
                     .push((mesh.clone(), crate::gpu::InstancedMesh { key: key as u64, tris, instances: Vec::new(), look, levels, closed, edges }));
                 self.by_mesh.insert((key, look), self.meshes.len() - 1);
@@ -4094,7 +4179,7 @@ impl Instances {
             self.lods.retain(&used);
             // The edges of parts no longer shown go too.
             if let Ok(mut c) = app.viewport.instanced_edges.lock() {
-                c.retain(|key, _| used.contains(key));
+                c.retain(|(key, _), _| used.contains(key));
             }
         }
         if let Ok(mut k) = app.viewport.instanced_tris.lock() {
@@ -4115,23 +4200,23 @@ impl Instances {
     }
 }
 
-/// Each instanced mesh's shared edges by its address, the mesh held ([`shared_edges`]).
+/// Each instanced mesh's shared edges by address and style, the mesh held ([`shared_edges`]).
 type SharedEdgesCache = std::sync::Arc<
-    std::sync::Mutex<std::collections::HashMap<usize, (std::sync::Arc<solidcraft_engine::geom::Mesh>, std::sync::Arc<crate::gpu::SharedEdges>)>>,
+    std::sync::Mutex<std::collections::HashMap<(usize, ShadedEdges), (Arc<solidcraft_engine::geom::Mesh>, Arc<crate::gpu::SharedEdges>)>>,
 >;
 
 /// `mesh`'s model edges as the shaded view draws them, for the renderer to draw at each of its
 /// placements, and coarser copies for placements small on screen, simplified as a block's edges
-/// are ([`crate::edge_detail`]). Made once per mesh.
-fn shared_edges(cache: &SharedEdgesCache, mesh: &std::sync::Arc<solidcraft_engine::geom::Mesh>) -> std::sync::Arc<crate::gpu::SharedEdges> {
-    let key = std::sync::Arc::as_ptr(mesh) as usize;
+/// are ([`crate::edge_detail`]). Made once per mesh and edge style.
+fn shared_edges(cache: &SharedEdgesCache, mesh: &Arc<solidcraft_engine::geom::Mesh>, style: ShadedEdges) -> Arc<crate::gpu::SharedEdges> {
+    let key = (Arc::as_ptr(mesh) as usize, style);
     if let Ok(c) = cache.lock()
         && let Some((m, e)) = c.get(&key)
         && std::sync::Arc::ptr_eq(m, mesh)
     {
         return e.clone();
     }
-    let edges = make_shared_edges(mesh);
+    let edges = make_shared_edges(mesh, style);
     if let Ok(mut c) = cache.lock() {
         c.insert(key, (mesh.clone(), edges.clone()));
     }
@@ -4159,8 +4244,8 @@ fn edge_extent(points: &[Vec3]) -> f64 {
 }
 
 /// `mesh`'s shared edges, made ([`shared_edges`]).
-fn make_shared_edges(mesh: &solidcraft_engine::geom::Mesh) -> std::sync::Arc<crate::gpu::SharedEdges> {
-    let shown = |i: usize| mesh.edge_visible(i) && mesh.shaded_edge_visible(i);
+fn make_shared_edges(mesh: &solidcraft_engine::geom::Mesh, style: ShadedEdges) -> Arc<crate::gpu::SharedEdges> {
+    let shown = |i| style.visible(mesh, i);
     let bounds = mesh.bounds();
     let size = (bounds.max - bounds.min).len();
     let mut levels = Vec::new();
@@ -4701,7 +4786,9 @@ fn thin_edges(
     app: &SolveApp,
     world: &std::sync::Arc<solidcraft_engine::doc::ModelState>,
 ) -> (u64, std::sync::Arc<std::collections::BTreeSet<String>>) {
-    let Some(rect) = app.viewport.rect.filter(|rect| rect.is_positive() && app.ui.visual_style == 0 && !crate::render_workspace::active(app)) else {
+    let Some(rect) =
+        app.viewport.rect.filter(|rect| rect.is_positive() && matches!(app.ui.visual_style, 0 | 4 | 5) && !crate::render_workspace::active(app))
+    else {
         return (0, Default::default());
     };
     // The clipping depths affect z only. The mask needs the same x, y and w as the picture.
@@ -4822,7 +4909,10 @@ fn body_scene(
     let hidden_edges = app.ui.visual_style == 3;
     // Vertex markers are an option (#7834), off by default.
     let markers = app.preferences.vertex_markers;
-    let hidden_col = c4(wire_ink().gamma_multiply(0.35));
+    let hidden_col = match ShadedEdges::of(app) {
+        ShadedEdges::Faint => ShadedEdges::faint_color(edge_col),
+        _ => c4(wire_ink().gamma_multiply(0.35)),
+    };
     // A mesh body's triangle lines: its edges' colour, half seen through.
     let triangle_col = c4((if shaded { tk.body_edge } else { wire_ink() }).gamma_multiply(0.4));
     // Every shown body, and the ones this scene takes. The arena and the appearance cache
@@ -5165,6 +5255,7 @@ fn body_scene(
                 no_edges,
                 thin,
                 shaded_bead,
+                shaded_edges: instances.shaded_edges,
                 running_on: running_on.clone(),
                 values: None,
                 triangle_edge,
@@ -5191,6 +5282,7 @@ fn body_scene(
                 no_edges,
                 thin,
                 shaded_bead,
+                shaded_edges: instances.shaded_edges,
                 running_on,
                 values: thickness.map(|m| m.values.clone()),
                 triangle_edge,
@@ -11533,7 +11625,7 @@ impl EdgeHighlights {
                     look: crate::gpu::InstanceLook::Opaque,
                     levels: Vec::new(),
                     closed: true,
-                    edges: Some(shared_edges(&app.viewport.instanced_edges, &mesh)),
+                    edges: Some(shared_edges(&app.viewport.instanced_edges, &mesh, ShadedEdges::of(app))),
                 });
                 self.by_mesh.insert(key, self.meshes.len() - 1);
                 self.meshes.len() - 1
@@ -12787,8 +12879,9 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 feedback.lit_edges.push(lit);
             }
             let shaded = app.ui.visual_style != 2;
+            let style = ShadedEdges::of(app);
             for (ei, e) in m.edges.iter().enumerate() {
-                if m.edge_pickable(ei) && shaded && !m.shaded_edge_visible(ei) {
+                if m.edge_pickable(ei) && shaded && !style.visible(&m, ei) {
                     whole_body_edge_lines(&mut feedback, e, hover_edge, 1.5);
                 }
             }
@@ -13843,7 +13936,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             analysis: analysis_uniform(app),
             analysis_colors: crate::gpu::analysis_colors(&t.analysis),
             access: crate::access::map(app),
-            outline: matches!(app.ui.visual_style, 0 | 3),
+            outline: draws_silhouettes(app),
             ao_radius,
             eye: {
                 let e = proj.cam.eye().to_f32();
@@ -21405,6 +21498,9 @@ mod tests {
         assert!(frame(&mut app, 21.2, Some(330.0), 7).0);
         app.viewport.ao_pace.off_for = Some(app.session.uid);
         assert!(!frame(&mut app, 21.3, Some(340.0), 7).0, "slow in an orbit is slow here too");
+        app.ui.visual_style = solidcraft_engine::schema::view_navigation::VisualStyle::ShadedWithFaintTangents.index();
+        assert!(!frame(&mut app, 21.4, Some(350.0), 7).0);
+        assert!(draws_silhouettes(&app), "faint tangents keep outlines while ambient occlusion is suspended");
         app.preferences.ambient_occlusion = false;
         assert!(!frame(&mut app, 30.0, None, 7).0);
     }
@@ -22939,6 +23035,7 @@ mod tests {
             no_edges: false,
             thin: false,
             shaded_bead: false,
+            shaded_edges: ShadedEdges::Standard,
             running_on: Default::default(),
             values: None,
             triangle_edge: None,
@@ -23032,6 +23129,7 @@ mod tests {
             thin: false,
             no_edges: false,
             shaded_bead: false,
+            shaded_edges: ShadedEdges::Standard,
             running_on: Default::default(),
             values: None,
             triangle_edge: None,
@@ -23286,7 +23384,7 @@ mod tests {
         for show_triangles in [false, true] {
             // `body.triangle_edges` on both placements: their triangles drawn faintly, never hidden.
             app.session.doc_mut().triangle_edge_bodies = if show_triangles { names.iter().cloned().collect() } else { Default::default() };
-            for style in 0..4 {
+            for style in 0..=5 {
                 app.ui.visual_style = style;
                 let scene = build_scene(&app).merged();
                 let lines = if style == 1 { 0 } else { segments * crate::gpu::LINE_SIZE };
@@ -23962,7 +24060,7 @@ mod tests {
         let shown = (0..mesh.edges.len()).find(|&i| mesh.edge_visible(i) && mesh.shaded_edge_visible(i)).unwrap();
         let from = mesh.edges[shown][0];
         mesh.edges[shown] = (0..=20).map(|i| from + Vec3::new(size * f64::from(i) / 20.0, 0.0, if i % 2 == 0 { 0.0 } else { wander })).collect();
-        let edges = make_shared_edges(&mesh);
+        let edges = make_shared_edges(&mesh, ShadedEdges::Standard);
         let finest = edges.levels.iter().map(|l| l.1).filter(|t| *t > 0.0).fold(f32::INFINITY, f32::min);
         // A quarter pixel of a part filling a view 4096 pixels across.
         assert!(f64::from(finest) <= size / 4.0 / 4096.0 * 1.001, "finest level {finest} for a part {size} across");
@@ -23993,7 +24091,7 @@ mod tests {
         assert_eq!(at(tiny / 4.0), edges.len(), "finer than the loop: every edge");
         assert_eq!(at(tiny * 1.5), edges.len() - 1, "coarser than the loop: all but it");
         assert!(at(size / 2.0) > 0, "the part's rims stay at the coarsest level");
-        let made = make_shared_edges(&mesh);
+        let made = make_shared_edges(&mesh, ShadedEdges::Standard);
         let coarsest = made.levels.iter().map(|l| l.1).fold(0.0f32, f32::max);
         assert!((f64::from(coarsest) - size / 2.0).abs() < size * 1e-6, "a level as coarse as half the part: {coarsest} for {size}");
     }
@@ -26804,7 +26902,7 @@ mod tests {
         s.execute("solid.box", &json!({"length": 30, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"})).unwrap();
         let mut app = SolveApp::new(s, crate::Services::default());
         app.set_origin_shown(false);
-        for style in [0, 1, 2, 3] {
+        for style in 0..=5 {
             app.ui.visual_style = style;
             app.viewport.hover_bodies.clear();
             build_scene(&app);
@@ -26883,6 +26981,101 @@ mod tests {
         dialog_pick(&mut app, &hit, sel);
         assert!(app.highlighted().contains(&Sel::Body { name: body.name.clone() }));
         assert_eq!(build_highlight(&app).merged().tris.len(), expected, "hover must not duplicate the selected body's faces");
+    }
+
+    #[test]
+    fn faint_tangents_keep_silhouettes_without_instanced_edges() {
+        let mut app = SolveApp::new(solidcraft_engine_app::session(), crate::Services::default());
+        for (style, (name, _)) in crate::navigation_slots::VISUAL_STYLES.into_iter().enumerate() {
+            app.ui.visual_style = style as u8;
+            let outlined = !matches!(name, "shaded" | "wireframe");
+            assert_eq!(draws_silhouettes(&app), outlined, "{name}");
+            assert_eq!(draws_instanced_edges(&app), outlined && name != "shaded_with_faint_tangents", "{name}");
+        }
+    }
+
+    #[test]
+    fn sharp_edges_hide_only_the_two_tangent_sides_of_a_round_and_keep_them_selectable() {
+        let mut app = SolveApp::new(solidcraft_engine_app::session(), crate::Services::default());
+        app.ui.ground_shadow = false;
+        app.set_origin_shown(false);
+        app.run("solid.box", json!({"length":40,"width":30,"height":10})).unwrap();
+        app.run("solid.fillet", json!({"edges":[[0,0,5]],"radius":2})).unwrap();
+        let world = app.session.world_state().unwrap();
+        let b = &world.bodies[0];
+        let mesh = b.mesh();
+        // One rounded corner makes five uprights and two five-piece rims.
+        // The two uprights on the round are tangent. Both rim arcs stay sharp.
+        assert_eq!(mesh.edges.len(), 15);
+        let tangent: Vec<_> = (0..15).filter(|&i| mesh.tangent_edges[i]).collect();
+        assert_eq!(tangent.len(), 2);
+        let sides: usize = tangent.iter().map(|&i| mesh.edges[i].len() - 1).sum();
+        let ordinary = build_scene(&app).merged();
+        app.ui.visual_style = 4;
+        let sharp = build_scene(&app).merged();
+        assert_eq!(sharp.tris, ordinary.tris);
+        assert!(!sharp.lines.is_empty());
+        assert_eq!(sharp.lines.len() + sides * crate::gpu::LINE_SIZE, ordinary.lines.len());
+        assert!(sharp.hidden.is_empty());
+        app.ui.visual_style = 5;
+        let faint = build_scene(&app).merged();
+        assert_eq!(faint.tris, ordinary.tris);
+        assert_eq!(faint.lines.len(), ordinary.lines.len());
+        assert!(faint.hidden.is_empty());
+        let mut changed = 0;
+        let faint_lines = faint.lines.as_chunks::<{ crate::gpu::LINE_SIZE }>().0;
+        let ordinary_lines = ordinary.lines.as_chunks::<{ crate::gpu::LINE_SIZE }>().0;
+        for (line, normal) in faint_lines.iter().zip(ordinary_lines) {
+            if line == normal {
+                continue;
+            }
+            assert_eq!(line[..24], normal[..24]);
+            let ink = crate::gpu::PaletteIndex(u32::from_le_bytes(line[24..28].try_into().unwrap()));
+            let original = crate::gpu::PaletteIndex(u32::from_le_bytes(normal[24..28].try_into().unwrap()));
+            let [r, g, b, a] = ordinary.palette.get(original).unwrap();
+            assert_eq!(faint.palette.get(ink).unwrap(), [r, g, b, (f32::from(a) * 0.35).round() as u8]);
+            assert_eq!(f32::from_le_bytes(line[28..32].try_into().unwrap()), 1.0);
+            changed += 1;
+        }
+        assert_eq!(changed, sides);
+        app.ui.visual_style = 4;
+        assert_eq!(build_scene(&app).merged().lines, sharp.lines);
+        let index = tangent[0];
+        assert!(mesh.edge_pickable(index));
+        app.session.selection = vec![Sel::Edge { body: b.name.clone(), index, point: polyline_mid(&mesh.edges[index]) }];
+        assert!(!build_highlight(&app).merged().lines.is_empty());
+        app.ui.visual_style = 0;
+        assert_eq!(build_scene(&app).merged().lines, ordinary.lines);
+    }
+
+    #[test]
+    fn sharp_edges_switch_on_all_placements_without_reusing_the_wrong_lines() {
+        let mut app = SolveApp::new(solidcraft_engine_app::session(), crate::Services::default());
+        app.viewport.gpu =
+            Some(GpuTarget { format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: false, edges: true });
+        app.run("component.create", json!({"name":"Part"})).unwrap();
+        app.run("solid.box", json!({"length":20,"width":10,"height":5})).unwrap();
+        app.run("solid.fillet", json!({"edges":[[0,0,2]],"radius":2})).unwrap();
+        app.run("occurrence.copy", json!({"component":"Part","translate":[40,0,0]})).unwrap();
+        app.run("component.activate", json!({"component":"root"})).unwrap();
+        let lines = |app: &SolveApp| {
+            let scene = build_scene(app);
+            assert_eq!(scene.instanced.iter().map(|m| m.count()).sum::<usize>(), 2);
+            scene.instanced[0].edges.clone().unwrap()
+        };
+        let ordinary = lines(&app);
+        app.ui.visual_style = 4;
+        let sharp = lines(&app);
+        assert!(sharp.segments() > 0 && sharp.segments() < ordinary.segments());
+        app.ui.visual_style = 5;
+        let faint = build_scene(&app);
+        assert_eq!(faint.instanced.iter().map(|m| m.count()).sum::<usize>(), 2);
+        assert!(faint.instanced.iter().all(|m| m.edges.is_none()), "two line colours need per-placement edges");
+        assert!(!faint.merged().lines.is_empty());
+        app.ui.visual_style = 0;
+        assert!(Arc::ptr_eq(&lines(&app), &ordinary));
+        app.ui.visual_style = 4;
+        assert!(Arc::ptr_eq(&lines(&app), &sharp));
     }
 
     #[test]

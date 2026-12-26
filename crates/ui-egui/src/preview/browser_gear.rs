@@ -40,6 +40,7 @@ struct Outline {
     mesh: Arc<Mesh>,
     display_only_edges: bool,
     smooth_edges: Vec<bool>,
+    tangent_edges: Vec<bool>,
     sharp_edges: Vec<bool>,
 }
 
@@ -123,6 +124,7 @@ impl BrowserGearPreview {
                     name,
                     display_only_edges: mesh.display_only_edges,
                     smooth_edges: mesh.smooth_edges.clone(),
+                    tangent_edges: mesh.tangent_edges.clone(),
                     sharp_edges: mesh.sharp_edges.clone(),
                     mesh,
                 })
@@ -159,10 +161,11 @@ impl BrowserGearPreview {
         built.outlines = self
             .outlines
             .into_iter()
-            .map(|Outline { name, mut mesh, display_only_edges, smooth_edges, sharp_edges }| {
+            .map(|Outline { name, mut mesh, display_only_edges, smooth_edges, tangent_edges, sharp_edges }| {
                 let display = Arc::make_mut(&mut mesh);
                 display.display_only_edges = display_only_edges;
                 display.smooth_edges = smooth_edges;
+                display.tangent_edges = tangent_edges;
                 display.sharp_edges = sharp_edges;
                 (name, mesh)
             })
@@ -319,6 +322,7 @@ mod tests {
             assert_eq!(name, expected_name);
             assert_eq!(mesh.display_only_edges, expected_mesh.display_only_edges);
             assert_eq!(mesh.smooth_edges, expected_mesh.smooth_edges);
+            assert_eq!(mesh.tangent_edges, expected_mesh.tangent_edges);
             assert_eq!(mesh.sharp_edges, expected_mesh.sharp_edges);
         }
         assert_eq!(session.doc, original);
