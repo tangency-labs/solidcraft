@@ -177,9 +177,13 @@ fn find<'a>(s: &Session, scene: &'a Scene, item: &MeasuredItem) -> std::result::
     if item.gone {
         return Err((State::Lost, format!("the body `{}` {}", item.body, MEASURED.gone)));
     }
-    let there = scene.own.bodies.iter().any(|b| body.is(b));
+    let has = |b: &ModelBody| match item.kind.as_str() {
+        "face" => !markups::faces_named(b, &item.name).is_empty(),
+        "edge" => markups::edge_face_names(b).iter().any(|n| markups::same_edge_faces(n, &item.name)),
+        _ => false,
+    };
     let put = |b: &ModelBody, at: Vec3| {
-        let frame = if body.is(b) { body.frame } else { scene.timeline.onto(&item.body, item.maker, b, there) };
+        let frame = if body.is(b) { body.frame } else { scene.timeline.onto(&item.body, item.maker, b, &has) };
         solidcraft_doc::apply_point(&frame, at)
     };
     let (found, on) = markups::stand_on(s, &scene.own, &anchor, &MEASURED, &put);
@@ -234,8 +238,10 @@ fn stand(s: &Session, scene: &Scene, item: &MeasuredItem) -> Stand {
 pub(super) struct Stood {
     /// The body, by its name in its own component.
     pub(super) body: String,
-    /// The face or edge, as the body calls it (empty for a body), and the point picked on it.
+    /// The face or edge, as the body calls it (empty for a body), an edge's index on the body, and
+    /// the point picked on it.
     pub(super) name: String,
+    pub(super) edge: Option<usize>,
     pub(super) at: Option<Vec3>,
     pub(super) path: Vec<u64>,
     /// The body as the design showed it there, and its own coordinates to the world's.
@@ -259,6 +265,7 @@ pub(super) fn standing(s: &Session) -> Vec<Option<Stood>> {
         Some(Stood {
             body: spot.body.name.clone(),
             name: spot.index.and_then(|i| names.get(i).cloned()).unwrap_or_default(),
+            edge: spot.index.filter(|_| item.kind == "edge"),
             at: spot.at.map(Vec3::from),
             path: spot.placed.path.clone(),
             shown: scene.world.body(&spot.placed.world)?.clone(),
