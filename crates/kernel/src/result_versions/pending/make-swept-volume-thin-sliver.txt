@@ -1,0 +1,1 @@
+make: a solid sweep whose leftover face lies less than the tolerance under the swept space builds from the first order of its parts, where it was refused or fell back to the second order, which can divide the faces another way (#40583)

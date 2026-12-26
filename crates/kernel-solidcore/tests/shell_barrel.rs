@@ -952,3 +952,41 @@ fn issue_30027_shell_corpus_parts_with_a_round_a_hair_larger_than_the_wall() {
         failures.join("\n")
     );
 }
+
+/// A G2 corner leaves the round beside a joined box as one piece. The box face that cut the
+/// round is an end of that piece, but the piece runs out past the face, so the face's wall
+/// does not hold it. A 1 mm shell open at the bottom has to offset the round (radius 4 to 3)
+/// rather than refuse it as a collapse.
+#[test]
+fn a_shell_keeps_a_g2_round_a_joined_box_does_not_hold() {
+    let plate = box_solid(Vec3::new(-33.0, -14.0, 0.0), Vec3::new(33.0, 14.0, 10.0)).unwrap();
+    let edges = [
+        Vec3::new(33.0, -14.0, 5.0),
+        Vec3::new(0.0, -14.0, 10.0),
+        Vec3::new(33.0, 0.0, 10.0),
+        Vec3::new(33.0, 14.0, 5.0),
+        Vec3::new(0.0, 14.0, 10.0),
+        Vec3::new(-33.0, 0.0, 10.0),
+        Vec3::new(-33.0, -14.0, 5.0),
+        Vec3::new(-33.0, 14.0, 5.0),
+    ];
+    let rounded = fillet_g2_corners(&plate, &edges, 4.0, &[]).unwrap();
+    let block = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 20.0)).unwrap();
+    let joined = boolean(&rounded, &block, BoolOp::Union).unwrap().unwrap();
+    let open = [Vec3::new(-20.0, 0.0, 0.0)];
+    let shelled = shell(&joined, &open, 1.0).unwrap_or_else(|e| panic!("1 mm shell: {e}"));
+    assert!(shelled.validity().is_empty(), "{:?}", shelled.validity());
+    let radius = |body: &Body, want: f64| {
+        (0..body.face_count()).any(|i| matches!(face_surface(body, i), Some(FaceSurface::Cylinder { radius, .. }) if (radius - want).abs() < 1e-6))
+    };
+    assert!(radius(&shelled, 4.0), "outer round of radius 4");
+    assert!(radius(&shelled, 3.0), "inner offset of that round, radius 3");
+    let before = measure(&joined).unwrap().volume;
+    let after = measure(&shelled).unwrap().volume;
+    assert!(after < before && after > 0.0, "shell volume {after} from {before}");
+    // The cavity opens through the bottom: a point in the plate, half a millimetre up, is outside.
+    assert_eq!(shelled.classify_point(Vec3::new(-20.0, 0.0, 0.5)).unwrap(), solidcraft_kernel::PointClass::Outside);
+    // A wall thicker than the G2 corner is still refused as a fold, not as a collapse of the round.
+    let thick = shell(&joined, &open, 1.5).unwrap_err().to_string();
+    assert!(!thick.contains("collapses"), "{thick}");
+}
