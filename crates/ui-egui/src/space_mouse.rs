@@ -509,32 +509,47 @@ pub(crate) fn run_button_job(app: &mut SolveApp, job: &ButtonJob, modifiers: egu
     }
 }
 
-/// Whether a key with `job` would run it now: a command only when the engine lets it start in the
-/// current state (a sketch tool only in a sketch); views, keys and Settings always.
+/// Whether a key with `job` would run it now: a command only where a click on its toolbar button
+/// would start it ([`toolbar_starts`]); views, keys and Settings always.
 /// The display greys what this is false for, so it shows what the keys do.
 pub fn job_runs_now(app: &SolveApp, job: &ButtonJob) -> bool {
     match job {
-        ButtonJob::Command(id) => solidcraft_engine::find_command(id).is_some_and(|c| command_runs_now(app, c)),
+        ButtonJob::Command(id) => solidcraft_engine::find_command(id).is_some_and(|c| toolbar_starts(app, c)),
         ButtonJob::Settings | ButtonJob::View(_) | ButtonJob::Key(_) => true,
     }
 }
 
-/// Whether `command` would start now: the engine allows it in the current state, the check that
-/// decides whether the toolbar shows it enabled ([`solidcraft_engine::CommandSpec::allowed`]).
-fn command_runs_now(app: &SolveApp, command: &solidcraft_engine::CommandSpec) -> bool {
-    command.allowed(&app.session).is_ok()
+/// Whether a click on `command`'s toolbar button would start it now. A planned command starts only
+/// where its button opens something, as Base View's does in Drawing.
+fn toolbar_starts(app: &SolveApp, command: &solidcraft_engine::CommandSpec) -> bool {
+    !crate::toolbar::coming_soon(app, command) && crate::toolbar::can_start(app, &crate::render_workspace::interactive_command_info(app, command))
+}
+
+/// Runs the command a device app names by its id, as a click on its toolbar button does: refused
+/// where the button is grey ([`toolbar_starts`]), and the command of the tool, dialog or window that
+/// is open ends it while clicks do. Nothing runs where a 3D mouse key does nothing
+/// ([`buttons_active`]), behind a modal card such as "Save changes?", or once a command run earlier
+/// in the frame has opened a menu. Returns whether it started or ended the command; a command that
+/// then finds it cannot go on says so in the status bar.
+pub fn run_command(app: &mut SolveApp, ctx: &egui::Context, id: &str) -> bool {
+    // `buttons_active` sees a menu once it is drawn; one opened this frame is only in the app's state.
+    let menu = app.viewport.context_menu.is_some();
+    if menu || crate::ui_kit::Container::modal_input_blocked(ctx) || !buttons_active(app, ctx, ctx.input(|i| i.focused)) {
+        return false;
+    }
+    let Some(command) = solidcraft_engine::find_command(id).filter(|command| toolbar_starts(app, command)) else { return false };
+    if !crate::toolbar::end_running_tool(app, command.id) {
+        // As a button of its own does: the family's main button keeps the variant it remembers.
+        app.start_pinned(command.id, None);
+    }
+    true
 }
 
 /// The commands of `watched` that would not start now, in the order given: one SolidCraft does not
-/// know, a planned one (it never runs), or one the engine does not let start in the current state
-/// ([`command_runs_now`], the toolbar's check). A device app on the navigation bridge names the
-/// commands on its keys and greys these.
+/// know, or one whose toolbar button would not start it ([`toolbar_starts`]). A device app on the
+/// navigation bridge names the commands on its keys and greys these; [`run_command`] refuses them.
 pub fn commands_not_running_now<'a>(app: &SolveApp, watched: &'a [String]) -> Vec<&'a str> {
-    watched
-        .iter()
-        .map(String::as_str)
-        .filter(|id| !solidcraft_engine::find_command(id).is_some_and(|command| command.planned.is_none() && command_runs_now(app, command)))
-        .collect()
+    watched.iter().map(String::as_str).filter(|id| !solidcraft_engine::find_command(id).is_some_and(|command| toolbar_starts(app, command))).collect()
 }
 
 /// Whether `job` acts as a held keyboard modifier rather than a standalone action.
@@ -1483,7 +1498,7 @@ mod tests {
         (1..=u8::MAX).find(|&number| button_name("smed 256f:c633", number, false) == key).unwrap_or_else(|| panic!("no key {key}"))
     }
 
-    /// A command job runs only when the engine lets its command start now; the other jobs always do.
+    /// A command job runs only when its command can start now; the other jobs always do.
     #[test]
     fn a_job_runs_now_unless_its_command_cannot_start() {
         let app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
@@ -1503,7 +1518,7 @@ mod tests {
         let app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
         let specs = solidcraft_engine::command_specs();
         let off_ribbon = |command: &&solidcraft_engine::CommandSpec| command.tab.is_empty() && crate::workspace::destination(command).is_none();
-        let hidden_runs = specs.iter().find(|c| off_ribbon(c) && c.planned.is_none() && command_runs_now(&app, c)).map(|c| c.id);
+        let hidden_runs = specs.iter().find(|c| off_ribbon(c) && c.planned.is_none() && toolbar_starts(&app, c)).map(|c| c.id);
         let planned = specs.iter().find(|c| c.planned.is_some()).map(|c| c.id);
         let mut watched: Vec<String> = ["sketch.line", "edit.undo", "no.such.command", "sketch.line"].map(String::from).to_vec();
         watched.extend(hidden_runs.into_iter().chain(planned).map(String::from));
@@ -1515,6 +1530,110 @@ mod tests {
             assert!(!job_runs_now(&app, &ButtonJob::Command((*id).into())), "{id}: a key would not run it either");
         }
         assert!(commands_not_running_now(&app, &[]).is_empty());
+    }
+
+    /// A planned drawing tool whose button opens its options runs in Drawing, so its key is not grey
+    /// there; in Design it is.
+    #[test]
+    fn a_planned_command_runs_where_its_button_opens_something() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let planned: Vec<String> = ["drawing.view.base.planned", "drawing.update.planned"].map(String::from).into();
+        let job = ButtonJob::Command(planned[0].clone());
+        assert_eq!(commands_not_running_now(&h.app, &planned), ["drawing.view.base.planned", "drawing.update.planned"]);
+        assert!(!job_runs_now(&h.app, &job), "a mapped key does nothing either");
+        assert!(!run_command(&mut h.app, &window(true), &planned[0]));
+        h.app.run("solid.box", serde_json::json!({"length":40,"width":20,"height":10})).unwrap();
+        crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", serde_json::json!({})).unwrap();
+        assert!(commands_not_running_now(&h.app, &planned).is_empty());
+        assert!(run_command(&mut h.app, &window(true), &planned[0]));
+        assert!(crate::drawing_workspace::placing_view(&h.app), "its options opened");
+        assert!(crate::drawing_workspace::close_panel(&mut h.app) && !crate::drawing_workspace::placing_view(&h.app));
+        assert!(job_runs_now(&h.app, &job));
+        run_button_job(&mut h.app, &job, egui::Modifiers::NONE, &mut egui::RawInput::default());
+        assert!(crate::drawing_workspace::placing_view(&h.app), "a mapped key opens them too");
+    }
+
+    /// Running a variant of a sketch tool by its id leaves the one the family's main button starts, as a
+    /// toolbar button of its own does.
+    #[test]
+    fn a_variant_run_by_id_leaves_the_familys_main_button_alone() {
+        let ctx = window(true);
+        let mut app = app();
+        app.run("sketch.create", serde_json::json!({"plane": "XY"})).unwrap();
+        app.preferences.sketch_variants.remember("sketch.rectangle.three_point");
+        assert!(run_command(&mut app, &ctx, "sketch.rectangle.center"));
+        assert_eq!(app.tool.as_ref().map(|tool| tool.cmd), Some("sketch.rectangle.center"));
+        assert_eq!(app.preferences.sketch_variants.resolve("sketch.rectangle.two_point"), "sketch.rectangle.three_point");
+    }
+
+    /// Of two commands run in one frame, the second does nothing when the first opened a menu, though
+    /// the menu is not drawn yet.
+    #[test]
+    fn a_menu_opened_by_a_command_run_by_id_stops_the_next_one() {
+        let ctx = window(true);
+        let mut app = app();
+        app.run("sketch.create", serde_json::json!({"plane": "XY"})).unwrap();
+        assert!(run_command(&mut app, &ctx, "document.units"));
+        assert!(app.viewport.context_menu.is_some());
+        assert!(!run_command(&mut app, &ctx, "sketch.line") && app.tool.is_none());
+        app.viewport.context_menu = None;
+        assert!(run_command(&mut app, &ctx, "sketch.line"));
+    }
+
+    /// A device app's `run` does what a click on the command's button does: it starts the command, and
+    /// ends it when it is the one running, unless clicks don't. A grey button's command, an unknown id
+    /// and a place where a 3D mouse key does nothing run nothing.
+    #[test]
+    fn a_command_run_by_id_does_what_its_button_does() {
+        let ctx = window(true);
+        let mut app = app();
+        assert!(!run_command(&mut app, &ctx, "sketch.line"), "no sketch is open");
+        assert!(!run_command(&mut app, &ctx, "no.such.command"));
+        app.run("sketch.create", serde_json::json!({"plane": "XY"})).unwrap();
+        for blocked in [
+            (|app, on| app.prefs_window.shell.open = on) as fn(&mut SolveApp, bool),
+            |app, on| app.home.open = on,
+            |app, on| app.issue_report.draft = on.then(|| crate::issue_report::draft_for(app, None, None)),
+        ] {
+            blocked(&mut app, true);
+            assert!(!run_command(&mut app, &ctx, "sketch.line") && app.tool.is_none());
+            blocked(&mut app, false);
+        }
+        assert!(!run_command(&mut app, &window(false), "sketch.line") && app.tool.is_none(), "in the background");
+        assert!(run_command(&mut app, &ctx, "sketch.line"));
+        assert_eq!(app.tool.as_ref().map(|tool| tool.cmd), Some("sketch.line"));
+        assert!(run_command(&mut app, &ctx, "sketch.line") && app.tool.is_none(), "the second press ends it");
+        app.preferences.ribbon_click_ends_tool = false;
+        assert!(run_command(&mut app, &ctx, "sketch.line") && run_command(&mut app, &ctx, "sketch.line"));
+        assert!(app.tool.is_some(), "clicks start it again, so a press does");
+    }
+
+    /// While a text field or a modal card has the keyboard, a device app's `run` does nothing.
+    #[test]
+    fn a_command_run_by_id_waits_for_no_text_field_or_modal_card() {
+        let ctx = window(true);
+        let mut app = app();
+        app.run("sketch.create", serde_json::json!({"plane": "XY"})).unwrap();
+        let mut text = String::new();
+        for _ in 0..2 {
+            ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| ui.text_edit_singleline(&mut text).request_focus())
+                .textures_delta
+                .clear();
+        }
+        assert!(ctx.egui_wants_keyboard_input());
+        assert!(!run_command(&mut app, &ctx, "sketch.line") && app.tool.is_none(), "a text field");
+        let ctx = window(true);
+        for _ in 0..2 {
+            ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+                egui::Modal::new(egui::Id::unique("card")).show(ui.ctx(), |ui| ui.label("Save changes?"));
+            })
+            .textures_delta
+            .clear();
+        }
+        assert!(!run_command(&mut app, &ctx, "sketch.line") && app.tool.is_none(), "a modal card");
+        assert!(run_command(&mut app, &window(true), "sketch.line"));
     }
 
     /// An Enterprise through smed: T, R and F held give the opposite views, its keys past 32 and the
