@@ -239,12 +239,36 @@ pub fn reference_edge_names(st: &ModelState, at: Vec3, edges: &[Vec3]) -> Vec<St
     }
 }
 
+/// The names for reference edges sent again (`timeline.edit`): a point sent as it was saved (one of
+/// `saved`, named in `names`) keeps its edge's name while that edge is still on the body, for
+/// another edge may lie at the point by now. Any other point names the edge it lies on.
+pub fn resent_reference_edge_names(st: &ModelState, at: Vec3, edges: &[Vec3], saved: &[Vec3], names: &[String]) -> Vec<String> {
+    let mut out = reference_edge_names(st, at, edges);
+    let Ok(Some(b)) = body_for(st, at, edges) else { return out };
+    out.resize(edges.len(), String::new());
+    for (slot, p) in out.iter_mut().zip(edges) {
+        // The nearest of them: two edges may be picked closer together than the reading of a number.
+        let near = saved.iter().enumerate().map(|(k, q)| (k, q.dist(*p))).filter(|(_, d)| *d < 1e-9);
+        let kept = near.min_by(|a, b| a.1.total_cmp(&b.1)).and_then(|(k, _)| names.get(k));
+        if let Some(n) = kept.filter(|n| !n.is_empty() && crate::naming::locate_edge(b, n, *p).is_ok()) {
+            slot.clone_from(n);
+        }
+    }
+    out
+}
+
 /// The persistent names of a cylinder's (#6380) or a cone's (#24230) reference edges, on the body
 /// it stands on at `base` (its coordinates are numbers when it has reference edges).
 pub fn cylinder_edge_names(st: &ModelState, base: &crate::PointExpr, references: &[crate::HoleReference]) -> Vec<String> {
-    let [x, y, z] = base.clone().map(|c| c.parse::<f64>().unwrap_or(0.0));
     let edges: Vec<Vec3> = references.iter().map(|r| r.edge.0).collect();
-    reference_edge_names(st, Vec3::new(x, y, z), &edges)
+    reference_edge_names(st, base_point(base), &edges)
+}
+
+/// A cylinder's or a cone's base as a point (its coordinates are numbers when it has reference
+/// edges).
+pub fn base_point(base: &crate::PointExpr) -> Vec3 {
+    let [x, y, z] = base.clone().map(|c| c.parse::<f64>().unwrap_or(0.0));
+    Vec3::new(x, y, z)
 }
 
 /// How much further from a point than the nearest body `b` may be and still count as equally near
@@ -414,40 +438,46 @@ fn face_side(b: &ModelBody, face: usize, mid: Vec3, across: Vec3, normal: Vec3, 
 }
 
 /// The nearest face within `reach` of `p` by exact trimmed-surface distance, independent of the
-/// display plan. Only the faces whose box is within a finite reach are measured, as each
-/// measurement reads the whole body again: a face is never nearer than its box by this same
-/// measurement ([`solidcraft_kernel::Body::face_boxes`]). Every face when the reach has no limit
-/// or the kernel can't box them.
-fn nearest_exact_face(b: &ModelBody, p: Vec3, reach: f64) -> Result<Option<(f64, usize)>> {
-    // A face solved in closed form has no check of its own.
-    let go_on = || match solidcraft_kernel::stop_token() {
-        Some(token) if token.is_cancelled() => Err(KernelError::Stopped("the nearest face to a hole: cancelled".into())),
-        _ => Ok(()),
-    };
+/// display plan ([`exact_face_distances`]).
+pub(crate) fn nearest_exact_face(b: &ModelBody, p: Vec3, reach: f64) -> Result<Option<(f64, usize)>> {
+    let measured = exact_face_distances(b, p, reach)?;
+    Ok(measured.into_iter().map(|(f, d)| (d, f)).reduce(|near, next| if next.0 < near.0 { next } else { near }))
+}
+
+/// Every face of `b` within `reach` of `p` that can be measured, in face order, with its exact
+/// distance, one kernel call a face. Only the faces whose box is within a finite reach are
+/// measured, as each measurement reads the whole body again: a face is never nearer than its box
+/// by this same measurement ([`solidcraft_kernel::Body::face_boxes`]). Every face when the reach
+/// has no limit or the kernel can't box them.
+pub(crate) fn exact_face_distances(b: &ModelBody, p: Vec3, reach: f64) -> Result<Vec<(usize, f64)>> {
     let boxes = if reach.is_finite() { b.body.face_boxes() } else { None };
-    go_on()?;
-    let mut near: Option<(f64, usize)> = None;
+    not_stopped()?;
+    let mut measured = Vec::new();
     for f in 0..b.body.face_count() {
         if boxes.as_ref().and_then(|boxes| boxes.get(f)).is_some_and(|x| x.distance_to(p) > reach) {
             continue;
         }
-        go_on()?;
+        // A face solved in closed form has no check of its own.
+        not_stopped()?;
         #[cfg(test)]
-        crate::eval::cost_tests::count(|c| c.faces_measured += 1);
+        crate::eval::cost_tests::count(|c| c.faces_alone += 1);
         let hit = match b.body.closest_to_point(&[f], &[], p.into()) {
             Ok(hit) => hit,
             Err(e @ KernelError::Stopped(_)) => return Err(e.into()),
             // A face that cannot be measured does not take the others' place.
             Err(_) => None,
         };
-        if let Some(hit) = hit
-            && hit.distance <= reach
-            && near.is_none_or(|(d, _)| hit.distance < d)
-        {
-            near = Some((hit.distance, f));
-        }
+        measured.extend(hit.filter(|hit| hit.distance <= reach).map(|hit| (f, hit.distance)));
     }
-    Ok(near)
+    Ok(measured)
+}
+
+/// An error once the work over this thread was stopped.
+pub(crate) fn not_stopped() -> Result<()> {
+    if solidcraft_kernel::stop_token().is_some_and(|token| token.is_cancelled()) {
+        return Err(KernelError::Stopped("the nearest face to a point: cancelled".into()).into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

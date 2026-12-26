@@ -717,7 +717,7 @@ fn hole_reference_frame_measures_only_the_faces_at_the_hole() {
         assert_eq!(frame.normal, Vec3::Z);
         let d = frame.distances(at);
         assert!(d.len() == 2 && (d[0] - 3.0).abs() < 1e-9 && (d[1] - 6.0).abs() < 1e-9, "{d:?}");
-        assert_eq!(work.faces_measured, 3, "{n} plates");
+        assert_eq!(work.faces_alone, 3, "{n} plates");
     }
 }
 

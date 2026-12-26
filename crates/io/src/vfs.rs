@@ -16,6 +16,11 @@ pub struct FileStat {
     pub stamp: Option<(std::time::SystemTime, u64)>,
 }
 
+/// Preserve the measured length for callers that know which limit applies.
+#[derive(Debug, thiserror::Error)]
+#[error("file too large")]
+pub(crate) struct FileTooLarge(pub u64);
+
 /// A file opened for reading at any position: what [`with_reader`] lends.
 pub trait ReadSeek: std::io::Read + std::io::Seek {}
 impl<T: std::io::Read + std::io::Seek> ReadSeek for T {}
@@ -37,17 +42,19 @@ mod imp {
             return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
         }
         if meta.len() > max as u64 {
-            return Err(Error::new(ErrorKind::InvalidData, "file too large"));
+            return Err(Error::new(ErrorKind::InvalidData, FileTooLarge(meta.len())));
         }
-        let f = std::fs::File::open(path)?;
+        let mut f = std::fs::File::open(path)?;
         // The path may have been swapped between the two calls; the handle decides.
         if !f.metadata()?.is_file() {
             return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
         }
         let mut out = Vec::with_capacity(meta.len().min(16 << 20) as usize);
-        std::io::Read::read_to_end(&mut std::io::Read::take(f, max as u64 + 1), &mut out)?;
+        std::io::Read::read_to_end(&mut std::io::Read::take(&mut f, max as u64 + 1), &mut out)?;
         if out.len() > max {
-            return Err(Error::new(ErrorKind::InvalidData, "file too large"));
+            // The file grew or was replaced. The buffer only holds max + 1 bytes.
+            let size = f.metadata()?.len().max(out.len() as u64);
+            return Err(Error::new(ErrorKind::InvalidData, FileTooLarge(size)));
         }
         Ok(out)
     }
@@ -218,9 +225,16 @@ mod imp {
     thread_local! {
         static FILES: RefCell<BTreeMap<String, Rc<Vec<u8>>>> = const { RefCell::new(BTreeMap::new()) };
         static WRITES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        static WRITE_REFUSAL: std::cell::Cell<fn(&str) -> Option<String>> = const { std::cell::Cell::new(|_| None) };
         /// How often a file was put in or removed, and at which of these each file was put in.
         static CHANGES: Cell<u64> = const { Cell::new(0) };
         static ARRIVED: RefCell<BTreeMap<String, u64>> = const { RefCell::new(BTreeMap::new()) };
+    }
+
+    /// Let the host refuse a [`write`] to the files it keeps for itself: `refusal` says why the
+    /// path may not be written, if so. The host's own [`insert`]s are not asked about.
+    pub fn set_write_refusal(refusal: fn(&str) -> Option<String>) {
+        WRITE_REFUSAL.with(|r| r.set(refusal));
     }
 
     /// Goes up whenever a file is put in, replaced or removed.
@@ -254,11 +268,14 @@ mod imp {
     pub fn read(path: &str, max: usize) -> Result<Vec<u8>> {
         let bytes = FILES.with(|f| f.borrow().get(path).cloned()).ok_or_else(|| missing(path))?;
         if bytes.len() > max {
-            return Err(Error::new(ErrorKind::InvalidData, "file too large"));
+            return Err(Error::new(ErrorKind::InvalidData, FileTooLarge(bytes.len() as u64)));
         }
         Ok(bytes.as_ref().clone())
     }
     pub fn write(path: &str, bytes: &[u8]) -> Result<()> {
+        if let Some(why) = WRITE_REFUSAL.with(std::cell::Cell::get)(path) {
+            return Err(Error::new(ErrorKind::PermissionDenied, why));
+        }
         insert(path, bytes.to_vec());
         WRITES.with(|w| {
             let mut w = w.borrow_mut();
@@ -791,6 +808,18 @@ impl PathScope {
         self.with_design_root(dir)
     }
 
+    /// Also the one file at `file`, to read and never to write: where [`destination`] found the
+    /// path of a file led before the app wrote it for a bridged server. Its folder does not join.
+    /// `file` is taken as it is, never resolved again, so a link put in its place since leads out
+    /// of the scope and is refused. Anything but a file there adds nothing.
+    pub fn with_file_to_read(mut self, file: &std::path::Path) -> PathScope {
+        if std::fs::symlink_metadata(file).is_ok_and(|m| m.is_file()) && !self.contains(file) {
+            self.roots.push(file.to_path_buf());
+            self.read_only.push(file.to_path_buf());
+        }
+        self
+    }
+
     fn with_design_root(mut self, dir: &std::path::Path) -> PathScope {
         if design_folder_refusal(dir).is_none()
             && let Some(d) = canonical(dir)
@@ -946,8 +975,9 @@ impl PathScope {
             || self.design_roots.iter().filter(writable).any(|r| p.strip_prefix(r).is_ok_and(visible))
     }
 
-    /// Whether the resolved path `p` lies inside one of the folders.
-    fn contains(&self, p: &std::path::Path) -> bool {
+    /// Whether the resolved path `p` ([`destination`]) lies inside one of the folders, to read. It
+    /// touches no file and is not a refusal ([`refused_paths`]).
+    pub fn contains(&self, p: &std::path::Path) -> bool {
         let visible = |rel: &std::path::Path| !rel.components().any(|c| hidden(c.as_os_str()));
         let inside_design = || self.design_roots.iter().any(|r| p.strip_prefix(r).is_ok_and(visible));
         self.roots.iter().any(|r| p.strip_prefix(r).is_ok_and(|rel| !self.roots_skip_hidden || visible(rel))) || inside_design()
@@ -1325,10 +1355,21 @@ fn installed_font_dirs() -> Vec<std::path::PathBuf> {
 
 /// The checks the layers below ask before reading a file a design names (sketch text's font
 /// files), and how the worker threads an evaluation starts keep this thread's scope and the
-/// servers allowed for its action. Done once; every session and agent scope does it.
+/// servers allowed for its action. Done once; every session and agent scope does it. In the
+/// browser, font files are read from the files kept here, such as one from the file picker.
 pub fn install_checks() {
     solidcraft_doc::sketch::set_font_file_check(|p| check_font_path(&p.to_string_lossy(), installed_font_dirs()).map_err(|e| e.to_string()));
+    #[cfg(target_arch = "wasm32")]
+    solidcraft_doc::sketch::set_font_file_reader(read_font_file);
     solidcraft_doc::worker_scope::set_carrier(carry_to_worker);
+}
+
+/// A font file kept here, at most `max` bytes (#35442). Only the browser reads fonts this way:
+/// on a computer, [`read`] holds a font in an installed-font folder to the agent's scope, which
+/// the font check above grants.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn read_font_file(path: &std::path::Path, max: u64) -> std::result::Result<Vec<u8>, String> {
+    read(&path.to_string_lossy(), usize::try_from(max).unwrap_or(usize::MAX)).map_err(|e| e.to_string())
 }
 
 /// This thread's scope, servers allowed for its action and count of refused paths, for a worker
@@ -1443,6 +1484,9 @@ pub const BROWSER_TEMP: &str = "/tmp";
 
 /// The temporary folder spelled with long names ([`long_names`]), for the folders SolidCraft
 /// makes in it; [`BROWSER_TEMP`] in the browser.
+///
+/// A test that gives a folder in it to a [`PathScope`] takes it from here too: on Windows
+/// `std::env::temp_dir` can hold a short (8.3) name, which a scope refuses (#37332).
 pub fn temp_dir() -> std::path::PathBuf {
     if cfg!(target_arch = "wasm32") {
         return std::path::PathBuf::from(BROWSER_TEMP);
@@ -1479,6 +1523,16 @@ fn resolve(path: &std::path::Path) -> Result<std::path::PathBuf> {
         }
         Err(e) => Err(e),
     }
+}
+
+/// Where a file written to `path` (given in full) goes, links resolved: the file there now, or a
+/// new one in a folder that exists. `None` for a relative path, one Windows refuses to an agent,
+/// or one that leads nowhere. It says nothing about whether the caller may read or write there.
+pub fn destination(path: &str) -> Option<std::path::PathBuf> {
+    if cfg!(target_arch = "wasm32") || (cfg!(windows) && windows_refusal(path).is_some()) || !std::path::Path::new(path).is_absolute() {
+        return None;
+    }
+    resolve(std::path::Path::new(path)).ok()
 }
 
 /// Resolve a future destination without following a dangling symlink or normalizing missing `..`.
@@ -1599,6 +1653,24 @@ pub fn check_new_read(path: &str) -> Result<()> {
         return Ok(());
     }
     SCOPE.with(|s| s.borrow().as_ref().map_or(Ok(()), |scope| scope.check_new_read(path)))
+}
+
+/// What went wrong with `path`, as the error `e` of a file access says it, without the path in front. A refusal
+/// of the agent's folders ([`check`] and the reads and writes that call it) already starts with the path; an I/O
+/// error such as "No such file or directory" does not.
+pub fn reason(path: &str, e: &impl std::fmt::Display) -> String {
+    let text = e.to_string();
+    match text.strip_prefix(path).and_then(|rest| rest.strip_prefix(": ")) {
+        Some(rest) => rest.to_string(),
+        None => text,
+    }
+}
+
+/// `path`, then why its access failed, with the path said once: a caller that names the path in front of an
+/// error that names it too would print it twice (`out/a.stl: out/a.stl: outside the folders ...`).
+pub fn named(path: impl AsRef<str>, e: &impl std::fmt::Display) -> String {
+    let path = path.as_ref();
+    format!("{path}: {}", reason(path, e))
 }
 
 /// [`check`] for writing to, replacing or removing an existing path: a read-only folder of the
@@ -1767,9 +1839,9 @@ mod tests {
     /// caller, so a plugin host sees it (#25682).
     #[test]
     fn a_path_refused_on_a_worker_counts_for_the_caller() {
-        let dir = std::env::temp_dir().join(format!("solidcraft-vfs-refused-{}", std::process::id()));
+        let dir = super::temp_dir().join(format!("solidcraft-vfs-refused-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let outside = std::env::temp_dir().join("solidcraft-vfs-refused-outside.txt").to_string_lossy().into_owned();
+        let outside = super::temp_dir().join("solidcraft-vfs-refused-outside.txt").to_string_lossy().into_owned();
         super::scoped(Some(super::PathScope::new([dir.clone()])), || {
             let before = super::refused_paths();
             let carried = super::carry_to_worker();
@@ -1791,7 +1863,7 @@ mod tests {
     /// outside both counts once (#25682).
     #[test]
     fn an_installed_font_outside_the_scope_is_not_a_refused_path() {
-        let root = std::env::temp_dir().join(format!("solidcraft-vfs-font-count-{}", std::process::id()));
+        let root = super::temp_dir().join(format!("solidcraft-vfs-font-count-{}", std::process::id()));
         let (scope, fonts, other) = (root.join("scope"), root.join("fonts"), root.join("other"));
         for dir in [&scope, &fonts, &other] {
             std::fs::create_dir_all(dir).unwrap();
@@ -1813,7 +1885,7 @@ mod tests {
     /// ends over them (#25682).
     #[test]
     fn a_refused_new_design_path_and_a_read_only_write_count_as_refused() {
-        let dir = std::env::temp_dir().join(format!("solidcraft-vfs-write-count-{}", std::process::id()));
+        let dir = super::temp_dir().join(format!("solidcraft-vfs-write-count-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let inside = dir.join("new.txt").to_string_lossy().into_owned();
         let scope = super::PathScope::new([dir.clone()]).with_read_only(vec![dir.clone()]);
@@ -1887,7 +1959,8 @@ mod tests {
         assert_eq!(super::len(&p).unwrap(), 5);
         assert_eq!(super::read_to_string(&p, 16).unwrap(), "hello");
         // The cap is the caller's, not the file's.
-        assert!(super::read(&p, 4).is_err());
+        let error = super::read_design_path(&p, None, 4).unwrap_err();
+        assert_eq!(error.get_ref().unwrap().downcast_ref::<super::FileTooLarge>().unwrap().0, 5);
         assert_eq!(super::read(&p, 5).unwrap(), b"hello");
         super::remove(&p).unwrap();
         assert!(!super::exists(&p));
@@ -1919,6 +1992,23 @@ mod tests {
             assert_eq!(refused, Ok(true), "reading a FIFO must be refused, not block");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A refusal of the scope starts with the path, an I/O error does not: a caller that names the
+    /// path in front of either prints it once.
+    #[test]
+    fn a_path_is_named_once_in_front_of_why_its_access_failed() {
+        let path = "/work/out/a.stl";
+        let refusal = super::scoped(Some(super::PathScope::new([])), || super::check(path).unwrap_err());
+        assert!(refusal.to_string().starts_with("/work/out/a.stl: outside the folders"), "{refusal}");
+        assert_eq!(super::named(path, &refusal), refusal.to_string());
+        assert!(super::reason(path, &refusal).starts_with("outside the folders"), "{refusal}");
+        let missing = std::io::Error::new(std::io::ErrorKind::NotFound, "No such file or directory (os error 2)");
+        assert_eq!(super::named(path, &missing), "/work/out/a.stl: No such file or directory (os error 2)");
+        assert_eq!(super::reason(path, &missing), "No such file or directory (os error 2)");
+        // Another file's name in front is kept: only this path's own prefix is dropped.
+        let other = std::io::Error::other("/work/out/b.stl: refused");
+        assert_eq!(super::named(path, &other), "/work/out/a.stl: /work/out/b.stl: refused");
     }
 
     /// An agent's scope (#205): inside its folders files work as before; outside, through `..`
@@ -2758,7 +2848,7 @@ mod tests {
     #[test]
     fn worker_threads_keep_the_callers_file_scope() {
         use solidcraft_doc::{Document, FeatureKind, Model, PlaneRef};
-        let dir = std::env::temp_dir().join(format!("solidcraft-vfs-worker-scope-{}", std::process::id()));
+        let dir = super::temp_dir().join(format!("solidcraft-vfs-worker-scope-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let font = dir.join("Outside.ttf");
         let bundled = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../sketch/assets/fonts/liberation-sans/LiberationSans-Regular.ttf");
@@ -2893,13 +2983,61 @@ mod tests {
         assert_eq!(super::design_folder_refusal_resolved(Path::new(r"\\?\D:\Projects\CAD"), home_p, temp, Some(b'C')), None);
     }
 
+    /// #39798: a file added to read is read and never written, and nothing beside it is
+    /// reached; a folder and a missing file add nothing, and a link put in the file's place after
+    /// its destination was taken is not followed.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_file_added_to_read_brings_nothing_else_into_reach() {
+        let root = tempfile::tempdir().unwrap();
+        let (mine, design) = (root.path().join("mine"), root.path().join("design"));
+        std::fs::create_dir_all(&mine).unwrap();
+        std::fs::create_dir_all(&design).unwrap();
+        for name in ["shot.png", "beside.txt"] {
+            std::fs::write(design.join(name), b"keep").unwrap();
+        }
+        let text = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        let scope = super::PathScope::new([mine.clone()]).without_hidden();
+        let shot = text(&design.join("shot.png"));
+        let at = super::destination(&shot).unwrap();
+        super::scoped(Some(scope.clone().with_file_to_read(&at)), || {
+            assert_eq!(super::read(&shot, 16).unwrap(), b"keep");
+            assert!(super::write(&shot, b"lost").is_err() && super::remove(&shot).is_err());
+            assert!(super::read(&text(&design.join("beside.txt")), 16).is_err());
+            super::write(&text(&mine.join("out.txt")), b"ok").unwrap();
+        });
+        assert_eq!(std::fs::read(design.join("shot.png")).unwrap(), b"keep");
+        assert!(super::destination("shot.png").is_none(), "a relative path has no destination");
+        let missing = super::destination(&text(&design.join("missing.png"))).unwrap();
+        for nothing in [super::destination(&text(&design)).unwrap(), missing] {
+            let same = scope.clone().with_file_to_read(&nothing);
+            assert!(same.check(&shot).is_err() && same.check(&text(&design.join("beside.txt"))).is_err(), "{nothing:?}");
+        }
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(design.join("shot.png")).unwrap();
+            std::os::unix::fs::symlink(design.join("beside.txt"), design.join("shot.png")).unwrap();
+            // Swapped before the file joins, and after.
+            let joined_before = {
+                std::fs::rename(design.join("shot.png"), design.join("link")).unwrap();
+                std::fs::write(design.join("shot.png"), b"keep").unwrap();
+                let joined = scope.clone().with_file_to_read(&at);
+                std::fs::rename(design.join("link"), design.join("shot.png")).unwrap();
+                joined
+            };
+            for swapped in [scope.clone().with_file_to_read(&at), joined_before] {
+                assert!(super::scoped(Some(swapped), || super::read(&shot, 16)).is_err());
+            }
+        }
+    }
+
     /// A folder granted for reading only (a plugin's) is read, but nothing in it is written,
     /// replaced, removed or made, by any file call here, unless a writable folder of the scope
     /// holds the path. Writable folders of the same scope are written as before.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn read_only_folders_are_read_but_never_written() {
-        let root = std::env::temp_dir().join(format!("solidcraft-vfs-read-only-{}", std::process::id()));
+        let root = super::temp_dir().join(format!("solidcraft-vfs-read-only-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let (ro, rw, nested) = (root.join("ro"), root.join("rw"), root.join("ro/inner"));
         std::fs::create_dir_all(&nested).unwrap();
@@ -2924,7 +3062,7 @@ mod tests {
             super::write(&text(&nested.join("out.sc")), b"ok").unwrap();
             super::create_new_dir_all(&text(&rw.join("made"))).unwrap();
             assert!(
-                super::check_not_read_only(&text(&std::env::temp_dir().join("app-own.tmp"))).is_ok(),
+                super::check_not_read_only(&text(&super::temp_dir().join("app-own.tmp"))).is_ok(),
                 "a folder the scope does not name is left to the caller"
             );
         });

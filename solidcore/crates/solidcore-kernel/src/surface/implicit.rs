@@ -5069,6 +5069,71 @@ fn euclidean_net(form: &BSplineSurface) -> Result<(Vec<Vec<Vec3>>, usize, usize)
     ))
 }
 
+/// `form` with its straight direction at degree 1, where it is written at a higher one: a single
+/// span whose homogeneous control points stand evenly between their row's ends, to the rounding of
+/// raising the degree (The NURBS Book, section 5.5), beside a direction of degree 2. The points and
+/// their parameters are the same. `None` where no direction is so written.
+fn with_straight_rulings(form: &BSplineSurface) -> Option<BSplineSurface> {
+    use crate::nurbs::b_spline_surface::SurfParamType::{U, V};
+    use crate::nurbs::math::CPoint;
+    let (nu, nv, cps) = form.control_points().ok()?;
+    let at = |i: usize, j: usize| cps.get(i.checked_mul(nv)?.checked_add(j)?).copied();
+    let plain = |c: CPoint| {
+        let z = if c.z == NOZ { 0.0 } else { c.z };
+        [c.x, c.y, z, if c.w == NOW { 1.0 } else { c.w }]
+    };
+    // the points `first` to `last` over a span of degree `degree`: is `point(i)` at i / degree?
+    let even = |degree: usize, point: &dyn Fn(usize) -> Option<CPoint>| -> Option<bool> {
+        let (first, last) = (plain(point(0)?), plain(point(degree)?));
+        for i in 1..degree {
+            let t = i as f64 / degree as f64;
+            for ((p, a), b) in plain(point(i)?).into_iter().zip(first).zip(last) {
+                let off = (p - (a * (1.0 - t) + b * t)).abs();
+                if off.is_nan() || off > gamma(8) * (a.abs() + b.abs()) {
+                    return Some(false);
+                }
+            }
+        }
+        Some(true)
+    };
+    let every = |rows: usize, degree: usize, point: &dyn Fn(usize, usize) -> Option<CPoint>| {
+        (0..rows).all(|r| even(degree, &|i| point(r, i)) == Some(true))
+    };
+    let (p, q) = (form.degree(U), form.degree(V));
+    let full = |param| -> Option<Vec<f64>> {
+        let (knots, times) = form.knots(param, None).ok()?;
+        let repeated = knots.iter().zip(times);
+        Some(
+            repeated
+                .flat_map(|(t, n)| std::iter::repeat_n(*t, n))
+                .collect(),
+        )
+    };
+    let ends = |knots: &[f64]| {
+        Some([
+            *knots.first()?,
+            *knots.first()?,
+            *knots.last()?,
+            *knots.last()?,
+        ])
+    };
+    let (u, v) = (full(U)?, full(V)?);
+    if q > 1 && nv == q + 1 && p == 2 && every(nu, q, &at) {
+        let net: Vec<Vec<CPoint>> = (0..nu)
+            .map(|i| Some(vec![at(i, 0)?, at(i, q)?]))
+            .collect::<Option<_>>()?;
+        let (n, r) = (nu.checked_sub(1)?, u.len().checked_sub(1)?);
+        return BSplineSurface::from_data(n, 1, p, 1, r, 3, &net, &u, &ends(&v)?).ok();
+    }
+    if p > 1 && nu == p + 1 && q == 2 && every(nv, p, &|j, i| at(i, j)) {
+        let row = |i: usize| (0..nv).map(|j| at(i, j)).collect::<Option<Vec<_>>>();
+        let net = [row(0)?, row(p)?];
+        let (m, s) = (nv.checked_sub(1)?, v.len().checked_sub(1)?);
+        return BSplineSurface::from_data(1, m, 1, q, 3, s, &net, &ends(&u)?, &v).ok();
+    }
+    None
+}
+
 /// The circle of a rational quadratic arc from its control triangle `p0`, `p1`, `p2` (its
 /// ends and its tangents' intersection): its centre and radius together from the endpoint
 /// tangent and the chord, its plane's normal, and the triangle's doubled area, which says how
@@ -5351,6 +5416,57 @@ impl AnalyticSupport {
             major_radius,
             minor_radius: tube.1,
         })
+    }
+
+    /// The cylinder a NURBS form is, read off its control rows alone
+    /// ([`Self::revolved_from_rows`]), its x axis at the form's first corner. The recognisers
+    /// [`Self::derive`] asks first fit circles, which an arc of a few degrees does not fix: a
+    /// wall swept along 3 degrees of a circle of radius 40 is a cylinder to the last bit, and
+    /// they find none there (tangency-labs/solidcraft#38595). `None` where the form has no such
+    /// rows, or does not prove to be that cylinder ([`Self::build`], on the form
+    /// [`with_straight_rulings`] writes: a sweep's walls come at a raised degree).
+    ///
+    /// # Errors
+    ///
+    /// Only an unported path or a stop asked for, from [`Self::build`].
+    pub fn short_arc_cylinder(k: &Kernel, form: &BSplineSurface) -> Result<Option<Surface>> {
+        let straight = with_straight_rulings(form);
+        let form = straight.as_ref().unwrap_or(form);
+        match Self::cylinder_from_rows(form).map(|a| a.build(k, form.copy())) {
+            Some(Ok(cylinder)) => Ok(Some(cylinder)),
+            Some(Err(e)) if e.is_unported_or_cancelled() => Err(e),
+            _ => Ok(None),
+        }
+    }
+
+    /// [`Self::short_arc_cylinder`]'s numbers, not proved.
+    fn cylinder_from_rows(form: &BSplineSurface) -> Option<Self> {
+        let (net, _, _) = euclidean_net(form).ok()?;
+        let first = *net.first()?.first()?;
+        let along_u = *net.last()?.first()? - first;
+        let along_v = *net.first()?.last()? - first;
+        // the generators run one way or the other; read across them no row is an arc
+        [(along_u, along_v), (along_v, along_u)]
+            .into_iter()
+            .find_map(|(generator, across)| {
+                let axis = generator.unitize().ok()?;
+                let x = (across - axis * across.dot(axis)).unitize().ok()?;
+                let nominal = Self::Cylinder {
+                    placement: Axis2Placement::from_stored(first, x, axis.cross(x)),
+                    radius: 1.0,
+                };
+                let read = Self::revolved_from_rows(nominal, true, &net, form)?;
+                let Self::Cylinder { placement, radius } = read else {
+                    return None;
+                };
+                let (origin, axis) = (placement.origin(), placement.z_axis());
+                let radial = first - origin;
+                let x = (radial - axis * radial.dot(axis)).unitize().ok()?;
+                Some(Self::Cylinder {
+                    placement: Axis2Placement::from_stored(origin, x, axis.cross(x)),
+                    radius,
+                })
+            })
     }
 
     /// A cylinder's or cone's numbers read straight off its NURBS form's control structure

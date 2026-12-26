@@ -530,6 +530,7 @@ fn sheet_sketch_strokes_refuse_hostile_geometry_without_a_polyline_fallback() {
             tolerance: 0.01,
             variable_unit: Default::default(),
             radians_trig: false,
+            units: None,
         })
     });
     for bad in cases {
@@ -1259,6 +1260,7 @@ fn a_view_the_sheet_refuses_names_the_line() {
     let items = vec![stroke(line([0.0, 0.0], [10.0, 0.0])), stroke(line([0.0, 0.0], [99_990.0, 0.0]))];
     let shown = Shown { index: 0, path: Vec::new(), body: "Block".into(), reference: false };
     let owners = Owners {
+        picks: Default::default(),
         bodies: vec![shown],
         covered_edges: Vec::new(),
         items: vec![Some((0, Source::Edge { edge: 2, tangent: false })), Some((0, Source::Edge { edge: 5, tangent: false }))],
@@ -4618,6 +4620,89 @@ fn a_point_finds_the_nearest_stroke_within_the_band() {
     assert_eq!(near(f64::NAN, 0.0, 1.0), None);
 }
 
+/// The left of two equally close lines is painted last. A decoration on the pointer has no
+/// model owner. Changing the pick band, or moving to a curved or multi-piece stroke, reuses
+/// the same index and must give exactly the result of the original scan.
+#[test]
+fn indexed_line_picks_match_a_scan_and_skip_distant_strokes() {
+    let stroke = |path| Item::Stroke { path, closed: false, width_mm: 0.5, pattern: None };
+    let vertical = |x| stroke(vec![Seg2::Line { a: Vec2::new(x, -2.0), b: Vec2::new(x, 2.0) }]);
+    let mut items: Vec<_> = (0..1024).map(|i| vertical(f64::from(1023 - 2 * i))).collect();
+    items.push(vertical(0.0));
+    items.push(stroke(vec![Seg2::Arc { center: Vec2::new(0.0, 20.0), radius: 5.0, start: 0.0, sweep: std::f64::consts::TAU }]));
+    items.push(stroke(vec![
+        Seg2::Line { a: Vec2::new(-5.0, 30.0), b: Vec2::new(0.0, 35.0) },
+        Seg2::Line { a: Vec2::new(0.0, 35.0), b: Vec2::new(5.0, 30.0) },
+    ]));
+    let mut sources = vec![Some((0, Source::Edge { edge: 0, tangent: false })); items.len()];
+    sources[1024] = None;
+    let owners = Owners { bodies: Vec::new(), items: sources, covered_edges: Vec::new(), picks: Default::default() };
+    assert_eq!(owners.nearest(&items, Vec2::ZERO, 1.0), Some((512, 1.0)));
+    assert_eq!(owners.nearest(&items, Vec2::ZERO, 1.0_f64.next_down()), None);
+    let mut candidates = 0;
+    owners.pick_runs(&items, Vec2::ZERO, 1.0, |_, count| candidates += count);
+    assert!(candidates < 64, "a local pick visited {candidates} of {} strokes", items.len());
+    for i in -32..=32 {
+        let x = f64::from(i) * 0.25;
+        for y in [0.0, 2.25, 15.0, 20.0, 32.5] {
+            let p = Vec2::new(x, y);
+            for band in [0.0, 0.25, 1.0, 5.0] {
+                let scan = nearest_indexed_stroke(items.iter().enumerate().filter(|(at, _)| *at != 1024), p, band);
+                assert_eq!(owners.nearest(&items, p, band), scan, "point {p:?}, band {band}");
+            }
+        }
+    }
+}
+
+#[test]
+fn indexed_line_picks_filter_each_run_and_include_the_last_partial_run() {
+    let stroke =
+        |x| Item::Stroke { path: vec![Seg2::Line { a: Vec2::new(x, -1.0), b: Vec2::new(x, 1.0) }], closed: false, width_mm: 0.5, pattern: None };
+    let mut items = vec![Item::Stroke { path: Vec::new(), closed: false, width_mm: 0.5, pattern: None }; 32_769];
+    let mut sources = vec![None; items.len()];
+    // The first two strokes share one box. Only the second can be picked.
+    items[0] = stroke(0.0);
+    items[1] = stroke(1.0);
+    items[32_768] = stroke(-1.0);
+    sources[1] = Some((0, Source::Edge { edge: 0, tangent: false }));
+    sources[32_768] = Some((0, Source::Edge { edge: 1, tangent: false }));
+    let owners = Owners { bodies: Vec::new(), items: sources, covered_edges: Vec::new(), picks: Default::default() };
+    assert_eq!(owners.nearest(&items, Vec2::ZERO, 1.0), Some((32_768, 1.0)));
+    assert_eq!(owners.nearest(&items, Vec2::ZERO, 0.1), None);
+    assert_eq!(owners.nearest(&items, Vec2::new(1.0, 0.0), 0.0), Some((1, 0.0)));
+}
+
+/// A hover and a click share the index of what the view shows. A move changes only the
+/// centre, but redrawing at another scale must retire the old boxes.
+#[test]
+fn indexed_line_picks_follow_a_move_and_a_redraw() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    settled(&mut s, sheet);
+    // Repeat the block's strokes in place to exercise the indexed path on a small model.
+    let drawn = &mut s.drawing_scenes.views.get_mut(&front).unwrap().drawn;
+    let group = Arc::make_mut(drawn.group.as_mut().unwrap());
+    let old = drawn.owners.as_ref().unwrap();
+    let mut items = old.items.clone();
+    for _ in 0..8 {
+        group.items.extend_from_within(..);
+        items.extend_from_within(..);
+    }
+    let owners = Arc::new(Owners { bodies: old.bodies.clone(), items, covered_edges: Vec::new(), picks: Default::default() });
+    drawn.owners = Some(owners.clone());
+    let right = Vec2::new(175.0, 150.0);
+    let hover = line_shown_at(&mut s, sheet, right, 0.1).unwrap().unwrap();
+    assert!(owners.picks.get().is_some_and(Option::is_some));
+    assert_eq!(line_at(&mut s, sheet, right, 0.1).unwrap(), Some(hover.clone()));
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"place": {"at": [160.0, 150.0]}}}));
+    assert_eq!(line_shown_at(&mut s, sheet, right, 0.1).unwrap(), None);
+    let moved = line_shown_at(&mut s, sheet, Vec2::new(185.0, 150.0), 0.1).unwrap().unwrap();
+    assert_eq!(moved.source, hover.source);
+    assert!(Arc::ptr_eq(&owners, s.drawing_scenes.views[&front].drawn.owners.as_ref().unwrap()));
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"scale": "1:4"}}));
+    assert!(line_at(&mut s, sheet, Vec2::new(172.5, 150.0), 0.1).unwrap().is_some());
+    assert!(!Arc::ptr_eq(&owners, s.drawing_scenes.views[&front].drawn.owners.as_ref().unwrap()));
+}
+
 fn line_under(s: &mut Session, sheet: u64, point: [f64; 2], band: f64) -> Value {
     let reply = run(s, "drawing.scene.line", json!({"sheet": ids::encode(sheet), "point_mm": point, "band_mm": band}));
     let schema = output_schema_for::<crate::schema::drawing_scene::SheetLineResult>();
@@ -5428,6 +5513,96 @@ fn a_job_is_dropped_after_an_edit_an_undo_a_reopen_or_a_cancel() {
         assert_eq!(untouched(&mut s, sheet), was, "{order}");
         assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&built(&s, sheet).scene), "{order}");
     }
+}
+
+/// A shaded block and a second body beside it, the front view at 1:1 centred at (200, 150) drawing
+/// them both: the session, the sheet and the view.
+fn shaded_front_of_two() -> (Session, u64, u64) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [200, 0, 0], "body_name": "Spare", "operation": "new"}));
+    run(&mut s, "drawing.create", json!({}));
+    let p = json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [200.0, 150.0], "visual_style": "shaded"});
+    let id = ids::decode(run(&mut s, "drawing.view.base", p)["view"].as_str().unwrap()).unwrap();
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    (s, sheet, id)
+}
+
+/// A change to what is shown alone, as a click on the sheet or the browser's eye makes it: it moves
+/// the session's revision, not the design or the model (#36127).
+fn only_what_is_shown_changes() -> [(&'static str, Box<dyn Fn(&mut Session, u64)>); 2] {
+    [
+        (
+            "a selection",
+            Box::new(|s, view| {
+                let item = json!({"type": "drawing", "drawing": ids::encode(s.open_drawing.unwrap()), "object": ids::encode(view)});
+                assert_eq!(run(s, "select.set", json!({"items": [item]}))["selected"], 1);
+            }),
+        ),
+        ("hiding a body", Box::new(|s, _| drop(run(s, "browser.visibility", json!({"items": ["Spare"], "visible": false}))))),
+    ]
+}
+
+/// A selection or a hidden body while a view's lines are worked out doesn't throw them away (#36127):
+/// the model they were drawn from is the model now. They are taken, the view is up to date and drawn
+/// once, and the sheet is the built one.
+#[test]
+fn a_job_is_kept_after_a_selection_or_a_hide() {
+    for (order, after) in only_what_is_shown_changes() {
+        let (mut s, sheet, view) = shaded_front_of_two();
+        extract(&mut s, sheet).unwrap();
+        let done = begin(&mut s).unwrap().run();
+        let revision = s.revision;
+        after(&mut s, view);
+        assert_ne!(s.revision, revision, "{order} moves the revision");
+        assert!(finish(&mut s, done), "{order}");
+        assert!(!extract(&mut s, sheet).unwrap().stale.contains(&view), "{order}");
+        assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&built(&s, sheet).scene), "{order}");
+        assert_eq!(s.drawing_scenes.projections, 1, "{order}: drawn once");
+    }
+}
+
+/// The same for a picture's setup (#36127): a selection or a hidden body leaves it taken.
+#[test]
+fn a_pictures_setup_is_kept_after_a_selection_or_a_hide() {
+    for (order, after) in only_what_is_shown_changes() {
+        let (mut s, sheet, view) = shaded_front_of_two();
+        let mut answer = extract(&mut s, sheet).unwrap();
+        while !answer.stale.is_empty() {
+            let done = begin(&mut s).unwrap().run();
+            assert!(finish(&mut s, done));
+            answer = extract(&mut s, sheet).unwrap();
+        }
+        let job = begin(&mut s).expect("its picture's setup");
+        assert!(matches!(job.0, Work::Picture(_)), "{order}");
+        let done = job.run();
+        let revision = s.revision;
+        after(&mut s, view);
+        assert_ne!(s.revision, revision, "{order} moves the revision");
+        assert!(finish(&mut s, done), "{order}");
+        assert!(s.drawing_scenes.picturing.as_ref().is_some_and(|p| !p.rows.preparing()), "{order}: its triangles placed");
+        assert!(begin(&mut s).is_none(), "{order}: set up, its bands are step's");
+        assert_eq!(s.drawing_scenes.projections, 1, "{order}: the lines are not drawn again");
+    }
+}
+
+/// A view that shows only what the design shows still drops its job when a body it draws is hidden
+/// meanwhile: it resolves differently (#22107, #36127), unlike a selection.
+#[test]
+fn a_job_of_a_view_that_follows_the_design_is_dropped_after_a_hide() {
+    let mut s = carcass_and_door();
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let made =
+        run(&mut s, "drawing.view.base", json!({"sheet": ids::encode(sheet), "scale": "1:2", "position_mm": [100.0, 200.0], "shows": "design"}));
+    let view = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    extract(&mut s, sheet).unwrap();
+    let done = begin(&mut s).unwrap().run();
+    run(&mut s, "browser.visibility", json!({"items": ["Door"], "visible": false}));
+    assert!(!finish(&mut s, done));
+    assert_eq!(s.drawing_scenes.projections, 0);
+    assert_eq!(extract(&mut s, sheet).unwrap().stale, vec![view]);
+    assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&built(&s, sheet).scene));
 }
 
 /// A result is dropped too when what it was asked from changes without the session's revision
@@ -6453,7 +6628,7 @@ fn centre_annotations_follow_accepted_jobs_and_ignore_cancelled_or_reordered_res
         let draw_front = |s: &mut Session| {
             let (d, views, state) = drawable(s).unwrap();
             let (_, view, _) = views.into_iter().find(|(id, ..)| *id == front).unwrap();
-            Job(Work::View(job_for(s, &d, front, view, state, Vec::new()))).run()
+            Job(Work::View(Box::new(job_for(s, &d, front, view, state, Vec::new())))).run()
         };
         let earlier = draw_front(&mut s);
         run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"scale": "1:4"}}));
@@ -6630,6 +6805,8 @@ fn centre_annotations_respect_the_cumulative_paper_budget() {
         kind,
         group: Some(Group { object, kind, items: vec![stroke.clone(); count] }),
         why: None,
+        fonts: Vec::new(),
+        pending: false,
         rim: None,
     };
     assembly.add_centre_annotations([mark(1, ObjectKind::CentreMark, 2), mark(2, ObjectKind::CentreLine, 1)]);
@@ -7222,7 +7399,7 @@ fn automatic_mark_scan_failure_is_reported_without_hiding_manual_annotations() {
     let frame = s.drawing_scenes.views.get(&front).unwrap().drawn.frame.unwrap();
     let d = s.drawing("test").unwrap().clone();
     let frames = BTreeMap::from([(front, (frame, Vec2::ZERO))]);
-    let marks = marks::groups(&s, &d, &frames, Some(&Err(Unmeasured::NotPlaced)), &Default::default());
+    let marks = marks::groups(&s, &d, &frames, Some(&Err(Unmeasured::NotPlaced)), &Default::default(), true);
     let record = sheet_of(&d, sheet).unwrap();
     let mut assembly = assemble_for_test(record, d.projection, &labels(record), &[], &[], std::iter::empty::<(u64, Vec2, Drawn)>()).unwrap();
     assembly.add_centre_annotations(marks);
@@ -9482,7 +9659,16 @@ fn centre_marks_draw_on_a_sheet_with_six_hundred_holes() {
             for column in 0..30 {
                 let centre = Vec2::new(35.0 + 10.0 * f64::from(column), 35.0 + 10.0 * f64::from(row));
                 let group = marks::group(view, centre, 2.0, 0.5, drawing.line_group, is_iso_a_sheet(sheet)).unwrap();
-                annotations.push(Mark { object: view, view, kind: ObjectKind::CentreMark, group: Some(group), why: None, rim: None });
+                annotations.push(Mark {
+                    object: view,
+                    view,
+                    kind: ObjectKind::CentreMark,
+                    group: Some(group),
+                    why: None,
+                    fonts: Vec::new(),
+                    pending: false,
+                    rim: None,
+                });
                 let crossing = centre + Vec2::X;
                 assembly.gap_obstacles.lines.push((crossing - Vec2::Y * 0.5, crossing + Vec2::Y * 0.5));
                 let text = centre + Vec2::new(3.0, 3.0);
