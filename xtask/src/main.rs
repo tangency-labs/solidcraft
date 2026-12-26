@@ -450,7 +450,19 @@ fn cmd_plugin_ui() -> Result<(), String> {
 pub fn cargo() -> Command {
     let mut c = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     c.current_dir(root());
+    drop_package_env(&mut c, std::env::vars_os().map(|(name, _)| name));
     c
+}
+
+/// Keep xtask's own `CARGO_PKG_*` and `CARGO_MANIFEST_*` from the cargo it starts. `cargo xtask` runs with them set, and
+/// `ring`'s build script asks to run again when they change: cargo started from xtask and cargo started from a shell,
+/// sharing a target directory, each found the other's `ring` stale and rebuilt it and everything above it.
+fn drop_package_env(c: &mut Command, names: impl Iterator<Item = OsString>) {
+    for name in names {
+        if name.to_str().is_some_and(|n| n.starts_with("CARGO_PKG_") || n.starts_with("CARGO_MANIFEST_")) {
+            c.env_remove(name);
+        }
+    }
 }
 
 /// `cargo clippy --workspace --all-targets --profile ci -- -D warnings`, as CI runs it, in a target
@@ -852,6 +864,15 @@ mod tests {
         ] {
             assert!(package_includes::scan(package, file, source).unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn cargo_does_not_inherit_xtasks_package_variables() {
+        let mut c = Command::new("cargo");
+        let names = ["CARGO_PKG_NAME", "CARGO_MANIFEST_DIR", "CARGO_TARGET_DIR", "CARGO", "PATH"];
+        drop_package_env(&mut c, names.into_iter().map(OsString::from));
+        let removed: Vec<_> = c.get_envs().filter(|(_, value)| value.is_none()).map(|(name, _)| name.to_owned()).collect();
+        assert_eq!(removed, ["CARGO_MANIFEST_DIR", "CARGO_PKG_NAME"]);
     }
 
     #[test]
