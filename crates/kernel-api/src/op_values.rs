@@ -729,6 +729,7 @@ pub struct Taper {
 pub enum SpaceLoftSection {
     Planar { plane: crate::record::Plane, segs: Vec<crate::record::Seg2> },
     Space(crate::PointPath),
+    Edges { curves: Vec<solidcore_nurbs::spline::CurveN<4>>, start: Vec3 },
 }
 
 /// A point of a loft section drawn in a 3D sketch ([`SpaceLoftSection::Space`]) and where on it:
@@ -1242,6 +1243,8 @@ pub enum CurveSource<'a, B> {
     /// side is proved against the path's own curves (each span of a drawn spline, each arc, each
     /// line), one proof a curve, not against each line between two of those points.
     Path(&'a crate::PointPath),
+    /// Original guide segments, preserving their derivatives.
+    ExactPath(&'a crate::PointPath),
     /// A chain of a body's edges, each picked by a point on it. A pick takes the whole edge the
     /// user sees, every piece a seam cuts it into (`edge_chain`).
     Edges { body: &'a B, at: Vec<Vec3> },

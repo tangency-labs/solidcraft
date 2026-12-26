@@ -26661,6 +26661,21 @@ pub(crate) fn rail_polylines_within(
     start: Vec3,
     chord: f64,
 ) -> Result<Vec<Vec<Vec3>>> {
+    rail_curves(doc, st, rails, consumer)?
+        .iter()
+        .map(|curves| match path_points(curves, start)? {
+            Some(path) => Ok(kernel::point_path_points(&path)),
+            None => {
+                let segs = path_segments_at(curves, start, None)?;
+                let from = segs.first().map(kernel::PathSeg::start);
+                Ok(from.into_iter().chain(segs.iter().flat_map(|s| s.points_after_start(chord))).collect())
+            }
+        })
+        .collect()
+}
+
+/// A sweep's or a loft's guide rails in the feature's frame, each as its curves.
+pub(crate) fn rail_curves(doc: &Document, st: &ModelState, rails: &[crate::SweepRail], consumer: u64) -> Result<Vec<Vec<PathCurve>>> {
     if rails.len() > kernel::MAX_LOFT_RAILS {
         return Err(DocError::Invalid(format!("a loft takes 1…{} guide rails (a sweep one or two)", kernel::MAX_LOFT_RAILS)));
     }
@@ -26681,14 +26696,7 @@ pub(crate) fn rail_polylines_within(
                 let (_, ss) = mapped.iter().find(|(s, _)| *s == sketch).ok_or_else(|| DocError::Unknown(format!("rail sketch {sketch}")))?;
                 curves.push(PathCurve { ss: ss.clone(), id: id.to_string() });
             }
-            match path_points(&curves, start)? {
-                Some(path) => Ok(kernel::point_path_points(&path)),
-                None => {
-                    let segs = path_segments_at(&curves, start, None)?;
-                    let from = segs.first().map(kernel::PathSeg::start);
-                    Ok(from.into_iter().chain(segs.iter().flat_map(|s| s.points_after_start(chord))).collect())
-                }
-            }
+            Ok(curves)
         })
         .collect()
 }
@@ -36346,8 +36354,8 @@ pub use shaft_spline::{shaft_radius_at, spline_start_at};
 #[path = "eval_surface.rs"]
 mod surface;
 pub use surface::boundary_notice;
-pub use surface::refined_symmetric_uses_half_walls;
 pub use surface::surface_edge_names;
+pub use surface::{adapted_loft_guide, refined_symmetric_uses_half_walls};
 #[path = "eval_tab_slot.rs"]
 pub(crate) mod tab_slot;
 

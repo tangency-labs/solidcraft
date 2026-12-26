@@ -132,14 +132,15 @@ pub use stub::validation::{
 };
 #[cfg(feature = "solidcore")]
 pub use unrouted::{
-    behind_planes, boundary_join, boundary_patch, boundary_surface, boundary_surface_noted, crown_loop_sheet, draft_corners, extrude_sheet_tapered,
-    extrude_to_next, face_split_extended, face_split_if_on_face, faceted_boolean, fair_faces, half_space, half_space_body_sized, half_space_part,
-    inset_face, intersect_prism, loft_along_centerline, loft_blend, loft_regions_shaped, loft_sheet_along_centerline, loft_sheet_planar_g1,
-    loft_sheet_relimited, loft_sheet_shaped, loft_sheet_space_connected, loft_sheet_space_with_rails_joined,
-    loft_sheet_space_with_rails_legacy_sides, loft_sheet_square_ends, loft_with_rails_shaped, match_surface, mesh_body, offset_loop, offset_on_face,
-    offset_surface, offset_surface_with, offset_tool, patch_region, planar_regions_boolean_with_history, reduce_mesh, repair, replace_matched_face,
-    ruled_surface_with, sew_touching_traced, split_body_not_continued, split_sheet_where_it_cuts, stitch_split, stop_at_bodies,
-    thicken_opposite_sides, touch_on_plane, trim_sheet_keep, untrim,
+    adapt_boundary_guide, align_boundary_guide, behind_planes, boundary_join, boundary_patch, boundary_surface, boundary_surface_noted,
+    crown_loop_sheet, draft_corners, extrude_sheet_tapered, extrude_to_next, face_split_extended, face_split_if_on_face, faceted_boolean, fair_faces,
+    half_space, half_space_body_sized, half_space_part, inset_face, intersect_prism, loft_along_centerline, loft_blend, loft_edge_section,
+    loft_regions_shaped, loft_sheet_along_centerline, loft_sheet_merge_tangent, loft_sheet_planar_g1, loft_sheet_relimited, loft_sheet_shaped,
+    loft_sheet_space_connected, loft_sheet_space_with_rails_joined, loft_sheet_space_with_rails_legacy_sides, loft_sheet_square_ends,
+    loft_with_rails_shaped, match_surface, mesh_body, offset_loop, offset_on_face, offset_surface, offset_surface_with, offset_tool, patch_region,
+    planar_regions_boolean_with_history, reduce_mesh, repair, replace_matched_face, ruled_surface_with, sew_touching_traced,
+    split_body_not_continued, split_sheet_where_it_cuts, stitch_split, stop_at_bodies, thicken_opposite_sides, touch_on_plane, trim_sheet_keep,
+    untrim,
 };
 
 pub mod affine;

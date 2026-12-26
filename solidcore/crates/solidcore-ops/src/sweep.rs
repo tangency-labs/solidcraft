@@ -1807,6 +1807,19 @@ pub fn loft_section_closed(chain: &[solidcore_record::Seg2], tol: f64) -> bool {
         })
 }
 
+/// Whether two segments of an already checked chain travel in the same tangent direction at
+/// their join.
+#[must_use]
+pub fn loft_section_tangent_join(
+    previous: &solidcore_record::Seg2,
+    current: &solidcore_record::Seg2,
+) -> bool {
+    solidcore::sweep::loft_sections::section_tangent_join(
+        &convert::seg2(previous),
+        &convert::seg2(current),
+    )
+}
+
 /// Whether an ordered sketch chain spans a plane of its own: it has a segment that is not a line,
 /// or lines that do not all lie on one line (to `1e-9` of its size). A loft's square end
 /// ([`LoftEnd::Square`]) takes its section's plane from the section itself, so a straight

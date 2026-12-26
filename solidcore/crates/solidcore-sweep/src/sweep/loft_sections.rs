@@ -214,6 +214,13 @@ pub fn section_ends_meet(first: &Seg2, last: &Seg2, tol: f64) -> bool {
     det::hypot(gap.x, gap.y) <= tol
 }
 
+/// Whether the segments of an ordered section travel tangent through their join.
+#[must_use]
+pub fn section_tangent_join(a: &Seg2, b: &Seg2) -> bool {
+    let (u, v) = (tangent(a, 1.0), tangent(b, 0.0));
+    runs::smooth(Vec3::new(u.x, u.y, 0.0), Vec3::new(v.x, v.y, 0.0))
+}
+
 /// Whether an ordered chain spans a plane of its own: it has a segment that is not a line, or
 /// lines that do not all lie on one line (to `1e-9` of its size). A loft's square end takes its
 /// section's plane from the section itself, so a straight section has none to be square to.
@@ -4077,10 +4084,7 @@ fn match_runs(
                         .copied()
                         .unwrap_or(false);
                     let smooth = match (s.segs.get(wrap(i + n - 1, n)), s.segs.get(i)) {
-                        (Some(a), Some(b)) => {
-                            let (u, v) = (tangent(a, 1.0), tangent(b, 0.0));
-                            runs::smooth(Vec3::new(u.x, u.y, 0.0), Vec3::new(v.x, v.y, 0.0))
-                        }
+                        (Some(a), Some(b)) => section_tangent_join(a, b),
                         _ => false,
                     };
                     !(same && smooth)

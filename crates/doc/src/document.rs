@@ -4408,11 +4408,18 @@ pub enum FeatureKind {
         /// How the rails reshape the sections between.
         #[serde(default, skip_serializing_if = "RailFit::is_scale")]
         rail_fit: RailFit,
-        /// A centerline the walls follow between the sections, as a solid loft's does (#7754;
-        /// `format/pending/surface-loft-centerline.rs`): the walls of the solid loft along it,
-        /// without its two ends. None: the loft runs from section to section as it always did.
+        /// Adapt a guide copy to the planar supports at its conditioned ends.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        adapt_guide: bool,
+        /// Match the guide's derivatives at the selected supports, in section order.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guide_alignment: Option<[bool; 2]>,
+        /// The walls follow this centerline as in a solid loft (format/v100/surface-loft-centerline.rs).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         centerline: Option<SweepRail>,
+        /// Join tangent runs made from separately drawn section curves.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        merge_tangent: bool,
         /// The walls through planar sketch sections (and closed 3D sketch ones, in their mean
         /// planes) face the side Surface Extrude's would at the first section: out of the region
         /// closed sections bound, as a solid loft's faces do,

@@ -1,0 +1,30 @@
+{
+  "en": {
+    "ui.surface_loft_align_end_guide": "Align guide to end surface",
+    "ui.surface_loft_align_start_guide": "Align guide to start surface"
+  },
+  "ar": {
+    "ui.surface_loft_align_end_guide": "محاذاة المنحنى الموجّه مع سطح النهاية",
+    "ui.surface_loft_align_start_guide": "محاذاة المنحنى الموجّه مع سطح البداية"
+  },
+  "he": {
+    "ui.surface_loft_align_end_guide": "יישור העקומה המנחה למשטח הסיום",
+    "ui.surface_loft_align_start_guide": "יישור העקומה המנחה למשטח ההתחלה"
+  },
+  "it": {
+    "ui.surface_loft_align_end_guide": "Allinea guida alla superficie finale",
+    "ui.surface_loft_align_start_guide": "Allinea guida alla superficie iniziale"
+  },
+  "ja": {
+    "ui.surface_loft_align_end_guide": "ガイド曲線を終了面に合わせる",
+    "ui.surface_loft_align_start_guide": "ガイド曲線を開始面に合わせる"
+  },
+  "vi": {
+    "ui.surface_loft_align_end_guide": "Căn đường dẫn theo bề mặt cuối",
+    "ui.surface_loft_align_start_guide": "Căn đường dẫn theo bề mặt đầu"
+  },
+  "zh": {
+    "ui.surface_loft_align_end_guide": "将引导曲线与终止曲面对齐",
+    "ui.surface_loft_align_start_guide": "将引导曲线与起始曲面对齐"
+  }
+}

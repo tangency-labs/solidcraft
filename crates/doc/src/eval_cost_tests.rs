@@ -13778,6 +13778,93 @@ fn planar_surface_sweep_rail_in_moved_component_recomputes_and_matches_fresh() {
     assert_body_matches_fresh(&model, &fresh, "RailedSurfaceSweep");
 }
 
+/// The support is drawn at y=0. The loft, its edge pick and the guide are in the
+/// root component at y=20. Sliding the support along X keeps the pick and guide on its edge.
+#[test]
+fn guided_surface_loft_reads_a_moved_support() {
+    use kernel::Continuity::{G0, G1};
+    let mut doc = Document::new("Loft from a moved sheet");
+    let part = doc.add_component(Some("Support part"), 0).unwrap();
+    let xy = PlaneRef::Origin { name: "XY".into() };
+    let base = add_line_sketch(&mut doc, part, xy.clone(), Vec2::ZERO, Vec2::new(10.0, 0.0), "base");
+    let sheet = doc
+        .add_feature(
+            FeatureKind::SurfaceExtrude {
+                sketch: SketchId(base),
+                profiles: None,
+                curves: vec!["base".into()],
+                extent: serde_json::from_value(serde_json::json!({"distance":"10"})).unwrap(),
+                to_next: false,
+                whole_curves: true,
+                omit_construction: true,
+            },
+            None,
+        )
+        .unwrap();
+    doc.feature_mut(sheet).unwrap().component = part;
+    doc.feature_mut(sheet).unwrap().body_names = vec!["Support".into()];
+    let high = PlaneRef::Offset { base: Box::new(xy), distance: "40 mm".into() };
+    let top = add_line_sketch(&mut doc, 0, high, Vec2::new(0.0, 20.0), Vec2::new(10.0, 20.0), "top");
+    let plane = Plane { origin: Vec3::new(0.0, 20.0, 0.0), x: Vec3::X, y: Vec3::Z };
+    let rail = add_line_sketch(&mut doc, 0, PlaneRef::Custom { plane }, Vec2::new(8.0, 10.0), Vec2::new(8.0, 40.0), "rail");
+    for (name, order) in [("Plain", G0), ("Tangent", G1)] {
+        let loft = doc
+            .add_feature(
+                FeatureKind::SurfaceLoft {
+                    sections: vec![
+                        SheetSection {
+                            sketch: SketchId(0),
+                            profiles: None,
+                            curves: vec![],
+                            body: Some("Support".into()),
+                            edges: vec![Position(Vec3::new(5.0, 20.0, 10.0))],
+                        },
+                        SheetSection { sketch: SketchId(top), profiles: None, curves: vec!["top".into()], body: None, edges: vec![] },
+                    ],
+                    continuity: [order, G0],
+                    crown: [0.0; 2],
+                    rails: vec![SweepRail { sketch: SketchId(rail), curves: vec!["rail".into()] }],
+                    rail_fit: RailFit::Scale,
+                    adapt_guide: false,
+                    guide_alignment: None,
+                    centerline: None,
+                    merge_tangent: false,
+                    faced: true,
+                    stays_surface: true,
+                    connectors: vec![],
+                    leave: [None, None],
+                    sampled_ends: false,
+                    sampled_sections: false,
+                    keep_between: None,
+                    rails_leaning: false,
+                    measured_spacing: true,
+                    omit_construction: true,
+                    measured_ends: true,
+                    steady_halves: true,
+                },
+                None,
+            )
+            .unwrap();
+        doc.feature_mut(loft).unwrap().body_names = vec![name.into()];
+    }
+    let mut model = Model::new();
+    for x in [0.0, 1.0] {
+        place(&mut doc, part, rigid(Vec3::new(x, 20.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+        model.evaluate(&doc);
+        for r in &model.results {
+            assert!(r.error.is_none(), "{} at x={x}: {:?}", r.name, r.error);
+        }
+        assert!(model.last_recomputed > 0);
+        let fresh = eval_fresh_no_cache(&doc);
+        for name in ["Plain", "Tangent"] {
+            let bbox = kernel::measure(&model.state().body(name).unwrap().body).unwrap().bbox;
+            assert!((bbox.min.y - 20.0).abs() < 1e-3 && (bbox.max.y - 20.0).abs() < 1e-3, "{name}: {bbox:?}");
+            assert!((bbox.max.x - (10.0 + x)).abs() < 1e-3, "{name}: {bbox:?}");
+            assert_body_matches_fresh(&model, &fresh, name);
+        }
+    }
+}
+
 #[test]
 fn planar_surface_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
     let mut doc = Document::new("surface loft rail in C2");
@@ -13804,7 +13891,10 @@ fn planar_surface_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
                 crown: [0.0, 0.0],
                 rails: vec![SweepRail { sketch: SketchId(rail), curves: vec!["arc".into()] }],
                 rail_fit: RailFit::Stretch,
+                adapt_guide: false,
+                guide_alignment: None,
                 centerline: None,
+                merge_tangent: false,
                 faced: true,
                 stays_surface: true,
                 connectors: Vec::new(),

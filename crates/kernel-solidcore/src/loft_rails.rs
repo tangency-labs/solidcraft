@@ -112,6 +112,24 @@ pub(crate) fn path_seg_nurbs(s: &crate::PathSeg) -> Result<CurveN<4>> {
     }
 }
 
+/// The exact, oriented part of a curve bounded by a picked body edge.
+pub(crate) fn edge_nurbs(record: &solidcore_record::brep::Brep, index: usize, forward: bool) -> Result<CurveN<4>> {
+    use solidcore_record::brep::Curve;
+    let edge = record.edges.get(index).ok_or_else(|| KernelError::Invalid("an edge reference".into()))?;
+    let mut curve = crate::surface_ruled::base_curve(record, index, true)?;
+    // Lines and conics were already restricted when converted to NURBS.
+    if matches!(edge.curve, Curve::Spline { .. } | Curve::RationalSpline { .. } | Curve::Polyline { .. }) {
+        let [a, b] =
+            solidcore_ops::label::edge_curve_interval(edge).ok_or_else(|| KernelError::Invalid("a loft edge has no curve interval".into()))?;
+        let controls = curve.ctrl.iter().copied().map(hpoint).collect::<Vec<_>>();
+        let (knots, ctrl) = solidcraft_geom::bspline::segment(curve.degree, &curve.knots, &controls, a, b)
+            .map_err(|e| KernelError::Failed(format!("loft edge interval: {e}")))?;
+        curve.knots = knots;
+        curve.ctrl = ctrl.into_iter().map(array).collect();
+    }
+    if forward { normalized(&curve) } else { reverse_curve(&curve) }
+}
+
 /// Split a homogeneous NURBS curve at the midpoint of its parameter range into two exact halves
 /// normalized onto `[0, 1]`: how a 3D section whose pieces are each a run halves its longest.
 pub(crate) fn split_curve_half(c: &CurveN<4>) -> Result<(CurveN<4>, CurveN<4>)> {

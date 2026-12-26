@@ -486,7 +486,7 @@ fn normal_at(surface: &ExactSurface, forward: bool, p: Vec3) -> Option<Vec3> {
 /// The edge `e` of `r` as a NURBS curve with homogeneous control points, run the way the chain
 /// runs along it (`forward`), its parameter the curve's own (an arc's rational quadratic form,
 /// one span per quarter turn or less).
-fn base_curve(r: &Brep, e: usize, forward: bool) -> Result<CurveN<4>> {
+pub(crate) fn base_curve(r: &Brep, e: usize, forward: bool) -> Result<CurveN<4>> {
     let edge = r.edges.get(e).ok_or_else(|| KernelError::Invalid("an edge reference".into()))?;
     // On the curve itself: a conic's angles (its NURBS form, if any, is parameterised otherwise).
     let [t0, t1] =

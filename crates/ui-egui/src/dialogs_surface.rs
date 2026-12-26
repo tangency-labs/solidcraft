@@ -178,12 +178,14 @@ crate::dialog_descriptor::dialog_descriptors! {
             /// rail fits).
             Loft {
                 rail_fit: usize,
-                /// Whether the rail row holds guide rails or the centerline the walls follow
-                /// (#7754): an index into the sweep dialog's rail types, as Loft's.
                 rail_type: usize,
+                merge_tangent: bool,
                 /// How smoothly each end meets its section's extrusion or the face beside its
                 /// edges (#20545), [first, last].
                 continuity: [Continuity; 2],
+                crown: [f64; 2],
+                adapt_guide: bool,
+                guide_alignment: Option<[bool; 2]>,
                 /// The two sections, counted from 0, the loft is kept between (#36116); `None`
                 /// keeps the whole loft.
                 keep_between: Option<[usize; 2]>,
@@ -818,7 +820,17 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         },
         "surface.revolve" => Surf::Revolve { angle: "360 deg".into(), symmetric: false, axis: None },
         "surface.sweep" => Surf::Sweep(crate::dialogs_sweep::SweepOpts::default()),
-        "surface.loft" => Surf::Loft { rail_fit: 0, rail_type: 0, continuity: [Continuity::G0; 2], keep_between: None, stored: Vec::new() },
+        "surface.loft" => Surf::Loft {
+            rail_fit: 0,
+            stored: Vec::new(),
+            rail_type: 0,
+            merge_tangent: false,
+            continuity: [Continuity::G0; 2],
+            crown: [0.0; 2],
+            adapt_guide: false,
+            guide_alignment: None,
+            keep_between: None,
+        },
         "surface.offset_curve" => {
             Surf::OffsetCurve(crate::dialogs_offset_curve::OffsetCurveOpts::new(crate::dialogs::length_default(&app.session, "5")))
         }
@@ -1109,15 +1121,53 @@ pub(crate) fn rows(
         Surf::Sweep(opts) => enter |= crate::dialogs_sweep::rows(host, opts, "ss"),
         Surf::OffsetCurve(o) => enter |= crate::dialogs_offset_curve::rows(host, o),
         Surf::Helix(o) => enter |= crate::dialogs_helix::rows(host, o, inputs, active, drafts),
-        Surf::Loft { rail_fit, rail_type, continuity, keep_between, .. } => {
+        Surf::Loft { rail_fit, rail_type, merge_tangent, continuity, crown, adapt_guide, guide_alignment, keep_between, .. } => {
             crate::dialogs_sweep::rail_type_row(host, "sl", rail_type);
-            // A centerline carries the sections as they are: it has no fit.
-            if !crate::dialogs_sweep::is_centerline(*rail_type) {
-                crate::dialogs_sweep::rail_fit_row(host, "sl", rail_fit);
-            }
+            let centerline = crate::dialogs_sweep::is_centerline(*rail_type);
             loft_continuity_rows(host, "sl", continuity, Some(tr!("ui.surface_loft_continuity_tip")));
-            // A loft along a centerline is not cut at its sections.
-            if !crate::dialogs_sweep::is_centerline(*rail_type) {
+            let [from, to] = continuity;
+            let guided = !centerline && inputs.iter().skip(1).any(|input| !input.items.is_empty());
+            if guided {
+                let initial = guide_alignment.unwrap_or([*adapt_guide; 2]);
+                let [mut start, mut end] = initial;
+                if matches!(from, Continuity::G1 | Continuity::G2) {
+                    render(host, [Field::toggle("sl_align_start_guide", "ui.surface_loft_align_start_guide", &mut start)]);
+                }
+                if matches!(to, Continuity::G1 | Continuity::G2) {
+                    render(host, [Field::toggle("sl_align_end_guide", "ui.surface_loft_align_end_guide", &mut end)]);
+                }
+                if [start, end] != initial {
+                    *guide_alignment = Some([start, end]);
+                }
+            }
+            if !centerline {
+                let [from_crown, to_crown] = crown;
+                for (id, leaving, amount, weight_label, bulge_label) in [
+                    ("sl_from_bulge", *from, from_crown, "ui.surface_loft_start_tangent_weight", "Start bulge"),
+                    ("sl_to_bulge", *to, to_crown, "ui.surface_loft_end_tangent_weight", "End bulge"),
+                ] {
+                    if leaving == Continuity::G0 {
+                        continue;
+                    }
+                    if guided {
+                        let initial = 1.0 + *amount;
+                        let mut weight = initial;
+                        enter |= render(host, [Field::numeric(id, Numeric::Number(weight_label, &mut weight, 0.1..=3.0, 0.01, ""))]);
+                        if weight != initial {
+                            *amount = weight - 1.0;
+                        }
+                    } else {
+                        enter |= render(host, [Field::numeric(id, Numeric::Number(bulge_label, amount, -0.9..=3.0, 0.01, ""))]);
+                    }
+                }
+                crate::dialogs_sweep::rail_fit_row(host, "sl", rail_fit);
+                if !guided
+                    && *continuity == [Continuity::G0; 2]
+                    && inputs.first().is_none_or(|input| input.items.iter().all(|pick| !matches!(pick, Sel::Edge { .. })))
+                {
+                    render(host, [Field::toggle("sl_merge_tangent", "ui.surface_loft_merge_tangent", merge_tangent)]);
+                }
+                // A loft along a centerline is not cut at its sections.
                 let picks = inputs.first().map_or(0, |sections| sections.items.len());
                 enter |= loft_keep_rows(host, keep_between, picks);
             }
@@ -1700,7 +1750,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             crate::dialogs_sweep::params(app, opts, items(inputs, 2).first(), &[items(inputs, 3), items(inputs, 4)], &mut p)?;
             ("surface.sweep", p)
         }
-        Surf::Loft { rail_fit, rail_type, continuity, keep_between, stored } => {
+        Surf::Loft { rail_fit, rail_type, merge_tangent, continuity, crown, adapt_guide, guide_alignment, keep_between, stored } => {
             need(0, "the sections")?;
             // Each picked profile is a section, and so is each chain of picked curves (those of
             // one sketch that meet end to end), in the order of their first pick: two sections
@@ -1723,14 +1773,34 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             }
             let count = sections.len();
             let mut p = json!({ "sections": sections });
+            if *continuity != [Continuity::G0; 2] {
+                p["continuity"] = json!(continuity.map(Continuity::as_str));
+            }
+            if *crown != [0.0; 2] {
+                p["crown"] = json!(crown);
+            }
             let rails: Vec<&[Sel]> = (1..inputs.len()).map(|i| items(inputs, i)).collect();
-            crate::dialogs_sweep::rail_params(app, *rail_fit, &rails, &mut p)?;
-            // The rail row's one chain is the centerline the walls follow (#7754).
-            if crate::dialogs_sweep::is_centerline(*rail_type) {
-                // A loft along a centerline takes no connectors or end leaves, and the canvas
-                // offers no handles for them: the ones the dialog holds (an edited loft's, or
-                // ones dragged before the type was set) are left out, so the loft builds.
+            let guided = crate::dialogs_sweep::rail_params(app, *rail_fit, &rails, &mut p)?;
+            let centerline = crate::dialogs_sweep::is_centerline(*rail_type);
+            if centerline {
                 crate::dialogs_sweep::rails_as_centerline(&mut p)?;
+            } else if *merge_tangent
+                && !guided
+                && *continuity == [Continuity::G0; 2]
+                && items(inputs, 0).iter().all(|pick| !matches!(pick, Sel::Edge { .. }))
+            {
+                p["merge_tangent"] = json!(true);
+            }
+            if guided && !centerline && *continuity != [Continuity::G0; 2] {
+                if let Some([first, last]) = *guide_alignment {
+                    let [start, end] = *continuity;
+                    p["guide_alignment"] =
+                        json!([first && matches!(start, Continuity::G1 | Continuity::G2), last && matches!(end, Continuity::G1 | Continuity::G2)]);
+                } else if *adapt_guide {
+                    p["adapt_guide"] = json!(true);
+                }
+            }
+            if centerline {
                 crate::loft_handles::no_shape_params(extra, &mut p);
             } else {
                 // Connectors and end leaves set with the canvas handles (#16528).
@@ -2503,22 +2573,22 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             sections,
             rails,
             rail_fit,
-            centerline,
             continuity,
             crown,
+            adapt_guide,
+            guide_alignment,
+            centerline,
+            merge_tangent,
             connectors,
             leave,
             sampled_sections,
             keep_between,
             ..
         } => {
-            // What the dialog does not show is kept as it was: each end's crown, a loft saved
-            // before #32055 sampling its 3D sketch sections (so an edit, a rename too, leaves its
-            // surface as it was), and the connectors and end leaves the canvas handles edit
-            // (#16528). Each end's continuity is the dialog's own (#20545).
-            if *crown != [0.0, 0.0] {
-                kept.insert("crown".into(), json!(crown));
-            }
+            // What the dialog does not show is kept as it was: a loft saved before #32055 sampling
+            // its 3D sketch sections (so an edit, a rename too, leaves its surface as it was), and
+            // the connectors and end leaves the canvas handles edit (#16528). Each end's continuity
+            // (#20545) and crown are the dialog's own.
             if *sampled_sections {
                 kept.insert("sampled_sections".into(), json!(true));
             }
@@ -2544,7 +2614,11 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 Surf::Loft {
                     rail_fit: crate::dialogs_sweep::rail_fit_index(*rail_fit),
                     rail_type,
+                    merge_tangent: *merge_tangent,
                     continuity: *continuity,
+                    crown: *crown,
+                    adapt_guide: *adapt_guide,
+                    guide_alignment: *guide_alignment,
                     keep_between: *keep_between,
                     stored,
                 },
@@ -3083,6 +3157,21 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
         sync_split_tool(s, &mut ins);
     }
     Some((Kind::Surface(k), ins, kept))
+}
+
+/// The guide actually used by the current loft preview, in the same coordinates as the preview body.
+pub(crate) fn loft_guides(app: &crate::SolveApp) -> &[Vec<Vec3>] {
+    if matches!(app.dialog.as_ref().map(|d| &d.kind),
+        Some(Kind::Surface(Surf::Loft { adapt_guide, guide_alignment, .. }))
+            if guide_alignment.map_or(*adapt_guide, |ends| ends.contains(&true)))
+        && app.preview.active
+        && !app.preview.busy
+        && !app.preview.rolled_back
+    {
+        &app.preview.loft_guides
+    } else {
+        &[]
+    }
 }
 
 #[cfg(test)]

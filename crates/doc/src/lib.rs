@@ -295,6 +295,7 @@ pub use eval::THREAD_CLEARANCE_TAPER;
 pub use eval::THREAD_OFFSET_NEGATIVE;
 pub use eval::THREAD_OFFSET_WITH_TIP;
 pub use eval::ThreadInfo;
+pub use eval::adapted_loft_guide;
 pub use eval::align_motion;
 pub use eval::blend_edge_by_name;
 pub use eval::blend_target;

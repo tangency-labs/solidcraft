@@ -931,6 +931,47 @@ fn a_surface_loft_kept_between_two_sections_keeps_them_through_an_edit() {
     assert_eq!(kept(&h), None);
 }
 
+#[test]
+fn guided_surface_loft_keeps_alignment_and_weights_through_an_edit() {
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width":1280,"height":720}));
+    for (name, z, body) in [("Base", 0, "Support"), ("High", 40, "FarSupport")] {
+        h.app.run("sketch.create", json!({"name":name, "plane":{"origin":[0,0,z],"x_dir":[1,0,0],"y_dir":[0,1,0]}})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[0,0],[10,0]],"ids":["section"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("surface.extrude", json!({"sketch":name,"curves":["section"],"distance":10,"body_name":body})).unwrap();
+    }
+    h.app.run("sketch.create", json!({"plane":"XZ","name":"Guide"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[10,-10],[10,-40]],"ids":["rail"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app
+        .run(
+            "surface.loft",
+            json!({
+                "sections":[{"body":"Support","edges":[[5,0,10]]},{"body":"FarSupport","edges":[[5,0,40]]}],
+                "rails":[{"sketch":"Guide","curves":["rail"]}],
+                "continuity":["g1","g2"],"guide_alignment":[true,false],"crown":[-0.5,0.0]
+            }),
+        )
+        .unwrap();
+    let name = h.app.session.doc.features.last().unwrap().name.clone();
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(8);
+    assert!(h.widget("Align guide to start surface").is_some());
+    assert!(h.widget("Align guide to end surface").is_some());
+    ok(&mut h);
+    let FeatureKind::SurfaceLoft { guide_alignment, crown, .. } = &h.app.session.doc.find_feature(&name).unwrap().kind else { panic!() };
+    assert_eq!(*guide_alignment, Some([true, false]));
+    assert_eq!(*crown, [-0.5, 0.0]);
+
+    edit(&mut h, &name);
+    click(&mut h, "dialog:loft:sections:reverse");
+    ok(&mut h);
+    let FeatureKind::SurfaceLoft { guide_alignment, crown, .. } = &h.app.session.doc.find_feature(&name).unwrap().kind else { panic!() };
+    assert_eq!(*guide_alignment, Some([false, true]));
+    assert_eq!(*crown, [0.0, -0.5]);
+}
+
 /// A loft with a section on a flat 3D sketch loop (#32026) opens no Loft dialog, which would
 /// drop the section: the status line says so and names what edits it, and the design is as it
 /// was.

@@ -637,7 +637,7 @@ fn continuity_order(g: Continuity) -> usize {
 
 /// The normal curvature of a surface at `uv` along the unit tangent `w`: `n·r''` of the unit-speed
 /// curve on it leaving that way (the second fundamental form, exact second derivatives).
-fn normal_curvature(s: &ExactSurface, uv: [f64; 2], n: Vec3, w: Vec3) -> Result<f64> {
+pub(crate) fn normal_curvature(s: &ExactSurface, uv: [f64; 2], n: Vec3, w: Vec3) -> Result<f64> {
     let fail = || KernelError::Failed("patch: the face beside an edge has no curvature there".into());
     let (_, ru, rv) = s.derivs(uv[0], uv[1]).ok_or_else(fail)?;
     let (ruu, ruv, rvv) = s.second(uv[0], uv[1]).ok_or_else(fail)?;

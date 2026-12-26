@@ -3608,6 +3608,32 @@ pub fn loft_sheet_shaped(
     lofted_sheet(sections, Some(joins), rails, fit, faced, shape)
 }
 
+/// A planar-section loft that makes a single run out of adjacent tangent section segments.
+pub fn loft_sheet_merge_tangent(sections: &[(Plane, Vec<Seg2>)], joins: &[Vec<bool>], faced: bool, shape: &LoftShape) -> Result<Body> {
+    let closed = sheet_sections_closed(sections)?;
+    let joins: Vec<Vec<bool>> = sections
+        .iter()
+        .enumerate()
+        .map(|(section, (_, chain))| {
+            chain
+                .iter()
+                .enumerate()
+                .map(|(index, current)| {
+                    if index == 0 && !closed {
+                        return false;
+                    }
+                    if joins.get(section).and_then(|row| row.get(index)).copied().unwrap_or(false) {
+                        return true;
+                    }
+                    let previous = &chain[(index + chain.len() - 1) % chain.len()];
+                    chain.len() > 1 && solidcore_ops::sweep::loft_section_tangent_join(previous, current)
+                })
+                .collect()
+        })
+        .collect();
+    loft_sheet_shaped(sections, &joins, &[], crate::RailFit::Scale, faced, shape)
+}
+
 /// [`loft_sheet_shaped`] whose ends meet the straight extrusion of their section square to its
 /// plane (#20545), as a solid loft's do ([`LoftShape::continuity`]): `continuity[e]` `g0` passes
 /// through that section, `g1` leaves it square to its plane, `g2` also with no bend across it,
@@ -3711,10 +3737,30 @@ fn section_curves(sec: &SpaceLoftSection) -> Result<Vec<solidcraft_geom::bspline
             segs.iter().map(|s| crate::loft_rails::nurbs(&crate::freeform::segment(plane, s)?.0)).collect()
         }
         SpaceLoftSection::Space(path) => crate::point_path::path_segs(path)?.iter().map(crate::loft_rails::path_seg_nurbs).collect(),
+        SpaceLoftSection::Edges { curves, .. } => Ok(curves.clone()),
     }
 }
 
 pub use solidcraft_kernel_api::op_values::{SpaceLoftPoint, SpaceLoftSection};
+
+/// Resolve an open edge chain for a guided loft.
+pub fn loft_edge_section(body: &Body, picks: &[Vec3]) -> Result<SpaceLoftSection> {
+    body.require_brep("surface loft")?;
+    if picks.is_empty() || picks.len() > 10_000 || picks.iter().any(|p| !p.is_finite()) {
+        return Err(invalid("pick 1 to 10000 points on the edges of a loft section"));
+    }
+    let (chain, closed) = picked_chain(body, picks)?;
+    if closed {
+        return Err(invalid("not supported yet: a closed edge section in a loft with guide rails"));
+    }
+    if chain.len() > 4096 {
+        return Err(invalid("a loft section has too many curves"));
+    }
+    let curves: Vec<_> =
+        chain.into_iter().map(|(edge, forward)| crate::loft_rails::edge_nurbs(body.record(), edge, forward)).collect::<Result<_>>()?;
+    let (start, _) = curves.first().and_then(crate::loft_rails::curve_ends).ok_or_else(|| invalid("a loft edge cannot be evaluated"))?;
+    Ok(SpaceLoftSection::Edges { curves, start })
+}
 
 /// [`loft_sheet_with_rails`] for sections that include 3D sketch curves (or mixed planar and 3D
 /// sketch sections), all open, following up to 16 guide rails (`fit` saying how they reshape the
@@ -3952,6 +3998,7 @@ fn lofted_sheet_space(
         }
         let empty = |sec: &SpaceLoftSection| -> Result<bool> {
             Ok(match sec {
+                SpaceLoftSection::Edges { curves, .. } => curves.is_empty(),
                 SpaceLoftSection::Planar { segs, .. } => segs.is_empty(),
                 SpaceLoftSection::Space(path) => crate::point_path::path_segs_by_piece(path)?.is_empty(),
             })
@@ -4000,6 +4047,7 @@ fn lofted_sheet_space(
 #[must_use]
 pub fn space_loft_section_closed(sec: &SpaceLoftSection) -> bool {
     match sec {
+        SpaceLoftSection::Edges { .. } => false,
         SpaceLoftSection::Planar { segs, .. } => !segs.is_empty() && loft_section_closed(segs),
         SpaceLoftSection::Space(path) => crate::point_path::path_segs_by_piece(path)
             .ok()
@@ -4197,6 +4245,7 @@ fn closed_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool
     let mut flat: Vec<bool> = Vec::new();
     for (k, sec) in sections.iter().enumerate() {
         match sec {
+            SpaceLoftSection::Edges { .. } => return Err(invalid("a guided edge section must be open")),
             SpaceLoftSection::Planar { plane, segs } => {
                 checked_planar_space_section(plane, segs)?;
                 flat.extend((0..segs.len()).map(|i| joins.and_then(|j| j.get(k)).and_then(|j| j.get(i)).copied().unwrap_or(false)));
@@ -4696,6 +4745,22 @@ fn open_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool>]
                 offset += segs.len();
                 raw.push(Raw { plane: Some(*plane), items, joined });
             }
+            SpaceLoftSection::Edges { curves, .. } => {
+                let (Some(first), Some(last)) = (curves.first(), curves.last()) else {
+                    return Err(invalid("a loft section has no curves"));
+                };
+                if curves.len() > 4096 {
+                    return Err(invalid("a loft section has too many curves"));
+                }
+                let (start, _) = crate::loft_rails::curve_ends(first).ok_or_else(|| invalid("a loft edge cannot be evaluated"))?;
+                let (_, end) = crate::loft_rails::curve_ends(last).ok_or_else(|| invalid("a loft edge cannot be evaluated"))?;
+                if start.dist(end) <= 1e-6 {
+                    return Err(invalid("not supported yet: a closed edge section in a loft with guide rails"));
+                }
+                let items = curves.iter().cloned().enumerate().map(|(i, c)| (c, None, offset + i)).collect();
+                offset += curves.len();
+                raw.push(Raw { plane: None, items, joined: vec![false; curves.len()] });
+            }
             SpaceLoftSection::Space(path) => {
                 let segs = crate::point_path::path_segs_by_piece(path)?;
                 if segs.len() > MAX_SPACE_SECTION_PIECES {
@@ -4796,6 +4861,7 @@ fn open_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool>]
 /// sketch curve of its path.
 fn space_section_spans(k: usize, sec: &SpaceLoftSection, joins: &[Vec<bool>]) -> Result<(Vec<crate::PathSeg>, Vec<bool>)> {
     match sec {
+        SpaceLoftSection::Edges { .. } => Err(invalid("a body edge section takes no connectors")),
         SpaceLoftSection::Planar { plane, segs } => {
             checked_planar_space_section(plane, segs)?;
             let joined = (0..segs.len()).map(|i| i > 0 && joins.get(k).and_then(|j| j.get(i)).copied().unwrap_or(false)).collect();
@@ -4985,6 +5051,7 @@ fn space_span_places(sections: &[SpaceLoftSection], given: &[solidcore_ops::swee
         .zip(given)
         .map(|(sec, spans)| {
             let path = match sec {
+                SpaceLoftSection::Edges { .. } => return Err(invalid("a body edge section takes no connectors")),
                 SpaceLoftSection::Planar { .. } => None,
                 SpaceLoftSection::Space(path) => Some(path),
             };
@@ -7467,6 +7534,22 @@ mod tests {
         assert!(tube.is_surface());
         let want = 2.0 * PI * 2.0 * 10.0;
         assert!(rel(area(&tube), want) < 2e-3, "{} vs {want}", area(&tube)); // (measured on meshes)
+    }
+
+    #[test]
+    fn loft_can_merge_tangent_walls_and_keep_a_corner() {
+        let arc = Seg2::Arc { center: Vec2::new(10.0, 10.0), radius: 10.0, start: -std::f64::consts::FRAC_PI_2, sweep: std::f64::consts::FRAC_PI_2 };
+        let straight = Seg2::Line { a: Vec2::ZERO, b: arc.start() };
+        let corner = Seg2::Line { a: arc.end(), b: Vec2::new(25.0, 10.0) };
+        let chain = vec![straight, arc, corner];
+        let sections = [(Plane::XY, chain.clone()), (Plane::XY.offset(5.0), chain)];
+        let joins = [vec![false; 3], vec![false; 3]];
+        let shape = LoftShape::default();
+        let separate = loft_sheet_shaped(&sections, &joins, &[], crate::RailFit::Scale, true, &shape).unwrap();
+        let merged = loft_sheet_merge_tangent(&sections, &joins, true, &shape).unwrap();
+        assert_eq!(separate.face_count(), 3);
+        assert!(merged.is_surface());
+        assert_eq!(merged.face_count(), 2);
     }
 
     /// A sheet lofted through three open sections of two cubics each, meeting tangent at x = 5

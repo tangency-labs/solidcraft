@@ -1,0 +1,37 @@
+{
+  "en": {
+    "ui.surface_loft_end_tangent_weight": "End tangency weight",
+    "ui.surface_loft_merge_tangent": "Merge tangent edges",
+    "ui.surface_loft_start_tangent_weight": "Start tangency weight"
+  },
+  "ar": {
+    "ui.surface_loft_end_tangent_weight": "وزن التماس عند النهاية",
+    "ui.surface_loft_merge_tangent": "دمج الحواف المتماسة",
+    "ui.surface_loft_start_tangent_weight": "وزن التماس عند البداية"
+  },
+  "he": {
+    "ui.surface_loft_end_tangent_weight": "משקל ההשקה בסוף",
+    "ui.surface_loft_merge_tangent": "מיזוג קצוות משיקים",
+    "ui.surface_loft_start_tangent_weight": "משקל ההשקה בהתחלה"
+  },
+  "it": {
+    "ui.surface_loft_end_tangent_weight": "Peso della tangenza finale",
+    "ui.surface_loft_merge_tangent": "Unisci spigoli tangenti",
+    "ui.surface_loft_start_tangent_weight": "Peso della tangenza iniziale"
+  },
+  "ja": {
+    "ui.surface_loft_end_tangent_weight": "終点の接線の重み",
+    "ui.surface_loft_merge_tangent": "接線連続のエッジを結合",
+    "ui.surface_loft_start_tangent_weight": "始点の接線の重み"
+  },
+  "vi": {
+    "ui.surface_loft_end_tangent_weight": "Trọng số tiếp tuyến ở cuối",
+    "ui.surface_loft_merge_tangent": "Gộp các cạnh tiếp xúc",
+    "ui.surface_loft_start_tangent_weight": "Trọng số tiếp tuyến ở đầu"
+  },
+  "zh": {
+    "ui.surface_loft_end_tangent_weight": "终点切线权重",
+    "ui.surface_loft_merge_tangent": "合并相切边",
+    "ui.surface_loft_start_tangent_weight": "起点切线权重"
+  }
+}

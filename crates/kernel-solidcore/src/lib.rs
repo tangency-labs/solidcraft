@@ -394,6 +394,7 @@ pub use boundary_network::MIN_TANGENT_STRENGTH;
 pub use boundary_network::boundary_join;
 pub use boundary_network::boundary_surface;
 pub use boundary_network::boundary_surface_noted;
+pub use boundary_network::{adapt_boundary_guide, align_boundary_guide};
 pub use bridge::Frame;
 pub use bridge::blend_between;
 pub use bridge::bridge;
@@ -537,9 +538,8 @@ pub use iso::MAX_ISO_COUNT;
 pub use iso::iso_curves;
 pub use iso::iso_grid;
 pub use loft_blend::loft_blend;
-pub use loft_centerline::loft_along_centerline;
 pub use loft_centerline::loft_rail_runs_through_middles;
-pub use loft_centerline::loft_sheet_along_centerline;
+pub use loft_centerline::{loft_along_centerline, loft_sheet_along_centerline};
 pub use loft_shape::{
     LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, loft_arrow_angle, loft_end_arrows, loft_outline_lengths,
     loft_outline_place, loft_paired_points, loft_section_point, profile_curve_fraction, profile_curve_point,
@@ -928,6 +928,7 @@ pub use surfaces::thicken_opposite_sides;
 pub use surfaces::unstitch;
 pub use surfaces::unstitch_edges;
 pub use surfaces::{check_round_picks, faces_crossed_from, rounded_parts, sewn_along_whole_edges, sewn_seams};
+pub use surfaces::{loft_edge_section, loft_sheet_merge_tangent};
 pub use surfaces::{loft_space_paired, loft_space_shown};
 pub use sweep_path::RailFit;
 pub use sweep_path::SweepOptions;

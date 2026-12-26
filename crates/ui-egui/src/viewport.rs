@@ -16869,6 +16869,13 @@ fn points_2d(app: &SolveApp, painter: &egui::Painter, proj: &Proj, navigating: b
             }
         }
     }
+    for guide in crate::dialogs_surface::loft_guides(app) {
+        for pair in guide.windows(2) {
+            if let (Some(a), Some(b)) = (proj.to_screen(pair[0]), proj.to_screen(pair[1])) {
+                painter.line_segment([a, b], Stroke::new(2.5, t.sel_edge));
+            }
+        }
+    }
     // The Frame Member being made: its centrelines, for Remove Tube (#15705).
     crate::dialogs_frame::draw_tubes(app, painter, proj);
     // The names of a Boundary Surface's curves while their list is open (#24168).

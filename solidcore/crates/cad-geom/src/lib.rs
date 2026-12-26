@@ -59,6 +59,7 @@ pub mod failure_limit;
 pub mod flat_loop;
 pub mod forms;
 pub mod frame;
+pub mod guide;
 pub mod hash;
 pub mod helix;
 pub mod helix_hatch;

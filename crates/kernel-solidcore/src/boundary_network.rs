@@ -12,12 +12,13 @@
 //! general case: three or four sides, interior curves, 3D curves and edges.
 
 use solidcore_ops::eval_curve::ExactCurve;
+use solidcore_ops::network::guide::{self, GuideEnd, StraightGuide, align_guide_controls};
 use solidcore_ops::network::{
     self as ops_net, Beside, BoundaryCurve as OpsCurve, CurveId, EdgePiece, Family, Fitted, NetworkSurfaceRefusal, SideNote, SourceRefusal,
 };
 use solidcore_record::brep::Brep;
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
-use solidcraft_geom::bspline::NurbsSurface;
+use solidcraft_geom::bspline::{HPoint, NurbsSurface};
 use solidcraft_geom::prelude::*;
 use solidcraft_smlib::flat::MAX_TOLERANCE;
 
@@ -371,6 +372,7 @@ pub fn boundary_surface_noted(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Resul
                 }
                 CurveSource::Points(pts) => (OpsCurve::Points(pts.iter().map(|p| [p.x, p.y, p.z]).collect()), None),
                 CurveSource::Path(path) => (OpsCurve::Points(crate::point_path_points(path).iter().map(|p| [p.x, p.y, p.z]).collect()), None),
+                CurveSource::ExactPath(path) => (OpsCurve::Sketch(path_pieces(path)?), None),
                 CurveSource::Point(p) => {
                     if !p.is_finite() {
                         return Err(KernelError::Invalid(format!("{} is not a finite point", c.label)));
@@ -538,6 +540,226 @@ fn path_pieces(path: &PointPath) -> Result<Vec<(solidcore_record::brep::Curve, [
     Ok(out)
 }
 
+/// Adapt the guide only at planar supports, as existing saved lofts request.
+pub fn adapt_boundary_guide(path: &PointPath, sections: &[BoundaryCurve<'_>]) -> Result<PointPath> {
+    aligned_guide(path, sections, None)
+}
+
+/// Match guide derivatives at the selected sections, ordered from first to last section,
+/// even if the guide curve itself runs in the opposite direction.
+pub fn align_boundary_guide(path: &PointPath, sections: &[BoundaryCurve<'_>], selected: [bool; 2]) -> Result<PointPath> {
+    let cropped = if selected.contains(&true) { crop_straight_guide(path, sections)? } else { None };
+    aligned_guide(cropped.as_ref().unwrap_or(path), sections, Some(selected))
+}
+
+/// A straight rail can continue past a section. Keep only the part between the
+/// two outside sections when each of their edge chains gives a single crossing.
+fn crop_straight_guide(path: &PointPath, sections: &[BoundaryCurve<'_>]) -> Result<Option<PointPath>> {
+    let segments = crate::point_path::path_segs(path)?;
+    let [seg] = segments.as_slice() else { return Ok(None) };
+    let (curve, _) = crate::point_path::record_curve(seg)?;
+    if !matches!(curve, solidcore_record::brep::Curve::Line { .. }) {
+        return Ok(None);
+    }
+    let (a, b) = (seg.start(), seg.end());
+    let Some(line) = StraightGuide::new(a, b) else { return Ok(None) };
+    let Some(first) = sections.first() else { return Ok(None) };
+    let Some(last) = sections.last() else { return Ok(None) };
+    let crossing = |section: &BoundaryCurve<'_>| -> Result<Option<Vec3>> {
+        let CurveSource::Edges { body, at } = &section.source else { return Ok(None) };
+        let (chain, _) = crate::surfaces::picked_chain(body, at)?;
+        let form = body.ops_body_result("loft guide", || KernelError::Invalid("a mesh has no loft section edges".into()))?;
+        let (ops, order) = &*form;
+        let mut point: Option<Vec3> = None;
+        for (index, _) in chain {
+            let hit = ops.closest_to_segment(order, &[], &[index], a.into(), b.into()).map_err(|e| crate::body::ops_failure("loft guide", e))?;
+            let Some(hit) = hit.filter(|hit| hit.distance <= CROSS_TOLERANCE) else { continue };
+            let Some(edge) = body.record().edges.get(index) else { continue };
+            // A rail running along an edge has no unique crossing.
+            let param = solidcore_ops::curve::closest_point_over(edge.parameters(), edge.interval, hit.to, CROSS_TOLERANCE).ok().flatten();
+            let Some(tangent) = param.and_then(|hit| ExactCurve::read(edge.parameters()).ok()?.derivs(hit.parameter).map(|(_, tangent)| tangent))
+            else {
+                return Ok(None);
+            };
+            if !line.crosses(tangent) {
+                return Ok(None);
+            }
+            let at = Vec3::from(hit.from);
+            if point.is_some_and(|p| p.dist(at) > CROSS_TOLERANCE) {
+                return Ok(None);
+            }
+            point = Some(at);
+        }
+        Ok(point)
+    };
+    let (Some(first), Some(last)) = (crossing(first)?, crossing(last)?) else { return Ok(None) };
+    if first.dist(last) <= CROSS_TOLERANCE {
+        return Ok(None);
+    }
+    let (from, to) = line.ordered(first, last);
+    if from.dist(a) <= CROSS_TOLERANCE && to.dist(b) <= CROSS_TOLERANCE {
+        return Ok(None);
+    }
+    Ok(Some(PointPath { pieces: vec![crate::PointPiece::Spans(vec![PathSeg::Line { a: from, b: to }])] }))
+}
+
+fn aligned_guide(path: &PointPath, sections: &[BoundaryCurve<'_>], selected: Option<[bool; 2]>) -> Result<PointPath> {
+    use solidcore_record::brep::Curve;
+    let segments = crate::point_path::path_segs(path)?;
+    let [seg] = segments.as_slice() else {
+        return Err(KernelError::Invalid("guide adaptation needs one polynomial spline span".into()));
+    };
+    let ends = [seg.start(), seg.end()];
+    let pieces = path_pieces(path)?;
+    let [(curve, interval)] = pieces.as_slice() else {
+        return Err(KernelError::Invalid("guide adaptation needs one polynomial spline span".into()));
+    };
+    let mut support = [None; 2];
+    let last = sections.len().saturating_sub(1);
+    for (i, section) in sections.iter().enumerate() {
+        let enabled = selected.is_none_or(|[first, end]| (i == 0 && first) || (i == last && end));
+        if !enabled || section.continuity == Continuity::G0 {
+            continue;
+        }
+        let CurveSource::Edges { body, at } = &section.source else { continue };
+        let (chain, _) = crate::surfaces::picked_chain(body, at)?;
+        let record = body.record();
+        let mut met = false;
+        for (index, forward) in chain {
+            let Some([use_]) = record.edges.get(index).map(|edge| edge.uses.as_slice()) else { continue };
+            let plane = body.planar_face(use_.face as usize);
+            if selected.is_none() && plane.is_none() {
+                continue;
+            }
+            for (stop, p) in ends.into_iter().enumerate() {
+                if plane.is_some_and(|pl| pl.height(p).abs() > CROSS_TOLERANCE)
+                    || !body.closest_to_point(&[], &[index], p.into())?.is_some_and(|on| on.distance <= CROSS_TOLERANCE)
+                {
+                    continue;
+                }
+                let match_curvature = section.continuity == Continuity::G2;
+                let end = if let Some(pl) = plane {
+                    GuideEnd { point: p, normal: guide::plane_normal(pl.x, pl.y), curvature: match_curvature.then_some(0.0) }
+                } else {
+                    let fail = || KernelError::Invalid(format!("{}: could not align the guide to the support face", section.label));
+                    let beside = beside(&section.label, record, index, forward)?;
+                    let surface = solidcore_ops::eval_surface::ExactSurface::new(&beside.surface).map_err(|_| fail())?;
+                    let uv = surface.project(p, None, CROSS_TOLERANCE).ok_or_else(fail)?;
+                    let (_, su, sv) = surface.derivs(uv[0], uv[1]).ok_or_else(fail)?;
+                    let normal = guide::unit_normal(su, sv).ok_or_else(fail)?;
+                    let curvature = if match_curvature {
+                        let rail = ExactCurve::read(curve).map_err(|_| fail())?;
+                        let (_, tangent) = rail.derivs(interval[stop]).ok_or_else(fail)?;
+                        let direction = guide::tangent_direction(tangent, normal).ok_or_else(fail)?;
+                        Some(crate::fill::normal_curvature(&surface, uv, normal, direction)?)
+                    } else {
+                        None
+                    };
+                    GuideEnd { point: p, normal, curvature }
+                };
+                support[stop] = Some(end);
+                met = true;
+            }
+        }
+        if selected.is_some() && !met {
+            return Err(KernelError::Invalid(format!("{}: the guide must end on its support edge to align to the surface", section.label)));
+        }
+    }
+    if support.iter().all(Option::is_none) {
+        return Ok(path.clone());
+    }
+    let spline = as_spline(curve.clone(), *interval).ok_or_else(guide_spline_error)?;
+    let mut middle = polynomial_guide(spline)?;
+    // A tangent line has no second control to compare against the requested curvature.
+    // Elevation preserves the line and gives each end independent derivative controls.
+    if support.iter().flatten().any(|end| end.curvature.is_some()) {
+        middle = elevate_guide(middle)?;
+    }
+    let Curve::Spline { points, .. } = &middle else { return Err(guide_spline_error()) };
+    let [start, end] = interval;
+    let [first, last] = support;
+    let needs_alignment = |support: GuideEnd, reversed| {
+        let mut aligned = points.clone();
+        align_guide_controls(&mut aligned, support, reversed);
+        aligned.iter().zip(points).any(|(a, b)| Vec3::from(*a).dist(Vec3::from(*b)) > 1e-10)
+    };
+    // These are fractions of the original spline parameter, not of its arc length.
+    const END_FRACTION: f64 = 0.2;
+    let split = |curve: &Curve, t| solidcore_ops::curve_knots::split_at(curve, t).map_err(|e| KernelError::Invalid(format!("guide adaptation: {e}")));
+    let first = first.filter(|&support| needs_alignment(support, false));
+    let last = last.filter(|&support| needs_alignment(support, true));
+    if first.is_none() && last.is_none() {
+        return Ok(path.clone());
+    }
+    let mut spans = Vec::with_capacity(3);
+    if let Some(support) = first {
+        let (head, rest) = split(&middle, start + (end - start) * END_FRACTION)?;
+        spans.push(adapt_guide_span(head, support, false)?);
+        middle = rest;
+    }
+    let tail = if let Some(support) = last {
+        let (rest, tail) = split(&middle, end - (end - start) * END_FRACTION)?;
+        middle = rest;
+        Some(adapt_guide_span(tail, support, true)?)
+    } else {
+        None
+    };
+    spans.push(guide_bezier(middle)?);
+    spans.extend(tail);
+    Ok(PointPath { pieces: vec![crate::PointPiece::Spans(spans)] })
+}
+
+fn guide_spline_error() -> KernelError {
+    KernelError::Invalid("guide adaptation needs a non-rational spline".into())
+}
+
+/// A common homogeneous weight cancels exactly. Unequal weights change the curve.
+fn polynomial_guide(curve: solidcore_record::brep::Curve) -> Result<solidcore_record::brep::Curve> {
+    use solidcore_record::brep::Curve;
+    match curve {
+        Curve::Spline { .. } => Ok(curve),
+        Curve::RationalSpline { knots, homogeneous } => {
+            let w = homogeneous.first().ok_or_else(guide_spline_error)?[3];
+            if !w.is_finite() || w == 0.0 || homogeneous.iter().any(|p| p[3] != w) {
+                return Err(guide_spline_error());
+            }
+            let points = homogeneous.into_iter().map(|[x, y, z, _]| [x / w, y / w, z / w]).collect::<Vec<_>>();
+            if points.iter().flatten().any(|v| !v.is_finite()) {
+                return Err(guide_spline_error());
+            }
+            Ok(Curve::Spline { knots, points })
+        }
+        _ => Err(guide_spline_error()),
+    }
+}
+
+fn elevate_guide(curve: solidcore_record::brep::Curve) -> Result<solidcore_record::brep::Curve> {
+    let curve = polynomial_guide(curve)?;
+    let solidcore_record::brep::Curve::Spline { points, .. } = &curve else { return Err(guide_spline_error()) };
+    if points.len() >= 6 {
+        return Ok(curve);
+    }
+    let (elevated, _) = solidcore_ops::curve_knots::set_degree(&curve, 5, 0.0).map_err(|e| KernelError::Invalid(format!("guide adaptation: {e}")))?;
+    polynomial_guide(elevated)
+}
+
+fn adapt_guide_span(curve: solidcore_record::brep::Curve, support: GuideEnd, reversed: bool) -> Result<PathSeg> {
+    let mut elevated = elevate_guide(curve)?;
+    let solidcore_record::brep::Curve::Spline { points, .. } = &mut elevated else { return Err(guide_spline_error()) };
+    align_guide_controls(points, support, reversed);
+    guide_bezier(elevated)
+}
+
+fn guide_bezier(curve: solidcore_record::brep::Curve) -> Result<PathSeg> {
+    let solidcore_record::brep::Curve::Spline { points, .. } = polynomial_guide(curve)? else {
+        return Err(guide_spline_error());
+    };
+    let controls = points.into_iter().map(|p| HPoint::weighted(Vec3::from(p), 1.0)).collect::<Vec<_>>();
+    crate::SpaceBezier::new(&controls)
+        .map(PathSeg::Bezier)
+        .ok_or_else(|| KernelError::Invalid("guide adaptation could not build the spline span".into()))
+}
+
 /// The record curve `c` as a spline on its own parameter over `interval` (a line as a degree-1
 /// spline whose knots span `interval`, its parameter as the line's: `start + t * (end - start)`,
 /// which an edge's interval need not keep inside `[0, 1]`); `None` for a curve with no spline form
@@ -580,7 +802,7 @@ fn input_curves(c: &BoundaryCurve) -> Result<Option<Vec<(solidcore_record::brep:
                 }
             }
         }
-        CurveSource::Path(path) => {
+        CurveSource::Path(path) | CurveSource::ExactPath(path) => {
             for (curve, interval) in path_pieces(path)? {
                 let Some(curve) = as_spline(curve, interval) else {
                     return Err(unproved(&c.label, "a curve has no spline form"));
@@ -1233,6 +1455,158 @@ mod tests {
     fn sheet() -> Body {
         let sq = Loop2::polygon(&[Vec2::new(0.0, -10.0), Vec2::new(10.0, -10.0), Vec2::new(10.0, 0.0), Vec2::new(0.0, 0.0)]);
         patch_region(&Plane::XY, &Region2 { outer: sq, holes: vec![] }).unwrap()
+    }
+
+    #[test]
+    fn only_a_common_bezier_weight_cancels() {
+        use solidcore_record::brep::Curve;
+        let guide = |w| Curve::RationalSpline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            homogeneous: vec![[0.0, 0.0, 0.0, 2.0], [2.0, 4.0, 0.0, w], [4.0, 0.0, 0.0, 2.0]],
+        };
+        let PathSeg::Bezier(span) = guide_bezier(guide(2.0)).unwrap() else { panic!("expected a polynomial span") };
+        assert!(span.point(0.5).unwrap().dist(Vec3::new(1.0, 1.0, 0.0)) < 1e-12);
+        assert!(guide_bezier(guide(1.0)).is_err());
+    }
+
+    #[test]
+    fn adapting_a_guide_keeps_the_middle_and_joins_it_with_two_derivatives() {
+        let support = sheet();
+        let section = BoundaryCurve {
+            label: "Support".into(),
+            source: CurveSource::Edges { body: &support, at: vec![Vec3::new(5.0, 0.0, 0.0)] },
+            continuity: Continuity::G2,
+            strength: 1.0,
+        };
+        let original =
+            crate::SpaceBezier::cubic([Vec3::new(10.0, 0.0, 0.0), Vec3::new(10.0, 4.0, 2.0), Vec3::new(10.0, 12.0, 5.0), Vec3::new(10.0, 20.0, 9.0)])
+                .unwrap();
+        // Use the ordinary planar sketch representation of the polynomial.
+        let plane = Plane { origin: Vec3::new(10.0, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+        let [p0, p1, p2, p3] = [Vec2::ZERO, Vec2::new(4.0, 2.0), Vec2::new(12.0, 5.0), Vec2::new(20.0, 9.0)];
+        for segment in [PathSeg::Curve { plane, seg: Seg2::Cubic { p0, p1, p2, p3 } }, PathSeg::Bezier(original)] {
+            let path = PointPath { pieces: vec![crate::PointPiece::Spans(vec![segment])] };
+            let adapted = crate::point_path::path_segs(&adapt_boundary_guide(&path, std::slice::from_ref(&section)).unwrap()).unwrap();
+            let [PathSeg::Bezier(head), PathSeg::Bezier(middle)] = &adapted[..] else {
+                panic!("expected a corrected head and an exact remainder");
+            };
+            for p in &head.ctrl()[..3] {
+                assert!(p.project().unwrap().z.abs() < 1e-12);
+            }
+            let second = |span: &crate::SpaceBezier, end: bool| {
+                let n = span.degree();
+                let ctrl = span.ctrl();
+                let i = if end { n - 2 } else { 0 };
+                (ctrl[i + 2] - ctrl[i + 1] * 2.0 + ctrl[i]).xyz() * (n * (n - 1)) as f64
+            };
+            assert!((head.derivative(1.0).unwrap() / 0.2).dist(middle.derivative(0.0).unwrap() / 0.8) < 1e-10);
+            assert!((second(head, true) / 0.04).dist(second(middle, false) / 0.64) < 1e-10);
+            for f in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                assert!(middle.point(f).unwrap().dist(original.point(0.2 + 0.8 * f).unwrap()) < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn aligning_a_straight_guide_accepts_an_overhang_at_either_end() {
+        let support = sheet();
+        let section = |label: &str, y, continuity| BoundaryCurve {
+            label: label.into(),
+            source: CurveSource::Edges { body: &support, at: vec![Vec3::new(5.0, y, 0.0)] },
+            continuity,
+            strength: 1.0,
+        };
+        let sections = [section("start", 0.0, Continuity::G2), section("end", -10.0, Continuity::G0)];
+        let endpoints = [Vec3::new(5.0, 3.0, 0.0), Vec3::new(5.0, -13.0, 0.0)];
+        let expected = [Vec3::new(5.0, 0.0, 0.0), Vec3::new(5.0, -10.0, 0.0)];
+        for [start, end] in [[0, 1], [1, 0]] {
+            let rail = PointPath { pieces: vec![crate::PointPiece::Spans(vec![PathSeg::Line { a: endpoints[start], b: endpoints[end] }])] };
+            let aligned = crate::point_path::path_segs(&align_boundary_guide(&rail, &sections, [true, false]).unwrap()).unwrap();
+            let [span] = aligned.as_slice() else { panic!("expected the cropped straight rail") };
+            assert!(span.start().dist(expected[start]) < 1e-8);
+            assert!(span.end().dist(expected[end]) < 1e-8);
+        }
+    }
+
+    /// Extend a radius-10 cylinder along a single guide y = 10 - z²/20.
+    /// At z = 0 the guide has tangent Z and normal curvature -1/10 about Y.
+    #[test]
+    fn guided_loft_matches_the_cylinder_along_the_shared_edge() {
+        let plane = Plane::new(Vec3::ZERO, Vec3::Y, Vec3::Z).unwrap();
+        let arc = Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: -std::f64::consts::FRAC_PI_2, sweep: std::f64::consts::FRAC_PI_2 };
+        let cylinder = crate::extrude_sheet(&plane, &[vec![arc]], 0.0, 10.0).unwrap();
+        let support = face_surface(&cylinder);
+        let curve = crate::SpaceBezier::cubic([
+            Vec3::new(0.0, 10.0, 0.0),
+            Vec3::new(0.0, 10.0, 10.0 / 3.0),
+            Vec3::new(0.0, 25.0 / 3.0, 20.0 / 3.0),
+            Vec3::new(0.0, 5.0, 10.0),
+        ])
+        .unwrap();
+        let path = PointPath { pieces: vec![crate::PointPiece::Spans(vec![PathSeg::Bezier(curve)])] };
+        for continuity in [Continuity::G1, Continuity::G2] {
+            let rim = BoundaryCurve {
+                label: "rim".into(),
+                source: CurveSource::Edges { body: &cylinder, at: vec![Vec3::new(5.0, 10.0, 0.0)] },
+                continuity,
+                strength: 1.0,
+            };
+            let top = line3("top", Vec3::new(0.0, 5.0, 10.0), Vec3::new(10.0, 5.0, 10.0));
+            let guide = BoundaryCurve { label: "guide".into(), source: CurveSource::ExactPath(&path), continuity: Continuity::G0, strength: 1.0 };
+            let loft = face_surface(&boundary_surface(&[rim, top], &[guide]).unwrap());
+            // Probe between the fitter's quarter-span samples as well as the original stations.
+            // A prime subdivision avoids the dyadic grid of this straight rim.
+            for x in (1..=9).map(f64::from).chain((1..97).map(|i| 10.0 * f64::from(i) / 97.0)) {
+                let p = Vec3::new(x, 10.0, 0.0);
+                let angle = normal_angle(&support, &loft, p).to_radians();
+                assert!(angle < 1e-6, "{continuity:?} at x={x}: {angle} rad");
+                if continuity == Continuity::G2 {
+                    let k = |s| normal_curvature(s, p, Vec3::Z, Vec3::Y);
+                    let difference = (k(&loft) - k(&support)).abs();
+                    assert!(difference < 1e-4, "x={x}: {difference} per mm");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn aligns_a_reversed_guide_only_at_its_curved_support() {
+        let arc = Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: -std::f64::consts::FRAC_PI_2, sweep: std::f64::consts::FRAC_PI_2 };
+        let plane = Plane::new(Vec3::ZERO, Vec3::Y, Vec3::Z).unwrap();
+        let cylinder = crate::extrude_sheet(&plane, &[vec![arc]], 0.0, 10.0).unwrap();
+        let at = Vec3::new(5.0, 10.0, 0.0);
+        let rim = BoundaryCurve {
+            label: "rim".into(),
+            source: CurveSource::Edges { body: &cylinder, at: vec![at] },
+            continuity: Continuity::G2,
+            strength: 1.0,
+        };
+        let straight = PointPath { pieces: vec![crate::PointPiece::Spans(vec![PathSeg::Line { a: at, b: at + Vec3::Z * 5.0 }])] };
+        let fixed = align_boundary_guide(&straight, std::slice::from_ref(&rim), [true, false]).unwrap();
+        let spans = crate::point_path::path_segs(&fixed).unwrap();
+        let [PathSeg::Bezier(head), _] = spans.as_slice() else { panic!("expected G2 correction of tangent line") };
+        let c = head.ctrl();
+        let n = head.degree() as f64;
+        let accel = (c[2] - c[1] * 2.0 + c[0]).xyz() * (n * (n - 1.0));
+        assert!((accel.y / head.derivative(0.0).unwrap().len2() + 0.1).abs() < 1e-9);
+        let far = Vec3::new(5.0, 7.0, 5.0);
+        let other = line3("other section", far, far + Vec3::X);
+        let plane = Plane { origin: Vec3::new(5.0, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+        let seg = Seg2::Cubic { p0: Vec2::new(7.0, 5.0), p1: Vec2::new(9.0, 4.0), p2: Vec2::new(10.2, 2.0), p3: Vec2::new(10.0, 0.0) };
+        let guide = PointPath { pieces: vec![crate::PointPiece::Spans(vec![PathSeg::Curve { plane, seg }])] };
+        let aligned = crate::point_path::path_segs(&align_boundary_guide(&guide, &[rim, other], [true, false]).unwrap()).unwrap();
+        let [PathSeg::Bezier(rest), PathSeg::Bezier(end)] = aligned.as_slice() else {
+            panic!("only the end at the cylinder should be changed");
+        };
+        let d = end.degree();
+        let c = end.ctrl();
+        let [p0, p1, p2] = [c[d], c[d - 1], c[d - 2]];
+        let tangent = (p1 - p0).xyz() * d as f64;
+        let accel = (p2 - p1 * 2.0 + p0).xyz() * (d * (d - 1)) as f64;
+        assert!(p0.project().unwrap().dist(at) < 1e-10);
+        assert!(tangent.y.abs() < 1e-10);
+        assert!((accel.y / tangent.len2() + 0.1).abs() < 1e-9);
+        assert!(rest.point(0.0).unwrap().dist(far) < 1e-10);
     }
 
     /// A curve that leans out of a conditioned face is named with that face's curve, the angle,
