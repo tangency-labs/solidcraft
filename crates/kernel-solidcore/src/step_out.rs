@@ -292,7 +292,7 @@ mod tests {
         ];
         for (case, body, same) in cases {
             let bodies = [ExportBody { name: "Ball".into(), body: &body, color: None }];
-            let written = |keep: bool| export_bodies_keeping(&bodies, &StepHeader::default(), |_, _| String::new(), |_, _| keep).unwrap().text;
+            let written = |keep: bool| export_bodies_keeping(&bodies, &StepHeader::default(), |_, _| String::new(), |_, _| keep, &[]).unwrap().text;
             let (now, before) = (written(false), written(true));
             assert_eq!(now == before, same, "{case}: {now}");
             assert_eq!(before.matches("VERTEX_LOOP(").count(), 0, "{case}");
