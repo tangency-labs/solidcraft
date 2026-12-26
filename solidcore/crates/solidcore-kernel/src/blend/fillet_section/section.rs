@@ -2543,44 +2543,17 @@ impl GnSectionFsg {
                             }
                             continue;
                         }
-                        // (the bracket's start on that piece too: at a.s its foot is
-                        // still on xa's side unless the piece crosses the line before a,
-                        // a kink's step before it, which leaves no bracket. A station an
-                        // earlier coordinate's pass placed keeps the pieces it was solved
-                        // on, the ones after its own line)
-                        let mut start = [0, 1, 2, 3].map(|q2| param(a, q2, 0, 0));
-                        let mut from_sides = a.before.map(|x| -x);
-                        if let (Some(sq), Some(fq)) = (start.get_mut(q), from_sides.get_mut(q)) {
-                            *sq = dk;
-                            *fq = after;
-                        }
-                        let from = solve_top(
-                            k,
-                            faces,
-                            center,
-                            a.s,
-                            start,
-                            r,
-                            side,
-                            tr,
-                            solve_tol(a.s)?,
-                            self.order,
-                            Some(from_sides),
-                            false,
-                            law,
-                        )?;
-                        let xa_after = param(&from, q, 0, 0) - dk;
-                        if (xa_after < 0.0) != (xa < dk) {
-                            return Err(SolidError::blend(
-                                OP_CERTIFY,
-                                BlendFailure::Defect {
-                                    why: "a foot's piece after a knot line crosses it before \
-                                          the station before the crossing: no bracket to place \
-                                          the crossing station in",
-                                },
-                            ));
-                        }
-                        let (mut s0, mut s1, mut x0, mut x1) = (a.s, b.s, xa_after, xb - dk);
+                        // (the bracket starts from the feet the stations have: xa on the piece
+                        // before the line, which differs from the piece after by the kink's
+                        // step. The piece after is not solved at a.s: carried back that far, a
+                        // piece as narrow as the strip a face's extension starts with multiplies
+                        // its points' rounding by the cube of the distance in its widths, and
+                        // the solve does not settle (#41389). Every trial below stands nearer
+                        // the line than a. A piece that crosses the line before a leaves no
+                        // foot on it, and the search ends unplaced)
+                        let (mut s0, mut s1, mut x0, mut x1) = (a.s, b.s, xa - dk, xb - dk);
+                        // the end the last trial replaced: 1 the start, 2 the end, 0 none yet
+                        let mut replaced = 0_u8;
                         let mut at: Option<GnStation> = None;
                         let mut placed = false;
                         for _ in 0..60 {
@@ -2625,12 +2598,22 @@ impl GnSectionFsg {
                                 placed = true;
                                 break;
                             }
+                            // (an end kept twice in a row counts half: the search does not
+                            // depend on how far xa stands from the piece after's foot)
                             if (x < 0.0) == (x0 < 0.0) {
                                 s0 = ds;
                                 x0 = x;
+                                if replaced == 1 {
+                                    x1 *= 0.5;
+                                }
+                                replaced = 1;
                             } else {
                                 s1 = ds;
                                 x1 = x;
+                                if replaced == 2 {
+                                    x0 *= 0.5;
+                                }
+                                replaced = 2;
                             }
                         }
                         if !placed {
