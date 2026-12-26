@@ -2771,10 +2771,10 @@ impl Sewing {
 /// Components stay separate, as they are apart in `body`. A distance of zero copies the faces.
 /// Each face is the offset of the one it came from. A component the joined offset cannot be made
 /// of (the construction cannot close it, would leave a face out, the faces face different ways
-/// or three share an edge, or any other error of its own) is moved apart with the smooth ones,
-/// and said: one [`OffsetKeptApart`] each, with the body. So nothing the face-by-face offset
-/// (`corners: "apart"`, 0.66.0) builds is refused (#32959); only a stop or cancel, or the
-/// face-by-face offset's own refusal, is an error.
+/// or three share an edge, or any other error of its own) is offset face by face with the smooth
+/// ones. Each component the stitch leaves apart gives one [`OffsetKeptApart`]. So nothing the
+/// face-by-face offset (`corners: "apart"`, 0.66.0) builds is refused (#32959). Only a stop or
+/// cancel, or the face-by-face offset's own refusal, is an error.
 pub fn offset_faces_joined(body: &Body, picked: &[usize], distance: f64, tolerance: f64) -> Result<(Body, Vec<OffsetKeptApart>)> {
     let r = body.record();
     if distance == 0.0 {
@@ -2813,7 +2813,7 @@ pub fn offset_faces_joined(body: &Body, picked: &[usize], distance: f64, toleran
             // any error of the joined offset but a stop moves the faces apart, its words said
             Err(e) => Some(unless_stopped(e)?),
         };
-        // the faces move apart, as `corners: "apart"` moves them, and the caller is told
+        // The face-by-face offset can still sew these faces together.
         if let Some(mut note) = note {
             note.faces.clone_from(faces);
             kept_apart.push(note);
@@ -2823,11 +2823,11 @@ pub fn offset_faces_joined(body: &Body, picked: &[usize], distance: f64, toleran
     // With no sharp edge joined anywhere, the face-by-face offset of every picked face, exactly
     // as `corners: "apart"` gives it; otherwise the other components' faces in one such offset.
     if made.is_empty() {
-        return Ok((offset_faces(body, picked, distance, tolerance)?, kept_apart));
+        return Ok((offset_faces_noted(body, picked, distance, tolerance, &mut kept_apart)?, kept_apart));
     }
     if !smooth.is_empty() {
         smooth.sort_unstable();
-        made.push(offset_faces(body, &smooth, distance, tolerance)?);
+        made.push(offset_faces_noted(body, &smooth, distance, tolerance, &mut kept_apart)?);
     }
     // Each component's faces with their histories over `body`, put side by side unsewn: the
     // components share no edge in `body`, so their offsets share none either. Where they cannot
@@ -2838,13 +2838,52 @@ pub fn offset_faces_joined(body: &Body, picked: &[usize], distance: f64, toleran
     }
 }
 
+/// A failed joined offset need not leave a gap: the individual offsets can still sew together
+/// (#38604). Drop a component's note only when the stitch's history shows all its faces joined
+/// to the same neighbours, once per shared edge. One shell alone can still have an open seam.
+fn offset_faces_noted(body: &Body, picked: &[usize], distance: f64, tolerance: f64, notes: &mut Vec<OffsetKeptApart>) -> Result<Body> {
+    let moved = offset_faces(body, picked, distance, tolerance)?;
+    let Some(history) = moved.history().filter(|_| !notes.is_empty()) else { return Ok(moved) };
+    // Each source face's unique offset, or None where a face split.
+    let mut offsets = std::collections::BTreeMap::new();
+    for (i, f) in history.faces.iter().enumerate() {
+        if let [FaceOrigin::Offset { operand: 0, face }] = f.origins.as_slice() {
+            offsets.entry(*face).and_modify(|index| *index = None).or_insert(Some(i));
+        }
+    }
+    let neighbours = |b: &Body, face: usize| {
+        let r = b.record();
+        let mut across = Vec::new();
+        for e in crate::face_edge_indices(b, face) {
+            match r.edges.get(e)?.uses.as_slice() {
+                [u, v] if u.face != v.face => across.push(if u.face as usize == face { v.face as usize } else { u.face as usize }),
+                [_, _, _, ..] => return None,
+                _ => {}
+            }
+        }
+        Some(across)
+    };
+    notes.retain(|note| {
+        note.faces.iter().any(|&face| {
+            let Some(&Some(i)) = offsets.get(&face) else { return true };
+            let (Some(before), Some(mut actual)) = (neighbours(body, face), neighbours(&moved, i)) else { return true };
+            let mut expected: Vec<_> = before.into_iter().filter_map(|f| offsets.get(&f).copied().flatten()).collect();
+            expected.sort_unstable();
+            actual.sort_unstable();
+            expected.is_empty() || expected != actual
+        })
+    });
+    Ok(moved)
+}
+
 /// The faces `picked` of `body` moved apart by `distance` ([`offset_faces`]) after the joined
 /// offset of them stopped on `e` outside any one component: one note for all of them with `e`'s
 /// words. A stop or cancel passes through.
 fn apart_after(e: KernelError, body: &Body, picked: &[usize], distance: f64, tolerance: f64) -> Result<(Body, Vec<OffsetKeptApart>)> {
     let mut note = unless_stopped(e)?;
     note.faces = picked.to_vec();
-    Ok((offset_faces(body, picked, distance, tolerance)?, vec![note]))
+    let mut notes = vec![note];
+    Ok((offset_faces_noted(body, picked, distance, tolerance, &mut notes)?, notes))
 }
 
 /// The joined offset's error `e` as the note for faces moved apart ([`OffsetKeptApart::JOIN_FAILED`],
