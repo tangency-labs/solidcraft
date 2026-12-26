@@ -21005,9 +21005,8 @@ pub(crate) fn revolve_axis(
 /// surface Revolve's, and that of a Form Revolve which follows its source.
 fn turned_about(kind: &FeatureKind) -> Option<&AxisRef> {
     match kind {
-        FeatureKind::Revolve { axis, .. } | FeatureKind::SurfaceRevolve { axis, .. } => Some(axis),
-        FeatureKind::Form { definition, .. } => definition.pipe.as_deref().filter(|pipe| pipe.follow_path).and_then(crate::forms::Pipe::axis),
-        _ => None,
+        FeatureKind::Coil { .. } => None,
+        _ => kind.turning_axis(),
     }
 }
 

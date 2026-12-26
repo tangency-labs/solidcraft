@@ -637,8 +637,9 @@ impl crate::AxisRef {
 
     /// A fixed X, Y or Z axis, or a stated line, carried by `moved` and then seen from the frame
     /// `into` leads to. A fixed axis becomes the line it lands on, or stays the fixed axis when it
-    /// is only slid along. `None` for any other axis: it is found again on what it lies on.
-    fn carried(&self, moved: &crate::Mat, into: &crate::Mat) -> Option<Self> {
+    /// is only slid along and `slides`. `None` for any other axis: it is found again on what it
+    /// lies on.
+    fn carried(&self, moved: &crate::Mat, into: &crate::Mat, slides: bool) -> Option<Self> {
         if matches!(self, Self::World { .. } | Self::Line { .. }) && crate::is_identity(moved) {
             return Some(self.clone());
         }
@@ -652,7 +653,7 @@ impl crate::AxisRef {
                     _ => return None,
                 };
                 let turned = crate::apply_vector(moved, dir);
-                if turned == dir && beside == [0.0; 2] {
+                if slides && turned == dir && beside == [0.0; 2] {
                     return Some(self.clone());
                 }
                 Some(Self::Line { origin: crate::point_expr(crate::apply_point(into, at)), dir: crate::Dir(crate::apply_vector(into, turned)) })
@@ -1127,12 +1128,13 @@ impl crate::FeatureKind {
     /// an axis that follows what it lies on.
     pub fn axis_with_profile(&self, motion: &crate::Mat, from: &crate::Mat, to: &crate::Mat) -> Option<crate::AxisRef> {
         let axis = self.turning_axis()?;
-        if let (Self::Coil { .. }, crate::AxisRef::World { .. }) = (self, axis) {
-            // A coil's fixed axis is the design's, not its component's.
+        if let (Self::Coil { sketch, .. }, crate::AxisRef::World { .. }) = (self, axis) {
+            // A coil's fixed axis is the design's, not its component's. It is all that places a coil
+            // without a sketch, along itself too.
             let world = crate::mat_mul(to, &crate::mat_mul(motion, &crate::mat_inverse(from)?));
-            return axis.carried(&world, &crate::mat_inverse(to)?);
+            return axis.carried(&world, &crate::mat_inverse(to)?, sketch.is_some());
         }
-        axis.carried(motion, &crate::IDENTITY)
+        axis.carried(motion, &crate::IDENTITY, true)
     }
 
     /// Rename the parameters its expressions name (`parameters`, old to new, all at once): its
