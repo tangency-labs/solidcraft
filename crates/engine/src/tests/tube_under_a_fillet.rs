@@ -1068,11 +1068,14 @@ fn a_chamfer_over_a_hole_beside_a_boss_with_a_pocket_does_not_fill_the_pocket() 
         steps.push(("solid.chamfer", json!({"edges": [[2, 0, 0]], "distance": 9})));
         built(&steps)
     };
-    if let Ok(with) = part(true) {
-        // the chamfer is 6 high where the pocket is: the pocket, from 0.2 up, goes through it all
-        let less = part(false).unwrap() - with;
-        let least = std::f64::consts::PI * 0.16 * 0.3;
-        assert!(less > least, "{less} less with the pocket, at least {least}");
+    match part(true) {
+        Ok(with) => {
+            // the chamfer is 6 high where the pocket is: the pocket, from 0.2 up, goes through it all
+            let less = part(false).unwrap() - with;
+            let least = std::f64::consts::PI * 0.16 * 0.3;
+            assert!(less > least, "{less} less with the pocket, at least {least}");
+        }
+        Err(e) => assert!(e.to_string().contains("would fill the hole in the boss"), "{e}"),
     }
 }
 

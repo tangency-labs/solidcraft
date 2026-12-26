@@ -907,7 +907,15 @@ fn carried_on_round(
                 return Err(KernelError::Failed(why.into()));
             }
             Ok(solidcore_ops::OverHoles::Refused) => return lost.take().map_or(Ok(None), |lost| Err(feature_lost(lost))),
-            Ok(solidcore_ops::OverHoles::No) => {}
+            Ok(solidcore_ops::OverHoles::No) => {
+                if let (RollsOn::Chamfer(_), Some((_, at))) = (rolls, lost.take()) {
+                    // refused below too: for that hole, whichever step gives up first there
+                    return carried_on_found(body, (&found, &rec, e), (reach, beside), blend).map_err(|err| match err {
+                        KernelError::Failed(_) | KernelError::Wrapper { .. } => chamfer_fills(at),
+                        other => other,
+                    });
+                }
+            }
             Err(f) => return Err(carried_on_failure(failed_step(f))),
         }
     }
@@ -1044,6 +1052,14 @@ fn feature_lost((kind, at): LostFeature) -> KernelError {
     let code = FailureCode { call: "blend", kind: FailureCode::OPS, operation: "BandFeatureLost", class: ErrorClass::Refusal };
     let error = crate::body::ops_failure("fillet", Error::BandFeatureLost { kind, at });
     crate::failure::remember(error, Some(crate::failure::error_code(code)))
+}
+
+/// The refusal of a chamfer for the hole in a boss it would fill, near `at`.
+fn chamfer_fills(at: [f64; 3]) -> KernelError {
+    let [x, y, z] = at;
+    KernelError::Failed(format!(
+        "the chamfer would fill the hole in the boss at ({x:.3}, {y:.3}, {z:.3}), which it cannot keep yet: make it smaller, or make the boss after the chamfer"
+    ))
 }
 
 impl solidcore_ops::CarryOnOps for CarryOn<'_> {
