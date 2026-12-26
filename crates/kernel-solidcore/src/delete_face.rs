@@ -27,6 +27,13 @@
 //! conic ([`cone`]).
 //!
 //! Chamfer strips side by side, flat and curved ones, come off as one run ([`chamfer_run`]).
+//!
+//! The curved strip of a chamfer at a rounded corner, picked alone, goes by the flat ones beside it
+//! running on to a mitre where nothing else closes the gap ([`mitre`]). A flat strip whose curved
+//! ones are gone already goes by the walls under it running on ([`one_face`]).
+//!
+//! A face whose whole outline lies on the cylinder beside it goes by that cylinder running on over
+//! it ([`run_over`]), and so does a patch of that kind an extension closed the gap with.
 
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -45,6 +52,9 @@ use crate::{KernelError, Result, guard};
 mod chamfer_run;
 mod cone;
 mod later_round;
+mod mitre;
+mod one_face;
+mod run_over;
 use cone::Cone;
 
 fn fail(m: impl Into<String>) -> KernelError {
@@ -811,6 +821,16 @@ fn delete_faces_plain(body: &Body, faces: &[usize]) -> Result<Body> {
         Err(e) if stopped() => return Err(e),
         Ok(None) | Err(_) => {}
     }
+    if let [d] = faces {
+        for heal in [mitre::heal, one_face::heal_strip] {
+            match guard("delete face", || heal(body, &*crate::native::shared_brep_record(body)?, *d)) {
+                Ok(Some(healed)) => return Ok(healed.inherit_split_lines(&[body])),
+                Err(e) if stopped() => return Err(e),
+                Err(e) => log::debug!("delete_faces: running the faces beside the pick on failed: {e}"),
+                Ok(None) => {}
+            }
+        }
+    }
     Err(match &refused {
         KernelError::Invalid(m) if m.ends_with(OPEN_GAP) => open_gap_with_faces_to_add(body, faces).unwrap_or(refused),
         _ => refused,
@@ -1251,6 +1271,15 @@ fn heal_selection_joining(body: &Body, faces: &[usize], cone: bool, join: Join<'
         // Worded only where the pick is refused in the end: naming the chain's next round proves
         // which edges are smooth, over a minute where two rounds run into each other.
         let refused = || curved_refusal(body, &rec, &del, by, f);
+        // One face with its whole outline on the cylinder beside it: that cylinder runs on over it.
+        if let [d] = faces {
+            match guard("delete face", || run_over::heal(body, &rec, *d)) {
+                Ok(Some(healed)) => return Ok(without_slits(body, healed.clone())?.unwrap_or(healed)),
+                Err(e) if stopped() => return Err(e),
+                Err(e) => log::debug!("delete_faces: running the cylinder beside the pick on over it failed: {e}"),
+                Ok(None) => {}
+            }
+        }
         if del.iter().any(|&g| matches!(surf_of(&rec, g), Some(Surf::Plane { .. }))) {
             match guard("delete face", || chamfer_run::heal(body, &rec, &del)) {
                 Ok(Some(healed)) => return Ok(healed),
@@ -1294,7 +1323,7 @@ fn heal_selection_joining(body: &Body, faces: &[usize], cone: bool, join: Join<'
         // solidcore's fillet removal, one face or a chain: its own error stands, and where it
         // finds no removable fillet the planar refusal does.
         let failed = match delete_fillet_chain(body, &del) {
-            Ok(Some(healed)) => return Ok(healed),
+            Ok(Some(healed)) => return run_over::without_patches(body, healed),
             Ok(None) => None,
             Err(e) => Some(e),
         };
@@ -2162,7 +2191,10 @@ fn heal_by_flat_cap(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
 fn heal_extending_curved(body: &Body, rec: &Brep, del: &BTreeSet<usize>) -> Result<Option<Body>> {
     let del = &with_faces_left_without_area(body, del)?;
     // solidcore tries shorter distances and caps a round that runs on past its end itself
-    heal_extending(body, rec, del, Closing::Retrying)
+    match heal_extending(body, rec, del, Closing::Retrying)? {
+        Some(healed) => run_over::without_patches(body, healed).map(Some),
+        None => Ok(None),
+    }
 }
 
 /// The gap `del` leaves closed by its neighbours, extended as `closing` says, where every face
@@ -6212,6 +6244,65 @@ mod tests {
     fn chamfer_strips(b: &crate::Body, keep: impl Fn(Vec3) -> bool) -> Vec<usize> {
         let strips = faces_where(b, |p| p.z > 8.9 && keep(p));
         strips.into_iter().filter(|f| !faces_where(b, |p| p.z > 9.99).contains(f)).collect()
+    }
+
+    /// A chamfer's curved strip at an inside corner, picked alone: the flat strips beside it run on
+    /// to a mitre, so the chamfer is what lies above both strips' planes at once.
+    #[test]
+    fn deleting_the_curved_strip_of_a_chamfer_at_an_inside_corner_mitres_the_flat_ones() {
+        use solidcore_record::{Seg2, Vec2};
+        let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
+        let quarter = std::f64::consts::FRAC_PI_2;
+        for r in [2.0, 5.0, 12.0] {
+            let c = 20.0 + r;
+            let segs = vec![
+                line((0.0, 0.0), (60.0, 0.0)),
+                line((60.0, 0.0), (60.0, 20.0)),
+                line((60.0, 20.0), (c, 20.0)),
+                Seg2::Arc { center: Vec2::new(c, c), radius: r, start: -quarter, sweep: -quarter },
+                line((20.0, c), (20.0, 60.0)),
+                line((20.0, 60.0), (0.0, 60.0)),
+                line((0.0, 60.0), (0.0, 0.0)),
+            ];
+            let (plain, chamfered) = plate_and_chamfered(segs, |p| (19.0..59.0).contains(&p.x) && (19.0..59.0).contains(&p.y));
+            let bend = chamfer_strips(&chamfered, |p| p.x > 18.9 && p.x < c + 0.01 && p.y > 18.9 && p.y < c + 0.01);
+            assert_eq!((bend.len(), chamfered.face_count()), (1, plain.face_count() + 3), "{r}");
+            let healed = delete_faces(&chamfered, &bend).unwrap_or_else(|e| panic!("{r}: {e}"));
+            sound(&healed);
+            assert_eq!(healed.face_count(), chamfered.face_count() - 1, "{r}");
+            // The strips' planes: z + x = 29 and z + y = 29.
+            let s = std::f64::consts::FRAC_1_SQRT_2;
+            let above = [
+                HalfSpace { n: Vec3::new(-s, 0.0, -s), d: -29.0 * s },
+                HalfSpace { n: Vec3::new(0.0, -s, -s), d: -29.0 * s },
+                HalfSpace { n: Vec3::new(1.0, 0.0, 0.0), d: 70.0 },
+                HalfSpace { n: Vec3::new(0.0, 1.0, 0.0), d: 70.0 },
+                HalfSpace { n: Vec3::new(0.0, 0.0, 1.0), d: 11.0 },
+            ];
+            let expected = boolean(&plain, &convex_polyhedron(&above).unwrap(), BoolOp::Cut).unwrap().unwrap();
+            let (v, w) = (healed.volume_at(1e-8).unwrap(), expected.volume_at(1e-8).unwrap());
+            assert!((v - w).abs() < 1e-4, "{r}: {v} vs {w}");
+        }
+    }
+
+    /// A chamfer taken off strip by strip, its two round ends first and the flat strip between them
+    /// last, leaves the rounds whole up to the edge, with no patch of their own surface on them.
+    #[test]
+    fn a_chamfer_taken_off_strip_by_strip_leaves_no_patch_on_the_rounds() {
+        let (_, chamfered) = chamfered_plate_with_a_slot();
+        let mut body = chamfered.clone();
+        let m = 7.5 * std::f64::consts::FRAC_1_SQRT_2;
+        for on in [Vec3::new(52.0 + m, 8.0 - m, 9.5), Vec3::new(52.0 + m, 32.0 + m, 9.5), Vec3::new(59.5, 20.0, 9.5)] {
+            let (gap, pick) = body.nearest_face(on).unwrap();
+            assert!(gap < 1e-3, "{gap}");
+            body = super::delete_faces_grown(&body, &[pick]).unwrap_or_else(|e| panic!("{on:?}: {e}")).body;
+            sound(&body);
+        }
+        let rec = crate::brep_record(&body).unwrap();
+        assert!((0..rec.faces.len()).all(|f| super::surf_of(&rec, f).is_some()), "a free-form patch is left");
+        let together = delete_faces(&chamfered, &chamfer_strips(&chamfered, |p| p.x > 51.99)).unwrap();
+        let (v, w) = (body.volume_at(1e-8).unwrap(), together.volume_at(1e-8).unwrap());
+        assert!((v - w).abs() < 1e-3, "{v} vs {w}");
     }
 
     /// The whole chamfer round a profile that runs on smoothly comes off in one pick, outside

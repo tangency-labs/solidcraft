@@ -24,13 +24,13 @@ const NEAR_TIE: f64 = 1.05;
 
 /// The surface of a face that stays.
 #[derive(Clone, Copy)]
-enum Side {
+pub(super) enum Side {
     Plane(Vec3, f64),
     Cylinder(Wrap),
 }
 
 impl Side {
-    fn of(rec: &Brep, f: usize) -> Option<Side> {
+    pub(super) fn of(rec: &Brep, f: usize) -> Option<Side> {
         match surf_of(rec, f)? {
             Surf::Plane { n, d } => Some(Side::Plane(n, d)),
             Surf::Cylinder { o, a, r, .. } => Some(Side::Cylinder(Wrap { origin: arr(o), axis: arr(a), radius: r })),
@@ -38,7 +38,7 @@ impl Side {
         }
     }
 
-    fn holds(&self, p: Vec3, tol: f64) -> bool {
+    pub(super) fn holds(&self, p: Vec3, tol: f64) -> bool {
         match self {
             Side::Plane(n, d) => on_plane(p, (*n, *d), tol),
             Side::Cylinder(w) => w.on_wall(arr(p), tol),
@@ -50,7 +50,7 @@ impl Side {
     /// points where the edge's line crosses the wall below, so there it is the one past `end`,
     /// where the strips that go lay, and not the one round-off makes nearer. A round the wall runs
     /// into at an angle has no such tie: the strip ends at its near side.
-    fn meets(&self, end: Vec3, far: Vec3, tol: f64) -> Option<Vec3> {
+    pub(super) fn meets(&self, end: Vec3, far: Vec3, tol: f64) -> Option<Vec3> {
         match self {
             Side::Plane(n, d) => {
                 solidcore_ops::cap::line_planes_points(arr(end), arr(far), &[(arr(*n), *d)], tol).first().map(|(_, p)| Vec3::from(*p))
@@ -216,7 +216,15 @@ fn corners(asm: &Assembly, rec: &Brep, efaces: &HashMap<u32, Vec<usize>>, strips
 
 /// The edge from `x` to `y` where sides `a` and `b` meet; the side of a circle it goes round is
 /// that of `mid`, a point of the edge it replaces. `None` where they meet in no line or conic.
-fn meeting(shared: &mut Shared, asm: &mut Assembly, (a, b): (Side, Side), x: Vec3, y: Vec3, mid: Option<Vec3>, tol: f64) -> Result<Option<AUse>> {
+pub(super) fn meeting(
+    shared: &mut Shared,
+    asm: &mut Assembly,
+    (a, b): (Side, Side),
+    x: Vec3,
+    y: Vec3,
+    mid: Option<Vec3>,
+    tol: f64,
+) -> Result<Option<AUse>> {
     let (n, d, w) = match (a, b) {
         (Side::Plane(..), Side::Plane(..)) => return shared.line(asm, x, y).map(Some),
         (Side::Plane(n, d), Side::Cylinder(w)) | (Side::Cylinder(w), Side::Plane(n, d)) => (n, d, w),
@@ -452,7 +460,7 @@ pub(super) fn heal(body: &Body, rec: &Brep, del: &BTreeSet<usize>) -> Result<Opt
 /// over the chamfer), which the check of the faces themselves does not see. A test that cannot run
 /// is no proof, and a part that passes through itself elsewhere is refused too: that crossing
 /// would hide a new one. A stop is an error, not an answer.
-fn clear_of_the_rest(healed: &Body) -> Result<bool> {
+pub(super) fn clear_of_the_rest(healed: &Body) -> Result<bool> {
     let crossing = crate::watch::under_stop(|| crate::validity::crossing(healed));
     if stopped() {
         return Err(crate::watch::cancelled_error("Delete Face"));
