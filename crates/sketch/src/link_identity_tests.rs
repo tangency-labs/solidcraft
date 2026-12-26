@@ -4477,6 +4477,7 @@ fn a_piece_goes_with_a_source_that_is_mirrored_or_turned_as_a_line_on_its_end_do
     ];
     for (what, drawn, refined) in cases {
         let (mut sk, link, curve) = projected(fit(&drawn));
+        sk.set_made_from(&link, as_it_ran(drawn.len()).0);
         let source = sk.curves[curve].id.clone();
         let place = |share: f64| (crate::solver::point_along(&sk, curve, share).unwrap(), share);
         let (from, to) = (place(0.1), place(0.4));
@@ -4488,12 +4489,14 @@ fn a_piece_goes_with_a_source_that_is_mirrored_or_turned_as_a_line_on_its_end_do
         let line = sk.curves[line].id.clone();
         for (points, fresh) in [("as many points", &drawn), ("a point more", &refined)] {
             let mut stays = sk.clone();
+            stays.source_now = as_it_ran(fresh.len());
             stays.update_link_detail(&link, &[fit(fresh)]).unwrap();
             for (way, image) in [("mirrored", [-1.0, 1.0]), ("turned", [-1.0, -1.0])] {
                 let of = |p: Vec2| Vec2::new(p.x * image[0], p.y * image[1]);
                 let what = format!("{what}, {way}, {points}");
                 let fresh: Vec<[f64; 2]> = fresh.iter().map(|p| [p[0] * image[0], p[1] * image[1]]).collect();
                 let mut goes = sk.clone();
+                goes.source_now = as_it_ran(fresh.len());
                 let update = goes.update_link_detail(&link, &[fit(&fresh)]).unwrap();
                 assert!(update.dropped.is_empty() && update.released.is_empty() && !update.direction_guessed, "{what}: {update:?}");
                 let miss = along(&goes, &piece).iter().zip(along(&stays, &piece)).map(|(p, q)| p.dist(of(q))).fold(0.0, f64::max);
