@@ -2172,6 +2172,122 @@ mod tests {
         }
     }
 
+    /// A click on the rim marks it whichever of the click's frames the preview of the mark before
+    /// comes with. Where that preview moved a turn from under the pointer just as the button went
+    /// down, the turn's drag had the press and the click made no mark.
+    #[test]
+    fn a_click_on_the_rim_marks_it_when_the_preview_comes_during_the_click() {
+        let marks = |h: &crate::scenario::Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+            Some(Kind::Tspline(k)) => k.marks.clone(),
+            _ => Vec::new(),
+        };
+        let r = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+        let at = [(r, r), (-r, r), (-r, -r), (r, -r)];
+        // The click's frames: the pointer moves there (0, 1), the button goes down (2) and up (3).
+        for (click, frame) in (1..at.len()).flat_map(|c| (0..4).map(move |f| (c, f))) {
+            let mut h = crate::scenario::Harness::new();
+            for (id, p) in [
+                ("sketch.create", json!({"plane": "XY", "name": "Round"})),
+                ("sketch.circle.center", json!({"center": [0, 0], "radius": 10})),
+                ("sketch.finish", json!({})),
+                ("surface.extrude", json!({"sketch": "Round", "distance": "10 mm", "name": "Pipe", "body_name": "Pipe"})),
+            ] {
+                h.app.run(id, p).unwrap();
+            }
+            h.call("ui.view", json!({"view": "home"}));
+            h.app.start("surface.tspline");
+            h.settle();
+            h.step(&json!({"click": {"handle": "dialog:ui.tspline.start"}})).unwrap();
+            h.step(&json!({"click": {"handle": "dialog:ui.tspline.start:ui.tspline.start_opening"}})).unwrap();
+            h.step(&json!({"click": {"world": [10, 0, 10]}})).unwrap();
+            for (x, y) in at.into_iter().take(click) {
+                h.frames_after_preview(12);
+                h.step(&json!({"click": {"world": [x, y, 10]}})).unwrap();
+            }
+            assert_eq!(marks(&h).len(), click, "the clicks before: {:?}", h.app.status);
+            let (x, y) = at[click];
+            let [sx, sy] = h.at(&json!({"world": [x, y, 10]})).unwrap();
+            for method in ["ui.move", "ui.click"] {
+                let (req, _rx) = crate::control::ControlRequest::new(method, json!({"x": sx, "y": sy}));
+                let _ = crate::control::handle(&mut h.app, &h.ctx, &req);
+            }
+            for f in 0..4 {
+                if f == frame {
+                    h.app.preview.wait_for_worker();
+                }
+                h.frame();
+            }
+            h.frames_after_preview(12);
+            let m = marks(&h);
+            assert_eq!(m.len(), click + 1, "click {click}, preview at frame {frame}: {m:?}, {:?}", h.app.status);
+            let (p, corner) = m[click];
+            assert!(corner && (p.x - x).abs() < 1e-3 && (p.y - y).abs() < 1e-3, "marked where clicked: {m:?}");
+        }
+    }
+
+    /// A turn of the layout held and pulled along the rim shows at the pointer also where a preview
+    /// took it out of the layout, as the button went down or while it is held, and marks the rim
+    /// where it is let go.
+    #[test]
+    fn a_turn_pulled_along_the_rim_stays_shown_when_a_preview_moves_the_layout() {
+        let marks = |h: &crate::scenario::Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+            Some(Kind::Tspline(k)) => k.marks.clone(),
+            _ => Vec::new(),
+        };
+        let r = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+        let (sin, cos) = 290f64.to_radians().det_sin_cos();
+        let (x, y) = (10.0 * cos, 10.0 * sin);
+        for held in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            for (id, p) in [
+                ("sketch.create", json!({"plane": "XY", "name": "Round"})),
+                ("sketch.circle.center", json!({"center": [0, 0], "radius": 10})),
+                ("sketch.finish", json!({})),
+                ("surface.extrude", json!({"sketch": "Round", "distance": "10 mm", "name": "Pipe", "body_name": "Pipe"})),
+            ] {
+                h.app.run(id, p).unwrap();
+            }
+            h.call("ui.view", json!({"view": "home"}));
+            h.app.start("surface.tspline");
+            h.settle();
+            h.step(&json!({"click": {"handle": "dialog:ui.tspline.start"}})).unwrap();
+            h.step(&json!({"click": {"handle": "dialog:ui.tspline.start:ui.tspline.start_opening"}})).unwrap();
+            h.step(&json!({"click": {"world": [10, 0, 10]}})).unwrap();
+            for (x, y) in [(r, r), (-r, r)] {
+                h.frames_after_preview(12);
+                h.step(&json!({"click": {"world": [x, y, 10]}})).unwrap();
+            }
+            let mut on = |p: [f64; 3]| h.at(&json!({"world": p})).map(|[x, y]| egui::pos2(x as f32, y as f32)).unwrap();
+            let (from, to) = (on([-r, -r, 10.0]), on([x, y, 10.0]));
+            let button =
+                |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            h.frame_with(vec![egui::Event::PointerMoved(from)]);
+            h.frame();
+            if !held {
+                h.app.preview.wait_for_worker();
+            }
+            h.frame_with(vec![button(from, true)]);
+            if held {
+                h.app.preview.wait_for_worker();
+            }
+            for k in 1..=4u8 {
+                h.frame_with(vec![egui::Event::PointerMoved(from.lerp(to, f32::from(k) / 4.0))]);
+            }
+            h.frame();
+            let shown: Vec<_> = (0..12).filter_map(|n| h.at(&json!({"handle": format!("tspline_fill:turn:{n}")})).ok()).collect();
+            assert!(
+                shown.iter().any(|[x, y]| egui::pos2(*x as f32, *y as f32).distance(to) < 2.0),
+                "preview while held {held}: the turn shows at {to:?}: {shown:?}"
+            );
+            h.frame_with(vec![button(to, false)]);
+            h.frames_after_preview(12);
+            let m = marks(&h);
+            assert_eq!(m.len(), 3, "preview while held {held}: {m:?}, {:?}", h.app.status);
+            let (p, corner) = m[2];
+            assert!(corner && (p.x - x).abs() < 0.2 && (p.y - y).abs() < 0.2, "marked where it was let go: {m:?}");
+        }
+    }
+
     /// While a fill is being made, a right-click on a marker of its rim opens the marker's menu, as
     /// in the fill's cage editor: the marker's drag took the click, and nothing opened. On a round
     /// rim, Remove takes a mark away and Corner pins a turn the layout chose; on a square one,
