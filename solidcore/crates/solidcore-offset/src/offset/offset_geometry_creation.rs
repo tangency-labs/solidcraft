@@ -7011,7 +7011,7 @@ impl OffsetGeometryCreation {
                             && Self::moves_with_told_creases(
                                 k,
                                 brep,
-                                &*executive,
+                                executive,
                                 base_vertex,
                                 shell,
                                 tan_tol_deg,
@@ -8288,7 +8288,15 @@ impl OffsetGeometryCreation {
                 .find(|&&(convex, _)| convex == odd)
                 .map(|&(_, touches)| !touches)
         } else if executive.is_local_operation() && kinds.len() == 4 && convex_count == 2 {
-            let creases = Self::creases_told(k, brep, base_vertex, shell, tan_tol_deg, same_tol)?;
+            let creases = Self::creases_told(
+                k,
+                brep,
+                executive,
+                base_vertex,
+                shell,
+                tan_tol_deg,
+                same_tol,
+            )?;
             by_turns = creases.is_some();
             if let Some(convex) = creases {
                 executive.note_creases(base_vertex, convex);
@@ -8470,6 +8478,7 @@ impl OffsetGeometryCreation {
     fn creases_told<O: ClassObject + SolutionObject>(
         k: &Kernel,
         brep: &mut impl OffsetBrep<O>,
+        executive: &mut impl OffsetExecutive<O>,
         vertex: O,
         shell: Option<O>,
         tan_tol_deg: f64,
@@ -8482,7 +8491,9 @@ impl OffsetGeometryCreation {
         let Some(sides) = Self::edge_sides(k, brep, &edges, shell, tan_tol_deg)? else {
             return Ok(None);
         };
-        let ByTurns::Creases(convex) = Self::by_turns(k, brep, vertex, &edges, &sides, tol)? else {
+        let ByTurns::Creases(convex) =
+            Self::by_turns(k, brep, executive, vertex, &edges, &sides, tol)?
+        else {
             return Ok(None);
         };
         for &e in &edges {
@@ -8494,7 +8505,8 @@ impl OffsetGeometryCreation {
                 continue;
             }
             if let Some(ends) = Self::edge_sides(k, brep, &edges, shell, tan_tol_deg)? {
-                if Self::by_turns(k, brep, other, &edges, &ends, tol)? == ByTurns::Untold {
+                if Self::by_turns(k, brep, executive, other, &edges, &ends, tol)? == ByTurns::Untold
+                {
                     return Ok(None);
                 }
             }
@@ -8511,7 +8523,7 @@ impl OffsetGeometryCreation {
     fn moves_with_told_creases<O: ClassObject + SolutionObject>(
         k: &Kernel,
         brep: &mut impl OffsetBrep<O>,
-        executive: &impl OffsetExecutive<O>,
+        executive: &mut impl OffsetExecutive<O>,
         vertex: O,
         shell: Option<O>,
         tan_tol_deg: f64,
@@ -8521,7 +8533,7 @@ impl OffsetGeometryCreation {
         if edges.len() != 4 {
             return Ok(false);
         }
-        if Self::creases_told(k, brep, vertex, shell, tan_tol_deg, tol)?.is_some() {
+        if Self::creases_told(k, brep, executive, vertex, shell, tan_tol_deg, tol)?.is_some() {
             return Ok(true);
         }
         for &e in &edges {
@@ -8530,7 +8542,8 @@ impl OffsetGeometryCreation {
                 continue;
             }
             if let Some(other) = brep.edge_other_vertex(e, vertex)? {
-                if Self::creases_told(k, brep, other, shell, tan_tol_deg, tol)?.is_some() {
+                if Self::creases_told(k, brep, executive, other, shell, tan_tol_deg, tol)?.is_some()
+                {
                     return Ok(true);
                 }
             }
@@ -8541,14 +8554,18 @@ impl OffsetGeometryCreation {
     /// Not upstream: which edges are the creases at `vertex`, of the four `edges`, `sides` each
     /// one's kind and edge use ([`OffsetGeometryCreation::edge_sides`]), `tol` the flatness.
     /// Everything is read at the vertex, where a curved face stands as its tangent plane; a
-    /// corner with a face that has none there is not told.
+    /// corner with a face that has none there is not told. Nor is one where a face moves over the
+    /// whole of an edge ([`Self::moves_past_an_edge`]).
     ///
     /// # Errors
     ///
-    /// Those of [`Self::directions_at`] and [`Self::faces_across_are_level`].
+    /// Those of [`Self::directions_at`], [`Self::faces_across_are_level`] and
+    /// [`Self::moves_past_an_edge`].
+    #[allow(clippy::too_many_arguments)]
     fn by_turns<O: ClassObject + SolutionObject>(
         k: &Kernel,
         brep: &mut impl OffsetBrep<O>,
+        executive: &mut impl OffsetExecutive<O>,
         vertex: O,
         edges: &[O],
         sides: &[(bool, O)],
@@ -8569,7 +8586,9 @@ impl OffsetGeometryCreation {
         let Some(directions) = Self::directions_at(k, brep, vertex, sides)? else {
             return Ok(ByTurns::Untold);
         };
-        if Self::faces_across_are_level(k, brep, &directions, tol)? {
+        if Self::faces_across_are_level(k, brep, &directions, tol)?
+            || Self::moves_past_an_edge(k, brep, executive, vertex, edges, tol)?
+        {
             return Ok(ByTurns::Untold);
         }
         let kinds = sides.iter().map(|&(convex, _)| convex);
@@ -8577,6 +8596,92 @@ impl OffsetGeometryCreation {
             Some(convex) => ByTurns::Creases(convex),
             None => ByTurns::Untold,
         })
+    }
+
+    /// Not upstream: whether one of the moved faces at `vertex` goes past the other end of one of
+    /// the `edges` there that is not its own: nothing is left of the edge then, nor of a crease
+    /// for the corner to keep (a wall moved over the whole of the wall beside it, #39608). An end
+    /// within `tol` of the moved face counts as passed.
+    ///
+    /// # Errors
+    ///
+    /// Those of the walk's reads, of the extension of the moved face's new surface, and of the
+    /// point solves and normals on it.
+    fn moves_past_an_edge<O: ClassObject + SolutionObject>(
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        executive: &mut impl OffsetExecutive<O>,
+        vertex: O,
+        edges: &[O],
+        tol: f64,
+    ) -> Result<bool> {
+        let at = brep.vertex_point(vertex)?;
+        // the moved faces at the corner, each with its new surface
+        let mut moved: Vec<(O, O)> = Vec::new();
+        let mut ends = Vec::new();
+        for &e in edges {
+            for eu in brep.edge_edgeuses(e)? {
+                let Some(face) = brep.edgeuse_face(eu)? else {
+                    continue;
+                };
+                if !executive.moves_face_surface(face) || moved.iter().any(|&(f, _)| f == face) {
+                    continue;
+                }
+                let Some(offset) = executive.offset_edgeuse(eu) else {
+                    continue;
+                };
+                if let Some(new) = brep.edgeuse_face(offset)? {
+                    if let Some(surface) = brep.face_surface(new)? {
+                        moved.push((face, surface));
+                    }
+                }
+            }
+            if let Some(end) = brep.edge_other_vertex(e, vertex)?.filter(|&v| v != vertex) {
+                ends.push((brep.edge_faces(e)?, brep.vertex_point(end)?));
+            }
+        }
+        for (face, surface) in moved {
+            let (extended, domain) = executive.get_create_extended_surface(k, brep, surface)?;
+            let surface = surface_of(brep, extended)?;
+            // how far a point lies along the surface's normal, and the normal
+            let off = |p: Point3| -> Result<Option<(f64, Vec3)>> {
+                let feet: SolutionArray<O> = surface.global_point_solve(
+                    k,
+                    None,
+                    &domain,
+                    SolverOperation::Minimize,
+                    p,
+                    tol,
+                    None,
+                    SolutionRequested::Single,
+                )?;
+                let Some(foot) = feet.get(0) else {
+                    return Ok(None);
+                };
+                let uv = Point2::new(foot.start.param(0)?, foot.start.param(1)?);
+                let normal = surface.evaluate_normal(k, uv, Side::Left, Side::Left)?;
+                Ok(Some((
+                    (p - surface.evaluate_point(k, uv)?).dot(normal),
+                    normal,
+                )))
+            };
+            let Some((from, normal)) = off(at)? else {
+                continue;
+            };
+            for (faces, end) in &ends {
+                // the edges of the face itself move with it; from the others it moves away, or
+                // along them towards their other end
+                if faces.contains(&face) || from * (*end - at).dot(normal) >= 0.0 {
+                    continue;
+                }
+                if let Some((left, _)) = off(*end)? {
+                    if left * from.signum() >= -tol {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Not upstream: for each edge at `vertex`, by its edge use in `sides`, its two faces, each
