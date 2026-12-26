@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cad_values::Vec2;
 use solidcraft_doc::drawing::Drawing;
-use solidcraft_doc::ids;
+use solidcraft_doc::{ModelState, ids};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::paper::{Clip, Item, Picture, Pictures};
@@ -261,6 +261,45 @@ impl<'a> ViewPictures<'a> {
             }
         }
         Ok(ViewPictures { session: s, pictures, scene: OnceCell::new(), spent, max_pixel_tests: MAX_PICTURE_PIXEL_TESTS })
+    }
+
+    /// Whether its picture `own` certainly shows what `theirs`, one of `other`'s, does: the same
+    /// bodies drawn from the same triangles in the same colours, looked at the same way and placed
+    /// the same in their rectangles, within `tolerance_mm`. Pictures that fail this may still look the
+    /// same. Only the bodies the two show are meshed, one at a time, each once `go_on` allows it: when
+    /// it doesn't, they fail this.
+    pub(crate) fn shows_the_same(
+        &self,
+        own: &Picture,
+        other: &ViewPictures<'_>,
+        theirs: &Picture,
+        tolerance_mm: f64,
+        go_on: &dyn Fn() -> bool,
+    ) -> bool {
+        use solidcraft_geom::prelude::*;
+        let (Some(a), Some(b)) = (self.pictures.get(&own.source), other.pictures.get(&theirs.source)) else { return false };
+        let placed = |picture: &ViewPicture, item: &Picture| picture.frame.shift - item.rect.min;
+        if (a.frame.basis, a.frame.scale) != (b.frame.basis, b.frame.scale)
+            || placed(a, own).dist(placed(b, theirs)) > tolerance_mm
+            || !a.bodies.iter().map(|(_, role)| role).eq(b.bodies.iter().map(|(_, role)| role))
+            || self.session.model.is_stale()
+            || other.session.model.is_stale()
+        {
+            return false;
+        }
+        let (Ok(ours), Ok(others)) = (self.session.world_state(), other.session.world_state()) else { return false };
+        // A body's place is the one it has in the world state, as `extract_where` reads it.
+        let drawn = |s: &Session, state: &ModelState, at: usize| {
+            let body = state.bodies.get(at).filter(|_| go_on())?;
+            crate::product_scene::product_mesh(s, body).ok()
+        };
+        a.bodies.iter().zip(&b.bodies).all(|((i, _), (j, _))| {
+            let Some(x) = drawn(self.session, &ours, *i) else { return false };
+            let Some(y) = drawn(other.session, &others, *j) else { return false };
+            (x.color, x.opacity, x.surface, x.transmission) == (y.color, y.opacity, y.surface, y.transmission)
+                && x.faces == y.faces
+                && x.mesh.shades_like(&y.mesh)
+        })
     }
 
     /// Whether `source` is one of these pictures.

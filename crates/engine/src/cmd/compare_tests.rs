@@ -429,6 +429,47 @@ fn the_cut_timer_stops_late_work_and_ends_with_quick_work() {
     assert!(stopped && late);
 }
 
+/// With no thread to time it, as in a browser, late work is stopped as it looks whether it is still
+/// wanted, and the kernel under it too; work in time is neither, and the watch already over it still
+/// stops it.
+#[test]
+fn work_timed_by_its_own_looks_at_the_clock_stops_late() {
+    use solidcraft_kernel::watch;
+    let stopped = || solidcraft_kernel::stop_token().is_some_and(|t| t.is_cancelled());
+    let (told, late) = super::within_deadline(Duration::from_secs(30), || (watch::cancelled(), stopped()));
+    assert_eq!((told, late), ((false, false), false));
+    let (told, late) = super::within_deadline(Duration::from_millis(20), || {
+        let started = std::time::Instant::now();
+        while started.elapsed() < Duration::from_secs(20) {
+            if watch::cancelled() {
+                return stopped();
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        false
+    });
+    assert!(told && late);
+
+    let s = moved_hole();
+    let st = s.world_state().unwrap();
+    let (a, b) = (&st.body("Before").unwrap().body, &st.body("After").unwrap().body);
+    let budget = super::CutLimits { checks: super::cut_budget(a, b), time: super::CUT_TIME_LIMIT };
+    let (cut, late) = super::within_deadline(Duration::ZERO, || super::cut_pieces(a, b, budget));
+    assert!(late && matches!(cut, Err(super::CutFailure::Cancelled)), "{cut:?}");
+    let (cut, late) = super::within_deadline(Duration::from_secs(300), || super::cut_pieces(a, b, budget));
+    assert!(!late && cut.is_ok(), "{cut:?}");
+
+    struct Unwanted;
+    impl watch::Watch for Unwanted {
+        fn cancelled(&self) -> bool {
+            true
+        }
+        fn progress(&self, _stage: &'static str, _done: usize, _total: usize) {}
+    }
+    let unwanted = || super::within_deadline(Duration::from_secs(30), watch::cancelled);
+    assert_eq!(watch::watching(std::sync::Arc::new(Unwanted), unwanted), (true, false));
+}
+
 /// `measure_regions: false` makes no cut: the regions and deviations are given, every region's
 /// volume is not measured because it was not asked for, and that is no warning.
 #[test]

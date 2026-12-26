@@ -3031,18 +3031,7 @@ pub fn wait_for_kept_designs() {
 fn open_drawing_file(s: &mut Session, p: &Value, path: &str) -> Result<Value> {
     let cmd = "doc.open";
     let drawing = super::drawing_file::read(cmd, path)?;
-    let design = super::drawing_file::drawn_design(&drawing, path)
-        .filter(|design| solidcraft_io::is_design_path(design))
-        .ok_or_else(|| bad(cmd, format!("{path}: the drawing names no design file to draw")))?;
-    // The design path is stored in the file, so it is judged like a linked design's before it is
-    // opened: as stored and as resolved against the drawing file, from its text, before any disk
-    // or network call. A network location not allowed or a device is refused.
-    let stored = drawing.sources.iter().find_map(|source| source.path.as_deref()).unwrap_or_default();
-    for named in [stored, design.as_str()] {
-        if solidcraft_io::vfs::design_path_refusal(named, Some(path)).is_some() {
-            solidcraft_io::vfs::check_design_path(named, Some(path)).map_err(|e| bad(cmd, format!("{path}: the design it draws: {e}")))?;
-        }
-    }
+    let design = super::drawing_file::design_to_open(cmd, &drawing, path)?;
     let mut again = p.clone();
     if let Some(params) = again.as_object_mut() {
         params.insert("path".into(), json!(design));

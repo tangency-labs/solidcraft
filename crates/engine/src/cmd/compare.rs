@@ -347,10 +347,64 @@ pub(crate) fn within_time<R>(limit: Duration, f: impl FnOnce() -> R) -> (R, bool
     })
 }
 
-/// The browser has no threads to time the work with: only the work budget bounds it.
+/// The browser has no thread to time the work with: the work looks at the clock itself
+/// ([`within_deadline`]).
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn within_time<R>(_: Duration, f: impl FnOnce() -> R) -> (R, bool) {
-    (f(), false)
+pub(crate) fn within_time<R>(limit: Duration, f: impl FnOnce() -> R) -> (R, bool) {
+    within_deadline(limit, f)
+}
+
+/// Run `f` with its kernel work stopped once `limit` has passed, with no thread beside it: wherever
+/// the work asks whether it is still wanted ([`solidcraft_kernel::watch::cancelled`]: as a boolean, a
+/// section or an import starts, say), [`Deadline`] looks at the clock, and the first look past the
+/// limit stops the kernel too. So one operation may run past the limit, and none starts after it.
+/// With `f`'s answer, whether the time ran out.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn within_deadline<R>(limit: Duration, f: impl FnOnce() -> R) -> (R, bool) {
+    let deadline = std::sync::Arc::new(Deadline {
+        until: web_time::Instant::now().checked_add(limit),
+        stop: solidcraft_kernel::Stop::new(),
+        over: solidcraft_kernel::watch::current(),
+    });
+    deadline.passed();
+    let answer = deadline.stop.within(|| solidcraft_kernel::watch::watching(deadline.clone(), f));
+    (answer, deadline.passed())
+}
+
+/// The watch over work with a time limit, which goes on telling the watch already over it.
+#[cfg(any(test, target_arch = "wasm32"))]
+struct Deadline {
+    /// None for a limit past what the clock counts to.
+    until: Option<web_time::Instant>,
+    stop: solidcraft_kernel::Stop,
+    over: Option<std::sync::Arc<dyn solidcraft_kernel::watch::Watch>>,
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+impl Deadline {
+    /// Whether the time ran out, which stops the kernel work under it.
+    fn passed(&self) -> bool {
+        let late = self.until.is_some_and(|until| web_time::Instant::now() >= until);
+        if late {
+            self.stop.stop();
+        }
+        late
+    }
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+impl solidcraft_kernel::watch::Watch for Deadline {
+    fn cancelled(&self) -> bool {
+        self.passed() || self.over.as_ref().is_some_and(|over| over.cancelled())
+    }
+    fn begin_commit(&self) -> bool {
+        !self.passed() && self.over.as_ref().is_none_or(|over| over.begin_commit())
+    }
+    fn progress(&self, stage: &'static str, done: usize, total: usize) {
+        if let Some(over) = &self.over {
+            over.progress(stage, done, total);
+        }
+    }
 }
 
 /// The pieces of `from` − `tool`, the material only `from` has, each measured as

@@ -27,37 +27,43 @@ pub fn extract_where(s: &Session, keep: impl Fn(&ModelBody) -> bool) -> Result<P
         if scene.meshes.len() >= MAX_PRODUCT_BODIES {
             return Err(EngineError::Other("render scene exceeds 262144 bodies".into()));
         }
-        let mesh = body.mesh();
-        scene.bounds = scene.bounds.union(&mesh.bounds());
-        let to8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-        let color = s.doc.body_color(body).map(|c| c.map(to8)).unwrap_or([176, 186, 198]);
-        let faces = s
-            .doc
-            .face_colors(body)
-            .into_iter()
-            .map(|(face, look)| {
-                Ok(FaceAppearance {
-                    face: u32::try_from(face).map_err(|_| EngineError::Other("render face index exceeds the mesh contract".into()))?,
-                    color: look.color,
-                    opacity: look.opacity.clamp(0.0, 1.0),
-                    surface: look.opaque_surface().map_err(|e| EngineError::Other(e.to_string()))?,
-                    transmission: None,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let surface = s.doc.model_body_look(body).map(|l| l.opaque_surface()).transpose().map_err(|e| EngineError::Other(e.to_string()))?.flatten();
+        let drawn = product_mesh(s, body)?;
+        scene.bounds = scene.bounds.union(&drawn.mesh.bounds());
         scene.meshes.try_reserve(1).map_err(|_| EngineError::Other("could not reserve captured render bodies".into()))?;
-        scene.meshes.push(ProductMesh {
-            name: body.name.clone(),
-            mesh,
-            color,
-            opacity: s.doc.model_body_opacity(body).clamp(0.0, 1.0),
-            surface,
-            transmission: None,
-            faces,
-        });
+        scene.meshes.push(drawn);
     }
     Ok(scene)
+}
+
+/// `body`, one of `s`'s world state, as [`extract_where`] gives it: its mesh in its own colours.
+pub(crate) fn product_mesh(s: &Session, body: &ModelBody) -> Result<ProductMesh> {
+    let mesh = body.mesh();
+    let to8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let color = s.doc.body_color(body).map(|c| c.map(to8)).unwrap_or([176, 186, 198]);
+    let faces = s
+        .doc
+        .face_colors(body)
+        .into_iter()
+        .map(|(face, look)| {
+            Ok(FaceAppearance {
+                face: u32::try_from(face).map_err(|_| EngineError::Other("render face index exceeds the mesh contract".into()))?,
+                color: look.color,
+                opacity: look.opacity.clamp(0.0, 1.0),
+                surface: look.opaque_surface().map_err(|e| EngineError::Other(e.to_string()))?,
+                transmission: None,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let surface = s.doc.model_body_look(body).map(|l| l.opaque_surface()).transpose().map_err(|e| EngineError::Other(e.to_string()))?.flatten();
+    Ok(ProductMesh {
+        name: body.name.clone(),
+        mesh,
+        color,
+        opacity: s.doc.model_body_opacity(body).clamp(0.0, 1.0),
+        surface,
+        transmission: None,
+        faces,
+    })
 }
 
 /// For each of `scene`'s meshes, the shared mesh it is drawn from and the placement that moves
