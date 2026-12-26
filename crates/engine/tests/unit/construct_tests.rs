@@ -3836,6 +3836,25 @@ fn a_best_fit_plane_pasted_elsewhere_leaves_the_scan() {
     }
 }
 
+/// #32190: a plane pasted in place into a component that was moved still follows the scan.
+#[test]
+fn a_best_fit_plane_pasted_into_a_moved_component_stays_on_the_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = crate::session();
+    run(&mut s, "pointcloud.insert", json!({"path": square_scan(dir.path(), "")}));
+    fit_square(&mut s);
+    let made = run(&mut s, "component.create", json!({"name": "Part", "grounded": false, "activate": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
+    run(&mut s, "timeline.copy", json!({"features": ["Fit"]}));
+    let into = json!({"component": made["component"], "component_path": [made["occurrence"]]});
+    let name = run(&mut s, "timeline.paste", into)["pasted"][0]["name"].as_str().unwrap().to_string();
+    let up = json!([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 20], [0, 0, 0, 1]]);
+    run(&mut s, "pointcloud.edit", json!({"cloud": "Scan", "matrix": up}));
+    let p = plane(&s, &name);
+    assert!(p.origin.dist(Vec3::new(5.0, 5.0, 25.0)) < 1e-5, "{p:?}");
+    assert_eq!(warning(&s, &name), None);
+}
+
 /// #32190: a point that comes back with another reload takes the plane along again, and the plane
 /// then stays there when the cloud goes.
 #[test]
