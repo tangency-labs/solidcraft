@@ -718,6 +718,56 @@ fn the_floor_ring_of_a_slotted_ball_rounds_after_its_rims() {
     }
 }
 
+/// The same round where the ball's seam crosses the edge (#19788): a vertex splits that end of the
+/// ring in two, both halves are picked, and the round runs on past the rims' rounds at both ends as
+/// it does at the slot's other end, whose edge is whole. `takes`: as in
+/// [`the_floor_ring_of_a_slotted_ball_rounds_after_its_rims`].
+#[test]
+fn a_floor_ring_split_by_the_balls_seam_rounds_after_its_rims() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_sphere, BooleanOp};
+
+    all_fixes();
+    let (ball, half, floor, rim): (f64, f64, f64, f64) = (40.0, 8.0, 25.0, 1.5);
+    let (radius, takes) = (1.0, 0.641_872);
+    let stock = make_sphere([0.0; 3], ball).unwrap();
+    let tool = make_box(
+        [-half, -2.0 * ball, floor],
+        [2.0 * half, 4.0 * ball, 2.0 * ball],
+    )
+    .unwrap();
+    let body = boolean(stock, tool, BooleanOp::Subtract).unwrap().unwrap();
+    let seeds = [-half, half].map(|x| {
+        let z = (ball * ball - x * x - 25.0_f64).sqrt();
+        edge_at(&body, [x, 5.0, z])
+    });
+    let rims = tangent_chain(&body, None, &seeds, &[], 2.0_f64.to_radians())
+        .unwrap()
+        .members;
+    blend(&body, Blend::Round, &rims, &[rim], &[], Corners::Filled).unwrap();
+    let before = volume(&body);
+    let off = (ball * ball - floor * floor - 1.0).sqrt();
+    let mut halves = Vec::new();
+    for (done, y) in [off, -off].into_iter().enumerate() {
+        let mut edges = [-1.0, 1.0].map(|x| edge_at(&body, [x, y, floor])).to_vec();
+        edges.dedup();
+        halves.push(edges.len());
+        let made = blend(&body, Blend::Round, &edges, &[radius], &[], Corners::Filled);
+        assert!(made.is_ok(), "{} edges at y {y}: {made:?}", edges.len());
+        body.check_solid().unwrap();
+        let check = body.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "y {y}: {check:?}");
+        let taken = before - volume(&body);
+        let expected = takes * (done + 1) as f64;
+        assert!(
+            (taken - expected).abs() <= 1.0e-4 * expected + 1.0e-4,
+            "y {y}: took {taken}, by hand {expected}"
+        );
+    }
+    halves.sort_unstable();
+    assert_eq!(halves, [1, 2], "one end of the ring is split");
+}
+
 /// The two rails cut a triangle from the meridian of the revolved 35-degree lip (#25319).
 /// Its area times the circumference at its centroid is the volume removed.
 #[test]

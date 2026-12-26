@@ -2775,7 +2775,6 @@ impl FilletCorner {
                         && !self.roll_over
                         && seam.is_none()
                         && total == 3
-                        && pseudo.geoms().len() == 1
                         && matches!(solver, SolverObject::ConstantRadius(_)) =>
                 {
                     let (eu, other) = if tangent_side[0] {
@@ -2791,9 +2790,12 @@ impl FilletCorner {
                 }
                 _ => None,
             };
+            // The band's other edges share the end face's extended surface, so what depends on the
+            // sides it is extended by is for a band of one edge. The seam's own run does not.
+            let alone = tangent_seam.filter(|_| pseudo.geoms().len() == 1);
             // If the tangent seam is a foot of a previous rolling ball,
             // both the rail solve and the cap need the very same continuation.
-            let continued = match (tangent_seam, &mut *solver) {
+            let continued = match (alone, &mut *solver) {
                 (Some((edge, eu)), SolverObject::ConstantRadius(cr))
                     if eu1::edge(target, eu)? == Some(edge) =>
                 {
@@ -2885,7 +2887,7 @@ impl FilletCorner {
                 let angle = crate::math::rad_to_deg(self.tangency_tol_radians);
                 // The other rail can also end inside a circular section
                 // with a separate plane at the opposite end.
-                let along = match tangent_seam {
+                let along = match alone {
                     Some((edge, _))
                         if opposite_end_has_own_plane(k, target, filleted, vertex, angle)? =>
                     {
