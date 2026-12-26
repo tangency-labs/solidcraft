@@ -13,12 +13,15 @@
 
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::network::{
-    self as ops_net, Beside, BoundaryCurve as OpsCurve, CurveId, EdgePiece, Family, Fitted, NetworkSurfaceRefusal, SourceRefusal,
+    self as ops_net, Beside, BoundaryCurve as OpsCurve, CurveId, EdgePiece, Family, Fitted, NetworkSurfaceRefusal, SideNote, SourceRefusal,
 };
 use solidcore_record::brep::Brep;
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::bspline::NurbsSurface;
 use solidcraft_geom::prelude::*;
+use solidcraft_smlib::flat::MAX_TOLERANCE;
+
+use solidcraft_kernel_api::op_values::BoundaryNote;
 
 use crate::body::Body;
 use crate::continuity_order::{Construction, Continuity};
@@ -182,18 +185,24 @@ fn describe(r: NetworkSurfaceRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) 
         )),
         R::CrossTwice { a, b } => invalid(format!("{} and {} cross more than once", label(a), label(b))),
         R::NotFitted { what, off, joint } => {
+            let field = matches!(what, Fitted::CrossTangent(_));
             let name = match what {
                 Fitted::Curve(c) => label(c),
                 Fitted::CrossTangent(c) => format!("the cross-boundary tangent along {}", label(c)),
             };
             let what = format!("{name} (off by {off:.2e} at the best fit)");
-            unsupported(match joint {
-                Some((p, angle)) => format!(
+            unsupported(match (joint, field) {
+                (Some((p, angle)), _) => format!(
                     "{what} can't be fitted closely enough; its curves meet at {} turning by {:.1}°: a curve with a sharp corner, or one that turns very sharply, can't be part of a boundary surface",
                     point_text(Vec3::new(p[0], p[1], p[2])),
                     angle.to_degrees()
                 ),
-                None => format!("{what} can't be fitted closely enough: a curve that turns very sharply can't be part of a boundary surface"),
+                (None, false) => {
+                    format!("{what} can't be fitted closely enough: a curve that turns very sharply can't be part of a boundary surface")
+                }
+                (None, true) => {
+                    format!("{what} can't be fitted closely enough: the face beside that edge bends or twists too abruptly along it")
+                }
             })
         }
         R::CrossedOutOfOrder { curve } => invalid(format!("{} is crossed out of order", label(curve))),
@@ -317,6 +326,21 @@ fn edge_chain(body: &Body, at: &[Vec3]) -> Result<crate::surfaces::Chain> {
 /// need two curves each way and G1 only, and are refused where the two faces at a corner have
 /// no common tangent plane.
 pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body> {
+    boundary_surface_noted(u, v).map(|(body, _)| body)
+}
+
+/// What the kernel says of a conditioned side, naming its curve by label.
+fn side_note(n: SideNote, u: &[BoundaryCurve], v: &[BoundaryCurve]) -> BoundaryNote {
+    match n {
+        SideNote::Eased { curve, strength } => BoundaryNote::Eased { label: label_of(curve, u, v), strength },
+        SideNote::TurnsBack { curve } => BoundaryNote::TurnsBack { label: label_of(curve, u, v) },
+    }
+}
+
+/// [`boundary_surface`] with what a caller may want to say of the surface that was built
+/// ([`BoundaryNote`]): a side whose tangent was shortened because the full one turned the surface
+/// back over itself, or one beside which it turns back whatever the length (#37172).
+pub fn boundary_surface_noted(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<(Body, Vec<BoundaryNote>)> {
     for c in u.iter().chain(v) {
         if let CurveSource::Edges { body, .. } = &c.source {
             body.require_brep("boundary surface")?;
@@ -386,7 +410,8 @@ pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body
         };
         let (nu, starts_u): (Vec<OpsCurve>, Vec<Option<Vec3>>) = u.iter().map(&mut to_net).collect::<Result<Vec<_>>>()?.into_iter().unzip();
         let (nv, starts_v): (Vec<OpsCurve>, Vec<Option<Vec3>>) = v.iter().map(&mut to_net).collect::<Result<Vec<_>>>()?.into_iter().unzip();
-        let (record, placed) = ops_net::boundary_surface_with_sides(&nu, &nv, CROSS_TOLERANCE, FIT_TOLERANCE).map_err(|e| ops_error(e, u, v))?;
+        let (record, placed, notes) = ops_net::boundary_surface_noted(&nu, &nv, CROSS_TOLERANCE, FIT_TOLERANCE).map_err(|e| ops_error(e, u, v))?;
+        let notes: Vec<BoundaryNote> = notes.into_iter().map(|n| side_note(n, u, v)).collect();
         let surface = nurbs_of(&record)?;
         // The sides are the curves the kernel placed there, and whether the surface is a tube
         // (its u-curves rings, closed round in u, its seam the first curve across) is the
@@ -428,9 +453,22 @@ pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body
         let flat = made.smlib()?.face_flat_corners(0).map_err(|e| crate::smlib_error("SMLib flat corners", e))?;
         if let Some(&[x, y, z]) = flat.first() {
             if let Some(face) = flat_loop(u.len() + v.len(), &boundary)? {
-                return Ok(face);
+                // a plane, made without the network's tangents: nothing to say of them
+                return Ok((face, Vec::new()));
             }
             return Err(flat_corner_refusal(Vec3::new(x, y, z), &boundary)?);
+        }
+        // At a corner that opens past 180° (or beside a side that bends far into the loop) the
+        // blend between opposite sides runs out of the loop and folds back over itself: its area
+        // is too large, and the curves are measured to the wrong sheet of it. A loop of one
+        // sketch's curves is the flat face there too (#38273). Where that can't be made, the
+        // blend stays.
+        if let Some(turned) = folded_flat(&surface, &boundary)
+            && let Ok(Some(face)) = flat_loop(u.len() + v.len(), &boundary)
+        {
+            // the side the blend shows the most of, so a wall still grows the same way
+            let face = if turned { crate::surfaces::reverse_faces(&face, &[])? } else { face };
+            return Ok((face, Vec::new()));
         }
         // (a record's tolerance is twice SMLib's: the import halves it into the zone tolerance
         // the validity check holds a gap to)
@@ -442,13 +480,24 @@ pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body
                 if placed.closed {
                     within_crossing(&c.label, gap)?;
                 }
+                // A curve that runs past the surface's corners is measured whole above, and no side
+                // takes that number (its ends are no corners): only the part between the corners
+                // borders the surface, and says whether it was built closely enough (#39729).
+                let mut needed = 2.0 * gap;
+                if needed > MAX_TOLERANCE
+                    && let Some(ends) = ends
+                    && let Some(border) = border_gap(c, &made, scale, ends)?
+                {
+                    needed = 2.0 * border;
+                }
+                within_tolerance_limit(c, needed, u.iter().chain(v).any(|c| c.continuity != Continuity::G0))?;
                 inputs.push((ends, 2.0 * gap));
             }
         }
         if inputs.iter().all(|(_, needed)| *needed <= tolerance) {
-            return Ok(made);
+            return Ok((made, notes));
         }
-        face_of(&surface, &corners, &inputs, tube).map(|(body, _)| body)
+        face_of(&surface, &corners, &inputs, tube).map(|(body, _)| (body, notes))
     }
 }
 
@@ -593,8 +642,7 @@ fn input_gap(c: &BoundaryCurve, made: &Body, zone: f64, ring: bool) -> Result<Op
         cuts.push(interval[1]);
         for w in cuts.windows(2) {
             if let [a, z] = w {
-                let bound = smlib.curve_face_gap_bound(curve, [*a, *z], 0, 1e-2 * zone).map_err(|e| crate::smlib_error("SMLib curve/face gap", e))?;
-                gap = gap.max(proved_or_refused(&c.label, bound)?);
+                gap = gap.max(piece_gap(&c.label, &smlib, curve, [*a, *z], zone)?);
             }
         }
     }
@@ -606,6 +654,130 @@ fn input_gap(c: &BoundaryCurve, made: &Body, zone: f64, ring: bool) -> Result<Op
         [a, z] => Ok(Some((Some([*a, *z]), gap))),
         _ => Err(unproved(&c.label, "its ends")),
     }
+}
+
+/// The proved distance of the piece of `curve` over `interval`, of the side `label`, from the face
+/// of `smlib`; an error naming the side when it is not enclosed. `zone` as [`input_gap`] takes it.
+fn piece_gap(label: &str, smlib: &solidcraft_smlib::Brep, curve: &solidcore_record::brep::Curve, interval: [f64; 2], zone: f64) -> Result<f64> {
+    let fail = |e| crate::smlib_error("SMLib curve/face gap", e);
+    let mut bound = smlib.curve_face_gap_bound(curve, interval, 0, 1e-2 * zone).map_err(fail)?;
+    // A face that turns back over its own side (a tangent's overshoot) draws the nearest points
+    // off that side, and the bound over them is far past the gap: a side it would refuse is
+    // measured along the face's side itself.
+    if bound.is_none_or(|g| 2.0 * g > MAX_TOLERANCE)
+        && let Some(side) = smlib.curve_face_side_gap_bound(curve, interval, 0, 1e-2 * zone).map_err(fail)?
+    {
+        bound = Some(bound.map_or(side, |g| g.min(side)));
+    }
+    proved_or_refused(label, bound)
+}
+
+/// The proved distance from the face of `made` of the part of the boundary curve `c` that borders
+/// it, for a curve that runs past the face's corners (#39729): from the first of the face's
+/// vertices on the curve to the last. `None` where both of the curve's `ends` are vertices of the
+/// face, or where fewer than two vertices lie on the curve: all of it is the side then
+/// ([`input_gap`]).
+fn border_gap(c: &BoundaryCurve, made: &Body, zone: f64, ends: [Vec3; 2]) -> Result<Option<f64>> {
+    let vertices: Vec<Vec3> = made.record().vertices.iter().map(|v| Vec3::new(v.point[0], v.point[1], v.point[2])).collect();
+    if ends.iter().all(|e| vertices.iter().any(|v| v.dist(*e) <= CROSS_TOLERANCE)) {
+        return Ok(None);
+    }
+    let Some(curves) = input_curves(c)? else {
+        return Ok(None);
+    };
+    let Some(part) = between_vertices(&c.label, &curves, &vertices)? else {
+        return Ok(None);
+    };
+    let smlib = made.smlib()?;
+    let mut gap = 0.0_f64;
+    for (curve, interval) in part {
+        gap = gap.max(piece_gap(&c.label, &smlib, curve, interval, zone)?);
+    }
+    Ok(Some(gap))
+}
+
+/// The pieces of `curves` (the boundary curve `label`, its pieces end to end, each drawn either way
+/// round) from the first of `vertices` on it to the last, the pieces they lie on cut there; `None`
+/// with fewer than two places on it. A vertex is on the curve within twice [`CROSS_TOLERANCE`]:
+/// curves that miss each other by that much still cross, and the surface is fitted beside them.
+fn between_vertices<'c>(
+    label: &str,
+    curves: &'c [(solidcore_record::brep::Curve, [f64; 2])],
+    vertices: &[Vec3],
+) -> Result<Option<Vec<(&'c solidcore_record::brep::Curve, [f64; 2])>>> {
+    let mut evals = Vec::with_capacity(curves.len());
+    let mut tips = Vec::with_capacity(curves.len());
+    for (curve, [t0, t1]) in curves {
+        let eval = ExactCurve::read(curve).map_err(|e| KernelError::Failed(format!("boundary surface: {e}")))?;
+        let tip = |t: f64| eval.point(t).ok_or_else(|| unproved(label, "an end is not evaluated"));
+        tips.push([tip(*t0)?, tip(*t1)?]);
+        evals.push(eval);
+    }
+    // whether the curve runs piece `i` from its last parameter to its first: the end it shares
+    // with the piece after it (the last piece: with the one before it) says so
+    let backwards = |i: usize| {
+        let Some([a, z]) = tips.get(i) else { return false };
+        let to = |p: &Vec3, [q, r]: &[Vec3; 2]| p.dist(*q).min(p.dist(*r));
+        match (tips.get(i + 1), i.checked_sub(1).and_then(|k| tips.get(k))) {
+            (Some(next), _) => to(a, next) < to(z, next),
+            (None, Some(before)) => to(z, before) < to(a, before),
+            (None, None) => false,
+        }
+    };
+    // Where each vertex lies along the curve: the number of its piece and the share of it before.
+    let (mut first, mut last) = (f64::INFINITY, f64::NEG_INFINITY);
+    for p in vertices {
+        let mut nearest = (2.0 * CROSS_TOLERANCE, None);
+        for (i, (eval, (_, [t0, t1]))) in evals.iter().zip(curves).enumerate() {
+            let d = |t: f64| eval.point(t).map_or(f64::INFINITY, |q| q.dist(*p));
+            let t = nearest_parameter(d, [*t0, *t1]);
+            if d(t) <= nearest.0 {
+                let share = (t - t0) / (t1 - t0);
+                nearest = (d(t), Some(i as f64 + if backwards(i) { 1.0 - share } else { share }));
+            }
+        }
+        if let Some(at) = nearest.1 {
+            first = first.min(at);
+            last = last.max(at);
+        }
+    }
+    let mut part = Vec::new();
+    for (i, (curve, [t0, t1])) in curves.iter().enumerate() {
+        let share = |at: f64| (at - i as f64).clamp(0.0, 1.0);
+        let (mut a, mut z) = (share(first), share(last));
+        if backwards(i) {
+            (a, z) = (1.0 - z, 1.0 - a);
+        }
+        // a sliver left beside a joint is no piece to prove: the piece it runs on into is
+        if z - a > SIDE_CUT_MARGIN {
+            part.push((curve, [t0 + a * (t1 - t0), t0 + z * (t1 - t0)]));
+        }
+    }
+    Ok((!part.is_empty()).then_some(part))
+}
+
+/// The parameter in `[t0, t1]` where the distance `d` is least: golden-section search beside the
+/// nearest of 256 samples, or the end itself where that is as near.
+fn nearest_parameter(d: impl Fn(f64) -> f64, [t0, t1]: [f64; 2]) -> f64 {
+    const SAMPLES: usize = 256;
+    let at = |i: usize| t0 + (t1 - t0) * i as f64 / SAMPLES as f64;
+    let i = (0..=SAMPLES).min_by(|a, b| d(at(*a)).total_cmp(&d(at(*b)))).unwrap_or(0);
+    let t = golden_section(&d, at(i.saturating_sub(1)), at((i + 1).min(SAMPLES)));
+    if d(at(i)) <= d(t) { at(i) } else { t }
+}
+
+/// The parameter between `lo` and `hi` where `d`, falling and then rising there, is least.
+fn golden_section(d: impl Fn(f64) -> f64, mut lo: f64, mut hi: f64) -> f64 {
+    let g = 0.5 * (5f64.sqrt() - 1.0);
+    for _ in 0..80 {
+        let (x, y) = (hi - g * (hi - lo), lo + g * (hi - lo));
+        if d(x) < d(y) {
+            hi = y;
+        } else {
+            lo = x;
+        }
+    }
+    0.5 * (lo + hi)
 }
 
 /// The ends of the pieces `curves` of the boundary curve `label` that no other piece shares.
@@ -665,6 +837,19 @@ fn flat_corner_refusal(corner: Vec3, boundary: &[&BoundaryCurve]) -> Result<Kern
 fn meet(a: Vec3, b: Vec3) -> Result<bool> {
     solidcore_ops::measure::points_meet([a.x, a.y, a.z], [b.x, b.y, b.z], CROSS_TOLERANCE)
         .map_err(|e| KernelError::Failed(format!("boundary surface: the ends of the curves can't be compared: {e}")))
+}
+
+/// How far a flat patch may turn over anywhere before it is taken to fold, as a share of the most
+/// area it covers per unit of its parameters: past rounding beside a side collapsed to a point.
+const FOLDED_SHARE: f64 = 1e-4;
+
+/// Whether the surface through the sides `boundary`, seen along the normal of the plane of the
+/// first one drawn in a sketch, folds back over itself ([`NurbsSurface::seen_along`]), and if so
+/// whether most of it faces against that normal; `None` when it does not fold, or can't be told.
+fn folded_flat(surface: &NurbsSurface, boundary: &[&BoundaryCurve]) -> Option<bool> {
+    let plane = boundary.iter().find_map(|c| if let CurveSource::Sketch { plane, .. } = &c.source { Some(plane) } else { None })?;
+    let (area, [least, greatest]) = surface.seen_along(plane.normal())?;
+    (greatest.min(-least) > FOLDED_SHARE * greatest.max(-least)).then_some(area < 0.0)
 }
 
 /// The flat face of a network of only its sides `boundary` (no curves inside), each a chain of
@@ -754,6 +939,33 @@ fn within_crossing(label: &str, gap: f64) -> Result<()> {
         return Ok(());
     }
     Err(unproved(label, &format!("the bound found, {gap:.3} mm, is past the {CROSS_TOLERANCE} mm the curves may miss each other by")))
+}
+
+/// The side `c`, whose edge needs the tolerance `needed` (mm), refused where that is past
+/// the largest a body takes ([`MAX_TOLERANCE`]): the body could be made, but not measured,
+/// thickened or listed by its faces afterwards. The sides of [`boundary_surface`] are the only
+/// edges its face gives more than the default tolerance.
+///
+/// The refusal says how far the surface would miss the curve, half of `needed`, and what helps: with
+/// a condition on one of the network's curves (`conditioned`), another one. With none, it is a drawn
+/// path with a straight line in it: the surface follows the smooth curve through the path's points,
+/// a line has only its ends, and beside a curve that smooth curve bows off it.
+fn within_tolerance_limit(c: &BoundaryCurve, needed: f64, conditioned: bool) -> Result<()> {
+    if needed <= MAX_TOLERANCE {
+        return Ok(());
+    }
+    let has_line = matches!(&c.source, CurveSource::Path(path) if path.pieces.iter().any(|p| matches!(p, crate::PointPiece::Polyline(_))));
+    let advice = match (conditioned, has_line) {
+        (true, _) => ". Try another continuity on a side (Position, Tangent or Curvature)",
+        (false, true) => ". Where a straight line in it runs into a curve, draw the line as a spline with a point between its ends",
+        (false, false) => "",
+    };
+    Err(KernelError::Invalid(format!(
+        "boundary surface: {}: the surface can't be built closely enough along it (it would miss the curve by {:.3} mm, past the kernel's limit of {} mm){advice}",
+        c.label,
+        needed / 2.0,
+        MAX_TOLERANCE / 2.0
+    )))
 }
 
 /// The refusal of a non-point side whose distance from the surface is not proved.
@@ -951,17 +1163,7 @@ fn cuts_on(c: &ExactCurve, [t0, t1]: [f64; 2], corners: &[Vec3], margin: f64, ri
             let d = |t: f64| c.point(t).map_or(f64::INFINITY, |q| q.dist(*p));
             let at = |i: usize| t0 + (t1 - t0) * i as f64 / SAMPLES as f64;
             let nearest = |i: usize| {
-                let (mut lo, mut hi) = (at(i.saturating_sub(1)), at((i + 1).min(SAMPLES)));
-                let g = 0.5 * (5f64.sqrt() - 1.0);
-                for _ in 0..80 {
-                    let (x, y) = (hi - g * (hi - lo), lo + g * (hi - lo));
-                    if d(x) < d(y) {
-                        hi = y;
-                    } else {
-                        lo = x;
-                    }
-                }
-                let t = 0.5 * (lo + hi);
+                let t = golden_section(d, at(i.saturating_sub(1)), at((i + 1).min(SAMPLES)));
                 (t > t0 + margin && t < t1 - margin && d(t) <= CROSS_TOLERANCE).then(|| (t, c.point(t).unwrap_or(*p)))
             };
             let i = (0..=SAMPLES).min_by(|a, b| d(at(*a)).total_cmp(&d(at(*b))))?;
@@ -1212,6 +1414,36 @@ mod tests {
         assert!((area - 5000.0).abs() < 1e-6 * 5000.0, "area {area}");
         let patch = network_patch(&pl, &[line([p, 0.0], [0.0, p]), line([n, 0.0], [0.0, n])], &[line([0.0, p], [n, 0.0]), line([0.0, n], [p, 0.0])]);
         assert_eq!(square.record().faces, patch.record().faces, "the square is the network's own patch");
+    }
+
+    /// #38273: four lines with the corner (12, 12) pointing inward, drawn either way round. The
+    /// blend between opposite sides folds over itself there (its area is 550 mm²); the face is the
+    /// flat one inside the loop, 480 mm² by the shoelace formula, facing the way the blend does.
+    /// At (19.9, 19.9) the corner opens to 180.6°, so the fold is tiny, and the face is flat still.
+    /// Moved out to (30, 30) the corner no longer points inward, and the blend stays.
+    #[test]
+    fn a_loop_with_an_inward_corner_is_its_flat_face() {
+        let pl = Plane::XY.offset(3.0);
+        let line = |a: [f64; 2], b: [f64; 2]| Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) };
+        for (k, area, own) in [(12.0, 480.0, false), (19.9, 796.0, false), (30.0, 1200.0, true)] {
+            for back in [false, true] {
+                let mut p = [[0.0, 0.0], [40.0, 0.0], [k, k], [0.0, 40.0]];
+                if back {
+                    p.reverse();
+                }
+                let sides = [line(p[0], p[1]), line(p[1], p[2]), line(p[2], p[3]), line(p[3], p[0])];
+                let (u, v) = ([sides[0], sides[2]], [sides[1], sides[3]]);
+                let name = |segs: [Seg2; 2]| segs.map(|s| sketch("side", pl, vec![s]));
+                let (body, got) = flat(&name(u), &name(v));
+                assert!((got - area).abs() < 1e-6 * area, "corner {k}, back {back}: area {got}");
+                assert_eq!(body.edge_count(), 4);
+                let blend = network_patch(&pl, &u, &v);
+                assert_eq!(body.record().faces == blend.record().faces, own, "corner {k}, back {back}: the blend itself");
+                // the outer corner (0, 0) is the same place on both, and the blend is not folded there
+                let normal = |b: &Body| b.face_normal_at(0, Vec3::new(2.0, 2.0, 3.0)).unwrap().unwrap();
+                assert!(normal(&body).dot(normal(&blend)) > 0.99, "corner {k}, back {back}: the side it faces");
+            }
+        }
     }
 
     /// #23407: the stadium of [`a_patch_with_straight_corners_measures_its_own_area`] (each
@@ -2485,6 +2717,49 @@ mod tests {
         assert_eq!(path_pieces(&with_still).unwrap().len(), pieces.len());
         let body = boundary_surface(&[on_path("U1", &low), on_path("U2", &high)], &[]).unwrap();
         assert_eq!((body.face_count(), body.edge_count()), (1, 4));
+    }
+
+    /// #39729: the part of a chain between the first and the last vertex on it, whichever way
+    /// round each piece is drawn. The chain runs along x from 0 to 30 in three lines of 10,
+    /// some drawn backwards; the vertices at x = 4 and 26 cut its first and last
+    /// piece, one off the chain cuts nothing, and one on a joint leaves no sliver of the piece
+    /// before it.
+    #[test]
+    fn a_chain_is_cut_at_the_vertices_on_it() {
+        let line = |a: f64, b: f64| {
+            let c = solidcore_record::brep::Curve::Line { start: [a, 0.0, 0.0], end: [b, 0.0, 0.0] };
+            (as_spline(c, [0.0, 1.0]).unwrap(), [0.0, 1.0])
+        };
+        let on = |x: f64| Vec3::new(x, 0.0, 0.0);
+        let spans = |chain: &[(solidcore_record::brep::Curve, [f64; 2])], vertices: &[Vec3]| {
+            between_vertices("U1", chain, vertices).unwrap().map(|part| {
+                part.iter()
+                    .map(|(c, [a, z])| {
+                        let c = ExactCurve::read(c).unwrap();
+                        let (a, z) = (c.point(*a).unwrap().x, c.point(*z).unwrap().x);
+                        [a.min(z), a.max(z)]
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        let near = |got: Option<Vec<[f64; 2]>>, want: &[[f64; 2]]| {
+            let got = got.unwrap();
+            assert!(
+                got.len() == want.len() && got.iter().zip(want).all(|(g, w)| (g[0] - w[0]).abs() < 1e-6 && (g[1] - w[1]).abs() < 1e-6),
+                "{got:?} vs {want:?}"
+            );
+        };
+        for chain in [
+            [line(0.0, 10.0), line(10.0, 20.0), line(20.0, 30.0)],
+            [line(0.0, 10.0), line(20.0, 10.0), line(20.0, 30.0)],
+            [line(10.0, 0.0), line(10.0, 20.0), line(30.0, 20.0)],
+        ] {
+            near(spans(&chain, &[on(26.0), Vec3::new(12.0, 5.0, 0.0), on(4.0)]), &[[4.0, 10.0], [10.0, 20.0], [20.0, 26.0]]);
+            near(spans(&chain, &[on(10.0), on(26.0)]), &[[10.0, 20.0], [20.0, 26.0]]);
+            near(spans(&chain, &[on(12.0), on(17.0)]), &[[12.0, 17.0]]);
+            assert!(spans(&chain, &[on(4.0)]).is_none(), "one place on it bounds no part");
+        }
+        near(spans(&[line(0.0, 30.0)], &[on(4.0), on(26.0)]), &[[4.0, 26.0]]);
     }
 
     /// A small drawn spline keeps its ends as a side. Where the lines between a spline's points

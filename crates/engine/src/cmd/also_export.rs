@@ -10,6 +10,9 @@
 //! never takes the place of a good one, and a file the design links is never replaced. A failed
 //! export is reported, never the save's failure:
 //! the design is already safely written when the exports start.
+//!
+//! A design saved on a network location has its exports written there too, but only as plain
+//! files in the folder the design itself was just saved in ([`destination_refusal`]).
 
 use serde_json::{Value, json};
 
@@ -54,6 +57,30 @@ pub fn sibling_path(design: &str, format: &str) -> String {
     }
 }
 
+/// Why `path` may not be written as an export of the design saved at `design`, or `None` when it
+/// may. Text only, by Windows rules on every platform: nothing on disk or the network is asked.
+/// Beside a design on this computer, any file on this computer; beside one on a network location,
+/// only a plain file name in the very folder, spelled the same, that the user saved the design in,
+/// so the export reaches nothing the save did not. Never a device.
+fn destination_refusal(design: &str, path: &str) -> Option<&'static str> {
+    use solidcraft_io::vfs::{Remote, is_windows_device_name, remote};
+    let folder_and_name = |p: &str| p.rfind(['/', '\\']).map(|i| (p[..i].to_string(), p[i + 1..].to_string()));
+    let allowed = match (remote(design), remote(path)) {
+        (None, None) => true,
+        (Some(Remote::Network(_)), Some(Remote::Network(_))) => match (folder_and_name(design), folder_and_name(path)) {
+            (Some((own, _)), Some((folder, name))) => {
+                folder == own && !matches!(name.as_str(), "" | "." | "..") && !name.contains(':') && !is_windows_device_name(&name)
+            }
+            _ => false,
+        },
+        _ => false,
+    };
+    (!allowed).then_some(
+        "an export is written only as a plain file in the design's own folder, never to a device name such as NUL or a name with `:`: \
+         save the design under another name, or use File > Export",
+    )
+}
+
 /// Export the design in `s` beside its saved file `design`, once for each of `formats` (as
 /// [`formats`] reads them). `writer` is `file.export`'s `writer` for STEP (`cadmpeg` while the
 /// window's Export STEP and IGES with cadmpeg preference is on); `None` keeps SolidCraft's own.
@@ -79,13 +106,24 @@ fn export_one(s: &mut Session, design: &str, path: &str, format: &str, writer: O
     if cfg!(target_arch = "wasm32") {
         return Err("the browser keeps only the design file".into());
     }
-    // Local only: a design on a network share has its exports written nowhere else.
-    if solidcraft_io::vfs::remote(design).is_some() || solidcraft_io::vfs::remote(path).is_some() {
-        return Err("exports beside a design are written only on this computer, not to a network location".into());
+    // A save preserves unread inputs, but replacing a sibling with geometry built
+    // without them could silently discard the last correct export.
+    if s.doc.newer_file.as_ref().is_some_and(|file| file.any_unread_field_in("features", |_| true)) {
+        return Err("update SolidCraft before exporting on save: this version could not read all the feature inputs".into());
+    }
+    // A design on a network share has its exports written in its own folder and nowhere else.
+    if let Some(why) = destination_refusal(design, path) {
+        return Err(why.into());
     }
     // The same folders the save itself may write to.
     solidcraft_io::vfs::check(path).map_err(|e| e.to_string())?;
     let target = std::path::Path::new(path);
+    let network = solidcraft_io::vfs::network_host(design);
+    // On a share, a link at the export's name could lead anywhere: it is never followed, so this
+    // is asked before anything below resolves the path.
+    if network.is_some() && std::fs::symlink_metadata(target).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err("a link on the network location has that name, so it was not replaced: remove the link, or use File > Export".into());
+    }
     if target.is_dir() {
         return Err("a folder has that name".into());
     }
@@ -95,7 +133,10 @@ fn export_one(s: &mut Session, design: &str, path: &str, format: &str, writer: O
     }
     // A file the design links is a source of the design: an export never takes its place.
     let linked = |link: &str| solidcraft_io::vfs::same_file(&super::design_link::resolve(Some(design), link).to_string_lossy(), path);
-    if s.doc.links.values().any(|link| linked(&link.path)) {
+    // The design's own server may be asked whether two spellings are one file (Windows ignores
+    // letter case): the save has just written there.
+    let hosts: Vec<String> = network.iter().cloned().collect();
+    if solidcraft_io::vfs::allowing_hosts(&hosts, || s.doc.links.values().any(|link| linked(&link.path))) {
         return Err("the design links the file of that name, so it was not replaced".into());
     }
     let staging = Staging::new(target).map_err(|e| e.to_string())?;
@@ -109,7 +150,12 @@ fn export_one(s: &mut Session, design: &str, path: &str, format: &str, writer: O
     }
     super::file::export(s, &params).map_err(|e| e.to_string())?;
     let bytes = std::fs::read(&staged).map_err(|e| e.to_string())?;
-    solidcraft_io::write_atomic(target, &bytes, false).map_err(|e| e.to_string())
+    let written = match network {
+        // A link put at the name since it was asked about is replaced, not followed.
+        Some(_) => solidcraft_io::safe_write::write_atomic_no_follow(target, &bytes),
+        None => solidcraft_io::write_atomic(target, &bytes, false),
+    };
+    written.map_err(|e| e.to_string())
 }
 
 /// The private folder an export is written in before it replaces the file beside the design;

@@ -326,7 +326,7 @@ const MAX_NAME_CHARS: usize = 128;
 /// The folders the browser lists items in, which a group, move or order is in (`components`: the placed sub-components).
 const GROUP_FOLDERS: [&str; 6] = ["bodies", "sketches", "construction", "welds", "weld_symbols", "components"];
 /// The folders `browser.visibility` takes whole.
-const VISIBILITY_FOLDERS: [&str; 6] = ["bodies", "sketches", "construction", "origin", "joints", "all"];
+const VISIBILITY_FOLDERS: [&str; 7] = ["bodies", "sketches", "construction", "origin", "joints", "routes", "all"];
 
 /// Adds each of `keys` to the schema's `required` list.
 fn require(schema: &mut Schema, keys: &[&str]) {
@@ -923,6 +923,39 @@ impl<'de> Deserialize<'de> for ShownJoints {
     }
 }
 
+/// `browser.visibility`'s `routes`: 1 to 10000 cable route ids or names.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShownRoutes(pub Vec<Value>);
+
+impl<'de> Deserialize<'de> for ShownRoutes {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let list = match Value::deserialize(d)? {
+            Value::Array(a) if !a.is_empty() && a.len() <= MAX_LIST => a,
+            _ => return Err(D::Error::custom(whole("`routes` must list 1..10000 cable route ids or names"))),
+        };
+        if list.iter().all(|r| r.is_number() || r.is_string()) {
+            Ok(ShownRoutes(list))
+        } else {
+            Err(D::Error::custom(whole("`route` must be an id or a name")))
+        }
+    }
+}
+
+impl JsonSchema for ShownRoutes {
+    fn schema_name() -> Cow<'static, str> {
+        "ShownRoutes".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "Cable route ids (numbers) or names.",
+            "type": "array",
+            "items": {"type": ["number", "string"]},
+            "minItems": 1,
+            "maxItems": MAX_LIST
+        })
+    }
+}
+
 impl JsonSchema for ShownJoints {
     fn schema_name() -> Cow<'static, str> {
         "ShownJoints".into()
@@ -1053,7 +1086,7 @@ impl JsonSchema for TreeFolderKeys {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "Browser folder or group keys: `c0` (the design) or `o:` and the placement's occurrence ids joined by `/`, then `/bodies`, `/sketches`, `/construction`, `/joints`, `/canvases`, `/point_clouds` or `/g` and a group id.",
+            "description": "Browser folder or group keys: `c0` (the design) or `o:` and the placement's occurrence ids joined by `/`, then `/bodies`, `/sketches`, `/construction`, `/joints`, `/routes`, `/canvases`, `/point_clouds` or `/g` and a group id.",
             "type": "array",
             "items": {"type": "string", "maxLength": 2048},
             "minItems": 1,
@@ -1070,8 +1103,10 @@ impl<'de> Deserialize<'de> for VisibilityFolder {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         match Value::deserialize(d)? {
             Value::String(f) if VISIBILITY_FOLDERS.contains(&f.as_str()) => Ok(VisibilityFolder(f)),
-            Value::String(f) => Err(D::Error::custom(whole(format!("unknown folder `{f}` (bodies, sketches, construction, origin, joints, all)")))),
-            _ => Err(D::Error::custom("must be bodies, sketches, construction, origin, joints or all")),
+            Value::String(f) => {
+                Err(D::Error::custom(whole(format!("unknown folder `{f}` (bodies, sketches, construction, origin, joints, routes, all)"))))
+            }
+            _ => Err(D::Error::custom("must be bodies, sketches, construction, origin, joints, routes or all")),
         }
     }
 }
@@ -1081,7 +1116,7 @@ impl JsonSchema for VisibilityFolder {
         "VisibilityFolder".into()
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        json_schema!({"description": "A folder, whole: bodies, sketches, construction, origin, joints or all.", "type": "string", "enum": VISIBILITY_FOLDERS})
+        json_schema!({"description": "A folder, whole: bodies, sketches, construction, origin, joints, routes (cable routes) or all.", "type": "string", "enum": VISIBILITY_FOLDERS})
     }
 }
 
@@ -1138,8 +1173,8 @@ pub struct BrowserSwapParams {
 #[schemars(deny_unknown_fields)]
 pub struct BrowserToggleParams {}
 
-/// Show or hide what is in the Browser: name one kind of target (`items`, `joints`, `features`,
-/// `folder`, `tree_folders` or `paths`). Saved with the design and undone like any other
+/// Show or hide what is in the Browser: name one kind of target (`items`, `joints`, `routes`,
+/// `features`, `folder`, `tree_folders` or `paths`). Saved with the design and undone like any other
 /// change; the camera is not. With `isolate`, everything else is hidden; `unisolate` undoes that.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = visible_required)]
@@ -1157,6 +1192,10 @@ pub struct BrowserVisibilityParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ShownJoints")]
     pub joints: Option<ShownJoints>,
+    /// Saved cable routes, by id or name: their centrelines (their Cable bodies stay).
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "ShownRoutes")]
+    pub routes: Option<ShownRoutes>,
     /// Features, by id or name: the bodies they made. Sketches go in `items`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ShownFeatures")]
@@ -1165,7 +1204,7 @@ pub struct BrowserVisibilityParams {
     /// component.
     #[serde(default)]
     pub path: Option<PlacementPath>,
-    /// All of a kind: bodies, sketches, construction, origin, joints or all. Showing also shows
+    /// All of a kind: bodies, sketches, construction, origin, joints, routes or all. Showing also shows
     /// the browser folders and groups that hold it, and `all` takes in the occurrence hides.
     #[serde(default)]
     pub folder: Option<VisibilityFolder>,
@@ -1204,6 +1243,9 @@ pub struct VisibilityState {
     pub hidden_origin: Vec<String>,
     /// Sketches hidden, by feature id.
     pub hidden_sketches: Vec<u64>,
+    /// Occurrence paths where a copy of an otherwise shown sketch is hidden, by feature id.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub hidden_sketch_copies: std::collections::BTreeMap<u64, std::collections::BTreeSet<Vec<u64>>>,
     /// Finished sketches shown although a feature uses them, by feature id.
     pub shown_sketches: Vec<u64>,
     /// Joints whose glyphs are hidden, by id. Present when there are any.
@@ -1215,6 +1257,9 @@ pub struct VisibilityState {
     /// Joint origins whose triads are hidden, by name. Present when there are any.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden_joint_origins: Vec<String>,
+    /// Cable routes whose centrelines are hidden, by id. Present when there are any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_routes: Vec<u64>,
     /// Whether the Origin folder is hidden. Present when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_hidden: Option<bool>,
@@ -1284,10 +1329,12 @@ impl From<&solidcraft_doc::Visibility> for VisibilityState {
             hidden_occurrences: v.hidden_occurrences.clone(),
             hidden_origin: v.hidden_origin.clone(),
             hidden_sketches: v.hidden_sketches.clone(),
+            hidden_sketch_copies: v.hidden_sketch_copies.clone(),
             shown_sketches: v.shown_sketches.clone(),
             hidden_joints: v.hidden_joints.clone(),
             hidden_weld_symbols: v.hidden_weld_symbols.clone(),
             hidden_joint_origins: v.hidden_joint_origins.clone(),
+            hidden_routes: v.hidden_routes.clone(),
             origin_hidden: v.origin_hidden,
             shown_component_origins: v.shown_component_origins.clone(),
             hidden_profiles: v.hidden_profiles.clone(),

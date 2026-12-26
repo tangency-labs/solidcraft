@@ -22,7 +22,7 @@ use solidcraft_kernel as kernel;
 
 use super::{
     CachedEval, Change, ComponentDigests, Document, EvalCache, EvalKey, EvalValidationGuard, Feature, FeatureKind, FeatureResult, FrameBodies,
-    IMPORT_HEALS, ImportDigests, ModelState, Primed, ReplayHistory, SourceStates, Value, absorb_sheet_cuts, append_warning, check_kept,
+    IMPORT_HEALS, IMPORT_LAST, ImportDigests, ModelState, Primed, ReplayHistory, SourceStates, Value, absorb_sheet_cuts, append_warning, check_kept,
     copy_instances, depth_digest, eval_feature, fingerprint, naming_feature, note_cut_cavity, note_cut_removed, note_join_apart, now, overlap,
     own_copies, own_inputs, param_names, track_altered_sheets, with_named_face_points,
 };
@@ -582,6 +582,7 @@ fn eval_component_chain(
                 let _val_guard = EvalValidationGuard::new(validation);
                 let (r, deferred) = kernel::validating(validation, || {
                     IMPORT_HEALS.with(|h| *h.borrow_mut() = import_digests.heals(f.id).cloned());
+                    IMPORT_LAST.with(|l| *l.borrow_mut() = import_digests.last.get(&f.id).cloned());
                     // Only relative-key features reach this path. Replays that read an
                     // object-relative seed have no relative key and use the full timeline.
                     let history = ReplayHistory { doc, results: &[], empty };
@@ -601,6 +602,7 @@ fn eval_component_chain(
                         Some(&before_states),
                     );
                     IMPORT_HEALS.with(|h| *h.borrow_mut() = None);
+                    IMPORT_LAST.with(|l| *l.borrow_mut() = None);
                     r
                 });
                 r.map_err(|e| kernel::KernelError::Failed(e.in_feature(&f.name).to_string()))?;
@@ -623,7 +625,7 @@ fn eval_component_chain(
                 note_cut_cavity(doc, &state, &next, f, &mut warning);
             }
             r.and_then(|()| {
-                absorb_sheet_cuts(doc, &state, &mut next, f, validation, &mut warning).map_err(|e| kernel::KernelError::Failed(e.to_string()))
+                absorb_sheet_cuts(doc, vals, &state, &mut next, f, validation, &mut warning).map_err(|e| kernel::KernelError::Failed(e.to_string()))
             })
             // Only once the cut is kept: a refused sheet cut leaves the bodies in the model.
             .map(|()| note_cut_removed(doc, &state, &next, f, &mut warning))
@@ -638,7 +640,7 @@ fn eval_component_chain(
         if r.is_err() || kernel::watch::cancelled() || crate::progress::cancelled() {
             break;
         }
-        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let ms = super::ms_since(t0);
         let Some(change) = next.change_from(&state, f, read) else {
             break;
         };
@@ -811,7 +813,7 @@ mod tests {
             f.component = comp;
             f.body_names = vec![if k < 2 { "SharedBlock".into() } else { format!("ImpBody{k}") }];
             if k == 2 {
-                f.link_faces = vec![vec!["F1:top".into(), "F1:bottom".into()]];
+                f.link_faces = vec![vec!["F1:top".into(), "F1:bottom".into()]].into();
                 f.link_threads = vec![vec![ThreadInfo {
                     feature: 0,
                     body: String::new(),

@@ -25,13 +25,16 @@ use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{max2, min2, Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO};
 use crate::nurbs::math::gamma;
+use crate::query::api_queries::face_normal_at_uv;
 use crate::query::face::p2 as face_p2;
 use crate::surface::surface::Surface;
 use crate::topology::brep::p2 as brep_p2;
 use crate::topology::edgeuse::p1 as eu1;
+use crate::topology::face::p2 as face_p2_topology;
+use crate::topology::proto_topology::face_definitions::{Definition, FaceDefinitions};
 use crate::topology::proto_topology::p2::EXACT_TOL_FACTOR;
 use crate::topology::topology as topo;
-use crate::topology::{edge, vertex, vertexuse, Brep, EdgeId, VertexId};
+use crate::topology::{edge, vertex, vertexuse, Brep, EdgeId, FaceId, VertexId};
 
 use crate::curve::curve::p1::GlobalPointSolveOptions;
 
@@ -171,6 +174,42 @@ pub trait ProtoTopology<O> {
     ///
     /// Those of the implementation's topology walk.
     fn edge_faces(&self, edge: O) -> Result<Vec<O>>;
+    /// Not upstream: a point of the planar face `face` and its normal out of its body;
+    /// `None` for a face that is not planar, or whose B-rep the implementation does not
+    /// have (the default).
+    ///
+    /// # Errors
+    ///
+    /// Those of the implementation's queries.
+    fn face_outward_plane(&self, k: &Kernel, face: O) -> Result<Option<(Point3, Vec3)>> {
+        let _ = (k, face);
+        Ok(None)
+    }
+}
+
+/// [`ProtoTopology::face_outward_plane`] of face `f` of `b`. A normal that cannot be
+/// read gives `None`, except for a stop.
+///
+/// # Errors
+///
+/// Those of the face's lookups and of its planarity test.
+pub(crate) fn outward_plane(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<(Point3, Vec3)>> {
+    let Some(surface) = face_p2_topology::surface(b, f)? else {
+        return Ok(None);
+    };
+    let planar = surface.is_planar(k, face_p2_topology::tolerance(b, f)?)?;
+    let Some(faceuse) = face_p2_topology::outer_faceuse(b, f)? else {
+        return Ok(None);
+    };
+    if !planar.is_planar {
+        return Ok(None);
+    }
+    let uv = face_p2_topology::uv_domain(b, f)?.mid();
+    match face_normal_at_uv(k, b, f, uv, faceuse) {
+        Ok(normal) => Ok(Some((planar.point, normal.value))),
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(None),
+    }
 }
 
 /// An [`EntityRef`] of `kind`, else an invalid-input error (a failed `dynamic_cast`
@@ -241,6 +280,13 @@ impl ProtoTopology<EntityRef> for Brep {
             .into_iter()
             .map(EntityRef::Face)
             .collect())
+    }
+
+    fn face_outward_plane(&self, k: &Kernel, face: EntityRef) -> Result<Option<(Point3, Vec3)>> {
+        match face {
+            EntityRef::Face(f) => outward_plane(k, self, f),
+            _ => Err(dangling("handle is not a face")),
+        }
     }
 }
 
@@ -1022,6 +1068,12 @@ pub struct VertexDefinition<O> {
     /// absorbed (`resolve_proto_edge`), each with the error bound of its coordinates,
     /// which [`VertexDefinition::set_position`] keeps within the tolerance.
     absorbed_hull: Vec<(Point3, f64)>,
+    /// Not upstream: the B-rep (1 or 2) whose imprint keeps its vertex at the position, and
+    /// the position this holds for: `resolve_vertex_definition` put that position on a seam
+    /// edge of the other B-rep, and this B-rep's classification is on no seam
+    /// ([`VertexDefinition::kept_on_seam_in`]). `None` before that, and when both
+    /// classifications or neither are on a seam.
+    seam_kept: Option<(i32, Point3)>,
 }
 
 /// Not upstream (WR-410; the SolidCraft fork's `sm_CrossingError`): how far along its
@@ -1388,6 +1440,7 @@ impl<O: ClassObject> VertexDefinition<O> {
             first_placement: None,
             first_curve: None,
             absorbed_hull: Vec::new(),
+            seam_kept: None,
         };
 
         if !vd.pc1.are_parameters_set() {
@@ -1636,6 +1689,17 @@ impl<O: ClassObject> VertexDefinition<O> {
         } else {
             &mut self.pc2
         }
+    }
+
+    /// Not upstream: the B-rep (1 or 2) whose imprint keeps its vertex at the position:
+    /// `resolve_vertex_definition` put the position on a seam edge of the other B-rep, this
+    /// B-rep's classification was on no seam then, and the position has not moved since.
+    /// `None` otherwise: each B-rep's vertex is then placed as upstream places it.
+    #[must_use]
+    pub fn kept_on_seam_in(&self) -> Option<i32> {
+        self.seam_kept
+            .filter(|&(_, at)| at == self.position)
+            .map(|(which, _)| which)
     }
 
     /// Not upstream (WR-306): the tolerance this definition needs at `position` to keep
@@ -2771,6 +2835,11 @@ pub struct ProtoTopologyManager<O> {
     /// left without a proto vertex because the two vertices lie farther apart than their
     /// intersection tolerance (`find_or_create_proto_vertex_crossing`).
     pub(crate) apart_vertex_crossings: usize,
+    /// Not upstream (#37090): edges newly created by `brep_make_edge_in_face` in B-rep 1
+    /// and B-rep 2 during this imprint (never pre-existing B-rep edges reused via
+    /// `along_edge` or `PointClassType::Edge`).
+    imprinted_edges1: Vec<O>,
+    imprinted_edges2: Vec<O>,
     /// `m_dCaptureDistance`.
     capture_distance: f64,
     /// `m_sPVs`.
@@ -2813,6 +2882,10 @@ pub struct ProtoTopologyManager<O> {
     /// Boolean returns it once every proto edge is resolved
     /// ([`ProtoTopologyManager::take_self_loop_refusal`]).
     self_loop_refusal: Option<SolidError>,
+    /// Not upstream (tangency-labs/solidcraft#35333): the definitions by the face they lie on,
+    /// for the splits of the imprint
+    /// ([`ProtoTopologyManager::definitions_a_split_can_move`]).
+    pub(in crate::topology::proto_topology) face_definitions: FaceDefinitions,
     /// Derived `EntityRef`-keyed lookup cache for listed `EdgeDefinition`s and
     /// `VertexDefinition`s (pure cache; ignored by `PartialEq`).
     def_index: DefIndex,
@@ -3694,6 +3767,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             min_brep_tol: min2(b1.tolerance(), b2.tolerance()),
             max_brep_tol: max2(b1.tolerance(), b2.tolerance()),
             apart_vertex_crossings: 0,
+            imprinted_edges1: Vec::new(),
+            imprinted_edges2: Vec::new(),
             capture_distance,
             pvs: Vec::new(),
             pes: Vec::new(),
@@ -3709,6 +3784,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             seam_straddles: Vec::new(),
             coincident_edges: Vec::new(),
             self_loop_refusal: None,
+            face_definitions: FaceDefinitions::default(),
             def_index: DefIndex::default(),
             pv_regions: PvRegionIndex::default(),
             pv_spatial: PvSpatialIndex::default(),
@@ -3736,6 +3812,13 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     #[must_use]
     pub fn are_coincident_edges(&self, edge1: O, edge2: O) -> bool {
         self.coincident_edges.contains(&(edge1, edge2))
+    }
+
+    /// The coincident line edge pairs, `(B-rep 1's edge, B-rep 2's edge)`
+    /// ([`ProtoTopologyManager::set_coincident_edges`]). Not upstream.
+    #[must_use]
+    pub(crate) fn coincident_edge_pairs(&self) -> &[(O, O)] {
+        &self.coincident_edges
     }
 
     /// Final vertices `(vertex, max_gap, speck_start, speck_end)` whose collapsed speck
@@ -3814,6 +3897,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             self.delete_proto_vertex(pv);
         }
         self.skipped_speck_vertices.clear();
+        self.imprinted_edges1.clear();
+        self.imprinted_edges2.clear();
         self.def_index.clear();
         self.pv_regions.clear();
         self.pv_spatial.clear();
@@ -3883,9 +3968,36 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         self.pes.clear();
         self.pfs.clear();
         self.skipped_speck_vertices.clear();
+        self.imprinted_edges1.clear();
+        self.imprinted_edges2.clear();
         self.def_index.clear();
         self.pv_regions.clear();
         self.pv_spatial.clear();
+    }
+
+    /// Not upstream (#37090): records an edge newly created by `brep_make_edge_in_face` in
+    /// B-rep `which` (1, else 2).
+    pub(crate) fn note_imprinted_edge(&mut self, which: i32, edge: O) {
+        let list = if which == 1 {
+            &mut self.imprinted_edges1
+        } else {
+            &mut self.imprinted_edges2
+        };
+        if !list.contains(&edge) {
+            list.push(edge);
+        }
+    }
+
+    /// Not upstream (#37090): whether `edge` was newly created by `brep_make_edge_in_face`
+    /// in B-rep `which` (1, else 2) during this imprint.
+    #[must_use]
+    pub(crate) fn is_imprinted_edge(&self, which: i32, edge: O) -> bool {
+        let list = if which == 1 {
+            &self.imprinted_edges1
+        } else {
+            &self.imprinted_edges2
+        };
+        list.contains(&edge)
     }
 
     /// Not upstream: notes that the proto vertex `straddle.pv` took in a point on one face of
@@ -4012,6 +4124,11 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             }
         }
         self.pvs.push(pv);
+        // (its definitions are now ones a face split can move, `face_definitions`)
+        let made = self.proto_vertex(pv).map(|v| v.vertex_defs.clone());
+        for vd in made.unwrap_or_default() {
+            self.face_definitions.note(Definition::Vertex(vd));
+        }
         if self.pv_spatial.active {
             if !self.pv_spatial.dirty {
                 if self.pv_spatial.is_listed(pv) {
@@ -4058,6 +4175,11 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             }
         }
         self.pes.push(pe);
+        // (as in `add_proto_vertex`)
+        let made = self.proto_edge(pe).map(|e| e.edge_defs.clone());
+        for ed in made.unwrap_or_default() {
+            self.face_definitions.note(Definition::Edge(ed));
+        }
     }
 
     /// Lists `pf` (`AddProtoFace`).
@@ -4077,6 +4199,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
     /// Mutable access to the vertex definition `vd`.
     pub fn vertex_def_mut(&mut self, vd: VertexDefId) -> Option<&mut VertexDefinition<O>> {
+        self.face_definitions.note(Definition::Vertex(vd));
         self.def_index.vd_dirty = true;
         self.vertex_def_store
             .get_mut(vd.0 as usize)
@@ -4086,6 +4209,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// Internal mutable access to `vd` for callers that do not change `src_topo` or
     /// `proto_vertex`.
     pub(crate) fn vd_meta_mut(&mut self, vd: VertexDefId) -> Option<&mut VertexDefinition<O>> {
+        self.face_definitions.note(Definition::Vertex(vd));
         self.vertex_def_store
             .get_mut(vd.0 as usize)
             .and_then(Option::as_mut)
@@ -4101,6 +4225,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
     /// Mutable access to the edge definition `ed`.
     pub fn edge_def_mut(&mut self, ed: EdgeDefId) -> Option<&mut EdgeDefinition<O>> {
+        self.face_definitions.note(Definition::Edge(ed));
         self.def_index.ed_dirty = true;
         self.edge_def_store
             .get_mut(ed.0 as usize)
@@ -4110,6 +4235,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// Internal mutable access to `ed` for callers that do not change `src_topo` or
     /// `proto_edge`.
     pub(crate) fn ed_meta_mut(&mut self, ed: EdgeDefId) -> Option<&mut EdgeDefinition<O>> {
+        self.face_definitions.note(Definition::Edge(ed));
         self.edge_def_store
             .get_mut(ed.0 as usize)
             .and_then(Option::as_mut)
@@ -4634,57 +4760,6 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         out
     }
 
-    /// All listed `EdgeDefId`s whose `src_topo(which) == Some(target)`, in exact
-    /// [`Self::all_edge_definitions`] order.
-    ///
-    /// # Errors
-    ///
-    /// Those of [`Self::all_edge_definitions`] on fallback.
-    pub(crate) fn edge_defs_on_src_topo(
-        &mut self,
-        geometry: &impl ClassGeometry<O>,
-        which: i32,
-        target: O,
-    ) -> Result<Vec<EdgeDefId>> {
-        self.sync_edge_def_index(geometry)?;
-        if self.def_index.ed_dirty {
-            return self.all_edge_definitions();
-        }
-        let Ok(Some(entity)) = resolve_opt_entity(geometry, Some(target)) else {
-            return self.all_edge_definitions();
-        };
-        let mut by_pe: BTreeMap<u64, (ProtoEdgeId, Option<Vec<EdgeDefId>>)> = BTreeMap::new();
-        let mut record_match = |ed: EdgeDefId| {
-            let Some(d) = self.edge_def(ed) else {
-                return;
-            };
-            if d.src_topo(which) != Some(target) {
-                return;
-            }
-            let Some(pe) = d.proto_edge else {
-                return;
-            };
-            let Some(pe_ord) = self.def_index.pe_order(pe) else {
-                return;
-            };
-            if let (_, Some(list)) = by_pe
-                .entry(pe_ord)
-                .or_insert_with(|| (pe, Some(Vec::new())))
-            {
-                list.push(ed);
-            }
-        };
-        if let Some(bucket) = self.def_index.ed_side(which).get(&entity) {
-            for &ed in bucket {
-                record_match(ed);
-            }
-        }
-        for &ed in self.def_index.ed_side_unres(which) {
-            record_match(ed);
-        }
-        Ok(self.order_grouped_edge_defs(by_pe))
-    }
-
     /// All listed `EdgeDefId`s that `update_edges` may act on: every definition of a
     /// proto edge ending at `calling_pv`, union every definition with
     /// `src_topo(which) == Some(old_edge)`, in exact [`Self::all_edge_definitions`] order.
@@ -4977,7 +5052,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     ///
     /// [`SolidError::InvalidInput`] when the store is full.
     pub fn insert_vertex_definition(&mut self, vd: VertexDefinition<O>) -> Result<VertexDefId> {
-        push_store(&mut self.vertex_def_store, vd).map(VertexDefId)
+        let id = push_store(&mut self.vertex_def_store, vd).map(VertexDefId)?;
+        self.face_definitions.note(Definition::Vertex(id));
+        Ok(id)
     }
 
     /// Stores an edge definition (`new (pOwner) SmEdgeDefinition(..)`).
@@ -4986,7 +5063,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     ///
     /// [`SolidError::InvalidInput`] when the store is full.
     pub fn insert_edge_definition(&mut self, ed: EdgeDefinition<O>) -> Result<EdgeDefId> {
-        push_store(&mut self.edge_def_store, ed).map(EdgeDefId)
+        let id = push_store(&mut self.edge_def_store, ed).map(EdgeDefId)?;
+        self.face_definitions.note(Definition::Edge(id));
+        Ok(id)
     }
 
     /// Stores a copy of the edge definition `ed` (the copy constructor
@@ -5284,10 +5363,14 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         self.pv(v.proto_vertex)?;
         let tol = self.tolerance(k);
 
-        // (#18274) the seam a definition on a seam's vertex or edge keeps to
-        let seam = match seam_curve(geometry, &v.pc1)? {
-            Some(c) => Some(c),
-            None => seam_curve(geometry, &v.pc2)?,
+        // (#18274) the seam a definition on a seam's vertex or edge keeps to, and the B-rep
+        // whose vertex is kept on it too: the other one, when it is on no seam of its own
+        let (seam, kept_in) = match seam_curve(geometry, &v.pc1)? {
+            Some(c) => (
+                Some(c),
+                seam_curve(geometry, &v.pc2)?.is_none().then_some(2),
+            ),
+            None => (seam_curve(geometry, &v.pc2)?, Some(1)),
         };
 
         if dist > tol && dist1 + dist2 > EFF_ZERO {
@@ -5337,6 +5420,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             let position = onto_seam(k, curve, self.vd(vd)?.position)?;
             if let Some(v) = self.vd_meta_mut(vd) {
                 v.position = position;
+                v.seam_kept = kept_in.map(|which| (which, position));
             }
         }
         Ok(0)
@@ -5458,6 +5542,17 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             return Ok((false, false));
         }
 
+        // Not upstream (#39719): on one proto vertex, a scrap of a curve and a ring that starts
+        // and ends beside it are two edges. The midpoint drop above asks only whether the
+        // definition's midpoint is on the incoming curve, which holds for every scrap at the
+        // ring's ends: the ring was listed as a second definition of the scrap's edge,
+        // reparametrised onto its interval, and went where the scrap went.
+        if start == end
+            && self.midpoint_leaves_definition(k, geometry, d, start, tgt_curve, tgt_domain, tol)?
+        {
+            return Ok((false, false));
+        }
+
         // when ED->SrcTopos are the same as the TgtInterval->MidPt->Objects
         let identical =
             mid_pc1.object() == Some(d.src_topo1) && mid_pc2.object() == Some(d.src_topo2);
@@ -5501,6 +5596,38 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             }
         }
         Ok((true, identical))
+    }
+
+    /// Not upstream (#39719): whether the midpoint of `tgt_curve` over `tgt_domain` is proved
+    /// farther than `tol` from every point of the definition `d`, whose edge starts and ends at
+    /// the proto vertex `pv`: farther from `pv`'s position than the definition's certified hull
+    /// reaches, by more than `tol`. `false` for a curve without a hull and for a midpoint that
+    /// cannot be evaluated.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for a missing curve or a deleted proto vertex.
+    fn midpoint_leaves_definition(
+        &self,
+        k: &Kernel,
+        geometry: &impl ClassGeometry<O>,
+        d: &EdgeDefinition<O>,
+        pv: Option<ProtoVertexId>,
+        tgt_curve: Option<O>,
+        tgt_domain: &Extent1d,
+        tol: f64,
+    ) -> Result<bool> {
+        let centre = self.pv(pv)?.position();
+        let curve = curve_of(geometry, d.xsect_curve_3d)?;
+        let Some(hull) = curve.piece_hull_points(&d.xsect_interval) else {
+            return Ok(false);
+        };
+        // (each hull point's error is per coordinate: twice it covers the distance's)
+        let reach = hull.iter().fold(0.0, |far, (p, err)| {
+            max2(far, p.distance(centre) * (1.0 + gamma(8)) + 2.0 * err)
+        });
+        let mid = eval_point_or_no(k, curve_of(geometry, tgt_curve)?, tgt_domain.mid())?;
+        Ok(mid.is_some_and(|m| m.distance(centre) > reach + tol))
     }
 
     /// Not upstream (#18475): whether the midpoint of the definition `d`'s interval lies
@@ -7373,6 +7500,12 @@ mod tests {
         m.add_proto_vertex(pv0);
         m.add_proto_vertex(pv1);
 
+        // no proto edge ends at it: `edge_defs_for_update_edges` then reads the sides' index alone
+        let lone = m
+            .new_proto_vertex(Point3::new(0.0, 10.0, 0.0), 1e-5)
+            .unwrap();
+        m.add_proto_vertex(lone);
+
         let pe0 = m.new_proto_edge(&k, Some(pv0), Some(pv1), ivl).unwrap();
         let pe1 = m.new_proto_edge(&k, Some(pv0), Some(pv1), ivl).unwrap();
         m.add_proto_edge(pe0);
@@ -7408,15 +7541,18 @@ mod tests {
 
         let unsynced = m.clone();
         assert_eq!(
-            m.edge_defs_on_src_topo(&geom, 1, e1).unwrap(),
+            m.edge_defs_for_update_edges(&geom, 1, e1, Some(lone))
+                .unwrap(),
             vec![ed0, ed1]
         );
         assert_eq!(
-            m.edge_defs_on_src_topo(&geom, 2, f1).unwrap(),
+            m.edge_defs_for_update_edges(&geom, 2, f1, Some(lone))
+                .unwrap(),
             vec![ed0, ed1]
         );
         assert_eq!(
-            m.edge_defs_on_src_topo(&geom, 2, f2).unwrap(),
+            m.edge_defs_for_update_edges(&geom, 2, f2, Some(lone))
+                .unwrap(),
             Vec::<EdgeDefId>::new()
         );
         // Cache sync must not affect logical PartialEq.
@@ -7426,8 +7562,16 @@ mod tests {
         m.set_edge_def_src_topo(ed0, 2, PointClassType::Face, f2, &geom)
             .unwrap();
         m.compact_ed_side_bucket(2, f1, &geom);
-        assert_eq!(m.edge_defs_on_src_topo(&geom, 2, f1).unwrap(), vec![ed1]);
-        assert_eq!(m.edge_defs_on_src_topo(&geom, 2, f2).unwrap(), vec![ed0]);
+        assert_eq!(
+            m.edge_defs_for_update_edges(&geom, 2, f1, Some(lone))
+                .unwrap(),
+            vec![ed1]
+        );
+        assert_eq!(
+            m.edge_defs_for_update_edges(&geom, 2, f2, Some(lone))
+                .unwrap(),
+            vec![ed0]
+        );
 
         // VertexDef indexing & src_topo move.
         let mut pc1 = PointClassification::new(1e-5);
@@ -7452,12 +7596,22 @@ mod tests {
         m.edge_def_mut(ed1)
             .unwrap()
             .set_src_topo(1, PointClassType::Edge, e2);
-        assert_eq!(m.edge_defs_on_src_topo(&geom, 1, e1).unwrap(), vec![ed0]);
-        assert_eq!(m.edge_defs_on_src_topo(&geom, 1, e2).unwrap(), vec![ed1]);
+        assert_eq!(
+            m.edge_defs_for_update_edges(&geom, 1, e1, Some(lone))
+                .unwrap(),
+            vec![ed0]
+        );
+        assert_eq!(
+            m.edge_defs_for_update_edges(&geom, 1, e2, Some(lone))
+                .unwrap(),
+            vec![ed1]
+        );
 
         // Deleting a still-listed proto edge preserves dangling-PE InvalidInput error.
         let _ = m.delete_proto_edge_object(pe1);
-        assert!(m.edge_defs_on_src_topo(&geom, 1, e1).is_err());
+        assert!(m
+            .edge_defs_for_update_edges(&geom, 1, e1, Some(lone))
+            .is_err());
     }
 
     #[test]
@@ -7674,9 +7828,9 @@ mod tests {
             }
             fn topology_entity(&self, o: H) -> Option<(&Brep, EntityRef)> {
                 let entity = match o.1 {
-                    ClassObjectKind::Face => EntityRef::Face(crate::topology::FaceId::from_index(
-                        u32::try_from(o.0).ok()?,
-                    )),
+                    ClassObjectKind::Face => {
+                        EntityRef::Face(FaceId::from_index(u32::try_from(o.0).ok()?))
+                    }
                     _ => return None,
                 };
                 Some((&self.brep, entity))
