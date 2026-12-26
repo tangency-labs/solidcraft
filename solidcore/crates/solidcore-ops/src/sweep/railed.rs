@@ -60,7 +60,10 @@ pub struct RailLoft {
     /// How the rails size a station.
     pub fit: RailFit,
     /// The most a guided edge may stray from its rail (finite and positive), a length or a
-    /// fraction of the loft's size: the kernel certifies every guided edge within it.
+    /// fraction of the loft's size: the kernel certifies every guided edge within it, plus,
+    /// near a section a rail was admitted a hair off (within the body's zone tolerance), that
+    /// rail's nudge onto the section ([`RailLoftOptions::tolerance`]).
+    /// The bound actually proved is in the kernel's `RailedLoft::bounds`.
     pub tolerance: Tolerance,
     /// The most wires (sections and stations together) the loft is skinned through: a
     /// resource bound, the kernel's default [`DEFAULT_MAX_WIRES`].
@@ -76,8 +79,9 @@ pub struct RailLoft {
 }
 
 impl RailLoft {
-    /// A capped loft scaled by its rails, certified within `tolerance`, through at most the
-    /// kernel's default wires.
+    /// A capped loft scaled by its rails, certified within `tolerance` (plus a rail's nudge
+    /// onto a section it was admitted a hair off: [`RailLoft::tolerance`]), through at most
+    /// the kernel's default wires.
     #[must_use]
     pub const fn new(tolerance: f64) -> Self {
         Self {
@@ -90,7 +94,8 @@ impl RailLoft {
         }
     }
 
-    /// A capped loft scaled by its rails, certified within `fraction` of the loft's size.
+    /// A capped loft scaled by its rails, certified within `fraction` of the loft's size (plus
+    /// a rail's nudge onto a section it was admitted a hair off: [`RailLoft::tolerance`]).
     #[must_use]
     pub const fn relative(fraction: f64) -> Self {
         Self {
@@ -101,7 +106,8 @@ impl RailLoft {
 }
 
 /// The loft through `sections` guided by one to sixteen `rails`, skinned cubic, each guided edge
-/// certified within `how.tolerance` of its rail ([`solidcore::sweep::loft_rails`]).
+/// certified within `how.tolerance` of its rail, plus its nudge onto a section it was admitted
+/// a hair off ([`solidcore::sweep::loft_rails`]).
 ///
 /// # Errors
 /// [`Error::Argument`] for a curve list refused or a count out of range;
