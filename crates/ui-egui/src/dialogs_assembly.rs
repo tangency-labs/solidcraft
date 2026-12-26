@@ -1489,7 +1489,7 @@ pub(crate) fn placement_of_body(s: &Session, body: &str) -> Option<Vec<u64>> {
 
 /// The placement a joint origin's part is at: its occurrence's first placement, then the
 /// occurrences it is inside.
-fn origin_placement(s: &Session, o: &JointOrigin) -> Option<Vec<u64>> {
+pub(crate) fn origin_placement(s: &Session, o: &JointOrigin) -> Option<Vec<u64>> {
     if o.occurrence == 0 {
         return Some(Vec::new());
     }
@@ -3640,7 +3640,7 @@ fn alignment_projection_valid(s: &Session, d: &Dialog, sel: &Sel, side: usize) -
 }
 
 /// Persist exact topology or feature identity, never a direction fitted from a display mesh.
-fn alignment_pick(s: &Session, sel: &Sel, center: bool) -> Result<Value, String> {
+pub(crate) fn alignment_pick(s: &Session, sel: &Sel, center: bool) -> Result<Value, String> {
     let model = s.model.state();
     let feature_ref = |feature: u64, reference: Value| -> Result<Value, String> {
         Ok(json!({"reference":reference,"occurrence":feature_occurrence(s, feature).ok_or("alignment feature occurrence is ambiguous or nested")?}))
@@ -3842,7 +3842,7 @@ fn joint_problem(app: &SolveApp, k: &Asm, inputs: &[SelInput], offset_draft: boo
     commands(app, k, inputs).err().map(|e| (e, Vec::new()))
 }
 
-/// Both of a new joint's picked parts are grounded: what the dialog says, and the part its
+/// Both picked parts of a new joint or constraint are grounded: what the dialog says, and the part its
 /// Unground button frees (the second pick).
 #[derive(Debug, PartialEq)]
 pub(crate) struct GroundedSides {
@@ -3872,17 +3872,24 @@ pub(crate) fn grounded_sides(app: &SolveApp, f: &JointForm, inputs: &[SelInput])
         }
     }
     let [a, b] = occs.as_slice() else { return None };
-    let grounded = |o: u64| doc.occurrences.iter().find(|x| x.id == o && x.grounded);
     let joint = if f.name.trim().is_empty() { f.unnamed(doc) } else { f.name.trim().to_string() };
-    // The Unground button frees the second part, or the one that isn't the root.
-    let (why, free) = match (*a, *b) {
+    neither_moves(doc, &joint, (*a, *b))
+}
+
+/// What a dialog says when `joint`, between two parts that can't move (grounded, or 0, the root),
+/// would move neither, and the part its Unground button frees: the second, or the one that isn't
+/// the root. `None` when one of them can move, or both are the same part.
+pub(crate) fn neither_moves(doc: &solidcraft_engine::doc::Document, joint: &str, parts: (u64, u64)) -> Option<GroundedSides> {
+    let grounded = |o: u64| doc.occurrences.iter().find(|x| x.id == o && x.grounded);
+    let (why, free) = match parts {
+        (a, b) if a == b => return None,
         (0, o) | (o, 0) => {
             let free = grounded(o)?;
-            (tr!("joint.moves_neither_root", joint = &joint, occurrence = &free.name), free)
+            (tr!("joint.moves_neither_root", joint = joint, occurrence = &free.name), free)
         }
         (a, b) => {
             let (oa, ob) = (grounded(a)?, grounded(b)?);
-            (tr!("joint.moves_neither", joint = &joint, a = &oa.name, b = &ob.name), ob)
+            (tr!("joint.moves_neither", joint = joint, a = &oa.name, b = &ob.name), ob)
         }
     };
     Some(GroundedSides { why, occurrence: free.id, name: free.name.clone() })
@@ -5330,6 +5337,58 @@ pub(crate) fn timeline_joint_rows(app: &mut SolveApp, ui: &mut egui::Ui, ids: Op
 /// folder can hide every glyph without switching the individual eyes off.
 fn joint_eye_note(folder_shown: bool) -> Option<String> {
     (!folder_shown).then(|| tr!("browser.hidden_by_folder", folder = tr!("ui.joints")))
+}
+
+/// The Cable routes folder under the Joints folder: a row per saved cable route, each with an eye
+/// that hides its centreline in the view (`browser.visibility` `routes`, an undo step saved with
+/// the design). The folder's own eye hides every centreline without changing each route's eye.
+/// A route's Cable body is a body: its eye is in the Bodies folder.
+pub fn browser_routes(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Rows<'_>, depth: usize) {
+    use crate::browser::{Row, Spec, is_open, node_row, toggle};
+    let routes: Vec<(u64, String)> = app.session.doc.cable_routes.iter().map(|r| (r.id, r.name.clone())).collect();
+    if routes.is_empty() {
+        return;
+    }
+    let key = "c0/routes";
+    let label = tr!("ui.cable_routes");
+    let start_open = crate::browser::rows_start_open(app);
+    let open = is_open(app, key, start_open);
+    let folder_shown = !app.session.folder_hidden(key);
+    let r = node_row(
+        rows,
+        Spec { key, ..Default::default() },
+        Row { depth, fold: Some(open), eye: Some(folder_shown), icon: "trace", label, dim: !folder_shown, ..Default::default() },
+    );
+    if r.eye {
+        crate::browser::toggle_folder(app, key);
+    } else if r.fold || r.clicked {
+        toggle(app, key, start_open);
+    }
+    if !open {
+        return;
+    }
+    let hidden = (!folder_shown).then(|| tr!("browser.hidden_by_folder", folder = label));
+    for (id, name) in routes {
+        let visible = !app.session.visibility.hidden_routes.contains(&id);
+        let route_key = format!("route:{id}");
+        let r = node_row(
+            rows,
+            Spec { key: &route_key, ..Default::default() },
+            Row {
+                depth: depth + 1,
+                eye: Some(visible),
+                icon: "trace",
+                label: &name,
+                name: true,
+                dim: !visible || !folder_shown,
+                eye_note: hidden.as_deref().filter(|_| visible),
+                ..Default::default()
+            },
+        );
+        if r.eye {
+            let _ = app.run("browser.visibility", json!({ "routes": [id], "visible": !visible }));
+        }
+    }
 }
 
 /// The Joints folder at the top of the Browser: a row per joint (double-click edits, the menu

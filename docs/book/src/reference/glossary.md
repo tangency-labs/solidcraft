@@ -604,6 +604,23 @@ of the thread then advancing that many pitches.
 - **For translators:** a count of grooves wound together; not the turns of one groove along the
   thread, and not the end the thread starts from.
 
+### Interpolate
+
+A Form edit that moves control points until the Form's surface passes through the places where
+the points were.
+
+A Form's surface lies inside its cage and misses its control points. Interpolate solves for the
+cage whose surface passes through them, and tells the largest deviation that remains.
+
+- **In SolidCraft:** `form.prototype.interpolate` with `vertices`; the `interpolate` of its reply
+  and of a `form.prototype.tool.preview` reply (`points`, `held`, `moved`, `largest_move`,
+  `before`, `deviation`); **Interpolate** in the Forms panel's alignment section.
+- **Don't use:** fit (Finish fits CAD surfaces to a Form), snap, pull (Pull moves points onto a
+  body), surface points (a choice of which points an edit moves).
+- **Elsewhere:** interpolating subdivision, limit-point fitting, pass through points, cage fitting.
+- **For translators:** the mathematical term, as in "the curve interpolates its points": the
+  surface passes through them. Not a blend between two shapes or two values.
+
 ### item number
 
 The number that names a row of a bill of materials, the one a parts list and a balloon show.
@@ -821,7 +838,8 @@ A card is checked when it is read and never changes the density used for mass. S
 *value basis*, a direction and a test method to each value, and more kinds of value. Schema 3
 adds the design values of wrought metal: grain directions across the rolling direction,
 compressive yield and bearing strength, compression and shear modulus, and the product form and thickness
-range a value holds for.
+range a value holds for. Schema 4 adds the diameter, cross-section area and temperature ranges and the
+place in a casting a value holds for, and reduction of area.
 
 - **In SolidCraft:** `solidcraft_doc::physical_material::MaterialCard`; the `physical_card` key of
   `material.create`, `material.edit` and `user_materials`; `material.properties.validate`.

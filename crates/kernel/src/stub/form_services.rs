@@ -158,6 +158,23 @@ pub mod form_cage {
         refused("Form smoothing")
     }
 
+    /// Where interpolated points end.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct Interpolated {
+        /// Each target's point and where it ends.
+        pub points: Vec<(usize, Vec3)>,
+        /// The largest distance left between a target and its place on the surface, in mm.
+        pub deviation: f64,
+    }
+
+    /// Refused: no kernel interpolates controls.
+    pub fn interpolate<F>(points: &[Vec3], targets: &[(usize, Vec3)], tolerance: f64, limits: F) -> Result<Interpolated>
+    where
+        F: FnMut(&[Vec3]) -> Option<Vec<Vec3>>,
+    {
+        refused("Form interpolation")
+    }
+
     /// Refused: no kernel places the rings of a bridge.
     pub fn bridge_rings(points: &[Vec3], faces: &[Vec<usize>], strands: &[[usize; 2]], segments: usize, blend: f64) -> Result<Vec<Vec3>> {
         refused("Form bridge")
@@ -181,6 +198,11 @@ pub mod form_cage {
     /// Refused: no kernel offsets controls.
     pub fn offset_controls(points: &[Vec3], faces: &[Vec<usize>], distance: f64) -> Result<Vec<Vec3>> {
         refused("Form control offset")
+    }
+
+    /// Refused: no kernel measures whether a face's corners lie on one line.
+    pub fn on_one_line(corners: &[Vec3]) -> Result<bool> {
+        refused("Form face area check")
     }
 
     /// Refused: no kernel fits a cubic tensor.
