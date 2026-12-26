@@ -37,7 +37,7 @@ use crate::topology::brep::validation::{
     check_brep, tolerance_too_wide, update_tolerances_after_boolean, CheckLevel,
 };
 use crate::topology::face::p3::set_tolerance as face_set_tolerance;
-use crate::topology::{edge, vertex, Brep, EdgeId};
+use crate::topology::{edge, vertex, Brep, EdgeId, Snapshot};
 
 /// How far the rounding of the stored coordinates of `p` and `q` can move `(p - q)` along
 /// `direction`, times the length of `direction`. A body moved or turned into place stores each
@@ -330,12 +330,53 @@ fn distinct_circular_rims(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
     Ok(smallest)
 }
 
-fn resolve_distinct_corner_feet(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
+/// The operands as they were before the gap between two parallel planes tightened them, for a
+/// boolean that is refused at that finer tolerance ([`matched_tolerances_or_without_planes`]).
+pub struct WithoutPlanes {
+    a: Snapshot,
+    b: Snapshot,
+    /// The clearance of the corner feet, which holds whatever the planes do.
+    feet: f64,
+}
+
+impl WithoutPlanes {
+    /// Both operands, matched by every rule of [`matched_tolerances`] but that of the planes.
+    ///
+    /// # Errors
+    /// As [`matched_tolerances`].
+    pub fn matched(self, k: &mut Kernel) -> Result<(Brep, Brep)> {
+        let (mut a, mut b) = (Brep::new(), Brep::new());
+        a.restore(self.a);
+        b.restore(self.b);
+        tighten_for_clearance(k, &mut a, &mut b, self.feet)?;
+        matched_after_clearance(k, &mut a, &mut b)?;
+        Ok((a, b))
+    }
+}
+
+fn resolve_distinct_corner_feet(
+    k: &mut Kernel,
+    a: &mut Brep,
+    b: &mut Brep,
+) -> Result<Option<WithoutPlanes>> {
     let zone = a.tolerance().min(b.tolerance());
     let first = distinct_corner_feet(k, a, &Balls::of(b)?, zone)?;
     let second = distinct_corner_feet(k, b, &Balls::of(a)?, zone)?;
+    let feet = first.min(second);
     let planes = distinct_parallel_planes(k, a, b)?;
-    tighten_for_clearance(k, a, b, first.min(second).min(planes))
+    let before = (a.tolerance(), b.tolerance());
+    let need = zone_tolerance(FEATURE_MARGIN * planes);
+    let kept = if planes < feet && need > 0.0 && need < before.0.max(before.1) {
+        Some(WithoutPlanes {
+            a: a.snapshot()?,
+            b: b.snapshot()?,
+            feet,
+        })
+    } else {
+        None
+    };
+    tighten_for_clearance(k, a, b, feet.min(planes))?;
+    Ok(kept.filter(|_| (a.tolerance(), b.tolerance()) != before))
 }
 
 /// Both operands must validate at their resulting zones before either is changed.
@@ -403,8 +444,33 @@ fn shortest_edge(b: &Brep) -> Result<f64> {
 /// # Errors
 /// Those of the topology walks, tolerance checks and squeezes.
 pub fn matched_tolerances(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
+    matched_tolerances_or_without_planes(k, a, b).map(|_| ())
+}
+
+/// [`matched_tolerances`], and the operands to run the boolean on once more if it is refused.
+///
+/// A gap between two parallel planes that the operands' tolerances would take for one place is a
+/// step to imprint, so it tightens both ([`distinct_parallel_planes`]). Where one body has a
+/// curved side whose edges close only to the tolerance it came with, the finer one can leave the
+/// boolean's loops open there: a box cut from beside a twisted leg, 0.000015 mm below the top of
+/// the plate the leg stands on (#37439). At the tolerances the operands came with it builds.
+/// `None` where the planes tightened nothing.
+///
+/// # Errors
+/// As [`matched_tolerances`].
+pub fn matched_tolerances_or_without_planes(
+    k: &mut Kernel,
+    a: &mut Brep,
+    b: &mut Brep,
+) -> Result<Option<WithoutPlanes>> {
     tightened_to_finer(k, a, b)?;
-    resolve_distinct_corner_feet(k, a, b)?;
+    let without = resolve_distinct_corner_feet(k, a, b)?;
+    matched_after_clearance(k, a, b)?;
+    Ok(without)
+}
+
+/// The rules of [`matched_tolerances`] after the feet's and the planes'.
+fn matched_after_clearance(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
     let rim_clearance = distinct_circular_rims(k, a, b)?;
     tighten_for_clearance(k, a, b, rim_clearance)?;
     squeezed_into_balls(k, b, a)?;
