@@ -157,7 +157,7 @@ use crate::nurbs::b_spline_surface::{
     BSplineSurface, BSplineSurfaceForm, IsoCurveOptions, LocationType, SurfParamType,
 };
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
-use crate::surface::surf_of_revolution::p1::gen_max_analytic_domain;
+use crate::surface::surf_of_revolution::p1::{gen_max_analytic_domain, iso_circle_form};
 use crate::surface::surf_of_revolution::{RevolutionIsoCurve, SurfOfRevolution};
 use crate::surface::surface::p2::{scale_step_angular_derivatives, CONE_TYPE, CYLINDER_TYPE};
 use crate::topology::database_io::{DatabaseReader, FileType};
@@ -467,6 +467,13 @@ pub(crate) fn cone_iso_curve(
         let radius = (radius_min + radius_mid + radius_max) / 3.0;
 
         // create the circle using the isoCurve parameterization
+        let form = iso_circle_form(
+            &rev.base,
+            iso_curve,
+            center,
+            [cone_x_axis, cone_y_axis],
+            radius,
+        )?;
         let circle = Ellipse::new_circle(
             k,
             center,
@@ -476,7 +483,7 @@ pub(crate) fn cone_iso_curve(
             radius,
             &EllipseOptions {
                 dim: 3,
-                nurb: Some(iso_curve),
+                nurb: Some(&form),
                 inside_out: false,
             },
         )?;
@@ -2863,6 +2870,62 @@ mod tests {
         assert!(line.curve.is_kind_of(LINE_TYPE));
         assert!(line.uv_iso_curve.is_some());
         assert!(!line.curve.is_kind_of(ELLIPSE_TYPE));
+    }
+
+    /// solidcraft#39665: a quarter round of radius `d` swept along a 30 mm edge between (0, 30, 0)
+    /// and the world origin, turned 30 degrees about z, read as a cylinder. Its circle at the
+    /// origin is proved on its own frame and radius (its record is made), runs as the net's row
+    /// does, and lies on the circle worked out by hand: `d` from the edge's end, square to the
+    /// edge. The row carries the rounding of the 30 mm, which was off the circle by more than the
+    /// circle's own.
+    #[test]
+    fn the_end_circles_of_a_round_swept_to_the_origin_hold_their_form() {
+        use crate::curve::from_parameters::record_of;
+        use crate::nurbs::b_spline_curve::{BSplineCurve, NurbCircleParam};
+        let (s, c) = (0.5, 0.75_f64.sqrt());
+        let far = Vec3::new(-30.0 * s, 30.0 * c, 0.0);
+        let (along, out, down) = (
+            Vec3::new(-s, c, 0.0),
+            Vec3::new(-c, -s, 0.0),
+            Vec3::new(0.0, 0.0, -1.0),
+        );
+        for d in [0.001, 0.01, 0.05, 0.1, 0.5] {
+            for (from, to) in [(far, Vec3::ZERO), (Vec3::ZERO, far)] {
+                for (a, b) in [(out, down), (down, out)] {
+                    let mut arc = BSplineCurve::create_arc_from_points(
+                        from,
+                        from + a * d,
+                        from + b * d,
+                        NurbCircleParam::Quadratic,
+                    )
+                    .unwrap();
+                    let net = BSplineSurface::create_linear_sweep(&mut arc, to - from).unwrap();
+                    let round = Cone::is_nurb_surface_cylinder(&k(), &net, 1.0)
+                        .unwrap()
+                        .unwrap();
+                    let sweep = net.natural_uv_domain().u_interval();
+                    for (u, end) in [(sweep.min(), from), (sweep.max(), to)] {
+                        let case = format!("radius {d}, {from:?} to {to:?}, end {end:?}");
+                        let circle = round
+                            .create_iso_parametric_curve(&k(), SurfParamType::U, u, None, false)
+                            .unwrap()
+                            .curve;
+                        assert!(circle.is_kind_of(CIRCLE_TYPE), "{case}");
+                        let ivl = circle.natural_interval();
+                        record_of(&k(), &circle, &ivl).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                        for i in 0..=8 {
+                            let t = ivl.evaluate(f64::from(i) / 8.0);
+                            let p = circle.evaluate_point(&k(), t).unwrap();
+                            let row = net.evaluate_point(Point2::new(u, t)).unwrap();
+                            assert!(p.distance(row) < 1e-9, "{case}: {p:?} against {row:?}");
+                            let from_end = p - end;
+                            assert!((from_end.length() - d).abs() < 1e-9, "{case}: {p:?}");
+                            assert!(from_end.dot(along).abs() < 1e-9, "{case}: {p:?}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// A reference point beyond a cone's end but within the tolerance (#1067, UB-87): the

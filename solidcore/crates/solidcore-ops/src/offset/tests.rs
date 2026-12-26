@@ -53,6 +53,52 @@ fn face(b: &Body, order: &Order, pick: impl Fn(&Extent3d) -> bool) -> usize {
         .unwrap()
 }
 
+/// solidcraft#39665: the 40 x 30 x 15 block with a corner at the world origin, turned 30 degrees
+/// about z, and then 40 about x, and grown by `d` with round edges, writes its record and reads
+/// back. The rounds' end circles at the origin were off their own frame and radius by the
+/// rounding of the edges' lengths, and the record was refused. By Steiner's formula the grown
+/// block has the volume `V + S d + pi / 4 L d^2 + 4 / 3 pi d^3`: `V` = 18 000, the area `S` =
+/// 4 500, and `L` = 340, the length of its twelve square edges.
+#[test]
+#[allow(clippy::disallowed_methods)] // the block's turns, not ops geometry
+fn a_turned_block_grown_with_round_edges_writes_its_record() {
+    all_fixes();
+    let (s, c) = (0.5, 0.75_f64.sqrt());
+    let about_z = [
+        [c, s, 0.0, 0.0],
+        [-s, c, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let (s, c) = det::sin_cos(40.0 * PI / 180.0);
+    let about_x = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, c, -s, 0.0],
+        [0.0, s, c, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    for turns in 0..=2 {
+        for d in [0.001, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5] {
+            let case = format!("{turns} turns, grown by {d}");
+            let b = make_box([0.0; 3], [40.0, 30.0, 15.0]).unwrap();
+            for turn in [about_z, about_x].iter().take(turns) {
+                b.transform(turn).unwrap();
+            }
+            offset_solid(&b, d, true).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            let grown =
+                18_000.0 + 4_500.0 * d + PI / 4.0 * 340.0 * d * d + 4.0 / 3.0 * PI * d * d * d;
+            let (record, _) = b.to_record().unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            // the six walls, a round along each edge and a ball at each corner
+            assert_eq!(record.faces.len(), 6 + 12 + 8, "{case}");
+            let (back, _) =
+                Body::from_record(&record, true).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            for (what, v) in [("grown", volume(&b)), ("read back", volume(&back))] {
+                assert!(rel(v, grown) < 1e-8, "{case}, {what}: {v} against {grown}");
+            }
+        }
+    }
+}
+
 /// solidcraft#36910: a ring (radius 10 to 20, 5 high) made of two half turns, with a bore of
 /// radius 1 on the plane the halves meet in and one of radius 1.5 through the middle of a half,
 /// shelled 0.7 with its top open. The first bore's wall grows down through the cavity's floor,

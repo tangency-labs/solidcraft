@@ -34,7 +34,7 @@ use crate::curve::curve::Curve;
 use crate::curve::ellipse::p2::foot_angle;
 use crate::curve::ellipse::{Ellipse, EllipseOptions};
 use crate::curve::line::Line;
-use crate::error::{Result, SolidError};
+use crate::error::{ignored, Result, SolidError};
 use crate::eval::{Curve as Record, Curve2 as Record2, Frame};
 use crate::geom::axis2_placement::{axes_are_orthonormal, Axis2Placement};
 use crate::geom::extent1d::{Extent1d, ExtentPointType};
@@ -789,6 +789,115 @@ fn on_conic(
         .sum::<f64>();
     let shape = form + if circle { rx * rx } else { 1.0 };
     curve_on_quadrics_with_constants(nurbs, &q, [plane, shape])
+}
+
+/// The NURBS form `nurbs` of an arc of the circle of `radius` about `centre` in the plane of
+/// `x_axis`, `y_axis`, its control points moved onto that circle, where the form is not proved
+/// on it ([`on_conic`]) and the moved one is; `None` where the form is proved as it is, and
+/// where it cannot be moved so: it is then kept.
+///
+/// A row of a surface's net carries the rounding of the net's size, not the circle's: a round
+/// swept along a 40 mm edge that ends at the world origin has its last row about 4e-15 off the
+/// circle there, whose own coordinates, 0.1, are rounded 100 times finer, and a circle fitted to
+/// that row holds it no better than that. The record of the edge was refused
+/// (tangency-labs/solidcraft#39665). Moved, the form is the circle's own to its own rounding.
+///
+/// The knots and the end weights stay, so the parameter does. In each Bezier segment the ends
+/// go to the circle along their radii, and the middle point to where the end tangents meet,
+/// with the weight of the arc between them. A form is moved only where no control point goes
+/// further than `within` (asked for only then), nor a weight by more than that over the radius.
+///
+/// # Errors
+///
+/// Those of `within`; an unported or cancelled call of the proof.
+pub(crate) fn circle_form(
+    nurbs: &BSplineCurve,
+    centre: Point3,
+    [x_axis, y_axis]: [Vec3; 2],
+    radius: f64,
+    within: impl FnOnce() -> Result<f64>,
+) -> Result<Option<BSplineCurve>> {
+    // the frame as the conic holds it
+    let (o, x, y) = Axis2Placement::new(centre, x_axis, y_axis).canonical();
+    if ignored(on_conic(nurbs, o, x, y, radius, radius, true))? != Some(false) {
+        return Ok(None);
+    }
+    let Some(curve) = nurbs.gw_nurb() else {
+        return Ok(None);
+    };
+    let Some(moved) = points_on_circle(curve, o, x, y, radius) else {
+        return Ok(None);
+    };
+    let within = within()?;
+    let near = moved.iter().zip(curve.cpts()).all(|(new, old)| {
+        new.to_euclid().distance(old.to_euclid()) <= within
+            && (new.w / old.w - 1.0).abs() * radius <= within
+    });
+    if !near {
+        return Ok(None);
+    }
+    let mut form = nurbs.clone_exact();
+    for (point, new) in form
+        .get_or_create_gw_nurb()?
+        .cpts_mut()
+        .iter_mut()
+        .zip(moved)
+    {
+        *point = new;
+    }
+    let proved = ignored(on_conic(&form, o, x, y, radius, radius, true))? == Some(true);
+    Ok(proved.then_some(form))
+}
+
+/// The control points of [`circle_form`]: those of `curve` moved onto the circle. `None` for a
+/// curve that is not a rational quadratic of whole Bezier segments (every interior knot double)
+/// with positive weights.
+fn points_on_circle(
+    curve: &NurbCurve,
+    o: Point3,
+    x: Vec3,
+    y: Vec3,
+    radius: f64,
+) -> Option<Vec<CPoint>> {
+    let (points, knots) = (curve.cpts(), curve.knots());
+    let interior = knots.get(3..knots.len().checked_sub(3)?)?;
+    if curve.degree() != 2
+        || points.len() < 3
+        || knots.len() != points.len() + 3
+        || interior.chunks(2).any(|pair| pair.first() != pair.get(1))
+        // (a point without a weight has `NOW`, which is negative)
+        || !points.iter().all(|p| p.w > 0.0)
+    {
+        return None;
+    }
+    // the directions of the segments' ends from the centre, in the frame
+    let ends: Vec<(f64, f64)> = points
+        .iter()
+        .step_by(2)
+        .map(|p| {
+            let d = p.to_euclid() - o;
+            let (u, v) = (d.dot(x), d.dot(y));
+            let length = det::hypot(u, v);
+            (u / length, v / length)
+        })
+        .collect();
+    let at = |u: f64, v: f64, w: f64| CPoint::weighted(o + x * u + y * v, w);
+    let mut moved = Vec::with_capacity(points.len());
+    for (i, point) in points.iter().enumerate() {
+        let &(u, v) = ends.get(i / 2)?;
+        if i % 2 == 0 {
+            moved.push(at(radius * u, radius * v, point.w));
+            continue;
+        }
+        let &(next_u, next_v) = ends.get(i / 2 + 1)?;
+        // the sum of the two unit directions: along their bisector, 2 cos(half the sweep) long
+        let (su, sv) = (u + next_u, v + next_v);
+        let squared = su * su + sv * sv;
+        let reach = 2.0 * radius / squared;
+        let weights = points.get(i - 1)?.w * points.get(i + 1)?.w;
+        moved.push(at(reach * su, reach * sv, 0.5 * (weights * squared).sqrt()));
+    }
+    Some(moved)
 }
 
 /// The plane of a conic and its sphere (a circle) or elliptic cylinder (an ellipse), as

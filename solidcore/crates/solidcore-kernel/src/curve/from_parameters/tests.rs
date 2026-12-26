@@ -830,6 +830,50 @@ fn a_flat_arc_about_a_far_centre_is_proved_on_its_circle_and_no_further() {
     assert!(!on_conic(&arc(1e-11 * r), o, x, y, r, r, true).unwrap());
 }
 
+/// solidcraft#39665: the form of a circle about the origin, two quarter arcs of radius 0.1 on
+/// [0, 1] and [1, 3] with end weights 1, 2 and 2, its points off the circle by `off`. Off by
+/// the rounding of coordinates of 1000 mm, it is moved onto the circle, the knots and the end
+/// weights kept; proved as it is, or off by more than the bound asked for, it is left alone.
+#[test]
+fn a_circles_form_off_by_rounding_is_moved_onto_it_and_no_further() {
+    let r = 0.1_f64;
+    let (o, x, y) = axes(&frame([0.0; 3])).unwrap();
+    let half = 0.5_f64.sqrt();
+    let form = |off: f64| {
+        // (a middle weight is the cosine of 45 degrees times the root of its ends' product)
+        let rows = [
+            ([r + off, 0.0], 1.0),
+            ([r, r - off], half * 2.0_f64.sqrt()),
+            ([off, r], 2.0),
+            ([-r, r + off], half * 2.0),
+            ([-r, off], 2.0),
+        ]
+        .map(|([a, b], w)| [a * w, b * w, 0.0, w]);
+        let knots = [0.0, 0.0, 0.0, 1.0, 1.0, 3.0, 3.0, 3.0];
+        spline(&knots, &rows, 3, true, OP).unwrap()
+    };
+    let on = |c: &BSplineCurve| on_conic(c, o, x, y, r, r, true).unwrap();
+    let moved =
+        |c: &BSplineCurve, within: f64| circle_form(c, o, [x, y], r, || Ok(within)).unwrap();
+
+    let rounded = form(1e-13);
+    assert!(!on(&rounded));
+    let made = moved(&rounded, 1e-10).unwrap();
+    assert!(on(&made));
+    let (old, new) = (rounded.gw_nurb().unwrap(), made.gw_nurb().unwrap());
+    assert_eq!(new.knots(), old.knots());
+    assert_eq!(new.cpts().len(), old.cpts().len());
+    for (i, (p, q)) in new.cpts().iter().zip(old.cpts()).enumerate() {
+        assert!(p.to_euclid().distance(q.to_euclid()) < 1e-12, "{p:?} {q:?}");
+        assert!((p.w - q.w).abs() < 1e-11, "{p:?} {q:?}");
+        assert!(i % 2 == 1 || p.w == q.w, "{p:?} {q:?}");
+    }
+
+    assert!(on(&form(0.0)));
+    assert!(moved(&form(0.0), 1e-10).is_none());
+    assert!(moved(&form(1e-6), 1e-10).is_none());
+}
+
 /// A spline whose last span is shorter than the scaled zero of its end knots: the kernel's
 /// knot fix-up makes its knots one (knot 1 three times at degree 1, `u_2 = u_4`), and the
 /// record of it, as an edge curve and as a trim, leaves out the control point that bears on
