@@ -3992,3 +3992,131 @@ fn a_plate_s_corner_past_its_thickness_or_with_a_facet_is_not_cut_as_a_mitre() {
         );
     }
 }
+
+/// SolidCraft #40854: the bar of #40078 with its end cut along a cylinder, that end's top edge
+/// rounded. No edge of the chamfer's chain is between planes there, so the whole chain took the
+/// offset of the narrowest wedge: the straight edge, square, came out 0.29 to 2.2 times the size
+/// asked, or the end's upright edge about half of it, with no message. By the mm the straight
+/// edge takes `a b / 2` and the upright edge the triangle of `a` and `b` at its wedge (the end's
+/// curve adds or takes under a hundredth), or the chamfer is refused.
+#[test]
+fn a_chamfer_running_on_into_a_round_at_a_curved_end_has_its_size_or_is_refused() {
+    all_fixes();
+    for (scale, radius, a, b, builds) in [
+        (1.0, 0.5, 0.154, 0.154, true),
+        (1.0, 3.0, 0.3, 0.3, true),
+        (1.0, 1.0, 1.0, 1.0, false),
+        (1.0, 0.5, 0.2, 0.4, false),
+        (1.0, 2.0, 0.5, 0.9, true),
+        (10.0, 0.5, 0.154, 0.154, true),
+        (0.1, 3.0, 0.3, 0.3, true),
+    ] {
+        let what = format!("x{scale}, round {radius}, {a} x {b}");
+        match curved_end_chamfered(scale, radius, a, b) {
+            Ok([side, up]) => {
+                assert!((side - 1.0).abs() < 1e-6, "{what}: the side {side}");
+                assert!((up - 1.0).abs() < 0.01, "{what}: the upright {up}");
+            }
+            Err(e) => assert!(!builds, "{what}: {e:?}"),
+        }
+    }
+}
+
+/// What the chamfer `a` along the top and `b` down the side takes of the bar of #40854 (the issue's
+/// end arc, through (17.32, -30), (-6, 0), (-17.32, 30)), over the size asked: along the side's
+/// straight edge, and along the end's upright edge. All is `scale` times as large.
+fn curved_end_chamfered(scale: f64, radius: f64, a: f64, b: f64) -> Result<[f64; 2], Error> {
+    use solidcore_ops::BooleanOp;
+    let at = |y: f64, z: f64| [-40.0 * scale, y * scale, z * scale];
+    let line = |start, end| Curve::Line { start, end };
+    let profile = [
+        Curve::Nurbs {
+            degree: 2,
+            points: [(-8.0, 8.0), (-3.686, 8.0), (5.271, 8.0), (8.0, 7.5)]
+                .iter()
+                .map(|&(y, z)| [-40.0 * scale, y * scale, z * scale, 1.0])
+                .collect(),
+            knots: vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0],
+        },
+        line(at(8.0, 7.5), at(8.0, 0.0)),
+        line(at(8.0, 0.0), at(-8.0, 0.0)),
+        line(at(-8.0, 0.0), at(-8.0, 8.0)),
+    ];
+    let bar = extrude(
+        &profile,
+        [1.0, 0.0, 0.0],
+        60.0 * scale,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    // the arc's centre (c, d): as far from (-6, 0) as from (p, -30) and (-p, 30), p = 30 / sqrt 3,
+    // so c = 97 and d = p c / 30
+    let p = 30.0 / 3.0_f64.sqrt();
+    let c = (p * p + 900.0 - 36.0) / 12.0;
+    let d = p * c / 30.0;
+    let r = ((c + 6.0) * (c + 6.0) + d * d).sqrt();
+    let disc = solidcore_ops::make_cylinder([0.0; 3], r * scale, 40.0 * scale).unwrap();
+    disc.transform(&[
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [c * scale, d * scale, -5.0 * scale, 1.0],
+    ])
+    .unwrap();
+    let before = solidcore_ops::boolean::boolean(bar, disc, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let end = |y: f64| c - (r * r - (y - d) * (y - d)).sqrt();
+    let y = -3.644875;
+    let top = nearest_edge(&before, [end(y) * scale, y * scale, 8.0 * scale]);
+    blend(
+        &before,
+        Blend::Round,
+        &[top],
+        &[radius * scale],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let after = before.copy().unwrap();
+    let picked = nearest_edge(&after, [-36.0 * scale, -8.0 * scale, 8.0 * scale]);
+    let chain = solidcore_ops::tangent_chain(&after, None, &[picked], &[], 0.17).unwrap();
+    assert_eq!(chain.members.len(), 3, "the chain");
+    let (first, second) = (a * scale, ChamferSecond::Distance(b * scale));
+    chamfer_sides_facing(&after, &chain.members, first, second, [0.0, 0.0, 1.0])?;
+    assert!(after.check(CheckLevel::All).unwrap().is_valid());
+    let taken = |corner: [f64; 3], size: [f64; 3]| {
+        let within = |b: &Body| {
+            let slab = make_box(corner.map(|v| v * scale), size.map(|v| v * scale)).unwrap();
+            solidcore_ops::boolean::boolean(b.copy().unwrap(), slab, BooleanOp::Intersect)
+                .unwrap()
+                .unwrap()
+                .volume(1e-12)
+                .unwrap()
+        };
+        (within(&before) - within(&after)) / (scale * scale * scale)
+    };
+    let side = taken([-39.0, -9.0, 0.0], [5.0, 5.0, 12.0]) / (5.0 * a * b / 2.0);
+    // the sine of the wedge at the upright edge: the side runs along x, the end square to its
+    // radius
+    let x = end(-8.0);
+    let sine = (c - x) / r;
+    let up = taken([x - 5.0, -9.0, 1.0], [10.0, 5.0, 2.0]) / (2.0 * a * b * sine / 2.0);
+    Ok([side, up])
+}
+
+/// The index of the edge of `b` nearest `p`: a curved end's edge is held within its tolerance.
+fn nearest_edge(b: &Body, p: [f64; 3]) -> usize {
+    let (k, brep) = common::kernel_copy(b);
+    let q = solidcore::Vec3::new(p[0], p[1], p[2]);
+    let distance = |&e: &solidcore::EdgeId| {
+        solidcore::query::api_queries::edge_closest_point(&k, &brep, e, q)
+            .unwrap()
+            .closest
+            .distance
+    };
+    let all = brep.edge_list().iter().map(distance).enumerate();
+    all.min_by(|a, b| a.1.total_cmp(&b.1)).unwrap().0
+}

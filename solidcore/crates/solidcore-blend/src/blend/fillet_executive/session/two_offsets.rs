@@ -976,8 +976,12 @@ const HELD_SIZE_ROOM: f64 = 0.05;
 /// their own, where an edge between planes on their chain, of their size, asks for another: the
 /// offsets at the edge's wedge are the same all along it to within half the body's tolerance
 /// ([`wedge_samples`] and [`widest_wedge_bound`]), and differ by more from those at the planar
-/// edge's. `flags` are which edges lie between planes and which are knife edges. An edge whose
-/// widest wedge cannot be bounded is left out: it takes the chain's offset, as before.
+/// edge's. So too on an open chain with no edge between planes, where the offsets of its narrowest
+/// wedge ([`chain_wedge`]) would take the edge's setbacks past [`CHAIN_OFFSET_ROOM`] of the size
+/// asked; within that the chain keeps its one offset, as before. `flags` are which edges lie
+/// between planes, which are knife edges, and which are on a closed chain with no edge between
+/// planes. An edge whose widest wedge cannot be bounded is left out: it takes the chain's offset,
+/// as before.
 ///
 /// With each, whether the planar edges' offsets would keep its setbacks within
 /// [`CHAIN_OFFSET_ROOM`] of the size asked.
@@ -985,16 +989,16 @@ const HELD_SIZE_ROOM: f64 = 0.05;
 /// # Errors
 ///
 /// Those of the topology reads; a cancellation.
-fn steady_beside_planes<C: PartialEq>(
+fn steady_off_the_chain<C: PartialEq>(
     k: &Kernel,
     b: &mut crate::Brep,
     edges: &[EdgeId],
     sizes: &[ChamferSize],
     chains: &[C],
-    flags: [&[bool]; 2],
+    flags: [&[bool]; 3],
     wedges: &[f64],
 ) -> Result<Vec<(usize, bool)>> {
-    let [planes, knife] = flags;
+    let [planes, knife, closed] = flags;
     let tol = 0.5 * b.tolerance();
     let offsets = |size: ChamferSize, w: f64| {
         ChamferDefinition::new(size, w)
@@ -1035,6 +1039,25 @@ fn steady_beside_planes<C: PartialEq>(
             if let Some(there) = offsets(size, w).filter(|&there| apart(here, there)) {
                 other_offset = true;
                 close &= keeps_size(there);
+            }
+        }
+        // with no edge between planes the chain takes the offsets of its narrowest wedge: at a
+        // curved end no edge is between planes (#40854)
+        if !is(closed, index) {
+            let alike = |other: usize| -> Result<bool> {
+                Ok(chains.get(other) == chains.get(index)
+                    && !is(knife, other)
+                    && value(OP_ALONG, sizes, other)? == size)
+            };
+            let mut planar = false;
+            for other in 0..edges.len() {
+                planar |= is(planes, other) && alike(other)?;
+            }
+            if !planar {
+                let (narrowest, _) = chain_wedge(wedges, planes, index, alike)?;
+                if offsets(size, narrowest).is_some_and(|there| !keeps_size(there)) {
+                    (other_offset, close) = (true, false);
+                }
             }
         }
         if !other_offset {
@@ -2146,13 +2169,13 @@ impl FilletSession<'_> {
         // on the chain's one offset
         let mut bent = Vec::new();
         if !conic {
-            let steady = steady_beside_planes(
+            let steady = steady_off_the_chain(
                 k,
                 target,
                 edges,
                 sizes,
                 &chains,
-                [&between_planes, &knife],
+                [&between_planes, &knife, &closed_unanchored],
                 &wedges,
             )?;
             for (index, close) in steady {
