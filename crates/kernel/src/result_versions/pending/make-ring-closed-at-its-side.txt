@@ -1,0 +1,1 @@
+make: a sweep or loft whose merge meets an offset or fitted face in a ring closes that ring where it was traced from a point beside the other surface (#39719)

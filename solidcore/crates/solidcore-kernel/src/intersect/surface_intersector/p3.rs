@@ -1533,6 +1533,173 @@ impl SurfaceIntersector<'_> {
         Ok(!pieces.is_empty())
     }
 
+    /// Not upstream (#39719): the traced points `pnts` with the end of an open ring moved onto
+    /// the intersection where that closes it; every other trace is left as it is.
+    ///
+    /// A start point is found on a side's iso curve and read on the surface at the curve's
+    /// parameter. The iso curve of an offset surface is fitted: it follows the side within its
+    /// tolerance, but its point at a parameter can be further along the side than the surface's
+    /// (2.1e-4 on the inner wall of a shelled loft, at a tolerance of 2.5e-6). The start point is
+    /// then no point of the intersection, and a ring traced from it ends beside it, on the
+    /// intersection, so it is open. An end whose surface points are further apart than
+    /// `this_approx_tol_3d` is replaced by the point where the surfaces meet along its side
+    /// ([`Self::seed_on_surfaces`]) when that is within the tolerance of the other end and the
+    /// span it then ends keeps the trace's accuracy.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::Unported`] and a cancellation.
+    pub(super) fn close_ring_at_its_side(
+        &self,
+        k: &Kernel,
+        mut pnts: Vec<TsectPnt>,
+    ) -> Result<Vec<TsectPnt>> {
+        let tol = self.this_approx_tol_3d;
+        let uv_tol = self.trace_uv_tolerances();
+        let n = pnts.len();
+        if n < 4 {
+            return Ok(pnts);
+        }
+        for (end, beside, far) in [(0, 1, n - 1), (n - 1, n - 2, 0)] {
+            let (Some(seed), Some(next), Some(other)) =
+                (pnts.get(end), pnts.get(beside), pnts.get(far))
+            else {
+                break;
+            };
+            let gap = |p: &TsectPnt| {
+                p.srf_pos(SrfIndex::First)
+                    .distance(p.srf_pos(SrfIndex::Second))
+            };
+            if gap(seed) <= tol
+                || gap(other) > tol
+                || seed.crv_pos().distance(other.crv_pos()) <= tol
+            {
+                continue;
+            }
+            let mut ring = None;
+            for (s, tol_uv) in [SrfIndex::First, SrfIndex::Second].into_iter().zip(uv_tol) {
+                let (uv, domain) = (seed.uv_pos(s), self.domain(s));
+                let on =
+                    |x: f64, lo: f64, hi: f64| (x - lo).abs() <= tol_uv || (x - hi).abs() <= tol_uv;
+                let sides = [
+                    on(uv.x, domain.min().x, domain.max().x),
+                    on(uv.y, domain.min().y, domain.max().y),
+                ];
+                for (l_coord, _) in sides.into_iter().enumerate().filter(|(_, on)| *on) {
+                    let Some((_, mut at)) = self.seed_on_surfaces(k, s, l_coord, seed)? else {
+                        continue;
+                    };
+                    if ring.is_some() || at.crv_pos().distance(other.crv_pos()) > tol {
+                        continue;
+                    }
+                    if at.crv_deriv().dot(seed.crv_deriv()) < 0.0 {
+                        at.curve_pv[1] = -at.curve_pv[1];
+                        for uv in &mut at.uv_curve_pv {
+                            uv[1] = -uv[1];
+                        }
+                    }
+                    at.curve_parameter = seed.curve_parameter;
+                    let (a, b) = if end == 0 { (&at, next) } else { (next, &at) };
+                    let keeps = match self.span_keeps_accuracy(k, a, b) {
+                        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                        keeps => keeps.unwrap_or(false),
+                    };
+                    if keeps {
+                        ring = Some(at);
+                    }
+                }
+            }
+            if let (Some(at), Some(slot)) = (ring, pnts.get_mut(end)) {
+                *slot = at;
+                break;
+            }
+        }
+        Ok(pnts)
+    }
+
+    /// The UV points and values of the start point `seed`, moved along the side of `this`
+    /// surface's domain it is on to where the two surfaces meet; `None` when that is not found.
+    /// `l_coord` is the fixed coordinate of that side (0 for u, 1 for v). A seed within
+    /// `this_approx_tol_3d` of both surfaces stays.
+    ///
+    /// Newton's method on `S(t) = Q(u, v)`, `S` the side and `Q` the other surface. Its answer
+    /// is taken when the two points agree to rounding, inside both domains, and lie nearer to
+    /// the seed's point on the other surface than the seed's own point on the side did.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::Unported`] and a cancellation.
+    fn seed_on_surfaces(
+        &self,
+        k: &Kernel,
+        this: SrfIndex,
+        l_coord: usize,
+        seed: &TsectPnt,
+    ) -> Result<Option<([Point2; 2], TsectPnt)>> {
+        const STEPS: usize = 8;
+        let other = if this == SrfIndex::First {
+            SrfIndex::Second
+        } else {
+            SrfIndex::First
+        };
+        let apart = |p: &TsectPnt| p.srf_pos(this).distance(p.srf_pos(other));
+        let gap = apart(seed);
+        // (a NaN gap is no seed to move)
+        if !(gap > self.this_approx_tol_3d && gap.is_finite()) {
+            return Ok(None);
+        }
+        let near = seed.srf_pos(other);
+        let rounding = EFF_ZERO * (1.0 + near.max_dimension());
+        let uv_tol = self.trace_uv_tolerances();
+        let mut now = seed.clone();
+        for _ in 0..STEPS {
+            let along = if l_coord == 0 {
+                now.srf_dv(this)
+            } else {
+                now.srf_du(this)
+            };
+            let (du, dv) = (now.srf_du(other), now.srf_dv(other));
+            let normal = du.cross(dv);
+            let r = now.srf_pos(other) - now.srf_pos(this);
+            let step = r.dot(normal) / along.dot(normal);
+            let rest = along * step - r;
+            let size = normal.length_squared();
+            let moved = Vec2::new(
+                rest.cross(dv).dot(normal) / size,
+                du.cross(rest).dot(normal) / size,
+            );
+            // a side that runs along the other surface, or a singular point
+            if !(step.is_finite() && moved.x.is_finite() && moved.y.is_finite()) {
+                return Ok(None);
+            }
+            let mut uvs = [Point2::new(0.0, 0.0); 2];
+            let on = now.uv_pos(this);
+            *at_mut(&mut uvs, this) = if l_coord == 0 {
+                Point2::new(on.x, on.y + step)
+            } else {
+                Point2::new(on.x + step, on.y)
+            };
+            *at_mut(&mut uvs, other) = now.uv_pos(other) + moved;
+            for ((uv, domain), tol) in uvs.iter_mut().zip(self.uv_domains).zip(uv_tol) {
+                if !domain.contains_point(*uv, tol) {
+                    return Ok(None);
+                }
+                *uv = domain.clamp_point(*uv);
+            }
+            let mut next = TsectPnt::zeroed();
+            next.point_type = IntersectionPointType::Unknown;
+            if ignored(self.compute_point_values(k, uvs, &mut next, None, None))?.is_none() {
+                return Ok(None);
+            }
+            if apart(&next) <= rounding {
+                let nearer = next.srf_pos(this).distance(near) < gap;
+                return Ok(nearer.then_some((uvs, next)));
+            }
+            now = next;
+        }
+        Ok(None)
+    }
+
     /// The tail of a boundary point solution (single value or small range): the
     /// degenerate classification and the start point lists.
     #[allow(clippy::too_many_arguments)]
@@ -5258,6 +5425,182 @@ mod tests {
         .expect("cpv");
         p.curve_parameter = param;
         p
+    }
+
+    /// #39719: a ring round a unit cylinder, cut by the plane `z = 1/2`, whose first point was
+    /// read on the cylinder's seam 40 tolerances beside the plane, closes at the seam: only that
+    /// point moves, whichever end of the trace it is. The same trace stopped half way round is no
+    /// ring, and keeps its start, and so does a ring that closes already.
+    #[test]
+    fn an_open_ring_traced_from_beside_the_other_surface_closes() {
+        use crate::surface::cone::Cone;
+
+        let k = &Kernel::default();
+        let (o, x, y) = (Vec3::ZERO, Vec3::X, Vec3::Y);
+        let mut round =
+            Cone::new_cylinder_bounded(o, x, y, 1.0, 0.0, 360.0, 1.0, false, false, true);
+        round.make_nurb(k).expect("net");
+        let round = Surface::from(round);
+        let turn = round.natural_uv_domain_with_nurb(k).expect("domain");
+        let corner = Vec3::new(-2.0, -2.0, 0.5);
+        let wide = Extent2d::from_bounds(0.0, 0.0, 4.0, 4.0);
+        let flat = Surface::from(Plane::new(corner, x, y, Point2::new(1.0, 1.0), &wide));
+        let mut si =
+            SurfaceIntersector::new(k, &round, &turn, &flat, &wide, false).expect("intersector");
+        let tol = 1e-5;
+        si.this_approx_tol_3d = tol;
+        let ring = |past: f64| {
+            let mut pnts: Vec<TsectPnt> = Vec::new();
+            let mut before: Option<(Vec3, f64)> = None;
+            for i in 0..=64 {
+                let on = turn.evaluate(f64::from(i) / 64.0, 0.5);
+                let at = round.evaluate_point(k, on).expect("point");
+                let on = turn.evaluate(f64::from(i) / 64.0, if i == 0 { 0.5 + past } else { 0.5 });
+                let mut p = TsectPnt::zeroed();
+                p.point_type = IntersectionPointType::Unknown;
+                let uvs = [on, Point2::new(at.x + 2.0, at.y + 2.0)];
+                si.compute_point_values(k, uvs, &mut p, pnts.last(), None)
+                    .expect("values");
+                // the arc from the point before, by its chord on the unit circle
+                p.curve_parameter = match before {
+                    Some((q, t)) => {
+                        let c = at.distance(q);
+                        t + c + c * c * c / 24.0
+                    }
+                    None => 0.0,
+                };
+                before = Some((at, p.curve_parameter));
+                pnts.push(p);
+            }
+            pnts
+        };
+        let apart = |p: &[TsectPnt]| p[0].crv_pos().distance(p[p.len() - 1].crv_pos());
+        let bits = |p: &[TsectPnt]| p.iter().map(|p| p.crv_pos().to_array()).collect::<Vec<_>>();
+        let open = ring(40.0 * tol);
+        assert!(apart(&open) > 10.0 * tol, "{}", apart(&open));
+        let closed = si.close_ring_at_its_side(k, open.clone()).expect("ring");
+        assert!(apart(&closed) < 1e-11, "{}", apart(&closed));
+        assert_eq!(bits(&closed)[1..], bits(&open)[1..], "only the start moves");
+        assert!(closed[0].crv_deriv().dot(open[0].crv_deriv()) > 0.99);
+        // the same with the bad point last
+        let mut back = open.clone();
+        back.reverse();
+        let length = back[0].curve_parameter;
+        for p in &mut back {
+            p.curve_parameter = length - p.curve_parameter;
+            p.curve_pv[1] = -p.curve_pv[1];
+            for uv in &mut p.uv_curve_pv {
+                uv[1] = -uv[1];
+            }
+        }
+        let closed = si.close_ring_at_its_side(k, back.clone()).expect("back");
+        assert!(apart(&closed) < 1e-11, "{}", apart(&closed));
+        assert_eq!(bits(&closed)[..64], bits(&back)[..64], "only the end moves");
+        for kept in [open[..33].to_vec(), ring(0.0), ring(0.1 * tol)] {
+            let same = si.close_ring_at_its_side(k, kept.clone()).expect("kept");
+            assert_eq!(bits(&same), bits(&kept));
+        }
+    }
+
+    /// #39719: a start point read on a surface further along its side than the side meets the
+    /// other surface is moved back to where it does, and stays on its side. The sheet's side
+    /// `u = 1` rises as `y = 0.6 v + 0.4 v²` and meets the plane `y = 1/2` once. A start point
+    /// within the tolerance stays, and so does one whose side meets the other surface only
+    /// outside the domain.
+    #[test]
+    fn a_start_point_past_the_other_surface_is_moved_along_its_side_onto_it() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+
+        let k = &Kernel::default();
+        let row = |x: f64| {
+            [[0.0, 0.0], [0.3, 0.8], [1.0, 1.0]]
+                .map(|[y, z]| CPoint::new(x, y, z, NOW))
+                .to_vec()
+        };
+        let sheet = |swap: bool| {
+            let (net, degrees, u, v) = if swap {
+                let (a, b) = (row(0.0), row(1.0));
+                let net = a.into_iter().zip(b).map(|(a, b)| vec![a, b]).collect();
+                (
+                    net,
+                    (2, 1),
+                    vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                    vec![0.0, 0.0, 1.0, 1.0],
+                )
+            } else {
+                let net = vec![row(0.0), row(1.0)];
+                (
+                    net,
+                    (1, 2),
+                    vec![0.0, 0.0, 1.0, 1.0],
+                    vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                )
+            };
+            let net = NurbSurface::new(net, degrees.0, degrees.1, u, v).expect("sheet");
+            Surface::from(BSplineSurface::from_nurb(net, false))
+        };
+        let at_y = |y: f64| plane([0.0, y, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let tol = 1e-5;
+        // 0.4 v² + 0.6 v = 1/2, and the sheet's height there
+        let v = (1.16_f64.sqrt() - 0.6) / 0.8;
+        let height = |v: f64| 1.6 * v * (1.0 - v) + v * v;
+        for (swap, first) in [(false, true), (true, true), (false, false)] {
+            let (s, p) = (sheet(swap), at_y(0.5));
+            let on_side = |v: f64| {
+                if swap {
+                    Point2::new(v, 1.0)
+                } else {
+                    Point2::new(1.0, v)
+                }
+            };
+            let (a, b, this) = if first {
+                (&s, &p, SrfIndex::First)
+            } else {
+                (&p, &s, SrfIndex::Second)
+            };
+            let mut si = intersector(k, a, b);
+            si.this_approx_tol_3d = tol;
+            let seed = |past: f64| {
+                let pair = [on_side(v + past), Point2::new(1.0, height(v))];
+                let uvs = if first { pair } else { [pair[1], pair[0]] };
+                let mut seed = TsectPnt::zeroed();
+                seed.point_type = IntersectionPointType::Unknown;
+                si.compute_point_values(k, uvs, &mut seed, None, None)
+                    .expect("seed");
+                seed
+            };
+            let l_coord = usize::from(swap);
+            for past in [40.0 * tol, -40.0 * tol] {
+                let far = seed(past);
+                let (uvs, moved) = si
+                    .seed_on_surfaces(k, this, l_coord, &far)
+                    .expect("solve")
+                    .expect("moved");
+                let gap = moved
+                    .srf_pos(SrfIndex::First)
+                    .distance(moved.srf_pos(SrfIndex::Second));
+                assert!(gap < 1e-11, "{gap}");
+                let on = *at(&uvs, this);
+                assert!((on - on_side(v)).length() < 1e-11, "{on:?} against {v}");
+                assert_eq!(if swap { on.y } else { on.x }, 1.0, "left its side");
+                assert_eq!(moved.point_type, IntersectionPointType::Crossing);
+            }
+            let near = seed(0.1 * tol);
+            let left = si.seed_on_surfaces(k, this, l_coord, &near).expect("near");
+            assert!(left.is_none(), "within the tolerance");
+        }
+        // past the side's end at y = 1
+        let (s, p) = (sheet(false), at_y(1.001));
+        let mut si = intersector(k, &s, &p);
+        si.this_approx_tol_3d = tol;
+        let uvs = [Point2::new(1.0, 1.0), Point2::new(1.0, 1.0)];
+        let mut seed = TsectPnt::zeroed();
+        seed.point_type = IntersectionPointType::Unknown;
+        si.compute_point_values(k, uvs, &mut seed, None, None)
+            .expect("seed");
+        let left = si.seed_on_surfaces(k, SrfIndex::First, 0, &seed);
+        assert!(left.expect("past the end").is_none());
     }
 
     #[test]
