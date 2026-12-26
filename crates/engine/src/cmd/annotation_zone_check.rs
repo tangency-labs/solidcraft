@@ -126,7 +126,7 @@ fn judge(place: &Place, frame: &ModelFrame, points: &[Vec3], reply: &mut ZoneChe
     if missing.0 > 0 {
         return Err(undecided(
             "missing_sector",
-            format!("{} of the {} parts of the face have no point, and it may be off there", missing.0, missing.1),
+            format!("no point in {} of the {} parts of the face, and it may be off there", missing.0, missing.1),
         ));
     }
     let open = 2.0 * reply.point_uncertainty_mm.unwrap_or(0.0);
@@ -182,9 +182,9 @@ fn on_the_face(place: &Place, parts: &ZoneParts, points: &[Vec3], tolerance_mm: 
         return Err(undecided(
             "off_the_face",
             format!(
-                "{off} of {} points are more than {} mm from the face, point {i} the farthest at {} mm: they may be of another face, in another unit or not aligned to the part",
-                points.len(),
+                "farther than {} mm from the face: {off} of {} points, point {i} the farthest at {} mm. The points may be of another face, in another unit or not aligned to the part",
                 mm(near),
+                points.len(),
                 mm(distance)
             ),
         ));

@@ -1273,7 +1273,7 @@ fn measured_points_are_checked_with_what_the_datums_hold_and_no_more() {
         assert!((empty[0] - 40.0).det_hypot(empty[2] - 15.0) > 6.0 && empty[1].abs() < 1e-9, "a place on the face, not in the hole: {checked}");
         // A point in the hole's middle is 6 from the face.
         let in_hole: Vec<[f64; 3]> = points.iter().copied().chain([[40.0, 0.0, 15.0]]).collect();
-        assert_undecided(&check_points(&mut s, id, &in_hole), "off_the_face", "1 of 37 points are more than 1 mm from the face, point 36");
+        assert_undecided(&check_points(&mut s, id, &in_hole), "off_the_face", "farther than 1 mm from the face: 1 of 37 points, point 36");
     }
 
     // A chamfer from (70, y, 30) to (80, y, 10), 0.05 out at its top and 0.05 in at its foot: flat,
