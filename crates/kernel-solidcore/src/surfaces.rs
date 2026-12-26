@@ -432,7 +432,7 @@ fn record_history(r: &Brep, operands: usize, faces: Vec<FaceProv>, edge: impl Fn
 
 /// The parameter box of a face's loops: the box of its pcurves' control points (each pcurve lies
 /// within its control polygon).
-fn uv_box(loops: &[b::Loop]) -> Option<[[f64; 2]; 2]> {
+pub(crate) fn uv_box(loops: &[b::Loop]) -> Option<[[f64; 2]; 2]> {
     let mut bx = [[f64::INFINITY, f64::NEG_INFINITY]; 2];
     for l in loops {
         let b::Loop::Edges { edges } = l else { continue };

@@ -10419,6 +10419,27 @@ mod tests {
         assert!(bb.min.y.abs() < 1e-6 && (bb.max.y - 7.68).abs() < 1e-6, "rebuilt without the extension: {bb:?}");
     }
 
+    /// The same hook extended 16 mm in Natural mode, saved by the 0.71.0 release CLI: it built the
+    /// extension through the face, down to y = -8.743, with the note that it was not checked
+    /// (#35351: the check's grid had no line between the edge and the crossing). It opens as
+    /// saved; the rebuild refuses it, and the saved body is kept and said. Undo shows the rebuild:
+    /// `Q` as extruded, from y = 0 to 7.68.
+    #[test]
+    fn a_hooked_extension_0_71_0_only_noted_is_refused_when_opened() {
+        let mut s = opened_0_62_0("surface-extend-hook-natural-16-0.71.0.sc");
+        let grow = s.doc.find_feature("Extend1").unwrap().id;
+        let error = |s: &Session| s.model.results.iter().find(|r| r.id == grow).and_then(|r| r.error.clone());
+        assert_eq!(error(&s), None, "0.71.0 built it");
+        assert!((bbox(&s, "Q").min.y + 8.743_077).abs() < 1e-5, "shown as saved: {:?}", bbox(&s, "Q"));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(error(&s).is_some_and(|e| e.contains("run back through the face it extends")), "{:?}", error(&s));
+        assert!(said.contains("Q came out differently") && said.contains("The body as it was saved is kept"), "{said}");
+        assert!((bbox(&s, "Q").min.y + 8.743_077).abs() < 1e-5, "kept as saved: {:?}", bbox(&s, "Q"));
+        run(&mut s, "edit.undo", json!({}));
+        let bb = bbox(&s, "Q");
+        assert!(bb.min.y.abs() < 1e-6 && (bb.max.y - 7.68).abs() < 1e-6, "rebuilt without the extension: {bb:?}");
+    }
+
     /// The trimmed top 0.62.0 refused (`surface-extend-refused-0.62.0.sc`: the half cylinder 15
     /// high with its top extended 5, then `H` made 20 and a trim at z = 15 put before the
     /// extension: "not supported yet: ... a trimmed edge"). A failed feature's saved result has
