@@ -1810,6 +1810,12 @@ fn narrow_chamfer_note(width: f64, asked: f64) -> String {
     format!("the chamfer is {} mm at its narrowest, {} mm asked", show_mm((width * 100.0).floor() / 100.0), show_mm(asked))
 }
 
+/// The warning for a chamfer `width` mm wide at its widest where `asked` mm was asked. The width
+/// is rounded up to two places: it is a greatest width.
+fn wide_chamfer_note(width: f64, asked: f64) -> String {
+    format!("the chamfer is {} mm at its widest, {} mm asked", show_mm((width * 100.0).ceil() / 100.0), show_mm(asked))
+}
+
 /// The warning of a fillet whose radius `asked` was reduced to `used` (per edge).
 fn reduced_note(used: &[f64], asked: f64) -> String {
     let mut values: Vec<f64> = used.iter().copied().filter(|r| *r < asked).collect();
@@ -21216,9 +21222,13 @@ fn blend_raw(
         FeatureKind::Chamfer { distance2, angle, flip, .. } => {
             // what an earlier chamfer on this thread noted is not this one's
             let _ = kernel::take_narrow_rim_chamfer();
+            let _ = kernel::take_wide_rim_chamfer();
             let b = chamfer_with(vals, &mb.body, edges, r, distance2, angle, *flip)?;
             if let Some([width, asked]) = kernel::take_narrow_rim_chamfer() {
                 append_warning(warning, narrow_chamfer_note(width, asked));
+            }
+            if let Some([width, asked]) = kernel::take_wide_rim_chamfer() {
+                append_warning(warning, wide_chamfer_note(width, asked));
             }
             (b, input)
         }

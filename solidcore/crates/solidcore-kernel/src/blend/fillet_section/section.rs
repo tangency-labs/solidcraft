@@ -2345,13 +2345,11 @@ impl GnSectionFsg {
             Self::is_valid(order as usize, w)
         })?;
         // its bound sampled, not proved ("Certify geometry" off): marked so a reader proves it.
-        // A chamfer held at every station is proved either way (T-7073): its stations are
-        // solved from the feet's normals, which sampling the rails does not check
-        // (a size only tried is sampled: [`Kernel::trying_size`])
+        // A chamfer held at every station is sampled when "Certify geometry" is off, and an
+        // angle chamfer is also sampled where the size is only tried ([`Kernel::trying_size`]).
         let sampled = match chamfer.and_then(ChamferDefinition::station_size) {
-            None => k.uncertified(),
-            Some(StationSize::Angle(_)) => k.trying_size,
-            Some(StationSize::Setbacks(_)) => false,
+            None | Some(StationSize::Setbacks(_)) => k.uncertified(),
+            Some(StationSize::Angle(_)) => k.uncertified() || k.trying_size,
         };
         if sampled {
             blend.mark_uncertified();
@@ -2384,14 +2382,14 @@ impl GnSectionFsg {
         net_law: bool,
         pieces: &mut usize,
     ) -> Result<CertifiedSpans> {
-        // "Certify geometry" off: each span is decided by its sampled error, not proved
-        // "Certify geometry" off does not skip the proof of a chamfer held at every station
-        // (T-7073): sampled, its section can stand off its feet's setbacks unseen
-        // An angle's is sampled where the size is only tried ([`Kernel::trying_size`]): near the
-        // largest that fits one setback grows without bound, and the proof takes seconds a strip.
+        // "Certify geometry" off: each span is decided by its sampled error, not proved.
+        // `sampled_span_error` solves the station system (including a chamfer's held setbacks or
+        // angle from the feet's normals) at interior points of each span and checks both the
+        // section and the feet's uv curves against it. An angle chamfer is also sampled where the
+        // size is only tried ([`Kernel::trying_size`]): near the largest that fits one setback
+        // grows without bound, and the proof takes seconds a strip.
         let uncertified = match law {
-            Some(GnLaw::EqualSetback(_)) => false,
-            Some(GnLaw::HeldAngle(_)) => k.trying_size,
+            Some(GnLaw::HeldAngle(_)) => k.uncertified() || k.trying_size,
             _ => k.uncertified(),
         };
         let sampled_sys = StationSystem {
