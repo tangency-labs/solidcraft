@@ -419,7 +419,11 @@ fn a_step_level_with_a_step_across_the_corner_moves() {
 fn moved(start: &Body, slope: f64, z: f64, wall: usize, d: f64) -> Result<f64, String> {
     let b = start.copy().unwrap();
     let order = b.to_record().unwrap().1;
-    let at = [[10.0, 0.0, z], [30.0, 10.0 * slope, z]][wall];
+    let at = if wall == 0 {
+        [10.0, 0.0, z]
+    } else {
+        [30.0, 10.0 * slope, z]
+    };
     let f = b.face_at(&order, at, 1e-3).unwrap().expect("a wall");
     offset_faces(&b, &order, &[f], d).map_err(|e| e.to_string())?;
     let report = b.check(CheckLevel::All).unwrap();
