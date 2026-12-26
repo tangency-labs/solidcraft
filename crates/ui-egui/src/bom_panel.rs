@@ -515,6 +515,26 @@ mod tests {
         h.frames(4);
     }
 
+    /// #39156: Escape closes Review and then Bill of Materials, one a press.
+    #[test]
+    fn escape_closes_review_and_then_the_report() {
+        let mut h = Harness::new();
+        open_report(&mut h);
+        h.app.run("view.review", json!({"visible": true})).unwrap();
+        h.frames(4);
+        // A pin being placed takes the first press and leaves both windows.
+        h.app.review.placing = true;
+        h.run(&json!([{"key":"Escape"}])).unwrap();
+        h.frames(2);
+        assert!(!h.app.review.placing && h.app.review.open && h.app.bom.is_some(), "only the placing ends");
+        h.run(&json!([{"key":"Escape"}])).unwrap();
+        h.frames(2);
+        assert!(!h.app.review.open && h.app.bom.is_some(), "Review closes first");
+        h.run(&json!([{"key":"Escape"}])).unwrap();
+        h.frames(2);
+        assert!(h.app.bom.is_none(), "then the report");
+    }
+
     /// #32620: a parent saved before links recorded suppressions must warn in the report itself.
     #[test]
     fn an_old_link_shows_the_update_links_note_above_the_table_until_refreshed() {
