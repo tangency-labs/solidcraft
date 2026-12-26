@@ -513,6 +513,16 @@ fn capture_one(s: &Session, scene: &Scene, pick: &MeasurementPick, cmd: &str) ->
         bad(cmd, format!("no {what} of `{}`{by}", pick.body))
     })?;
     let name = names.get(index).filter(|n| !n.is_empty()).ok_or_else(|| bad(cmd, format!("this {what} of `{}` has no lasting name", pick.body)))?;
+    // Of several with this name only the point tells which it is: one well inside it, then, not one
+    // picked where it meets the next.
+    let inside = if what == "face" {
+        let several = markups::faces_named(own, name).len() > 1;
+        several.then(|| shown.body.point_inside_face(index).ok()).flatten().filter(|p| p.is_finite())
+    } else {
+        let several = names.iter().filter(|n| markups::same_edge_faces(n, name)).count() > 1;
+        several.then(|| solidcraft_kernel::edge_middle(&shown.body, index).ok().flatten()).flatten()
+    };
+    let on = inside.unwrap_or(on);
     let back = solidcraft_kernel::affine::inverse(&placed.frame).map_err(|e| bad(cmd, e.to_string()))?;
     item.kind = what.into();
     item.name = name.clone();

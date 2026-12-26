@@ -298,7 +298,7 @@ fn find_marked<'a>(
 }
 
 /// The faces of `b` with the lasting name `name`, by B-rep face index.
-fn faces_named(b: &ModelBody, name: &str) -> Vec<usize> {
+pub(super) fn faces_named(b: &ModelBody, name: &str) -> Vec<usize> {
     solidcraft_doc::naming::face_names(b)
         .iter()
         .enumerate()
@@ -328,7 +328,7 @@ fn edge_stem(name: &str) -> &str {
 }
 
 /// Whether two edge names are the same pair of faces, in either text form.
-fn same_edge_faces(a: &str, b: &str) -> bool {
+pub(super) fn same_edge_faces(a: &str, b: &str) -> bool {
     let (a, b) = (edge_stem(a), edge_stem(b));
     if a == b {
         return true;

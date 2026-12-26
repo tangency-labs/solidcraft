@@ -43,9 +43,9 @@ pub struct MeasuredItem {
     /// The lasting name of the face or edge (`model.faces`, `model.edges`); empty for a body.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub name: String,
-    /// The point picked on it, in the body's own coordinates (mm), so it stays on the body when its
-    /// component moves, and where its `maker` put the body: before a Move in place or a move to
-    /// another component.
+    /// The point picked on it (one inside it, where others of its name are beside it), in the body's
+    /// own coordinates (mm), so it stays on the body when its component moves, and where its `maker`
+    /// put the body: before a Move in place or a move to another component.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub at: Option<[f64; 3]>,
     /// The configuration that was active when it was picked.
