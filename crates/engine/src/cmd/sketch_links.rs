@@ -805,6 +805,7 @@ fn update_references(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if sk != before {
             sketch_store::write(&mut doc, *id, sk)?;
+            turn_followers_of_held(&mut doc, *id, &before, &held);
             s.set_doc(doc);
             s.refresh();
         }
@@ -844,18 +845,28 @@ fn freeze_link(s: &mut Session, p: &Value) -> Result<Value> {
     reply(FreezeLinkResult { frozen: links, sketch: solve_info(&info), param_warnings: Vec::new() })
 }
 
+/// Of the frozen projections `held` of sketch `id`, `before` they were read again, those whose source
+/// was reversed meanwhile run the other way now: what is taken from them keeps its place.
+fn turn_followers_of_held(doc: &mut solidcraft_doc::Document, id: u64, before: &Sketch, held: &[String]) {
+    for curve in before.reversed_while_frozen(held) {
+        solidcraft_doc::project::turn_followers(doc, id, &curve);
+    }
+}
+
 fn resume_link(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.resume_link";
     let id = sketch_store::target(s, p, cmd)?;
     let mut doc = (*s.doc).clone();
     let mut sk = sketch_store::read(&doc, id)?.clone();
     let links = named_links(&sk, p, cmd)?;
+    let before = sk.clone();
     for l in &links {
         refuse_kept(&sk, l, cmd)?;
         sk.set_link_frozen(l, false)?;
     }
     let warnings = super::sketch_project::refresh(s, &doc, id, &mut sk);
     sketch_store::write(&mut doc, id, sk)?;
+    turn_followers_of_held(&mut doc, id, &before, &links);
     s.set_doc(doc);
     reply(ResumeLinkResult { resumed: links, warnings, param_warnings: Vec::new() })
 }
@@ -900,6 +911,8 @@ fn repair_link(s: &mut Session, p: &Value) -> Result<Value> {
         l.scan_fit = new.scan_fit;
         l.lost = false;
         l.frozen = false;
+        // Which way the old source runs says nothing about the new one.
+        l.source_runs = None;
         // Deleted members were edges of the old source.
         l.omit_edges.clear();
         l.curve_edges.clear();
@@ -908,6 +921,9 @@ fn repair_link(s: &mut Session, p: &Value) -> Result<Value> {
     sk.named_outside = doc.named_outside(id);
     let update = sk.relink(&link, &geom, &new.curve_edges)?;
     sketch_store::write(&mut doc, id, sk)?;
+    for curve in &update.turned {
+        solidcraft_doc::project::turn_followers(&mut doc, id, curve);
+    }
     s.set_doc(doc);
     let sk = sketch_store::read(&s.doc, id)?;
     let curves: Vec<String> = sk.link_curves(&link).iter().filter_map(|c| sk.curves.get(*c)).map(|c| c.id.clone()).collect();

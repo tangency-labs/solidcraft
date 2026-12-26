@@ -413,6 +413,9 @@ pub(super) enum PairedBy {
     /// The link follows one curve of another sketch, by that curve's id: its reading is that
     /// curve however many points it has now ([`ReadFrom::SameCurve`]).
     SketchCurve,
+    /// The same, of a copy that its source may have been reversed since
+    /// ([`ReadFrom::UnsureCurve`]).
+    UnsureCurve,
     /// The link's one curve of another sketch was picked in place of the old one (Repair Link,
     /// [`ReadFrom::PickedCurve`]).
     PickedCurve,
@@ -424,9 +427,18 @@ impl PairedBy {
         match self {
             PairedBy::Edge | PairedBy::Face => None,
             PairedBy::SketchCurve => Some(ReadFrom::SameCurve),
+            PairedBy::UnsureCurve => Some(ReadFrom::UnsureCurve),
             PairedBy::PickedCurve => Some(ReadFrom::PickedCurve),
         }
     }
+}
+
+/// What a rebuild says of the curves that kept their ids ([`super::LinkUpdate`]).
+#[derive(Default)]
+pub(super) struct Rebuilt {
+    /// Those that run the other way now.
+    pub turned: Vec<String>,
+    pub direction_guessed: bool,
 }
 
 /// The pairs of a link that is one curve before and after a rebuild: its only curve is that curve.
@@ -617,7 +629,7 @@ impl Sketch {
         named_edges: &[(usize, usize)],
         by: PairedBy,
         depths: Option<&Depths>,
-    ) -> Result<()> {
+    ) -> Result<Rebuilt> {
         let saved = self.clone();
         let rebuilt = self.rebuild_link_in_place(id, lay, points, curves, cur, named_edges, by, depths);
         if rebuilt.is_err() {
@@ -636,7 +648,7 @@ impl Sketch {
         named_edges: &[(usize, usize)],
         by: PairedBy,
         depths: Option<&Depths>,
-    ) -> Result<()> {
+    ) -> Result<Rebuilt> {
         let same_loop = |k: usize, j: usize| depths.is_none_or(|(old, new)| old.get(k) == new.get(j));
         let keep = self.links.clone();
         // Parameter refresh can rebuild text outside an open group without a direct sketch edit.
@@ -653,11 +665,13 @@ impl Sketch {
         let old_curve: BTreeMap<usize, usize> = curves.iter().enumerate().map(|(k, c)| (*c, k)).collect();
         let old_ids: BTreeSet<String> = points.iter().filter_map(|p| self.points.get(*p)).map(|p| p.id.clone()).collect();
         let old_pos: Vec<Vec2> = points.iter().map(|p| self.points.get(*p).map_or(Vec2::ZERO, |q| q.pos)).collect();
+        let mut direction_guessed = false;
         let mut identities = match by.read_from() {
             Some(from) => {
                 let old = curves.first().and_then(|ci| self.curve_link_geom(*ci));
-                let reversed = old.zip(spline_of(lay, 0)).and_then(|(old, new)| turned(&old, &new, from));
-                named_edges.iter().map(|(i, j)| (*i, (*j, reversed))).collect()
+                let way = old.zip(spline_of(lay, 0)).and_then(|(old, new)| turned(&old, &new, from));
+                direction_guessed = way.is_some_and(|way| way.guess);
+                named_edges.iter().map(|(i, j)| (*i, (*j, way.map(|way| way.other_way)))).collect()
             }
             None => named_curve_identities(cur.unwrap_or_default(), &old_pos, lay, named_edges, by),
         };
@@ -1009,6 +1023,6 @@ impl Sketch {
                 return Err(crate::SketchError::Invalid("rebuilt text cannot be captured by its group".into()));
             }
         }
-        Ok(())
+        Ok(Rebuilt { turned: reversed.into_iter().collect(), direction_guessed })
     }
 }

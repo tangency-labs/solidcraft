@@ -693,6 +693,7 @@ pub fn read(s: &str) -> Result<Document> {
         let mut d = typed(s)?;
         mark_piece_names(&mut d, header.version, header.applied.as_deref());
         keep_mesh_parts_apart(&mut d, header.version, header.applied.as_deref());
+        doubt_projection_directions(&mut d, header.version, header.applied.as_deref());
         if DESIGN.predates_change(header.version, header.applied.as_deref(), CAPS_NAMED_BY_END) {
             crate::old_cap_names::mark(&mut d);
         }
@@ -709,6 +710,7 @@ pub fn read(s: &str) -> Result<Document> {
     let mut d = decode(v, version, applied.as_deref(), raw_drawings)?;
     mark_piece_names(&mut d, version, applied.as_deref());
     keep_mesh_parts_apart(&mut d, version, applied.as_deref());
+    doubt_projection_directions(&mut d, version, applied.as_deref());
     if DESIGN.predates_change(version, applied.as_deref(), CAPS_NAMED_BY_END) {
         crate::old_cap_names::mark(&mut d);
     }
@@ -1045,6 +1047,25 @@ fn keep_mesh_parts_apart(d: &mut Document, version: u32, applied: Option<&[Strin
         if let crate::FeatureKind::MeshConvert { method: crate::MeshConvertMethod::Standard, parts_apart, .. } = &mut f.kind {
             *parts_apart = true;
         }
+    }
+}
+
+/// The change since which reversing a spline turns the projections that other sketches store of it.
+const PROJECTIONS_TURNED: &str = "projection-source-direction";
+
+/// Mark the projections of sketch splines in `d`, read from a file of format `version` that an older
+/// build saved: it may have reversed such a spline and left them ([`solidcraft_sketch::SourceRuns`]).
+fn doubt_projection_directions(d: &mut Document, version: u32, applied: Option<&[String]>) {
+    if !DESIGN.predates_change(version, applied, PROJECTIONS_TURNED) {
+        return;
+    }
+    for f in &mut d.features {
+        if let crate::FeatureKind::Sketch { sketch, .. } = &mut f.kind {
+            sketch.doubt_link_directions();
+        }
+    }
+    for plane in &mut d.annotations.planes {
+        plane.sketch.doubt_link_directions();
     }
 }
 

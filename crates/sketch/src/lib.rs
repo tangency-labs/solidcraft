@@ -176,6 +176,7 @@ pub use link::NameNow;
 pub use link::PickedSide;
 pub use link::SKETCH_AXIS_HALF;
 pub use link::SketchPlacement;
+pub use link::SourceRuns;
 pub use link::SurfaceDirection;
 pub use link::TextExprs;
 pub use link::sketch_axis_geom;

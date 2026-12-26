@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
-use solidcraft_sketch::{CurveKind, LinkSource, NamedOutside, Sketch};
+use solidcraft_sketch::{CurveKind, LinkSource, NamedOutside, Sketch, SourceRuns};
 
 use crate::{Document, Expr, Feature, FeatureKind};
 
@@ -86,14 +86,22 @@ fn shape(kind: &CurveKind) -> Option<Shape> {
 /// that evaluating the sketch makes another spline of it; also where that can't be told from the
 /// stored sketches.
 fn out_of_step(doc: &Document, sketch: &Sketch) -> bool {
-    sketch.links.iter().any(|l| {
-        let LinkSource::SketchCurve { sketch: from, curve } = &l.source else { return false };
-        let held: Vec<Shape> = sketch.link_curves(&l.id).into_iter().filter_map(|i| shape(&sketch.curves.get(i)?.kind)).collect();
-        !held.is_empty() && {
-            let now = source_shape(doc, *from, curve);
-            held.iter().any(|held| now != Some(*held))
-        }
-    })
+    sketch.links.iter().any(|l| link_out_of_step(doc, sketch, l))
+}
+
+/// Whether evaluating `sketch` has to tell by the shape which way the source of one of its
+/// projections runs: one that is out of step and marked so ([`SourceRuns::Unknown`]).
+pub(crate) fn direction_unknown(doc: &Document, sketch: &Sketch) -> bool {
+    sketch.links.iter().any(|l| !l.frozen && l.source_runs == Some(SourceRuns::Unknown) && link_out_of_step(doc, sketch, l))
+}
+
+fn link_out_of_step(doc: &Document, sketch: &Sketch, l: &solidcraft_sketch::Link) -> bool {
+    let LinkSource::SketchCurve { sketch: from, curve } = &l.source else { return false };
+    let held: Vec<Shape> = sketch.link_curves(&l.id).into_iter().filter_map(|i| shape(&sketch.curves.get(i)?.kind)).collect();
+    !held.is_empty() && {
+        let now = source_shape(doc, *from, curve);
+        held.iter().any(|held| now != Some(*held))
+    }
 }
 
 /// The spline that curve `curve` of sketch `from` is, or is projected from through other sketches.
@@ -397,6 +405,41 @@ mod tests {
         let extrude = json!({"type": "extrude", "sketch": 2, "profiles": {"type": "all"}, "extent": {"distance": "s2"}});
         doc.add_feature(serde_json::from_value(extrude).unwrap(), Some("s2")).unwrap();
         doc
+    }
+
+    /// 300 projections in one sketch, each of a spline of a sketch of its own that has a point more now,
+    /// and an extrude of each source: the design is read once for all of them, at each evaluation.
+    /// The time is printed, and must stay below 2 s of processor time in a debug build.
+    #[test]
+    fn a_design_with_hundreds_of_refined_projections_is_read_once() {
+        const COUNT: u64 = 300;
+        let one = projected(1);
+        let mut doc = Document::new("many");
+        for _ in 0..COUNT {
+            doc.add_feature(one.features[0].kind.clone(), None).unwrap();
+        }
+        let mut reader = Sketch::new();
+        let held = one.sketch(2).unwrap().curve_link_geom(0).unwrap();
+        for from in 1..=COUNT {
+            let source = LinkSource::SketchCurve { sketch: from, curve: "s1".into() };
+            reader.add_link(solidcraft_sketch::LinkKind::Project, source, std::slice::from_ref(&held)).unwrap();
+        }
+        let reader = doc.add_feature(FeatureKind::Sketch { plane: crate::PlaneRef::Origin { name: "XY".into() }, sketch: reader }, None).unwrap();
+        let mut made = 0;
+        for sketch in (1..=COUNT).chain([reader]) {
+            let extrude = json!({"type": "extrude", "sketch": sketch, "profiles": {"type": "all"}, "extent": {"distance": "5"}});
+            made = doc.add_feature(serde_json::from_value(extrude).unwrap(), None).unwrap();
+        }
+        // The projections are s1 to s300, so the next curve of the sketch would be s301.
+        let look = json!({"body": "Body1", "point": [20, 0, 1], "look": {"name": "Red", "color": [255, 0, 0]}, "name": format!("F{made}:side:s301")});
+        doc.appearances.faces.push(serde_json::from_value(look).unwrap());
+        assert!(out_of_step(&doc, doc.sketch(reader).unwrap()));
+        let started = solidcraft_testkit::CpuClock::start();
+        let named = doc.named_in_projections();
+        let took = started.elapsed();
+        eprintln!("TIMING named_in_projections, {COUNT} projections, {} features: {:.1} ms", doc.features.len(), took.as_secs_f64() * 1e3);
+        assert_eq!(named, BTreeMap::from([(reader, set(&["s301"]))]));
+        assert!(took.as_secs_f64() < 2.0, "{took:?}");
     }
 
     /// Whatever part of the design names the side `F3:side:s2` or the curve itself, it is found,
