@@ -368,72 +368,99 @@ fn a_ring_a_tolerance_wide_keeps_its_volume() {
 
 /// The issue's leaning cone (tangency-labs/solidcraft#41119) from 2.5 to 10 m in radius: radius
 /// `5 s`, height `12 s`, its axis along (0, -0.6, 0.8) and its apex at the origin, cut flat `2 s`
-/// below the apex. Many of these sizes were refused by the body check: past about 1 m one unit in
-/// the last place of a length is no longer small against the check's fixed 1e-12, so the cone's
-/// apex, its radius there and the seam's interval failed it by their rounding alone.
+/// below the apex. Many of these sizes were refused by the body check: one unit in the last place
+/// of a length of a few metres is no longer small against a fixed 1e-12, so the cone's apex, its
+/// radius there, the seam's interval and the speed round the apex failed on their rounding alone.
+/// The cone is made upright below the origin and leant about its apex, and as `solid.cone` makes
+/// it: its half section revolved, then leant and moved, the apex coming to the origin only by the
+/// two cancelling.
 ///
 /// The tip is `pi d^3 sin^2(a) cos(a) / (3 K^(3/2))`, `K = cos^2(lean) - sin^2(a)`, with
 /// `sin(a) = 5/13`, `cos(a) = 12/13`, `cos(lean) = 4/5` and `d = 2 s`; the rest is the cone,
-/// `pi r^2 h / 3`, less the tip. The tip has the side and the flat (2 faces; the flat's ellipse
-/// and the seam; the apex and the seam's foot), the rest the base with its circle too.
+/// `pi r^2 h / 3`, less the tip. The tip has the side and the flat (2 faces), the rest the base
+/// too. The ellipse is one edge where it starts on the seam and two where it does not, with a
+/// vertex more; the seam and the base's circle are one edge each.
 #[test]
 #[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn a_large_leaning_cone_is_cut_flat_at_every_size() {
     all_fixes();
     let k: f64 = 0.64 - 25.0 / 169.0;
+    let lean = |base: [f64; 3]| {
+        [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.8, 0.6, 0.0],
+            [0.0, -0.6, 0.8, 0.0],
+            [base[0], base[1], base[2], 1.0],
+        ]
+    };
     let mut refused = Vec::new();
     for radius in [
-        2500.0, 3100.0, 3700.0, 4000.0, 4300.0, 5000.0, 5900.0, 6000.0, 6700.0, 7700.0, 8300.0,
-        8900.0, 9700.0, 10000.0,
+        2500.0, 3500.0, 4000.0, 5000.0, 5750.0, 6000.0, 7250.0, 8500.0, 9750.0, 10000.0,
     ] {
         let s: f64 = radius / 5.0;
         let (height, d) = (12.0 * s, 2.0 * s);
         let tip = PI * d.powi(3) * (100.0 / 2197.0) / (k * k.sqrt());
         let rest = PI / 3.0 * radius * radius * height - tip;
-        for (op, exact, counts) in [
-            (BooleanOp::Intersect, tip, [2, 2, 2]),
-            (BooleanOp::Subtract, rest, [3, 3, 2]),
-        ] {
-            let cone = make_cone([0.0, 0.0, -height], radius, 0.0, height).unwrap();
-            cone.transform(&[
-                [1.0, 0.0, 0.0, 0.0],
-                [0.0, 0.8, 0.6, 0.0],
-                [0.0, -0.6, 0.8, 0.0],
-                [0.0, 0.0, 0.0, 1.0],
-            ])
-            .unwrap();
-            let side = 8.0 * radius;
-            let above = make_box([-side, -side, -d], [2.0 * side, 2.0 * side, side]).unwrap();
-            let cut = boolean(cone, above, op).unwrap().unwrap();
-            let report = cut.check(CheckLevel::All).unwrap();
-            if !report.is_valid() {
-                refused.push(format!("radius {radius} {op:?}: {}", report.text));
-                continue;
+        for revolved in [false, true] {
+            for (op, exact, faces) in [
+                (BooleanOp::Intersect, tip, 2),
+                (BooleanOp::Subtract, rest, 3),
+            ] {
+                let case = format!("radius {radius}, revolved {revolved}, {op:?}");
+                let cone = if revolved {
+                    let section = [[0.0; 3], [radius, 0.0, 0.0], [0.0, 0.0, height]];
+                    let sides: Vec<Curve> = (0..3)
+                        .map(|i| Curve::Line {
+                            start: section[i],
+                            end: section[(i + 1) % 3],
+                        })
+                        .collect();
+                    let cone = revolve(&sides, [0.0; 3], [0.0, 0.0, 1.0], TAU, true).unwrap();
+                    cone.transform(&lean([0.0, 0.6 * height, -0.8 * height]))
+                        .unwrap();
+                    cone
+                } else {
+                    let cone = make_cone([0.0, 0.0, -height], radius, 0.0, height).unwrap();
+                    cone.transform(&lean([0.0; 3])).unwrap();
+                    cone
+                };
+                let made = cone.check(CheckLevel::All).unwrap();
+                if !made.is_valid() {
+                    refused.push(format!("{case}: the cone itself: {}", made.text));
+                    continue;
+                }
+                let side = 8.0 * radius;
+                let above = make_box([-side, -side, -d], [2.0 * side, 2.0 * side, side]).unwrap();
+                let cut = boolean(cone, above, op).unwrap().unwrap();
+                let report = cut.check(CheckLevel::All).unwrap();
+                if !report.is_valid() {
+                    refused.push(format!("{case}: {}", report.text));
+                    continue;
+                }
+                let v = volume(&cut);
+                assert!(
+                    (v - exact).abs() <= 1e-9 * exact,
+                    "{case}: volume {v} where it is {exact}"
+                );
+                let on_seam = [faces, faces, 2];
+                let beside = [faces, faces + 1, 3];
+                let counts = cut.counts().unwrap();
+                assert!(counts == on_seam || counts == beside, "{case}: {counts:?}");
+                let (record, _) = cut.to_record().unwrap();
+                assert_eq!(record.shells.len(), 1, "{case}");
+                let cones = (record.faces.iter())
+                    .filter(|f| matches!(f.surface, Surface::Cone { .. }))
+                    .count();
+                let planes = (record.faces.iter())
+                    .filter(|f| {
+                        matches!(
+                            f.surface,
+                            Surface::Plane { .. } | Surface::PlaneThrough { .. }
+                        )
+                    })
+                    .count();
+                assert_eq!((cones, planes), (1, faces - 1), "{case}");
             }
-            let v = volume(&cut);
-            assert!(
-                (v - exact).abs() <= 1e-9 * exact,
-                "radius {radius} {op:?}: volume {v} where it is {exact}"
-            );
-            assert_eq!(cut.counts().unwrap(), counts, "radius {radius} {op:?}");
-            let (record, _) = cut.to_record().unwrap();
-            assert_eq!(record.shells.len(), 1, "radius {radius} {op:?}");
-            let cones = (record.faces.iter())
-                .filter(|f| matches!(f.surface, Surface::Cone { .. }))
-                .count();
-            let planes = (record.faces.iter())
-                .filter(|f| {
-                    matches!(
-                        f.surface,
-                        Surface::Plane { .. } | Surface::PlaneThrough { .. }
-                    )
-                })
-                .count();
-            assert_eq!(
-                (cones, planes),
-                (1, counts[0] - 1),
-                "radius {radius} {op:?}"
-            );
         }
     }
     assert!(refused.is_empty(), "{}: {refused:#?}", refused.len());
