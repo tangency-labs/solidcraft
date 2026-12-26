@@ -52,6 +52,8 @@ pub struct DocSlot {
     reveals: crate::browser::PendingReveals,
     /// What is picked in its browser, kept while another design is shown (#6990).
     picks: crate::browser::BrowserPicks,
+    /// The offer to stand up a file just brought into it, kept while another design is shown (#6990).
+    pub(crate) stand_up: crate::stand_up::Parked,
     pub(crate) agent_chat: crate::agent_chat::AgentChat,
     /// Its linked design files as the design last read them (`Documents::link_stamps`).
     link_stamps: Vec<(u64, crate::linked_source::Stamp)>,
@@ -265,6 +267,7 @@ impl DocSlot {
             view: DocView::default(),
             reveals: Default::default(),
             picks: Default::default(),
+            stand_up: Default::default(),
             agent_chat: Default::default(),
             link_stamps: Vec::new(),
             link_scope: None,
@@ -499,6 +502,11 @@ fn answer_row(app: &mut SolveApp, i: usize, save: bool) {
 
 /// Remove an answered tab and adjust every remaining target after the tab strip shifts.
 fn close_group_row(app: &mut SolveApp, i: usize) {
+    // Before the rows shift: the tab stays if its promised copy cannot be written.
+    let uid = open_sessions(app).get(i).map(|s| s.uid);
+    if uid.is_some_and(|uid| !crate::recovery_ui::settle_kept_copy(app, uid)) {
+        return;
+    }
     let Some(mut group) = app.docs.group.take() else { return };
     let mut batch = app.docs.batch.clone();
     let mut quitting = app.docs.quitting.clone();
@@ -714,6 +722,7 @@ fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> Doc
     let shared_chat = app.preferences.agent_shared_session;
     let reveals = crate::browser::take_reveals(app);
     let picks = crate::browser::take_picks(app);
+    let stand_up = crate::stand_up::take_offer(app, presenting);
     let mut shared_follow_held = Vec::new();
     let follow_targeted = !presenting
         && !shared_chat
@@ -731,6 +740,7 @@ fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> Doc
         crate::timeline::stop_playback(app);
         crate::sketch_text_move::cancel_drag(app);
         crate::dim_view::cancel();
+        crate::viewport::leave_drags(app);
         app.cancel_view_animation();
         app.viewport.orbit_free = None;
         app.preview.reset();
@@ -845,6 +855,7 @@ fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> Doc
         view: take_view(app),
         reveals,
         picks,
+        stand_up,
         agent_chat: outgoing_chat,
         link_stamps: std::mem::replace(&mut app.docs.link_stamps, slot.link_stamps),
         link_scope: std::mem::replace(&mut app.docs.link_scope, slot.link_scope),
@@ -866,6 +877,7 @@ fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> Doc
     // The picks are this design's own: what was picked in the other one is named by numbers every
     // design reuses, so Copy and Delete must never act on it here (#6990).
     crate::browser::restore_picks(app, slot.picks);
+    crate::stand_up::restore_offer(app, slot.stand_up);
     // Only the displayed design owns the process-wide crash replay journal.
     app.session.crash_journal = out.session.crash_journal;
     out.session.crash_journal = false;
@@ -2858,7 +2870,7 @@ pub fn active_is_blank(app: &SolveApp) -> bool {
 /// Whether [`adopt`] may replace the active blank design in place rather than opening a new tab.
 /// An active, busy, queued, or starting Assistant turn/prompt on that tab keeps its own tab.
 pub(crate) fn can_replace_blank_on_adopt(app: &SolveApp) -> bool {
-    if !active_is_blank(app) {
+    if !active_is_blank(app) || crate::plugin_menu::form_waits_with_file(app) {
         return false;
     }
     if app.agent_chat.following_document {
@@ -2933,6 +2945,7 @@ fn take_in_active(app: &mut SolveApp, mut session: Session, fresh: bool) -> bool
     app.bom = None;
     crate::design_properties::close_object(app);
     crate::sketch_attachment_ui::clear(app);
+    crate::stand_up::clear_offer(app);
     app.session.replace_design(session);
     release_panels(app);
     forget_sketch_views(app);
@@ -3588,11 +3601,16 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, discard: bool, nex
                 && app.agent_chat.target_tab().is_none()
                 && (app.agent_chat.state() == crate::agent_chat::State::Busy || app.agent_chat.has_active_turn())));
     let closing_uid = if i == app.docs.active { Some(app.session.uid) } else { app.docs.slots[i].as_ref().map(|slot| slot.session.uid) };
+    // Last, before anything is let go: a design no dialog could save keeps its latest state.
+    if closing_uid.is_some_and(|uid| !crate::recovery_ui::settle_kept_copy(app, uid)) {
+        return;
+    }
     remember_views(app, i);
     if let Some(uid) = closing_uid {
         crate::render_workspace::prepare::document_closing(app, uid);
         crate::plugin_menu::document_closing(&mut app.plugin_menu, uid);
         app.viewport.ink_selected_paths.retain(|(session, _, _), _| *session != uid);
+        app.menu.confirm.take_if(|p| p.session == uid);
     }
     if n <= 1 {
         crate::browser::discard_reveals(app);
@@ -3620,6 +3638,7 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, discard: bool, nex
         crate::dialogs::cancel(app);
         app.tool = None;
         app.bom = None;
+        crate::stand_up::clear_offer(app);
         let mut old = app.session.replace_design_keeping_old(Session::default());
         old.release_for_close();
         *app.forms_prototype = Default::default();
@@ -3910,6 +3929,8 @@ pub fn request_quit(app: &mut SolveApp) {
     if app.file_picker_busy() || app.docs.closing_busy.is_some() {
         return;
     }
+    // Someone is here to answer: the background programs at work are asked about.
+    app.updater.at_quit.unattended = false;
     if app.docs.quitting.is_none() {
         // Quit replaces a pending tab-close group with this window's complete set. The
         // legacy preference keeps an existing individual question before moving on.
@@ -3941,7 +3962,17 @@ fn quit_step(app: &mut SolveApp) {
             app.docs.closing = Some(i);
         }
         None => {
-            // Don't Save means discard: no recovery copy is kept for the next launch either.
+            // Don't Save means discard: no recovery copy is kept for the next launch either,
+            // except the one promised when no dialog could save, which first takes the design
+            // as it is now. If that cannot be written, nothing is discarded and the app stays.
+            for &i in &skip {
+                switch(app, i);
+                let uid = app.session.uid;
+                if !crate::recovery_ui::settle_kept_copy(app, uid) {
+                    app.docs.quitting = None;
+                    return;
+                }
+            }
             for i in skip {
                 switch(app, i);
                 app.session.discard_unsaved();
@@ -9788,6 +9819,37 @@ mod tests {
         a.run("solid.sphere", json!({"diameter":4})).unwrap();
     }
 
+    /// A delete waiting for its confirmation names features by ids every design reuses. A design
+    /// opened or shown by another program while the card is up must lose nothing to its OK.
+    #[test]
+    fn a_delete_confirmation_stays_with_the_design_it_asked_about() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.session.run_script(&solidcraft_engine::sample::script()).unwrap();
+        new_design(&mut h.app);
+        h.app.session.run_script(&solidcraft_engine::sample::script()).unwrap();
+        let second = h.app.session.doc.features.len();
+        switch(&mut h.app, 0);
+        let first = h.app.session.doc.features.len();
+        let sketch = h.app.session.doc.features.iter().find(|f| f.name == "Base").unwrap().id;
+        h.app.run("select.set", json!({"items": [solidcraft_engine::Sel::Feature { id: sketch }]})).unwrap();
+        crate::delete::delete_selection(&mut h.app);
+        h.frames(2);
+        assert!(h.app.menu.confirm.is_some(), "asks first");
+
+        assert_eq!(h.call("engine.execute", json!({"command": "view.next_tab"}))["ok"], true);
+        h.frames(2);
+        assert_eq!(h.app.docs.active, 1);
+        assert_eq!(h.call("ui.confirm", json!({}))["result"]["pending"], Value::Null);
+        assert_eq!(h.call("ui.confirm", json!({"accept": true}))["ok"], false, "nothing waits in the other design");
+        assert_eq!(h.app.session.doc.features.len(), second, "OK deleted from the other design");
+
+        switch(&mut h.app, 0);
+        h.frames(2);
+        assert_eq!(h.call("ui.confirm", json!({"accept": true}))["ok"], true, "the card waits for its own design");
+        assert!(h.app.session.doc.features.len() < first);
+    }
+
     /// #6990, case 2: what is picked in the browser (parts, canvases, joints, motion links,
     /// timeline folders, and the timeline's Shift-click start) is named by numbers every design
     /// reuses. Each design keeps its own: the design switched to never sees the other one's, so
@@ -9833,6 +9895,50 @@ mod tests {
         assert!(a.menu.confirm.is_none(), "Delete in tab 2 asks about: {:?}", a.menu.confirm.as_ref().map(|c| (&c.params, &c.report)));
         switch(&mut a, 0);
         assert_eq!(picks(&a), picked, "switching back brings this design's picks back");
+    }
+
+    /// The offer to stand a just-opened file up belongs to that file's design (#6990): answered in
+    /// another tab it turned that design's occurrence with the same number.
+    #[test]
+    fn a_tab_switch_keeps_the_stand_up_offer_with_its_design() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-stand-up-tabs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tall_in_y.step").to_string_lossy().to_string();
+        let mut src = app();
+        src.run("solid.box", json!({"length": 10, "width": 40, "height": 5})).unwrap();
+        src.run("file.export", json!({"path": path})).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.replace("'SolidCraft','SolidCraft'", "'SolidCraft','Example CAD'")).unwrap();
+        let tall = |a: &SolveApp| {
+            let b = solidcraft_engine::view::bounds(&a.session).unwrap();
+            b.max.z - b.min.z
+        };
+        let mut a = app();
+        a.preferences.stand_up_unknown = crate::prefs::StandUpUnknown::Ask;
+        a.run("component.create", json!({"name": "Post"})).unwrap();
+        a.run("solid.box", json!({"length": 10, "width": 10, "height": 80})).unwrap();
+        a.open_path(&path);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(a.docs.count(), 2, "the file opened in its own tab");
+        let file = a.docs.current_tab();
+        let post = a.docs.slots[0].as_ref().unwrap().tab;
+        let offered = a.stand_up.clone();
+        assert!(offered.is_some(), "with its offer");
+        a.stand_up_note_since = Some(3.0);
+        // Shown only to draw its view window, the other design has no offer, and this one's keeps
+        // its place and its time.
+        assert!(select_tab(&mut a, post));
+        assert_eq!(a.stand_up, None, "the other design drawn has this one's offer");
+        assert!(select_tab(&mut a, file));
+        assert_eq!((&a.stand_up, a.stand_up_note_since), (&offered, Some(3.0)));
+        switch(&mut a, 0);
+        assert_eq!(a.stand_up, None, "the offer carried over to the other design");
+        assert!(crate::stand_up::stand_up(&mut a).is_err(), "nothing waits for an answer here");
+        assert!((tall(&a) - 80.0).abs() < 1e-6, "the post was turned: {} mm tall", tall(&a));
+        switch(&mut a, 1);
+        assert_eq!(a.stand_up, offered, "switching back brings the file's offer back");
+        crate::stand_up::stand_up(&mut a).unwrap();
+        assert!((tall(&a) - 40.0).abs() < 1e-6, "the file is stood up: {} mm tall", tall(&a));
     }
 
     /// K10 (#3890): without "Keep dialogs and tools open when switching designs", a tab switch

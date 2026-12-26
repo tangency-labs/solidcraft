@@ -1,5 +1,6 @@
 //! Export the camera at the instant Export is pressed, with a remembered hidden-edge choice
-//! and a remembered zero point (the camera target or the model's origin).
+//! and a remembered zero point (the camera target or the model's origin). Tangent edges are
+//! exported unless the dialog is told to leave them out, each time it opens.
 use crate::dialogs::tool_body::ToolBody;
 use crate::tool_form::{Accessory, Field, Numeric};
 use crate::{SolveApp, dialogs::Kind, selection::SelInput};
@@ -10,14 +11,16 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         let tolerance = app.preferences.view_dxf_tolerance;
         let tolerance = if tolerance.is_finite() && (0.0001..=1.0).contains(&tolerance) { tolerance } else { 0.01 };
         let zero_origin = app.preferences.view_dxf_zero == "origin";
-        (Kind::ViewDxf { dashed: app.preferences.view_dxf_dashed, tolerance, zero_origin }, Vec::new())
+        (Kind::ViewDxf { dashed: app.preferences.view_dxf_dashed, tolerance, zero_origin, omit_tangent: false }, Vec::new())
     })
 }
 
-pub fn rows(app: &SolveApp, host: &mut impl ToolBody, dashed: &mut bool, tolerance: &mut f64, zero_origin: &mut bool) {
+pub fn rows(app: &SolveApp, host: &mut impl ToolBody, dashed: &mut bool, tolerance: &mut f64, zero_origin: &mut bool, omit_tangent: &mut bool) {
     let (mut edges, mut zero) = (usize::from(*dashed), usize::from(*zero_origin));
+    let mut tangent = usize::from(*omit_tangent);
     let managed = |id, locked, fields| Field::accessory(id, Accessory::Managed { locked, children: fields });
     let edge_choices = [("Do not export hidden edges", "dialog:dxf:omit"), ("Export hidden edges as dashed lines", "dialog:dxf:dashed")];
+    let tangent_choices = [("dxf.tangent_keep", "dialog:dxf:tangent_keep"), ("dxf.tangent_omit", "dialog:dxf:tangent_omit")];
     let zero_choices = [("dxf.zero_target", "dialog:dxf:zero_target"), ("dxf.zero_origin", "dialog:dxf:zero_origin")];
     host.show([
         managed(
@@ -25,6 +28,7 @@ pub fn rows(app: &SolveApp, host: &mut impl ToolBody, dashed: &mut bool, toleran
             app.policy.locks("view_dxf_dashed"),
             vec![Field::accessory("hidden", Accessory::PickList { label: "Hidden edges", selected: &mut edges, choices: &edge_choices })],
         ),
+        Field::accessory("tangent", Accessory::PickList { label: "ui.drawing_panel.tangent", selected: &mut tangent, choices: &tangent_choices }),
         managed(
             "zero_policy",
             app.policy.locks("view_dxf_zero"),
@@ -45,6 +49,7 @@ pub fn rows(app: &SolveApp, host: &mut impl ToolBody, dashed: &mut bool, toleran
     ]);
     *dashed = edges == 1;
     *zero_origin = zero == 1;
+    *omit_tangent = tangent == 1;
     let projection = app.tr_label(if export_camera(app).fov > 0.0 { "Current perspective view" } else { "Current orthographic view (1:1 mm)" });
     let mut fields = vec![Field::hint("projection", projection), Field::hint("tolerance_help", app.tr_label("dxf.tolerance_help"))];
     if !crate::viewport::section_planes(app).is_empty() {
@@ -59,7 +64,7 @@ fn export_camera(app: &SolveApp) -> solidcraft_viewport::Camera {
     crate::control::drawn(app)
 }
 
-pub fn run(app: &mut SolveApp, dashed: bool, tolerance: f64, zero_origin: bool) -> Result<(), String> {
+pub fn run(app: &mut SolveApp, dashed: bool, tolerance: f64, zero_origin: bool, omit_tangent: bool) -> Result<(), String> {
     let tolerance_locked = app.policy.locks("view_dxf_tolerance");
     let tolerance = if tolerance_locked { app.preferences.view_dxf_tolerance } else { tolerance };
     if !solidcraft_engine::cmd::view_dxf_exportable(&app.session) {
@@ -86,7 +91,7 @@ pub fn run(app: &mut SolveApp, dashed: bool, tolerance: f64, zero_origin: bool) 
         .collect();
     app.pick_save(&format!("{}-view.dxf", app.session.doc.name), &["dxf"], move |app, path| {
         if let Some(path) = path {
-            let params = json!({"camera":camera,"hidden":if dashed {"dashed"} else {"omit"},"tolerance":tolerance,"zero":if zero_origin {"origin"} else {"target"},"curves":"arcs","section":section,"path":path});
+            let params = json!({"camera":camera,"hidden":if dashed {"dashed"} else {"omit"},"tolerance":tolerance,"zero":if zero_origin {"origin"} else {"target"},"curves":"arcs","tangent_edges":!omit_tangent,"section":section,"path":path});
             let mut request = crate::file_load::Request::new(&path, crate::file_load::Kind::ExportDxf);
             request.options = params.as_object().cloned().unwrap_or_default();
             let _ = crate::file_load::begin_request(app, request);
@@ -265,6 +270,35 @@ mod tests {
         export_to(&mut h, "circles.dxf");
         let circles = std::fs::read_to_string(h.dir.join("circles.dxf")).unwrap();
         assert!(circles.lines().any(|l| l.trim() == "CIRCLE"), "the hole is one circle");
+    }
+
+    /// #37109: the dialog can leave out the edges where a flat face runs into a rounded one. It
+    /// starts with them exported each time.
+    #[test]
+    fn view_dxf_leaves_out_tangent_edges_when_told_to() {
+        let mut h = crate::scenario::Harness::new();
+        // Also with the last dialog's values remembered, each export starts with every edge.
+        h.app.preferences.remember_dialog_values = true;
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":10})).unwrap();
+        h.app.run("solid.fillet", json!({"edges":[[0,0,5]],"radius":5})).unwrap();
+        h.app.cam.fov = 0.0;
+        h.app.cam.set_view(StandardView::Front);
+        h.frames(3);
+        let mut lines = |choice: Option<&str>, name: &str| {
+            h.app.start("file.export_view_dxf");
+            h.frames(3);
+            assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(Kind::ViewDxf { omit_tangent: false, .. })));
+            if let Some(choice) = choice {
+                h.step(&json!({"click":{"handle":choice}})).unwrap();
+            }
+            export_to(&mut h, name);
+            let text = std::fs::read_to_string(h.dir.join(name)).unwrap();
+            text.lines().filter(|l| l.trim() == "LINE").count()
+        };
+        // The outline, and the line where the front face runs into the rounded corner.
+        assert_eq!(lines(None, "all.dxf"), 5);
+        assert_eq!(lines(Some("dialog:dxf:tangent_omit"), "outline.dxf"), 4);
+        assert_eq!(lines(None, "again.dxf"), 5);
     }
 
     /// Export the open dialog's drawing into the scenario's folder under this name.

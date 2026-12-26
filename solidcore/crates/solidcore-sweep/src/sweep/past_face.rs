@@ -424,23 +424,7 @@ fn parts_between_folds(
 ) -> Result<Vec<(Curve, [bool; 2])>> {
     let mut parts = Vec::new();
     for piece in on {
-        let ivl = piece.natural_interval();
-        let mut cuts = vec![(ivl.min(), false)];
-        for t in folds(k, &piece, seen)? {
-            match cuts.last_mut() {
-                Some((last, fold)) if closer(k, &piece, *last, t, near)? => *fold = true,
-                _ => cuts.push((t, true)),
-            }
-        }
-        // the last fold next to the piece's own end is that end
-        let mut at_end = false;
-        if let [_, .., (last, _)] = cuts.as_slice() {
-            at_end = closer(k, &piece, *last, ivl.max(), near)?;
-        }
-        if at_end {
-            cuts.pop();
-        }
-        cuts.push((ivl.max(), at_end));
+        let cuts = cuts_at_folds(k, &piece, seen, near)?;
         let mut made = Vec::new();
         for w in cuts.windows(2) {
             let &[(lo, from_fold), (hi, to_fold)] = w else {
@@ -465,6 +449,58 @@ fn parts_between_folds(
         parts.append(&mut made);
     }
     Ok(parts)
+}
+
+/// The ends of `piece` and its folds between them ([`folds`]), in order, each with whether it is a
+/// fold; those within `near` of each other or of an end are one ([`parts_between_folds`]).
+fn cuts_at_folds(k: &Kernel, piece: &Curve, seen: Seen<'_>, near: f64) -> Result<Vec<(f64, bool)>> {
+    let ivl = piece.natural_interval();
+    let mut cuts = vec![(ivl.min(), false)];
+    for t in folds(k, piece, seen)? {
+        match cuts.last_mut() {
+            Some((last, fold)) if closer(k, piece, *last, t, near)? => *fold = true,
+            _ => cuts.push((t, true)),
+        }
+    }
+    // the last fold next to the piece's own end is that end
+    let mut at_end = false;
+    if let [_, .., (last, _)] = cuts.as_slice() {
+        at_end = closer(k, piece, *last, ivl.max(), near)?;
+    }
+    if at_end {
+        cuts.pop();
+    }
+    cuts.push((ivl.max(), at_end));
+    Ok(cuts)
+}
+
+/// The parameters strictly inside the interval of `projected`, a projection of `source` along
+/// `direction` made within `tolerance`, where it turns back at the outline of the surface it lies
+/// on seen that way ([`folds`]), in order: between two of them it lies on one side of the surface,
+/// the near or the far. Two a hair apart are one, and one a hair from an end is that end.
+///
+/// # Errors
+///
+/// `InvalidInput` ([`OP`]) for a direction not finite or not longer than `1e-12`; a curve that
+/// does not evaluate; a cancellation.
+pub fn turns(
+    k: &Kernel,
+    source: &Curve,
+    projected: &Curve,
+    direction: Vec3,
+    tolerance: f64,
+) -> Result<Vec<f64>> {
+    let dir = unit(direction).ok_or_else(|| {
+        SolidError::invalid_input(
+            OP,
+            "a projection direction not finite or not longer than 1e-12",
+        )
+    })?;
+    let cuts = cuts_at_folds(k, projected, Seen::of(source, dir), 10.0 * tolerance)?;
+    Ok(match cuts.as_slice() {
+        [_, inside @ .., _] => inside.iter().map(|&(t, _)| t).collect(),
+        _ => Vec::new(),
+    })
 }
 
 /// Whether `c` between `a` and `b` stays within `near` of where it is at `a`.

@@ -553,6 +553,7 @@ fn surface_loft_contract_and_reply() {
             "continuity",
             "crown",
             "faced",
+            "keep_between",
             "leave",
             "name",
             "participants",
@@ -571,6 +572,7 @@ fn surface_loft_contract_and_reply() {
         loft(json!({"continuity": ["g0", "G1"], "crown": [0.5, -0.9]})),
         loft(json!({"crown": null, "body_name": "Skin", "name": "Loft"})),
         loft(json!({"rails": [{"sketch": "A", "curves": "a"}], "rail_fit": "stretch"})),
+        loft(json!({"keep_between": [0, 1]})),
         loft_of(json!({"sketch": 1, "profiles": [0]})),
         loft_of(json!({"body": "Box", "edges": [[0, 0, 10], {"x": 1, "y": 0, "z": 10}]})),
     ] {
@@ -932,6 +934,57 @@ fn surface_patch_names_a_missed_edge_point_as_parameters_write_it() {
     let error = cube(ParamCheck::Off).execute("surface.patch", &p).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(error.contains("no edge at [100.5, -100, 0]"), "{error}");
     assert!(!error.contains("Vec3"), "{error}");
+}
+
+/// `surface-extend-curved-split-far-rim-0.69.0.sc` was saved by the SolidCraft 0.69.0 release
+/// CLI: a curved half-cylinder (`R = 10, z = 0..10`) sewn along its top rim `z = 10` to two
+/// quarter-cylinders (splitting its far rim into two edges), then extended `5 mm` along its free
+/// bottom rim (`z = 0`), saved at `785.3981633974483 mm²` with 3 faces and 10 edges (#34349).
+/// Opened now, the recheck keeps the exact same area, face count, and 10 split edges without
+/// reporting that the body came out differently.
+#[test]
+fn a_curved_surface_extend_with_split_far_rim_saved_by_0_69_0_open_and_rechecks_as_saved() {
+    let saved_area = 785.3981633974483;
+    let measure = |s: &mut Session| {
+        let m = s.execute("inspect.measure", &json!({"bodies": ["Shell"]})).unwrap();
+        let b = &m["bodies"][0];
+        (b["area_mm2"].as_f64().unwrap(), b["kernel"]["faces"].as_u64().unwrap(), b["kernel"]["edges"].as_u64().unwrap())
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-extend-curved-split-far-rim-0.69.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    opened.execute("doc.open", &json!({"path": path})).unwrap();
+    let (a0, f0, e0) = measure(&mut opened);
+    assert!((a0 - saved_area).abs() < 1e-6 && f0 == 3 && e0 == 10, "shown as saved: area={a0} faces={f0} edges={e0}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.is_empty(), "unchanged split-far-rim extend should not warn: {said:?}");
+    let (a1, f1, e1) = measure(&mut opened);
+    assert!((a1 - saved_area).abs() < 1e-6 && f1 == 3 && e1 == 10, "recheck unchanged: area={a1} faces={f1} edges={e1}");
+}
+
+/// Regression for #34349 review: an imported cylinder (r = 5.3248, h = 19.609, free rim vertex at
+/// -25.1 deg, lid vertex at -26.1 deg) extended 7.8436 mm with Curvature and then Offset on the
+/// wall, saved by 0.70.0. Trying the no-split extend first preserves `main`'s face order and names
+/// so `OffsetSurface1` rebuilds cleanly with no warning.
+#[test]
+fn a_lidded_cylinder_curvature_extend_and_offset_saved_by_0_70_0_opens_without_warning() {
+    let shell_area = 1007.5486747993177;
+    let offset_area = 1090.9633160419376;
+    let measure = |s: &mut Session, body: &str| {
+        let m = s.execute("inspect.measure", &json!({"bodies": [body]})).unwrap();
+        let b = &m["bodies"][0];
+        (b["area_mm2"].as_f64().unwrap(), b["kernel"]["faces"].as_u64().unwrap(), b["kernel"]["edges"].as_u64().unwrap())
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-extend-lidded-wall-offset-0.70.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    opened.execute("doc.open", &json!({"path": path})).unwrap();
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.is_empty(), "lidded cylinder curvature extend + offset saved by 0.70.0 must open without warning: {said:?}");
+    let (sa, sf, se) = measure(&mut opened, "Shell");
+    assert!((sa - shell_area).abs() < 1e-6 && sf == 2 && se == 4, "Shell changed: area={sa} faces={sf} edges={se}");
+    let (oa, of, oe) = measure(&mut opened, "Body1");
+    assert!((oa - offset_area).abs() < 1e-6 && of == 1 && oe == 4, "Offset Body1 changed: area={oa} faces={of} edges={oe}");
 }
 
 // Stitch's `stays_surface` (#34050): the closed surface body it keeps is trimmed, thickened,
