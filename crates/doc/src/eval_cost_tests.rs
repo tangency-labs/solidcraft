@@ -7966,11 +7966,6 @@ fn a_heal_that_ends_after_the_preference_turned_off_leaves_no_healed_note() {
     assert!(model.results.iter().all(|r| r.stale), "the import and what follows it are stale");
 }
 
-/// An import whose background check healed a part keeps its model cache across save and open:
-/// the heal digest travels in the saved manifest, `Model::adopt` restores it so the cached healed
-/// bodies are accepted without re-importing, later edits after the import reuse it, saving again
-/// keeps the cache, and turning off the heal preference or re-evaluating the import itself drops
-/// the digest cleanly.
 #[test]
 fn a_saved_import_report_keeps_what_came_of_the_files_check_values() {
     let doc = placed_imports(1);
@@ -8024,6 +8019,120 @@ fn a_saved_import_report_keeps_what_came_of_the_files_check_values() {
     assert_eq!(opened(&saved).as_deref(), Some(&kernel::ImportReport { stated: None, ..report }));
 }
 
+/// A design with one import of `text`.
+fn importing(text: String) -> Document {
+    let mut doc = Document::new("check values");
+    let kind = FeatureKind::Import {
+        file: "part.step".into(),
+        step: text.into(),
+        components: Vec::new(),
+        skip: Vec::new(),
+        records: None,
+        body_index: None,
+    };
+    doc.add_feature(kind, None).unwrap();
+    doc
+}
+
+/// The STEP text of a 10 mm cube that states its part's volume, 1000 mm³.
+fn cube_stating_its_volume() -> String {
+    let cube = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let text = kernel::step_export(&[&cube], "test").unwrap();
+    let shape = text.lines().find(|l| l.contains("PRODUCT_DEFINITION_SHAPE(")).and_then(|l| l.split('=').next()).unwrap().trim();
+    let stated = format!(
+        "#90000=PROPERTY_DEFINITION('geometric validation property','',{shape});\n\
+         #90001=REPRESENTATION('',(#90002),#90007);\n\
+         #90002=MEASURE_REPRESENTATION_ITEM('volume measure',VOLUME_MEASURE(1000.),#90004);\n\
+         #90003=PROPERTY_DEFINITION_REPRESENTATION(#90000,#90001);\n\
+         #90004=DERIVED_UNIT((#90005));\n#90005=DERIVED_UNIT_ELEMENT(#90006,3.);\n\
+         #90006=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n#90007=REPRESENTATION_CONTEXT('','');\n"
+    );
+    let end = text.rfind("ENDSEC;").unwrap();
+    format!("{}{stated}{}", &text[..end], &text[end..])
+}
+
+/// Check values that all match are no issue, and the design keeps them all the same once SMLib's
+/// check of the parts has ended without a finding: in the model and in the model saved with the
+/// design, whether the save waits for the check or comes after it.
+#[test]
+fn check_values_that_all_match_are_kept_when_the_parts_check_finds_nothing() {
+    let doc = importing(cube_stating_its_volume());
+    let import = doc.features[0].id;
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let read = model.result(import).unwrap().import_report.clone().expect("the import's report");
+    assert!(read.issues.is_empty() && read.checks.wait().is_some_and(|found| found.is_empty()), "{read:?}");
+    let stated = read.stated.clone().expect("the file's values were looked at");
+    assert_eq!((stated.count(kernel::StatedStatus::Matches), stated.rows.len()), (1, 1), "{stated:?}");
+    let opened = |saved: &SavedModel| Model::adopt(&doc, saved).expect("the saved model opens").result(import).unwrap().import_report.clone();
+
+    // Saved while the model still holds the check, which the save waits for.
+    let waited = model.saved(&doc).unwrap();
+    assert_eq!(opened(&waited).and_then(|r| r.stated.clone()), Some(stated.clone()));
+
+    assert!(!model.settle_import_checks());
+    let r = model.result(import).unwrap();
+    assert_eq!(r.import_report.as_ref().and_then(|r| r.stated.clone()), Some(stated), "{:?}", r.import_report);
+    assert_eq!(r.warning, None);
+    assert_eq!(model.saved(&doc).unwrap().records, waited.records, "a save after the check keeps the same");
+}
+
+/// The values stay with the import as it was read when what the check of its parts found is not
+/// taken: the check was cancelled, or it healed a part after the preference was turned off.
+#[test]
+fn check_values_are_kept_when_the_parts_check_is_not_taken() {
+    let doc = importing(cube_stating_its_volume());
+    let import = doc.features[0].id;
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let kept = |model: &Model| model.result(import).unwrap().import_report.as_ref().and_then(|r| r.stated.as_ref()).map(|s| s.rows.len());
+
+    let end = model.running_import_check_for_tests(import);
+    assert!(model.cancel_import_check(import));
+    end(Vec::new());
+    model.settle_import_checks();
+    assert_eq!(kept(&model), Some(1), "cancelled");
+
+    let healed = kernel::box_solid(Vec3::ZERO, Vec3::new(3.0, 3.0, 3.0)).unwrap();
+    let n = healed.face_count();
+    let healed = kernel::HealedBody { index: 0, body: healed, face_origin: vec![0; n], face_source: (0..n).collect() };
+    let r = model.results.iter_mut().find(|r| r.id == import).unwrap();
+    let report = r.import_report.as_deref().cloned().unwrap();
+    r.import_report = Some(Arc::new(kernel::ImportReport { checks: kernel::ImportChecks::ended_for_tests(Vec::new(), vec![healed]), ..report }));
+    assert!(model.settle_import_checks_under(false), "the import is read again");
+    assert_eq!(kept(&model), Some(1), "healed with the preference off");
+}
+
+/// A part of triangles is not one SMLib checks. Its report says all the same that the file's values
+/// were looked at, and that it states none.
+#[test]
+fn an_import_without_a_parts_check_says_that_its_file_states_no_values() {
+    let cube = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let text = kernel::step_export(&[&cube], "test").unwrap();
+    let solid = text.lines().find(|l| l.contains("MANIFOLD_SOLID_BREP(")).unwrap();
+    // A corner of the cube, its four faces outwards.
+    let triangles = format!(
+        "{}=TESSELLATED_SOLID('',(#90001),$);\n\
+         #90001=TRIANGULATED_FACE('',#90002,4,(),$,(),((1,3,2),(1,2,4),(1,4,3),(2,3,4)));\n\
+         #90002=COORDINATES_LIST('',4,((0.,0.,0.),(10.,0.,0.),(0.,10.,0.),(0.,0.,10.)));",
+        solid.split('=').next().unwrap()
+    );
+    let doc = importing(text.replace(solid, &triangles).replace("ADVANCED_BREP_SHAPE_REPRESENTATION", "TESSELLATED_SHAPE_REPRESENTATION"));
+    let import = doc.features[0].id;
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let r = model.result(import).unwrap();
+    assert_eq!((r.error.clone(), r.warning.clone(), r.state.bodies.len()), (None, None, 1));
+    let report = r.import_report.as_ref().expect("the import's report");
+    assert!(report.checks.is_empty() && report.issues.is_empty(), "{report:?}");
+    assert_eq!(report.stated.as_ref().map(|s| (s.rows.len(), s.not_stated)), Some((0, 1)));
+}
+
+/// An import whose background check healed a part keeps its model cache across save and open:
+/// the heal digest travels in the saved manifest, `Model::adopt` restores it so the cached healed
+/// bodies are accepted without re-importing, later edits after the import reuse it, saving again
+/// keeps the cache, and turning off the heal preference or re-evaluating the import itself drops
+/// the digest cleanly.
 #[test]
 fn a_healed_import_keeps_its_model_cache_across_save_and_open() {
     let _on = kernel::heal_preference_for_tests(true);
