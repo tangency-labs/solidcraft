@@ -487,10 +487,9 @@ impl MarksEdit {
 
     /// The kinds the fields give; none while a number doesn't read or a limit is out of range.
     fn kinds(&self) -> Option<AutoKinds> {
-        let number = |text: &str| text.trim().parse::<f64>().ok();
         let max_radius_mm = match self.max_radius.trim() {
             "" => None,
-            text => Some(number(text)?),
+            text => Some(mark_limit(text)?),
         };
         let kinds = AutoKinds {
             holes: self.holes,
@@ -498,9 +497,9 @@ impl MarksEdit {
             axes: self.axes,
             bolt_circles: self.bolt_circles,
             patterns: self.patterns,
-            min_radius_mm: number(&self.min_radius)?,
+            min_radius_mm: mark_limit(&self.min_radius)?,
             max_radius_mm,
-            min_arc_deg: number(&self.min_arc)?,
+            min_arc_deg: mark_limit(&self.min_arc)?,
         };
         kinds.check().ok().map(|()| kinds)
     }
@@ -1029,6 +1028,11 @@ fn reading_choice(kind: &DimensionKind) -> Option<usize> {
 /// or a decimal comma, as the sheet prints the drawing's (#22084).
 pub(super) fn typed_scale(typed: &str) -> Option<Scale> {
     Scale::typed(typed).ok()
+}
+
+/// A radius or an angle typed as a limit of a view's automatic centre marks.
+fn mark_limit(typed: &str) -> Option<f64> {
+    parse_number(typed)
 }
 
 /// A resolution typed for the sheet's pictures: a number a sheet may have.
@@ -2073,6 +2077,7 @@ pub(super) fn typed_numbers(typed: &str) -> Vec<(&'static str, Option<f64>)> {
         ("sheet's short side", short),
         ("sheet's long side", long),
         ("picture resolution", picture_dpi(typed)),
+        ("automatic marks' limit", mark_limit(typed)),
         ("tolerance", tolerance_number(typed, "mm")),
     ]
 }

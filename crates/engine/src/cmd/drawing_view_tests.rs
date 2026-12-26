@@ -4478,8 +4478,9 @@ fn a_zh_cn_drawings_section_label_and_title_block_print_in_chinese() {
     let (_, cut) = create(&mut s, SECTION, json!({"parent": ids::encode(front), "line": line, "place": {"at": [280.0, 160.0]}}));
     assert_eq!(inspect_view(&mut s, cut)["label"]["text"], json!("A-A\n比例 1:1"));
 
-    let sheet = s.drawing("test").unwrap().sheets[0].id;
-    let scene = crate::drawing_scene::extract(&mut s, sheet).unwrap().scene;
+    // Built, not extracted: that waits for the font the Chinese words fall back to.
+    let drawing = s.drawing("test").unwrap().clone();
+    let scene = crate::drawing_scene::build(&s, &drawing, drawing.sheets[0].id).unwrap().scene;
     let words: Vec<String> = scene
         .groups
         .iter()
