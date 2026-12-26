@@ -24,6 +24,26 @@ fn rel(a: f64, b: f64) -> f64 {
     (a - b).abs() / b.abs().max(1e-12)
 }
 
+#[test]
+fn a_new_pattern_copy_inherits_the_body_visual_style_and_existing_copies_keep_theirs() {
+    use solidcraft_doc::BodyVisualStyle::{Shaded, Wireframe};
+
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "k", "expression": "2", "unit": ""}));
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 3, "body_name": "Pin"}));
+    run(&mut s, "body.visual_style", json!({"body": "Pin", "style": "wireframe"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Pin"], "dir1": [1, 0, 0], "count1": "k", "spacing1": 5}));
+    assert_eq!(s.doc.body_visual_styles["Pin (2)"], Wireframe);
+
+    run(&mut s, "body.visual_style", json!({"body": "Pin (2)", "style": "shaded"}));
+    run(&mut s, "parameters.change", json!({"name": "k", "expression": "3"}));
+    assert_eq!(s.doc.body_visual_styles["Pin (2)"], Shaded);
+    assert_eq!(s.doc.body_visual_styles["Pin (3)"], Wireframe);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.body_visual_styles["Pin (2)"], Shaded);
+    assert!(!s.doc.body_visual_styles.contains_key("Pin (3)"));
+}
+
 /// #31189: a valve key's plate has four arms whose walls run into fillets cut into facets, its
 /// corners rounded to binary32 as a converted mesh's are, and half of one arm is raised by an
 /// extrusion joined to it. A circular pattern puts three copies on the other arms, whose corners

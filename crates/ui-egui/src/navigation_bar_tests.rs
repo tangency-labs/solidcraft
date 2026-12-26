@@ -75,6 +75,32 @@ fn control_view_navigation_runs_a_slot_and_a_menu_choice() {
 }
 
 #[test]
+fn navigation_and_view_menus_toggle_body_styles_without_editing_the_design() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.navigation_bar.slots = vec!["visual_style".into()];
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Box"})).unwrap();
+    h.app.run("body.visual_style", json!({"body":"Box","style":"wireframe"})).unwrap();
+    h.app.run("view.visual_style", json!({"style":"shaded"})).unwrap();
+    h.settle();
+    let undo = h.app.session.undo.len();
+    assert!(h.app.ui.use_body_styles);
+    crate::test_support::click(&mut h, "nav:slot:visual_style");
+    h.frames(2);
+    crate::test_support::click(&mut h, "nav:style:body_styles");
+    assert!(!h.app.ui.use_body_styles);
+    assert!(!h.app.prefs().contains("use_body_styles"));
+    h.call("ui.start", json!({"command":"view.visual_style"}));
+    let rows = crate::context_menu::items(&h.app, &crate::context_menu::Target::VisualStyle);
+    assert_eq!(rows.iter().find(|row| row.id == "view.body_styles").unwrap().checked, Some(false));
+    h.call("ui.menuPick", json!({"item":"view.body_styles"}));
+    assert!(h.app.ui.use_body_styles);
+    assert_eq!(h.app.ui.visual_style, 1);
+    assert_eq!(h.app.session.doc.body_visual_styles["Box"].name(), "wireframe");
+    assert_eq!(h.app.session.undo.len(), undo);
+}
+
+#[test]
 fn control_view_navigation_sets_the_display_checkbox_and_clicks_it_back() {
     let mut h = crate::scenario::Harness::new();
     h.app.home.open = false;

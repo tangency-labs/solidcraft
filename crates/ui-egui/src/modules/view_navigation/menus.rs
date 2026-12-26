@@ -115,6 +115,8 @@ pub(super) fn slot_menu(app: &SolveApp, state: &ViewState, slot: &Slot, id: &Nod
             let mut later = action("navbar.translucent", "style_translucent", command("view.visual_style", json!({"style":"translucent"})));
             later.availability = Availability::Disabled(message("navbar.later"));
             rows.row("translucent", later)?;
+            rows.separator()?;
+            rows.toggle("body_styles", "ui.use_body_styles", state.use_body_styles)?;
             rows.value_tip(app, slot.label)?;
         }
         "display" => display(app, state, &mut rows)?,

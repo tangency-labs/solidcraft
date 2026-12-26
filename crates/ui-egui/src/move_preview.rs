@@ -62,6 +62,7 @@ struct Cached {
     document: Arc<Document>,
     revision: u64,
     names: Vec<String>,
+    definitions: Vec<String>,
     meshes: Vec<Arc<Mesh>>,
     /// The triangles of `meshes`.
     triangles: usize,
@@ -111,10 +112,10 @@ fn common(motions: &[Mat]) -> Option<Mat> {
 
 /// What names a layer's scenes: the cache they are built from, the colours, whether the
 /// bodies are copied (a copy leaves no ghost) and which carried welds still fit.
-fn layer_key(serial: u64, colors: Colors, copy: bool, fits: &[bool]) -> u64 {
+fn layer_key(serial: u64, colors: Colors, copy: bool, fits: &[bool], body_styles: bool) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (serial, format!("{colors:?}"), copy, fits).hash(&mut h);
+    (serial, format!("{colors:?}"), copy, fits, body_styles).hash(&mut h);
     h.finish()
 }
 
@@ -184,11 +185,12 @@ impl Cached {
     /// layer draws them in their own look, outlined as picked (`draw`): the highlight leaves them
     /// to the layer (`dialogs_move::drawn_as_layer`), so a change of the move builds no triangles
     /// (#17804).
-    fn rest_scenes(&self, colors: Colors, copy: bool, fits: &[bool]) -> (GpuScene, GpuScene) {
+    fn rest_scenes(&self, app: &SolveApp, colors: Colors, copy: bool, fits: &[bool]) -> (GpuScene, GpuScene) {
         let (mut still, mut moving) = (GpuScene::default(), GpuScene::default());
         let removed = still.color(colors.removed);
         let mut bounds = Aabb3::EMPTY;
-        for (mesh, look) in self.meshes.iter().zip(&self.looks) {
+        for ((mesh, look), name) in self.meshes.iter().zip(&self.looks).zip(&self.definitions) {
+            let colors = Colors { style: crate::viewport::body_style(app, name), ..colors };
             draw(&mut moving, mesh, look, &IDENTITY, colors, Some(self.hidden_edges), &mut bounds);
             if !copy && colors.cut_tint && !colors.wireframe() {
                 ghost(&mut still, mesh, removed);
@@ -390,6 +392,7 @@ impl MovePreview {
                 document: app.session.doc.clone(),
                 revision: app.session.revision,
                 names: names.clone(),
+                definitions: drawn.iter().map(|b| b.definition_name().to_owned()).collect(),
                 meshes,
                 triangles,
                 looks,
@@ -470,8 +473,8 @@ impl MovePreview {
             && cache.within_reach()
         {
             let fits = cache.fits(&motion);
-            let key = layer_key(cache.serial, colors, copy, &fits);
-            let scenes = (app.preview.layer_shown() != Some(key)).then(|| cache.rest_scenes(colors, copy, &fits));
+            let key = layer_key(cache.serial, colors, copy, &fits, app.ui.use_body_styles);
+            let scenes = (app.preview.layer_shown() != Some(key)).then(|| cache.rest_scenes(app, colors, copy, &fits));
             let bounds = cache.moved_bounds(&motion);
             return Some(Ok(built(GpuScene::default(), bounds, Some(Layer { key, scenes, motion }))));
         }
@@ -481,7 +484,8 @@ impl MovePreview {
         let mut scene = GpuScene::default();
         let removed = scene.color(colors.removed);
         let mut bounds = Aabb3::EMPTY;
-        for ((mesh, look), m) in cache.meshes.iter().zip(&cache.looks).zip(&motions) {
+        for (((mesh, look), m), name) in cache.meshes.iter().zip(&cache.looks).zip(&motions).zip(&cache.definitions) {
+            let colors = Colors { style: crate::viewport::body_style(app, name), ..colors };
             draw(&mut scene, mesh, look, m, colors, Some(cache.hidden_edges), &mut bounds);
             if !copy && colors.cut_tint && !colors.wireframe() {
                 ghost(&mut scene, mesh, removed);
@@ -661,6 +665,7 @@ mod tests {
             document: app.session.doc.clone(),
             revision: app.session.revision,
             names: Vec::new(),
+            definitions: Vec::new(),
             meshes: Vec::new(),
             triangles: 0,
             looks: Vec::new(),
@@ -953,6 +958,19 @@ mod tests {
         assert!(moving.tris.is_empty() && still.ghost.is_empty() && !moving.lines.is_empty());
     }
 
+    #[test]
+    fn body_visual_style_keeps_the_wire_body_open_during_a_move() {
+        let mut app = plate_and_pin();
+        app.run("body.visual_style", json!({"body":"Pin","style":"wireframe"})).unwrap();
+        let triangles = app.session.model.state().body("Plate").unwrap().mesh().triangles.len();
+        let built = MovePreview::default().compute(&app, &turn_and_move(), colors(&app)).unwrap().unwrap();
+        assert_eq!(built.scene.tris.len(), triangles * 3 * crate::gpu::TRI_SIZE);
+        let gpu = on_gpu(app);
+        let built = MovePreview::default().compute(&gpu, &turn_and_move(), colors(&gpu)).unwrap().unwrap();
+        let (_, moving) = built.layer.unwrap().scenes.unwrap();
+        assert_eq!(moving.tris.len(), triangles * 3 * crate::gpu::TRI_SIZE);
+    }
+
     /// A sphere has no edge to draw: in wireframe it keeps its faces while it moves, so it never
     /// vanishes, built where it lands and as a layer alike.
     #[test]
@@ -1165,7 +1183,7 @@ mod tests {
         let fits = |z: f64| carried[0].fits(&rigid(Vec3::new(0.0, 0.0, z), Vec3::ZERO, Vec3::Z, 0.0));
         assert!(fits(0.2) && fits(0.3), "within ISO 5817 level C (1.3 mm)");
         assert!(!fits(5.0), "5 mm off a plate left standing the bead is drawn red");
-        assert_ne!(layer_key(1, c, false, &[true]), layer_key(1, c, false, &[false]), "which draws the layer again");
+        assert_ne!(layer_key(1, c, false, &[true], false), layer_key(1, c, false, &[false], false), "which draws the layer again");
         // A bead whose stem alone is moved (Align's eased move draws the bodies it is given, no others)
         // is drawn again once its gap is past the tolerance.
         let stem = ["Stem".to_string()];

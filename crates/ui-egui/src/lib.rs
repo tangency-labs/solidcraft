@@ -677,6 +677,8 @@ pub struct UiState {
     pub pick_mode: solidcraft_engine::PickMode,
     /// 0: shaded with edges, 1: shaded, 2: wireframe, 3: shaded with hidden edges.
     pub visual_style: u8,
+    /// Use the visual styles saved on individual bodies. This switch lasts for the session.
+    pub use_body_styles: bool,
     /// The shading to restore when leaving Wireframe. A view opened in Wireframe
     /// starts with Shaded with edges as its return style.
     #[serde(skip)]
@@ -774,6 +776,7 @@ impl Default for UiState {
             lasso_select: false,
             pick_mode: Default::default(),
             visual_style: 0,
+            use_body_styles: true,
             last_shaded_style: 0,
             drag_scope: Default::default(),
             forms_cage: false,
@@ -2973,6 +2976,11 @@ impl SolveApp {
                         self.ui.set_visual_style(if active { self.ui.last_shaded_style } else { wire });
                     }
                 }
+                "view.body_styles" => {
+                    if let Some(enabled) = v.get("enabled").and_then(Value::as_bool) {
+                        self.ui.use_body_styles = enabled;
+                    }
+                }
                 // The command and the preference are one setting.
                 "diagnostics.validation" => self.preferences.validation = self.session.validation(),
                 "view.grid" => {
@@ -3990,6 +3998,10 @@ impl SolveApp {
                 return;
             }
             _ => {}
+        }
+        if id == "view.body_styles" {
+            let _ = self.run(id, json!({"enabled": !self.ui.use_body_styles}));
+            return;
         }
         // Set Current View as Home captures the on-screen camera, like the ViewCube menu's
         // `ui.setHome` action (#35165), leaving the active tool and ribbon tab untouched.
@@ -8103,6 +8115,7 @@ const STARTED_WITH_VALUES: &[&str] = &[
     "timeline.redefine",
     "view.ambient_occlusion",
     "view.angle_readout",
+    "view.body_styles",
     "view.layout",
     "view.origin_axes_across_view",
     "view.perspective",

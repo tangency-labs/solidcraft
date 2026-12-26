@@ -93,6 +93,7 @@ impl Document {
         self.identification.bodies.retain(|name, _| !gone.contains(name));
         self.appearances.faces.retain(|face| !gone.contains(&face.body));
         self.collision_shapes.retain(|name, _| !gone.contains(name));
+        self.body_visual_styles.retain(|name, _| !gone.contains(name));
         self.edgeless_bodies.retain(|name| !gone.contains(name));
         self.triangle_edge_bodies.retain(|name| !gone.contains(name));
         self.massless_bodies.retain(|name| !gone.contains(name));
