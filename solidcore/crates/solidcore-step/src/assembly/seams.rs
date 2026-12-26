@@ -53,8 +53,15 @@ use solidcore_ops::pcurve;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Curve as BCurve, Curve2, Frame, Surface as BSurface, Vertex};
 
-use super::{Assembly, Bound, EdgeB, MAX_NAMED_FAILURES, R, extend, index, unsupported, v3};
+use super::{Assembly, Bound, EdgeB, FaceB, MAX_NAMED_FAILURES, R, extend, index, unsupported, v3};
 use solidcore::math::det;
+
+/// A vertex this near to its place (mm) is on it.
+const SEATED: f64 = 1e-10;
+
+/// Whole circles that start nearer than this to one angle (mm) are started at it, however fine the file's tolerance is: a
+/// seam from one start would cut a piece this short off the other circle, too short to be an edge.
+const SHORT_PIECE: f64 = 1e-3;
 
 /// Samples per edge when following a loop around the axis.
 const SAMPLES: usize = 16;
@@ -831,6 +838,7 @@ impl Assembly<'_> {
     /// refusal names every such face (up to [`MAX_NAMED_FAILURES`]), the first first, so a reader
     /// that leaves out the faces a refusal names leaves them out together.
     pub(crate) fn add_seams(&mut self, shells: &mut [Vec<(u32, bool)>]) -> R<(usize, usize)> {
+        self.align_wall_starts()?;
         let mut unclosed = Vec::new();
         let done = self.seam_faces(shells, &mut unclosed);
         let Some(first) = unclosed.first() else { return done };
@@ -1639,6 +1647,7 @@ impl Assembly<'_> {
             }
         }
         let i = self.new_edge(curve, interval, if along { [a, b] } else { [b, a] })?;
+        self.seam_ends.extend([a, b]);
         Ok((i, along))
     }
 
@@ -4004,48 +4013,407 @@ impl Assembly<'_> {
         Err(unsupported("a loop round a pole that misses its seam's angle"))
     }
 
-    /// Vertex `vb`, which the file puts a hair off the ruling through vertex `va` (within the
-    /// tolerance, as two loops' start vertices written to their own rounding are), moved onto that
-    /// ruling at its own height. The seam is then the ruling itself, an isoline of the surface,
+    /// Vertex `vb`, which the file puts a hair off the ruling (on a sphere or a torus the meridian)
+    /// through vertex `va` (within the tolerance, as two loops' start vertices written to their own
+    /// rounding are), moved onto it at its own height. The seam is then that isoline of the surface
     /// with a vertex at each end. Left as the line between the two points, it slants across the
     /// surface's seam by that hair, so the vertex that is off the seam line is a vertex "near the
     /// seam" to SMLib's check ("Face Near missing Seam"), which the isoline's end vertices are
-    /// not. The vertex's tolerance is raised to cover its move and the ends of the edges that
-    /// already meet it, as a new edge's covers its gap.
-    /// A vertex already on the ruling (to 1e-10 mm), or one the surface cannot place there, stays as it is,
+    /// not. A vertex already on the ruling (to 1e-10 mm), or one the surface cannot place there, stays as it is,
     /// and so does one whose move would put an end of an edge at it over [`super::MAX_TOLERANCE`] away.
     fn seat_on_ruling(&mut self, va: u32, vb: u32, d: usize, eval: &SurfaceEval) -> R<()> {
-        let (pa, pb) = (self.vpoint(va)?, self.vpoint(vb)?);
-        let Some(qa) = eval.project(pa, None, f64::INFINITY) else { return Ok(()) };
-        let Some(mut q) = eval.project(pb, Some(qa), f64::INFINITY) else { return Ok(()) };
-        let (Some(&ua), Some(slot)) = (qa.get(d), q.get_mut(d)) else { return Ok(()) };
-        // Along the ruling's own angle, by the short way round when the two sit either side of
-        // the surface's period.
-        *slot += wrap(ua - *slot);
-        let Some(on) = eval.point(q) else { return Ok(()) };
-        let gap = on.dist(pb);
-        if !(gap > 1e-10 && gap <= self.tol) {
+        let Some(u) = eval.project(self.vpoint(va)?, None, f64::INFINITY).and_then(|q| q.get(d).copied()) else {
             return Ok(());
+        };
+        match self.at_angle(vb, u, d, eval)? {
+            Some(on) if on.dist(self.vpoint(vb)?) > SEATED => self.move_vertex(vb, on),
+            _ => Ok(()),
         }
-        // The edges already ending at the vertex keep their ends where they were: its tolerance
-        // covers each end's distance from where the vertex now is, as `new_edge` covers a new one's.
-        let mut farthest = gap;
-        for e in self.edges.iter().filter(|e| e.vertices.contains(&vb)) {
+    }
+
+    /// Where vertex `v` goes when it is moved round the surface to parameter `u` (in direction `d`), at its own height
+    /// and as far off the surface as it is. `None` when that is further than its reach ([`Self::within_reach`]), or the surface
+    /// cannot place it, or an end of an edge at it would be over [`super::MAX_TOLERANCE`] away.
+    fn at_angle(&self, v: u32, u: f64, d: usize, eval: &SurfaceEval) -> R<Option<Vec3>> {
+        let p = self.vpoint(v)?;
+        let Some(q) = eval.project(p, None, f64::INFINITY) else { return Ok(None) };
+        let mut to = q;
+        let Some(slot) = to.get_mut(d) else { return Ok(None) };
+        // By the short way round when the two sit either side of the surface's period.
+        *slot += wrap(u - *slot);
+        let (Some(was), Some(is)) = (eval.point(q), eval.point(to)) else { return Ok(None) };
+        let gap = is.dist(was);
+        if gap <= SEATED {
+            return Ok(Some(p));
+        }
+        let on = p + (is - was);
+        Ok((self.within_reach(v, gap) && self.farthest_end(v, on)? <= super::MAX_TOLERANCE).then_some(on))
+    }
+
+    /// The edges that end at vertex `v`, but the seams [`Self::align_wall_starts`] takes out.
+    fn edges_at(&self, v: u32) -> impl Iterator<Item = (&EdgeB, u32)> {
+        self.edges.iter().zip(0..).filter(move |(x, e)| x.vertices.contains(&v) && !self.loose_seams.contains(e))
+    }
+
+    /// How far `on` is from the end of an edge at vertex `v`, at most. Where the vertex is now is no matter: a circle that
+    /// starts at `on` too leaves it nothing to cover, and a tolerance as wide as the move would reach an edge that far away.
+    fn farthest_end(&self, v: u32, on: Vec3) -> R<f64> {
+        let mut farthest = 0.0f64;
+        for (e, _) in self.edges_at(v) {
             let c = CurveEval::new(&e.curve).map_err(|m| m.to_string())?;
-            for (t, v) in e.interval.into_iter().zip(e.vertices) {
-                if v == vb {
-                    let end = c.point(t).ok_or("edge end")?;
-                    farthest = farthest.max(end.dist(on));
+            for (t, at) in e.interval.into_iter().zip(e.vertices) {
+                if at == v {
+                    farthest = farthest.max(c.point(t).ok_or("edge end")?.dist(on));
                 }
             }
         }
-        if !(farthest <= super::MAX_TOLERANCE) {
-            return Ok(());
+        Ok(farthest)
+    }
+
+    /// Vertex `v` moved to `on`. A whole circle that starts there starts at `on` instead ([`Self::start_circle_at`]),
+    /// and an arc that ends there ends beside it ([`Self::end_arc_at`]). The
+    /// other edges ending at it keep their ends where they were: its tolerance covers each end's distance from where the
+    /// vertex now is, as [`Self::new_edge`] covers a new one's.
+    fn move_vertex(&mut self, v: u32, on: Vec3) -> R<()> {
+        for e in 0..index(self.edges.len())? {
+            let Some(ends) = self.edges.get(e as usize).map(|x| x.vertices) else { continue };
+            if ends == [v, v] {
+                self.start_circle_at(e, on);
+            } else if ends.contains(&v) {
+                self.end_arc_at(e, v, on);
+            }
         }
-        let x = self.vertices.get_mut(vb as usize).ok_or("vertex reference")?;
+        let farthest = self.farthest_end(v, on)?;
+        let x = self.vertices.get_mut(v as usize).ok_or("vertex reference")?;
         x.point = arr(on);
         x.tolerance = x.tolerance.max(super::vertex_cover(farthest, 0.0));
         Ok(())
+    }
+
+    /// Vertex `v` may be moved `gap` (mm) round its circle: within the tolerance, or within [`SHORT_PIECE`] where whole
+    /// circles that may start elsewhere are all that ends there, for they stay the same circles.
+    fn within_reach(&self, v: u32, gap: f64) -> bool {
+        let mut at_v = self.edges_at(v);
+        // the edges are gone through only for a gap that needs it: a plate has a wall for each of its holes
+        gap <= self.tol || gap <= SHORT_PIECE && at_v.all(|(x, e)| x.vertices == [v, v] && self.may_start_elsewhere(e))
+    }
+
+    /// Edge `e` is a whole circle that no face's own pcurve follows, so it may start at any of its points.
+    fn may_start_elsewhere(&self, e: u32) -> bool {
+        let whole = |x: &EdgeB| (x.interval[1] - x.interval[0] - TAU).abs() <= 1e-9;
+        self.edges.get(e as usize).is_some_and(whole) && self.is_free_circle(e)
+    }
+
+    /// Edge `e` is a circle or an arc that no face's own pcurve follows, so its ends may be moved along it.
+    fn is_free_circle(&self, e: u32) -> bool {
+        self.edges.get(e as usize).is_some_and(|x| matches!(x.curve, BCurve::Circle { .. }) && x.form.is_none())
+            && !self.faces.iter().filter_map(|f| f.given.as_ref()).any(|g| g.loops.iter().flatten().any(|u| u.0 == e))
+    }
+
+    /// Edge `e`, a whole circle, starts at its point beside `p` instead, a hair from where it did: left where it was, its
+    /// start would lie that hair beside a seam that ends at `p`, which is no better to SMLib's check than a vertex there.
+    fn start_circle_at(&mut self, e: u32, p: Vec3) {
+        if !self.may_start_elsewhere(e) {
+            return;
+        }
+        let Some(edge) = self.edges.get_mut(e as usize) else { return };
+        let (BCurve::Circle { frame, .. }, [lo, hi]) = (&edge.curve, edge.interval) else { return };
+        let out = p - Vec3::from(frame.origin);
+        let by = wrap(det::atan2(out.dot(Vec3::from(frame.y_axis)), out.dot(Vec3::from(frame.x_axis))) - lo);
+        // a turn that starts at its end starts at its start
+        let start = if lo + by >= TAU { lo + by - TAU } else { lo + by };
+        edge.interval = [start, start + (hi - lo)];
+    }
+
+    /// Edge `e`, an arc of a circle, ends beside `p` where it ended at vertex `v`, which goes there: the arc is still one of
+    /// that circle. Left where it was, its end would lie off the vertex by the move. The two arcs a wall's seam cuts a whole
+    /// circle into both end at its start, which the seam of the wall on the other side may move.
+    fn end_arc_at(&mut self, e: u32, v: u32, p: Vec3) {
+        if !self.is_free_circle(e) {
+            return;
+        }
+        let shortest = self.tol;
+        let Some(edge) = self.edges.get_mut(e as usize) else { return };
+        let BCurve::Circle { frame, radius } = &edge.curve else { return };
+        let out = p - Vec3::from(frame.origin);
+        let angle = det::atan2(out.dot(Vec3::from(frame.y_axis)), out.dot(Vec3::from(frame.x_axis)));
+        let to = |t: f64, at: u32| if at == v { t + wrap(angle - t) } else { t };
+        let ([lo, hi], [a, b]) = (edge.interval, edge.vertices);
+        let [lo, hi] = [to(lo, a), to(hi, b)];
+        // no arc is left too short to be an edge, or longer than its circle
+        if (hi - lo) * radius > shortest && hi - lo <= TAU {
+            edge.interval = [lo, hi];
+        }
+    }
+
+    /// The start vertices of the closed edges at the two ends of face `fi`, a whole wall round a cylinder, cone, sphere,
+    /// torus or revolved surface with no seam yet, where they are at one angle within their reach. `None` for any other face.
+    fn wall_starts(&self, fi: usize) -> R<Option<[u32; 2]>> {
+        let Some(face) = self.faces.get(fi) else {
+            return Ok(None);
+        };
+        let [a, b] = match face.loops.as_slice() {
+            [Bound::Edges(a), Bound::Edges(b)] if a.len() == 1 && b.len() == 1 => [a, b].map(|l| l.first()),
+            _ => return Ok(None),
+        };
+        let (Some(a), Some(b)) = (a, b) else { return Ok(None) };
+        self.starts_of_wall(face, [*a, *b])
+    }
+
+    /// The two closed edges at the ends of face `fi`, a whole wall with a seam of the file's: its one loop runs round the
+    /// one, along the seam, round the other and back. And that seam. `None` for any other face, and for one with pcurves of its own.
+    fn circles_of_own_seam(&self, fi: usize) -> Option<([(u32, bool); 2], u32)> {
+        let face = self.faces.get(fi).filter(|f| f.given.is_none())?;
+        let [Bound::Edges(es)] = face.loops.as_slice() else { return None };
+        let &[a, b, c, d] = es.as_slice() else { return None };
+        let along = |x: (u32, bool), y: (u32, bool)| x.0 == y.0 && x.1 != y.1;
+        if along(b, d) {
+            Some(([a, c], b.0))
+        } else if along(a, c) {
+            Some(([b, d], a.0))
+        } else {
+            None
+        }
+    }
+
+    /// [`Self::wall_starts`] of `face` with the closed edges `a` and `b` at its ends.
+    fn starts_of_wall(&self, face: &FaceB, [a, b]: [(u32, bool); 2]) -> R<Option<[u32; 2]>> {
+        let Some(ax) = axis(&face.surface).filter(|ax| matches!(ax.kind, Kind::Ruled | Kind::Sphere(_) | Kind::Torus { .. } | Kind::Revolved(_)))
+        else {
+            return Ok(None);
+        };
+        let ends = [self.start(a)?, self.start(b)?];
+        if ends[0] == ends[1] || ends != [self.end(a)?, self.end(b)?] {
+            return Ok(None);
+        }
+        let eval = SurfaceEval::new(&face.surface).map_err(|e| e.to_string())?;
+        let (pa, pb) = (self.vpoint(ends[0])?, self.vpoint(ends[1])?);
+        let (Some([ua, _]), Some([ub, _])) = (eval.project(pa, None, f64::INFINITY), eval.project(pb, None, f64::INFINITY)) else {
+            return Ok(None);
+        };
+        let out = pa - ax.origin;
+        let radius = (out - ax.z * out.dot(ax.z)).len();
+        let gap = wrap(ua - ub).abs() * radius;
+        Ok(ends.iter().any(|v| self.within_reach(*v, gap)).then_some(ends))
+    }
+
+    /// The edges at both ends of face `fi`, a wall, go once round its axis, not round a torus's tube.
+    fn both_wind_round_the_axis(&self, fi: usize) -> R<bool> {
+        let face = self.faces.get(fi).ok_or("face reference")?;
+        let eval = SurfaceEval::new(&face.surface).map_err(|e| e.to_string())?;
+        let periods = super::natural_periods(&face.surface).map(|n| n.then_some(TAU));
+        let poles: Vec<Vec3> = axis(&face.surface).iter().flat_map(|ax| ax.poles.iter().flatten().copied()).collect();
+        let ends: Vec<Vec<(u32, bool)>> = match self.circles_of_own_seam(fi) {
+            Some((circles, _)) => circles.map(|c| vec![c]).to_vec(),
+            None => face.loops.iter().map(|l| if let Bound::Edges(es) = l { es.clone() } else { Vec::new() }).collect(),
+        };
+        for es in &ends {
+            if es.is_empty() || !matches!(self.winding(&eval, es, periods, &poles)?, [1 | -1, 0]) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The vertices at the ends of the seams the file has: edges that a face round a cylinder, cone, sphere or torus
+    /// runs along both ways.
+    fn seam_ends_as_written(&self) -> HashSet<u32> {
+        self.seam_ends_but_of(&HashSet::new())
+    }
+
+    /// [`Self::seam_ends_as_written`], without the seams of the faces `but`.
+    fn seam_ends_but_of(&self, but: &HashSet<usize>) -> HashSet<u32> {
+        let round = self.faces.iter().enumerate().filter(|(fi, f)| !but.contains(fi) && axis(&f.surface).is_some()).map(|(_, f)| f);
+        let mut ends = HashSet::new();
+        for es in round.flat_map(|f| &f.loops).filter_map(|l| if let Bound::Edges(es) = l { Some(es) } else { None }) {
+            let ways: HashSet<(u32, bool)> = es.iter().copied().collect();
+            let seams = es.iter().filter(|(e, forward)| ways.contains(&(*e, !forward)));
+            ends.extend(seams.filter_map(|(e, _)| self.edges.get(*e as usize)).flat_map(|e| e.vertices));
+        }
+        ends
+    }
+
+    /// Walls of a turned part that follow each other share the circles between them, and so those circles' start
+    /// vertices: each ends the seams of two walls. Before any seam is made, all of them are put at one angle, unless they
+    /// are already. It is the angle of the ones a seam of the file ends at, which stay; else the quarter line of a
+    /// wall's surface that one of them is nearest to, where that is within its reach, and else that vertex's own
+    /// angle. Seated one wall at a time ([`Self::seat_on_ruling`]), a vertex between two walls would leave the first
+    /// one's seam for the second's. A run of walls with a vertex that is out of reach of every angle tried is left to
+    /// that.
+    ///
+    /// Where the file's own seams along a run are not all at one angle themselves, no angle suits each of them, and a wall
+    /// between two of them would slant whatever is done: those seams are taken out, to be made again at the one angle with
+    /// the rest. A run in which every wall has its seam is as the file has it.
+    fn align_wall_starts(&mut self) -> R<()> {
+        self.seam_ends = self.seam_ends_as_written();
+        let mut walls: Vec<(usize, [u32; 2])> = Vec::new();
+        // the walls with a seam of their own: it holds no vertex back, for one it ends at moves only when it is taken out
+        let own_seams: Vec<(usize, [(u32, bool); 2], u32)> =
+            (0..self.faces.len()).filter_map(|fi| self.circles_of_own_seam(fi).map(|(circles, seam)| (fi, circles, seam))).collect();
+        self.loose_seams = own_seams.iter().map(|(_, _, seam)| *seam).collect();
+        let mut seamed: HashSet<usize> = HashSet::new();
+        let mut taken_out: HashSet<u32> = HashSet::new();
+        for fi in 0..self.faces.len() {
+            if let Some(ends) = self.wall_starts(fi)? {
+                walls.push((fi, ends));
+            }
+        }
+        for (fi, circles, _) in own_seams {
+            if let Some(face) = self.faces.get(fi)
+                && let Some(ends) = self.starts_of_wall(face, circles)?
+            {
+                walls.push((fi, ends));
+                seamed.insert(fi);
+            }
+        }
+        let mut at: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        for (w, (_, ends)) in walls.iter().enumerate() {
+            for v in ends {
+                at.entry(*v).or_default().push(w);
+            }
+        }
+        let mut done: HashSet<usize> = HashSet::new();
+        for w in 0..walls.len() {
+            if !done.insert(w) {
+                continue;
+            }
+            let mut run = vec![w];
+            let mut i = 0;
+            while let Some((_, ends)) = run.get(i).and_then(|w| walls.get(*w)) {
+                i += 1;
+                for next in ends.iter().filter_map(|v| at.get(v)).flatten() {
+                    if done.insert(*next) {
+                        run.push(*next);
+                    }
+                }
+            }
+            let run: Vec<(usize, [u32; 2])> = run.iter().filter_map(|w| walls.get(*w).copied()).collect();
+            if run.iter().all(|(fi, _)| seamed.contains(fi)) {
+                continue;
+            }
+            let own: Vec<(usize, [u32; 2])> = run.iter().filter(|(fi, _)| seamed.contains(fi)).copied().collect();
+            // a revolved surface has its seam on a quarter line, whatever angle the walls beside it agree on
+            let on_quarter = run.iter().any(|(fi, _)| self.is_revolved(*fi));
+            let agree = !on_quarter && self.at_one_angle(&run, &own)?;
+            let mut remade = if agree || own.is_empty() { None } else { self.seats_without_seams(&run, &own, on_quarter)? };
+            // the file's seams stay when their ends do
+            remade = remade.filter(|seats| own.iter().flat_map(|(_, ends)| ends).any(|v| self.is_moved(seats, *v)));
+            let remake = remade.is_some();
+            let Some(mut seats) = (if remake { remade } else { self.seats_at_one_angle(&run, &self.seam_ends, on_quarter)? }) else { continue };
+            let moved: HashSet<u32> = seats.keys().copied().filter(|v| self.is_moved(&seats, *v)).collect();
+            seats.retain(|v, _| moved.contains(v));
+            let mut round = !seats.is_empty();
+            for (fi, _) in &run {
+                round = round && self.both_wind_round_the_axis(*fi)?;
+            }
+            if round {
+                for (fi, _) in own.iter().filter(|_| remake) {
+                    taken_out.extend(self.take_seam_out(*fi));
+                }
+                for (v, on) in seats {
+                    self.move_vertex(v, on)?;
+                }
+            }
+        }
+        self.loose_seams = taken_out;
+        self.seam_ends = self.seam_ends_as_written();
+        Ok(())
+    }
+
+    /// Vertex `v` has another place in `seats` than it is at.
+    fn is_moved(&self, seats: &BTreeMap<u32, Vec3>, v: u32) -> bool {
+        seats.get(&v).is_some_and(|on| self.vpoint(v).is_ok_and(|p| on.dist(p) > SEATED))
+    }
+
+    fn is_revolved(&self, fi: usize) -> bool {
+        self.faces.get(fi).and_then(|f| axis(&f.surface)).is_some_and(|ax| matches!(ax.kind, Kind::Revolved(_)))
+    }
+
+    /// The ends of the seams of `own`, walls of `run`, are all at one angle.
+    fn at_one_angle(&self, run: &[(usize, [u32; 2])], own: &[(usize, [u32; 2])]) -> R<bool> {
+        let Some((_, [v, _])) = own.first() else { return Ok(true) };
+        let Some(seats) = self.seated_along(run, BTreeMap::from([(*v, self.vpoint(*v)?)]))? else { return Ok(false) };
+        Ok(own.iter().flat_map(|(_, ends)| ends).all(|v| self.vpoint(*v).is_ok_and(|p| seats.get(v).is_some_and(|on| on.dist(p) <= SEATED))))
+    }
+
+    /// [`Self::seats_at_one_angle`] with the seams of `own` taken out: only seams of other faces keep their ends.
+    fn seats_without_seams(&self, run: &[(usize, [u32; 2])], own: &[(usize, [u32; 2])], on_quarter: bool) -> R<Option<BTreeMap<u32, Vec3>>> {
+        let own: HashSet<usize> = own.iter().map(|(fi, _)| *fi).collect();
+        self.seats_at_one_angle(run, &self.seam_ends_but_of(&own), on_quarter)
+    }
+
+    /// Face `fi`, a wall with a seam of its own, is bounded by the closed edges at its ends alone. The seam it had.
+    fn take_seam_out(&mut self, fi: usize) -> Option<u32> {
+        let (circles, seam) = self.circles_of_own_seam(fi)?;
+        self.faces.get_mut(fi)?.loops = circles.map(|c| Bound::Edges(vec![c])).to_vec();
+        Some(seam)
+    }
+
+    /// Where the vertices of `run`, walls joined at them, go to be at one angle ([`Self::align_wall_starts`]), those in
+    /// `stay` where they are; `None` when no angle tried is within reach of all of them.
+    fn seats_at_one_angle(&self, run: &[(usize, [u32; 2])], stay: &HashSet<u32>, on_quarter: bool) -> R<Option<BTreeMap<u32, Vec3>>> {
+        let mut kept = BTreeMap::new();
+        for v in run.iter().flat_map(|(_, ends)| ends).filter(|v| stay.contains(v)) {
+            kept.insert(*v, self.vpoint(*v)?);
+        }
+        if !kept.is_empty() {
+            return self.seated_along(run, kept);
+        }
+        // each vertex with its wall, how far along its circle a quarter line is, and that line's angle
+        let mut starts: Vec<(f64, usize, u32, f64)> = Vec::new();
+        for (fi, ends) in run {
+            let eval = self.surface_of(*fi)?;
+            for v in ends {
+                let Some(q) = eval.project(self.vpoint(*v)?, None, f64::INFINITY) else { return Ok(None) };
+                let quarter = (q[0] / FRAC_PI_2).round() * FRAC_PI_2;
+                let (Some(on), Some(own)) = (eval.point([quarter, q[1]]), eval.point(q)) else { return Ok(None) };
+                starts.push((on.dist(own), *fi, *v, quarter));
+            }
+        }
+        starts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // at the angle of one of them, the one nearest a quarter line first: nothing to do when none moves, unless the
+        // seams are to be `on_quarter` lines where those are within reach
+        let mut at_own = None;
+        for (_, _, v, _) in &starts {
+            at_own = self.seated_along(run, BTreeMap::from([(*v, self.vpoint(*v)?)]))?;
+            if at_own.is_some() {
+                break;
+            }
+        }
+        if !on_quarter && at_own.as_ref().is_some_and(|seats| !seats.keys().any(|v| self.is_moved(seats, *v))) {
+            return Ok(at_own);
+        }
+        if let Some(&(off, fi, v, quarter)) = starts.first()
+            && self.within_reach(v, off)
+            && let Some(on) = self.at_angle(v, quarter, 0, &self.surface_of(fi)?)?
+            && let Some(seats) = self.seated_along(run, BTreeMap::from([(v, on)]))?
+        {
+            return Ok(Some(seats));
+        }
+        Ok(at_own)
+    }
+
+    /// `seats` and, from them on along the walls of `run`, every other vertex at the angle of the one before it.
+    fn seated_along(&self, run: &[(usize, [u32; 2])], mut seats: BTreeMap<u32, Vec3>) -> R<Option<BTreeMap<u32, Vec3>>> {
+        // a wall with one end seated and one not
+        let next = |seats: &BTreeMap<u32, Vec3>| {
+            run.iter().find_map(|(fi, [a, b])| match (seats.contains_key(a), seats.contains_key(b)) {
+                (true, false) => Some((*fi, *a, *b)),
+                (false, true) => Some((*fi, *b, *a)),
+                _ => None,
+            })
+        };
+        while let Some((fi, from, to)) = next(&seats) {
+            let eval = self.surface_of(fi)?;
+            let Some([u, _]) = seats.get(&from).and_then(|p| eval.project(*p, None, f64::INFINITY)) else { return Ok(None) };
+            let Some(on) = self.at_angle(to, u, 0, &eval)? else { return Ok(None) };
+            seats.insert(to, on);
+        }
+        Ok(Some(seats))
+    }
+
+    fn surface_of(&self, fi: usize) -> R<SurfaceEval> {
+        SurfaceEval::new(&self.faces.get(fi).ok_or("face reference")?.surface).map_err(|e| e.to_string())
     }
 
     /// Join loops `la` (running +u) and `lb` (running −u) of face `fi` by a seam.
@@ -4167,12 +4535,22 @@ impl Assembly<'_> {
             }
         }
         if let Some((i, j)) = pair {
-            if ax.kind == Kind::Ruled {
+            // A seam drawn from one vertex to the other, or at the angle of one of them, misses the
+            // other by the hair they are apart: that one is put on it. One that ends a seam of a face
+            // beside this stays, or that seam would miss it in turn.
+            if matches!(ax.kind, Kind::Ruled | Kind::Sphere(_) | Kind::Torus { .. }) {
                 let (va, vb) = (self.start(*a_es.get(i).ok_or("loop reference")?)?, self.start(*b_es.get(j).ok_or("loop reference")?)?);
                 let off_quarter = |u: f64| (u - (u / FRAC_PI_2).round() * FRAC_PI_2).abs();
-                if off_quarter(angle(self, vb)?) < off_quarter(angle(self, va)?) {
+                let onto_b = match (self.seam_ends.contains(&va), self.seam_ends.contains(&vb)) {
+                    (true, false) => false,
+                    (false, true) => true,
+                    _ => off_quarter(angle(self, vb)?) < off_quarter(angle(self, va)?),
+                };
+                // Where each ends one already, on a ball or a ring, both stay: either move would leave one of those seams.
+                let both_held = !matches!(ax.kind, Kind::Ruled) && self.seam_ends.contains(&va) && self.seam_ends.contains(&vb);
+                if onto_b && !both_held {
                     self.seat_on_ruling(vb, va, d, eval)?;
-                } else {
+                } else if !both_held {
                     self.seat_on_ruling(va, vb, d, eval)?;
                 }
             }

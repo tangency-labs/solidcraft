@@ -2931,3 +2931,43 @@ fn reconstruct_leaves_a_shaft_running_into_a_round_without_two_cones() {
         assert!(notes.is_empty(), "{notes:?}");
     }
 }
+
+/// #35873: `turned-ball-hollows-and-cone-mesh-0.73.0.sc`, saved by SolidCraft 0.73.0 (`solidcraft-cli run --save`), holds
+/// the mesh of a turned part that stands aslant: a ball's zone, two hollow rounds and a cone. One of its round
+/// walls gets its seam when the walls on both sides have theirs, so neither of its circles' start points may move: moved,
+/// it left the neighbour's seam behind, and the part was refused.
+///
+/// By hand, from the profile the mesh was made of: the zone of a ball of radius `R` from `c` to `z` above its middle
+/// holds `π (R² (z - c) - (z³ - c³) / 3)`; a hollow of radius `m`, a quarter of a circle about a point `a` from the
+/// axis, `π ∫ (a - √(m² - x²))² dx` over 0 to `m`, that is `π (a² m - π a m² / 2 + 2 m³ / 3)`; the cone
+/// `π h (r² + r t + t²) / 3`. Together 1495.51, 384.10, 1172.68 and 3811.81: 6864.10 mm³.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_keeps_the_seams_on_both_sides_of_a_round_wall() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/turned-ball-hollows-and-cone-mesh-0.73.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    run(&mut s, "mesh.convert", json!({"body": "Turned", "method": "reconstruct", "tolerance": "0.05 mm"}));
+    assert_no_errors(&s);
+    {
+        let state = s.model.state();
+        let solid = &state.body("Turned").unwrap().body;
+        assert!(!solid.is_mesh());
+        assert!(solid.validity().is_empty());
+        let measurement = solidcraft_kernel::measure(solid).unwrap();
+        let faces = &measurement.merged.face_types;
+        let of = |kind: &str| faces.get(kind).copied().unwrap_or(0);
+        assert_eq!((of("plane"), of("sphere"), of("cone"), faces.values().sum::<usize>()), (2, 1, 1, 6), "{faces:?}");
+    }
+    let (ball, below, above): (f64, f64, f64) = (9.510_010_465, 0.014_108_379, 6.124_225_760);
+    let zone = PI * (ball * ball * (above - below) - (above * above * above - below * below * below) / 3.0);
+    let hollow = |a: f64, m: f64| PI * (a * a * m - PI * a * m * m / 2.0 + 2.0 * m * m * m / 3.0);
+    let (foot, top, high): (f64, f64, f64) = (12.956_586_429, 15.867, 5.822);
+    let cone = PI * high * (foot * foot + foot * top + top * top) / 3.0;
+    let exact = zone + hollow(9.322_586_429, 2.047) + hollow(foot, 3.634) + cone;
+    assert!((exact - 6_864.10).abs() < 0.01, "{exact}");
+    let got = volume(&mut s);
+    assert!((got - exact).abs() < 0.01, "{got} against {exact}");
+    let notes: Vec<_> = s.model.results.iter().filter_map(|r| r.warning.clone()).collect();
+    assert!(notes.is_empty(), "{notes:?}");
+}

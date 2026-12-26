@@ -14863,3 +14863,227 @@ fn a_plane_beside_free_curves_keeps_the_reason_the_file_built_nothing() {
     let error = step_import(&format!("{head}{FREE_CURVES}{plane}{TAIL}")).expect_err("nothing to build").to_string();
     assert!(error.contains("no bodies (the file's schema HAND_MADE"), "{error}");
 }
+
+/// A part turned about z: its flat ends and the `walls` between its `rims` (height, radius, and the angle its
+/// circle's one vertex is at), from the bottom up. No wall has a seam in the file, so each gets one.
+fn turned_without_seams(rims: &[(f64, f64, f64)], walls: &[&str]) -> String {
+    turned_without_seams_in_order(rims, walls, &(0..walls.len()).collect::<Vec<_>>())
+}
+
+/// [`turned_without_seams`], the faces of the walls written in `order`.
+fn turned_without_seams_in_order(rims: &[(f64, f64, f64)], walls: &[&str], order: &[usize]) -> String {
+    let f = |x: f64| format!("{x:.17E}");
+    let mut t = String::from(HEAD);
+    t += "#10=CARTESIAN_POINT('',(0.,0.,0.));\n#12=DIRECTION('',(0.,0.,1.));\n#13=DIRECTION('',(1.,0.,0.));\n#14=AXIS2_PLACEMENT_3D('',#10,#12,#13);\n";
+    for (k, &(z, r, a)) in rims.iter().enumerate() {
+        let n = 100 + 10 * k;
+        t += &format!("#{n}=CARTESIAN_POINT('',(0.,0.,{}));\n#{}=AXIS2_PLACEMENT_3D('',#{n},#12,#13);\n", f(z), n + 1);
+        t += &format!(
+            "#{}=CARTESIAN_POINT('',({},{},{}));\n#{}=VERTEX_POINT('',#{});\n",
+            n + 2,
+            f(r * a.det_cos()),
+            f(r * a.det_sin()),
+            f(z),
+            n + 3,
+            n + 2
+        );
+        t += &format!("#{}=CIRCLE('',#{},{});\n#{}=EDGE_CURVE('',#{},#{},#{},.T.);\n", n + 4, n + 1, f(r), n + 5, n + 3, n + 3, n + 4);
+    }
+    let last = rims.len() - 1;
+    let mut faces: Vec<(Vec<(usize, &str)>, String, &str)> =
+        order.iter().map(|&k| (vec![(k + 1, ".F."), (k, ".T.")], walls[k].to_string(), ".T.")).collect();
+    faces.push((vec![(0, ".F.")], "PLANE('',#101)".into(), ".F."));
+    faces.push((vec![(last, ".T.")], format!("PLANE('',#{})", 101 + 10 * last), ".T."));
+    let mut shell = Vec::new();
+    for (i, (bounds, surface, sense)) in faces.iter().enumerate() {
+        let n = 1000 + 20 * i;
+        let mut named = Vec::new();
+        for (k, (rim, way)) in bounds.iter().enumerate() {
+            let (m, kind) = (n + 4 * k, if k == 0 { "FACE_OUTER_BOUND" } else { "FACE_BOUND" });
+            t += &format!("#{m}=ORIENTED_EDGE('',*,*,#{},{way});\n#{}=EDGE_LOOP('',(#{m}));\n", 105 + 10 * rim, m + 1);
+            t += &format!("#{}={kind}('',#{},.T.);\n", m + 2, m + 1);
+            named.push(format!("#{}", m + 2));
+        }
+        t += &format!("#{}={surface};\n#{}=ADVANCED_FACE('',({}),#{},{sense});\n", n + 10, n + 11, named.join(","), n + 10);
+        shell.push(format!("#{}", n + 11));
+    }
+    t += &format!("#90=CLOSED_SHELL('',({}));\n#91=MANIFOLD_SOLID_BREP('Turned',#90);\n#92=SHAPE_REPRESENTATION('',(#91),#93);\n", shell.join(","));
+    t += &context(93, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    t += TAIL;
+    t
+}
+
+/// `text` of [`turned_without_seams`] with a seam up its wall `k`, a cylinder: the wall's two bounds made one, up and down
+/// a line between the start points of its circles.
+fn with_the_files_seam(text: &str, k: usize) -> String {
+    let (n, id, rim) = (1000 + 20 * k, 700 + 10 * k, 102 + 10 * k);
+    let (above, two) = (format!("#{}=EDGE_LOOP('',(#{n}));\n", n + 1), format!("(#{},#{})", n + 2, n + 6));
+    assert!(text.contains(&above) && text.contains(&two));
+    let line = format!(
+        "#{id}=DIRECTION('',(0.,0.,1.));\n#{}=VECTOR('',#{id},1.);\n#{}=LINE('',#{rim},#{});\n#{}=EDGE_CURVE('',#{},#{},#{},.T.);\n",
+        id + 1,
+        id + 2,
+        id + 1,
+        id + 3,
+        rim + 1,
+        rim + 11,
+        id + 2
+    );
+    let uses = format!("#{}=ORIENTED_EDGE('',*,*,#{},.T.);\n#{}=ORIENTED_EDGE('',*,*,#{},.F.);\n", id + 4, id + 3, id + 5, id + 3);
+    let round = format!("#{}=EDGE_LOOP('',(#{},#{},#{n},#{}));\n", n + 1, n + 4, id + 4, id + 5);
+    text.replacen(&above, &(line + &uses + &round), 1).replacen(&two, &format!("(#{})", n + 2), 1)
+}
+
+/// `text` is one closed solid of `volume` that SMLib's check takes.
+fn assert_passes_the_check(text: &str, volume: f64, what: &str) {
+    let imp = step_import(text).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{what}: {:?}", imp.warnings);
+    assert!(imp.bodies[0].closed && !imp.warnings.iter().any(|w| w.contains("needs repair")), "{what}: {:?}", imp.warnings);
+    let body = &imp.bodies[0].body;
+    assert_eq!(crate::validation::failing_check(body).unwrap(), crate::validation::Checked::Passed, "{what}");
+    let got = measure(body).unwrap().volume;
+    assert!(rel(got, volume) < 1e-6, "{what}: {got}, not {volume}");
+}
+
+/// #35873: the wall of a ball's slice, or a rounded edge, whose two circles start a hair apart round the axis gets a
+/// seam both of them start on, as a cylinder's does. The slice of a ball of radius 5 from its middle to height 3 holds
+/// `pi (25 * 3 - 3^3 / 3)` = 66 pi. The disc of radius 4 with a rounded edge of radius 2 round it, 2 high, holds
+/// `pi (4^2 * 2 + 2 * 4 * pi 2^2 / 4 + 2 * 2^3 / 3)`.
+#[test]
+fn a_ball_or_ring_wall_whose_circles_start_a_hair_apart_gets_a_seam_that_passes_the_check() {
+    use std::f64::consts::PI;
+    for shift in [0.0, 3.5e-8, -3.5e-8] {
+        let ball = turned_without_seams(&[(0.0, 5.0, 0.0), (3.0, 4.0, shift)], &["SPHERICAL_SURFACE('',#14,5.)"]);
+        assert_passes_the_check(&ball, 66.0 * PI, &format!("ball, {shift}"));
+        let ring = turned_without_seams(&[(0.0, 6.0, shift), (2.0, 4.0, 0.0)], &["TOROIDAL_SURFACE('',#14,4.,2.)"]);
+        assert_passes_the_check(&ring, PI * (32.0 + 8.0 * PI + 16.0 / 3.0), &format!("ring, {shift}"));
+    }
+}
+
+/// #35873: a rounded edge on a shaft, the circle between them starting a hair off both others. The seam of the wall read
+/// second starts where the first one's does: moved again, that vertex left the first seam. The disc of the test above on
+/// a shaft of radius 6, 3 long: 108 pi more.
+#[test]
+fn a_seam_beside_another_starts_where_that_one_does() {
+    use std::f64::consts::PI;
+    let volume = PI * (108.0 + 32.0 + 8.0 * PI + 16.0 / 3.0);
+    let (shaft, ring) = ("CYLINDRICAL_SURFACE('',#14,6.)", "TOROIDAL_SURFACE('',#14,4.,2.)");
+    let rims = [(-3.0, 6.0, -1.0e-8), (0.0, 6.0, 3.5e-8), (2.0, 4.0, 0.0)];
+    assert_passes_the_check(&turned_without_seams(&rims, &[shaft, ring]), volume, "the ring on top");
+    // the other way up the ring is the first wall
+    let rims = [(-2.0, 4.0, -1.0e-8), (0.0, 6.0, 3.5e-8), (3.0, 6.0, 0.0)];
+    assert_passes_the_check(&turned_without_seams(&rims, &[ring, shaft]), volume, "the ring below");
+}
+
+/// #35873: a wall whose seam the file has, beside a rounded edge without one: the circle they share stays where the file's
+/// seam ends, and the other circle goes to its angle. And walls whose circles start at one angle a hair off the quarter
+/// line are left there. The shaft and rounded edge of the tests above.
+#[test]
+fn a_seam_beside_the_files_own_ends_where_that_one_does() {
+    use std::f64::consts::PI;
+    let volume = PI * (108.0 + 32.0 + 8.0 * PI + 16.0 / 3.0);
+    let walls = ["CYLINDRICAL_SURFACE('',#14,6.)", "TOROIDAL_SURFACE('',#14,4.,2.)"];
+    for shifts in [[3.5e-8, 3.5e-8, 0.0], [3.5e-8, 3.5e-8, -7.0e-8], [0.7, 0.7, 0.7 + 3.5e-8]] {
+        let rims = [(-3.0, 6.0, shifts[0]), (0.0, 6.0, shifts[1]), (2.0, 4.0, shifts[2])];
+        let text = turned_without_seams(&rims, &walls);
+        let with_seam = with_the_files_seam(&text, 0);
+        assert_passes_the_check(&with_seam, volume, &format!("the file's seam, {shifts:?}"));
+    }
+    for together in [1.0e-8, 1.0e-7, -3.0e-7] {
+        let rims = [(-3.0, 6.0, together), (0.0, 6.0, together), (2.0, 4.0, together)];
+        assert_passes_the_check(&turned_without_seams(&rims, &walls), volume, &format!("together at {together}"));
+    }
+}
+
+/// #35873: three walls whose faces the file lists with the middle one last, so both its circles already end the seams of
+/// the walls beside it when its own is made: moved then, one of them left its neighbour's. The rounded edge of the test
+/// above, on a shaft of radius 6, 3 long, and under one of radius 4, 3 long: 108 pi and 48 pi more. In the second set no
+/// circle starts on the quarter line, and in the third they start nowhere near one.
+#[test]
+fn walls_get_seams_that_pass_the_check_whatever_order_their_faces_are_in() {
+    use std::f64::consts::PI;
+    let volume = PI * (108.0 + 48.0 + 32.0 + 8.0 * PI + 16.0 / 3.0);
+    let walls = ["CYLINDRICAL_SURFACE('',#14,6.)", "TOROIDAL_SURFACE('',#14,4.,2.)", "CYLINDRICAL_SURFACE('',#14,4.)"];
+    for shifts in [[0.0, 3.5e-8, -1.0e-8, 2.0e-8], [1.0e-8, -7.0e-8, -7.0e-8, 1.2e-7], [0.7, 0.7 + 3.5e-8, 0.7 - 1.0e-8, 0.7 + 2.0e-8]] {
+        let rims = [(-3.0, 6.0, shifts[0]), (0.0, 6.0, shifts[1]), (2.0, 4.0, shifts[2]), (5.0, 4.0, shifts[3])];
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [2, 0, 1]] {
+            let text = turned_without_seams_in_order(&rims, &walls, &order);
+            assert_passes_the_check(&text, volume, &format!("{shifts:?}, faces in order {order:?}"));
+        }
+    }
+}
+
+/// #35873: a rounded edge without a seam between two shafts whose seams the file has, straight, but a hair apart round the
+/// axis. A seam between the two slants, and one end moved leaves the seam it belongs to, so all three are made at one
+/// angle. The part of the test above.
+#[test]
+fn a_wall_between_two_of_the_files_seams_a_hair_apart_gets_a_seam_that_passes_the_check() {
+    use std::f64::consts::PI;
+    let volume = PI * (108.0 + 48.0 + 32.0 + 8.0 * PI + 16.0 / 3.0);
+    let walls = ["CYLINDRICAL_SURFACE('',#14,6.)", "TOROIDAL_SURFACE('',#14,4.,2.)", "CYLINDRICAL_SURFACE('',#14,4.)"];
+    for [below, above] in [[-7.0e-8, 3.0e-8], [6.0e-8, -2.0e-8], [-3.5e-8, 1.0e-8]] {
+        let rims = [(-3.0, 6.0, below), (0.0, 6.0, below), (2.0, 4.0, above), (5.0, 4.0, above)];
+        let text = with_the_files_seam(&with_the_files_seam(&turned_without_seams(&rims, &walls), 0), 2);
+        assert_passes_the_check(&text, volume, &format!("{below}, {above}"));
+        // four circles and a seam up each wall: those taken out are gone
+        assert_eq!(step_import(&text).unwrap().bodies[0].body.edge_count(), 7, "{below}, {above}");
+    }
+}
+
+/// #35873: a wall between two that have their seams, read last. The seam of the wall above has cut the circle between them
+/// into two arcs, and this one's moves the vertex they share onto its line: the arcs end there too, on the same circle. Left
+/// where they were, their ends lay 0.4 to 1 millionth of a mm off it. A ball of radius 5 from its middle to height 3,
+/// 66 pi, and on it the rounded discs of radius 6 (edge 2) and 6 (edge 3), 2 and 3 high.
+#[test]
+fn arcs_end_where_the_seam_of_the_wall_read_last_moves_their_vertex() {
+    use std::f64::consts::PI;
+    let volume = PI * (66.0 + 32.0 + 8.0 * PI + 16.0 / 3.0 + 27.0 + 13.5 * PI + 18.0);
+    let walls = ["SPHERICAL_SURFACE('',#101,5.)", "TOROIDAL_SURFACE('',#121,4.,2.)", "TOROIDAL_SURFACE('',#121,3.,3.)"];
+    for order in [[0, 2, 1], [2, 0, 1]] {
+        for (start, off) in [(0.3, 6.7e-8), (1.1, -1.0e-7), (-2.5, 1.6e-7)] {
+            let rims = [(0.0, 5.0, start), (3.0, 4.0, start - 0.0446), (5.0, 6.0, start + off), (8.0, 3.0, start - 0.022)];
+            assert_passes_the_check(&turned_without_seams_in_order(&rims, &walls, &order), volume, &format!("{order:?}, {start}, {off}"));
+        }
+    }
+}
+
+/// #35873: circles that start further apart than the file's tolerance, but nearer than an edge can be short: a seam from
+/// one start cut a piece of 2 to 9 millionths of a mm off the other circle. They start at one angle instead, which leaves
+/// them the same circles. The shaft and rounded edge of the tests above.
+#[test]
+fn walls_whose_circles_start_a_little_over_the_tolerance_apart_get_no_short_edge() {
+    use std::f64::consts::PI;
+    let volume = PI * (108.0 + 32.0 + 8.0 * PI + 16.0 / 3.0);
+    let walls = ["CYLINDRICAL_SURFACE('',#14,6.)", "TOROIDAL_SURFACE('',#14,4.,2.)"];
+    for shifts in [[0.0, 4.0e-7, -5.0e-7], [0.7, 0.7 + 1.5e-6, 0.7 - 2.0e-7]] {
+        let rims = [(-3.0, 6.0, shifts[0]), (0.0, 6.0, shifts[1]), (2.0, 4.0, shifts[2])];
+        let text = turned_without_seams(&rims, &walls);
+        assert_passes_the_check(&text, volume, &format!("{shifts:?}"));
+        // three circles and a seam up each wall
+        assert_eq!(step_import(&text).unwrap().bodies[0].body.edge_count(), 5, "{shifts:?}");
+    }
+}
+
+/// #35873: walls whose circles start under a thousandth of a millimetre apart get one start, a move that leaves the
+/// circles where they are, so the vertex's tolerance stays the file's. Grown to the length of the move, it reached the
+/// piece that the next wall's seam cuts off the next circle, whose start is too far away to go with them. Cylinders and
+/// cones by turns, each 2 high: `2 pi (20^2 + 22^2)` and `2 pi / 3 (r^2 + r (r + 2) + (r + 2)^2)` for r = 20 and 22.
+#[test]
+fn a_start_moved_beside_a_wall_that_keeps_its_own_does_not_reach_it() {
+    use std::f64::consts::{FRAC_PI_4, PI};
+    let radii = [20.0, 20.0, 22.0, 22.0, 24.0];
+    let wall = |k: usize| match k % 2 {
+        0 => format!("CYLINDRICAL_SURFACE('',#{},{:.1})", 101 + 10 * k, radii[k]),
+        _ => format!("CONICAL_SURFACE('',#{},{:.1},{FRAC_PI_4:.17})", 101 + 10 * k, radii[k]),
+    };
+    let walls: Vec<String> = (0..4).map(wall).collect();
+    let walls: Vec<&str> = walls.iter().map(String::as_str).collect();
+    let cone = |r: f64| 2.0 * PI / 3.0 * (r * r + r * (r + 2.0) + (r + 2.0) * (r + 2.0));
+    let volume = 2.0 * PI * (400.0 + 484.0) + cone(20.0) + cone(22.0);
+    // how far each circle's start is round it from the quarter line, mm
+    let starts = [[2.223e-3, 2.025e-4, -8.668e-4, -1.602e-4, 2.168e-3], [2.5e-3, 1.1e-4, -9.4e-4, -2.0e-5, 1.5e-3]];
+    for off in starts {
+        let rims: Vec<(f64, f64, f64)> = (0..5).map(|k| (2.0 * k as f64, radii[k], off[k] / radii[k])).collect();
+        assert_passes_the_check(&turned_without_seams(&rims, &walls), volume, &format!("{off:?}"));
+    }
+}
