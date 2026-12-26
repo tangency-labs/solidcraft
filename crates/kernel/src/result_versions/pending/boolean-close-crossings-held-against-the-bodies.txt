@@ -1,0 +1,1 @@
+boolean: where an edge crosses a face twice close together, a join, cut or intersection is held against points of both bodies, and made with one vertex for both crossings where it is refused or a point shows it wrong (#37299)

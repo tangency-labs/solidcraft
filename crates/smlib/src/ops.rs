@@ -323,8 +323,8 @@ impl Brep {
 
     /// The first of `points` that shows `result` is not `self` and `other` combined by `op` (`None`:
     /// the result is empty), as [`solidcore_ops::boolean::refuting_point`] finds it.
-    pub fn refuting_point(&self, other: &Brep, op: BooleanOp, result: Option<&Brep>, points: &[[f64; 3]]) -> Result<Option<[f64; 3]>> {
-        core::boolean::refuting_point(self.core(), other.core(), op, result.map(Brep::core), points)
+    pub fn refuting_point(&self, other: &Brep, op: BooleanOp, result: Option<&Brep>, points: &[[f64; 3]], reach: f64) -> Result<Option<[f64; 3]>> {
+        core::boolean::refuting_point(self.core(), other.core(), op, result.map(Brep::core), points, reach)
     }
 
     /// [`Brep::boolean_tagged`] of operands each either read (`Ok`) or handed over by the caller,
