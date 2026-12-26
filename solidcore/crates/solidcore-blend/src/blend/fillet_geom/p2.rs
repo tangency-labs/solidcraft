@@ -4924,7 +4924,7 @@ impl FilletBrep {
                         crate::math::rad_to_deg(corners.corner(corner)?.tangency_tol_radians);
                     let mut next = match far {
                         Some(far) => {
-                            crate::blend::blend_corner::end::side_edgeuse_across_seam_vertex(
+                            crate::blend::blend_corner::end::side_edgeuse_across_seam_or_split_vertex(
                                 k, target, curr_eu1, far, tol_deg,
                             )?
                         }
@@ -5248,9 +5248,11 @@ impl FilletBrep {
                 };
                 let tol_deg = crate::math::rad_to_deg(corners.corner(corner)?.tangency_tol_radians);
                 let next = match far {
-                    Some(far) => crate::blend::blend_corner::end::side_edgeuse_across_seam_vertex(
-                        k, target, curr_eu2, far, tol_deg,
-                    )?,
+                    Some(far) => {
+                        crate::blend::blend_corner::end::side_edgeuse_across_seam_or_split_vertex(
+                            k, target, curr_eu2, far, tol_deg,
+                        )?
+                    }
                     None => None,
                 };
                 if let (Some(next), Some(far)) = (next, far) {

@@ -1397,7 +1397,7 @@ impl FilletCorner {
             let Some(side_eu) = find_side_edgeuse(target, eu1_, only)? else {
                 continue;
             };
-            if crate::blend::blend_corner::end::side_edgeuse_across_seam_vertex(
+            if crate::blend::blend_corner::end::side_edgeuse_across_seam_or_split_vertex(
                 k,
                 target,
                 side_eu,

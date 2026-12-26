@@ -1315,9 +1315,11 @@ impl FilletBrep {
                     break;
                 }
                 curr = match to {
-                    Some(to) => crate::blend::blend_corner::end::side_edgeuse_across_seam_vertex(
-                        k, target, eu, to, tol_deg,
-                    )?,
+                    Some(to) => {
+                        crate::blend::blend_corner::end::side_edgeuse_across_seam_or_split_vertex(
+                            k, target, eu, to, tol_deg,
+                        )?
+                    }
                     None => None,
                 };
                 // Not upstream (solidcore-native, [`crate::blend::fillet_tangent_rollover`]): a rail rolled over a smooth
