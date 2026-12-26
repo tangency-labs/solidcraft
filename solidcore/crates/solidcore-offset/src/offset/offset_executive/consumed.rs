@@ -69,7 +69,7 @@ fn same_plane(a: Plane, b: Plane) -> bool {
         && a.normal.dot(b.origin - a.origin).abs() <= gamma(32) * magnitude
 }
 
-fn match_plane(b: &Brep, p: Plane) -> Result<Option<FaceId>> {
+pub(in crate::offset) fn match_plane(b: &Brep, p: Plane) -> Result<Option<FaceId>> {
     let mut found = None;
     for f in bp1::faces(b, None)? {
         if plane(b, f)?.is_some_and(|q| same_plane(p, q)) {
@@ -324,6 +324,47 @@ pub(in crate::offset) fn within_width(
             {
                 return Ok(true);
             }
+        }
+        pieces *= 2;
+    }
+    Ok(false)
+}
+
+/// Whether face `f` lies, by its hulls ([`hull`]), within `radius` of the line through
+/// `origin` along the unit `axis`: a cylinder is convex, so it holds what its hull points
+/// hold. The face is cut into 1, 2, 4, then 8 pieces each way until they do. Each distance
+/// is taken with its rounding: fewer than 32 rounded operations on the point and the origin.
+/// `false` for a face without such a hull.
+pub(in crate::offset) fn within_cylinder(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    origin: Point3,
+    axis: Vec3,
+    radius: f64,
+) -> Result<bool> {
+    if !radius.is_finite() {
+        return Ok(false);
+    }
+    let inside = |point: &CPoint| {
+        if point.w != NOW && !(point.w > 0.0 && point.w.is_finite()) {
+            return false;
+        }
+        let q = point.to_euclid();
+        let from = q - origin;
+        let across = from - axis * axis.dot(from);
+        let magnitude =
+            q.x.abs() + q.y.abs() + q.z.abs() + origin.x.abs() + origin.y.abs() + origin.z.abs();
+        across.length() + gamma(32) * magnitude <= radius
+    };
+    let mut pieces = 1;
+    while pieces <= MAX_PIECES {
+        k.check_cancelled(OP)?;
+        let Some(points) = hull(k, b, f, pieces)? else {
+            return Ok(false);
+        };
+        if !points.is_empty() && points.iter().all(inside) {
+            return Ok(true);
         }
         pieces *= 2;
     }
