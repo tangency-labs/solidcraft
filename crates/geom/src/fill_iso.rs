@@ -2070,17 +2070,19 @@ fn solve(
 
         let weighted = |k: f64| least_squares(&quilt, &rows, &energy, energy_scale, regularization * k, origin, weigh);
         // Only a solve that fails is weighted again: every other fill keeps its points.
-        let solved = match weighted(heavier) {
-            Ok(solved) => solved,
-            Err(first) => HEAVIER_FAIRING.iter().filter(|k| **k > heavier).find_map(|k| weighted(*k).ok()).ok_or(first)?,
+        let (solved, as_asked) = match weighted(heavier) {
+            Ok(solved) => (solved, true),
+            Err(first) => (HEAVIER_FAIRING.iter().filter(|k| **k > heavier).find_map(|k| weighted(*k).ok()).ok_or(first)?, false),
         };
         quilt.set(&solved);
         located = spec.points.iter().map(|p| nearest(&quilt, *p)).collect();
         (report, along) = measure(&quilt, stations, spec.points, &located, spoke_count)?;
         // With a heavier or another fairing the rounds hardly move the fill: one that folds or
         // misses its neighbours after the first does after the last, so the others are not spent on
-        // it.
-        if (heavier > 1.0 || weigh.0 != Weigh::Sum) && (quilt.patches.iter().any(folds) || along.angle.iter().any(|a| *a > spec.angle_tol)) {
+        // it. (One whose round only a still heavier fairing solved may be solved as asked later.)
+        if (heavier > 1.0 || (weigh.0 != Weigh::Sum && as_asked))
+            && (quilt.patches.iter().any(folds) || along.angle.iter().any(|a| *a > spec.angle_tol))
+        {
             break;
         }
         let relinearise = top >= 2 || !spec.points.is_empty();
