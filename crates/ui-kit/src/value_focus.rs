@@ -242,6 +242,36 @@ pub fn editor_has_focus(ctx: &egui::Context) -> bool {
         .is_some_and(|id| ctx.memory(|memory| memory.focused() == Some(id)))
 }
 
+/// Marks the widget ids of pick fields ([`crate::selection_field`]).
+#[derive(Clone)]
+struct PickField;
+
+pub(crate) fn note_pick_field(response: &egui::Response) {
+    response.ctx.data_mut(|data| data.insert_temp(response.id, PickField));
+}
+
+/// True while a pick field holds the keyboard. It is no other field, so the active pick field
+/// keeps its accent look beside the focus ring (#39320).
+pub fn pick_field_has_focus(ctx: &egui::Context) -> bool {
+    ctx.memory(|memory| memory.focused()).is_some_and(|id| ctx.data(|data| data.get_temp::<PickField>(id)).is_some())
+}
+
+fn tab_past_picks_id() -> egui::Id {
+    egui::Id::unique("sc_tab_past_pick_fields")
+}
+
+/// The Tab that starts from no field goes to the first other control: the pick fields drawn in the
+/// rest of this pass don't take it.
+pub fn tab_past_pick_fields(ctx: &egui::Context) {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|data| data.insert_temp(tab_past_picks_id(), pass));
+}
+
+pub(crate) fn tab_passes_pick_fields(ctx: &egui::Context) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|data| data.get_temp::<u64>(tab_past_picks_id())) == Some(pass)
+}
+
 /// Only value boxes drawn this pass can receive the keyboard after a viewport pick.
 pub fn canvas_value_fields(ctx: &egui::Context) -> Vec<(egui::Id, usize)> {
     ctx.data(|data| data.get_temp::<(u64, Vec<(egui::Id, usize)>)>(egui::Id::unique("sc_canvas_value_focus")))

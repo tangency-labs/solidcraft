@@ -14,6 +14,16 @@ pub(super) fn selection_chip(ui: &mut egui::Ui, label: &str, text: &str, state: 
     chip
 }
 
+/// Whether a pick field's clear button was clicked. It goes with the picks, so when Enter or Space
+/// clicked it the keyboard moves to the field itself: with no field holding it, the same Enter would
+/// also press the window's OK.
+pub(super) fn cleared(clear: &egui::Response, chip: &egui::Response) -> bool {
+    if clear.clicked() && clear.has_focus() {
+        chip.request_focus();
+    }
+    clear.clicked()
+}
+
 /// The theme's colour for a box's picks in the view, and for the strip beside the box.
 pub(crate) fn pick_colour(colour: PickColour) -> egui::Color32 {
     let t = solidcraft_theme::Tokens::get();
@@ -47,7 +57,7 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, pick: &GeometryPick<'_>, out: &m
                 let rect = egui::Rect::from_center_size(egui::pos2(chip_rect.right() - square.x / 2.0, chip_rect.center().y), square);
                 let clear = kit::icon_button_at(ui, rect, "close", "Clear the selection");
                 crate::scenario::publish_handle(&format!("dialog:clear:{}", pick.label), clear.rect.center());
-                out.clear = clear.clicked();
+                out.clear = cleared(&clear, &chip);
                 if let Some(open) = pick.expanded {
                     let at = rect.translate(egui::vec2(-square.x, 0.0));
                     let tip = solidcraft_ui_text::tr_label(if open { "Hide the picked items" } else { "Show the picked items" });
@@ -56,6 +66,8 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, pick: &GeometryPick<'_>, out: &m
                     out.toggle = toggle.clicked();
                 }
             }
+            // A pointer click leaves neither button nor field the keyboard.
+            out.by_keyboard = (out.activate || out.clear) && chip.has_focus();
         })
     });
     if let Some(before) = pick.chain {

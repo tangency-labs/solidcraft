@@ -2061,10 +2061,17 @@ pub struct Selection {
 }
 
 /// Three looks: the active input in accent, a filled one in a quiet neutral tint, an empty one plain.
+/// Tab reaches it, and the focus ring goes around any of the three. Enter or Space clicks it and
+/// leaves it the keyboard; a pointer click does not, as on the icon buttons.
 pub fn selection_field(ui: &mut Ui, text: &str, options: Selection) -> Response {
     let Selection { active, filled } = options;
     let t = Tokens::get();
-    let (rect, response) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), row_height()), egui::Sense::CLICK);
+    let sense = if crate::value_focus::tab_passes_pick_fields(ui.ctx()) { egui::Sense::CLICK } else { egui::Sense::click() };
+    let (rect, response) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), row_height()), sense);
+    crate::value_focus::note_pick_field(&response);
+    if response.clicked_by(egui::PointerButton::Primary) {
+        response.surrender_focus();
+    }
     // A separate action fill lets two-colour palettes reserve the focus accent for inverted ink.
     let inverted = t.form_primary_fill != t.form_primary;
     if active && !filled && !inverted {
@@ -2108,6 +2115,9 @@ pub fn selection_field(ui: &mut Ui, text: &str, options: Selection) -> Response 
         },
         false,
     );
+    if response.has_focus() {
+        crate::app_bar::paint_focus(ui.painter(), rect, t.control_radius);
+    }
     publish(ui, &response, egui::Role::Button);
     solidcraft_ui_registry::publish_rect(&format!("dialog:field:{}", label(ui)), rect);
     solidcraft_ui_registry::publish_count(&format!("dialog:selection:{}:filled", label(ui)), f64::from(filled));

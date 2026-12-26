@@ -2710,3 +2710,64 @@ fn a_focused_value_field_is_known_and_a_text_cell_is_not() {
     assert_eq!(focused(value_id), Some(value_id));
     assert_eq!(focused(text_id), None);
 }
+
+/// Tab puts the focus ring around a pick field in each of its looks, and Space and Enter click it
+/// and leave it the keyboard. A pointer click takes the keyboard off it (#39320).
+#[test]
+fn a_pick_field_takes_the_keyboard_and_shows_the_focus_ring_in_every_look() {
+    for (active, filled) in [(true, true), (true, false), (false, true), (false, false)] {
+        let ctx = context();
+        let draw = |events: Vec<egui::Event>| {
+            let mut response = None;
+            let output = raw_frame(&ctx, egui::RawInput { events, ..Default::default() }, |ui| {
+                scope(ui, |ui| response = Some(selection_field(ui, "Axis", Selection { active, filled })));
+            });
+            let response = response.unwrap();
+            let ring = egui::Stroke::new(1.5, solidcraft_theme::Tokens::get().accent);
+            let ringed = output.shapes.iter().any(|s| {
+                matches!(&s.shape, egui::Shape::Rect(r)
+                    if r.rect == response.rect && r.stroke == ring && r.stroke_kind == egui::StrokeKind::Middle)
+            });
+            (response.clicked(), response.has_focus(), ringed, response.rect.center())
+        };
+        let look = format!("active: {active}, filled: {filled}");
+        let (clicked, focused, ringed, at) = draw(vec![]);
+        assert_eq!((clicked, focused, ringed), (false, false, false), "{look}: at rest");
+        let (clicked, focused, ringed, _) = draw(key(egui::Key::Tab));
+        assert_eq!((clicked, focused, ringed), (false, true, true), "{look}: Tab");
+        assert!(pick_field_has_focus(&ctx), "{look}");
+        for press in [egui::Key::Space, egui::Key::Enter] {
+            let (clicked, focused, ringed, _) = draw(key(press));
+            assert_eq!((clicked, focused, ringed), (true, true, true), "{look}: {press:?}");
+        }
+        draw(pointer(at, true));
+        let (clicked, focused, ringed, _) = draw(pointer(at, false));
+        assert_eq!((clicked, focused, ringed), (true, false, false), "{look}: a pointer click");
+        assert!(!pick_field_has_focus(&ctx), "{look}");
+    }
+}
+
+/// A Tab sent past the pick fields lands on the control after them; Shift+Tab goes back to the field.
+#[test]
+fn a_tab_past_the_pick_fields_leaves_them_to_shift_tab() {
+    let ctx = context();
+    let draw = |events: Vec<egui::Event>, past: bool| {
+        let mut focus = (false, false);
+        let _ = raw_frame(&ctx, egui::RawInput { events, ..Default::default() }, |ui| {
+            if past {
+                tab_past_pick_fields(ui.ctx());
+            }
+            scope(ui, |ui| {
+                let field = selection_field(ui, "Axis", Selection { active: true, filled: false });
+                let next = ui.button("Next");
+                focus = (field.has_focus(), next.has_focus());
+            });
+        });
+        focus
+    };
+    draw(vec![], false);
+    assert_eq!(draw(key(egui::Key::Tab), true), (false, true));
+    let back = egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::SHIFT };
+    draw(vec![back], false);
+    assert_eq!(draw(vec![], false), (true, false));
+}

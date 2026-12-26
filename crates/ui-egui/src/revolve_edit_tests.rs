@@ -293,6 +293,63 @@ fn only_the_active_selection_field_looks_active() {
     assert_ne!(filled, t.control_border, "filled inactive differs from empty inactive");
 }
 
+/// Shift+Tab goes from the Angle back to the pick fields. Enter or Space there makes the field the
+/// active one, and Enter on its clear button empties it; none of them presses OK (#39320).
+#[test]
+fn the_keyboard_reaches_activates_and_clears_a_pick_field() {
+    let mut h = make(Harness::new(), json!("Y"));
+    open(&mut h);
+    // As the open window has it: editing a feature rolls the history back to it.
+    let before = serde_json::to_value(&*h.app.session.doc).unwrap();
+    let focused_rect = |h: &Harness| h.ctx.memory(|m| m.focused()).and_then(|id| h.ctx.read_response(id)).map(|r| r.rect);
+    let on_field = |h: &Harness, label: &str| focused_rect(h).is_some_and(|r| crate::scenario::rect_of(&format!("dialog:field:{label}")) == Some(r));
+    let key = |h: &mut Harness, name: &str, shift: bool| {
+        h.step(&json!({"key": name, "shift": shift})).unwrap();
+        h.frames(2);
+    };
+    let back_to = |h: &mut Harness, label: &str| {
+        for _ in 0..32 {
+            key(h, "Tab", true);
+            if on_field(h, label) {
+                return;
+            }
+        }
+        panic!("Shift+Tab did not reach {label}");
+    };
+    let active = |h: &Harness| h.app.dialog.as_ref().expect("the key left the window open").active;
+    let look = |label: &str| crate::scenario::count_of(&format!("dialog:selection:{label}:active"));
+
+    let angle = crate::scenario::rect_of("dialog:Angle").map(|r| r.center()).or_else(|| crate::scenario::handle_at("dialog:Angle")).unwrap();
+    h.step(&json!({"click": [angle.x, angle.y]})).unwrap();
+    h.frames(2);
+    assert_eq!(look("Profile"), Some(0.0), "the Angle has the keyboard");
+    back_to(&mut h, "Axis");
+    assert_eq!(active(&h), 0, "the focus alone changes no active field");
+    assert_eq!((look("Profile"), look("Axis")), (Some(1.0), Some(0.0)), "the active field keeps its look beside the focus");
+    key(&mut h, "Enter", false);
+    assert_eq!(active(&h), 1);
+    assert_eq!((look("Profile"), look("Axis")), (Some(0.0), Some(1.0)));
+    assert!(on_field(&h, "Axis"), "the keyboard stays on the field");
+    back_to(&mut h, "Profile");
+    key(&mut h, "Space", false);
+    assert_eq!(active(&h), 0);
+
+    let clear = crate::scenario::handle_at("dialog:clear:Axis").unwrap();
+    let on_clear = |h: &Harness| focused_rect(h).is_some_and(|r| r.center().distance(clear) < 0.5);
+    for _ in 0..8 {
+        if on_clear(&h) {
+            break;
+        }
+        key(&mut h, "Tab", false);
+    }
+    assert!(on_clear(&h), "Tab reaches the clear button");
+    key(&mut h, "Enter", false);
+    assert_eq!(active(&h), 1);
+    assert_eq!(crate::scenario::count_of("dialog:selection:Axis:filled"), Some(0.0));
+    assert!(on_field(&h, "Axis"), "the emptied field has the keyboard");
+    assert_eq!(serde_json::to_value(&*h.app.session.doc).unwrap(), before, "nothing was applied");
+}
+
 /// A solid (or surface) revolve named `Turn` about `axis`, made in a new component `Owner` that is
 /// turned and moved afterwards when `moved`, with parameter `W` = 40 mm.
 fn expression_axis_design(surface: bool, moved: bool) -> Harness {
