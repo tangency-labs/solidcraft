@@ -176,6 +176,10 @@ pub struct DrawDimensionedParams {
     /// point on an axis goes onto that axis instead of getting a distance of 0. Default: false.
     #[serde(default)]
     pub locate: Option<bool>,
+    /// Give a size placed as a driven dimension, because the sketch already has it, the next free
+    /// `dN` as its read-only parameter name (`sketch.dimension`'s `auto_name`). Default: false.
+    #[serde(default)]
+    pub auto_name: Option<bool>,
 }
 
 fn command<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Creator>, D::Error> {

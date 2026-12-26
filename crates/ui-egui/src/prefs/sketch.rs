@@ -112,6 +112,7 @@ fn drawing(app: &mut SolveApp, ui: &mut egui::Ui) {
             "prefs.sketch.ellipse_axes",
             "prefs.sketch.auto_dimensions",
             "prefs.sketch.auto_locate",
+            "prefs.sketch.driven_auto_names",
             "ui.first_dimension_scales",
             "ui.first_dimension_scales_about_origin",
         ];
@@ -200,6 +201,13 @@ fn drawing(app: &mut SolveApp, ui: &mut egui::Ui) {
                         &mut app.preferences.sketch_auto_locate,
                     );
                 });
+                check(
+                    ui,
+                    "driven_dimension_auto_names",
+                    "prefs.sketch.driven_auto_names",
+                    Some("prefs.sketch.driven_auto_names_note"),
+                    &mut app.preferences.driven_dimension_auto_names,
+                );
                 check(
                     ui,
                     "first_dimension_scales",

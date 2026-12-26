@@ -520,6 +520,29 @@ fn automatic_dimensions_give_a_square_one_driving_side_and_one_undo_step() {
     assert!(h.app.session.doc.params.iter().all(|p| !p.model));
 }
 
+/// #37434: a typed size the sketch already determines is placed driven. With "Name driven
+/// dimensions automatically" on, the drawing tool asks for its name too.
+#[test]
+fn a_typed_size_placed_driven_is_named_when_the_preference_says_so() {
+    for on in [false, true] {
+        let mut h = Harness::new();
+        h.app.preferences.driven_dimension_auto_names = on;
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]})).unwrap();
+        h.app.run("sketch.dimension", json!({"entities": ["l1"], "value": 40})).unwrap();
+        h.app.run("sketch.dimension", json!({"entities": ["l2"], "value": 20})).unwrap();
+        let mut tool = crate::tools::Tool::for_command("sketch.line").unwrap();
+        tool.pts.push((super::Vec2::new(40.0, 0.0), None));
+        tool.dims = super::boxes_for("sketch.line", 1);
+        tool.dims[0].value = "20".into();
+        tool.dims[0].locked = true;
+        crate::tools::draw(&mut h.app, &tool, json!({"points": ["l1.end", "l2.end"], "infer": false})).unwrap();
+        let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+        let driven: Vec<_> = sk.constraints.iter().filter(|c| c.driven).map(|c| c.driven_param.as_deref()).collect();
+        assert_eq!(driven, [on.then_some("d3")], "on: {on}");
+    }
+}
+
 /// "Dimension new shapes" (Preferences › Sketch) is off by default: shapes drawn by clicks get no
 /// dimensions. On, every size of the shape is dimensioned at its size as drawn, in the same undo
 /// step as the shape.

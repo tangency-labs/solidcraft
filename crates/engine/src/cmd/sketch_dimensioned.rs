@@ -80,6 +80,7 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
     let placeable = dimension_roles(create).is_some();
     let asked_as_drawn = bool_(p, "as_drawn").unwrap_or(false);
     let asked_locate = bool_(p, "locate").unwrap_or(false);
+    let auto_name = bool_(p, "auto_name").unwrap_or(false);
     let as_drawn = placeable && asked_as_drawn;
     let locate = placeable && asked_locate;
     if on_sheet && (as_drawn || locate) {
@@ -254,6 +255,7 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
                 dimension["value"] = value.clone();
                 if !on_sheet {
                     dimension["if_redundant"] = json!("driven");
+                    dimension["auto_name"] = json!(auto_name);
                 }
                 let result = scratch.execute("sketch.dimension", &dimension)?;
                 if let Some(name) = result.get("defined").and_then(Value::as_str) {

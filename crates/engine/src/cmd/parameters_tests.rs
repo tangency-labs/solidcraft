@@ -3894,3 +3894,201 @@ fn a_diameter_saved_without_a_unit_can_be_sent_with_the_design_unit_only() {
         }
     }
 }
+
+/// A 30 x 40 mm rectangle held at the origin, in the sketch being edited: `d1` wide, `d2` high.
+/// Its diagonal is 50 mm.
+fn plate_sketch(s: &mut Session) -> u64 {
+    run(s, "sketch.create", json!({"plane": "XY"}));
+    run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [30, 40]}));
+    run(s, "sketch.constraint.coincident", json!({"a": "p1", "b": "origin"}));
+    run(s, "sketch.dimension", json!({"entities": ["l1"], "value": 30}));
+    run(s, "sketch.dimension", json!({"entities": ["l2"], "value": 40}));
+    s.active_sketch.unwrap()
+}
+
+/// #37434: with `auto_name`, `sketch.dimension` gives a driven dimension the next free `dN` as its
+/// read-only parameter, from the numbers driving dimensions use, so no two ever share one. An
+/// extrude and a later sketch follow what it measures, and nothing can set it.
+#[test]
+fn an_automatic_driven_name_is_a_read_only_parameter_that_later_features_follow() {
+    let mut s = Session::default();
+    plate_sketch(&mut s);
+    let diagonal = json!({"entities": ["p1", "p3"], "driven": true, "auto_name": true});
+    let driven = run(&mut s, "sketch.dimension", diagonal);
+    assert_eq!((&driven["driven"], &driven["param"]), (&json!(true), &json!("d3")), "{driven}");
+    // The next driving dimension goes past it, and so does the next driven one.
+    run(&mut s, "sketch.line", json!({"points": [[80, 0], [100, 0]], "ids": ["bar"]}));
+    assert_eq!(run(&mut s, "sketch.dimension", json!({"entities": ["bar"], "value": 20, "auto_name": true}))["param"], "d4");
+    assert_eq!(run(&mut s, "sketch.dimension", json!({"entities": ["l3"], "driven": true, "auto_name": true}))["param"], "d5");
+    run(&mut s, "sketch.finish", json!({}));
+
+    let extrude = run(&mut s, "solid.extrude", json!({"distance": "d3 / 2", "profiles": [{"point": [15, 20]}], "body_name": "Block"}));
+    let inputs = s.doc.feature(extrude["feature"].as_u64().unwrap()).unwrap().param_names.clone();
+    assert!(!inputs.iter().any(|n| ["d3", "d4", "d5"].contains(&n.as_str())), "{inputs:?}");
+    assert!(rel(volume(&mut s), 30.0 * 40.0 * 25.0) < 1e-6);
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[100, 50], [150, 50]]}));
+    let follows = run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": "d3"}))["param"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+
+    run(&mut s, "parameters.change", json!({"name": "d1", "expression": "60 mm"}));
+    let long = (60.0_f64 * 60.0 + 40.0 * 40.0).sqrt();
+    let list = run(&mut s, "parameters.list", json!({}));
+    for name in ["d3", follows.as_str()] {
+        assert!((row(&list, name)["value"].as_f64().unwrap() - long).abs() < 1e-6, "{name}: {list}");
+    }
+    assert!(rel(volume(&mut s), 60.0 * 40.0 * long / 2.0) < 1e-6);
+    assert_eq!((&row(&list, "d3")["source"], &row(&list, "d3")["read_only"]), (&json!("driven"), &json!(true)));
+    assert!(err(&mut s, "parameters.change", json!({"name": "d3", "expression": "10"})).contains("read-only"));
+    // It is renamed as any other parameter, and its uses with it.
+    run(&mut s, "parameters.rename", json!({"name": "d3", "new_name": "diag"}));
+    assert_eq!(expr_of(&mut s, &follows), "diag");
+}
+
+/// Without `auto_name` a driven dimension has no name, as before. With it a name given wins, a
+/// refused name stays refused, saving and opening keeps the name, and one undo takes the
+/// dimension and its name away together.
+#[test]
+fn an_automatic_driven_name_is_asked_for_and_goes_with_its_dimension() {
+    let mut s = Session::default();
+    let sketch = plate_sketch(&mut s);
+    let before = s.doc.to_json();
+    for plain in [json!({}), json!({"auto_name": false}), json!({"auto_name": null})] {
+        let mut p = json!({"entities": ["p1", "p3"], "driven": true});
+        p.as_object_mut().unwrap().extend(plain.as_object().unwrap().clone());
+        assert!(run(&mut s, "sketch.dimension", p.clone())["param"].is_null(), "{p}");
+        assert!(!s.doc.has_driven_params(), "{p}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.to_json(), before);
+    }
+    let given = json!({"entities": ["p1", "p3"], "driven": true, "auto_name": true, "name": "diag"});
+    assert_eq!(run(&mut s, "sketch.dimension", given)["param"], "diag");
+    let taken = json!({"entities": ["p2", "p4"], "driven": true, "auto_name": true, "name": "diag"});
+    assert!(err(&mut s, "sketch.dimension", taken).contains("already a parameter"));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before);
+
+    let steps = s.undo.len();
+    run(&mut s, "sketch.dimension", json!({"entities": ["p1", "p3"], "driven": true, "auto_name": true}));
+    assert_eq!(s.undo.len(), steps + 1);
+    let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    assert_eq!(reopened.sketch(sketch).unwrap().driven_dimension_params(), ["d3"]);
+    assert_eq!(reopened.next_d_name(), "d4");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before, "one undo takes the dimension and its name");
+}
+
+/// A driving dimension turned driven with `auto_name` keeps its name where nothing else needs its
+/// parameter as it is: the extrude that used it follows the measured value. Driving again, it has
+/// the same name.
+#[test]
+fn a_dimension_turned_driven_automatically_keeps_its_name() {
+    let mut s = Session::default();
+    let sketch = plate_sketch(&mut s);
+    let id = |s: &Session, param: &str| {
+        let sk = s.doc.sketch(sketch).unwrap();
+        sk.constraints.iter().find(|c| c.param.as_deref() == Some(param)).map(|c| c.id.clone()).unwrap()
+    };
+    let width = id(&s, "d1");
+    run(&mut s, "parameters.comment", json!({"name": "d1", "comment": "outside"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "d1 / 3", "body_name": "Block"}));
+    run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+    let steps = s.undo.len();
+    let toggled = run(&mut s, "sketch.toggle_driven", json!({"constraint": width, "auto_name": true}));
+    assert_eq!((&toggled["driven"], &toggled["param"]), (&json!(true), &json!("d1")), "{toggled}");
+    assert_eq!(s.undo.len(), steps + 1);
+    let list = run(&mut s, "parameters.list", json!({}));
+    assert_eq!((&row(&list, "d1")["source"], &row(&list, "d1")["comment"]), (&json!("driven"), &json!("outside")), "{list}");
+    // Asked again it stays as it is.
+    let again = run(&mut s, "sketch.toggle_driven", json!({"constraint": width, "driven": true, "auto_name": true}));
+    assert_eq!(again["param"], "d1", "{again}");
+    // The width is free now: moved, the extrude follows what it measures.
+    let across = run(&mut s, "sketch.dimension", json!({"entities": ["p1", "p3"], "value": "sqrt(60^2 + 40^2) mm"}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert!(rel(volume(&mut s), 60.0 * 40.0 * 20.0) < 1e-6, "{}", volume(&mut s));
+
+    run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+    run(&mut s, "sketch.delete", json!({"entities": across["created"]["dimensions"]}));
+    run(&mut s, "sketch.toggle_driven", json!({"constraint": width, "auto_name": true}));
+    assert_eq!(id(&s, "d1"), width, "driving again under the same name");
+    assert_eq!(expr_of(&mut s, "d1"), "60 mm");
+
+    // Another dimension of its own sketch may use it, where it does not move what it measures: a
+    // bar beside the rectangle half as long as the rectangle is wide.
+    let mut s = Session::default();
+    let sketch = plate_sketch(&mut s);
+    let width = s.doc.sketch(sketch).unwrap().constraints.iter().find(|c| c.param.as_deref() == Some("d1")).map(|c| c.id.clone()).unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[80, 0], [100, 0]], "ids": ["bar"]}));
+    let bar = run(&mut s, "sketch.dimension", json!({"entities": ["bar"], "value": "d1 / 2"}))["param"].as_str().unwrap().to_string();
+    let toggled = run(&mut s, "sketch.toggle_driven", json!({"constraint": width, "auto_name": true}));
+    assert_eq!(toggled["param"], "d1", "{toggled}");
+    run(&mut s, "sketch.dimension", json!({"entities": ["p1", "p3"], "value": "sqrt(60^2 + 40^2) mm"}));
+    let list = run(&mut s, "parameters.list", json!({}));
+    assert!((row(&list, &bar)["value"].as_f64().unwrap() - 30.0).abs() < 1e-6, "half of the 60 mm it measures now: {list}");
+}
+
+/// Where the parameter is needed as it is, the toggle still succeeds as it does without
+/// `auto_name`: the parameter keeps its value for what uses it, and the dimension takes a new name.
+#[test]
+fn a_dimension_turned_driven_leaves_a_parameter_others_need() {
+    let toggled = |s: &mut Session, sketch: u64, why: &str| {
+        let sk = s.doc.sketch(sketch).unwrap();
+        let width = sk.constraints.iter().find(|c| c.param.as_deref() == Some("d1")).map(|c| c.id.clone()).unwrap();
+        let (expression, fresh) = (expr_of(s, "d1"), s.doc.next_d_name());
+        let r = run(s, "sketch.toggle_driven", json!({"constraint": width, "driven": true, "auto_name": true}));
+        assert_eq!(r["param"], fresh.as_str(), "{why}: {r}");
+        assert_eq!(expr_of(s, "d1"), expression, "{why}: the parameter stays as it is");
+        let list = run(s, "parameters.list", json!({}));
+        let errors: Vec<&Value> = list["parameters"].as_array().unwrap().iter().filter(|p| !p["error"].is_null()).collect();
+        assert!(errors.is_empty(), "{why}: {errors:?}");
+        assert!(s.doc.check_driven_timeline().is_ok(), "{why}");
+    };
+
+    // Another dimension shares it.
+    let mut s = Session::default();
+    let sketch = plate_sketch(&mut s);
+    let second = s.doc.sketch(sketch).unwrap().constraints.iter().position(|c| c.param.as_deref() == Some("d2")).unwrap();
+    run(&mut s, "parameters.change", json!({"name": "d2", "expression": "30 mm"}));
+    s.doc_mut().sketch_mut(sketch).unwrap().constraints[second].param = Some("d1".into());
+    s.doc_mut().prune_model_params();
+    s.refresh();
+    toggled(&mut s, sketch, "shared");
+    run(&mut s, "parameters.change", json!({"name": "d1", "expression": "35 mm"}));
+    let sk = s.model.state().sketch(sketch).unwrap().sketch.clone();
+    assert!((sk.constraints[second].kind.value().unwrap() - 35.0).abs() < 1e-6, "the other dimension still follows it");
+
+    // A configuration column sets it.
+    let mut s = Session::default();
+    let sketch = plate_sketch(&mut s);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "config.configure", json!({"params": ["d1"]}));
+    run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+    toggled(&mut s, sketch, "configured");
+
+    // A sketch before it reads it: that would be a forward reference.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 90], [25, 90]]}));
+    let early = run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 25}))["param"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.rename", json!({"name": early, "new_name": "early"}));
+    let sketch = plate_sketch(&mut s);
+    run(&mut s, "parameters.change", json!({"name": "early", "expression": "d1 / 2"}));
+    toggled(&mut s, sketch, "read by an earlier sketch");
+
+    // A dimension of its own sketch that moves what it measures: it would depend on itself.
+    // The diagonal, set from the width, sizes the rectangle in the height's place.
+    let mut s = Session::default();
+    let sketch = plate_sketch(&mut s);
+    let id = |s: &Session, param: &str| {
+        let sk = s.doc.sketch(sketch).unwrap();
+        sk.constraints.iter().find(|c| c.param.as_deref() == Some(param)).map(|c| c.id.clone()).unwrap()
+    };
+    let (width, height) = (id(&s, "d1"), id(&s, "d2"));
+    run(&mut s, "sketch.toggle_driven", json!({"constraint": height, "driven": true}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["p1", "p3"], "value": "d1 * 5 / 3"}));
+    let own = err(&mut s, "sketch.toggle_driven", json!({"constraint": width, "driven": true, "name": "d1"}));
+    assert!(own.contains("circular reference"), "{own}");
+    toggled(&mut s, sketch, "used by a dimension that moves it");
+}

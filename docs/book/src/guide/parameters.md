@@ -249,6 +249,18 @@ editing, asks for a name first, suggesting one from the sketch and what the dime
 (`sketch1_length`, for example). Press Enter or OK to give the dimension that name and insert
 it, or Esc to go back to the value without it.
 
+To have driven dimensions named for you, turn on **Name driven dimensions automatically** in
+Preferences > Sketch. It is off by default. Each new driven dimension then gets the next free name
+from the same series as driving dimensions (`d1`, `d2`, `d3`), and clicking a driven dimension while
+you type a value inserts its name without asking. That names an older dimension too, when you click
+it; nothing else in a design is renamed. A driving dimension you make driven keeps its name, so what
+uses it follows the measured value. Where that can't work (something earlier than the sketch uses
+the name, for example, or a configuration sets it), the old parameter stays as it is and the
+dimension gets a new name. You can rename any of them at any time.
+
+Commands and scripts don't read this preference. They ask for a name with `auto_name: true` on
+`sketch.dimension`, `sketch.toggle_driven` or `sketch.draw.dimensioned`.
+
 ## Checking a design across a parameter's range
 
 **Parameter Sweep** (`inspect.parameter_sweep`) rebuilds a copy of the design at each of a

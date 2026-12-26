@@ -3023,7 +3023,9 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     let mut v = Vec::new();
     if curves.is_empty() && points.is_empty() {
         if dims.len() == 1 {
-            v.push(cmd(app, "sketch.toggle_driven", "Toggle Driven Dimension").with(json!({ "constraint": dims[0] })));
+            let mut toggle = json!({ "constraint": dims[0] });
+            crate::dim_view::name_if_driven(app, &mut toggle);
+            v.push(cmd(app, "sketch.toggle_driven", "Toggle Driven Dimension").with(toggle));
             // A driven dimension without a name gets one here, so another sketch can use what it
             // measures (#28554).
             if crate::dim_view::unnamed_driven(app, &dims[0]) {

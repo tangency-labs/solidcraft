@@ -1,0 +1,34 @@
+{
+  "en": {
+    "prefs.sketch.driven_auto_names": "Name driven dimensions automatically",
+    "prefs.sketch.driven_auto_names_note": "A new driven (reference) dimension gets the next free name (d1, d2, d3) as a read-only parameter, and clicking one while you type a value inserts its name. Off: it has no name until you give it one."
+  },
+  "ar": {
+    "prefs.sketch.driven_auto_names": "تسمية الأبعاد المُشتقة تلقائيًا",
+    "prefs.sketch.driven_auto_names_note": "يحصل كل بُعد مُشتق (مرجعي) جديد على الاسم المتاح التالي (d1 وd2 وd3) كمعامل للقراءة فقط، ويؤدي النقر عليه أثناء كتابة قيمة إلى إدراج اسمه. عند الإيقاف: يبقى بلا اسم حتى تسميه."
+  },
+  "de": {
+    "prefs.sketch.driven_auto_names": "Abhängige Maße automatisch benennen",
+    "prefs.sketch.driven_auto_names_note": "Ein neues abhängiges Maß (Referenzmaß) erhält den nächsten freien Namen (d1, d2, d3) als schreibgeschützten Parameter, und ein Klick darauf beim Eingeben eines Werts fügt seinen Namen ein. Aus: Es hat keinen Namen, bis Sie ihm einen geben."
+  },
+  "he": {
+    "prefs.sketch.driven_auto_names": "מתן שמות למידות מונעות באופן אוטומטי",
+    "prefs.sketch.driven_auto_names_note": "מידה מונעת (מידת ייחוס) חדשה מקבלת את השם הפנוי הבא (d1, d2, d3) כפרמטר לקריאה בלבד, ולחיצה עליה בזמן הקלדת ערך מוסיפה את שמה. כבוי: אין לה שם עד שנותנים לה אחד."
+  },
+  "ja": {
+    "prefs.sketch.driven_auto_names": "従動寸法に自動で名前を付ける",
+    "prefs.sketch.driven_auto_names_note": "新しい従動寸法（参照寸法）に、次に空いている名前（d1、d2、d3）を読み取り専用パラメータとして付けます。値の入力中にその寸法をクリックすると、名前が挿入されます。オフ: 名前を付けるまで名前はありません。"
+  },
+  "ko": {
+    "prefs.sketch.driven_auto_names": "종속 치수에 자동으로 이름 지정",
+    "prefs.sketch.driven_auto_names_note": "새 종속(참조) 치수에 사용 가능한 다음 이름(d1, d2, d3)을 읽기 전용 매개변수로 지정하고, 값을 입력하는 동안 클릭하면 그 이름을 삽입합니다. 끄면: 이름을 지정할 때까지 이름이 없습니다."
+  },
+  "vi": {
+    "prefs.sketch.driven_auto_names": "Tự động đặt tên kích thước tham chiếu",
+    "prefs.sketch.driven_auto_names_note": "Kích thước tham chiếu mới nhận tên trống tiếp theo (d1, d2, d3) làm tham số chỉ đọc, và nhấp vào nó khi đang nhập giá trị sẽ chèn tên của nó. Tắt: nó không có tên cho đến khi bạn đặt."
+  },
+  "zh": {
+    "prefs.sketch.driven_auto_names": "自动命名被驱动尺寸",
+    "prefs.sketch.driven_auto_names_note": "新的被驱动（参考）尺寸会获得下一个可用名称（d1、d2、d3），作为只读参数；输入数值时单击该尺寸会插入其名称。关闭：在您命名之前，它没有名称。"
+  }
+}

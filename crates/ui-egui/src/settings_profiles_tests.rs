@@ -847,6 +847,7 @@ fn expected_profile_keys() -> &'static [&'static str] {
         "design_views_as_tabs",
         "dialog_buttons",
         "direct_interaction",
+        "driven_dimension_auto_names",
         "escape_twice_finishes_sketch",
         "free_orbit",
         "free_orbit_key",
@@ -981,6 +982,7 @@ fn profile_keys_cover_the_current_portable_preferences() {
     // Test change: one more portable key, navigator_position (which corner of the viewport shows the view navigator, #28233).
     // Test change: one more portable key, level_key.
     // Test change: one more portable key, radial_tools.
+    // Test change: one more portable key, driven_dimension_auto_names (#37434).
     // Test change: the independent inventory also checks the count above. Require every key
     // exactly once, in order, even if a duplicate were added to both lists.
     assert!(expected.windows(2).all(|pair| pair[0] < pair[1]));

@@ -3958,7 +3958,11 @@ impl SolveApp {
                 return;
             }
             for constraint in dimensions {
-                if let Err(why) = self.run(id, json!({ "constraint": constraint })) {
+                let mut params = json!({ "constraint": constraint });
+                if id == "sketch.toggle_driven" {
+                    dim_view::name_if_driven(self, &mut params);
+                }
+                if let Err(why) = self.run(id, params) {
                     self.set_status(why, true);
                 }
             }

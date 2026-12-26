@@ -313,6 +313,11 @@ pub struct ToggleDrivenParams {
     /// Optional read-only parameter name for a driven dimension (#14426).
     #[serde(default)]
     pub name: Option<String>,
+    /// Without `name`, give a dimension this leaves driven a read-only parameter name: the one it
+    /// has, else its own parameter's when it was driving and nothing else needs that parameter as
+    /// it is, else the next free `dN`. Ignored on an annotation plane. Default: false.
+    #[serde(default)]
+    pub auto_name: Option<bool>,
     /// The sketch (default: the one being edited).
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
@@ -453,7 +458,8 @@ pub struct ToggleDrivenResult {
     pub constraint: String,
     /// Whether it is driven now.
     pub driven: bool,
-    /// The read-only parameter name when a driven dimension was named (#14426).
+    /// The read-only parameter name when the call named a driven dimension (#14426), or asked for
+    /// a name with `auto_name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub param: Option<String>,
     /// The sketch's solve: `{solved, dof}`.

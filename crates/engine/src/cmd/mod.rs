@@ -506,6 +506,7 @@ mod sketch_helix;
 pub use sketch_create::AT_MUST;
 pub(crate) use sketch_create::MAX_TEXT_EDITS;
 mod sketch_divide;
+mod sketch_driven_name;
 mod sketch_ends;
 mod sketch_equation;
 mod sketch_extend_freeform;

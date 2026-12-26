@@ -3786,3 +3786,33 @@ fn measure_gives_a_3d_splines_length_along_the_curve() {
     let length = r["items"][0]["length_mm"].as_f64().unwrap();
     assert!(length > drawn + 1e-9 && length < drawn * 1.01, "{length} against the drawn {drawn}: {r}");
 }
+
+/// #37434: a 3D dimension takes an automatic read-only name as a planar one does: placed driven,
+/// placed so in place of a redundant one, and turned driven, where it keeps its own name.
+#[test]
+fn a_driven_3d_dimension_takes_an_automatic_name() {
+    let mut s = Session::default();
+    let (sketch, a, b) = run_and_rise(&mut s);
+    let ends = json!([format!("{a}.start"), format!("{a}.end")]);
+    let r = run(&mut s, "sketch.dimension", json!({"entities": ends, "type": "distance_x", "if_redundant": "driven", "auto_name": true}));
+    assert_eq!((&r["redundant"], &r["param"]), (&json!(true), &json!("d2")), "{r}");
+    let far = json!([format!("{a}.start"), format!("{b}.end")]);
+    let r = run(&mut s, "sketch.dimension", json!({"entities": far, "driven": true, "auto_name": true}));
+    assert_eq!(r["param"], "d3", "{r}");
+    let diagonal = r["constraint"].as_str().unwrap().to_string();
+    let r = run(&mut s, "sketch.dimension", json!({"entities": far, "type": "distance_z", "driven": true}));
+    assert!(r["param"].is_null(), "no name unless asked: {r}");
+    // The one without a name is named by asking for it.
+    let r = run(&mut s, "sketch.toggle_driven", json!({"constraint": r["constraint"], "driven": true, "auto_name": true}));
+    assert_eq!(r["param"], "d4", "{r}");
+
+    let driving = |s: &Session, param: &str| {
+        let wires = &s.doc.sketch(sketch).unwrap().wire_constraints;
+        wires.iter().find(|c| c.param.as_deref() == Some(param)).map(|c| c.id.clone())
+    };
+    let r = run(&mut s, "sketch.toggle_driven", json!({"constraint": diagonal, "driven": false, "auto_name": true}));
+    assert_eq!((r["driven"].as_bool(), driving(&s, "d3").as_deref()), (Some(false), Some(diagonal.as_str())), "{r}");
+    let r = run(&mut s, "sketch.toggle_driven", json!({"constraint": diagonal, "auto_name": true}));
+    assert_eq!((&r["driven"], &r["param"]), (&json!(true), &json!("d3")), "{r}");
+    assert!(s.doc.is_driven_param("d3") && s.doc.param("d3").is_none());
+}

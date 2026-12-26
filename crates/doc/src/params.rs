@@ -309,6 +309,37 @@ impl Document {
         Ok(())
     }
 
+    /// The model parameter of driving dimension `constraint_id` of sketch `sketch_id`, when nothing
+    /// but that dimension needs it to be a parameter that can be set: turned driven, the dimension
+    /// can keep the name for what it measures. `None` when another dimension shares it, when a
+    /// configuration column, a rule or a motion study names it, and when a text reads it (the words
+    /// of a text are not part of [`Self::check_driven_timeline`]). Whether the expressions that use
+    /// it may read a driven dimension there is that check's to say, once the dimension is driven.
+    pub fn own_dimension_param(&self, sketch_id: u64, constraint_id: &str) -> Option<String> {
+        let own = self.sketch(sketch_id).ok()?.dimension_param_ids().into_iter().find(|(id, _)| *id == constraint_id);
+        let name = own.map(|(_, param)| param.to_string())?;
+        if !self.param(&name)?.model {
+            return None;
+        }
+        let sketches = || {
+            self.features.iter().filter_map(|f| match &f.kind {
+                FeatureKind::Sketch { sketch, .. } => Some(sketch),
+                _ => None,
+            })
+        };
+        let shared = sketches().flat_map(|sk| sk.dimension_params()).filter(|p| **p == name).count() > 1;
+        let set = self.configs.columns.iter().any(|c| matches!(c, crate::config::Column::Param(n) if *n == name))
+            || self.configs.rules.iter().any(|rule| rule.parameter_references().contains(&name))
+            || self.assembly.studies.iter().any(|study| study.params.iter().any(|key| key.name == name));
+        let refs = crate::driven_own::reference_map(self);
+        let built = self.text_params.iter().filter(|p| p.built).map(|p| p.text.as_str());
+        let read_by_text = sketches().flat_map(|sk| sk.text_word_exprs()).map(String::as_str).chain(built).any(|words| {
+            let names = crate::text_params::references(words);
+            crate::driven_own::reached(&refs, names.iter().map(String::as_str)).contains(&name)
+        });
+        (!shared && !set && !read_by_text).then_some(name)
+    }
+
     /// Check that no feature or sketch references a driven dimension defined by itself or a later
     /// sketch in the timeline (directly or through other parameters) (#14426).
     pub fn check_driven_timeline(&self) -> Result<()> {

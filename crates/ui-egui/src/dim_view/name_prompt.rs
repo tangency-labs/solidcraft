@@ -267,12 +267,28 @@ fn accept(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit) {
     };
     let selection = naming.selection;
     e.naming = None;
+    insert_name(app, ctx, e, &name, selection);
+}
+
+/// Name automatically, by the Sketch preference: the clicked driven dimension `constraint`, made
+/// without a name, takes the next free `dN` and that name goes in, with no prompt. It never takes
+/// the name the box already shows for the dimension being typed, which is not in the design yet.
+pub(super) fn name_at_once(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, constraint: &str, selection: Option<egui::text::CCursorRange>) {
+    let Some(name) = app.session.doc.free_d_names().find(|name| *name != e.param) else { return };
+    match app.run("sketch.toggle_driven", json!({"constraint": constraint, "driven": true, "name": name})) {
+        Ok(_) => insert_name(app, ctx, e, &name, selection),
+        Err(err) => app.set_status(shown_error("sketch.toggle_driven", &err), true),
+    }
+}
+
+/// Insert the name a driven dimension just got at the value's caret.
+fn insert_name(app: &SolveApp, ctx: &egui::Context, e: &mut Edit, name: &str, selection: Option<egui::text::CCursorRange>) {
     // The new dimension's draft was made on the design before the name: it carries on from the
     // named design, or it would be dropped as made on an older one.
     if let Some(draft) = e.draft.as_mut() {
         draft.baseline = app.session.doc.clone();
     }
-    insert_reference(ctx, e, &name, selection);
+    insert_reference(ctx, e, name, selection);
     if let Some(draft) = e.draft.as_mut() {
         let expr = e.expr.clone();
         reevaluate(app, draft, &expr);
