@@ -52,6 +52,10 @@ fn columns_of(e: &Element, on: On, taken: &[usize]) -> Vec<(usize, Column)> {
         .collect()
 }
 
+fn too_many() -> IoError {
+    invalid(format!("more than {MAX_COLUMNS} properties"))
+}
+
 /// An index into `n` vertices, or `None` for anything else.
 fn index(v: f64, n: usize) -> Option<u32> {
     (v >= 0.0 && v < n as f64 && v.fract() == 0.0).then(|| u32::try_from(v as u64).ok()).flatten()
@@ -117,8 +121,12 @@ pub(crate) fn read_ply_cloud(bytes: &[u8], thin: impl Into<Thin>) -> Result<PlyC
             _ => (None, Vec::new(), None, None, None, None),
         };
         let mine: Vec<(usize, Column)> = on.map(|on| columns_of(e, on, &taken)).unwrap_or_default();
-        if columns.len() + mine.len() > MAX_COLUMNS {
-            return Err(invalid(format!("more than {MAX_COLUMNS} properties")));
+        // With a spacing, those of the edges and faces count once it is known that they stay.
+        let counts = |on: On| thin.spacing.is_none() || on == On::Point;
+        if columns.iter().map(|(on, ..)| *on).chain(on.iter().copied().flat_map(|on| mine.iter().map(move |_| on))).filter(|on| counts(*on)).count()
+            > MAX_COLUMNS
+        {
+            return Err(too_many());
         }
         let first = columns.len();
         let slots: Vec<usize> = mine.iter().map(|(i, _)| *i).collect();
@@ -212,6 +220,9 @@ pub(crate) fn read_ply_cloud(bytes: &[u8], thin: impl Into<Thin>) -> Result<PlyC
         triangles.clear();
         columns.retain(|(on, ..)| *on == On::Point);
     }
+    if columns.len() > MAX_COLUMNS {
+        return Err(too_many());
+    }
     let columns: Vec<Column> = columns.into_iter().map(|(_, values, c)| Column { values: Floats(values.into()), ..c }).collect();
     // Names only for whole-numbered properties the file has, the first comment for each.
     let mut names: Vec<Names> = Vec::new();
@@ -262,5 +273,29 @@ mod tests {
         thin.complex.check(2).unwrap();
         let bad = text.replace("1 2 -1 0", "1 9 -1 0");
         assert!(read_ply_cloud(bad.as_bytes(), 10).is_err(), "an edge to a missing vertex");
+    }
+
+    /// The properties of edges that thinning leaves out do not count towards the most a cloud
+    /// has, also when the file has its edges before its points.
+    #[test]
+    fn a_spacing_counts_the_properties_that_stay() {
+        let numbered = |n: usize, k: &str| (0..n).map(|i| format!("property float {k}{i}\n")).collect::<String>();
+        let zeros = |n: usize| " 0".repeat(n);
+        // Three points along x, the second at `x`, and an edge between the outer two before them.
+        let read = |x: f64| {
+            let head = format!(
+                "ply\nformat ascii 1.0\nelement edge 1\nproperty int vertex1\nproperty int vertex2\n{}element vertex 3\n\
+                 property float x\nproperty float y\nproperty float z\n{}end_header\n0 2{}\n",
+                numbered(32, "e"),
+                numbered(33, "p"),
+                zeros(32)
+            );
+            let points: String = [0.0, x, 1.0].iter().map(|x| format!("{x} 0 0{}\n", zeros(33))).collect();
+            let options = crate::formats::ReadOptions { mm_per_unit: 1.0, max_points: 10, spacing: Some(0.5), ..Default::default() };
+            read_ply_cloud((head + &points).as_bytes(), &options)
+        };
+        let thin = read(0.0).unwrap();
+        assert_eq!((thin.positions.len(), thin.cells_left_out, thin.complex.columns.len()), (2, 1, 33));
+        assert!(read(0.5).is_err(), "every point stays, and the edge with them: 65 properties");
     }
 }

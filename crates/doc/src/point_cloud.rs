@@ -22,10 +22,13 @@ pub const MAX_POINTS: usize = 20_000_000;
 /// Largest point coordinate (mm) from the cloud's origin, and largest origin coordinate.
 pub const MAX_COORD: f64 = 1e9;
 /// Spacings a cloud may remember (mm): what a command takes ([`SPACING_ASKED`]), in any of
-/// [`UNITS`] turned to any other.
-pub const SPACING: std::ops::RangeInclusive<f64> = 5e-7..=1e13;
+/// [`UNITS`] turned to any other, up to the largest number a design file holds.
+pub const SPACING: std::ops::RangeInclusive<f64> = 5e-7..=crate::format::MAX_REAL;
 /// Spacings a command takes (mm).
 pub const SPACING_ASKED: std::ops::RangeInclusive<f64> = 1e-3..=1e9;
+/// Graphics memory one point, segment or triangle of a shown cloud takes (bytes): the size of its
+/// record in the viewport, which the window checks.
+pub const SHOWN_BYTES: usize = 132;
 /// Point sizes on screen (pixels).
 pub const POINT_SIZE: std::ops::RangeInclusive<f64> = 0.5..=16.0;
 /// Most filters on one cloud.
@@ -502,7 +505,7 @@ impl PointCloud {
             return bad("its units are not mm, cm, m, in or ft");
         }
         if self.spacing.is_some_and(|s| !SPACING.contains(&s)) {
-            return bad("its spacing is out of range");
+            return bad(&format!("its spacing must be from {} to {} mm", SPACING.start(), SPACING.end()));
         }
         if !(self.point_size.is_finite() && POINT_SIZE.contains(&self.point_size)) {
             return bad("its point size is out of range");

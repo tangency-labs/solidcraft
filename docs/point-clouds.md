@@ -125,13 +125,17 @@ to the cloud's first point (kept double precision), so a scan far from the origi
 detail; they travel inside the design file as a binary part (12 bytes a point, 3 more with
 colours).
 
+While a cloud is shown, each of its points, segments and triangles takes 132 bytes of graphics
+memory: 660 MB at the default limit, 2.6 GB at the largest. A cloud with more to draw than the
+default limit still goes in, with a warning that says about how much it takes.
+
 ### Thinning to a spacing
 
 Keeping one point in *n* leaves dense places dense and makes sparse ones sparser. `spacing` on
 `pointcloud.insert` or `doc.open` thins by distance instead: `spacing: 0.5` goes through the file
 in its order and leaves a point out when it is nearer than 0.5 mm to one already kept.
 
-- No two kept points are nearer than the spacing, and every point left out has a kept one within
+- No two kept points are nearer than the spacing, as the cloud stores them, and every point left out has a kept one within
   it. Points exactly the spacing apart, as on an even grid, all stay: a difference of up to 0.1 % is
   taken as rounding.
 - Every kept point is one of the file's, with its own colour and properties.

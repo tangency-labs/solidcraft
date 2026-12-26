@@ -17,6 +17,9 @@ use crate::SolveApp;
 use crate::browser::point_cloud_tracks::{Ask, Paint, Tracks};
 use crate::viewport::Proj;
 
+// What a large cloud is said to take is what its records take.
+const _: () = assert!(solidcraft_engine::doc::point_cloud::SHOWN_BYTES == solidcraft_viewport_gpu::view::CELL_SIZE);
+
 /// Most points the CPU viewport draws of all clouds together.
 const MAX_CPU_POINTS: usize = 100_000;
 

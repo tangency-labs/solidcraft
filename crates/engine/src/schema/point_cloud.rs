@@ -48,7 +48,8 @@ pub struct PointCloudInsertParams {
     /// design's Z, for a scan written with Y up. Default: z (the points as the file has them).
     #[serde(default)]
     pub up: Option<CloudUp>,
-    /// The most points kept; a file with more is thinned evenly. Default: 5000000.
+    /// The most points kept; a file with more is thinned evenly. Default: 5000000. A cloud with
+    /// more to draw than that comes with a warning saying about how much graphics memory it takes.
     #[serde(default)]
     pub max_points: Option<MaxPoints>,
     /// The least distance between two points kept, in mm: going through the file in its order, a
