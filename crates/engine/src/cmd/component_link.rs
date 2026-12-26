@@ -4796,8 +4796,13 @@ pub(super) fn with_before_settle_reread<T>(hook: impl FnOnce() + 'static, run: i
 /// one the link last read are read again here, as Update Links reads them. A link whose file
 /// changed, cannot be read, or has no recorded digest stays as it was, so Update Links handles it
 /// with its warnings and undo step. Neither an unsaved change nor a step to undo: the design looks
-/// as the linked designs say.
-pub(super) fn settle_old_links(s: &mut Session) {
+/// as the linked designs say. A change the open itself left unsaved (a body kept as it was saved)
+/// stays unsaved.
+///
+/// Returns a warning for the open's reply when a link could not be read. As in Update Links, the
+/// others are still settled then; but when the update as a whole fails, or is cancelled, the design
+/// is put back as it was opened. The next open tries again.
+pub(super) fn settle_old_links(s: &mut Session) -> Option<String> {
     let own = s.path.as_deref();
     let comps: Vec<u64> = s
         .doc
@@ -4817,11 +4822,67 @@ pub(super) fn settle_old_links(s: &mut Session) {
         .map(|(c, _)| *c)
         .collect();
     if comps.is_empty() || comps.len() > 10_000 {
-        return;
+        return None;
     }
-    if update_links_inner(s, &json!({"components": comps}), true).is_ok() {
-        s.mark_saved();
+    let unsaved = s.is_dirty();
+    let before = s.before_change();
+    let mut failed = Vec::new();
+    let done = update_links_inner(s, &json!({"components": comps}), true, &mut failed);
+    if solidcraft_doc::progress::cancelled() {
+        s.put_back(before);
+        return None;
     }
+    let unread: Vec<String> = match done {
+        Ok(reply) => {
+            if !unsaved {
+                s.mark_saved();
+            }
+            let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+            reply["failed"].as_array().into_iter().flatten().map(|f| format!("{}: {}", text(&f["name"]), text(&f["error"]))).collect()
+        }
+        Err(e) => {
+            let unread = unsettled_links(s, &comps, &failed, e);
+            s.put_back(before);
+            unread
+        }
+    };
+    if unread.is_empty() {
+        return None;
+    }
+    // The status line shows the message whole: a design with hundreds of such links names a few.
+    const NAMED: usize = 5;
+    let mut links = unread.iter().take(NAMED).map(String::as_str).collect::<Vec<_>>().join("; ");
+    if unread.len() > NAMED {
+        links.push_str(&format!("; … (+{})", unread.len() - NAMED));
+    }
+    Some(solidcraft_ui_text::format_with_shared_english("document.old_links_not_read", &[("links", &links)]))
+}
+
+/// Which links the failed update `e` of the links `comps` is about, each once and with the reason:
+/// those it could not read (`failed`), then the others. Read from `s` as the update left it.
+fn unsettled_links(s: &Session, comps: &[u64], failed: &[LinkFailure], e: EngineError) -> Vec<String> {
+    let why = match e {
+        // The update fails for any link of the design whose bodies can't be built, read again or not.
+        EngineError::Other(_) if s.doc.links.values().any(|l| s.model.result(l.feature).is_some_and(|r| r.error.is_some())) => {
+            return unread_or_broken_links(s, failed);
+        }
+        EngineError::BadParams { msg, .. } => msg,
+        e => e.to_string(),
+    };
+    let rest = comps.iter().filter(|c| failed.iter().all(|f| f.component != **c));
+    failed.iter().map(|f| format!("{}: {}", f.name, f.error)).chain(rest.map(|c| format!("{}: {why}", component_name(s, *c)))).collect()
+}
+
+/// The links an update could not read (`failed`), then the others whose bodies can't be built,
+/// each with the reason.
+fn unread_or_broken_links(s: &Session, failed: &[LinkFailure]) -> Vec<String> {
+    let broken = s.doc.links.iter().filter(|(c, _)| failed.iter().all(|f| f.component != **c));
+    let broken = broken.filter_map(|(c, link)| Some(format!("{}: {}", component_name(s, *c), s.model.result(link.feature)?.error.as_ref()?)));
+    failed.iter().map(|f| format!("{}: {}", f.name, f.error)).chain(broken).collect()
+}
+
+fn component_name(s: &Session, id: u64) -> String {
+    s.doc.components.iter().find(|c| c.id == id).map_or_else(|| id.to_string(), |c| c.name.clone())
 }
 
 /// Take the linked design's properties (`source`, its `metadata`, which Insert Design seeds a new
@@ -6115,10 +6176,12 @@ fn apply_evaluated_link(
 /// bodies, the names of their faces, the properties they inherit and, for a link that keeps its
 /// design's components, where the design has them and what it calls them.
 fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
-    update_links_inner(s, p, false)
+    update_links_inner(s, p, false, &mut Vec::new())
 }
 
-fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Result<Value> {
+/// `failed` takes the links that could not be read, for a caller that gets an error: the reply has
+/// them otherwise.
+fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool, failed: &mut Vec<LinkFailure>) -> Result<Value> {
     let cmd = "component.update_links";
     let only = match (p.get("component"), p.get("components")) {
         (Some(_), Some(_)) => return Err(bad(cmd, "give `component` or `components`, not both")),
@@ -6488,7 +6551,6 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
 
     // Phase 3: apply all mutations in exact deterministic order without refreshing inside the loop.
     let mut link_warnings: Vec<Vec<String>> = vec![Vec::new(); count];
-    let mut failed: Vec<LinkFailure> = Vec::new();
     let mut read_components: Vec<u64> = Vec::new();
     let mut kept_imports: Vec<std::sync::Arc<solidcraft_kernel::StepImport>> = Vec::new();
     let mut rebind_queue: Vec<(usize, u64, Option<std::sync::Arc<solidcraft_doc::ModelState>>)> = Vec::new();
@@ -6817,8 +6879,8 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
         }
     }
     solidcraft_doc::progress::item(None);
-    // None could be read: nothing to take back either.
-    if post_entries.is_empty() && !failed.is_empty() {
+    // None could be read: nothing to take back either. Opening a design has each from the reply.
+    if post_entries.is_empty() && !failed.is_empty() && !only_if_unchanged {
         if let Some(paths) = failed[0].cycle.clone() {
             return Err(EngineError::LinkCycle { paths });
         }
@@ -6987,6 +7049,10 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
     }
 
     if let Some(e) = s.doc.links.values().find_map(|l| s.model.result(l.feature).and_then(|r| r.error.clone())) {
+        // Those it could not read are named with it, as when none could be read.
+        if !failed.is_empty() && !only_if_unchanged {
+            return Err(bad(cmd, unread_or_broken_links(s, failed).join("; ")));
+        }
         return Err(EngineError::Other(e));
     }
     for (slot, cname, tie_before) in tie_queue {
@@ -7035,7 +7101,7 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
         s.forget_deleted_bodies(bodies_before.difference(&now).cloned().collect());
     }
     crate::plugin::record_link_reads(s, &read_components);
-    reply(cmd, UpdateLinksResult { updated, unchanged, warnings, failed, param_warnings: Vec::new() })
+    reply(cmd, UpdateLinksResult { updated, unchanged, warnings, failed: std::mem::take(failed), param_warnings: Vec::new() })
 }
 
 /// What an Import feature's bodies are made from: its STEP text and its records.

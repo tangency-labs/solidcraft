@@ -1,5 +1,6 @@
 {
   "document.link_check_incomplete": "The link check for {name} reached its limit. No cycle was found in the links checked. You can continue using the design.",
+  "document.old_links_not_read": "Part numbers and quantities may be out of date: not every linked design could be read again as this design opened. Fix the problem, then use Update Links. {links}",
   "policy.set_by_organization": "Set by your organization",
   "prefs.anti_aliasing_amd_dx12": "Anti-aliasing uses 1× because the startup check drew nothing with multisampling and passed at 1×. You can choose another setting above; restart to apply it if the check passes.",
   "prefs.appearance.colour": "Color",
