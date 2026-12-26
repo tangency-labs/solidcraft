@@ -1,6 +1,6 @@
 //! Compact navigation preference compositions and explanatory figures.
 use super::metrics::dimension;
-pub use super::preferences_figure_data::{paint_orbit_centre, paint_orbit_cursor, paint_orbit_origin};
+pub use super::preferences_figure_data::{paint_orbit_centre, paint_orbit_cursor, paint_orbit_origin, paint_orbit_traced};
 pub use super::preferences_figure_ops::{NavigatorAxis, paint_navigation_axes, paint_navigation_custom};
 use egui::{Rect, Sense, Stroke, Ui, pos2, vec2};
 use solidcraft_theme::Tokens;
