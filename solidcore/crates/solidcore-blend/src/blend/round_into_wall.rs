@@ -1339,6 +1339,51 @@ pub fn any_on_an_edge(k: &Kernel, b: &Brep, points: &[Point3], tolerance: f64) -
     Ok(false)
 }
 
+/// The feet of the walls standing on a flat face, by how each wall stands ([`feet_on`]).
+struct Feet {
+    /// The feet of walls ruled along the face's normal.
+    edges: Vec<EdgeId>,
+    /// Each of those feet with its wall.
+    walls: Vec<(EdgeId, Wall)>,
+    /// The feet among [`Self::edges`] whose wall is a plane.
+    planar: Vec<Foot>,
+    /// The feet of plane walls at any other slope.
+    slanted: Vec<Foot>,
+}
+
+/// The concave edges of the flat face `f` (outward normal `up`) that are not in `picked`, with
+/// the one wall each is the foot of.
+fn feet_on(k: &Kernel, b: &mut Brep, f: FaceId, up: Vec3, picked: &[EdgeId]) -> Result<Feet> {
+    let mut out = Feet {
+        edges: Vec::new(),
+        walls: Vec::new(),
+        planar: Vec::new(),
+        slanted: Vec::new(),
+    };
+    for g in face4::edges(b, f, None, false, None)? {
+        if picked.contains(&g) || !is_concave_edge(k, b, g)? {
+            continue;
+        }
+        let others: Vec<FaceId> = edge::faces(b, g, None)?
+            .into_iter()
+            .filter(|w| *w != f)
+            .collect();
+        let [w] = others.as_slice() else {
+            continue;
+        };
+        if let Some(wall) = wall_of(k, b, *w, up)? {
+            if matches!(wall, Wall::Plane) {
+                out.planar.push((g, *w));
+            }
+            out.edges.push(g);
+            out.walls.push((g, wall));
+        } else if outward_plane(k, b, *w).is_ok() {
+            out.slanted.push((g, *w));
+        }
+    }
+    Ok(out)
+}
+
 /// Each wall loop a blend of `size` on the edges `picked` runs into, as the column the
 /// application sweeps from it (the module docs), each wall whose foot is left open with both
 /// ends on the picked edges and stands outside its circle, as its cylinder carried on whole
@@ -1380,31 +1425,12 @@ pub fn plan(
             };
             // the concave edges of the face not picked whose walls are ruled along its normal;
             // and (T-7242) those whose wall is a plane at any slope, each with that wall
-            let mut feet = Vec::new();
-            let mut walls = Vec::new();
-            let mut planar: Vec<Foot> = Vec::new();
-            let mut slanted: Vec<Foot> = Vec::new();
-            for g in face4::edges(b, f, None, false, None)? {
-                if picked.contains(&g) || !is_concave_edge(k, b, g)? {
-                    continue;
-                }
-                let others: Vec<FaceId> = edge::faces(b, g, None)?
-                    .into_iter()
-                    .filter(|w| *w != f)
-                    .collect();
-                let [w] = others.as_slice() else {
-                    continue;
-                };
-                if let Some(wall) = wall_of(k, b, *w, up)? {
-                    if matches!(wall, Wall::Plane) {
-                        planar.push((g, *w));
-                    }
-                    feet.push(g);
-                    walls.push((g, wall));
-                } else if outward_plane(k, b, *w).is_ok() {
-                    slanted.push((g, *w));
-                }
-            }
+            let Feet {
+                edges: feet,
+                mut walls,
+                planar,
+                slanted,
+            } = feet_on(k, b, f, up, picked)?;
             if feet.is_empty() && slanted.is_empty() {
                 continue;
             }
@@ -1413,7 +1439,7 @@ pub fn plan(
             // is carried on as its wall's cylinder, ending on the picked edges: the loops with
             // those cylinders. `None` where they run in no chains or another foot is left
             // open: no loop and no cylinder of the face is planned then
-            let found = match chains(b, &feet)? {
+            let mut found = match chains(b, &feet)? {
                 Some((closed, loose)) => {
                     let mut carried = Vec::new();
                     for chain in &loose {
@@ -1426,6 +1452,48 @@ pub fn plan(
                 }
                 None => None,
             };
+            // (#39005) a wall as wide as the face it stands on (a post touching both long rims
+            // of a bar) parts that face in two, and its feet close only over both parts: the
+            // faces of the picked edges in this face's plane, facing the same way, are one face
+            // to the wall
+            let mut on = vec![f];
+            if found.is_none() && slanted.is_empty() {
+                let mut all = (feet.clone(), walls.clone());
+                let mut parts = Vec::new();
+                let tolerance = vertex::corner::xsect_tol_3d_of_brep(k, b);
+                for &q in picked {
+                    for g in edge::faces(b, q, None)? {
+                        if g == f || parts.contains(&g) {
+                            continue;
+                        }
+                        let Ok((o, n)) = outward_plane(k, b, g) else {
+                            continue;
+                        };
+                        if n.dot(up) <= 0.0
+                            || n.cross(up).length() > SQUARE
+                            || (o - origin).dot(up).abs() > tolerance
+                        {
+                            continue;
+                        }
+                        let more = feet_on(k, b, g, up, picked)?;
+                        if more.slanted.is_empty() {
+                            all.0.extend(more.edges);
+                            all.1.extend(more.walls);
+                            parts.push(g);
+                        }
+                    }
+                }
+                if !parts.is_empty() {
+                    if let Some((closed, loose)) = chains(b, &all.0)? {
+                        if loose.is_empty() {
+                            found = Some((closed, Vec::new()));
+                            walls = all.1;
+                            seen.extend(parts.iter().copied());
+                            on.extend(parts);
+                        }
+                    }
+                }
+            }
             // (T-7242) the planar walls whose feet are not accounted for above, carried on as
             // half-spaces (open runs): those off square to the face and, where the feet of
             // the walls ruled along the normal are not accounted for, the planes among those
@@ -1461,10 +1529,11 @@ pub fn plan(
             let Some((found, carried)) = found else {
                 continue;
             };
-            // the picked edges of this face, at the points the walls' side is read from
+            // the picked edges of this face (or of its parts), at the points the walls' side is
+            // read from
             let mut on_face = Vec::new();
             for &q in picked {
-                if edge::faces(b, q, None)?.contains(&f) {
+                if edge::faces(b, q, None)?.iter().any(|g| on.contains(g)) {
                     on_face.push(q);
                 }
             }

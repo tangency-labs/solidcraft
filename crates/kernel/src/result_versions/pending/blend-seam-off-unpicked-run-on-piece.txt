@@ -1,0 +1,1 @@
+blend: a chamfer or round whose chain runs on across a post's seam into an unpicked piece of the foot that ends in a tangent corner has the seam turned off the chain first (#36264)

@@ -63,8 +63,16 @@
 //! A wall standing on a sphere is planned apart ([`plan_on_spheres`]) and has no column: its
 //! solid (the part within a box round its foot, less the ball) is cut from the part, and carried
 //! on by moving its faces on the sphere into the ball ([`crate::offset::offset_faces`]).
+//!
+//! (tangency-labs/solidcraft#41015) A post's seam that ends a hair beside where its foot will
+//! leave the face for the blend cuts an edge of a few hundredths of a millimetre or less there,
+//! and the boolean that gives the post back fails on it. Where nothing is built and a wall's seam
+//! ends within the blend's band on the face, the steps are taken once more on the part with
+//! those seams turned away ([`seams_out_of_the_band`]) and the seams put back on what they
+//! built, which must still be a valid solid.
 
 use solidcore::blend::blend_refusal::chain_continuation;
+use solidcore::blend::chain_seams::{seam_turns_out_of_band, seams_back, turn_seams, TurnedSeam};
 use solidcore::blend::fillet_executive::session::BAND_CHAIN_TANGENCY;
 use solidcore::blend::round_into_wall::{
     any_on_an_edge, edge_samples, end_points, join_pieces, on_feet, on_picked, picked_points, plan,
@@ -479,6 +487,158 @@ fn blend_edges(on: &Body, at: &[usize], blend: usize, steps: Steps<'_>) -> Resul
 /// The blend's cancellation, the session running out of fuel, and [`Error::ChangedMeanwhile`]
 /// where `body` changed while this was built.
 pub(super) fn blend_into_walls(
+    body: &Body,
+    order: Option<&crate::Order>,
+    kind: Blend,
+    edges: &[usize],
+    each: &[f64],
+    options: BlendOptions,
+    no_room: bool,
+    split: SplitEnds,
+    square_runs: bool,
+    square_only: bool,
+    pieces: Pieces<'_>,
+) -> Result<Option<IntoWalls>> {
+    let made = with_the_seams_as_they_are(
+        body,
+        order,
+        kind,
+        edges,
+        each,
+        options,
+        no_room,
+        split,
+        square_runs,
+        square_only,
+        pieces,
+    )?;
+    let (None, Some(&size)) = (&made, each.first()) else {
+        return Ok(made);
+    };
+    let away = match seams_out_of_the_band(body, order, edges, size, options) {
+        Ok(Some(away)) => away,
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+            return Err(e)
+        }
+        // the refusal stands
+        Ok(None) | Err(_) => return Ok(None),
+    };
+    let again = crate::attempts::run_opt("ops.blend.into_walls_seams_away", || {
+        with_the_seams_as_they_are(
+            &away.body,
+            None,
+            kind,
+            &away.edges,
+            each,
+            options,
+            no_room,
+            split,
+            square_runs,
+            square_only,
+            pieces,
+        )
+    });
+    let blended = match again {
+        Ok(Some(IntoWalls::Made(blended))) => blended,
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+            return Err(e)
+        }
+        // the refusal is the part's as it was asked
+        Ok(_) | Err(_) => return Ok(None),
+    };
+    let back = with_body("blend_into_walls", &away.body, |k, b| {
+        let faces = b.face_list().to_vec();
+        seams_back(k, b, &away.turned)?;
+        if let Err(e) = done(k, b, away.expect, options.contract)? {
+            return Ok(Err(e));
+        }
+        // the blend's faces, by index as the list is now
+        let made: Option<Vec<usize>> = blended
+            .iter()
+            .map(|&i| {
+                let face = faces.get(i)?;
+                b.face_list().iter().position(|f| f == face)
+            })
+            .collect();
+        Ok(made.ok_or(Error::Exception))
+    });
+    let blended = match back {
+        Ok(Ok(blended)) => blended,
+        Ok(Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })))
+        | Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Ok(Err(_)) | Err(_) => return Ok(None),
+    };
+    if body.take_from_unchanged(&away.body, away.seen) {
+        Ok(Some(IntoWalls::Made(blended)))
+    } else {
+        Err(Error::ChangedMeanwhile)
+    }
+}
+
+/// A part with the seams of walls beside a blend turned away ([`seams_out_of_the_band`]).
+struct SeamsAway {
+    /// The part, a copy.
+    body: Body,
+    /// The count of the body it was copied from.
+    seen: u64,
+    /// The picked edges, by index in its edge list.
+    edges: Vec<usize>,
+    /// The seams, to put back.
+    turned: Vec<TurnedSeam>,
+    /// What the result must be.
+    expect: Expect,
+}
+
+/// (tangency-labs/solidcraft#41015) A copy of `body` with the seam of each cylinder standing on
+/// a face of the picked `edges` (through `order`) turned away, where it ends on that face within
+/// `size` of one of them ([`seam_turns_out_of_band`]): in the band the blend takes, where the wall
+/// will meet it. `None` where there is no such seam.
+///
+/// # Errors
+/// Those of the copy, of reading the seams and of the turns.
+fn seams_out_of_the_band(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    size: f64,
+    options: BlendOptions,
+) -> Result<Option<SeamsAway>> {
+    let (copy, mapped, seen) = if let Some(o) = order {
+        let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
+        (copy, Some(mapped), seen)
+    } else {
+        let (copy, seen) = body.copy_counted()?;
+        (copy, None, seen)
+    };
+    let turned = with_body("blend_into_walls", &copy, |k, b| {
+        let list = mapped.map_or_else(|| b.edge_list().to_vec(), |o| o.edges);
+        let picked: Option<Vec<EdgeId>> = edges.iter().map(|&i| list.get(i).copied()).collect();
+        let Some(picked) = picked else {
+            return Ok(Ok::<_, Error>(None));
+        };
+        let turns = seam_turns_out_of_band(k, b, &picked, size)?;
+        if turns.is_empty() {
+            return Ok(Ok(None));
+        }
+        let expect = blend_expect(k, b, options.contract)?;
+        let turned = turn_seams(k, b, turns)?;
+        let now: Option<Vec<usize>> = picked
+            .iter()
+            .map(|e| b.edge_list().iter().position(|x| x == e))
+            .collect();
+        Ok(Ok(now.map(|edges| (edges, turned, expect))))
+    })??;
+    Ok(turned.map(|(edges, turned, expect)| SeamsAway {
+        body: copy,
+        seen,
+        edges,
+        turned,
+        expect,
+    }))
+}
+
+/// [`blend_into_walls`] on `body` as it stands.
+fn with_the_seams_as_they_are(
     body: &Body,
     order: Option<&crate::Order>,
     kind: Blend,

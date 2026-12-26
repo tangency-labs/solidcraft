@@ -80,21 +80,25 @@
 //!
 //! Deviations: none (not a port). No recursion.
 
+use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::step_edge::{edge_interval, EdgeVertices};
 use crate::error::{Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::kernel::Kernel;
-use crate::math::det;
+use crate::math::{det, Point3};
+use crate::query::api_queries::edge_closest_point;
 use crate::surface::spline_seam::spline_seam_at;
 use crate::surface::step_seam::seam_into_widest_gap;
 use crate::surface::step_window::{has_exact_nurb, BoundaryEdge};
 use crate::surface::surface::{Surface, SurfaceKind};
-use crate::topology::brep::seam_turn::{angle_about, turn_seam, turned_by, widest_gap};
+use crate::topology::brep::seam_turn::{
+    angle_about, cone_seam_in_vertex_gap, turn_seam, turned_by, widest_gap,
+};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::p4 as face4;
-use crate::topology::{edge, vertex, Brep, EdgeId, FaceId};
+use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
 
 const OP: &str = "blend::chain_seams";
 
@@ -526,6 +530,106 @@ fn chain_seam_turns(
     Ok(turns)
 }
 
+/// (solidcraft#41015) The turns of the cylinders standing on a face beside the convex edges
+/// `picked` whose seam ends on that face within `size` of one of them, in the band a blend of
+/// that size takes: each seam to the middle of the widest gap between its cylinder's vertices
+/// ([`cone_seam_in_vertex_gap`]). For a caller that has had the blend fail, and puts the seams
+/// back on what it builds ([`turn_seams`], [`seams_back`]). None where one of `picked` is concave.
+///
+/// # Errors
+/// Those of the topology walks, the seam tests, the closest points and the placements.
+pub fn seam_turns_out_of_band(
+    k: &Kernel,
+    b: &mut Brep,
+    picked: &[EdgeId],
+    size: f64,
+) -> Result<Vec<(FaceId, TurnedSeam)>> {
+    let mut beside: Vec<FaceId> = Vec::new();
+    for &e in picked {
+        if is_concave_edge(k, b, e)? {
+            return Ok(Vec::new());
+        }
+        for f in edge::faces(b, e, None)? {
+            if !beside.contains(&f) {
+                beside.push(f);
+            }
+        }
+    }
+    let near = size + vertex::corner::xsect_tol_3d_of_brep(k, b);
+    let mut walls: Vec<FaceId> = Vec::new();
+    for &f in &beside {
+        for foot in face4::edges(b, f, None, false, None)? {
+            for w in edge::faces(b, foot, None)? {
+                if beside.contains(&w)
+                    || walls.contains(&w)
+                    || b.face(w)?
+                        .surface
+                        .as_ref()
+                        .and_then(cylinder_placed)
+                        .is_none()
+                {
+                    continue;
+                }
+                let (start, end) = edge::start_end_vertices(b, foot)?;
+                for v in [start, end].into_iter().flatten() {
+                    if !walls.contains(&w)
+                        && ends_a_seam(k, b, v, w)?
+                        && within(k, b, picked, vertex::point(b, v)?, near)?
+                    {
+                        walls.push(w);
+                    }
+                }
+            }
+        }
+    }
+    let mut turns: Vec<(FaceId, TurnedSeam)> = Vec::new();
+    for w in walls {
+        let Some(was) = b.face(w)?.surface.clone() else {
+            continue;
+        };
+        let Some(turned) = cone_seam_in_vertex_gap(k, b, &[w], &was)? else {
+            continue;
+        };
+        // [`seams_back`] finds the turned faces by their turned surface: no other face, before
+        // or turned, may already lie on it
+        let key = turned_placed(&turned);
+        let mut taken = turns.iter().any(|(_, t)| turned_placed(&t.turned) == key);
+        for &g in b.face_list() {
+            taken |= g != w && b.face(g)?.surface.as_ref().and_then(turned_placed) == key;
+        }
+        if !taken {
+            turns.push((w, TurnedSeam { was, turned }));
+        }
+    }
+    Ok(turns)
+}
+
+/// Whether a seam edge of face `f` (both its sides on `f`) ends at `v`.
+///
+/// # Errors
+/// Those of the topology walks and the seam test.
+fn ends_a_seam(k: &Kernel, b: &mut Brep, v: VertexId, f: FaceId) -> Result<bool> {
+    for x in vertex::edges(b, v, None)? {
+        if edge::faces(b, x, None)?.as_slice() == [f] && edge::is_seam(k, b, x)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `p` lies no farther than `near` from one of `edges`.
+///
+/// # Errors
+/// Those of the closest points.
+fn within(k: &Kernel, b: &Brep, edges: &[EdgeId], p: Point3, near: f64) -> Result<bool> {
+    for &e in edges {
+        if edge_closest_point(k, b, e, p)?.closest.distance <= near {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The tolerance the gap's window measures the chain's edges `on` with (the largest of the
 /// body's and theirs), or `None` where one of them has no curve with an exact NURB, which the
 /// window reads each edge by ([`has_exact_nurb`]): that face is not turned.
@@ -633,6 +737,13 @@ fn cylinder_placed(s: &Surface) -> Option<(Axis2Placement, u64)> {
 /// surface), with the turn in degrees, in `[0, 360)` from the input's seam. `None` where they
 /// leave no gap, or `f` has no surface.
 ///
+/// A gap no wider than twice the kernel's angular tolerance is none, as for the gaps between
+/// vertices ([`crate::topology::brep::seam_turn::cone_seam_in_vertex_gap`]): two arcs that meet
+/// at a vertex have their ends' angles computed apart, and what rounding leaves between them
+/// would put the seam on that vertex. A post as wide as the bar it stands on, all of its foot
+/// blended with the bar's rims, had its seam put on the point where a rim runs tangentially
+/// into the foot, five edges meeting there, and the round was refused (solidcraft#36264).
+///
 /// # Errors
 /// Those of reading the arcs and of [`seam_into_widest_gap`].
 pub fn analytic_seam_in_gap(
@@ -678,7 +789,11 @@ fn seam_in_gap(
         })
         .collect();
     let placed = seam_into_widest_gap(k, surface, &loops, &[], None, tol)?;
-    Ok(placed.u.angle.map(|by| (placed.surface, by)))
+    let least = 2.0 * k.tolerances.ang_tol_deg;
+    Ok(match (placed.u.angle, placed.u.gap) {
+        (Some(by), Some(gap)) if gap.length() > least => Some((placed.surface, by)),
+        _ => None,
+    })
 }
 
 /// The surface of face `f` (a closed B-spline or extrusion) with its seam on the u isoline in
