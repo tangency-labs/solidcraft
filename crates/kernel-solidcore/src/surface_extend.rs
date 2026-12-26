@@ -3655,7 +3655,7 @@ fn law_up_to_tools(
         let mut cut = long.clone();
         for tool in tools {
             // A round corner has no picked edge of its own: it is kept as joined to its strips.
-            cut = match crate::surface_trim::trim_keep_at_cut(&cut, tool, &on_edges) {
+            cut = match crate::surface_trim::trim_keep_if_crossed(&cut, tool, TrimKeep::Regions(&on_edges)) {
                 Ok(Some(next)) => crate::record::after(next, &cut, &counts),
                 // One of several tools misses the strip: another cut it shorter.
                 Ok(None) if tools.len() > 1 => cut,

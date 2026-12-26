@@ -182,21 +182,6 @@ pub(crate) fn trim_keep_if_crossed(body: &Body, tool: &SplitTool, keep: TrimKeep
     keep_pieces(body, &split, tool, keep, nearest_faces).map(Some)
 }
 
-/// [`trim_keep_if_crossed`] keeping the regions of the faces nearest the points `at`, parted only
-/// where the tool cuts the body ([`cut_regions`]). [`crate::splitface::regions`] also parts them
-/// at a join of the body that ends near the tool, within a share of the body's size: a face no
-/// point is on, joined to a kept one along such an edge, would be left out (the round corner
-/// between two law strips cut close to a long edge, #34043).
-pub(crate) fn trim_keep_at_cut(body: &Body, tool: &SplitTool, at: &[Vec3]) -> Result<Option<Body>> {
-    body.require_brep("trim")?;
-    check_keep(&TrimKeep::Regions(at))?;
-    let all: Vec<usize> = (0..body.face_count()).collect();
-    let Some((split, _)) = crate::splitface::split_if_crossed(body, &all, tool)? else { return Ok(None) };
-    let (region, count) = cut_regions(body, &split, tool)?;
-    let picked = nearest_faces(&split, at, &region)?;
-    pieces_kept(body, &split, &regions_kept(&region, count, &picked)).map(Some)
-}
-
 /// Which face of a body each point picks, given the region of each face: [`nearest_faces`] or
 /// [`closest_faces`].
 type Picker = fn(&Body, &[Vec3], &[usize]) -> Result<Vec<usize>>;
@@ -212,12 +197,7 @@ fn keep_pieces(body: &Body, split: &Body, tool: &SplitTool, keep: TrimKeep, pick
             regions_kept(&region, count, &picked)
         }
     };
-    pieces_kept(body, split, &kept)
-}
-
-/// The faces of `split` (`body` split) that are `kept`, their history over `[body]`.
-fn pieces_kept(body: &Body, split: &Body, kept: &[bool]) -> Result<Body> {
-    let dropped = dropped_of(kept)?;
+    let dropped = dropped_of(&kept)?;
     // The split's lines are the trim's cut, which the pieces kept do not keep.
     let trimmed = if dropped.is_empty() { split.clone() } else { crate::surfaces::faces_taken_away(split, &dropped)? };
     // The kept pieces are the split's own; its history carries them back to `body`.
@@ -275,14 +255,14 @@ fn keep_cut(x: &Body, split: &Body, tool: &SplitTool, keep: TrimKeep) -> Result<
     Ok(crate::record::after(crate::surfaces::faces_taken_away(split, &dropped)?, split, &crate::record::counts(&[x])))
 }
 
-/// The regions of `split`, `x` cut by `tool`, as
+/// The regions of `split`, `x` cut by `tool` (the surface of a face, extended), as
 /// [`crate::splitface::regions`] gives them, but parted only at the cut: an edge the cut made
 /// (one no edge of `x` was before, by `split`'s history), or a join of the faces of `x` that lies
 /// on the tool (its quarter, middle and three-quarter points within [`touch_of`]: the cut runs
 /// along it). A join of `x` beside the cut, however near it, joins its faces.
 fn cut_regions(x: &Body, split: &Body, tool: &SplitTool) -> Result<(Vec<usize>, usize)> {
-    let history = split.history().ok_or_else(|| KernelError::Failed("trim: the cut surface has no history".into()))?;
-    let sides = ToolSide::each(tool, x)?;
+    let history = split.history().ok_or_else(|| KernelError::Failed("mutual trim: the cut surface has no history".into()))?;
+    let side = ToolSide::of(tool, x)?;
     let touch = touch_of(x);
     crate::splitface::regions_where(split, |k, e| {
         let made = history.edges.get(k).is_none_or(|p| !p.origins.iter().any(|o| matches!(o, crate::history::EdgeOrigin::Edge { .. })));
@@ -292,7 +272,7 @@ fn cut_regions(x: &Body, split: &Body, tool: &SplitTool) -> Result<(Vec<usize>, 
         let curve = ExactCurve::read(e.parameters()).map_err(|err| KernelError::Failed(format!("trim: an edge's curve: {err}")))?;
         let [t0, t1] = e.interval;
         let at: Vec<Vec3> = [0.25, 0.5, 0.75].iter().filter_map(|s| curve.point(t0 + (t1 - t0) * s)).collect();
-        Ok(at.len() == 3 && sides.iter().any(|side| at.iter().all(|p| side.at(*p).abs() <= touch)))
+        Ok(at.len() == 3 && at.iter().all(|p| side.at(*p).abs() <= touch))
     })
 }
 
