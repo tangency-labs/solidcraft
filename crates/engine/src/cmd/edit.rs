@@ -3062,12 +3062,24 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         };
         // The bodies whose faces decide, as `solid.hole` chooses them: those named, every body for
         // `*`, else the bodies a pick at the position met.
-        let scope: Vec<String> = match (nf.participants.iter().any(|b| b == "*"), nf.participants.is_empty()) {
-            (true, _) => Vec::new(),
-            (false, true) => super::features::picked_bodies(s, spot).unwrap_or_default(),
-            (false, false) => nf.participants.clone(),
-        };
         let st = s.model.state_before(id);
+        let scope: Vec<String> = if nf.participants.iter().any(|b| b == "*") {
+            Vec::new()
+        } else if !nf.participant_features.is_empty() {
+            let mut names = nf.participants.clone();
+            for fid in &nf.participant_features {
+                for name in st.feature_body_names(fid.0) {
+                    if !names.iter().any(|n| n == name) {
+                        names.push(name.to_string());
+                    }
+                }
+            }
+            names
+        } else if nf.participants.is_empty() {
+            super::features::picked_bodies(s, spot).unwrap_or_default()
+        } else {
+            nf.participants.clone()
+        };
         let face = solidcraft_doc::hole_direction_at(&st, spot, &scope);
         *direction = solidcraft_doc::dir_expr(face.ok_or_else(|| bad(cmd, "no face at the hole's position, so it has no normal to drill along"))?);
     }
@@ -3216,7 +3228,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Hole edits refuse out-of-range drill tip angles (#9088), matching `solid.hole` while leaving
     // saved designs untouched when evaluated directly.
-    if matches!(nf.kind, FeatureKind::Hole { .. }) && (nf.kind != f.kind || nf.participants != f.participants) {
+    if matches!(nf.kind, FeatureKind::Hole { .. })
+        && (nf.kind != f.kind || nf.participants != f.participants || nf.participant_features != f.participant_features)
+    {
         super::features::check_hole_tip_angle_on(s, &nf.kind, cmd)?;
     }
     // A new To or From Object pick measures against the placements shown now (#16732).
@@ -6252,9 +6266,16 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // A hole's and a primitive's `targets` are the bodies it takes part in: an edit that names
     // them changes them (#17623), rather than the old participants overriding them. An explicitly
     // empty `targets: []` on a Hole clears stored participants back to automatic scoping (#25466).
+    let explicit_participants = params.get("participants").is_some();
+    let has_target_features_param = params.get("target_features").is_some_and(|v| match v {
+        Value::Array(a) => !a.is_empty(),
+        Value::Number(_) => true,
+        Value::String(s) => !s.trim().is_empty(),
+        _ => false,
+    });
     // A hole's `body` given alone is the one body drilled, as `solid.hole` reads it (#36994).
     let hole_body = matches!(old.kind, FeatureKind::Hole { .. })
-        && params.get("participants").is_none()
+        && !explicit_participants
         && params.get("body").and_then(Value::as_str).is_some_and(|b| !b.trim().is_empty());
     let targets_are_participants = hole_body
         || matches!(
@@ -6266,18 +6287,28 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
                 | FeatureKind::Torus { .. }
                 | FeatureKind::Cone { .. }
                 | FeatureKind::Wedge { .. }
-        ) && params.get("participants").is_none()
-            && params.get("targets").and_then(Value::as_array).is_some_and(|t| !t.is_empty() || matches!(old.kind, FeatureKind::Hole { .. }));
+        ) && !explicit_participants
+            && (has_target_features_param
+                || params.get("targets").and_then(Value::as_array).is_some_and(|t| !t.is_empty() || matches!(old.kind, FeatureKind::Hole { .. })));
     // An extrude's explicit All (`all_bodies_touched` with no targets) takes every body it
     // touches: the old participants are no scope of its, and none are kept.
     let all_touched = params.get("all_bodies_touched").and_then(Value::as_bool) == Some(true)
-        && params.get("targets").and_then(Value::as_array).is_none_or(|t| t.is_empty());
+        && params.get("targets").and_then(Value::as_array).is_none_or(|t| t.is_empty())
+        && !has_target_features_param;
     if !old.participants.is_empty()
         && !targets_are_participants
         && let Some(parameters) = params.as_object_mut()
     {
         let kept = if all_touched { json!([]) } else { json!(old.participants) };
         parameters.entry("participants").or_insert(kept);
+    }
+    if !old.participant_features.is_empty()
+        && !targets_are_participants
+        && !all_touched
+        && !explicit_participants
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("target_features").or_insert_with(|| json!(old.participant_features));
     }
     let flange_corners = if matches!(old.kind, FeatureKind::SheetFlange { .. })
         && cid == "sheet.flange"
@@ -6844,8 +6875,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         slot.plain_face_names = new.plain_face_names;
         slot.piece_face_names = new.piece_face_names;
         slot.param_names = param_names;
-        if params.get("participants").is_some() || targets_are_participants {
+        if params.get("participants").is_some() || params.get("target_features").is_some() || targets_are_participants || all_touched {
             slot.participants = new.participants;
+            slot.participant_features = new.participant_features;
         }
         slot.keep_removed = keep_removed;
         // A join that names how it treats pieces that share no face takes it; one that doesn't keeps its own.
@@ -6986,6 +7018,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         let doc = trial.doc_mut();
         doc.materials = s.doc.materials.clone();
         doc.appearances.bodies = s.doc.appearances.bodies.clone();
+        doc.identification.bodies = s.doc.identification.bodies.clone();
         doc.edgeless_bodies = s.doc.edgeless_bodies.clone();
         doc.triangle_edge_bodies = s.doc.triangle_edge_bodies.clone();
         doc.collision_shapes = s.doc.collision_shapes.clone();
