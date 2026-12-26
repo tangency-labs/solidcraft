@@ -7,7 +7,7 @@
 
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
-use std::f64::consts::{FRAC_PI_2, PI, SQRT_2};
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, SQRT_2};
 
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -747,6 +747,100 @@ fn a_bend_picked_on_the_cylinder_across_from_the_face_converts_as_the_face_sides
         let metal = across * 100.0 * t;
         assert!((volume(&mut s) - metal).abs() < 1e-6 * metal, "{face:?} {bend:?}: {} vs {metal}", volume(&mut s));
     }
+}
+
+/// The L section of #9644: outside 60 x 40, 2 thick, 100 long, its bend drawn as arcs through
+/// `outer` and `inner` on the diagonal, inside R 2 about (4, 4). The exact points are 4 - 4/√2 and
+/// 4 - 2/√2.
+fn drawn_l(s: &mut Session, outer: f64, inner: f64) {
+    rule(s, "Test", 2.0, 0.44, 2.0, 0.5);
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Section"}));
+    run(s, "sketch.line", json!({"points": [[0, 40], [0, 4]]}));
+    run(s, "sketch.arc.three_point", json!({"start": [0, 4], "end": [4, 0], "through": [outer, outer]}));
+    run(s, "sketch.line", json!({"points": [[4, 0], [60, 0], [60, 2], [4, 2]]}));
+    run(s, "sketch.arc.three_point", json!({"start": [4, 2], "end": [2, 4], "through": [inner, inner]}));
+    run(s, "sketch.line", json!({"points": [[2, 4], [2, 40], [0, 40]]}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "Section", "distance": 100, "body_name": "Section"}));
+}
+
+/// #9644: a bend drawn with rounded coordinates meets its walls a hair off smoothly (here about
+/// 0.0013°), and converts like the exact one. The wall it runs into was left out of the sheet
+/// without a word. Picked on either cylinder, from either side, with the wall picked too or not,
+/// and recognized: the solid is the rule's L, (56·2 + 36·2 + (π/4)(4² − 2²)) x 100 = 19342.477796,
+/// and its flat 56 + 36 + (π/2)(2 + 0.44·2) by 100.
+#[test]
+fn a_bend_drawn_with_rounded_coordinates_keeps_both_its_walls() {
+    let solid = (56.0 * 2.0 + 36.0 * 2.0 + FRAC_PI_4 * 12.0) * 100.0;
+    let across = 56.0 + 36.0 + FRAC_PI_2 * 2.88;
+    let (outer, inner) = (1.1716, 2.5858);
+    let mut ways = vec![("sheet.recognize", json!({"body": "Section", "rule": "Test"}))];
+    for pick in [[outer, outer, 50.0], [inner, inner, 50.0]] {
+        ways.push(("sheet.convert", json!({"body": "Section", "face": [30, 0, 50], "bends": [pick]})));
+        ways.push(("sheet.convert", json!({"body": "Section", "face": [30, 2, 50], "bends": [pick]})));
+        ways.push(("sheet.convert", json!({"body": "Section", "face": [30, 0, 50], "faces": [[0, 30, 50]], "bends": [pick]})));
+    }
+    for (command, params) in ways {
+        let mut s = Session::default();
+        drawn_l(&mut s, outer, inner);
+        run(&mut s, command, params.clone());
+        assert!((volume(&mut s) - solid).abs() < 1e-3, "{command} {params}: {} vs {solid}", volume(&mut s));
+        assert!(same_size(flat_size(&mut s), (across, 100.0), 1e-4), "{command} {params}: {:?} vs {across}", flat_size(&mut s));
+        assert_eq!(bend_rows(&mut s).len(), 1, "{command} {params}");
+    }
+}
+
+/// #9644, its script: the same L with a slot cut through the bend, 20 long, from 200° to 220°
+/// round the axis, keeps both its walls and the slot: the L less a 20° wedge of the bend between
+/// r 2 and 4, 20·(π/18)·(4² − 2²) = 41.887902 mm³. The slot is one cut-out of the flat.
+#[test]
+fn a_slot_in_a_bend_drawn_with_rounded_coordinates_converts_with_both_walls() {
+    let solid = (56.0 * 2.0 + 36.0 * 2.0 + FRAC_PI_4 * 12.0) * 100.0 - 20.0 * PI / 18.0 * 12.0;
+    let mut s = Session::default();
+    drawn_l(&mut s, 1.1716, 2.5858);
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [4, 4, 0], "x_dir": [-0.866, -0.5, 0], "y_dir": [0, 0, 1]}, "name": "Slot"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [1, 40], "p1": [5, 60]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let axis = json!({"origin": [4, 4, 0], "dir": [0, 0, 1]});
+    run(&mut s, "solid.revolve", json!({"sketch": "Slot", "axis": axis, "angle": "20 deg", "direction": "symmetric", "operation": "cut"}));
+    run(&mut s, "sheet.convert", json!({"body": "Section", "face": [30, 0, 50], "bends": [[1.1716, 1.1716, 50]]}));
+    assert!((volume(&mut s) - solid).abs() < 1e-3, "{} vs {solid}", volume(&mut s));
+    assert_eq!(flat(&mut s)["cutout_shapes"].as_array().map_or(0, Vec::len), 1);
+}
+
+/// #9644's second case: the same slot cut in the flat, wholly inside the bend's zone (5/9 to 7/9
+/// of the way across it from the base), folds back to the same wedge out of the bend.
+#[test]
+fn a_slot_cut_inside_an_unfolded_bend_zone_folds_to_its_angle() {
+    let solid = (56.0 * 2.0 + 36.0 * 2.0 + FRAC_PI_4 * 12.0) * 100.0 - 20.0 * PI / 18.0 * 12.0;
+    let zone = FRAC_PI_2 * 2.88;
+    let mut s = Session::default();
+    drawn_l(&mut s, 4.0 - 4.0 / SQRT_2, 4.0 - 2.0 / SQRT_2);
+    run(&mut s, "sheet.convert", json!({"body": "Section", "face": [30, 0, 50], "bends": [[1.1716, 1.1716, 50]]}));
+    run(&mut s, "sheet.unfold", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Cut"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [4.0 - zone * 7.0 / 9.0, 40], "p1": [4.0 - zone * 5.0 / 9.0, 60]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Cut", "distance": 10, "direction": "symmetric", "operation": "cut"}));
+    run(&mut s, "sheet.refold", json!({}));
+    assert!((volume(&mut s) - solid).abs() < 1e-3, "{} vs {solid}", volume(&mut s));
+    // On the mid radius, 3 from the axis: material up to 200° and from 220°.
+    let at = |deg: f64| [4.0 + 3.0 * deg.to_radians().det_cos(), 4.0 + 3.0 * deg.to_radians().det_sin(), 50.0];
+    let r = run(&mut s, "inspect.classify_points", json!({"body": "Section", "points": [at(199.0), at(201.0), at(219.0), at(221.0)]}));
+    let classes: Vec<&str> = r["results"].as_array().into_iter().flatten().filter_map(|c| c["class"].as_str()).collect();
+    assert_eq!(classes, ["inside", "outside", "outside", "inside"]);
+}
+
+/// #9644: a bend whose round misses its walls by more than a hair (0.01 mm off on the diagonal,
+/// about half a degree) is refused, and says where and by how much; the wall is not left out.
+#[test]
+fn a_bend_that_only_nearly_runs_into_its_wall_is_refused() {
+    let mut s = Session::default();
+    drawn_l(&mut s, 1.18157, 2.5858);
+    let before = volume(&mut s);
+    let e = s.execute("sheet.convert", &json!({"body": "Section", "face": [30, 0, 50], "bends": [[1.18157, 1.18157, 50]]})).unwrap_err().to_string();
+    assert!(e.contains("the bend's round meets the face beside it at") && e.contains("not smoothly"), "{e}");
+    assert_eq!(volume(&mut s), before);
 }
 
 /// Whether a cylinder modelled between two planes is a bend or a roll is its inside radius in the

@@ -14,6 +14,7 @@
 //! | [`tolerance`], [`set_tolerance`], [`refresh_tolerance`] | `SmVertex::GetTolerance`, `SetTolerance`, `RefreshTolerance` (`SM_USE_OLDTOL`) |
 //! | `edge_end_reach` (crate)                    | none (not upstream: a bound on the vertex's distance to its edge ends) |
 //! | `cover_merged_ends` (crate)                 | none (not upstream: a point merge's vertex covers its edge ends, #21340) |
+//! | [`cover_ends_and_faces`]                    | none (not upstream: a fillet's vertex covers its edge ends and faces, #33644) |
 //! | [`is_exact`], [`set_exact`]                 | `SmVertex::IsExact`, `SetExact` (without `SM_TOLERANT_WATCH`) |
 //! | [`poly_vertex`], [`set_poly_vertex`]        | `SmVertex::GetPolyVertex`, `SetPolyVertex`       |
 //! | [`primary_vertexuse`], [`vertexuses`], [`vertexuses_with_attribute`] | `SmVertex::GetPrimaryVertexuse`, `GetVertexuses` |
@@ -1524,6 +1525,56 @@ pub(crate) fn cover_merged_ends(k: &Kernel, b: &mut Brep, v: VertexId) -> Result
         set_tolerance(b, v, cover, true, true)?;
     }
     Ok(())
+}
+
+/// Not upstream (#33644): grows `v` to twice its largest distance from the ends of its edges
+/// and from its faces' surfaces, where that distance is within the tolerance it has. `v` then
+/// covers them as `AssertValid` asks (each within half the tolerance).
+///
+/// An edge joined at `v` is given twice its own distance from a face, measured where its curve
+/// ends, and `v` takes that tolerance from it. The curve can end a hair short of `v`, where the
+/// face is a hair nearer: the end of a fillet's rail 4.473234e-5 from the round beside it had an
+/// edge ending 1.2e-7 short of it, and so a tolerance made for 4.473203e-5. The vertex's own
+/// distance is measured here instead, once its point, its edges, and its faces are final, and
+/// rounded up: by 4 ulps for each step, and by the rounding of the point's coordinates.
+///
+/// Without `grow` nothing is changed. Gives whether `v` was grown, or would be: a corner's larger
+/// tolerance changes how later features end there, by up to a few 1e-4 mm, so a round that builds
+/// without it is left without (#36057).
+///
+/// Grow-only, and at most doubles the tolerance. A distance past the tolerance is no rounding,
+/// and is left for the check to report; so is a tolerance the check would refuse as too wide.
+/// (Measuring a face's gap can itself grow the vertex, to cover a face it does not reach; that
+/// is undone, or such a distance would go unreported.)
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; those of the face gaps that are not swallowed
+/// (unported, cancelled).
+pub fn cover_ends_and_faces(k: &Kernel, b: &mut Brep, v: VertexId, grow: bool) -> Result<bool> {
+    let up = |x: f64| x * (1.0 + 4.0 * f64::EPSILON);
+    let own = tolerance(b, v)?;
+    let at = b.vertex(v)?.point;
+    let size = at.x.abs().max(at.y.abs()).max(at.z.abs());
+    let rounding = crate::nurbs::math::gamma(64) * size;
+    let mut reach = edge_end_reach(k, b, v)?;
+    for vu in vertexuses(b, v)? {
+        let gap = crate::error::ignored(vertexuse::vertex_face_gap(k, b, vu, true))?.flatten();
+        if let Some(gap) = gap {
+            let far = up(gap.gap_3d + rounding);
+            if far.is_finite() {
+                reach = reach.max(far);
+            }
+        }
+    }
+    set_tolerance(b, v, own, false, true)?;
+    let cover = up(2.0 * reach);
+    let limit = tol::LARGE_SMALL_SIZE_RATIO * b.tolerance();
+    let grows = reach <= own && cover > own && cover < limit;
+    if grows && grow {
+        set_tolerance(b, v, cover, true, true)?;
+    }
+    Ok(grows)
 }
 
 /// A certified upper bound on the distance from `at` to `curve`'s point at `t`: the
@@ -3333,6 +3384,33 @@ mod tests {
             without.vertex(w).unwrap().tolerance.to_bits()
         );
         assert!(tol > 0.6 && tol < 0.62, "{tol}");
+    }
+
+    /// #33644: a box's corner vertex 3e-4 off along z, so 3e-4 from its three edges' ends and
+    /// from the face square to z: with a tolerance of 5e-4 it grows to twice that distance,
+    /// 6e-4, rounded up; at 2e-4 the distance is no rounding, and at 7e-4 it is covered
+    /// already, so both stay.
+    #[test]
+    fn issue_33644_a_vertex_covers_its_own_distance_from_ends_and_faces() {
+        for (tol, grows) in [(5e-4, true), (2e-4, false), (7e-4, false)] {
+            let mut k = Kernel::default();
+            let mut b =
+                crate::primitive::api_primitives::create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0)
+                    .unwrap();
+            let v = b.vertex_list()[0];
+            let r = b.vertex_mut(v).unwrap();
+            r.point += Vec3::new(0.0, 0.0, 3e-4);
+            r.tolerance = tol;
+            assert_eq!(cover_ends_and_faces(&k, &mut b, v, false).unwrap(), grows);
+            assert_eq!(b.vertex(v).unwrap().tolerance, tol, "asked only whether");
+            assert_eq!(cover_ends_and_faces(&k, &mut b, v, true).unwrap(), grows);
+            let now = b.vertex(v).unwrap().tolerance;
+            if grows {
+                assert!((6e-4..6.000_001e-4).contains(&now), "{tol}: {now}");
+            } else {
+                assert_eq!(now, tol);
+            }
+        }
     }
 
     #[derive(Debug, Clone, Copy, PartialEq)]

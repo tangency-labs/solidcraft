@@ -38,7 +38,7 @@ pub(crate) fn ends(shape: &LoftShape, reversed: bool) -> Result<[OpsEnd; 2]> {
         let g = crate::continuity_order::built_by(g, Construction::LoftEnds)?;
         if g != Continuity::G0 {
             *end = if angle == 0.0 {
-                OpsEnd::Square { weight: 1.0, order: g.order() }
+                OpsEnd::Square { weight: 1.0, order: g.order(), by_control_points: shape.control_point_ends }
             } else {
                 OpsEnd::Drafted { angle, weight: 1.0, order: g.order() }
             };

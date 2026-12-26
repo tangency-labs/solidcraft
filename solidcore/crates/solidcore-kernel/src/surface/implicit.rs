@@ -5642,8 +5642,9 @@ impl AnalyticSupport {
     /// ([`bezier_arc_circle`]: wide spans project the tangent-leg centre onto the chord's
     /// perpendicular bisector; shallow spans use the chord and middle weight). The x axis
     /// points to the start of the sweep circle on which the surface's polar converter measures
-    /// the NURB's angles (`RebuildPolarConverter`: the sweep iso at the generator's start, or
-    /// at 0.45 of its range where that one lies on the axis), and the sweep ends at the angle
+    /// the NURB's angles (`RebuildPolarConverter`: the sweep iso at the generator's start, at
+    /// 0.45 of its range where that one lies on the axis, or at its end where the start's is
+    /// too narrow for its angles to hold there), and the sweep ends at the angle
     /// of that circle's end (disambiguated past half a turn from the sum of its half-span
     /// turns). The generator is the iso curve at the start of the sweep. `form` is installed
     /// as `rev.base` before rebuilding the polar converter so trimmed or non-uniform sweep
@@ -5671,6 +5672,7 @@ impl AnalyticSupport {
         use crate::curve::curve::Curve;
         use crate::math::EFF_ZERO;
         use crate::nurbs::b_spline_surface::{IsoCurveOptions, SurfParamType};
+        use crate::surface::surf_of_revolution::p1::start_direction_may_be_lost;
         use crate::surface::surf_of_revolution::SurfOfRevolution;
         type WeightedPatch = Vec<Vec<(Vec3, f64)>>;
         let Some(nurb) = form.gw_nurb() else {
@@ -5748,8 +5750,8 @@ impl AnalyticSupport {
             return Ok(None);
         };
         // the sweep circle the polar converter measures the NURB's angles on
-        // (`RebuildPolarConverter`): the sweep iso at the generator's start, or at 0.45 of
-        // its range where that one lies on the axis
+        // (`RebuildPolarConverter`): the sweep iso at the generator's start, at 0.45 of its
+        // range where that one lies on the axis, or at its end where that one is too narrow
         let uv = form.natural_uv_domain();
         let sweep_iso = |fraction: f64| -> Result<BSplineCurve> {
             let at = uv.evaluate(fraction, fraction);
@@ -5790,6 +5792,24 @@ impl AnalyticSupport {
             circle = sweep_iso(0.45)?;
             if circle.is_degenerate(k, EFF_ZERO, None)? {
                 return Ok(None);
+            }
+        } else {
+            // the generator's end where its start is so near the axis that a coordinate's
+            // rounding there turns the angles read past the analytic check's tolerance at the
+            // end (#32353), as the polar converter takes it
+            let end = sweep_iso(1.0)?;
+            let start_of = |c: &BSplineCurve| c.evaluate_point(c.natural_interval().min());
+            let (p, q) = (start_of(&circle)?, start_of(&end)?);
+            let off = |p: Vec3| {
+                let d = p - centre;
+                (d - axis * d.dot(axis)).length()
+            };
+            let coordinate = centre
+                .max_dimension()
+                .max(p.max_dimension())
+                .max(q.max_dimension());
+            if start_direction_may_be_lost(off(p), off(q), coordinate) {
+                circle = end;
             }
         }
         let ends = circle.natural_interval();

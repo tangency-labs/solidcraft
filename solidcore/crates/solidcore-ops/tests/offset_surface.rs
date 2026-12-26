@@ -2627,3 +2627,105 @@ fn a_pointed_solid_of_revolution_grows_with_rounded_points() {
         assert!(rel(got, area) < 1e-5, "d {d}: area {got} vs {area}");
     }
 }
+
+/// #3758: a radius-2 through-hole cut by a long tool (z = -20..40) through a 60×40×10 plate
+/// (z = -10..0) and a slotted rib (z = -5..30) is drafted about z = -30 (pull = -Z). The
+/// tool's unused end at z = 40 would close past atan(2/70) ≈ 1.637°, whereas the hole face
+/// ends at z = 30 and closes only past atan(2/60) ≈ 1.909°. At 1.64° and 1.80° it builds
+/// and passes `CheckLevel::All`; at 1.95° it is refused.
+#[test]
+fn issue_3758_draft_of_hole_judges_face_span_not_cutting_tool() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::sweep::{extrude as sweep_extrude, Curve as SweepCurve, DraftCorner};
+    use solidcore_ops::{draft, make_box, make_cylinder, pick, CheckLevel};
+
+    let part_at = || {
+        let plate = make_box([-30.0, -20.0, -10.0], [60.0, 40.0, 10.0]).unwrap();
+        let profile = [
+            SweepCurve::Line {
+                start: [-20.0, 5.0, -5.0],
+                end: [-20.0, 5.0, 25.0],
+            },
+            SweepCurve::Arc {
+                center: [-20.0, 0.0, 25.0],
+                axis: [1.0, 0.0, 0.0],
+                reference: [0.0, 1.0, 0.0],
+                radius: 5.0,
+                start: 0.0,
+                end: PI,
+            },
+            SweepCurve::Line {
+                start: [-20.0, -5.0, 25.0],
+                end: [-20.0, -5.0, -5.0],
+            },
+            SweepCurve::Arc {
+                center: [-20.0, 0.0, -5.0],
+                axis: [1.0, 0.0, 0.0],
+                reference: [0.0, -1.0, 0.0],
+                radius: 5.0,
+                start: 0.0,
+                end: PI,
+            },
+        ];
+        let rib = sweep_extrude(
+            &profile,
+            [1.0, 0.0, 0.0],
+            40.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let with_rib = boolean(plate, rib, BooleanOp::Union).unwrap().unwrap();
+        let tool = make_cylinder([0.0, 0.0, -20.0], 2.0, 60.0).unwrap();
+        boolean(with_rib, tool, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+
+    for deg in [1.64_f64, 1.80_f64] {
+        let body = part_at();
+        let Ok(picked) = pick::faces(&body, &[[0.0, 2.0, -5.0]], 1e-2).unwrap() else {
+            panic!("hole face not found");
+        };
+        let order = body.own_order();
+        draft(
+            &body,
+            &order,
+            &[picked[0]],
+            [0.0, 0.0, -30.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+            deg.to_radians(),
+        )
+        .unwrap_or_else(|e| panic!("{deg}° failed: {e:?}"));
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{deg}°: {}", report.text);
+    }
+
+    let body = part_at();
+    let Ok(picked) = pick::faces(&body, &[[0.0, 2.0, -5.0]], 1e-2).unwrap() else {
+        panic!("hole face not found");
+    };
+    let order = body.own_order();
+    let err = draft(
+        &body,
+        &order,
+        &[picked[0]],
+        [0.0, 0.0, -30.0],
+        [0.0, 0.0, 1.0],
+        [0.0, 0.0, -1.0],
+        1.95_f64.to_radians(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            solidcore_ops::Error::OffsetRefused {
+                why: solidcore_ops::OffsetRefusal::DraftConeCloses,
+                ..
+            }
+        ),
+        "expected DraftConeCloses refusal at 1.95°, got {err:?}"
+    );
+}
