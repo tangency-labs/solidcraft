@@ -2,6 +2,7 @@
 //! (user report: `solid.mirror` refused a construction plane although its docs list plane
 //! names).
 
+use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_kernel::PointClass;
 
@@ -1330,5 +1331,315 @@ fn untargeted_hole_and_cut_copies_follow_the_moved_body_with_a_second_body_prese
         let on_b: Vec<[f64; 2]> = all.iter().copied().filter(|c| c[1] == 120.0).collect();
         assert_eq!(on_a, vec![[-70.0, 20.0], [-30.0, 20.0], [90.0, 20.0]], "target_b={target_b}");
         assert_eq!(on_b, vec![[-20.0, 120.0], [20.0, 120.0], [40.0, 120.0]], "target_b={target_b}");
+    }
+}
+
+/// A 100 mm plate `Plate` on another, `Low`, with a hole `H` drilled through both at X = 20, and a
+/// body `Third` the hole does not cut.
+fn drilled_plates() -> Session {
+    let mut s = Session::default();
+    for (name, corner, size) in [("Plate", [0, 0, 0], [100, 40, 10]), ("Low", [0, 0, -10], [100, 40, 10]), ("Third", [0, 200, 0], [20, 20, 10])] {
+        let [length, width, height] = size;
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": corner, "length": length, "width": width, "height": height, "body_name": name, "operation": "new_body"}),
+        );
+    }
+    run(&mut s, "solid.hole", json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6, "depth": 20, "name": "H"}));
+    s
+}
+
+fn shift(s: &mut Session, bodies: &[&str], x: f64) {
+    run(s, "solid.move", json!({"bodies": bodies, "translate": [x, 0, 0]}));
+}
+
+/// Two copies of `source`, 10 mm apart along -X, with `more` parameters of the Pattern.
+fn pattern_back(s: &mut Session, source: &str, more: Value) -> Value {
+    let mut params = json!({"features": [source], "dir1": [-1, 0, 0], "count1": 2, "spacing1": 10});
+    for (key, value) in more.as_object().unwrap() {
+        params[key] = value.clone();
+    }
+    run(s, "solid.pattern.rectangular", params)
+}
+
+/// A Mirror `Inner` of the hole, to Y = 10 on both plates.
+fn mirror_inner(s: &mut Session) -> Value {
+    run(s, "solid.mirror", json!({"features": ["H"], "plane": {"origin": [0, 15, 0], "normal": [0, 1, 0]}, "name": "Inner"}))
+}
+
+/// The note on copies of `source` that stay behind where `moved` moved.
+fn left_behind(source: &str, moved: &str) -> String {
+    format!(
+        "copies of `{source}` are placed as if the bodies it changes had not moved ({moved} moved after it): copies follow only bodies of one component that move together"
+    )
+}
+
+/// #39801: a hole drilled through two plates has no one motion where one of them was moved, or
+/// each by a Move of its own. Its copies stay where they would be had neither moved, and the
+/// Mirror or Pattern says so.
+#[test]
+fn copies_of_a_hole_through_plates_moved_apart_say_they_stay_behind() {
+    // One plate moved: the copy is the image of the hole as drawn, X = -20.
+    let mut s = drilled_plates();
+    shift(&mut s, &["Plate"], -50.0);
+    let reply = run(&mut s, "solid.mirror", json!({"features": ["H"], "plane": "YZ"}));
+    assert_eq!(reply["warning"].as_str(), Some(left_behind("H", "`Plate`").as_str()), "{reply}");
+    assert_eq!(hole_centres(&mut s), vec![[-30.0, 20.0], [-20.0, 20.0], [20.0, 20.0]]);
+
+    let mut s = drilled_plates();
+    shift(&mut s, &["Plate"], -50.0);
+    let reply = pattern_back(&mut s, "H", json!({}));
+    assert_eq!(reply["warning"].as_str(), Some(left_behind("H", "`Plate`").as_str()), "{reply}");
+
+    // By the same amount, though each on its own.
+    let mut s = drilled_plates();
+    shift(&mut s, &["Plate"], -50.0);
+    shift(&mut s, &["Low"], -50.0);
+    let reply = pattern_back(&mut s, "H", json!({}));
+    assert_eq!(reply["warning"].as_str(), Some(left_behind("H", "`Plate` and `Low`").as_str()), "{reply}");
+
+    // The copies of a Mirror made before the Move stay behind too, by the bodies they cut.
+    let mut s = drilled_plates();
+    mirror_inner(&mut s);
+    shift(&mut s, &["Plate"], -50.0);
+    let reply = pattern_back(&mut s, "Inner", json!({}));
+    assert_eq!(reply["warning"].as_str(), Some(left_behind("Inner", "`Plate`").as_str()), "{reply}");
+}
+
+/// Nothing is said of copies that follow their bodies, or have no Move to follow.
+#[test]
+fn copies_that_stay_with_their_plates_have_no_note() {
+    for (what, moves) in [
+        ("not moved", vec![]),
+        ("together", vec![(vec!["Plate", "Low"], -50.0)]),
+        ("another body", vec![(vec!["Third"], -50.0)]),
+        ("out and back", vec![(vec!["Plate"], -50.0), (vec!["Plate"], 50.0)]),
+    ] {
+        let mut s = drilled_plates();
+        for (bodies, x) in moves {
+            shift(&mut s, &bodies, x);
+        }
+        let reply = pattern_back(&mut s, "H", json!({}));
+        assert!(reply["warning"].is_null(), "{what}: {reply}");
+    }
+    let mut s = drilled_plates();
+    let id = pattern_back(&mut s, "H", json!({}))["feature"].as_u64().unwrap();
+    shift(&mut s, &["Plate"], -50.0);
+    assert_eq!(s.model.result(id).unwrap().warning, None, "moved after the pattern");
+
+    // Another plate in the hole's scope that it does not reach may move by itself.
+    for scope in [json!({}), json!({"targets": ["Plate", "Low"]}), json!({"targets": ["*"]})] {
+        let mut s = drilled_plates();
+        let mut hole = json!({"position": [60, 20, 10], "direction": [0, 0, -1], "diameter": 6, "depth": 5, "name": "Blind"});
+        if let Some(targets) = scope.get("targets") {
+            hole["targets"] = targets.clone();
+        }
+        run(&mut s, "solid.hole", hole);
+        shift(&mut s, &["Low"], -50.0);
+        let reply = pattern_back(&mut s, "Blind", json!({}));
+        assert!(reply["warning"].is_null(), "{scope}: {reply}");
+    }
+}
+
+/// Copies left out of a Pattern are not behind: only one that is made is worth a note.
+#[test]
+fn only_copies_that_are_made_are_noted_as_left_behind() {
+    let note = left_behind("H", "`Plate`");
+    for (left_out, expected) in [
+        (json!({"skip": [2]}), None),
+        (json!({"skip_members": [[2, "H", 0]]}), None),
+        (json!({"count1": 3, "skip": [2]}), Some(note.as_str())),
+        (json!({"count1": 3, "skip_members": [[2, "H", 0]]}), Some(note.as_str())),
+    ] {
+        let mut s = drilled_plates();
+        shift(&mut s, &["Plate"], -50.0);
+        let reply = pattern_back(&mut s, "H", left_out.clone());
+        assert_eq!(reply["warning"].as_str(), expected, "{left_out}: {reply}");
+    }
+
+    // The same of a Mirror's copies.
+    for (left_out, expected) in [(json!({"skip": [2]}), None), (json!({"count1": 3, "skip": [2]}), Some(left_behind("Inner", "`Plate`")))] {
+        let mut s = drilled_plates();
+        mirror_inner(&mut s);
+        shift(&mut s, &["Plate"], -50.0);
+        let reply = pattern_back(&mut s, "Inner", left_out.clone());
+        assert_eq!(reply["warning"].as_str(), expected.as_deref(), "{left_out}: {reply}");
+    }
+}
+
+/// A Pattern of a Mirror that already said its copies stay behind copies them as they are: it has
+/// nothing of its own to say.
+#[test]
+fn a_pattern_says_nothing_of_copies_its_source_left_behind() {
+    let mut s = drilled_plates();
+    shift(&mut s, &["Plate"], -10.0);
+    let inner = mirror_inner(&mut s);
+    assert_eq!(inner["warning"].as_str(), Some(left_behind("H", "`Plate`").as_str()), "{inner}");
+    let outer = pattern_back(&mut s, "Inner", json!({}));
+    assert!(outer["warning"].is_null(), "{outer}");
+}
+
+/// The same of a third Pattern, of a Pattern of a Mirror made before the Move.
+#[test]
+fn copies_nested_three_deep_say_they_stay_behind() {
+    for (bodies, expected) in [(vec!["Plate"], true), (vec!["Plate", "Low"], false)] {
+        let mut s = drilled_plates();
+        mirror_inner(&mut s);
+        pattern_back(&mut s, "Inner", json!({"name": "Middle"}));
+        shift(&mut s, &bodies, 50.0);
+        let reply = pattern_back(&mut s, "Middle", json!({"spacing1": 5}));
+        let note = left_behind("Middle", "`Plate`");
+        assert_eq!(reply["warning"].as_str().is_some_and(|w| w.contains(&note)), expected, "{bodies:?}: {reply}");
+    }
+}
+
+/// A round is no new body: one on both plates, of which one moved, stays behind like a hole. Its
+/// copy rounds the edge it lands on, here the hole that was at X = 60.
+#[test]
+fn copies_of_a_fillet_on_plates_moved_apart_say_they_stay_behind() {
+    for (bodies, expected) in [(vec!["Plate"], Some(left_behind("Rims", "`Plate`"))), (vec!["Plate", "Low"], None)] {
+        let mut s = drilled_plates();
+        for x in [40, 60] {
+            run(&mut s, "solid.hole", json!({"position": [x, 20, 10], "direction": [0, 0, -1], "diameter": 6, "depth": 20}));
+        }
+        run(&mut s, "solid.fillet", json!({"edges": [[23, 20, 10], [23, 20, -10]], "radius": 1, "name": "Rims"}));
+        shift(&mut s, &bodies, -20.0);
+        let reply = run(&mut s, "solid.pattern.rectangular", json!({"features": ["Rims"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 20}));
+        assert_eq!(reply["warning"].as_str(), expected.as_deref(), "{bodies:?}: {reply}");
+    }
+}
+
+/// Two plates 30 mm apart, each with holes along X, and one cosmetic thread, `Tapped`, on the first
+/// hole of both.
+fn tapped_plates() -> Session {
+    let mut s = Session::default();
+    for (name, z) in [("Upper", 0), ("Lower", -40)] {
+        let plate = json!({"corner": [0, 0, z], "length": 120, "width": 40, "height": 10, "body_name": name, "operation": "new_body"});
+        run(&mut s, "solid.box", plate);
+        for x in [20, 40, 60, 80] {
+            let hole = json!({"position": [x, 20, z + 10], "direction": [0, 0, -1], "diameter": 6, "depth": 10, "targets": [name]});
+            run(&mut s, "solid.hole", hole);
+        }
+    }
+    let faces = json!([{"body": "Upper", "point": [23, 20, 5]}, {"body": "Lower", "point": [23, 20, -35]}]);
+    run(&mut s, "solid.thread", json!({"faces": faces, "name": "Tapped"}));
+    s
+}
+
+/// The note, if any, that says copies stay behind, of a Pattern `name` of `features`: one copy, 20 mm along X.
+fn left_behind_in_row(s: &mut Session, features: &[&str], name: &str) -> Option<String> {
+    let row = json!({"features": features, "dir1": [1, 0, 0], "count1": 2, "spacing1": 20, "name": name});
+    let reply = run(s, "solid.pattern.rectangular", row);
+    reply["warning"].as_str().filter(|w| w.contains("had not moved")).map(str::to_string)
+}
+
+/// The same of one cosmetic thread on a hole in each plate, which changes no body.
+#[test]
+fn copies_of_a_thread_on_plates_moved_apart_say_they_stay_behind() {
+    for (bodies, expected) in [(vec!["Upper"], Some(left_behind("Tapped", "`Upper`"))), (vec!["Upper", "Lower"], None)] {
+        let mut s = tapped_plates();
+        shift(&mut s, &bodies, -20.0);
+        assert_eq!(left_behind_in_row(&mut s, &["Tapped"], "Row"), expected, "{bodies:?}");
+    }
+}
+
+/// And of a Pattern of that thread, which has no record of a body it changed either. Where it copies
+/// a new body too, that one stays where it is, so the copies do not follow even plates moved together.
+#[test]
+fn copies_of_copied_threads_on_moved_plates_say_they_stay_behind() {
+    let both = ["Upper", "Lower"];
+    for (sources, moved, expected) in [
+        (&["Tapped"][..], &both[..1], Some("`Upper`")),
+        (&["Tapped"], &both, None),
+        (&["Tapped"], &[], None),
+        (&["Post", "Tapped"], &both[..1], Some("`Upper`")),
+        (&["Post", "Tapped"], &both, Some("`Upper` and `Lower`")),
+        (&["Post", "Tapped"], &["Post"], None),
+    ] {
+        let mut s = tapped_plates();
+        if sources.contains(&"Post") {
+            let post =
+                json!({"corner": [0, 100, 0], "length": 5, "width": 5, "height": 5, "body_name": "Post", "name": "Post", "operation": "new_body"});
+            run(&mut s, "solid.box", post);
+        }
+        left_behind_in_row(&mut s, sources, "Row");
+        if !moved.is_empty() {
+            shift(&mut s, moved, -20.0);
+        }
+        let note = left_behind_in_row(&mut s, &["Row"], "Rows");
+        let expected = expected.map(|names| left_behind("Row", names));
+        assert_eq!(note.is_some(), expected.is_some(), "{sources:?}, {moved:?}: {note:?}");
+        assert!(expected.is_none_or(|e| note.is_some_and(|n| n.contains(&e))), "{sources:?}, {moved:?}");
+    }
+}
+
+/// Two new bodies, one of them moved: their copies are bodies too, and are not out of place.
+#[test]
+fn copies_of_new_bodies_moved_apart_have_no_note() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Post", "name": "Post"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Post"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20, "name": "Posts"}));
+    let copy = s.model.state().bodies.last().map(|b| b.name.clone()).unwrap();
+    run(&mut s, "solid.move", json!({"bodies": [copy], "translate": [0, 0, 5]}));
+    let reply = run(&mut s, "solid.pattern.rectangular", json!({"features": ["Post", "Posts"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 20}));
+    assert!(reply["warning"].is_null(), "{reply}");
+}
+
+/// A design saved with copies left behind says so again when it is opened and rebuilt, with the
+/// holes where they were.
+#[test]
+fn a_reopened_design_says_again_that_copies_stay_behind() {
+    let mut s = drilled_plates();
+    shift(&mut s, &["Plate"], -50.0);
+    let id = pattern_back(&mut s, "H", json!({}))["feature"].as_u64().unwrap();
+    let holes = hole_centres(&mut s);
+    let mut opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(opened.model.result(id).unwrap().warning.as_deref(), Some(left_behind("H", "`Plate`").as_str()));
+    assert_eq!(hole_centres(&mut opened), holes);
+}
+
+/// Plates of two components, one of them placed 5 mm aside, are kept in different frames, so no one
+/// motion carries the hole even where one Move takes both plates.
+#[test]
+fn copies_of_a_hole_through_two_components_say_they_stay_behind() {
+    let plates = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 40, "height": 10, "body_name": "Plate"}));
+        run(&mut s, "component.create", json!({"name": "Arm", "grounded": false}));
+        run(&mut s, "solid.box", json!({"corner": [0, 0, -10], "length": 100, "width": 40, "height": 10, "body_name": "Low"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Arm:1", "translate": [0, 5, 0]}));
+        run(
+            &mut s,
+            "solid.hole",
+            json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6, "depth": 20, "name": "H", "targets": ["Plate", "Low"]}),
+        );
+        s
+    };
+    let mut s = plates();
+    let reply = pattern_back(&mut s, "H", json!({}));
+    assert!(reply["warning"].is_null(), "not moved: {reply}");
+    let mut s = plates();
+    shift(&mut s, &["Plate", "Low"], -50.0);
+    let reply = pattern_back(&mut s, "H", json!({}));
+    assert_eq!(reply["warning"].as_str(), Some(left_behind("H", "`Plate` and `Low`").as_str()), "{reply}");
+}
+
+/// A new body by the name of a plate gone since is not the plate the hole cut (#39801): only the
+/// other plate, where it moved, leaves the copies behind.
+#[test]
+fn a_new_body_by_a_removed_plates_name_leaves_no_copies_behind() {
+    for (moves, expected) in [("Low", Some(left_behind("H", "`Low`"))), ("Plate", None)] {
+        let mut s = drilled_plates();
+        run(&mut s, "solid.remove", json!({"bodies": ["Plate"]}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [200, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Plate", "operation": "new_body"}),
+        );
+        shift(&mut s, &[moves], -50.0);
+        let reply = pattern_back(&mut s, "H", json!({}));
+        assert_eq!(reply["warning"].as_str(), expected.as_deref(), "{moves}: {reply}");
     }
 }
