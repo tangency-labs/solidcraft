@@ -27,9 +27,8 @@ pub use solidcraft_kernel_api::Penetration;
 /// Work for one scx query.
 const WORK: u64 = 1 << 28;
 
-/// Work for a certified search a measurement asks for ([`body_distance`],
-/// [`interiors_disjoint_measured`]):
-/// about 2.5 s. Past it the sampled arm answers the measurement, not marked exact.
+/// Work for a certified search a measurement asks for ([`body_distance_measured`],
+/// [`interiors_disjoint_measured`]): about 2.5 s. Past it the sampled arm answers the measurement, not marked exact.
 const CERTIFY_WORK: u64 = 1 << 18;
 
 fn p3(v: Vec3) -> Point3 {
@@ -57,11 +56,6 @@ pub struct BodyDistance {
     /// largest coordinate of the bodies, 4e-12 x (1 + that) mm. It says nothing of where the points
     /// lie, nor that no other pair is as near. [`body_distance`] may set it on a sampled answer.
     pub exact: bool,
-    /// `from` and `to` lie on the exact faces and edges, so `distance` is no more than the bodies'
-    /// own gap measured there: also for an answer that is not [`exact`](Self::exact) because its
-    /// search was sampled or stopped before it was done. False: measured on the meshes, which may
-    /// stand up to their chord tolerances off the faces.
-    pub on_faces: bool,
 }
 
 /// A body made ready for distance queries: its mesh's triangles under a hierarchy, and its faces
@@ -139,10 +133,24 @@ impl<'a> DistanceShape<'a> {
 /// `f64::INFINITY` for any): `None` when the meshes show it is not. Overlapping bodies are not
 /// told apart from touching ones here (both give 0 or the distance between their surfaces):
 /// an intersection says whether they share volume.
+///
+/// Certified, the search has the whole of a query's work: for a contact sweep, which steps by the
+/// distance and must not be given one too long. A measurement asks [`body_distance_measured`].
 pub fn body_distance(a: &DistanceShape, b: &DistanceShape, limit: f64) -> Result<Option<BodyDistance>> {
+    body_distance_on(a, b, limit, WORK)
+}
+
+/// [`body_distance`] for a measurement (Clearance): certified, the search has [`CERTIFY_WORK`], and
+/// where that runs out the distance is sampled, as [`crate::rigor::Rigor::Fast`] does, and not
+/// marked exact.
+pub fn body_distance_measured(a: &DistanceShape, b: &DistanceShape, limit: f64) -> Result<Option<BodyDistance>> {
+    body_distance_on(a, b, limit, CERTIFY_WORK)
+}
+
+fn body_distance_on(a: &DistanceShape, b: &DistanceShape, limit: f64, certify_work: u64) -> Result<Option<BodyDistance>> {
     let slack = 2.0 * (a.chord + b.chord);
     let Some(m) = a.mesh_closest(b, if limit.is_finite() { limit + slack } else { f64::INFINITY }) else { return Ok(None) };
-    let mesh = BodyDistance { distance: m.distance, from: m.a, to: m.b, exact: false, on_faces: false };
+    let mesh = BodyDistance { distance: m.distance, from: m.a, to: m.b, exact: false };
     if a.body.is_mesh() || b.body.is_mesh() {
         return Ok(Some(mesh));
     }
@@ -170,15 +178,15 @@ pub fn body_distance(a: &DistanceShape, b: &DistanceShape, limit: f64) -> Result
     // Fast settles from the mesh seeds by projections, as the pin's adapter does.
     let proofs = crate::scx::call_proofs();
     let certified = proofs == scx_brep::op::Proofs::Prove;
-    // Certified, the search gets a budget a measurement can afford (CERTIFY_WORK). Where the
+    // Certified, a measurement's search gets a budget it can afford (CERTIFY_WORK). Where the
     // nearest points form a continuum (a pin in its bore, coplanar faces a hair apart, linked
     // rings) the bracket closes only once its cells shrink to the gap, which took the whole
     // 240 s budget; there the answer is the sampled arm's, the pin's own walk, not marked exact.
-    let mut budget = Budget::new(if certified { CERTIFY_WORK } else { WORK });
+    let mut budget = Budget::new(if certified { certify_work } else { WORK });
     let found =
         guard("body distance", || Ok(scx_bodyq::faces_nearest(ra, fa, rb, fb, &seeds, scx_surface::Aim::Width(width), proofs, &mut budget, &stop)))?;
     let found = match found {
-        Err(scx_bodyq::ContactError::Short { why, .. }) if certified && why != scx_surface::Short::Stopped => {
+        Err(scx_bodyq::ContactError::Short { why, .. }) if certified && certify_work < WORK && why != scx_surface::Short::Stopped => {
             let mut budget = Budget::new(WORK);
             let sampled = scx_brep::op::Proofs::Sample;
             match guard("body distance", || {
@@ -213,7 +221,7 @@ pub fn body_distance(a: &DistanceShape, b: &DistanceShape, limit: f64) -> Result
     if sampled && !(distance <= m.distance + chords && distance >= m.distance - chords) {
         return Ok(Some(mesh));
     }
-    Ok(Some(BodyDistance { distance, from, to, exact, on_faces: true }))
+    Ok(Some(BodyDistance { distance, from, to, exact }))
 }
 
 /// Whether bodies `a` and `b`, as point sets, come within `tol` (mm) of each other, by scx_bodyq's
@@ -581,7 +589,7 @@ pub(crate) fn curve_closest(
     let (from, to) = (v3(from), v3(to));
     let (distance, at_least) = (from.dist(to), gap.gap.lower());
     let exact = proved(short, at_least, distance, scale);
-    Ok(Searched { nearest: BodyDistance { distance, from, to, exact, on_faces: true }, at_least })
+    Ok(Searched { nearest: BodyDistance { distance, from, to, exact }, at_least })
 }
 
 /// Most Newton steps of [`polished`].
@@ -742,7 +750,7 @@ pub fn faces_closest(a: &Body, faces: &[usize], b: &Body, to: &[usize]) -> Resul
     let (from, to) = (v3(w.a.point), v3(w.b.point));
     let distance = from.dist(to);
     let exact = proved(short, gap.gap.lower(), distance, &|| largest_coordinate(&[a, b]));
-    Ok(Some(BodyDistance { distance, from, to, exact, on_faces: true }))
+    Ok(Some(BodyDistance { distance, from, to, exact }))
 }
 
 /// The width (mm) at which [`faces_meet_within`] leaves a gap at the reach undecided, where a
@@ -791,7 +799,7 @@ pub fn point_closest(p: Vec3, b: &Body, to: Members) -> Result<Option<BodyDistan
     let mut budget = Budget::new(WORK);
     let c = scx_bodyq::closest_to_point(rb, &faces, &edges, p3(p), &mut budget, &stop).map_err(|e| failed(&e))?;
     let c = c.ok_or_else(|| KernelError::Failed("measure: the kernel found no closest point".into()))?;
-    Ok(Some(BodyDistance { distance: c.distance.mm(), from: p, to: v3(c.point), exact: true, on_faces: true }))
+    Ok(Some(BodyDistance { distance: c.distance.mm(), from: p, to: v3(c.point), exact: true }))
 }
 
 /// The closest points of a bounded line segment and the selected faces or edges of a body.

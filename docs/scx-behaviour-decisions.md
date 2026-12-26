@@ -1654,6 +1654,7 @@ Each entry says:
 ### 193. Clearance and Interference follow the design's "Certify geometry"
 - **Before (scx builds to round 45):** both commands ran certified whatever the setting said. Where the nearest points form a line or a circle (linked rings, a pin in its bore), proving the distance took minutes.
 - **Now:** with the setting off (the default), a distance is sampled on the exact faces, as the design's features are and as solidcore measured it. With it on, it is proved as before. Whether two bodies meet is still proved either way; only the part they share is built at the design's setting. A result kept from one setting is not reused for the other.
-- **Not marked:** a sampled distance has no `exact: false`, as in SolidCraft on solidcore; that marks a distance from the meshes or from a search that ran out of work.
+- **A limit on the proof (N3MI-DG's pull request 2):** with the setting on, a distance or an overlap test gets about 2.5 s of work. A distance not proved by then is sampled and marked `exact: false`. Modelling and contact sweeps keep the whole of a query's work: there an undecided pair, or a distance too long, changes the result.
+- **Not marked:** with the setting off, a sampled distance has no `exact: false`, as in SolidCraft on solidcore.
 - **Decided:** Brett, 2026-12-26 (brett19/solidcraft pull request 2).
-- **Tests:** engine `linked_rings_of_a_design_that_does_not_certify_are_measured_on_a_sample`, `a_distance_taken_on_a_sample_is_not_reused_for_a_certified_design`.
+- **Tests:** engine `linked_rings_of_a_design_that_does_not_certify_are_measured_on_a_sample`, `a_distance_taken_on_a_sample_is_not_reused_for_a_certified_design`; kernel `linked_rings_are_measured_within_a_measurements_budget`.

@@ -174,10 +174,12 @@ fn linked_rings_are_measured_within_a_measurements_budget() {
         let other = torus(v(0.0, 0.0, 0.0), 30.0, 22.0 - gap).unwrap();
         let other = crate::transform(&other, v(30.0, 0.0, 0.0), v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0), std::f64::consts::FRAC_PI_2).unwrap();
         for (a, b) in [(&ring, &other), (&other, &ring)] {
-            let d = measured(a, b);
+            let (ta, tb) = (display_tolerance(a.size()), display_tolerance(b.size()));
+            let (ma, mb) = (a.mesh(&ta).unwrap(), b.mesh(&tb).unwrap());
+            let (sa, sb) = (DistanceShape::new(a, &ma, ta.chord), DistanceShape::new(b, &mb, tb.chord));
+            let d = body_distance_measured(&sa, &sb, f64::INFINITY).unwrap().unwrap();
             assert!((d.distance - gap).abs() < 1e-6, "gap {gap}: {d:?}");
             assert!((d.from.dist(d.to) - d.distance).abs() < 1e-9, "gap {gap}: {d:?}");
-            assert!(d.on_faces, "gap {gap}: {d:?}");
             assert_ne!(interiors_disjoint_measured(a, b), Some(false), "gap {gap}");
         }
     }
@@ -256,7 +258,7 @@ fn an_edge_distance_is_exact_to_the_coordinates_rounding_and_not_when_cut_short(
 #[test]
 fn a_losing_search_that_stopped_short_leaves_the_least_distance_unproved() {
     let searched = |distance: f64, exact: bool, at_least: f64| Searched {
-        nearest: BodyDistance { distance, from: Vec3::ZERO, to: v(distance, 0.0, 0.0), exact, on_faces: true },
+        nearest: BodyDistance { distance, from: Vec3::ZERO, to: v(distance, 0.0, 0.0), exact },
         at_least,
     };
     let done = searched(1.0, true, 1.0);

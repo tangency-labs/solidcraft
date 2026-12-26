@@ -464,6 +464,7 @@ pub use distance::DistanceShape;
 pub use distance::Members;
 pub use distance::bodies_touch;
 pub use distance::body_distance;
+pub use distance::body_distance_measured;
 pub use distance::edges_closest;
 pub use distance::faces_closest;
 pub use distance::faces_meet_within;

@@ -1177,9 +1177,7 @@ impl ContactGeometry {
     /// The least gap between the bodies of the pairs of `at` where it has them clear of each other: of
     /// flat parts between the layers that were found overlapping, where their outlines give it, else their
     /// exact distance ([`solidcraft_kernel::body_distance`]), less the meshes' chord tolerances
-    /// where it could only be measured on the meshes, so the gap is never more than the bodies'. A
-    /// distance measured on the exact faces is taken as it is, proved or not (a sampled search's, as
-    /// under Fast, or one stopped short): its points lie on the bodies.
+    /// where it could only be measured on the meshes, so the gap is never more than the bodies'.
     /// Between bodies that pass into each other it means nothing (a distance does not tell them
     /// from touching ones): it is asked only of placements known to be clear. With `levels_kept`, of
     /// moves that keep the levels flat parts share ([`ContactGeometry::keeps_levels`]): a gap no move
@@ -1211,7 +1209,7 @@ impl ContactGeometry {
             let Some(d) = solidcraft_kernel::body_distance(&sa, &sb, f64::INFINITY)? else {
                 return Err(limit("invalid contact geometry pair"));
             };
-            let gap = if d.exact || d.on_faces { d.distance } else { d.distance - ca.chord - cb.chord };
+            let gap = if d.exact { d.distance } else { d.distance - ca.chord - cb.chord };
             least = least.min(gap.max(0.0));
         }
         Ok(least)

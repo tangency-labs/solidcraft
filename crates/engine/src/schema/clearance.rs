@@ -418,9 +418,9 @@ pub struct NearPair {
     /// For a contact: the volume they share, below `min_volume` (mm³).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub overlap_mm3: Option<f64>,
-    /// `false` when the distance is not proved the least: measured on the exact faces by a search that
-    /// was sampled or stopped before it was done, or on the meshes; absent when proved on the exact
-    /// faces and edges.
+    /// `false` when measured on the meshes, or when proving the distance ran out of its work and it
+    /// was sampled on the exact faces instead; absent otherwise. With "Certify geometry" off every
+    /// distance is sampled on the exact faces, and not marked.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exact: Option<bool>,
 }
@@ -444,8 +444,7 @@ pub struct Unchecked {
     /// could not be computed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub distance_mm: Option<f64>,
-    /// `false` when `distance_mm` is not proved the least, as in [`NearPair`]'s `exact`; absent when
-    /// proved on the exact faces and edges or when `distance_mm` is absent.
+    /// `false` as [`NearPair`]'s `exact` is; absent otherwise, and when `distance_mm` is absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exact: Option<bool>,
 }
