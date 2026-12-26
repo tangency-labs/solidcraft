@@ -99,7 +99,7 @@ struct SaveAllOutcome {
 }
 
 impl Saving {
-    fn single(
+    pub(crate) fn single(
         command: &'static str,
         done: Receiver<(Session, solidcraft_engine::Result<Value>)>,
         progress: std::sync::Arc<solidcraft_engine::doc::progress::Progress>,
@@ -186,6 +186,7 @@ impl Saving {
 /// taken up by [`tick`]. A browser host acknowledges its own write through the same tick.
 /// Returns true while the save is under way.
 pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bool {
+    crate::joint_drag::land(app);
     // A plain-JSON save of a design holding images is refused before any save starts: the
     // refusal depends only on the design, so it never waits behind a save worker (#28675).
     if let Some(e) = json_refused(app, &params) {
@@ -322,6 +323,7 @@ type Written = (Receiver<(Session, solidcraft_engine::Result<Value>)>, std::sync
 /// and its progress. `None` when it does not start.
 fn start_worker(app: &mut SolveApp, command: &'static str, params: &Value, check: Option<solidcraft_engine::schema::ParamCheck>) -> Option<Written> {
     // What `control::dispatch` and `SolveApp::run` do before a save runs.
+    crate::joint_drag::land(app);
     crate::render_workspace::sync_backend(app);
     crate::sketch_view::sync(app).ok()?;
     crate::plugins::sync_policy(app);
@@ -761,6 +763,36 @@ fn report_save_all_status(
     app.set_localized_status(status, false);
 }
 
+/// Report Save All, and say what each saved design's reply warned of, as a single Save does, with
+/// the design's name. A failed save stays on the status line.
+fn report_save_all(
+    app: &mut SolveApp,
+    saved: &[(String, Value)],
+    saved_paths: &[String],
+    skipped: &[SaveAllSkippedEntry],
+    errors: &[(String, String)],
+    cancelled_count: usize,
+) {
+    if errors.is_empty() {
+        report_save_all_status(app, saved_paths, skipped, errors, cancelled_count);
+    }
+    // Every print-face notice first, so that none takes the status line from a warning.
+    for (name, reply) in saved {
+        if let Some(bodies) = crate::print_face_ui::left_out_names(app, reply) {
+            let text = tr!(app, "ui.print_faces_not_saved", bodies = &bodies);
+            app.set_localized_status(format!("{name}: {text}"), false);
+        }
+    }
+    for (name, reply) in saved {
+        for warning in reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            app.set_localized_status(format!("{name}: {}", crate::i18n::tr_diagnostic(warning)), true);
+        }
+    }
+    if !errors.is_empty() {
+        report_save_all_status(app, saved_paths, skipped, errors, cancelled_count);
+    }
+}
+
 fn collect_save_all_targets(app: &mut SolveApp) -> (Vec<SaveAllTarget>, Vec<SaveAllSkippedEntry>) {
     let refreshing_assembly = app.edit_in_place.refreshing_assembly_path().map(str::to_owned);
     let pending_uids: Vec<u64> = app.host_saves.iter().map(|s| s.copy.uid).collect();
@@ -834,11 +866,14 @@ fn adopt_saved_metadata(app: &mut SolveApp, uid: u64, document_id: &str, previou
 
 fn finish_save_all(app: &mut SolveApp, outcomes: Vec<SaveAllOutcome>, skipped: Vec<SaveAllSkippedEntry>) {
     let mut saved_paths = Vec::new();
+    let mut replies = Vec::new();
     let mut errors = Vec::new();
     let mut cancelled_count = 0usize;
     for item in outcomes {
         match item.result {
-            Ok(_) => {
+            Ok(reply) => {
+                // The save may rename the design (a default name takes the file's).
+                replies.push((item.copy.doc.name.clone(), reply));
                 if let Some((_, owner)) = crate::documents::session_by_uid_mut(app, item.uid, &item.document_id) {
                     owner.adopt_save(&item.copy);
                 }
@@ -859,7 +894,7 @@ fn finish_save_all(app: &mut SolveApp, outcomes: Vec<SaveAllOutcome>, skipped: V
         crate::operations::Outcome::Done
     };
     crate::operations::ended(app, "save:file.save_all", op_outcome);
-    report_save_all_status(app, &saved_paths, &skipped, &errors, cancelled_count);
+    report_save_all(app, &replies, &saved_paths, &skipped, &errors, cancelled_count);
 }
 
 fn start_all_host(app: &mut SolveApp, targets: Vec<SaveAllTarget>, mut skipped: Vec<SaveAllSkippedEntry>, params: &Value) -> bool {
@@ -908,6 +943,20 @@ fn start_all_host(app: &mut SolveApp, targets: Vec<SaveAllTarget>, mut skipped: 
     started > 0
 }
 
+/// Land the releases still computing for designs behind the shown one, before all are saved. One
+/// outside the folders of the agent asking, which its save skips, goes on computing.
+pub(crate) fn land_behind(app: &mut SolveApp) {
+    let refused: Vec<_> = app
+        .docs
+        .background_mut()
+        .filter(|slot| solidcraft_engine::save_all_skip_reason(&slot.session) != Some("outside_allowed_paths"))
+        .filter_map(|slot| crate::joint_drag::land_behind(slot).err())
+        .collect();
+    if let Some(e) = refused.into_iter().next() {
+        app.set_status(crate::friendly_error("joint.reach", &e), true);
+    }
+}
+
 /// Save every open tab (active + background) that has unsaved changes and a writable file path,
 /// without opening Save As prompts for untitled tabs or overwriting read-only or conflicting files.
 /// Returns true while asynchronous writes are under way.
@@ -915,6 +964,8 @@ pub fn start_all(app: &mut SolveApp) -> bool {
     if app.file_picker_busy() || app.file_load_holds() || app.docs.save_prompt_busy() {
         return false;
     }
+    crate::joint_drag::land(app);
+    land_behind(app);
     let mut params = crate::toolbar::provenance_params(app);
     crate::also_export::not_in_the_save(&mut params);
     // Each design takes its own level (#39412), so the defaults are added per target.
@@ -1012,6 +1063,7 @@ pub(crate) fn run_save_all(app: &mut SolveApp, p: &Value) -> Result<Value, Strin
     if app.services.persist_design.is_some() {
         return Err("file.save_all cannot run synchronously with browser host storage".into());
     }
+    land_behind(app);
     let refreshing_assembly = app.edit_in_place.refreshing_assembly_path().map(str::to_owned);
     let pending_uids: Vec<u64> = app.host_saves.iter().map(|s| s.copy.uid).collect();
     let pending_paths: Vec<String> =
@@ -1030,6 +1082,7 @@ pub(crate) fn run_save_all(app: &mut SolveApp, p: &Value) -> Result<Value, Strin
     let mut recent_paths: Vec<String> = Vec::new();
     let mut active_saved = false;
     let mut errors: Vec<(String, String)> = Vec::new();
+    let mut replies: Vec<(String, Value)> = Vec::new();
 
     crate::documents::for_each_session_mut(app, |_, is_active, session| {
         let refreshing =
@@ -1067,6 +1120,7 @@ pub(crate) fn run_save_all(app: &mut SolveApp, p: &Value) -> Result<Value, Strin
                             recent_paths.push(path);
                         }
                         saved_events.push((session.document_id.clone(), session.path.clone(), session.disk, previous_path));
+                        replies.push((session.doc.name.clone(), v.clone()));
                         if let Ok(res) = serde_json::from_value::<SaveResult>(v) {
                             saved.push(res);
                         }
@@ -1106,7 +1160,7 @@ pub(crate) fn run_save_all(app: &mut SolveApp, p: &Value) -> Result<Value, Strin
         crate::control::post_design_saved_for(app, &doc_id, path, disk, previous);
     }
     let saved_paths: Vec<String> = saved.iter().map(|s| s.path.clone()).collect();
-    report_save_all_status(app, &saved_paths, &skipped_entries, &errors, 0);
+    report_save_all(app, &replies, &saved_paths, &skipped_entries, &errors, 0);
     let result = SaveAllResult { saved_count: saved.len(), skipped_count: skipped.len(), saved, skipped, param_warnings: Vec::new() };
     serde_json::to_value(result).map_err(|e| format!("file.save_all: {e}"))
 }
@@ -2241,6 +2295,62 @@ mod tests {
         super::tick(&mut bh.app, false);
         assert!(!crate::documents::open_sessions(&bh.app)[0].is_dirty());
         assert!(bh.app.session.is_dirty(), "untitled active tab remains dirty");
+    }
+
+    /// Save All says what each design's save warned of, naming the design, as Save does.
+    #[test]
+    fn save_all_says_each_designs_save_warnings_by_name() {
+        for window in [true, false] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.run("solid.box", json!({"length": 20, "width": 10, "height": 5, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+            h.app.run("file.save_as", json!({"path": h.dir.join("block.sc").to_string_lossy()})).unwrap();
+            h.app.run("body.print_face", json!({"body": "Block", "point": [20, 5, 2.5]})).unwrap();
+            // A design whose opening was cancelled has no bodies to keep in the model cache, and
+            // its save says so.
+            crate::documents::new_tab(&mut h.app);
+            h.app.run("solid.box", json!({"length": 6, "width": 6, "height": 6})).unwrap();
+            let stopped = h.dir.join("stopped.sc").to_string_lossy().to_string();
+            h.app.run("file.save_as", json!({"path": stopped, "cache": false})).unwrap();
+            let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
+            progress.cancel();
+            solidcraft_engine::doc::progress::watch(progress, || h.app.session.execute("doc.open", &json!({"path": stopped, "reuse_import": false})))
+                .unwrap();
+            assert!(h.app.session.model.results.iter().all(|r| r.skipped), "nothing was built after Cancel");
+            crate::documents::new_tab(&mut h.app);
+            h.app.run("solid.box", json!({"length": 4, "width": 4, "height": 4})).unwrap();
+            h.app.run("file.save_as", json!({"path": h.dir.join("plain.sc").to_string_lossy()})).unwrap();
+            h.app.run("solid.sphere", json!({"diameter": 3})).unwrap();
+            // A later design with only a print-face notice must not hide an earlier warning.
+            crate::documents::new_tab(&mut h.app);
+            h.app.run("solid.box", json!({"length": 20, "width": 10, "height": 5, "corner": [0, 0, 0], "body_name": "Lid"})).unwrap();
+            h.app.run("file.save_as", json!({"path": h.dir.join("tail.sc").to_string_lossy()})).unwrap();
+            h.app.run("body.print_face", json!({"body": "Lid", "point": [20, 5, 2.5]})).unwrap();
+            // A default name takes the file's when saved: the warnings use the name after it.
+            crate::documents::for_each_session_mut(&mut h.app, |_, _, session| {
+                if ["block", "stopped"].contains(&session.doc.name.as_str()) {
+                    std::sync::Arc::make_mut(&mut session.doc).name = "Untitled".into();
+                }
+            });
+            h.app.messages.clear();
+
+            if window {
+                assert!(super::start_all(&mut h.app));
+                super::tick(&mut h.app, true);
+            } else {
+                assert_eq!(h.app.run("file.save_all", json!({})).unwrap()["saved_count"], 4);
+            }
+
+            let log: Vec<(&str, bool)> = h.app.messages.iter().map(|m| (m.text.as_str(), m.error)).collect();
+            assert!(log.iter().any(|(m, error)| m.starts_with("block: ") && m.contains("print faces of Block") && !error), "{window}: {log:?}");
+            assert!(
+                log.iter().any(|(m, error)| m.starts_with("stopped: ") && m.contains("there are no evaluated bodies to cache") && *error),
+                "{window}: {log:?}"
+            );
+            assert!(!log.iter().any(|(m, _)| m.starts_with("plain: ")), "{window}: {log:?}");
+            let (text, _, error) = h.app.status.clone().unwrap_or_default();
+            assert!(text.starts_with("stopped: ") && error, "{window}: {text}");
+        }
     }
 
     /// An assembly whose links are one past the link graph limit, opened in the window.
