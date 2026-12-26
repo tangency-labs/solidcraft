@@ -244,3 +244,55 @@ fn a_flat_freeform_face_0_69_0_refused_to_offset_moves_when_opened() {
     assert!((volume(&mut s) - 2000.0).abs() <= 2.1e-5, "the rebuild: {}", volume(&mut s));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
+
+/// #38382: a fillet round a boss's foot follows the block's top moved up where a notch or a slot
+/// cuts through it, whole or, with the slot, the half beside the picked half of the top. It stayed
+/// behind in a pit as deep as the move, 26602.3043 and 25261.6241, with no error. The block is
+/// 40 x 30 x 20, the boss of radius 4 and 8 high, the fillet 1. The move adds twice the area that
+/// goes up, the top outside the boss: 1200 - 16 pi less the notch's 12 - 3.305784 outside the boss
+/// (3 x 4, less the integral of sqrt(16 - y^2) - 3 over |y| < 2), or half of 1200 - 80 -
+/// (16 pi - 15.831735) for the slot (2 wide, 15.831735 of it across the boss). The volumes before,
+/// 24368.477807 and 24200.298012, are the block and the boss less the cut, and the fillet: 1 - cos s
+/// high at radius 5 - sin s, over the part of that circle the cut leaves (the kernel's own test,
+/// `a_flat_face_moved_out_takes_the_cut_fillet_in_its_corner_along`, integrates it).
+#[test]
+fn a_cut_fillet_follows_the_flat_it_stands_on_when_that_moves_out() {
+    let notch = json!({"corner": [3, -2, -1], "length": 3, "width": 4, "height": 30, "operation": "cut"});
+    let slot = json!({"corner": [-30, -1, -1], "length": 60, "width": 2, "height": 40, "operation": "cut"});
+    for (what, cut, before, after) in
+        [("notch", notch, 24_368.477_806_850_6, 26_650.558_409_215_4), ("slot", slot, 24_200.298_012_095_1, 25_285.864_264_494_6)]
+    {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-20, -15, -20], "length": 40, "width": 30, "height": 20, "operation": "new"}));
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, -3], "axis": [0, 0, 1], "radius": 4, "height": 11, "operation": "join"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[0, 4, 0]], "radius": 1}));
+        run(&mut s, "solid.box", cut);
+        assert!(rel(volume(&mut s), before) < 1e-9, "{what}: {} not {before}", volume(&mut s));
+        run(&mut s, "solid.transform_face", json!({"face": [-17, -12, 0], "translate": [0, 0, 2]}));
+        assert!(rel(volume(&mut s), after) < 1e-9, "{what}, moved: {} not {after}", volume(&mut s));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{what}: {:?}", s.model.results);
+    }
+}
+
+/// `transform-face-leaves-cut-round-0.69.0.sc`, saved by SolidCraft 0.69.0: the block with the notch
+/// of [`a_cut_fillet_follows_the_flat_it_stands_on_when_that_moves_out`] and its Transform Face
+/// that moves the top 2 up. 0.69.0 left the fillet behind in a pit 2 deep (#38382): the ring
+/// between the circles of radius 4 and 5, 9 pi, less the notch's part of it. That part is the
+/// integral of `sqrt(25 - y^2) - sqrt(16 - y^2)` over |y| < 2, 4.147288902, so the pit is
+/// 48.254090 and 26650.558409 - 48.254090 = 26602.304319 was saved. The design opens as saved, the
+/// note says that Block came out differently, and Undo shows the fillet on the moved top.
+#[test]
+fn a_cut_fillet_0_69_0_left_behind_a_moved_top_follows_it_after_undo() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/transform-face-leaves-cut-round-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let follows = 26_650.558_409_215_4;
+    let saved = follows - 2.0 * (9.0 * PI - 4.147_288_901_75);
+    assert!(rel(volume(&mut s), saved) < 1e-9, "shown as 0.69.0 saved it: {} not {saved}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Block came out differently") && said.contains("Undo"), "{said}");
+    assert!(rel(volume(&mut s), saved) < 1e-9, "kept as saved: {} not {saved}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(rel(volume(&mut s), follows) < 1e-9, "the rebuild: {} not {follows}", volume(&mut s));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}

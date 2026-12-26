@@ -62,11 +62,14 @@ fn a_door_swings_until_it_meets_the_block() {
     assert!(names.contains(&Some("Door:1")) && names.contains(&Some("Block:1")), "{by}");
     let touch = Vec3::new(num(&by["at"][0]), num(&by["at"][1]), num(&by["at"][2]));
     assert!((touch.x - 80.0).abs() < 0.05 && (touch.y - 30.0).abs() < 0.05 && (0.0..=50.0).contains(&touch.z), "{touch:?}");
-    // Flat faces: the gaps are the boxes' own.
-    assert_eq!((r["gap_method"].as_str(), num(&r["gap_tolerance_mm"])), (Some("mesh"), 0.0));
+    assert_eq!(r["gap_method"], "brep");
+    // The reported error must bound the measured gap at the starting pose.
+    let accuracy = num(&r["gap_tolerance_mm"]);
+    assert!((0.0..=0.0012).contains(&accuracy), "{r}");
     let samples = r["samples"].as_array().cloned().unwrap_or_default();
     assert!(samples.len() > 2, "{r}");
-    assert!((num(&samples[0]["min_gap_mm"]) - 26.0).abs() < 1e-9, "the door starts 26 mm below the block: {}", samples[0]);
+    let start_error = (num(&samples[0]["min_gap_mm"]) - 26.0).abs();
+    assert!(start_error <= accuracy && start_error < 1e-9, "the door starts 26 mm below the block: {}", samples[0]);
     for w in samples.windows(2) {
         assert!(num(&w[1]["min_gap_mm"]) < num(&w[0]["min_gap_mm"]) && num(&w[1]["value"]) > num(&w[0]["value"]), "{w:?}");
     }
@@ -891,6 +894,272 @@ fn find_limits_of_a_slider_leaves_a_free_side_open() {
     assert_eq!(r["intended"][0]["reason"], "a buffer it may press into", "{r}");
 }
 
+fn round_part(s: &mut Session, name: &str, base: [f64; 3], axis: [f64; 3], radius: f64, height: f64) {
+    run(s, "component.activate", json!({"component": "root"}));
+    run(s, "component.create", json!({"name": name}));
+    run(s, "solid.cylinder", json!({"base": base, "axis": axis, "radius": radius, "height": height}));
+}
+
+fn clearance_joint(s: &mut Session, moving: &str, kind: &str, axis: [f64; 3]) {
+    run(s, "joint.as_built", json!({"type": kind, "a": 0, "b": moving, "at": {"occurrence": 0, "point": [0, 0, 0], "z": axis}, "name": "Clearance"}));
+}
+
+fn clearance_sweep(s: &mut Session, report_gaps: bool) -> Value {
+    let r = run(s, "joint.sweep", json!({"joint": "Clearance", "from": 0, "to": 40, "step": 5, "report_gaps": report_gaps}));
+    assert!(r["stopped_by"].is_null(), "{r}");
+    let samples = r["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), 9, "{r}");
+    assert_eq!(num(&samples[8]["value"]), 40.0, "{r}");
+    r
+}
+
+fn check_clearance_samples(r: &Value, distance: impl Fn(f64) -> f64) {
+    let accuracy = num(&r["gap_tolerance_mm"]);
+    assert!((0.0..=2e-6).contains(&accuracy), "the analytic clearance must be certified within 2 nm: {r}");
+    for sample in r["samples"].as_array().unwrap() {
+        let expected = distance(num(&sample["value"]));
+        let measured = num(&sample["min_gap_mm"]);
+        let error = (measured - expected).abs();
+        assert!(error <= accuracy && error < 2e-6, "{sample}: expected {expected} mm within the reported {accuracy} mm and 2 nm");
+    }
+}
+
+#[test]
+fn curved_clearance_sweep_between_parallel_cylinders() {
+    let mut s = Session::default();
+    let axis = [0.0, 0.0, 1.0];
+    round_part(&mut s, "Fixed", [0.0, 0.0, 0.0], axis, 10.0, 70.0);
+    round_part(&mut s, "Moving", [30.0, 3.0, 5.0], axis, 10.0, 20.0);
+    clearance_joint(&mut s, "Moving", "slider", axis);
+    check_clearance_samples(&clearance_sweep(&mut s, true), |_| 909_f64.sqrt() - 20.0);
+}
+
+#[test]
+fn curved_clearance_sweep_between_perpendicular_cylinders() {
+    let mut s = Session::default();
+    let axis = [0.0, 1.0, 0.0];
+    round_part(&mut s, "Fixed", [-30.0, 50.0, 0.0], [1.0, 0.0, 0.0], 10.0, 60.0);
+    round_part(&mut s, "Moving", [0.0, 0.0, 30.0], axis, 10.0, 70.0);
+    clearance_joint(&mut s, "Moving", "slider", axis);
+    check_clearance_samples(&clearance_sweep(&mut s, true), |_| 10.0);
+}
+
+#[test]
+fn curved_clearance_sweep_along_a_plate() {
+    let mut s = Session::default();
+    block(&mut s, "Plate", [-20.0, -20.0, 0.0], [20.0, 40.0, 70.0]);
+    let axis = [0.0, 0.0, 1.0];
+    round_part(&mut s, "Moving", [13.0, 0.0, 5.0], axis, 10.0, 20.0);
+    clearance_joint(&mut s, "Moving", "slider", axis);
+    check_clearance_samples(&clearance_sweep(&mut s, true), |_| 3.0);
+}
+
+fn shaft_in_tube(bore: f64, shaft: f64) -> Session {
+    let mut s = Session::default();
+    let axis = [1.0, 0.0, 0.0];
+    round_part(&mut s, "Tube", [0.0, 0.0, 0.0], axis, 20.0, 60.0);
+    run(&mut s, "solid.cylinder", json!({"base": [-1, 0, 0], "axis": axis, "radius": bore, "height": 62, "operation": "cut"}));
+    round_part(&mut s, "Shaft", [5.0, 0.0, 0.0], axis, shaft, 20.0);
+    clearance_joint(&mut s, "Shaft", "slider", axis);
+    s
+}
+
+#[test]
+fn curved_clearance_sweep_reports_the_bolt_gap() {
+    let mut s = shaft_in_tube(5.5, 5.0);
+    check_clearance_samples(&clearance_sweep(&mut s, true), |_| 0.5);
+}
+
+#[test]
+fn curved_clearance_sweep_moves_the_bolt_without_reporting_gaps() {
+    let mut s = shaft_in_tube(5.5, 5.0);
+    clearance_sweep(&mut s, false);
+}
+
+#[test]
+fn curved_clearance_sweep_between_a_roller_and_an_eccentric_cam() {
+    let mut s = Session::default();
+    let axis = [0.0, 0.0, 1.0];
+    round_part(&mut s, "Roller", [30.0, 3.0, 0.0], axis, 10.0, 20.0);
+    round_part(&mut s, "Cam", [2.0, 0.0, 0.0], axis, 10.0, 20.0);
+    clearance_joint(&mut s, "Cam", "revolute", axis);
+    let r = clearance_sweep(&mut s, true);
+    check_clearance_samples(&r, |angle| {
+        let (sin, cos) = angle.to_radians().det_sin_cos();
+        (30.0 - 2.0 * cos).det_hypot(3.0 - 2.0 * sin) - 20.0
+    });
+}
+
+#[test]
+fn curved_clearance_sweep_moves_the_piston_without_reporting_gaps() {
+    let mut s = shaft_in_tube(15.0, 14.9);
+    clearance_sweep(&mut s, false);
+}
+
+#[test]
+fn curved_clearance_sweep_reports_the_piston_gap() {
+    let mut s = shaft_in_tube(15.0, 14.9);
+    check_clearance_samples(&clearance_sweep(&mut s, true), |_| 0.1);
+}
+
+#[test]
+fn curved_clearance_sweep_finds_both_piston_limits_open() {
+    let mut s = shaft_in_tube(15.0, 14.9);
+    let r = run(&mut s, "joint.find_limits", json!({"joint": "Clearance"}));
+    let v = &r["values"][0];
+    assert!(v["min"].is_null() && v["max"].is_null() && v["min_by"] == "range" && v["max_by"] == "range", "{r}");
+}
+
+/// An O-ring (a torus of radii 10 and 2 mm) in a bore of radius 12.4 mm, sliding along it: 0.4 mm
+/// apart at every value. The solid search runs out of work on this pair.
+fn ring_in_a_bore() -> Session {
+    let mut s = Session::default();
+    let axis = [0.0, 0.0, 1.0];
+    round_part(&mut s, "Fixed", [0.0, 0.0, 0.0], axis, 20.0, 25.0);
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, -1], "axis": axis, "radius": 12.4, "height": 27, "operation": "cut"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Moving"}));
+    run(&mut s, "solid.torus", json!({"center": [0, 0, 8], "major": 10, "minor": 2}));
+    clearance_joint(&mut s, "Moving", "slider", axis);
+    s
+}
+
+/// A pair the solid search gave up on is measured on its triangles for the rest of the sweep. It
+/// was searched again at every position, which made the sweep several times as long for the same
+/// gaps.
+#[test]
+fn a_sweep_gives_up_the_solid_search_of_a_pair_once() {
+    use crate::cmd::motion::contact_sweep::counts;
+    let mut s = ring_in_a_bore();
+    counts::take_solid_run_outs();
+    let r = run(&mut s, "joint.sweep", json!({"joint": "Clearance", "from": 0, "to": 5, "step": 1, "report_gaps": true}));
+    assert_eq!(counts::take_solid_run_outs(), 1, "{r}");
+    assert!(r["stopped_by"].is_null() && r["gap_method"] == "mesh", "{r}");
+    let samples = r["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), 6, "{r}");
+    let error = num(&r["gap_tolerance_mm"]);
+    assert!((0.0..0.2).contains(&error), "{r}");
+    for sample in samples {
+        assert!((num(&sample["min_gap_mm"]) - 0.4).abs() <= error, "{sample}: gap 0.4, reported error {error}");
+    }
+}
+
+/// The way down of a limit search does not search a pair again that the way up gave up on.
+#[test]
+fn find_limits_gives_up_the_solid_search_of_a_pair_once() {
+    use crate::cmd::motion::contact_sweep::counts;
+    let mut s = ring_in_a_bore();
+    counts::take_solid_run_outs();
+    let r = run(&mut s, "joint.find_limits", json!({"joint": "Clearance"}));
+    assert_eq!(counts::take_solid_run_outs(), 1, "{r}");
+    let v = &r["values"][0];
+    assert!(v["min"].is_null() && v["max"].is_null() && v["min_by"] == "range" && v["max_by"] == "range", "{r}");
+}
+
+fn check_nested_clearance(s: &mut Session, end: f64, step: f64, gap: impl Fn(f64) -> f64, lower_limit: f64) {
+    clearance_joint(s, "Moving", "slider", [0.0, 0.0, 1.0]);
+    let r = run(s, "joint.sweep", json!({"joint": "Clearance", "from": 0, "to": end, "step": step, "report_gaps": true}));
+    assert!(r["stopped_by"].is_null() && r["budget_ran_out"].is_null(), "{r}");
+    let samples = r["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), (end / step).round() as usize + 1, "{r}");
+    let error = num(&r["gap_tolerance_mm"]);
+    assert!((0.0..0.2).contains(&error), "{r}");
+    for (index, sample) in samples.iter().enumerate() {
+        let value = step * index as f64;
+        assert!((num(&sample["value"]) - value).abs() < 1e-10, "{r}");
+        let expected = gap(value);
+        let measured = num(&sample["min_gap_mm"]);
+        assert!((measured - expected).abs() <= error + 1e-10, "{sample}: gap {expected}, reported error {error}");
+    }
+
+    check_nested_lower_limit(s, lower_limit, if lower_limit == -1.0 { 0.16 } else { 0.03 });
+}
+
+fn check_nested_lower_limit(s: &mut Session, lower_limit: f64, tolerance: f64) -> Value {
+    let r = run(s, "joint.find_limits", json!({"joint": "Clearance"}));
+    let v = &r["values"][0];
+    assert!(by_parts(&v["min_by"], "Fixed:1", "Moving:1"), "{r}");
+    let min = num(&v["min"]);
+    assert!((min - lower_limit).abs() < tolerance, "expected a stop near {lower_limit}, got {r}");
+    assert!(v["max"].is_null() && v["max_by"] == "range", "{r}");
+    v["min_by"]["at"].clone()
+}
+
+#[test]
+fn nested_clearance_of_a_lid_in_a_box() {
+    let mut s = Session::default();
+    block(&mut s, "Fixed", [-30.0, -20.0, 0.0], [60.0, 40.0, 30.0]);
+    run(&mut s, "solid.box", json!({"corner": [-27, -17, 3], "length": 54, "width": 34, "height": 30, "operation": "cut"}));
+    block(&mut s, "Moving", [-26.6, -16.6, 5.0], [53.2, 33.2, 10.0]);
+    check_nested_clearance(&mut s, 40.0, 5.0, |t| 0.4_f64.det_hypot((t - 25.0).max(0.0)), -2.0);
+}
+
+#[test]
+fn nested_clearance_of_a_cone_in_a_conical_pocket() {
+    let mut s = Session::default();
+    block(&mut s, "Fixed", [-25.0, -25.0, 0.0], [50.0, 50.0, 38.0]);
+    run(&mut s, "solid.cone", json!({"base": [0, 0, 40], "axis": [0, 0, -1], "radius": 19, "height": 38, "operation": "cut"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Moving"}));
+    run(&mut s, "solid.cone", json!({"base": [0, 0, 35], "axis": [0, 0, -1], "radius": 16, "height": 32}));
+    check_nested_clearance(&mut s, 1.0, 0.25, |t| (0.5 + t * 0.5) / 1.25_f64.sqrt(), -1.0);
+}
+
+fn four_pins_in_a_plate(offset: [f64; 3]) -> Session {
+    let mut s = Session::default();
+    let [ox, oy, oz] = offset;
+    let positions = [(-12.0, -9.0), (-12.0, 9.0), (12.0, -9.0), (12.0, 9.0)];
+    block(&mut s, "Fixed", [ox - 20.0, oy - 17.0, oz], [40.0, 34.0, 10.0]);
+    for (x, y) in positions {
+        run(&mut s, "solid.cylinder", json!({"base": [ox + x, oy + y, oz - 1.0], "radius": 2.4, "height": 12, "operation": "cut"}));
+    }
+    block(&mut s, "Moving", [ox - 19.0, oy - 16.0, oz + 12.0], [38.0, 32.0, 4.0]);
+    for (x, y) in positions {
+        run(&mut s, "solid.cylinder", json!({"base": [ox + x, oy + y, oz + 5.0], "radius": 2, "height": 8, "operation": "join"}));
+    }
+    s
+}
+
+#[test]
+fn nested_clearance_of_four_pins_in_a_plate() {
+    for offset in [[0.0; 3], [1700.0, -1800.0, 1900.0]] {
+        check_nested_clearance(&mut four_pins_in_a_plate(offset), 4.0, 1.0, |_| 0.4, -2.0);
+    }
+}
+
+#[test]
+fn nested_clearance_limits_of_four_pins_modelled_far_from_the_origin() {
+    let mut s = four_pins_in_a_plate([0.0; 3]);
+    let translation = [1845.2118853263376, -1890.822571869319, -1712.343376378244];
+    let axis = [-0.08098265414408819, -0.9799293994297061, -0.18215428038098527];
+    let angle = -0.9569655749742121;
+    for occurrence in ["Fixed", "Moving"] {
+        run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "translate": translation, "axis": axis, "angle": angle}));
+    }
+    // Both parts turn together, so the pin axes and the slider still coincide.
+    let z = [0.807295354886775, 0.009483669577886308, 0.5900714109237742];
+    run(
+        &mut s,
+        "joint.as_built",
+        json!({"type": "slider", "a": 0, "b": "Moving", "at": {"occurrence": 0, "point": translation, "z": z}, "name": "Clearance"}),
+    );
+    let hit = check_nested_lower_limit(&mut s, -2.0, 0.03);
+    let height: f64 = (0..3).map(|i| (num(&hit[i]) - translation[i]) * z[i]).sum();
+    assert!((height - 10.0).abs() < 0.02, "the shoulder reaches the fixed plate at z = 10: {hit}");
+}
+
+#[test]
+fn nested_clearance_of_a_stepped_shaft_in_its_bore() {
+    let mut s = Session::default();
+    let axis = [0.0, 0.0, 1.0];
+    round_part(&mut s, "Fixed", [0.0; 3], axis, 20.0, 40.0);
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, -1], "radius": 10, "height": 28, "operation": "cut"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 20], "radius": 15, "height": 21, "operation": "cut"}));
+    round_part(&mut s, "Moving", [0.0, 0.0, 10.0], axis, 9.5, 16.0);
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 22], "radius": 14.5, "height": 10, "operation": "join"}));
+    check_nested_clearance(&mut s, 4.0, 1.0, |_| 0.5, -2.0);
+}
+
 /// A bolt whose head rests on a block, its shank in the block's hole, on a cylindrical joint.
 fn bolt_on_block(side: f64) -> Session {
     let mut s = Session::default();
@@ -928,7 +1197,9 @@ fn find_limits_of_a_bolt_resting_on_a_block_stops_at_once_going_in() {
     let mut s = bolt_on_block(40.0);
     let r = run(&mut s, "joint.find_limits", json!({"joint": "J", "index": 1}));
     assert_eq!(r["touching_at_start"].as_array().map(Vec::len), Some(1), "{r}");
-    assert!(num(&r["gap_tolerance_mm"]) > 0.02, "curved faces: the meshes have an allowance: {r}");
+    assert_eq!(r["gap_method"], "brep");
+    let scale = Vec3::new(40.0, 40.0, 10.0).len();
+    assert!((num(&r["gap_tolerance_mm"]) - scale * 1.25e-7).abs() < 1e-12, "{r}");
     let v = &r["values"][0];
     let (down, up) = if v["min_by"].is_object() { ("min", "max") } else { ("max", "min") };
     let at = num(&v[down]);

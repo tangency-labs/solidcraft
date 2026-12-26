@@ -21,7 +21,7 @@ The Edit Form panel opens with the primitive controls expanded. Enable
 **Compact Form editor** in Design preferences to put selection and transforms
 first and focus the panel on the active tool. In that layout, open **Primitive**
 to replace the starting shape, **Primitive dimensions** to set its dimensions
-and segments, or **CAD diagnostics** to run a CAD check.
+and segments, or **CAD diagnostics** to run a CAD check or the cage check.
 
 1. Choose the primitive's dimensions and segment counts before sculpting.
    Primitive settings lock after sculpting; the transform tools remain available.
@@ -125,7 +125,7 @@ and segments, or **CAD diagnostics** to run a CAD check.
    stays through those, lasts for the session and is not saved in the design.
 4. Use Insert Edge, Insert Point or Refine Selected Faces for local detail.
    In Insert Point, use Undo or Backspace to take back the last pick and continue the chain.
-   Insert Point needs symmetry off; on a symmetric Form its card has a button for that.
+   Insert Point needs circular symmetry off; on a circular Form its card has a button for that.
    The panel shows the active insertion tool's options until you cancel it.
    Tools with an Apply/Cancel preview stage their result before accepting it.
    Delete faces, Delete edges, Delete points and Dissolve edge act immediately and can be undone.
@@ -595,6 +595,56 @@ it off.
 Both tools work on an unrefined Form without Match or Form Surface, and Apply is
 one Undo step.
 
+With symmetry on, the tools that change the layout take the copies of what is
+picked along, in the same Undo step, or say why they cannot:
+
+- **Insert Point**, with mirror symmetry, inserts the mirrored chain too. Where
+  the chain and its mirror image cut the same edge, the point goes midway
+  between the two places, as two moved partners meet midway: on an edge that
+  crosses the mirror plane that is its middle, wherever it was picked. A chain
+  that is its own mirror image, as one along the mirror plane, is inserted once.
+  Circular symmetry refuses Insert Point.
+- **Bridge** between two boundaries on one side of the mirror plane also bridges
+  their mirror images, and between two boundaries of one sector those of every
+  sector. A boundary and its own mirror image are joined across the plane, each
+  point to its partner. Two boundaries on different sides of the plane that are
+  not each other's image are refused: the bridge and its image would cross in
+  the plane. Two boundaries that each are their own copy, as two openings
+  across the mirror plane or around the axis, get the shortest bridge that is
+  its own copy; when no such bridge exists, as between a square and one turned
+  by 45 degrees, Bridge is refused. So is a bridge from a boundary that is its
+  own copy to one that is not. Around an axis the copies of a bridge are not
+  tested against each other: between boundaries far apart around the axis they
+  can cross, so pick two of one sector.
+
+  Segments, Blend, Twist and different point counts work with symmetry on.
+  The picked pair is bridged as it is without symmetry, and every copy gets
+  the copy of that bridge: its rings at the mirrored or turned places, and
+  with a mirror its twist the other way round. So with a twist the side on
+  which the two boundaries are picked matters. A bridge that is its own copy
+  keeps its ring points in pairs of partners; a ring point that is its own
+  partner lies in the mirror plane or on the axis, as the middle ring of a
+  bridge from a boundary to its mirror image does. There a twist turns the
+  shortest bridge that is its own copy, and one that leaves no such bridge
+  is refused with the twists that keep the symmetry: between two openings
+  across the mirror plane that is no twist and, where half a turn is a whole
+  number of points, half a turn; around an axis every twist. Where two such
+  openings differ in point count, both are turned until the faces that take
+  two edges of the larger one lie where their copies lie, and of those
+  bridges the one with the shortest edges between the openings is made. Ring
+  points that would lie in one place, as those of two rows twisted by half a
+  turn that cross in the middle, are refused, since partners are found by
+  position.
+- **Collapse points** on an unrefined Form welds the copies of the selected
+  points too, each group at the mirrored or turned place. Points that meet their
+  own copies (a point and its partner, or a point on the plane or the axis with
+  one beside it) are welded with all those copies into one point on the plane or
+  the axis. Points on both sides of the mirror plane that are not partners are
+  refused, as their weld and its image would cross in the plane; around an axis
+  that is not tested. A weld that would put a point where another point of the
+  Form lies is refused, since partners are found by position; so is, around an
+  axis, one that would leave several welded points in one place on it.
+
 With symmetry on, **Weld** of another Form keeps it when the joined cage still
 has it, as when the other Form continues both sides alike. **Unweld** keeps it
 when the seam leaves two separate Forms that each have it, as a ring around a
@@ -643,6 +693,53 @@ around the axis. **Unfreeze** and **Unfreeze all** free them again. Each
 change is one Undo step, and the frozen points are saved with the Form. Freezing
 a point of a Form Pipe stops it from following its path, like any other
 sculpting.
+
+### Cage check
+
+Ripples in a smooth Form, which a laminate mold or a glossy print shows, mostly start where its
+cage is irregular. **Check Form Cage** in the **CAD diagnostics** section finds those places
+without changing the Form. It counts four kinds and marks them in the view:
+
+- **Star points**, a point where other than four cage edges meet, or more than three on an open
+  rim (three is regular there, two is a corner). The patches around one cannot meet as smoothly
+  as elsewhere (see the seam kinds below). They are ringed in the warning colour.
+- **Faces with other than four sides**, such as a triangle or a pentagon. Subdivision turns the
+  middle of each into a star point. Their sides are drawn in the warning colour.
+- **T-points**, which only refining makes: a point on the side of a face, where an edge of a
+  finer neighbour ends. The surface stays regular there; the mark shows where the refinement
+  changes depth. They are ringed in the accent colour. The ends of a dissolved edge are not
+  T-points.
+- **Free edges**, the edges of one face only, with the number of open rims they make. They are
+  drawn in the accent colour.
+
+**Select** beside a count selects every element of that kind and switches the selection filter
+to Points, Edges or Faces (with All it stays on All), so the other tools work on them, Smooth
+on the star points for example. Points that cannot be picked, such as the fixed rim of a Form
+Surface, are left out, and are not marked either, so a count can be higher than the marks you
+see. While the check is on and its section open, the counts and marks follow every edit (a drag
+when it ends; while a Shift-drag extrudes, the marks wait for its end, as the new faces change
+what they mark). Folding the section stops the check and takes the marks away until it is opened
+again, so a large cage costs nothing while you do not look; **Hide cage check** turns it off.
+The check adds no Undo step.
+
+The check covers the whole Form: with symmetry on, a star point and its mirror partner count as
+two. A refined Form, and one with a dissolved edge, keep their faces as a hierarchy over a cage
+of four-sided faces: the panel shows the T-point count for them, and for the others the face
+count (always zero on a refined Form). On such a Form the star points are counted in the cage
+the subdivision runs on (the base cage refined, with its extrusions). A star point inside a
+dissolved region is counted, though no face you can select has it, so it is neither marked nor
+selectable. T-points and free edges are those of the faces you select; a quad cap or a
+boundary collapse counts as such faces. Neither the ends of a dissolved edge nor the tip of a
+collapsed side are T-points. A deleted face of a refined Form leaves a rim; its points are not
+T-points, and a point on that rim with four edges is not a star point either, since the deleted
+cells stay in that cage. Creases and sharp points are not taken into account: a star point on a
+crease is still listed. A derived trim wall's faces count toward the free edges and rims; its
+own points are not checked for star points or T-points.
+
+Scripts use `form.prototype.cage_check` (no parameters). The reply lists `star_points` (each
+with its `vertex`, its `valence` and whether it is on a `rim`), `n_gons` (`face` and `sides`),
+`t_points`, `free_edges` (each as its two points, the smaller first) and `open_rims`, with the
+same IDs the selection and the other Form commands take.
 
 ## Geometry and source references
 
@@ -812,6 +909,7 @@ file pickers; their host UI supplies file paths. Useful entry points are:
 | `form.prototype.create` | Start a primitive Form |
 | `form.prototype.inspect` | Inspect the active editor |
 | `form.prototype.validate` | Check the active Form without changing it |
+| `form.prototype.cage_check` | List the star points, faces with other than four sides, T-points and free edges of the active Form's cage |
 | `form.prototype.refine` | Add local hierarchical leaves |
 | `form.prototype.insert_edge`, `form.prototype.insert_points`, `form.prototype.insert_loop` | Insert topology |
 | `form.prototype.match` | Associate an opening with CAD support |
@@ -838,13 +936,14 @@ an active Form for export does not finish or mutate the live editor.
 
 ## Known gaps and review boundaries
 
-- With symmetry on, Insert Point, Bridge, refined Unweld, the `unweld` tool of
+- With symmetry on, refined Unweld, the `unweld` tool of
   `form.prototype.topology` (it detaches faces, for scripts), refined Erase and
-  Fill, Collapse, New cap, derived caps, trim walls and Form Surface stay
-  unavailable. Circular symmetry also refuses Match and refined Insert Loop, and
-  does not keep a mirror inside each sector. With as many sectors as faces
-  around the axis, a side face touches its own copies, so it extrudes along the
-  axis only. Make symmetric and Make circular do not add or remove points.
+  Fill, refined Collapse, New cap, derived caps, trim walls and Form Surface
+  stay unavailable. Circular symmetry also refuses Match, Insert Point and
+  refined Insert Loop, and does not keep a mirror inside each sector. With as
+  many sectors as faces around the axis, a side face touches its own copies, so
+  it extrudes along the axis only. Make symmetric and Make circular do not add
+  or remove points.
 - Pull is a one-off edit: the Form keeps no reference to the target, so it
   does not follow when the body changes; pull again. Whether the Form keeps the
   offset between the points is told only for a Form evaluated straight from its
