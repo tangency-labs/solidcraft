@@ -4061,6 +4061,7 @@ impl AnalyticSupport {
                 if about.is_some() {
                     own_converter(k, c, &form)?;
                 } else {
+                    align_recognised_cylinder_generator(c, &form)?;
                     c.rev.base = form.copy();
                     exact_form_converter(c, &form, false)?;
                 }
@@ -4207,6 +4208,73 @@ fn on_axis_from(
             "a recognised cylinder or cone has no generator line",
         )),
     }
+}
+
+/// A labelled cylinder carries its form's axial heights, but the recognised generator may
+/// still be parallel to a fitted (slightly tilted) cylinder axis. Keeping its midpoint when
+/// resetting its speed then retains a translation along the exact axis (SolidCraft #40739).
+/// Repair the recognised generator when its STEP or stored NURB endpoints disagree
+/// beyond coordinate roundoff. The about-axis reading must retain its residual meridian
+/// turn so that a turned label is refused (#2588). This does not change the form or
+/// the model's tolerance.
+fn align_recognised_cylinder_generator(c: &mut Cone, form: &BSplineSurface) -> Result<()> {
+    use crate::curve::curve::CurveKind;
+    use crate::curve::line::{BoundedLineOptions, Line};
+    let frame = c.rev.position;
+    let axis = frame.z_axis();
+    let point = frame.origin() + c.base_radius * frame.x_axis();
+    let heights = c.rev.anal_uv_domain.v_interval();
+    let domain = form.natural_uv_domain();
+    let nurb = if c.rev.swap_uv {
+        domain.u_interval()
+    } else {
+        domain.v_interval()
+    };
+    let Some(CurveKind::Line(line)) = c
+        .rev
+        .gen_curve
+        .as_mut()
+        .map(crate::curve::curve::Curve::kind_mut)
+    else {
+        return Err(not_form());
+    };
+    let stored = line.canonical();
+    let outside = line.base().is_out_of_bounds_enabled();
+    // Include the large terms before cancellation in the reconstructed meridian.
+    let coordinate_scale = frame.origin().max_dimension() + c.base_radius.abs();
+    let mut shifted = false;
+    for h in [heights.min(), heights.max()] {
+        let actual = stored.point + h * stored.vector;
+        let expected = point + h * axis;
+        let t = line.convert_t_from_step_to_nurbs(h);
+        let rounding = 32.0
+            * f64::EPSILON
+            * (1.0
+                + coordinate_scale
+                + actual.max_dimension()
+                + expected.max_dimension()
+                + h.abs());
+        // set_line_scale_about_middle changes the canonical line, not its NURB.
+        // Check both, including when a symmetric interval has hidden a datum shift.
+        shifted |= (actual - expected).length() > rounding
+            || line.base().gw_nurb().is_none()
+            || (line.base().evaluate_point(t)? - expected).length() > rounding;
+    }
+    if shifted {
+        let mut aligned = Line::bounded(
+            point,
+            axis,
+            &heights,
+            &BoundedLineOptions {
+                inside_out: c.inside_out,
+                ..BoundedLineOptions::default()
+            },
+        );
+        aligned.edit_parameterization(&nurb)?;
+        aligned.base_mut().set_out_of_bounds_enabled(outside);
+        *line = aligned;
+    }
+    Ok(())
 }
 
 /// Not upstream (#3383): install `form` as the NURB of the cone `c`, which already carries a
@@ -5923,6 +5991,86 @@ mod tests {
             form.into_owned(),
             AnalyticSupport::of(s).unwrap().implicit(),
         )
+    }
+
+    /// The recognised repair must restore both representations even with symmetric
+    /// heights, where setting the line speed about the middle leaves its canonical
+    /// points correct while the stored NURB endpoints are still displaced.
+    #[test]
+    fn recognised_cylinder_repair_keeps_symmetric_swapped_generator_conventions() {
+        use crate::curve::curve::{Curve, CurveKind};
+        use crate::curve::line::{BoundedLineOptions, Line};
+        use crate::geom::extent1d::Extent1d;
+        let k = Kernel::default();
+        let axis = Vec3::new(0.0, 0.6, 0.8);
+        let x = Vec3::X;
+        let y = axis.cross(x);
+        let origin = Point3::new(100_000.0, -200_000.0, 50_000.0);
+        let radius = 2_000_000.0;
+        let heights = Extent1d::from_min_max(-10.0, 10.0);
+        for swap in [false, true] {
+            for inside_out in [false, true] {
+                let mut c = Cone::new_cylinder_bounded(
+                    origin - 10.0 * axis,
+                    x,
+                    y,
+                    radius,
+                    0.0,
+                    0.001,
+                    20.0,
+                    swap,
+                    inside_out,
+                    false,
+                );
+                c.make_nurb(&k).unwrap();
+                let form = c.rev.base().copy();
+                let d = c.rev.anal_uv_domain;
+                c.rev.anal_uv_domain = Extent2d::from_bounds(d.u_min(), -10.0, d.u_max(), 10.0);
+                c.rev.position = Axis2Placement::new(origin, x, y);
+                let canonical_point = origin + radius * x;
+                let mut line = Line::bounded(
+                    canonical_point,
+                    axis,
+                    &heights,
+                    &BoundedLineOptions {
+                        scale: 1.000_01,
+                        inside_out,
+                        ..Default::default()
+                    },
+                );
+                // Canonical endpoints now perfect, stored spline endpoints off by 1e-4.
+                line.set_line_scale_about_middle(1.0);
+                let d = form.natural_uv_domain();
+                let interval = if swap { d.u_interval() } else { d.v_interval() };
+                line.edit_parameterization(&interval).unwrap();
+                line.base_mut().set_out_of_bounds_enabled(true);
+                let endpoint = line.convert_t_from_step_to_nurbs(10.0);
+                assert!(
+                    (line.base().evaluate_point(endpoint).unwrap()
+                        - (canonical_point + 10.0 * axis))
+                        .length()
+                        > 9e-5
+                );
+                c.rev.gen_curve = Some(Curve::from(line));
+                align_recognised_cylinder_generator(&mut c, &form).unwrap();
+                let Some(CurveKind::Line(line)) = c.rev.gen_curve.as_ref().map(Curve::kind) else {
+                    panic!("expected repaired line");
+                };
+                assert_eq!(line.inside_out(), inside_out);
+                assert_eq!(c.rev.swap_uv, swap);
+                assert!(line.base().is_out_of_bounds_enabled());
+                assert_eq!(line.line_scale(), 1.0);
+                let actual = line.natural_interval();
+                assert!((actual.min() - interval.min()).abs() < 1e-12);
+                assert!((actual.max() - interval.max()).abs() < 1e-12);
+                for h in [-10.0, 10.0] {
+                    let expected = canonical_point + h * axis;
+                    let t = line.convert_t_from_step_to_nurbs(h);
+                    assert!((line.evaluate_point(t) - expected).length() < 1e-8);
+                    assert!((line.base().evaluate_point(t).unwrap() - expected).length() < 1e-8);
+                }
+            }
+        }
     }
 
     /// The side bounds' reading and decomposition are bounded before they start. A net of
