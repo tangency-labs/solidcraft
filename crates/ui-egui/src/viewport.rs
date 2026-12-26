@@ -5974,6 +5974,12 @@ fn shadow_geometry(app: &SolveApp, st: &std::sync::Arc<solidcraft_engine::doc::M
     let key = {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (scene_key(app), joint_motions::key(app), app.preferences.ground_shadow_style).hash(&mut h);
+        // And where a preview shows its bodies: a move's step changes only that.
+        let casts = app.preview.shadow_casts();
+        casts.is_some().hash(&mut h);
+        for p in casts.into_iter().flatten().flat_map(|b| [b.min, b.max]) {
+            [p.x, p.y, p.z].map(f64::to_bits).hash(&mut h);
+        }
         h.finish()
     };
     if let Some(geometry) =
@@ -5982,7 +5988,7 @@ fn shadow_geometry(app: &SolveApp, st: &std::sync::Arc<solidcraft_engine::doc::M
         return geometry;
     }
     let mut scene = GpuScene::default();
-    ground_shadow(&mut scene, app, joint_motions::ground_boxes(app).unwrap_or_else(|| ground_boxes(app, st)));
+    ground_shadow(&mut scene, app, joint_motions::ground_boxes(app).unwrap_or_else(|| shadow_boxes(app, st)));
     let geometry = ShadowGeometry {
         key,
         state: st.clone(),
@@ -6003,10 +6009,30 @@ fn ground_shadow_shown(app: &SolveApp) -> bool {
         && (app.cam.pitch > 0.0 || app.preferences.ground_shadow_style == crate::prefs::GroundShadowStyle::Projected)
 }
 
+/// The boxes the ground shadow lies under, in the camera's Z-up frame: the shown bodies', and a
+/// preview's own bodies in place of the ones it stands in for, so the shadow is under a moved
+/// body where the preview shows it (#40987).
+fn shadow_boxes(app: &SolveApp, st: &std::sync::Arc<solidcraft_engine::doc::ModelState>) -> Vec<solidcraft_engine::geom::Aabb3> {
+    let Some(casts) = app.preview.shadow_casts() else { return ground_boxes(app, st) };
+    let replaced = app.preview.effective_replaced();
+    let mut boxes = ground_boxes_of(app, st, |name| !replaced.iter().any(|r| r == name));
+    boxes.extend(casts.iter().filter(|b| !b.is_empty()).map(|b| frame_bounds(app, box_corners(b).into_iter())));
+    boxes
+}
+
 /// Each shown body's box in the camera's Z-up frame (the ground is its XY plane).
 fn ground_boxes(app: &SolveApp, st: &std::sync::Arc<solidcraft_engine::doc::ModelState>) -> Vec<solidcraft_engine::geom::Aabb3> {
+    ground_boxes_of(app, st, |_| true)
+}
+
+/// [`ground_boxes`] of the bodies `keep` takes by name.
+fn ground_boxes_of(
+    app: &SolveApp,
+    st: &std::sync::Arc<solidcraft_engine::doc::ModelState>,
+    keep: impl Fn(&str) -> bool,
+) -> Vec<solidcraft_engine::geom::Aabb3> {
     let boxes = body_bounds(app, st);
-    let shown = st.bodies.iter().zip(boxes.iter()).filter(|(x, (_, bb))| !bb.is_empty() && app.body_drawn(&x.name));
+    let shown = st.bodies.iter().zip(boxes.iter()).filter(|(x, (_, bb))| !bb.is_empty() && app.body_drawn(&x.name) && keep(&x.name));
     shown.map(|(_, (_, bb))| frame_bounds(app, box_corners(bb).into_iter())).collect()
 }
 

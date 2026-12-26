@@ -73,13 +73,14 @@ struct Cached {
     frames: Vec<Mat>,
     /// This cache and no other ([`CACHES`]): what a layer's scenes are built from.
     serial: u64,
-    /// The box around the points the meshes are drawn with where they stand: a layer's extent
-    /// is theirs moved. It follows the meshes alone, and is made when a layer first asks.
-    rest: Option<Aabb3>,
-    /// Those points, for the box of a motion that turns them (it is not the box at rest turned).
+    /// The box around the points each mesh, then each carried bead, is drawn with where it
+    /// stands: a layer's extent is theirs moved. They follow the meshes alone, and are made when
+    /// a layer first asks.
+    rest: Option<Vec<Aabb3>>,
+    /// Those points, for the boxes of a motion that turns them (they are not the boxes at rest turned).
     /// They follow the meshes alone, and are kept only once such a motion asks: a move along
     /// the axes never needs them.
-    points: Option<Vec<Vec3>>,
+    points: Option<Vec<Vec<Vec3>>>,
     /// The bodies are copied: a copy carries no weld.
     copy: bool,
     /// The welds the moved bodies carry, with their beads' looks: drawn moved with them, red
@@ -137,46 +138,62 @@ fn drawn_points(mesh: &Mesh, mut each: impl FnMut(Vec3)) {
     }
 }
 
+/// `of` each body's mesh, then of each carried bead's.
+fn each_drawn<T>(meshes: &[Arc<Mesh>], welds: &[(CarriedWeld, Vec<Look>)], of: impl Fn(&Mesh) -> T) -> Vec<T> {
+    let beads = welds.iter().flat_map(|(weld, _)| weld.beads.iter().map(|bead| of(&bead.mesh())));
+    meshes.iter().map(|mesh| of(mesh)).chain(beads).collect()
+}
+
+/// The box around `boxes`.
+fn union(boxes: &[Aabb3]) -> Aabb3 {
+    boxes.iter().fold(Aabb3::EMPTY, |all, b| all.union(b))
+}
+
 impl Cached {
-    /// The box around the bodies where they stand, made once for these meshes.
-    fn rest(&mut self) -> Aabb3 {
-        let meshes = &self.meshes;
-        *self.rest.get_or_insert_with(|| {
-            let mut bounds = Aabb3::EMPTY;
-            meshes.iter().for_each(|mesh| drawn_points(mesh, |p| bounds.add(p)));
-            bounds
+    /// The box around each body, then each carried bead, where it stands, made once for these
+    /// meshes.
+    fn rest(&mut self) -> &[Aabb3] {
+        let (meshes, welds) = (&self.meshes, &self.welds);
+        self.rest.get_or_insert_with(|| {
+            each_drawn(meshes, welds, |mesh| {
+                let mut bounds = Aabb3::EMPTY;
+                drawn_points(mesh, |p| bounds.add(p));
+                bounds
+            })
         })
     }
 
     /// Whether the bodies stand within [`LAYER_REACH`] of the origin (bodies with nothing to
     /// draw do).
     fn within_reach(&mut self) -> bool {
-        let at_rest = self.rest();
+        let bodies = self.meshes.len();
+        let at_rest = union(self.rest().get(..bodies).unwrap_or_default());
         at_rest.is_empty() || [at_rest.min, at_rest.max].iter().all(|p| [p.x, p.y, p.z].iter().all(|v| v.abs() <= LAYER_REACH))
     }
 
-    /// The box around the bodies moved by `motion`: the box of every drawn point moved, as
-    /// building them moved finds it. A motion that turns nothing only shifts the box they have
-    /// where they stand, which is the same box; one that turns them moves each point.
-    fn moved_bounds(&mut self, motion: &Mat) -> Aabb3 {
+    /// The box around each body, then each carried bead, moved by `motion`: the box of every drawn
+    /// point moved, as building them moved finds it. A motion that turns nothing only shifts the
+    /// box they have where they stand, which is the same box; one that turns them moves each point.
+    fn moved_boxes(&mut self, motion: &Mat) -> Vec<Aabb3> {
         let turns = (0..3).any(|c| (0..4).any(|r| motion[c][r] != IDENTITY[c][r])) || motion[3][3] != 1.0;
-        let mut bounds = Aabb3::EMPTY;
-        if turns {
-            let meshes = &self.meshes;
-            let points = self.points.get_or_insert_with(|| {
-                let mut points = Vec::new();
-                meshes.iter().for_each(|mesh| drawn_points(mesh, |p| points.push(p)));
-                points
-            });
+        let around = |points: &[Vec3]| {
+            let mut bounds = Aabb3::EMPTY;
             points.iter().for_each(|p| bounds.add(apply_point(motion, *p)));
+            bounds
+        };
+        if turns {
+            let (meshes, welds) = (&self.meshes, &self.welds);
+            let points = self.points.get_or_insert_with(|| {
+                each_drawn(meshes, welds, |mesh| {
+                    let mut points = Vec::new();
+                    drawn_points(mesh, |p| points.push(p));
+                    points
+                })
+            });
+            points.iter().map(|points| around(points)).collect()
         } else {
-            let at_rest = self.rest();
-            if !at_rest.is_empty() {
-                bounds.add(apply_point(motion, at_rest.min));
-                bounds.add(apply_point(motion, at_rest.max));
-            }
+            self.rest().iter().map(|b| if b.is_empty() { Aabb3::EMPTY } else { around(&[b.min, b.max]) }).collect()
         }
-        bounds
     }
 
     /// A layer's scenes: the ghost of where the bodies are (none for a copy, or with the cut
@@ -187,14 +204,13 @@ impl Cached {
     fn rest_scenes(&self, colors: Colors, copy: bool, fits: &[bool]) -> (GpuScene, GpuScene) {
         let (mut still, mut moving) = (GpuScene::default(), GpuScene::default());
         let removed = still.color(colors.removed);
-        let mut bounds = Aabb3::EMPTY;
         for (mesh, look) in self.meshes.iter().zip(&self.looks) {
-            draw(&mut moving, mesh, look, &IDENTITY, colors, Some(self.hidden_edges), &mut bounds);
+            draw(&mut moving, mesh, look, &IDENTITY, colors, Some(self.hidden_edges));
             if !copy && colors.cut_tint && !colors.wireframe() {
                 ghost(&mut still, mesh, removed);
             }
         }
-        self.draw_welds(&mut moving, &IDENTITY, colors, fits, &mut bounds);
+        self.draw_welds(&mut moving, &IDENTITY, colors, fits);
         (still, moving)
     }
 
@@ -205,13 +221,16 @@ impl Cached {
 
     /// The carried welds' beads moved by `motion`: in their own look where they still fit, in the
     /// error red where not. No ghost and no picked outline: the beads are not what was picked.
-    fn draw_welds(&self, scene: &mut GpuScene, motion: &Mat, colors: Colors, fits: &[bool], bounds: &mut Aabb3) {
+    /// Gives each bead's box.
+    fn draw_welds(&self, scene: &mut GpuScene, motion: &Mat, colors: Colors, fits: &[bool]) -> Vec<Aabb3> {
+        let mut boxes = Vec::new();
         let red: Look = (crate::viewport::c4(solidcraft_theme::Tokens::get().error), Vec::new());
         for ((weld, looks), fits) in self.welds.iter().zip(fits) {
             for (bead, look) in weld.beads.iter().zip(looks) {
-                draw(scene, &bead.mesh(), if *fits { look } else { &red }, motion, colors, None, bounds);
+                boxes.push(draw(scene, &bead.mesh(), if *fits { look } else { &red }, motion, colors, None));
             }
         }
+        boxes
     }
 }
 
@@ -428,7 +447,7 @@ impl MovePreview {
         // the carried welds' beads are drawn moved, so the view leaves out where they stood
         let mut replaced = if copy { Vec::new() } else { bodies };
         replaced.extend(cache.welds.iter().flat_map(|(weld, _)| weld.beads.iter().map(|b| b.name.clone())));
-        let built = |scene: GpuScene, bounds: Aabb3, layer: Option<Layer>| Built {
+        let built = |scene: GpuScene, boxes: Vec<Aabb3>, layer: Option<Layer>| Built {
             interaction: None,
             scene,
             sketches: Vec::new(),
@@ -455,11 +474,12 @@ impl MovePreview {
             refused: None,
             warning: None,
             hole_past_body: None,
-            bounds,
+            bounds: union(&boxes),
             layer,
             joints: Vec::new(),
             plugin_view: None,
             align_motion: None,
+            casts: Some(boxes),
         };
         // One motion for every body that the GPU can take, in a view that draws a layer, of
         // bodies a layer draws as finely as building them does: nothing is built at this change
@@ -472,26 +492,26 @@ impl MovePreview {
             let fits = cache.fits(&motion);
             let key = layer_key(cache.serial, colors, copy, &fits);
             let scenes = (app.preview.layer_shown() != Some(key)).then(|| cache.rest_scenes(colors, copy, &fits));
-            let bounds = cache.moved_bounds(&motion);
-            return Some(Ok(built(GpuScene::default(), bounds, Some(Layer { key, scenes, motion }))));
+            let boxes = cache.moved_boxes(&motion);
+            return Some(Ok(built(GpuScene::default(), boxes, Some(Layer { key, scenes, motion }))));
         }
         if cache.triangles > MAX_TRIANGLES && SCRATCH_BESIDE_WINDOW {
             return None;
         }
         let mut scene = GpuScene::default();
         let removed = scene.color(colors.removed);
-        let mut bounds = Aabb3::EMPTY;
+        let mut boxes = Vec::with_capacity(motions.len());
         for ((mesh, look), m) in cache.meshes.iter().zip(&cache.looks).zip(&motions) {
-            draw(&mut scene, mesh, look, m, colors, Some(cache.hidden_edges), &mut bounds);
+            boxes.push(draw(&mut scene, mesh, look, m, colors, Some(cache.hidden_edges)));
             if !copy && colors.cut_tint && !colors.wireframe() {
                 ghost(&mut scene, mesh, removed);
             }
         }
         // bodies placed by different components move differently: their welds stay where they stand
         if let Some(motion) = common(&motions) {
-            cache.draw_welds(&mut scene, &motion, colors, &cache.fits(&motion), &mut bounds);
+            boxes.extend(cache.draw_welds(&mut scene, &motion, colors, &cache.fits(&motion)));
         }
-        Some(Ok(built(scene, bounds, None)))
+        Some(Ok(built(scene, boxes, None)))
     }
 
     /// The preview of `bodies` (by their world names) moved by `motion` in the world, as a Move
@@ -520,8 +540,9 @@ type Look = ([u8; 4], Vec<[u8; 4]>);
 /// `mesh` moved by `m`, in its own look (`look`: a move makes no new surface, and what moves
 /// keeps its appearance), with its edges, and outlined as picked as the view outlines it before
 /// it moves (`viewport::moved_body_outline`): the same all through the move, dragged or not,
-/// whatever the move type.
-fn draw(scene: &mut GpuScene, mesh: &Mesh, look: &Look, m: &Mat, colors: Colors, outline: Option<bool>, bounds: &mut Aabb3) {
+/// whatever the move type. Gives the box around the points it draws with.
+fn draw(scene: &mut GpuScene, mesh: &Mesh, look: &Look, m: &Mat, colors: Colors, outline: Option<bool>) -> Aabb3 {
+    let mut bounds = Aabb3::EMPTY;
     let body = scene.color(look.0);
     let faces: Vec<_> = look.1.iter().map(|c| scene.color(*c)).collect();
     // A body with no edge to draw (a sphere, a mesh without edges) keeps its faces, so it never
@@ -556,6 +577,7 @@ fn draw(scene: &mut GpuScene, mesh: &Mesh, look: &Look, m: &Mat, colors: Colors,
     if let Some(hidden_edges) = outline {
         crate::viewport::moved_body_outline(scene, mesh, m, hidden_edges);
     }
+    bounds
 }
 
 #[cfg(test)]
@@ -673,9 +695,9 @@ mod tests {
             welds: Vec::new(),
         };
         assert!(none.within_reach());
-        assert!(none.moved_bounds(&IDENTITY).is_empty());
-        assert!(none.moved_bounds(&rigid(Vec3::new(5.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0)).is_empty(), "moved");
-        assert!(none.moved_bounds(&rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, 1.0)).is_empty(), "turned");
+        assert!(none.moved_boxes(&IDENTITY).is_empty());
+        assert!(none.moved_boxes(&rigid(Vec3::new(5.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0)).is_empty(), "moved");
+        assert!(none.moved_boxes(&rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, 1.0)).is_empty(), "turned");
         assert!(none.points.as_ref().is_some_and(Vec::is_empty), "the points are kept once a turn asked");
     }
 
