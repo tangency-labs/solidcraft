@@ -89,6 +89,9 @@ struct Chosen {
     beside: Vec<Sel>,
     /// The window's picks are to replace what it measures.
     picking: bool,
+    /// The frame its buttons came up in: they stand under the list, which a short window ends with,
+    /// so they are brought into view then, for each measurement picked.
+    shown: Option<u64>,
 }
 
 /// The picks a result in the Measure window is of, for the Keep buttons of its values.
@@ -418,7 +421,7 @@ fn list(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody, draft: &mu
     } else if let Some(kept) = clicked.and_then(|i| design.measurements.get(i)) {
         draft.error.clear();
         let again = picked == Some(kept.id);
-        draft.chosen = (!again).then(|| Chosen { id: kept.id, name: kept.name.clone(), beside: picks.to_vec(), picking: false });
+        draft.chosen = (!again).then(|| Chosen { id: kept.id, name: kept.name.clone(), beside: picks.to_vec(), picking: false, shown: None });
         host.request_repaint();
     }
 }
@@ -445,20 +448,14 @@ fn chosen_rows(
         if let Some(why) = refused {
             host.show([Field::content("measure_kept_refused", Content::Note(why))]);
         }
-        host.note([Field::control(
-            "measure_kept_picking",
-            Control::Actions {
-                buttons: vec![
-                    ("measure:kept_use", tr!("measure.kept_use"), ready, &mut take),
-                    ("measure:kept_cancel", tr!("ui.cancel"), true, &mut cancel),
-                ],
-            },
-        )]);
+        let buttons =
+            vec![("measure:kept_use", tr!("measure.kept_use"), ready, &mut take), ("measure:kept_cancel", tr!("ui.cancel"), true, &mut cancel)];
+        host.show_in_view([Field::control("measure_kept_picking", Control::Actions { buttons })], &mut chosen.shown);
         if take && let Ok(items) = items(app, picks) {
             act = Some(json!({"measurement": kept.id, "items": items}));
         }
         if cancel {
-            chosen.picking = false;
+            (chosen.picking, chosen.shown) = (false, None);
             chosen.beside = picks.to_vec();
             host.request_repaint();
         }
@@ -473,21 +470,16 @@ fn chosen_rows(
         if body {
             host.show([Field::content("measure_kept_body", Content::Note(tr!("measure.kept_whole_body")))]);
         }
-        // They come up under the list, which a short window ends with: brought into view.
-        host.note([Field::control(
-            "measure_kept_actions",
-            Control::Actions {
-                buttons: vec![
-                    ("measure:kept_rename", tr!("measure.kept_rename"), renames, &mut rename),
-                    ("measure:kept_pick_again", tr!("measure.kept_pick_again"), !body, &mut again),
-                ],
-            },
-        )]);
+        let buttons = vec![
+            ("measure:kept_rename", tr!("measure.kept_rename"), renames, &mut rename),
+            ("measure:kept_pick_again", tr!("measure.kept_pick_again"), !body, &mut again),
+        ];
+        host.show_in_view([Field::control("measure_kept_actions", Control::Actions { buttons })], &mut chosen.shown);
         if rename || (enter && renames) {
             act = Some(json!({"measurement": kept.id, "name": chosen.name.trim()}));
         }
         if again {
-            chosen.picking = true;
+            (chosen.picking, chosen.shown) = (true, None);
             draft.error.clear();
             // What is still there stays picked when something else is missing.
             let found = row.map(measured_items).unwrap_or_default();
@@ -505,7 +497,9 @@ fn chosen_rows(
         match change(app, "measurement.edit", params) {
             Ok(_) => {
                 draft.error.clear();
-                chosen.picking = false;
+                if chosen.picking {
+                    (chosen.picking, chosen.shown) = (false, None);
+                }
                 chosen.name = chosen.name.trim().to_owned();
                 chosen.beside = picks.to_vec();
             }
