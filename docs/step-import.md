@@ -151,11 +151,13 @@ left out, threads and kinds the reader does not know among them. With `body_inde
 part's holes that are on its other bodies.
 
 The holes go with the body through moves, splits, joins and copies, and their sizes stay the
-file's. Of what the design changed since, a finding says only this: a cylinder of the hole is of a
-width the file does not state, none of its faces is on the body any more, or its place there is
-not the file's or not known, in which case `center` and `axis` are left out. That is so on a body
-the design scaled, on a copy of it, and where a join moved it. A changed depth, angle or bottom is
-not noticed: `inspect.holes` measures the body beside the file's words.
+file's. A body that takes up a part has its holes, also where the part stays, and one joined to
+its own copies has them as often; copies in line with a hole count as that one hole. Of what the
+design changed since, a finding says only this: a cylinder of the hole is of a width the file does
+not state, none of its faces is on the body any more, or its place there is not the file's or not
+known, in which case `center` and `axis` are left out. That is so on a body the design scaled, on
+a copy of it, and where a join moved it. A changed depth, angle or bottom is not noticed:
+`inspect.holes` measures the body beside the file's words.
 
 The list is kept in the import's report, which a saved design holds with its model and which is
 made again from the file's text in the design, so it is there after reopening. A design whose
