@@ -76,6 +76,31 @@ fn revolve_with_world_x_off_the_profile_plane_suggests_sketch_x() {
     check_sketch_axis_suggestion("YZ", "X", "x");
 }
 
+/// An axis a hair off the sketch plane still lies in it for every practical purpose: a
+/// construction axis from a converted mesh carried about 1.6e-6 rad of tilt, and the revolve
+/// refused it where an exact in-plane axis would have turned (#37140). Tilted and exact agree,
+/// and a tilt a user could mean is still refused.
+#[test]
+fn revolve_accepts_an_axis_a_hair_off_the_sketch_plane() {
+    // p0..p1 on XY from x 10 to 20: about the Y line through the origin, 2 pi x 15 x 100.
+    let ring = 2.0 * PI * 15.0 * 100.0;
+    let axis = |z: f64| json!({"origin": [0, 0, 0], "dir": [0, 1, z]});
+
+    let mut s = rectangular_profile("XY");
+    run(&mut s, "solid.revolve", json!({"sketch": "ProfileSketch", "angle": "360 deg", "operation": "new", "axis": axis(0.0)}));
+    assert!(rel(volume(&mut s), ring) < 1e-9, "exact: {}", volume(&mut s));
+
+    let mut s = rectangular_profile("XY");
+    run(&mut s, "solid.revolve", json!({"sketch": "ProfileSketch", "angle": "360 deg", "operation": "new", "axis": axis(1.6e-6)}));
+    assert!(rel(volume(&mut s), ring) < 1e-9, "tilted: {}", volume(&mut s));
+
+    let mut s = rectangular_profile("XY");
+    let err = s
+        .execute("solid.revolve", &json!({"sketch": "ProfileSketch", "angle": "360 deg", "operation": "new", "axis": axis(0.001)}))
+        .expect_err("a tilt a user could mean is refused");
+    assert!(err.to_string().ends_with("the revolve axis does not lie in the sketch plane"), "{err}");
+}
+
 #[test]
 fn revolve_with_world_z_off_the_profile_plane_has_no_sketch_axis_suggestion() {
     let mut s = rectangular_profile("XY");

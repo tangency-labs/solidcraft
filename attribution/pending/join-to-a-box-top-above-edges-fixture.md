@@ -1,0 +1,1 @@
+| crates/engine/src/tests/fixtures/join-to-a-box-with-its-top-above-its-edges-refused-0.70.0.sc | SolidCraft contributors | Original design saved with the SolidCraft 0.70.0 release: our own STEP box with its top plane above its edges, and a refused join to it; no user part, no third-party geometry; saved-design test fixture | MIT OR Apache-2.0 |

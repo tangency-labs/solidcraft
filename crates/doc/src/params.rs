@@ -318,7 +318,11 @@ impl Document {
         // A sketch's dimension that would depend on itself through a driven dimension of the same
         // sketch (#11138). Checked here, before a change is kept, and not on every evaluation of
         // the parameters: it solves the sketches that do this.
-        if let Some((_, err)) = self.own_driven_problem(&crate::driven_own::reference_map(self)) {
+        // Only a sketch with driven dimensions can: without one, the references of every parameter
+        // are not gathered.
+        if self.features.iter().any(|f| matches!(&f.kind, FeatureKind::Sketch { sketch, .. } if !sketch.driven_dimensions().is_empty()))
+            && let Some((_, err)) = self.own_driven_problem(&crate::driven_own::reference_map(self))
+        {
             return Err(DocError::Expr(err));
         }
         Ok(())
@@ -2026,6 +2030,8 @@ pub enum ParamUser {
     Mirror { occurrence: u64, name: String, input: String },
     /// An occurrence moved by an expression (`input` names the axis, e.g. `translate y`).
     Occurrence { occurrence: u64, name: String, input: String },
+    /// A weld sized by an expression (`field` says which of its settings, e.g. `size.a`).
+    Weld { weld: u64, name: String, field: String },
     /// A saved plane's distance from its support.
     Section { section: u64, name: String, plane: u64 },
 }
@@ -2049,6 +2055,7 @@ impl ParamUser {
             ParamUser::Mirror { name, input, .. } => format!("mirror plane of {name} ({input})"),
             ParamUser::Section { name, plane, .. } => format!("section {name} (plane {plane})"),
             ParamUser::Occurrence { name, input, .. } => format!("occurrence {name} ({input})"),
+            ParamUser::Weld { name, field, .. } => format!("weld {name} ({field})"),
         }
     }
 }
@@ -2272,6 +2279,28 @@ impl Document {
             vals.retain(|name, _| !self.reads_driven_out_of_order(name, &index));
         }
         vals
+    }
+
+    /// The error [`Document::param_values`] gives `p`, a stored parameter whose expression reads
+    /// nothing, worked out from it alone.
+    pub(crate) fn check_constant_param(&self, p: &crate::Param) -> Result<()> {
+        let def = ParamDef { name: p.name.clone(), expr: p.expr.clone(), unit: p.unit.clone() };
+        match expr::eval_def(&def, &|n| Err(DocError::Expr(format!("unknown parameter `{n}`"))), doc_len(&self.units)) {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                let msg = e.to_string();
+                Err(DocError::Expr(msg.strip_prefix("expression: ").unwrap_or(&msg).to_string()))
+            }
+        }
+    }
+
+    /// The values of [`Document::param_values_with`] for a reader of `name` alone: only `name` is
+    /// sure to be among them. Without driven dimensions only what it reads is evaluated.
+    pub fn param_values_for(&self, name: &str, live_driven: Option<&BTreeMap<String, Value>>) -> BTreeMap<String, Value> {
+        if self.has_driven_params() || live_driven.is_some_and(|live| !live.is_empty()) {
+            return self.param_values_with(live_driven).0;
+        }
+        self.param_values_of(&[name])
     }
 
     /// Evaluate all parameters: values (mm, rad, g, unit-less…) and errors by name. Errors name
@@ -2517,7 +2546,13 @@ impl Document {
         }
         for study in &self.assembly.studies {
             for pk in &study.params {
-                if pk.name == name || expr::references(&pk.value).iter().any(|r| r == name) {
+                // A text parameter's override names parameters only when it is built from them.
+                let references = match self.text_param(&pk.name) {
+                    Some(_) if self.builds_text(&pk.value) => crate::text_params::references(&pk.value),
+                    Some(_) => Vec::new(),
+                    None => expr::references(&pk.value),
+                };
+                if pk.name == name || references.iter().any(|r| r == name) {
                     out.push(ParamUser::Configuration { row: None, column: format!("motion study `{}` param `{}`", study.name, pk.name) });
                 }
             }
@@ -2571,6 +2606,11 @@ impl Document {
                 }
             });
         }
+        for w in &self.welds {
+            for (field, _) in w.settings.expressions.iter().filter(|(_, e)| uses(e)) {
+                out.push(ParamUser::Weld { weld: w.id, name: w.name(), field: field.clone() });
+            }
+        }
         out
     }
 
@@ -2603,6 +2643,20 @@ impl Document {
     /// dimension, favourite and comment that refers to it follows. Returns how many
     /// references were updated.
     pub fn rename_param(&mut self, old: &str, new: &str) -> Result<usize> {
+        // A newer feature input is restored verbatim on save. Renaming a parameter
+        // it uses would leave a dangling reference or silently bind it to a reused name.
+        let references_old = |field: &serde_json::Value| {
+            let mut used = false;
+            solidcraft_format::newer::strings_in(field, &mut |s| {
+                if !used && s.contains(old) {
+                    used = expr::references(s).iter().any(|name| name == old);
+                }
+            });
+            used
+        };
+        if old != new.trim() && self.newer_file.as_ref().is_some_and(|f| f.any_unread_field_in("features", references_old)) {
+            return Err(DocError::Invalid(format!("update SolidCraft before renaming `{old}`: an unread input may use it")));
+        }
         self.rename_param_with(old, new, &|e| expr::rename_reference(e, old, new.trim()))
     }
 
@@ -2948,6 +3002,23 @@ impl Document {
             if r != *e {
                 *e = r;
                 n += 1;
+            }
+        }
+        // Welds sized by expressions (#24180 W35).
+        for w in &mut next.welds {
+            for (field, e) in &mut w.settings.expressions {
+                let r = numeric(e);
+                if r != *e && r.len() > crate::weld::MAX_EXPRESSION_LEN {
+                    return Err(DocError::Invalid(format!(
+                        "renaming `{old}` to `{new}` makes weld W{}'s {field} longer than {} bytes",
+                        w.number,
+                        crate::weld::MAX_EXPRESSION_LEN
+                    )));
+                }
+                if r != *e {
+                    *e = r;
+                    n += 1;
+                }
             }
         }
         // Canvas planes, and the planes mirrored occurrences are placed across.
@@ -4043,6 +4114,27 @@ pub(crate) mod param_rows_tests {
         let pks = &doc.assembly.studies[0].params;
         assert_eq!(pks[0].value, "width");
         assert_eq!(pks[1].value, "span * 2");
+    }
+
+    #[test]
+    fn a_text_study_override_uses_only_the_parameters_it_is_built_from() {
+        let mut doc = Document::new("study-param-users");
+        doc.set_param("A", "10 mm", None, None).unwrap();
+        doc.set_text_param("caption", "none", None).unwrap();
+        doc.assembly.studies.push(crate::motion::MotionStudy {
+            id: 1,
+            name: "S".into(),
+            steps: 10,
+            keys: Vec::new(),
+            configs: Vec::new(),
+            params: vec![crate::motion::StudyParamKey { step: 0, name: "caption".into(), value: "REV-A".into() }],
+        });
+        // The text "REV-A" is a text as typed, not parameter `A` taken from `REV`.
+        assert!(doc.param_users("A").is_empty(), "{:?}", doc.param_users("A"));
+        doc.clone().remove_param("A").unwrap();
+        doc.assembly.studies[0].params[0].value = "'REV ' + number(A)".into();
+        assert!(doc.remove_param("A").is_err(), "built from `A`");
+        assert!(doc.remove_param("caption").is_err(), "the study sets it");
     }
 }
 
