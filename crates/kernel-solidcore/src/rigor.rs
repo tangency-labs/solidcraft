@@ -362,6 +362,33 @@ mod tests {
         assert_eq!(counts, [0, rounds], "the box has none, the tee all");
     }
 
+    /// A post with a round built fast, whose SMLib form another thread made, cut by a certified
+    /// thread that never took such a body in: the cut's pieces of the round are as unproved as the
+    /// round, and named so, whoever made the form.
+    #[test]
+    fn a_cut_names_its_unchecked_faces_where_another_thread_made_the_form() {
+        use crate::{BoolOp, boolean, box_solid, cylinder, fillet};
+        use solidcore_record::Vec3;
+        let post = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 20.0).unwrap();
+        let arm = cylinder(Vec3::new(0.0, 0.0, 10.0), Vec3::X, 3.0, 15.0).unwrap();
+        let tee = boolean(&post, &arm, BoolOp::Union).unwrap().unwrap();
+        let foot = Vec3::new((25.0f64 - 9.0).sqrt(), 0.0, 13.0);
+        let fast = with_rigor(Rigor::Fast, || fillet(&tee, &[foot], 1.0)).unwrap();
+        let rounds = fast.unchecked_faces().len();
+        assert!(rounds > 0, "the round's faces come back unchecked");
+        // The half of the tee above the arm's axis goes: the round runs all the way about it.
+        let above = box_solid(Vec3::new(-10.0, -10.0, 10.0), Vec3::new(20.0, 10.0, 30.0)).unwrap();
+        let on_its_own = |f: &(dyn Fn() + Sync)| std::thread::scope(|s| s.spawn(f).join().unwrap());
+        on_its_own(&|| assert!(fast.smlib().is_ok(), "{:?}", fast.smlib_refusal()));
+        on_its_own(&|| {
+            assert!(!CARRIED.with(std::cell::Cell::get), "a new thread");
+            let cut = boolean(&fast, &above, BoolOp::Cut).unwrap().unwrap();
+            assert!(!cut.unchecked_faces().is_empty(), "the cut keeps a piece of the round");
+            assert_eq!(cut.unchecked_faces(), blend_face_indices(cut.record()));
+            assert!(cut.smlib().is_ok(), "a certified thread takes the cut: {:?}", cut.smlib_refusal());
+        });
+    }
+
     /// A floor 50 wide and a spline wall 25 high to its crest and 25 more back, 100 long, offset
     /// 3 outwards with the corner between them joined, built fast: the wall's net is sampled, so
     /// its face comes back unchecked and a certified thread takes the body as built. Built

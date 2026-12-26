@@ -185,7 +185,7 @@ pub enum Mass {
 pub enum Unknown {
     /// Nothing in it has a body.
     NothingToWeigh,
-    /// A body in it can't be measured, or measures inside out (a negative volume).
+    /// A body in it can't be measured, is open, or measures inside out (a negative volume).
     Unmeasurable,
     /// The definitions the row gathers (one part number) weigh differently.
     Differs,
@@ -1225,8 +1225,14 @@ impl<'a> Tree<'a> {
             Some(sheet) => crate::sheet_surface_perforation::hole_masses(sheet).ok()?.iter().map(|hole| hole.volume).sum(),
             None => 0.0,
         };
-        // A negative volume (a body inside out) is unknown, never a negative mass.
-        body.volume().map(|v| (v - holes) * scale).filter(|v| *v >= 0.0).map(|v| (v * self.doc.density(&body.name) / 1000.0, 1))
+        // A negative volume (a body inside out) is unknown, never a negative mass. So is what an
+        // open body's faces add up to, which changes with where it lies (Measure and the mass
+        // properties give it none); only one that adds up to nothing at all weighs 0 g.
+        let open = !body.is_closed() && !body.is_closed_sheet();
+        body.volume()
+            .map(|v| (v - holes) * scale)
+            .filter(|v| if open { *v == 0.0 } else { *v >= 0.0 })
+            .map(|v| (v * self.doc.density(&body.name) / 1000.0, 1))
     }
 }
 

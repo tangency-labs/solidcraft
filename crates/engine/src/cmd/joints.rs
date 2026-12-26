@@ -725,6 +725,8 @@ pub(crate) fn named_value_list(j: &Joint, q: &[f64]) -> Vec<NamedValue> {
                     velocity: d.velocity,
                     damping: d.damping,
                     friction: d.friction,
+                    armature: d.armature,
+                    drive: d.drive.map(|d| crate::schema::joints::JointDriveResult { stiffness: d.stiffness, damping: d.damping, target: d.target }),
                 }),
                 limits: j.limits.get(i).copied().flatten().map(|(a, b)| {
                     if angle {
@@ -2995,6 +2997,19 @@ pub fn automatic_joint_name(doc: &Document, kind: JointKind) -> String {
     format!("{prefix}{number}")
 }
 
+/// The number and any copy suffixes in the automatic name for this particular joint or rule.
+/// The Browser can translate the prefix without changing the name scripts and designs use.
+pub fn automatic_joint_suffix(name: &str, kind: JointKind, rule: Option<joints::Constraint>) -> Option<&str> {
+    let rest = match rule {
+        Some(c) => name.strip_prefix(constraint::default_name_prefix(c).as_str())?,
+        None => name.strip_prefix(automatic_name_prefix(kind))?,
+    };
+    let digits = |t: &str| !t.is_empty() && !t.starts_with('0') && t.bytes().all(|b| b.is_ascii_digit());
+    let (number, copies) = rest.split_once(" (").map_or((rest, None), |(number, copies)| (number, Some(copies)));
+    let automatic = digits(number) && copies.is_none_or(|c| c.split('(').all(|copy| copy.strip_suffix(')').is_some_and(digits)));
+    automatic.then_some(rest)
+}
+
 /// The name `joint` takes when its type becomes `kind`: a joint that still has the automatic name
 /// of its own type, or of a copy of such a joint (`Rigid Joint1 (2)`), gets the new type's (#36080).
 /// None when the name stays: the type is the same, or somebody named the joint.
@@ -3002,11 +3017,8 @@ pub fn joint_name_for_kind(doc: &Document, joint: &Joint, kind: JointKind) -> Op
     if joint.kind == kind {
         return None;
     }
-    let digits = |t: &str| !t.is_empty() && !t.starts_with('0') && t.bytes().all(|b| b.is_ascii_digit());
-    let rest = joint.name.strip_prefix(automatic_name_prefix(joint.kind))?;
-    let (number, copies) = rest.split_once(" (").map_or((rest, None), |(number, copies)| (number, Some(copies)));
-    let automatic = digits(number) && copies.is_none_or(|c| c.split('(').all(|copy| copy.strip_suffix(')').is_some_and(digits)));
-    automatic.then(|| automatic_joint_name(doc, kind))
+    automatic_joint_suffix(&joint.name, joint.kind, None)?;
+    Some(automatic_joint_name(doc, kind))
 }
 
 /// Change only a secondary reference; retain the primary face, round end and occurrence.
@@ -4796,11 +4808,26 @@ fn dynamics(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => Ok(None),
         Some(_) => num(p, k).map(Some).ok_or_else(|| bad(cmd, format!("`{k}` must be a number"))),
     };
-    let asked = JointDynamics { effort: given("effort")?, velocity: given("velocity")?, damping: given("damping")?, friction: given("friction")? };
+    let drive = match (given("drive_stiffness")?, given("drive_damping")?, given("drive_target")?) {
+        (None, None, None) => None,
+        (Some(stiffness), damping, target) => Some(joints::JointDrive { stiffness, damping: damping.unwrap_or(0.0), target: target.unwrap_or(0.0) }),
+        (None, ..) => return Err(bad(cmd, "a drive needs `drive_stiffness`: `drive_damping` and `drive_target` set the rest of it")),
+    };
+    let asked = JointDynamics {
+        effort: given("effort")?,
+        velocity: given("velocity")?,
+        damping: given("damping")?,
+        friction: given("friction")?,
+        armature: given("armature")?,
+        drive,
+    };
     if asked.sane() != asked {
         return Err(bad(
             cmd,
-            format!("effort and velocity must be above 0, damping and friction 0 or more, and none above {}", joints::MAX_DYNAMICS),
+            format!(
+                "effort and velocity must be above 0, damping, friction, armature and the drive's stiffness and damping 0 or more, and none above {}",
+                joints::MAX_DYNAMICS
+            ),
         ));
     }
     let slot = (asked != JointDynamics::default()).then_some(asked);
@@ -4813,7 +4840,11 @@ fn dynamics(s: &mut Session, p: &Value) -> Result<Value> {
     if j.dynamics.iter().all(Option::is_none) {
         j.dynamics.clear();
     }
-    Ok(json!({"joint": id, "index": i, "effort": asked.effort, "velocity": asked.velocity, "damping": asked.damping, "friction": asked.friction}))
+    let drive = asked.drive.map(|d| json!({"stiffness": d.stiffness, "damping": d.damping, "target": d.target}));
+    Ok(json!({
+        "joint": id, "index": i, "effort": asked.effort, "velocity": asked.velocity, "damping": asked.damping, "friction": asked.friction,
+        "armature": asked.armature, "drive": drive,
+    }))
 }
 
 fn edit(s: &mut Session, p: &Value) -> Result<Value> {
