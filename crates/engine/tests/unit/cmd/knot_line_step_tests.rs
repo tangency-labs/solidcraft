@@ -46,7 +46,7 @@ fn a_foot_round_under_a_wavy_top_is_built() {
         ("solid.extrude", json!({"sketch": "T", "distance": 3.5265469729943115, "operation": "join", "targets": ["A"]})),
         ("solid.fillet", json!({"edges": [[0, 0, 0]], "radius": 6.709, "body": "A"})),
     ];
-    solidcraft_kernel::rigor::following_designs(|| is_made(&commands, 4042.836_645_7, 13));
+    solidcraft_kernel::rigor::following_designs(|| is_made(&commands, 4_042.836_645_7, 13));
 }
 
 /// A loft from a pentagon to two ellipse-like splines, open at the top.
