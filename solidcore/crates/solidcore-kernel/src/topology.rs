@@ -2126,7 +2126,8 @@ impl Brep {
         self.note_edgeuse_write(id);
         self.edgeuses
             .fill()
-            .get_mut(id)
+            .writable(self.undo.as_deref().map(|u| &u.edgeuses))
+            .get_mut(id, undo::log(&mut self.undo, |u| &mut u.edgeuses))
             .ok_or_else(|| not_found("topology::Brep::store_edge_face_gap", id))?
             .max_edge_face_gap = gap;
         Ok(())
@@ -2146,7 +2147,7 @@ impl Brep {
         }
         self.vertexuses
             .fill()
-            .get_mut(id)
+            .get_mut(id, undo::log(&mut self.undo, |u| &mut u.vertexuses))
             .ok_or_else(|| not_found("topology::Brep::store_vertex_face_gap", id))?
             .vertex_face_gap = gap;
         Ok(())

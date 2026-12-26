@@ -3355,6 +3355,7 @@ impl<O: ClassObject, G: ClassGeometryMut<O>> FaceQueries<O> for Mutable<'_, G> {
             point_classify_options(src_zone_tol_3d, do_xsects, use_uv),
             None,
             self.1,
+            None,
         );
         let geometry = &*self.0;
         let (b, _) = resolve_face(geometry, face).ok_or_else(unresolved_uv)?;
