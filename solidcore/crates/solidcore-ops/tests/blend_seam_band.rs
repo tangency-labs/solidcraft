@@ -1414,6 +1414,98 @@ fn a_small_chamfer_on_a_steep_flat_has_one_size_wherever_the_seam_is() {
     }
 }
 
+/// solidcraft#39297: a chamfer round the upper rim of an off-centre bore through a ball. At the
+/// rim's vertex where the bore's seam ends, the section touches the bore's wall just past the seam,
+/// outside the wall's own parameter range. Bounded there, the solve found none in the vertex's plane
+/// and moved off to one at the lower rim. The rail's end was looked for from there, along the
+/// bore's seam, which runs from rim to rim: it was found at the lower rim, the trace followed that
+/// rim to the end of the faces in ever smaller steps, and the chamfer was refused after minutes as
+/// not certified. The section is now solved across the seam.
+///
+/// The volumes are integrated apart from the kernel. At each angle about the bore the ball of
+/// radius `r` that touches the bore's wall and the ball's skin from inside has `r = d tan(a / 2)`,
+/// `a` the angle between the faces at its two contacts, so that each contact lies `d` from the line
+/// where the faces' tangent planes there meet. The chamfer's section joins the two contacts, and
+/// what it takes lies between those chords and the ball's skin: the integral of the height between
+/// them over the plan of the chords (1200 angles, 24 Gauss points a chord; half as many angles
+/// give the same digits).
+#[test]
+fn a_chamfer_on_a_bored_ball_ends_on_its_own_rim() {
+    chamfers_on_a_bored_ball(
+        (34.638, 16.3529, 8.7103),
+        -90.0,
+        &[
+            (3.0, 159_615.209_9),
+            (5.3, 159_042.255_3),
+            (5.622_034_728_324_515, 158_934.132_3),
+            (5.64, 158_927.894_4),
+            (5.8, 158_871.375_5),
+            (6.0, 158_798.285_0),
+        ],
+    );
+}
+
+/// The chamfers `sizes`, each with its volume, round the whole upper rim of a bore along z through a
+/// ball about the origin: `(ball, x0, bore)` the ball's radius, the bore's axis's x and its radius,
+/// `seam` where the bore's seam is, in degrees from +x.
+fn chamfers_on_a_bored_ball((ball, x0, bore): (f64, f64, f64), seam: f64, sizes: &[(f64, f64)]) {
+    all_fixes();
+    let whole = {
+        let b = make_sphere([0.0; 3], ball).unwrap();
+        let tool = seam_at(
+            make_cylinder([0.0, 0.0, -2.0 * ball], bore, 4.0 * ball).unwrap(),
+            seam,
+        );
+        tool.transform(&translation([x0, 0.0, 0.0]).unwrap())
+            .unwrap();
+        boolean(b, tool, BooleanOp::Subtract).unwrap().unwrap()
+    };
+    let mut rim = Vec::new();
+    for i in 0..24 {
+        let t = f64::from(15 * i + 7).to_radians();
+        let (x, y) = (x0 + bore * t.cos(), bore * t.sin());
+        let e = edge_within(&whole, [x, y, (ball * ball - x * x - y * y).sqrt()], 1e-4);
+        if !rim.contains(&e) {
+            rim.push(e);
+        }
+    }
+    for &(size, want) in sizes {
+        let b = whole.copy().unwrap();
+        let got = blended_counts(&b, Blend::Chamfer, size, &rim)
+            .unwrap_or_else(|e| panic!("chamfer {size}: {e}"));
+        assert!(
+            (got.0 - want).abs() < 0.01,
+            "chamfer {size}: volume {} against {want}",
+            got.0
+        );
+    }
+}
+
+/// solidcraft#39942 review: a chamfer the bounded solve had right. At the rim's vertex on the ball's
+/// seam it finds no section in the vertex's plane and none off it, and the end is found from the
+/// fractions of the side edge. The solve across the seam answers with a section at the bore's lower
+/// rim, 14.3 from the vertex and 3.0 from that rim's own: taken, it was refused after minutes. The volumes
+/// are integrated as at [`a_chamfer_on_a_bored_ball_ends_on_its_own_rim`]. The bore's seam at several
+/// places, as the vertex where this happens is there or on the ball's.
+#[test]
+fn a_chamfer_on_a_bored_ball_does_not_take_the_far_rims_section() {
+    for seam in [0.0, -90.0] {
+        chamfers_on_a_bored_ball(
+            (
+                8.574_256_245_453_345,
+                3.739_809_793_783_272,
+                4.014_762_060_125_784,
+            ),
+            seam,
+            &[
+                (3.388_016, 1_811.224_706),
+                (3.4928, 1_804.586_986),
+                (3.597_584, 1_797.755_926),
+            ],
+        );
+    }
+}
+
 /// The socket of solidcraft#21939: a 10 x 5 x 10 block at (-5, 0, 0), a channel r 0.9 cut 6 up
 /// from (0, -`d`, 5), its seam at `seam` degrees from +X, and a sphere r 1 about (0, 0, 5) cut.
 /// The channel leaves the face y = 0 at x = +-sqrt(0.81 - d^2) and runs over the socket's top.
