@@ -7633,7 +7633,7 @@ fn a_move_that_copies_two_placements_of_one_body_can_be_edited() {
     assert_eq!(copies.len(), 2, "{copied}");
     let kind = &s.doc.feature(copied["feature"].as_u64().unwrap()).unwrap().kind;
     let solidcraft_doc::FeatureKind::Move { bodies, .. } = kind else { panic!("{kind:?}") };
-    assert_eq!(solidcraft_doc::plain(bodies), ["Cube", "Cube"]);
+    assert_eq!(solidcraft_doc::plain::<String, _>(bodies), ["Cube", "Cube"]);
     run(&mut s, "timeline.edit", json!({"feature": copied["feature"], "set": {"translate": ["0 mm", "70 mm", "0 mm"]}}));
     let all = s.world_state().unwrap().bodies.iter().map(|b| b.mesh().bounds()).filter(|b| about(b.min.y, 70.0)).count();
     assert!(all >= 2, "both copies moved on to y 70");
