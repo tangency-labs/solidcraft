@@ -129,6 +129,7 @@ fn a_round_boss_grown_over_a_feature_keeps_it() {
 
 /// The integral of `height(t)` over a circle of radius `r` whose middle is `off` from a wall, `t`
 /// the distance from the wall: over the circle's chord there, summed over its half angle.
+#[allow(clippy::disallowed_methods)] // the volumes by hand, not the kernel's
 fn over_circle(off: f64, r: f64, height: impl Fn(f64) -> f64) -> f64 {
     let n = 20_000;
     let step = std::f64::consts::PI / f64::from(n);
