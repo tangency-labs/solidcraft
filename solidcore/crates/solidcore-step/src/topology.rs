@@ -41,9 +41,9 @@
 //! a whole file is bounded (shared shells count each time a solid uses them).
 
 use crate::vec::Vec3Geom as _;
-use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
+use std::sync::OnceLock;
 
 pub use crate::assembly::Solid;
 use crate::assembly::{
@@ -79,6 +79,12 @@ pub const MAX_BOUNDS: usize = 10_000;
 pub const MAX_FILE_FACES: usize = 5_000_000;
 /// Most solid items read from one file.
 pub const MAX_SOLIDS: usize = 100_000;
+/// Most threads a file's solids are read on.
+#[cfg(not(target_arch = "wasm32"))]
+const MOST_READERS: usize = 16;
+/// Their stack: no less than a main thread's, which reads a file of one solid.
+#[cfg(not(target_arch = "wasm32"))]
+const READER_STACK: usize = 16 << 20;
 /// Deepest nesting of ORIENTED_EDGE in ORIENTED_EDGE, ORIENTED_FACE in ORIENTED_FACE.
 const MAX_NESTING: usize = 4;
 /// Samples along a curve when projecting a vertex onto it.
@@ -258,7 +264,7 @@ impl Index {
 /// spline) on a cylinder, cone, sphere or torus; any other refuses its solid:
 /// [`read_solids_with`] has a kernel make those.
 pub fn read_solids(ex: &Exchange) -> Solids {
-    read_solids_in(ex, Some(&IntersectionTrims))
+    read_solids_in(ex, Some(&IntersectionTrims), readers(), MAX_FILE_FACES)
 }
 
 /// The [`Trims`] of a read with none given: [`KernelTrims`], for the intersection curves a
@@ -279,15 +285,34 @@ impl Trims for IntersectionTrims {
 /// [`read_solids`], with `trims` making the pcurves of uses that have no closed form. [`KernelTrims`]
 /// makes any of them, those on spline surfaces included, which [`read_solids`] refuses.
 pub fn read_solids_with(ex: &Exchange, trims: &dyn Trims) -> Solids {
-    read_solids_in(ex, Some(trims))
+    read_solids_in(ex, Some(trims), readers(), MAX_FILE_FACES)
+}
+
+/// The threads a file's solids are read on: one where the calling thread's cancel token counts
+/// its polls, which several threads would count in another order.
+fn readers() -> usize {
+    #[cfg(target_arch = "wasm32")]
+    {
+        1
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if solidcore_ops::cancel::current().is_some_and(|t| t.counts_polls()) {
+            return 1;
+        }
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(MOST_READERS))
+    }
 }
 
 // Raw EDGE_CURVE endpoints are independent of the reader's units. Index
 // them once, lazily, for all bodies in an exchange. Exact coincidence is
 // still checked in each builder's own geometry context.
-type EdgePartners = OnceCell<HashMap<u64, HashSet<u64>>>;
+type EdgePartners = OnceLock<HashMap<u64, HashSet<u64>>>;
 
-fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>) -> Solids {
+/// Every solid in the file's order, read on up to `threads` threads with at most `budget` faces
+/// in all. A solid read on another thread is the one this thread would read: it depends on the
+/// exchange, its units and `trims` alone.
+fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>, threads: usize, mut budget: usize) -> Solids {
     let edge_partners = EdgePartners::new();
     let mut solids: Vec<u64> = ex.entities.iter().filter(|(_, e)| SOLID_ITEMS.contains(&e.name())).map(|(id, _)| *id).collect();
     solids.sort_unstable();
@@ -308,7 +333,7 @@ fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>) -> Solids {
         }
     }
     let mut out = Solids::default();
-    let mut budget = MAX_FILE_FACES;
+    let mut ahead = read_ahead(ex, &items, &index, trims, &edge_partners, threads, budget);
     let mut readers: HashMap<u64, (Reader<'_>, units::Context)> = HashMap::new();
     for (n, item) in items.into_iter().enumerate() {
         if n >= MAX_SOLIDS {
@@ -322,7 +347,15 @@ fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>) -> Solids {
             (Reader::new(ex, c.units), c)
         });
         let context = *context;
-        match read_with(ex, reader, item, context, &mut budget, trims, &HashSet::new(), false, &edge_partners) {
+        let read = match ahead.remove(&item) {
+            // (it had faces enough of its own: it is the same where what is left holds them)
+            Some((read, faces)) if faces <= budget => {
+                budget -= faces;
+                read
+            }
+            _ => read_with(ex, reader, item, context, &mut budget, trims, &HashSet::new(), false, &edge_partners),
+        };
+        match read {
             Ok(mut s) => {
                 s.product = index.product.get(&item).cloned();
                 if s.name.is_empty()
@@ -344,6 +377,94 @@ fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>) -> Solids {
 fn joined_tolerance(a: [f64; 3], a_tol: f64, b: [f64; 3], b_tol: f64) -> Option<f64> {
     let apart = Vec3::from(a).dist(Vec3::from(b));
     solidcore_ops::vertex_meet::points_meet(a, a_tol, b, b_tol).map(|t| t.min(MAX_TOLERANCE.max(apart)))
+}
+
+/// The solids of `items` read on up to `threads` threads, each with the faces it took, the items
+/// of most faces first so that a large one does not run alone at the end. Only the first items
+/// whose faces `budget` holds together are read, each with its own faces as its budget, so no
+/// more is made than the caller would make of them itself (shells the items share count each
+/// time). An item is missing past those, where it took more faces than it lists, and where its read was
+/// cancelled or panicked, and all are with one thread or one item: the caller reads those itself.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_ahead(
+    ex: &Exchange,
+    items: &[u64],
+    index: &Index,
+    trims: Option<&dyn Trims>,
+    edge_partners: &EdgePartners,
+    threads: usize,
+    budget: usize,
+) -> HashMap<u64, (R<Solid>, usize)> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    if threads < 2 {
+        return HashMap::new();
+    }
+    let faces = |item: u64| -> usize {
+        let shells = item_shells(ex, item).map(|(shells, _)| shells).unwrap_or_default();
+        shells.iter().filter_map(|&s| Some(shell_faces(ex, s).ok()?.0.len())).fold(0, usize::saturating_add)
+    };
+    let mut left = budget;
+    let mut order: Vec<(usize, u64)> = Vec::new();
+    for &item in items.iter().take(MAX_SOLIDS) {
+        let faces = faces(item);
+        let Some(rest) = left.checked_sub(faces) else { break };
+        left = rest;
+        order.push((faces, item));
+    }
+    let threads = threads.min(order.len());
+    if threads < 2 {
+        return HashMap::new();
+    }
+    order.sort_by(|a, b| b.cmp(a));
+    // (a new thread starts with the defaults: each reads under the caller's token, fuel and
+    // "Certify geometry", which the pcurves the kernel makes go by)
+    let (token, fuel, certify) = (solidcore_ops::cancel::current(), solidcore_ops::fuel::current(), solidcore_ops::session::certifies());
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut made = Vec::new();
+        let mut read = || {
+            let mut readers: HashMap<u64, (Reader<'_>, units::Context)> = HashMap::new();
+            while !solidcore_ops::cancel::is_cancelled() {
+                let Some(&(faces, item)) = order.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+                let ctx = index.context.get(&item).copied();
+                let (reader, context) = readers.entry(ctx.unwrap_or(0)).or_insert_with(|| {
+                    let c = ctx.map(|c| units::context(ex, c)).unwrap_or_default();
+                    (Reader::new(ex, c.units), c)
+                });
+                // (one more than it lists, so that only a count that fell short leaves none)
+                let given = faces.saturating_add(1);
+                let (context, mut left) = (*context, given);
+                let solid = read_with(ex, reader, item, context, &mut left, trims, &HashSet::new(), false, edge_partners);
+                // (a cancelled kernel call may have ended as another failure)
+                if left > 0 && !solidcore_ops::cancel::is_cancelled() {
+                    made.push((item, (solid, given.saturating_sub(left))));
+                }
+            }
+        };
+        // (the solids are beside each other already: their gap proofs do not share pieces of
+        // tens of microseconds over the kept pool as well)
+        solidcore::among_workers(|| {
+            solidcore_ops::session::certifying(certify, || {
+                solidcore_ops::fuel::within(fuel, || match &token {
+                    Some(t) => solidcore_ops::cancel::within(t, read),
+                    None => read(),
+                });
+            });
+        });
+        made
+    };
+    std::thread::scope(|scope| {
+        let started: Vec<_> = (0..threads)
+            .filter_map(|_| std::thread::Builder::new().name("step-solids".to_owned()).stack_size(READER_STACK).spawn_scoped(scope, work).ok())
+            .collect();
+        started.into_iter().filter_map(|h| h.join().ok()).flatten().collect()
+    })
+}
+
+/// One thread reads every solid.
+#[cfg(target_arch = "wasm32")]
+fn read_ahead(_: &Exchange, _: &[u64], _: &Index, _: Option<&dyn Trims>, _: &EdgePartners, _: usize, _: usize) -> HashMap<u64, (R<Solid>, usize)> {
+    HashMap::new()
 }
 
 /// Read one solid item in the given context.
