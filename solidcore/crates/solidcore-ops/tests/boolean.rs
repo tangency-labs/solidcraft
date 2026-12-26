@@ -370,7 +370,8 @@ fn a_ring_a_tolerance_wide_keeps_its_volume() {
 /// `5 s`, height `12 s`, its axis along (0, -0.6, 0.8) and its apex at the origin, cut flat `2 s`
 /// below the apex. Many of these sizes were refused by the body check: one unit in the last place
 /// of a length of a few metres is no longer small against a fixed 1e-12, so the cone's apex, its
-/// radius there, the seam's interval and the speed round the apex failed on their rounding alone.
+/// radius there, the seam's interval and the ring of control points at the apex failed on their
+/// rounding alone.
 /// The cone is made upright below the origin and leant about its apex, and as `solid.cone` makes
 /// it: its half section revolved, then leant and moved, the apex coming to the origin only by the
 /// two cancelling.
@@ -395,7 +396,7 @@ fn a_large_leaning_cone_is_cut_flat_at_every_size() {
     };
     let mut refused = Vec::new();
     for radius in [
-        2500.0, 3500.0, 4000.0, 5000.0, 5750.0, 6000.0, 7250.0, 8500.0, 9750.0, 10000.0,
+        2500.0, 3500.0, 4000.0, 5000.0, 5706.0, 5750.0, 6000.0, 6427.0, 7250.0, 9215.0, 10000.0,
     ] {
         let s: f64 = radius / 5.0;
         let (height, d) = (12.0 * s, 2.0 * s);
