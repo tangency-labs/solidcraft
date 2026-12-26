@@ -620,6 +620,43 @@ mod tests {
     }
 
     #[test]
+    fn periodicity_is_not_a_certificate_for_a_seam_join() {
+        // The evaluator's historical pointwise cutoff admits each error separately.
+        // At v=1/2 the last line's z is 500(1-d), so together they exceed it.
+        let (dx, d) = (9.5e-7_f64, 9.8e-10);
+        let tol = 1e-9 * (1000.0_f64 * 1000.0 + 20.0 * 20.0 + 10.0 * 10.0).sqrt();
+        let gap = det::hypot(dx, 500.0 * d);
+        assert!(dx < tol && d < 1e-9 && gap > tol);
+        let u = vec![0., 0., 1., 2., 3., 3.];
+        let v = vec![0., 0., 1., 1.];
+        let row = |z: f64, w: f64| {
+            [
+                [0., 0., z, 1.],
+                [10., 10., z, 1.],
+                [-10., 10., z, 1.],
+                [dx * w, 0., z * w, w],
+            ]
+        };
+        let rows = [row(0., 1. + d), row(1000., 1. - d)];
+        let ctrl = rows.concat();
+        let periodic = crate::eval::uv::closed([1, 1], &[u.clone(), v.clone()], [4, 2], &ctrl);
+        assert_eq!(periodic, [true, false], "legacy parameter wrapping");
+        let net = (0..4)
+            .map(|i| {
+                rows.iter()
+                    .map(|r| {
+                        let [x, y, z, w] = r[i];
+                        CPoint::new(x, y, z, w)
+                    })
+                    .collect()
+            })
+            .collect();
+        let s = surface(net, 1, 1, u, v);
+        assert!(s.boundary_gap_bound(SurfParamType::U).unwrap().unwrap() >= gap);
+        assert!(!s.closes_within(SurfParamType::U, tol).unwrap());
+    }
+
+    #[test]
     fn closes_within_needs_equal_boundary_weights() {
         // the boundary curves are equal (proportional weights) and so are the
         // weights of the equal-weight net, but the join's homogeneous average of the

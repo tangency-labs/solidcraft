@@ -92,7 +92,7 @@ pub fn closed_curve(c: &super::EvalCurve) -> bool {
 
 /// Whether the tensor spline closes on itself along each direction: its knots clamped at both
 /// ends of that direction (so its boundary rows are its edges) and its first and last control
-/// rows the same points with the same weights. Control point `(i, j)` is `ctrl[j·count[0] + i]`.
+/// rows the same points with proportional weights. Control point `(i, j)` is `ctrl[j·count[0] + i]`.
 pub fn closed(
     degree: [usize; 2],
     knots: &[Vec<f64>; 2],
@@ -107,9 +107,126 @@ pub fn closed(
         return [false; 2];
     };
     let same = |a, b| same_point(ctrl.get(a), ctrl.get(b), extent);
-    let u = clamped(degree[0], nu, &knots[0]) && (0..nv).all(|j| same(j * nu, j * nu + nu - 1));
-    let v = clamped(degree[1], nv, &knots[1]) && (0..nu).all(|i| same(i, (nv - 1) * nu + i));
+    let rows = ctrl.chunks_exact(nu);
+    let tolerance = CLOSED * extent;
+    let u = clamped(degree[0], nu, &knots[0])
+        && ((0..nv).all(|j| same(j * nu, j * nu + nu - 1))
+            || same_rational_boundary(
+                rows.clone().filter_map(|row| row.first()),
+                rows.clone().filter_map(|row| row.last()),
+                tolerance,
+            ));
+    let v = clamped(degree[1], nv, &knots[1])
+        && ((0..nu).all(|i| same(i, (nv - 1) * nu + i))
+            || same_rational_boundary(
+                rows.clone().next().into_iter().flatten(),
+                rows.clone().next_back().into_iter().flatten(),
+                tolerance,
+            ));
     [u, v]
+}
+
+/// An enclosure of a stored homogeneous point relative to a Cartesian origin. The fused
+/// subtraction keeps the residual in the local frame before either outward step.
+pub fn seam_point_bounds([x, y, z, weight]: [f64; 4], origin: [f64; 3]) -> Option<[[f64; 2]; 3]> {
+    use crate::{next_down, next_up};
+
+    if !(weight > 0.0 && weight.is_finite()) {
+        return None;
+    }
+    let mut bounds = [[0.0; 2]; 3];
+    for ((bound, coordinate), offset) in bounds.iter_mut().zip([x, y, z]).zip(origin) {
+        let residual = (-offset).mul_add(weight, coordinate);
+        *bound = [
+            next_down(next_down(residual) / weight),
+            next_up(next_up(residual) / weight),
+        ];
+        if !bound.iter().all(|x| x.is_finite()) {
+            return None;
+        }
+    }
+    Some(bounds)
+}
+
+/// The upper Euclidean norm of nonnegative component bounds, scaled before squaring.
+pub fn seam_norm_upper(components: impl Iterator<Item = f64> + Clone) -> f64 {
+    use crate::next_up;
+
+    let scale = components.clone().fold(0.0_f64, f64::max);
+    if scale == 0.0 || !scale.is_finite() {
+        return scale;
+    }
+    let squares = components.fold(0.0, |sum, x| {
+        let scaled = next_up(x / scale);
+        next_up(sum + next_up(scaled * scaled))
+    });
+    next_up(next_up(squares.sqrt()) * scale)
+}
+
+/// An upper bound on the separation of two homogeneous points in a local Cartesian frame.
+pub fn seam_displacement_upper(old: [f64; 4], repaired: [f64; 4], origin: [f64; 3]) -> Option<f64> {
+    use crate::next_up;
+
+    if old == repaired {
+        return Some(0.0);
+    }
+    let old = seam_point_bounds(old, origin)?;
+    let repaired = seam_point_bounds(repaired, origin)?;
+    Some(seam_norm_upper(old.into_iter().zip(repaired).map(
+        |([a, b], [c, d])| next_up((b - c).abs().max((d - a).abs())),
+    )))
+}
+
+/// Whether two clamped rational boundary rows agree up to roundoff and within `tol` in space.
+/// Each row's largest weight sets its scale for comparison. The surface controls stay as given.
+pub fn same_rational_boundary<'a>(
+    first: impl Iterator<Item = &'a [f64; 4]> + Clone,
+    last: impl Iterator<Item = &'a [f64; 4]> + Clone,
+    tol: f64,
+) -> bool {
+    let weight = |h: &[f64; 4]| h[3];
+    let first_scale = first.clone().map(weight).fold(0.0_f64, f64::max);
+    let last_scale = last.clone().map(weight).fold(0.0_f64, f64::max);
+    let Some(origin) = first.clone().next().and_then(cartesian) else {
+        return false;
+    };
+    if !first_scale.is_finite()
+        || !last_scale.is_finite()
+        || first.clone().count() != last.clone().count()
+    {
+        return false;
+    }
+    // Allow roundoff from forming and projecting the homogeneous controls.
+    let agrees = |a: f64, b: f64| {
+        a.is_finite() && b.is_finite() && (a - b).abs() <= 4.0 * f64::EPSILON * a.abs().max(b.abs())
+    };
+    let (mut gap, mut reach, mut weight_error) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for (a, b) in first.zip(last) {
+        let Some((p, q)) = cartesian(a).zip(cartesian(b)) else {
+            return false;
+        };
+        let (wa, wb) = (a[3] / first_scale, b[3] / last_scale);
+        if !(wa > 0.0
+            && wb > 0.0
+            && agrees(wa, wb)
+            && agrees(p.x, q.x)
+            && agrees(p.y, q.y)
+            && agrees(p.z, q.z))
+        {
+            return false;
+        }
+        // Dividing both points before subtracting can round a gap below tol far
+        // from the origin. Subtract a common origin in homogeneous coordinates.
+        let Some(distance) = seam_displacement_upper(*a, *b, [p.x, p.y, p.z]) else {
+            return false;
+        };
+        gap = gap.max(distance);
+        reach = reach.max(p.dist(origin));
+        weight_error = weight_error.max((wa - wb).abs() / wa.min(wb));
+    }
+    // Moving the points adds at most the largest gap. Changing the weights adds at most
+    // their relative error times the boundary net's diameter, which is at most twice its reach.
+    gap + (2.0 * weight_error) * reach <= tol
 }
 
 fn cartesian(c: &[f64; 4]) -> Option<Vec3> {
@@ -148,11 +265,14 @@ fn same_point(a: Option<&[f64; 4]>, b: Option<&[f64; 4]>, extent: f64) -> bool {
 /// spline over its interval, so they need not repeat: a periodic quadratic circle written with
 /// knot multiplicities `1, 2, …, 2, 1` (as OpenCascade writes one) is clamped.
 fn clamped(p: usize, n: usize, k: &[f64]) -> bool {
+    let Some(last) = n.checked_add(p) else {
+        return false;
+    };
     let ends = |r: std::ops::RangeInclusive<usize>| {
         k.get(r)
             .is_some_and(|s| s.windows(2).all(|w| w.first() == w.get(1)))
     };
-    p >= 1 && k.len() == n + p + 1 && ends(1..=p) && ends(n..=n + p - 1)
+    p >= 1 && last.checked_add(1) == Some(k.len()) && ends(1..=p) && ends(n..=last - 1)
 }
 
 /// How far past an end of the interval, relative to its size, a parameter is still that end:
@@ -555,7 +675,7 @@ mod tests {
                         c[0] + last[0],
                         c[1] + last[1],
                         c[2] + last[2],
-                        c[3] + last[3],
+                        c[3] + if z == 0.0 { last[3] } else { 0.0 },
                     ]
                 } else {
                     *c
@@ -564,6 +684,113 @@ mod tests {
             }
         }
         EvalSurface::nurbs([2, 1], [u_knots, vec![0.0, 0.0, 1.0, 1.0]], [6, 2], ctrl)
+    }
+
+    #[test]
+    fn a_translated_rational_gap_outside_tolerance_never_wraps() {
+        let a = |z| [160000000., 0., 0.8 * z, 0.8];
+        let b = |z| [320000000.0000002, 0., 1.6 * z, 1.6];
+        // Subtraction before division is exact here (the weights differ by two).
+        // Dividing first rounds the gap down to 8.94e-8, below either cutoff.
+        let gap: f64 = (b(0.)[0] - 2. * a(0.)[0]) / 1.6;
+        assert!(gap > 1e-7);
+        assert!(!same_rational_boundary(
+            [a(0.), a(1.)].iter(),
+            [b(0.), b(1.)].iter(),
+            1e-7
+        ));
+        let row = |z| {
+            [
+                a(z),
+                [199999950., 50., z, 1.],
+                [199999930., -20., z, 1.],
+                b(z),
+            ]
+        };
+        let rows = [row(0.), row(1.)];
+        let (u, v) = (vec![0., 0., 1., 2., 3., 3.], vec![0., 0., 1., 1.]);
+        let transposed = (0..4).flat_map(|i| [rows[0][i], rows[1][i]]).collect();
+        for (count, knots, net) in [
+            ([4, 2], [u.clone(), v.clone()], rows.concat()),
+            ([2, 4], [v, u], transposed),
+        ] {
+            let s = EvalSurface::nurbs([1, 1], knots, count, net);
+            assert_eq!(domain(&s).period, [None, None]);
+            assert_eq!(s.wrap([3.25, 3.25]), [3.25, 3.25]);
+        }
+    }
+
+    #[test]
+    fn proportional_seams_wrap_independently_on_nonuniform_knot_intervals() {
+        // A piecewise bilinear torus. Weight scales at opposite ends are 2 and 1/2.
+        let mut ctrl = Vec::new();
+        for (j, (radius, z)) in [(4., 0.), (3., 1.), (2., 0.), (3., -1.), (4., 0.)]
+            .into_iter()
+            .enumerate()
+        {
+            for (i, (x, y)) in [(1., 0.), (0., 1.), (-1., 0.), (0., -1.), (1., 0.)]
+                .into_iter()
+                .enumerate()
+            {
+                let w = (if i == 4 { 2. } else { 1. }) * (if j == 4 { 0.5 } else { 1. });
+                ctrl.push([w * radius * x, w * radius * y, w * z, w]);
+            }
+        }
+        let knots = [
+            vec![2., 2., 3., 5., 6., 8., 8.],
+            vec![-3., -3., -1., 0., 1., 2., 2.],
+        ];
+        let s = EvalSurface::nurbs([1, 1], knots, [5, 5], ctrl);
+        assert_eq!(domain(&s).period, [Some(6.), Some(5.)]);
+        assert_eq!(s.wrap([8., 2.]), [8., 2.]);
+        assert_eq!(s.wrap([8.5, -4.5]), [2.5, 0.5]);
+        assert!(
+            s.derivs(8.5, -4.5)
+                .unwrap()
+                .0
+                .dist(s.derivs(2.5, 0.5).unwrap().0)
+                < 1e-12
+        );
+    }
+
+    #[test]
+    fn proportional_ring_weights_preserve_the_net_and_wrap_both_ways() {
+        let knots = vec![0., 0., 0., 0.25, 0.5, 0.75, 1., 1., 1.];
+        let EvalSurface::Nurbs { ctrl, .. } = ring([0.; 4], knots.clone()) else {
+            panic!("a spline")
+        };
+        for (factor, scale) in [(1. + 1e-6, 1.), (0.5, 8.), (2., 0.125)] {
+            let mut net = ctrl.clone();
+            for (i, h) in net.iter_mut().enumerate() {
+                let w = if i % 6 == 5 { factor * scale } else { scale };
+                *h = h.map(|x| x * w);
+            }
+            let s = EvalSurface::nurbs(
+                [2, 1],
+                [knots.clone(), vec![0., 0., 1., 1.]],
+                [6, 2],
+                net.clone(),
+            );
+            let EvalSurface::Nurbs { ctrl: kept, .. } = &s else {
+                unreachable!()
+            };
+            assert_eq!(kept, &net);
+            let dom = domain(&s);
+            assert_eq!(dom.period, [Some(1.), None]);
+            for (u, outside) in [(0.02, 1.02), (0.98, -0.02)] {
+                let p = s.derivs(u, 0.4).unwrap().0;
+                assert!(s.derivs(outside, 0.4).unwrap().0.dist(p) < 1e-12);
+                let uv = project(&s, &dom, p, Some([1. - u, 0.4]), 1e-9).unwrap();
+                assert!((unwrap(uv[0], u, dom.period[0]) - u).abs() < 1e-9);
+                assert!((uv[1] - 0.4).abs() < 1e-9);
+            }
+            // Keep the Cartesian endpoint fixed but spoil the common ratio.
+            net[5] = net[5].map(|x| x * (1. + 2e-9));
+            assert_eq!(
+                closed([2, 1], &[knots.clone(), vec![0., 0., 1., 1.]], [6, 2], &net),
+                [false; 2]
+            );
+        }
     }
 
     #[test]

@@ -371,12 +371,12 @@ fn singular_torus(surface: &BSurface, tolerance: f64) -> bool {
 }
 
 /// Whether a face keeps its NURBS parameters and pcurves: a procedural definition or a
-/// singular torus cannot be written as an ordinary analytic STEP surface. The CADIR writer makes
-/// the same choice, as its own policy: CADIR's torus takes equal radii, but the face is kept on
-/// its NURBS form there too.
+/// singular torus cannot be written as an ordinary analytic STEP surface. For a recognised
+/// revolution the original spline parameters need not be angles, and its normal need not
+/// point away from the axis. Keep its exact form and trims together.
 pub fn as_form(face: &Face, tolerance: f64) -> bool {
     face.nurbs.is_some()
-        && (matches!(face.surface, BSurface::BallPatch { .. } | BSurface::Blend { .. } | BSurface::Sweep { .. })
+        && (matches!(face.surface, BSurface::BallPatch { .. } | BSurface::Blend { .. } | BSurface::Sweep { .. } | BSurface::PlacedRevolution { .. })
             || singular_torus(&face.surface, tolerance))
 }
 

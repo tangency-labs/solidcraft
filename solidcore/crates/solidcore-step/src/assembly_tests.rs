@@ -2875,6 +2875,62 @@ fn pcurves_are_not_taken_on_an_edge_whose_line_was_held_again() {
 }
 
 #[test]
+fn whole_spline_refusals_leave_no_partial_seam_or_repair_note() {
+    let tol = 1e-6;
+    let patch = |height, drift| BSurface::Spline {
+        u_knots: vec![2., 2., 3., 5., 6., 6.],
+        v_knots: vec![-1., -1., 0., 1., 1.],
+        points: vec![
+            vec![[0., 0., 0.], [1., 0., 0.5], [0., 0., height]],
+            vec![[drift, 0., 0.], [-1., 1., 0.5], [0., 0., height]],
+            vec![[0., 0., 0.], [-1., -1., 0.5], [0., 0., height]],
+            vec![[0., 0., 0.], [1. + tol / 2., 0., 0.5], [0., 0., height]],
+        ],
+    };
+    let mut asm = Assembly::new(tol, None);
+    let wrong = asm.add_vertex([1., 0., 0.5]).unwrap();
+    for (s, bounds) in [(patch(1., 2. * tol), vec![]), (patch(0., 0.), vec![]), (patch(1., 0.), vec![Bound::Vertex(wrong)])] {
+        assert!(asm.whole_spline(&s, &bounds).is_err());
+        assert_eq!((asm.vertices.len(), asm.edges.len(), asm.splines_closed), (1, 0, 0));
+        assert_eq!(asm.seam_repair_beyond_tolerance, 0.);
+    }
+    let (bounds, repaired) = asm.whole_spline(&patch(1., tol / 2.), &[]).unwrap();
+    let face = asm.add_face(1, repaired.unwrap(), bounds, None, true).unwrap();
+    assert_eq!(asm.splines_closed, 1);
+    assert_eq!(asm.edges[0].interval, [-1., 1.]);
+    let BSurface::Spline { points, .. } = &asm.faces[face as usize].surface else { panic!("polynomial") };
+    assert!(points.iter().all(|r| r[0] == [0.; 3]));
+    assert_eq!(points.first(), points.last());
+}
+
+#[test]
+fn spline_seam_counts_repairs_and_keeps_the_largest_bound_in_any_order() {
+    let patch = |size: f64| {
+        let mut rows = Vec::new();
+        for (i, x) in [1., -1., 1.].into_iter().enumerate() {
+            let w = if i == 2 { 1. + 5e-10 } else { 1. };
+            rows.push(vec![[0., 0., 0., 1.], [size * x, 0., size, 1.], [0., 0., 2. * size * w, w]]);
+        }
+        BSurface::RationalSpline { u_knots: vec![0., 0., 1., 2., 2.], v_knots: vec![0., 0., 1., 2., 2.], homogeneous: rows }
+    };
+    for sizes in [[1., 2., 1000., 500.], [500., 1000., 2., 1.]] {
+        let mut asm = Assembly::new(1e-7, None);
+        for size in sizes {
+            let (_, closed) = asm.whole_spline(&patch(size), &[]).unwrap();
+            let (_, again) = asm.whole_spline(&closed.unwrap(), &[]).unwrap();
+            assert!(again.is_none());
+        }
+        assert_eq!(asm.splines_closed, 2);
+        // The stored pole also moves by the rounding residual of 2000*w divided by w.
+        let w = 1.0_f64 + 5e-10;
+        let residual = w.mul_add(2000., -(2000. * w)).abs() / w;
+        let expected = 2000. * std::f64::consts::SQRT_2 * (w - 1.) + residual;
+        let bound = asm.seam_repair_beyond_tolerance;
+        assert!(bound >= expected && bound <= expected * (1. + 64. * f64::EPSILON), "{bound} vs {expected}");
+    }
+}
+
+#[test]
 fn whole_spline_requires_all_sides_to_be_accounted_for() {
     // A piecewise linear square swept between two poles. Opening either end leaves
     // a rim, and opening the square leaves an unpaired side even with both poles.
