@@ -436,6 +436,35 @@ fn a_method_asked_for_again_keeps_the_values_typed_in_it() {
     assert!(matches!(&d.kind, Kind::PathPlane { t, .. } if t == "0.25"), "{:?}", d.kind);
 }
 
+/// #39319: the middle of an edge picked for a plane to go through stays that middle when the window
+/// becomes another method and comes back, also once the view no longer remembers the snap point.
+#[test]
+fn a_snap_point_keeps_its_reference_through_a_change_of_method() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Box"})).unwrap();
+    h.app.start("construct.plane");
+    let mut d = h.app.dialog.take().unwrap();
+    set_method(&h.app, &mut d, "construct.plane.offset");
+    crate::dialogs_frame::pick(&h.app, &mut d, Sel::Plane { name: "YZ".into(), feature: None });
+    sync(&h.app, &mut d);
+    let edge = crate::dialogs::edge_sel(&h.app.session, Vec3::new(10.0, 0.0, 20.0)).unwrap();
+    let middle =
+        solidcraft_engine::snap::snap_points(&h.app.session, &edge).into_iter().find(|p| p.at.dist(Vec3::new(20.0, 0.0, 20.0)) < 1e-6).unwrap();
+    let picked = Sel::Vertex { body: middle.body.clone(), point: middle.at };
+    h.app.viewport.snapped.push((edge, middle));
+    d.active = 1;
+    crate::dialogs_frame::pick(&h.app, &mut d, picked.clone());
+    sync(&h.app, &mut d);
+    h.app.viewport.snapped.clear();
+    for method in ["construct.plane.offset", "construct.plane.at_angle", "construct.plane.offset"] {
+        set_method(&h.app, &mut d, method);
+    }
+    assert_eq!(d.inputs[1].items, vec![picked]);
+    let sent = crate::dialogs::apply_commands(&h.app, &d).unwrap().remove(0).1;
+    assert_eq!((&sent["through"]["type"], &sent["through"]["kind"]), (&json!("snap"), &json!("middle")), "{sent}");
+}
+
 /// Waits for the open window's live preview to be built.
 fn previewed(h: &mut crate::scenario::Harness) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);

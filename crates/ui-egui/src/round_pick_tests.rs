@@ -554,6 +554,88 @@ fn plane_at_angle_keeps_its_pivot_in_the_middle_of_an_edge() {
     assert_eq!(sent(&h, &d)["pivot"], json!({"type": "origin"}));
 }
 
+/// #39319: what a plane goes through is what was picked, however many more snap points the pointer
+/// wakes before OK. The window remembers the last 256; past those a middle or a centre was sent as a
+/// vertex, and the plane stayed where it was or was refused. The middle of the box's edge moves from
+/// x = 20 to 40 and the centre of the rod's end from z = 40 to 80 as `l` goes from 40 to 80.
+#[test]
+fn a_plane_keeps_the_snap_point_picked_for_it_after_many_more_were_woken() {
+    let mut h = Harness::new();
+    h.app.run("parameters.add", json!({"name": "l", "expression": "40 mm"})).unwrap();
+    h.app.run("solid.box", json!({"length": "l", "width": 30, "height": 20, "body_name": "Box"})).unwrap();
+    let rod = json!({"base": [100, 0, 0], "radius": 10, "height": "l", "operation": "new", "body_name": "Rod"});
+    h.app.run("solid.cylinder", rod).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "fit"}})).unwrap();
+    h.frames(40);
+    // 12 edges each, with 8 ends and 12 middles between them.
+    let mut more = Vec::new();
+    for i in 0..15 {
+        let x = 200.0 + 20.0 * f64::from(i);
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new"})).unwrap();
+        for (a, b) in [(0.0, 0.0), (0.0, 10.0), (10.0, 0.0), (10.0, 10.0)] {
+            more.extend([Vec3::new(x + 4.0, a, b), Vec3::new(x + a, 4.0, b), Vec3::new(x + a, b, 4.0)]);
+        }
+    }
+    h.frames(2);
+    let more: Vec<Sel> = more.into_iter().map(|at| crate::dialogs::edge_sel(&h.app.session, at).unwrap()).collect();
+    let middle = ("middle", [10, 0, 20], Vec3::new(20.0, 0.0, 20.0), Vec3::new(40.0, 0.0, 20.0));
+    let centre = ("centre", [100, -10, 40], Vec3::new(100.0, 0.0, 40.0), Vec3::new(100.0, 0.0, 80.0));
+    for (cmd, label, key) in [("construct.plane.offset", "Through point", "through"), ("construct.plane.at_angle", "Pivot", "pivot")] {
+        // An offset plane goes through the point. One at an angle turns about a line in its base,
+        // through the pivot dropped square onto it, so there the point moves along the base.
+        let turned = label == "Pivot";
+        for ((kind, wake, at, moved), offset, angled) in [(middle, "YZ", "XY"), (centre, "XY", "YZ")] {
+            let what = format!("{cmd}, {label}, the {kind}");
+            let base = if turned { angled } else { offset };
+            let on = |p: Vec3| match (turned, base) {
+                (false, _) => p,
+                (true, "XY") => Vec3::new(p.x, p.y, 0.0),
+                (true, _) => Vec3::new(0.0, p.y, p.z),
+            };
+            let input = point_field(&mut h, cmd, label);
+            let d = h.app.dialog.as_mut().unwrap();
+            d.inputs[0].items = vec![Sel::Plane { name: base.into(), feature: None }];
+            if turned {
+                d.inputs[1].items = vec![Sel::Axis { name: "Y".into(), feature: None }];
+            }
+            h.step(&json!({"move": {"world": wake}})).unwrap();
+            h.step(&json!({"click": {"world": [at.x, at.y, at.z]}})).unwrap();
+            let picked = h.app.dialog.as_ref().unwrap().inputs[input].items.clone();
+            let [Sel::Vertex { point, .. }] = picked.as_slice() else { panic!("{what}: {picked:?}") };
+            assert!(point.dist(at) < 1e-6, "{what}: {point:?}");
+            assert!(crate::snap_wake::snapped(&h.app, *point).is_some(), "{what} was woken");
+            h.app.dialog.as_mut().unwrap().active = input;
+            for edge in &more {
+                let edge = hit(edge);
+                h.app.viewport.woken = Default::default();
+                h.app.viewport.hover = Some(edge.clone());
+                crate::snap_wake::update(&mut h.app, &[edge], false, None);
+            }
+            assert!(crate::snap_wake::snapped(&h.app, *point).is_none(), "{what} is no longer among the points remembered");
+            let (command, params) = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+            assert_eq!((&params[key]["type"], &params[key]["kind"]), (&json!("snap"), &json!(kind)), "{what}: {params}");
+            // Another point takes its place, and a cleared field has none.
+            let mut d = h.app.dialog.take().unwrap();
+            d.active = input;
+            let mut other = d.clone();
+            crate::dialogs_frame::pick(&h.app, &mut other, Sel::Vertex { body: String::new(), point: Vec3::ZERO });
+            assert_eq!(crate::dialogs::apply_commands(&h.app, &other).unwrap()[0].1[key], json!({"type": "origin"}), "{what}");
+            crate::dialogs::clear_input(&mut d, input);
+            assert!(crate::dialogs::apply_commands(&h.app, &d).unwrap()[0].1.get(key).is_none_or(Value::is_null), "{what} cleared");
+            let id = h.app.run(&command, params).unwrap()["feature"].as_u64().unwrap();
+            let misses = |h: &Harness, p: Vec3| {
+                let plane = solidcraft_engine::view::construction_planes(&h.app.session).into_iter().find(|p| p.0 == id).unwrap().2;
+                (p - plane.origin).dot(plane.normal()).abs()
+            };
+            assert!(misses(&h, on(at)) < 1e-6, "{what}");
+            assert!(misses(&h, on(moved)) > 1.0, "{what}: not yet where it goes");
+            h.app.run("parameters.change", json!({"name": "l", "expression": "80 mm"})).unwrap();
+            assert!(misses(&h, on(moved)) < 1e-6, "{what}: the plane follows it");
+            h.app.run("parameters.change", json!({"name": "l", "expression": "40 mm"})).unwrap();
+        }
+    }
+}
+
 /// A Plane at Angle about a sketch line keeps its side as the line turns past 135 degrees
 /// (#38476) and its Pivot in the middle of an edge (#39319): both hold through an edit that
 /// changes nothing, and another Pivot leaves the side alone.

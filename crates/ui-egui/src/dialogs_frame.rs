@@ -853,6 +853,7 @@ pub(crate) fn pick(app: &SolveApp, d: &mut Dialog, sel: Sel) {
 
 /// [`pick_hit`], a new point taking `given` as its lasting reference when there is one.
 fn pick_as(app: &SolveApp, d: &mut Dialog, sel: Sel, given: Option<Value>) {
+    d.keep_snap_ref(app, &sel);
     // A Trim/Extend point target's reference is fixed as it is taken, as a path point's is.
     if let Kind::FrameTrim(t) = &mut d.kind
         && d.active == 1

@@ -1541,6 +1541,59 @@ fn an_edge_selected_first_places_the_box_sphere_torus_and_wedge_as_a_click_on_it
 }
 
 #[test]
+fn an_edited_box_sphere_torus_or_wedge_keeps_its_place_whatever_is_selected() {
+    // #40243: Edit Feature opened with an edge selected took the edge's place for the new body. A box
+    // saved by its centre then had both a corner and a centre, and an unchanged OK was refused. The
+    // saved place is the one shown, sent and kept, with nothing in the Point field, whichever of the
+    // rod's rim (its centre at (40, 0, 20)), end face, wall and the block's straight edge is selected.
+    use cad_values::Vec3;
+    use solidcraft_engine::Sel;
+    let mut h = design("mm");
+    h.app.preferences.auto_operation = false;
+    h.app.run("solid.cylinder", json!({"base": [0, 0, 20], "axis": [1, 0, 0], "radius": 10, "height": 40, "body_name": "Rod"})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 10, "height": 6, "corner": [60, 0, 0], "body_name": "Block", "operation": "new"})).unwrap();
+    h.frames(2);
+    let s = &h.app.session;
+    let edge = |on: [f64; 3]| crate::dialogs::edge_sel(s, Vec3::from(on)).unwrap();
+    let face = |on: [f64; 3]| crate::dialogs::face_sel(s, Vec3::from(on)).unwrap();
+    let corner = Sel::Vertex { body: "Block".into(), point: Vec3::new(60.0, 0.0, 6.0) };
+    let selections = [edge([40.0, 0.0, 30.0]), edge([70.0, 0.0, 6.0]), face([40.0, 2.0, 21.0]), face([20.0, 0.0, 30.0]), corner];
+    for (cmd, key, size) in [
+        ("solid.box", "center", json!({"length": 4, "width": 6, "height": 8})),
+        ("solid.box", "corner", json!({"length": 4, "width": 6, "height": 8})),
+        ("solid.sphere", "center", json!({"radius": 5})),
+        ("solid.torus", "center", json!({"major": 9, "minor": 2})),
+        ("solid.wedge", "corner", json!({"length": 4, "width": 6, "height": 8, "top_x_min": 0, "top_x_max": 4, "top_z_min": 0, "top_z_max": 0})),
+    ] {
+        let mut params = size;
+        params[key] = json!([5, 60, 7]);
+        params["operation"] = json!("new");
+        let id = h.app.run(cmd, params).unwrap()["feature"].as_u64().unwrap();
+        h.frames(2);
+        let placed = bounds(&mut h.app.session);
+        h.app.session.selection.clear();
+        h.app.edit_feature(id);
+        h.frames(3);
+        let unselected = sent(&h);
+        crate::dialogs::cancel(&mut h.app);
+        h.frames(2);
+        for selected in &selections {
+            let what = format!("{cmd} by its {key}, {selected:?} selected");
+            h.app.session.selection = vec![selected.clone()];
+            h.app.edit_feature(id);
+            h.frames(3);
+            assert_shown(&h, &[("X", "5".into()), ("Y", "60".into()), ("Z", "7".into())]);
+            assert_eq!(sent(&h), unselected, "{what}");
+            assert!(h.app.dialog.as_ref().unwrap().inputs[0].items.is_empty(), "{what}: the Point field shows a point the body is not at");
+            ok(&mut h);
+            assert!(h.app.dialog.is_none(), "{what}: {:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+            assert_eq!(bounds(&mut h.app.session), placed, "{what}");
+        }
+        h.app.run("timeline.delete", json!({"feature": id})).unwrap();
+    }
+}
+
+#[test]
 fn a_sketch_point_places_the_box_sphere_and_torus() {
     // #9403: a point of a sketch, clicked in the window or selected before it opens, is where the
     // primitive goes, where the sketch puts it in the world (here 20 mm up, on an offset plane).

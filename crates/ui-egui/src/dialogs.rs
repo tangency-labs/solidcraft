@@ -1150,6 +1150,9 @@ pub struct Dialog {
     pub(crate) legacy_closed_sheet: bool,
     /// Its handle drags, for Undo and Redo while it is open (#22838).
     pub(crate) drag_undo: crate::dialog_drag_undo::DragUndo,
+    /// The snap points picked for a field for one point, each with its reference as it was picked
+    /// ([`Dialog::keep_snap_ref`]).
+    snap_refs: Vec<(Sel, Value)>,
     /// Loft and Surface Loft: the shape handles the engine last gave and the one being dragged
     /// (#16528). UI state only, never saved or sent with a command.
     pub(crate) loft_shape: crate::loft_handles::LoftShape,
@@ -1627,6 +1630,7 @@ impl Dialog {
             new_sketch: false,
             legacy_closed_sheet: false,
             drag_undo: Default::default(),
+            snap_refs: Vec::new(),
             loft_shape: Default::default(),
             path_plane_grip: None,
             path_plane_box: None,
@@ -2912,6 +2916,29 @@ impl Dialog {
 
     pub fn active_input(&self) -> Option<&SelInput> {
         self.inputs.get(self.active)
+    }
+
+    /// Fix the reference of a snap point as a field for one point takes it: the point is known only
+    /// while it stays among the woken ones (`snap_wake::snapped`), and many more may wake before OK.
+    /// A point picked again has the reference of its last pick.
+    pub(crate) fn keep_snap_ref(&mut self, app: &SolveApp, sel: &Sel) {
+        self.snap_refs.retain(|(picked, _)| picked != sel);
+        if self.active_input().is_some_and(|i| i.purpose == selection::Purpose::Point)
+            && let Sel::Vertex { point, .. } = sel
+            && crate::snap_wake::snapped(app, *point).is_some()
+            && let Ok(reference) = construct_ref(app, sel)
+        {
+            self.snap_refs.push((sel.clone(), reference));
+        }
+    }
+
+    /// The reference of `sel`, picked in a field for one point: as it was picked
+    /// ([`Self::keep_snap_ref`]), else [`construct_ref`].
+    fn picked_ref(&self, app: &SolveApp, sel: &Sel) -> Result<Value, String> {
+        match self.snap_refs.iter().find(|(picked, _)| picked == sel) {
+            Some((_, reference)) => Ok(reference.clone()),
+            None => construct_ref(app, sel),
+        }
     }
 
     /// A pick in the active input takes the whole of what it stands for (a text's letters, a
@@ -12713,7 +12740,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     // Keep the saved reference until the point is cleared or replaced.
                     let through = match d.extra.get("through") {
                         Some(saved) => saved.clone(),
-                        None => construct_ref(app, point)?,
+                        None => d.picked_ref(app, point)?,
                     };
                     json!({"base": base, "through": through, "offset": null})
                 }
@@ -12929,7 +12956,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 // An edited plane's saved pivot, until another is picked.
                 p["pivot"] = match d.extra.get("pivot") {
                     Some(saved) => saved.clone(),
-                    None => construct_ref(app, pivot)?,
+                    None => d.picked_ref(app, pivot)?,
                 };
             }
             ("construct.plane.at_angle", p)
@@ -15626,6 +15653,17 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
     }
     let st = crate::open_meshing::session_world(s);
     let start = |cmd: &str| Dialog::for_command(app, cmd);
+    // A primitive's saved place is the one edited: a selection placed the new body the form was
+    // made for (#40243), and has no say in where this one is.
+    let start_placed = |cmd: &str| {
+        start(cmd).map(|mut d| {
+            for input in &mut d.inputs {
+                input.items.clear();
+            }
+            d.extra.clear();
+            d
+        })
+    };
     let mut d = match &f.kind {
         FeatureKind::Extrude { sketch, profiles, extent, operation, thin, .. } => {
             let mut d = start("solid.extrude")?;
@@ -16372,7 +16410,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             d
         }
         FeatureKind::Box { corner, length, width, height, operation, centred, .. } => {
-            let mut d = start("solid.box")?;
+            let mut d = start_placed("solid.box")?;
             d.kind = Kind::Primitive {
                 cmd: "solid.box",
                 fields: vec![("length", stored_length(s, length)), ("width", stored_length(s, width)), ("height", stored_length(s, height))],
@@ -16385,7 +16423,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             d
         }
         FeatureKind::Wedge { corner, length, width, height, top_x_min, top_x_max, top_z_min, top_z_max, operation, .. } => {
-            let mut d = start("solid.wedge")?;
+            let mut d = start_placed("solid.wedge")?;
             d.kind = Kind::Primitive {
                 cmd: "solid.wedge",
                 fields: vec![
@@ -16420,7 +16458,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             d
         }
         FeatureKind::Sphere { center, radius, operation } => {
-            let mut d = start("solid.sphere")?;
+            let mut d = start_placed("solid.sphere")?;
             d.kind = Kind::Primitive {
                 cmd: "solid.sphere",
                 fields: vec![round_size(s, radius)],
@@ -16432,7 +16470,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             d
         }
         FeatureKind::Torus { center, major, minor, operation } => {
-            let mut d = start("solid.torus")?;
+            let mut d = start_placed("solid.torus")?;
             d.kind = Kind::Primitive {
                 cmd: "solid.torus",
                 fields: vec![("major", stored_length(s, major)), ("minor", stored_length(s, minor))],
@@ -16466,12 +16504,8 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
         } => {
             use solidcraft_engine::doc::construct::GeoRef;
 
-            let mut d = start("solid.coil")?;
             // An edit starts from the saved Coil, including when the new dialog uses preselection.
-            for input in &mut d.inputs {
-                input.items.clear();
-            }
-            d.extra.clear();
+            let mut d = start_placed("solid.coil")?;
             d.profile_selection_changed = false;
             d.kind = Kind::Primitive {
                 cmd: "solid.coil",
