@@ -3531,8 +3531,10 @@ fn write(
     // A folder that is gone (a scratch folder the system cleared, a drive taken away) is named,
     // rather than answered with the bare operating-system error of the write (#33816). A host's
     // save (a browser's) writes nothing here: its folders are the host's own, not this disk's.
+    // `create_folders` makes the missing ones when it writes.
     #[cfg(not(target_arch = "wasm32"))]
-    if !host_saving(s)
+    if !create_folders
+        && !host_saving(s)
         && let Some(folder) = missing_save_folder(path)
     {
         return Err(bad(cmd, format!("the folder {folder} no longer exists: give another `path` (file.save_as), or create the folder")));
