@@ -477,6 +477,8 @@ pub struct RefusedFaces {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub enum RefusedHead {
+    /// Both sides refused faces at different angles (degrees). Positive groups come first.
+    Parting { positive_groups: usize, positive: f64, negative: f64 },
     /// Draft faces by `degrees`.
     Draft { degrees: f64 },
     /// Draft the walls by `degrees` with Enlarge (Parting Draft).

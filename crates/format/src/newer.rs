@@ -133,6 +133,19 @@ impl NewerFile {
         !self.parts.is_empty()
     }
 
+    /// Non-default fields preserved under a top-level key, even if the list of notices
+    /// was truncated. A newer format number alone says nothing about unread inputs.
+    pub fn any_unread_field_in(&self, key: &str, test: impl Fn(&Value) -> bool) -> bool {
+        fn unread(kept: &Kept, test: &impl Fn(&Value) -> bool) -> bool {
+            match kept {
+                Kept::Field(value) => !looks_default(value) && test(value),
+                Kept::Fields(fields) => fields.values().any(|k| unread(k, test)),
+                Kept::Items(items) => items.iter().any(|(_, k)| unread(k, test)),
+            }
+        }
+        matches!(&self.kept, Some(Kept::Fields(fields)) if fields.get(key).is_some_and(|k| unread(k, &test)))
+    }
+
     /// Give `found` every string anything kept back holds, at any depth (a blob's name in a
     /// container is one). One walk answers for every name at once.
     pub fn strings(&self, found: &mut impl FnMut(&str)) {
