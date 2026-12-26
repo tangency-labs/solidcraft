@@ -1,6 +1,7 @@
 use super::*;
 use crate::history::BodyHistory;
 use cad_geom::det::DetMath;
+use solidcore_record::brep::Surface;
 use solidcore_record::{Loop2, Plane, Region2, Vec2};
 
 /// `p` moved by the column-major affine `matrix`.
@@ -879,7 +880,10 @@ fn a_large_cone_placed_with_its_apex_at_the_origin_is_cut_flat_at_every_size() {
         let above = crate::box_solid(corner, corner + Vec3::new(80.0 * s, 80.0 * s, 40.0 * s)).unwrap();
         let tip = crate::boolean(&cone, &above, crate::BoolOp::Intersect).unwrap().unwrap();
         assert!(valid(&tip), "radius {radius}: {:?}", crate::validity(&tip).smlib);
-        assert_eq!((tip.record().faces.len(), tip.record().edges.len(), tip.record().vertices.len()), (2, 3, 3), "radius {radius}");
+        let record = tip.record();
+        assert_eq!((record.shells.len(), record.faces.len(), record.edges.len(), record.vertices.len()), (1, 2, 3, 3), "radius {radius}");
+        let kinds = |is: fn(&Surface) -> bool| record.faces.iter().filter(|f| is(&f.surface)).count();
+        assert_eq!((kinds(|s| matches!(s, Surface::Cone { .. })), kinds(|s| matches!(s, Surface::Plane { .. }))), (1, 1), "radius {radius}");
         let k = 0.64_f64 - 25.0 / 169.0;
         let want = std::f64::consts::PI * (8.0 * s * s * s) * (100.0 / 2197.0) / (k * k.sqrt());
         let got = crate::measure(&tip).unwrap().volume;

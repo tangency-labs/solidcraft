@@ -2385,16 +2385,8 @@ impl Surface {
         net_bbox(&ntl)
     }
 
-    /// Applies the 4x4 matrix `rma` to every control point (`N_SrfTransform`).
-    ///
-    /// Not upstream (tangency-labs/solidcraft#41119): a side that is one point stays one. Its
-    /// control points hold that point times their own weights, so taken one by one they round
-    /// apart, by the coordinates they come from: a cone a few metres across, moved so that its
-    /// apex comes to the origin, had a ring of points a few 1e-12 apart there, over the 1e-12
-    /// the pole and continuity tests allow at the origin. The point is moved once, and each
-    /// control point of the side is its image times its weight. A side counts as one point where
-    /// its control points agree to 4 units in the last place of their coordinates, of the order of
-    /// the rounding with which each is moved by itself.
+    /// Applies the 4x4 matrix `rma` to every control point (`N_SrfTransform`), a side that is one
+    /// point once ([`Self::map_points`]).
     ///
     /// Errors with `InvalidInput` (changing nothing) when `rma`'s storage is smaller
     /// than 4x4.
@@ -2405,50 +2397,41 @@ impl Surface {
                 rma.get(i, j).map_err(|_| oob(OP))?;
             }
         }
+        self.map_points(|p| p.transform(rma))
+    }
+
+    /// Takes every control point by `moved`, an affine map that keeps the weight.
+    ///
+    /// Not upstream (tangency-labs/solidcraft#41119): a side that is one point stays one. Its
+    /// control points hold that point times their own weights, so taken one by one they round
+    /// apart, by the coordinates they come from: a cone a few metres across, moved so that its
+    /// apex comes to the origin, had a ring of points a few 1e-12 apart there, over the 1e-12
+    /// the pole and continuity tests allow at the origin. The point is moved once, and each
+    /// control point of the side is its image times its weight. A side counts as one point where
+    /// its control points agree to 4 units in the last place of their coordinates, of the order of
+    /// the rounding with which each is moved by itself.
+    ///
+    /// Errors of `moved`.
+    pub fn map_points(&mut self, moved: impl Fn(CPoint) -> Result<CPoint>) -> Result<()> {
+        let mut images = [None; 4];
         // (only a rational side: equal points of any other are moved to equal points)
-        let poles = if self.is_rational() {
-            self.clamped_collapsed_sides(0.0)
-        } else {
-            [None; 4]
-        };
+        if self.is_rational() {
+            for (image, pole) in images.iter_mut().zip(self.clamped_collapsed_sides(0.0)) {
+                if let Some(p) = pole {
+                    *image = Some(moved(CPoint::weighted(p, 1.0))?);
+                }
+            }
+        }
         let (n, m, _, _) = self.array_sizes();
         for i in 0..=n {
             for j in 0..=m {
+                let on = [i == 0, j == 0, i == n, j == m];
+                let side = images.iter().zip(on).find_map(|(p, on)| p.filter(|_| on));
                 let pw = self.cpt_mut(i, j)?;
-                *pw = pw.transform(rma)?;
-            }
-        }
-        let mut images = [None; 4];
-        for (image, pole) in images.iter_mut().zip(poles) {
-            if let Some(p) = pole {
-                let moved = CPoint::new(p.x, p.y, p.z, NOW).transform(rma)?;
-                *image = Some(Vec3::new(moved.x, moved.y, moved.z));
-            }
-        }
-        self.set_collapsed_sides(images)
-    }
-
-    /// Puts every control point of each side with a point on that point, its weight kept: the
-    /// sides in the order of [`Self::clamped_collapsed_sides`], whose points these are after a
-    /// map ([`Self::transform`], and a record's own move in `solidcore-ops`).
-    ///
-    /// Errors when the net does not hold its indices.
-    pub fn set_collapsed_sides(&mut self, sides: [Option<Vec3>; 4]) -> Result<()> {
-        let (n, m, _, _) = self.array_sizes();
-        let nets = [
-            (0..=0, 0..=m),
-            (0..=n, 0..=0),
-            (n..=n, 0..=m),
-            (0..=n, m..=m),
-        ];
-        for ((rows, columns), side) in nets.into_iter().zip(sides) {
-            let Some(p) = side else { continue };
-            for i in rows {
-                for j in columns.clone() {
-                    let pw = self.cpt_mut(i, j)?;
-                    let w = if pw.w == NOW { 1.0 } else { pw.w };
-                    *pw = CPoint::new(p.x * w, p.y * w, p.z * w, pw.w);
-                }
+                *pw = match side {
+                    Some(p) => CPoint::new(p.x * pw.w, p.y * pw.w, p.z * pw.w, pw.w),
+                    None => moved(*pw)?,
+                };
             }
         }
         Ok(())

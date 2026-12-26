@@ -192,55 +192,35 @@ pub fn rigid_plane_through(
 }
 
 /// The control points `[x w, y w, z w, w]` of a rational surface with knots `u_knots` and
-/// `v_knots`, each taken by `moved`, an affine map that keeps the weight. A side that is one point
-/// (a cone's apex, a sphere's pole) stays one: its control points hold that point times their own
-/// weights and would round apart, so the point is moved once and each is its image times its
-/// weight, as the kernel moves such a side ([`Surface::transform`]). Every other control point is
-/// what `moved` gives. A net the kernel does not take has no such side.
+/// `v_knots`, each taken by `moved`, an affine map that keeps the weight; a side that is one point
+/// (a cone's apex, a sphere's pole) is taken once and stays one ([`Surface::map_points`]).
+///
+/// # Errors
+/// [`Error::Argument`] for a net that is no surface over its knots.
 pub fn moved_net(
     u_knots: &[f64],
     v_knots: &[f64],
     net: &[Vec<[f64; 4]>],
     moved: impl Fn([f64; 4]) -> [f64; 4],
-) -> Vec<Vec<[f64; 4]>> {
-    let out: Vec<Vec<[f64; 4]>> = net
+) -> Result<Vec<Vec<[f64; 4]>>> {
+    let degree = |knots: &[f64], count: usize| {
+        let order = knots.len().checked_sub(count);
+        order.and_then(|o| o.checked_sub(1)).ok_or(Error::Argument)
+    };
+    let p = degree(u_knots, net.len())?;
+    let q = degree(v_knots, net.first().map_or(0, Vec::len))?;
+    let point = |[x, y, z, w]: [f64; 4]| CPoint::new(x, y, z, w);
+    let rows = net
         .iter()
-        .map(|row| row.iter().map(|&h| moved(h)).collect())
+        .map(|row| row.iter().copied().map(point).collect())
         .collect();
-    let surface = |net: &[Vec<[f64; 4]>]| {
-        let degree = |knots: &[f64], count: usize| knots.len().checked_sub(count + 1);
-        let points = |row: &Vec<[f64; 4]>| {
-            row.iter()
-                .map(|&[x, y, z, w]| CPoint::new(x, y, z, w))
-                .collect()
-        };
-        let p = degree(u_knots, net.len())?;
-        let q = degree(v_knots, net.first()?.len())?;
-        let net = net.iter().map(points).collect();
-        Surface::new(net, p, q, u_knots.to_vec(), v_knots.to_vec()).ok()
-    };
-    let Some(sides) = surface(net).map(|s| s.clamped_collapsed_sides(0.0)) else {
-        return out;
-    };
-    if sides.iter().all(Option::is_none) {
-        return out;
-    }
-    let images = sides.map(|side| {
-        side.map(|p| {
-            let [x, y, z, _] = moved([p.x, p.y, p.z, 1.0]);
-            Vec3::new(x, y, z)
-        })
-    });
-    let Some(mut image) = surface(&out) else {
-        return out;
-    };
-    if image.set_collapsed_sides(images).is_err() {
-        return out;
-    }
-    image
-        .rows()
-        .map(|row| row.iter().map(|p| [p.x, p.y, p.z, p.w]).collect())
-        .collect()
+    let mut surface = Surface::new(rows, p, q, u_knots.to_vec(), v_knots.to_vec())
+        .map_err(|_| Error::Argument)?;
+    surface
+        .map_points(|c| Ok(point(moved([c.x, c.y, c.z, c.w]))))
+        .map_err(|_| Error::Argument)?;
+    let numbers = |row: &[CPoint]| row.iter().map(|c| [c.x, c.y, c.z, c.w]).collect();
+    Ok(surface.rows().map(numbers).collect())
 }
 
 /// The plane through `origin` with the unit, square axes `x` and `y` brought onto the line
@@ -862,7 +842,7 @@ mod tests {
                     w,
                 ]
             };
-            let got = moved_net(&u, &v, &net, moved);
+            let got = moved_net(&u, &v, &net, moved).unwrap();
             let apex = moved([0.0, 0.0, height, 1.0]);
             for (row, source) in got.iter().zip(&net) {
                 assert_eq!(row[0], moved(source[0]), "radius {radius}");
@@ -870,10 +850,12 @@ mod tests {
                 assert_eq!(row[1], [apex[0] * w, apex[1] * w, apex[2] * w, w]);
                 apart += usize::from(row[1] != moved(source[1]));
             }
-            let plain = moved_net(&[], &v, &net, moved);
-            assert_eq!(plain[1][1], moved(net[1][1]), "radius {radius}");
         }
         assert!(apart > 0, "the map rounds the apex apart at some size");
+        let net = vec![vec![[0.0, 0.0, 0.0, 1.0]; 2]; 5];
+        for u in [&[][..], &[0.0; 5]] {
+            assert_eq!(moved_net(u, &v, &net, |h| h), Err(Error::Argument));
+        }
     }
 
     #[test]
