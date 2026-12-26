@@ -3647,7 +3647,7 @@ fn a_moved_copy_still_says_what_it_was_made_from() {
 
     let mut sk = stored.clone();
     sk.move_link_points(&link, by);
-    assert_eq!((made(&sk), sk.links_turned_since(&stored)), (Some("p1 p2 p3".into()), std::collections::BTreeSet::new()));
+    assert_eq!((made(&sk), sk.links_turned_since(&stored)), (Some("p1 p2 p3".to_string()), std::collections::BTreeSet::new()));
     assert_eq!(ends_of(&sk, &spline), ends_of(&stored, &spline).map(by));
 
     // The source has other points by now, as many.
@@ -3656,7 +3656,7 @@ fn a_moved_copy_still_says_what_it_was_made_from() {
     solved.update_link_detail(&link, &[fit(&moved)]).unwrap();
     let mut sk = stored.clone();
     sk.take_positions(&solved);
-    assert_eq!(made(&sk), Some("p1 p4 p3".into()));
+    assert_eq!(made(&sk), Some("p1 p4 p3".to_string()));
     assert_eq!(ends_of(&sk, &spline), ends_of(&solved, &spline));
 
     let mut solved = stored.clone();
@@ -3667,7 +3667,7 @@ fn a_moved_copy_still_says_what_it_was_made_from() {
     let mut sk = stored.clone();
     assert!(sk.turn_link_curves(&link) && solved.links_turned_since(&sk).is_empty());
     sk.take_positions(&solved);
-    assert_eq!(made(&sk), Some("p3 p2 p1".into()));
+    assert_eq!(made(&sk), Some("p3 p2 p1".to_string()));
     assert_eq!(places(&sk), places(&solved));
     solved.set_link_frozen(&link, true).unwrap();
     assert!(solved.links_turned_since(&stored).is_empty());
