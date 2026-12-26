@@ -237,8 +237,9 @@ fn complete_unmeshed_box(b: &solidcraft_doc::ModelBody, mesh_box: Aabb3, initial
     ComputedBox { bbox: mesh_box.union(&bounds), incomplete: true, exact }
 }
 
-/// Resolves each body's bounding box and `incomplete` flag from `cache`, computing only missing
-/// entries via `compute_box` and keeping only exact boxes (`ComputedBox::exact`).
+/// Resolves each body's bounding box, `incomplete` flag and whether the box holds the whole body
+/// (`ComputedBox::exact`) from `cache`, computing only missing entries via `compute_box` and
+/// keeping only exact boxes.
 fn resolve_boxes(
     n: usize,
     idx: &[usize],
@@ -246,16 +247,16 @@ fn resolve_boxes(
     cache: &std::sync::Mutex<PairCache>,
     box_key: impl Fn(usize) -> Option<u64>,
     compute_box: impl Fn(&usize) -> ComputedBox + Sync,
-) -> (Vec<Aabb3>, Vec<bool>) {
-    let mut incomplete = vec![false; n];
+) -> (Vec<Aabb3>, Vec<bool>, Vec<bool>) {
+    let (mut incomplete, mut exact) = (vec![false; n], vec![false; n]);
     let mut boxes = vec![Aabb3::EMPTY; n];
-    let mut kept_boxes: Vec<(usize, (Aabb3, bool))> = Vec::new();
+    let mut kept_boxes: Vec<(usize, ComputedBox)> = Vec::new();
     let mut make: Vec<usize> = Vec::new();
     {
         let guard = cache.lock().ok();
         for &i in idx {
             match guard.as_ref().and_then(|c| c.1.boxes.get(&box_key(i)?)) {
-                Some(&kept) => kept_boxes.push((i, kept)),
+                Some(&(bbox, incomplete)) => kept_boxes.push((i, ComputedBox { bbox, incomplete, exact: true })),
                 None => make.push(i),
             }
         }
@@ -282,19 +283,13 @@ fn resolve_boxes(
             guard.1.boxes.insert(key, (made.bbox, made.incomplete));
         }
     }
-    let made = make.iter().zip(computed).map(|(&i, r)| match r {
-        Some(b) => (i, (b.bbox, b.incomplete)),
-        None => (i, (Aabb3::EMPTY, false)),
-    });
-    for (i, (bx, is_incomplete)) in kept_boxes.into_iter().chain(made) {
-        if let Some(slot) = boxes.get_mut(i) {
-            *slot = bx;
-        }
-        if let Some(slot) = incomplete.get_mut(i) {
-            *slot = is_incomplete;
+    let made = make.iter().zip(computed).filter_map(|(&i, r)| Some((i, r?)));
+    for (i, computed) in kept_boxes.into_iter().chain(made) {
+        if let (Some(b), Some(part), Some(whole)) = (boxes.get_mut(i), incomplete.get_mut(i), exact.get_mut(i)) {
+            (*b, *part, *whole) = (computed.bbox, computed.incomplete, computed.exact);
         }
     }
-    (boxes, incomplete)
+    (boxes, incomplete, exact)
 }
 
 /// Measures the exact distance between two distance shapes for the nearest-neighbour search,
@@ -345,8 +340,18 @@ fn resolve_nearest(
 struct PairResult {
     /// Shared volume, area, box and centre.
     overlap: Option<(f64, f64, Aabb3, cad_values::Vec3)>,
+    /// The shared volume's inertia tensor about that centre at unit density, where the kernel
+    /// gave one.
+    inertia: Option<[[f64; 3]; 3]>,
     distance: Option<BodyDistance>,
     unchecked: Option<String>,
+}
+
+impl PairResult {
+    fn shares(&mut self, m: &solidcraft_kernel::MassMeasure) {
+        self.overlap = Some((m.volume, m.area, m.bbox, m.centroid));
+        self.inertia = m.inertia;
+    }
 }
 
 /// What [`clearance`] found, for a review of it.
@@ -604,7 +609,10 @@ pub(super) fn clearance(s: &Session, p: &Value, cmd: &str, pairs_asked: Option<&
     // A box is the body's alone, where it stands: one worked out by an earlier call is taken as
     // it was ([`Kept`]), the others are worked out here and kept when exact.
     let box_key = |i: usize| solid.get(i).and_then(|b| b.geometry_key());
-    let (boxes, incomplete) = resolve_boxes(n, &idx, avail_start, &s.clearance_cache, box_key, compute_box);
+    let (boxes, incomplete, exact_box) = resolve_boxes(n, &idx, avail_start, &s.clearance_cache, box_key, compute_box);
+    // Tests stand in for a kernel that gives no exact box.
+    #[cfg(test)]
+    let (boxes, exact_box) = unmeshed_tests::outlined(boxes, exact_box, &solid);
 
     // Pairs whose boxes, grown by half the clearance each, meet.
     let half = cad_values::Vec3::new(1.0, 1.0, 1.0) * (gap / 2.0);
@@ -851,7 +859,11 @@ pub(super) fn clearance(s: &Session, p: &Value, cmd: &str, pairs_asked: Option<&
             return match (grown.get(i), grown.get(j)) {
                 (Some(x), Some(y)) if has_mesh(i) && has_mesh(j) && !x.is_empty() && !y.is_empty() => {
                     if box_gap(x, y) > 0.0 {
-                        PairAnswer::Clear
+                        // A box that is not exact can be smaller than its body.
+                        let short = [i, j].into_iter().find(|&k| !flag(&exact_box, k)).and_then(|k| solid.get(k));
+                        short.map_or(PairAnswer::Clear, |b| {
+                            PairAnswer::Unmeasured(format!("the exact box of `{}` could not be worked out, so it may reach farther", b.name))
+                        })
                     } else {
                         unmeasured("the check has more pairs than one call measures")
                     }
@@ -870,6 +882,9 @@ pub(super) fn clearance(s: &Session, p: &Value, cmd: &str, pairs_asked: Option<&
         }
     };
     let answers: Vec<PairAnswer> = pairs_asked.unwrap_or_default().iter().map(answer).collect();
+    // How each shared volume lies round its centre, for a review: the reply does not say it.
+    let inertias: Vec<Option<[[f64; 3]; 3]>> =
+        if pairs_asked.is_some() { results.iter().map(|r| r.as_ref()?.as_ref().ok()?.inertia).collect() } else { Vec::new() };
     let results = results.into_iter().map(|r| r.unwrap_or_else(|| Ok(PairResult::default())));
 
     // The mesh bodies the call was about (every one without `bodies`, else those named in
@@ -993,7 +1008,11 @@ pub(super) fn clearance(s: &Session, p: &Value, cmd: &str, pairs_asked: Option<&
     let thread_hand_mismatches =
         engaged.hand_mismatches(overlaps.iter().map(|o| (o.a.as_str(), o.b.as_str())).chain(near.iter().map(|n| (n.a.as_str(), n.b.as_str()))));
     let found: Vec<(String, String, Found)> = if pairs_asked.is_some() {
-        let overlaps = overlaps.iter().map(|o| (o.a.clone(), o.b.clone(), Found::Overlap { volume: o.volume_mm3, center: o.center }));
+        let inertia = |o: &Overlap| {
+            let (i, j) = (*solid_by_name.get(o.a.as_str())?, *solid_by_name.get(o.b.as_str())?);
+            inertias.get(*place.get(&(i.min(j), i.max(j)))?).copied().flatten()
+        };
+        let overlaps = overlaps.iter().map(|o| (o.a.clone(), o.b.clone(), Found::overlap(o.volume_mm3, o.center, inertia(o))));
         overlaps.chain(near.iter().map(|n| (n.a.clone(), n.b.clone(), Found::Gap(n.distance_mm)))).collect()
     } else {
         Vec::new()
@@ -1416,7 +1435,7 @@ fn intersect_pair_with(
             fallback_distance(out);
             return;
         }
-        out.overlap = Some((m.volume, m.area, m.bbox, m.centroid));
+        out.shares(&m);
     };
     let verify_empty = |out: &mut PairResult| {
         if is_cancelled() {
@@ -1479,7 +1498,7 @@ fn intersect_pair_with(
     let unsettled = match super::interference::run_both_orders(checked, |m| m.volume > 0.0, is_cancelled) {
         BothOrders::Empty => return verify_empty(out),
         BothOrders::Overlap(m) => {
-            out.overlap = Some((m.volume, m.area, m.bbox, m.centroid));
+            out.shares(&m);
             return;
         }
         BothOrders::Unmeasured(why) => {
@@ -1527,7 +1546,7 @@ fn intersect_pair_with(
         is_cancelled,
     ) {
         super::interference::UncheckedFallback::Measured(m) => {
-            out.overlap = Some((m.volume, m.area, m.bbox, m.centroid));
+            out.shares(&m);
         }
         super::interference::UncheckedFallback::Cancelled => {
             out.unchecked = Some(unsettled.reason());

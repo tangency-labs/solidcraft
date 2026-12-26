@@ -621,6 +621,12 @@ impl PlacedMeasure {
         Some(Self { source: source.body.clone(), measured: source.measured.clone(), placed: placed.clone(), transform: *transform })
     }
 
+    /// The definition's body `body` places, or `None` when `body` is not the body this placement was
+    /// made for.
+    pub(super) fn definition(&self, body: &Body) -> Option<&Body> {
+        self.placed.same(body).then_some(&self.source)
+    }
+
     /// The measure of `body` (the placement) from its definition's, or `None` when `body` is not
     /// the body this placement was made for.
     pub(super) fn measure(&self, body: &Body) -> Option<kernel::Result<kernel::BodyMeasure>> {

@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
 use solidcraft_doc::clash_review::{
-    Answer, ClashCheck, ClashDecision, Decision, MAX_CLASHES, SavedFinding, SeenBody, Stands, State, Unanswered, Undone, review,
+    Answer, ClashCheck, ClashDecision, Decision, MAX_CLASHES, MAX_VOLUME, SavedFinding, SeenBody, Stands, State, Unanswered, Undone, review,
 };
 use solidcraft_doc::motion::{ContactSide, IntendedContact};
 use solidcraft_doc::{Document, ModelState};
@@ -178,7 +178,7 @@ impl<'a> Bodies<'a> {
             feature: b.feature,
             path: self.path(i).to_vec(),
             gone: false,
-            stands: b.measure().ok().and_then(|m| Stands::new(m.volume, m.centroid.into(), &b.support_frame())),
+            stands: b.measure().ok().and_then(|m| Stands::new(m.volume, b.radii(), m.centroid.into(), &b.support_frame())),
         })
     }
 
@@ -347,7 +347,7 @@ fn with_saved_settings(s: &Session, p: &Value) -> Value {
         let skip = saved.skip_within.as_deref().filter(|w| ["occurrence", "component"].contains(w));
         for (key, value) in [
             ("clearance", limit(saved.clearance, MAX_CLEARANCE)),
-            ("min_volume", limit(saved.min_volume, f64::MAX)),
+            ("min_volume", limit(saved.min_volume, MAX_VOLUME)),
             ("tolerance", limit(saved.tolerance, 1.0)),
             ("skip_within", skip.map(|w| json!(w))),
             ("envelopes", Some(json!(saved.envelopes))),
@@ -365,7 +365,8 @@ fn with_saved_settings(s: &Session, p: &Value) -> Value {
 fn settings(s: &Session, p: &Value) -> ClashCheck {
     ClashCheck {
         clearance: num(p, "clearance").unwrap_or(0.0),
-        min_volume: num(p, "min_volume").unwrap_or(super::clearance::MIN_VOLUME),
+        // The most a design file holds: no overlap is larger.
+        min_volume: num(p, "min_volume").unwrap_or(super::clearance::MIN_VOLUME).min(MAX_VOLUME),
         tolerance: num(p, "tolerance").unwrap_or(super::clearance::TOLERANCE),
         skip_within: str_(p, "skip_within").map(str::to_string),
         envelopes: bool_(p, "envelopes").unwrap_or(false),
@@ -395,7 +396,7 @@ fn compare(s: &Session, p: &Value, cmd: &str) -> Result<Compared> {
     let check = settings(s, p);
     let decided = Declared::new(s);
 
-    // Each body's volume and place once, in parallel: placed copies share their part's.
+    // Each body's volume, shape and place once, in parallel: placed copies share their part's.
     let used: Vec<usize> = {
         let mut seen = HashSet::new();
         found.iter().flat_map(|(a, b, _)| [a, b]).filter_map(|n| bodies.by_name.get(n.as_str()).copied()).filter(|i| seen.insert(*i)).collect()

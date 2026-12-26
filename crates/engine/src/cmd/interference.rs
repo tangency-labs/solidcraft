@@ -1506,20 +1506,20 @@ impl<'a> Declared<'a> {
     }
 
     /// What was decided about the pair of bodies that `sa` and `sb` mean (as [`Self::sides_of`]).
-    /// Of a contact and a pair to deal with, the one for the bodies themselves counts over the one
-    /// for an occurrence of them, and at the same the one to deal with; of several contacts the
+    /// The one for the bodies themselves counts over the one for an occurrence of them; of a contact
+    /// and a pair to deal with that are as narrow, the one to deal with, and of two contacts the
     /// first saved.
     pub(super) fn decided(&self, sa: &[Side], sb: &[Side]) -> Option<Decided<'a>> {
         let pairs = || sa.iter().flat_map(|x| sb.iter().map(move |y| (x.clone(), y.clone())));
         let broad = |k: &(Side, Side)| [&k.0, &k.1].into_iter().filter(|x| matches!(x, Side::Occurrence(_))).count();
         let undone = pairs().filter_map(|k| self.undone.get(&k).map(|d| (broad(&k), *d))).min_by_key(|(n, _)| *n);
-        let narrowest = pairs().filter(|k| self.saved.contains_key(k)).map(|k| broad(&k)).min();
+        let contact = pairs().filter_map(|k| self.saved.get(&k).map(|&(i, c)| (broad(&k), i, c))).min_by_key(|&(n, i, _)| (n, i));
         if let Some((n, d)) = undone
-            && narrowest.is_none_or(|m| n <= m)
+            && contact.is_none_or(|(m, ..)| n <= m)
         {
             return Some(Decided { state: d.state.into(), reason: d.reason.as_deref(), sides: (&d.a, &d.b), contact: None });
         }
-        let contact = pairs().filter_map(|k| self.saved.get(&k)).min_by_key(|(i, _)| *i).map(|&(_, c)| c)?;
+        let (.., contact) = contact?;
         Some(Decided { state: Decision::Accepted, reason: Some(contact.reason.as_str()), sides: (&contact.a, &contact.b), contact: Some(contact) })
     }
 }

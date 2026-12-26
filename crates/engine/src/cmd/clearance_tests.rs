@@ -2751,6 +2751,107 @@ fn a_review_is_saved_in_the_design_and_an_older_designs_contacts_are_accepted() 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Bodies of more than a cubic metre (a design file takes numbers with a fraction only up to 1e9)
+/// that share more than one, checked with a least volume above it too: the design opens again, with
+/// the review as it was.
+#[test]
+fn a_review_of_bodies_of_cubic_metres_opens_again() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-clash-large-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("large.sc");
+    let mut s = Session::default();
+    cube(&mut s, "Tank", 2000.0, [0.0, 0.0, 0.0]);
+    cube(&mut s, "Base", 2000.0, [0.0, 0.0, -1499.5]);
+    set(&mut s, "Tank", "Base", "to_fix", "too deep");
+    let p = json!({"clearance": 0.5, "min_volume": 1.5e9});
+    run(&mut s, "assembly.clash_review.save_check", p.clone());
+    run(&mut s, "file.save", json!({"path": path}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert_eq!(opened.doc.assembly, s.doc.assembly);
+    let r = reviewed(&mut opened);
+    assert_eq!(state(&r, "Tank", "Base"), "to_fix", "{r}");
+    assert!((f(&r["overlaps"][0]["volume_mm3"]) / 2.002e9 - 1.0).abs() < 1e-9, "{r}");
+    slide(&mut opened, "Tank", [5.0, 0.0, 0.0]);
+    let (is, r) = state_of(&reviewed(&mut opened), "Tank", "Base");
+    assert_eq!((is.as_str(), &r["change"]), ("changed", &json!("moved")), "{r}");
+    assert!((f(&r["moved_mm"]) - 5.0).abs() < 1e-6 && (f(&r["was"]["volume_mm3"]) / 2.002e9 - 1.0).abs() < 1e-9, "{r}");
+
+    // Any least volume the check takes can be saved.
+    run(&mut s, "assembly.clash_review.save_check", json!({"min_volume": 1e300}));
+    run(&mut s, "file.save", json!({"path": path}));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert_eq!(opened.doc.assembly, s.doc.assembly);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The plate of 60 x 40 x 10 made one of 80 x 30 x 10: as large, with its centre 11 mm away, and
+/// the clash in its corner as it was.
+#[test]
+fn a_plate_of_another_shape_and_the_same_volume_did_not_move() {
+    let mut s = clash_on_a_plate();
+    slide(&mut s, "Clash", [-40.0, -20.0, 0.0]);
+    set(&mut s, "Clash", "Plate", "accepted", "press fit");
+    run(&mut s, "timeline.edit", json!({"feature": "PlateBox", "set": {"length": 80, "width": 30}}));
+    let r = reviewed(&mut s);
+    assert!((f(&r["intended"][0]["volume_mm3"]) - 500.0).abs() < 1e-6, "{r}");
+    assert_eq!(state(&r, "Clash", "Plate"), "accepted", "{r}");
+    slide(&mut s, "Clash", [5.0, 0.0, 0.0]);
+    let (is, r) = state_of(&reviewed(&mut s), "Clash", "Plate");
+    assert_eq!((is.as_str(), &r["change"]), ("changed", &json!("moved")), "{r}");
+    assert!((f(&r["moved_mm"]) - 5.0).abs() < 1e-6, "{r}");
+}
+
+/// A bar that clashes with a square frame at both ends, turned a quarter about the centre they
+/// share: it clashes with the two other sides now, with the same volume round the same centre.
+#[test]
+fn a_bar_turned_to_the_other_sides_of_its_frame_is_changed() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 10, "corner": [-30, -30, 0], "body_name": "Frame"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 30, "corner": [-20, -20, -10], "operation": "cut", "targets": ["Frame"]}));
+    run(&mut s, "solid.box", json!({"length": 50, "width": 6, "height": 10, "corner": [-25, -3, 0], "operation": "new", "body_name": "Bar"}));
+    set(&mut s, "Bar", "Frame", "accepted", "welded");
+    let before = reviewed(&mut s);
+    assert_eq!(state(&before, "Bar", "Frame"), "accepted", "{before}");
+    let turn = |s: &mut Session, bodies: Value, angle: &str| {
+        run(s, "solid.move", json!({"bodies": bodies, "axis": [0, 0, 1], "angle": angle, "origin": [0, 0, 0]}));
+    };
+    turn(&mut s, json!(["Bar"]), "90 deg");
+    let r = reviewed(&mut s);
+    let row = &r["intended"][0];
+    assert!((f(&row["volume_mm3"]) - 600.0).abs() < 1e-6 && (0..2).all(|k| f(&row["center"][k]).abs() < 1e-9), "{r}");
+    let (is, row) = state_of(&r, "Bar", "Frame");
+    assert_eq!((is.as_str(), &row["change"]), ("changed", &json!("moved")), "{r}");
+    // From 22.5 mm along x to 22.5 mm along y is 31.8 mm; the ends have a size.
+    assert!((25.0..32.0).contains(&f(&row["moved_mm"])), "{row}");
+    // Half a turn puts each end where the other was, and both turned together are as before.
+    turn(&mut s, json!(["Bar"]), "90 deg");
+    assert_eq!(state(&reviewed(&mut s), "Bar", "Frame"), "accepted");
+    turn(&mut s, json!(["Bar", "Frame"]), "30 deg");
+    let r = reviewed(&mut s);
+    assert_eq!(state(&r, "Bar", "Frame"), "accepted", "{r}");
+}
+
+/// A contact for the two bodies counts over one for the whole part, whichever was saved first; of
+/// two as narrow the first saved.
+#[test]
+fn the_contact_of_the_bodies_counts_over_the_one_of_their_part() {
+    let mut s = Session::default();
+    let k = run(&mut s, "component.create", json!({"name": "K"}))["occurrence"].as_u64().unwrap();
+    cube(&mut s, "KB", 10.0, [0.0, 0.0, 5.0]);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "Plate"}));
+    set(&mut s, "K:1", "Plate", "accepted", "all of it");
+    let row = |s: &mut Session| reviewed(s)["intended"][0].clone();
+    let r = row(&mut s);
+    assert_eq!((&r["review"]["reason"], &r["saved"]["a"]), (&json!("all of it"), &json!({"occurrence": k})), "{r}");
+    set(&mut s, "KB", "Plate", "accepted", "press fit");
+    let r = row(&mut s);
+    assert_eq!((&r["review"]["reason"], &r["saved"]["a"]), (&json!("press fit"), &json!({"body": "KB"})), "{r}");
+    run(&mut s, "assembly.intended_contact.remove", json!({"a": "KB", "b": "Plate"}));
+    assert_eq!(row(&mut s)["review"]["reason"], "all of it");
+}
+
 /// Without `review` the reply is the one of before, field for field, whatever the design saves; the
 /// old commands and the new ones work on the same decisions.
 #[test]

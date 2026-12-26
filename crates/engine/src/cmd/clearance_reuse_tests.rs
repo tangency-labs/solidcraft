@@ -132,24 +132,24 @@ fn fallback_box_after_failed_exact_bounds_is_worked_out_again() {
     stop.stop();
     assert!(stop.within(|| solid[0].body.exact_bounds()).is_err(), "exact_bounds must fail under a stopped token");
     BOXES_MADE.with(|c| c.set(0));
-    let (boxes_1, incomplete_1) = stop.within(|| {
+    let (boxes_1, incomplete_1, exact_1) = stop.within(|| {
         super::super::resolve_boxes(1, &[0], None, &s.clearance_cache, key, |&i| {
             super::super::complete_unmeshed_box(&solid[i], solidcraft_geom::Aabb3::EMPTY, None)
         })
     });
     assert_eq!(BOXES_MADE.with(Cell::get), 1);
-    assert_eq!(incomplete_1, vec![true]);
+    assert_eq!((incomplete_1, exact_1), (vec![true], vec![false]));
     assert!(!boxes_1[0].is_empty());
     assert!(s.clearance_cache.lock().unwrap().1.boxes.is_empty(), "outline fallback box must not be kept");
 
     // Call 2 without stop: the box is worked out again, `exact_bounds()` succeeds, covers the
     // full radius-5 sphere, and is kept in `PairCache`.
     BOXES_MADE.with(|c| c.set(0));
-    let (boxes_2, incomplete_2) = super::super::resolve_boxes(1, &[0], None, &s.clearance_cache, key, |&i| {
+    let (boxes_2, incomplete_2, exact_2) = super::super::resolve_boxes(1, &[0], None, &s.clearance_cache, key, |&i| {
         super::super::complete_unmeshed_box(&solid[i], solidcraft_geom::Aabb3::EMPTY, None)
     });
     assert_eq!(BOXES_MADE.with(Cell::get), 1, "next call must recompute after a failed exact_bounds");
-    assert_eq!(incomplete_2, vec![true]);
+    assert_eq!((incomplete_2, exact_2), (vec![true], vec![true]));
     assert!(
         boxes_2[0].min.x <= -5.0
             && boxes_2[0].max.x >= 5.0
@@ -164,12 +164,12 @@ fn fallback_box_after_failed_exact_bounds_is_worked_out_again() {
 
     // Call 3: now that the exact box is kept, no box is worked out again.
     BOXES_MADE.with(|c| c.set(0));
-    let (boxes_3, incomplete_3) = super::super::resolve_boxes(1, &[0], None, &s.clearance_cache, key, |&i| {
+    let (boxes_3, incomplete_3, exact_3) = super::super::resolve_boxes(1, &[0], None, &s.clearance_cache, key, |&i| {
         super::super::complete_unmeshed_box(&solid[i], solidcraft_geom::Aabb3::EMPTY, None)
     });
     assert_eq!(BOXES_MADE.with(Cell::get), 0, "exact box must be reused once kept");
     assert_eq!(boxes_3, boxes_2);
-    assert_eq!(incomplete_3, vec![true]);
+    assert_eq!((incomplete_3, exact_3), (vec![true], vec![true]));
 }
 
 /// When a shape is missing (`shapes[i]` is `None`), `measure_nearest_pair` returns `Ok(None)` and
