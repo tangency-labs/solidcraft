@@ -27,6 +27,10 @@ Every page or canvas with a camera (viewport, Render preview, a flat pattern or 
 Command icons are original SVG masters compiled by the look crate (`crates/look/src/icons.rs`). Read `assets/AGENTS.md`, `crates/look/icons/AGENTS.md` and `crates/look/icons/STYLE_GUIDE.md` first, add the ATTRIBUTION.md row, and run `cargo xtask icons` and `cargo xtask assets`. See `.agents/skills/solidcraft-ground-rules/SKILL.md`.
 
 ## Text
+See [English UI text by role](../../../docs/localization.md#english-ui-text-by-role).
+Check hover help on fields, values, checkboxes, icons and buttons, including disabled states.
+Keep essential instructions usable without hover.
+
 Every label, tooltip and message goes through the catalogs: `.agents/skills/solidcraft-ui-text/SKILL.md`. A new behaviour that is on by default: `.agents/skills/solidcraft-preferences/SKILL.md`.
 
 ## Drawing workspace
