@@ -122,7 +122,7 @@ use crate::geom::tol::{is_zero, ZONE_TOL_3D};
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::intersect::surface_drop_lib::knot_lines::{KnotLine, KnotLines};
-use crate::kernel::Kernel;
+use crate::kernel::{Kernel, NearCrossings};
 use crate::math::{max2, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::p2::BoundingBoxRequest;
 use crate::nurbs::b_spline_curve::BSplineCurve;
@@ -150,6 +150,15 @@ use super::p1::{
 };
 use super::p2::{LawPointOptions, TsectCurves};
 use super::tangent_curves::remove_curve;
+use super::tangent_tracer::CONTACT_GAP;
+
+/// The widest gap between the surfaces at a point with parallel normals, as a share of the
+/// approximation tolerance, that a trace steps onto as if the branches crossed there
+/// ([`NearCrossings::ByGap`]). It is measured, not derived: a rounded post that a step refused at 0.11
+/// left unfit for a shell (#40479) lies below it, and the web whose branches were mixed at about 0.9
+/// (#37154) above. Up to the limit the step is taken, as before #37154; above it an
+/// operation that is refused is done again with the step taken.
+const NEAR_CROSSING_GAP: f64 = 0.5;
 
 const OP_FBSP: &str =
     "intersect::surface_intersector::p3::SurfaceIntersector::find_boundary_start_points";
@@ -2678,6 +2687,35 @@ impl SurfaceIntersector<'_> {
             }
             *self.point_mut(next)? = next_tsp;
             return Ok(res);
+        }
+
+        // (not upstream, #37154) two branches cross only where the surfaces meet. Where the point
+        // has parallel normals but the surfaces are apart, by more than the gap up to which the
+        // curves are split at a branch point (`TangentTracer::solve`), the branches pass each
+        // other, and a step onto the point leads straight through onto the other one. Where the gap
+        // is more than half the tolerance the step is refused, even where the span to it keeps
+        // within the tolerance, and the trace goes round on its own branch in shorter ones. In a
+        // narrower gap it is taken: the sliver between the branches is thinner than the operations
+        // after this one can tell apart. (An operation refused after either may ask for the other,
+        // #39943: `NearCrossings`.)
+        if next_tsp.point_type == IntersectionPointType::Singularity {
+            let gap = next_tsp
+                .srf_pos(s0)
+                .distance(next_tsp.srf_pos(SrfIndex::Second));
+            if gap > CONTACT_GAP * self.this_approx_tol_3d {
+                let readings = k.contact_readings();
+                let through = match readings.near_crossings() {
+                    NearCrossings::ByGap => gap <= NEAR_CROSSING_GAP * self.this_approx_tol_3d,
+                    NearCrossings::Apart => false,
+                    NearCrossings::Through => true,
+                };
+                readings.note_near_crossing(through);
+                if !through {
+                    next_tsp.point_type = IntersectionPointType::Crossing;
+                    *self.point_mut(next)? = next_tsp;
+                    return Ok(res);
+                }
+            }
         }
 
         // let NextTSP param = TsectPnt.Param + 3DCurve ArcLength

@@ -306,6 +306,8 @@ pub struct ContactReadings {
     /// Whether an edge is split only at a vertex strictly within the tolerance of it
     /// ([`Self::strict`]).
     strict: bool,
+    /// How a trace steps onto a point where two branches only nearly cross.
+    near: NearCrossings,
     crossings: AddedCrossings,
     loose_edges: LooseEdges,
 }
@@ -550,6 +552,80 @@ impl ContactReadings {
     #[must_use]
     pub fn turned_a_pair(&self) -> bool {
         self.has(Note::PairTurned)
+    }
+}
+
+/// How the trace of an intersection takes a step onto a point with parallel normals where the two
+/// surfaces are apart by more than a contact's gap (not upstream, tangency-labs/solidcraft#39943).
+///
+/// The branches there pass each other like the arms of a hyperbola (#37154). Where the arms are well
+/// apart, stepping onto the point leads onto the other one. Where they are closer than about a
+/// tolerance, as where a box's side ends 1e-6 past the wall of a hole, the sliver between them can be
+/// thinner than a boolean can classify, and an operation may build only with the two taken for
+/// crossing, or only with the two kept apart.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum NearCrossings {
+    /// By the gap: the step is taken where it is at most half the tolerance, and refused where it is
+    /// wider.
+    #[default]
+    ByGap,
+    /// Every such step is refused.
+    Apart,
+    /// Every such step is taken.
+    Through,
+}
+
+/// How such steps are taken ([`NearCrossings`]), and whether one was taken or refused.
+impl ContactReadings {
+    /// These readings with such steps taken as `near` says. They note into the same record.
+    #[must_use]
+    pub fn with_near_crossings(&self, near: NearCrossings) -> Self {
+        Self {
+            near,
+            ..self.clone()
+        }
+    }
+
+    /// How such steps are taken.
+    #[must_use]
+    pub const fn near_crossings(&self) -> NearCrossings {
+        self.near
+    }
+
+    /// As these, with a record of its own of what was in doubt.
+    #[must_use]
+    pub fn watched(&self) -> Self {
+        Self {
+            given: Arc::default(),
+            ..self.clone()
+        }
+    }
+
+    /// Notes all that `other` noted.
+    pub fn note_as(&self, other: &Self) {
+        self.given
+            .fetch_or(other.given.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+
+    /// Notes that such a step was taken (`through`) or refused.
+    pub fn note_near_crossing(&self, through: bool) {
+        self.keep(if through {
+            Note::SteppedThrough
+        } else {
+            Note::KeptApart
+        });
+    }
+
+    /// The ways that would have taken some such step otherwise than [`NearCrossings::ByGap`] did,
+    /// in the order to try them: none where there was no such step.
+    pub fn other_near_crossings(&self) -> impl Iterator<Item = NearCrossings> {
+        [
+            (Note::SteppedThrough, NearCrossings::Apart),
+            (Note::KeptApart, NearCrossings::Through),
+        ]
+        .map(|(note, near)| self.has(note).then_some(near))
+        .into_iter()
+        .flatten()
     }
 }
 

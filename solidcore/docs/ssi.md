@@ -407,6 +407,22 @@ Port (`intersect/surface_intersector/p3.rs`, `compute_next_point`; `p4.rs`, `tra
   well inside both limits (an eighth of the tolerance, a quarter of the angle) grows it by 1.5.
 - **End.** The trace stops at a domain boundary, at a through, start or end point it snaps to
   (`test_point`), on reaching a curve already found, or after 5000 points (an error).
+- **Two branches that nearly cross.** Where a step's normals come within 3 degrees of parallel, the
+  trace looks for a point with parallel normals nearby and steps onto it (`compute_point_values_on`,
+  `p2.rs`). It is a branch point only where the surfaces meet there. Where they are apart by more than
+  a contact's gap (`CONTACT_GAP`, a tenth of the tolerance, the same limit up to which the
+  singular-point splits accept a contact), the two branches pass each other like the arms of a
+  hyperbola, and a step onto the point leads through onto the other arm, on a curve that is then not
+  split. Where the gap is more than half the tolerance (`NEAR_CROSSING_GAP`) the step is refused even
+  where its span keeps within the tolerance (`check_next_span`, `p3.rs`), and the trace goes round on
+  its own arm in shorter steps. In a narrower gap the step is taken: the sliver between the arms is
+  thinner than the operations after it can tell apart, and a body built round it can fail in a later
+  feature (#40479). Either way it is noted (`ContactReadings::note_near_crossing`), and an operation
+  that is refused after one was refused is done again with every one taken
+  (`session::settling_near_crossings`, `solidcore-ops`; `NearCrossings`, #39943). A boolean refused
+  after one was taken is first done again with every one refused; a blend or an offset is not, as its
+  refusal can take a minute. The first result that stands is taken; otherwise the first refusal is
+  the answer.
 - **A corner on a knot line.** Across a `C0` knot line where a first derivative jumps (a
   degree-1 profile's corner, a degree-1 surface's crease) the curve's direction in that surface's
   parameters jumps, and every step past the line is solved from the wrong side: the trace stalls a

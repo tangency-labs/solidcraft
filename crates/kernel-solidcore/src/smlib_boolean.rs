@@ -12,6 +12,7 @@ pub(crate) use smlib::{boolean as smlib_boolean, cut_in_turn, stopped, union_all
 pub(crate) use smlib::{refuse_ahead, tries};
 
 mod smlib {
+    use solidcore_ops::session::NearCrossings;
     use solidcraft_smlib::{BooleanOp, CheckLevel};
 
     use crate::body::Body;
@@ -58,6 +59,9 @@ mod smlib {
     /// The most cuts made before their answers are judged: what is thrown away at most where the
     /// first of them is refused.
     const RUN_AHEAD: usize = 32;
+
+    /// The ways a refused boolean is tried again where branches of an intersection nearly cross (#39943).
+    const EITHER_WAY: [NearCrossings; 2] = [NearCrossings::Apart, NearCrossings::Through];
 
     /// How many answers are judged at once.
     const JUDGED_AT_ONCE: usize = 16;
@@ -157,17 +161,19 @@ mod smlib {
     /// `a` and `b` combined by `op` in SMLib, with the history SMLib's tags give (none where a
     /// body's face and edge order cannot be matched to SMLib's). `None`: the result is empty.
     /// Where it fails and a contact of the two could be read otherwise, it is tried again with
-    /// that reading ([`solidcore_ops::session::settling_contacts`], #36480), and where a body with
+    /// that reading ([`solidcore_ops::session::settling_contacts`], #36480), or two curves they meet
+    /// along nearly cross ([`solidcore_ops::session::settling_near_crossings`], #39943), and where a body with
     /// a spherical face still fails, up to three times more with its sphere read another way
     /// ([`settled`]). A union of a body with a spherical face that holds less than one of its
     /// pieces is tried again too, and refused where no try holds them ([`lost_a_piece`]).
     pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         let guarded = op == BoolOp::Union && [a, b].into_iter().any(has_ball_face);
         let lost = |r: &Result<Option<Body>>| guarded && r.as_ref().is_ok_and(|made| made.as_ref().is_some_and(|m| lost_a_piece(m, &[a, b])));
+        let stood = |r: &Result<Option<Body>>| stands(r.as_ref().map(Option::as_ref)) && !lost(r);
         let contacts = || {
             solidcore_ops::session::settling_splits_held(
-                || boolean_as_read(a, b, op),
-                |r| stands(r.as_ref().map(Option::as_ref)) && !lost(r),
+                || solidcore_ops::session::settling_near_crossings(&EITHER_WAY, || boolean_as_read(a, b, op), stood),
+                stood,
                 |r| whole(r.as_ref().ok().and_then(Option::as_ref), a),
                 |r, dips| refuted(a, b, op, r.as_ref().ok()?.as_ref(), dips).map(Err),
             )
@@ -484,7 +490,9 @@ mod smlib {
         let lost = |r: &Result<Body>| guarded && r.as_ref().is_ok_and(|made| lost_a_piece(made, bodies));
         let contacts = || {
             let whole = |r: &Result<Body>| bodies.first().is_none_or(|first| whole(r.as_ref().ok(), first));
-            solidcore_ops::session::settling_splits(|| union_all_as_read(bodies), |r| stands(r.as_ref().map(Some)) && !lost(r), whole)
+            let stood = |r: &Result<Body>| stands(r.as_ref().map(Some)) && !lost(r);
+            let tried = || solidcore_ops::session::settling_near_crossings(&EITHER_WAY, || union_all_as_read(bodies), stood);
+            solidcore_ops::session::settling_splits(tried, stood, whole)
         };
         let made = settled(bodies, contacts, |r| passes(r.as_ref().map(Some), bodies) && !lost(r));
         if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, bodies)) }

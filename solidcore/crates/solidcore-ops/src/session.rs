@@ -76,7 +76,7 @@ static FIXES: Mutex<Option<UpstreamFixes>> = Mutex::new(None);
 /// kernels then each keep their own, as before.
 /// Their type, at the seam: the application's wrapper names it through this crate, not
 /// through solidcore's internals (`cargo xtask layers`).
-pub use solidcore::kernel::SharedMemos;
+pub use solidcore::kernel::{NearCrossings, SharedMemos};
 
 static SHARED_MEMOS: Mutex<Option<SharedMemos>> = Mutex::new(None);
 
@@ -548,6 +548,37 @@ pub fn settling_by<T>(first: T, second: impl FnOnce() -> T, stands: impl Fn(&T) 
     DETAIL.with(|d| d.replace(words));
     CODE.with(|c| c.set(code));
     first
+}
+
+/// Runs `attempt`, and again where its answer does not stand (`stands`) and two branches of an
+/// intersection nearly crossed: with all such branches kept apart where some were taken for
+/// crossing, and with all taken for crossing where some were kept apart, each only where `ways`
+/// has it ([`NearCrossings`], tangency-labs/solidcraft#39943). Which answer is returned, and what
+/// `stands` is to be, are as for [`settling_contacts`].
+///
+/// Every step was taken before #37154, so [`NearCrossings::Through`] is what keeps an operation
+/// building that did then. [`NearCrossings::Apart`] can only build what never did; it is for a
+/// boolean, whose refusal is quick, and not for a blend, which can take a minute to be refused.
+pub fn settling_near_crossings<T>(
+    ways: &[NearCrossings],
+    mut attempt: impl FnMut() -> T,
+    stands: impl Fn(&T) -> bool,
+) -> T {
+    let own = CONTACTS.with(|c| c.borrow().clone());
+    // (an attempt this one is part of has them its own way)
+    if own.near_crossings() != NearCrossings::ByGap {
+        return attempt();
+    }
+    // (a record of its own: the thread's keeps what earlier operations noted)
+    let watched = own.watched();
+    let first = reading_contacts(watched.clone(), &mut attempt);
+    own.note_as(&watched);
+    let others = watched
+        .other_near_crossings()
+        .filter(|near| ways.contains(near))
+        .map(|near| own.with_near_crossings(near))
+        .collect();
+    settling(first, others, attempt, stands).0
 }
 
 /// How this thread's booleans read the spheres of their operands ([`settling_latitudes`]).
