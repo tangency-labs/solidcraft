@@ -988,17 +988,31 @@ fn ring(g: &Group) -> Option<Surface> {
 const PARTS_TRIED: usize = 4;
 
 /// The line `tris`, on the sphere or torus `round`, are rows of facets round: the torus's own, or that of a cylinder or
-/// cone one of the rows lies along (a sphere has none, and one read from two faces may not hold its corners).
-fn stacked_round(tris: &[usize], mesh: &Mesh, round: &Surface) -> Option<(V3, V3)> {
+/// cone one of the rows lies along (a sphere has none, and one read from two faces may not hold its corners), or an
+/// adjacent face's axis or plane normal through a sphere's centre when a coarse mesh's steps round bend more than its
+/// seams.
+fn stacked_round(mesh: &Mesh, groups: &[Group], owner: &[i64], gi: usize, round: &Surface) -> Option<(V3, V3)> {
+    let tris = &groups[gi].tris;
     let rows = |&(origin, axis): &(V3, V3)| bands::stack(facets(tris, mesh), origin, axis, same_circle(mesh)).is_some();
     if let Some(line) = line_round(round).filter(rows) {
         return Some(line);
     }
-    parted_at_sharpest(tris, mesh).iter().take(PARTS_TRIED).find_map(|part| {
+    if let Some(line) = parted_at_sharpest(tris, mesh).iter().take(PARTS_TRIED).find_map(|part| {
         [Kind::Cylinder, Kind::Cone].into_iter().find_map(|k| {
             let s = fit_region_as(k, part, mesh)?.surface;
             line_round(&s).filter(|_| holds(part, mesh, &s, mesh.exact())).filter(rows)
         })
+    }) {
+        return Some(line);
+    }
+    let Surface::Sphere { center, .. } = *round else { return None };
+    next_to(mesh, owner, tris, gi).into_iter().find_map(|h| {
+        let s = groups.get(h)?.fit?.surface;
+        let line = match s {
+            Surface::Plane { normal, .. } => (center, normal),
+            _ => line_round(&s)?,
+        };
+        rows(&line).then_some(line)
     })
 }
 
@@ -1027,8 +1041,20 @@ fn rounds_beside(mesh: &Mesh, groups: &[Group], owner: &[i64], gi: usize, line: 
     let whole = alone.len() == 1;
     let closed = !whole && alone.iter().any(|r| r.kind == RunKind::End);
     let holds_round = !whole && alone.iter().any(|r| r.rows.len() > 1);
+    let row_turn = |row: usize| own.circles.get(row).zip(own.circles.get(row + 1)).map_or(0.0, |(&a, &b)| half_turn([a, b], radius));
+    // a straight band much longer than the round's own rows, standing more than the tolerance off
+    // `round`, is a face of its own (e.g. a shaft's foot whose two end circles happen to lie on
+    // the ball), never a cut-short end row of the round
+    let round_turn = alone.iter().filter(|r| r.kind == RunKind::Round).flat_map(|r| r.rows.clone()).map(&row_turn).fold(0.0_f64, f64::max);
+    let long_band = round_turn > 0.0
+        && alone
+            .iter()
+            .filter(|r| r.kind == RunKind::Straight)
+            .flat_map(|r| r.rows.clone())
+            .map(&row_turn)
+            .any(|t| t > UNEVEN * round_turn && rise(t, radius) > tol);
     // it holds its corners and is a mesher's rows on it, the last ones perhaps cut short: it stands
-    if exact && !whole && !closed && holds_round {
+    if exact && !whole && !closed && holds_round && !long_band {
         return None;
     }
     let turns = || own.circles.windows(2).map(|w| half_turn([w[0], w[1]], radius));
@@ -1082,7 +1108,7 @@ fn rounds_beside(mesh: &Mesh, groups: &[Group], owner: &[i64], gi: usize, line: 
         tris = all;
     }
     // nothing beside it goes on: a flat end is still a face of its own, and so is what a round it does not hold runs into
-    if members.len() == 1 && !closed && !uneven && (exact || !holds_round) {
+    if members.len() == 1 && !closed && !uneven && !long_band && (exact || !holds_round) {
         return None;
     }
 
@@ -1131,8 +1157,7 @@ fn rounds_beside(mesh: &Mesh, groups: &[Group], owner: &[i64], gi: usize, line: 
 pub fn round_beside_bands(mesh: &Mesh, groups: &mut Vec<Group>, owner: &mut [i64]) -> usize {
     let lines = par_map(groups.len(), |i| {
         let round = ring(&groups[i])?;
-        let tris = &groups[i].tris;
-        (middle_off(tris, mesh, &round) > mesh.exact()).then(|| stacked_round(tris, mesh, &round)).flatten()
+        (middle_off(&groups[i].tris, mesh, &round) > mesh.exact()).then(|| stacked_round(mesh, groups, owner, i, &round)).flatten()
     });
     let mut changed: BTreeSet<usize> = BTreeSet::new();
     let mut read = 0;
