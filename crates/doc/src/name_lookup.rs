@@ -1232,6 +1232,79 @@ pub(crate) fn recover_split_edge(b: &ModelBody, name: &str, near: Vec3) -> Optio
     Some(hits)
 }
 
+/// The pieces of a split edge ([`recover_split_edge`]) a blend saved on the whole edge was picked
+/// on: without the stretch an earlier round or chamfer added at an end of it (#38633). Where a
+/// round ends on a wall standing past its edge, it takes the corner there away, and the wall's
+/// edge runs on past the old corner to the round. That stretch is a piece between the same two
+/// faces, but it was not there when the edge was whole; a design saved while builds gave it another
+/// name holds the whole edge's name for the other piece. Where a vertex was only put on an edge,
+/// every piece is the edge's.
+///
+/// The body tells the two apart: the added piece ends on a blend made between one of the edge's
+/// faces and a third one, and it joins the rest where the edge ended before, on the third face's
+/// surface. A piece the saved point `near` lies on is never left out, and one piece always stays.
+pub(crate) fn without_round_ends(b: &ModelBody, near: Vec3, pieces: Vec<EdgeHit>) -> Vec<EdgeHit> {
+    let topology = b.body.topology();
+    let ends: Vec<Option<[u32; 2]>> = pieces.iter().map(|hit| topology.edge_vertices(hit.edge)).collect();
+    let shared = |v: u32| ends.iter().flatten().filter(|e| e.contains(&v)).count() > 1;
+    let reach = pick_reach(b);
+    let added: Vec<bool> = pieces
+        .iter()
+        .zip(&ends)
+        .map(|(hit, ends)| {
+            // One end free, the other shared with the next piece.
+            let (tip, joint) = match *ends {
+                Some([p, q]) if shared(q) && !shared(p) => (p, q),
+                Some([p, q]) if shared(p) && !shared(q) => (q, p),
+                _ => return false,
+            };
+            let picked = solidcraft_kernel::edge_distance(&b.body, hit.edge, near).ok().flatten().is_none_or(|d| d <= reach);
+            !picked && b.body.vertex_point(joint as usize).is_some_and(|corner| ends_on_a_blend_from(b, hit.edge, tip, corner))
+        })
+        .collect();
+    if added.iter().all(|a| *a) {
+        return pieces;
+    }
+    pieces.into_iter().zip(added).filter_map(|(hit, added)| (!added).then_some(hit)).collect()
+}
+
+/// Whether edge `edge` ends at vertex `tip` on a round or chamfer made between one of the edge's
+/// own faces and another face whose surface, carried on, holds `corner`.
+fn ends_on_a_blend_from(b: &ModelBody, edge: usize, tip: u32, corner: Vec3) -> bool {
+    let topology = b.body.topology();
+    let names = face_names(b);
+    // A face name as the face it is a piece of, and its copy's instance.
+    let stem = |name: &str| {
+        let (core, at) = crate::history_names::instance_suffix(name);
+        (strip_piece(core).to_string(), at.to_string())
+    };
+    let own = topology.edge_faces(edge);
+    let own_stems: Vec<(String, String)> = own.iter().filter_map(|f| names.get(*f)).map(|n| stem(n)).collect();
+    let holds_corner = |face: usize| {
+        solidcraft_kernel::face_surface(&b.body, face)
+            .and_then(|surface| solidcraft_kernel::datum::surface_foot_and_normal(surface, corner).ok())
+            .is_some_and(|(foot, _)| foot.dist(corner) <= on_tolerance(b))
+    };
+    let at_tip = (0..topology.edge_count()).filter(|e| topology.edge_vertices(*e).is_some_and(|ends| ends.contains(&tip)));
+    at_tip.flat_map(|e| topology.edge_faces(e)).filter(|f| !own.contains(f)).any(|f| {
+        let Some(blend) = names.get(f) else { return false };
+        let Some((x, y)) = naming::blend_sides(blend) else { return false };
+        // The sides of a copied blend are named as the original's: the copy's faces are meant.
+        let (_, copy) = crate::history_names::instance_suffix(blend);
+        let side = |name: &str| {
+            let (core, at) = stem(name);
+            (core, format!("{at}{copy}"))
+        };
+        let (x, y) = (side(x), side(y));
+        let third = match (own_stems.contains(&x), own_stems.contains(&y)) {
+            (true, false) => y,
+            (false, true) => x,
+            _ => return false,
+        };
+        names.iter().enumerate().any(|(i, n)| stem(n) == third && holds_corner(i))
+    })
+}
+
 /// Where a stored vertex name was found.
 #[derive(Clone, Copy, Debug)]
 pub struct VertexHit {

@@ -20275,8 +20275,13 @@ pub(crate) fn blend_edges_on(
                 }
                 return Err(DocError::reselect(stored.as_str()));
             };
+            // #38633: not the stretch an earlier round added at the edge's end.
+            let pieces = crate::name_lookup::without_round_ends(mb, p, pieces);
             out.extend(pieces.iter().map(|hit| (i, off_the_ends(mb, hit.edge, hit.point))));
-            notes.push(format!("the saved edge `{stored}` now exists as {} pieces; every piece is blended", pieces.len()));
+            match pieces.as_slice() {
+                [hit] => notes.extend(hit.note(stored)),
+                _ => notes.push(format!("the saved edge `{stored}` now exists as {} pieces; every piece is blended", pieces.len())),
+            }
             continue;
         };
         // A pick off the named edge, on one named alike but for its faces' tie numbers (#22230),
