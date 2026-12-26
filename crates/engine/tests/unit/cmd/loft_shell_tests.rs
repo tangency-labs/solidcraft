@@ -6,6 +6,7 @@
 use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
+use solidcraft_geom::Vec3Geom;
 
 use crate::Session;
 
@@ -91,6 +92,36 @@ fn shells_to(cases: &[(Section, Section, f64, f64, bool, f64)]) {
         let got = said["bodies"][0]["volume_mm3"].as_f64().unwrap();
         assert!((got - want).abs() < 2e-4, "case {n}: {got} mm³, not {want}");
     }
+}
+
+/// #39719: a pipe that winds 320 degrees round the Z axis through nine circles, radius 8 to 18,
+/// with both ends open. The inside of the wall is cut by the plane of an end in a curve that runs
+/// once round and meets itself at a corner of the pipe, with a scrap 3e-4 long beside it there. The
+/// whole curve was given up for that scrap and the shell refused. 0.69.0 builds this wall, with this
+/// volume.
+#[test]
+fn a_spiral_pipe_shells_where_its_end_cut_meets_a_corner() {
+    let mut s = crate::session();
+    let mut ends = Vec::new();
+    let mut sections = Vec::new();
+    for k in 0..9 {
+        let angle = f64::from(20 + 40 * k).to_radians();
+        let (x, y) = (angle.det_cos(), angle.det_sin());
+        let r = 8.0 + 10.0 * f64::from(k) / 8.0;
+        let centre = [(46.0 + r) * x, (46.0 + r) * y, 0.0];
+        if k == 0 || k == 8 {
+            ends.push(centre);
+        }
+        run(&mut s, "sketch.create", json!({"plane": {"origin": centre, "x_dir": [x, y, 0], "y_dir": [0, 0, 1]}}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": r}));
+        run(&mut s, "sketch.finish", json!({}));
+        sections.push(json!({"sketch": format!("Sketch{}", k + 1)}));
+    }
+    run(&mut s, "solid.loft", json!({"sections": sections}));
+    run(&mut s, "solid.shell", json!({"faces": ends, "thickness": 1.9}));
+    let said = run(&mut s, "inspect.measure", json!({}));
+    let got = said["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    assert!((got - 48019.1).abs() < 0.1, "{got} mm³");
 }
 
 /// #38812: a 60 degree slice of a low cone, radius 100 at the bottom and 20 at the top, 5 high,
@@ -428,5 +459,88 @@ fn variable_fillet_shells_keep_their_volumes() {
         let m = run(&mut s, "inspect.measure", json!({}));
         let vol = m["bodies"][0]["volume_mm3"].as_f64().unwrap();
         assert!((vol - want_vol).abs() < 0.05, "{label}: vol={vol} vs {want_vol}");
+    }
+}
+
+/// Every edge of the mesh lies between two triangles that run along it opposite ways, so the
+/// mesh is closed (corners at one point are one, whatever face they belong to), and its volume.
+fn closed_volume(mesh: &solidcraft_geom::Mesh) -> f64 {
+    use std::collections::HashMap;
+    let mut at: HashMap<[u64; 3], u32> = HashMap::new();
+    let ids: Vec<u32> = mesh
+        .positions
+        .iter()
+        .map(|p| {
+            let next = at.len() as u32;
+            // (adding 0.0 makes -0.0 and 0.0 one)
+            *at.entry([p.x, p.y, p.z].map(|x| (x + 0.0).to_bits())).or_insert(next)
+        })
+        .collect();
+    let mut sides: HashMap<(u32, u32), [u32; 2]> = HashMap::new();
+    let mut volume = 0.0;
+    for t in &mesh.triangles {
+        let [a, b, c] = t.map(|i| mesh.positions[i as usize]);
+        volume += a.dot(b.cross(c)) / 6.0;
+        let corners = t.map(|i| ids[i as usize]);
+        for i in 0..3 {
+            let (p, q) = (corners[i], corners[(i + 1) % 3]);
+            if p == q {
+                continue;
+            }
+            sides.entry((p.min(q), p.max(q))).or_default()[usize::from(p < q)] += 1;
+        }
+    }
+    let open = sides.values().filter(|&&n| n != [1, 1]).count();
+    assert_eq!(open, 0, "open sides of {}", sides.len());
+    volume
+}
+
+/// #38068 (a loft) and #37992 (a shelled loft): straight edges of their flat ends run evenly in
+/// their own parameter for most of their length only, and the trims there were even all along, up
+/// to 0.057 mm off them. A mesh with a point on that part was refused. At a chord of 0.003 mm
+/// both mesh, closed, and the mesh's volume is the body's to within the chord times the part's
+/// area: no point of the mesh is farther than that from the part.
+#[test]
+fn lofts_with_straight_edges_of_uneven_pace_mesh_finely() {
+    let loft = json!([
+        ["sketch.create", {"plane": {"origin": [0, 0, 0.0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "S0"}],
+        ["sketch.line", {"points": [[6.43185697118575, 4.673017623614198], [-2.4567507522150027, 7.561101345035037], [-7.950212437941493, 9.736202214666526e-16], [-2.4567507522150045, -7.561101345035036], [6.431856971185749, -4.6730176236142]], "closed": true}],
+        ["sketch.finish", {}],
+        ["sketch.create", {"plane": {"origin": [0.8734609201372373, 0, 3.999114304750842], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "S1"}],
+        ["sketch.spline.fit_point", {"points": [[10.937751876388333, 0.0], [7.734158522730075, 5.998510917069334], [6.697441412643464e-16, 8.483175492962525], [-7.734158522730074, 5.998510917069335], [-10.937751876388333, 1.0388893714061827e-15], [-7.734158522730076, -5.998510917069334], [-2.0092324237930393e-15, -8.483175492962525], [7.734158522730072, -5.9985109170693365], [10.937751876388333, 0.0]]}],
+        ["sketch.finish", {}],
+        ["sketch.create", {"plane": {"origin": [2.0022827179581433, 0, 7.998228609501684], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "S2"}],
+        ["sketch.line", {"points": [[-4.130958430585417, -5.769451850102203], [4.130958430585417, -5.769451850102203]]}],
+        ["sketch.arc.three_point", {"start": [4.130958430585417, -5.769451850102203], "through": [9.90041028068762, 0], "end": [4.130958430585417, 5.769451850102203]}],
+        ["sketch.line", {"points": [[4.130958430585417, 5.769451850102203], [-4.130958430585417, 5.769451850102203]]}],
+        ["sketch.arc.three_point", {"start": [-4.130958430585417, 5.769451850102203], "through": [-9.90041028068762, 0], "end": [-4.130958430585417, -5.769451850102203]}],
+        ["sketch.finish", {}],
+        ["solid.loft", {"sections": [{"sketch": "S0"}, {"sketch": "S1"}, {"sketch": "S2"}], "operation": "new", "body_name": "B"}],
+    ]);
+    let shelled = json!([
+        ["sketch.create", {"plane": {"origin": [0, 0, 0.0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "S0"}],
+        ["sketch.line", {"points": [[15.883199579581529, 0.0], [-8.182233675512002, 14.172044445387833], [-8.610252162913465, -14.172044445387828]], "closed": true}],
+        ["sketch.finish", {}],
+        ["sketch.create", {"plane": {"origin": [0, 0, 5.697970891384353], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "S1"}],
+        ["sketch.spline.fit_point", {"points": [[7.976483711717655, 0.0], [5.640225722579596, 4.580379664673031], [4.884187623003012e-16, 6.47763504259853], [-5.640225722579595, 4.580379664673032], [-7.976483711717655, 7.932815020963019e-16], [-5.640225722579597, -4.580379664673031], [-1.4652562869009037e-15, -6.47763504259853], [5.640225722579594, -4.580379664673033], [7.976483711717655, 0.0]]}],
+        ["sketch.finish", {}],
+        ["sketch.create", {"plane": {"origin": [0, 0, 11.395941782768706], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "S2"}],
+        ["sketch.line", {"points": [[8.465194273290052e-16, 13.824711384839858], [-13.148081848451744, 4.272070760244331], [-8.125961469208724, -11.184426452664258], [8.125961469208718, -11.184426452664262], [13.148081848451746, 4.272070760244326]], "closed": true}],
+        ["sketch.finish", {}],
+        ["solid.loft", {"sections": [{"sketch": "S0"}, {"sketch": "S1"}, {"sketch": "S2"}], "operation": "new", "body_name": "B"}],
+        ["solid.shell", {"faces": [[0.156, 0.12, 11.395941782768706], [0.156, 0.12, 0]], "thickness": 1.2133594873881626}],
+    ]);
+    for (name, steps) in [("#38068", loft), ("#37992", shelled)] {
+        let mut s = crate::session();
+        for step in steps.as_array().unwrap() {
+            run(&mut s, step[0].as_str().unwrap(), step[1].clone());
+        }
+        let st = s.model.state();
+        let body = &st.bodies.first().unwrap().body;
+        let exact = solidcraft_kernel::measure(body).unwrap();
+        let chord = 0.003;
+        let mesh = body.mesh(&solidcraft_kernel::MeshTolerance::chord(chord)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let volume = closed_volume(&mesh);
+        assert!((volume - exact.volume).abs() < chord * exact.area, "{name}: mesh {volume}, body {}", exact.volume);
     }
 }

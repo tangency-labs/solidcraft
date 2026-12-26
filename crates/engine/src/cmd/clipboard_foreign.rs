@@ -105,8 +105,9 @@ fn parameters(target: &mut Document, source: &Document, features: &[Feature], ma
                 .chain(sketch.wire_point_exprs());
             pending.extend(text_and_points.flat_map(|(_, e)| solidcraft_doc::expr::references(e)));
             for equation in &sketch.equations {
-                pending
-                    .extend(equation.list().into_iter().flat_map(|(_, e)| solidcraft_doc::expr::references(e)).filter(|n| n != equation.variable()));
+                for (what, e) in equation.list() {
+                    pending.extend(solidcraft_doc::expr::references(e).into_iter().filter(|n| !equation.hides(what, n)));
+                }
             }
             texts.extend(sketch.text_word_exprs().into_iter().flat_map(|e| solidcraft_doc::text_params::references(e)));
         }
