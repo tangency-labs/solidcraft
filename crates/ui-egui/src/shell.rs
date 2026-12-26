@@ -282,7 +282,11 @@ pub(crate) fn editor_space(app: &SolveApp, mut viewport: Rect) -> Rect {
     let gap = Container::for_layout(app.ui.layout, Surface::Feature).gap();
     // Changing language can move the library and Browser together while a tool is open.
     if let Some(frame) = app.universal_panel_frame()
-        && let Some(library) = frame.layout.sections.iter().find(|s| s.instance.0 == "parts-library")
+        && let Some(library) = frame
+            .layout
+            .sections
+            .iter()
+            .find(|s| s.tabs.iter().any(|tab| tab.instance.0 == "parts-library") || s.hidden_tabs.iter().any(|id| id.0 == "parts-library"))
         && frame.layout.direction.edge(library.zone).ok() == Some(PhysicalEdge::Right)
     {
         for section in frame.layout.sections.iter().filter(|s| s.zone == library.zone) {
