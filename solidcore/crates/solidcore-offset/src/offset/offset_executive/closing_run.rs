@@ -261,7 +261,8 @@ fn strip(b: &Brep, f: FaceId, rail: EdgeId) -> Result<Option<(Strip, FaceId)>> {
     let Some(from) = around.iter().position(|&(e, _)| e == rail) else {
         return Ok(None);
     };
-    around.rotate_left(from);
+    // from the rail on, and round to it
+    let around: Vec<_> = around.iter().cycle().skip(from).take(4).copied().collect();
     let [(first, _), right, (across, next), left] = around.as_slice() else {
         return Ok(None);
     };
