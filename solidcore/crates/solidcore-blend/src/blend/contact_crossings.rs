@@ -46,6 +46,7 @@
 //! |----------------------------|--------------------------------------------------------------|
 //! | [`contact_crossings`]      | the edge parameters where a contact crosses such a seam      |
 //! | [`split_at_contact_crossings`] | each edge split at its crossings, the pieces in order    |
+//! | [`split_at_junction_crossings`] | the same, at those by the edges' junctions too          |
 //!
 //! Deviations: none of upstream's; no recursion (the bisection and the Newton steps are
 //! bounded loops, [`BISECTIONS`] and [`NEWTON_STEPS`]).
@@ -555,10 +556,50 @@ pub fn split_at_contact_crossings(
     edges: &[EdgeId],
     radii: &[f64],
 ) -> Result<Option<SeamSplit>> {
+    split_at_crossings(k, b, edges, radii, Junctions::Whole)
+}
+
+/// [`split_at_contact_crossings`] at the crossings it leaves to the edges' junctions too
+/// ([`crossings_off_junctions`]). On an edge short beside its round the ball can cross the seam
+/// into the next edge's own face well before their junction, and the edge's rail lies past its
+/// own face from there on (solidcraft#20018). `None` where no edge has such a crossing.
+///
+/// # Errors
+/// As [`split_at_contact_crossings`].
+pub fn split_at_junction_crossings(
+    k: &mut Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    radii: &[f64],
+) -> Result<Option<SeamSplit>> {
+    split_at_crossings(k, b, edges, radii, Junctions::Split)
+}
+
+/// What becomes of the crossings [`crossings_off_junctions`] leaves out.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Junctions {
+    /// The edge is not split at them.
+    Whole,
+    /// It is, and nothing is split where there is none.
+    Split,
+}
+
+/// The two splits, [`split_at_contact_crossings`] and [`split_at_junction_crossings`].
+///
+/// # Errors
+/// Those of [`contact_crossings`] and of the split.
+fn split_at_crossings(
+    k: &mut Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    radii: &[f64],
+    junctions: Junctions,
+) -> Result<Option<SeamSplit>> {
     if edges.len() != radii.len() {
         return Ok(None);
     }
     let mut found = Vec::new();
+    let mut at_a_junction = false;
     let mut rolled_creases: Vec<(EdgeId, f64)> = Vec::new();
     // the body is split only once every edge's crossings are found
     let mut neighbours = Neighbours::default();
@@ -569,7 +610,13 @@ pub fn split_at_contact_crossings(
         // stations' contacts lie past are rolled over all the same
         let (crossings, creases) = crossings_and_roll(k, b, e, r, &mut neighbours)?;
         let crossings = crossings.unwrap_or_default();
-        let ts = crossings_off_junctions(b, e, edges, crossings)?;
+        let all: Vec<f64> = crossings.iter().map(|&(t, _, _)| t).collect();
+        let off = crossings_off_junctions(b, e, edges, crossings)?;
+        at_a_junction |= off.len() < all.len();
+        let ts = match junctions {
+            Junctions::Whole => off,
+            Junctions::Split => all,
+        };
         for (g, turn) in creases {
             if !rolled_creases.iter().any(|&(h, _)| h == g) {
                 rolled_creases.push((g, turn));
@@ -577,7 +624,7 @@ pub fn split_at_contact_crossings(
         }
         found.push(ts);
     }
-    if found.iter().all(Vec::is_empty) {
+    if found.iter().all(Vec::is_empty) || (junctions == Junctions::Split && !at_a_junction) {
         return Ok(None);
     }
     let mut out = Vec::new();
