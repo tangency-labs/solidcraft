@@ -98,6 +98,7 @@ component.finish_edit             component links
 component.hide_history            the History bar: which features it lists
 component.link_mode               component links
 component.links                   component links
+component.links_check             component links: crates/engine/src/cmd/component_link_check_tests.rs
 component.list                    a listing
 component.metadata                component metadata
 component.metadata.set            component metadata
@@ -410,6 +411,7 @@ inspect.sweep_clearance           read-only query: tested in crates/engine/tests
 inspect.terminals                 read-only terminal faces: tested in crates/engine/src/cmd/terminals_tests.rs and solidcore-ops terminals_tests.rs
 inspect.thickness                 display analysis: shading, and a read-only query tested in crates/engine/src/cmd/surface_analysis.rs
 inspect.tolerance_stack           read-only 1D statistical tolerance stackup: tested in crates/engine/tests/unit/cmd/tolerance_stack_tests.rs
+inspect.twin_readiness            read-only report of an assembly's readiness for simulation: tested in crates/engine/src/cmd/twin_readiness_tests.rs
 inspect.where_used                reads the link information of designs on disk, no geometry: crates/engine/src/cmd/where_used_tests.rs
 inspect.zebra                     display analysis: shading
 joint.dynamics                    URDF joint dynamics: no geometry built (crates/engine/src/cmd/urdf_tests.rs)

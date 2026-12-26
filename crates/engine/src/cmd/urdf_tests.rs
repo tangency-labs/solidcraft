@@ -1357,8 +1357,9 @@ fn physical_override_refuses_hostile_values() {
         assert!(s.execute("component.physical_override", &p).is_err(), "{p}");
         assert_eq!(s.doc.to_json(), saved, "{p}: a refused call changed the design");
     }
-    // The file's own limit is a number it holds.
-    run(&mut s, "component.physical_override", json!({"component": "B", "mass": 1.0, "com": [1e9, -1e9, 0], "inertia": [1e9, 1, 1, 0, -1e9, 0]}));
+    // The file's own limit is a number it holds. With xx = zz = 1e9 and xz = -1e9 the moments about
+    // the axes in the xz plane run from 0 to 2e9: none is negative.
+    run(&mut s, "component.physical_override", json!({"component": "B", "mass": 1.0, "com": [1e9, -1e9, 0], "inertia": [1e9, 1, 1e9, 0, -1e9, 0]}));
     assert!(solidcraft_doc::Document::from_json(&s.doc.to_json()).is_ok(), "a design with the override at the limit opens again");
 }
 

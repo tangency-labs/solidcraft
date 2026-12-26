@@ -538,6 +538,8 @@ fn what_no_step_makes_is_listed_as_left_out_for_parts_and_joints() {
         ("appearance.identification_color", json!({"body": "Block", "color": "#ff0000"}), "identification colours"),
         ("body.mass", json!({"body": "Block", "include": false}), "bodies excluded from mass"),
         ("component.physical_override", json!({"component": "Arm", "mass": 2.5}), "component mass overrides"),
+        // A mass on top of the bodies' own is saved in the note alone (`physical_note`).
+        ("component.physical_override", json!({"component": "Arm", "mass": 0.5, "mode": "add"}), "component mass overrides"),
         ("joint.dynamics", json!({"joint": "Pivot", "index": 1, "damping": 0.5}), "joint dynamics"),
         ("occurrence.bom_type", json!({"occurrence": "Arm:1", "bom_type": "reference"}), "BOM types of placed parts"),
         ("assembly.bom.item.set", json!({"row": 1, "item": 7, "locked": true}), "saved BOM item numbers"),

@@ -248,6 +248,7 @@ pub mod tab_windows;
 pub mod terminals;
 pub mod timeline_clipboard;
 pub mod tolerance_stack;
+pub mod twin_readiness;
 pub mod ui_prefs;
 pub mod vertex_chamfer;
 pub mod view_navigation;

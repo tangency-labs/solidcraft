@@ -1003,6 +1003,8 @@ mod feature_walk_tests;
 #[cfg(test)]
 mod living_hinge_tests;
 #[cfg(test)]
+mod mass_note_tests;
+#[cfg(test)]
 mod named_projection_tests;
 #[cfg(test)]
 mod old_cap_anchor_tests;

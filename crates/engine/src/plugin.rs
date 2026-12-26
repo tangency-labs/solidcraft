@@ -403,6 +403,7 @@ const FILE_COMMANDS: &[&str] = &[
     "canvas.insert",
     "component.insert_design",
     "component.links",
+    "component.links_check",
     "component.relink",
     "component.replace_with_link",
     "component.update_links",
@@ -412,6 +413,7 @@ const FILE_COMMANDS: &[&str] = &[
     "drawing.save_file",
     "drawing.template.import",
     "drawing.template.save",
+    "inspect.twin_readiness",
     "inspect.where_used",
     "motion.export",
     "motion.export_animation",
@@ -466,6 +468,7 @@ fn input_only_command(id: &str) -> bool {
         id,
         "component.insert_design"
             | "component.links"
+            | "component.links_check"
             | "component.relink"
             | "component.replace_with_link"
             | "component.update_links"
@@ -475,6 +478,7 @@ fn input_only_command(id: &str) -> bool {
             | "drawing.template.apply"
             | "drawing.template.import"
             | "drawing.title_block.logo"
+            | "inspect.twin_readiness"
             | "inspect.where_used"
             | "file.insert_step"
             | "file.insert_mesh"

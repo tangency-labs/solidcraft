@@ -959,6 +959,7 @@ fn build_to(
             added.name_split = c.name_split.clone();
             added.identification_color = c.identification_color;
             added.physical_override = c.physical_override;
+            added.physical_note = c.physical_note.clone();
             added.history_hidden = c.history_hidden;
         }
         if let Some(&uniform) = source.identification.assemblies.get(old) {

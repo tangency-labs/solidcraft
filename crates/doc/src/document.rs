@@ -5876,6 +5876,30 @@ pub struct Component {
     /// Mass values that replace those worked out from its bodies, for robot exports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub physical_override: Option<PhysicalOverride>,
+    /// Where `physical_override`'s values come from, and values that add to those worked out from
+    /// the bodies instead of replacing them. Absent: replace, from no recorded source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_note: Option<PhysicalNote>,
+}
+
+impl Component {
+    /// The mass values a mass report may use for this component's own bodies, and how they meet
+    /// those worked out from the bodies. Values that are not usable numbers (a hand-edited file)
+    /// count as none. An addition wins over a replacement, but a command saves only one of them.
+    pub fn mass_values(&self) -> Option<(PhysicalOverride, OverrideMode)> {
+        if let Some(added) = self.physical_note.as_ref().and_then(|n| n.addition).filter(PhysicalOverride::is_sane) {
+            return Some((added, OverrideMode::Add));
+        }
+        self.physical_override.filter(PhysicalOverride::is_sane).map(|o| (o, OverrideMode::Replace))
+    }
+
+    /// The provenance saved with the mass values: where they come from, and the reference text.
+    pub fn mass_provenance(&self) -> (Option<OverrideSource>, Option<&str>) {
+        match &self.physical_note {
+            Some(n) => (n.source, n.reference.as_deref()),
+            None => (None, None),
+        }
+    }
 }
 
 /// An opt-in rule for deriving two custom drawing properties from a component name.
@@ -5961,6 +5985,15 @@ impl PhysicalOverride {
     /// The largest mass one can hold (kg).
     pub const MAX_MASS: f64 = 1e9;
 
+    /// Whether a body can have the saved inertia: it gives no negative moment about any axis (none
+    /// saved: yes). The values may be rounded to three digits, as a datasheet or a table gives them:
+    /// a thin rod's, whose moment along its length is nearly 0, then come out slightly below 0. A
+    /// saved inertia no body can have still counts, with its mass, and is warned about
+    /// ([`Document::impossible_inertias`]); `component.physical_override` refuses a new one.
+    pub fn inertia_is_possible(&self) -> bool {
+        self.inertia.is_none_or(no_negative_moment)
+    }
+
     /// Whether these are numbers a command accepts, unlike what a hand-edited file could hold.
     /// Every number is at most [`crate::format::MAX_REAL`] either way: a design file refuses
     /// a larger one, so it would save but not open again.
@@ -5971,6 +6004,127 @@ impl PhysicalOverride {
             && self.mass <= Self::MAX_MASS
             && self.com.is_none_or(|c| c.iter().all(held))
             && self.inertia.is_none_or(|i| i.iter().all(held) && i[..3].iter().all(|x| *x > 0.0))
+    }
+}
+
+/// Whether the inertia tensor `[xx, yy, zz, xy, xz, yz]` gives no negative moment about any axis,
+/// for values rounded to three digits: with the first three raised by 2 % it is positive
+/// semidefinite (no principal minor below 0). Rounding changes a value by at most 0.5 %, so an
+/// off-diagonal value against the two moments it lies between by at most 1 %, and a row has two of
+/// them. The slack is a share of each axis' own moment, so a small axis of a slender part cannot
+/// hide behind a larger one.
+fn no_negative_moment([xx, yy, zz, xy, xz, yz]: [f64; 6]) -> bool {
+    let [xx, yy, zz] = [xx, yy, zz].map(|moment| moment * 1.02);
+    let d_xy = xx * yy - xy * xy;
+    let d_xz = xx * zz - xz * xz;
+    let d_yz = yy * zz - yz * yz;
+    let det = xx * d_yz - xy * (xy * zz - yz * xz) + xz * (xy * yz - yy * xz);
+    [xx, yy, zz, d_xy, d_xz, d_yz, det].iter().all(|minor| *minor >= 0.0)
+}
+
+/// Why a body's mass is not to be trusted in a total ([`Document::mass_gaps`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MassGapReason {
+    /// An open body (a surface): it adds 0 kg.
+    Open,
+    /// Made of the default material, whose density is a placeholder.
+    DefaultMaterial,
+}
+
+/// A body a mass total counts wrongly or not at all.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MassGap {
+    /// The component that owns the body (0: the design).
+    pub component: u64,
+    pub body: String,
+    pub reason: MassGapReason,
+}
+
+/// How mass values meet those worked out from a component's bodies.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OverrideMode {
+    /// They stand in for them: the component's own bodies weigh what the values say.
+    #[default]
+    Replace,
+    /// They come on top of them: a part the model leaves out (a cable, a fluid, a fastener set).
+    Add,
+}
+
+impl OverrideMode {
+    pub const ALL: [OverrideMode; 2] = [OverrideMode::Replace, OverrideMode::Add];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OverrideMode::Replace => "replace",
+            OverrideMode::Add => "add",
+        }
+    }
+
+    pub fn parse(word: &str) -> Option<OverrideMode> {
+        OverrideMode::ALL.into_iter().find(|m| m.as_str() == word)
+    }
+}
+
+/// Where a component's mass values come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverrideSource {
+    /// A manufacturer's or supplier's published value.
+    Catalogue,
+    /// Measured on a scale.
+    Weighed,
+    /// Worked out elsewhere (another tool, a hand calculation).
+    Computed,
+}
+
+impl OverrideSource {
+    pub const ALL: [OverrideSource; 3] = [OverrideSource::Catalogue, OverrideSource::Weighed, OverrideSource::Computed];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OverrideSource::Catalogue => "catalogue",
+            OverrideSource::Weighed => "weighed",
+            OverrideSource::Computed => "computed",
+        }
+    }
+
+    pub fn parse(word: &str) -> Option<OverrideSource> {
+        OverrideSource::ALL.into_iter().find(|s| s.as_str() == word)
+    }
+}
+
+/// What a component's mass values say beyond the numbers: where they come from, and values that
+/// add to the bodies' instead of replacing them. Kept apart from [`PhysicalOverride`] so that
+/// robot exports, which read the replacing slot as a replacement and the addition as one.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PhysicalNote {
+    /// Mass values that add to those worked out from the component's bodies (mode `add`). When
+    /// set, the component's `physical_override` is empty. The centre of mass defaults to the
+    /// bodies' own, and the inertia to a point mass at it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub addition: Option<PhysicalOverride>,
+    /// Where the values come from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<OverrideSource>,
+    /// Free text naming the source (a part number, a datasheet, a weighing record); at most
+    /// [`PhysicalNote::MAX_REFERENCE_CHARS`] characters, no control characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+}
+
+impl PhysicalNote {
+    /// The longest reference text, in characters.
+    pub const MAX_REFERENCE_CHARS: usize = 200;
+
+    /// Whether it says nothing (it is then not saved).
+    pub fn is_empty(&self) -> bool {
+        self.addition.is_none() && self.source.is_none() && self.reference.is_none()
+    }
+
+    /// Whether `text` is a reference a command accepts: at most [`Self::MAX_REFERENCE_CHARS`]
+    /// characters, none a control character.
+    pub fn reference_ok(text: &str) -> bool {
+        text.chars().count() <= Self::MAX_REFERENCE_CHARS && !text.chars().any(char::is_control)
     }
 }
 
@@ -8241,6 +8395,11 @@ pub struct DesignLink {
     /// was kept, or one asked to stay flat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree: Option<LinkTree>,
+    /// 0-based Import body slots that an earlier link update could not pair with a unique body of
+    /// the source (ambiguous lookalikes or unmatched additions), so a later `realign: "names"` on
+    /// an unchanged file still refuses moving their assembly names without identity evidence.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub unsettled: std::collections::BTreeSet<usize>,
 }
 
 /// The importer a linked source was read with: enough to read the file again, or to say what is
@@ -8333,6 +8492,33 @@ impl DesignLink {
 }
 
 impl Document {
+    /// Whether component `component` is a linked subassembly's own component: its link keeps the
+    /// linked design's components as components of their own here ([`LinkTree::components`]),
+    /// each weighed by its own bodies.
+    pub fn keeps_linked_components(&self, component: u64) -> bool {
+        self.links.get(&component).and_then(|link| link.tree.as_ref()).is_some_and(|tree| !tree.components.is_empty())
+    }
+
+    /// The mass values a mass report applies for component `c` ([`Component::mass_values`]),
+    /// except a replacing mass saved for a linked subassembly's own component
+    /// ([`Self::keeps_linked_components`]): its parts are weighed on their own, so a mass that
+    /// stands for the whole subassembly would count them twice. `component.physical_override`
+    /// refuses to save one; one saved before is left out, and the reports that can say so do.
+    pub fn mass_values_of(&self, c: &Component) -> Option<(PhysicalOverride, OverrideMode)> {
+        c.mass_values().filter(|(_, mode)| !(*mode == OverrideMode::Replace && self.keeps_linked_components(c.id)))
+    }
+
+    /// The components whose saved mass values count ([`Self::mass_values_of`]) with an inertia no
+    /// body can have ([`PhysicalOverride::inertia_is_possible`]): the reports that use it say so.
+    pub fn impossible_inertias(&self) -> impl Iterator<Item = &Component> + '_ {
+        self.components.iter().filter(|c| self.mass_values_of(c).is_some_and(|(values, _)| !values.inertia_is_possible()))
+    }
+
+    /// The components whose replacing mass values [`Self::mass_values_of`] leaves out.
+    pub fn ignored_replacing_masses(&self) -> impl Iterator<Item = &Component> + '_ {
+        self.components.iter().filter(|c| c.mass_values().is_some() && self.mass_values_of(c).is_none())
+    }
+
     /// The linked component that keeps component `component` for one of its linked design's own
     /// components ([`LinkTree`]): the linked design decides what it is and where it sits.
     /// `None` for any other component, a linked one included.
@@ -10464,6 +10650,31 @@ impl Document {
     /// body reads and the mass it has never disagree.
     pub fn density(&self, body: &str) -> f64 {
         self.material_density(&self.body_material(body)).unwrap_or(DEFAULT_DENSITY)
+    }
+
+    /// The bodies of the components `counted` accepts (0 is the design itself) that a mass total
+    /// cannot weigh properly: an open body, which adds 0 kg, and a closed one made of the
+    /// [`DEFAULT_MATERIAL`], whose density is a placeholder. A component whose mass values replace
+    /// its bodies' (`component.physical_override`, mode replace) has none, as its bodies are not
+    /// weighed. In body order.
+    pub fn mass_gaps(&self, state: &crate::ModelState, counted: impl Fn(u64) -> bool) -> Vec<MassGap> {
+        let mut gaps = Vec::new();
+        for (body, owner) in state.bodies.iter().zip(self.model_body_components(state)) {
+            if !counted(owner) {
+                continue;
+            }
+            let replaced =
+                self.components.iter().find(|c| c.id == owner).and_then(|c| self.mass_values_of(c)).is_some_and(|(_, m)| m == OverrideMode::Replace);
+            if replaced {
+                continue;
+            }
+            if !body.is_closed() {
+                gaps.push(MassGap { component: owner, body: body.name.to_string(), reason: MassGapReason::Open });
+            } else if self.body_material(&body.name) == DEFAULT_MATERIAL {
+                gaps.push(MassGap { component: owner, body: body.name.to_string(), reason: MassGapReason::DefaultMaterial });
+            }
+        }
+        gaps
     }
 
     /// A material defined in this design, by name (case-insensitive).
