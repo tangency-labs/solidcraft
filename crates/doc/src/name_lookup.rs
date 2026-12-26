@@ -4180,9 +4180,23 @@ pub fn face_has_name(b: &ModelBody, index: usize, name: &str) -> bool {
 }
 
 /// Whether a colour saved on the face named `name` is face `index`'s: as [`face_has_name`], but a
-/// numbered piece is that piece alone (see [`crate::history_names::matches_look`]).
+/// numbered piece is that piece alone (see [`crate::history_names::matches_look`]), and a piece a
+/// split line along a seam parts from it is not it (see [`crate::history_names::parted_from`]).
 pub fn face_has_look(b: &ModelBody, index: usize, name: &str) -> bool {
-    face_answers_to(b, index, name, crate::history_names::matches_look)
+    if !face_answers_to(b, index, name, crate::history_names::matches_look) {
+        return false;
+    }
+    let names = naming::names(b);
+    let parted = crate::history_names::parted_from(&names, name, 0..names.faces.len());
+    !crate::history_names::is_parted(&names, index, &parted)
+}
+
+/// For each of `names`, the faces of `b` a colour saved under it is on by name: every face
+/// [`face_has_look`] is true for, found as the colours are when they are drawn.
+pub fn faces_with_looks<'a>(b: &ModelBody, names: impl IntoIterator<Item = &'a str>) -> Vec<Vec<usize>> {
+    let current = naming::names(b);
+    let lookup = FaceNameLookup::new(&current);
+    names.into_iter().map(|name| lookup.look_faces(name, b.body.face_count())).collect()
 }
 
 /// How a saved name is compared with a face: [`crate::history_names::matches_read`] for a pick,
@@ -4356,6 +4370,8 @@ pub(crate) struct FaceNameLookup<'a> {
     /// Faces indexed by raw `strip_piece` of face name, synonyms, and aliases, in ascending
     /// face order (answers [`faces_with_stem`] in `O(1)`).
     by_raw_stem: HashMap<&'a str, Vec<usize>>,
+    /// See [`crate::history_names::may_part`].
+    may_part: bool,
 }
 
 impl<'a> FaceNameLookup<'a> {
@@ -4432,7 +4448,7 @@ impl<'a> FaceNameLookup<'a> {
             }
         }
 
-        Self { names, by_exact, by_core_stem, by_blend_stem, by_inner_stem, by_raw_stem }
+        Self { names, by_exact, by_core_stem, by_blend_stem, by_inner_stem, by_raw_stem, may_part: crate::history_names::may_part(names) }
     }
 
     fn get_stem<'q>(&'q self, root: &'q str, at: &'q str) -> Option<&'q [usize]> {
@@ -4459,7 +4475,16 @@ impl<'a> FaceNameLookup<'a> {
     /// Every face index in `0..max_faces` for which [`face_has_look`] returns `true`, in
     /// ascending order.
     pub(crate) fn look_faces(&self, raw_name: &str, max_faces: usize) -> Vec<usize> {
-        self.faces_by(raw_name, max_faces, crate::history_names::matches_look)
+        let mut faces = self.faces_by(raw_name, max_faces, crate::history_names::matches_look);
+        if faces.is_empty() || !self.may_part {
+            return faces;
+        }
+        // Every piece of the face, also the named one when the name no longer matches it (the
+        // faces around it changed since): it says which pieces the colour is not theirs.
+        let pieces = self.faces_with_stem_slice(raw_name).iter().chain(&faces).copied();
+        let parted = crate::history_names::parted_from(self.names, raw_name, pieces);
+        faces.retain(|&face| !crate::history_names::is_parted(self.names, face, &parted));
+        faces
     }
 
     fn faces_by(&self, raw_name: &str, max_faces: usize, compare: Compare) -> Vec<usize> {

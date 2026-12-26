@@ -672,8 +672,9 @@ impl Document {
             // By name: the named face, every piece a later feature cut it into and the same-named
             // pieces joined to them. A Split Face piece shares its colour across an unsplit
             // curved-surface seam, where the last colour given to either side wins, and never
-            // across a split line (#34786). The cap of one profile of an extrude is named by its
-            // own sides, so the other profiles' caps are not it. Else by the point.
+            // across a split line (#34786), one that lies on a seam and cut nothing included
+            // (#39630). The cap of one profile of an extrude is named by its own sides, so the
+            // other profiles' caps are not it. Else by the point.
             if let Some(n) = &f.name {
                 let lookup = lookup.get_or_insert_with(|| {
                     let names = names_cell.get_or_init(|| crate::naming::names(b));

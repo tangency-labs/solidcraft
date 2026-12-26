@@ -998,6 +998,11 @@ impl ToolSide {
     pub(crate) fn at(&self, p: Vec3) -> f64 {
         self.0.iter().filter_map(|m| m.near(p)).min_by(|a, b| a.0.total_cmp(&b.0)).map_or(f64::NAN, |(_, side)| side)
     }
+
+    /// Whether `p` lies on one of the tool's patches, within `tol` (not where it can't be told).
+    fn holds(&self, p: Vec3, tol: f64) -> bool {
+        self.0.iter().filter_map(|m| m.near(p)).any(|(d, _)| d <= tol)
+    }
 }
 
 /// Whether a sketch curve's chain of segments closes on itself (its end on its start).
@@ -1035,6 +1040,9 @@ impl Span {
 /// inside its trims (SMLib's `CalculateAnInternalPoint`). Each piece of a split face lies wholly
 /// on one side of every field, so one point says which; a face that lies on a field says nothing,
 /// and nor does any piece about a closed 3D curve that turns no one way about its sweep.
+///
+/// With them the edges between those faces and the others that lie along the tool
+/// ([`edges_along`]).
 pub fn split_piece_sides(split: &Body, faces: &[usize], tool: &SplitTool) -> Result<PieceSides> {
     let fields: Vec<ToolSide> = cutters(tool, &reach_of(split), Against::Faces { body: split, faces, solid: false })?
         .iter()
@@ -1107,7 +1115,29 @@ pub fn split_piece_sides(split: &Body, faces: &[usize], tool: &SplitTool) -> Res
                 .collect()
         })
         .collect();
-    Ok(PieceSides { fields: kinds.into_iter().map(|(k, _)| k).collect(), sides })
+    let along = edges_along(split, faces, &fields, tol);
+    Ok(PieceSides { fields: kinds.into_iter().map(|(k, _)| k).collect(), sides, along })
+}
+
+/// The edges of `split` between one of `faces` and a face that is none of them that lie along one
+/// of the tool's `fields`, within `tol` at their ends and three points inside: a tool that runs
+/// along an edge the body already had cuts nothing there, so no new edge says that it did.
+fn edges_along(split: &Body, faces: &[usize], fields: &[ToolSide], tol: f64) -> Vec<usize> {
+    let asked: std::collections::BTreeSet<usize> = faces.iter().copied().collect();
+    let topology = split.topology();
+    (0..topology.edge_count())
+        .filter(|&e| {
+            let between = topology.edge_faces(e);
+            let &[a, b] = between.as_slice() else { return false };
+            if asked.contains(&a) == asked.contains(&b) {
+                return false;
+            }
+            let Some(c) = split.edge_curve(e) else { return false };
+            let [t0, t1] = c.interval();
+            let on = |field: &ToolSide| (0..=4).all(|k| c.point(t0 + (t1 - t0) * f64::from(k) / 4.0).is_some_and(|p| field.holds(p, tol)));
+            fields.iter().any(on)
+        })
+        .collect()
 }
 
 /// A point inside each face of `body` (in its face order), on its surface and inside its trims

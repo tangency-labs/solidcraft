@@ -113,6 +113,16 @@ impl Drop for CopiedBlendNames {
     }
 }
 
+/// The pieces a feature split faces into (see [`Traced::with_pieces`]), by face of the body.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SplitPieces {
+    /// Each piece's role in the feature (`in`, `out`, `+`, …), `None` for a face it did not split.
+    pub(crate) roles: Vec<Option<String>>,
+    /// Faces it did not split, each with a piece that a split line along the edge they already
+    /// met at parts from it (see [`Traced::with_parted`]).
+    pub(crate) parted: Vec<[usize; 2]>,
+}
+
 /// The history of a body over operands that can be named.
 #[derive(Clone, Debug)]
 pub(crate) struct Lineage {
@@ -128,7 +138,7 @@ pub(crate) struct Lineage {
     /// piece's role in the feature (`in`, `out`, `+`, …, see [`Traced::with_pieces`]), `None` for
     /// a face it did not split. Only the feature's own step has them: a later step's lineage reads
     /// the names they gave.
-    pub(crate) pieces: Option<Arc<Vec<Option<String>>>>,
+    pub(crate) pieces: Option<Arc<SplitPieces>>,
 }
 
 impl Lineage {
@@ -479,7 +489,19 @@ impl Traced {
             && pieces.len() == self.body.face_count()
             && pieces.iter().any(Option::is_some)
         {
-            lineage.pieces = Some(Arc::new(pieces));
+            lineage.pieces = Some(Arc::new(SplitPieces { roles: pieces, parted: Vec::new() }));
+        }
+        self
+    }
+
+    /// This body, split into pieces ([`Traced::with_pieces`]), with the faces the split left alone
+    /// that one of its lines parts from a piece all the same: the line runs along the edge the two
+    /// already met at, a cylinder's seam, and cut nothing there. Each is given with that piece.
+    pub(crate) fn with_parted(mut self, parted: Vec<[usize; 2]>) -> Traced {
+        if !parted.is_empty()
+            && let Some(pieces) = self.lineage.as_mut().and_then(|lineage| lineage.pieces.as_mut())
+        {
+            Arc::make_mut(pieces).parted = parted;
         }
         self
     }
