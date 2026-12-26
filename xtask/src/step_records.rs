@@ -9,6 +9,8 @@
 //! - the reader names a record and its line says something else;
 //! - more lines say `silent` than at the base: `git merge-base HEAD REF` with `--base REF`, else the
 //!   one [`find_base`] picks. On main itself that only warns. Without git history it is not judged.
+//!   A line that was wrong before does not count where the list's head says so ([`corrected`]);
+//! - such an entry has no reason, or its record is not `silent`.
 //!
 //! A name matched in part (`name.ends_with("REPRESENTATION")`) names no record.
 
@@ -109,13 +111,18 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let text = std::fs::read_to_string(root.join(LIST)).map_err(|e| format!("{LIST}: {e}"))?;
     let on_main = std::env::var("GITHUB_REF").is_ok_and(|r| r == "refs/heads/main");
     let base = find_base(root, on_main, base_ref)?;
-    let before = base.as_ref().and_then(|b| list_at(root, &b.rev));
+    let before = match &base {
+        Some(base) => list_at(root, &base.rev)?,
+        None => None,
+    };
     let (list, mut errors) = parse(&text);
     errors.extend(miscounted(&list, before.as_ref(), RECORDS));
+    let (corrected, malformed) = corrected(&text, &list);
+    errors.extend(malformed);
     let names = reader_names(root)?;
     errors.extend(judge(&list, &names, MENTIONS));
     if let (Some(base), Some(before)) = (&base, &before)
-        && let Some(e) = newly_silent(&list, before)
+        && let Some(e) = newly_silent(&list, before, &corrected)
     {
         match base.mode {
             Mode::Gate => errors.push(e),
@@ -133,16 +140,21 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-/// The list at commit `rev`, `None` where it has none.
-fn list_at(root: &Path, rev: &str) -> Option<BTreeMap<String, State>> {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["show", &format!("{rev}:{LIST}")])
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    out.status.success().then(|| parse(&String::from_utf8_lossy(&out.stdout)).0)
+/// The list at commit `rev`, `None` where it has none. One that is there and can't be read, as in a clone
+/// without old files, is an error: without it nothing would be compared.
+fn list_at(root: &Path, rev: &str) -> Result<Option<BTreeMap<String, State>>, String> {
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").arg("-C").arg(root).args(args).output();
+        let out = out.map_err(|e| format!("step-records: git {}: {e}", args.join(" ")))?;
+        if !out.status.success() {
+            return Err(format!("step-records: git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    if git(&["ls-tree", "--name-only", "--full-tree", rev, "--", LIST])?.trim().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(parse(&git(&["show", &format!("{rev}:{LIST}")])?).0))
 }
 
 /// The list's records with their states, and what is wrong with its lines.
@@ -157,8 +169,9 @@ fn parse(text: &str) -> (BTreeMap<String, State>, Vec<String>) {
             errors.push(format!("line {at}: `{line}` is not `<record type> <state> <first edition>-<last edition> <area>`"));
             continue;
         };
-        if !editions.split_once('-').is_some_and(|(a, b)| matches!((a.parse::<u8>(), b.parse::<u8>()), (Ok(a), Ok(b)) if 1 <= a && a <= b)) {
-            errors.push(format!("line {at}: `{record}`: `{editions}` is not `<first edition>-<last edition>`"));
+        if !editions.split_once('-').is_some_and(|(a, b)| matches!((a.parse::<u8>(), b.parse::<u8>()), (Ok(a), Ok(b)) if 1 <= a && a <= b && b <= 4))
+        {
+            errors.push(format!("line {at}: `{record}`: `{editions}` is not `<first edition>-<last edition>`, from 1 to 4"));
         }
         let Some(state) = State::parse(state) else {
             errors.push(format!("line {at}: `{record}`: `{state}` is not a state (used, kept, named, helper, silent)"));
@@ -172,6 +185,23 @@ fn parse(text: &str) -> (BTreeMap<String, State>, Vec<String>) {
         last = record;
     }
     (list, errors)
+}
+
+/// The records whose line said `named` or `helper` by mistake and says `silent` now, by the head's
+/// `# corrected: <record type>: <why>`, and what is wrong with those entries. The reader loses no more
+/// than before, so they are not newly silent.
+fn corrected<'a>(text: &'a str, list: &BTreeMap<String, State>) -> (BTreeSet<&'a str>, Vec<String>) {
+    let (mut records, mut errors) = (BTreeSet::new(), Vec::new());
+    for (n, line) in text.lines().enumerate() {
+        let Some(entry) = line.strip_prefix("# corrected:") else { continue };
+        match entry.split_once(':').map(|(record, why)| (record.trim(), why.trim())) {
+            Some((record, why)) if !why.is_empty() && list.get(record) == Some(&State::Silent) => {
+                records.insert(record);
+            }
+            _ => errors.push(format!("line {}: `{line}` is not `# corrected: <record type>: <why>` for a record that is `silent`", n + 1)),
+        }
+    }
+    (records, errors)
 }
 
 /// The record types the list lacks or has too many: by name against the list at the base, else how many.
@@ -238,16 +268,20 @@ fn is_at(name: &Name, place: &str) -> bool {
     }
 }
 
-/// Says which records became `silent` when more are than `before`.
-fn newly_silent(list: &BTreeMap<String, State>, before: &BTreeMap<String, State>) -> Option<String> {
-    let silent = |l: &BTreeMap<String, State>| l.values().filter(|s| **s == State::Silent).count();
-    let (now, then) = (silent(list), silent(before));
+/// Says which records became `silent` when more are than `before`, those of `corrected` aside.
+fn newly_silent(list: &BTreeMap<String, State>, before: &BTreeMap<String, State>, corrected: &BTreeSet<&str>) -> Option<String> {
+    let was_wrong = |r: &str| matches!(before.get(r), Some(State::Named | State::Helper)) && corrected.contains(r);
+    let silent: Vec<&str> = list.iter().filter(|(r, s)| **s == State::Silent && !was_wrong(r)).map(|(r, _)| r.as_str()).collect();
+    let (now, then) = (silent.len(), before.values().filter(|s| **s == State::Silent).count());
     if now <= then {
         return None;
     }
-    let new: Vec<String> =
-        list.iter().filter(|(r, s)| **s == State::Silent && before.get(*r) != Some(&State::Silent)).map(|(r, _)| format!("`{r}`")).collect();
-    Some(format!("{now} record types are `silent`, {then} before, and the number may only fall. New: {}", new.join(", ")))
+    let new: Vec<String> = silent.iter().filter(|r| before.get(**r) != Some(&State::Silent)).map(|r| format!("`{r}`")).collect();
+    Some(format!(
+        "{now} record types are `silent`, {then} before, and the number may only fall. New: {}. If the line was wrong before, say so \
+         in the list's head: `# corrected: <record type>: <why>`",
+        new.join(", ")
+    ))
 }
 
 /// Every record name in the reader's non-test code.
@@ -425,6 +459,7 @@ mod tests {
         assert_eq!(errors("plane used 1-4 x\nblock used 1-4 x"), "line 2: `block` is out of order: it sorts before `plane`");
         assert!(errors("plane read 1-4 x").contains("`plane`: `read` is not a state"));
         assert!(errors("plane used 4-1 x").contains("`plane`: `4-1` is not"));
+        assert!(errors("plane used 1-5 x").contains("`plane`: `1-5` is not `<first edition>-<last edition>`, from 1 to 4"));
         assert!(errors("plane used 1-4").contains("`plane used 1-4` is not"));
     }
 
@@ -465,10 +500,69 @@ mod tests {
     #[test]
     fn more_silent_records_fail_and_are_named() {
         let (before, more) = (list(LINES), list(&LINES.replace("direction helper", "direction silent")));
-        assert_eq!(newly_silent(&before, &before), None);
-        assert_eq!(newly_silent(&before, &more), None, "fewer may land");
-        let e = newly_silent(&more, &before).unwrap();
-        assert_eq!(e, "2 record types are `silent`, 1 before, and the number may only fall. New: `direction`");
+        assert_eq!(newly_silent(&before, &before, &BTreeSet::new()), None);
+        assert_eq!(newly_silent(&before, &more, &BTreeSet::new()), None, "fewer may land");
+        let e = newly_silent(&more, &before, &BTreeSet::new()).unwrap();
+        assert!(e.starts_with("2 record types are `silent`, 1 before, and the number may only fall. New: `direction`."), "{e}");
+    }
+
+    /// A line that was wrong can be put right, by name and with a reason: another record is still
+    /// counted, and so is one that was read before.
+    #[test]
+    fn a_corrected_line_does_not_count_as_newly_silent() {
+        let before = list(LINES);
+        let judged = |change: [&str; 2], entry: &str| {
+            let text = format!("{entry}\n{}", LINES.replace(change[0], change[1]));
+            let now = list(&text);
+            let (records, errors) = corrected(&text, &now);
+            (newly_silent(&now, &before, &records), errors.len())
+        };
+        let direction = ["direction helper", "direction silent"];
+        assert_eq!(judged(direction, "# corrected: direction: nothing uses it"), (None, 0));
+        let (e, errors) = judged(direction, "# corrected: block: was silent already");
+        assert!(e.unwrap().contains("New: `direction`.") && errors == 0);
+        let (e, _) = judged(["plane used", "plane silent"], "# corrected: plane: no longer read");
+        assert!(e.unwrap().contains("New: `plane`."));
+        // No reason, no such record, and one that is not silent.
+        for entry in ["# corrected: direction:", "# corrected: direction", "# corrected: directions: why", "# corrected: plane: why"] {
+            let (e, errors) = judged(direction, entry);
+            assert!(e.is_some() && errors == 1, "{entry}");
+        }
+    }
+
+    /// A commit from before the list has none, which is no error. A list git names and can't read is
+    /// one, as in a clone without the old files, and so is a commit git doesn't have.
+    #[test]
+    fn an_earlier_list_git_cannot_read_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("sc-step-records-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("xtask")).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "before the list"]);
+        std::fs::write(dir.join(LIST), LINES).unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "the list"]);
+        assert_eq!(list_at(&dir, "HEAD~1"), Ok(None));
+        assert_eq!(list_at(&dir, "HEAD"), Ok(Some(list(LINES))));
+        let e = list_at(&dir, "no-such-commit").unwrap_err();
+        assert!(e.contains("ls-tree") && e.contains("no-such-commit"), "{e}");
+        let blob = git(&["rev-parse", &format!("HEAD:{LIST}")]);
+        std::fs::remove_file(dir.join(".git/objects").join(&blob[..2]).join(&blob[2..])).unwrap();
+        let e = list_at(&dir, "HEAD").unwrap_err();
+        assert!(e.contains("git show"), "{e}");
+        assert_eq!(list_at(&dir, "HEAD~1"), Ok(None));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The list and the reader in this tree agree.
