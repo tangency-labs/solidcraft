@@ -686,7 +686,7 @@ crates/engine/src/cmd/sketch_modify.rs:piece_dist dot=1
 crates/engine/src/cmd/sketch_modify.rs:rotate components=2
 crates/engine/src/cmd/sketch_modify.rs:round_corner cross=1,normalized=1
 crates/engine/src/cmd/sketch_modify.rs:seg_cross cross=3
-crates/engine/src/cmd/sketch_modify.rs:support_meets cross=3,dot=3
+crates/engine/src/cmd/sketch_modify.rs:support_meets cross=3
 crates/engine/src/cmd/sketch_modify.rs:twin_sides dot=1,normalized=1
 crates/engine/src/cmd/sketch_pattern.rs:line_direction normalized=1
 crates/engine/src/cmd/sketch_support.rs:endless dot=1,normalized=1

@@ -13818,3 +13818,85 @@ fn deleting_part_of_a_pattern_names_the_pattern_it_releases() {
     let reply = run(&mut s, "selection.delete", json!({"items": items}));
     assert!(s.active_sketch.is_none() && reply.get("released_patterns").is_none(), "{reply}");
 }
+
+/// A circle of radius `r` about the origin and its touching point at `deg` degrees, with the
+/// direction of the tangent there (counter-clockwise).
+fn touching(r: f64, deg: f64) -> (Vec2, Vec2) {
+    let along = Vec2::from_angle(deg.to_radians());
+    (along * r, Vec2::new(-along.y, along.x))
+}
+
+#[test]
+fn extend_a_line_and_an_arc_that_touch_meet_at_the_touching_point() {
+    // The line lies on the tangent at `t` and stops 50 before it; the arc of radius 50 starts 0.5 rad
+    // past it. Both grow to `t`, whichever way the rounding of the tangency falls.
+    for step in 0..36 {
+        let deg = f64::from(step) * 10.0 + 0.5;
+        let (t, u) = touching(50.0, deg);
+        let (a0, a1) = (touching(50.0, deg + 0.5_f64.to_degrees()).0, touching(50.0, deg + 1.5_f64.to_degrees()).0);
+        let (p, q) = (t - u * 100.0, t - u * 50.0);
+        let mut s = new_sketch();
+        let arc =
+            ids(&run(&mut s, "sketch.arc.center_point", json!({"center":[0,0],"start":[a0.x,a0.y],"end":[a1.x,a1.y],"connect":false}))["curves"])[0]
+                .clone();
+        let line = ids(&run(&mut s, "sketch.line", json!({"points":[[p.x,p.y],[q.x,q.y]],"connect":false,"infer":false}))["curves"])[0].clone();
+
+        run(&mut s, "sketch.extend", json!({"curves": [line, arc], "at": [[q.x,q.y],[a0.x,a0.y]]}));
+
+        let sk = sketch(&s);
+        assert!(point_at(&sk, &format!("{line}.end")).dist(t) < 1e-5, "{deg}: the line reaches the touching point");
+        assert!(point_at(&sk, &format!("{arc}.start")).dist(t) < 1e-5, "{deg}: the arc reaches it");
+        assert_eq!(coincident_count(&sk), 1, "{deg}: one Coincident joins them");
+    }
+}
+
+#[test]
+fn extend_two_arcs_that_touch_meet_at_the_touching_point() {
+    // Circles of radius 50 about the origin and about 2t touch at `t`; each arc starts 0.5 rad past it.
+    for step in 0..36 {
+        let deg = f64::from(step) * 10.0 + 0.5;
+        let t = touching(50.0, deg).0;
+        let c2 = t * 2.0;
+        let on = |c: Vec2, deg: f64, past: f64| c + touching(50.0, deg + past.to_degrees()).0;
+        let (a0, a1) = (on(Vec2::ZERO, deg, 0.5), on(Vec2::ZERO, deg, 1.5));
+        let (b0, b1) = (on(c2, deg + 180.0, 0.5), on(c2, deg + 180.0, 1.5));
+        let mut s = new_sketch();
+        let mut arc = |c: Vec2, a: Vec2, b: Vec2| {
+            ids(&run(&mut s, "sketch.arc.center_point", json!({"center":[c.x,c.y],"start":[a.x,a.y],"end":[b.x,b.y],"connect":false}))["curves"])[0]
+                .clone()
+        };
+        let (one, two) = (arc(Vec2::ZERO, a0, a1), arc(c2, b0, b1));
+
+        run(&mut s, "sketch.extend", json!({"curves": [one, two], "at": [[a0.x,a0.y],[b0.x,b0.y]]}));
+
+        let sk = sketch(&s);
+        assert!(point_at(&sk, &format!("{one}.start")).dist(t) < 1e-5, "{deg}: the first arc reaches the touching point");
+        assert!(point_at(&sk, &format!("{two}.start")).dist(t) < 1e-5, "{deg}: the second arc reaches it");
+    }
+}
+
+#[test]
+fn extend_stops_a_line_at_a_circle_and_an_arc_at_a_line_it_touches() {
+    // The exact crossings missed the touch at 8 of these 36 angles for the line, which ran 45 past
+    // it, and at 8 for the arc, which grew on past the line.
+    for step in 0..36 {
+        let deg = f64::from(step) * 10.0 + 0.5;
+        let (t, u) = touching(5.0, deg);
+        let (p, q) = (t - u * 10.0, t - u * 5.0);
+        let mut s = new_sketch();
+        run(&mut s, "sketch.circle.center", json!({"center": [0,0], "radius": 5}));
+        let line = ids(&run(&mut s, "sketch.line", json!({"points":[[p.x,p.y],[q.x,q.y]],"connect":false,"infer":false}))["curves"])[0].clone();
+        run(&mut s, "sketch.extend", json!({"curve": line, "at": [q.x,q.y]}));
+        assert!(point_at(&sketch(&s), &format!("{line}.end")).dist(t) < 1e-5, "{deg}: the line stops at the circle");
+
+        let (a0, a1) = (touching(5.0, deg + 0.5_f64.to_degrees()).0, touching(5.0, deg + 1.5_f64.to_degrees()).0);
+        let (p, q) = (t - u * 5.0, t + u * 5.0);
+        let mut s = new_sketch();
+        let arc =
+            ids(&run(&mut s, "sketch.arc.center_point", json!({"center":[0,0],"start":[a0.x,a0.y],"end":[a1.x,a1.y],"connect":false}))["curves"])[0]
+                .clone();
+        run(&mut s, "sketch.line", json!({"points":[[p.x,p.y],[q.x,q.y]],"connect":false,"infer":false}));
+        run(&mut s, "sketch.extend", json!({"curve": arc, "at": [a0.x,a0.y]}));
+        assert!(point_at(&sketch(&s), &format!("{arc}.start")).dist(t) < 1e-5, "{deg}: the arc stops at the line");
+    }
+}

@@ -2991,7 +2991,8 @@ fn support(sk: &Sketch, ci: usize, cmd: &str) -> Result<Support> {
     }
 }
 
-/// Where two supports meet: the crossings of two lines, a line and a circle, or two circles.
+/// Where two supports meet: the crossings of two lines, a line and a circle, or two circles. A line
+/// or a circle that touches a circle to within rounding meets it at the touching point, as in Trim.
 fn support_meets(a: Support, b: Support, cmd: &str) -> Result<Vec<Vec2>> {
     let mut out = Vec::new();
     match (a, b) {
@@ -3006,36 +3007,27 @@ fn support_meets(a: Support, b: Support, cmd: &str) -> Result<Vec<Vec2>> {
             }
             out.push(p1 + d1 * ((p2 - p1).cross(d2) / den));
         }
-        (Support::Line { p, d }, Support::Circle { c, r }) | (Support::Circle { c, r }, Support::Line { p, d }) => {
-            // |p + s d - c| = r, a quadratic in s.
-            let f = p - c;
-            let (qa, qb, qc) = (d.dot(d), 2.0 * d.dot(f), f.dot(f) - r * r);
-            let disc = qb * qb - 4.0 * qa * qc;
-            if disc >= -1e-9 {
-                let root = disc.max(0.0).sqrt();
-                out.push(p + d * ((-qb - root) / (2.0 * qa)));
-                out.push(p + d * ((-qb + root) / (2.0 * qa)));
+        _ => {
+            if let (Support::Circle { c: c1, r: r1 }, Support::Circle { c: c2, r: r2 }) = (a, b)
+                && c1.dist(c2) <= TOL
+                && (r1 - r2).abs() <= TOL * 10.0
+            {
+                return Err(bad(cmd, "these arcs lie on one circle: they do not meet at a point"));
             }
-        }
-        (Support::Circle { c: c1, r: r1 }, Support::Circle { c: c2, r: r2 }) => {
-            let dv = c2 - c1;
-            let d = dv.len();
-            if d <= TOL {
-                if (r1 - r2).abs() <= TOL * 10.0 {
-                    return Err(bad(cmd, "these arcs lie on one circle: they do not meet at a point"));
+            let shape = |s: Support| match s {
+                Support::Line { p, d } => Shape::Line { a: p, b: p + d },
+                Support::Circle { c, r } => Shape::Round { c, r, start: 0.0, sweep: TAU },
+            };
+            out = intersections_within(&shape(a), &shape(b), TOL * 10.0);
+            // Curves that touch meet at one point, but rounding can leave two crossings a little
+            // apart, equally far for both curves. Where the middle of the two lies on both curves,
+            // it is the touching point.
+            if let [x, y] = out[..] {
+                let middle = (x + y) * 0.5;
+                if [a, b].into_iter().all(|s| shape(s).dist(middle) <= TOL * 10.0 || matches!(s, Support::Line { .. })) {
+                    out = vec![middle];
                 }
-                return Ok(out);
             }
-            if d > r1 + r2 + TOL * 10.0 || d < (r1 - r2).abs() - TOL * 10.0 {
-                return Ok(out);
-            }
-            let along = (r1 * r1 - r2 * r2 + d * d) / (2.0 * d);
-            let h = (r1 * r1 - along * along).max(0.0).sqrt();
-            let u = dv * (1.0 / d);
-            let m = c1 + u * along;
-            let perp = Vec2::new(-u.y, u.x);
-            out.push(m + perp * h);
-            out.push(m - perp * h);
         }
     }
     Ok(out)

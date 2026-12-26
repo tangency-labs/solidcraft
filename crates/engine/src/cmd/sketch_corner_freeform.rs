@@ -198,7 +198,7 @@ fn setback(side: &Side, pc: Vec2, d: f64, id: &str, cmd: &str) -> Result<f64> {
     let pieces: Vec<usize> = if side.at_start { (0..side.segs.len()).collect() } else { (0..side.segs.len()).rev().collect() };
     for i in pieces {
         let Some(seg) = side.segs.get(i) else { continue };
-        let mut found: Vec<f64> = super::sketch_modify::support::hits_for(cmd, &circle, seg, &mut budget)?
+        let mut found: Vec<f64> = super::sketch_modify::support::hits_for(cmd, &circle, seg, &mut budget, solidcraft_sketch::intersections)?
             .into_iter()
             .map(|h| i as f64 + seg.closest_param(h))
             .filter(|u| (u - side.corner_u()).abs() > NEAR)
