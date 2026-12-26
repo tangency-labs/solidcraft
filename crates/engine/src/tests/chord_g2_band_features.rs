@@ -329,6 +329,171 @@ fn a_round_that_would_remove_the_middle_of_a_short_pin_is_refused() {
     assert!((volume(&mut s) - before).abs() < 1e-9, "the part is as it was");
 }
 
+/// The block of #39519, 40 long with a wall 14 tall along its back, `limit` standing on it by the
+/// wall's foot at x 30, and `beside` in the floor in front of the foot at x 16.
+fn foot_with(limit: &serde_json::Value, beside: Option<&serde_json::Value>) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, -30, 0], "length": 40, "width": 30, "height": 12, "operation": "new", "body_name": "P"}));
+    run(&mut s, "solid.box", json!({"corner": [0, -10, 12], "length": 40, "width": 10, "height": 14, "operation": "join", "targets": ["P"]}));
+    let command = if limit["radius"].is_null() { "solid.box" } else { "solid.cylinder" };
+    run(&mut s, command, limit.clone());
+    if let Some(cylinder) = beside {
+        run(&mut s, "solid.cylinder", cylinder.clone());
+    }
+    s
+}
+
+/// What stands by the foot in [`foot_with`]: #39519's column, 2.223 out of the wall, and a rib
+/// 3.223 out of it.
+fn column_and_rib() -> [serde_json::Value; 2] {
+    [
+        json!({"base": [30, -9.143, 10], "radius": 3.08, "height": 16, "operation": "join", "targets": ["P"]}),
+        json!({"corner": [30, -13.223, 12], "length": 3, "width": 4.223, "height": 14, "operation": "join", "targets": ["P"]}),
+    ]
+}
+
+/// #39519's pin, 0.854 from the wall and 2.006 high.
+fn short_pin() -> serde_json::Value {
+    json!({"base": [16, -10.854, 10], "radius": 0.677, "height": 4.006, "operation": "join", "targets": ["P"]})
+}
+
+/// A hole where [`short_pin`] stands, 3 deep.
+fn hole_for_pin() -> serde_json::Value {
+    json!({"base": [16, -10.854, 9], "radius": 0.677, "height": 8, "operation": "cut", "targets": ["P"]})
+}
+
+/// The fillet of the foot in [`foot_with`], `kind` with `radius`.
+fn foot_round(kind: &str, radius: f64) -> serde_json::Value {
+    json!({"edges": [[0.8, -10, 12]], "radius": radius, "type": kind})
+}
+
+/// #39519: a round too large for what stands beside its edge named a radius that was refused too,
+/// since it would remove the pin, or fill the hole, inside its band. It names none there. Without
+/// the pin it names one, and that builds.
+#[test]
+fn a_round_refused_for_its_size_names_none_at_which_it_loses_a_pin_or_a_hole() {
+    let [column, rib] = column_and_rib();
+    for kind in ["constant", "curvature"] {
+        for (what, limit, beside, radius) in [
+            ("a pin by a column", &column, short_pin(), 2.894),
+            ("a hole by a column", &column, hole_for_pin(), 2.894),
+            ("a pin by a rib", &rib, short_pin(), 4.0),
+        ] {
+            let mut bare = foot_with(limit, None);
+            let refused = bare.execute("solid.fillet", &foot_round(kind, radius)).unwrap_err();
+            let Some(solidcraft_kernel::BlendFit::Radius(named)) = refused.largest_fit() else {
+                panic!("{kind}, {what}: without it a radius is named: {refused}");
+            };
+            assert!(named > 2.2 && named < radius, "{kind}, {what}: {refused}");
+            run(&mut bare, "solid.fillet", foot_round(kind, named));
+
+            let mut s = foot_with(limit, Some(&beside));
+            let before = volume(&mut s);
+            let refused = s.execute("solid.fillet", &foot_round(kind, radius)).unwrap_err();
+            assert_eq!(refused.largest_fit(), None, "{kind}, {what}: {refused}");
+            // the radius named without it is refused with it
+            let lost = s.execute("solid.fillet", &foot_round(kind, named)).unwrap_err().to_string();
+            assert!(lost.contains("inside its band"), "{kind}, {what}: {lost}");
+            assert!((volume(&mut s) - before).abs() < 1e-9, "{kind}, {what}: the part is as it was");
+        }
+    }
+}
+
+/// #39519: beside a rib the floor can be carried on over a hole inside the round's band, which the
+/// round then keeps, so the radius is named as before and builds. The part is the block and wall,
+/// 20000, the rib, 3 x 3.223 x 14, and the round up to the rib, `(1 - pi/4) r^2 30`, less the hole
+/// below the floor and through the round: the round's height `r - sqrt(r^2 - (r - t)^2)` at `t`
+/// from the wall, over the hole's circle, summed over its half angle. So it is with the foot of a
+/// second wall, 40 x 4 x 14 at the front, rounded with it: the two rounds do not meet.
+#[test]
+fn a_round_refused_for_its_size_still_names_one_that_keeps_a_hole() {
+    let [_, rib] = column_and_rib();
+    for facing in [false, true] {
+        let mut s = foot_with(&rib, Some(&hole_for_pin()));
+        let mut edges = vec![json!([20, -10, 12])];
+        if facing {
+            run(&mut s, "solid.box", json!({"corner": [0, -30, 12], "length": 40, "width": 4, "height": 14, "operation": "join", "targets": ["P"]}));
+            edges.push(json!([20, -26, 12]));
+        }
+        let round = |radius: f64| json!({"edges": edges, "radius": radius});
+        let refused = s.execute("solid.fillet", &round(4.0)).unwrap_err();
+        let Some(solidcraft_kernel::BlendFit::Radius(r)) = refused.largest_fit() else {
+            panic!("a radius is named: {refused}");
+        };
+        assert!(r > 3.2 && r <= 3.223, "{refused}");
+        run(&mut s, "solid.fillet", round(r));
+        let (second_wall, length) = if facing { (40.0 * 4.0 * 14.0, 70.0) } else { (0.0, 30.0) };
+        let want = 20_000.0 + 3.0 * 3.223 * 14.0 + second_wall + (1.0 - PI / 4.0) * r * r * length - hole_and_through(r);
+        assert!((volume(&mut s) - want).abs() < 1e-5, "{facing}: {} against {want}", volume(&mut s));
+    }
+}
+
+/// What the hole of [`hole_for_pin`] takes from the foot and a round of radius `r` there.
+fn hole_and_through(r: f64) -> f64 {
+    let (off, a) = (0.854, 0.677);
+    let n = 20_000;
+    let step = PI / f64::from(n);
+    let through: f64 = (0..n)
+        .map(|i| {
+            let angle = (f64::from(i) + 0.5) * step;
+            let t = off - a * angle.det_cos();
+            2.0 * a * a * angle.det_sin() * angle.det_sin() * (r - (r * r - (r - t) * (r - t)).sqrt()) * step
+        })
+        .sum();
+    PI * a * a * 3.0 + through
+}
+
+/// #39519: two rounds that meet at an inner corner are made together, and lose a hole in the band
+/// of one, so no radius is named there, though each foot alone could be rounded with its hole kept.
+/// Without the hole one is named, and it builds.
+#[test]
+fn rounds_that_meet_name_no_radius_at_which_they_lose_a_hole() {
+    let [_, rib] = column_and_rib();
+    let hole = hole_for_pin();
+    for kind in ["constant", "curvature"] {
+        let part = |beside: Option<&serde_json::Value>| {
+            let mut s = foot_with(&rib, beside);
+            run(&mut s, "solid.box", json!({"corner": [0, -30, 12], "length": 6, "width": 21, "height": 14, "operation": "join", "targets": ["P"]}));
+            s
+        };
+        let round = |radius: f64| json!({"edges": [[20, -10, 12], [6, -20, 12]], "radius": radius, "type": kind});
+        let mut bare = part(None);
+        let refused = bare.execute("solid.fillet", &round(4.0)).unwrap_err();
+        let Some(solidcraft_kernel::BlendFit::Radius(named)) = refused.largest_fit() else {
+            panic!("{kind}: without the hole a radius is named: {refused}");
+        };
+        run(&mut bare, "solid.fillet", round(named));
+
+        let mut s = part(Some(&hole));
+        let refused = s.execute("solid.fillet", &round(4.0)).unwrap_err();
+        assert_eq!(refused.largest_fit(), None, "{kind}: {refused}");
+        let lost = s.execute("solid.fillet", &round(named)).unwrap_err().to_string();
+        assert!(lost.contains("hole inside its band"), "{kind}: {lost}");
+    }
+}
+
+/// #39519: a fillet that is reduced or tapered to fit is made as before beside a pin, though the
+/// same fillet at its exact radius is refused naming no radius. Reduced, it stops where its
+/// band would take in the whole pin, `0.854 + 0.677 = 1.531` from the wall, at the last step of
+/// 0.001 before that.
+#[test]
+fn a_round_reduced_or_tapered_beside_a_pin_builds_as_before() {
+    let [column, rib] = column_and_rib();
+    for (limit, radius) in [(&column, 2.894), (&rib, 4.0)] {
+        let mut s = foot_with(limit, Some(&short_pin()));
+        let mut reduced = foot_round("constant", radius);
+        reduced["fit"] = json!("reduce");
+        let made = run(&mut s, "solid.fillet", reduced);
+        assert!(made["radius_applied"].as_f64().is_some_and(|r| (r - 1.53).abs() < 1e-9), "{made}");
+    }
+    let mut s = foot_with(&rib, Some(&short_pin()));
+    let before = volume(&mut s);
+    let mut tapered = foot_round("constant", 4.0);
+    tapered["fit"] = json!("taper");
+    run(&mut s, "solid.fillet", tapered);
+    assert!(volume(&mut s) > before, "{} after {before}", volume(&mut s));
+}
+
 /// #36825: a pin the round covers all over builds as before with every type, however little the
 /// round clears its far side by: 0.18 high under 0.209 there, and 0.39 under 0.429. The round adds
 /// its fill less the pin.
