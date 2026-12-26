@@ -19,8 +19,7 @@ use solidcraft_engine::geom::Aabb3;
 
 use crate::SolveApp;
 use crate::selection::{
-    self, AXES, AXIS_PICKS, Accept, BODIES, CURVES, EDGES, FACES, PLANAR_FACES, PLANES, PROFILES, SelInput, SelectionExt as _, point_value as pt,
-    polyline_mid,
+    self, AXES, Accept, BODIES, CURVES, EDGES, FACES, PLANAR_FACES, PLANES, PROFILES, SelInput, SelectionExt as _, point_value as pt, polyline_mid,
 };
 use crate::tool_modifiers::{Audit, Scope, ToolModifiers};
 use crate::viewport::Hit;
@@ -304,7 +303,7 @@ crate::dialog_descriptor::dialog_descriptors! {
             FeatureKind::ConstructionPlane { plane: PlaneRef::Offset { distance, .. } }) {
             offset: String = "0 mm".into() => shown_expr(distance, ValueKind::Length),
         } => json!({"offset": offset});
-        AnglePlane("construct.plane.at_angle", "PLANE AT ANGLE", [("Plane", PLANES | PLANAR_FACES, false), ("Axis", AXIS_PICKS, false)],
+        AnglePlane("construct.plane.at_angle", "PLANE AT ANGLE", [("Plane", PLANES | PLANAR_FACES, false), (SelInput::axis("Axis"))],
             FeatureKind::ConstructionPlane { plane: PlaneRef::AtAngle { angle, direction_only, through_axis, .. } }) {
             angle: String = "45 deg".into() => shown_expr(angle, ValueKind::Angle),
             direction_only: bool = false => *direction_only,
@@ -1782,7 +1781,7 @@ impl Dialog {
             .named(s.doc.unique_name("Extrude")),
             "solid.revolve" => Dialog::new(
                 Kind::Revolve { angle: "360 deg".into(), operation: 0, axis: None },
-                vec![SelInput::new("Profile", PROFILES | PLANAR_FACES, true), SelInput::new("Axis", AXIS_PICKS, false)],
+                vec![SelInput::new("Profile", PROFILES | PLANAR_FACES, true), SelInput::axis("Axis")],
             ),
             "solid.fillet" => Dialog::new(fillet_kind(&fillet_radius_default(app), false), vec![SelInput::new("Edges", EDGES | FACES, true)]),
             "solid.chamfer" => Dialog::new(fillet_kind(&length_default(s, "1"), true), vec![SelInput::new("Edges", EDGES | FACES, true)]),
@@ -1989,7 +1988,7 @@ impl Dialog {
             ),
             "solid.pattern.circular" => Dialog::new(
                 Kind::PatternCirc { count: "6".into(), angle: "360 deg".into() },
-                vec![SelInput::new("Objects", BODIES, true), SelInput::new("Axis", AXIS_PICKS, false)],
+                vec![SelInput::new("Objects", BODIES, true), SelInput::axis("Axis")],
             ),
             "solid.loft" => Dialog::new(
                 Kind::Loft {
@@ -2102,7 +2101,7 @@ impl Dialog {
                     at: None,
                     refs: Default::default(),
                 },
-                vec![SelInput::new("Profile", PROFILES | PLANES, false), SelInput::new("Axis", AXIS_PICKS, false)],
+                vec![SelInput::new("Profile", PROFILES | PLANES, false), SelInput::axis("Axis")],
             ),
             "solid.combine" => Dialog::new(
                 Kind::Combine {
@@ -2397,10 +2396,10 @@ impl Dialog {
             let takes = |i: &SelInput| {
                 fits(i.accept, sel)
                     && (as_curve.is_none() || i.accept & CURVES != 0)
-                    && (i.accept != AXIS_PICKS || id != "solid.coil")
+                    && (!i.is_axis() || id != "solid.coil")
                     && (i.multi || i.items.is_empty() || split_trim::adds_plane(&d.kind, i, sel))
                     && (planar_ok || i.accept & FACES != 0 || !matches!(sel, Sel::Face { .. }))
-                    && (i.accept != AXIS_PICKS || takes_as_axis(s, sel))
+                    && (!i.is_axis() || takes_as_axis(s, sel))
                     && (feature_body_ok || i.accept & BODIES == 0 || i.accept & selection::FEATURES == 0)
                     && !i.rejects(sel)
             };
@@ -3083,7 +3082,7 @@ impl Dialog {
     /// or Move's pivot and points (`dialogs_move::sel_point`). Other point inputs take the
     /// centre as a vertex (`circle_centre_pick`).
     pub(crate) fn edge_is_centre(&self, inp: &SelInput) -> bool {
-        inp.accept != selection::AXIS_PICKS
+        !inp.is_axis()
             && (matches!(self.kind, Kind::Move { .. }) || (matches!(self.kind, Kind::Construct { .. }) && inp.accept & selection::VERTICES != 0))
     }
 
@@ -3405,7 +3404,7 @@ impl Dialog {
             return None;
         }
         let coil = matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. });
-        (inp.accept != AXIS_PICKS || if coil { coil_takes_as_axis(s, &sel) } else { takes_as_axis(s, &sel) })
+        (!inp.is_axis() || if coil { coil_takes_as_axis(s, &sel) } else { takes_as_axis(s, &sel) })
             .then_some(sel)
             .filter(|sel| crate::dialogs_assembly::alignment_accepts(s, self, sel))
     }
@@ -5582,7 +5581,7 @@ pub(crate) fn hint(inp: &SelInput) -> &'static str {
     let a = inp.accept;
     if a & PROFILES != 0 {
         "click profiles in the view"
-    } else if a == AXIS_PICKS {
+    } else if inp.is_axis() {
         "click an axis, a sketch line, a straight or circular edge, or a cylinder face"
     } else if a & EDGES != 0 {
         "click edges or faces"
@@ -5869,10 +5868,7 @@ fn switch_pattern_type(d: &mut Dialog, session: &Session, cur: usize, ty: usize)
                 SelInput::new("Direction 2", AXES | EDGES, false),
             ],
         ),
-        1 => (
-            Kind::PatternCirc { count: "6".into(), angle: "360 deg".into() },
-            vec![SelInput::new("Objects", BODIES, true), SelInput::new("Axis", AXIS_PICKS, false)],
-        ),
+        1 => (Kind::PatternCirc { count: "6".into(), angle: "360 deg".into() }, vec![SelInput::new("Objects", BODIES, true), SelInput::axis("Axis")]),
         _ => (
             Kind::PathPattern {
                 count: "4".into(),
@@ -6171,7 +6167,7 @@ pub(crate) fn selection_label(s: &Session, names: crate::prefs::OriginPlaneNames
     {
         return label;
     }
-    let axis = (inp.accept == selection::AXIS_PICKS || matches!(d.kind, Kind::Section { .. })) && round_axis(s, item).is_some();
+    let axis = (inp.is_axis() || matches!(d.kind, Kind::Section { .. })) && round_axis(s, item).is_some();
     let sketch_name = |id| s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_else(|| tr!("browser.sketch_name", number = &id.to_string()));
     // Another sketch's point (a Sphere's centre, #9403), named as Select Other names it.
     let external_point = |sketch: u64, id: &str| {
@@ -14302,7 +14298,7 @@ pub(crate) fn is_straight_edge(s: &Session, sel: &Sel) -> bool {
     e.iter().all(|p| (*p - a).cross(dir).len() < tol)
 }
 
-/// Whether an axis input (`selection::AXIS_PICKS`) takes this pick: an edge or face only where
+/// Whether an axis input ([`SelInput::axis`]) takes this pick: an edge or face only where
 /// it has an axis (a straight or circular edge, a cylinder, cone or torus face).
 pub(crate) fn takes_as_axis(s: &Session, sel: &Sel) -> bool {
     match sel {
@@ -15908,6 +15904,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             if let FeatureKind::Fillet { style, .. } = &f.kind {
                 match style {
                     FilletStyle::Constant => {}
+                    FilletStyle::AcrossChamfer => {
+                        d.extra.insert("between_faces".into(), json!(true));
+                    }
                     FilletStyle::FullRound => {
                         d.extra.insert("type".into(), json!("full_round"));
                         dense::fillet_input(&mut d.inputs, &mut d.picked_edges, true);
@@ -15939,6 +15938,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                                 d.extra.insert("radii".into(), json!(radii));
                             }
                             FilletStyle::Constant
+                            | FilletStyle::AcrossChamfer
                             | FilletStyle::FullRound
                             | FilletStyle::Chord
                             | FilletStyle::Curvature
@@ -16006,7 +16006,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             if let FeatureKind::Fillet { faces, .. } = &f.kind
                 && let Some(input) = d.inputs.first_mut()
             {
-                for (i, face) in faces.iter().enumerate() {
+                // The third face is the saved bevel, never an additional user pick.
+                let count = if d.extra.contains_key("between_faces") { 2 } else { faces.len() };
+                for (i, face) in faces.iter().take(count).enumerate() {
                     if let Some(sel) = f
                         .face_names
                         .get(i)

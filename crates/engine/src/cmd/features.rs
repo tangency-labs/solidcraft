@@ -236,7 +236,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<FilletResult>)
         .params(concat!(
             "edges?: [[x,y,z] point on edge | {body, index}], faces?: [point or face name] (round each face's boundary edges); ",
-            "between_faces?: [point or face name, point or face name] (two adjacent faces on one solid, without faces, edges, edge_radii or tangent_chain: true. Only their shared edges are rounded and saved); ",
+            "between_faces?: [point or face name, point or face name] (pick two faces of one solid without faces, edges, edge_radii or tangent_chain: true. Saves shared edges, or replaces one straight chamfer between flat faces with a constant exact round and saves the supports and chamfer); ",
             "radius: expr (required except with type: two_distance or full_round); ",
             "type: full_round takes three flat faces on one solid in order: side, end to round, parallel side. The sides set the radius. Omit edges, between_faces and all size and edge options; ",
             "tangent_chain?: bool (omit for full_round, default false with between_faces, true otherwise: each picked edge's tangent chain is rounded with it; false: exactly the picked edges); ",
@@ -1782,6 +1782,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     let section_face_order = matches!(kind, FeatureKind::FrameMember { .. });
     // A Tab and Slot made now keeps its plates' face history (#26957).
     let plate_face_history = matches!(kind, FeatureKind::TabSlot { .. });
+    let one_piece = solidcraft_doc::offset_face_names_one_piece(&s.model.state(), &kind, &face_names);
     // A picked sheet of a Midsurface keeps the walls it is between (#39192).
     let sheet_walls = solidcraft_doc::sheet_walls(&s.doc, &s.model.state(), &kind, &face_names, s.active_component);
     let comp = s.active_component;
@@ -1800,7 +1801,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         f.edge_names = names;
         f.face_names = face_names;
         f.plain_face_names = false;
-        f.piece_face_names = false;
+        f.piece_face_names = one_piece;
         f.profile_frame = profile_frame;
     }
     s.doc_mut().name_feature_inputs(id);
@@ -4524,9 +4525,9 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
-/// Resolve two adjacent faces to ordinary named edge picks. A face pick kept
-/// in the feature would round its entire boundary on every rebuild.
-fn between_face_edges(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks> {
+/// Adjacent faces save their common edges. Across a chamfer, the restored
+/// edge does not yet exist, so save its supports and the bevel to heal.
+fn between_face_picks(s: &Session, p: &Value, cmd: &str) -> Result<(EdgePicks, Vec<Vec3>)> {
     let Some([first, second]) = p.get("between_faces").and_then(Value::as_array).map(Vec::as_slice) else {
         return Err(bad(cmd, "`between_faces` needs two faces on one solid"));
     };
@@ -4534,7 +4535,7 @@ fn between_face_edges(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks> {
         return Err(bad(cmd, "give `between_faces` without `faces`, `edges` or `edge_radii`"));
     }
     if bool_(p, "tangent_chain") == Some(true) {
-        return Err(bad(cmd, "`between_faces` rounds only shared edges, so turn off `tangent_chain`"));
+        return Err(bad(cmd, "turn off `tangent_chain` for `between_faces`"));
     }
     let st = s.model.state();
     let body = str_(p, "body");
@@ -4567,18 +4568,30 @@ fn between_face_edges(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks> {
     if a == c {
         return Err(bad(cmd, "pick two different faces"));
     }
-    let mut points = Vec::new();
+    let mut picks = EdgePicks { points: Vec::new(), body: Some(b.name.clone()), moved: Vec::new() };
     for edge in b.shared_edges(a, c) {
-        if points.len() >= 1000 {
+        if picks.points.len() >= 1000 {
             return Err(bad(cmd, "the faces share more than 1000 edges"));
         }
         let mid = solidcraft_kernel::edge_middle(&b.body, edge)?.ok_or_else(|| bad(cmd, "cannot locate the middle of a shared edge"))?;
-        points.push(mid);
+        picks.points.push(mid);
     }
-    if points.is_empty() {
-        return Err(bad(cmd, "the two faces must share an edge"));
+    if !picks.points.is_empty() {
+        return Ok((picks, Vec::new()));
     }
-    Ok(EdgePicks { points, body: Some(b.name.clone()), moved: Vec::new() })
+    let strip =
+        b.chamfer_between(&s.doc, a, c).ok_or_else(|| bad(cmd, "the two faces must share an edge or bound one straight chamfer on planar faces"))?;
+    let names = solidcraft_doc::naming::face_names(b);
+    let mut faces = Vec::new();
+    for index in [a, c, strip] {
+        let name = names.get(index).ok_or_else(|| bad(cmd, "missing face name on the chamfer"))?;
+        let point = solidcraft_doc::naming::named_face_point(&st, Some(&b.name), name).map_err(|why| bad(cmd, why))?;
+        if solidcraft_doc::appearance::faces_within(b, point, b.body.tolerance()) != [index] {
+            return Err(bad(cmd, "could not identify the chamfer and both support faces uniquely"));
+        }
+        faces.push(point);
+    }
+    Ok((picks, faces))
 }
 
 fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
@@ -4596,10 +4609,12 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     // Keep these picks out of `faces`: older engines that ignore an unknown
     // option must see no selection, or they could round both perimeters.
     let between = p.get("between_faces").is_some();
-    let faces = if !between && p.get("faces").is_some() { face_points(s, p, cmd)? } else { Vec::new() };
+    let mut faces = if !between && p.get("faces").is_some() { face_points(s, p, cmd)? } else { Vec::new() };
     let face_picked = (p.get("edges").is_none() && !faces.is_empty()).then(|| faces_body(s, p, &faces));
     let picks = if between {
-        between_face_edges(s, p, cmd)?
+        let (picks, supports) = between_face_picks(s, p, cmd)?;
+        faces = supports;
+        picks
     } else if let Some(picked) = &face_picked {
         EdgePicks { points: Vec::new(), body: picked.body.clone(), moved: Vec::new() }
     } else {
@@ -4770,6 +4785,14 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, solidcraft_doc::EDGE_RADII_TAKE));
     }
     let picked_edges = picks.points.len();
+    let style = if between && !faces.is_empty() {
+        if !style.is_constant() || !fit.is_exact() || !corner.is_rolling() || !setbacks.is_empty() {
+            return Err(bad(cmd, "replacing a chamfer requires a constant radius, exact fit and no corner options"));
+        }
+        solidcraft_doc::FilletStyle::AcrossChamfer
+    } else {
+        style
+    };
     let kind = FeatureKind::Fillet {
         faces: faces.into_iter().map(FacePick).collect(),
         edges: picks.points.into_iter().map(Position).collect(),
