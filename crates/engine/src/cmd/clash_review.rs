@@ -79,7 +79,11 @@ struct Bodies<'a> {
     st: &'a ModelState,
     by_name: HashMap<&'a str, usize>,
     by_maker: HashMap<u64, Vec<usize>>,
-    paths: HashMap<String, Vec<u64>>,
+    /// The first body of a feature, at a place, with a name of its own: a pattern makes thousands
+    /// with one feature, and each of them is looked up.
+    by_place: HashMap<(u64, Vec<u64>, &'a str), usize>,
+    /// Where each body of the model is.
+    paths: Vec<Vec<u64>>,
 }
 
 /// Why a body a finding was saved with is not in the model.
@@ -96,8 +100,13 @@ impl<'a> Bodies<'a> {
         for (i, b) in st.bodies.iter().enumerate() {
             by_maker.entry(b.feature).or_default().push(i);
         }
-        let paths = s.doc.body_frames(&s.model.state()).into_iter().map(|(name, _, path, _)| (name, path)).collect();
-        Bodies { s, st, by_name: st.bodies.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect(), by_maker, paths }
+        let named: HashMap<String, Vec<u64>> = s.doc.body_frames(&s.model.state()).into_iter().map(|(name, _, path, _)| (name, path)).collect();
+        let paths: Vec<Vec<u64>> = st.bodies.iter().map(|b| named.get(&b.name).cloned().unwrap_or_default()).collect();
+        let mut by_place = HashMap::new();
+        for (i, (b, path)) in st.bodies.iter().zip(&paths).enumerate() {
+            by_place.entry((b.feature, path.clone(), b.definition_name())).or_insert(i);
+        }
+        Bodies { s, st, by_name: st.bodies.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect(), by_maker, by_place, paths }
     }
 
     fn name(&self, i: usize) -> &'a str {
@@ -109,7 +118,7 @@ impl<'a> Bodies<'a> {
     }
 
     fn path(&self, i: usize) -> &[u64] {
-        self.paths.get(self.name(i)).map_or(&[], Vec::as_slice)
+        self.paths.get(i).map_or(&[], Vec::as_slice)
     }
 
     /// The body `seen` is now, as review markups find theirs: made by the same feature. A component
@@ -120,13 +129,15 @@ impl<'a> Bodies<'a> {
             return None;
         }
         let source = seen.source.as_deref().unwrap_or(&seen.body);
-        let made = self.by_maker.get(&seen.feature).filter(|_| seen.feature != 0).map_or(&[][..], Vec::as_slice);
-        let here: Vec<usize> = made.iter().copied().filter(|&i| self.path(i) == seen.path).collect();
-        if let Some(&i) = here.iter().find(|&&i| self.source(i) == source) {
+        if seen.feature != 0
+            && let Some(&i) = self.by_place.get(&(seen.feature, seen.path.clone(), source))
+        {
             return Some(i);
         }
-        if let [only] = here.as_slice() {
-            return Some(*only);
+        let made = self.by_maker.get(&seen.feature).filter(|_| seen.feature != 0).map_or(&[][..], Vec::as_slice);
+        let mut here = made.iter().copied().filter(|&i| self.path(i) == seen.path);
+        if let (Some(only), None) = (here.next(), here.next()) {
+            return Some(only);
         }
         // Remade under its name by Convert to Sheet Metal, or saved without its feature.
         let remade = |i: &usize| {

@@ -2907,6 +2907,34 @@ fn renamed_and_deleted_bodies_keep_their_own_decisions() {
     assert_eq!((&out["removed"], &out["count"]), (&json!(true), &json!(0)), "{out}");
 }
 
+/// One feature makes all the bodies of a pattern. Each finding stays with its own two of them, also
+/// when one is renamed and when the pattern gets shorter.
+#[test]
+fn the_bodies_of_a_pattern_keep_their_own_findings() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [0, 0, 0], "name": "Seed", "body_name": "Link"}));
+    let row = |count: u32| json!({"features": ["Seed"], "dir1": [1, 0, 0], "count1": count, "spacing1": 3.5, "name": "Row"});
+    run(&mut s, "solid.pattern.rectangular", row(6));
+    save_check(&mut s);
+    let r = reviewed(&mut s);
+    let pairs: Vec<[String; 2]> = r["overlaps"].as_array().unwrap().iter().map(pair).collect();
+    assert_eq!((pairs.len(), &r["review"]["counts"]["open"]), (5, &json!(5)), "{r}");
+
+    let [a, b] = pairs.iter().find(|p| !p.contains(&"Link".to_string())).unwrap().clone();
+    set(&mut s, &a, &b, "to_fix", "too close");
+    run(&mut s, "body.rename", json!({"body": a, "name": "Third"}));
+    let r = reviewed(&mut s);
+    let counts = &r["review"]["counts"];
+    assert_eq!((&counts["open"], &counts["to_fix"], &counts["new"], &counts["fixed"]), (&json!(4), &json!(1), &json!(0), &json!(0)), "{r}");
+    assert_eq!(state(&r, "Third", &b), "to_fix", "{r}");
+
+    run(&mut s, "timeline.edit", json!({"feature": "Row", "set": {"pattern": {"count1": 5}}}));
+    let r = reviewed(&mut s);
+    let fixed = r["review"]["fixed"].as_array().unwrap();
+    assert_eq!((fixed.len(), r["overlaps"].as_array().unwrap().len()), (1, 4), "{r}");
+    assert_eq!(fixed[0]["gone"].as_array().map(Vec::len), Some(1), "{r}");
+}
+
 /// Two copies of one part keep separate decisions, also when the first is deleted and its name
 /// goes to the second. A decision for the two bodies counts over one for the whole part.
 #[test]
