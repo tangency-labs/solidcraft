@@ -985,8 +985,12 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
             let open = match above {
                 Some(above) => {
                     let leaning = leaning_beside_a_foot(k, b, beside, tol)?;
-                    let made_up = match leaning {
-                        Some(_) => beside_a_foot(k, b, beside, &under_mouths, &above, tol)?,
+                    let made_up = match &leaning {
+                        // its rim is a circle only within `oval`
+                        Some(hole) => {
+                            let near = tol + hole.oval;
+                            beside_a_foot(k, b, beside, &under_mouths, &above, near)?
+                        }
                         None => None,
                     };
                     if let (Some(leaning), Some((open, feet))) = (leaning, made_up) {
@@ -1146,6 +1150,8 @@ struct LeaningHole {
     middle: Point2,
     /// Its radius.
     radius: f64,
+    /// More than its rim on the face, an ellipse, is off its circle.
+    oval: f64,
 }
 
 impl LeaningHole {
@@ -1222,17 +1228,19 @@ fn leaning_beside_a_foot(
     let up = c.along.cross(c.across);
     Ok(circle.map(|(center, radius, d)| {
         let on_face = d - axis * (d.dot(up) / axis.dot(up));
+        let aside = axis.cross(up).length();
         LeaningHole {
             plane: [along, across],
             outline: whole_circle(center, radius),
             middle: Point2::new(on_face.dot(c.along), on_face.dot(c.across)),
             radius,
+            oval: radius * aside * aside,
         }
     }))
 }
 
 /// The holes just `below` the face in `mouth`, and what stands just `above` the face in it. `None`
-/// unless they make up all of it.
+/// unless they make up all of it. `tol`: how far off an arc an edge of the mouth may be.
 fn beside_a_foot(
     k: &Kernel,
     b: &Brep,
