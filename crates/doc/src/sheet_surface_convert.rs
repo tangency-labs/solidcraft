@@ -1908,17 +1908,19 @@ fn read_surfaces(
             }
         }
     };
-    // The radius of a wide round (a roll by [`ROLL_FROM`], no modelled bend) that meets a plane along
-    // a straight edge, recognizing. Of two wide rounds that meet, the radius at which their angle is
-    // both their misses: each misses the line they would share by its own.
+    // The radius of a wide round (a roll by [`ROLL_FROM`], no modelled bend) whose axis edge `e` runs
+    // along to within `sine`, recognizing.
+    let wide_round = |e: usize, s: &Shape, sine: f64| -> Option<f64> {
+        let Shape::Cylinder { axis, radius, inward, .. } = *s else { return None };
+        let inside = if inward { radius - modelled_t } else { radius };
+        let [t0, t1] = q.edge_interval(e).filter(|_| recognizing && inside >= ROLL_FROM * t)?;
+        cad_geom::sheet_round::runs_along(q.edge_at(e, t0)?.0, q.edge_at(e, t1)?.0, axis, sine)?.then_some(radius)
+    };
+    // The radius of a wide round that meets a plane along a straight edge. Of two wide rounds that
+    // meet, the radius at which their angle is both their misses: each misses the line they would
+    // share by its own.
     let wide = |e: usize, x: &Shape, y: &Shape| -> Option<f64> {
-        let [t0, t1] = q.edge_interval(e).filter(|_| recognizing)?;
-        let ends = (q.edge_at(e, t0)?.0, q.edge_at(e, t1)?.0);
-        let round = |s: &Shape| -> Option<f64> {
-            let Shape::Cylinder { axis, radius, inward, .. } = *s else { return None };
-            let inside = if inward { radius - modelled_t } else { radius };
-            (inside >= ROLL_FROM * t && cad_geom::sheet_round::runs_along(ends.0, ends.1, axis, 1e-6)?).then_some(radius)
-        };
+        let round = |s: &Shape| wide_round(e, s, 1e-6);
         match (x, y) {
             (Shape::Cylinder { .. }, Shape::Plane { .. }) => round(x),
             (Shape::Plane { .. }, Shape::Cylinder { .. }) => round(y),
@@ -1933,10 +1935,11 @@ fn read_surfaces(
     };
     // Whether a cylinder runs into a plane at edge `e`, as a bend modelled with its radius does:
     // smoothly, or a hair off it, as in a section drawn with rounded coordinates (#9644). The line
-    // the cylinder would touch the plane at is then within ten tolerances of the edge.
+    // the cylinder would touch the plane at is then within ten tolerances of the edge. What is
+    // `smooth` is tangent too: the walk crosses every edge that becomes a seam (#40049).
     let tangent = |e: usize, x: &Shape, y: &Shape| -> bool {
         let Some(a) = turn(e, x, y) else { return false };
-        a <= SMOOTH
+        smooth(e, x, y)
             || match (x, y) {
                 (Shape::Cylinder { radius, .. }, Shape::Plane { .. }) | (Shape::Plane { .. }, Shape::Cylinder { radius, .. }) => {
                     a <= HAIR_TURN && a * radius <= tol * 10.0
@@ -2254,7 +2257,8 @@ fn read_surfaces(
 
     // A wide round that misses a wall by more than a hair, but was meant to run into it (#40049):
     // the walk stops there, and what lies beyond would be left out without a word. A wall the walk
-    // reached another way (round a tube) is no such: the sheet is cut open at the edge.
+    // reached another way (round a tube) is no such: the sheet is cut open at the edge. So with any
+    // round the walk did not cross to or from a wide one, whatever kept the two from joining.
     if let (true, Some(d)) = (recognizing && !surface, sheet) {
         // Whether another face lies about the sheet's thickness behind face `g`, facing back.
         let walled = |g: usize| -> bool {
@@ -2272,7 +2276,8 @@ fn read_surfaces(
         };
         let missed = side.difference(&skipped).flat_map(|&f| edges_of(f).iter().map(move |&(e, g)| (f, e, g))).find_map(|(f, e, g)| {
             let (Ok(sf), Ok(sg)) = (shape(f), shape(g)) else { return None };
-            let a = turn(e, &sf, &sg).filter(|a| *a <= NEARLY && !smooth(e, &sf, &sg) && wide(e, &sf, &sg).is_some())?;
+            let a = turn(e, &sf, &sg).filter(|a| *a <= NEARLY && !tangent(e, &sf, &sg))?;
+            wide_round(e, &sf, NEARLY).or_else(|| wide_round(e, &sg, NEARLY))?;
             (!side.contains(&g) && !skipped.contains(&g) && !rim(f, g) && !recessed(f, g) && walled(g)).then_some((middle_of(e)?, a))
         });
         if let Some((p, a)) = missed {
@@ -2624,7 +2629,7 @@ fn read_surfaces(
     for (&g, sg) in shaped.iter().filter(|(g, s)| rolled.contains(g) && matches!(s, Shape::Cylinder { .. })) {
         for &(e, h) in edges_of(g).iter().filter(|(_, h)| side.contains(h) && !skipped.contains(h) && !engraved.contains(h)) {
             let Ok(sh @ Shape::Plane { .. }) = shape(h) else { continue };
-            if let Some(a) = turn(e, sg, &sh).filter(|a| *a > SMOOTH && *a <= NEARLY) {
+            if let Some(a) = turn(e, sg, &sh).filter(|a| *a <= NEARLY && !smooth(e, sg, &sh)) {
                 let (p, by) = (at(middle_of(e).unwrap_or_default()), a.to_degrees());
                 return err(format!(
                     "the bend's round meets the face beside it at {p} at an angle of {by:.4}°, not smoothly: make the round tangent to the face"
@@ -6993,6 +6998,60 @@ mod tests {
         assert!(off < 0.02, "{off}");
     }
 
+    /// #40049: a wide round that misses its walls by 0.0035 mm, more than ten of the body's tolerances
+    /// (0.0019), is crossed by the walk as it is joined by the seam. An L 3.87 thick, walls 53.918 and
+    /// 78.557, inside R 48.17, turning 0.616956, 100 long, rounded to 3 decimals: 48 % of it was left,
+    /// without a word. Solid ((53.918 + 78.557)·3.87 + 0.616956/2·(52.04² - 48.17²))·100, each side, 163
+    /// long, within 0.0005 of where it should be: 8 mm³.
+    #[test]
+    fn a_wide_round_more_than_ten_tolerances_off_keeps_its_wall() {
+        use cad_values::Plane;
+        use solidcraft_kernel::extrude;
+
+        let l = section_through(&[
+            (0.0, -1.935, None),
+            (53.918, -1.935, Some((69.718, 0.521))),
+            (84.026, 7.659, None),
+            (148.1, 53.109, None),
+            (145.861, 56.265, None),
+            (81.787, 10.815, Some((68.543, 4.209))),
+            (53.918, 1.935, None),
+            (0.0, 1.935, None),
+        ]);
+        let (conv, sheet, [volume, off]) = recognized(extrude(&Plane::XY, &[l], 0.0, 100.0).unwrap().remove(0), 3.87, 48.17).unwrap();
+        assert_eq!((conv.sheet.panels.len(), conv.sheet.joints.len(), sheet.regions.len()), (3, 2, 1));
+        let expected = ((53.918 + 78.557) * 3.87 + 0.616956 / 2.0 * (52.04 * 52.04 - 48.17 * 48.17)) * 100.0;
+        assert!((volume - expected).abs() < 16.0, "{volume} vs {expected}");
+        assert!(off < 0.02, "{off}");
+    }
+
+    /// #40049: a section of three walls and two wide rounds, rounded to 3 decimals, whose last wall's
+    /// two sides the rounding left out of parallel, so that the sheet has no face behind it: it is
+    /// refused, naming the wall. 31 % of it was left out without a word, where the walk stopped at a
+    /// round that misses its wall by 0.0024 mm.
+    #[test]
+    fn a_wide_round_beside_a_wall_out_of_parallel_is_refused() {
+        use cad_values::Plane;
+        use solidcraft_kernel::extrude;
+
+        let s = section_through(&[
+            (0.0, -1.355, None),
+            (54.873, -1.355, Some((68.162, 3.838))),
+            (74.409, 16.665, None),
+            (78.907, 72.293, Some((80.073, 77.236))),
+            (82.655, 81.609, None),
+            (124.903, 133.391, None),
+            (122.803, 135.104, None),
+            (80.556, 83.322, Some((77.559, 78.248))),
+            (76.206, 72.512, None),
+            (71.708, 16.884, Some((66.324, 5.83))),
+            (54.873, 1.355, None),
+            (0.0, 1.355, None),
+        ]);
+        let said = recognized(extrude(&Plane::XY, &[s], 0.0, 100.0).unwrap().remove(0), 2.71, 16.89).err().unwrap();
+        assert!(said.contains("the panel from the face at (124.903, 133.391") && said.contains("leave it no material"), "{said}");
+    }
+
     /// #40049: a closed tube 1 thick, two flats and two rounds of outside R 20, 50 long, one round 3°
     /// off smooth with the flat beside it: the walk reaches that flat the other way round, and the tube
     /// opens at the crease, as it did before a wide round could join a wall it nearly meets. Its section
@@ -7025,8 +7084,8 @@ mod tests {
     }
 
     /// #40049: an L 3.93 thick with a tight bend, inside R 9.64, 100 long, drawn through points rounded
-    /// to 4 decimals, its bend smooth with one wall only. The walk stops at the bend; the sheet is
-    /// refused or whole, never given with 37 % of the body as when a tight round was joined like a
+    /// to 4 decimals, its bend smooth with one wall only, and one wall's sides a hair out of
+    /// parallel. The sheet is refused or whole, never given with 37 % of the body as when a tight round was joined like a
     /// wide one.
     #[test]
     fn a_tight_bend_a_hair_off_never_loses_a_wall_in_silence() {
@@ -7047,7 +7106,7 @@ mod tests {
         let whole = l.area() * 100.0;
         match recognized(extrude(&Plane::XY, &[l], 0.0, 100.0).unwrap().remove(0), 3.93, 9.64) {
             Ok((_, _, [volume, _])) => assert!((volume - whole).abs() < 5.0, "{volume} vs {whole}"),
-            Err(said) => assert!(said.contains("from where the body has it"), "{said}"),
+            Err(said) => assert!(said.contains("from where the body has it") || said.contains("leave it no material"), "{said}"),
         }
     }
 
