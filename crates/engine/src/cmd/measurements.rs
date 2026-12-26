@@ -369,8 +369,9 @@ impl MeasuredCache {
 #[derive(PartialEq, Eq, Hash)]
 struct MeasuredKey {
     value: String,
-    /// Each item's kind, the index of its face or edge now, and its body's geometry key.
-    items: Vec<(String, Option<u64>, u64)>,
+    /// Each item's kind, point picked (its bits), the index of the face or edge that is now, and its
+    /// body's geometry key.
+    items: Vec<(String, Option<[u64; 3]>, Option<u64>, u64)>,
 }
 
 /// What `kept` found at `items` is remembered by (`None`: it is measured each time). A volume is,
@@ -381,7 +382,8 @@ fn measured_key(scene: &Scene, kept: &KeptMeasurement, items: &[Stand]) -> Optio
     }
     let of = |(item, found): (&MeasuredItem, &Stand)| {
         let geometry = scene.world.body(&found.row.body)?.geometry_key()?;
-        Some((item.kind.clone(), found.pick.as_ref().ok()?.get("index").and_then(Value::as_u64), geometry))
+        let index = found.pick.as_ref().ok()?.get("index").and_then(Value::as_u64);
+        Some((item.kind.clone(), item.at.map(|p| p.map(f64::to_bits)), index, geometry))
     };
     Some(MeasuredKey { value: kept.value.clone(), items: kept.items.iter().zip(items).map(of).collect::<Option<_>>()? })
 }

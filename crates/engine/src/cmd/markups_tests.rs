@@ -1008,7 +1008,7 @@ fn a_kept_measurement_stays_on_its_edge_when_a_step_that_moved_the_body_is_taken
                 run(&mut s, "measurement.add", edge);
             }
             let step = s.doc.features.last().unwrap().id;
-            let mut check = |s: &mut Session, what: &str| {
+            let check = |s: &mut Session, what: &str| {
                 let rows = kept(s);
                 assert!(rows[0]["mm"].as_f64().is_some_and(|mm| (mm - 20.0).abs() < 1e-6), "{command}, measured after: {after}, {what}: {rows:?}");
             };
@@ -1077,8 +1077,9 @@ fn a_kept_measurement_is_lost_where_its_edge_cannot_be_told_from_others_of_its_n
     assert_eq!(numbers(&mut s), [(None, "lost".to_string())]);
 }
 
-/// Convert to Sheet Metal makes the body anew: one measured before it is measured as the sheet, also
-/// when the sheet is renamed, and as itself with the conversion suppressed. A converted body that
+/// Convert to Sheet Metal makes the body anew, here a 100 × 60 × 2 mm plate as a sheet of its rule's
+/// 2.5 mm: one measured before it is measured as the sheet, also when the sheet is renamed, and as
+/// itself with the conversion suppressed. A converted body that
 /// takes the name of a suppressed one never takes its measurements, and the suppressed one is
 /// measured again when it is back, whichever of the two then has to take another name.
 #[test]
@@ -1097,7 +1098,7 @@ fn a_kept_measurement_follows_the_sheet_its_own_body_became_and_no_other() {
         run(&mut s, "measurement.add", volume("Plate"));
         run(&mut s, "sheet.convert", json!({"body": "Plate", "face": [150, 30, 2], "name": "Converted"}));
         run(&mut s, "measurement.add", volume("Plate"));
-        let all = [Some(1000.0), Some(12000.0), Some(12000.0)];
+        let all = [Some(1000.0), Some(15000.0), Some(15000.0)];
         assert_eq!(volumes(&mut s), all);
 
         run(&mut s, "timeline.suppress", json!({"features": ["Pin"], "suppressed": true}));
