@@ -1981,6 +1981,89 @@ fn a_saved_pick_of_a_deleted_placement_is_refused() {
     assert!(error.contains("the face picked is no longer there"), "{error}");
 }
 
+/// #10998: a body of a part's first placement has the part's own name for it (`Pin`), which the next
+/// placement gets when the first one, or the assembly holding it, is deleted. A pick saved on the first
+/// is refused then, not read as the next one's. A placement that was only moved keeps its picks.
+#[test]
+fn a_saved_pick_is_not_the_next_placements_that_got_its_bodys_name() {
+    use solidcraft_doc::construct::GeoRef;
+    // Where along X what the pick names is: the edge runs along Y, the pin along Z.
+    let found = |s: &mut Session, pick: &Value| -> Result<f64, String> {
+        let r = s.execute("component.properties", &json!({"component": "root", "about": pick})).map_err(|e| e.to_string())?;
+        let about = &r["total"]["inertia_about"];
+        Ok(if pick["point"].is_null() { &about["axis"]["origin"][0] } else { &about["point"][0] }.as_f64().unwrap())
+    };
+    let gone = |s: &mut Session, picks: &[(Value, &str, f64)], when: &str| {
+        for (pick, what, _) in picks {
+            let got = found(s, pick);
+            assert!(got.as_ref().is_err_and(|e| e.contains(&format!("the {what} picked is no longer there"))), "{when}, {pick}: {got:?}");
+        }
+    };
+    let shift = |s: &mut Session, occurrence: &Value, x: f64, capture: bool| {
+        run(s, "occurrence.move", json!({"occurrence": occurrence, "translate": [x, 0, 0], "capture": capture}));
+    };
+    let saved = |s: &Session, mut pick: GeoRef| {
+        pick.name_picks(&s.world_state().unwrap());
+        serde_json::to_value(&pick).unwrap()
+    };
+    for assembly in [false, true] {
+        let mut s = Session::default();
+        // The assembly, or the part itself, is what is placed three times.
+        let mut placed = json!(null);
+        for name in ["Assembly", "Part"].into_iter().skip(usize::from(!assembly)) {
+            let made = run(&mut s, "component.create", json!({"name": name, "grounded": false}));
+            placed = if placed.is_null() { made } else { placed };
+        }
+        run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "Block"}));
+        run(&mut s, "solid.cylinder", json!({"base": [20, 50, 0], "radius": 5, "height": 20, "operation": "new", "body_name": "Pin"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let first = placed["occurrence"].clone();
+        let wall = GeoRef::Face { at: Vec3::new(25.0, 50.0, 10.0), name: None, body: None };
+        let mut picks = vec![
+            (json!({"axis": saved(&s, GeoRef::Edge { at: Vec3::new(0.0, 10.0, 0.0), name: None })}), "edge", 0.0),
+            (json!({"point": saved(&s, GeoRef::Vertex { at: Vec3::ZERO, edges: None })}), "vertex", 0.0),
+            (json!({"axis": saved(&s, wall.clone())}), "face", 20.0),
+        ];
+        for capture in [false, true] {
+            shift(&mut s, &first, 70.0, capture);
+            for (pick, _, x) in &picks {
+                let got = found(&mut s, pick);
+                assert!(got.as_ref().is_ok_and(|got| (got - x - 70.0).abs() < 1e-9), "the only one moved, {pick}: {got:?}");
+            }
+            shift(&mut s, &first, -70.0, capture);
+        }
+
+        let copy = |s: &mut Session, x: f64| {
+            run(s, "occurrence.copy", json!({"component": placed["component"], "translate": [x, 0, 0]}))["occurrence"].clone()
+        };
+        let (second, third) = (copy(&mut s, 100.0), copy(&mut s, 300.0));
+        // Several bodies have the wall now, so the pick keeps the one it was made on.
+        let on_pin = json!({"axis": saved(&s, wall)});
+        assert_eq!(on_pin["axis"]["body"], "Pin", "{on_pin}");
+        for capture in [false, true] {
+            shift(&mut s, &first, 70.0, capture);
+            let got = found(&mut s, &on_pin);
+            assert!(got.as_ref().is_ok_and(|got| (got - 90.0).abs() < 1e-9), "the first of three moved: {got:?}");
+            shift(&mut s, &first, -70.0, capture);
+        }
+        picks.push((on_pin.clone(), "face", 20.0));
+
+        run(&mut s, "selection.delete", json!({"occurrences": [first]}));
+        assert!(s.world_state().unwrap().body("Pin").is_some(), "the next placement has the name");
+        gone(&mut s, &picks, "the first of three deleted");
+        run(&mut s, "selection.delete", json!({"occurrences": [second]}));
+        gone(&mut s, &picks, "one left");
+
+        // On the one left, which has the name now, a pick is found where its point is. Once that one is
+        // moved, nothing saved tells which placement had the name when the pick was made.
+        let mut on_third = on_pin;
+        on_third["axis"]["at"] = serde_json::to_value(Vec3::new(325.0, 50.0, 10.0)).unwrap();
+        close(&json!(found(&mut s, &on_third).unwrap()), 320.0);
+        shift(&mut s, &third, 70.0, true);
+        gone(&mut s, &[(on_third, "face", 320.0)], "the one left moved");
+    }
+}
+
 /// #10998: a sketch line and a construction axis of a part placed twice are those of the placement
 /// measured, whichever one is active. For the whole design they are where the view draws them.
 #[test]
