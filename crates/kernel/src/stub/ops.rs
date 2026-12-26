@@ -705,19 +705,11 @@ pub fn stitch_order(_bodies: &[&Body], _tol: f64) -> Result<Option<Vec<usize>>> 
     refused("stitch")
 }
 
-/// Sew for the explicit Sew command.
-///
-/// # Errors
-/// This kernel cannot sew bodies.
-pub fn stitch_at_requested_tolerance(_bodies: &[&Body], _tol: f64) -> Result<Body> {
-    refused("stitch")
-}
-
-/// Surface bodies sewn into one that stays a surface where its shells close.
+/// Surface bodies sewn as a Stitch feature asks for it.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn stitch_as_surface(_bodies: &[&Body], _tol: f64, _requested: bool) -> Result<Body> {
+pub fn stitch_sheets(_bodies: &[&Body], _tol: f64, _how: crate::SheetStitch) -> Result<Body> {
     refused("stitch")
 }
 

@@ -64,7 +64,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_stitch")
         .contract(&STITCH_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("bodies: [names] (surfaces sewn into the first; a solid when they close); tolerance?: expr (default: tight); allow_open?: bool (default false; suppress the open-boundary warning for an intentionally open sheet); stays_surface?: bool (default false: a result whose shells close is a solid; true keeps it a closed surface body until a Stitch without it)", feature_common_doc!())),
+        .params(concat!("bodies: [names] (surfaces sewn into the first; a solid when they close); tolerance?: expr (default: tight); allow_open?: bool (default false; suppress the open-boundary warning for an intentionally open sheet); stays_surface?: bool (default false: a result whose shells close is a solid; true keeps it a closed surface body until a Stitch without it); faced?: bool (default true: a sheet that stays open faces the way its first patch, a face of the first of `bodies`, faces; false: the way most of its patches face, as Stitches saved before it keep)", feature_common_doc!())),
     CommandSpec::new("surface.thicken", "Thicken", crate::checked!("surface.thicken", thicken)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_thicken")
@@ -1569,6 +1569,10 @@ fn stitch(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => false,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`stays_surface` must be true or false"))?,
     };
+    let faced = match p.get("faced") {
+        None | Some(Value::Null) => true,
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`faced` must be true or false"))?,
+    };
     add_feature(
         s,
         p,
@@ -1578,6 +1582,7 @@ fn stitch(s: &mut Session, p: &Value) -> Result<Value> {
             tolerance,
             allow_open,
             stays_surface,
+            faced,
             form_seam: None,
         },
     )

@@ -5,9 +5,10 @@
 //!
 //! A stitch is `SmBrep::StitchFaces` at the caller's tolerance, once, then
 //! `SmBrep::OrientTrimmedSurfaces`: outward where the faces close into a solid, else only made to
-//! agree across their shared edges, each open sheet keeping the side of its first face in the
-//! body's face order. `StitchAndOrient` is not used: it caps the tolerance and stitches a second time,
-//! so the caller's tolerance would not be the one that decides.
+//! agree across their shared edges, an open sheet facing the way most of its faces do or, where
+//! the caller asks for it, its first face does ([`stitch_facing`]). `StitchAndOrient` is not used:
+//! it caps the tolerance and stitches a second time, so the caller's tolerance would not be the
+//! one that decides.
 //!
 //! `StitchFaces` glues an edge only to an edge one face uses: a sheet laid on edges two faces of
 //! a solid already share (a cover over a box's top) is left beside the solid. Edges still lamina
@@ -42,7 +43,7 @@ use solidcore::topology::brep::p1::SetRegionVoidType;
 use solidcore::topology::brep::p2::{cover_widest_tolerance, is_manifold_solid, ArenaNotifyState};
 use solidcore::topology::brep::p3::{
     brep_copy, delete_face, merge_brep, notify_serial, orient_trimmed_surfaces, topology_ref,
-    with_kernel_callbacks, DeleteFaceOptions,
+    unify_normals, with_kernel_callbacks, DeleteFaceOptions,
 };
 use solidcore::topology::brep::p4::{stitch_faces, stitch_faces_at_requested_tolerance};
 use solidcore::topology::brep::p5::{
@@ -55,6 +56,8 @@ use solidcore::topology::edgeuse::p3::has_very_long_edges;
 use solidcore::topology::face::p2::{self as face_p2, face_side_regions};
 use solidcore::topology::topology_traverser::Marks;
 use solidcore::topology::{edge, Brep, EdgeId, FaceId, FaceuseId, RegionId, VertexId};
+
+pub use solidcore::topology::brep::p3::SheetSide;
 
 use crate::body::{finish, finish_under, give_missing_trims, Body, Contract, Expect, Proof};
 use crate::error::status;
@@ -73,9 +76,9 @@ type Out<T> = std::result::Result<T, Error>;
 ///
 /// A result that closes into a solid faces outward. In one that stays open the faces are only
 /// made to agree across their shared edges: an open sheet (the faces reached from its first
-/// across shared edges, some with an edge no other face shares) faces the way its first face
-/// (in the body's face order) faced when it came in; a closed shell beside it faces the way
-/// most of its faces did.
+/// across shared edges, some with an edge no other face shares) and a closed shell beside it
+/// each face the way most of their faces did when they came in, their first face's where as many
+/// came in each way ([`stitch_facing`] takes the sheet's side).
 ///
 /// # Errors
 /// [`Error::Argument`] for a tolerance that is not finite and positive; [`Error::Unsupported`]
@@ -89,13 +92,23 @@ pub fn stitch(body: Body, tolerance: f64) -> Result<(Body, bool)> {
     stitch_with(body, tolerance, Sewing::default())
 }
 
-/// Sew a body with the requested tolerance as a hard pairing distance.
+/// [`stitch`], an open sheet of the result facing as `side` says: the way most of its faces
+/// faced when they came in, or the way its first face in the body's face order did ([`gather`]
+/// keeps its bodies' order, so that is a face of the first of them in the sheet). A closed shell
+/// faces as [`stitch`]'s does, whatever `side` is. With `requested`, `tolerance` is a hard
+/// pairing distance, which entity uncertainty does not widen.
 ///
 /// # Errors
 /// Those of [`stitch`].
-pub fn stitch_at_requested_tolerance(body: Body, tolerance: f64) -> Result<(Body, bool)> {
+pub fn stitch_facing(
+    body: Body,
+    tolerance: f64,
+    requested: bool,
+    side: SheetSide,
+) -> Result<(Body, bool)> {
     let how = Sewing {
-        requested: true,
+        requested,
+        side,
         ..Sewing::default()
     };
     stitch_with(body, tolerance, how)
@@ -142,6 +155,8 @@ struct Sewing {
     requested: bool,
     /// The faces are a file's ([`stitch_imported`]), with very long edges among theirs.
     imported: bool,
+    /// The way an open sheet of the result faces.
+    side: SheetSide,
 }
 
 impl Default for Sewing {
@@ -150,6 +165,7 @@ impl Default for Sewing {
             cover: true,
             requested: false,
             imported: false,
+            side: SheetSide::MostFaces,
         }
     }
 }
@@ -191,6 +207,7 @@ fn sewn(
         cover,
         requested,
         imported,
+        side,
     } = how;
     let outcome = if requested {
         stitch_faces_at_requested_tolerance(k, &mut b, tolerance, false)
@@ -211,7 +228,11 @@ fn sewn(
     }
     let oriented = with_kernel_callbacks(k, &mut b, |k, b, env| {
         let mut marks = Marks::default();
-        orient_trimmed_surfaces(k, b, env, &mut marks, true, lamina != 0, None)
+        if lamina == 0 {
+            orient_trimmed_surfaces(k, b, env, &mut marks, true, false, None)
+        } else {
+            unify_normals(k, b, env, &mut marks, side)
+        }
     });
     if let Err(e) = oriented {
         return Ok(Err(status(e)));
@@ -288,9 +309,7 @@ pub struct Sewn {
 }
 
 /// Copies of `bodies` gathered into one body ([`gather`]) and sewn at `tolerance` ([`stitch`]),
-/// with the edges left open. The bodies are unchanged. An open sheet faces the way the first of
-/// the bodies it was sewn from faces (its first face: [`gather`] keeps the bodies' order, their
-/// faces in turn), whatever way the others came in.
+/// with the edges left open. The bodies are unchanged.
 ///
 /// # Errors
 /// Those of [`gather`], [`stitch`] and [`open_edges`].
@@ -1600,9 +1619,8 @@ mod tests {
     /// Sewn in one call with an open sheet, the cube of
     /// [`a_cube_sewn_from_patches_faces_out_whichever_came_in_inward`] is in a body that stays
     /// open, so its faces are only made to agree. It has no open edge of its own, so the
-    /// sheet's rule (the first patch keeps its side) is not for it: it faces the way most of
-    /// its patches came in, whichever comes first, and a cube that came in as a solid stays
-    /// facing out.
+    /// side asked of an open sheet is not for it: it faces the way most of its patches came in,
+    /// whichever comes first, and a cube that came in as a solid stays facing out.
     #[test]
     fn a_closed_shell_sewn_beside_a_sheet_faces_as_most_of_its_patches() {
         all_fixes();
@@ -1613,12 +1631,15 @@ mod tests {
                 if sheet_first {
                     parts = sheet.iter().chain(cube).collect();
                 }
-                let sewn = sew(&parts, 1e-6).unwrap();
-                let what = format!("{what}, sheet first {sheet_first}");
-                assert!(!sewn.closed, "{what}");
-                assert_eq!(sewn.body.counts().unwrap()[0], 9, "{what}");
-                let got = closed_faces_and_those_facing_out(&sewn.body);
-                assert_eq!(got, (6, want_out), "{what}");
+                for side in [SheetSide::MostFaces, SheetSide::FirstFace] {
+                    let (sewn, closed) =
+                        stitch_facing(gather(&parts).unwrap(), 1e-6, false, side).unwrap();
+                    let what = format!("{what}, sheet first {sheet_first}, {side:?}");
+                    assert!(!closed, "{what}");
+                    assert_eq!(sewn.counts().unwrap()[0], 9, "{what}");
+                    let got = closed_faces_and_those_facing_out(&sewn);
+                    assert_eq!(got, (6, want_out), "{what}");
+                }
             }
         };
         let solid = make_box([10.0, 0.0, 0.0], [1.0, 1.0, 1.0]).unwrap();
@@ -1634,20 +1655,26 @@ mod tests {
         }
     }
 
-    /// The open sheet sewn beside the cube faces the way its own first patch faces, whatever
-    /// the cube's patches do and whichever comes first.
+    /// The open sheet sewn beside the cube faces the way its own first patch faces, or the way
+    /// its other two patches do, as asked, whatever the cube's patches do and whichever comes
+    /// first.
     #[test]
-    fn a_sheet_sewn_beside_a_closed_shell_faces_its_first_patchs_way() {
+    fn a_sheet_sewn_beside_a_closed_shell_faces_the_side_asked_for() {
         all_fixes();
         let sheet = three_squares();
         for (at, most_inward) in [(0, false), (0, true), (4, false), (4, true)] {
             let cube = cube_patches(0, at, most_inward);
             for parts in [[&sheet, &cube], [&cube, &sheet]] {
-                let sewn = sew(&parts.into_iter().flatten().collect::<Vec<_>>(), 1e-6).unwrap();
-                assert!(!sewn.closed);
-                for x in [0.5, 1.5, 2.5] {
-                    let along = front_along(&sewn.body, [x, 0.5, 0.0], [0.0, 0.0, 1.0]);
-                    assert_eq!(along, 1.0, "odd one {at}, most inward {most_inward}, x {x}");
+                let parts: Vec<&Body> = parts.into_iter().flatten().collect();
+                for (side, up) in [(SheetSide::FirstFace, 1.0), (SheetSide::MostFaces, -1.0)] {
+                    let (sewn, closed) =
+                        stitch_facing(gather(&parts).unwrap(), 1e-6, false, side).unwrap();
+                    assert!(!closed);
+                    for x in [0.5, 1.5, 2.5] {
+                        let along = front_along(&sewn, [x, 0.5, 0.0], [0.0, 0.0, 1.0]);
+                        let what = format!("odd one {at}, most inward {most_inward}, x {x}");
+                        assert_eq!(along, up, "{what}, {side:?}");
+                    }
                 }
             }
         }

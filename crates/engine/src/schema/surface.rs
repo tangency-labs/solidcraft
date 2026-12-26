@@ -127,6 +127,11 @@ pub struct StitchParams {
     /// without it makes it a solid. Default: false, a result that closes is a solid.
     #[serde(default)]
     pub stays_surface: Option<bool>,
+    /// A sheet that stays open faces the way its first patch, a face of the first body, faces.
+    /// Default: true; `false` faces it the way most of its patches face, as Stitches saved
+    /// before it do.
+    #[serde(default)]
+    pub faced: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }

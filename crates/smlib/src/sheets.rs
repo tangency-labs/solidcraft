@@ -5,6 +5,7 @@
 
 use serde_json::json;
 use solidcore_ops::net_sheet::{NetSheet, NetSheetRefusal};
+use solidcore_ops::stitch::SheetSide;
 
 use crate::trace;
 use crate::{Brep, Result, core};
@@ -19,10 +20,15 @@ impl Brep {
         r
     }
 
-    /// Sew with `tolerance` as the pairing distance, without widening it by entity uncertainty.
-    pub fn stitch_at_requested_tolerance(&self, tolerance: f64) -> Result<(Brep, bool)> {
-        let r = core::merge::stitch_at_requested_tolerance(self.core(), tolerance).map(|(b, closed)| (Brep::made_core(b), closed));
-        trace::call("stitch_at_requested_tolerance", &[self], &r, |(b, _)| vec![b.id], || json!({"tolerance": tolerance}));
+    /// [`Brep::stitch`], an open sheet facing as `side` says: the way most of its faces came in, or
+    /// the way its first face did. With `requested`, `tolerance` is the pairing distance, not
+    /// widened by entity uncertainty.
+    pub fn stitch_facing(&self, tolerance: f64, requested: bool, side: SheetSide) -> Result<(Brep, bool)> {
+        let r = core::merge::stitch_facing(self.core(), tolerance, requested, side).map(|(b, closed)| (Brep::made_core(b), closed));
+        // (`requested` and `first_side`, so that a replay sews it the same way)
+        let first_side = side == SheetSide::FirstFace;
+        let params = || json!({"tolerance": tolerance, "requested": requested, "first_side": first_side});
+        trace::call("stitch", &[self], &r, |(b, _)| vec![b.id], params);
         r
     }
 
