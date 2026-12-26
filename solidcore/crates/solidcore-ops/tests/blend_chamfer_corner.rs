@@ -3791,3 +3791,193 @@ fn a_plate_s_corner_past_its_thickness_or_with_a_facet_is_not_cut_as_a_mitre() {
         );
     }
 }
+
+/// The two extrusions in #19967 case 3. Their outlines change slope at slightly different
+/// y coordinates, leaving a short side edge at the foot of each of the four sloped ridges.
+fn sloped_edges_with_narrow_ends() -> (Body, [[f64; 3]; 4]) {
+    let end_y = 0.4681645887845223;
+    let end_z = 1.675561720794196;
+    let side_x = 4.121267812518166;
+    let side_y = 0.48507125007266594;
+    let profile = |points: &[[f64; 3]], direction| {
+        let lines: Vec<_> = points
+            .iter()
+            .zip(points.iter().cycle().skip(1))
+            .map(|(&start, &end)| Curve::Line { start, end })
+            .collect();
+        extrude(&lines, direction, 5.0, 0.0, DraftCorner::default(), true).unwrap()
+    };
+    let silhouette = profile(
+        &[
+            [0.0, 0.0, 0.0],
+            [0.0, 10.0, 0.0],
+            [0.0, 10.0, 1.0],
+            [0.0, 10.0 - end_y, end_z],
+            [0.0, 6.0, 3.0],
+            [0.0, 4.0, 3.0],
+            [0.0, end_y, end_z],
+            [0.0, 0.0, 1.0],
+        ],
+        [1.0, 0.0, 0.0],
+    );
+    let outline = profile(
+        &[
+            [1.5, 0.0, -1.0],
+            [3.5, 0.0, -1.0],
+            [side_x, side_y, -1.0],
+            [5.0, 4.0, -1.0],
+            [5.0, 6.0, -1.0],
+            [side_x, 10.0 - side_y, -1.0],
+            [3.5, 10.0, -1.0],
+            [1.5, 10.0, -1.0],
+            [5.0 - side_x, 10.0 - side_y, -1.0],
+            [0.0, 6.0, -1.0],
+            [0.0, 4.0, -1.0],
+            [5.0 - side_x, side_y, -1.0],
+        ],
+        [0.0, 0.0, 1.0],
+    );
+    let body =
+        solidcore_ops::boolean::boolean(silhouette, outline, solidcore_ops::BooleanOp::Intersect)
+            .unwrap()
+            .unwrap();
+    let x = (side_x + 5.0) / 2.0;
+    let y = (side_y + 4.0) / 2.0;
+    let z = end_z + (3.0 - end_z) * (y - end_y) / (4.0 - end_y);
+    let picks = [
+        [x, y, z],
+        [x, 10.0 - y, z],
+        [5.0 - x, y, z],
+        [5.0 - x, 10.0 - y, z],
+    ];
+    (body, picks)
+}
+
+/// Each chamfer plane contains the two setback points in a perpendicular section and
+/// extends along the original ridge. At the right front ridge, `dx/dy = 1/4` and
+/// `dz/dy = 3/8`. Reflections supply the directions for the other three ridges.
+fn check_sloped_chamfer_planes(
+    record: &solidcore_record::brep::Brep,
+    picks: &[[f64; 3]],
+    distance: f64,
+) {
+    use solidcore::math::Vec3;
+    use solidcore_record::brep::Surface;
+
+    let along = Vec3::new(0.25, 1.0, 0.375);
+    let into_wall = along.cross(Vec3::new(1.0, -0.25, 0.0)).unitize().unwrap();
+    let into_top = Vec3::new(0.0, -0.375, 1.0).cross(along).unitize().unwrap();
+    for &[x, y, z] in picks {
+        let reflect = |v: Vec3| {
+            Vec3::new(
+                if x < 2.5 { -v.x } else { v.x },
+                if y > 5.0 { -v.y } else { v.y },
+                v.z,
+            )
+        };
+        let pick = Point3::new(x, y, z);
+        let wall = pick + reflect(into_wall) * distance;
+        let top = pick + reflect(into_top) * distance;
+        let face_count = record
+            .faces
+            .iter()
+            .filter(|f| {
+                let Surface::Plane {
+                    origin,
+                    u_axis,
+                    v_axis,
+                } = f.surface
+                else {
+                    return false;
+                };
+                let origin = Point3::from_array(origin);
+                let normal = Vec3::from_array(u_axis)
+                    .cross(Vec3::from_array(v_axis))
+                    .unitize()
+                    .unwrap();
+                [wall, top, wall + reflect(along)]
+                    .iter()
+                    .all(|p| (*p - origin).dot(normal).abs() < 1e-8)
+            })
+            .count();
+        assert_eq!(
+            face_count, 1,
+            "chamfer plane at {pick:?}, distance {distance}"
+        );
+    }
+}
+
+/// At fixed `y`, the original section has width `2 x_right(y) - 5` and height `h(y)`.
+/// For the right front ridge, the cut plane `n·p = c` lies at the asked setback on both supports.
+/// It removes a triangle of area `max(0, n·(x_right, y, h) - c)^2 / (2 n_x n_z)`.
+/// Integrate this quadratic between profile breaks and crossings of the cut plane. Reflections
+/// give the other three equal cuts. Each adds one plane, four edges and three vertices.
+#[test]
+fn separate_chamfers_run_past_narrow_end_faces_together() {
+    all_fixes();
+    for (distance, one, four) in [
+        (0.25, 102.554_735_720, 102.175_210_683),
+        (0.5, 102.150_394_673, 100.557_846_496),
+    ] {
+        for (count, volume, counts) in [(1, one, [19, 48, 31]), (4, four, [22, 60, 40])] {
+            let (body, picks) = sloped_edges_with_narrow_ends();
+            let picked = picks.map(|p| edge_at(&body, p));
+            let made = blend(
+                &body,
+                Blend::Chamfer,
+                &picked[..count],
+                &[distance],
+                &[],
+                Corners::Filled,
+            )
+            .unwrap_or_else(|e| panic!("{count} edges at {distance}: {e:?}"));
+            assert_eq!(made.made.len(), count);
+            let report = body.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{report}");
+            assert_eq!(body.counts().unwrap(), counts);
+            let (record, _) = body.to_record().unwrap();
+            assert_eq!(record.shells.len(), 1);
+            assert!(record
+                .faces
+                .iter()
+                .all(|f| matches!(f.surface, solidcore_record::brep::Surface::Plane { .. })));
+            check_sloped_chamfer_planes(&record, &picks[..count], distance);
+            let measured = body.volume(1e-12).unwrap();
+            assert!((measured - volume).abs() < 1e-8, "{measured} vs {volume}");
+        }
+    }
+}
+
+/// A 45-degree rotation makes the front and back cuts' axis-aligned boxes overlap. Their
+/// actual pieces remain separate, and the same four chamfer planes remove the same volume.
+#[test]
+fn separate_chamfers_past_narrow_end_faces_build_after_rotation() {
+    all_fixes();
+    let (body, picks) = sloped_edges_with_narrow_ends();
+    let turn =
+        solidcore_ops::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], std::f64::consts::FRAC_PI_4)
+            .unwrap();
+    body.transform(&turn).unwrap();
+    let picked = picks.map(|p| edge_at(&body, solidcore_ops::affine::apply_point(&turn, p)));
+    let made = blend(&body, Blend::Chamfer, &picked, &[0.5], &[], Corners::Filled).unwrap();
+    assert_eq!(made.made.len(), 4);
+    assert_eq!(body.counts().unwrap(), [22, 60, 40]);
+    assert_eq!(body.to_record().unwrap().0.shells.len(), 1);
+    let report = body.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+    let measured = body.volume(1e-12).unwrap();
+    assert!((measured - 100.557_846_496).abs() < 1e-8, "{measured}");
+}
+
+/// The front and rear cuts touch beyond a setback of about 0.596 mm, when their planes
+/// reach the same point on the top at y = 5. The separate-cut construction must refuse.
+#[test]
+fn chamfers_that_meet_past_narrow_end_faces_leave_the_body_unchanged() {
+    all_fixes();
+    let (body, picks) = sloped_edges_with_narrow_ends();
+    let picked = picks.map(|p| edge_at(&body, p));
+    let (before, _) = body.to_record().unwrap();
+    let made = blend(&body, Blend::Chamfer, &picked, &[0.6], &[], Corners::Filled);
+    assert!(made.is_err(), "{made:?}");
+    assert_eq!(body.to_record().unwrap().0, before);
+}

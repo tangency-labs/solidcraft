@@ -58,6 +58,7 @@ use crate::error::SolidError;
 use crate::eval::Frame;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::tol::{brep_approx_tol_3d, brep_zone_tol_3d, SmallTopoType};
+use crate::kernel::CancelToken;
 use crate::math::det;
 use crate::math::Vec2;
 use crate::math::EFF_ZERO;
@@ -3198,6 +3199,76 @@ fn reversed(section: RunOutSection) -> RunOutSection {
     }
 }
 
+/// Plan for equal-distance chamfers cut as their half-spaces.
+#[non_exhaustive]
+pub struct ChamferCutPlan {
+    runs: Vec<RunOut>,
+    separation: Option<ChamferCutSeparation>,
+}
+
+impl ChamferCutPlan {
+    /// The runs in pick order and the pair checks to perform against that order, if any.
+    /// Check the clipped pieces before applying or reordering the runs.
+    pub fn into_parts(self) -> (Vec<RunOut>, Option<ChamferCutSeparation>) {
+        (self.runs, self.separation)
+    }
+}
+
+/// Chamfer pairs with nearby infinite prisms and no shared vertex.
+#[non_exhaustive]
+pub struct ChamferCutSeparation {
+    picks: Vec<(StraightWedge, f64)>,
+    tolerance: f64,
+}
+
+impl ChamferCutSeparation {
+    /// Indices of the pairs that need a proof their clipped pieces are separate.
+    pub fn pairs<'a>(
+        &'a self,
+        stop: Option<&'a CancelToken>,
+    ) -> impl Iterator<Item = Result<[usize; 2]>> + 'a {
+        self.picks.iter().enumerate().flat_map(move |(i, (a, da))| {
+            self.picks
+                .iter()
+                .enumerate()
+                .skip(i + 1)
+                .filter_map(move |(j, (b, db))| {
+                    if let Some(error) =
+                        stop.and_then(|stop| stop.check("blend::run_out::chamfer_cut_pairs").err())
+                    {
+                        return Some(Err(error));
+                    }
+                    if a.vertices.iter().any(|v| b.vertices.contains(v)) {
+                        return None;
+                    }
+                    match chamfer_sections_near(a, b, [*da, *db], self.tolerance) {
+                        Ok(true) => Some(Ok([i, j])),
+                        Ok(false) => None,
+                        Err(error) => Some(Err(error)),
+                    }
+                })
+        })
+    }
+}
+
+/// Whether two distinct chamfer prisms might meet, before clipping them to the body.
+fn chamfer_sections_near(
+    a: &StraightWedge,
+    b: &StraightWedge,
+    size: [f64; 2],
+    tol: f64,
+) -> Result<bool> {
+    let apart = line_distance(a.start, a.along, b.start, b.along);
+    let reach = size[0] + size[1] + tol;
+    if !(apart.is_finite() && reach.is_finite()) {
+        return Err(SolidError::invalid_input(
+            "blend::run_out::chamfer_cut_pairs",
+            "the distance and total reach of the two chamfer sections must be finite",
+        ));
+    }
+    Ok(apart <= reach && !one_prism([a, b], size, apart, tol))
+}
+
 /// The run-outs of equal chamfers of convex `edges` (distances `each`) the executives refused,
 /// where the part is convex wherever the cut reaches: `None` where that is not the case.
 ///
@@ -3208,9 +3279,9 @@ fn reversed(section: RunOutSection) -> RunOutSection {
 /// prism trims the further face along the plane, the chamfer the faces' planes and its distance
 /// define, which the executives refuse where the rail leaves its face and the blend ends on more
 /// than one face. A plan is made only where each edge's band lies on its own two faces along
-/// its middle ([`band_on_its_faces`]), every face at its ends is flat, and two edges' sections
-/// come near each other (as [`plan`]) only where the edges meet at a vertex and `meeting` allows
-/// it.
+/// its middle ([`band_on_its_faces`]) and every face at its ends is flat. Where the infinite
+/// prisms of distinct cuts may meet, the caller must prove that the pieces clipped to the body
+/// are separate, except at a shared vertex where `meeting` allows a mitre.
 ///
 /// Chamfers that meet at a vertex are cut together ([`RunOut::cut_together`]): each one's piece is
 /// found in the part as it was, and the part is left with what is within every chamfer's plane.
@@ -3238,7 +3309,7 @@ pub fn plan_chamfer_cut(
     edges: &[EdgeId],
     each: &[f64],
     meeting: bool,
-) -> Result<Option<Vec<RunOut>>> {
+) -> Result<Option<ChamferCutPlan>> {
     if edges.len() != each.len() || edges.is_empty() {
         return Ok(None);
     }
@@ -3249,7 +3320,7 @@ pub fn plan_chamfer_cut(
         return Ok(None);
     }
     let tolerance = (size * 1e-9).max(1e-9);
-    let mut wedges = Vec::new();
+    let mut picks = Vec::new();
     let mut plans = Vec::new();
     for (&e, &d) in edges.iter().zip(each) {
         let Some(w) = straight_wedge(k, b, e, tolerance)? else {
@@ -3273,20 +3344,24 @@ pub fn plan_chamfer_cut(
         {
             return Ok(None);
         }
-        wedges.push(w);
+        picks.push((w, d));
         plans.push(p);
     }
     let mut together = Vec::new();
-    for (i, ((a, pa), &da)) in wedges.iter().zip(&plans).zip(each).enumerate() {
-        for (j, ((c, pc), &dc)) in wedges.iter().zip(&plans).zip(each).enumerate().skip(i + 1) {
-            let apart = line_distance(a.start, a.along, c.start, c.along);
-            if apart <= pa.reach + pc.reach + tolerance
-                && !one_prism([a, c], [da, dc], apart, tolerance)
-            {
-                if !meeting || !a.vertices.iter().any(|v| c.vertices.contains(v)) {
+    let mut check_separation = false;
+    for (i, (a, da)) in picks.iter().enumerate() {
+        for (j, (b, db)) in picks.iter().enumerate().skip(i + 1) {
+            k.check_cancelled("blend::run_out::plan_chamfer_cut")?;
+            if !chamfer_sections_near(a, b, [*da, *db], tolerance)? {
+                continue;
+            }
+            if a.vertices.iter().any(|v| b.vertices.contains(v)) {
+                if !meeting {
                     return Ok(None);
                 }
                 together.extend([i, j]);
+            } else {
+                check_separation = true;
             }
         }
     }
@@ -3295,7 +3370,10 @@ pub fn plan_chamfer_cut(
             p.cut_together = true;
         }
     }
-    Ok(Some(plans))
+    Ok(Some(ChamferCutPlan {
+        runs: plans,
+        separation: check_separation.then_some(ChamferCutSeparation { picks, tolerance }),
+    }))
 }
 
 /// A chamfer of two sizes on one edge as the half-space it cuts off ([`plan_sized_chamfer_cut`]).
@@ -5181,6 +5259,37 @@ mod tests {
             .ok_or_else(|| SolidError::invalid_input("test", "no wedge"))?;
         let i = usize::from(w.normals[0].z < 0.5);
         Ok((w, w.faces[i], w.into[i]))
+    }
+
+    #[test]
+    fn chamfer_pair_scan_polls_even_when_the_pair_is_skipped() -> Result<()> {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::default(), 18.0, 10.0, 10.0)?;
+        let (w, _, _) = top_front(&k, &mut b)?;
+        let separation = ChamferCutSeparation {
+            picks: vec![(w, 0.5), (w, 0.5)],
+            tolerance: 1e-8,
+        };
+        assert!(separation.pairs(None).next().is_none());
+        let spent = CancelToken::with_fuel(0);
+        assert!(matches!(
+            separation.pairs(Some(&spent)).next(),
+            Some(Err(SolidError::OutOfFuel { .. }))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn chamfer_pair_rejects_non_finite_distance_or_reach() -> Result<()> {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::default(), 18.0, 10.0, 10.0)?;
+        let (w, _, _) = top_front(&k, &mut b)?;
+        assert!(chamfer_sections_near(&w, &w, [f64::MAX; 2], 1e-8).is_err());
+
+        let mut invalid = w;
+        invalid.start.x = f64::NAN;
+        assert!(chamfer_sections_near(&w, &invalid, [0.5; 2], 1e-8).is_err());
+        Ok(())
     }
 
     /// A short excursion between the samples of `is_linear` does not cover the line.
