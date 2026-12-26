@@ -1769,6 +1769,17 @@ fn a_surface_texture_moves_opens_hides_and_goes_as_a_frame_does() {
     assert!(rect.width() > 24.0 && rect.height() > 24.0, "{rect:?}");
     let at = |h: &Harness| h.app.session.doc.annotations.planes[0].textures[0].at;
 
+    // Its letters take the forms of the app's language, the system's (English here) when the app follows
+    // it: worked out again when that language changes, and only then.
+    let symbols = |h: &mut Harness, language: &str| {
+        h.app.preferences.language = language.into();
+        crate::model_annotations::placed(&h.app)
+    };
+    let english = symbols(&mut h, "en");
+    assert!(std::sync::Arc::ptr_eq(&english, &symbols(&mut h, "system")), "the system's language, not the word");
+    assert!(!std::sync::Arc::ptr_eq(&english, &symbols(&mut h, "ja")));
+    symbols(&mut h, "en");
+
     let (from, to) = (rect.center(), rect.center() + egui::vec2(80.0, 0.0));
     let steps = h.app.session.undo.len();
     h.step(&json!({"drag": [[from.x, from.y], [to.x, to.y]], "steps": 6})).unwrap();

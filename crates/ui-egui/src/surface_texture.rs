@@ -7,7 +7,8 @@
 //!   own empty ones, so no value is ever read by the rules of a standard it wasn't given for.
 //! - A limit is a number with its unit beside it: micrometres, or microinches for ASME. It is never
 //!   converted, whatever unit the design has.
-//! - ISO's acceptance rule has no default. Until one is chosen, the panel asks for it and OK waits.
+//! - The record saves an acceptance rule with each ISO limit and has no default for it. Until one is
+//!   chosen, the panel asks for it and OK waits.
 
 use std::cell::RefCell;
 use std::ops::Range;
@@ -205,14 +206,16 @@ impl Draft {
 
     /// The symbol as it will stand. While the fields make no surface texture yet, a parameter without
     /// its limit or its rule reads "?", so the symbol can be placed first and never looks finished.
-    pub(crate) fn symbol(&self, language: &str) -> Option<Symbol> {
+    pub(crate) fn symbol(&self, language: &'static str) -> Option<Symbol> {
         if let Ok(indication) = self.indication() {
             return preview(indication, None, language);
         }
         let text = |i: usize| {
             let alone = self.specification(i..i + 1).and_then(|s| self.checked(s, None)).ok();
             let name = || if self.asme { self.asme_lines.get(i).map(|l| l.parameter.name()) } else { self.iso.get(i).map(|l| l.parameter.name()) };
-            alone.and_then(|a| a.parameter_texts().ok()?.pop()).unwrap_or_else(|| format!("{} ?", name().unwrap_or_default()))
+            alone
+                .and_then(|a| a.formatted_parameter_texts(|n| layout::number(n, "")).ok()?.pop())
+                .unwrap_or_else(|| format!("{} ?", name().unwrap_or_default()))
         };
         // The symbol's lines without their limits: as many parameters, whose texts stand in their place.
         let specification = if self.asme {
@@ -287,7 +290,7 @@ fn reason(why: &str) -> String {
 
 /// The fields: the standard, its parameters with their limits, then what the rest of the symbol
 /// says, and what is wrong, if anything. True when Enter was pressed in one.
-pub(crate) fn fields(host: &mut impl ToolBody, draft: &mut Draft, language: &str) -> bool {
+pub(crate) fn fields(host: &mut impl ToolBody, draft: &mut Draft, language: &'static str) -> bool {
     let mut standard = usize::from(draft.asme);
     let mut enter = host.show([Field::choice("texture_standard", "ui.drawing_gdt.standard", &mut standard, &STANDARDS).target("texture:standard")]);
     draft.asme = standard == 1;
@@ -421,19 +424,21 @@ fn line_fields(host: &mut impl ToolBody, draft: &mut Draft, i: usize, remove: Op
 /// An indication as a row of the Browser says it: its parameters as its symbol writes them, with the
 /// unit the symbol leaves out, then its process.
 pub(crate) fn label(indication: &Indication) -> String {
+    let lines = |unit: &str| indication.formatted_parameter_texts(|n| layout::number(n, unit)).unwrap_or_default().join(" / ");
     let lines = match &indication.specification {
-        Specification::Iso21920_1_2021 { .. } => {
-            let unit = unit_name(AmplitudeUnit::Micrometre);
-            indication.formatted_parameter_texts(|n| Ok((format!("{n} {unit}"), n))).unwrap_or_default().join(" / ")
-        }
-        Specification::AsmeY14_36_2018 { unit, .. } => {
-            format!("{} {}", indication.parameter_texts().unwrap_or_default().join(" / "), unit_name(*unit))
-        }
+        Specification::Iso21920_1_2021 { .. } => lines(&format!(" {}", unit_name(AmplitudeUnit::Micrometre))),
+        Specification::AsmeY14_36_2018 { unit, .. } => format!("{} {}", lines(""), unit_name(*unit)),
     };
     match &indication.process {
         Some(process) => format!("{lines}, {process}"),
         None => lines,
     }
+}
+
+/// The language whose forms the Chinese characters of a symbol take: the app's, and the system's when
+/// the app follows it.
+pub(crate) fn language(app: &crate::SolveApp) -> &'static str {
+    solidcraft_ui_text::effective_language(&app.preferences.language)
 }
 
 /// A surface texture symbol as the view draws it.
@@ -450,7 +455,7 @@ pub(crate) struct Symbol {
 
 impl Symbol {
     /// `indication`'s symbol in the built-in font, with the fonts installed here for letters it
-    /// doesn't have; `language` says whose forms Chinese characters take.
+    /// doesn't have; `language` is [`language`]'s.
     pub(crate) fn of(indication: &Indication, language: &str) -> Option<Symbol> {
         Symbol::drawn(indication, None, language)
     }
@@ -483,13 +488,13 @@ impl Symbol {
 thread_local! {
     /// The symbol the open tool showed last, by what it shows: asked for by its panel and its
     /// preview each frame.
-    static PREVIEW: RefCell<Option<((Indication, Option<Vec<String>>, String), Symbol)>> = const { RefCell::new(None) };
+    static PREVIEW: RefCell<Option<((Indication, Option<Vec<String>>, &'static str), Symbol)>> = const { RefCell::new(None) };
 }
 
 /// The symbol the open tool's fields make ([`Symbol::drawn`]), set again only when they change (or
 /// while it waits for a font).
-fn preview(indication: Indication, texts: Option<Vec<String>>, language: &str) -> Option<Symbol> {
-    let shown = (indication, texts, language.to_owned());
+fn preview(indication: Indication, texts: Option<Vec<String>>, language: &'static str) -> Option<Symbol> {
+    let shown = (indication, texts, language);
     let kept = PREVIEW.with(|p| p.borrow().as_ref().filter(|(s, symbol)| *s == shown && !symbol.pending).map(|(_, symbol)| symbol.clone()));
     if kept.is_some() {
         return kept;
@@ -497,6 +502,11 @@ fn preview(indication: Indication, texts: Option<Vec<String>>, language: &str) -
     let symbol = Symbol::drawn(&shown.0, shown.1.as_deref(), language)?;
     PREVIEW.with(|p| *p.borrow_mut() = Some((shown, symbol.clone())));
     Some(symbol)
+}
+
+/// Has the next frame ask for a symbol again that waits for its font ([`Symbol::pending`]).
+pub(crate) fn ask_again(ctx: &egui::Context) {
+    ctx.request_repaint_after(std::time::Duration::from_millis(16));
 }
 
 /// Where the tip of the symbol whose box is `rect` is on screen, at `scale` points per paper mm.

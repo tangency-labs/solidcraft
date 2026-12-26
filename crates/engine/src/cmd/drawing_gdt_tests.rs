@@ -1299,10 +1299,12 @@ fn step_export_with_pmi_lists_the_surface_textures_it_leaves_out() {
 /// #36560: a surface texture's symbol with its lettering, at the drawing's 3.5 mm: whatever it says,
 /// all of it is in its box and its tip is at the one place its leader starts from. The reference
 /// line, from the shoulder of the long leg, is over the widest of its texts. A text no font can set
-/// leaves an ellipsis and a reason.
+/// leaves an ellipsis and a reason. A limit too long to write out is in powers of ten, its unit
+/// counted: 1e-125 has 127 characters, 0 and a point before 124 zeros and the 1, of the 128 a number
+/// may have.
 #[test]
 fn a_surface_texture_symbol_holds_its_lettering_and_its_tip_never_moves() {
-    use crate::drawing_scene::texture::{TIP_MM, lettered, symbol};
+    use crate::drawing_scene::texture::{TIP_MM, lettered, number, symbol};
     use solidcraft_geom::paper::Item;
     use solidcraft_geom::surface_texture::Indication;
     use solidcraft_sketch::PaperFonts;
@@ -1352,6 +1354,10 @@ fn a_surface_texture_symbol_holds_its_lettering_and_its_tip_never_moves() {
     let unset = lettered(&one, &["\u{10ffff}".to_owned()], &fonts).unwrap();
     assert!(unset.refused.is_some());
     assert!(unset.scene.groups[0].items.iter().any(|i| matches!(i, Item::Text(_))), "an ellipsis stands for it");
+
+    let written = |value: f64, unit: &str| number(value, unit).unwrap().0;
+    assert_eq!(written(1e-125, ""), format!("0.{}1", "0".repeat(124)));
+    assert_eq!((written(1e-125, " µm").as_str(), written(1e-130, "").as_str()), ("1e-125 µm", "1e-130"));
 }
 
 /// `annotation.check` (RFC 0025, S5): every finding with its fix, and nothing refused or changed.

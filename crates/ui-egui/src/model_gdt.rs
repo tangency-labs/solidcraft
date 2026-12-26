@@ -607,7 +607,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Tool, inputs: 
         return false;
     }
     if let Some(draft) = k.texture.as_mut() {
-        return surface_texture::fields(host, draft, &app.preferences.language);
+        return surface_texture::fields(host, draft, surface_texture::language(app));
     }
     // The fields: the drawing's own editor.
     let letters = letters(app, component);
@@ -855,6 +855,11 @@ pub(crate) fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj, pointer
         }
         return;
     }
+    // Asked for here, whether or not the symbol has a place yet: the panel says when no font has its
+    // letters.
+    if k.texture.as_ref().and_then(|draft| draft.symbol(surface_texture::language(app))).is_some_and(|symbol| symbol.pending) {
+        surface_texture::ask_again(painter.ctx());
+    }
     let Some((_, plane)) = on(app, k, &d.inputs) else { return };
     let local = match (k.placing(&d.inputs), pointer, k.at) {
         (true, Some(p), _) => crate::dim_view::on_plane(proj, &plane, p),
@@ -891,7 +896,7 @@ pub(crate) fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj, pointer
 /// The open tool's box as its fields make it, at its paper size: none while they make none.
 fn layout(app: &SolveApp, k: &Tool, inputs: &[SelInput]) -> Option<Layout> {
     if let Some(draft) = &k.texture {
-        return draft.symbol(&app.preferences.language).map(Layout::Texture);
+        return draft.symbol(surface_texture::language(app)).map(Layout::Texture);
     }
     let standard = standard(app, component(app, k, inputs));
     let style = Style { text_height_mm: drawing_scene::gdt::TEXT_HEIGHT_MM };
@@ -1197,9 +1202,10 @@ mod tests {
         h.frames(2);
     }
 
-    /// #36560: Surface Texture, from the Annotate tab to the symbol on the face. ISO's limit and
-    /// acceptance rule have no default: OK waits for both, without an error, and the symbol being
-    /// placed never shows a limit nobody gave. Placed, it is one undo step inside the mode.
+    /// #36560: Surface Texture, from the Annotate tab to the symbol on the face. The record saves a
+    /// limit and an acceptance rule and has no default for either: OK waits for both, without an
+    /// error, and the symbol being placed never shows a limit nobody gave. Placed, it is one undo step
+    /// inside the mode.
     #[test]
     fn a_surface_texture_waits_for_its_limit_and_its_rule_then_goes_on_its_face() {
         let mut h = Harness::new();
@@ -1269,6 +1275,11 @@ mod tests {
         }
         assert_eq!(surface_texture::label(&record(&asme)), "Ra 16-32 / Rz 125 µin");
         assert_eq!(surface_texture::label(&record(&iso)), "U Ra 3.2 µm T16% / L Ra 1.6 µm T16% / Pt 0.0000001 µm Tmed, cast");
+        // The least limits the record takes are longer than a symbol's number: written as it writes them.
+        let mut small = [iso.clone(), asme.clone()];
+        small[0]["specification"]["lines"] = json!([{"parameter": "Ra", "tolerance": "upper", "limit_um": 1e-130, "acceptance": "maximum"}]);
+        small[1]["specification"]["lines"] = json!([{"parameter": "Ra", "maximum": 1e-130}]);
+        assert_eq!(small.map(|v| surface_texture::label(&record(&v))), ["Ra 1e-130 µm, cast", "Ra 1e-130 µin"]);
 
         let mut h = Harness::new();
         h.app.home.open = false;
@@ -1294,6 +1305,33 @@ mod tests {
         edited["specification"]["lines"] = json!([{"parameter": "Ra", "maximum": 32, "minimum": 20}]);
         let placed = &h.app.session.doc.annotations.planes[0].textures[0];
         assert_eq!((placed.id, &placed.indication, placed.at), (id, &record(&edited), [90.0, 40.0]), "edited in place");
+    }
+
+    /// #36560: while a symbol waits for the search for its font, the open tool asks for the next frame,
+    /// so its letters come without a move of the mouse. The search answers on its own thread, so the
+    /// first question for a letter always waits: this one is asked for in no other test.
+    #[test]
+    fn a_surface_texture_being_filled_in_asks_again_for_the_font_it_waits_for() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.start(TEXTURE);
+        h.frames(2);
+        let ctx = egui::Context::default();
+        let next_frame = |h: &mut Harness, process: &str| {
+            let line = json!({"parameter": "Ra", "tolerance": "upper", "limit_um": 0.8, "acceptance": "maximum"});
+            let v = json!({"specification": {"standard": "iso_21920_1_2021", "lines": [line]}, "kind": "any_process", "process": process, "all_round": false});
+            let Some(DialogKind::ModelGdt(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("the tool is open") };
+            k.texture = Some(surface_texture::Draft::of(&serde_json::from_value(v).unwrap(), "mm"));
+            let rect = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+            let proj = crate::viewport::projection(&h.app, rect);
+            let output = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| show(&h.app, ui.painter(), &proj, None));
+            output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+        };
+        for _ in 0..3 {
+            next_frame(&mut h, "ground");
+        }
+        assert_eq!(next_frame(&mut h, "ground"), std::time::Duration::MAX, "nothing to wait for");
+        assert!(next_frame(&mut h, "\u{2a6a5}") <= std::time::Duration::from_millis(16), "the symbol waits for its font");
     }
 
     /// A dimension on the annotation plane of a component placed away from the origin is drawn on

@@ -335,7 +335,7 @@ fn value_lines(text: &TextCell, value_box: Aabb2, fonts: &PaperFonts, value: &st
 }
 
 /// The widest of `lines`, in millimetres.
-fn widest(lines: &PaperLines) -> f64 {
+pub(crate) fn widest(lines: &PaperLines) -> f64 {
     lines.lines.iter().map(|(_, w)| *w).fold(0.0, f64::max)
 }
 

@@ -165,8 +165,9 @@ struct Worked {
 
 thread_local! {
     /// The annotations as last worked out, for the design and model state they were worked out
-    /// from (by identity, held weakly so that no other takes their place in memory).
-    static WORKED: RefCell<Option<(Weak<Document>, Weak<ModelState>, Arc<Worked>)>> = const { RefCell::new(None) };
+    /// from (by identity, held weakly so that no other takes their place in memory), and for the
+    /// language their symbols are lettered in.
+    static WORKED: RefCell<Option<(Weak<Document>, Weak<ModelState>, &'static str, Arc<Worked>)>> = const { RefCell::new(None) };
     /// Where each frame and datum box was drawn last, per view tile (tile, id, box), for the
     /// right-click menu, which has a screen point but no projection.
     static DRAWN: RefCell<Vec<(Rect, u64, Rect)>> = const { RefCell::new(Vec::new()) };
@@ -178,12 +179,13 @@ thread_local! {
         RefCell::new(std::collections::HashMap::new());
 }
 
-/// Every annotation and plane, worked out again only when the design or the model changed.
+/// Every annotation and plane, worked out again only when the design, the model or the language changed.
 fn worked(app: &SolveApp) -> Arc<Worked> {
     let doc = &app.session.doc;
     let state = app.session.model.state();
-    let key = (Arc::downgrade(doc), Arc::downgrade(&state));
-    if let Some(hit) = WORKED.with(|c| c.borrow().as_ref().filter(|(d, s, _)| d.ptr_eq(&key.0) && s.ptr_eq(&key.1)).map(|(_, _, w)| w.clone())) {
+    let key = (Arc::downgrade(doc), Arc::downgrade(&state), surface_texture::language(app));
+    let same = |(d, s, language, _): &&(Weak<_>, Weak<_>, _, _)| d.ptr_eq(&key.0) && s.ptr_eq(&key.1) && *language == key.2;
+    if let Some(hit) = WORKED.with(|c| c.borrow().as_ref().filter(same).map(|(.., w)| w.clone())) {
         return hit;
     }
     let vals = if doc.annotations.planes.is_empty() { Default::default() } else { doc.evaluation_values() };
@@ -239,7 +241,7 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
             add(f.id, Kind::Frame, drawing_scene::gdt::frame_items(&f.frame(standard)).ok().map(Layout::Gdt), f.at, &f.controls);
         }
         for texture in &plane.textures {
-            let symbol = Symbol::of(&texture.indication, &app.preferences.language);
+            let symbol = Symbol::of(&texture.indication, key.2);
             pending |= symbol.as_ref().is_some_and(|s| s.pending);
             add(texture.id, Kind::Texture, symbol.map(Layout::Texture), texture.at, &texture.controls);
         }
@@ -247,7 +249,7 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
     }
     let shown = Arc::new(all.iter().filter(|p| p.shown).cloned().collect());
     let worked = Arc::new(Worked { all: Arc::new(all), shown, planes: Arc::new(planes), pending });
-    WORKED.with(|c| *c.borrow_mut() = Some((key.0, key.1, worked.clone())));
+    WORKED.with(|c| *c.borrow_mut() = Some((key.0, key.1, key.2, worked.clone())));
     worked
 }
 
@@ -319,7 +321,7 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     if worked(app).pending {
         // Drawn without the text that waits for its font: worked out again for the next frame.
         WORKED.with(|c| *c.borrow_mut() = None);
-        painter.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+        surface_texture::ask_again(painter.ctx());
     }
 }
 
