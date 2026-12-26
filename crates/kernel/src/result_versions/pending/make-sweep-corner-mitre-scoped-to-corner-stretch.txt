@@ -1,0 +1,1 @@
+make: a cornered sweep cuts each mitre only from its own corner stretch, keeping multi-segment runs round closed paths whole (#40044)
