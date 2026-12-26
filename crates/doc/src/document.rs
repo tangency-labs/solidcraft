@@ -5497,6 +5497,9 @@ pub enum ExtendTo {
 pub enum FilletStyle {
     #[default]
     Constant,
+    /// A constant round replacing a straight chamfer. The face picks are its two
+    /// planar supports followed by the named chamfer face to heal on rebuild.
+    AcrossChamfer,
     /// Replace a flat end with a round tangent to the end and both parallel sides.
     FullRound,
     /// `radius` is the chord: the width across the blend.
@@ -5568,7 +5571,7 @@ impl FilletStyle {
     /// What the feature's `radius` is in this style (the label of its parameter).
     pub fn radius_label(&self) -> &'static str {
         match self {
-            FilletStyle::Constant | FilletStyle::FullRound => "Radius",
+            FilletStyle::Constant | FilletStyle::AcrossChamfer | FilletStyle::FullRound => "Radius",
             FilletStyle::Curvature => "Equivalent radius",
             FilletStyle::Chord => "Chord length",
             FilletStyle::TwoDistance { .. } => "Distance 1",
@@ -7576,7 +7579,8 @@ pub struct Feature {
     pub plain_face_names: bool,
     /// Offset Faces saved before a pick of every piece of a split face saved that face's own name
     /// (`format/pending/offset-faces-whole-split-face.rs`): a stored name that is a split face's
-    /// own name means the one piece it found before, not every piece the face has now.
+    /// own name means the one piece it found before, not every piece the face has now. Also one
+    /// made now that picks a piece keeping the face's own name, without the other pieces.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub piece_face_names: bool,
     /// The names this feature still has from before format 52 of the caps of two-sided extrudes, which

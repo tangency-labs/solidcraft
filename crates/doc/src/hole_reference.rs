@@ -239,12 +239,36 @@ pub fn reference_edge_names(st: &ModelState, at: Vec3, edges: &[Vec3]) -> Vec<St
     }
 }
 
+/// The names for reference edges sent again (`timeline.edit`): a point sent as it was saved (one of
+/// `saved`, named in `names`) keeps its edge's name while that edge is still on the body, for
+/// another edge may lie at the point by now. Any other point names the edge it lies on.
+pub fn resent_reference_edge_names(st: &ModelState, at: Vec3, edges: &[Vec3], saved: &[Vec3], names: &[String]) -> Vec<String> {
+    let mut out = reference_edge_names(st, at, edges);
+    let Ok(Some(b)) = body_for(st, at, edges) else { return out };
+    out.resize(edges.len(), String::new());
+    for (slot, p) in out.iter_mut().zip(edges) {
+        // The nearest of them: two edges may be picked closer together than the reading of a number.
+        let near = saved.iter().enumerate().map(|(k, q)| (k, q.dist(*p))).filter(|(_, d)| *d < 1e-9);
+        let kept = near.min_by(|a, b| a.1.total_cmp(&b.1)).and_then(|(k, _)| names.get(k));
+        if let Some(n) = kept.filter(|n| !n.is_empty() && crate::naming::locate_edge(b, n, *p).is_ok()) {
+            slot.clone_from(n);
+        }
+    }
+    out
+}
+
 /// The persistent names of a cylinder's (#6380) or a cone's (#24230) reference edges, on the body
 /// it stands on at `base` (its coordinates are numbers when it has reference edges).
 pub fn cylinder_edge_names(st: &ModelState, base: &crate::PointExpr, references: &[crate::HoleReference]) -> Vec<String> {
-    let [x, y, z] = base.clone().map(|c| c.parse::<f64>().unwrap_or(0.0));
     let edges: Vec<Vec3> = references.iter().map(|r| r.edge.0).collect();
-    reference_edge_names(st, Vec3::new(x, y, z), &edges)
+    reference_edge_names(st, base_point(base), &edges)
+}
+
+/// A cylinder's or a cone's base as a point (its coordinates are numbers when it has reference
+/// edges).
+pub fn base_point(base: &crate::PointExpr) -> Vec3 {
+    let [x, y, z] = base.clone().map(|c| c.parse::<f64>().unwrap_or(0.0));
+    Vec3::new(x, y, z)
 }
 
 /// The (non-mesh) body whose surface is nearest `p`; of the bodies equally near (parts that touch

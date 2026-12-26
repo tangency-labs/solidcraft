@@ -1230,6 +1230,8 @@ fn rel(a: f64, b: f64) -> f64 {
     (a - b).abs() / b.abs().max(1e-12)
 }
 
+mod threaded_rod_shell_saved;
+
 #[test]
 fn round_as_tall_as_a_disc_uses_up_its_wall() {
     // #190: a disc 13 in radius and 2 high, its top edge rounded by 2.
@@ -2566,6 +2568,35 @@ fn join_touching_along_a_line_reports_along_line_and_inspect_shows_notice() {
     assert_eq!(insp["timeline"][1]["notice"]["contact"], "at_point", "{insp}");
 }
 
+/// A join that keeps a touching piece apart leaves the name on the largest piece (#27102). The
+/// body is a box and a second box apart from it; the tool joins the second and touches the first
+/// only along an edge. The first box, left as it was, is the piece split off: `Part` is the
+/// second box with the tool, 1000 + 750 less the 150 inside it, and `Part (1)` the first box.
+#[test]
+fn join_keeping_a_touching_piece_apart_keeps_the_name_on_what_it_joined() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 10], "body_name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "join"}));
+    let r = run(&mut s, "solid.box", json!({"length": 25, "width": 6, "height": 5, "corner": [5, 2, 5], "operation": "join"}));
+    assert_eq!(r["notice"]["contact"], "along_edge", "{r}");
+    assert_eq!(s.model.state().bodies.len(), 2, "{r}");
+    let volume_of = |s: &mut Session, name: &str| run(s, "inspect.measure", json!({"bodies": [name]}))["total"]["volume_mm3"].as_f64().unwrap();
+    assert!(rel(volume_of(&mut s, "Part"), 1600.0) < 1e-6, "{}", volume_of(&mut s, "Part"));
+    assert!(rel(volume_of(&mut s, "Part (1)"), 1000.0) < 1e-6, "{}", volume_of(&mut s, "Part (1)"));
+    // saved by 0.71.0 and 0.72.0, the pieces keep those names, opened and computed again
+    for release in ["0.71.0", "0.72.0"] {
+        let file = format!("src/tests/fixtures/join-touching-piece-apart-{release}.sc");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+        let mut old = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut old, "doc.open", json!({"path": path}));
+        for when in ["opened", "computed"] {
+            assert!(rel(volume_of(&mut old, "Part"), 1600.0) < 1e-6, "{release}, {when}");
+            assert!(rel(volume_of(&mut old, "Part (1)"), 1000.0) < 1e-6, "{release}, {when}");
+            run(&mut old, "timeline.compute_all", json!({}));
+        }
+    }
+}
+
 /// A 1 mm floor extruded into a through hole, from the sketch the plate was extruded from: the
 /// disc's wall lies on the hole's and its foot in the plate's bottom face. A wedge extruded
 /// sideways on top keeps the plate from being a prism along Z (the 2D route would take it
@@ -2858,8 +2889,11 @@ mod shell_lost_far_corners_saved;
 mod shell_lost_pocket_saved;
 mod shell_lost_top_saved;
 mod shell_post_with_a_side_boss;
+mod shell_round_past_corner_saved;
 mod shell_thin_rounds_saved;
+mod shell_uncut_saved;
 mod shelled_ball_saved;
+mod shelled_disc_two_pockets_saved;
 mod shelled_rim_sweep_saved;
 mod short_pin_under_a_blend;
 mod small_chamfer_on_a_steep_flat_saved;
@@ -12905,6 +12939,65 @@ fn hole_reference_box() -> Session {
     run(&mut s, "parameters.add", json!({"name": "D", "expression": "12 mm"}));
     run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "20 mm - D", "name": "Floor"}));
     s
+}
+
+/// A Hole's, Cylinder's or Cone's reference edges sent again with `timeline.edit` after the part
+/// changed size are the edges it is on, as `timeline.inspect` gives them back. On a 100 x 80 x 20
+/// box the feature is placed from the back edge (picked at (50, 80, 20)) and the right edge (at
+/// (100, 40, 20)). With the box then 70 x 130, the first point lies nearer the right edge than the
+/// back one: the edit was refused ("the reference edges are parallel"), and with one reference the
+/// feature moved to the right edge without a word.
+#[test]
+fn reference_edges_sent_again_keep_the_edges_they_were_on() {
+    let back = json!({"edge": [50, 80, 20], "distance": 10});
+    let right = json!({"edge": [100, 40, 20], "distance": 15});
+    let cases = [
+        ("solid.hole", json!({"position": [60, 70, 20], "diameter": 8, "depth": 5})),
+        ("solid.cylinder", json!({"base": [60, 70, 20], "radius": 4, "height": 5, "operation": "join"})),
+        ("solid.cone", json!({"base": [60, 70, 20], "radius": 4, "top_radius": 2, "height": 5, "operation": "join"})),
+    ];
+    let measured = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({}));
+        let c = &m["bodies"][0]["center_of_mass"];
+        [m["bodies"][0]["volume_mm3"].as_f64().unwrap(), c[0].as_f64().unwrap(), c[1].as_f64().unwrap(), c[2].as_f64().unwrap()]
+    };
+    for (cmd, params) in cases {
+        for references in [vec![back.clone(), right.clone()], vec![back.clone()]] {
+            let mut s = Session::default();
+            run(&mut s, "parameters.add", json!({"name": "W", "expression": "100"}));
+            run(&mut s, "parameters.add", json!({"name": "D", "expression": "80"}));
+            run(&mut s, "solid.box", json!({"length": "W", "width": "D", "height": 20}));
+            let mut params = params.clone();
+            params["references"] = json!(references);
+            let id = run(&mut s, cmd, params)["feature"].as_u64().unwrap();
+            run(&mut s, "parameters.change", json!({"name": "W", "expression": "70"}));
+            run(&mut s, "parameters.change", json!({"name": "D", "expression": "130"}));
+            let names = |s: &Session| s.doc.feature(id).map(|f| (f.edge_names.clone(), f.param_names.clone())).unwrap();
+            let (before, was) = (names(&s), measured(&mut s));
+            let sent = run(&mut s, "timeline.inspect", json!({"feature": id}))["definition"]["references"].clone();
+            run(&mut s, "timeline.edit", json!({"feature": id, "set": {"references": sent}}));
+            assert_eq!(names(&s), before, "{cmd} {}", references.len());
+            let now = measured(&mut s);
+            assert!(was.iter().zip(now).all(|(a, b)| (a - b).abs() < 1e-6), "{cmd} {}: {was:?} {now:?}", references.len());
+        }
+    }
+    // Two saved points closer together than that, at a corner: each keeps its own edge.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 80, "height": 20}));
+    let corner = json!([{"edge": [99.9999999996, 80, 20], "distance": 10}, {"edge": [100, 79.9999999996, 20], "distance": 15}]);
+    let id =
+        run(&mut s, "solid.hole", json!({"position": [60, 70, 20], "diameter": 8, "depth": 5, "references": corner}))["feature"].as_u64().unwrap();
+    let names = s.doc.feature(id).map(|f| f.edge_names.clone());
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"references": corner}}));
+    assert_eq!(s.doc.feature(id).map(|f| f.edge_names.clone()), names);
+    // A point the edit moved is its own pick: the left edge, 10 in from it.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 80, "height": 20}));
+    let id =
+        run(&mut s, "solid.hole", json!({"position": [60, 70, 20], "diameter": 8, "depth": 5, "references": [back]}))["feature"].as_u64().unwrap();
+    let names = s.doc.feature(id).map(|f| f.edge_names.clone());
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"references": [{"edge": [0, 40, 20], "distance": 10}]}}));
+    assert_ne!(s.doc.feature(id).map(|f| f.edge_names.clone()), names);
 }
 
 /// Hole To Object on a construction plane keeps the plane, so the hole follows it when a
