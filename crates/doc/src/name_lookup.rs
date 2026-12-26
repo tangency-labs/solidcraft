@@ -121,7 +121,11 @@ impl BodyEdges {
             let Some(level) = read.matches(&self.faces, *fa, *fb) else { continue };
             keep_best(&mut best, level, i);
         }
-        let (level, cands) = best?;
+        let Some((level, cands)) = best else {
+            // A numbered name needs the reference's point, which there is none of here.
+            let unnumbered = wanted.len() == name.len();
+            return unnumbered.then(|| edge_by_former_faces(&self.faces, &self.mesh.edge_faces, wanted)).flatten().map(EdgeMatch::Edge);
+        };
         let one = match cands.as_slice() {
             [i] if level >= Match::Piece => Some(*i),
             _ => None,
@@ -191,6 +195,12 @@ pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, Str
         if let Some(hit) = recover_numbered_sphere_edge(b, &faces, wanted, near) {
             return hit;
         }
+        if let Some(i) = edge_by_former_faces(&faces, lookup.faces(), wanted) {
+            let on = on_edge(i)?;
+            if on || !numbered {
+                return exact(i, on);
+            }
+        }
         if loose {
             return resuffixed_edge(b, lookup.faces(), &faces, wanted, near, !numbered)
                 .map(resuffixed)
@@ -217,6 +227,33 @@ pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, Str
             .or_else(|| numbered.then(|| retied_piece(b, &faces, &edges.names, &cands, wanted, near)).flatten().map(|i| Ok(at_pick(i))))
             .unwrap_or_else(|| Err(format!("edge `{name}` is no longer one edge"))),
     }
+}
+
+/// The one edge builds before named `wanted` (without its number), where a face it separates had
+/// a name another face has now ([`crate::history_names::Names`] keeps it for edge names only):
+/// the two names together still say which edge it was, when exactly one edge's faces had them.
+/// Asked only where no edge's faces answer to the name today.
+fn edge_by_former_faces(faces: &Names, edge_faces: &[Vec<u32>], wanted: &str) -> Option<usize> {
+    if faces.info.iter().all(|i| i.edge_former.is_none()) {
+        return None;
+    }
+    // A face's name as builds before gave it.
+    let then = |f: u32| {
+        let f = f as usize;
+        let info = faces.info.get(f)?;
+        info.edge_former.as_deref().or(info.former.as_deref()).or_else(|| faces.faces.get(f).map(String::as_str))
+    };
+    let lost = |f: u32| faces.info.get(f as usize).is_some_and(|i| i.edge_former.is_some());
+    let mut hits = edge_faces.iter().enumerate().filter(|(_, fs)| {
+        let [a, b] = fs.as_slice() else { return false };
+        let (true, Some(x), Some(y)) = (lost(*a) || lost(*b), then(*a), then(*b)) else { return false };
+        wanted.match_indices('|').any(|(k, _)| {
+            let (Some(p), Some(q)) = (wanted.get(..k), wanted.get(k + 1..)) else { return false };
+            (p, q) == (x, y) || (p, q) == (y, x)
+        })
+    });
+    let (i, _) = hits.next()?;
+    hits.next().is_none().then_some(i)
 }
 
 /// The piece a numbered edge name (`~k`) meant when its number finds no edge, but several edges
@@ -1817,10 +1854,15 @@ fn feature_is_sheet(b: &ModelBody, fid: u64) -> bool {
 
 /// Feature `fid` in the history of body `b`: the features that made or changed it, latest first.
 fn history_feature(b: &ModelBody, fid: u64) -> Option<&crate::Feature> {
+    history_origin(b, fid).map(|o| &o.feature)
+}
+
+/// [`history_feature`] with the model just before the feature.
+fn history_origin(b: &ModelBody, fid: u64) -> Option<&naming::NamingOrigin> {
     let mut origin = b.names.origin.as_deref();
     while let Some(o) = origin {
         if o.feature.id == fid {
-            return Some(&o.feature);
+            return Some(o);
         }
         origin = o
             .before
@@ -3817,7 +3859,11 @@ fn split_face_pieces(st: &ModelState, name: &str) -> Option<(usize, Vec<usize>)>
 /// then follows the face to whatever pieces an edit leaves (`whole_split_face_points`), where a
 /// pattern whose count changes leaves some pieces gone and renames others (#29170). A face whose
 /// pieces lie on several bodies, or that the list picks only some pieces of, keeps its piece names.
+/// So does every face of a list that [`names_one_piece`].
 pub(crate) fn name_whole_split_faces(st: &ModelState, names: &mut [String]) {
+    if names_one_piece(st, names) {
+        return;
+    }
     let picked: std::collections::BTreeSet<&str> = names.iter().map(String::as_str).collect();
     let stems: std::collections::BTreeSet<String> =
         picked.iter().map(|n| split_face_own_name(n)).filter(|stem| !stem.is_empty() && !picked.contains(stem.as_str())).collect();
@@ -3838,6 +3884,19 @@ pub(crate) fn name_whole_split_faces(st: &ModelState, names: &mut [String]) {
     }
 }
 
+/// Whether `names`, the names of a face list, hold a split face's own name for one of its pieces
+/// and leave another piece out. A piece keeps that name when nothing round it tells it apart (the
+/// face inside a ring groove of one round surface), and it then must not stand for every piece.
+pub(crate) fn names_one_piece(st: &ModelState, names: &[String]) -> bool {
+    names.iter().any(|name| {
+        let Some((bi, pieces)) = split_face_pieces(st, name) else { return false };
+        let Some(b) = st.bodies.get(bi) else { return false };
+        let own = naming::face_names(b);
+        let pieces: Vec<&String> = pieces.iter().filter_map(|&f| own.get(f)).collect();
+        pieces.contains(&name) && pieces.iter().any(|piece| !names.contains(piece))
+    })
+}
+
 /// The name of the face a piece name `n` is a piece of, with the pattern instances after it kept
 /// (`F1:side@F9.1` for `F1:side#[F2:side@F3.4]@F9.1`, a piece on a copied body): `n` itself for
 /// a face that is no piece.
@@ -3849,12 +3908,30 @@ fn split_face_own_name(n: &str) -> String {
 /// For a face list's stored name that is the own name of a face now split into pieces
 /// ([`name_whole_split_faces`]): each piece, as `(body index, face index, point)`, with a point
 /// clear of the piece's edges nearest the saved pick `p`. `None` for a piece name, a face that is
-/// whole, or pieces on several bodies.
-pub(crate) fn whole_split_face_points(st: &ModelState, name: &str, p: Vec3) -> Option<Vec<(usize, usize, Vec3)>> {
+/// whole, or pieces on several bodies. The pieces are looked for on `body` first, the feature's
+/// own, as they were when the list was named: a cut's tool that is kept has faces of the same name.
+/// Then on every body, for a wall that an edit left on another part of a split body. Only the
+/// search on every body counts where one face of `body` answers to the name alone (a piece can keep
+/// the face's own name), and where only one of the list's `names` is this one: that pick was of one
+/// face, and pieces an edit made since can be of other faces that ended on the same one.
+pub(crate) fn whole_split_face_points(
+    st: &ModelState,
+    body: Option<&str>,
+    names: &[String],
+    name: &str,
+    p: Vec3,
+) -> Option<Vec<(usize, usize, Vec3)>> {
     if split_face_own_name(name) != name {
         return None;
     }
-    let (bi, pieces) = split_face_pieces(st, name)?;
+    let body = body.filter(|_| names.iter().filter(|n| *n == name).nth(1).is_some());
+    let own = body.and_then(|n| st.bodies.iter().enumerate().find(|(_, b)| b.name == n)).and_then(|(i, b)| {
+        let mut one = ModelState::default();
+        one.bodies.push(b.clone());
+        Some((i, split_face_pieces(&one, name)?.1))
+    });
+    let own = own.filter(|(i, _)| !face_resolved_on_body(st, *i, name, p));
+    let (bi, pieces) = own.or_else(|| split_face_pieces(st, name))?;
     let b = st.bodies.get(bi)?;
     let names = naming::names(b);
     pieces
@@ -4732,15 +4809,16 @@ fn saved_point_tolerance(body: &ModelBody) -> f64 {
     (body.body.size() * SAVED_POINT_TOL).max(1e-3 * 1e-3)
 }
 
-/// Whether a stored face name that finds nothing may be found again at its saved point
+/// Whether a stored face name that finds nothing may be found again at its saved point `at`
 /// ([`faces_at_saved_point`]): the feature and role that made the named face still make a face
 /// of one of `bodies` (the name's root, before its first `@` or `#`: `F73:side:l47` of
 /// `F73:side:l47@F90.1@F174.1`), so only how the face was told apart changed, as when its name
-/// was worked out from geometry before Align kept history (#20308, #22919). A face whose own
+/// was worked out from geometry before Align kept history (#20308, #22919). So may a cap name a
+/// join gave by where the face lies (see [`cap_named_by_height`]). A face whose own
 /// root is gone (its sketch curve deleted and drawn again) is still lost, and so are a name
 /// saved before format 14 ([`LEGACY_MARK`]), whose faces were cut differently, and a sheet's
 /// face name.
-pub(crate) fn refound_at_saved_point<'b>(name: &str, bodies: impl IntoIterator<Item = &'b ModelBody>) -> bool {
+pub(crate) fn refound_at_saved_point<'b>(name: &str, at: Vec3, bodies: impl IntoIterator<Item = &'b ModelBody>) -> bool {
     if name.is_empty() || legacy_name(name).is_some() || crate::sheet::split_sheet_face_name(name).is_some() {
         return false;
     }
@@ -4748,7 +4826,84 @@ pub(crate) fn refound_at_saved_point<'b>(name: &str, bodies: impl IntoIterator<I
     if root.is_empty() {
         return false;
     }
-    bodies.into_iter().filter(|b| !b.body.is_mesh()).any(|b| face_names(b).iter().any(|own| name_root(own) == root))
+    bodies
+        .into_iter()
+        .filter(|b| !b.body.is_mesh())
+        .any(|b| face_names(b).iter().any(|own| name_root(own) == root) || cap_named_by_height(b, name, at))
+}
+
+/// Whether `name` is the cap name an extrude without history gave the flat face of `b` the saved
+/// point `at` lies on. 0.30.1 named every face of a body such an extrude joined from geometry,
+/// after that extrude: a flat face parallel to its sketch was its `top`, `start` or `bottom` by
+/// the side of the sketch plane it lies on, whichever feature made it (#15891). The face has its
+/// own feature's name now, and the extrude may make no cap on that side at all. The caller still
+/// takes the face only when what it reads from it is unchanged.
+fn cap_named_by_height(b: &ModelBody, name: &str, at: Vec3) -> bool {
+    guessed_extrude_role(b, name).is_some_and(|(plane, role, _)| {
+        faces_at_saved_point(b, at).into_iter().any(|(face, point)| cap_role_at(b, &plane, face, point) == Some(role))
+    })
+}
+
+/// The edge of `b` through the saved point `at`, clear of its ends, when `name` is what an extrude
+/// without history called it (see [`cap_named_by_height`]): an edge between one of its caps, by the
+/// side of the sketch plane, and a wall, named after the sketch curve nearest it. The curve was a
+/// guess, so the wall only has to be no cap and the curve one the sketch still has: the caller
+/// takes the edge only when it projects to exactly the geometry it did. Projecting loses the depth
+/// along the sketch normal, so `at` must still be on the cap's plane, to rounding: a saved point off
+/// a curved edge (it was read on its display polyline) is off it within that plane only.
+pub(crate) fn edge_named_by_height(b: &ModelBody, name: &str, at: Vec3) -> Option<usize> {
+    if b.body.is_mesh() || !at.is_finite() || legacy_name(name).is_some() {
+        return None;
+    }
+    let parts = split_top_level_bars(strip_edge_number(name));
+    let [first, second] = parts.as_slice() else { return None };
+    let (cap, wall) = if name_root(first).contains(":side:") { (second, first) } else { (first, second) };
+    let (plane, role, sketch) = guessed_extrude_role(b, cap)?;
+    let (_, wall_role, wall_sketch) = guessed_extrude_role(b, wall)?;
+    let curve = wall_role.strip_prefix("side:")?;
+    if !std::ptr::eq(sketch, wall_sketch) || !sketch.sketch.curves.iter().any(|c| c.id == curve && !c.construction) {
+        return None;
+    }
+    let edge = exact_edge_through(b, at)?;
+    let [p, q] = b.body.topology().edge_face_pair(edge)?;
+    let (p, q) = (p as usize, q as usize);
+    let cap = match (cap_role_at(b, &plane, p, at), cap_role_at(b, &plane, q, at)) {
+        (Some(found), None) if found == role => p,
+        (None, Some(found)) if found == role => q,
+        _ => return None,
+    };
+    let flat = b.body.planar_face(cap)?;
+    let off = cad_geom::symmetry::MirrorPlane::through(flat.origin, flat.normal())?.height(at).abs();
+    (off <= (b.body.size() * 1e-6).max(1e-6)).then_some(edge)
+}
+
+/// For a face name an extrude in the history of `b` could have given without history: the plane of
+/// its sketch, the role, and the sketch. A copy's name (`@`) or a numbered piece's says nothing of
+/// where the face lies, so it is not one.
+fn guessed_extrude_role<'b, 'n>(b: &'b ModelBody, name: &'n str) -> Option<(cad_values::Plane, &'n str, &'b crate::SolvedSketch)> {
+    let root = name_root(name);
+    let rest = name.strip_prefix(root)?;
+    if naming::strip_piece(name) != root || !(rest.is_empty() || rest.starts_with("#[")) {
+        return None;
+    }
+    let (fid, role) = root.strip_prefix('F')?.split_once(':')?;
+    let origin = history_origin(b, fid.parse().ok()?)?;
+    let FeatureKind::Extrude { sketch, .. } = &origin.feature.kind else { return None };
+    let solved = origin.before.sketch(sketch.0)?;
+    Some((solved.plane, role, solved))
+}
+
+/// The cap role of face `face` of `b` by its height at `point` over the sketch plane `plane` (see
+/// [`crate::lineage::extrude_cap_role`]), read from its exact plane: `None` when it is not flat
+/// and parallel to the sketch.
+fn cap_role_at(b: &ModelBody, plane: &cad_values::Plane, face: usize, point: Vec3) -> Option<&'static str> {
+    let flat = b.body.planar_face(face)?;
+    let normal = plane.normal();
+    if !cad_geom::affine::directions_parallel(flat.normal().into(), normal.into(), cad_geom::affine::PARALLEL_ANGLE) {
+        return None;
+    }
+    let role = crate::lineage::extrude_cap_role(cad_geom::symmetry::MirrorPlane::through(plane.origin, normal)?.height(point));
+    ["top", "start", "bottom"].into_iter().find(|known| *known == role)
 }
 
 /// A face name up to its first `@` (a copy or a move) or `#` (a piece) outside brackets.
