@@ -4,7 +4,6 @@
 //! their stored points, so the hole follows them when the part changes.
 
 use cad_values::Vec3;
-use solidcraft_display_units::typed;
 use solidcraft_geom::prelude::*;
 
 use crate::kernel::KernelError;

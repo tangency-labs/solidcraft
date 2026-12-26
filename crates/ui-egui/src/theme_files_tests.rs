@@ -770,7 +770,7 @@ fn a_translucent_control_fill_keeps_the_larger_cell_editors_error_text_readable(
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 ui_kit::scope(ui, |ui| {
                     ui.set_width(100.0);
-                    ui_kit::wide_cell_editor(ui, id, &mut value, "", true, 460.0, ("Error note", true));
+                    ui_kit::wide_cell_editor(ui, id, &mut value, "", true, 460.0, ("Error note", true), false);
                 });
             });
             out.textures_delta.clear();
