@@ -277,16 +277,13 @@ fn lies_over<O: CarryOnOps>(
     over: &[O::Body],
 ) -> bool {
     let known = hole.bore.is_some();
-    let mut volume = 0.0;
-    for column in over {
-        match ops.boolean(fill, column, CarryOnBool::Intersect) {
-            Ok(None) => {}
-            Ok(Some(_)) | Err(_) if known => return true,
-            Ok(Some(both)) => volume += ops.volume(&both).unwrap_or(0.0),
-            Err(_) => {}
-        }
-    }
-    volume > hole.grazed
+    over.iter().any(
+        |column| match ops.boolean(fill, column, CarryOnBool::Intersect) {
+            Ok(Some(_)) | Err(_) if known => true,
+            Ok(Some(both)) => ops.volume(&both).is_ok_and(|v| v > hole.grazed),
+            Ok(None) | Err(_) => false,
+        },
+    )
 }
 
 /// `keep` (what is kept of the added material: over the face of `plane`, and past the edge's line)
@@ -307,7 +304,6 @@ fn without_slanted<O: CarryOnOps>(
     room: &solidcore::blend::carried_face::KeepRoom,
 ) -> Result<O::Body, StepFailure<O::Error>> {
     let what = "keeping the holes that run at an angle to the face open";
-    let far = room.thickness.max(room.room).max(-room.below);
     let mut kept = keep;
     for hole in &raised.slanted {
         let over = std::slice::from_ref(&hole.mouth);
@@ -318,7 +314,7 @@ fn without_slanted<O: CarryOnOps>(
             continue;
         }
         let bore = hole.bore.as_ref().ok_or_else(nothing(what))?;
-        for solid in slanted_bore(ops, bore, &bore.outline, far).map_err(failed(what))? {
+        for solid in slanted_bore(ops, bore, &bore.outline, room.thickness).map_err(failed(what))? {
             kept = ops
                 .boolean(&kept, &solid, CarryOnBool::Cut)
                 .map_err(failed(what))?
