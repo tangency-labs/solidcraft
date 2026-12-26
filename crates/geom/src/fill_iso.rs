@@ -1765,6 +1765,10 @@ pub fn iso_fill(
         let plain = first.as_ref().ok().map(|fill| (turn.get(), sharpest(fill)));
         let mut spare: Option<(f64, IsoFill)> = None;
         for weigh in Weigh::others(order) {
+            // Solved more exactly the same fill misses what it missed: only a fold may be rounding's.
+            if refused && !folds_only && *weigh == Weigh::Refined {
+                continue;
+            }
             let Ok(made) = attempt(false, 1.0, *weigh) else { continue };
             let turned = turn.get();
             match plain {
@@ -2073,9 +2077,10 @@ fn solve(
         quilt.set(&solved);
         located = spec.points.iter().map(|p| nearest(&quilt, *p)).collect();
         (report, along) = measure(&quilt, stations, spec.points, &located, spoke_count)?;
-        // With a heavier fairing the rounds hardly move the fill: one that folds or misses its
-        // neighbours after the first does after the last, so the others are not spent on it.
-        if heavier > 1.0 && (quilt.patches.iter().any(folds) || along.angle.iter().any(|a| *a > spec.angle_tol)) {
+        // With a heavier or another fairing the rounds hardly move the fill: one that folds or
+        // misses its neighbours after the first does after the last, so the others are not spent on
+        // it.
+        if (heavier > 1.0 || weigh.0 != Weigh::Sum) && (quilt.patches.iter().any(folds) || along.angle.iter().any(|a| *a > spec.angle_tol)) {
             break;
         }
         let relinearise = top >= 2 || !spec.points.is_empty();
