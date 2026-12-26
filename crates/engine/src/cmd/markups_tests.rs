@@ -4,6 +4,7 @@
 
 use cad_geom::det::DetMath;
 use serde_json::{Value, json};
+use solidcraft_kernel::api::record::Vec3;
 
 use crate::{EngineError, Session};
 
@@ -800,31 +801,39 @@ fn a_kept_measurement_never_takes_another_copy_of_a_pattern_for_its_own() {
     assert_numbers(&mut s, &[1000.0, 100.0]);
 }
 
-/// The name of a suppressed body is free, and another body can take it. The measurement stays with
-/// the suppressed one, and measures it again under the name it comes back with.
+/// The name of a suppressed body is free, and another body can take it. Each measurement stays with
+/// its own body, the suppressed one's waiting for it, also when the suppressed body comes back and
+/// one of the two has to take another name: the one built later, here once the one and once the
+/// other.
 #[test]
 fn a_kept_measurement_finds_its_body_again_when_another_took_its_name() {
-    let mut s = plate_pin_and_stop();
-    keep_the_three(&mut s);
-    run(&mut s, "timeline.suppress", json!({"features": ["Pin"], "suppressed": true}));
-    run(&mut s, "body.rename", json!({"body": "Stop", "name": "Pin"}));
-    let states: Vec<String> = numbers(&mut s).into_iter().map(|(_, state)| state).collect();
-    assert_eq!(states, ["not_now", "ok", "not_now"], "{:?}", kept(&mut s));
-    assert_eq!(kept(&mut s)[1]["items"][1]["body"], "Pin", "the stop is measured under its new name");
+    for (hidden, other, waiting) in [("Pin", "Stop", ["not_now", "ok", "not_now"]), ("Stop", "Pin", ["ok", "not_now", "ok"])] {
+        let mut s = plate_pin_and_stop();
+        keep_the_three(&mut s);
+        let states = |s: &mut Session| numbers(s).into_iter().map(|(_, state)| state).collect::<Vec<_>>();
+        run(&mut s, "timeline.suppress", json!({"features": [hidden], "suppressed": true}));
+        run(&mut s, "body.rename", json!({"body": other, "name": hidden}));
+        assert_eq!(states(&mut s), waiting, "{:?}", kept(&mut s));
 
-    run(&mut s, "timeline.suppress", json!({"features": ["Pin"], "suppressed": false}));
-    let pin = s.model.state().bodies.iter().find(|b| b.body.exact_bounds().unwrap().min.z < -4.0).unwrap().name.clone();
-    assert_ne!(pin, "Pin", "the stop has that name");
-    assert_numbers(&mut s, &[0.1, 0.3, 9.8]);
-    assert_eq!(kept(&mut s)[2]["items"][0]["body"], json!(pin));
-    run(&mut s, "timeline.edit", json!({"feature": "Pin", "set": {"radius": "4.8"}}));
-    assert_numbers(&mut s, &[0.2, 0.3, 9.6]);
-    for _ in 0..3 {
-        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "timeline.suppress", json!({"features": [hidden], "suppressed": false}));
+        assert_numbers(&mut s, &[0.1, 0.3, 9.8]);
+        let state = s.model.state();
+        let named = |at: &dyn Fn(Vec3) -> bool| state.bodies.iter().find(|b| at(b.body.exact_bounds().unwrap().min)).unwrap().name.clone();
+        let (pin, stop) = (named(&|min| min.z < -4.0), named(&|min| min.x > 60.0));
+        assert_ne!(pin, stop);
+        let rows = kept(&mut s);
+        assert_eq!((&rows[2]["items"][0]["body"], &rows[1]["items"][1]["body"]), (&json!(pin), &json!(stop)), "{rows:?}");
+        run(&mut s, "timeline.edit", json!({"feature": "Pin", "set": {"radius": "4.8"}}));
+        assert_numbers(&mut s, &[0.2, 0.3, 9.6]);
+        for _ in 0..2 {
+            run(&mut s, "edit.undo", json!({}));
+        }
+        assert_eq!(states(&mut s), waiting, "{:?}", kept(&mut s));
+        for _ in 0..2 {
+            run(&mut s, "edit.undo", json!({}));
+        }
+        assert_numbers(&mut s, &[0.1, 0.3, 9.8]);
     }
-    assert_eq!(numbers(&mut s)[2].1, "not_now", "{:?}", kept(&mut s));
-    run(&mut s, "edit.undo", json!({}));
-    assert_numbers(&mut s, &[0.1, 0.3, 9.8]);
 }
 
 /// Two placements of one component are two things: each measurement stays with the placement it
