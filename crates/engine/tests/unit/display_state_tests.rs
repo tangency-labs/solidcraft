@@ -671,6 +671,51 @@ fn a_placement_moved_into_another_component_stays_hidden_in_a_state() {
     assert_eq!(back.doc.display_states[0].snapshot.visibility.hidden_occurrences, moved, "saved with the design");
 }
 
+/// A state keeps one copy's sketch and a cable route hidden (`hidden_sketch_copies`,
+/// `hidden_routes`): applying it hides them again, a view that shows them is another view, the
+/// copy follows its placement into another component, and one of a deleted placement is left out.
+#[test]
+fn a_state_keeps_the_sketch_copies_and_routes_it_hid() {
+    let mut s = Session::default();
+    let (holder, holder_occ) = created(&mut s, "M");
+    s.execute("component.activate", &json!({"component": 0})).unwrap();
+    let (k, first) = created(&mut s, "K");
+    let sketch = s.execute("sketch.create", &json!({"plane": "XY", "name": "Aux"})).unwrap()["sketch"].as_u64().unwrap();
+    s.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [3, 3]})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    s.execute("component.activate", &json!({"component": 0})).unwrap();
+    s.execute("occurrence.copy", &json!({"component": k, "translate": [0, 100, 0]})).unwrap();
+    let second = s.doc.occurrences.iter().find(|o| o.component == k && o.id != first).unwrap().id;
+    s.visibility.hidden_sketch_copies.entry(sketch).or_default().extend([vec![first], vec![second]]);
+    s.visibility.hidden_routes.push(9);
+    s.execute("display.save", &json!({"name": "S"})).unwrap();
+    assert_eq!(s.active_display_state(), Some("S"));
+
+    s.visibility.hidden_routes.clear();
+    assert_eq!(s.active_display_state(), None, "the route is shown");
+    s.execute("display.apply", &json!({"state": "S"})).unwrap();
+    assert_eq!(s.visibility.hidden_routes, [9]);
+    s.visibility.hidden_sketch_copies.clear();
+    assert_eq!(s.active_display_state(), None, "the sketch copies are shown");
+    s.execute("display.apply", &json!({"state": "S"})).unwrap();
+    assert!(s.sketch_hidden(sketch, Some(&[first])) && s.sketch_hidden(sketch, Some(&[second])));
+
+    s.execute("occurrence.reparent", &json!({"occurrence": first, "parent": holder})).unwrap();
+    s.visibility.hidden_sketch_copies.clear();
+    s.execute("display.apply", &json!({"state": "S"})).unwrap();
+    assert!(s.sketch_hidden(sketch, Some(&[holder_occ, first])), "the state follows the moved placement");
+
+    s.execute("selection.delete", &json!({"occurrences": [second.to_string()]})).unwrap();
+    assert_eq!(s.active_display_state(), Some("S"), "a deleted placement is not compared");
+    s.visibility.hidden_sketch_copies.clear();
+    s.execute("display.apply", &json!({"state": "S"})).unwrap();
+    assert_eq!(s.visibility.hidden_sketch_copies[&sketch], [vec![holder_occ, first]].into(), "nor hidden again");
+    assert_eq!(s.active_display_state(), Some("S"));
+
+    let back = solidcraft_io::read_design(&solidcraft_io::write_design(&s.design()).unwrap()).unwrap();
+    assert_eq!(back.display_states, s.doc.display_states, "saved with the design");
+}
+
 /// A deleted body's name given to a new body: a state saved before hides nothing of the new body,
 /// as the view's own hides do. Undoing the delete brings back what the state hid.
 #[test]

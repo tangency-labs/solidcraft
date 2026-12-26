@@ -81,7 +81,7 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, why));
     }
     if s.doc.marker.is_some_and(|m| m < s.doc.features.len()) {
-        return Err(bad(cmd, "finish timeline rollback before moving placements"));
+        return Err(bad(cmd, "finish timeline rollback before moving placements: move the timeline marker to the end first (timeline.roll_to_end)"));
     }
     if let Some(why) = crate::cmd::component_link::kept_occurrence_refusal(s, id) {
         return Err(bad(cmd, why));
@@ -364,6 +364,9 @@ fn follow_in(v: &mut crate::Visibility, old_path: &[u64], new_path: &[u64]) {
         if let Some(moved) = rebased(hidden, old_path, new_path) {
             *hidden = moved;
         }
+    }
+    for paths in v.hidden_sketch_copies.values_mut() {
+        *paths = std::mem::take(paths).into_iter().map(|path| rebased(&path, old_path, new_path).unwrap_or(path)).collect();
     }
     let mut opacity = (*v.opacity).clone();
     opacity.move_placements(|path| rebased(path, old_path, new_path));

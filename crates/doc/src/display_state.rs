@@ -44,6 +44,7 @@ impl VisibilitySnapshot {
             shown_sketches,
             hidden_joints,
             hidden_joint_origins,
+            hidden_routes,
             shown_component_origins,
             hidden_profiles,
             shown_dimensions,
@@ -67,10 +68,12 @@ impl VisibilitySnapshot {
             hidden_occurrences,
             hidden_origin,
             hidden_sketches,
+            hidden_sketch_copies,
             shown_sketches,
             hidden_joints,
             hidden_joint_origins,
             hidden_weld_symbols,
+            hidden_routes,
             origin_hidden,
             shown_component_origins,
             hidden_profiles,
@@ -85,10 +88,12 @@ impl VisibilitySnapshot {
             && same_entries(hidden_bodies, &visibility.hidden_bodies)
             && same_entries(hidden_origin, &visibility.hidden_origin)
             && same_entries(hidden_sketches, &visibility.hidden_sketches)
+            && kept_copies(hidden_sketch_copies, &keep).eq(kept_copies(&visibility.hidden_sketch_copies, &|_| true))
             && same_entries(shown_sketches, &visibility.shown_sketches)
             && same_entries(hidden_joints, &visibility.hidden_joints)
             && same_entries(hidden_joint_origins, &visibility.hidden_joint_origins)
             && same_entries(hidden_weld_symbols, &visibility.hidden_weld_symbols)
+            && same_entries(hidden_routes, &visibility.hidden_routes)
             && *origin_hidden == visibility.origin_hidden
             && same_entries(shown_component_origins, &visibility.shown_component_origins)
             && same_entries(hidden_profiles, &visibility.hidden_profiles)
@@ -97,6 +102,14 @@ impl VisibilitySnapshot {
             && opacity == &visibility.opacity
             && same_entries(disabled_occurrences, &visibility.disabled_occurrences)
     }
+}
+
+/// Each hidden sketch copy at a placement `keep` says is still there, in order.
+fn kept_copies<'a>(
+    copies: &'a std::collections::BTreeMap<u64, std::collections::BTreeSet<Vec<u64>>>,
+    keep: &'a dyn Fn(&Vec<u64>) -> bool,
+) -> impl Iterator<Item = (u64, &'a Vec<u64>)> {
+    copies.iter().flat_map(move |(id, paths)| paths.iter().filter(move |p| keep(p)).map(move |p| (*id, p)))
 }
 
 /// Do two lists hold the same entries, in any order? The lists hold each entry once. Nothing

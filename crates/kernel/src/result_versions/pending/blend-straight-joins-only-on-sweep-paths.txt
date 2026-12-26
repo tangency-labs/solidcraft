@@ -1,0 +1,1 @@
+blend: rounds and chamfers join their curves as in 0.71.0 again; only a sweep's path keeps its joined straight parts collinear (#36175)

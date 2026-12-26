@@ -757,3 +757,92 @@ fn a_ray_box_of_a_placed_copy_leaves_its_record_unmoved() {
         assert!((got.y - want.y).abs() < 1e-6 && (got.z - want.z).abs() < 1e-6, "{got:?} against {want:?}");
     }
 }
+
+/// Whether two measures agree to the last digit, as a design saved with one and evaluated again
+/// with the other is asked to.
+fn same_digits(what: &str, got: &crate::MassMeasure, own: &crate::MassMeasure) {
+    assert_eq!([got.volume, got.area].map(f64::to_bits), [own.volume, own.area].map(f64::to_bits), "{what}: {got:?} against {own:?}");
+    assert_eq!((got.centroid, got.bbox), (own.centroid, own.bbox), "{what}");
+}
+
+/// #26513: the first measure of a rigidly moved part reads its record moved to be looked at, not
+/// the copy's own, which takes seconds to write and read back where a face is an offset. So the
+/// record is still unmoved after it, no form of the copy is kept, and the copy's own record
+/// measures the same to the last digit. By hand: a box
+/// 10 x 20 x 30 from the origin holds 6000 with the area 2 (200 + 300 + 600) = 2200 and the centre
+/// (5, 10, 15). The rotation takes x to (0.36, 0.48, -0.8), y to (-0.8, 0.6, 0) and z to (0.48,
+/// 0.64, 0.6), so the box reaches from -16 to 3.6 + 14.4 along x, 0 to 4.8 + 12 + 19.2 along y and
+/// -8 to 18 along z, its centre at (1, 18, 5); the move adds (5, -7, 3).
+#[test]
+fn measuring_a_placed_copy_leaves_its_record_unmoved() {
+    let turn = [[0.36, 0.48, -0.8, 0.0], [-0.8, 0.6, 0.0, 0.0], [0.48, 0.64, 0.6, 0.0], [5.0, -7.0, 3.0, 1.0]];
+    let source = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+    // The source's form at hand, then let go (as when the part has left the model).
+    for released in [false, true] {
+        source.smlib().unwrap();
+        if released {
+            source.release_kernel_form();
+        }
+        let placed = transform_matrix(&source, turn).unwrap();
+        let got = crate::measure_mass(&placed).unwrap();
+        assert!(placed.record.pending() && !placed.holds_kernel_form(), "released {released}: measured without the copy's record");
+        assert!((got.volume - 6000.0).abs() < 1e-9 * 6000.0 && (got.area - 2200.0).abs() < 1e-9 * 2200.0, "{got:?}");
+        assert!(got.centroid.dist(Vec3::new(6.0, 11.0, 8.0)) < 1e-9, "{got:?}");
+        assert!(got.bbox.min.dist(Vec3::new(-11.0, -7.0, -5.0)) < 1e-9 && got.bbox.max.dist(Vec3::new(23.0, 29.0, 21.0)) < 1e-9, "{got:?}");
+        // Read back from its own record, the copy measures the same.
+        let own = crate::measure_mass(&Body::from_record(placed.record().clone()).unwrap()).unwrap();
+        same_digits("the box", &got, &own);
+    }
+    // Rounded parts, their rounds held by definitions: a move keeps the volume and the area.
+    for (what, body) in rounded_bodies() {
+        let before = crate::measure_mass(&body).unwrap();
+        let placed = transform_matrix(&body, turn).unwrap();
+        let after = crate::measure(&placed).unwrap();
+        assert!(placed.record.pending(), "{what}: measured without moving the record");
+        // The merged counts are the ones the moved record gives.
+        placed.record();
+        assert!(!placed.record.pending(), "{what}");
+        assert_eq!(after.merged, crate::merged_topology(&placed).unwrap(), "{what}");
+        let own = crate::measure(&Body::from_record(placed.record().clone()).unwrap()).unwrap();
+        assert_eq!([after.volume, after.area].map(f64::to_bits), [own.volume, own.area].map(f64::to_bits), "{what}: {after:?} against {own:?}");
+        assert_eq!((after.centroid, after.bbox), (own.centroid, own.bbox), "{what}");
+        assert!((after.volume - before.volume).abs() < 1e-7 * before.volume, "{what}: {} against {}", after.volume, before.volume);
+        assert!((after.area - before.area).abs() < 1e-7 * before.area, "{what}: {} against {}", after.area, before.area);
+        let c = [before.centroid.x, before.centroid.y, before.centroid.z];
+        assert!(after.centroid.dist(moved(turn, c)) < 1e-6, "{what}: {after:?}");
+    }
+}
+
+/// #26513: a measure of a placed copy stopped while its form is made ends as a stop; it
+/// does not go on to write and read back the copy's own record, the slow way for a copy that is
+/// not read so. Nothing of the stop is kept: the next measure gives the box its volume.
+#[test]
+fn a_stopped_measure_of_a_placed_copy_does_not_move_its_record() {
+    let turn = [[0.6, 0.8, 0.0, 0.0], [-0.8, 0.6, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [5.0, -7.0, 3.0, 1.0]];
+    let source = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+    source.smlib().unwrap();
+    let placed = transform_matrix(&source, turn).unwrap();
+    let stop = crate::Stop::new();
+    stop.stop();
+    let stopped = stop.within(|| placed.measured_form().map(|_| ()));
+    assert!(matches!(stopped, Err(crate::KernelError::Stopped(_))), "{stopped:?}");
+    assert!(matches!(stop.within(|| crate::measure_mass(&placed)), Err(crate::KernelError::Stopped(_))));
+    assert!(placed.record.pending() && !placed.holds_kernel_form(), "the stopped measure moved the copy's record");
+    let volume = crate::measure_mass(&placed).unwrap().volume;
+    assert!((volume - 6000.0).abs() < 1e-9 * 6000.0, "{volume}");
+}
+
+/// #26513: the kernel's own move takes a turn under 1e-12 for none and leaves the body, but far
+/// from the origin such a turn moves it by more than rounding. By hand: a turn of 9e-13 about z
+/// moves a point at x = 1e8 by 0.00009 along y, so the box 10 x 20 x 30 there reaches from
+/// y = 0.00009 to 20.00009, its centre at 10.00009.
+#[test]
+fn a_tiny_turn_of_a_far_part_is_measured_where_it_moves_it() {
+    let turn = [[1.0, 9e-13, 0.0, 0.0], [-9e-13, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let source = crate::box_solid(Vec3::new(1e8, 0.0, 0.0), Vec3::new(1e8 + 10.0, 20.0, 30.0)).unwrap();
+    let placed = transform_matrix(&source, turn).unwrap();
+    assert!(placed.record.pending(), "a rigid move, its record not moved yet");
+    let got = crate::measure_mass(&placed).unwrap();
+    assert!((got.bbox.min.y - 9e-5).abs() < 1e-9 && (got.bbox.max.y - 20.00009).abs() < 1e-9, "{got:?}");
+    assert!((got.centroid.y - 10.00009).abs() < 1e-9 && (got.volume - 6000.0).abs() < 1e-9 * 6000.0, "{got:?}");
+}

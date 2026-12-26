@@ -430,7 +430,9 @@ fn hand_over(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(dialog) = &app.dialog else { return };
     let crate::dialogs::Kind::Part(k) = &dialog.kind else { return };
     let Some(family) = app.parts_gallery.lib.as_ref().and_then(|lib| lib.get(k.family)) else { return };
-    if dialogs_parts::preview_resource_of(family, k) != dialogs_parts::family_picture_resource(family) {
+    if dialogs_parts::preview_resource_of(family, k, crate::prefs::unit_scale(&app.session.doc.units).0)
+        != dialogs_parts::family_picture_resource(family)
+    {
         return;
     }
     let Some(Some(picture)) = app.parts_gallery.pictures.get(&family.id) else { return };

@@ -44,7 +44,7 @@ impl Document {
     }
 
     /// The joints held from a Capture Position marker at or after the history marker.
-    fn joints_waiting_for_marker(&self) -> Vec<u64> {
+    pub fn joints_waiting_for_marker(&self) -> Vec<u64> {
         let Some(marker) = self.marker else { return Vec::new() };
         self.assembly
             .joints

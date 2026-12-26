@@ -16,6 +16,12 @@ impl Session {
         // Placements may have been deleted since the snapshot was taken.
         let hidden = std::mem::take(&mut self.visibility.hidden_occurrences);
         self.visibility.hidden_occurrences = hidden.into_iter().filter(|p| self.occurrence_placement(p).is_ok()).collect();
+        let mut copies = std::mem::take(&mut self.visibility.hidden_sketch_copies);
+        copies.retain(|_, paths| {
+            paths.retain(|p| self.occurrence_placement(p).is_ok());
+            !paths.is_empty()
+        });
+        self.visibility.hidden_sketch_copies = copies;
         self.refresh_display();
     }
     /// The saved display state that shows exactly what is shown now (what is hidden, and the
