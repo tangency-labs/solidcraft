@@ -2897,6 +2897,438 @@ fn a_slot_boss_with_a_pin_beside_its_foot_is_not_rounded_in_part() {
     }
 }
 
+/// #40039: a low step (30 x 20 x 10 with a step from y = 9.052, z = 10..16.77, height h = 6.77)
+/// with a small hole in its wall, rounded at the foot first with r = 7.085 > h (edge-contact
+/// cliff overflow onto the top edge (9.052, 16.77)) and then at the top edge with r = 5.559.
+///
+/// The foot round's wall-side rail moves onto the top edge, so the wall face was absent from
+/// `keep_features_in_bands`'s support list and holes in it were left to the caller's wall-extension
+/// fallback (which shifts the foot cylinder from `y_c = 1.974006` to `1.967000`, adding 1.420 mm³).
+/// With the blended edge's faces included as supports, holes on cliff-overflowed concave rounds
+/// kept directly, and planar end caps merged back into the coplanar end faces, both blind and
+/// through holes stay open and match the rounds-first-then-hole reference to 1e-7.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn low_step_with_wall_hole_keeps_hole_across_foot_then_top_rounds() {
+    use solidcore_ops::{boolean::boolean, BooleanOp, PointClass::Outside};
+    all_fixes();
+
+    let make_step = || {
+        boolean(
+            make_box([0.0, 0.0, 0.0], [30.0, 20.0, 10.0]).unwrap(),
+            make_box([0.0, 9.052, 10.0], [30.0, 20.0 - 9.052, 6.77]).unwrap(),
+            BooleanOp::Union,
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let make_wall_hole = |r: f64, z: f64, h: f64| {
+        let cyl = make_cylinder([0.0, 0.0, 0.0], r, h).unwrap();
+        cyl.transform(&[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [10.159, -20.0, z, 1.0],
+        ])
+        .unwrap();
+        cyl
+    };
+
+    // Exact closed-form volume of the step after foot r1 = 7.085 (edge-contact through
+    // (9.052, 16.77)) and before cutting any hole:
+    //   base + step = 30 * (20 * 10 + 10.948 * 6.77) = 8223.5388 mm³
+    //   foot center: z_c = 10 + r1 = 17.085, y_c = 9.052 - sqrt(r1^2 - (r1 - h)^2)
+    //   foot adds 30 * (r1 * u - 0.5 * (u * (r1 - h) + r1^2 * asin(u / r1))), u = 9.052 - y_c
+    let (h, r1) = (6.77_f64, 7.085_f64);
+    let u = (r1 * r1 - (r1 - h) * (r1 - h)).sqrt();
+    let foot_area = r1 * u - 0.5 * (u * (r1 - h) + r1 * r1 * (u / r1).asin());
+    let step_after_foot = 30.0 * (200.0 + (20.0 - 9.052) * h + foot_area);
+
+    // Build unholed references once for Step 1 and Step 2.
+    let ref1_no_hole = make_step();
+    let f_ref = edge_at(&ref1_no_hole, [3.0, 9.052, 10.0]);
+    blend(
+        &ref1_no_hole,
+        Blend::Round,
+        &[f_ref],
+        &[7.085],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert!(
+        rel(volume(&ref1_no_hole), step_after_foot) < 1e-7,
+        "step_after_foot: {} vs {step_after_foot}",
+        volume(&ref1_no_hole)
+    );
+    let ref2_no_hole = ref1_no_hole.copy().unwrap();
+    let t_ref = edge_at(&ref2_no_hole, [3.0, 9.052, 16.77]);
+    blend(
+        &ref2_no_hole,
+        Blend::Round,
+        &[t_ref],
+        &[5.559],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+
+    // Cases:
+    // - blind hole r = 0.336 at z = 13.565 (#40039 primary repro: straddles z_meet = 13.7935)
+    // - through hole r = 0.175 at z = 13.565 (#40039 through-hole variant)
+    // - lower blind hole r = 0.336 at z = 11.5 (wholly in foot round)
+    // - higher blind hole r = 0.336 at z = 15.0 (wholly in Step 2 top round)
+    for (name, r_hole, z_hole, h_hole, probe_y) in [
+        ("blind_straddling", 0.336, 13.565, 36.908, 12.0),
+        ("through_0175", 0.175, 13.565, 50.0, 15.0),
+        ("blind_lower", 0.336, 11.5, 36.908, 12.0),
+        ("blind_higher", 0.336, 15.0, 36.908, 12.0),
+    ] {
+        let hole = make_wall_hole(r_hole, z_hole, h_hole);
+        let ref1 = boolean(
+            ref1_no_hole.copy().unwrap(),
+            hole.copy().unwrap(),
+            BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        let ref2 = boolean(
+            ref2_no_hole.copy().unwrap(),
+            hole.copy().unwrap(),
+            BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+
+        let b = boolean(make_step(), hole, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let f = edge_at(&b, [3.0, 9.052, 10.0]);
+        if name == "blind_straddling" {
+            // Without `with_overflowed_fill_holes`, the direct blend leaves the round to a
+            // caller's exact over-holes route (`blend_over_holes`) and notes the skipped hole.
+            let skipped = overflowed_fill_holes_skipped();
+            assert!(blend(&b, Blend::Round, &[f], &[7.085], &[], Corners::Filled).is_err());
+            assert!(overflowed_fill_holes_skipped() > skipped);
+        }
+        with_overflowed_fill_holes(|| {
+            blend(&b, Blend::Round, &[f], &[7.085], &[], Corners::Filled)
+        })
+        .unwrap_or_else(|e| panic!("{name} step 1: {e:?}"));
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "{name} step 1"
+        );
+        assert!(
+            rel(volume(&b), volume(&ref1)) < 1e-7,
+            "{name} step 1: {} vs {}",
+            volume(&b),
+            volume(&ref1)
+        );
+        assert_eq!(
+            b.classify_point([10.159, probe_y, z_hole]).unwrap(),
+            Outside,
+            "{name} step 1 hole closed"
+        );
+
+        let t = edge_at(&b, [3.0, 9.052, 16.77]);
+        blend(&b, Blend::Round, &[t], &[5.559], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{name} step 2: {e:?}"));
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "{name} step 2"
+        );
+        assert!(
+            rel(volume(&b), volume(&ref2)) < 1e-7,
+            "{name} step 2: {} vs {}",
+            volume(&b),
+            volume(&ref2)
+        );
+        assert_eq!(
+            b.classify_point([10.159, probe_y, z_hole]).unwrap(),
+            Outside,
+            "{name} step 2 hole closed"
+        );
+    }
+
+    // Also a hole in the floor (z = 10) inside the cliff-overflowed foot round's band.
+    let floor_hole = make_cylinder([15.0, 5.0, 5.0], 0.4, 8.0).unwrap();
+    let ref_floor = boolean(
+        ref1_no_hole.copy().unwrap(),
+        floor_hole.copy().unwrap(),
+        BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let b_floor = boolean(make_step(), floor_hole, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let f = edge_at(&b_floor, [3.0, 9.052, 10.0]);
+    with_overflowed_fill_holes(|| {
+        blend(&b_floor, Blend::Round, &[f], &[7.085], &[], Corners::Filled)
+    })
+    .unwrap();
+    assert!(b_floor.check(CheckLevel::All).unwrap().is_valid());
+    assert!(
+        rel(volume(&b_floor), volume(&ref_floor)) < 1e-7,
+        "floor hole: {} vs {}",
+        volume(&b_floor),
+        volume(&ref_floor)
+    );
+    assert_eq!(b_floor.classify_point([15.0, 5.0, 9.0]).unwrap(), Outside);
+}
+
+/// Regression from PR #40119 review: a step whose wall leans out 0.7 mm over the floor with a
+/// foot radius below the step height (3.813 on 4.1, and 6.2961 on 6.77). Without a hole in the
+/// wall, `blend` refuses the re-entrant edge-contact round (allowing the caller's carried-wall
+/// overflow round to build); with a hole in the wall, `blend` must likewise refuse it rather
+/// than switching to the edge-contact round, while a radius at or above the step height (e.g.
+/// 4.2 on 4.1) still keeps the hole on the edge-contact round matching the no-hole reference.
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn overhanging_step_with_wall_hole_keeps_same_round_as_without_hole() {
+    use solidcore_ops::{boolean::boolean, BooleanOp, PointClass::Outside};
+    all_fixes();
+
+    let make_overhang = |h: f64, lean: f64| -> Body {
+        let pts = [
+            [0.0, 0.0, 0.0],
+            [0.0, 22.052, 0.0],
+            [0.0, 22.052, 10.0 + h],
+            [0.0, 9.052 - lean, 10.0 + h],
+            [0.0, 9.052, 10.0],
+            [0.0, 0.0, 10.0],
+        ];
+        let mut edges = Vec::new();
+        for i in 0..pts.len() {
+            edges.push(Curve::Line {
+                start: pts[i],
+                end: pts[(i + 1) % pts.len()],
+            });
+        }
+        extrude(
+            &edges,
+            [1.0, 0.0, 0.0],
+            22.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap()
+    };
+    let make_wall_hole = |r: f64, z: f64, len: f64| {
+        let cyl = make_cylinder([0.0, 0.0, 0.0], r, len).unwrap();
+        cyl.transform(&[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [10.159, -20.0, z, 1.0],
+        ])
+        .unwrap();
+        cyl
+    };
+
+    // Overhanging steps with r < h: unholed refuses the edge-contact round, so holed must too.
+    for (h, r_foot, r_hole, z_hole, len) in [
+        (4.1, 3.813, 0.6, 12.1607, 60.0),
+        (6.77, 6.2961, 0.336, 13.565, 36.908),
+    ] {
+        let unholed = make_overhang(h, 0.7);
+        let f_un = edge_at(&unholed, [20.3, 9.052, 10.0]);
+        assert!(
+            blend(
+                &unholed,
+                Blend::Round,
+                &[f_un],
+                &[r_foot],
+                &[],
+                Corners::Filled
+            )
+            .is_err(),
+            "unholed h={h} r={r_foot} should refuse edge-contact"
+        );
+        let holed = boolean(
+            make_overhang(h, 0.7),
+            make_wall_hole(r_hole, z_hole, len),
+            BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        let f_h = edge_at(&holed, [20.3, 9.052, 10.0]);
+        assert!(
+            with_overflowed_fill_holes(|| {
+                blend(
+                    &holed,
+                    Blend::Round,
+                    &[f_h],
+                    &[r_foot],
+                    &[],
+                    Corners::Filled,
+                )
+            })
+            .is_err(),
+            "holed h={h} r={r_foot} must also refuse edge-contact (matching unholed)"
+        );
+    }
+
+    // Overhanging step with r >= h (4.2 on 4.1): unholed builds the edge-contact round, and
+    // holed keeps a bore square to the leaning wall open on that exact same round.
+    let norm = det::hypot(4.1, 0.7);
+    let (c, s) = (4.1 / norm, 0.7 / norm);
+    let (wy, wz) = (9.052 - 0.35, 12.05);
+    let hole = make_cylinder([0.0, 0.0, 0.0], 0.6, 60.0).unwrap();
+    hole.transform(&[
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, s, -c, 0.0],
+        [0.0, c, s, 0.0],
+        [10.159, wy - 20.0 * c, wz - 20.0 * s, 1.0],
+    ])
+    .unwrap();
+    let ref_body = make_overhang(4.1, 0.7);
+    let f_ref = edge_at(&ref_body, [20.3, 9.052, 10.0]);
+    blend(
+        &ref_body,
+        Blend::Round,
+        &[f_ref],
+        &[4.2],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let ref_holed = boolean(ref_body, hole.copy().unwrap(), BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let b = boolean(make_overhang(4.1, 0.7), hole, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let f = edge_at(&b, [20.3, 9.052, 10.0]);
+    with_overflowed_fill_holes(|| blend(&b, Blend::Round, &[f], &[4.2], &[], Corners::Filled))
+        .unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    assert!(
+        rel(volume(&b), volume(&ref_holed)) < 1e-7,
+        "overhanging r >= h: {} vs {}",
+        volume(&b),
+        volume(&ref_holed)
+    );
+    assert_eq!(
+        b.classify_point([10.159, wy + 5.0 * c, wz + 5.0 * s])
+            .unwrap(),
+        Outside
+    );
+
+    // Sloping-floor overhanging step (floor falling away from (14.6, 10) to (0, 7.7), wall
+    // leaning out to (13.3, 14.1), flat top z = 14.1): the edge-contact round curls past the top
+    // face plane up to r_top90 = 5.036 mm (where n_edge · n_top = 0), so at r = 4.592 unholed
+    // refuses it and holed must refuse it too; at r = 5.1 unholed builds the edge-contact round
+    // and holed keeps a wall-normal hole open on that same round.
+    let make_sloping = |floor_z0: f64| {
+        let pts = [
+            [0.0, 0.0, 0.0],
+            [0.0, 27.6, 0.0],
+            [0.0, 27.6, 14.1],
+            [0.0, 13.3, 14.1],
+            [0.0, 14.6, 10.0],
+            [0.0, 0.0, floor_z0],
+        ];
+        let edges: Vec<_> = (0..pts.len())
+            .map(|i| Curve::Line {
+                start: pts[i],
+                end: pts[(i + 1) % pts.len()],
+            })
+            .collect();
+        extrude(
+            &edges,
+            [1.0, 0.0, 0.0],
+            30.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap()
+    };
+    let make_sloping_normal_hole = |r: f64| {
+        let n = det::hypot(4.1, 1.3);
+        let (c, s) = (4.1 / n, 1.3 / n);
+        // Mid-upper wall point (on (14.6, 10) -> (13.3, 14.1) at z = 12.87) so the wall-normal
+        // bore stays clear of both the falling and rising floor rails.
+        let t = (12.87 - 10.0) / 4.1;
+        let (wy, wz) = (14.6 - 1.3 * t, 12.87);
+        let cyl = make_cylinder([0.0, 0.0, 0.0], r, 30.0).unwrap();
+        cyl.transform(&[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, s, -c, 0.0],
+            [0.0, c, s, 0.0],
+            [10.159, wy - 4.0 * c, wz - 4.0 * s, 1.0],
+        ])
+        .unwrap();
+        cyl
+    };
+    // Falling floor: r = 4.592 < 5.036 refuses on both unholed and holed (with the rev-223 hole).
+    let unholed_fall = make_sloping(7.7);
+    let e_uf = edge_at(&unholed_fall, [28.3, 14.6, 10.0]);
+    assert!(
+        blend(
+            &unholed_fall,
+            Blend::Round,
+            &[e_uf],
+            &[4.592],
+            &[],
+            Corners::Filled
+        )
+        .is_err(),
+        "unholed falling-floor r=4.592 should refuse edge-contact"
+    );
+    let holed_fall = boolean(
+        make_sloping(7.7),
+        make_wall_hole(0.336, 12.87, 40.9),
+        BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let e_hf = edge_at(&holed_fall, [28.3, 14.6, 10.0]);
+    assert!(
+        with_overflowed_fill_holes(|| {
+            blend(
+                &holed_fall,
+                Blend::Round,
+                &[e_hf],
+                &[4.592],
+                &[],
+                Corners::Filled,
+            )
+        })
+        .is_err(),
+        "holed falling-floor r=4.592 must also refuse edge-contact (matching unholed)"
+    );
+    // Falling floor r = 5.1 > 5.036 and rising floor r = 3.5 > 3.330: unholed builds edge-contact,
+    // and holed keeps a wall-normal bore open on that exact same round.
+    for (floor_z0, r_ok) in [(7.7, 5.1), (12.3, 3.5)] {
+        let hole_s = make_sloping_normal_hole(0.336);
+        let ref_s = make_sloping(floor_z0);
+        let e_rs = edge_at(&ref_s, [28.3, 14.6, 10.0]);
+        blend(&ref_s, Blend::Round, &[e_rs], &[r_ok], &[], Corners::Filled).unwrap();
+        let ref_hs = boolean(ref_s, hole_s.copy().unwrap(), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let got_s = boolean(make_sloping(floor_z0), hole_s, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let e_gs = edge_at(&got_s, [28.3, 14.6, 10.0]);
+        with_overflowed_fill_holes(|| {
+            blend(&got_s, Blend::Round, &[e_gs], &[r_ok], &[], Corners::Filled)
+        })
+        .unwrap();
+        assert!(got_s.check(CheckLevel::All).unwrap().is_valid());
+        assert!(
+            rel(volume(&got_s), volume(&ref_hs)) < 1e-7,
+            "sloping z0={floor_z0} r={r_ok}: {} vs {}",
+            volume(&got_s),
+            volume(&ref_hs)
+        );
+    }
+}
+
 /// #40031: a low step whose top slopes along it, with a hole through the band of its top round.
 /// Neither order builds its two rounds in one blend: the top round first is refused, and the foot
 /// round first moves the step (the fifth: 17.3 mm³ too much of 11443.659, integrated over the

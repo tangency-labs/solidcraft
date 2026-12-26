@@ -1,0 +1,1 @@
+blend: a concave round that overflows a face keeps holes in that face directly instead of falling back to wall extension (#40039)

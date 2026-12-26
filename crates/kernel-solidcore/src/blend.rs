@@ -513,10 +513,11 @@ fn rounds_overlap(body: &Body, edges: &[Vec3], radius: f64) -> bool {
 /// [`fillet_removing`] in one go: SMLib's rounds of `edges`, or where it refuses them, the round
 /// of a single edge or of a closed loop carried on past its flat face.
 fn fillet_carrying(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
+    let skipped = solidcore_ops::overflowed_fill_holes_skipped();
     let first = attempts::run("app.fillet.smlib", || crate::blend_smlib::fillet_removing(body, edges, radius, turn));
-    match first {
-        Ok((b, gone)) => Ok((attempts::run("app.fillet.closed_check", || closed(body, b))?, gone)),
-        Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => Err(e),
+    let out = match first {
+        Ok((b, gone)) => return Ok((attempts::run("app.fillet.closed_check", || closed(body, b))?, gone)),
+        Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => return Err(e),
         // Just past the largest round that fits, SMLib fails it as an operation (its status 1001)
         // rather than sizing it as too large, as it does the chamfer ([`chamfer_carrying_face`]).
         Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) => match edges {
@@ -544,7 +545,31 @@ fn fillet_carrying(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -
             }
             _ => Err(e),
         },
-        Err(e) => Err(e),
+        Err(e) => return Err(e),
+    };
+    // Where `blend_over_holes` and face carry-on both refused (e.g. a wall leaning more than ~1°
+    // where a bore leans too far off the wall normal for `blend_over_holes`), retry keeping holes
+    // directly on the cliff-overflowed concave round (#40039). Only tried when the first pass
+    // actually skipped such a hole, and never when a boss or bore refusal already decided it.
+    match out {
+        Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => Err(e),
+        Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. }))
+            if solidcore_ops::overflowed_fill_holes_skipped() != skipped
+                && !crate::failure::code_for(&e).as_ref().is_some_and(crate::failure::round_loses_a_feature) =>
+        {
+            if crate::watch::cancelled() {
+                return Err(crate::watch::cancelled_error("fillet"));
+            }
+            or_refused(e, || {
+                attempts::run_opt("app.fillet.overflowed_fill_holes", || {
+                    last_try(
+                        solidcore_ops::with_overflowed_fill_holes(|| crate::blend_smlib::fillet_removing(body, edges, radius, turn))
+                            .and_then(|(b, gone)| Ok((closed(body, b)?, gone))),
+                    )
+                })
+            })
+        }
+        other => other,
     }
 }
 
