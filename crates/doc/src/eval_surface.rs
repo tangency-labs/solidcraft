@@ -131,13 +131,22 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     }
                 }
                 for (k, (i, found)) in profiles_3d.iter().zip(crate::patch_loops(ss, profiles_3d, loops_3d)).enumerate() {
-                    let p = found.and_then(|k| ss.profiles_3d.get(k)).ok_or_else(|| {
+                    let (at, p) = found.and_then(|at| Some((at, ss.profiles_3d.get(at)?))).ok_or_else(|| {
                         DocError::Invalid(if loops_3d.get(k).is_some_and(|l| l.names(ss.feature, *i)) {
                             format!("a 3D loop of this patch is no longer in sketch `{}`: edit the patch and pick its boundary again", ss.name)
                         } else {
                             format!("sketch {sk} has no 3D profile {i}")
                         })
                     })?;
+                    if loops_3d.get(k).is_some_and(|l| l.names(ss.feature, *i) && crate::patch_loop_mostly_new(ss, l, at)) {
+                        append_warning(
+                            warning,
+                            format!(
+                                "most of the loop of this patch was drawn again in sketch `{}`: it uses the only loop there that fits; if that is another one, edit the patch and pick its boundary again",
+                                ss.name
+                            ),
+                        );
+                    }
                     made.push(kernel::patch_region(&p.plane, &p.region)?);
                 }
             }
@@ -1053,6 +1062,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 // offset); the walls lean from there to the far end.
                 let d = val(vals, &extent.distance, Kind::Length)?;
                 let reach = if extent.direction == crate::Direction::Negative { -d } else { d };
+                extrude_within_reach([off, off + reach])?;
                 let regions = tapered_sheet_regions(&ss, profiles.as_ref(), curves)?;
                 let mut notes = Vec::new();
                 let corners = regions
@@ -1095,6 +1105,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 None => {
                     let d = val(vals, &extent.distance, Kind::Length)?;
                     let (a, b) = extent_sides(vals, extent, d, extent.direction, None)?;
+                    extrude_within_reach([a + off, b + off])?;
                     sheet_walls(&ss, &chains, a + off, b + off, *whole_curves)?
                 }
             };

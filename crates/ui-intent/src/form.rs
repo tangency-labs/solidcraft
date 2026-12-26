@@ -386,6 +386,8 @@ pub struct PickList<'a> {
     /// A row's own turn in degrees, for a row that has one (a Frame Member's path line): shown in an angle box with
     /// a button that turns it another 90°.
     pub turn: Option<&'a dyn Fn(usize) -> Option<f64>>,
+    /// How many rows show before the list scrolls; None: ten.
+    pub rows: Option<u8>,
 }
 #[derive(Default)]
 pub struct PickOutcome {
@@ -401,6 +403,15 @@ pub struct PickOutcome {
     /// A row's own turn set, in degrees.
     pub turned: Option<(usize, f64)>,
 }
+/// Which typeface-preview set a searchable font dropdown renders for its rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FontPreview {
+    /// Sketch text and plugin font fields (`Liberation Sans` built-in + installed families).
+    Sketch,
+    /// Weld symbol look (`Default`, `Proportional`, `Monospace` + installed families).
+    Weld,
+}
+
 pub enum Accessory<'a> {
     TextAction {
         label: &'a str,
@@ -431,6 +442,7 @@ pub enum Accessory<'a> {
         placeholder: &'a str,
         options: Vec<(&'a str, &'a str)>,
         pending: Option<&'a str>,
+        font_preview: Option<FontPreview>,
     },
     Scroll {
         visible_rows: usize,
@@ -833,6 +845,7 @@ pub enum Control<'a> {
         options: Vec<(&'a str, &'a str, Option<&'a str>)>,
         custom: Option<&'a str>,
         pending: Option<&'a str>,
+        font_preview: Option<FontPreview>,
         chosen: &'a mut Option<String>,
     },
     Emphasis {

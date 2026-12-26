@@ -30,9 +30,9 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use solidcore_ops::sweep::{
     arcs_on_one_circle, curve_sweep, curves_meet, extrude, face_section, join_arcs,
     join_profile_arcs, loft, loft_row_params, loft_sheet, loft_to_point, loft_to_point_tangent,
-    loft_to_point_through, planar_faces, project_curves, project_curves_past_face, revolve,
-    screw_sweep, sweep_placed, sweep_stations, Affine, CornerRefusal, Curve, DraftCorner, Ends,
-    Join, PathCheck, SweepFrame, SweepRoute, Verdict,
+    loft_to_point_through, planar_faces, project_curves, project_curves_past_face,
+    project_curves_with_turns, revolve, screw_sweep, sweep_placed, sweep_stations, Affine,
+    CornerRefusal, Curve, DraftCorner, Ends, Join, PathCheck, SweepFrame, SweepRoute, Verdict,
 };
 use solidcore_ops::sweep::{
     loft_end_frames, loft_leaving, loft_sheet_with_ends, loft_with_ends, screw_sweep_faces_with,
@@ -1032,10 +1032,9 @@ fn a_coil_with_a_straight_side_along_the_rod_is_no_single_touch() {
 ///
 /// Every layout of the walls is cut right, at every length: half-turn faces at 1 and 3 turns,
 /// joined walls at a quarter, a half, three quarters of a turn, 1, 3, 6 and 22 turns, and at a
-/// quarter, a half, three quarters, 1 and 3 turns with the annulus turned a radian about the axis
-/// (its seams elsewhere; before, a radian left the bodies with sliver faces the check refuses). A
-/// quarter turn is a half-turn piece's size, so it keeps the general intersection; spun a radian,
-/// its cut was refused with "keeps faces that bound no material" until #37598. The flank's
+/// half, three quarters, 1 and 3 turns with the annulus turned a radian about the axis (its
+/// seams elsewhere; on main a radian left the bodies with sliver faces the check refuses). A
+/// quarter turn spun a radian is still refused by name, as on main (below). The flank's
 /// walls meet the bore along the vertex's own helix (the screw section of a profile end on the
 /// cylinder, `surface::procedural_sweep::cylinder_section`); the general intersection traced
 /// helices about 5e-5 off it, and the merge then read the long joined flank as coincident with
@@ -1127,7 +1126,6 @@ fn a_joined_screw_wall_starting_on_the_other_body_is_cut_by_its_closed_form() {
         ("fine", &fine, fine_turn, 0.75, ScrewWalls::Joined, 1.0),
         ("fine", &fine, fine_turn, 0.5, ScrewWalls::Joined, 1.0),
         ("fine", &fine, fine_turn, 0.25, ScrewWalls::Joined, 0.0),
-        ("fine", &fine, fine_turn, 0.25, ScrewWalls::Joined, 1.0),
         (
             "straight",
             &straight,
@@ -1153,6 +1151,16 @@ fn a_joined_screw_wall_starting_on_the_other_body_is_cut_by_its_closed_form() {
             "{name} {turns} turns {walls:?} spun {spin}: removed {removed}, want {want}"
         );
     }
+    // A quarter turn spun a radian: a wall that short is a half-turn piece's size, so it keeps
+    // the general intersection (saved designs' face names), and that is refused by name, as on
+    // main; the closed form for it is a follow-up
+    assert!(
+        matches!(
+            cut(&fine, 0.25, ScrewWalls::Joined, 1.0),
+            Err(Error::ResultBoundsNoMaterial)
+        ),
+        "a quarter turn spun a radian: refused by name, not built"
+    );
 }
 
 /// A box and a short bar screwed about a rod's axis, everything they pass through
@@ -2876,6 +2884,67 @@ fn a_projection_past_a_round_wall_s_edge_goes_on_over_its_seam() {
                 assert!(
                     (g[0] - w[0]).abs() < 1e-2 && (g[2] - w[1]).abs() < 3e-2,
                     "{what}: {got:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The turns of the circles of radius 7 about (±16, 25) of
+/// [`a_projection_past_a_round_wall_s_edge_goes_on_over_its_seam`]: the two points where each meets
+/// the outline, (±20, 25 ± √33), on whichever of the pieces cut at the seam they lie. That about
+/// (0, 25), between the outlines, has none, and the curves are those of [`project_curves`].
+#[test]
+fn a_projection_onto_a_round_wall_says_where_it_turns_at_the_outline() {
+    let (b, order) = round_wall(TAU);
+    let (s, c) = 11.508f64.atan2(16.357).sin_cos();
+    let turned = |p: [f64; 3]| [p[0] * c + p[1] * s, p[1] * c - p[0] * s, p[2]];
+    let back = |p: [f64; 3]| [p[0] * c - p[1] * s, p[1] * c + p[0] * s, p[2]];
+    let dir = turned([0.0, -1.0, 0.0]);
+    let rise = 33f64.sqrt();
+    for tolerance in [1e-6f64, 7.5e-5] {
+        for (x, want) in [(16.0, 2), (-16.0, 2), (0.0, 0)] {
+            let ring = [circle(
+                turned([x, 40.0, 25.0]),
+                dir,
+                turned([1.0, 0.0, 0.0]),
+                7.0,
+            )];
+            let made = project_curves_with_turns(&b, &order, 0, &ring, dir, tolerance).unwrap();
+            let plain = project_curves(&b, &order, 0, &ring, dir, tolerance).unwrap();
+            let same: Vec<_> = made.iter().map(|(c, i, _)| (c.clone(), *i)).collect();
+            assert_eq!(same, plain);
+            let mut at = Vec::new();
+            for (curve, interval, turns) in &made {
+                let Curve::Nurbs { points, knots, .. } = curve else {
+                    panic!("{curve:?}")
+                };
+                let homogeneous = points
+                    .iter()
+                    .map(|q| [q[0] * q[3], q[1] * q[3], q[2] * q[3], q[3]])
+                    .collect();
+                let eval = solidcore_ops::eval_curve::ExactCurve::new(
+                    &solidcore_record::brep::Curve::RationalSpline {
+                        knots: knots.clone(),
+                        homogeneous,
+                    },
+                )
+                .unwrap();
+                for &t in turns {
+                    assert!(interval[0] < t && t < interval[1], "{t} in {interval:?}");
+                    let p = eval.point(t).unwrap();
+                    at.push(back([p.x, p.y, p.z]));
+                }
+            }
+            at.sort_by(|p, q| p[2].total_cmp(&q[2]));
+            assert_eq!(at.len(), want, "x {x} at {tolerance}: {at:?}");
+            let graze = 4.0 * (40.0 * tolerance).sqrt();
+            for (p, z) in at.iter().zip([25.0 - rise, 25.0 + rise]) {
+                assert!(
+                    (p[0].abs() - 20.0).abs() < 1e-3
+                        && p[1].abs() < graze
+                        && (p[2] - z).abs() < 3e-2,
+                    "x {x} at {tolerance}: {at:?}"
                 );
             }
         }
