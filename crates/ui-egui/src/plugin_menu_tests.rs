@@ -31,6 +31,14 @@ fn form_frame(ctx: &egui::Context, paint: impl FnMut(&mut egui::Ui)) -> egui::Fu
     output
 }
 
+/// A harness whose first frames' scan of its plugins folder has ended. The scan asks for a frame when
+/// it ends, and on a busy machine that came while a test counted a dialog's frames at rest.
+fn harness_after_plugin_scan() -> Harness {
+    let mut h = Harness::new();
+    crate::plugin_slots::wait_for_discovery(&mut h.app);
+    h
+}
+
 fn gear_schema() -> Value {
     json!({"type":"object","required":["module","teeth"],"properties":{
         "module":{"type":"number","title":"Module","description":"Tooth size","unit":"mm","exclusiveMinimum":0,"maximum":50,"default":2},
@@ -3702,7 +3710,7 @@ fn a_docked_plugin_dialog_widens_for_its_longest_choice_beside_a_long_label() {
         }
         let mut form = entry("pocket", "edit", json!([]));
         form.input_schema = json!({"type":"object","properties":properties});
-        let mut h = crate::scenario::Harness::new();
+        let mut h = harness_after_plugin_scan();
         h.call("ui.resize", json!({"width":size[0],"height":size[1]}));
         h.app.plugin_menu.listed = vec![listed("cam", vec![form])];
         h.app.plugin_menu.loaded = true;
@@ -3772,7 +3780,7 @@ fn a_docked_plugin_dialog_stays_still_with_long_labels_and_at_fractional_scales(
             }
             let mut form = entry("pattern_grid", "edit", json!([]));
             form.input_schema = json!({"type": "object", "properties": properties});
-            let mut h = crate::scenario::Harness::new();
+            let mut h = harness_after_plugin_scan();
             h.screen_scale = Some(scale);
             h.ctx.options_mut(|o| o.max_passes = 2.try_into().unwrap());
             h.app.plugin_menu.listed = vec![listed("grid", vec![form])];
@@ -3809,7 +3817,7 @@ fn a_docked_plugin_dialog_stays_still_with_long_labels_and_at_fractional_scales(
             }
         }
     });
-    let mut h = crate::scenario::Harness::new();
+    let mut h = harness_after_plugin_scan();
     h.screen_scale = Some(1.25);
     h.app.plugin_menu.listed = vec![listed("grid", vec![form])];
     h.app.plugin_menu.loaded = true;
@@ -7002,7 +7010,7 @@ fn every_plugin_dialog_message_has_text() {
 fn a_plugin_dialog_at_rest_stops_redrawing_on_the_frame_clock() {
     let mut form = entry("pocket", "edit", json!([]));
     form.input_schema = json!({"type":"object","properties":{"safe_z":{"type":"number","title":"Safe height","default":10,"unit":"mm"}}});
-    let mut h = crate::scenario::Harness::new();
+    let mut h = harness_after_plugin_scan();
     h.app.plugin_menu.listed = vec![listed("cam", vec![form])];
     h.app.plugin_menu.loaded = true;
     open_entry(&mut h.app, 0, 0);

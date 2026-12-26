@@ -41,10 +41,9 @@
 # One full run per pull request, after its review. What starts what on a pull request:
 # - no `approved-for-ci` label (not cleared yet): Select checks, the format and repository checks and a
 #   quick compile;
-# - with it, every push: the format and repository checks and Clippy (SolidCore's too when solidcore/
-#   changes), nothing else;
-# - `full-ci`, added once the review of the head is done: everything a pull request tests, once, for that
-#   very head. The event of adding it starts the run, so a label left on from an older head does nothing
+# - with it, every push: the format and repository checks, nothing else;
+# - `full-ci`, added once the review of the head is done: everything a pull request tests, Clippy first, once, for
+#   that very head. The event of adding it starts the run, so a label left on from an older head does nothing
 #   after a push; remove it and add it again for the new head. A failed run is repeated with "Re-run failed
 #   jobs", which keeps the event. It counts only when bherbruck or jyviko adds it: from anyone else it
 #   starts no more than approved-for-ci does, and full-ci-label.yml takes it off again.
@@ -54,7 +53,7 @@
 # whole workspace for a change that can reach every package), and a group that reaches no code runs
 # the repository checks only. The nightly run and Run workflow always run the full suite.
 # On a pull request the heavy jobs also wait for the cheap gate, Format and repository checks and
-# Native Linux Clippy (see `checks`), and are skipped when either fails: they run once full-ci is added to the fixed, reviewed head.
+# Native Linux Clippy, and SolidCore's lint when solidcore/ changes (see `checks`), and are skipped when one fails: they run once full-ci is added to the fixed, reviewed head.
 # Everything else runs them side by side, as the merge queue and batches must not wait.
 # Adding `checks:refresh` runs the fast checks of the head again, never carrying an earlier pass
 # (scripts/ci/main_merge.py). It starts no full run.
@@ -200,8 +199,6 @@ jobs:
       quick: ${{ steps.paths.outputs.quick }}
       # A pull request's one full run (the full-ci label was just added); true for nothing else.
       full_run: ${{ steps.paths.outputs.full_run }}
-      # An approved pull request's push: Clippy only, beside the format and repository checks.
-      lint: ${{ steps.paths.outputs.lint }}
       packages: ${{ steps.paths.outputs.packages }}
       oracle: ${{ steps.paths.outputs.oracle }}
       # The Python client's tests: approved pull requests and merge groups that touch the client, its
@@ -210,6 +207,11 @@ jobs:
       # alone), in Reference tests.
       python: ${{ steps.paths.outputs.python }}
       typescript: ${{ steps.paths.outputs.typescript }}
+      # The naming corpus test, otherwise nightly, in Native Linux tests: on every design
+      # (naming_corpus: a merge batch that changes an example design, or a change of the test), or on
+      # the designs a pull request changes (naming_designs).
+      naming_corpus: ${{ steps.paths.outputs.naming_corpus }}
+      naming_designs: ${{ steps.paths.outputs.naming_designs }}
       # A pull request that touches STEP code or STEP test files: Native Linux tests also runs the
       # STEP export byte test, which other pull requests leave to the merge queue.
       step_export: ${{ steps.paths.outputs.step_export }}
@@ -222,6 +224,8 @@ jobs:
       solidcore: ${{ steps.paths.outputs.solidcore }}
       # The SolidCore checks (matrix) this run needs, as a JSON list; empty for none.
       solidcore_checks: ${{ steps.paths.outputs.solidcore_checks }}
+      # A pull request that tests SolidCore: its lint runs first, beside Native Linux Clippy.
+      solidcore_lint: ${{ steps.paths.outputs.solidcore_lint }}
       # The passing run a merge of main carries forward (its URL), when this push is only that.
       carried: ${{ steps.paths.outputs.carried }}
       # The version, when this pull request is a release's version PR (scripts/ci/release_pr.py).
@@ -280,13 +284,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           native=false
-          lint=false
           full_run=false
           windows=false
           deps=false
           wasm=false
           solidcore=false
-          solidcore_lint=false
           python=false
           typescript=false
           full=true
@@ -369,6 +371,25 @@ jobs:
           # command schemas its bindings are generated from.
           typescript_paths() {
             if grep -qzE '^(typescript/|xtask/src/(typescript|python)\.rs$|scripts/ci/typescript-client\.sh$|crates/engine/src/schema/)' "$1"; then typescript=true; fi
+          }
+          # For a merge group: whether the NUL-separated paths in $1 reach the naming corpus test
+          # through its largest set of designs, the example designs, or change the test itself
+          # (naming_corpus). It then runs on every design.
+          naming_corpus_paths() {
+            if grep -qzE '^(examples/((acceptance|regressions|demo)/)?[^/]+\.json|apps/solidcraft-cli/tests/naming_corpus\.rs)$' "$1"; then naming_corpus=true; fi
+          }
+          # For a pull request: which of the NUL-separated paths in $1 are designs the naming corpus
+          # test reads (naming_designs, separated by spaces; the folders are those of `designs()` in
+          # apps/solidcraft-cli/tests/naming_corpus.rs). It then runs on those designs only. It runs
+          # on every design (naming_corpus) when the test itself changes, and when a design's path
+          # has a character that could not stand in that list.
+          naming_design_paths() {
+            local designs='^(apps/solidcraft-cli/tests/corpus/[^/]+\.solidcraft|examples/((acceptance|regressions|demo)/)?[^/]+\.json|tests/action_matrix/designs/[^/]+\.(json|sc)|crates/engine/src/tests/fixtures/[^/]+\.sc|tests/(hole_matrix/old-0\.9|taper/before-1014|projection/before-1508)/[^/]+\.json|tests/oracle/[^/]+/recipe\.json)$'
+            if grep -qzxF 'apps/solidcraft-cli/tests/naming_corpus.rs' "$1" || grep -zE "$designs" "$1" | grep -qzvE '^[A-Za-z0-9._/-]+$'; then
+              naming_corpus=true
+            else
+              naming_designs=$(grep -zE "$designs" "$1" | tr '\0' ' ') || naming_designs=
+            fi
           }
           # Whether the NUL-separated paths in $1 reach the STEP export byte test (step_export): the
           # STEP reader and writer in solidcore/ and in the kernel crates, the STEP files and saved
@@ -503,6 +524,7 @@ jobs:
               solidcore_paths "$RUNNER_TEMP/ci-paths"
               python_paths "$RUNNER_TEMP/ci-paths"
               typescript_paths "$RUNNER_TEMP/ci-paths"
+              naming_corpus_paths "$RUNNER_TEMP/ci-paths"
               # The native checks test what the group's diff reaches, as on a pull request
               # (scripts/ci/affected.py): the packages it changes and every package that depends on
               # them, or the whole workspace for anything that can reach every package (Cargo.toml,
@@ -590,6 +612,7 @@ jobs:
             python_paths "$RUNNER_TEMP/ci-paths"
             typescript_paths "$RUNNER_TEMP/ci-paths"
             step_export_paths "$RUNNER_TEMP/ci-paths"
+            naming_design_paths "$RUNNER_TEMP/ci-paths"
             # Pull requests build and test the touched packages and their dependents; nothing
             # selected means no code changed.
             select_packages "$RUNNER_TEMP/ci-paths"
@@ -663,21 +686,11 @@ jobs:
               python=false
               typescript=false
             elif [ "$full_run" != true ]; then
-              # Approved, not reviewed at this head yet: the fast checks. approved-for-ci added again,
-              # or full-ci from an account that may not start it, on a head whose Clippy passed has nothing
-              # to do.
-              echo "Fast checks only: the full run starts when full-ci is added to the reviewed head."
-              echo "The full tests run once, after review." >> "$GITHUB_STEP_SUMMARY"
-              lint=$native
-              solidcore_lint=$solidcore
-              if [ "$ADDED_LABEL" = approved-for-ci ] || [ "$ADDED_LABEL" = full-ci ]; then
-                linted=$(merge_state --linted | sed -n 's/^linted=//p')
-                if [ -n "$linted" ]; then
-                  echo "Clippy already passed on this head in $linted."
-                  lint=false
-                  solidcore_lint=false
-                fi
-              fi
+              # Approved, not reviewed at this head yet: the format and repository checks only. Clippy is the
+              # first step of the full run, whose tests wait for it. The merge tooling reads the notice.
+              echo "Repository checks only: the full run starts when full-ci is added to the reviewed head."
+              echo "Clippy runs with the full tests: once, after review." | tee -a "$GITHUB_STEP_SUMMARY"
+              echo "::notice title=Checks::Clippy runs with the full tests: once, after review."
               native=false
               solidcore=false
               python=false
@@ -697,11 +710,9 @@ jobs:
             if [ -n "$release_pr" ]; then
               echo "Release $release_pr version PR: repository checks only; its merge batch runs the full suite."
               native=false
-              lint=false
               full_run=false
               quick=false
               solidcore=false
-              solidcore_lint=false
               python=false
               typescript=false
               deps=false
@@ -780,31 +791,34 @@ jobs:
           fi
           # SolidCore checks: all of them wherever the batch, main or a hand-started run tests SolidCore.
           # A pull request's full run leaves the wasm compile, cargo-deny and the publish dry run (like
-          # the doctests and the build on its own, below) to its batch; its pushes run the lint alone.
+          # the doctests and the build on its own, below) to its batch.
           # Except cargo-deny when it changes SolidCore's dependencies or their rules: the workspace's
           # check never sees those, and a licence or a source is for the review, not the batch.
+          # On a pull request its lint is a job of its own (solidcore-lint), which the tests wait for.
           solidcore_checks=
+          solidcore_lint=false
           if [ "$solidcore" = true ] && [ "$EVENT_NAME" = pull_request ]; then
-            solidcore_checks='["fmt and clippy", "kernel rig"]'
+            solidcore_lint=true
+            solidcore_checks='["kernel rig"]'
             if grep -qzE '^solidcore/(Cargo\.lock|deny\.toml|(.*/)?Cargo\.toml)$' "$RUNNER_TEMP/ci-paths"; then
-              solidcore_checks='["fmt and clippy", "kernel rig", "deny"]'
+              solidcore_checks='["kernel rig", "deny"]'
             fi
           elif [ "$solidcore" = true ]; then
             solidcore_checks='["fmt and clippy", "kernel rig", "wasm", "deny", "publish dry run"]'
-          elif [ "$solidcore_lint" = true ]; then
-            solidcore_checks='["fmt and clippy"]'
           fi
           {
             echo "native=$native"
-            echo "lint=$lint"
             echo "full_run=$full_run"
             echo "solidcore_checks=$solidcore_checks"
+            echo "solidcore_lint=$solidcore_lint"
             echo "loopback=$loopback"
             echo "gpu=$gpu"
             echo "windows=$windows"
             echo "oracle=$oracle"
             echo "python=$python"
             echo "typescript=$typescript"
+            echo "naming_corpus=${naming_corpus:-false}"
+            echo "naming_designs=${naming_designs:-}"
             echo "step_export=${step_export:-false}"
             echo "doctests=$doctests"
             echo "deps=$deps"
@@ -825,8 +839,8 @@ jobs:
             echo "packages=$packages"
           } >> "$GITHUB_OUTPUT"
 
-  # The cheap gate, on pull requests: this job and Native Linux Clippy (`clippy`). Every heavy job
-  # on a pull request waits for both and is skipped when either did not pass, so a format, repository
+  # The cheap gate, on pull requests: this job, Native Linux Clippy (`clippy`) and SolidCore's lint
+  # (`solidcore-lint`). Every heavy job on a pull request waits for them and is skipped when one did not pass, so a format, repository
   # check or Clippy failure costs minutes, not a full run that the fix has to repeat anyway; `ci`
   # fails with them. Every other run (merge queue, batch/** pushes, main, nightly, Run workflow)
   # runs the same steps in `checks-queue` and `clippy-queue`, beside the heavy jobs, as before:
@@ -866,6 +880,9 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
       - name: Format
         run: cargo fmt --all -- --check
+      # Here too, not only in SolidCore's lint: a push says so, and no full run starts with it.
+      - name: Format (solidcore)
+        run: cd solidcore && cargo fmt --all --check
       - name: Asset attribution
         run: cargo xtask assets
       - name: UI icon standards and review tool
@@ -931,8 +948,12 @@ jobs:
         run: python3 -I scripts/ci/test_affected.py
       - name: Build disk file times self-test
         run: python3 -I scripts/ci/test_warm_target.py
+      - name: Merge onto main self-test
+        run: python3 -I scripts/ci/test_merge_main.py
       - name: Merge-of-main detection self-test
         run: python3 -I scripts/ci/test_main_merge.py
+      - name: SolidCore result check self-test
+        run: python3 -I scripts/ci/test_solidcore_result.py
       - name: Early start of the tests
         run: python3 -I scripts/ci/test_early_tests.py
       - name: Release version PR detection self-test
@@ -1006,12 +1027,11 @@ jobs:
   clippy:
     name: Native Linux Clippy
     needs: changes
-    if: github.event_name == 'pull_request' && (needs.changes.outputs.native == 'true' || needs.changes.outputs.lint == 'true')
+    if: github.event_name == 'pull_request' && needs.changes.outputs.native == 'true'
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}
     timeout-minutes: ${{ vars.CI_RUNNER && 90 || 40 }}
     steps: &clippy-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/merge-main
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: clippy
@@ -1024,9 +1044,26 @@ jobs:
           key: ${{ github.repository }}-${{ env.WARM_TARGET }}-clippy
           path: ${{ github.workspace }}/target
           commit: ${{ github.ref == 'refs/heads/main' && 'on-change' || 'false' }}
+      # A pull request is merged onto the main commit that wrote this disk, so that only its own changes
+      # compile. What landed since is checked with it in the merge batch, and by the other jobs, which take
+      # today's main. No disk, no commit on it, too old or a conflict: today's main here too.
+      - name: The main commit of the build directory
+        id: disk
+        if: github.event_name == 'pull_request'
+        run: echo "sha=$(head -c 40 target/.warm-base 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/merge-main
+        id: merged
+        with:
+          try-base-sha: ${{ steps.disk.outputs.sha }}
+      # The merge tooling reads this: a change of the lint rules after that commit was not checked here.
+      - name: Say which main Clippy checks
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ steps.merged.outputs.base }}
+        run: echo "::notice title=Clippy base::$BASE"
       - name: Mark what changed since the build directory's tree
         id: target
-        run: python3 -I scripts/ci/warm_target.py prepare --target target ${{ github.ref == 'refs/heads/main' && '--writer' || '' }}
+        run: python3 -I scripts/ci/warm_target.py prepare --target target --incremental-limit 60 ${{ github.ref == 'refs/heads/main' && '--writer' || '' }}
       # The registry and git checkouts only: target/ is on the disk above.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
@@ -1039,7 +1076,11 @@ jobs:
         # affected packages, scripts/ci/affected.py) is linted again, and `-p` for a few packages
         # resolved other features than main's build, so it compiled their dependencies again. On a
         # cold disk (no warm build to start from) a pull request lints only its packages, as before.
+        # Incremental here and in the stub build: a change in one big crate is then checked in a third of
+        # the time. Both only check, so nothing that runs is compiled this way. Set on the steps, because
+        # rust-cache sets it to 0 for the job, and clippy-queue, which writes main's disk, needs the same.
         env:
+          CARGO_INCREMENTAL: "1"
           FULL: ${{ needs.changes.outputs.full }}
           PACKAGES: ${{ needs.changes.outputs.packages }}
           WARM_DISK: ${{ steps.target.outputs.warm }}
@@ -1057,10 +1098,14 @@ jobs:
       # cargo pass in this job, on the same warm target/ disk (main's run seals the stub build's
       # artifacts
       # with the rest). About 2 minutes warm; about 9 more on a cold disk, which the job's timeout
-      # (40, was 30) allows for.
+      # (40, was 30) allows for. A pull request runs only the last pass, which compiles both roots and
+      # every test: `cargo xtask kernel-stub` runs in the batch that lands it (every batch that reaches
+      # code runs this job), on main and in the nightly.
       - name: Stub kernel build
+        env:
+          CARGO_INCREMENTAL: "1"
         run: |
-          cargo xtask kernel-stub
+          if [ "$GITHUB_EVENT_NAME" != pull_request ]; then cargo xtask kernel-stub; fi
           cargo check -p solidcraft-kernel -p solidcraft-exchange -p solidcraft-cli -p solidcraft -p solidcraft-engine \
             -p solidcraft-doc -p solidcraft-io -p solidcraft-ui-egui \
             --no-default-features --features solidcraft-cli/kernel-stub,solidcraft/kernel-stub --tests --locked
@@ -1078,12 +1123,12 @@ jobs:
 
   shared-crates:
     name: Shared crates build on their own
-    needs: [changes, checks, clippy]
+    needs: [changes, checks, clippy, solidcore-lint]
     # The shared crates must build on their own, without the rest of the workspace: that is
     # what makes them movable to their own repository (#12935). The check builds them in a
     # scratch workspace, so it compiles the kernel and the UI stack again: it is a build, not
     # a static check, and it belongs in the heavy lane.
-    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result))) && (needs.changes.outputs.shared == 'true' || needs.changes.outputs.warm == 'true') }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result) && contains(fromJSON('["success", "skipped"]'), needs.solidcore-lint.result))) && (needs.changes.outputs.shared == 'true' || needs.changes.outputs.warm == 'true') }}
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-16vcpu-ubuntu-2404' }}
     timeout-minutes: ${{ vars.CI_RUNNER && 90 || 30 }}
     steps:
@@ -1194,9 +1239,9 @@ jobs:
   # other features than the workspace build, so nothing it builds could be shared with that job.
   loopback-tests:
     name: Kernel loopback tests
-    needs: [changes, checks, clippy]
+    needs: [changes, checks, clippy, solidcore-lint]
     # `warm`: as Native Linux tests, a push to main builds without running, to write the disk.
-    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result))) && (needs.changes.outputs.loopback == 'true' || needs.changes.outputs.warm == 'true') }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result) && contains(fromJSON('["success", "skipped"]'), needs.solidcore-lint.result))) && (needs.changes.outputs.loopback == 'true' || needs.changes.outputs.warm == 'true') }}
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}
     timeout-minutes: ${{ vars.CI_RUNNER && 120 || 45 }}
     env:
@@ -1252,10 +1297,10 @@ jobs:
 
   tests:
     name: Native Linux tests
-    needs: [changes, checks, clippy]
+    needs: [changes, checks, clippy, solidcore-lint]
     # `warm`: a push to main whose checks don't run here builds the tests without running them,
     # to write the target/ disk (see WARM_TARGET).
-    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result))) && (needs.changes.outputs.native == 'true' || needs.changes.outputs.warm == 'true') }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result) && contains(fromJSON('["success", "skipped"]'), needs.solidcore-lint.result))) && (needs.changes.outputs.native == 'true' || needs.changes.outputs.warm == 'true') }}
     # Builds the tests and runs them in one job on a big runner: there is no archive to upload
     # and download (3 GB on a full run), and the job starts beside the repository checks, not
     # after them. nextest hands tests to its threads as they free up, the slowest first (priority
@@ -1348,6 +1393,9 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           FULL: ${{ needs.changes.outputs.full }}
           PACKAGES: ${{ needs.changes.outputs.packages }}
+          NAMING_CORPUS: ${{ needs.changes.outputs.naming_corpus }}
+          # Read by the naming corpus test too: the designs it checks, or all of them when empty.
+          NAMING_CORPUS_DESIGNS: ${{ needs.changes.outputs.naming_designs }}
           STEP_EXPORT: ${{ needs.changes.outputs.step_export }}
           WARM_DISK: ${{ steps.target.outputs.warm }}
         run: |
@@ -1391,6 +1439,13 @@ jobs:
             scope=(); for p in $PACKAGES; do scope+=(-p "$p"); done
             read -ra pkgs <<< "$PACKAGES"
             flags=$(python3 -I scripts/ci/affected.py --test-targets "${pkgs[@]}"); read -ra kinds <<< "$flags"
+          fi
+          # A batch that changes an example design runs the whole naming corpus too (nightly otherwise):
+          # a design it cannot load or name then fails its batch, not the next nightly run. A pull
+          # request that adds or changes a design of the corpus runs it on those designs
+          # (NAMING_CORPUS_DESIGNS), so such a design fails there and not in a batch.
+          if { [ "$EVENT_NAME" = pull_request ] || [ "$profile" = ci-merge ]; } && { [ "$NAMING_CORPUS" = true ] || [ -n "$NAMING_CORPUS_DESIGNS" ]; }; then
+            base="($base) | (package(=solidcraft-cli) & binary(=naming_corpus))"
           fi
           # A pull request that touches STEP code or STEP test files also runs the STEP export byte
           # test (1 to 2.5 minutes), one of the heavy tests `default()` leaves out: a changed digest then
@@ -1710,8 +1765,8 @@ jobs:
 
   doc-tests:
     name: Doc tests
-    needs: [changes, checks, clippy]
-    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result))) && (needs.changes.outputs.doctests == 'true') }}
+    needs: [changes, checks, clippy, solidcore-lint]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result) && contains(fromJSON('["success", "skipped"]'), needs.solidcore-lint.result))) && (needs.changes.outputs.doctests == 'true') }}
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}
     timeout-minutes: ${{ vars.CI_RUNNER && 135 || 45 }}
     env:
@@ -1781,11 +1836,11 @@ jobs:
 
   oracle:
     name: Reference tests
-    needs: [changes, checks, clippy]
+    needs: [changes, checks, clippy, solidcore-lint]
     # Also the Python client's tests (Select checks' `python`) when the native checks don't run
     # (a change to python/ alone): they need the CLI this job builds, so they reuse its build and
     # caches. With the native checks, Native Linux tests runs them against its own build instead.
-    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result))) && (needs.changes.outputs.oracle == 'true' || ((needs.changes.outputs.python == 'true' || needs.changes.outputs.typescript == 'true') && needs.changes.outputs.native != 'true')) }}
+    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result) && contains(fromJSON('["success", "skipped"]'), needs.solidcore-lint.result))) && (needs.changes.outputs.oracle == 'true' || ((needs.changes.outputs.python == 'true' || needs.changes.outputs.typescript == 'true') && needs.changes.outputs.native != 'true')) }}
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}
     timeout-minutes: ${{ vars.CI_RUNNER && 180 || 60 }}
     env:
@@ -1860,8 +1915,8 @@ jobs:
   # (crates/gpu/tests/capture.rs).
   windows-fxc:
     name: Windows D3D12 FXC shaders
-    needs: [changes, checks, clippy]
-    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result))) && (needs.changes.outputs.windows == 'true') }}
+    needs: [changes, checks, clippy, solidcore-lint]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result) && contains(fromJSON('["success", "skipped"]'), needs.solidcore-lint.result))) && (needs.changes.outputs.windows == 'true') }}
     # 16 vCPU: nearly all of this job is a compile from cold, which keeps 8 busy. On 8 it would be the last
     # job of a merge batch to finish.
     runs-on: ${{ vars.CI_RUNNER_WINDOWS || 'blacksmith-16vcpu-windows-2025' }}
@@ -1902,8 +1957,8 @@ jobs:
   # which needs a desktop that presents frames, stays GitHub-hosted, on the built app.
   windows-build:
     name: Windows app build
-    needs: [changes, checks, clippy]
-    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result))) && (needs.changes.outputs.windows == 'true') }}
+    needs: [changes, checks, clippy, solidcore-lint]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result) && contains(fromJSON('["success", "skipped"]'), needs.solidcore-lint.result))) && (needs.changes.outputs.windows == 'true') }}
     # 16 vCPU: this job compiles everything from cold and keeps 8 busy from start to end. On 8 it was the
     # last job of a merge batch to finish.
     runs-on: ${{ vars.CI_RUNNER_WINDOWS || 'blacksmith-16vcpu-windows-2025' }}
@@ -2005,9 +2060,9 @@ jobs:
   # Pushes to main and develop, the release gate and a run by hand run kernel-rig.yml directly.
   kernel-rig:
     name: Kernel rig
-    needs: [changes, checks, clippy]
+    needs: [changes, checks, clippy, solidcore-lint]
     if: >-
-      ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result))) && (github.event_name == 'merge_group' ||
+      ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result) && contains(fromJSON('["success", "skipped"]'), needs.solidcore-lint.result))) && (github.event_name == 'merge_group' ||
       (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/batch/') && needs.changes.outputs.release_batch == '') ||
       (github.event_name == 'pull_request' && needs.changes.outputs.full_run == 'true' &&
       needs.changes.outputs.carried == '' && needs.changes.outputs.release_pr == '')) }}
@@ -2024,8 +2079,8 @@ jobs:
   # checks, and on every push to main that builds (`warm`), which keeps its target/ disk current.
   windows-check:
     name: Windows check
-    needs: [changes, checks, clippy]
-    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result))) && (needs.changes.outputs.native == 'true' || needs.changes.outputs.warm == 'true') }}
+    needs: [changes, checks, clippy, solidcore-lint]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result) && contains(fromJSON('["success", "skipped"]'), needs.solidcore-lint.result))) && (needs.changes.outputs.native == 'true' || needs.changes.outputs.warm == 'true') }}
     uses: ./.github/workflows/windows-check.yml
     permissions:
       contents: read
@@ -2035,8 +2090,8 @@ jobs:
   # binary holds no trace of the endpoint.
   no-usage-stats:
     name: Build without usage statistics
-    needs: [changes, checks, clippy]
-    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result))) && (needs.changes.outputs.no_usage_stats == 'true' || needs.changes.outputs.warm == 'true') }}
+    needs: [changes, checks, clippy, solidcore-lint]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result) && contains(fromJSON('["success", "skipped"]'), needs.solidcore-lint.result))) && (needs.changes.outputs.no_usage_stats == 'true' || needs.changes.outputs.warm == 'true') }}
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-16vcpu-ubuntu-2404' }}
     timeout-minutes: ${{ vars.CI_RUNNER && 90 || 40 }}
     steps:
@@ -2103,7 +2158,7 @@ jobs:
     # commit's real run instead: the merge queue reads `ci` from the newest run of a commit, so a
     # run without a passing `ci` would block a pull request that passed (#1850, #3182, #3252).
     name: ci
-    needs: [changes, checks, checks-queue, quick-compile, clippy, clippy-queue, shared-crates, build-tests, tests, loopback-tests, gpu-path-tests, doc-tests, oracle, windows-fxc, windows-build, windows-startup, windows-check, dependency-advisories, wasm, solidcore, solidcore-tests, solidcore-standalone, kernel-rig, no-usage-stats, release-pr]
+    needs: [changes, checks, checks-queue, quick-compile, clippy, clippy-queue, solidcore-lint, shared-crates, build-tests, tests, loopback-tests, gpu-path-tests, doc-tests, oracle, windows-fxc, windows-build, windows-startup, windows-check, dependency-advisories, wasm, solidcore, solidcore-tests, solidcore-standalone, kernel-rig, no-usage-stats, release-pr]
     if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
     permissions:
@@ -2165,12 +2220,13 @@ jobs:
       - name: Report the pull request gate
         if: >-
           github.event_name == 'pull_request' && (github.event.action != 'labeled' || contains(fromJSON('["approved-for-ci", "checks:refresh", "full-ci"]'), github.event.label.name)) &&
-          needs.changes.result == 'success' && needs.changes.outputs.release_pr == '' && (needs.checks.result != 'success' || !contains(fromJSON('["success", "skipped"]'), needs.clippy.result))
+          needs.changes.result == 'success' && needs.changes.outputs.release_pr == '' && (needs.checks.result != 'success' || !contains(fromJSON('["success", "skipped"]'), needs.clippy.result) || !contains(fromJSON('["success", "skipped"]'), needs.solidcore-lint.result))
         env:
           CHECKS: ${{ needs.checks.result }}
           CLIPPY: ${{ needs.clippy.result }}
+          SOLIDCORE_LINT: ${{ needs.solidcore-lint.result }}
         run: |
-          msg="Format and repository checks: $CHECKS, Native Linux Clippy: $CLIPPY. The heavy checks did not run; push the fix; the full run starts when full-ci is added to the reviewed head."
+          msg="Format and repository checks: $CHECKS, Native Linux Clippy: $CLIPPY, SolidCore's lint: $SOLIDCORE_LINT. The heavy checks did not run; push the fix; the full run starts when full-ci is added to the reviewed head."
           echo "::error title=Fast checks failed::$msg"
           echo "$msg" >> "$GITHUB_STEP_SUMMARY"
           exit 1
@@ -2183,7 +2239,6 @@ jobs:
           QUEUE_TESTED: ${{ needs.changes.outputs.queue_tested }}
           RELEASE_BATCH: ${{ needs.changes.outputs.release_batch }}
           NATIVE: ${{ needs.changes.outputs.native }}
-          LINT: ${{ needs.changes.outputs.lint }}
           SOLIDCORE_CHECKS: ${{ needs.changes.outputs.solidcore_checks }}
           QUICK: ${{ needs.changes.outputs.quick }}
           QUICK_COMPILE: ${{ needs.quick-compile.result }}
@@ -2217,6 +2272,8 @@ jobs:
           WASM: ${{ needs.wasm.result }}
           SOLIDCORE_RUN: ${{ needs.changes.outputs.solidcore }}
           SOLIDCORE: ${{ needs.solidcore.result }}
+          SOLIDCORE_LINT_RUN: ${{ needs.changes.outputs.solidcore_lint }}
+          SOLIDCORE_LINT: ${{ needs.solidcore-lint.result }}
           SOLIDCORE_TESTS: ${{ needs.solidcore-tests.result }}
           SOLIDCORE_STANDALONE: ${{ needs.solidcore-standalone.result }}
           # The same condition as the kernel-rig job's `if` (after Select checks passed, which is
@@ -2240,12 +2297,11 @@ jobs:
           if [ "$QUICK" = true ]; then
             test "$QUICK_COMPILE" = success
           fi
-          # An approved pull request's push: the fast checks.
-          if [ "$LINT" = true ]; then
-            test "$CLIPPY" = success
-          fi
           if [ -n "$SOLIDCORE_CHECKS" ]; then
             test "$SOLIDCORE" = success
+          fi
+          if [ "$SOLIDCORE_LINT_RUN" = true ]; then
+            test "$SOLIDCORE_LINT" = success
           fi
           if [ "$NATIVE" = true ]; then
             test "$CLIPPY" = success
@@ -2380,7 +2436,7 @@ jobs:
   # `layers` rule reads the manifests, this builds them without the rest of the repository around.
   solidcore-standalone:
     name: SolidCore builds on its own
-    needs: [changes, checks, clippy]
+    needs: [changes, checks, clippy, solidcore-lint]
     # Not on a pull request: its batch runs this before it lands.
     if: ${{ !cancelled() && needs.changes.result == 'success' && github.event_name != 'pull_request' && needs.changes.outputs.solidcore == 'true' }}
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}
@@ -2407,27 +2463,25 @@ jobs:
         working-directory: ${{ runner.temp }}/sc/solidcore
         run: cargo check --workspace --all-targets --locked
 
-  solidcore:
+  # SolidCore's lint on a pull request, under the name it has elsewhere (one of `solidcore`'s checks). A job of
+  # its own because the heavy jobs wait for it, like Native Linux Clippy: 9 % of its runs failed (18 to 25
+  # December 2026), and each failure would cost a whole full run.
+  solidcore-lint:
     name: SolidCore checks (${{ matrix.check }})
-    needs: [changes, checks, clippy]
-    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result))) && (needs.changes.outputs.solidcore_checks != '') }}
-    # 4 vCPU, but 16 for the kernel rig, which runs one case per vCPU.
-    runs-on: ${{ vars.CI_RUNNER || (matrix.check == 'kernel rig' && 'blacksmith-16vcpu-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2404') }}
+    needs: changes
+    if: github.event_name == 'pull_request' && needs.changes.outputs.solidcore_lint == 'true'
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-4vcpu-ubuntu-2404' }}
     timeout-minutes: ${{ vars.CI_RUNNER && 180 || 60 }}
     strategy:
-      fail-fast: false
       matrix:
-        # Which ones: Select checks' `solidcore_checks`.
-        check: ${{ fromJSON(needs.changes.outputs.solidcore_checks || '["fmt and clippy"]') }}
+        check: ["fmt and clippy"]
     defaults:
       run:
         working-directory: solidcore
     env:
       CARGO_INCREMENTAL: 0
-      # Tests that read upstream/TestFiles fail instead of skipping when it is missing.
-      SOLIDCORE_REQUIRE_UPSTREAM: "1"
-      BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || needs.changes.outputs.batch_base }}
-    steps:
+      BASE: ${{ github.event.pull_request.base.sha }}
+    steps: &solidcore-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/merge-main
       - name: Toolchain (solidcore/rust-toolchain.toml)
@@ -2436,7 +2490,9 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: "solidcore -> bin"
-          key: >-
+          # `shared-key`, not `key`: that one adds the job's id, and a pull request's lint is a job of its own
+          # (`solidcore-lint`), so it would never find what main saved from `solidcore`.
+          shared-key: >-
             solidcore-${{ fromJSON('{"fmt and clippy": "lint", "kernel rig": "rig", "wasm": "wasm", "deny": "deny", "publish dry run": "publish"}')[matrix.check] }}
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
       # .github/actions/upstream, run from solidcore/ (a composite action's steps would run from the
@@ -2550,16 +2606,39 @@ jobs:
         if: matrix.check == 'publish dry run'
         run: python3 -I ../scripts/ci/solidcore_publish.py --locked --dry-run
 
+  solidcore:
+    name: SolidCore checks (${{ matrix.check }})
+    needs: [changes, checks, clippy, solidcore-lint]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result) && contains(fromJSON('["success", "skipped"]'), needs.solidcore-lint.result))) && (needs.changes.outputs.solidcore_checks != '') }}
+    # 4 vCPU, but 16 for the kernel rig, which runs one case per vCPU.
+    runs-on: ${{ vars.CI_RUNNER || (matrix.check == 'kernel rig' && 'blacksmith-16vcpu-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2404') }}
+    timeout-minutes: ${{ vars.CI_RUNNER && 180 || 60 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Which ones: Select checks' `solidcore_checks`.
+        check: ${{ fromJSON(needs.changes.outputs.solidcore_checks || '["fmt and clippy"]') }}
+    defaults:
+      run:
+        working-directory: solidcore
+    env:
+      CARGO_INCREMENTAL: 0
+      # Tests that read upstream/TestFiles fail instead of skipping when it is missing.
+      SOLIDCORE_REQUIRE_UPSTREAM: "1"
+      BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || needs.changes.outputs.batch_base }}
+    steps: *solidcore-steps
+
   # SolidCore's tests, split so a merge group does not wait 35 minutes on one job: one build (a
   # nextest archive of the workspace's tests, goldens profile), six shards that each run a sixth of
-  # the tests from it, and the doctests and the solids report (neither fits in an archive) in a job
-  # of their own. Every test the single job ran still runs once: `--partition count:i/6` cuts the
+  # the tests from it, and the `profile` feature's tests, which need a kernel built with it, in a job
+  # of their own. The doctests and the solids report (neither fits in an archive) run in the build job.
+  # Every test the single job ran still runs once: `--partition count:i/6` cuts the
   # archive's test list into six disjoint parts, and each shard prints its count in its summary.
   # `SolidCore checks (tests)` below is the one result the rest of the workflow reads.
   solidcore-tests-build:
     name: SolidCore tests (build)
-    needs: [changes, checks, clippy]
-    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result))) && (needs.changes.outputs.solidcore == 'true') }}
+    needs: [changes, checks, clippy, solidcore-lint]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result) && contains(fromJSON('["success", "skipped"]'), needs.solidcore-lint.result))) && (needs.changes.outputs.solidcore == 'true') }}
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-16vcpu-ubuntu-2404' }}
     timeout-minutes: ${{ vars.CI_RUNNER && 180 || 60 }}
     defaults:
@@ -2618,6 +2697,21 @@ jobs:
           path: solidcore/tests.tar.zst
           retention-days: 1
           compression-level: 0
+      # Here, because this job has just built what both need (the libraries for the doctests; the archive
+      # step builds every example too): 18 seconds, where a job of their own compiled the workspace twice.
+      # Not on a pull request: its batch runs them before it lands.
+      - name: Doctests (goldens profile)
+        if: github.event_name != 'pull_request'
+        run: cargo test --workspace --exclude goldens --profile goldens --doc
+      # The solids report exits 1 while any primitive fails, so only a crash or a missing JSON fails.
+      - name: Solids report (primitives example)
+        if: github.event_name != 'pull_request'
+        run: |
+          set +e
+          bin/goldens/examples/primitives --json reports/solids/solids.json
+          rc=$?
+          set -e
+          [ "$rc" -le 1 ] && test -s reports/solids/solids.json
       - name: Seal the build directory
         if: success() && github.ref == 'refs/heads/main'
         working-directory: .
@@ -2686,17 +2780,21 @@ jobs:
             --partition "count:$SHARD/6" --no-fail-fast
 
   solidcore-tests-extras:
-    name: SolidCore tests (doctests and solids report)
-    needs: [changes, checks, clippy]
+    name: SolidCore tests (profile feature)
+    needs: [changes, checks, clippy, solidcore-lint]
     # Not on a pull request: its batch runs this before it lands.
     if: ${{ !cancelled() && needs.changes.result == 'success' && github.event_name != 'pull_request' && needs.changes.outputs.solidcore == 'true' }}
-    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-16vcpu-ubuntu-2404' }}
+    # 8 vCPU: mostly one crate at a time compiles here; 16 were only 33 seconds faster.
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}
     timeout-minutes: ${{ vars.CI_RUNNER && 180 || 60 }}
     defaults:
       run:
         working-directory: solidcore
     env:
       CARGO_INCREMENTAL: 0
+      # Unoptimised (cargo's test profile): these 109 tests take about a minute, an optimised kernel takes
+      # longer than that to compile. Overflow checks and debug assertions are on, as in the goldens profile.
+      CARGO_PROFILE_DEV_DEBUG: 0
       SOLIDCORE_REQUIRE_UPSTREAM: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -2706,7 +2804,7 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: "solidcore -> bin"
-          key: solidcore-tests-extras
+          key: solidcore-tests-profile
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
       - name: Upstream sources (TestFiles)
         run: |
@@ -2720,9 +2818,6 @@ jobs:
           git -C upstream fetch --depth 1 origin "$UPSTREAM_COMMIT" \
             || git -C upstream fetch origin
           git -C upstream checkout --detach "$UPSTREAM_COMMIT"
-
-      - name: Doctests (goldens profile)
-        run: cargo test --workspace --exclude goldens --profile goldens --doc
       # The tests of the `profile` feature (the profiler's own, and the ones that count a kernel's
       # calls through it) build only with it, so the archive the shards run leaves them out. Only
       # the test targets that hold them, so the rest of the workspace's tests are not built twice:
@@ -2733,18 +2828,10 @@ jobs:
           tool: cargo-nextest@0.9.150
       - name: Tests of the profile feature
         run: |
-          cargo nextest run --cargo-profile goldens --no-tests=fail -p solidcore-ops --features profile --test ops \
+          cargo nextest run --no-tests=fail -p solidcore-ops --features profile --test ops \
             -E 'test(/^(check_cost|proof_reuse|profile_hook|prism)::/)'
-          cargo nextest run --cargo-profile goldens --no-tests=fail -p solidcore-kernel --features profile --lib \
+          cargo nextest run --no-tests=fail -p solidcore-kernel --features profile --lib \
             -E 'test(/^profile::/) | test(/::the_memo_off_switch_runs_every_search$/)'
-      # The solids report exits 1 while any primitive fails, so only a crash or a missing JSON fails.
-      - name: Solids report (primitives example)
-        run: |
-          set +e
-          cargo run --profile goldens -p solidcore --example primitives -- --json reports/solids/solids.json
-          rc=$?
-          set -e
-          [ "$rc" -le 1 ] && test -s reports/solids/solids.json
 
   solidcore-tests:
     name: SolidCore checks (tests)
@@ -2762,7 +2849,7 @@ jobs:
           # One check a line: a failed `a && b` that is not the last line does not stop the step.
           test "$BUILD" = success
           test "$SHARDS" = success
-          # A pull request leaves the doctests and the solids report to its batch.
+          # A pull request leaves the profile feature's tests to its batch.
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then test "$EXTRAS" = skipped; else test "$EXTRAS" = success; fi
       # Every SolidCore job passed on a fixed commit (a merge group, a batch, main): keep the result
       # under its key, for a later run with exactly the same solidcore/ tree and CI (Select checks).
