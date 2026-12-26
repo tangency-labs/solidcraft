@@ -1,1 +1,0 @@
-offset: a Surface Extend round a closed cylinder that would wrap a trimmed sheet past a full turn onto itself is refused, naming the distance that fits, before anything is built (#38414)
