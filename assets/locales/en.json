@@ -1767,7 +1767,6 @@
   "cmd.joint_screw": "Screw",
   "cmd.joint_solve": "Solve Joints",
   "cmd.joint_sweep": "Sweep Joint",
-  "cmd.joint_symmetric": "Symmetric Joint",
   "cmd.layout.apply": "Apply Layout",
   "cmd.layout.delete": "Delete Layout",
   "cmd.layout.get": "Inspect Layout",
