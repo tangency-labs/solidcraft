@@ -36,10 +36,21 @@ fn face_area(s: &mut Session, name: &str) -> f64 {
     faces.iter().find(|f| f["name"] == name).unwrap_or_else(|| panic!("{name}: {reply}"))["area"].as_f64().unwrap()
 }
 
+/// `test` as tests run, always certified, and as the app runs it: with the design's own "Certify
+/// geometry", off unless it is switched on.
+fn both_ways(test: impl Fn()) {
+    test();
+    solidcraft_kernel::rigor::following_designs(test);
+}
+
 /// An Offset copy at distance 0 picked on the round, a quarter of the way round. It was lost, with
 /// a message to pick the face again, and the part no longer followed its height.
 #[test]
 fn a_copy_of_a_variable_round_saved_by_0_70_0_and_0_73_0_is_still_there_and_follows_the_height() {
+    both_ways(copies_follow_the_height);
+}
+
+fn copies_follow_the_height() {
     for file in ["variable-round-copied-0.70.0.sc", "variable-round-copied-0.73.0.sc"] {
         let mut s = opened(file);
         let (saved, faces) = part(&mut s, "Part");
@@ -64,6 +75,10 @@ fn a_copy_of_a_variable_round_saved_by_0_70_0_and_0_73_0_is_still_there_and_foll
 /// round. The part was kept as saved and no longer followed its height.
 #[test]
 fn a_notch_through_a_variable_round_saved_by_0_73_0_follows_the_height() {
+    both_ways(notch_follows_the_height);
+}
+
+fn notch_follows_the_height() {
     let mut s = opened("variable-round-notched-0.73.0.sc");
     let (saved, faces) = part(&mut s, "Part");
     // the walls stand on the bottom less the notch's floor, the chamfer taken off both
@@ -79,27 +94,30 @@ fn a_notch_through_a_variable_round_saved_by_0_73_0_follows_the_height() {
 /// builds them, now after the way before has refused. The volumes are the exact ones: at each angle
 /// the section loses the piece between the corner and the ball's arc, turned about the axis, summed
 /// over the angle. The cylinders are within 0.0001 mm3 of theirs and the cone within 0.003.
+/// Built as the app does: certified, the way before still makes the cylinders' rounds as one face.
 #[test]
 fn rims_only_the_wider_crossing_search_builds_are_rounded() {
-    for (bottom, top, height, ends, middle, exact, within) in [
-        (18.32, 18.32, 30.77, 3.178, 3.197765, 32202.262007, 1e-4),
-        (28.62, 28.62, 37.89, 2.524, 2.553727, 97258.224825, 1e-4),
-        (33.98, 31.66, 21.59, 1.067, 1.346961, 73042.306445, 3e-3),
-    ] {
-        let mut s = Session::default();
-        if bottom == top {
-            run(&mut s, "solid.cylinder", json!({"radius": top, "height": height, "base": [0, 0, 0], "operation": "new", "body_name": "Part"}));
-        } else {
-            run(&mut s, "solid.cone", json!({"radius": bottom, "top_radius": top, "height": height, "base": [0, 0, 0], "body_name": "Part"}));
+    solidcraft_kernel::rigor::following_designs(|| {
+        for (bottom, top, height, ends, middle, exact, within) in [
+            (18.32, 18.32, 30.77, 3.178, 3.197765, 32202.262007, 1e-4),
+            (28.62, 28.62, 37.89, 2.524, 2.553727, 97258.224825, 1e-4),
+            (33.98, 31.66, 21.59, 1.067, 1.346961, 73042.306445, 3e-3),
+        ] {
+            let mut s = Session::default();
+            if bottom == top {
+                run(&mut s, "solid.cylinder", json!({"radius": top, "height": height, "base": [0, 0, 0], "operation": "new", "body_name": "Part"}));
+            } else {
+                run(&mut s, "solid.cone", json!({"radius": bottom, "top_radius": top, "height": height, "base": [0, 0, 0], "body_name": "Part"}));
+            }
+            run(
+                &mut s,
+                "solid.fillet",
+                json!({"edges": [[0, top, height]], "radius": ends, "type": "variable", "radius2": ends, "start": [top, 0, height], "mid": [[0.5, middle]]}),
+            );
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{top}: {:?}", s.model.results);
+            let (volume, faces) = part(&mut s, "Part");
+            assert!((volume - exact).abs() < within, "{top}: {volume}");
+            assert_eq!(faces, 5, "{top}: split at the peak");
         }
-        run(
-            &mut s,
-            "solid.fillet",
-            json!({"edges": [[0, top, height]], "radius": ends, "type": "variable", "radius2": ends, "start": [top, 0, height], "mid": [[0.5, middle]]}),
-        );
-        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{top}: {:?}", s.model.results);
-        let (volume, faces) = part(&mut s, "Part");
-        assert!((volume - exact).abs() < within, "{top}: {volume}");
-        assert_eq!(faces, 5, "{top}: split at the peak");
-    }
+    });
 }
