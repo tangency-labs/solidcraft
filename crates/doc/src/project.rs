@@ -390,7 +390,7 @@ struct BodyIdentity {
     name: String,
     body: solidcraft_kernel::WeakBodyIdentity,
     sheet: bool,
-    mesh_cell: std::sync::Weak<std::sync::OnceLock<std::sync::Arc<Mesh>>>,
+    mesh_cell: std::sync::Weak<crate::eval::MeshCell>,
     names_cell: std::sync::Weak<std::sync::OnceLock<std::sync::Arc<crate::history_names::Names>>>,
     placement_cell: crate::eval::PlacementCell,
 }

@@ -673,6 +673,7 @@ impl LocaleNames for Locale {
             return message;
         }
         for id in [
+            "diagnostic.body_tessellation_failed",
             "diagnostic.pattern_circular_coordinate_range",
             "diagnostic.pattern_spacing_coordinate_range",
             "diagnostic.blend_open_rim",
@@ -765,6 +766,7 @@ pub fn tr_engine_error(error: &str) -> String {
     if let Some(message) = sheet_recognition_refusal(locale, text)
         .or_else(|| airfoil_binary_hint(locale, text))
         .or_else(|| revolve_axis_hint(locale, text))
+        .or_else(|| translated_detail(locale, text, "diagnostic.body_tessellation_failed"))
         .or_else(|| translated_detail(locale, text, "diagnostic.blend_open_rim"))
         .or_else(|| translated_detail(locale, text, "diagnostic.emboss_across_axis"))
         .or_else(|| translated_detail(locale, text, "diagnostic.thread_flat_face"))
@@ -1025,6 +1027,28 @@ mod tests {
             assert_eq!(super::tr_engine_error(&message), translated);
             assert_eq!(Locale::for_language("de").diagnostic(&format!("Fillet1: {message}")), format!("Fillet1: {translated}"));
         }
+    }
+
+    #[test]
+    fn body_tessellation_failure_translates_the_hint_and_keeps_the_name_and_reason() {
+        use solidcraft_engine::{doc::ModelBody, kernel, kernel::api::record::Vec3, view};
+
+        install();
+        let _scope = scope("de");
+        let id = "diagnostic.body_tessellation_failed";
+        let english = Locale::for_language("en").text(id);
+        let body = ModelBody::new("Bob's plate".into(), kernel::box_solid(Vec3::ZERO, Vec3::new(2., 3., 4.)).unwrap(), 1);
+        let error = kernel::KernelError::Invalid("can't mesh\nthis face".into());
+        let message = view::tessellation_error(&body, &error);
+        let expected = |hint: &str| format!("Bob's plate — {hint} {}", error.to_string().replace('\n', " "));
+        assert_eq!(message, expected(english));
+        for language in ["de", "ja", "zh", "ko", "vi", "ar", "he"] {
+            let locale = Locale::for_language(language);
+            let translated = locale.text(id);
+            assert_ne!(english, translated, "{language}");
+            assert_eq!(locale.diagnostic(&message), expected(translated));
+        }
+        assert_eq!(super::tr_engine_error(&message), expected(Locale::for_language("de").text(id)));
     }
 
     #[test]

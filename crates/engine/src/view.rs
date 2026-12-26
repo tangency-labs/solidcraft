@@ -1452,6 +1452,20 @@ pub(crate) fn visible_body_meshes<'a>(
     state.bodies.iter().enumerate().filter(|(_, b)| s.body_visible(&b.name) && s.display_opacity(&b.name) > 0.0)
 }
 
+/// Keep the backend's reason and identify the occurrence the viewer could not draw.
+pub fn tessellation_error(body: &solidcraft_doc::ModelBody, error: &solidcraft_kernel::KernelError) -> String {
+    format!("{} {error}", tessellation_hint(body)).replace(char::is_control, " ")
+}
+
+pub(crate) fn tessellation_hint(body: &solidcraft_doc::ModelBody) -> String {
+    format!("{} — Tessellation failed for this body.", body.name).replace(char::is_control, " ")
+}
+
+/// Pictures must account for every visible body before the renderer can write anything.
+pub(crate) fn picture_mesh(body: &solidcraft_doc::ModelBody) -> Result<Arc<solidcraft_geom::Mesh>> {
+    body.try_mesh().map_err(|e| EngineError::Other(tessellation_error(body, &e)))
+}
+
 fn build_scene(
     s: &Session,
     cam: &Camera,
@@ -1598,7 +1612,7 @@ fn build_scene(
         // How much of its opacity the body is shown with.
         let shown = s.display_opacity(&body.name) as f32;
         let selected = selected_occurrences.contains(&body.name) || s.selection.iter().any(|x| matches!(x, Sel::Body { name } if *name == body.name));
-        let mesh = body.mesh();
+        let mesh = picture_mesh(body)?;
         // The body's appearance (or imported colour) and faces with looks of their own, as in
         // the viewport.
         let to8 = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -2384,6 +2398,27 @@ mod tests {
         let state = s.model.state();
         let body = state.bodies.first().unwrap().mesh();
         assert!(sc.meshes.iter().any(|m| Arc::ptr_eq(&m.mesh, &body)));
+    }
+
+    #[test]
+    fn snapshot_and_product_scenes_only_require_visible_meshes() {
+        let mut s = Session::default();
+        let cam = Camera::default();
+        let empty = |s: &Session| {
+            assert!(scene(s, &cam).unwrap().meshes.is_empty());
+            assert!(crate::product_scene::extract(s).unwrap().meshes.is_empty());
+        };
+        empty(&s);
+        s.execute("solid.box", &json!({"length": 4, "width": 3, "height": 2, "body_name": "Plate"})).unwrap();
+        let body = s.model.state().bodies[0].clone();
+        s.execute("browser.visibility", &json!({"items": ["Plate"], "visible": false})).unwrap();
+        empty(&s);
+        assert!(!body.reference_ready());
+        s.execute("browser.visibility", &json!({"items": ["Plate"], "visible": true})).unwrap();
+        let mesh = scene(&s, &cam).unwrap().meshes[0].mesh.clone();
+        assert_eq!(mesh.triangles.len(), 12);
+        assert!(Arc::ptr_eq(&mesh, &body.cached_mesh().unwrap()));
+        assert!(Arc::ptr_eq(&mesh, &crate::product_scene::extract(&s).unwrap().meshes[0].mesh));
     }
 
     /// A render can leave out the ground grid and the origin's axes (a box straddling Z 0 is cut

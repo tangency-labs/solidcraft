@@ -1664,7 +1664,7 @@ pub struct ExtentsResult {
     /// nothing to measure, so the box is the placeholder's.
     pub status: &'static str,
     /// `display_mesh` or `flat_pattern`; with a placeholder, why: `past_walk_limit`, `no_bodies`,
-    /// `not_placed`, `nothing_chosen` or `no_flat`.
+    /// `not_placed`, `nothing_chosen`, `tessellation_failed` or `no_flat`.
     pub provenance: &'static str,
 }
 

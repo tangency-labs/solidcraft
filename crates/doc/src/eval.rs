@@ -15,6 +15,8 @@ mod placement_reuse;
 #[path = "eval_plane_trim.rs"]
 mod plane_trim;
 
+pub(crate) use placed_mesh::MeshCell;
+use placed_mesh::MeshRead;
 use solidcraft_feature_mesh_fit::ops::mesh::ConvertedMesh;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
@@ -132,7 +134,7 @@ pub struct ModelBody {
     /// the view goes over every body, and a placed copy's box moves every point of its part's
     /// mesh. Shared by the copies of this body that keep its placement.
     bounds: Arc<OnceLock<solidcraft_geom::Aabb3>>,
-    mesh: Arc<OnceLock<Arc<Mesh>>>,
+    mesh: Arc<MeshCell>,
     /// Joint face measurements use their own tolerance, independent of display quality.
     /// Shared by snapshots of this geometry; the body identity guards direct replacement.
     joint_faces: Arc<OnceLock<JointFaces>>,
@@ -596,7 +598,7 @@ impl ModelBody {
             body,
             feature,
             frame_member_line: None,
-            mesh: Arc::new(OnceLock::new()),
+            mesh: Arc::new(MeshCell::default()),
             bounds: Arc::new(OnceLock::new()),
             joint_faces: Arc::new(OnceLock::new()),
             faces: Default::default(),
@@ -887,24 +889,37 @@ impl ModelBody {
     /// This body with `mesh` as its reference mesh, to show what does not depend on it.
     #[cfg(test)]
     pub(crate) fn with_reference_mesh_for_test(mut self, mesh: Mesh) -> Self {
-        self.mesh = Arc::new(OnceLock::from(Arc::new(mesh)));
+        self.mesh = Arc::default();
+        let _ = self.mesh.ready.set(Arc::new(mesh));
         self
     }
 
     /// Display mesh, computed once: chord tolerance 1/1000 of the body size, and no facet of a
     /// curved face or edge turning more than [`kernel::DISPLAY_ANGLE`], so that a bend or a
     /// hole that is small beside the body is still drawn round.
+    /// Best-effort readers get no triangles on failure. The error stays on the definition
+    /// for the viewport, and readers that need the body must use [`Self::try_mesh`].
     pub fn mesh(&self) -> Arc<Mesh> {
+        self.read_mesh(MeshRead::Display).unwrap_or_else(|_| placed_mesh::empty_mesh())
+    }
+
+    /// The reference mesh or the kernel's diagnostic. A failed attempt can be retried.
+    pub fn try_mesh(&self) -> kernel::Result<Arc<Mesh>> {
+        self.read_mesh(MeshRead::Retry)
+    }
+
+    fn read_mesh(&self, read: MeshRead) -> kernel::Result<Arc<Mesh>> {
         // From the reference mesher, not the display plan: the model reads this mesh (holes
         // finding their surface, picks naming their face, sketch planes), and a different
         // triangulation moved those and changed what designs build. A GPU viewport draws the
         // plan ([`ModelBody::display_plan`]).
         if let Some(mesh) = self.mesh.get() {
-            return mesh.clone();
+            return Ok(mesh.clone());
         }
+        let (source, _) = self.read_mesh_in_place(read)?;
         match self.mesh_placement.as_deref() {
-            Some(placed) => self.mesh.get_or_init(|| placed.mesh()).clone(),
-            None => placed_mesh::reference_mesh(&self.body, &self.mesh, &self.plan, self.display_tol()),
+            Some(placed) => Ok(self.mesh.ready.get_or_init(|| Arc::new(placed.moved(&source))).clone()),
+            None => Ok(source),
         }
     }
 
@@ -1094,8 +1109,7 @@ impl ModelBody {
                     // found in the kernel's recent meshes, to the bit. The plan here is
                     // `mesh_plan_shared` of the same body at (q.chord(size), q.angle()). When
                     // both tolerances have the same bits (Normal, for a finite size), both
-                    // meshes are the same function of the same inputs. An empty reference (the
-                    // default a failed `Body::mesh` leaves) is not taken. The reference is only
+                    // meshes are the same function of the same inputs. The reference is only
                     // taken when made: making it here would plan the body a second time.
                     let reference_tolerance = solidcraft_kernel::MeshTolerance { chord: self.display_tol(), angle: Some(kernel::DISPLAY_ANGLE) };
                     let plan_tolerance = solidcraft_kernel::MeshTolerance { chord: q.chord(self.body.size()), angle: Some(q.angle()) };
@@ -1125,7 +1139,7 @@ impl ModelBody {
 
     /// Weak reference to this body's display mesh cell, for O(1) cache identity checks without
     /// triggering tessellation or retaining computed meshes.
-    pub(crate) fn mesh_cell(&self) -> std::sync::Weak<OnceLock<Arc<Mesh>>> {
+    pub(crate) fn mesh_cell(&self) -> std::sync::Weak<MeshCell> {
         Arc::downgrade(&self.mesh)
     }
 
@@ -1201,9 +1215,19 @@ impl ModelBody {
     /// `mesh()`, so a viewport can draw every placement of a part from one copy of its
     /// triangles, without making the moved copies.
     pub fn mesh_in_place(&self) -> (Arc<Mesh>, crate::Mat) {
+        self.read_mesh_in_place(MeshRead::Display)
+            .unwrap_or_else(|_| (placed_mesh::empty_mesh(), self.mesh_placement.as_deref().map_or(crate::IDENTITY, |p| *p.transform())))
+    }
+
+    /// Fallible [`Self::mesh_in_place`], without caching a moved copy.
+    pub fn try_mesh_in_place(&self) -> kernel::Result<(Arc<Mesh>, crate::Mat)> {
+        self.read_mesh_in_place(MeshRead::Retry)
+    }
+
+    fn read_mesh_in_place(&self, read: MeshRead) -> kernel::Result<(Arc<Mesh>, crate::Mat)> {
         match self.mesh_placement.as_deref() {
-            Some(placed) => placed.source_mesh(),
-            None => (self.mesh(), crate::IDENTITY),
+            Some(placed) => placed.source_mesh(read),
+            None => Ok((placed_mesh::reference_mesh(&self.body, &self.mesh, &self.plan, read, || self.display_tol())?, crate::IDENTITY)),
         }
     }
 
@@ -1211,11 +1235,17 @@ impl ModelBody {
     /// points, moved. Worked out once (the background mesher works it out ahead, so framing a
     /// large design reads it).
     pub fn mesh_bounds(&self) -> solidcraft_geom::Aabb3 {
+        if let Some(bounds) = self.bounds.get() {
+            return *bounds;
+        }
+        let (mesh, m) = match self.cached_mesh() {
+            Some(mesh) => (mesh, crate::IDENTITY),
+            None => match self.read_mesh_in_place(MeshRead::Display) {
+                Ok(placed) => placed,
+                Err(_) => return self.outline_bounds(),
+            },
+        };
         *self.bounds.get_or_init(|| {
-            if let Some(mesh) = self.cached_mesh() {
-                return mesh.bounds();
-            }
-            let (mesh, m) = self.mesh_in_place();
             if crate::is_identity(&m) {
                 return mesh.bounds();
             }
@@ -45708,7 +45738,7 @@ mod cache_retention_tests {
         mirrored.mirrored_mesh = placed_mesh::PlacedMesh::mirrored(&block, &copy, &mirror).map(Arc::new);
         let drawn = mirrored.mirrored_mesh.clone().expect("a mirrored copy is drawn from its source's opposite hand");
         let hand = drawn.definition_id();
-        let _ = drawn.source_mesh();
+        let _ = drawn.source_mesh(MeshRead::Display);
         drop((drawn, mirrored));
         let mut ids = Vec::new();
         block.display_unit_ids(|id| ids.push(id));

@@ -18794,7 +18794,7 @@ fn tapped_wall_extent_ignores_reference_triangles() {
             .collect();
         mesh.triangles = mesh.triangles.into_iter().zip(&keep).filter_map(|(t, keep)| keep.then_some(t)).collect();
         mesh.tri_face = mesh.tri_face.into_iter().zip(&keep).filter_map(|(f, keep)| keep.then_some(f)).collect();
-        body.mesh = Arc::new(std::sync::OnceLock::from(Arc::new(mesh)));
+        *body = body.clone().with_reference_mesh_for_test(mesh);
     }
     assert_eq!(wall_bits(&super::parallel_tapped_wall(&st, entry, -Vec3::Z, radius, 10.0)), wall_bits(&expected));
     assert!(tapped_wall_before(&st, entry, -Vec3::Z, radius, 10.0).0.is_empty());

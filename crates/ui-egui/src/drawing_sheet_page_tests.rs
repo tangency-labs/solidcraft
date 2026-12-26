@@ -8466,6 +8466,41 @@ fn textured(shapes: &[egui::epaint::ClippedShape]) -> Vec<(egui::Mesh, Rect)> {
     out
 }
 
+#[test]
+fn a_shaded_view_names_a_missing_part_and_fails_if_it_was_the_only_part() {
+    for mixed in [true, false] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1400, "height": 900}));
+        h.app.run("solid.box", json!({"length": 100, "width": 80, "height": 20, "body_name": "Plate"})).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        let params = json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [140, 180], "visual_style": "shaded"});
+        let front = h.app.run("drawing.view.base", params).unwrap()["view"].as_str().unwrap().to_owned();
+        let before = h.app.session.model.state();
+        let good = before.bodies[0].clone();
+        let bad = crate::test_support::untessellatable_body("Broken", &good);
+        let bodies = if mixed { vec![bad, good] } else { vec![bad] };
+        h.app.session.model.results.last_mut().unwrap().state = std::sync::Arc::new(before.with_bodies(bodies));
+        crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+        settle(&mut h);
+        let page = inspect_now(&h);
+        let state = &page["views"][0];
+        assert_eq!(state["view"], front);
+        assert_eq!(state["status"], if mixed { "drawn" } else { "failed" }, "{state}");
+        let words = state["words"][0].as_str().unwrap();
+        assert!(words.starts_with(if mixed { "Left out" } else { "Can't draw this view" }), "{words}");
+        assert!(words.contains("Broken") && words.contains("missing boss boundary"), "{words}");
+        assert!(crate::scenario::rect_of(&format!("sheet:view:{front}:state")).is_some());
+        let sheet = active_sheet(&h.app).unwrap();
+        let view = drawing_scene::extract(&mut h.app.session, sheet).unwrap();
+        if mixed {
+            assert!(view.pictures.iter().any(|p| !p.stale && p.why.is_none() && p.rows.is_some()));
+        } else {
+            assert!(matches!(&view.views[0].status, Status::Failed(why) if why.contains("Tessellation failed")));
+        }
+    }
+}
+
 /// A shaded view's picture is painted on the sheet page, over the picture's place on the sheet, once
 /// it is drawn: not only its dashed frame (#18413).
 #[test]
@@ -8859,11 +8894,11 @@ fn a_views_state_is_in_words() {
 
     // A view with nothing to draw, or one that can't be drawn, says why, out of date or not.
     use solidcraft_engine::drawing_view::Unmeasured;
-    let nothing = words(&Status::Placeholder(Unmeasured::NothingChosen), false);
+    let nothing = words(&Status::Placeholder(Unmeasured::NothingChosen), None, false);
     assert_eq!(nothing, [format!("Nothing to draw: {}", Unmeasured::NothingChosen)]);
-    let failed = words(&Status::Failed("too many lines".into()), true);
+    let failed = words(&Status::Failed("too many lines".into()), None, true);
     assert_eq!(failed, ["Can't draw this view: too many lines", "Needs update"]);
-    assert!(words(&Status::Drawn, false).is_empty());
+    assert!(words(&Status::Drawn, None, false).is_empty());
 }
 
 /// Without a drawing open the page shows the first-sheet start (#18159), and the control channel's

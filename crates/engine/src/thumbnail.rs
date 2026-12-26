@@ -199,11 +199,11 @@ fn scene(s: &Session, size: [usize; 2], exported: Option<&[String]>) -> Option<(
         }
         // Counted on the definition's own mesh first, so that no placed copy is made of a model
         // too large to draw.
-        triangles = triangles.saturating_add(body.mesh_in_place().0.triangles.len());
+        triangles = triangles.saturating_add(body.try_mesh_in_place().ok()?.0.triangles.len());
         if triangles > MAX_TRIANGLES {
             return None;
         }
-        let mesh: Arc<Mesh> = body.mesh_uncached();
+        let mesh: Arc<Mesh> = body.mesh_uncached().ok()?;
         let channel = |x: f32| (x.clamp(0., 1.) * 255.).round() as u8;
         let color = s.doc.body_color(body).map_or(crate::view::colors::BODY, |[r, g, b]| Rgb(channel(r), channel(g), channel(b)));
         let face_colors =

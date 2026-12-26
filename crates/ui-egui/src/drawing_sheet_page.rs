@@ -1245,7 +1245,7 @@ fn view_states(
     let mut said = Vec::new();
     for state in views {
         let out_of_date = stale.contains(&state.view);
-        let words = words(&state.status, out_of_date);
+        let words = words(&state.status, state.left_out.as_ref(), out_of_date);
         let colour = match &state.status {
             Status::Drawn => t.warning,
             Status::Placeholder(_) => t.text_dim,
@@ -1287,8 +1287,16 @@ fn view_states(
 /// A view's state in words on a chip above its box `r`, for every state alike.
 fn say(painter: &egui::Painter, r: Rect, text: String, colour: Color32, view: u64) {
     let t = Tokens::get();
-    let galley = painter.layout_no_wrap(text, egui::FontId::proportional(t.font_label), colour);
-    let at = r.left_top() + vec2(t.space_4, -(galley.size().y + t.space_8));
+    // A backend diagnostic can be wider than the space to the right of this view.
+    let clip = painter.clip_rect().shrink(t.space_4);
+    let galley = painter.layout(text, egui::FontId::proportional(t.font_label), colour, clip.width().max(1.0));
+    let mut at = r.left_top() + vec2(t.space_4, -(galley.size().y + t.space_8));
+    if r.intersects(clip) {
+        at.x = at.x.min(clip.right() - galley.size().x).max(clip.left());
+        if at.y < clip.top() && r.bottom() + t.space_8 + galley.size().y <= clip.bottom() {
+            at.y = r.bottom() + t.space_8;
+        }
+    }
     let chip = Rect::from_min_size(at, galley.size()).expand2(vec2(t.space_4, t.space_2));
     painter.rect_filled(chip, chip.height() / 2.0, t.panel);
     painter.galley(at, galley, colour);
@@ -1318,15 +1326,19 @@ fn waiting_views(
     waiting
 }
 
-/// What is said beside a view: why it draws nothing, and whether it needs an update (D26's
-/// "Needs update"). Nothing for a
-/// view drawn and current.
-pub(crate) fn words(status: &Status, out_of_date: bool) -> Vec<String> {
+/// What is missing from a view, why it draws nothing, and whether it needs an update.
+fn words(status: &Status, left_out: Option<&drawing_scene::ViewOmission>, out_of_date: bool) -> Vec<String> {
     let mut words = Vec::new();
     match status {
-        Status::Drawn => {}
+        Status::Drawn => match left_out {
+            Some(drawing_scene::ViewOmission::Tessellation(why)) => {
+                words.push(tr!("ui.sheet_page.left_out", reason = &crate::i18n::tr_diagnostic(why)))
+            }
+            Some(drawing_scene::ViewOmission::Perforations(why)) => words.push(why.clone()),
+            None => {}
+        },
         Status::Placeholder(why) => words.push(tr!("ui.sheet_page.placeholder", reason = &why.to_string())),
-        Status::Failed(why) => words.push(tr!("ui.sheet_page.failed", reason = why)),
+        Status::Failed(why) => words.push(tr!("ui.sheet_page.failed", reason = &crate::i18n::tr_diagnostic(why))),
     }
     if out_of_date {
         words.push(tr!("ui.sheet_page.needs_update").to_owned());
