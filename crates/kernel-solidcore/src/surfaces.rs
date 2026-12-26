@@ -2830,7 +2830,9 @@ fn sewable_turn(a: f64, z: f64, tol: f64) -> SewableTurn {
 /// [`sewable_turn`] all along edge `k` of `r`, whose faces move by `a` and `z`: at two distances
 /// constant on their faces, those'; where one varies, the tightest at the points
 /// [`crate::heal::edge_points`] gives, the edge's ends among them. (Both distances are affine in
-/// space, so along a straight edge the images are farthest apart at an end.)
+/// space, so along a straight edge the images are farthest apart at an end. Along a curved one
+/// they can be farther apart between the points: this only says which seams of the stitch are the
+/// sources' own, and the stitch, which measures the whole edge, sews none that is too far apart.)
 fn sewable_turn_along(r: &Brep, k: usize, a: &FaceMove, z: &FaceMove, tol: f64) -> SewableTurn {
     if let (FaceMove::By(a), FaceMove::By(z)) = (a, z) {
         return sewable_turn(*a, *z, tol);
@@ -3158,7 +3160,7 @@ pub(crate) fn offset_faces_ramped(body: &Body, picked: &[usize], moves: &[FaceMo
     constant.sort_unstable_by_key(|(f, _)| *f);
     let (faces, own): (Vec<usize>, Vec<FaceMove>) = ramped.into_iter().unzip();
     let sewn = offset_faces_sewn(body, &faces, &own, tolerance, true, true)?;
-    unsewn_edge_refused(body, &faces, &at, &sewn)?;
+    unsewn_edge_refused(body, &faces, &at, &sewn, tolerance)?;
     if constant.is_empty() {
         return Ok((sewn, Vec::new()));
     }
@@ -3169,7 +3171,7 @@ pub(crate) fn offset_faces_ramped(body: &Body, picked: &[usize], moves: &[FaceMo
 
 /// Refuses `sewn` (the faces `faces` of `body` moved by `at`, sewn where they meet) when an edge
 /// two of the faces share is not an edge of their images too, saying why it is not.
-fn unsewn_edge_refused(body: &Body, faces: &[usize], at: &BTreeMap<usize, FaceMove>, sewn: &Body) -> Result<()> {
+fn unsewn_edge_refused(body: &Body, faces: &[usize], at: &BTreeMap<usize, FaceMove>, sewn: &Body, tolerance: f64) -> Result<()> {
     let r = body.record();
     let taken: BTreeSet<usize> = faces.iter().copied().collect();
     let mut shared: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
@@ -3214,11 +3216,13 @@ fn unsewn_edge_refused(body: &Body, faces: &[usize], at: &BTreeMap<usize, FaceMo
                  to them, so their offsets are not extended to meet there; move them apart with corners \"apart\""
             )));
         }
+        // The stitch measured the whole edge; these are a few points of it, so what is told is a
+        // difference there is, not the greatest, and none where they all miss it.
         let gap = edges.iter().flat_map(|k| points_along(r, *k)).map(|p| (ma.at(p) - mz.at(p)).abs()).fold(0.0, f64::max);
+        let by = if gap > tolerance { format!(", by {} mm or more", crate::blend::trimmed_mm(gap)) } else { String::new() };
         return Err(invalid(format!(
-            "offset: faces {a} and {z} meet smoothly, but their distances are up to {} mm apart along the edge they share, so their offsets \
-             do not meet there; give them the same distance along it, or move them apart with corners \"apart\"",
-            crate::blend::trimmed_mm(gap)
+            "offset: faces {a} and {z} meet smoothly, but their distances differ along the edge they share{by}, so their offsets do not meet \
+             there; give them the same distance along it, or move them apart with corners \"apart\""
         )));
     }
     Ok(())

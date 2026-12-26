@@ -10644,7 +10644,7 @@ mod tests {
         refused(&long_wall, one(along_x(5.0, 1.0, 5.0, 3.0)), "both sizes are at [5, 0, 0]");
         refused(&long_wall, one(json!([{"sizes": [place(0.0)]}])), "`distance[0]`");
         let two = json!({"body": "W", "faces": [[20, 0, 20], [60, 0, 20]], "distance": [3, along_x(40.0, 2.0, 80.0, 1.0)]});
-        refused(&long_wall, two, "up to 1 mm apart");
+        refused(&long_wall, two, "by 1 mm or more");
         let square = |s: &mut Session| {
             run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
             run(s, "sketch.line", json!({"points": [[0, 50], [0, 0], [80, 0]]}));

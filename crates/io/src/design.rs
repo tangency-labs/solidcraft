@@ -6130,6 +6130,54 @@ mod tests {
         }
     }
 
+    /// The same of a Surface Offset's distances (#34044, #34045): two faces at 3 each, the second
+    /// falling to 1.5 at x = 80. The container's file says what the list goes with and what the
+    /// varying one does; where an older build then made the distance 2, both go with a warning
+    /// that names them, and nothing changed opens as it was with nothing said.
+    #[test]
+    fn a_containers_offset_distances_are_dropped_once_an_older_build_changed_the_one() {
+        use solidcraft_doc::FeatureKind;
+        let mut doc = Document::new("Sheet");
+        let offset = json!({
+            "type": "surface_offset", "body": "W", "faces": [[20, 0, 20], [60, 0, 20]], "corners": "extended",
+            "distance": "3", "face_distances": ["3", "3"],
+            "varying": [{"face": 1, "places": {"at": [40, 0, 0], "then": [{"at": [80, 0, 0], "size": "1.5"}]}}]
+        });
+        doc.add_feature(serde_json::from_value(offset).unwrap(), Some("Off")).unwrap();
+        for (compression, newer) in [(DesignCompression::Compact, false), (DesignCompression::Fast, false), (DesignCompression::Fast, true)] {
+            let changed = |bytes: &[u8], change: &dyn Fn(&mut Value)| {
+                let mut entries = parts(bytes);
+                let mut metadata: Value = serde_json::from_slice(&entries["document.json"]).unwrap();
+                change(&mut metadata);
+                entries.insert("document.json".into(), serde_json::to_vec(&metadata).unwrap());
+                package(&entries)
+            };
+            let mut saved = write_design_container_with_compression(&doc, compression).unwrap();
+            if newer {
+                let format = solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT + 1);
+                let opened = crate::read_design(&changed(&saved, &|file| file["format"] = json!(format))).unwrap();
+                assert!(opened.newer_file.is_some());
+                saved = write_design_container_with_compression(&opened, compression).unwrap();
+            }
+            let what = format!("{compression:?}, newer: {newer}");
+            let file: Value = serde_json::from_slice(&parts(&saved)["document.json"]).unwrap();
+            let picks = json!([[20.0, 0.0, 20.0], [60.0, 0.0, 20.0]]);
+            let feature = &file["features"][0];
+            assert_eq!(feature["distances_saved_with"], json!({"distance": "3", "picks": picks}), "{what}");
+            assert_eq!(feature["varying_saved_with"], json!({"distances": ["3", "3"], "picks": picks}), "{what}");
+            for distance in ["3", "2"] {
+                let opened = crate::read_design(&changed(&saved, &|file| file["features"][0]["distance"] = json!(distance))).unwrap();
+                let FeatureKind::SurfaceOffset { distance: one, face_distances, varying, .. } = &opened.features[0].kind else { panic!("{what}") };
+                let said = opened.load_warnings.join(" ");
+                let kept = distance == "3";
+                let own = if kept { (2, 1) } else { (0, 0) };
+                assert_eq!((one.to_string().as_str(), (face_distances.len(), varying.len())), (distance, own), "{what}");
+                assert_eq!(said.contains("Off: changed in an older SolidCraft") && said.contains("(3 mm, 3 mm to 1.5 mm)"), !kept, "{what}: {said}");
+                assert_eq!(said.is_empty(), kept, "{what}: {said}");
+            }
+        }
+    }
+
     /// A newer build's container: its feature this build can't read, that feature's blob, a part
     /// this build has never heard of and a payload in a newer encoding all open and save back.
     #[test]

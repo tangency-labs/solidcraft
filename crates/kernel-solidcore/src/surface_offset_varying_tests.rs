@@ -2,7 +2,7 @@
 //! changes by `m` per unit along it goes to a plane tilted by it, its area `√(1 + m²)` times the
 //! face's: each value is worked out from that in its test's doc comment.
 
-use solidcore_record::{Plane, Seg2, Vec2, Vec3};
+use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
 use super::{offset_surface_each, offset_surface_varying};
 use crate::body::Body;
@@ -175,7 +175,7 @@ fn neighbours_whose_distances_differ_along_their_edge_are_refused_or_apart() {
     let (sheet, faces) = walls(&[(0.0, 0.0), (40.0, 0.0), (80.0, 0.0)]);
     let distances = [FaceDistance::Constant(3.0), along_x(40.0, 2.0, 80.0, 1.0)];
     let why = refusal(&sheet, &faces, &distances);
-    assert!(why.contains("faces 0 and 1 meet smoothly") && why.contains("up to 1 mm apart"), "{why}");
+    assert!(why.contains("faces 0 and 1 meet smoothly") && why.contains("by 1 mm or more"), "{why}");
     let (out, _) = offset_surface_varying(&sheet, &faces, &distances, 0.01, OffsetCorners::Apart).unwrap();
     assert_eq!((out.face_count(), out.edge_count()), (2, 8));
     near(area(&out), 40.0 * (40.0 + 1601.0f64.sqrt()));
@@ -236,4 +236,85 @@ fn what_a_varying_distance_does_not_take() {
     let (out, _) = offset_surface_varying(&c, &[side], &[along_x(-10.0, 2.0, 10.0, 2.0)], 0.01, OffsetCorners::Extended).unwrap();
     let want = 2.0 * std::f64::consts::PI * 12.0 * 20.0;
     assert!((area(&out) - want).abs() < 1e-3 * want);
+}
+
+/// Two flat faces on one plane, x from -20 to 20 and y from 0 to 40, sharing a wavy edge: one
+/// Bézier of degree 5, y = 40t and x = 1024·t(t − 1/4)(t − 1/2)(t − 3/4)(t − 1), which is 0 at the
+/// ends and the quarters and reaches 3.63 to both sides between them. With s = 4t, x is
+/// s⁵ − 10s⁴ + 35s³ − 50s² + 24s, whose Bernstein coefficients are 0, 19.2, −41.6, 41.6, −19.2, 0.
+/// It is odd about t = 1/2, so each face is 20 · 40 = 800. With the left face and the right one.
+fn wavy_pair() -> (Body, [usize; 2]) {
+    let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Y };
+    let wave = |up: bool| {
+        let mut p = [Vec2::new(0.0, 0.0); solidcore_record::MAX_BEZIER_CTRL];
+        for (i, x) in [0.0, 19.2, -41.6, 41.6, -19.2, 0.0].into_iter().enumerate() {
+            p[if up { i } else { 5 - i }] = Vec2::new(x, 8.0 * i as f64);
+        }
+        Seg2::Bezier { n: 5, p }
+    };
+    let line = |a: [f64; 2], b: [f64; 2]| Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) };
+    let half = |segs: Vec<Seg2>| {
+        let region = Region2 { outer: Loop2 { segs }, holes: Vec::new() };
+        let sheet = crate::surfaces::patch_region(&plane, &region).unwrap();
+        near_mesh(area(&sheet), 800.0);
+        sheet
+    };
+    let left = half(vec![line([-20.0, 0.0], [0.0, 0.0]), wave(true), line([0.0, 40.0], [-20.0, 40.0]), line([-20.0, 40.0], [-20.0, 0.0])]);
+    let right = half(vec![line([0.0, 0.0], [20.0, 0.0]), line([20.0, 0.0], [20.0, 40.0]), line([20.0, 40.0], [0.0, 40.0]), wave(false)]);
+    let sheet = crate::surfaces::stitch(&[&left, &right], 1e-3).unwrap();
+    assert_eq!((sheet.face_count(), sheet.edge_count(), sheet.shell_count()), (2, 7, 1));
+    let faces = [-15.0, 15.0].map(|x| crate::surfaces::nearest_face(&sheet, v(x, 20.0, 0.0)).unwrap());
+    (sheet, faces)
+}
+
+/// `got` for `want` where a face with a curved rim may be measured on a mesh.
+fn near_mesh(got: f64, want: f64) {
+    assert!((got - want).abs() < 1e-3 * want, "{got}, not {want}");
+}
+
+/// Distances that agree at an edge's ends and quarters but not between them do not meet along it:
+/// on [`wavy_pair`] the left face by 2 and the right by 2 at x = 0 rising by 0.1 per mm are 0.36
+/// apart at the wave's crests, where the stitch's tolerance is 0.01. Refused, saying no size it
+/// did not find; apart, two sheets of 800 and 800·√1.01. One distance over both keeps the wavy
+/// edge theirs: 2 faces, 7 edges, 1600·√1.01.
+#[test]
+fn a_wavy_edge_is_not_joined_where_its_distances_agree_only_here_and_there() {
+    let (sheet, [left, right]) = wavy_pair();
+    let rising = along_x(0.0, 2.0, 10.0, 3.0);
+    let distances = [FaceDistance::Constant(2.0), rising];
+    let why = refusal(&sheet, &[left, right], &distances);
+    assert!(why.contains("meet smoothly") && why.contains("differ along the edge they share") && !why.contains(" 0 mm"), "{why}");
+    let (out, _) = offset_surface_varying(&sheet, &[left, right], &distances, 0.01, OffsetCorners::Apart).unwrap();
+    assert_eq!((out.face_count(), out.edge_count(), out.shell_count()), (2, 8, 2));
+    near_mesh(area(&out), 800.0 + 800.0 * 1.01f64.sqrt());
+    let (out, _) = offset_surface_varying(&sheet, &[left, right], &[rising; 2], 0.01, OffsetCorners::Extended).unwrap();
+    one_sheet(&out, 2, 7);
+    near_mesh(area(&out), 1600.0 * 1.01f64.sqrt());
+}
+
+/// However fast the distance changes, a flat face only leans: 0 at x = 0 to 4000 at x = 40, its
+/// area 40·√(40² + 4000²), beside one that stays (0) and one moved by 4000, still one sheet.
+#[test]
+fn a_distance_that_changes_fast_only_leans_the_face() {
+    let (sheet, faces) = walls(&[(-40.0, 0.0), (0.0, 0.0), (40.0, 0.0), (80.0, 0.0)]);
+    let distances = [FaceDistance::Constant(0.0), along_x(0.0, 0.0, 40.0, 4000.0), FaceDistance::Constant(4000.0)];
+    let (out, _) = offset_surface_varying(&sheet, &faces, &distances, 0.01, OffsetCorners::Extended).unwrap();
+    one_sheet(&out, 3, 10);
+    near(area(&out), 40.0 * (80.0 + (1600.0f64 + 1.6e7).sqrt()));
+    near(measure(&out).unwrap().bbox.min.y, -4000.0);
+}
+
+/// The issue's example a hundred times smaller and larger, its places and distances with it: the
+/// same sheet, its area by the square of the scale.
+#[test]
+fn a_varying_distance_scales_with_the_sheet() {
+    let (sheet, faces) = walls(&[(0.0, 0.0), (40.0, 0.0), (80.0, 0.0), (120.0, 0.0)]);
+    for s in [0.01, 100.0] {
+        let m = [[s, 0.0, 0.0, 0.0], [0.0, s, 0.0, 0.0], [0.0, 0.0, s, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let scaled = crate::transform_matrix(&sheet, m).unwrap();
+        let distances = [FaceDistance::Constant(3.0 * s), along_x(40.0 * s, 3.0 * s, 80.0 * s, 1.5 * s), FaceDistance::Constant(1.5 * s)];
+        let (out, _) = offset_surface_varying(&scaled, &faces, &distances, 0.01 * s, OffsetCorners::Extended).unwrap();
+        one_sheet(&out, 3, 10);
+        near(area(&out) / (s * s), 40.0 * (80.0 + (40.0f64 * 40.0 + 1.5 * 1.5).sqrt()));
+    }
 }
