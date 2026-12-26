@@ -9312,6 +9312,34 @@ fn an_imported_part_combines_the_same_measured_or_not_and_as_saved_by_0_69_0() {
     }
 }
 
+/// #29854: `half-ball-0.70.0.sc` is a ball of radius 250 cut in half 0.00005 mm past its axis,
+/// saved by the 0.70.0 release's code: half the ball and a slab of that thickness. 0.70.0 put the
+/// cut's ends on the poles and saved 0.4047 mm³ too much. The app shows the body as it was saved,
+/// and the volume worked out by hand once it is rebuilt beside the window, with nothing said. A
+/// session that rebuilds a design as it opens it has that volume at once. `reuse_import` is off so
+/// that no model this build kept from an earlier open stands in for the saved one.
+#[test]
+fn half_a_ball_cut_beside_its_poles_by_0_70_0_rebuilds_to_the_right_volume() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/half-ball-0.70.0.sc");
+    let (r, h) = (250.0_f64, 5e-5_f64);
+    let right = std::f64::consts::PI * (2.0 / 3.0 * r * r * r + r * r * h - h * h * h / 3.0);
+    let volume = |s: &mut Session| s.execute("inspect.measure", &json!({})).unwrap()["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    for shown_first in [false, true] {
+        let mut opened = crate::session();
+        if shown_first {
+            opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+        }
+        opened.execute("doc.open", &json!({"path": path.to_string_lossy(), "reuse_import": false})).unwrap();
+        let shown = volume(&mut opened);
+        let too_much = if shown_first { 0.4047 } else { 0.0 };
+        assert!((shown - right - too_much).abs() < 1e-3, "opened, shown first {shown_first}: {shown} against {right}");
+        let said = opened.settle_recheck(true);
+        let rebuilt = volume(&mut opened);
+        assert!((rebuilt - right).abs() < 1e-3, "rebuilt: {rebuilt} against {right}, {said:?}");
+        assert!(said.is_empty(), "{said:?}");
+    }
+}
+
 /// #39099: Blend Surface, stitched, from one solid slot's rim to that of another above it, turned a
 /// quarter. `blend-ending-on-a-slot-0.71.0.sc` was saved by the 0.71.0 release CLI. The check
 /// refused the sewn body: two of its edges were left narrower than the next step made them. The
