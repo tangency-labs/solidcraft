@@ -1276,6 +1276,97 @@ fn a_colour_stays_on_its_side_of_a_split_line_on_the_seam_when_its_piece_is_spli
     }
 }
 
+/// The faces of body `b` at 20 and -20 degrees on [`split_twice`]'s side, `x` along it: two faces,
+/// an eighth and a quarter of the side (radius 4, 11.5 long), so both split lines are there.
+fn beside_the_seam(s: &Session, b: &str, x: f64) -> [usize; 2] {
+    let found = [20.0, -20.0].map(|d| face_at(s, b, on_side(x, d)).0);
+    let state = s.model.state();
+    let faces = state.body(b).unwrap().body.faces(0.05).unwrap();
+    let area = found.map(|i| faces.iter().find(|f| f.index == i).unwrap().area);
+    let side = std::f64::consts::TAU * 4.0 * 11.5;
+    assert!((area[0] - side / 8.0).abs() < 1e-3 && (area[1] - side / 4.0).abs() < 1e-3, "{b}: {area:?} of {side}");
+    found
+}
+
+/// A linked component shows the colours of a split line on the seam as its design does, and takes
+/// over a change on one side of the line while a colour given here stays on the other (#39630).
+#[test]
+fn a_linked_component_keeps_colours_on_both_sides_of_a_split_line_on_the_seam() {
+    let (red, green, blue) = ([255_u8, 0, 0], [0_u8, 255, 0], [0_u8, 0, 255]);
+    let dir = std::env::temp_dir().join(format!("solidcraft-seam-split-linked-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // `there`: the side the linked design paints, `here`: the other one (0 at 20, 1 at -20 degrees).
+    for (there, here) in [(0, 1), (1, 0)] {
+        let at = |side: usize| on_side(5.75, [20.0, -20.0][side]);
+        let paint = |s: &mut Session, side: usize, color: &str| {
+            run(s, "appearance.assign", json!({"body": "B", "faces": [at(side)], "color": color}));
+        };
+        let file = dir.join(format!("part-{there}.sc"));
+        let mut part = split_twice(-20.0, [8.0, 0.0]);
+        paint(&mut part, there, "#ff0000");
+        run(&mut part, "file.save", json!({"path": file}));
+        assert_eq!(coloured(&part, "B"), [(beside_the_seam(&part, "B", 5.75)[there], red)], "{there}: the design");
+
+        let mut s = crate::session();
+        run(&mut s, "component.insert_design", json!({"path": file}));
+        let faces = beside_the_seam(&s, "B", 5.75);
+        assert_eq!(coloured(&s, "B"), [(faces[there], red)], "{there}: linked");
+
+        paint(&mut s, here, "#0000ff");
+        let both = |color: [u8; 3]| {
+            let mut want = vec![(faces[there], color), (faces[here], blue)];
+            want.sort();
+            want
+        };
+        assert_eq!(coloured(&s, "B"), both(red), "{there}: a colour here");
+
+        paint(&mut part, there, "#00ff00");
+        run(&mut part, "file.save", json!({}));
+        let updated = run(&mut s, "component.update_links", json!({}));
+        assert_eq!(updated["updated"].as_array().unwrap().len(), 1, "{updated}");
+        assert_eq!(beside_the_seam(&s, "B", 5.75), faces, "{there}: the split is still there");
+        assert_eq!(coloured(&s, "B"), both(green), "{there}: updated");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// On a linked body too, a colour crosses the seam where the second split runs beside it.
+#[test]
+fn a_linked_component_s_colour_still_crosses_a_seam_no_split_line_runs_along() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-seam-crossed-linked-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("part.sc");
+    let mut part = split_twice(-40.0, [8.0, -3.0]);
+    run(&mut part, "file.save", json!({"path": file}));
+    let mut s = crate::session();
+    run(&mut s, "component.insert_design", json!({"path": file}));
+    run(&mut s, "appearance.assign", json!({"body": "B", "faces": [on_side(5.75, 20.0)], "color": "#ff0000"}));
+    let mut want: Vec<(usize, [u8; 3])> = [20.0, -10.0, -40.0].map(|d| (face_at(&s, "B", on_side(5.75, d)).0, [255, 0, 0])).to_vec();
+    want.sort();
+    want.dedup();
+    assert_eq!(want.len(), 3, "three faces");
+    assert_eq!(coloured(&s, "B"), want);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Each copy of a pattern keeps a colour on its own side of the split line on the seam (#39630).
+#[test]
+fn a_colour_stays_on_its_side_of_a_split_line_on_the_seam_of_a_pattern_copy() {
+    let red = [255_u8, 0, 0];
+    for (first, second) in [(0, 1), (1, 0)] {
+        let mut s = split_twice(-20.0, [8.0, 0.0]);
+        run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["B"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30}));
+        let copy = s.model.state().bodies.last().unwrap().name.clone();
+        assert_ne!(copy, "B");
+        for (body, x, side) in [("B", 5.75, first), (copy.as_str(), 35.75, second)] {
+            let at = on_side(x, [20.0, -20.0][side]);
+            run(&mut s, "appearance.assign", json!({"body": body, "faces": [at], "color": "#ff0000"}));
+        }
+        assert_eq!(coloured(&s, "B"), [(beside_the_seam(&s, "B", 5.75)[first], red)], "{first}: the seed");
+        assert_eq!(coloured(&s, &copy), [(beside_the_seam(&s, &copy, 35.75)[second], red)], "{second}: the copy");
+    }
+}
+
 /// The seam alone parts no colour: where the second split runs beside it (at 339.4 degrees), the
 /// region a colour was given to shows it on both sides of the seam, in all three of its faces.
 #[test]

@@ -488,12 +488,56 @@ fn own_piece(names: &Names, index: usize, name: &str) -> bool {
 /// colour is saved on as `name` ([`FaceInfo::parted`], #39630), looked for among `faces`: the
 /// colour is not theirs, though the name can mean them ([`is_parted`]).
 pub(crate) fn parted_from<'a>(names: &'a Names, name: &str, faces: impl IntoIterator<Item = usize>) -> BTreeSet<&'a str> {
-    faces
-        .into_iter()
-        .filter_map(|i| names.info.get(i).filter(|info| !info.parted.is_empty()).map(|info| (i, info)))
-        .filter(|&(i, _)| own_piece(names, i, name))
-        .flat_map(|(_, info)| info.parted.iter().map(String::as_str))
-        .collect()
+    let mut parted = BTreeSet::new();
+    let (mut own, mut others): (Option<&str>, Vec<&str>) = (None, Vec::new());
+    for i in faces {
+        let (Some(info), Some(face)) = (names.info.get(i), names.faces.get(i).map(String::as_str)) else { continue };
+        let linked = face.contains(LINKED_SPLIT);
+        if (linked || !info.parted.is_empty()) && own_piece(names, i, name) {
+            parted.extend(info.parted.iter().map(String::as_str));
+            own = own.or(Some(face));
+        } else if linked {
+            others.push(face);
+        }
+    }
+    if let Some(own) = own {
+        // The name as saved, unless an earlier version wrote it without the roles: a part a later
+        // split here cut from the piece has more in its name than the piece had.
+        parted.extend(parted_by_name(if name.contains(LINKED_SPLIT) { name } else { own }, &others));
+    }
+    parted
+}
+
+/// Whether [`parted_from`] can find anything on a body with these names.
+pub(crate) fn may_part(names: &Names) -> bool {
+    names.info.iter().any(|info| !info.parted.is_empty()) || names.faces.iter().any(|face| face.contains(LINKED_SPLIT))
+}
+
+/// How a linked design's Split Face role stands in a name here (see `lineage::link_role`).
+const LINKED_SPLIT: &str = ":split:link:";
+
+/// [`parted_from`] on a linked body, whose faces carry the names of the linked design but not what
+/// its Split Faces recorded: the roles that every piece with one other number has beyond those of
+/// `own`. A split line that runs along the seam cuts nothing off that region, so all of it has the
+/// line's role; one beside the seam leaves pieces with different roles, which `own`'s colour
+/// still crosses to.
+fn parted_by_name<'a>(own: &str, others: &[&'a str]) -> BTreeSet<&'a str> {
+    let (own, at) = instance_suffix(own);
+    let (stem, around, Some(tie)) = split_piece(own) else { return BTreeSet::new() };
+    let mut common: BTreeMap<&str, BTreeSet<&'a str>> = BTreeMap::new();
+    for &other in others {
+        let (other, here) = instance_suffix(other);
+        let (Some((its_stem, its_around)), Some(its_tie)) = (crate::piece_names::piece_parts(other), crate::piece_names::tie_number_str(other))
+        else {
+            continue;
+        };
+        if at != here || its_stem != stem || its_tie == tie || !around.iter().all(|q| its_around.contains(&q.as_str())) {
+            continue;
+        }
+        let more: BTreeSet<&str> = its_around.into_iter().filter(|q| q.contains(LINKED_SPLIT) && !around.iter().any(|a| a == q)).collect();
+        common.entry(its_tie).and_modify(|kept| kept.retain(|q| more.contains(q))).or_insert(more);
+    }
+    common.into_values().flatten().collect()
 }
 
 /// Whether face `index` is a piece with one of the roles `parted` (see [`parted_from`]).

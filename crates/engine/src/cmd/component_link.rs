@@ -4211,7 +4211,9 @@ fn inherit_faces(
     let mut inherited = Vec::new();
     let mut replaced = Vec::new();
     let mut blocked = std::collections::BTreeSet::new();
-    for old in previous {
+    // The faces each earlier inherited colour is on by its name, as they are drawn.
+    let shown_on = solidcraft_doc::naming::faces_with_looks(body, previous.iter().map(|old| old.name.as_deref().unwrap_or_default()));
+    for (old, named) in previous.iter().zip(&shown_on) {
         let mut old = old.clone();
         old.body = name.into();
         if let Some(index) = local.iter().position(|face| *face == old) {
@@ -4219,9 +4221,8 @@ fn inherit_faces(
             replaced.push(old);
         } else {
             if let Some(face_name) = &old.name {
-                let named: Vec<usize> = (0..body.body.face_count()).filter(|i| solidcraft_doc::naming::face_has_look(body, *i, face_name)).collect();
-                if solidcraft_doc::naming::is_split_piece_match(body, face_name, &named) {
-                    blocked.extend(solidcraft_doc::appearance::seam_connected_split_pieces(body, face_name, &named));
+                if solidcraft_doc::naming::is_split_piece_match(body, face_name, named) {
+                    blocked.extend(solidcraft_doc::appearance::seam_connected_split_pieces(body, face_name, named));
                 } else {
                     blocked.extend(solidcraft_doc::naming::faces_with_stem(body, face_name));
                 }
@@ -4238,9 +4239,8 @@ fn inherit_faces(
         if blocked.contains(index) {
             // An appended local override can coexist with the old inherited entry.
             // Keep that baseline as a tombstone if the local override is later removed.
-            if let Some(old) = previous.iter().find(|old| {
-                names.get(*index).is_some_and(|name| old.name.as_ref() == Some(name))
-                    || old.name.as_deref().is_some_and(|old_name| solidcraft_doc::naming::face_has_look(body, *index, old_name))
+            if let Some((old, _)) = previous.iter().zip(&shown_on).find(|(old, named)| {
+                names.get(*index).is_some_and(|name| old.name.as_ref() == Some(name)) || (old.name.is_some() && named.contains(index))
             }) {
                 let mut old = old.clone();
                 old.body = name.into();
