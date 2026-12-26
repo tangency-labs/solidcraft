@@ -381,6 +381,13 @@ pub(crate) struct FaceB {
     /// edge loops as they were given, and each use's pcurve. Taken only while the surface and
     /// the loops are still those (a seam moved round a closed patch moves its parameters).
     pub(crate) given: Option<Given>,
+    /// Its spline surface was closed on itself within the tolerance as the face was added
+    /// (`crate::topology::closed_within`): the file's seam edges lie on the ends it had.
+    pub(crate) closed: bool,
+    /// Its surface where `closed`, closed one way at most (`crate::topology::closed_one_way`), and
+    /// whether it was: what [`Assembly::finish`] reads the body with where it is refused with the
+    /// ends made one.
+    pub(crate) one_way: Option<Box<(BSurface, bool)>>,
 }
 
 /// A face's surface and edge loops as its producer gave them, and the producer's pcurve of each
@@ -794,9 +801,17 @@ impl<'t> Assembly<'t> {
             }
             _ => bounds,
         };
+        let mut one_way = None;
         let mut surface = match crate::topology::closed_within(&surface, self.tol) {
             Some(closed) => {
-                self.splines_closed += 1;
+                // Ends the evaluator took as one already are no change to tell of.
+                let periods = |s: &BSurface| SurfaceEval::new(s).ok().map(|e| e.domain().period);
+                if periods(&surface) != periods(&closed) {
+                    self.splines_closed += 1;
+                }
+                let once = crate::topology::closed_one_way(&surface, self.tol);
+                let was = once.is_some();
+                one_way = Some(Box::new((once.unwrap_or(surface), was)));
                 closed
             }
             None => surface,
@@ -814,10 +829,20 @@ impl<'t> Assembly<'t> {
             self.poles_made_exact += sides;
             surface = poled;
         }
+        if let Some(before) = &mut one_way
+            && let Some((poled, _)) = crate::topology::poles_within(&before.0, self.tol, &corners)
+        {
+            before.0 = poled;
+        }
         // A control net that turns back on itself within the tolerance is unfolded.
         if let Some((unfolded, moved)) = crate::topology::unfolded_surface(&surface, self.tol) {
             self.points_unfolded += moved;
             surface = unfolded;
+        }
+        if let Some(before) = &mut one_way
+            && let Some((unfolded, _)) = crate::topology::unfolded_surface(&before.0, self.tol)
+        {
+            before.0 = unfolded;
         }
         // A face that has the sphere's own seam, beside a hole's rim or a point it touches something
         // at, keeps the axis that seam is a meridian of (#31933).
@@ -844,7 +869,8 @@ impl<'t> Assembly<'t> {
             }
         }
         let i = index(self.faces.len())?;
-        self.faces.push(FaceB { origin, surface, loops: bounds, outer, forward, extent: None, sided: false, given: None });
+        let closed = one_way.is_some();
+        self.faces.push(FaceB { origin, surface, loops: bounds, outer, forward, extent: None, sided: false, given: None, closed, one_way });
         Ok(i)
     }
 
@@ -1315,13 +1341,39 @@ impl<'t> Assembly<'t> {
     /// So does the refusal where the read after a face of no area is left out (its edges not one
     /// pair, or none long) is refused again: it stays the first read's.
     ///
+    /// A body with spline surfaces closed on themselves, their seams put on them, is read again
+    /// where that is refused: with each surface closed one way at most, its seams as written.
+    /// Not what is left of a body refused already, some of its faces ([`Kind::Open`]) or one alone
+    /// ([`Self::finish_as_closed`]): with a face of a ring's four back that way, the ring came in
+    /// closed with a quarter of its volume.
+    pub fn finish(self, item: u64, name: String, shells: Vec<Vec<(u32, bool)>>, kind: Kind) -> R<Solid> {
+        if matches!(kind, Kind::Open { .. }) || !self.faces.iter().any(|f| f.closed) {
+            return self.finish_as_closed(item, name, shells, kind);
+        }
+        let mut one_way = self.clone();
+        one_way.splines_closed = 0;
+        for face in &mut one_way.faces {
+            face.closed = false;
+            if let Some(before) = face.one_way.take() {
+                let (surface, closed) = *before;
+                face.surface = surface;
+                face.extent = None;
+                one_way.splines_closed += usize::from(closed);
+            }
+        }
+        self.finish_as_closed(item, name.clone(), shells.clone(), kind)
+            .or_else(|refusal| one_way.finish_as_closed(item, name, shells, kind).map_err(|_| refusal))
+    }
+
+    /// [`Self::finish`], each spline surface closed as far as it meets itself or the body refused.
+    ///
     /// A face on a spindle torus's inner sheet beside a face that is no hole's wall can be the
     /// rest of the sheet or a patch of it with its `same_sense` taken from out of the tube. It is read as the rest first. Where the sign of the
     /// volume of its shell, so read, is certified to be the wrong one, or that reading is
     /// refused, it is read once more with those faces as patches, and that reading is taken
     /// where no shell of it has the wrong sign. All such faces of the wrong shells are turned
     /// together: the sign of a volume does not say which of them to turn.
-    pub fn finish(self, item: u64, name: String, shells: Vec<Vec<(u32, bool)>>, kind: Kind) -> R<Solid> {
+    pub fn finish_as_closed(self, item: u64, name: String, shells: Vec<Vec<(u32, bool)>>, kind: Kind) -> R<Solid> {
         let mut reading = Reading::default();
         if !self.has_spindle_inner_sheet() {
             return self.finish_slivers(item, name, shells, kind, &mut reading);
@@ -1464,6 +1516,7 @@ impl<'t> Assembly<'t> {
         // it say so, before its box is measured.
         self.settle_lunes(&shells, kind)?;
         self.reduce_pole_closed_seams()?;
+        self.put_seams_on_closed_splines();
         self.start_splines_clear_of_faces()?;
         let (seams, split_bands) = self.add_seams(&mut shells)?;
         if split_bands > 0 {

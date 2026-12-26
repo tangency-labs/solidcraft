@@ -7991,6 +7991,46 @@ fn a_spline_surface_whose_ends_meet_within_the_tolerance_is_closed() {
     assert!(closed_within(&BSurface::RationalSpline { u_knots, v_knots, homogeneous }, tol).is_none(), "weights differ at the ends");
 }
 
+/// A ring meets itself along both parameters, and its ends within the tolerance are made one along
+/// both (#38635): along one only where the other's are farther apart than the tolerance or already
+/// one, and along neither where the two together would move it farther than the tolerance.
+#[test]
+fn a_spline_ring_whose_ends_meet_within_the_tolerance_is_closed_along_both() {
+    // A square tube of side 4 round the square of side 20 it is swept along, degree 1 both ways,
+    // its last row moved by `u` along x and its last column by `v` along z.
+    let ring = |u: f64, v: f64| {
+        let square = [[1.0, 1.0], [-1.0, 1.0], [-1.0, -1.0], [1.0, -1.0], [1.0, 1.0]];
+        let row = |i: usize, [x, y]: [f64; 2]| {
+            let at = |(j, [r, z]): (usize, [f64; 2])| {
+                [(10.0 + 2.0 * r) * x + if i == 4 { u } else { 0.0 }, (10.0 + 2.0 * r) * y, 2.0 * z + if j == 4 { v } else { 0.0 }]
+            };
+            square.into_iter().enumerate().map(at).collect()
+        };
+        let knots = vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0];
+        BSurface::Spline { u_knots: knots.clone(), v_knots: knots, points: square.into_iter().enumerate().map(|(i, p)| row(i, p)).collect() }
+    };
+    let tol = 1e-3;
+    let periodic = |s: &BSurface| SurfaceEval::new(s).unwrap().domain().period;
+    assert_eq!(periodic(&ring(1e-5, 1e-5)), [None, None]);
+    let closed = closed_within(&ring(1e-5, 1e-5), tol).expect("closed along both");
+    assert_eq!(periodic(&closed), [Some(4.0), Some(4.0)]);
+    let (BSurface::Spline { points: old, .. }, BSurface::Spline { points: new, .. }) = (&ring(1e-5, 1e-5), &closed) else { panic!("splines") };
+    for (p, q) in old.iter().flatten().zip(new.iter().flatten()) {
+        assert!(v3(*p).dist(v3(*q)) <= 1e-5 + 1e-15, "{p:?} moved to {q:?}");
+    }
+    assert_eq!(periodic(&closed_within(&ring(1e-5, 1e-2), tol).expect("closed along u")), [Some(4.0), None]);
+    assert_eq!(periodic(&closed_within(&ring(0.0, 1e-5), tol).expect("closed along v")), [Some(4.0), Some(4.0)]);
+    assert!(closed_within(&ring(0.0, 0.0), tol).is_none(), "already closed");
+    // A billionth of its size apart the evaluator takes them as one, the kernel's trims do not.
+    let near = ring(1e-8, 1e-8);
+    assert_eq!(periodic(&near), [Some(4.0), Some(4.0)]);
+    let BSurface::Spline { points, .. } = closed_within(&near, tol).expect("ends made one") else { panic!("a spline") };
+    assert_eq!(points.first(), points.last());
+    assert!(points.iter().all(|row| row.first() == row.last()));
+    // Half of each gap: 0.6 of the tolerance for one, 1.2 for the two.
+    assert!(closed_within(&ring(1.2e-3, 1.2e-3), 1e-3).is_none(), "farther than the tolerance");
+}
+
 /// A fan narrowing to a point at v = 1, degree 2 along u and 1 along v, whose last control
 /// column is the apex `(0, 0, 10)` with the k-th of its three points moved by `off[k]` along x.
 fn fan(off: [f64; 3]) -> BSurface {

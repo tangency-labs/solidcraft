@@ -53,7 +53,7 @@ use solidcore_ops::pcurve;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Curve as BCurve, Curve2, Frame, Surface as BSurface, Vertex};
 
-use super::{Assembly, Bound, EdgeB, MAX_NAMED_FAILURES, R, index, unsupported};
+use super::{Assembly, Bound, EdgeB, MAX_NAMED_FAILURES, R, extend, index, unsupported, v3};
 use solidcore::math::det;
 
 /// Samples per edge when following a loop around the axis.
@@ -65,6 +65,9 @@ const MAX_HALVINGS: u32 = 4;
 const MAX_SLIT_POINTS: usize = 12;
 /// A sphere face's rims tried for the one its sphere's upper pole is put in.
 const MAX_SEATS: usize = 12;
+/// How far (of the period) a seam edge may wander across a line of its surface and be looked at as
+/// lying along it; whether it does is for the tolerance to say ([`Assembly::seam_line`]).
+const SEAM_SPREAD: f64 = 1e-3;
 /// Edges split to place seams, per solid.
 const MAX_SPLITS: usize = 10_000;
 
@@ -536,6 +539,158 @@ struct Beside {
 }
 
 impl Assembly<'_> {
+    /// On each face whose spline surface was closed on itself as it was added, put the seam edges
+    /// (each used twice by that face, by no other) on the closed surface: the surface started
+    /// along the edge, and the edge's curve that line of the surface itself, its vertices at the
+    /// line's ends. The file's curve is one of the surface's ends as they were before they were
+    /// made one, up to the tolerance from the line they are now, and a kernel takes an edge that
+    /// close to a seam and not on it for a face with a sliver there (#38635). An edge farther than
+    /// the tolerance from every such line, or not along one, stays as it is.
+    pub(crate) fn put_seams_on_closed_splines(&mut self) {
+        let mut users: HashMap<u32, Vec<usize>> = HashMap::new();
+        if self.faces.iter().any(|f| f.closed) {
+            for (fi, face) in self.faces.iter().enumerate() {
+                for l in &face.loops {
+                    let Bound::Edges(es) = l else { continue };
+                    for (e, _) in es {
+                        users.entry(*e).or_default().push(fi);
+                    }
+                }
+            }
+        }
+        let mut seams: Vec<(usize, u32)> = users
+            .iter()
+            .filter_map(|(e, faces)| match faces.as_slice() {
+                [a, b] if a == b && self.faces.get(*a).is_some_and(|f| f.closed) => Some((*a, *e)),
+                _ => None,
+            })
+            .collect();
+        seams.sort_unstable();
+        // The vertices put on a line so far. A seam that starts or ends at one is next: faces side
+        // by side on one surface are started on one line, not each a hair from the next one's.
+        let mut settled: HashSet<u32> = HashSet::new();
+        while !seams.is_empty() {
+            let meets = |(_, e): &(usize, u32)| self.edges.get(*e as usize).is_some_and(|x| x.vertices.iter().any(|v| settled.contains(v)));
+            let next = seams.iter().position(meets).unwrap_or(0);
+            let Some(&(fi, e)) = seams.get(next) else { break };
+            seams.retain(|s| *s != (fi, e));
+            let Some((surface, curve, interval)) = self.seam_line(fi, e, &settled) else { continue };
+            let Some(ends) = CurveEval::new(&curve).ok().and_then(|c| Some([c.point(interval[0])?, c.point(interval[1])?])) else { continue };
+            let (Some(face), Some(edge)) = (self.faces.get_mut(fi), self.edges.get_mut(e as usize)) else { continue };
+            face.surface = surface;
+            face.extent = None;
+            // A producer's pcurves are on the parameter the edge had.
+            face.given = None;
+            edge.curve = curve;
+            edge.interval = interval;
+            edge.form = None;
+            for (v, p) in edge.vertices.into_iter().zip(ends) {
+                if let Some(x) = self.vertices.get_mut(v as usize) {
+                    x.point = arr(p);
+                    settled.insert(v);
+                }
+            }
+        }
+    }
+
+    /// The line of face `fi`'s spline surface that its seam edge `e` lies along within the
+    /// tolerance: the surface started on it, the line as a curve running the way the edge does,
+    /// and the edge's interval there. It runs through an end of the edge that is in `settled`.
+    fn seam_line(&self, fi: usize, e: u32, settled: &HashSet<u32>) -> Option<(BSurface, BCurve, [f64; 2])> {
+        let (face, edge) = (self.faces.get(fi)?, self.edges.get(e as usize)?);
+        let eval = SurfaceEval::new(&face.surface).ok()?;
+        let dom = eval.domain();
+        let c = CurveEval::new(&edge.curve).ok()?;
+        let [a, b] = edge.interval;
+        // The edge on the surface, followed across the ends of its range.
+        let mut along: Vec<(Vec3, [f64; 2])> = Vec::new();
+        for k in 0..=SAMPLES {
+            let p = c.point(a + (b - a) * k as f64 / SAMPLES as f64)?;
+            let mut q = eval.project(p, None, f64::INFINITY)?;
+            if let Some((_, last)) = along.last() {
+                for ((x, l), period) in q.iter_mut().zip(last).zip(dom.period) {
+                    if let Some(period) = period {
+                        *x = l + wrap_by(*x - l, period);
+                    }
+                }
+            }
+            along.push((p, q));
+        }
+        // The settled ends' own parameters, each beside where the edge's curve ends.
+        let mut placed: [Option<[f64; 2]>; 2] = [None, None];
+        for ((v, at), sample) in edge.vertices.iter().zip(&mut placed).zip([along.first(), along.last()]) {
+            let (true, Some((_, near))) = (settled.contains(v), sample) else { continue };
+            let mut q = eval.project(v3(self.vertices.get(*v as usize)?.point), Some(*near), f64::INFINITY)?;
+            for ((x, l), period) in q.iter_mut().zip(near).zip(dom.period) {
+                if let Some(period) = period {
+                    *x = l + wrap_by(*x - l, period);
+                }
+            }
+            *at = Some(q);
+        }
+        let reach = |d: usize| -> Option<[f64; 2]> {
+            let xs = || along.iter().filter_map(|(_, q)| q.get(d).copied());
+            Some([xs().min_by(f64::total_cmp)?, xs().max_by(f64::total_cmp)?])
+        };
+        for d in 0..2 {
+            let (Some(Some(period)), Some(Some((lo, hi)))) = (dom.period.get(d).copied(), dom.range.get(d).copied()) else { continue };
+            let [least, most] = reach(d)?;
+            if !(most - least <= SEAM_SPREAD * period) {
+                continue;
+            }
+            let across = |x: f64, y: f64| if d == 0 { [x, y] } else { [y, x] };
+            let on = |x: f64, points: &[(Vec3, [f64; 2])]| {
+                points.iter().all(|(p, q)| q.get(1 - d).and_then(|y| eval.point(across(x, *y))).is_some_and(|s| s.dist(*p) <= self.tol))
+            };
+            // At a knot where that is as near as the tolerance: started beside one, the surface
+            // has a span of no width to speak of.
+            let (_, u_knots, v_knots, _) = extend::grid(&face.surface)?;
+            let knots = [u_knots, v_knots];
+            let nearest = |d: usize, x: f64| {
+                knots.get(d)?.iter().copied().min_by(|k, l| (k - x).abs().total_cmp(&(l - x).abs())).filter(|k| (k - x).abs() <= SEAM_SPREAD * period)
+            };
+            let base = |x: f64| lo + (x - lo).rem_euclid(period);
+            let x = base(0.5 * (least + most));
+            // A settled end's, or a knot's a rounding from it; else a knot's; else the edge's own.
+            let rounding = |x: f64| nearest(d, x).filter(|k| (k - x).abs() <= 1e-9 * period).unwrap_or(x);
+            let through = placed.iter().flatten().filter_map(|q| q.get(d)).map(|x| rounding(base(*x))).find(|x| on(*x, &along));
+            let line = through.or_else(|| nearest(d, x).filter(|k| on(*k, &along))).unwrap_or(x);
+            if !on(line, &along) {
+                continue;
+            }
+            // How the edge runs along it, its ends at a knot by the same rule.
+            let end = |i: usize, placed: Option<[f64; 2]>| -> Option<f64> {
+                let &(p, q) = along.get(i)?;
+                let q = placed.unwrap_or(q);
+                let y = *q.get(1 - d)?;
+                let shift = match (dom.period.get(1 - d).copied().flatten(), dom.range.get(1 - d).copied().flatten()) {
+                    (Some(turn), Some((from, _))) => ((y - from) / turn).floor() * turn,
+                    _ => 0.0,
+                };
+                let at = nearest(1 - d, y - shift).filter(|k| eval.point(across(line, *k)).is_some_and(|s| s.dist(p) <= self.tol));
+                Some(at.map_or(y, |k| k + shift))
+            };
+            let (mut from, mut to) = (end(0, placed[0])?, end(SAMPLES, placed[1])?);
+            if edge.vertices[0] == edge.vertices[1] {
+                let turn = dom.period.get(1 - d).copied().flatten()?;
+                to = if to > from { from + turn } else { from - turn };
+            }
+            let surface = if line > lo && line < hi { super::reseam::reseamed(&face.surface, d, line)? } else { face.surface.clone() };
+            let mut curve = super::reseam::first_line(&surface, d)?;
+            if to < from {
+                curve = super::reseam::reversed(&curve)?;
+                (from, to) = (-from, -to);
+            }
+            if !(from < to) {
+                return None;
+            }
+            let (curve, interval) =
+                if dom.period.get(1 - d).copied().flatten().is_some() { super::periodic_edge(curve, [from, to]).ok()? } else { (curve, [from, to]) };
+            return Some((surface, curve, interval));
+        }
+        None
+    }
+
     /// Start every B-spline surface closed around u that a face lies across the start of, without
     /// winding round it, in the middle of the widest stretch of u the face leaves free, or at the
     /// face's own seam where it goes once round bounded by one: the face's pcurves then run inside
@@ -1046,7 +1201,18 @@ impl Assembly<'_> {
             for &li in piece.winding.iter().chain(&piece.other) {
                 loops.push(orig_loops.get(li).cloned().ok_or("loop reference")?);
             }
-            built.push(super::FaceB { origin, surface: surface.clone(), loops, outer: Some(0), forward, extent: None, sided: false, given: None });
+            built.push(super::FaceB {
+                origin,
+                surface: surface.clone(),
+                loops,
+                outer: Some(0),
+                forward,
+                extent: None,
+                sided: false,
+                given: None,
+                closed: false,
+                one_way: None,
+            });
         }
         let mut iter = built.into_iter();
         let Some(first_face) = iter.next() else {
