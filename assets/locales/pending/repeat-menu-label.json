@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.repeat_command": "Repeat {command}"
+  },
+  "ar": {
+    "ui.repeat_command": "تكرار: {command}"
+  },
+  "he": {
+    "ui.repeat_command": "חזרה על {command}"
+  },
+  "ja": {
+    "ui.repeat_command": "{command}を繰り返す"
+  },
+  "vi": {
+    "ui.repeat_command": "Lặp lại: {command}"
+  },
+  "zh": {
+    "ui.repeat_command": "重复：{command}"
+  },
+  "de": {
+    "ui.repeat_command": "Wiederholen: {command}"
+  },
+  "ko": {
+    "ui.repeat_command": "{command} 반복"
+  }
+}

@@ -8079,7 +8079,7 @@
   "ui.fade": "Auslauf",
   "ui.fade_length": "Auslauflänge",
   "ui.fair_iterations": "Iterationen",
-  "ui.fair_keep_edges": "Kanten behalten",
+  "ui.fair_keep_edges": "Kanten beibehalten",
   "ui.fair_strength": "Stärke",
   "ui.fair_surface_title": "FLÄCHE GLÄTTEN",
   "ui.fair_tolerance_default": "0,001 der Körpergröße",
