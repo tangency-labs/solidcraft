@@ -130,6 +130,10 @@ receiver asks for a later one, choose Edition 3 (2022) or 4 (2025) under File �
 STEP options, or pass `"ap242_edition": 3` or `4` to `file.export_step`. SolidCraft's own writer then
 writes the file, with the same model and PMI: only the schema identifier and year it declares change.
 
+A STEP export by SolidCraft's own writer warns about each body with edges shorter than 0.001 mm. The file
+holds the exact shape, but a slicer that meshes it may leave gaps beside edges that short. For 3D
+printing, export the body as 3MF.
+
 A STEP or IGES file can also hold the curves of your sketches, such as a rim line or a cable path.
 Check **Sketch curves** under File › Export › CAD & 2D › STEP options or IGES options, or pass
 `"sketch_curves": true` to `file.export`; a list such as `["Rim line"]` writes only those sketches.
