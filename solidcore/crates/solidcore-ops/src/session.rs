@@ -346,8 +346,8 @@ pub fn settling_contacts_held<T>(
     if stood.unwrap_or_else(|| stands(&first)) && refuted(&first, &deeper(HELD)).is_none() {
         return first;
     }
-    if !crossings.any() {
-        // (made without them already)
+    if !crossings.any() || further_try() {
+        // (made without them already, or not to be done again)
         return refuted(&first, &deeper(HELD)).unwrap_or(first);
     }
     // (its failure's words and code are not the next answer's)
@@ -372,6 +372,9 @@ fn settled<T>(
     };
     let mut readings = by(ContactReading::Exact);
     let mut first = reading_contacts(readings.clone(), &mut *attempt);
+    if further_try() {
+        return (first, None);
+    }
     if readings.gave_exact() {
         if stands(&first) {
             return (first, Some(true));
@@ -638,7 +641,7 @@ pub fn settling_latitudes<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T)
         }
     }
     let first = attempt();
-    if ball_reading() != BallReading::USUAL || stands(&first) {
+    if further_try() || ball_reading() != BallReading::USUAL || stands(&first) {
         return first;
     }
     let (words, code) = (take_failure_detail(), take_failure_code());
@@ -744,7 +747,7 @@ pub fn settling_splits_held<T>(
         ask,
         refute,
     );
-    if !split.get() && !left_edge.get() {
+    if further_try() || !split.get() && !left_edge.get() {
         return first;
     }
     let stood = asked.get().unwrap_or_else(|| stands(&first));
@@ -771,7 +774,7 @@ pub fn settling_splits_held<T>(
             return unsplit;
         }
     }
-    if left_edge.get() && !stood && !further_try() {
+    if left_edge.get() && !stood {
         let (on_edge, stands) = again(ContactReadings::on_loose_edges);
         if stands {
             return on_edge;
