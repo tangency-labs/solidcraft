@@ -122,6 +122,27 @@ fn a_wrinkled_fill_saved_by_0_70_0_opens_as_saved_and_is_smooth_when_rebuilt() {
     assert!((rebuilt - 2136.676717).abs() < 2.137, "rebuilt: {rebuilt}");
 }
 
+/// `patch-round-hole-wrinkle-0.72.0.sc`, saved by SolidCraft 0.72.0: a round hole of radius
+/// 30.643115695 in a sheet along a cubic curve, which that build filled with a wrinkle as large as a
+/// quarter of the hole and no message. It opens as saved and says so, and Undo shows this build's
+/// fill. The sheet's own piece over the circle, the integral of the curve's slope over it, has
+/// 2987.3638 mm^2; the fill is within a thousandth of it.
+#[test]
+fn a_wrinkled_fill_saved_by_0_72_0_opens_as_saved_and_is_smooth_when_rebuilt() {
+    let area = |s: &mut Session| solidcraft_kernel::measure(&s.world_state().unwrap().body("Fill").unwrap().body).unwrap().area;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/patch-round-hole-wrinkle-0.72.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = area(&mut s);
+    assert!((saved - 3776.130270).abs() < 1e-5, "0.72.0's own fill: {saved}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Fill") && said.contains("came out differently"), "{said}");
+    assert!((area(&mut s) - saved).abs() < 1e-9, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    let rebuilt = area(&mut s);
+    assert!((rebuilt - 2987.3638).abs() < 2.987, "rebuilt: {rebuilt}");
+}
+
 /// Two slots in a sheet 1 m wide, where smoothing by the usual spans alone goes wrong: at the first
 /// rounding still decides that fill, which has 3.7 times the area; at the second its control points
 /// double back unless it is stored on finer ones, and stitching it in is refused. Both fills are
