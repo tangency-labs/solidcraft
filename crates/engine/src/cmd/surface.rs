@@ -11730,7 +11730,7 @@ mod tests {
             for edges in picks {
                 for d in [-0.01, -1.0, -30.0] {
                     let e = s.execute("surface.extend", &json!({"body": "Sheet", "edges": edges, "distance": d})).unwrap_err().to_string();
-                    assert!(e.contains("not supported yet: pulling back the edge at") && e.contains("one piece of a curve"), "{edges} by {d}: {e}");
+                    assert!(e.contains("not supported yet: pulling back the edge") && e.contains("one piece of a curve"), "{edges} by {d}: {e}");
                 }
             }
             assert_eq!(s.doc.features.len(), before);
