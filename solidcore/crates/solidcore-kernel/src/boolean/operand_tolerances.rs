@@ -26,6 +26,7 @@ use crate::geom::tol::{
 };
 use crate::kernel::Kernel;
 use crate::math::Point3;
+use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::gamma;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -37,7 +38,7 @@ use crate::topology::brep::validation::{
     check_brep, tolerance_too_wide, update_tolerances_after_boolean, CheckLevel,
 };
 use crate::topology::face::p3::set_tolerance as face_set_tolerance;
-use crate::topology::{edge, vertex, Brep, EdgeId};
+use crate::topology::{edge, face, vertex, Brep, EdgeId};
 
 /// How far the rounding of the stored coordinates of `p` and `q` can move `(p - q)` along
 /// `direction`, times the length of `direction`. A body moved or turned into place stores each
@@ -360,7 +361,17 @@ fn distinct_edge_plane(k: &Kernel, stock: &Brep, tool: &mut Brep) -> Result<f64>
             continue;
         };
         let origin = plane.position().origin();
-        let normal = plane.position().z_axis();
+        // Only a corner on the empty side can be left standing. On the
+        // material side the cut shaves the corner. Refining that shave
+        // can split one edge into two and change a later fillet.
+        let Some(fu) = face::p2::outer_faceuse(tool, f)? else {
+            continue;
+        };
+        let normal = match tool.faceuse(fu)?.orientation {
+            OrientType::Same => plane.position().z_axis(),
+            OrientType::Opposite => -plane.position().z_axis(),
+            OrientType::Unknown => continue,
+        };
         let len = normal.length();
         let zone = face.tolerance;
         if !(len.is_finite() && len > 0.0) {
@@ -380,7 +391,7 @@ fn distinct_edge_plane(k: &Kernel, stock: &Brep, tool: &mut Brep) -> Result<f64>
                 continue;
             }
             let p = line.line_point();
-            let gap = (p - origin).dot(normal).abs() / len;
+            let gap = (p - origin).dot(normal) / len;
             let size = p.length() + origin.length();
             let separation = gap - (gamma(12) * size + UNDERFLOW_ROOT);
             let reach = tol + zone;
@@ -967,6 +978,7 @@ mod tests {
             (0.0, -0.5, false),
             (zone, -0.5, false),
             (1.5 * zone, -0.5, true),
+            (-1.5 * zone, -0.5, false),
             (1.5 * zone, 2.0, false),
             (3.0 * zone, -0.5, false),
         ] {
