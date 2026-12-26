@@ -2857,6 +2857,9 @@ impl OffsetExecutive {
                 };
 
             if self.extend_convex_edges() {
+                // (not upstream, solidcraft#39735) an inside edge whose faces' insets part ends
+                // on its rails, which its neighbours are cut at as at a tangent edge's offset
+                self.find_parted_edges(kernel, original, notifications)?;
                 for &edgeuse in &mapped {
                     kernel.check_cancelled(OP_EXTENDED)?;
                     let radial = input_edgeuse_radial(original, edgeuse, OP_EXTENDED)?;
@@ -2873,14 +2876,17 @@ impl OffsetExecutive {
                     if is_shell_tangent(kernel, original, edgeuse, radial)? {
                         continue;
                     }
-                    if eu2::is_tangent_sector(
-                        kernel,
-                        original,
-                        edgeuse,
-                        self.tangency_tol_degrees(),
-                        false,
-                        true,
-                    )? {
+                    let edge = input_edgeuse_edge(original, edgeuse, OP_EXTENDED)?;
+                    if self.parted_edges.contains(&edge)
+                        || eu2::is_tangent_sector(
+                            kernel,
+                            original,
+                            edgeuse,
+                            self.tangency_tol_degrees(),
+                            false,
+                            true,
+                        )?
+                    {
                         self.mapped_edge_prefix(
                             kernel,
                             original,
@@ -6128,6 +6134,27 @@ pub fn shell_brep_simple_reporting(
     if options.offset.distance >= 0.0 {
         return shell_trying_splits(kernel, original, options, faces);
     }
+    kernel.parted_edges.set_rounded(false);
+    let first = shell_cutting_zone_ends(kernel, original, options, faces);
+    let met = kernel.parted_edges.set_rounded(false);
+    let refused = match first {
+        Err(e) if met && !e.is_cancelled() => e,
+        r => return r,
+    };
+    kernel.parted_edges.set_rounded(true);
+    let again = shell_trying_splits(kernel, original, options, faces);
+    kernel.parted_edges.set_rounded(false);
+    whole_or_refused(kernel, original, options, faces, again, refused)
+}
+
+/// [`shell_brep_simple_reporting`]'s inward shell, with a face through the end of a ball's zone
+/// taken as touching it, then cut.
+fn shell_cutting_zone_ends(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> Result<SimpleShell> {
     kernel.zone_crossings.set_cut(false);
     let first = shell_leaving_short_walls(kernel, original, options, faces);
     let met = kernel.zone_crossings.set_cut(false);

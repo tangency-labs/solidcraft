@@ -1200,6 +1200,36 @@ another in opposite directions (a bridge of exactly 2w), or along the face's out
 refused (`WallContact::RunAlong`)
 (`slotted_half_cylinder_shell_merges_overlapping_bridges`, `solidcore-ops/src/offset/tests.rs`).
 
+**An inside edge whose insets part** (`offset_executive/parted_edges.rs`). A
+pipe lying along a disc's rim and reaching r into it meets the rim in an inside edge. The mitre
+there is where the pipe's inset cuts the rim's. From a wall of r/2 on the two insets have no curve
+in common (at r/2 they touch), and the edge has no mitre. The points nearer than the wall to that
+edge still lie in the ball of the wall's radius about it, so the hollow is bounded there by the
+round that ball makes as it rolls along the edge, tangent to both insets: the same cap as an
+offset without `extend_convex_edges` gives the edge. The shell is made with sharp mitres first. A mate
+that finds no curve, or only a touch, at an inside edge between two walls notes it
+(`Kernel::parted_edges`), and only a shell that is refused with such an edge is made again
+with its insets tested along every inside edge (`insets_part`) and those that part closed so.
+Every other edge keeps its sharp mitre, and a shell that builds without the rounds keeps its
+result.
+
+The round ends on two rails, one on each inset, level with the edge. The insets next to them are
+extended and cut as beside a tangent edge. Where the disc's face lies less than a wall above the
+edge, its inset has passed the rail on the rim's: the rim's inset is turned inside out between
+the two, and goes. The inset of the disc's face is carried on past it, level with its own edge,
+until it ends on the round (`extend_walls_across`, `offset_executive/crossing_loops.rs`).
+Where the two fall on one line, nothing is left of the rim's inset between them, and both edges
+go (`SharedRun::closed`).
+
+The result stands only where it keeps its openings and the wall (`wall_room::opening_lost`,
+`wall_room::wall_kept`), as any second try's does. A touch counts only where it is proved
+along the whole curve (`query::seam_bound::seam_angle_enclosure`); an edge whose insets are not
+shown to part keeps its mitre.
+Tests: `a_pipe_bent_along_a_discs_rim_shells_with_a_wall_past_half_its_reach`,
+`two_cylinders_side_by_side_shell_with_a_wall_past_half_their_overlap`
+(`solidcore-ops/src/offset/tests.rs`). Not built: a disc's face that lies below the edge, within
+the pipe, beside a closed end of the pipe. That is refused at thinner walls too.
+
 **An open face split into pieces of one surface** (`offset_executive/open_splits.rs`). A wall's
 offset that runs straight on into an open face is mated to the one open face beside it (§5.2). A
 dome split into a band and a cap below the crossing did not hold it, and one split upright into

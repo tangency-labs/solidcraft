@@ -941,6 +941,36 @@ impl ShortWalls {
     }
 }
 
+/// Not upstream (tangency-labs/solidcraft#39735): whether an inset closes an inside edge whose two
+/// faces' insets part (no longer cross, or only touch) with the round a ball of the wall's radius
+/// leaves there, and whether it met such an edge. Only a shell asks for it: one refused after
+/// such an edge was met is made again with those edges round.
+#[derive(Debug, Default)]
+pub struct PartedEdges {
+    rounded: Cell<bool>,
+    met: Cell<bool>,
+}
+
+impl PartedEdges {
+    /// Whether such edges are closed with a round.
+    #[must_use]
+    pub fn rounded(&self) -> bool {
+        self.rounded.get()
+    }
+
+    /// Notes that one was met.
+    pub fn note(&self) {
+        self.met.set(true);
+    }
+
+    /// Closes them with a round from here on, or not. Whether one was met since this was last
+    /// called.
+    pub fn set_rounded(&self, rounded: bool) -> bool {
+        self.rounded.set(rounded);
+        self.met.replace(false)
+    }
+}
+
 /// Not upstream (tangency-labs/solidcraft#35983): whether an inset cuts a ball's zone, at a dip in
 /// a round's radius, with every face through the zone's end that is not tangent to the ball, and
 /// whether it met any that it took for one that only touches. Only a shell asks for it: one that
@@ -3400,6 +3430,8 @@ pub struct Kernel {
     /// Not upstream (tangency-labs/solidcraft#37233): how a shell takes a short wall that closes
     /// up beside a corner of the void.
     pub short_walls: ShortWalls,
+    /// Whether an inset closes the inside edges its faces' insets part along with a round.
+    pub parted_edges: PartedEdges,
     /// Not upstream (tangency-labs/solidcraft#35983): how a shell's inset takes the faces through
     /// the end of a ball's zone that are not tangent to the ball.
     pub zone_crossings: ZoneCrossings,
@@ -3625,6 +3657,7 @@ impl Kernel {
             // (building cache trees insets no face)
             inset_crossings: InsetCrossings::default(),
             short_walls: ShortWalls::default(),
+            parted_edges: PartedEdges::default(),
             zone_crossings: ZoneCrossings::default(),
             // (building cache trees makes no blend faces)
             blend_face_log: None,
@@ -3773,6 +3806,7 @@ impl Kernel {
             work_counters: WorkCounters::default(),
             inset_crossings: InsetCrossings::default(),
             short_walls: ShortWalls::default(),
+            parted_edges: PartedEdges::default(),
             zone_crossings: ZoneCrossings::default(),
             blend_face_log: None,
             rolled_creases: Vec::new(),
