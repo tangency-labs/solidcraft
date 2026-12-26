@@ -488,6 +488,54 @@ pub fn curve_between(
     Ok(Some(copy))
 }
 
+// solidcore keeps its state in the `Kernel` (solidcore/AGENTS.md). These two cross a retry that
+// solidcore-ops makes as a second call, which may run on another kernel, so they are kept per
+// thread, as `fillet_standard_solver::touch_circle` keeps its own for the same kind of retry. Only
+// `with_corners_after_the_trim` sets the switch, and it puts it back on return and on a panic; the
+// count only grows and is read as a difference.
+std::thread_local! {
+    /// [`with_corners_after_the_trim`] is running on this thread.
+    static AFTER_THE_TRIM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How many times this thread built rounds at their corners before a trim
+    /// ([`rounds_built_before_the_trim`]).
+    static BEFORE_THE_TRIM: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread has built rounds past their faces exactly at their law's corners
+/// before the trim at the creases: a count that only grows. A caller whose blend failed with the
+/// count moved may try it again with the corners built after the trim
+/// ([`with_corners_after_the_trim`]).
+#[must_use]
+pub fn rounds_built_before_the_trim() -> u64 {
+    BEFORE_THE_TRIM.with(std::cell::Cell::get)
+}
+
+/// Count one such build ([`rounds_built_before_the_trim`]).
+pub(crate) fn note_built_before_the_trim() {
+    BEFORE_THE_TRIM.with(|c| c.set(c.get().wrapping_add(1)));
+}
+
+/// `f`, with the rounds past their faces it makes on this thread trimmed at their creases first
+/// and built at their law's corners after, as the rounds on their faces are, and as all were
+/// before tangency-labs/solidcraft#38014.
+pub fn with_corners_after_the_trim<T>(f: impl FnOnce() -> T) -> T {
+    /// Puts the setting before back when dropped: on return and on a panic out of `f` alike.
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            AFTER_THE_TRIM.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(AFTER_THE_TRIM.with(|c| c.replace(true)));
+    f()
+}
+
+/// Whether [`with_corners_after_the_trim`] is running on this thread.
+pub(crate) fn corners_after_the_trim() -> bool {
+    AFTER_THE_TRIM.with(std::cell::Cell::get)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
