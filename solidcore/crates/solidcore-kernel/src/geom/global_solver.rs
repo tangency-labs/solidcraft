@@ -773,8 +773,9 @@ impl<'t, O: SolutionObject> GlobalSolver<'t, O> {
             work.disable();
             return Err(work.stopped(OP));
         }
-        // S=512 canonical cells: primary capacity <=4S, split_off's separate
-        // tail <=S+24, <=8S initialized/copied solution records, headers/scalars.
+        // S=512 canonical cells: primary capacity <=4S, room for a separate
+        // tail <=S+24 (insertion moves the tail in place now; the charge stays),
+        // <=8S initialized/copied solution records, headers/scalars.
         // Reserve the WHOLE add before any best-value/sort mutation. The primary
         // length stays <=1, temporarily <=2, so combining has at most two passes.
         self.charge_proof(Some(13 * 512 + 256), OP)
@@ -2050,6 +2051,32 @@ where
     result
 }
 
+/// [`solve_branch`] for a solver with a [`GlobalSolve::sorted_run`]: the
+/// outermost call opens the run when all solutions are asked for and, however the
+/// solve ends, puts the list back into [`GlobalSolver::solutions`].
+pub(crate) fn solve_branch_in_run<'t, O, S>(solver: &mut S, branch: &Branch) -> Result<()>
+where
+    O: SolutionObject + 't,
+    S: GlobalSolve<'t, O> + ?Sized,
+{
+    let s = solver.solver();
+    let outermost = s.solve_depth == 0
+        && s.solution_requested == SolutionRequested::All
+        && s.operation != SolverOperation::Rayfire;
+    if outermost {
+        if let Some(slot) = solver.sorted_run() {
+            *slot = Some(SortedRun::new());
+        }
+    }
+    let result = solve_branch(solver, branch);
+    if outermost {
+        if let Some(mut run) = solver.sorted_run().and_then(Option::take) {
+            run.drain_into(&mut solver.solver_mut().solutions);
+        }
+    }
+    result
+}
+
 /// The body of [`solve_branch`] at one nesting level.
 fn solve_branch_body<'t, O, S>(solver: &mut S, branch: &Branch) -> Result<()>
 where
@@ -2093,6 +2120,395 @@ where
     // recurse for each childNode
     solver.solve_branch(&child1)?;
     solver.solve_branch(&child2)
+}
+
+/// Below this many solutions [`GlobalSolve::add_sorted_solution`] combines ranges
+/// and points over the whole list.
+const COMBINE_BELOW: usize = 100;
+
+/// The list length at which a [`SortedRun`] takes over.
+const RUN_FROM: usize = 128;
+
+/// The most solutions in one chunk of a [`SortedRun`].
+const RUN_CHUNK: usize = 128;
+
+/// Whether `op` drops the solutions not within tolerance of the first one.
+const fn keeps_only_best(op: SolverOperation) -> bool {
+    matches!(
+        op,
+        SolverOperation::Minimize
+            | SolverOperation::Maximize
+            | SolverOperation::Rayfire
+            | SolverOperation::Signed3dDirectedMinimize
+            | SolverOperation::DirectedMinimize
+            | SolverOperation::DirectedMaximize
+            | SolverOperation::ProjectedMinimize
+            | SolverOperation::ProjectedMaximize
+            | SolverOperation::SignedDirectedMinimize
+            | SolverOperation::SignedPivotMinimize
+    )
+}
+
+/// What one held solution says about a new one.
+struct Compared<O> {
+    /// The two are identical: what the held one becomes.
+    merged: Option<Solution<O>>,
+    /// The new one is inserted before the held one.
+    before: bool,
+}
+
+/// The duplicate and order rules of `AddSortedSolution` between the new
+/// `solution` and the held `test`.
+fn compare_sorted<'t, O, S>(
+    solver: &S,
+    solution: &Solution<O>,
+    test: &Solution<O>,
+    sort_key: SortKey,
+) -> Result<Compared<O>>
+where
+    O: SolutionObject + 't,
+    S: GlobalSolve<'t, O> + ?Sized,
+{
+    let op = solver.solver().operation;
+    let mut found_place = false;
+
+    // don't add duplicate solutions (SolValues within ZeroSqrt and ParamValues within ScaledZero)
+    let (pair, preferred) = solver.identical_solutions(solution, test)?;
+    if pair == SolutionPairType::Identical {
+        // save the preferred solution if possible, else better solution - improve tolerances
+        let keep = match preferred {
+            Some(PreferredSolution::First) => true,
+            Some(PreferredSolution::Second) => false,
+            None => solution.start.solution_value.abs() < test.start.solution_value.abs(),
+        };
+        // (not upstream) the solution kept carries both contacts
+        let mut kept = if keep { *solution } else { *test };
+        kept.contact = test.contact.merged(solution.contact);
+        kept.limit_root = test.limit_root || solution.limit_root;
+        kept.shared_contact = None;
+        // (a unique box is a crossing's, by the root it carries: a merged solution
+        // that is not a crossing carries none, whichever of the two was kept)
+        if kept.contact != Contact::Crossing {
+            kept.unique = None;
+        }
+        return Ok(Compared {
+            merged: Some(kept),
+            before: false,
+        });
+    }
+
+    let mut by_parameters = false;
+    match sort_key {
+        SortKey::BySolutionValue => {
+            if op.is_plain_maximize() {
+                // Best answer is biggest
+                if test.start.solution_value < solution.start.solution_value {
+                    found_place = true;
+                }
+            } else if test.start.solution_value > solution.start.solution_value {
+                // Best answer is the smallest
+                found_place = true;
+            }
+        }
+
+        SortKey::ByFirstTwoParameters => {
+            if test.start.param(0)? > solution.start.param(0)?
+                && test.start.param(1)? > solution.start.param(1)?
+            {
+                found_place = true;
+            }
+        }
+
+        SortKey::ByFirstParameter => {
+            let t0 = test.start.param(0)?;
+            let s0 = solution.start.param(0)?;
+            if t0 > s0 {
+                found_place = true;
+            }
+
+            // Do additional sorting based on intervals not just start and end values
+            // This should put single values in front of intervals with same start
+            // This will help us to process closed curves better
+            let scale = (1.0 + t0) * EFF_ZERO;
+            if (t0 - s0).abs() < scale && test.solution_type == SolutionType::RangeOfValues {
+                found_place = true;
+            }
+        }
+
+        SortKey::ByValueWithParameter => {
+            // when values are different - sort by value else sort by parameter
+            if is_zero(test.start.solution_value - solution.start.solution_value) {
+                // else fall through to next case and sort by parameters
+                by_parameters = true;
+            } else if op.is_plain_maximize() {
+                // Best answer is biggest
+                if test.start.solution_value < solution.start.solution_value {
+                    found_place = true;
+                }
+            } else if test.start.solution_value > solution.start.solution_value {
+                // best answer is smallest
+                found_place = true;
+            }
+        }
+
+        SortKey::ByAllParameters => by_parameters = true,
+    }
+
+    if by_parameters {
+        // The following should sort consecutive things together even if there
+        // is tangency and periodic cases.  Basically it says that if a tie
+        // exists then look at the next parameter to settle the deal.
+        let mut found_one = false;
+        for j in 0..test.num_variables {
+            let tj = test.start.param(j)?;
+            let sj = solution.start.param(j)?;
+            // Take default answer for this parameter
+            if !found_one {
+                // keep first answer
+                if tj > sj {
+                    found_one = true;
+                    found_place = true;
+                } else if tj < sj {
+                    found_one = true;
+                    found_place = false;
+                }
+            }
+
+            // This tol is bigger than the IdenticalSolutions() tolerance.
+            let scale = (1.0 + tj) * EFF_ZERO_SQRT;
+            if (tj - sj).abs() > scale {
+                // If answers are close to being same continue looking until you find
+                // an answer with acceptable deviation or until we have compared all of them
+                break;
+            }
+
+            // If we make it here then we have a tie so far.
+            // Look to see if the next one exists differentiates the answers
+            if j + 1 < test.num_variables {
+                let tn = test.start.param(j + 1)?;
+                let sn = solution.start.param(j + 1)?;
+                let scale = (1.0 + tn) * EFF_ZERO_SQRT;
+                if (tn - sn).abs() > scale {
+                    if tn > sn {
+                        // answer differentiates and should be inserted
+                        found_place = true;
+                    } else {
+                        // answer differentiates and should not be inserted
+                        found_place = false;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(Compared {
+        merged: None,
+        before: found_place,
+    })
+}
+
+/// Not upstream: a long sorted solution list in chunks, so that an insertion
+/// moves at most one chunk and a search passes over whole chunks. It holds the
+/// same solutions in the same order as the flat [`SolutionArray`], under the
+/// same rules.
+#[derive(Debug, Clone)]
+pub struct SortedRun<O> {
+    chunks: Vec<RunChunk<O>>,
+    len: usize,
+    /// `1`, or `-1` where the largest value is the best.
+    sign: f64,
+    /// Held solutions compared with a new one.
+    #[cfg(test)]
+    compared: usize,
+    /// Held solutions moved up by an insertion.
+    #[cfg(test)]
+    moved: usize,
+}
+
+#[derive(Debug, Clone)]
+struct RunChunk<O> {
+    /// No solution here has a larger key ([`SortedRun::key`]).
+    max_key: f64,
+    items: Vec<Solution<O>>,
+}
+
+impl<O: SolutionObject> SortedRun<O> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            chunks: Vec::new(),
+            len: 0,
+            sign: 1.0,
+            #[cfg(test)]
+            compared: 0,
+            #[cfg(test)]
+            moved: 0,
+        }
+    }
+
+    /// The signed solution value; one that is not a number is never passed over.
+    fn key(&self, solution: &Solution<O>) -> f64 {
+        let key = self.sign * solution.start.solution_value;
+        if key.is_nan() {
+            f64::INFINITY
+        } else {
+            key
+        }
+    }
+
+    fn chunk_of(&self, items: Vec<Solution<O>>) -> RunChunk<O> {
+        let max_key = items
+            .iter()
+            .fold(f64::NEG_INFINITY, |m, s| m.max(self.key(s)));
+        RunChunk { max_key, items }
+    }
+
+    fn fill(&mut self, solutions: &[Solution<O>], sign: f64) {
+        self.sign = sign;
+        for part in solutions.chunks(RUN_CHUNK / 2) {
+            let chunk = self.chunk_of(part.to_vec());
+            self.chunks.push(chunk);
+        }
+        self.len = solutions.len();
+    }
+
+    fn drain_into(&mut self, solutions: &mut SolutionArray<O>) {
+        for chunk in self.chunks.drain(..) {
+            for s in &chunk.items {
+                solutions.add(s);
+            }
+        }
+        self.len = 0;
+    }
+
+    /// Inserts `solution` before item `at` of chunk `index`.
+    fn insert(&mut self, index: usize, at: usize, solution: &Solution<O>) {
+        let key = self.key(solution);
+        let Some(chunk) = self.chunks.get_mut(index) else {
+            return;
+        };
+        let at = at.min(chunk.items.len());
+        #[cfg(test)]
+        {
+            self.moved += chunk.items.len() - at;
+        }
+        chunk.items.insert(at, *solution);
+        chunk.max_key = chunk.max_key.max(key);
+        self.len += 1;
+        if chunk.items.len() > RUN_CHUNK {
+            let mut low = std::mem::take(&mut chunk.items);
+            let high = low.split_off(low.len() / 2);
+            let low = self.chunk_of(low);
+            let high = self.chunk_of(high);
+            if let Some(slot) = self.chunks.get_mut(index) {
+                *slot = low;
+                self.chunks.insert(index + 1, high);
+            }
+        }
+    }
+
+    fn last_value(&self) -> Option<f64> {
+        let last = self.chunks.last()?.items.last()?;
+        Some(last.start.solution_value)
+    }
+
+    fn pop(&mut self) {
+        if let Some(chunk) = self.chunks.last_mut() {
+            if chunk.items.pop().is_some() {
+                self.len -= 1;
+            }
+            if chunk.items.is_empty() {
+                self.chunks.pop();
+            }
+        }
+    }
+}
+
+/// [`GlobalSolve::add_sorted_solution`] on a [`SortedRun`], past its cull.
+///
+/// **What may be passed over.** Under [`SortKey::BySolutionValue`] and
+/// [`SortKey::ByValueWithParameter`] a held solution whose key is more than
+/// [`EFF_ZERO_SQRT`] below the new one's is neither: it is no duplicate
+/// ([`GlobalSolver::identical_solutions_in`] needs values within that, and a
+/// solver's own rule only tells more apart), and the new one does not go before
+/// it (that needs a larger key, or values within [`EFF_ZERO`]). So a chunk whose
+/// largest key is that low is skipped, with twice the width for the rounding of
+/// the subtraction. This reads nothing from the list's order. The other keys
+/// compare every solution.
+fn add_to_run<'t, O, S>(
+    solver: &S,
+    run: &mut SortedRun<O>,
+    solution: &Solution<O>,
+    sort_key: SortKey,
+) -> Result<()>
+where
+    O: SolutionObject + 't,
+    S: GlobalSolve<'t, O> + ?Sized,
+{
+    let floor = match sort_key {
+        SortKey::BySolutionValue | SortKey::ByValueWithParameter => {
+            run.key(solution) - 2.0 * EFF_ZERO_SQRT
+        }
+        SortKey::ByFirstTwoParameters | SortKey::ByFirstParameter | SortKey::ByAllParameters => {
+            f64::NEG_INFINITY
+        }
+    };
+    // the chunk and item the new solution goes before, or whose place it takes
+    let mut found = None;
+    #[cfg(test)]
+    let mut compared_now = 0;
+    'chunks: for (c, chunk) in run.chunks.iter().enumerate() {
+        if chunk.max_key < floor {
+            continue;
+        }
+        for (i, test) in chunk.items.iter().enumerate() {
+            #[cfg(test)]
+            {
+                compared_now += 1;
+            }
+            let compared = compare_sorted(solver, solution, test, sort_key)?;
+            if compared.merged.is_some() || compared.before {
+                found = Some((c, i, compared.merged));
+                break 'chunks;
+            }
+        }
+    }
+    #[cfg(test)]
+    {
+        run.compared += compared_now;
+    }
+    match found {
+        Some((c, i, Some(kept))) => {
+            let key = run.key(&kept);
+            if let Some(chunk) = run.chunks.get_mut(c) {
+                chunk.max_key = chunk.max_key.max(key);
+                if let Some(slot) = chunk.items.get_mut(i) {
+                    *slot = kept;
+                }
+            }
+            // (as the flat list: a duplicate ends the add)
+            return Ok(());
+        }
+        Some((c, i, None)) => run.insert(c, i, solution),
+        None => {
+            if let Some(c) = run.chunks.len().checked_sub(1) {
+                let at = run.chunks.get(c).map_or(0, |chunk| chunk.items.len());
+                run.insert(c, at, solution);
+            }
+        }
+    }
+
+    let op = solver.solver().operation;
+    if keeps_only_best(op) {
+        let tol = solver.solver().tolerance_3d;
+        if let Some(first) = run.chunks.first().and_then(|c| c.items.first()) {
+            let best = first.start.solution_value;
+            while run.len > 1 && run.last_value().is_some_and(|v| (best - v).abs() > tol) {
+                run.pop();
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The overridable interface of a global solver (the virtual methods of
@@ -2260,6 +2676,14 @@ pub trait GlobalSolve<'t, O: SolutionObject + 't> {
         result
     }
 
+    /// Not upstream: the slot of a solver whose long solution list is held as a
+    /// [`SortedRun`] while it solves. Only a solver that reads none of
+    /// [`GlobalSolver::solutions`] during its solve may have one; `None` (the
+    /// default) keeps the flat list.
+    fn sorted_run(&mut self) -> Option<&mut Option<SortedRun<O>>> {
+        None
+    }
+
     /// `AddSortedSolution`: inserts `solution` into the solutions in
     /// `sort_key` order unless it is a `SM_BIG_DOUBLE` solution, a duplicate
     /// (which may replace the stored one) or farther than the tolerance from
@@ -2347,6 +2771,32 @@ pub trait GlobalSolve<'t, O: SolutionObject + 't> {
             return Ok(());
         }
 
+        // a long list is held in chunks while its solve runs ([`SortedRun`])
+        if let Some(mut run) = self.sorted_run().and_then(Option::take) {
+            if run.len == 0 && self.solver().solutions.len() >= RUN_FROM {
+                let s = self.solver_mut();
+                let sign = if op.is_plain_maximize() { -1.0 } else { 1.0 };
+                run.fill(s.solutions.as_slice(), sign);
+                s.solutions.set_size(0);
+            }
+            let chunked = run.len > 0;
+            let result = if chunked {
+                add_to_run(self, &mut run, solution, sort_key)
+            } else {
+                Ok(())
+            };
+            // below this the ranges are combined again, on the flat list
+            if run.len < COMBINE_BELOW {
+                run.drain_into(&mut self.solver_mut().solutions);
+            }
+            if let Some(slot) = self.sorted_run() {
+                *slot = Some(run);
+            }
+            if chunked {
+                return result;
+            }
+        }
+
         // Now do insertion sort
         let mut found_place = false;
         let mut insertion_index = self.solver().solutions.len();
@@ -2356,147 +2806,16 @@ pub trait GlobalSolve<'t, O: SolutionObject + 't> {
         for ii in 0..num_sols {
             // read in place: a copy per stored solution per insertion cost a memcpy each
             let test = self.solver().solutions.at(ii)?;
-
-            // don't add duplicate solutions (SolValues within ZeroSqrt and ParamValues within ScaledZero)
-            let (pair, preferred) = self.identical_solutions(solution, test)?;
-            if pair == SolutionPairType::Identical {
-                // save the preferred solution if possible, else better solution - improve tolerances
-                let keep = match preferred {
-                    Some(PreferredSolution::First) => true,
-                    Some(PreferredSolution::Second) => false,
-                    None => solution.start.solution_value.abs() < test.start.solution_value.abs(),
-                };
-                // (not upstream) the solution kept carries both contacts
-                let mut kept = if keep { *solution } else { *test };
-                kept.contact = test.contact.merged(solution.contact);
-                kept.limit_root = test.limit_root || solution.limit_root;
-                kept.shared_contact = None;
-                // (a unique box is a crossing's, by the root it carries: a merged solution
-                // that is not a crossing carries none, whichever of the two was kept)
-                if kept.contact != Contact::Crossing {
-                    kept.unique = None;
-                }
+            let compared = compare_sorted(self, solution, test, sort_key)?;
+            if let Some(kept) = compared.merged {
                 self.solver_mut().solutions.set_at(ii, &kept)?;
                 return Ok(());
             }
 
-            let mut by_parameters = false;
-            match sort_key {
-                SortKey::BySolutionValue => {
-                    if op.is_plain_maximize() {
-                        // Best answer is biggest
-                        if test.start.solution_value < solution.start.solution_value {
-                            insertion_index = ii;
-                            found_place = true;
-                        }
-                    } else if test.start.solution_value > solution.start.solution_value {
-                        // Best answer is the smallest
-                        insertion_index = ii;
-                        found_place = true;
-                    }
-                }
-
-                SortKey::ByFirstTwoParameters => {
-                    if test.start.param(0)? > solution.start.param(0)?
-                        && test.start.param(1)? > solution.start.param(1)?
-                    {
-                        insertion_index = ii;
-                        found_place = true;
-                    }
-                }
-
-                SortKey::ByFirstParameter => {
-                    let t0 = test.start.param(0)?;
-                    let s0 = solution.start.param(0)?;
-                    if t0 > s0 {
-                        insertion_index = ii;
-                        found_place = true;
-                    }
-
-                    // Do additional sorting based on intervals not just start and end values
-                    // This should put single values in front of intervals with same start
-                    // This will help us to process closed curves better
-                    let scale = (1.0 + t0) * EFF_ZERO;
-                    if (t0 - s0).abs() < scale && test.solution_type == SolutionType::RangeOfValues
-                    {
-                        insertion_index = ii;
-                        found_place = true;
-                    }
-                }
-
-                SortKey::ByValueWithParameter => {
-                    // when values are different - sort by value else sort by parameter
-                    if is_zero(test.start.solution_value - solution.start.solution_value) {
-                        // else fall through to next case and sort by parameters
-                        by_parameters = true;
-                    } else if op.is_plain_maximize() {
-                        // Best answer is biggest
-                        if test.start.solution_value < solution.start.solution_value {
-                            insertion_index = ii;
-                            found_place = true;
-                        }
-                    } else if test.start.solution_value > solution.start.solution_value {
-                        // best answer is smallest
-                        insertion_index = ii;
-                        found_place = true;
-                    }
-                }
-
-                SortKey::ByAllParameters => by_parameters = true,
-            }
-
-            if by_parameters {
-                // The following should sort consecutive things together even if there
-                // is tangency and periodic cases.  Basically it says that if a tie
-                // exists then look at the next parameter to settle the deal.
-                let mut found_one = false;
-                for j in 0..test.num_variables {
-                    let tj = test.start.param(j)?;
-                    let sj = solution.start.param(j)?;
-                    // Take default answer for this parameter
-                    if !found_one {
-                        // keep first answer
-                        if tj > sj {
-                            found_one = true;
-                            insertion_index = ii;
-                            found_place = true;
-                        } else if tj < sj {
-                            found_one = true;
-                            found_place = false;
-                        }
-                    }
-
-                    // This tol is bigger than the IdenticalSolutions() tolerance.
-                    let scale = (1.0 + tj) * EFF_ZERO_SQRT;
-                    if (tj - sj).abs() > scale {
-                        // If answers are close to being same continue looking until you find
-                        // an answer with acceptable deviation or until we have compared all of them
-                        break;
-                    }
-
-                    // If we make it here then we have a tie so far.
-                    // Look to see if the next one exists differentiates the answers
-                    if j + 1 < test.num_variables {
-                        let tn = test.start.param(j + 1)?;
-                        let sn = solution.start.param(j + 1)?;
-                        let scale = (1.0 + tn) * EFF_ZERO_SQRT;
-                        if (tn - sn).abs() > scale {
-                            if tn > sn {
-                                // answer differentiates and should be inserted
-                                insertion_index = ii;
-                                found_place = true;
-                            } else {
-                                // answer differentiates and should not be inserted
-                                found_place = false;
-                            }
-                            break;
-                        }
-                    }
-                }
-            }
-
             // If found an answer get out of loop
-            if found_place {
+            if compared.before {
+                insertion_index = ii;
+                found_place = true;
                 break;
             }
         }
@@ -2515,7 +2834,7 @@ pub trait GlobalSolve<'t, O: SolutionObject + 't> {
         // we have to compare every thing in the list to every other
         // thing in the list.
         let mut done = false;
-        while !done && s.solutions.len() < 100 && !s.solutions.is_empty() {
+        while !done && s.solutions.len() < COMBINE_BELOW && !s.solutions.is_empty() {
             done = true;
 
             // For every solution
@@ -2561,19 +2880,7 @@ pub trait GlobalSolve<'t, O: SolutionObject + 't> {
 
         // If we are minimizing or maximizing only keep those
         // solutions which are within tolerance of the best.
-        if matches!(
-            op,
-            SolverOperation::Minimize
-                | SolverOperation::Maximize
-                | SolverOperation::Rayfire
-                | SolverOperation::Signed3dDirectedMinimize
-                | SolverOperation::DirectedMinimize
-                | SolverOperation::DirectedMaximize
-                | SolverOperation::ProjectedMinimize
-                | SolverOperation::ProjectedMaximize
-                | SolverOperation::SignedDirectedMinimize
-                | SolverOperation::SignedPivotMinimize
-        ) {
+        if keeps_only_best(op) {
             let first = s.solutions.get_at(0)?;
             let mut last_index = s.solutions.len().saturating_sub(1);
             let mut this_tol = tol;
@@ -3578,6 +3885,101 @@ mod tests {
         solver
     }
 
+    struct Chunked {
+        base: GlobalSolver<'static, Obj>,
+        run: Option<SortedRun<Obj>>,
+    }
+
+    impl GlobalSolve<'static, Obj> for Chunked {
+        fn solver(&self) -> &GlobalSolver<'static, Obj> {
+            &self.base
+        }
+
+        fn solver_mut(&mut self) -> &mut GlobalSolver<'static, Obj> {
+            &mut self.base
+        }
+
+        fn sorted_run(&mut self) -> Option<&mut Option<SortedRun<Obj>>> {
+            Some(&mut self.run)
+        }
+    }
+
+    fn minimizer(tolerance: f64) -> GlobalSolver<'static, Obj> {
+        let mut solver = proof_single_solver();
+        solver.solution_requested = SolutionRequested::All;
+        solver.tolerance_3d = tolerance;
+        solver
+    }
+
+    /// Adds `(value, parameter)` pairs through a run and returns what it holds.
+    fn in_chunks(tolerance: f64, adds: &[(u32, u32)]) -> (Vec<(f64, f64)>, usize, usize) {
+        let mut solver = Chunked {
+            base: minimizer(tolerance),
+            run: Some(SortedRun::new()),
+        };
+        for &(v, p) in adds {
+            let s = single(f64::from(v), f64::from(p));
+            solver
+                .add_sorted_solution(&s, SortKey::ByValueWithParameter, true)
+                .unwrap();
+        }
+        let mut run = solver.run.take().unwrap();
+        run.drain_into(&mut solver.base.solutions);
+        let held = solver
+            .base
+            .solutions
+            .as_slice()
+            .iter()
+            .map(|s| (s.start.solution_value, s.start.parameters[0]))
+            .collect();
+        (held, run.compared, run.moved)
+    }
+
+    /// A plain list's answer: sorted by value then parameter, repeats dropped, and
+    /// only what lies within `tolerance` of the smallest value.
+    fn plain(tolerance: f64, adds: &[(u32, u32)]) -> Vec<(f64, f64)> {
+        let mut all = adds.to_vec();
+        all.sort_unstable();
+        all.dedup();
+        let best = all.first().map_or(0, |a| a.0);
+        all.into_iter()
+            .filter(|a| f64::from(a.0 - best) <= tolerance)
+            .map(|(v, p)| (f64::from(v), f64::from(p)))
+            .collect()
+    }
+
+    #[test]
+    fn a_chunked_list_keeps_the_order_and_duplicates_of_a_plain_one() {
+        // 7 and 600 share no factor: every value once, hitting front, back and middle
+        let mixed: Vec<(u32, u32)> = (0..600).map(|i| (i * 7 % 600, 0)).collect();
+        let rising: Vec<(u32, u32)> = (0..600).map(|i| (i, 0)).collect();
+        let falling: Vec<(u32, u32)> = (0..600).rev().map(|i| (i, 0)).collect();
+        // three parameters for each of 100 values, then all of them again
+        let equal: Vec<(u32, u32)> = (0..600).map(|i| (i % 100, i % 300 / 100)).collect();
+        for adds in [mixed, rising, falling.clone(), equal] {
+            assert_eq!(in_chunks(1.0e9, &adds).0, plain(1.0e9, &adds));
+        }
+        assert_eq!(in_chunks(200.5, &falling).0, plain(200.5, &falling));
+        // a value far below a long list leaves it alone, and the run goes flat again
+        let mut dropped: Vec<(u32, u32)> = falling.iter().map(|&(v, p)| (v + 1000, p)).collect();
+        dropped.extend([(0, 0), (0, 1)]);
+        assert_eq!(in_chunks(200.5, &dropped).0, [(0.0, 0.0), (0.0, 1.0)]);
+    }
+
+    #[test]
+    fn a_chunked_list_compares_and_moves_in_line_with_its_length() {
+        for n in [1000, 2000] {
+            // 7 shares no factor with either: every value once
+            let adds: Vec<(u32, u32)> = (0..n).map(|i| (i * 7 % n, 0)).collect();
+            let (held, compared, moved) = in_chunks(1.0e9, &adds);
+            assert_eq!(held.len(), n as usize);
+            // one chunk at most for each add
+            let bound = n as usize * RUN_CHUNK;
+            assert!(compared <= bound, "{compared} compared for {n}");
+            assert!(moved <= bound, "{moved} moved for {n}");
+        }
+    }
+
     #[test]
     fn optional_proof_single_insertion_retains_exact_sort_and_opaque_debug() {
         let mut ordinary = proof_single_solver();
@@ -3586,7 +3988,7 @@ mod tests {
         observed.set_proof_work(Some(&work)).unwrap();
         for value in [single(2.0, 0.2), single(1.0, 0.1)] {
             // The second insertion is before the existing item, exercising
-            // insert_at's hidden split_off tail despite spare primary capacity.
+            // insert_at's tail move.
             ordinary
                 .add_sorted_solution(&value, SortKey::BySolutionValue, true)
                 .unwrap();

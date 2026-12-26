@@ -3347,6 +3347,25 @@ mod tests {
         assert!(app.session.log.iter().any(|l| l.contains("Problem report: opened in the browser")), "each step is in the log");
     }
 
+    /// With every box unticked, the request that opens the draft holds what the person typed, the
+    /// consent record and the app's id, and nothing about the computer: its name went along on
+    /// Windows and Linux (#39368).
+    #[test]
+    fn a_report_with_every_box_unticked_sends_nothing_about_the_computer() {
+        let (mut app, _, requests, _) = ticket_app(true, None);
+        let ctx = crate::fonts::test_context();
+        let none = payload::Ticks { system: false, repro: false, log: false, screenshot: false, design: false, crash: false, kernel_case: false };
+        tickets::send(&mut app, payload::build(&form(), none, &evidence_with_design(), "t"));
+        frames_until(&mut app, &ctx, |a| a.tickets.sending.is_none());
+        let requests = requests.lock().unwrap();
+        let draft = requests.iter().find(|r| r.url.ends_with("/api/drafts")).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(draft.body.as_deref().unwrap()).unwrap();
+        let mut fields: Vec<&str> = body.as_object().unwrap().keys().map(String::as_str).collect();
+        fields.sort_unstable();
+        assert_eq!(fields, ["app", "body", "client_id", "consent", "title", "type"]);
+        assert!(!requests.iter().any(|r| r.url.contains("/api/uploads")), "no attachment");
+    }
+
     /// The same report sent again within half an hour makes no second draft: the first one's page
     /// is offered instead (#21201). Another title, or the same report after the half hour, is sent.
     #[test]

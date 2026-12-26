@@ -323,7 +323,7 @@ fn a_circle_and_an_arc_read_their_radius_and_diameter() {
     let fillet = f.add(front, radial(&arc, false), None);
     let r = f.resolve(across);
     assert_reads(&r, 12.0, false);
-    assert_eq!(r.text.as_deref(), Some("Ø12.00"));
+    assert_eq!(r.text.as_deref(), Some("⌀12.00"));
     assert!(r.exact, "{r:?}");
     let centre = Vec3::new(40.0, 0.0, 15.0);
     assert!(r.points[0].dist(centre) < EPS, "the centre: {r:?}");

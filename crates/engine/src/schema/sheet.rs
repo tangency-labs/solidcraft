@@ -1571,11 +1571,12 @@ pub struct ExportDxfParams {
     /// is always on ETCH. Default: cut.
     #[serde(default)]
     pub text: Option<DxfTextParam>,
-    /// A note beside each bend line on layer BEND_NOTES, `B1 UP 90° R1`. Default: false.
+    /// A note beside each bend line, `B1 UP 90° R1`, and each formed bead, `BEAD UP D2 W10`, on
+    /// layer BEND_NOTES. Default: false.
     #[serde(default)]
     pub bend_notes: Option<bool>,
-    /// How high those notes' letters are, in mm. Default: 3; only a call with `bend_notes` uses
-    /// it, but a value out of range is refused either way.
+    /// How high the letters of `bend_notes` and `hardware_notes` are, in mm. Default: 3; a call
+    /// with neither doesn't use it, but a value out of range is refused either way.
     #[serde(default)]
     pub note_height: Option<DxfNoteHeight>,
     /// A note beside each press-in hardware hole on layer HARDWARE, `M3 nut`, as high as
@@ -1587,8 +1588,9 @@ pub struct ExportDxfParams {
     /// a cutter that would cut them.
     #[serde(default)]
     pub bend_lines: Option<bool>,
-    /// The markings: the letters' contours on TEXT/ETCH and the bend notes. Default: true; false
-    /// leaves them out, for a cutter that would etch them.
+    /// The markings: the letters' contours on TEXT/ETCH and the notes of bends and formed beads.
+    /// Default: true; false leaves them out, for a cutter that would etch them. The notes beside
+    /// hardware holes are asked for on their own (`hardware_notes`).
     #[serde(default)]
     pub markings: Option<bool>,
     /// roles: the layer for each role (and, with `hardware_notes`, layer HARDWARE).
@@ -1874,9 +1876,8 @@ pub struct FlatPocket {
     /// Its outer contour, as points within 0.001 mm (omitted in a summary).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outline: Option<Vec<FlatPoint>>,
-    /// Its compact outer contour, in a summary.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub outline_shape: Option<FlatShape>,
+    /// The same contour exactly; in a summary, compactly.
+    pub outline_shape: FlatShape,
     /// Islands inside it that keep their material, as points within 0.001 mm (omitted in a summary).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cutouts: Option<Vec<Vec<FlatPoint>>>,

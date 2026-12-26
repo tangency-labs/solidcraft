@@ -725,6 +725,72 @@ fn a_cylinders_top_circle_is_as_long_as_its_circumference() {
     assert!(close(&r["items"][0]["length_mm"], TAU * 5.0, 1e-9), "{r}");
 }
 
+/// A datum axis has no ends (#37731): the part measures the same beside it wherever it stands
+/// along it, and its farthest point is the one farthest out from the axis.
+#[test]
+fn an_axis_measures_the_same_all_along_it() {
+    let axis = || json!({"type": "axis", "name": "Z"});
+    for z in [0.0, 1e6, -5e6] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [3, 4, z], "length": 3, "width": 4, "height": 5}));
+        let name = body(&s);
+        // The far corner of the box, 6 and 8 across, and the near one, 3 and 4.
+        let corner = |p: [f64; 3]| json!({"type": "vertex", "body": name, "point": p});
+        for (at, d) in [([6.0, 8.0, z + 5.0], 10.0), ([3.0, 4.0, z], 5.0)] {
+            let r = measure(&mut s, vec![axis(), corner(at)]);
+            assert!(close(&r["distance_mm"], d, 1e-6) && close(&r["max"], d, 1e-6), "{r}");
+            assert!(close(&r["from"][0], 0.0, 1e-6) && close(&r["from"][2], at[2], 1e-6), "the axis at the corner's height: {r}");
+            let r = measure(&mut s, vec![corner(at), axis()]);
+            assert!(close(&r["distance_mm"], d, 1e-6) && close(&r["to"][2], at[2], 1e-6), "{r}");
+        }
+        // The upright edge nearest the axis and the face it bounds, and the whole box.
+        let upright = edge(&s, |p| (p.x - 3.0).abs() < 1e-6 && (p.y - 4.0).abs() < 1e-6);
+        let side = flat(&s, |p| (p.x - 3.0).abs() < 1e-6);
+        for (item, near, far) in [(upright, 5.0, 5.0), (side, 5.0, 73.0_f64.sqrt()), (json!({"type": "body", "name": name}), 5.0, 10.0)] {
+            let r = measure(&mut s, vec![axis(), item]);
+            assert!(close(&r["distance_mm"], near, 1e-6) && close(&r["max"], far, 1e-6), "{z}: {r}");
+        }
+    }
+    // A cylinder beside the axis: 20 to its own axis, 15 to its wall and 25 to the far side of it.
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [20, 0, 3e6], "radius": 5, "height": 10}));
+    let wall = hole(&s, 5.0);
+    let r = measure(&mut s, vec![axis(), wall]);
+    assert!(close(&r["center_distance"], 20.0, 1e-6) && close(&r["distance_mm"], 15.0, 0.05) && close(&r["max"], 25.0, 0.05), "{r}");
+}
+
+/// An axis measures to an arc's centre, which can lie far along it from the arc itself: an arc of
+/// radius 100 and 10° about the origin has its centre on the X axis, and the same arc about
+/// (5, 7) has it 7 off the axis.
+#[test]
+fn an_axis_reaches_the_centre_of_a_short_arc() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    for (centre, off) in [([0.0, 0.0], 0.0), ([5.0, 7.0], 7.0)] {
+        let made = run(&mut s, "sketch.arc.center_point", json!({"center": centre, "start": [centre[0] + 100.0, centre[1]], "sweep": 10}));
+        let (axis, arc) = (json!({"type": "axis", "name": "X"}), json!({"type": "sketch_curve", "id": made["curves"][0]}));
+        for (items, on_axis, on_arc) in [(vec![axis.clone(), arc.clone()], "center_from", "center_to"), (vec![arc, axis], "center_to", "center_from")]
+        {
+            let r = measure(&mut s, items);
+            assert!(close(&r["center_distance"], off, 1e-6) && r["measure"] == "center", "{r}");
+            let at = |key: &str, p: [f64; 2]| close(&r[key][0], p[0], 1e-6) && close(&r[key][1], p[1], 1e-6);
+            assert!(at(on_axis, [centre[0], 0.0]) && at(on_arc, centre), "{r}");
+        }
+    }
+}
+
+/// Two axes come nearest where the endless lines do, and have no farthest points; nor have an
+/// axis and a datum plane.
+#[test]
+fn two_axes_and_an_axis_and_a_plane_have_no_farthest_points() {
+    let mut s = Session::default();
+    let axis = |name: &str| json!({"type": "axis", "name": name});
+    let r = measure(&mut s, vec![axis("X"), axis("Z")]);
+    assert!(close(&r["distance_mm"], 0.0, 1e-9) && close(&r["angle_deg"], 90.0, 1e-9) && r.get("max").is_none(), "{r}");
+    let r = measure(&mut s, vec![axis("Z"), json!({"type": "plane", "name": "YZ"})]);
+    assert!(close(&r["distance_mm"], 0.0, 1e-9) && r.get("max").is_none(), "{r}");
+}
+
 /// An elliptic edge is as long as its exact curve, as `model.edges` lists it, and so is the
 /// perimeter of the face it bounds: a curve that is neither a line nor a circle was measured
 /// along the polyline drawn for it, which runs inside it. The prism's top is the ellipse with
