@@ -482,6 +482,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "grid": {"type": "boolean", "description": "false: leave the ground grid out of the render. It lies on Z 0 and cuts through a part that straddles it. Model renders only: default true, or as the app shows it when connected; with `grid` or `axes` a connected screenshot is a model render, and source \"window\" is an error"},
                     "axes": {"type": "boolean", "description": "false: leave the origin's three axes out of the render (see `grid`). Axes hidden with browser.visibility stay hidden"},
                     "labels": {"type": "string", "enum": ["bodies"], "description": "Label visible bodies or placed parts. Implies source \"model\"; source \"window\" is an error"},
+                    "transparent": {"type": "boolean", "description": "true: no background, clear pixels around the model (as `solidcraft-cli snapshot --transparent`). Implies source \"model\"; source \"window\" and `labels` are errors"},
                     "isolate": {"type": "array", "description": "This picture only: show just these, as browser.visibility with isolate: true: body names, or occurrence paths ([ids]), not both. Implies source \"model\"", "items": {}},
                     "hide": {"type": "array", "description": "This picture only: leave these out, as browser.visibility with visible: false: body (or other Browser item) names and occurrence paths ([ids]). Applied after `isolate`. Implies source \"model\"", "items": {}},
                     "opacity": {"type": "array", "description": "This picture only: draw these see-through, each entry as browser.opacity's parameters, e.g. [{percent: 25, bodies: [\"Shell\"]}] (paths: [[ids]] for placements; 0 leaves them out). Implies source \"model\"", "items": {"type": "object"}},
@@ -584,8 +585,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             "Export",
             "Export bodies to STEP (.step/.stp), IGES (.iges/.igs), 3MF (.3mf), binary STL (.stl), ASCII STL (format stla), OBJ or GLB (.glb: binary glTF \
              in metres with Y up, with each body's colours, metallic, roughness and opacity, render-setup Glass as glTF transmission, and each \
-             occurrence a named node holding its part's bodies) or OpenUSD (.usda text, .usdc or .usd binary, .usdz package: in metres with Z up, \
-             each body, named, as its exact B-rep and its mesh, with its looks' colour, opacity, metallic and roughness, \
+             occurrence a named node holding its part's bodies) or OpenUSD (.usda text, .usdc or .usd binary, .usdz package: in metres \
+             with Z up, or meshes only with Y up with purpose distribution, as a .usdz for an iPhone needs; each body, named, as its exact B-rep and its mesh, with its looks' colour, opacity, metallic and roughness, \
              and the assembly as prims named after the occurrences, a part placed twice written once) or Rhino (.3dm, Rhino 8: \
              each body where the design shows it, as its exact shape, named and in its colour, when every face is planar and every \
              edge straight, else as its mesh, without its name or colour; warnings say what the file left out; FreeCAD .FCStd cannot be written yet). \
@@ -617,14 +618,16 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "images": {"type": "boolean", "description": "urdf and usd: also write each picture shown on the model as a textured visual; usd writes it only in a .usdz package (default false)"},
                     "physics": {"type": "boolean", "description": "usd: also write the joints, grounded parts and each component's mass as OpenUSD physics, for a simulator (default false)"},
                     "render_setup": string("usd: the saved render setup whose image textures a .usdz package holds (default: none)"),
-                    "purpose": {"type": "string", "enum": ["interchange", "distribution"], "description": "usd: what the file is for: interchange (exact shapes beside meshes, for CAD) or distribution (meshes only with the pictures shown on the model, for viewers and game engines); exact_brep and images override it (default interchange)"},
+                    "purpose": {"type": "string", "enum": ["interchange", "distribution"], "description": "usd: what the file is for: interchange (exact shapes beside meshes, for CAD) or distribution (meshes only with the pictures shown on the model, a grey material on each body with no colour and Y up, for viewers such as AR Quick Look on an iPhone, and game engines; Z up with physics); exact_brep and images override it (default interchange)"},
                     "exact_brep": {"type": "boolean", "description": "usd: write each body's exact shape beside its mesh (default: true for interchange, false for distribution)"},
                     "tendons": {"anyOf": [{"type": "boolean"}, {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}}], "description": "mjcf: the cable routes written as spatial tendons through a site at each anchor: true for every route, or a list of route names (default: none)"},
                     "mimic": {"type": "boolean", "description": "urdf: write <mimic> for motion links (default false)"},
                     "name": string("sdf: the model's name (default: the folder's name)"),
                     "static": {"type": "boolean", "description": "sdf: scenery Gazebo never moves (default true; false with kinematics); false gives it the bodies' mass"},
                     "gravity": {"type": "boolean", "description": "sdf: false writes <gravity>false</gravity> on every link, so Gazebo does not pull them down (default true)"},
-                    "model_uris": {"type": "boolean", "description": "sdf: name files as model://<folder>/<file> (default false: relative to model.sdf)"},
+                    "mesh_uris": {"type": "string", "enum": ["relative", "model", "file", "both"], "description": "sdf: how model.sdf names its meshes and images: relative to model.sdf (default), model://<folder>/<file> for Gazebo, file:// and the model folder's full path for RViz, or both (model.sdf with model://, model_file_uris.sdf with file://)"},
+                    "model_uris": {"type": "boolean", "description": "sdf, older: true is mesh_uris: model, false relative; refused when it disagrees with mesh_uris"},
+                    "simple_collisions": {"type": "boolean", "description": "sdf with kinematics: each closed body whose collision shape is Automatic collides as the box, cylinder or sphere that fits it best (default false: as its mesh)"},
                     "expand_linked": {"type": "boolean", "description": "urdf, mjcf and sdf: read the designs linked components name and put their links, joints, motion links, joint dynamics and mass overrides in the robot, each element named behind its placement path, instead of one welded block each (default false; a design that cannot be read stays welded, its reason in the reply's report; sdf: implies kinematics)"},
                     "pose": {"type": "string", "enum": ["current", "reference"], "description": "urdf, mjcf and sdf: the joint values the file is written at: current (default) or reference, every joint at its zero moved into its limits (a urdf has no starting pose: both give the same file)"},
                     "kinematics": {"type": "boolean", "description": "sdf: write every link and joint of the assembly with limits and dynamics instead of one link, as File > Export SDF Model does: a link per placement, each copy of a sub-assembly with joints of its own, each mesh once, the decals on their links (default false; static then defaults to false)"},
@@ -1046,7 +1049,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             object(
                 json!({
                     "skill": string("Skill name, such as solidcraft-modeling or solidcraft-conjure"),
-                    "file": {"type": "string", "description": "Document of that skill (defaults to reference.md, or SKILL.md when the skill has none)", "default": "reference.md"},
+                    "file": {"type": "string", "description": "Document of that skill (defaults to reference.md, or SKILL.md when the skill has none)"},
                 }),
                 &["skill"],
             ),
@@ -2543,7 +2546,9 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
                     "name",
                     "static",
                     "gravity",
+                    "mesh_uris",
                     "model_uris",
+                    "simple_collisions",
                     "expand_linked",
                     "pose",
                     "kinematics",
@@ -2967,7 +2972,9 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
                     "name",
                     "static",
                     "gravity",
+                    "mesh_uris",
                     "model_uris",
+                    "simple_collisions",
                     "expand_linked",
                     "pose",
                     "kinematics",
@@ -3289,7 +3296,7 @@ fn script_file(a: &Map<String, Value>) -> Result<Option<Vec<Value>>, String> {
     if a.contains_key("commands") {
         return Err("give `commands` or `path`, not both".into());
     }
-    let text = vfs::read_to_string(path, MAX_SCRIPT_BYTES).map_err(|e| format!("script file `{path}`: {e}"))?;
+    let text = vfs::read_to_string(path, MAX_SCRIPT_BYTES).map_err(|e| format!("script file `{path}`: {}", vfs::reason(path, &e)))?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let script: Value = serde_json::from_str(text).map_err(|e| format!("script file `{path}` is not JSON: {e}"))?;
     let steps = match script {
@@ -3346,6 +3353,19 @@ fn undo_depth(b: &mut dyn Backend) -> Option<u64> {
     b.call("document.inspect", json!({})).ok().and_then(|d| d["undo"].as_u64())
 }
 
+/// Go back to checkpoint `id`, also when the client's cancel is what ends the call (#39579). The
+/// app is told to cancel whatever this client has running, on a connection of its own: coming
+/// late, that takes the way back itself, which then changed nothing. One cancel is sent, so it is
+/// asked once more; and waiting for it no longer looks at the call's cancel flag.
+fn restore(b: &mut dyn Backend, id: u64) -> Result<Value, String> {
+    b.set_cancel_flag(None);
+    let params = json!({"checkpoint": id});
+    match exec(b, "edit.restore_checkpoint", params.clone()) {
+        Err(e) if e.contains("(control.cancel)") => exec(b, "edit.restore_checkpoint", params),
+        back => back,
+    }
+}
+
 /// How a failed batch goes back to where it started.
 pub(crate) enum Undo {
     /// An engine checkpoint: the design, active sketch and undo history exactly as they were.
@@ -3369,7 +3389,7 @@ impl Undo {
     /// for (#3242).
     pub(crate) fn rollback(self, b: &mut dyn Backend, steps: usize) -> (bool, u64) {
         match self {
-            Undo::Checkpoint(id) => match exec(b, "edit.restore_checkpoint", json!({"checkpoint": id})) {
+            Undo::Checkpoint(id) => match restore(b, id) {
                 Ok(_) => (true, steps as u64),
                 Err(_) => (false, 0),
             },
@@ -3456,6 +3476,8 @@ pub(crate) fn dry_run_refusal(id: &str, params: Option<&Value>) -> Option<String
             | "file.send_to_slicer"
             | "file.open_in_easyprint"
             | "component.extract"
+            | "component.save_part"
+            | "component.split_all"
             | "doc.recovery_discard"
             | "drawing.export"
             | "drawing.print"
@@ -3463,6 +3485,11 @@ pub(crate) fn dry_run_refusal(id: &str, params: Option<&Value>) -> Option<String
             | "drawing.template.save"
             | "frame.export_cope_dxf"
             | "library.export"
+            | "library.entry.favorite"
+            | "library.places.add"
+            | "library.places.remove"
+            | "library.places.set"
+            | "appearance.favorite"
             | "motion.export"
             | "motion.export_animation"
             | "render.export"
@@ -3530,7 +3557,7 @@ fn finish_dry_run(
         forget_checkpoint(b, Some(checkpoint_id));
         Ok(Value::Null)
     } else {
-        exec(b, "edit.restore_checkpoint", json!({"checkpoint": checkpoint_id}))
+        restore(b, checkpoint_id)
     };
     match back {
         Ok(_) => {
@@ -4964,6 +4991,10 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
         Some(_) => return Err("screenshot: `labels` must be \"bodies\"".into()),
         None => false,
     };
+    let transparent = a.get("transparent").and_then(Value::as_bool).unwrap_or(false);
+    if transparent && labels {
+        return Err("screenshot: `transparent` and `labels` cannot be used together".into());
+    }
     let targeted_document = a.get("document").is_some_and(|v| !v.is_null());
     // Bodies hidden, isolated or faded in this picture only: a model render of a copy.
     let shown: Vec<(&str, Value)> =
@@ -4971,6 +5002,7 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
     let window = match str_arg(a, "source") {
         Some("model") => false,
         Some("window") if labels => return Err("screenshot: `labels` applies to model renders; use source \"model\"".into()),
+        Some("window") if transparent => return Err("screenshot: `transparent` applies to model renders; use source \"model\"".into()),
         Some("window") if !shown.is_empty() => {
             return Err("screenshot: `hide`, `isolate` and `opacity` apply to model renders; use source \"model\"".into());
         }
@@ -4978,7 +5010,7 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
             return Err("screenshot: `grid` and `axes` apply to model renders; use source \"model\" (the window shows what it shows)".into());
         }
         Some("window") => true,
-        _ => b.has_ui() && guides.is_empty() && !targeted_document && !labels && shown.is_empty(),
+        _ => b.has_ui() && guides.is_empty() && !targeted_document && !labels && !transparent && shown.is_empty(),
     };
     if labels && !b.supports_body_labels()? {
         return Err(crate::backend::BODY_LABELS_NOT_ADVERTISED.into());
@@ -5021,6 +5053,9 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
         }
         if labels {
             params["labels"] = json!("bodies");
+        }
+        if transparent {
+            params["transparent"] = json!(true);
         }
         for (k, v) in &shown {
             params[*k] = v.clone();

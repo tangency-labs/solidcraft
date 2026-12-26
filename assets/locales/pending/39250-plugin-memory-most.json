@@ -1,0 +1,23 @@
+{
+  "en": {
+    "plugin_error.memory_most_stopped": "This plugin needed more than {allowed} MiB of memory, the most any plugin can have, so no setting or request can raise it. Try a smaller file or another plugin, or tell the plugin's author."
+  },
+  "ar": {
+    "plugin_error.memory_most_stopped": "احتاج هذا الملحق إلى أكثر من {allowed} MiB من الذاكرة، وهو أقصى ما يمكن أن يحصل عليه أي ملحق، لذا لا يمكن لأي إعداد أو طلب رفعه. جرّب ملفًا أصغر أو ملحقًا آخر، أو أبلغ مؤلف الملحق."
+  },
+  "he": {
+    "plugin_error.memory_most_stopped": "התוסף נזקק ליותר מ־{allowed} MiB של זיכרון, המרב שכל תוסף יכול לקבל, ולכן שום הגדרה או בקשה לא יכולה להגדיל אותו. נסו קובץ קטן יותר או תוסף אחר, או דווחו למחבר התוסף."
+  },
+  "ja": {
+    "plugin_error.memory_most_stopped": "このプラグインは {allowed} MiB を超えるメモリを必要としました。これはプラグインが使える最大値で、設定や要求で増やすことはできません。より小さいファイルか別のプラグインを試すか、プラグインの作者に知らせてください。"
+  },
+  "vi": {
+    "plugin_error.memory_most_stopped": "Plugin này cần nhiều hơn {allowed} MiB bộ nhớ, mức tối đa mà một plugin có thể có, nên không thiết lập hay yêu cầu nào tăng được. Hãy thử tệp nhỏ hơn hoặc plugin khác, hoặc báo cho tác giả plugin."
+  },
+  "zh": {
+    "plugin_error.memory_most_stopped": "此插件所需内存超过 {allowed} MiB，这是任何插件可用的上限，任何设置或请求都无法提高。请尝试较小的文件或其他插件，或告知插件作者。"
+  },
+  "fr": {
+    "plugin_error.memory_most_stopped": "Ce module complémentaire a eu besoin de plus de {allowed} Mio de mémoire, le maximum pour tout module complémentaire ; aucun réglage ni aucune demande ne peut l’augmenter. Essayez un fichier plus petit ou un autre module complémentaire, ou prévenez son auteur."
+  }
+}

@@ -32,6 +32,7 @@ use crate::surface::procedural_blend::BlendRef;
 use crate::surface::surface_point_solve::p3::{leave_saddle_along, SaddlePartials};
 
 const OP_NORMAL: &str = "surface::face_evaluation::normal";
+const OP_CURVATURES: &str = "surface::face_evaluation::principal_curvatures";
 const OP_NEAREST: &str = "surface::face_evaluation::nearest";
 const OP_TORUS: &str = "surface::face_evaluation::circle_round_torus";
 
@@ -101,6 +102,19 @@ pub fn point(k: &Kernel, f: &FaceSurface, uv: [f64; 2]) -> Result<Point3> {
     f.surface.evaluate_point(k, kernel_uv(f, uv))
 }
 
+/// The point [`principal_curvatures`] reads at the face's (u, v): [`point`], but for an offset
+/// sheet the point of its definition `S + d n`, which its net only comes within a distance of.
+///
+/// # Errors
+///
+/// Those of the evaluation.
+pub fn curvature_point(k: &Kernel, f: &FaceSurface, uv: [f64; 2]) -> Result<Point3> {
+    match f.surface.offset_definition() {
+        Some(offset) => offset.evaluate_definition(k, kernel_uv(f, uv)),
+        None => point(k, f, uv),
+    }
+}
+
 /// The unit normal of the face's surface at its (u, v): `∂S/∂u × ∂S/∂v` in the face's parameters,
 /// made unit.
 ///
@@ -127,7 +141,10 @@ pub fn normal(k: &Kernel, f: &FaceSurface, uv: [f64; 2]) -> Result<Vec3> {
 /// The two principal curvatures `[k1, k2]` (1/mm, `k1 >= k2`) of the face's surface at its
 /// (u, v), signed positive where it bends towards [`normal`]: the surface's own
 /// ([`crate::surface::surface::Surface::evaluate_geometric`]), so a blend's are its definition's,
-/// not its net's. They do not depend on how the parameters are scaled, only the normal's side.
+/// not its net's, and an offset sheet's are those of `S + d n`
+/// ([`crate::surface::offset_definition::OffsetDefinition::evaluate_definition_partials`]): its
+/// net comes within a distance of that, which bounds no curvature. They do not depend on how the
+/// parameters are scaled, only the normal's side.
 ///
 /// # Errors
 ///
@@ -135,9 +152,22 @@ pub fn normal(k: &Kernel, f: &FaceSurface, uv: [f64; 2]) -> Result<Vec3> {
 /// where the fundamental forms degenerate.
 pub fn principal_curvatures(k: &Kernel, f: &FaceSurface, uv: [f64; 2]) -> Result<[f64; 2]> {
     use crate::nurbs::knots::Side;
-    let g = f
-        .surface
-        .evaluate_geometric(k, kernel_uv(f, uv), Side::Left, Side::Left)?;
+    let at = kernel_uv(f, uv);
+    let g = match f.surface.offset_definition() {
+        Some(offset) => {
+            let d = offset.evaluate_definition_partials(k, at, 2, 2)?;
+            let d = |i, j| partial(&d, i, j, OP_CURVATURES);
+            let mut table = [
+                [d(0, 0)?, d(0, 1)?, d(0, 2)?],
+                [d(1, 0)?, d(1, 1)?, Vec3::ZERO],
+                [d(2, 0)?, Vec3::ZERO, Vec3::ZERO],
+            ];
+            crate::surface::surface::p2::evaluate_geometric(&mut table)?
+        }
+        None => f
+            .surface
+            .evaluate_geometric(k, at, Side::Left, Side::Left)?,
+    };
     let (k1, k2) = (g.principle_curvature1, g.principle_curvature2);
     // the face's parameters are the kernel's over the scales: its normal turns with their sign
     Ok(if f.scale[0] * f.scale[1] < 0.0 {

@@ -207,10 +207,14 @@ pub fn png_with_body_labels(
 ) -> Result<(Png, BodyLabels), String> {
     let world = session.world_state().map_err(|e| e.to_string())?;
     let bodies = snapshot_body_refs(session, &world)?;
-    if bodies.len() != scene.meshes.len() {
+    // The scene draws the welds' beads after the bodies. A bead is no body: it covers what is
+    // behind it and gets no label.
+    let drawn = session.drawn_world_state().map_err(|e| e.to_string())?;
+    if view::visible_body_meshes(session, &drawn).count() != scene.meshes.len() {
         return Err("the scene meshes do not match the design's shown bodies".into());
     }
-    let visibility = solidcraft_viewport::mesh_visibility(scene, cam, width as usize, height as usize)?;
+    let mut visibility = solidcraft_viewport::mesh_visibility(scene, cam, width as usize, height as usize)?;
+    visibility.truncate(bodies.len());
     let renderer = installed();
     let Picture { mut rgba, renderer } = if transparent {
         rgba_transparent_with(renderer.as_deref(), scene, cam, width, height)?
@@ -289,14 +293,16 @@ pub fn png_with(renderer: Option<&Renderer>, scene: &Scene, cam: &Camera, width:
 /// pixel's alpha recovered from the difference ([`solidcraft_viewport::unblend`]). Straight RGBA:
 /// alpha 0 where nothing is drawn, 255 on an opaque body, in between on anti-aliased edges,
 /// see-through bodies and faded lines. Any renderer, at the cost of two drawings.
-/// `scene.background` and `scene.transparent` are put back as they were, also on an error.
+/// `scene.background`, its middle colour and `scene.transparent` are put back as they were, also on
+/// an error.
 pub fn rgba_transparent_with(renderer: Option<&Renderer>, scene: &mut Scene, cam: &Camera, width: u32, height: u32) -> Result<Picture, String> {
-    let keep = (scene.background, scene.transparent);
+    // A middle colour is painted over the plain backdrop, so it goes too.
+    let keep = (scene.background, scene.background_middle.take(), scene.transparent);
     // A scene left marked transparent is drawn with no backdrop at all, so both drawings would be
     // over black and unblend to an opaque black background.
     scene.transparent = false;
     let drawn = over_black_and_white(renderer, scene, cam, width, height);
-    (scene.background, scene.transparent) = keep;
+    (scene.background, scene.background_middle, scene.transparent) = keep;
     let (over_black, mut over_white) = drawn?;
     solidcraft_viewport::unblend(&mut over_white.rgba, &over_black.rgba);
     Ok(over_white)
@@ -392,6 +398,37 @@ mod tests {
         assert_eq!((warning("cpu"), warning("gpu"), warning("gpu-software")), (Some(CPU_WARNING), None, None));
     }
 
+    /// A weld's bead is drawn after the bodies and is no body: a labelled picture of a welded
+    /// design labels the two plates and nothing else.
+    #[test]
+    fn a_labelled_picture_of_a_welded_design_labels_the_bodies_and_not_the_bead() {
+        let mut session = Session::default();
+        for (name, corner, size) in [("Plate", [-50, -30, -8], [100, 60, 8]), ("Stem", [-50, -4, 0], [100, 8, 40])] {
+            let [length, width, height] = size;
+            let params = json!({"length": length, "width": width, "height": height, "corner": corner, "body_name": name, "operation": "new"});
+            session.execute("solid.box", &params).unwrap();
+        }
+        let world = session.world_state().unwrap();
+        let face = |name: &str, normal: [f64; 3], at: [f64; 3]| {
+            let body = &world.body(name).unwrap().body;
+            let level = |f| body.face_square_level(f, normal.into(), at.into()).unwrap();
+            let index = (0..body.face_count()).find(|&f| level(f).is_some_and(|l| l.level.abs() < 1e-9)).unwrap();
+            json!({"face": at, "body": name, "index": index})
+        };
+        let line = [face("Plate", [0.0, 0.0, 1.0], [0.0, -20.0, 0.0]), face("Stem", [0.0, -1.0, 0.0], [0.0, -4.0, 20.0])];
+        session.execute("weld.create", &json!({"weld_type": "fillet", "size": {"a": 4}, "picks": {"line": line}})).unwrap();
+
+        let cam = Camera::default();
+        let mut scene = view::scene(&session, &cam).unwrap();
+        assert_eq!(scene.meshes.len(), 3, "the two plates and the bead are drawn");
+        install_test_renderer();
+        let (_, labels) = png_with_body_labels(&session, &mut scene, &cam, 320, 200, false).unwrap();
+        let mut named: Vec<&str> = labels.labelled.iter().map(|l| l.body.body.as_str()).collect();
+        named.sort_unstable();
+        assert_eq!(named, ["Plate", "Stem"]);
+        assert_eq!((labels.unlabelled, labels.hidden), (Vec::new(), Vec::new()));
+    }
+
     /// The desktop app shows its start page while its renderer is still being set up: a picture
     /// asked for meanwhile, off the window's thread, waits for it instead of failing (#1210).
     #[test]
@@ -440,6 +477,9 @@ mod tests {
     #[test]
     fn a_transparent_picture_is_clear_around_an_opaque_model_and_puts_the_background_back() {
         let stand_in: &Renderer = &|scene, _, w, h| {
+            if scene.background_middle.is_some() {
+                return Err("the middle colour is still set".into());
+            }
             // A transparent scene has no backdrop to the real renderers.
             let backdrop = scene.background.filter(|_| !scene.transparent);
             let Some((Rgb(r, g, b), _)) = backdrop else { return Err("no backdrop".into()) };
@@ -449,15 +489,16 @@ mod tests {
             Ok(Picture { rgba, renderer: "gpu" })
         };
         let gradient = Some((Rgb(10, 20, 30), Rgb(40, 50, 60)));
-        let mut scene = Scene { background: gradient, transparent: true, ..Default::default() };
+        let middle = Some(Rgb(70, 80, 90));
+        let mut scene = Scene { background: gradient, background_middle: middle, transparent: true, ..Default::default() };
         let picture = rgba_transparent_with(Some(stand_in), &mut scene, &Camera::default(), 4, 2).unwrap();
         assert_eq!(picture.renderer, "gpu");
         assert_eq!(picture.rgba[..4], [200, 30, 30, 255], "the model: opaque, its own colour");
         assert_eq!(picture.rgba[4..8], [199, 30, 30, 128], "the edge: half opaque, the model's colour");
         assert!(picture.rgba[8..].chunks(4).all(|p| p == [0, 0, 0, 0]), "nothing drawn: clear");
-        assert_eq!(scene.background, gradient);
+        assert_eq!((scene.background, scene.background_middle), (gradient, middle));
         assert!(scene.transparent);
         assert!(rgba_transparent_with(None, &mut scene, &Camera::default(), 4, 2).is_err());
-        assert_eq!(scene.background, gradient, "put back after an error too");
+        assert_eq!((scene.background, scene.background_middle), (gradient, middle), "put back after an error too");
     }
 }

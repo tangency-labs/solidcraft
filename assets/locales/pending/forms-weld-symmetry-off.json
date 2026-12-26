@@ -1,0 +1,26 @@
+{
+  "en": {
+    "forms.symmetry.turned_off": "Symmetry is off: the result can't keep it."
+  },
+  "de": {
+    "forms.symmetry.turned_off": "Die Symmetrie ist ausgeschaltet: Das Ergebnis kann sie nicht behalten."
+  },
+  "ar": {
+    "forms.symmetry.turned_off": "التناظر متوقف: لا يمكن للنتيجة الاحتفاظ به."
+  },
+  "he": {
+    "forms.symmetry.turned_off": "הסימטריה כבויה: התוצאה אינה יכולה לשמור עליה."
+  },
+  "ja": {
+    "forms.symmetry.turned_off": "対称はオフになりました。結果では対称を維持できません。"
+  },
+  "ko": {
+    "forms.symmetry.turned_off": "대칭이 꺼졌습니다. 결과에서 대칭을 유지할 수 없습니다."
+  },
+  "vi": {
+    "forms.symmetry.turned_off": "Đối xứng đã tắt: kết quả không thể giữ đối xứng."
+  },
+  "zh": {
+    "forms.symmetry.turned_off": "对称已关闭：结果无法保持对称。"
+  }
+}

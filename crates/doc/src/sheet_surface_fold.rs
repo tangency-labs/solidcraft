@@ -13,7 +13,7 @@ use solidcraft_geom::prelude::*;
 use std::sync::Arc;
 
 use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
-use solidcraft_feature_sheet_metal::{Bent, Development, Fold, Rigid3};
+use solidcraft_feature_sheet_metal::{Bent, Development, Fold, JointKind, Rigid3, Sheet, Surface};
 use solidcraft_geom::LINEAR_TOL;
 use solidcraft_kernel::{self as kernel, Body, EdgeSpec, FaceSpec, SurfSpec};
 
@@ -51,6 +51,11 @@ const STEP: f64 = 1e-4;
 /// A run of a cell's loop folded as one edge, and so walled by one face: a line or an arc on its
 /// own, or free-form segments that join with no corner, such as a torn end's spline spans.
 type Run = Vec<Seg2>;
+
+/// How far apart (mm) two faces may lie and still be one face to the kernel's booleans (its zone
+/// tolerance, 10⁻⁵ mm, and a rounding of the fold): a body sewn with both of them there bounds no
+/// material to a boolean where they overlap.
+const ONE_FACE: f64 = 1.001e-5;
 
 /// A loop's runs (see [`Run`]), none wrapping round where the loop starts. A loop that is all
 /// one smooth curve is two.
@@ -242,6 +247,197 @@ pub(crate) fn solid(
     name: &dyn Fn(Piece, FaceRole) -> Option<String>,
 ) -> Result<(Body, Vec<Option<String>>)> {
     solid_of(&Folded { dev, fold: Some(fold), flat: None, t }, pieces, forms, perforations, work, name)
+}
+
+/// The pairs of `sheet`'s flat panels that lie face to face where `fold` puts them, as a lap's tab
+/// on its wall: the two panels, and how deep the second's two faces lie from the first's surface.
+pub(crate) fn face_to_face(
+    sheet: &Sheet,
+    fold: &Fold,
+    dev: &Development,
+    pieces: &[(Piece, Region2)],
+    t: f64,
+    work: &mut FlatWork,
+) -> Result<Vec<(usize, usize, [f64; 2])>> {
+    // Each flat panel's material, in its own chart, and where the fold puts that chart.
+    let mut flat: Vec<(usize, Rigid3, Region2)> = Vec::new();
+    for (piece, region) in pieces {
+        let Piece::Panel(i) = *piece else { continue };
+        if !sheet.panels.get(i).is_some_and(|p| matches!(p.surface, Surface::Plane)) {
+            continue;
+        }
+        let (Some(Some(place)), Some(Some(at))) = (fold.places.get(i), dev.placements.get(i)) else { continue };
+        flat.push((i, *place, at.inverse().region(region)));
+    }
+    work.charge(flat.len().saturating_mul(flat.len()))?;
+    let mut lying = Vec::new();
+    for (k, (i, a, own)) in flat.iter().enumerate() {
+        for (j, b, other) in flat.iter().skip(k + 1) {
+            if i == j {
+                continue;
+            }
+            // The other panel's two faces, as depths from this one's surface.
+            let Some([s0, s1]) = cad_geom::plane_geom::slab_depths((a.shift, a.z), (b.shift, b.z), t) else { continue };
+            if (s0.min(s1) - t).abs() > ONE_FACE && s0.max(s1).abs() > ONE_FACE {
+                continue;
+            }
+            let inverse = a.inverse();
+            let onto = crate::sheet_surface_convert::rigid_region(other, |q| {
+                let w = inverse.point(b.point(Vec3::new(q.x, q.y, 0.0)));
+                Vec2::new(w.x, w.y)
+            });
+            let shared = kernel::planar_regions_boolean(std::slice::from_ref(own), std::slice::from_ref(&onto), kernel::BoolOp::Intersect, 1e-7);
+            if shared.is_ok_and(|r| r.iter().map(Region2::area).sum::<f64>() > 1e-6) {
+                // The depths are from the surface of the pair's first panel here, `i`.
+                lying.push((*i, *j, [s0, s1]));
+            }
+        }
+    }
+    Ok(lying)
+}
+
+/// How the panels of `sheet` part into pieces to sew, each on its own, so that no sewn body has
+/// one of its flat panels' faces on another's: the group of each panel and of each of the fold's
+/// zones, or `None` where no two panels lie face to face (the sheet is sewn as one).
+///
+/// Of two such panels the later one is parted from the earlier, with all that hangs from it, at
+/// the first bend or seam on the way from it to the earlier one.
+fn lying_apart(sheet: &Sheet, f: &Folded<'_>, pieces: &[(Piece, Region2)], work: &mut FlatWork) -> Result<Option<(Vec<usize>, Vec<usize>)>> {
+    let Some(fold) = f.fold else { return Ok(None) };
+    let lying = face_to_face(sheet, fold, f.dev, pieces, f.t, work)?;
+    if lying.is_empty() {
+        return Ok(None);
+    }
+    let mut group = vec![0usize; sheet.panels.len()];
+    let mut cut = vec![false; sheet.joints.len()];
+    let mut groups = 0usize;
+    for (i, j, _) in lying {
+        let (earlier, later) = (i.min(j), i.max(j));
+        // Each round cuts one more joint, so a ring of them ends too.
+        while group.get(earlier) == group.get(later) {
+            work.charge(sheet.joints.len().saturating_mul(sheet.panels.len()))?;
+            let reached = reach(sheet, &cut, later);
+            // Back from the earlier panel to the joint that leaves the later one.
+            let mut at = earlier;
+            let mut first = None;
+            while let Some(Some((from, joint))) = reached.get(at) {
+                first = Some(*joint);
+                at = *from;
+            }
+            // Not held together by any joint: two loose sheets, which are apart already.
+            let Some(first) = first else { break };
+            if let Some(c) = cut.get_mut(first) {
+                *c = true;
+            }
+            let reached = reach(sheet, &cut, later);
+            if reached.get(earlier).is_some_and(Option::is_some) {
+                continue;
+            }
+            groups += 1;
+            for (panel, g) in group.iter_mut().enumerate() {
+                if panel == later || reached.get(panel).is_some_and(Option::is_some) {
+                    *g = groups;
+                }
+            }
+        }
+    }
+    if groups == 0 {
+        return Ok(None);
+    }
+    // A zone goes with its bend's panel; a parted bend's, with the side parted off.
+    let zones = f.dev.zones.iter().map(|z| z.panels.iter().filter_map(|&p| group.get(p).copied()).max().unwrap_or(0)).collect();
+    Ok(Some((group, zones)))
+}
+
+/// The panels the bends and seams of `sheet` not yet `cut` hold to `start`: for each, the panel
+/// and the joint it was reached by (`None` for `start` and for a panel not reached).
+fn reach(sheet: &Sheet, cut: &[bool], start: usize) -> Vec<Option<(usize, usize)>> {
+    let mut held = vec![Vec::new(); sheet.panels.len()];
+    for (k, joint) in sheet.joints.iter().enumerate() {
+        if matches!(joint.kind, JointKind::Rip(_)) || cut.get(k) != Some(&false) {
+            continue;
+        }
+        let (a, b) = (joint.a.panel, joint.b.panel);
+        if let Some(v) = held.get_mut(a) {
+            v.push((b, k));
+        }
+        if let Some(v) = held.get_mut(b) {
+            v.push((a, k));
+        }
+    }
+    let mut reached: Vec<Option<(usize, usize)>> = vec![None; sheet.panels.len()];
+    let mut next = vec![start];
+    while let Some(panel) = next.pop() {
+        for &(other, joint) in held.get(panel).into_iter().flatten() {
+            if other != start && reached.get(other).is_some_and(Option::is_none) {
+                if let Some(r) = reached.get_mut(other) {
+                    *r = Some((panel, joint));
+                }
+                next.push(other);
+            }
+        }
+    }
+    reached
+}
+
+/// [`solid`] of a whole `sheet`, as its body. Where one flat panel lies face to face on another,
+/// as a lap's tab on its wall, the two are sewn apart and joined by the boolean that joins two
+/// bodies, which merges the faces they share (see [`lying_apart`]). Where that boolean refuses them
+/// or its result fails its check or has no volume that can be measured, as a hem closed to a few
+/// millionths of a millimetre, the sheet is sewn whole, as one with no panel on another.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lapped_solid(
+    sheet: &Sheet,
+    dev: &Development,
+    fold: &Fold,
+    t: f64,
+    pieces: PieceSource<'_>,
+    forms: &[crate::sheet_surface_bead::Form],
+    perforations: &[ModelledHole],
+    work: &mut FlatWork,
+    name: &dyn Fn(Piece, FaceRole) -> Option<String>,
+) -> Result<(Body, Vec<Option<String>>)> {
+    let folded = Folded { dev, fold: Some(fold), flat: None, t };
+    let Some((panel_of, zone_of)) = lying_apart(sheet, &folded, pieces.geometry, work)? else {
+        return solid_of(&folded, pieces, forms, perforations, work, name);
+    };
+    let group_of = |piece: Piece| match piece {
+        Piece::Panel(i) | Piece::Tab(_, i) => panel_of.get(i).copied(),
+        Piece::Zone(z) => zone_of.get(z).copied(),
+    };
+    let mut joined: Option<(Body, Vec<Option<String>>)> = None;
+    for group in 0..=panel_of.iter().copied().max().unwrap_or(0) {
+        let mut geometry = Vec::new();
+        let mut origins = Vec::new();
+        for (k, (piece, region)) in pieces.geometry.iter().enumerate() {
+            if group_of(*piece) == Some(group) {
+                geometry.push((*piece, region.clone()));
+                origins.push(pieces.origins.get(k).cloned().unwrap_or_else(|| RegionOrigins::unknown(region)));
+            }
+        }
+        if geometry.is_empty() {
+            continue;
+        }
+        let mine = |panel: usize| panel_of.get(panel) == Some(&group);
+        let pressed: Vec<_> = forms.iter().filter(|f| mine(f.panel)).cloned().collect();
+        let holes: Vec<_> = perforations.iter().filter(|h| mine(h.panel)).cloned().collect();
+        let (body, names) = solid_of(&folded, PieceSource { geometry: &geometry, origins: &origins }, &pressed, &holes, work, name)?;
+        joined = Some(match joined {
+            None => (body, names),
+            Some((before, had)) => {
+                // Checked at once: a check left for the end of the feature would be made on the
+                // sheet sewn whole too, after a union that was refused.
+                let union = kernel::validating(kernel::Validation::EachStep, || kernel::boolean(&before, &body, kernel::BoolOp::Union)).0;
+                // The check can pass a body whose volume can't be measured, which nothing after it can use.
+                let Some(one) = union.ok().flatten().filter(|one| one.volume_at(0.0).is_some()) else {
+                    return solid_of(&folded, pieces, forms, perforations, work, name);
+                };
+                let names = crate::sheet::carried_joined(&had, &names, &one);
+                (one, names)
+            }
+        });
+    }
+    joined.ok_or_else(|| DocError::Invalid("the sheet has no material".into()))
 }
 
 /// [`solid`] laid flat in the plane of the frame `flat` (the flat's): each piece a face of its own

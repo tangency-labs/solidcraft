@@ -227,7 +227,7 @@ pub(crate) fn ops_of(solver: &mut SolverObject) -> &mut dyn FilletSolverOps {
 }
 
 /// `m_dFilletRadii` of a solver of `SmConstantRadiusFS`'s class.
-fn constant_radii(solver: &SolverObject) -> Option<[f64; 2]> {
+pub(super) fn constant_radii(solver: &SolverObject) -> Option<[f64; 2]> {
     match solver {
         SolverObject::ConstantRadius(s) => Some(s.fillet_radii),
         SolverObject::SurfaceSurface(s) => Some(s.base.fillet_radii),

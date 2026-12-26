@@ -1,1 +1,0 @@
-boolean: a cut whose tool corner grazes the face its end face ends in, within the intersection tolerance, keeps the runs along both corner edges and builds where it was refused (#35136)
