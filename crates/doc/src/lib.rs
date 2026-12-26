@@ -380,6 +380,7 @@ pub use eval::to_object_body;
 pub use eval::trusted_edge_name;
 pub use eval::turned_profile_frame;
 pub use eval::with_placed_copies;
+pub use eval::world_axis_in_plane;
 pub use eval::world_body_paths;
 pub use eval::world_state;
 pub use eval::world_state_as_designed;

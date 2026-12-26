@@ -807,6 +807,41 @@ pub fn is_direction(v: [f64; 3]) -> bool {
     v.iter().all(|x| x.is_finite()) && v.iter().any(|x| *x != 0.0)
 }
 
+/// One piece of a feature's world geometry moved by `m`.
+fn map_geometry(m: &Mat, g: crate::walk::GeoItemMut<'_>) {
+    use crate::feature_geometry::Geo;
+    match g {
+        Geo::Pick(p) | Geo::Pos(p) => *p = apply_point(m, *p),
+        Geo::Dir(v) => *v = apply_vector(m, *v),
+        Geo::Plane(p) => map_plane_ref(m, p),
+        Geo::Construct(r) => map_geo_ref(m, r),
+        Geo::Placement(e) => map_point_expr(m, e),
+        Geo::DirExpr(d) => map_dir_expr(m, d),
+        // An Emboss cylinder is picked in its component's frame (`EmbossFace`).
+        Geo::Pinned(_) | Geo::Profiles(..) => {}
+    }
+}
+
+impl crate::AxisRef {
+    /// Map the axis's world geometry by `m`, as [`FeatureKind::transform_geometry`] maps that of
+    /// a Revolve which has it: the pick of an edge or face, the origin and direction of a stated
+    /// line. A sketch's line or axis, a construction axis and X, Y or Z are the component's own.
+    pub fn transform_geometry(&mut self, m: &Mat) {
+        use crate::walk::Walk;
+        self.walk_geometry_mut(&mut |g| map_geometry(m, g));
+    }
+}
+
+impl crate::forms::Pipe {
+    /// Map the record's world geometry by `m`, as [`FeatureKind::transform_geometry`] maps that
+    /// of the Form which has it: the picks of its source's edges and its revolve axis's
+    /// geometry.
+    pub fn transform_geometry(&mut self, m: &Mat) {
+        use crate::walk::Walk;
+        self.walk_geometry_mut(&mut |g| map_geometry(m, g));
+    }
+}
+
 impl FeatureKind {
     /// Whether this is a Surface Chamfer by two sizes that chooses their surfaces by its "up".
     pub fn chamfers_by_up(&self) -> bool {
@@ -890,18 +925,8 @@ impl FeatureKind {
         if matches!(self, FeatureKind::CapturePosition { .. }) {
             return;
         }
-        use crate::feature_geometry::Geo;
         use crate::walk::Walk;
-        self.walk_geometry_mut(&mut |g| match g {
-            Geo::Pick(p) | Geo::Pos(p) => *p = apply_point(m, *p),
-            Geo::Dir(v) => *v = apply_vector(m, *v),
-            Geo::Plane(p) => map_plane_ref(m, p),
-            Geo::Construct(r) => map_geo_ref(m, r),
-            Geo::Placement(e) => map_point_expr(m, e),
-            Geo::DirExpr(d) => map_dir_expr(m, d),
-            // An Emboss cylinder is picked in its component's frame (`EmbossFace`).
-            Geo::Pinned(_) | Geo::Profiles(..) => {}
-        });
+        self.walk_geometry_mut(&mut |g| map_geometry(m, g));
         // A given net's control points move with the frame, its weights stay: a B-spline surface
         // is invariant under an affine map of its points, so the face is the net's surface moved.
         if let FeatureKind::SurfaceFromNet { net } = self

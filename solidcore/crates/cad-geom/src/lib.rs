@@ -30,6 +30,7 @@ pub mod bezier;
 pub mod blend_groups;
 pub mod box2;
 pub mod buffer;
+pub mod cage_limit;
 pub mod cage_profile;
 pub mod cage_symmetry;
 pub mod carried;

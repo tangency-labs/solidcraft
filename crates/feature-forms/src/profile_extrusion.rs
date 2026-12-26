@@ -2,17 +2,12 @@
 //! editable cage. The cage is cad-geom's (`cad_geom::cage_profile`); here are the settings a
 //! design saves and the words of a refusal.
 use super::pipe_network::{Chain, PathEdge};
-use super::{Cage, EdgeCrease, Result, bad};
-use cad_geom::cage_profile::{self, Extrusion, Path, Piece, Refused};
+pub use super::profile_cage::MAX_CAGE_FACES;
+use super::{Cage, Result, bad, profile_cage};
+use cad_geom::cage_profile::{self, Extrusion, Piece, Refused};
 use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-
-/// The sharpness that keeps an edge sharp at every level. A pipe's flat ends take it too.
-pub(crate) const SHARP: f64 = 10.0;
-/// The most faces of an extrusion's cage: a new Form is shown at level 2, 16 quads to a face of
-/// its cage, within the mesh budget.
-pub const MAX_CAGE_FACES: usize = crate::MAX_FACES / 16;
 
 /// How a profile is extruded.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -75,23 +70,12 @@ impl ExtrudeSettings {
         let [chain] = chains else {
             return Err(bad(&format!("a Form Extrude profile is one closed loop, and these curves make {} separate runs", chains.len())));
         };
-        let paths = chain
-            .edges
-            .iter()
-            .map(|&(edge, forward)| {
-                let edge = edges.get(edge)?;
-                Some(Path { points: &edge.points, pieces: pieces.get(&edge.key).map_or(&[], Vec::as_slice), tolerance, forward })
-            })
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| bad("the profile lost a source curve"))?;
+        let paths = profile_cage::paths(edges, chain, pieces, tolerance)?;
         let built = cage_profile::extruded(&paths, toward, &self.extrusion()).map_err(refusal)?;
         if built.faces.len() > MAX_CAGE_FACES {
             return Err(too_many("this extrusion has", built.faces.len()));
         }
-        let edge_creases = built.creases.into_iter().map(|edge| EdgeCrease { edge, sharpness: SHARP }).collect();
-        let cage = Cage { points: built.points, faces: built.faces, edge_creases, vertex_creases: Vec::new() };
-        cage.validate()?;
-        Ok(cage)
+        profile_cage::cage(built)
     }
 }
 
@@ -108,7 +92,6 @@ fn refusal(refused: Refused) -> super::SubdivisionError {
         Refused::Source => bad("the profile has too many points for Form Extrude, or a point that is not finite or lies beyond 100000 mm"),
         Refused::MeetsItself => bad("the profile crosses or touches itself, and a Form Extrude profile is one loop that does not: \
              redraw it as one outline, or trim the curves where they cross"),
-        Refused::Tangled => bad("the profile has too many sides beside one another to see whether it crosses itself: use fewer or simpler curves"),
         Refused::Open => bad("a Form Extrude profile is one closed loop: these curves leave it open"),
         Refused::NotFlat => bad("a Form Extrude profile lies in one plane and encloses an area"),
         Refused::Corners(corners) => bad(&format!(
@@ -116,11 +99,7 @@ fn refusal(refused: Refused) -> super::SubdivisionError {
         )),
         Refused::Crowded => bad("two neighbouring points of the extruded profile fall together: use fewer segments"),
         Refused::Collapsed => bad("the points of the extruded profile fall in one line at this number of segments: use more segments"),
-        Refused::InwardCorner => {
-            bad("closed ends need a profile without a sharp corner that turns inward: turn Close ends off and close the Form with Fill Hole")
-        }
-        Refused::Cap => bad("the ends of this profile cannot be closed with one grid of quads without folding: \
-             try another number of segments, or turn Close ends off and close them with Fill Hole"),
+        other => profile_cage::refusal(other),
     }
 }
 
