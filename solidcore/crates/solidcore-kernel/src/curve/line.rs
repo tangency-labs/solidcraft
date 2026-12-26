@@ -2236,8 +2236,8 @@ impl Line {
 
     /// Refreshes the analytic data from the NURB after the NURB was edited
     /// (`RefreshAnalytics`). The point and unit vector come from the NURB endpoints,
-    /// in reverse order when `inside_out`. The STEP interval keeps the NURB interval's
-    /// length and starts at zero when a distant origin would lose endpoint precision.
+    /// in reverse order when `inside_out`. A line whose distant origin would lose
+    /// endpoint precision uses the unit STEP interval with its origin at the endpoint.
     ///
     /// # Errors
     ///
@@ -2288,7 +2288,9 @@ impl Line {
                         <= endpoint_round
             };
             if !(matches(domain.min(), anchor) && matches(domain.max(), opposite)) {
-                self.anal_domain = Extent1d::from_min_max(0.0, domain_len);
+                // A knot interval's length can equal one of Extent1d's unbounded markers.
+                self.anal_domain = Extent1d::from_min_max(0.0, 1.0);
+                self.scale = chord_len;
                 self.point = anchor;
             }
         }

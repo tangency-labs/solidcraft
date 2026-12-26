@@ -21,7 +21,7 @@ use solidcore::{
         extent2d::Extent2d,
         transform::Transform,
     },
-    math::{Point2, Vec2, Vec3, EFF_ZERO, UNDEF_DOUBLE},
+    math::{Point2, Vec2, Vec3, EFF_ZERO, INFINITE_PARAMETER, UNDEF_DOUBLE},
     nurbs::b_spline_curve::p1::ProjectionType,
     surface::{
         plane::Plane,
@@ -82,13 +82,15 @@ fn closing_a_planar_trim_keeps_the_line_and_nurbs_endpoints_aligned() {
     let start = Vec3::new(0.4, 8.2, 0.0);
     let end = Vec3::new(3.7, 4.1, 0.0);
     let open_start = start + Vec3::new(0.00001, 0.0, 0.0);
-    let natural = Extent1d::from_min_max(524_288.0, 524_292.0);
+    let shifted = Extent1d::from_min_max(524_288.0, 524_292.0);
+    let far = 1_073_741_824.0;
+    let marker_length = Extent1d::from_min_max(far, far + INFINITE_PARAMETER);
     let step = Extent1d::from_min_max(0.0, 1.0);
     let tolerance = EFF_ZERO * (1.0 + start.max_dimension().max(end.max_dimension()));
 
     // The corner fix moves the NURBS endpoint. The line's analytic parameterization must
     // recover that point while the trim keeps the interval it inherited from the edge.
-    for inside_out in [false, true] {
+    for (natural, inside_out) in [(shifted, false), (shifted, true), (marker_length, false)] {
         let (origin, chord) = if inside_out {
             (end, open_start - end)
         } else {
@@ -113,6 +115,7 @@ fn closing_a_planar_trim_keeps_the_line_and_nurbs_endpoints_aligned() {
         let CurveKind::Line(line) = trim.kind() else {
             panic!("the edited trim must remain a line");
         };
+        assert!(line.is_bounded());
         let ends = line.ends_copy().unwrap();
         for (parameter, analytic_target, nurbs_end) in [
             (natural.min(), start, ends.start),
