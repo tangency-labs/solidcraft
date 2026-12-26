@@ -50,6 +50,22 @@ fn extrude_on_other_planes_and_offsets() {
     assert!((m.bbox.min.y + 2.0).abs() < 1e-6 && (m.bbox.max.y - 3.0).abs() < 1e-6, "{:?}", m.bbox);
 }
 
+/// A profile is refused as having no area only when it is no wider than the kernel's zone
+/// tolerance: a square twice the tolerance across (a loft's small top, #32258) is a profile, one
+/// the tolerance across is not.
+#[test]
+fn a_profile_twice_the_tolerance_across_has_area() {
+    let tol = solidcore_ops::sweep::zone_tolerance().unwrap();
+    assert!(crate::build::region_ok(&rect(2.0 * tol, 2.0 * tol)).is_ok());
+    // Half the tolerance across, clear of the bound: no area.
+    let half = crate::build::region_ok(&rect(0.5 * tol, 0.5 * tol));
+    assert!(matches!(&half, Err(KernelError::Invalid(m)) if m == "profile has no area"), "{half:?}");
+    // Exactly the tolerance across, with a corner at the origin: its area rounds to the
+    // tolerance's square, which is refused (`<=`).
+    let at = crate::build::region_ok(&rect(tol, tol));
+    assert!(matches!(&at, Err(KernelError::Invalid(m)) if m == "profile has no area"), "{at:?}");
+}
+
 #[test]
 fn region_with_hole() {
     let r = Region2 { outer: rect(40.0, 30.0).outer, holes: vec![Loop2::circle(Vec2::new(20.0, 15.0), 5.0).reversed()] };
@@ -1972,6 +1988,31 @@ fn a_box_corner_beside_a_balls_poles_builds() {
     }
 }
 
+/// #29854: half a ball and a box whose corner lies `a` from the ball's axis, a side of it 0.00002
+/// past the axis. A meridian of the ball ends up to a fifth of the radius from the pole here, and the
+/// step that joins it to the next edge moves it only twice as far as its end: too little for a
+/// limit of ten times, with which these were refused.
+///
+/// By hand: a quarter of the cap past `a`, pi (r - a)^2 (2 r + a) / 3, less half the slab of
+/// thickness h between the axis and the side, h (r^2 acos(a / r) - a sqrt(r^2 - a^2)).
+#[test]
+fn half_a_ball_meets_a_box_corner_a_fifth_of_its_radius_from_the_pole() {
+    let h = 2e-5;
+    for (r, a) in [(25.0_f64, 5.0_f64), (55.44, 11.088), (60.0, 4.487)] {
+        let below = box_solid(Vec3::new(-2.5 * r, -2.5 * r, -2.5 * r), Vec3::new(2.5 * r, 2.5 * r, 0.0)).unwrap();
+        let tool = box_solid(Vec3::new(a, h, -2.5 * r), Vec3::new(a + 2.5 * r, h + 2.5 * r, 2.5 * r)).unwrap();
+        let cap = PI * (r - a) * (r - a) * (2.0 * r + a) / 3.0;
+        let want = cap / 4.0 - h * (r * r * (a / r).det_acos() - a * (r * r - a * a).sqrt()) / 2.0;
+        let made = validating(Validation::EachFeature, || {
+            let half = boolean(&sphere(Vec3::ZERO, r).unwrap(), &below, BoolOp::Cut)?.unwrap();
+            let made = boolean(&half, &tool, BoolOp::Intersect)?.unwrap();
+            check_kept(&made).map(|()| made)
+        });
+        let got = made.0.unwrap().volume_at(1e-7).unwrap();
+        assert!(rel(got, want) < 1e-9, "radius {r}, corner at {a}: {got} against {want}");
+    }
+}
+
 /// #29854: a box whose upright edge passes exactly the tolerance, 0.00002, beside a ball's axis, on
 /// a side that goes through it. The intersection built before a pole that far off an edge was kept
 /// from splitting it, and must go on building: refused so, it is done again with the split.
@@ -1989,6 +2030,36 @@ fn a_box_corner_the_tolerance_off_a_balls_axis_meets_the_ball() {
         let got = made.0.unwrap().volume_at(1e-7).unwrap();
         assert!(rel(got, want) < 1e-10, "radius {r}: {got} against {want}");
     }
+}
+
+/// #41206: an imported block whose edges bow, and a ball with its seam over two of them. Where no
+/// answer stands, the intersection is also made with the vertex beside the seam left on its loose
+/// edge, once: not again with each of the other ways to read the ball.
+#[test]
+fn the_other_readings_of_a_ball_do_not_try_its_loose_edges_again() {
+    use solidcore_ops::session::{settling_latitudes, settling_splits};
+    let text = include_str!("../../engine/src/tests/fixtures/block-bowed-edges-ball-over-two-edges.step");
+    let block = step_import(text).unwrap().bodies.remove(0).body;
+    let ball = sphere(Vec3::new(18.249822003604955, 28.3672, 45.07997488788512), 18.8868).unwrap();
+    let runs = std::cell::RefCell::new(Vec::new());
+    let _ = settling_latitudes(
+        || {
+            runs.borrow_mut().push(0);
+            settling_splits(
+                || {
+                    *runs.borrow_mut().last_mut().unwrap() += 1;
+                    crate::smlib_boolean::boolean_as_read(&block, &ball, BoolOp::Intersect).is_ok()
+                },
+                |_| false,
+                |_| true,
+            )
+        },
+        |_| false,
+    );
+    let runs = runs.take();
+    let (first, others) = runs.split_first().unwrap();
+    assert_eq!(*first, 2);
+    assert!(!others.is_empty() && others.iter().all(|n| *n == 1), "{runs:?}");
 }
 
 #[test]
@@ -3753,6 +3824,55 @@ fn a_pocket_a_tolerance_short_of_a_turned_blocks_side_leaves_one_solid() {
             assert_eq!((cut.material_region_count(), cut.face_count()), (1, 11), "{mode:?} {first}");
             let got = cut.volume_at(1e-9).unwrap();
             assert!((got - want).abs() <= 1e-12, "{mode:?} {first}: {got} is not {want}");
+        }
+    }
+}
+
+/// #27209: two pockets in a turned block's top that both stop 0.00002 mm short of the same side.
+/// The first left its thin wall, and the second was refused ("Face has partially Coincident
+/// Edges") in a design that does not certify its geometry, the default: turned, the side and the
+/// pockets' walls lean by a rounding, and the wall between them was not told apart. The block
+/// less both pockets, by their own areas and heights, whichever is cut first.
+#[test]
+fn two_pockets_a_tolerance_short_of_a_turned_blocks_side_are_both_cut() {
+    use crate::validation::{Validation, check_kept, validating};
+    let block =
+        [[18.98, 16.81], [56.816649891342124, 38.654999999999994], [43.74164989134213, 61.301564308963066], [5.905000000000003, 39.45656430896307]];
+    let pockets = [
+        [
+            [25.281786569065126, 38.060985483924036],
+            [31.51621684836892, 41.66043548392404],
+            [26.06772684836892, 51.09749698845499],
+            [19.833296569065126, 47.49804698845499],
+        ],
+        [
+            [34.54314883967629, 43.40803548392404],
+            [40.77757911898009, 47.007485483924036],
+            [35.32908911898009, 56.44454698845499],
+            [29.094658839676292, 52.845096988455],
+        ],
+    ];
+    let area = |p: [[f64; 2]; 4]| p.iter().zip(p.iter().cycle().skip(1)).map(|(a, b)| a[0] * b[1] - b[0] * a[1]).sum::<f64>() / 2.0;
+    let prism = |p: [[f64; 2]; 4], start: f64, height: f64| {
+        let region = Region2 { outer: Loop2::polygon(&p.map(|[x, y]| Vec2::new(x, y))), holes: vec![] };
+        let plane = Plane { origin: Vec3::new(0.0, 0.0, start), ..Plane::XY };
+        extrude(&plane, &[region], 0.0, height).unwrap().pop().unwrap()
+    };
+    let (floor, depth, top) = (8.165, 11.485, 19.65);
+    let want = area(block) * top - pockets.map(area).iter().sum::<f64>() * depth;
+    for order in [[0, 1], [1, 0]] {
+        for mode in [Validation::EachStep, Validation::EachFeature] {
+            let mut part = prism(block, 0.0, top);
+            for (i, faces) in order.into_iter().zip([11, 16]) {
+                let tool = prism(pockets[i], floor, depth);
+                let (cut, _) = crate::with_rigor(crate::rigor::Rigor::Fast, || validating(mode, || boolean(&part, &tool, BoolOp::Cut)));
+                part = cut.unwrap().unwrap();
+                check_kept(&part).unwrap();
+                assert_eq!((part.material_region_count(), part.face_count()), (1, faces), "{mode:?} {order:?}");
+            }
+            // (a wall is 7.2 long, 11.485 high and 0.00002 thick: 0.0017)
+            let got = part.volume_at(1e-9).unwrap();
+            assert!((got - want).abs() <= 1e-7, "{mode:?} {order:?}: {got} is not {want}");
         }
     }
 }
@@ -7204,6 +7324,149 @@ fn exact_tangent_balls_meet_without_reference_meshes() {
     assert_eq!(a.meets_each(&[b]).unwrap(), vec![true]);
 }
 
+/// #34473: a later round at a corner where earlier rounds meet in a mitre blends them again from
+/// the body before them (`blend_corner::later_corners`, by the body's record of its rounds). A
+/// plate with a 50° tip, its top edges rounded 5 mm, takes the 4.8 mm round of the tip's vertical
+/// edge and its tangent chain (the mitre) that way. Moved by nothing, by 10 mm, or mirrored, the
+/// plate is the same shape (a rigid motion or reflection keeps lengths, so the round's volume is
+/// the original's), yet `transform_matrix` leaves the moved body no record of its rounds, so the
+/// later round is made on the rounded body alone, which SMLib leaves open ("SMLib's result is not
+/// a closed solid"). The record itself is unchanged by the move by nothing: the rounds are what
+/// the move loses.
+#[test]
+fn a_moved_or_mirrored_rounded_tip_keeps_its_rounds_for_a_later_round() {
+    let pts = [[-685.56, 952.4], [-535.56, 952.4], [-535.56, 1012.4], [-635.7117, 1012.4]];
+    let outer = Loop2::polygon(&pts.iter().map(|p| Vec2::new(p[0], p[1])).collect::<Vec<_>>());
+    let pad = extrude(&Plane::XY, &[Region2 { outer, holes: vec![] }], 0.0, 20.0).unwrap().pop().unwrap();
+    let tops =
+        [Vec3::new(-610.56, 952.4, 20.0), Vec3::new(-535.56, 982.4, 20.0), Vec3::new(-585.6358, 1012.4, 20.0), Vec3::new(-660.6358, 982.4, 20.0)];
+    let rounded = fillet(&pad, &tops, 5.0).unwrap();
+    let tip_round = |b: &Body, tip: Vec3| {
+        let chain = tangent_chain(b, &[tip]).unwrap();
+        measure(&fillet(b, &chain, 4.8).unwrap_or_else(|e| panic!("the tip round at {tip:?}: {e}"))).unwrap().volume
+    };
+    let want = tip_round(&rounded, Vec3::new(-685.56, 952.4, 7.5));
+    let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let shifted = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [10.0, 0.0, 0.0, 1.0]];
+    let mirror = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    for (what, m, tip) in [
+        ("moved by nothing", identity, Vec3::new(-685.56, 952.4, 7.5)),
+        ("moved by 10 mm", shifted, Vec3::new(-675.56, 952.4, 7.5)),
+        ("mirrored", mirror, Vec3::new(-685.56, 952.4, -7.5)),
+    ] {
+        let moved = transform_matrix(&rounded, m).unwrap();
+        assert!(moved.rounds.as_deref().and_then(crate::blend_corner::RoundsOf::get).is_some(), "{what}: the body keeps the rounds that made it");
+        let got = tip_round(&moved, tip);
+        assert!(rel(got, want) <= 1e-6, "{what}: {got} vs {want}");
+    }
+}
+
+/// #34474 review: two mirrored prisms with a 60° corner whose upright edge takes its round with the
+/// copy's own rounds alone, where blending it again with the carried ones fails (the kernel's "Corner
+/// Edge Computation Failure", and a result that is no closed solid). What a ball of radius r rolled
+/// up the edge takes off, worked out by horizontal sections apart from the kernel:
+/// - a section with a sharp corner of angle φ loses `K r²`, `K = cot(φ/2) − (π − φ)/2 = √3 − π/3`;
+/// - over a rim rounded at the same r, the corner's radius falls with the sphere's sections, and the
+///   rim's r of height loses `K · 2r³/3`;
+/// - under a rim rounded R = 4 with r = 2, the ball's centre runs up the quarter ellipse where the
+///   two rims' surfaces, offset by r, meet. The area between the rims' sharp corner and the balls,
+///   integrated over the rim's height (Gauss-Legendre, 32 and 48 points alike to 1e-13):
+///   6.912764154956.
+///
+/// So 24 mm of sharp corner, the 2 mm bottom rim and the 4 mm top rim take 76.311227467, and 17 mm
+/// with the 3 mm top rim `K · 171` = 117.109906840. The copy's record names the round as made on the
+/// copy, with the picks it was made of.
+#[test]
+fn a_mirrored_copy_whose_carried_rounds_do_not_blend_again_takes_the_round_with_its_own() {
+    let k = 3f64.sqrt() - PI / 3.0;
+    let slant = 34.64101615137754;
+    let mirror = [[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [-120.0, 0.0, 0.0, 1.0]];
+    for (what, right, height, top, bottom, radius, want) in [
+        ("top 4, bottom 2, then 2", 50.0, 30.0, 4.0, Some(2.0), 2.0, k * (4.0 * 24.0 + 16.0 / 3.0) + 6.912764154956),
+        ("top 3, then 3", 70.0, 20.0, 3.0, None, 3.0, k * 171.0),
+    ] {
+        let pts = [[0.0, 0.0], [50.0, 0.0], [right, slant], [20.000000000000004, slant]];
+        let outer = Loop2::polygon(&pts.iter().map(|p| Vec2::new(p[0], p[1])).collect::<Vec<_>>());
+        let prism = extrude(&Plane::XY, &[Region2 { outer, holes: vec![] }], 0.0, height).unwrap().pop().unwrap();
+        let rim = |z: f64| {
+            let next = pts.iter().cycle().skip(1);
+            pts.iter().zip(next).map(|(a, b)| Vec3::new(0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), z)).collect::<Vec<_>>()
+        };
+        let mut rounded = fillet(&prism, &rim(height), top).unwrap();
+        if let Some(bottom) = bottom {
+            rounded = fillet(&rounded, &rim(0.0), bottom).unwrap();
+        }
+        let copy = transform_matrix(&rounded, mirror).unwrap();
+        let chain = tangent_chain(&copy, &[Vec3::new(-120.0, 0.0, 0.45 * height)]).unwrap();
+        let out = fillet(&copy, &chain, radius).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(out.validity().is_empty(), "{what}: {:?}", out.validity());
+        let taken = measure(&copy).unwrap().volume - measure(&out).unwrap().volume;
+        assert!((taken - want).abs() < 1e-6, "{what}: {taken} vs {want}");
+        let (before, edges, _) = out.rounds().unwrap_or_else(|| panic!("{what}: the round is on record"));
+        assert_eq!((before.face_count(), before.edge_count()), (copy.face_count(), copy.edge_count()), "{what}: made on the copy");
+        assert!(!edges.is_empty() && edges.iter().all(|(_, r)| *r == radius), "{what}: {edges:?}");
+    }
+}
+
+/// #34474 review: a third round that meets a mitre a mirror carried and a mitre made on the copy. A
+/// 30 x 30 x 20 box, two top edges rounded 2 mm, is mirrored; the copy's two bottom edges below them
+/// are rounded 2 mm, with the arc at the far end of a top round, an edge the box before the top
+/// rounds does not have. So the upright edge between them, 2 mm without its tangent chain, cannot be
+/// blended with every round on record, and is blended again with the copy's own, as on a copy without
+/// carried rounds (0.72.0 takes 15.5261025 mm³). By hand, `K r²` of each section of the sharp 16 mm,
+/// `K = 1 − π/4`; at the bottom the corner is a ball's, `K · 2r³/3`; at the top the round runs on up
+/// into the mitre. There, at depth `2 − t` under the top, the section is a square of side `√(4 − t²)`
+/// from the round's axis, and what lies outside the round's circle in it is
+/// `4 − t² − t√(4 − t²) − π + 4 asin(t/2)` up to `t = √2`, none past it: `8√2 − 32/3` in all.
+/// Together `K (64 + 16/3) + 8√2 − 32/3` = 15.526102503 mm³. A round made plainly runs on into both
+/// mitres: `64 K + 2 (8√2 − 32/3)` = 15.028601207 mm³.
+#[test]
+fn a_round_between_a_carried_mitre_and_one_made_on_the_copy_blends_with_the_copys_own() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(30.0, 30.0, 20.0)).unwrap();
+    let rounded = fillet(&block, &[Vec3::new(15.0, 0.0, 20.0), Vec3::new(30.0, 15.0, 20.0)], 2.0).unwrap();
+    let mirror = [[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [-120.0, 0.0, 0.0, 1.0]];
+    let copy = transform_matrix(&rounded, mirror).unwrap();
+    // The arc's middle, 2 − √2 in from the box's sharp edge both ways.
+    let inset = 2.0 - 2f64.sqrt();
+    let arc = Vec3::new(-120.0, inset, 20.0 - inset);
+    let own = fillet(&copy, &[Vec3::new(-135.0, 0.0, 0.0), Vec3::new(-150.0, 15.0, 0.0), arc], 2.0).unwrap();
+    let out = fillet(&own, &[Vec3::new(-150.0, 0.0, 10.0)], 2.0).unwrap();
+    assert!(out.validity().is_empty(), "{:?}", out.validity());
+    let taken = measure(&own).unwrap().volume - measure(&out).unwrap().volume;
+    let (k, into_mitre) = (1.0 - PI / 4.0, 8.0 * 2f64.sqrt() - 32.0 / 3.0);
+    let want = k * (64.0 + 16.0 / 3.0) + into_mitre;
+    let plain = 64.0 * k + 2.0 * into_mitre;
+    assert!((taken - want).abs() < 1e-6, "{taken} vs {want} (made plainly: {plain})");
+}
+
+/// #34473 review: a saved moved copy's record of its rounds (`Body::with_rounds_moved_from`) is
+/// refused when its history does not take each face and edge of the body moved to one of its own,
+/// as a move's does. Such a history can pass `check_counts` (two faces from the same face of the
+/// body moved), and the rounds, moved only when a later round asks for them, would then not be
+/// carried: the copy opened without its rounds instead of the saved model being refused.
+#[test]
+fn a_saved_moved_copy_whose_history_is_not_one_to_one_is_refused() {
+    let pts = [[-685.56, 952.4], [-535.56, 952.4], [-535.56, 1012.4], [-635.7117, 1012.4]];
+    let outer = Loop2::polygon(&pts.iter().map(|p| Vec2::new(p[0], p[1])).collect::<Vec<_>>());
+    let pad = extrude(&Plane::XY, &[Region2 { outer, holes: vec![] }], 0.0, 20.0).unwrap().pop().unwrap();
+    let tops =
+        [Vec3::new(-610.56, 952.4, 20.0), Vec3::new(-535.56, 982.4, 20.0), Vec3::new(-585.6358, 1012.4, 20.0), Vec3::new(-660.6358, 982.4, 20.0)];
+    let rounded = fillet(&pad, &tops, 5.0).unwrap();
+    let shifted = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [10.0, 0.0, 0.0, 1.0]];
+    let mut copy = transform_matrix(&rounded, shifted).unwrap();
+    copy.rounds = None;
+    let read = copy.clone().with_rounds_moved_from(&rounded, shifted).unwrap();
+    assert!(read.rounds.as_deref().and_then(crate::blend_corner::RoundsOf::get).is_some(), "a move's own history carries the rounds");
+    let mut history = copy.history().unwrap().clone();
+    let first = history.faces[0].origins.clone();
+    history.faces[1].origins = first;
+    let counts = (copy.face_count(), copy.edge_count());
+    assert!(history.check_counts(counts, &[(rounded.face_count(), rounded.edge_count())]).is_ok(), "premise: the counts fit");
+    copy.history = Some(std::sync::Arc::new(history));
+    let refused = copy.with_rounds_moved_from(&rounded, shifted);
+    assert!(refused.is_err(), "two faces from one face of the body moved: the record does not fit");
+}
+
 #[test]
 fn issue_34643_holes_overlapping_by_2e_5_far_from_origin() {
     let lens_area = |r: f64, d: f64| -> f64 { 2.0 * r * r * cad_geom::det::acos(d / (2.0 * r)) - 0.5 * d * (4.0 * r * r - d * d).sqrt() };
@@ -7345,6 +7608,47 @@ fn a_torus_cut_a_hair_below_its_top_keeps_the_rest() {
     let want = 2.0 * PI * PI * a * b * b - PI * a * b * b * x_less_sin;
     let volume = measure(&cut).unwrap().volume;
     assert!((volume - want).abs() < 1e-10 * want, "{volume} vs {want}");
+}
+
+/// #32094: a block and its copy lifted to overlap it by 0.00002, turned and moved together. The
+/// turn rounds the normals, so the slab's two faces are not parallel to the last digit; they
+/// were taken for one face, and the slab was lost, or the boolean refused. The slab is the
+/// block's face times the overlap, and the cut, the join and the two sides of a split at the
+/// same height follow from it.
+#[test]
+fn turned_blocks_overlapping_by_a_hair_keep_the_slab() {
+    let overlap = 2e-5;
+    let far = Vec3::new(100000.0, -200000.0, 50000.0);
+    let axis = Vec3::new(1.0, 2.0, 3.0).normalized().unwrap();
+    for scale in [0.01, 1.0, 1000.0] {
+        for by in [Vec3::ZERO, far] {
+            let d = Vec3::new(60.0, 40.0, 25.0) * scale;
+            let lift = Vec3::new(0.0, 0.0, d.z - overlap);
+            let put = |b: Body| transform(&b, by, Vec3::ZERO, axis, 0.7).unwrap();
+            let a = put(box_solid(Vec3::ZERO, d).unwrap());
+            let b = put(box_solid(lift, lift + d).unwrap());
+            let (block, slab) = (d.x * d.y * d.z, d.x * d.y * overlap);
+            let built = |b: Option<Body>, want: f64, what: &str| {
+                let b = b.unwrap_or_else(|| panic!("{what} at scale {scale}, moved by {by:?}: nothing left"));
+                assert!(b.validity().is_empty(), "{what} at scale {scale}, moved by {by:?}: {:?}", b.validity());
+                let volume = measure(&b).unwrap().volume;
+                // Coordinates to 2.1e5 are held to 2.9e-11, which moves a face by a few 1e-6 of
+                // the overlap. Measured against the slab for every body, so that a block with
+                // the slab still on it, or without it where it belongs, doesn't pass.
+                assert!((volume - want).abs() < 1e-4 * slab, "{what} at scale {scale}, moved by {by:?}: {volume} vs {want}");
+            };
+            for (op, want) in [(BoolOp::Intersect, slab), (BoolOp::Cut, block - slab), (BoolOp::Union, 2.0 * block - slab)] {
+                let got = boolean(&a, &b, op).unwrap_or_else(|e| panic!("{op:?} at scale {scale}, moved by {by:?}: {e}"));
+                built(got, want, &format!("{op:?}"));
+            }
+            let turned = |v: Vec3| v * 0.7f64.det_cos() + axis.cross(v) * 0.7f64.det_sin() + axis * (axis.dot(v) * (1.0 - 0.7f64.det_cos()));
+            let plane = Plane::from_normal(turned(lift) + by, turned(Vec3::Z)).unwrap();
+            for (side, want) in [(true, slab), (false, block - slab)] {
+                let got = half_space(&a, &plane, side).unwrap_or_else(|e| panic!("split at scale {scale}, moved by {by:?}: {e}"));
+                built(got.0, want, "a side of the split");
+            }
+        }
+    }
 }
 
 /// (#34750) A torus 8.0005/8, its hole 0.0005 across, less a coaxial cylinder of radius 0.00052:
