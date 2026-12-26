@@ -42635,16 +42635,10 @@ fn a_loft_s_whole_foot_chamfered_keeps_its_setback_on_every_edge() {
     }
 }
 
-/// #41144: a curved blade that leans, on a round bar: the foot of a side and the foot of an end,
-/// chamfered in one step, add what they add one by one, and the piece round the upright edge
-/// between them. Round a square corner that piece is `d^3 / 3`; here the walls lean. With one
-/// offset for the side's foot the two added 19% less than one by one.
-#[test]
-fn two_feet_of_a_leaning_curved_blade_chamfered_together_add_what_they_do_alone() {
-    use solidcore_ops::sweep::loft;
-    use solidcore_ops::{boolean::boolean, BooleanOp};
-    all_fixes();
-    // four corners [x, z] of a section at a distance y along the bar
+/// A curved blade that leans, lofted through four corners at y = 10, 14 and 18, standing in the
+/// plane z = 0 (#41144).
+fn leaning_blade() -> Body {
+    // four corners [x, z] of a section at a distance y along the blade
     let section = |y: f64, corners: [[f64; 2]; 4]| -> Vec<Curve> {
         let at = |i: usize| [corners[i % 4][0], y, corners[i % 4][1]];
         (0..4)
@@ -42654,7 +42648,7 @@ fn two_feet_of_a_leaning_curved_blade_chamfered_together_add_what_they_do_alone(
             })
             .collect()
     };
-    let blade = loft(
+    solidcore_ops::sweep::loft(
         &[
             section(10.0, [[2.7, -3.0], [-0.1, -3.0], [-2.6, 24.0], [0.2, 24.0]]),
             section(14.0, [[2.5, -3.0], [-0.3, -3.0], [9.4, 18.0], [12.2, 18.0]]),
@@ -42663,19 +42657,24 @@ fn two_feet_of_a_leaning_curved_blade_chamfered_together_add_what_they_do_alone(
         2,
         true,
     )
-    .unwrap();
-    // the bar's axis runs along y, its top at z = 0
-    let bar = make_cylinder([0.0, 0.0, -5.0], 25.0, 60.0).unwrap();
-    bar.transform(&[
-        [1.0, 0.0, 0.0, 0.0],
-        [0.0, 0.0, -1.0, 0.0],
-        [0.0, 1.0, 0.0, 0.0],
-        [0.0, 0.0, -25.0, 1.0],
-    ])
-    .unwrap();
-    let part = boolean(bar, blade, BooleanOp::Union).unwrap().unwrap();
-    // the feet by their middles: of the end at y = 10, and of the two sides
-    let on_bar = |p: &[f64; 3]| (p[0].hypot(p[2] + 25.0) - 25.0).abs() < 1e-5;
+    .unwrap()
+}
+
+/// The foot of each side of [`leaning_blade`] on `hub` and the foot of the end at `end_y`,
+/// chamfered in one step by each of `sizes`, add what they add one by one, and the piece round
+/// the upright edge between them. Round a square corner that piece is `d^3 / 3`; here the walls
+/// lean. `on_hub`: whether a point is on the hub's face.
+fn feet_of_a_leaning_blade_add_up(
+    hub: Body,
+    on_hub: impl Fn(&[f64; 3]) -> bool,
+    end_y: f64,
+    sizes: &[f64],
+) {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    let part = boolean(hub, leaning_blade(), BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    // the feet by their middles: of the two ends, and of the two sides
     let feet: Vec<(usize, f64)> = part
         .edge_samples(&part.own_order(), &[0.0, 0.3, 0.5, 1.0])
         .unwrap()
@@ -42684,15 +42683,15 @@ fn two_feet_of_a_leaning_curved_blade_chamfered_together_add_what_they_do_alone(
         .filter(|(_, s)| {
             s.len() == 4
                 && s.iter()
-                    .all(|p| on_bar(p) && p[1] > 9.99 && p[1] < 18.01 && p[0].abs() < 12.0)
+                    .all(|p| on_hub(p) && p[1] > 9.99 && p[1] < 18.01 && p[0].abs() < 12.0)
         })
         .map(|(e, s)| (e, s[2][1]))
         .collect();
     assert_eq!(feet.len(), 4, "{feet:?}");
-    let end = feet.iter().find(|f| f.1 < 10.01).unwrap().0;
+    let end = feet.iter().find(|f| (f.1 - end_y).abs() < 0.01).unwrap().0;
     let sides = feet.iter().filter(|f| f.1 > 10.01 && f.1 < 17.99);
     let before = volume(&part);
-    for d in [0.0375, 0.3] {
+    for &d in sizes {
         let added = |edges: &[usize]| {
             let made = chamfered_copy(&part, edges, d).unwrap();
             assert!(made.check(CheckLevel::All).unwrap().is_valid());
@@ -42706,6 +42705,42 @@ fn two_feet_of_a_leaning_curved_blade_chamfered_together_add_what_they_do_alone(
                 "side {side}, {d}: {corner} round the corner, {square} round a square one"
             );
         }
+    }
+}
+
+/// #41144: a curved blade that leans, on a round bar: with one offset for the side's foot the
+/// feet of a side and an end, chamfered in one step, added 19% less than one by one.
+#[test]
+fn two_feet_of_a_leaning_curved_blade_chamfered_together_add_what_they_do_alone() {
+    all_fixes();
+    // the bar's axis runs along y, its top at z = 0
+    let bar = make_cylinder([0.0, 0.0, -5.0], 25.0, 60.0).unwrap();
+    bar.transform(&[
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, -1.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, -25.0, 1.0],
+    ])
+    .unwrap();
+    let on_bar = |p: &[f64; 3]| (p[0].hypot(p[2] + 25.0) - 25.0).abs() < 1e-5;
+    feet_of_a_leaning_blade_add_up(bar, on_bar, 10.0, &[0.0375, 0.3]);
+}
+
+/// #41144: the same blade on a flat plate. The side's chamfer meets the end's plane a hair
+/// inside the upright edge, and the line between the two chamfers started a hair past the
+/// side's chamfer, off the plane: a kink, for which the pair was made again with one offset
+/// for the side's foot, at the wrong size.
+#[test]
+fn two_feet_of_a_leaning_curved_blade_on_a_plate_add_what_they_do_alone() {
+    all_fixes();
+    for end_y in [10.0, 18.0] {
+        let plate = make_box([-20.0, -5.0, -12.0], [40.0, 50.0, 12.0]).unwrap();
+        feet_of_a_leaning_blade_add_up(
+            plate,
+            |p| p[2].abs() < 1e-5,
+            end_y,
+            &[0.02, 0.0375, 0.05, 0.06, 0.3],
+        );
     }
 }
 
