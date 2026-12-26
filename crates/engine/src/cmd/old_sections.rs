@@ -1,9 +1,9 @@
 //! Which sections of a design saved by 0.69.0 to 0.73.0 were made before sections were exact.
 //!
-//! Such a design doesn't say ([`SectionReading::Unsettled`]), but the section of the body as it was
-//! saved does: an old link holds the circle of a cylinder cut at a slant, one made since holds a
-//! circle only where that is the exact section. Once the body is edited the two look the same, so
-//! the answer is stored in the design before its first edit (#40999).
+//! Such a design doesn't say ([`SectionReading::Unsettled`]), but what is built on the section does,
+//! with the body as it was saved: an old link's circle, of a cylinder cut at a slant, is named by an
+//! offset or a profile, and the exact section doesn't have it. An edit of the body or of those steps
+//! can hide that, so the answer is stored in the design before its first edit (#40999).
 
 use solidcraft_sketch::SectionReading;
 

@@ -19,9 +19,9 @@ use solidcraft_sketch::{Link, SectionReading};
 const LAST_SAMPLED_FORMAT: u32 = 96;
 
 /// Marks the section links of `doc`, just read from a file of format `version` that says nothing
-/// about how its sections were read. From a later file than [`LAST_SAMPLED_FORMAT`] only a link that
-/// holds nothing but lines, arcs and circles, all a sampled section ever gave, can be an old one:
-/// which it is shows when it is next read ([`read`]).
+/// about how its sections were read. Only a link that holds nothing but lines, arcs and circles, all
+/// a sampled section ever gave, can be an old one. In a later file than [`LAST_SAMPLED_FORMAT`] it
+/// can also be one made since: what is built on it tells, when it is next read ([`read`]).
 pub(crate) fn mark(doc: &mut crate::Document, version: u32) {
     for feature in &mut doc.features {
         let crate::FeatureKind::Sketch { sketch, .. } = &mut feature.kind else { continue };
@@ -30,12 +30,18 @@ pub(crate) fn mark(doc: &mut crate::Document, version: u32) {
             .iter()
             .map(|link| {
                 if link.kind != LinkKind::Intersect || !matches!(link.source, LinkSource::Body { .. } | LinkSource::Face { .. }) {
+                    return SectionReading::Exact;
+                }
+                let held = tally(&held_curves(sketch, link));
+                if held.free > 0 {
+                    // Also in an older format: a nightly build could save an exact section in one.
                     SectionReading::Exact
                 } else if version <= LAST_SAMPLED_FORMAT {
                     SectionReading::Sampled
+                } else if held == Tally::default() {
+                    SectionReading::Exact
                 } else {
-                    let held = tally(&held_curves(sketch, link));
-                    if held.free == 0 && held != Tally::default() { SectionReading::Unsettled } else { SectionReading::Exact }
+                    SectionReading::Unsettled
                 }
             })
             .collect();
@@ -46,28 +52,56 @@ pub(crate) fn mark(doc: &mut crate::Document, version: u32) {
 }
 
 /// How `link` of `sk` is read, and its sampled section when that is how. `exact` is its exact
-/// reading; `by_name` says that its face was found by name.
+/// reading; `by_name` says that its face was found by name, and `later` whether a later step names
+/// one of some curves.
 ///
-/// An unsettled link is taken for an old one when the exact section has curves it never held
-/// (a spline or an ellipse where the link holds lines and circles), or as many of another kind while
-/// the sampled one has just those it holds. That is the right answer for the body the design was saved
-/// with. A circle made since 0.69.0 whose cylinder was tilted after that reads the same as an old one,
-/// so a session settles its links before the first edit.
-pub(super) fn read(st: &ModelState, plane: &Plane, sk: &Sketch, link: &Link, exact: &Resolved, by_name: bool) -> (SectionReading, Option<Resolved>) {
+/// An unsettled link is read exactly, as the release that saved it did, whatever its curves look
+/// like: a circle made since 0.69.0 whose cylinder was tilted after that is still a circle in the
+/// file. It is an old one only where an offset, a constraint or a curve of the sketch, or a later
+/// step, holds one of its curves that the exact section no longer has and the sampled one does. What
+/// was built on that curve has failed since 0.69.0.
+pub(super) fn read(
+    st: &ModelState,
+    plane: &Plane,
+    sk: &Sketch,
+    link: &Link,
+    exact: &Resolved,
+    by_name: bool,
+    later: &dyn Fn(&[String]) -> bool,
+) -> (SectionReading, Option<Resolved>) {
     let sampled = || sampled_section(st, plane, exact, by_name);
     match link.section {
         SectionReading::Exact => (SectionReading::Exact, None),
         SectionReading::Sampled => (SectionReading::Sampled, sampled()),
         SectionReading::Unsettled => {
-            let (held, now) = (tally(&held_curves(sk, link)), tally(&exact.geom));
-            if now == held {
+            if tally(&exact.geom) == tally(&held_curves(sk, link)) {
+                return (SectionReading::Exact, None);
+            }
+            let inside = sk.link_curves_in_use(&link.id);
+            let kept = kept_curves(sk, link, exact);
+            let gone: Vec<String> = curve_ids(sk, link).into_iter().filter(|id| !kept.contains(id)).collect();
+            let gone: Vec<String> = gone.into_iter().filter(|id| inside.contains(id) || later(std::slice::from_ref(id))).collect();
+            if gone.is_empty() {
                 return (SectionReading::Exact, None);
             }
             match sampled() {
-                Some(old) if now.free > 0 || tally(&old.geom) == held => (SectionReading::Sampled, Some(old)),
+                Some(old) if kept_curves(sk, link, &old).iter().any(|id| gone.contains(id)) => (SectionReading::Sampled, Some(old)),
                 _ => (SectionReading::Exact, None),
             }
         }
+    }
+}
+
+fn curve_ids(sk: &Sketch, link: &Link) -> Vec<String> {
+    sk.link_curves(&link.id).into_iter().filter_map(|curve| sk.curves.get(curve)).map(|curve| curve.id.clone()).collect()
+}
+
+/// The ids of the curves `link` has once it is read as `section`: a held one keeps its id.
+fn kept_curves(sk: &Sketch, link: &Link, section: &Resolved) -> Vec<String> {
+    let mut read = sk.clone();
+    match read.update_link_named_pieces(&link.id, &section.geom, &section.edge_names, &[]) {
+        Ok(_) => curve_ids(&read, link),
+        Err(_) => Vec::new(),
     }
 }
 

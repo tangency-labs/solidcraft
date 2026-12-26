@@ -183,3 +183,36 @@ fn a_section_made_now_follows_the_exact_rod() {
     assert!(!s.doc.to_json().contains("\"section\""));
     plate_is(&mut s, 32.0 * std::f64::consts::PI / cos, 1e-4, "leaning");
 }
+
+/// Saved by 0.73.0 after the body was tilted by 5 degrees there, so the file still holds the circle
+/// of before though the section is an ellipse now, or begun in 0.68.0 and extruded in 0.73.0 by the
+/// ids of the exact section. No step names a curve only the old reading gives, so each opens as
+/// 0.73.0 has it, and an extrude still takes an edit. The plates are 2 thick: 600 less the hole's
+/// 16π / cos 5°, that region picked after the tilt, the cone's section `π h² t² / (cos² - sin² t²)^(3/2)`
+/// (`t` = 3 / 40, `h` the height of its tip), and the loft's circle of radius 6 halfway.
+#[test]
+fn a_section_0_73_0_read_exactly_stays_exact() {
+    use solidcraft_sketch::SectionReading;
+    use std::f64::consts::PI;
+    let (sin, cos) = (5f64.to_radians().det_sin(), 5f64.to_radians().det_cos());
+    let hole = 600.0 - 16.0 * PI / cos;
+    let (t, h) = (3.0 / 40.0, 80.0 * cos - 20.0);
+    let cone = PI * h * h * t * t / (cos * cos - sin * sin * t * t).det_powf(1.5);
+    for (fixture, area) in [
+        ("section-hole-tilted-0.73.0.sc", hole),
+        ("section-hole-tilted-then-picked-0.73.0.sc", hole),
+        ("section-cone-tilted-0.73.0.sc", cone),
+        ("section-loft-0.68.0-extruded-0.73.0.sc", 36.0 * PI),
+    ] {
+        let mut s = opened(fixture);
+        plate_is(&mut s, 2.0 * area, 1e-3, fixture);
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("differently"), "{fixture}: {said}");
+        run(&mut s, "timeline.compute_all", json!({}));
+        plate_is(&mut s, 2.0 * area, 1e-3, fixture);
+        let plate = s.doc.features.iter().rfind(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Extrude { .. })).expect("the plate").id;
+        run(&mut s, "timeline.edit", json!({"feature": plate, "set": {"extent": {"distance": "3"}}}));
+        assert_eq!(reading(&s), SectionReading::Exact, "{fixture}");
+        plate_is(&mut s, 3.0 * area, 1.5e-3, fixture);
+    }
+}

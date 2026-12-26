@@ -3649,6 +3649,37 @@ pub(crate) fn sketch_curves_unnamed(doc: &Document, id: u64) -> bool {
     })
 }
 
+/// Whether a step that uses sketch `id` names one of `curves`, ids of its curves: as they are
+/// (a picked profile, a projected curve), or in the name of a face or edge it made or a later step
+/// picks (`F3:side:s1`). A step that cannot be read counts as one that does.
+fn sketch_curves_named(doc: &Document, id: u64, curves: &[String]) -> bool {
+    let uses = |g: &crate::Feature| {
+        g.id != id
+            && (g.kind.input_sketches().contains(&id)
+                || matches!(&g.kind, crate::FeatureKind::Sketch { sketch, .. }
+                    if sketch.links.iter().any(|l| !source_sketches(&l.source).is_ok_and(|ids| !ids.contains(&id)))))
+    };
+    let users: Vec<(u64, String)> = doc.features.iter().filter(|g| uses(g)).map(|g| (g.id, format!("F{}:", g.id))).collect();
+    let roles: Vec<String> = curves.iter().map(|c| format!(":{c}")).collect();
+    let in_name = |text: &str| {
+        users.iter().any(|(_, made)| text.contains(made.as_str()))
+            && roles.iter().any(|role| text.split(role.as_str()).skip(1).any(|rest| !rest.starts_with(char::is_alphanumeric)))
+    };
+    fn any_text(v: &serde_json::Value, hit: &dyn Fn(&str) -> bool) -> bool {
+        match v {
+            serde_json::Value::String(text) => hit(text),
+            serde_json::Value::Array(all) => all.iter().any(|v| any_text(v, hit)),
+            serde_json::Value::Object(all) => all.iter().any(|(k, v)| hit(k) || any_text(v, hit)),
+            _ => false,
+        }
+    }
+    !users.is_empty()
+        && doc.features.iter().filter(|g| g.id != id).any(|g| {
+            let user = users.iter().any(|(u, _)| *u == g.id);
+            serde_json::to_value(g).map_or(true, |v| any_text(&v, &|text| user && curves.iter().any(|c| c == text) || in_name(text)))
+        })
+}
+
 /// [`refresh_links`] for a sketch attached to a face by `anchor`.
 pub fn refresh_face_anchor_links(
     doc: &Document,
@@ -4399,7 +4430,8 @@ pub(crate) fn refresh_sketch_links_with(
         match resolved {
             Ok(mut r) => {
                 // A section link made before sections were exact keeps its curves (#40999).
-                let (reading, section) = sampled::read(st, plane, sk, l, &r, by_name);
+                let named = |curves: &[String]| sketch_id.is_some_and(|id| sketch_curves_named(doc, id, curves));
+                let (reading, section) = sampled::read(st, plane, sk, l, &r, by_name, &named);
                 if let Some(section) = section {
                     r = section;
                 }
