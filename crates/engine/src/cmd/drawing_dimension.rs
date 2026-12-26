@@ -2005,9 +2005,17 @@ pub struct Outline {
     seen: SeenCylinder,
     /// The way from the cylinder's axis to the silhouette picked.
     way: Vec3,
+    /// How far, on paper and on the view's own axes, the silhouette lies from the axis.
+    offset: Vec2,
 }
 
 impl Outline {
+    /// From the cylinder's axis to the silhouette picked, in paper mm on the view's own axes: which
+    /// side of the cylinder the line is, and where its axis runs beside it.
+    pub fn offset(&self) -> Vec2 {
+        self.offset
+    }
+
     /// Whether the view shows both of the cylinder's silhouettes on the body's faces: a whole
     /// cylinder, whose diameter one outline gives. A fillet's quarter round shows one.
     pub fn whole(&self) -> bool {
@@ -2139,7 +2147,10 @@ fn cylinder_outline(
             if solidcraft_kernel::direction_cosine([out.x, out.y, 0.0], [at.x, at.y, 0.0])? > 0.0 { seen.way } else { -seen.way }
         }
     };
-    Some(Outline { seen, way })
+    // Its length as the sheet draws it, its way on the view's own axes, whatever its turn on the sheet.
+    let on_paper = on.frame.to_paper(c.origin + way * c.radius).dist(on.frame.to_paper(c.origin));
+    let offset = basis.dir_to_local(way).normalized()? * on_paper;
+    Some(Outline { seen, way, offset })
 }
 
 /// How a command's answer says where a reference stands with the model: the status's word, why
