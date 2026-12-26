@@ -2813,6 +2813,7 @@ mod offset_over_a_piece_saved;
 mod offset_over_features;
 mod offset_part_turn_twice;
 mod offset_two_bosses_saved;
+mod one_edge_spline_cuts;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;
 mod patch_half_discs_saved;
@@ -5279,6 +5280,8 @@ fn hole_direction_rejects_malformed_vectors_without_changing_the_design() {
         assert!((volume(&mut s) - 12_000.0).abs() < 1e-6);
     }
 }
+
+mod leftover_wedge_at_hole_exit_saved;
 
 /// The default normal and the accepted numeric vector forms still make the same blind hole.
 #[test]

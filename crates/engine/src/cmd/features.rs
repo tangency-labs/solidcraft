@@ -1646,6 +1646,10 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             Vec::new(),
             solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &s.model.state(), body, s.active_component, &solidcraft_doc::plain(edges)),
         ),
+        FeatureKind::SheetPath { edge, body, .. } => (
+            Vec::new(),
+            solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &s.model.state(), body, s.active_component, std::slice::from_ref(&edge.0)),
+        ),
         // A hole's reference edges (#37) are edges of the body it is drilled into.
         FeatureKind::Hole { position, references, .. } if !references.is_empty() => {
             let edges: Vec<Vec3> = references.iter().map(|r| r.edge.0).collect();
@@ -1669,6 +1673,12 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             (Vec::new(), solidcraft_doc::surface_edge_names(&s.doc, &s.model.state(), s.active_component, &kind))
         }
         _ => (Vec::new(), Vec::new()),
+    };
+    // A hem or path flange redefined keeps the names of the picks it leaves where they were, so
+    // the edit window never moves it by sending its saved points back (#31498).
+    let names = match s.redefining.and_then(|id| s.doc.feature(id)) {
+        Some(old) => super::edit::sheet_pick_names(old, &kind, names),
+        None => names,
     };
     let face_names = {
         let pts = kind.face_points();
