@@ -6079,7 +6079,8 @@ pub struct SimpleShell {
 /// part of its length only (`part_wall`), refused or measured thinner than asked, is made again
 /// with its hollow from the body without the sliver beside that wall. That shell too is kept only
 /// where it lost no hollow and its wall is nowhere thinner than asked; without it, a shell that
-/// is thinner than asked is refused.
+/// is thinner than asked is refused. That try is held to a count of work (`second_try`), and a
+/// shell by the rules for a touching wall ([`Kernel::with_touching_wall_rules`]) makes none.
 ///
 /// # Errors
 ///
@@ -6119,22 +6120,22 @@ pub fn shell_brep_simple_reporting(
         },
         Err(_) => None,
     };
-    kernel.short_walls.cut_off(true);
-    // without the second try of a ball's zone, so that the two do not multiply
-    let again = shell_leaving_short_walls(kernel, original, options, faces);
-    let cut = kernel.short_walls.cut_off(false);
-    let kept = again.and_then(|made| {
-        let shell = &made.shell;
-        let whole = cut
-            && !wall_room::opening_lost(kernel, original, shell, faces, wall)?
-            && wall_room::wall_kept(kernel, original, shell, faces, wall)?
-            && super::part_wall::too_near(kernel, original, shell, faces, wall, &parts)?.is_none();
-        Ok(whole.then_some(made))
-    });
-    match kept {
-        Ok(Some(made)) => return Ok(made),
-        Err(e) if e.is_cancelled() => return Err(e),
-        _ => {}
+    // (the rules for a touching wall are a second try at the whole shell already)
+    if !kernel.touching_wall_rules() {
+        let kept = super::second_try::within_its_work(kernel, |kernel| {
+            let Some(made) = shell_without_slivers(kernel, original, options, faces)? else {
+                return Ok(None);
+            };
+            let shell = &made.shell;
+            let whole = !wall_room::opening_lost(kernel, original, shell, faces, wall)?
+                && wall_room::wall_kept(kernel, original, shell, faces, wall)?
+                && super::part_wall::too_near(kernel, original, shell, faces, wall, &parts)?
+                    .is_none();
+            Ok(whole.then_some(made))
+        })?;
+        if let Some(made) = kept.flatten() {
+            return Ok(made);
+        }
     }
     match at {
         Some(at) => Err(failed(
@@ -6146,6 +6147,31 @@ pub fn shell_brep_simple_reporting(
         )),
         None => first,
     }
+}
+
+/// [`shell_brep_simple_reporting`]'s inward shell with its hollow from the body without the slivers
+/// beside its walls short over a part of their length; `None` where none was cut off. Its insets
+/// are cut where they cross again, and of the other second tries it makes only the one with the
+/// whole short walls left to the merge, which some blocks need beside it.
+fn shell_without_slivers(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> Result<Option<SimpleShell>> {
+    kernel.short_walls.cut_off(true);
+    kernel.short_walls.leave_alone(false);
+    kernel.inset_crossings.set_cut(true);
+    let mut made = shell_trying_splits(kernel, original, options, faces);
+    kernel.inset_crossings.set_cut(false);
+    let met = kernel.short_walls.leave_alone(false);
+    if met && matches!(&made, Err(e) if !e.is_cancelled()) {
+        kernel.short_walls.leave_alone(true);
+        made = shell_trying_splits(kernel, original, options, faces);
+        kernel.short_walls.leave_alone(false);
+    }
+    let cut = kernel.short_walls.cut_off(false);
+    made.map(|made| cut.then_some(made))
 }
 
 /// `r`'s value, or `None` where it failed: a check that fails leaves a shell, or its refusal, as

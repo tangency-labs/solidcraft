@@ -1226,7 +1226,10 @@ the hollow made from that copy is taken from the input. The tool is a wedge, so 
 between three planes, or two and a hole beyond the convex corner, with square plane ends, and N1 must
 reach N2 on N2's own face. This is a retry: only for a shell that is refused, or whose hollow is
 measured nearer than the wall to the body's walls (points beside the corner of N1' and N2', and the
-edges' ends, middles and quarters), and kept only where the same measurements find nothing. The
+edges' ends, middles and quarters), and kept only where the same measurements find nothing. It ends
+after a count of the kernel's checks, the same on every machine, and the first refusal then stands
+(`offset_executive/second_try.rs`, `a_second_try_ends_with_its_work`); a shell by the rules for a
+touching wall, a second try itself, makes no such retry. The
 hollow may come right up to an edge a wall shares with an open face where the two run smoothly
 together, and where the wall turns outward from it, as a slot's side from the slot's open floor: it
 runs on under the side up to the floor's plane
