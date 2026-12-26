@@ -62,8 +62,8 @@ use crate::blend::fillet_corner::p1::nurbs_curve;
 use crate::blend::fillet_executive::p3::FaceStitchAccess;
 use crate::blend::fillet_geom::p1::{FilletGeomId, FilletSurfaceStorage};
 use crate::blend::law_corners::{
-    arc_between, curve_between, find_law_corner_pieces, note_built_before_the_trim, sphere_zone,
-    LawCornerKind, LawCornerPieces,
+    arc_between, curve_between, find_law_corner_pieces, note_built_before_the_trim,
+    note_left_to_wider_search, sphere_zone, traced_crossings_only, LawCornerKind, LawCornerPieces,
 };
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::{BlendFailure, LawCornerSearch};
@@ -724,6 +724,11 @@ impl FilletSession<'_> {
                     let (start, end) = edge_ends(target, e)?;
                     let away = off(start).max(off(end));
                     if nearest.is_none_or(|(best, _, _)| away < best) {
+                        if nearest.is_some() && traced_crossings_only() {
+                            // the first one stays, and the wider search has another
+                            note_left_to_wider_search();
+                            break;
+                        }
                         nearest = Some((away, e, (start, end)));
                     }
                 }
@@ -837,16 +842,20 @@ impl FilletSession<'_> {
                     }
                     crossing = curve_between(k, curve, start, end, tol)?;
                 }
+                let traced_only = traced_crossings_only();
+                if crossing.is_none() && traced_only {
+                    note_left_to_wider_search();
+                }
                 // closed crossings run both ways between the rail points
                 for curve in &found.curves_3d {
-                    if crossing.is_some() {
+                    if crossing.is_some() || traced_only {
                         break;
                     }
                     crossing = arc_between(k, curve, start, end, corner, tol)?;
                 }
                 // a law that turns a little leaves the sides running past each other by less
                 // than a trace can tell apart: the first side's end section is then on both
-                if crossing.is_none() {
+                if crossing.is_none() && !traced_only {
                     let end_section = section(first, true)?;
                     if lies_on(k, &end_section, second, kept.tol_3d)? {
                         crossing = curve_between(k, &end_section, start, end, tol)?;
