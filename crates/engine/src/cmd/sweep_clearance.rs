@@ -217,7 +217,7 @@ fn each_meeting(swept: &HashMap<String, Aabb3>, moving: &[String], candidates: &
 /// distances and overlaps; every distance, however far).
 fn measure(t: &mut Session, pairs: &[(String, String)]) -> Result<HashMap<(String, String), Seen>> {
     let list: Vec<Value> = pairs.iter().map(|(a, b)| json!([a, b])).collect();
-    let reply = super::clearance::clearance(t, &json!({"pairs": list, "clearance": MAX_CLEARANCE}))?;
+    let reply = super::clearance::check_clearance(t, &json!({"pairs": list, "clearance": MAX_CLEARANCE}))?;
     let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
     let mut seen: HashMap<(String, String), Seen> = HashMap::new();
     let point = |v: Option<&Value>| -> Option<Vec3> {

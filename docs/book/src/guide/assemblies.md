@@ -338,6 +338,43 @@ says whether it is meant to be there (`intent`): `unintended`, or `intended:` an
 Combine takes both bodies, a screw sits in its tapped hole, or the pair was declared with a reason
 (`exclude_pairs: [["Bush", "Housing", "press fit"]]`, kept for the session).
 
+**Reviewing clashes over time.** An assembly is checked many times while it is being designed. The
+design can keep what you decided about each clash, so the next check only has to show what is
+different. There is no window for this yet; it works from commands, scripts and agents.
+
+```json
+{"command": "assembly.clash_review.set", "params": {"a": "Clash", "b": "Plate", "state": "accepted", "reason": "press fit"}}
+{"command": "assembly.clash_review.save_check", "params": {"clearance": 0.5}}
+{"command": "inspect.clearance", "params": {"review": true}}
+```
+
+`set` decides on a pair: `accepted` (the two are meant to meet), `to_fix` or `open`. Accepted is the
+same as **Mark intended**, so contacts marked before are accepted ones. As there, each side is a body
+or an occurrence, which means every body in it; a decision for the two bodies counts over one for an
+occurrence they are in. `save_check` checks the whole design and saves what it finds. With
+`review: true` the check says of each pair what became of it since:
+
+| State | Meaning |
+|---|---|
+| `new` | Not in the saved check, and nothing decided |
+| `changed` | Another volume, gap or place than the one decided on (or saved, when nothing was decided) |
+| `open`, `to_fix`, `accepted` | As it was, with this decision; `open` also when nothing was decided |
+| `fixed` | In the saved check, and measured clear now, or one of the two bodies is gone |
+| `not_checked` | In the saved check, and not measured by this one, with the reason |
+
+A pair is changed when the volume or gap differs by more than 1 % (and by more than the check's
+`min_volume` or `tolerance`), when the overlap is at another place of one of the bodies, or when the
+bodies moved against each other, both by more than 0.1 mm. So a cube that slides 5 mm along a plate
+is changed although it shares the same volume, and so is a bar turned in its frame until it hits the
+other two sides, while two parts that move together, or a shaft that turns in its bearing, are not.
+A changed pair keeps its decision and reason in view, and stays changed, also when the check is
+saved again, until you decide on it again.
+
+The check only reads. `set` and `save_check` are one undo step each. A renamed body keeps its
+decision, and so does each copy of a part. A body that is suppressed or whose feature fails, a
+check of other bodies or with a smaller clearance, or one that could not finish never makes a pair
+`fixed`. `assembly.clash_review.list` lists every decision.
+
 In the Interference window, **Copy as CSV** under the results puts the overlapping, too close and
 unchecked pairs on the clipboard, with volume, distance and location in millimetres.
 

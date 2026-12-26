@@ -24,6 +24,7 @@ use crate::params::{bad, num, string_list};
 use crate::schema::clearance::{Overlap, OverlapBounds, Unchecked};
 use crate::schema::interference::{InterferenceResult, PairTime, PlacedOverlap, PlacedUnchecked};
 use crate::{Result, Session};
+use solidcraft_doc::clash_review::{ClashDecision, Decision};
 
 /// Most pairs with overlapping bounding boxes one call intersects.
 pub(crate) const MAX_INTERFERENCE_PAIRS: usize = 20_000;
@@ -1423,7 +1424,20 @@ pub(super) struct Declared<'a> {
     session: HashMap<(Side, Side), (usize, &'a str)>,
     /// The saved pairs, by both orders of their sides: the first saved counts.
     saved: HashMap<(Side, Side), (usize, &'a solidcraft_doc::motion::IntendedContact)>,
+    /// The saved pairs still to be dealt with (`assembly.clash_review.set`, #39281), by both
+    /// orders of their sides: such a pair is not intended by a contact that covers more.
+    undone: HashMap<(Side, Side), &'a ClashDecision>,
     paths: HashMap<String, Vec<u64>>,
+}
+
+/// What the design says was decided about a pair of bodies.
+pub(super) struct Decided<'a> {
+    pub state: Decision,
+    pub reason: Option<&'a str>,
+    /// The two sides it was decided for.
+    pub sides: (&'a Side, &'a Side),
+    /// The intended contact, for an accepted pair.
+    contact: Option<&'a solidcraft_doc::motion::IntendedContact>,
 }
 
 /// Why a pair of bodies is intended.
@@ -1441,7 +1455,11 @@ impl<'a> Declared<'a> {
         let (declared, contacts) = (s.declared_overlaps.as_slice(), s.doc.assembly.intended_contacts.as_slice());
         let by_occurrence = |a: &Side, b: &Side| matches!((a, b), (Side::Occurrence(_), _) | (_, Side::Occurrence(_)));
         // Where each body sits, only for a pair declared by occurrence.
-        let paths = if declared.iter().any(|d| by_occurrence(&d.a, &d.b)) || contacts.iter().any(|c| by_occurrence(&c.a, &c.b)) {
+        let decisions = s.doc.assembly.clash_review.decisions.as_slice();
+        let paths = if declared.iter().any(|d| by_occurrence(&d.a, &d.b))
+            || contacts.iter().any(|c| by_occurrence(&c.a, &c.b))
+            || decisions.iter().any(|d| by_occurrence(&d.a, &d.b))
+        {
             s.doc.body_frames(&s.model.state()).into_iter().map(|(name, _, path, _)| (name, path)).collect()
         } else {
             HashMap::new()
@@ -1458,7 +1476,8 @@ impl<'a> Declared<'a> {
             saved.entry((c.a.clone(), c.b.clone())).or_insert((i, c));
             saved.entry((c.b.clone(), c.a.clone())).or_insert((i, c));
         }
-        Declared { session, saved, paths }
+        let undone = decisions.iter().flat_map(|d| [((d.a.clone(), d.b.clone()), d), ((d.b.clone(), d.a.clone()), d)]).collect();
+        Declared { session, saved, undone, paths }
     }
 
     /// The sides that mean the body named `name`: the body itself and each occurrence it is
@@ -1481,9 +1500,27 @@ impl<'a> Declared<'a> {
         let (sa, sb) = (self.sides_of(a), self.sides_of(b));
         let pairs = || sa.iter().flat_map(|x| sb.iter().map(move |y| (x.clone(), y.clone())));
         let session = pairs().filter_map(|k| self.session.get(&k)).max_by_key(|(i, _)| *i).map(|&(_, reason)| reason);
-        let saved = pairs().filter_map(|k| self.saved.get(&k)).min_by_key(|(i, _)| *i).map(|&(_, c)| c);
+        let saved = self.decided(&sa, &sb).and_then(|d| d.contact);
         let reason = session.or_else(|| saved.map(|c| c.reason.as_str()))?;
         Some(Declaration { reason, saved, session: session.is_some() })
+    }
+
+    /// What was decided about the pair of bodies that `sa` and `sb` mean (as [`Self::sides_of`]).
+    /// The one for the bodies themselves counts over the one for an occurrence of them; of a contact
+    /// and a pair to deal with that are as narrow, the one to deal with, and of two contacts the
+    /// first saved.
+    pub(super) fn decided(&self, sa: &[Side], sb: &[Side]) -> Option<Decided<'a>> {
+        let pairs = || sa.iter().flat_map(|x| sb.iter().map(move |y| (x.clone(), y.clone())));
+        let broad = |k: &(Side, Side)| [&k.0, &k.1].into_iter().filter(|x| matches!(x, Side::Occurrence(_))).count();
+        let undone = pairs().filter_map(|k| self.undone.get(&k).map(|d| (broad(&k), *d))).min_by_key(|(n, _)| *n);
+        let contact = pairs().filter_map(|k| self.saved.get(&k).map(|&(i, c)| (broad(&k), i, c))).min_by_key(|&(n, i, _)| (n, i));
+        if let Some((n, d)) = undone
+            && contact.is_none_or(|(m, ..)| n <= m)
+        {
+            return Some(Decided { state: d.state.into(), reason: d.reason.as_deref(), sides: (&d.a, &d.b), contact: None });
+        }
+        let (.., contact) = contact?;
+        Some(Decided { state: Decision::Accepted, reason: Some(contact.reason.as_str()), sides: (&contact.a, &contact.b), contact: Some(contact) })
     }
 }
 

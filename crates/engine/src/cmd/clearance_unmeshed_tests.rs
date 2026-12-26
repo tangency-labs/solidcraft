@@ -8,6 +8,7 @@ use std::sync::Arc;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
+use solidcraft_geom::Aabb3;
 
 use super::PlacedSource;
 use crate::Session;
@@ -16,6 +17,20 @@ thread_local! {
     /// The faces [`leave_out`] drops from the meshes of the named bodies, as a mesher that cannot
     /// mesh them leaves them out.
     static LEFT_OUT: RefCell<Vec<(String, usize)>> = const { RefCell::new(Vec::new()) };
+    /// The bodies whose exact box fails, with the outline [`outlined`] gives them instead.
+    static OUTLINED: RefCell<Vec<(String, Aabb3)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The boxes `clearance` prunes by and whether each is exact, with the outlines [`OUTLINED`] names.
+pub(super) fn outlined(mut boxes: Vec<Aabb3>, mut exact: Vec<bool>, solid: &[&solidcraft_doc::ModelBody]) -> (Vec<Aabb3>, Vec<bool>) {
+    OUTLINED.with_borrow(|outlined| {
+        for (b, slot) in solid.iter().zip(boxes.iter_mut().zip(&mut exact)) {
+            if let Some((_, outline)) = outlined.iter().find(|(name, _)| *name == b.name) {
+                (*slot.0, *slot.1) = (*outline, false);
+            }
+        }
+    });
+    (boxes, exact)
 }
 
 /// The meshes `clearance` measures, with the faces [`LEFT_OUT`] names taken out.
@@ -141,4 +156,20 @@ fn a_face_left_out_of_the_mesh_keeps_the_nearest_distance_exact() {
     assert_eq!(row["body"], json!("B"), "{r}");
     let d = row["distance_mm"].as_f64().unwrap_or(f64::NAN);
     assert!((d - 6.0).abs() < 1e-6, "6 mm expected: {r}");
+}
+
+/// A box from a body's outline can be smaller than the body. The bar's own says nothing of its far
+/// half, where a cube clashes with it: the check cannot tell, so the saved clash is not fixed.
+#[test]
+fn a_box_that_may_be_too_small_never_makes_a_clash_fixed() {
+    let mut s = bar_and_plate([80.0, 18.0, 0.0], 20.0, SIDE);
+    run(&mut s, "assembly.clash_review.save_check", json!({}));
+    let review = |s: &mut Session| run(s, "inspect.clearance", json!({"review": true}))["review"].clone();
+    assert_eq!(review(&mut s)["counts"]["open"], json!(1));
+    let half = Aabb3 { min: Vec3::ZERO, max: Vec3::new(50.0, 20.0, 20.0) };
+    OUTLINED.with_borrow_mut(|outlined| *outlined = vec![("A".to_string(), half)]);
+    let r = review(&mut s);
+    OUTLINED.with_borrow_mut(Vec::clear);
+    assert_eq!((&r["counts"]["fixed"], &r["counts"]["not_checked"]), (&json!(0), &json!(1)), "{r}");
+    assert!(r["not_checked"][0]["why"].as_str().is_some_and(|w| w.contains("box")), "{r}");
 }

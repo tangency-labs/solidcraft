@@ -66,7 +66,15 @@ pub fn measure_mass(b: &Body) -> Result<MassMeasure> {
     let _span = solidcraft_profile::span("kernel", "measure_mass");
     if let Some(mb) = &b.mesh {
         let (mm, bbox) = mb.measure();
-        return Ok(MassMeasure { volume: mm.volume, area: mm.area, centroid: mm.centroid, bbox, measured_by: "mesh", notes: Vec::new() });
+        return Ok(MassMeasure {
+            volume: mm.volume,
+            area: mm.area,
+            centroid: mm.centroid,
+            bbox,
+            inertia: None,
+            measured_by: "mesh",
+            notes: Vec::new(),
+        });
     }
     // A body another kernel holds (not solidcore's own form behind the loopback): its kernel's
     // integration, when it gives one.
@@ -81,23 +89,25 @@ pub fn measure_mass(b: &Body) -> Result<MassMeasure> {
             area: m.area,
             centroid: Vec3::from(m.centroid),
             bbox: b.exact_bounds()?,
+            inertia: None,
             measured_by,
             notes: Vec::new(),
         });
     }
     let mut form = None;
-    let (volume, area, centroid) = {
+    let ((volume, area, centroid), inertia) = {
         // Held while integrating so callers on other threads wait for this measurement instead of
         // duplicating SMLib work on clones of the same body.
         let mut slot = b.mass.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(cached) = slot.values {
+        let values = if let Some(cached) = slot.values {
             cached
         } else {
             let (kept, read) = integrate(b)?;
             form = Some(read);
             *slot = kept;
             slot.values.ok_or_else(|| crate::KernelError::Failed("SMLib mass properties gave no values".into()))?
-        }
+        };
+        (values, slot.inertia.map(Box::new))
     };
     if let Some(cell) = &b.volume
         && let Ok(mut vslot) = cell.lock()
@@ -105,7 +115,7 @@ pub fn measure_mass(b: &Body) -> Result<MassMeasure> {
     {
         *vslot = Some((0, volume));
     }
-    Ok(MassMeasure { volume, area, centroid, bbox: b.exact_bounds_on(form.as_deref())?, measured_by: "smlib", notes: Vec::new() })
+    Ok(MassMeasure { volume, area, centroid, bbox: b.exact_bounds_on(form.as_deref())?, inertia, measured_by: "smlib", notes: Vec::new() })
 }
 
 /// SMLib's integration of `b`: its `(volume, area, centroid)`, and its inertia about the centroid

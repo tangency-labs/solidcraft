@@ -870,6 +870,19 @@ impl ModelBody {
         Ok(m)
     }
 
+    /// The root mean square distances of the material from the body's three principal planes,
+    /// smallest first (mm; [`cad_geom::spread::Spread::radii`]): the same for every placement of
+    /// one shape. Integrated with [`Self::measure`], a placement's with its definition's. `None`
+    /// where the kernel integrates no exact inertia.
+    pub fn radii(&self) -> Option<[f64; 3]> {
+        let volume = self.measure().ok()?.volume;
+        let body = self.measure_placement.as_deref().and_then(|placed| placed.definition(&self.body)).unwrap_or(&self.body);
+        let before = body.kernel_forms_snapshot();
+        let inertia = kernel::measure_inertia(body);
+        body.release_kernel_forms_since(before);
+        cad_geom::spread::Spread::of_inertia(volume, inertia.ok()??)?.radii()
+    }
+
     /// Identity of this body's geometry where it stands: the same for a body evaluated or
     /// placed again from the same inputs at the same place, so work measured on it can be
     /// reused (none for a body the evaluation cache does not key).

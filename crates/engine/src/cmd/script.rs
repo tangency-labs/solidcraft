@@ -669,7 +669,7 @@ script_fields! {
 script_fields! {
     solidcraft_doc::joints::Assembly,
     handled: [joints, origins, links],
-    reported: [contact_sets, contact_enabled, contact_all, intended_contacts, studies, traces, exploded, item_numbers, mirrors],
+    reported: [contact_sets, contact_enabled, contact_all, intended_contacts, clash_review, studies, traces, exploded, item_numbers, mirrors],
     other: [
         // Grouped STEP imports and their clones contain nested components, which script export
         // refuses before collecting omissions.
@@ -734,6 +734,7 @@ fn timeline_steps(
         (doc.occurrences.iter().all(|o| o.bom_type.is_none()), "BOM types of placed parts (occurrence.bom_type)"),
         (doc.assembly.item_numbers.is_empty(), "saved BOM item numbers (assembly.bom.item.set)"),
         (doc.assembly.intended_contacts.is_empty(), "intended contacts (assembly.intended_contact.add)"),
+        (doc.assembly.clash_review.is_empty(), "clash decisions and the saved clash check (assembly.clash_review.set, .save_check)"),
         (doc.assembly.mirrors.is_empty(), "links from mirrored parts to their sources (component.mirror)"),
         (doc.named_selections.is_empty(), "named selections"),
         (doc.gears.is_empty(), "spur gear settings (gear.edit)"),
