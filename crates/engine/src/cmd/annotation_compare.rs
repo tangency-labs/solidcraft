@@ -12,14 +12,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
+use cad_geom::loop_flatten::within;
 use serde_json::{Value, json};
 use solidcraft_doc::annotations::{AnnotationPlane, ModelControls, ModelDatum, ModelFrame};
 use solidcraft_doc::drawing::dimension::Status;
 use solidcraft_doc::persistent_name::{self, EdgeName};
 use solidcraft_geom::gdt::{DatumReference, MaterialModifier};
-use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::Plane;
-use solidcraft_sketch::{Constraint, DimensionTolerance, Link, LinkSource};
+use solidcraft_kernel::api::record::{Plane, Vec3};
+use solidcraft_sketch::{Constraint, DimensionTolerance, Link, LinkGeom, LinkSource, Sketch};
 
 use super::CommandSpec;
 use super::annotation::{dimension_links, dimension_text, has_component, plane_now};
@@ -35,7 +35,7 @@ use crate::{EngineError, Result, Session};
 
 #[path = "annotation_compare_scope.rs"]
 mod scope;
-use scope::{Scope, Scopes};
+use scope::{Place, Scope, Scopes};
 
 const COMPARE: &str = "annotation.compare";
 const CONTRACT: TypedContract<CompareParams> = TypedContract::new();
@@ -62,7 +62,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(COMPARE, "Compare Annot
     .contract(&CONTRACT)
     .output(output_schema_for::<CompareResult>)
     .params(
-        "path?: a saved design (default: this design's own file, so what changed since the last save); component?: id (default: every component); limit?: 1 to 1000 (default 200); offset? → {path, warnings?, counts: [{change, count}], total, offset, next_offset, rows: [{kind: standard|datum|dimension|frame, component, change, matched_by?, before?, after?, causes?, why?, candidates?}]}: every datum feature, dimension and feature control frame of the saved design (before) and the open one (after). change is unresolved (not known: no certain counterpart, or what it is on isn't found; never read as equal), moved_to_other_faces, changed (not comparable, such as another datum order, modifier, size or area), tighter, looser, added, removed, presentation_only (its place, its leader, how its limits are written) or unchanged; rows come in that order. causes lists every reason on its own, [{what, change, before?, after?, delta?, unit?, lost_mm2?, added_mm2?, why}], so a tighter tolerance and a moved leader are two. matched_by says how the two versions were paired: id is certain; letters_and_faces, letters, faces and type_and_faces are proposals to confirm. Values are in mm and degrees whatever units the designs use; tighter and looser compare the limits of the same size on the same faces. A flat face says which area it lost and gained; a curved one its areas. Fit codes such as H7 are compared as text, their limits aren't known here. Where a component is placed isn't compared. The saved design is opened on its own and rebuilt if needed, never changed; a design keeps no older versions inside, so give the file of one. Read-only.",
+        "path?: a saved design (default: this design's own file, so what changed since the last save); component?: id (default: every component); limit?: 1 to 1000 (default 200); offset? → {path, warnings?, counts: [{change, count}], total, offset, next_offset, rows: [{kind: standard|datum|dimension|frame, component, change, matched_by?, before?, after?, causes?, why?, candidates?}]}: every datum feature, dimension and feature control frame of the saved design (before) and the open one (after). change is unresolved (not known: no certain counterpart, or what it is on isn't found; never read as equal), moved_to_other_faces, changed (not comparable, such as another datum order, modifier, size or area), tighter, looser, added, removed, presentation_only (its place, its leader, how its limits are written) or unchanged; rows come in that order. causes lists every reason on its own, [{what, change, before?, after?, delta?, unit?, lost_mm2?, added_mm2?, why}], so a tighter tolerance and a moved leader are two. matched_by says how the two versions were paired: id is certain; letters_and_faces, letters, faces and type_and_faces are proposals to confirm. Values are in mm and degrees whatever units the designs use; tighter and looser compare the limits of the same size on the same faces: a frame on a size or face that changed, or that names a datum that moved, reads changed. A flat face says which area it lost and gained; a curved one its areas. Fit codes such as H7 are compared as text, their limits aren't known here. Where a component is placed isn't compared, but another placement of the same part is another face. The saved design is opened on its own and rebuilt if needed, never changed; a design keeps no older versions inside, so give the file of one. Read-only.",
     )];
 
 fn compare(s: &mut Session, p: &Value) -> Result<Value> {
@@ -152,7 +152,10 @@ struct Ref {
     origin: Option<u64>,
     /// Its persistent name, as it is written now; empty when it has none.
     name: String,
+    /// The placement of its part it is on, from the root.
     path: Vec<u64>,
+    /// For what a plane's link projects: the placement of the plane's own part it was read from.
+    from: Vec<u64>,
     /// For what a plane's link projects: the link's source.
     source: Option<LinkSource>,
 }
@@ -164,7 +167,7 @@ impl Ref {
             ModelControls::Edge { edge: e, .. } => ("edge", &e.body, e.origin_feature, edge_name(&e.name), &e.path),
             ModelControls::Dimension { .. } => return None,
         };
-        Some(Ref { kind, body: body.clone(), now: renamed.now(body), origin: Some(origin), name, path: path.clone(), source: None })
+        Some(Ref { kind, body: body.clone(), now: renamed.now(body), origin: Some(origin), name, path: path.clone(), from: Vec::new(), source: None })
     }
 
     /// What a plane's link projects.
@@ -188,7 +191,15 @@ impl Ref {
             LinkSource::SketchPoint { sketch, point } => ("point", String::new(), format!("F{sketch}:{point}")),
             _ => ("other", String::new(), String::new()),
         };
-        Ref { kind, now: renamed.now(&body), body, origin: None, name, path: Vec::new(), source: Some(link.source.clone()) }
+        let placed = link.placement.clone().unwrap_or_default();
+        Ref { kind, now: renamed.now(&body), body, origin: None, name, path: placed.source, from: placed.author, source: Some(link.source.clone()) }
+    }
+
+    /// Whether the kind is one whose shape and place are compared on the model, or one that is
+    /// always the same: an origin and its axes and planes.
+    fn is_followed(&self) -> bool {
+        matches!(self.kind, "face" | "edge" | "vertex")
+            || matches!(self.source, Some(LinkSource::Origin | LinkSource::Axis { .. } | LinkSource::SketchAxis { .. } | LinkSource::Plane { .. }))
     }
 
     fn body_of(&self) -> scope::BodyOf<'_> {
@@ -200,11 +211,33 @@ impl Ref {
         if self.kind != other.kind {
             return Some(false);
         }
+        let one_placement = self.path == other.path && self.from == other.from;
         if self.name.is_empty() || other.name.is_empty() {
-            return (self.source.is_some() && self.source == other.source).then_some(true);
+            return (self.source.is_some() && self.source == other.source && one_placement).then_some(true);
         }
         let one_origin = self.origin.zip(other.origin).is_none_or(|(a, b)| a == b);
-        Some(self.name == other.name && self.now == other.now && self.path == other.path && one_origin)
+        Some(self.name == other.name && self.now == other.now && one_placement && one_origin)
+    }
+
+    /// Whether `other`, of the open design, lies exactly where this one, of the saved design, lay.
+    fn place(&self, other: &Ref, scopes: &mut Scopes) -> Place {
+        let unknown = |why: &str| Place::Unknown(why.to_owned());
+        if self.kind != other.kind {
+            return Place::Other;
+        }
+        if self.path != other.path {
+            return if self.path.is_empty() || other.path.is_empty() {
+                unknown("one of the two doesn't say which placement of its part it is on")
+            } else if scopes.is_placed(&self.path) {
+                Place::Other
+            } else {
+                unknown("the placement of its part it was on isn't in the open design any more")
+            };
+        }
+        if self.from != other.from {
+            return unknown("it was read from another placement of its plane's own part");
+        }
+        scopes.same_place(self.kind, (self.body_of(), &self.name), (other.body_of(), &other.name))
     }
 
     fn result(&self) -> ReferenceResult {
@@ -261,6 +294,61 @@ enum Content<'a> {
     Dimension(Box<Constraint>, Option<f64>),
 }
 
+/// The size dimension a frame or a datum is on.
+struct Size {
+    /// What it measures ([`measures`]).
+    measures: String,
+    /// What it measures now, in mm or radians.
+    value: Option<f64>,
+    angle: bool,
+}
+
+/// A curve or point of its plane's sketch that a dimension measures.
+struct Part {
+    id: String,
+    /// How it lies on the plane.
+    reads: LinkGeom,
+    /// It is all that its link projects. Else the dimension measures one side of a face, or one
+    /// end of an edge, and what the link projects doesn't say which.
+    whole: bool,
+}
+
+/// What dimension `c` of `sketch` measures, `curves` being how many each link projects.
+fn parts(sketch: &Sketch, c: &Constraint, curves: &HashMap<&str, usize>) -> Vec<Part> {
+    let projected = |link: &Option<String>| link.as_deref().map(|l| curves.get(l).copied().unwrap_or_default());
+    let (points, lines) = c.kind.indices();
+    let lines = lines.into_iter().filter_map(|i| {
+        let curve = sketch.curves.get(i)?;
+        Some(Part { id: curve.id.clone(), reads: sketch.curve_link_geom(i)?, whole: projected(&curve.link) == Some(1) })
+    });
+    let points = points.into_iter().filter_map(|i| {
+        let point = sketch.points.get(i)?;
+        Some(Part { id: point.id.clone(), reads: LinkGeom::Point(point.pos), whole: projected(&point.link) == Some(0) })
+    });
+    lines.chain(points).collect()
+}
+
+/// Two lists held against each other ([`paired`]).
+struct Paired<'r, T> {
+    pairs: Vec<(&'r T, &'r T)>,
+    /// What only the saved design has.
+    gone: Vec<&'r T>,
+    /// What only the open design has.
+    come: Vec<&'r T>,
+}
+
+/// Each of `a` with one of `b` that is the `same`, none of them twice, and what is left of both.
+fn paired<'r, T>(a: &'r [T], b: &'r [T], same: impl Fn(&T, &T) -> bool) -> Paired<'r, T> {
+    let mut out = Paired { pairs: Vec::new(), gone: Vec::new(), come: b.iter().collect() };
+    for x in a {
+        match out.come.iter().position(|y| same(x, y)) {
+            Some(i) => out.pairs.push((x, out.come.remove(i))),
+            None => out.gone.push(x),
+        }
+    }
+    out
+}
+
 /// A requirement's id among its kind: a dimension's is its plane's and its constraint's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Key<'a> {
@@ -274,8 +362,10 @@ struct Item<'a> {
     plane: &'a AnnotationPlane,
     key: Key<'a>,
     refs: Vec<Ref>,
-    /// For a frame or datum on a size: what that dimension measures.
-    size: Option<String>,
+    /// What it, or the size it is on, measures of them.
+    parts: Vec<Part>,
+    /// For a frame or datum on a size.
+    size: Option<Size>,
     /// Its status on its own model, and why when it isn't ok.
     status: (&'static str, Option<String>),
     content: Content<'a>,
@@ -431,16 +521,25 @@ fn version<'a>(s: &'a Session, component: Option<u64>, scale: f64, renamed: &Ren
         let now = (dimensions(plane) > 0).then(|| plane_now(s, plane));
         let by_id: HashMap<&str, &Constraint> =
             now.iter().flat_map(|n| &n.sketch.constraints).filter(|c| c.kind.is_dimension()).map(|c| (c.id.as_str(), c)).collect();
-        let links = |id: &str| -> Vec<Ref> {
-            let Some((now, c)) = now.as_ref().zip(by_id.get(id)) else { return Vec::new() };
-            dimension_links(&now.sketch, c).into_iter().map(|l| Ref::of_link(l, renamed)).collect()
+        let mut curves: HashMap<&str, usize> = HashMap::new();
+        for link in now.iter().flat_map(|n| &n.sketch.curves).filter_map(|c| c.link.as_deref()) {
+            *curves.entry(link).or_default() += 1;
+        }
+        let measured = |id: &str| -> (Vec<Ref>, Vec<Part>) {
+            let Some((now, c)) = now.as_ref().zip(by_id.get(id)) else { return Default::default() };
+            let refs = dimension_links(&now.sketch, c).into_iter().map(|l| Ref::of_link(l, renamed)).collect();
+            (refs, parts(&now.sketch, c, &curves))
         };
+        let value = |c: &Constraint| now.as_ref().and_then(|n| solidcraft_sketch::measure_dimension(&n.sketch, &c.kind));
         let is_lost = |id: &str| now.as_ref().is_some_and(|n| n.is_lost(id));
         // What is on a plane that isn't found reads as its plane does.
         let on_plane = words(s.doc.annotation_plane_status(&s.model, plane), "the plane it is on");
         let on = |controls: &ModelControls| match controls {
-            ModelControls::Dimension { constraint } => (links(constraint), by_id.get(constraint.as_str()).map(|c| measures(c))),
-            _ => (Ref::of(controls, renamed).into_iter().collect(), None),
+            ModelControls::Dimension { constraint } => {
+                let size = by_id.get(constraint.as_str()).map(|c| Size { measures: measures(c), value: value(c), angle: c.kind.is_angle() });
+                (measured(constraint), size)
+            }
+            _ => ((Ref::of(controls, renamed).into_iter().collect(), Vec::new()), None),
         };
         let status = |controls: &ModelControls| match controls {
             _ if on_plane.0 != "ok" => on_plane.clone(),
@@ -450,13 +549,14 @@ fn version<'a>(s: &'a Session, component: Option<u64>, scale: f64, renamed: &Ren
             _ => words(s.doc.resolve_model_controls(&s.model, plane, controls).0, "what it is on"),
         };
         for d in &plane.datums {
-            let (refs, size) = on(&d.controls);
+            let ((refs, parts), size) = on(&d.controls);
             found.datums.entry((plane.component, d.letters.as_str())).or_default().push(found.items.len());
             found.items.push(Item {
                 kind: ComparedKind::Datum,
                 plane,
                 key: Key::Record(d.id),
                 refs,
+                parts,
                 size,
                 status: status(&d.controls),
                 content: Content::Datum(d),
@@ -465,7 +565,7 @@ fn version<'a>(s: &'a Session, component: Option<u64>, scale: f64, renamed: &Ren
         }
         for c in plane.sketch.constraints.iter().filter(|c| c.kind.is_dimension()) {
             let current = by_id.get(c.id.as_str()).copied().unwrap_or(c);
-            let value = now.as_ref().and_then(|n| solidcraft_sketch::measure_dimension(&n.sketch, &current.kind));
+            let value = value(current);
             let status = if on_plane.0 != "ok" {
                 on_plane.clone()
             } else if is_lost(&c.id) {
@@ -475,11 +575,13 @@ fn version<'a>(s: &'a Session, component: Option<u64>, scale: f64, renamed: &Ren
             } else {
                 ("ok", None)
             };
+            let (refs, parts) = measured(&c.id);
             found.items.push(Item {
                 kind: ComparedKind::Dimension,
                 plane,
                 key: Key::Dimension(plane.id, &c.id),
-                refs: links(&c.id),
+                refs,
+                parts,
                 size: None,
                 status,
                 text: value.map(|v| dimension_text(current, v, scale)),
@@ -487,12 +589,13 @@ fn version<'a>(s: &'a Session, component: Option<u64>, scale: f64, renamed: &Ren
             });
         }
         for f in &plane.frames {
-            let (refs, size) = on(&f.controls);
+            let ((refs, parts), size) = on(&f.controls);
             found.items.push(Item {
                 kind: ComparedKind::Frame,
                 plane,
                 key: Key::Record(f.id),
                 refs,
+                parts,
                 size,
                 status: status(&f.controls),
                 content: Content::Frame(f),
@@ -821,22 +924,15 @@ fn causes(old: &Version, a: &Item, new: &Version, b: &Item, scopes: &mut Scopes)
             out.push(cause(ComparedPart::Reference, Unresolved, format!("{whose}: {why}")).values(a.status.0, b.status.0));
         }
     }
-    let on = |i: &Item| match i.controls() {
-        Some(ModelControls::Face { .. }) => "face",
-        Some(ModelControls::Edge { .. }) => "edge",
-        Some(ModelControls::Dimension { .. }) => "size",
-        None => "",
-    };
-    if on(a) != on(b) || a.size != b.size {
-        let value = |i: &Item| i.size.clone().map_or_else(|| on(i).to_owned(), |s| format!("size: {s}"));
-        out.push(cause(ComparedPart::Controls, Changed, "it is on another kind of thing now").values(value(a), value(b)));
-    }
-    out.extend(where_it_is(a, b, scopes));
-    // Limits are compared only where both are on one thing that is found.
-    let one_thing = out.iter().all(|c| matches!(c.change, Changed) && c.what == ComparedPart::Scope);
+    let plane = on_plane(old, a, new, b);
+    out.extend(what_it_is_on(a, b, plane.is_none(), scopes));
     let is_datum = matches!(b.content, Content::Datum(_));
-    out.extend(on_plane(old, a, new, b).map(|(turned, why)| {
-        let change = if turned && !is_datum { Changed } else { PresentationOnly };
+    let turned = plane.as_ref().is_some_and(|(turned, _)| *turned) && !is_datum;
+    // Limits are compared only where both are on one thing that is found, read the same way.
+    let one_thing = !turned && out.iter().all(|c| matches!(c.change, Changed) && c.what == ComparedPart::Scope);
+    let as_it_was = !turned && out.is_empty();
+    out.extend(plane.map(|(_, why)| {
+        let change = if turned { Changed } else { PresentationOnly };
         cause(ComparedPart::Plane, change, why).values(a.plane.name.as_str(), b.plane.name.as_str())
     }));
     match (&a.content, &b.content) {
@@ -846,12 +942,12 @@ fn causes(old: &Version, a: &Item, new: &Version, b: &Item, scopes: &mut Scopes)
             }
         }
         (Content::Dimension(x, from), Content::Dimension(y, to)) => out.extend(dimension(x, *from, y, *to, one_thing)),
-        (Content::Frame(x), Content::Frame(y)) => out.extend(frame((old, a.component(), x), (new, b.component(), y), one_thing)),
+        (Content::Frame(x), Content::Frame(y)) => out.extend(frame((old, a.component(), x), (new, b.component(), y), as_it_was, scopes)),
         _ => out.push(cause(ComparedPart::Controls, Unresolved, "the two aren't of one kind")),
     }
     let shown = |p: Option<[f64; 2]>| p.map_or(Value::Null, |[x, y]| json!([rounded(x), rounded(y)]));
     let moved = match (a.at(), b.at()) {
-        (Some(p), Some(q)) => !near(&p, &q),
+        (Some([x, y]), Some([u, v])) => !within(Vec3::new(x, y, 0.0), Vec3::new(u, v, 0.0), SAME_LENGTH),
         (p, q) => p.is_some() != q.is_some(),
     };
     if moved {
@@ -864,33 +960,75 @@ fn causes(old: &Version, a: &Item, new: &Version, b: &Item, scopes: &mut Scopes)
     out
 }
 
+/// Every reason what `b` is on, in the open design, isn't what `a` was on in the saved one: the kind
+/// of thing, the faces and edges, and the size. `still`: the plane they are read on lies as it did.
+fn what_it_is_on(a: &Item, b: &Item, still: bool, scopes: &mut Scopes) -> Vec<CompareCause> {
+    use CompareChange::{Changed, MovedToOtherFaces, Unresolved};
+    let mut out = Vec::new();
+    let kind = |i: &Item| match i.controls() {
+        Some(ModelControls::Face { .. }) => "face".to_owned(),
+        Some(ModelControls::Edge { .. }) => "edge".to_owned(),
+        Some(ModelControls::Dimension { .. }) => format!("size: {}", i.size.as_ref().map_or("not found", |s| s.measures.as_str())),
+        None => String::new(),
+    };
+    let one_kind = kind(a) == kind(b);
+    if !one_kind {
+        out.push(cause(ComparedPart::Controls, Changed, "it is on another kind of thing now").values(kind(a), kind(b)));
+    }
+    out.extend(where_it_is(a, b, scopes));
+    // Which side or end is asked only of two of one type on the same faces and edges.
+    let one_type = a.kind != ComparedKind::Dimension || a.type_name() == b.type_name();
+    if one_kind && one_type && !out.iter().any(|c| matches!(c.change, Unresolved | MovedToOtherFaces)) {
+        out.extend(which_part(a, b, still && out.is_empty()));
+    }
+    if let (Some(x), Some(y), true) = (&a.size, &b.size, one_kind) {
+        match (x.value, y.value) {
+            (Some(from), Some(to)) => out.extend(nominal(from, to, y.angle)),
+            _ if a.status.0 != "ok" || b.status.0 != "ok" => {}
+            _ => out.push(cause(ComparedPart::Nominal, Unresolved, "the size it is on can't be measured on both models")),
+        }
+    }
+    out
+}
+
 /// What changed in the faces and edges the two are on: which they are, then their shape.
 fn where_it_is(a: &Item, b: &Item, scopes: &mut Scopes) -> Vec<CompareCause> {
     use CompareChange::{Changed, MovedToOtherFaces, Unresolved};
     let mut out = Vec::new();
     let list = |i: &Item| Value::from(i.refs.iter().map(|r| r.name.clone()).collect::<Vec<_>>());
-    let mut pairs = Vec::new();
-    let (mut unknown, mut other) = (false, a.refs.len() != b.refs.len());
-    for r in &a.refs {
-        let answers: Vec<(Option<bool>, &Ref)> = b.refs.iter().map(|o| (r.same(o), o)).collect();
-        match answers.iter().find(|(same, _)| *same == Some(true)) {
-            Some((_, o)) => pairs.push((r, *o)),
-            None if answers.iter().any(|(same, _)| same.is_none()) => unknown = true,
-            None => other = true,
-        }
-    }
-    if unknown {
+    let Paired { pairs, mut gone, mut come } = paired(&a.refs, &b.refs, |r, o| r.same(o) == Some(true));
+    if gone.iter().any(|r| come.iter().any(|o| r.same(o).is_none())) {
         out.push(cause(ComparedPart::Reference, Unresolved, "what it is on has no persistent name to compare by").values(list(a), list(b)));
-    } else if other {
+    } else if !gone.is_empty() || !come.is_empty() {
         // A face made another way (its feature deleted and built again) has another name in the same
-        // place: that isn't a move, and only a person can say that it is the same one.
-        let left = |r: &&Ref| !pairs.iter().any(|(p, _): &(&Ref, &Ref)| std::ptr::eq(*p, *r));
-        let mut lies_there =
-            |r: &Ref| b.refs.iter().any(|o| r.kind == o.kind && scopes.same_place(r.kind, (r.body_of(), &r.name), (o.body_of(), &o.name)));
-        let (change, part, why) = if a.refs.len() == b.refs.len() && a.refs.iter().filter(left).all(&mut lies_there) {
-            (Unresolved, ComparedPart::Identity, "what it is on has another name now and lies exactly where the old one was")
-        } else {
-            (MovedToOtherFaces, ComparedPart::Faces, "it is on other faces or edges now")
+        // place: that isn't a move, and only a person can say that it is the same one. Nor is it a
+        // move where the place can't be told.
+        let (mut elsewhere, mut doubt) = (gone.len() != come.len(), None);
+        if elsewhere {
+            gone.clear();
+        }
+        for r in gone {
+            let mut unknown = None;
+            let there = come.iter().position(|o| match r.place(o, scopes) {
+                Place::Same => true,
+                Place::Other => false,
+                Place::Unknown(why) => {
+                    unknown.get_or_insert(why);
+                    false
+                }
+            });
+            if let Some(i) = there {
+                come.remove(i);
+            } else if unknown.is_some() {
+                doubt = doubt.or(unknown);
+            } else {
+                elsewhere = true;
+            }
+        }
+        let (change, part, why) = match doubt {
+            _ if elsewhere => (MovedToOtherFaces, ComparedPart::Faces, "it is on other faces or edges now".to_owned()),
+            Some(why) => (Unresolved, ComparedPart::Identity, format!("it isn't known whether this is what it was on: {why}")),
+            None => (Unresolved, ComparedPart::Identity, "what it is on has another name now and lies exactly where the old one was".to_owned()),
         };
         out.push(cause(part, change, why).values(list(a), list(b)));
     }
@@ -898,6 +1036,7 @@ fn where_it_is(a: &Item, b: &Item, scopes: &mut Scopes) -> Vec<CompareCause> {
         let found = match r.kind {
             "face" => scopes.face(r.body_of(), o.body_of(), &r.name),
             "edge" => scopes.edge(r.body_of(), o.body_of(), &r.name),
+            "vertex" => scopes.corner(r.body_of(), o.body_of(), &r.name),
             _ => continue,
         };
         match found {
@@ -920,6 +1059,29 @@ fn where_it_is(a: &Item, b: &Item, scopes: &mut Scopes) -> Vec<CompareCause> {
     out
 }
 
+/// Whether the two measure the same part of what they are on: a face has several sides and an edge
+/// two ends. `one_place`: all of it, and the plane it is read on, is where it was.
+fn which_part(a: &Item, b: &Item, one_place: bool) -> Option<CompareCause> {
+    let read = paired(&a.parts, &b.parts, |p, q| p.reads == q.reads);
+    if read.gone.is_empty() && read.come.is_empty() {
+        return None;
+    }
+    if a.refs.iter().any(|r| !r.is_followed()) {
+        let why = "what it is on isn't a face, an edge or a corner, and it lies another way on its plane now: what became of it isn't known";
+        return Some(cause(ComparedPart::Identity, CompareChange::Unresolved, why));
+    }
+    let ids = |i: &Item| i.parts.iter().map(|p| p.id.clone()).collect::<BTreeSet<_>>();
+    if a.parts.iter().chain(&b.parts).all(|p| p.whole) || (a.plane.id == b.plane.id && ids(a) == ids(b)) {
+        return None;
+    }
+    Some(if one_place {
+        cause(ComparedPart::Measures, CompareChange::Changed, "it measures another side, corner or end of the same faces and edges now")
+    } else {
+        let why = "it isn't certain that it measures the same side, corner or end of what it is on: that or its plane changed too";
+        cause(ComparedPart::Measures, CompareChange::Unresolved, why)
+    })
+}
+
 /// Whether the plane it is read on faces another way now, and what became of it; `None` when it
 /// lies as it did, or isn't found (its status says that).
 fn on_plane(old: &Version, a: &Item, new: &Version, b: &Item) -> Option<(bool, String)> {
@@ -932,7 +1094,7 @@ fn on_plane(old: &Version, a: &Item, new: &Version, b: &Item) -> Option<(bool, S
     if a.plane.id != b.plane.id {
         return Some((false, "it is on another annotation plane, facing the same way".into()));
     }
-    let lies = p.origin.dist(q.origin) <= SAME_LENGTH && p.x.dist(q.x) <= SAME_LENGTH && p.y.dist(q.y) <= SAME_LENGTH;
+    let lies = [(p.origin, q.origin), (p.x, q.x), (p.y, q.y)].into_iter().all(|(v, w)| within(v, w, SAME_LENGTH));
     (!lies).then(|| (false, "the plane it is read on was moved or turned in itself".into()))
 }
 
@@ -942,8 +1104,8 @@ fn leader(a: &Item, b: &Item) -> Option<CompareCause> {
     let moved = cause(ComparedPart::Leader, CompareChange::PresentationOnly, why);
     match (a.controls()?, b.controls()?) {
         (ModelControls::Face { at: p, .. }, ModelControls::Face { at: q, .. }) => {
-            let point = |v: &solidcraft_kernel::api::record::Vec3| json!(<[f64; 3]>::from(*v).map(rounded));
-            (p.dist(*q) > SAME_LENGTH).then(|| CompareCause { unit: Some("mm".into()), ..moved.values(point(p), point(q)) })
+            let point = |v: &Vec3| json!(<[f64; 3]>::from(*v).map(rounded));
+            (!within(*p, *q, SAME_LENGTH)).then(|| CompareCause { unit: Some("mm".into()), ..moved.values(point(p), point(q)) })
         }
         (ModelControls::Edge { along: p, .. }, ModelControls::Edge { along: q, .. }) => {
             // Without a place of its own it ends at the edge's middle.
@@ -954,8 +1116,11 @@ fn leader(a: &Item, b: &Item) -> Option<CompareCause> {
     }
 }
 
-fn near(p: &[f64; 2], q: &[f64; 2]) -> bool {
-    p.iter().zip(q).all(|(a, b)| (a - b).abs() <= SAME_LENGTH)
+/// The cause when a size measured `from` (mm or radians) in the saved design and `to` in the open one.
+fn nominal(from: f64, to: f64, angle: bool) -> Option<CompareCause> {
+    let (eps, unit) = if angle { (SAME_ANGLE, "deg") } else { (SAME_LENGTH, "mm") };
+    let changed = cause(ComparedPart::Nominal, CompareChange::Changed, "the model has another size here");
+    ((from - to).abs() > eps).then(|| changed.numbers(shown(from, angle), shown(to, angle), unit))
 }
 
 /// What changed in a dimension, measured `from` in the saved design and `to` in the open one.
@@ -982,11 +1147,9 @@ fn dimension(x: &Constraint, from: Option<f64>, y: &Constraint, to: Option<f64>,
     let one_kind = angle == x.kind.is_angle();
     let mut one_size = false;
     if let (Some(from), Some(to), true) = (from, to, one_kind) {
-        let (eps, unit) = if angle { (SAME_ANGLE, "deg") } else { (SAME_LENGTH, "mm") };
-        one_size = (from - to).abs() <= eps;
-        if !one_size {
-            out.push(cause(ComparedPart::Nominal, Changed, "the model has another size here").numbers(shown(from, angle), shown(to, angle), unit));
-        }
+        let size = nominal(from, to, angle);
+        one_size = size.is_none();
+        out.extend(size);
     }
     let why_not = if !one_thing {
         Some("it isn't certain that both are on the same thing, so their limits aren't compared")
@@ -1084,8 +1247,9 @@ fn with_limits(c: CompareCause, old: Limited, new: Limited, angle: bool) -> Comp
     CompareCause { delta, unit: Some(unit.into()), ..c.values(value(old), value(new)) }
 }
 
-/// What changed in a frame, each with its version and component.
-fn frame(old: (&Version, u64, &ModelFrame), new: (&Version, u64, &ModelFrame), one_thing: bool) -> Vec<CompareCause> {
+/// What changed in a frame, each with its version and component. `as_it_was`: what it is on, and the
+/// plane it is read on, are as they were.
+fn frame(old: (&Version, u64, &ModelFrame), new: (&Version, u64, &ModelFrame), as_it_was: bool, scopes: &mut Scopes) -> Vec<CompareCause> {
     use CompareChange::{Changed, Looser, Tighter};
     let mut out = Vec::new();
     let ((_, _, x), (_, _, y)) = (old, new);
@@ -1123,12 +1287,12 @@ fn frame(old: (&Version, u64, &ModelFrame), new: (&Version, u64, &ModelFrame), o
         let list = |f: &ModelFrame| Value::from(f.datums.iter().map(datum_text).collect::<Vec<_>>());
         out.push(cause(ComparedPart::Datums, Changed, why).values(list(x), list(y)));
     }
-    out.extend(datum_features(old, new));
+    out.extend(datum_features(old, new, scopes));
     let (was, is) = (x.zone.value_mm, y.zone.value_mm);
     if (was - is).abs() > SAME_TYPED {
         let standard = |(v, component, _): (&Version, u64, &ModelFrame)| v.s.doc.annotations.standard_in_use(component, &v.s.doc.units);
-        let (change, why) = if !one_thing {
-            (Changed, "it isn't certain that both are on the same thing, so it can't be said which is tighter")
+        let (change, why) = if !as_it_was {
+            (Changed, "what it is on changed too, or isn't certain, so it can't be said which is tighter")
         } else if !out.is_empty() {
             (Changed, "more than its value changed, so it can't be said which is tighter")
         } else if standard(old) != standard(new) {
@@ -1148,43 +1312,38 @@ fn datum_text(d: &DatumReference) -> String {
     d.material.map_or_else(|| d.identifier.clone(), |m| format!("{} {}", d.identifier, word(m)))
 }
 
-/// The datum features behind the letters both frames name: whether they are the same ones.
-fn datum_features(old: (&Version, u64, &ModelFrame), new: (&Version, u64, &ModelFrame)) -> Vec<CompareCause> {
-    use CompareChange::{Changed, Unresolved};
-    let mut out = Vec::new();
-    let one = |v: &Version, component: u64, letters: &str| -> std::result::Result<Vec<Ref>, String> {
+/// The datum features behind the letters both frames name: whether they are the same ones, where they
+/// were. A flat one that only covers another area gives the same plane; its own row says so.
+fn datum_features(old: (&Version, u64, &ModelFrame), new: (&Version, u64, &ModelFrame), scopes: &mut Scopes) -> Vec<CompareCause> {
+    use CompareChange::{Changed, MovedToOtherFaces, Unresolved};
+    fn one<'v>(v: &'v Version, component: u64, letters: &str) -> std::result::Result<&'v Item<'v>, String> {
         let found = v.datums.get(&(component, letters)).map(Vec::as_slice).unwrap_or_default();
         match found {
-            [i] => match v.items.get(*i) {
-                Some(d) if d.status.0 == "ok" => Ok(d.refs.clone()),
-                _ => Err(format!("datum {letters} isn't found on its model")),
-            },
+            [i] => v.items.get(*i).filter(|d| d.status.0 == "ok").ok_or_else(|| format!("datum {letters} isn't found on its model")),
             [] => Err(format!("no datum feature {letters}")),
             many => Err(format!("{} datum features {letters}", many.len())),
         }
-    };
+    }
+    let mut out = Vec::new();
     let ((v, c, x), (w, e, y)) = (old, new);
     let both: BTreeSet<&str> = y.datums.iter().map(|d| d.identifier.as_str()).filter(|l| x.datums.iter().any(|d| d.identifier == *l)).collect();
     for letters in both {
-        let (was, is) = (one(v, c, letters), one(w, e, letters));
-        let names = |refs: &[Ref]| Value::from(refs.iter().map(|r| r.name.clone()).collect::<Vec<_>>());
-        match (was, is) {
+        let open = |why: String| cause(ComparedPart::DatumFeature, Unresolved, why);
+        match (one(v, c, letters), one(w, e, letters)) {
             (Ok(p), Ok(q)) => {
-                let same = |r: &Ref| q.iter().map(|o| r.same(o)).max_by_key(|s| *s == Some(true)).flatten();
-                if p.len() != q.len() || p.iter().any(|r| same(r) == Some(false)) {
-                    out.push(
-                        cause(ComparedPart::DatumFeature, Changed, format!("datum {letters} is on other faces now")).values(names(&p), names(&q)),
-                    );
-                } else if p.iter().any(|r| same(r).is_none()) {
-                    out.push(cause(
-                        ComparedPart::DatumFeature,
-                        Unresolved,
-                        format!("what datum {letters} is on has no persistent name to compare by"),
-                    ));
-                }
+                let still = on_plane(v, p, w, q).is_none();
+                let gravest = what_it_is_on(p, q, still, scopes).into_iter().filter(|c| c.lost_mm2.is_none()).min_by_key(|c| c.change);
+                out.extend(gravest.map(|c| {
+                    let (change, why) = match c.change {
+                        Unresolved => (Unresolved, format!("datum {letters}: {}", c.why)),
+                        MovedToOtherFaces => (Changed, format!("datum {letters} is on other faces now")),
+                        _ => (Changed, format!("datum {letters}: {}", c.why)),
+                    };
+                    CompareCause { what: ComparedPart::DatumFeature, change, why, ..c }
+                }));
             }
-            (Err(why), _) => out.push(cause(ComparedPart::DatumFeature, Unresolved, format!("in the saved design: {why}"))),
-            (_, Err(why)) => out.push(cause(ComparedPart::DatumFeature, Unresolved, format!("in the open design: {why}"))),
+            (Err(why), _) => out.push(open(format!("in the saved design: {why}"))),
+            (_, Err(why)) => out.push(open(format!("in the open design: {why}"))),
         }
     }
     out

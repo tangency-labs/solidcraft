@@ -1411,6 +1411,265 @@ fn annotation_compare_leaves_a_frame_on_a_renumbered_copy_open() {
     assert_eq!((renumbered["change"].as_str(), reasons(&renumbered)), (Some("unresolved"), vec![reason("identity", "unresolved")]), "{renumbered}");
 }
 
+/// A frame says that it moved only where its new face or edge surely isn't the old one. One made
+/// again another way in the same place, or cut and renamed, stays open.
+#[test]
+fn annotation_compare_calls_only_what_is_surely_elsewhere_moved() {
+    let (mut s, plane, ..) = annotated_plate();
+    let mut frame = |controls: Value, characteristic: &str| {
+        let set = json!({"plane": plane, "controls": controls, "at": [20, 55], "characteristic": characteristic, "tolerance_mm": 0.1});
+        run(&mut s, "annotation.frame.add", set)["id"].as_u64().unwrap()
+    };
+    let round = frame(json!({"face": [46, 20, 15]}), "cylindricity");
+    let edge = frame(json!({"edge": {"edge": [20, 0, 30]}}), "straightness");
+    let saved = SavedVersion::of(&s, "again");
+    // The bore deleted and drilled again, and its frame put on the wall it leaves at `x`.
+    let drilled = |base: Value, axis: Value, x: u32| {
+        let mut s = Session::new((*s.doc).clone());
+        run(&mut s, "timeline.delete", json!({"feature": "Hole"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 6, "height": 42, "base": base, "axis": axis, "operation": "cut", "targets": ["Box"]}));
+        run(&mut s, "annotation.frame.edit", json!({"frame": round, "set": {"controls": {"face": [x, 20, 15]}}}));
+        compared(&run(&mut s, "annotation.compare", json!({"path": saved.path})), "frame", round)
+    };
+    // From the back instead of the front: the same wall from y 0 to 40, its axis the other way.
+    let back = drilled(json!([40, 41, 15]), json!([0, -1, 0]), 46);
+    assert_eq!((back["change"].as_str(), reasons(&back)), (Some("unresolved"), vec![reason("identity", "unresolved")]), "{back}");
+    assert!(back["causes"][0]["why"].as_str().unwrap().contains("exactly where the old one was"), "{back}");
+    // 5 mm beside it, as large: another wall.
+    let beside = drilled(json!([45, -1, 15]), json!([0, 1, 0]), 51);
+    assert_eq!(
+        (beside["change"].as_str(), reasons(&beside)),
+        (Some("moved_to_other_faces"), vec![reason("faces", "moved_to_other_faces")]),
+        "{beside}"
+    );
+    // A saw cut at x 55 leaves 55 of the edge's 80 mm on the body and renames it. Picked again it has
+    // the new name, but the old one leads to the same edge: shorter, not another one.
+    let groove = json!({"corner": [55, -1, -1], "length": 2, "width": 42, "height": 32, "operation": "cut"});
+    run(&mut s, "solid.box", groove);
+    run(&mut s, "annotation.frame.edit", json!({"frame": edge, "set": {"controls": {"edge": {"edge": [20, 0, 30]}}}}));
+    let row = compared(&run(&mut s, "annotation.compare", json!({"path": saved.path})), "frame", edge);
+    assert_ne!(row["before"]["references"], row["after"]["references"], "{row}");
+    assert_eq!((row["change"].as_str(), reasons(&row)), (Some("unresolved"), vec![reason("identity", "unresolved")]), "{row}");
+}
+
+/// Rims whose curve is only fitted, where a bore leaves a round bar: drilled from the other side they
+/// are written another way, which proves neither the same wall nor another one.
+#[test]
+fn annotation_compare_leaves_a_wall_with_fitted_rims_open() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 60, "body_name": "Bar"}));
+    let bore = |from: i32, way: i32| json!({"radius": 5, "height": 60, "base": [from, 0, 30], "axis": [way, 0, 0], "operation": "cut", "targets": ["Bar"], "name": "Bore"});
+    run(&mut s, "solid.cylinder", bore(-30, 1));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let wall = json!({"plane": plane, "controls": {"face": [0, 0, 35]}, "at": [30, 40], "characteristic": "cylindricity", "tolerance_mm": 0.05});
+    let wall = run(&mut s, "annotation.frame.add", wall)["id"].as_u64().unwrap();
+    let saved = SavedVersion::of(&s, "bar");
+    run(&mut s, "timeline.delete", json!({"feature": "Bore"}));
+    run(&mut s, "solid.cylinder", bore(30, -1));
+    run(&mut s, "annotation.frame.edit", json!({"frame": wall, "set": {"controls": {"face": [0, 0, 35]}, "tolerance_mm": 0.02}}));
+    let row = compared(&run(&mut s, "annotation.compare", json!({"path": saved.path})), "frame", wall);
+    let open = vec![reason("identity", "unresolved"), reason("tolerance", "changed")];
+    assert_eq!((row["change"].as_str(), reasons(&row)), (Some("unresolved"), open), "{row}");
+}
+
+/// A face turned over lies where it did and looks the other way: that is a change, round or flat.
+#[test]
+fn annotation_compare_sees_a_face_that_was_turned_over() {
+    let sheet = |round: bool| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        if round {
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+        } else {
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        if round {
+            run(&mut s, "surface.extrude", json!({"sketch": "S", "distance": 20, "body_name": "Sheet"}));
+        } else {
+            run(&mut s, "surface.patch", json!({"sketch": "S", "body_name": "Sheet"}));
+        }
+        s
+    };
+    for (round, at, characteristic) in [(true, [0, -10, 10], "cylindricity"), (false, [5, 5, 0], "flatness")] {
+        let mut s = sheet(round);
+        let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+        let frame = json!({"plane": plane, "controls": {"face": at}, "at": [30, 20], "characteristic": characteristic, "tolerance_mm": 0.05});
+        let frame = run(&mut s, "annotation.frame.add", frame)["id"].as_u64().unwrap();
+        let saved = SavedVersion::of(&s, characteristic);
+        run(&mut s, "surface.reverse_normal", json!({"body": "Sheet"}));
+        let row = compared(&run(&mut s, "annotation.compare", json!({"path": saved.path})), "frame", frame);
+        assert_eq!((row["change"].as_str(), reasons(&row)), (Some("changed"), vec![reason("scope", "changed")]), "{row}");
+        assert!(row["causes"][0]["why"].as_str().unwrap().contains("looks the other way"), "{row}");
+        // Turned back, it is as it was.
+        run(&mut s, "surface.reverse_normal", json!({"body": "Sheet"}));
+        let row = compared(&run(&mut s, "annotation.compare", json!({"path": saved.path})), "frame", frame);
+        assert_eq!((row["change"].as_str(), row["causes"].is_null()), (Some("unchanged"), true), "{row}");
+    }
+}
+
+/// Two placements of one part have the same faces and edges by name: a dimension on the other one is on
+/// another edge, and each edge of a distance has one counterpart, not both the same.
+#[test]
+fn annotation_compare_tells_the_placements_of_one_part_apart() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Part"}))["component"].clone();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "Block"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.copy", json!({"component": part, "translate": [40, 0, 0]}));
+    let first = s.doc.occurrences[0].id;
+    let copy = s.doc.occurrences.iter().map(|o| o.id).find(|id| *id != first).unwrap();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "top"}}))["plane"].as_u64().unwrap();
+    // `was` measured in the saved design and `is` in the open one, on edges of the two placements.
+    let mut row = |was: Value, is: Value| {
+        let measure = |s: &mut Session, entities: Value| {
+            let tolerance = json!({"plus": 0.05, "minus": 0.05});
+            run(s, "sketch.dimension", json!({"sketch": plane, "entities": entities, "text_at": [10, -15], "tolerance": tolerance}));
+        };
+        measure(&mut s, was);
+        let saved = SavedVersion::of(&s, "placed");
+        run(&mut s, "edit.undo", json!({}));
+        measure(&mut s, is);
+        let reply = run(&mut s, "annotation.compare", json!({"path": saved.path}));
+        run(&mut s, "edit.undo", json!({}));
+        reply["rows"][0].clone()
+    };
+    let on = |x: u32, y: u32, z: u32, placement: u32| json!({"edge": [x, y, z], "body": format!("Block (Part:{placement})")});
+    // The front edge of the first block, 20 long, then the second's.
+    let other = row(json!([on(10, 0, 10, 1)]), json!([on(50, 0, 10, 2)]));
+    assert_eq!(
+        (other["change"].as_str(), reasons(&other)[0].clone()),
+        (Some("moved_to_other_faces"), reason("faces", "moved_to_other_faces")),
+        "{other}"
+    );
+    let path = |side: &str| other[side]["references"][0]["path"].clone();
+    assert_eq!((path("before"), path("after")), (json!([first]), json!([copy])), "{other}");
+    let same = row(json!([on(10, 0, 10, 1)]), json!([on(10, 0, 10, 1)]));
+    assert_eq!((same["change"].as_str(), same["causes"].is_null()), (Some("unchanged"), true), "{same}");
+    // From the first block's left edge to the second's is 40; to the edge under that one it is 40 too.
+    let gap = |z: u32| json!([on(0, 10, 10, 1), on(40, 10, z, 2)]);
+    let same = row(gap(10), gap(10));
+    assert_eq!((same["change"].as_str(), same["causes"].is_null()), (Some("unchanged"), true), "{same}");
+    let under = row(gap(10), gap(0));
+    assert_eq!((under["change"].as_str(), reasons(&under)), (Some("moved_to_other_faces"), vec![reason("faces", "moved_to_other_faces")]), "{under}");
+}
+
+/// A frame's tolerance is tighter only on the same thing at the same size: not on a bore that grew,
+/// whether the frame is on its size or on its wall.
+#[test]
+fn annotation_compare_calls_no_frame_tighter_on_a_bore_of_another_size() {
+    let (mut s, _, _, [position, profile, _]) = annotated_plate();
+    let saved = SavedVersion::of(&s, "grown");
+    for frame in [position, profile] {
+        run(&mut s, "annotation.frame.edit", json!({"frame": frame, "set": {"tolerance_mm": 0.05}}));
+    }
+    let reply = run(&mut s, "annotation.compare", json!({"path": saved.path}));
+    for frame in [position, profile] {
+        let row = compared(&reply, "frame", frame);
+        assert_eq!((row["change"].as_str(), reasons(&row)), (Some("tighter"), vec![reason("tolerance", "tighter")]), "{row}");
+    }
+    // ⌀12 to ⌀14.
+    let hole = s.doc.features.iter().find(|f| f.name == "Hole").unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": hole, "set": {"radius": 7}}));
+    let reply = run(&mut s, "annotation.compare", json!({"path": saved.path}));
+    let row = compared(&reply, "frame", position);
+    let grown = vec![reason("scope", "changed"), reason("nominal", "changed"), reason("tolerance", "changed")];
+    assert_eq!((row["change"].as_str(), reasons(&row)), (Some("changed"), grown), "{row}");
+    let nominal = &row["causes"][1];
+    assert_eq!((nominal["before"].as_f64(), nominal["after"].as_f64(), nominal["delta"].as_f64()), (Some(12.0), Some(14.0), Some(2.0)), "{row}");
+    let row = compared(&reply, "frame", profile);
+    assert_eq!((row["change"].as_str(), reasons(&row)), (Some("changed"), vec![reason("scope", "changed"), reason("tolerance", "changed")]), "{row}");
+}
+
+/// A frame is read from its datums: one that isn't certain leaves it open, one that moved changes it.
+/// A flat datum face that was only trimmed gives the same plane, and its own row says so.
+#[test]
+fn annotation_compare_carries_a_datum_that_is_open_or_moved_to_the_frames_that_name_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 12, "base": [10, 10, -1], "operation": "cut", "targets": ["Plate"], "name": "Hole"}));
+    let grid =
+        json!({"features": ["Hole"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 20, "dir2": [0, 1, 0], "count2": 2, "spacing2": 15, "name": "Grid"});
+    run(&mut s, "solid.pattern.rectangular", grid);
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "top"}}))["plane"].as_u64().unwrap();
+    // Datum A is the hole at x 30, y 10; the plate's left side is parallel to it.
+    let datum =
+        run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": [33, 10, 5]}, "at": [50, 10]}))["id"].as_u64().unwrap();
+    let side = json!({"plane": plane, "controls": {"face": [0, 30, 5]}, "at": [-20, 30], "characteristic": "parallelism", "tolerance_mm": 0.1, "datums": [{"letters": "A"}]});
+    let side = run(&mut s, "annotation.frame.add", side)["id"].as_u64().unwrap();
+    let saved = SavedVersion::of(&s, "datum");
+    run(&mut s, "annotation.frame.edit", json!({"frame": side, "set": {"tolerance_mm": 0.05}}));
+    let compare = |s: &mut Session, set: Value| {
+        run(s, "timeline.edit", json!({"feature": "Grid", "set": {"pattern": set}}));
+        let reply = run(s, "annotation.compare", json!({"path": saved.path}));
+        run(s, "edit.undo", json!({}));
+        (compared(&reply, "datum", datum), compared(&reply, "frame", side))
+    };
+    // One more along X leaves the datum's hole its name; one more along Y gives it to another hole.
+    let (hole, row) = compare(&mut s, json!({"count1": "3"}));
+    assert_eq!((hole["change"].as_str(), row["change"].as_str()), (Some("unchanged"), Some("tighter")), "{row}");
+    let (hole, row) = compare(&mut s, json!({"count2": "3"}));
+    assert_eq!(hole["change"], "unresolved", "{hole}");
+    let open = vec![reason("datum_feature", "unresolved"), reason("tolerance", "changed")];
+    assert_eq!((row["change"].as_str(), reasons(&row)), (Some("unresolved"), open), "{row}");
+    assert!(row["causes"][0]["why"].as_str().unwrap().starts_with("datum A: "), "{row}");
+
+    // The position names C, the plate's back at y 40, and is on the bore's rim at y 0.
+    let (mut s, _, _, [position, ..]) = annotated_plate();
+    let saved = SavedVersion::of(&s, "back");
+    run(&mut s, "annotation.frame.edit", json!({"frame": position, "set": {"tolerance_mm": 0.05}}));
+    run(&mut s, "solid.box", json!({"corner": [60, -1, 20], "length": 21, "width": 42, "height": 11, "operation": "cut", "name": "Notch"}));
+    let back = s.doc.annotations.planes[0].datums[2].id;
+    let reply = run(&mut s, "annotation.compare", json!({"path": saved.path}));
+    let row = compared(&reply, "frame", position);
+    assert_eq!((compared(&reply, "datum", back)["change"].as_str(), row["change"].as_str()), (Some("changed"), Some("tighter")), "{reply}");
+    // The plate 30 deep instead of 40: the back is at y 30.
+    let base = s.doc.features[0].id;
+    run(&mut s, "timeline.edit", json!({"feature": base, "set": {"width": 30}}));
+    let row = compared(&run(&mut s, "annotation.compare", json!({"path": saved.path})), "frame", position);
+    let moved = vec![reason("datum_feature", "changed"), reason("tolerance", "changed")];
+    assert_eq!((row["change"].as_str(), reasons(&row)), (Some("changed"), moved), "{row}");
+    assert!(row["causes"][0]["why"].as_str().unwrap().starts_with("datum C: "), "{row}");
+}
+
+/// One face, but another side of it, and corners that moved together: the size and the names stay.
+#[test]
+fn annotation_compare_sees_another_side_of_a_face_and_corners_that_moved() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "body_name": "Pad", "name": "Pad"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "top"}}))["plane"].as_u64().unwrap();
+    run(&mut s, "sketch.project", json!({"sketch": plane, "refs": [{"face": [20, 20, 10], "body": "Pad"}]}));
+    // The top's corners at x 0 and at x 40: its left and its right side, 40 long both.
+    let corners = |s: &Session, x: f64| -> Vec<String> {
+        let points = &s.doc.annotations.planes[0].sketch.points;
+        points.iter().filter(|p| (p.pos.x - x).abs() < 1e-6).map(|p| p.id.clone()).collect()
+    };
+    let (left, right) = (corners(&s, 0.0), corners(&s, 40.0));
+    assert_eq!((left.len(), right.len()), (2, 2), "{:?}", s.doc.annotations.planes[0].sketch.points);
+    run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": left, "text_at": [20, 20]}));
+    let saved = SavedVersion::of(&s, "sides");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": right, "text_at": [20, 20]}));
+    let reply = run(&mut s, "annotation.compare", json!({"path": saved.path}));
+    let row = &reply["rows"][0];
+    assert_eq!((row["change"].as_str(), reasons(row)), (Some("changed"), vec![reason("measures", "changed")]), "{row}");
+    assert_eq!(row["before"]["references"], row["after"]["references"], "one face: {row}");
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "body_name": "Pad", "name": "Pad"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let ends = json!([{"vertex": [0, 0, 10], "body": "Pad"}, {"vertex": [40, 0, 10], "body": "Pad"}]);
+    run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": ends, "text_at": [20, 30]}));
+    let saved = SavedVersion::of(&s, "corners");
+    let reply = run(&mut s, "annotation.compare", json!({"path": saved.path}));
+    assert_eq!(reply["counts"], json!([{"change": "unchanged", "count": 1}]), "{reply}");
+    // The pad 15 high: both corners go up by 5 and stay 40 apart.
+    run(&mut s, "timeline.edit", json!({"feature": "Pad", "set": {"height": 15}}));
+    let reply = run(&mut s, "annotation.compare", json!({"path": saved.path}));
+    let row = &reply["rows"][0];
+    assert_eq!((row["change"].as_str(), reasons(row)), (Some("changed"), vec![reason("scope", "changed"); 2]), "{row}");
+}
+
 /// Added, removed, on another face, and on a face that is gone.
 #[test]
 fn annotation_compare_lists_added_removed_moved_and_lost_requirements() {

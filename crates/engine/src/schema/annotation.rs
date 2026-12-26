@@ -579,13 +579,13 @@ pub enum ComparedPart {
     Controls,
     /// The annotation plane it is read on.
     Plane,
-    /// A dimension's number, as measured on the model.
+    /// The number of a dimension, or of the size a frame or datum is on, as measured on the model.
     Nominal,
     /// A dimension's limits, or a frame's tolerance.
     Tolerance,
     /// How the same limits are written.
     ToleranceForm,
-    /// What a dimension measures: its type.
+    /// What a dimension measures: its type, or which side, corner or end of what it is on.
     Measures,
     /// Normal, auxiliary or exact.
     Role,
@@ -598,7 +598,7 @@ pub enum ComparedPart {
     ProjectedHeight,
     /// A frame's datum letters, their order and their modifiers.
     Datums,
-    /// The datum feature behind a letter a frame names.
+    /// The datum feature behind a letter a frame names: it is another one, moved, or isn't certain.
     DatumFeature,
     /// A datum feature's own letters.
     Letters,
