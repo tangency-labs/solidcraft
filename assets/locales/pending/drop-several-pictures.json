@@ -1,0 +1,10 @@
+{
+  "en": {"ui.drop_one_picture": "Pictures are placed one at a time. Ready to place: {placing}. Not added: {left}"},
+  "de": {"ui.drop_one_picture": "Bilder werden einzeln platziert. Bereit zum Platzieren: {placing}. Nicht hinzugefügt: {left}"},
+  "ar": {"ui.drop_one_picture": "تُوضع الصور واحدة تلو الأخرى. جاهزة للوضع: {placing}. لم تُضف: {left}"},
+  "he": {"ui.drop_one_picture": "תמונות ממוקמות אחת בכל פעם. מוכנה למיקום: {placing}. לא נוספו: {left}"},
+  "ja": {"ui.drop_one_picture": "画像は一度に 1 枚ずつ配置します。配置できる画像: {placing}。追加されなかった画像: {left}"},
+  "ko": {"ui.drop_one_picture": "그림은 한 번에 하나씩 배치합니다. 배치할 그림: {placing}. 추가되지 않음: {left}"},
+  "vi": {"ui.drop_one_picture": "Ảnh được đặt từng tấm một. Sẵn sàng đặt: {placing}. Chưa thêm: {left}"},
+  "zh": {"ui.drop_one_picture": "图片每次只能放置一张。准备放置：{placing}。未添加：{left}"}
+}
