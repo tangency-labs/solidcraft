@@ -5921,6 +5921,29 @@ mod tests {
         }
     }
 
+    /// #41231: the round of a pipe's foot on a ball, beside another pipe, is kept wherever the pipe's
+    /// seam is. The round is a whole ring, its two ends meeting over the other pipe. Where the seam
+    /// splits its edge near an end, the ring is one face that closes on itself along an edge a hair past
+    /// its seam, and the check of the body kept called that face's loop turned over; with the seam past
+    /// the ends (330) the round itself was refused.
+    #[test]
+    fn a_round_of_a_pipes_foot_is_kept_wherever_its_seam_is() {
+        let ball = crate::sphere(Vec3::ZERO, 30.0).unwrap();
+        let along = crate::cylinder(Vec3::ZERO, Vec3::X, 18.0, 70.0).unwrap();
+        let both = crate::boolean(&ball, &along, crate::BoolOp::Union).unwrap().unwrap();
+        let axis = Vec3::new(0.422618262, 0.0, 0.906307787);
+        for turn in [0.0_f64, 10.0, 90.0, 290.0, 320.0, 330.0, 350.0] {
+            let pipe = crate::cylinder(Vec3::ZERO, axis, 15.0, 55.0).unwrap();
+            let pipe = crate::ops::transform(&pipe, Vec3::ZERO, Vec3::ZERO, axis, turn.to_radians()).unwrap();
+            let part = crate::boolean(&both, &pipe, crate::BoolOp::Union).unwrap().unwrap();
+            let foot = crate::tangent_chain(&part, &[Vec3::new(10.979944523, 15.0, 23.546567017)]).unwrap();
+            let made = fillet(&part, &foot, 4.0).unwrap_or_else(|e| panic!("seam turned by {turn}: {e}"));
+            let volume = crate::measure(&made).unwrap().volume;
+            assert!((volume - 175875.0237).abs() < 1e-3, "seam turned by {turn}: {volume}");
+            crate::validation::check_kept(&made).unwrap_or_else(|e| panic!("seam turned by {turn}: {e}"));
+        }
+    }
+
     /// The largest-fit clause comes out of a refusal with its separator, and nothing else does.
     #[test]
     fn the_fit_note_comes_out_with_its_separator() {
