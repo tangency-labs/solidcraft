@@ -2680,8 +2680,7 @@ fn sewn_back_to_bounds(body: &Body, faces: &[usize]) -> Result<std::result::Resu
     let r = body.record();
     // Each picked face apart, and the faces kept where edges of theirs still join them.
     let parts = connected_without(r, faces);
-    let all: Vec<usize> = (0..r.faces.len()).collect();
-    if held_by_a_corner(r, &[all], &parts) {
+    if held_by_a_corner(r, &parts) {
         return Ok(Err(BoundsApart::HeldByACorner));
     }
     // Where a seam of the body itself is split already, it stays so.
@@ -2715,14 +2714,13 @@ fn sewn_back_to_bounds(body: &Body, faces: &[usize]) -> Result<std::result::Resu
     })
 }
 
-/// Whether faces of one of the sets `within` of `r` are held to each other at a vertex by the
-/// vertex alone, so that sewing `parts` (its faces in pieces, [`connected_without`]) back along
-/// edges would let one go: the faces round a vertex stay on one vertex only where the edges that
-/// end there and the pieces connect them all. Such are the third sheet on a line two others are
+/// Whether faces of `r` are held to each other at a vertex by the vertex alone, so that sewing
+/// `parts` (its faces in pieces, [`connected_without`]) back along edges would let one go: the
+/// faces round a vertex stay on one vertex only where the edges that end there and the pieces
+/// connect them all. Such are the third sheet on a line two others are
 /// sewn along, held by the line's two ends, and sheets stitched at a point.
-fn held_by_a_corner(r: &brep::Brep, within: &[Vec<usize>], parts: &[Vec<usize>]) -> bool {
-    let set = |faces: &Vec<usize>| faces.iter().copied().collect::<BTreeSet<usize>>();
-    let (within, parts): (Vec<_>, Vec<_>) = (within.iter().map(set).collect(), parts.iter().map(set).collect());
+fn held_by_a_corner(r: &brep::Brep, parts: &[Vec<usize>]) -> bool {
+    let parts: Vec<BTreeSet<usize>> = parts.iter().map(|faces| faces.iter().copied().collect()).collect();
     // The faces of each edge that ends at a vertex, and each face with a loop that is the vertex.
     let mut at: BTreeMap<u32, Vec<BTreeSet<usize>>> = BTreeMap::new();
     for e in &r.edges {
@@ -2737,24 +2735,20 @@ fn held_by_a_corner(r: &brep::Brep, within: &[Vec<usize>], parts: &[Vec<usize>])
             }
         }
     }
-    let apart = |joined: &[BTreeSet<usize>], round: &BTreeSet<usize>| {
+    at.values().any(|joined| {
+        let round: BTreeSet<usize> = joined.iter().flatten().copied().collect();
         let mut reached: BTreeSet<usize> = round.first().copied().into_iter().collect();
         loop {
             let before = reached.len();
-            for set in joined.iter().chain(&parts).filter(|set| !set.is_disjoint(round)) {
+            for set in joined.iter().chain(&parts) {
                 if !set.is_disjoint(&reached) {
-                    reached.extend(set.intersection(round));
+                    reached.extend(set.intersection(&round));
                 }
             }
             if reached.len() == before {
                 return reached.len() < round.len();
             }
         }
-    };
-    at.values().any(|joined| {
-        let round: BTreeSet<usize> = joined.iter().flatten().copied().collect();
-        // A vertex of one or two faces with an edge between them, as most are, is settled at once.
-        !joined.iter().any(|set| set.len() == round.len()) && within.iter().any(|w| apart(joined, &round.intersection(w).copied().collect()))
     })
 }
 
