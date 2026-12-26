@@ -9044,14 +9044,13 @@ fn slice_plane(app: &SolveApp) -> Option<(Vec3, Vec3)> {
     let ss = st.sketch(id).filter(|ss| ss.sketch.view.slice)?;
     // The positive half-space is hidden. Face only the clip normal towards the eye,
     // leaving the sketch's frame (and thus its coordinates) alone.
-    let normal = ss.plane.normal();
-    let facing = normal.dot(app.cam.back());
     let mut last = app.viewport.slice_side.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     // Looking along the plane, keep the previous side through camera round-off.
     // looking_from can stop a microradian short of a pole.
-    let flip = if facing.abs() <= 2e-6 { *last == Some((id, true)) } else { facing < 0.0 };
+    let was_flipped = *last == Some((id, true));
+    let (normal, flip) = cad_geom::plane_geom::normal_towards(ss.plane.normal(), app.cam.back(), 2e-6, was_flipped);
     *last = Some((id, flip));
-    Some((ss.plane.origin, if flip { -normal } else { normal }))
+    Some((ss.plane.origin, normal))
 }
 
 /// Whether the section [`section_planes`] shows has hatched cut faces: an open Section Analysis
