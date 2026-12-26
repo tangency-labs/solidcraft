@@ -3268,6 +3268,58 @@ mod tests {
         }
     }
 
+    /// #41737: a two-distance Surface Chamfer whose upward reference swaps sides partway along a
+    /// bent sheet must be refused for every size of the flat sheet — including sizes where
+    /// `seam_ends_set_apart` can split the flat sheet (`y_min` = -8, -12, -20) as well as -10.
+    /// Setting `reference` to `first` or `second` builds it with consistent setbacks on both halves.
+    #[test]
+    fn surface_chamfer_refuses_reference_swap_for_every_flat_sheet_size() {
+        let setup = |y_min: f64| {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "SA"}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 10], [0, 20]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "SA", "distance": 20, "body_name": "A", "curves": ["l1", "l2"]}));
+            run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "SB"}));
+            run(&mut s, "sketch.line", json!({"points": [[y_min, 0], [20, 0], [20, 20], [y_min, 20]], "closed": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": "SB", "body_name": "B"}));
+            s
+        };
+        for y_min in [-8.0, -10.0, -12.0, -20.0] {
+            for (extra, value) in [("distance2", json!(1)), ("angle", json!("30 deg"))] {
+                for flip in [false, true] {
+                    let mut s = setup(y_min);
+                    let before = s.doc.features.len();
+                    let mut p = json!({
+                        "a": {"body": "A", "point": [10, 5, 5]},
+                        "b": {"body": "B", "point": [0, -5, 5]},
+                        "distance": 2,
+                        "flip": flip,
+                    });
+                    p[extra] = value.clone();
+                    let err = s.execute("surface.chamfer", &p).expect_err("must refuse swap").to_string();
+                    assert!(err.contains("swap sides partway along the seam"), "y_min={y_min} {extra} flip={flip}: {err}");
+                    assert_eq!(s.doc.features.len(), before);
+                }
+            }
+            // Naming the reference surface builds consistently on both halves at every flat sheet size.
+            let mut s = setup(y_min);
+            run(
+                &mut s,
+                "surface.chamfer",
+                json!({
+                    "a": {"body": "A", "point": [10, 5, 5]},
+                    "b": {"body": "B", "point": [0, -5, 5]},
+                    "distance": 2,
+                    "distance2": 1,
+                    "reference": "first",
+                }),
+            );
+            corners_at(&s, &format!("y_min={y_min} ref first"), "A", 5, &[[2.0, 0.0, 0.0], [2.0, 10.0, 10.0], [2.0, 0.0, 20.0]]);
+        }
+    }
+
     /// The body `name` has `faces` faces and a corner at each of `points`.
     fn corners_at(s: &Session, what: &str, name: &str, faces: usize, points: &[[f64; 3]]) {
         let st = s.world_state().unwrap();
