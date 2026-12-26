@@ -583,7 +583,12 @@ pub(crate) fn ball_reading() -> BallReading {
 /// parts the body either way, with its failure's words and code for [`take_failure_detail`] and
 /// [`take_failure_code`].
 ///
-/// `stands` and `whole` are asked only where a contact was in doubt or an edge was split so.
+/// An answer that does not stand is also tried with the vertices beside a seam left on their edges
+/// where one was moved off an edge whose tolerance covers the seam
+/// ([`ContactReadings::on_loose_edges`]): an edge read from a file can lie 0.04 beside its face.
+///
+/// `stands` and `whole` are asked only where a contact was in doubt, an edge was split so or a
+/// vertex was moved so.
 /// Both are to be `true` for stopped work, which is then passed on and not tried again.
 pub fn settling_splits<T>(
     attempt: impl FnMut() -> T,
@@ -603,6 +608,7 @@ pub fn settling_splits_held<T>(
     refuted: impl Fn(&T, &[[f64; 3]]) -> Option<T>,
 ) -> T {
     let split = Cell::new(false);
+    let left_edge = Cell::new(false);
     // whether the last attempt's answer stands, where that was asked
     let asked = Cell::new(None);
     let ask = |answer: &T| {
@@ -620,33 +626,48 @@ pub fn settling_splits_held<T>(
         || {
             asked.set(None);
             let answer = attempt();
-            if CONTACTS.with(|c| c.borrow().split_at_tolerance()) {
-                split.set(true);
-            }
+            CONTACTS.with(|c| {
+                let readings = c.borrow();
+                split.set(split.get() || readings.split_at_tolerance());
+                left_edge.set(left_edge.get() || readings.left_a_loose_edge());
+            });
             answer
         },
         ask,
         refute,
     );
-    if !split.get() {
+    if !split.get() && !left_edge.get() {
         return first;
     }
     let stood = asked.get().unwrap_or_else(|| stands(&first));
-    if stood && whole(&first) {
+    if stood && (!split.get() || whole(&first)) {
         return first;
     }
     let (words, code) = (take_failure_detail(), take_failure_code());
-    let unsplit = settling_contacts_held(
-        || {
-            asked.set(None);
-            let strict = CONTACTS.with(|c| c.borrow().strict());
-            reading_contacts(strict, &mut attempt)
-        },
-        ask,
-        refute,
-    );
-    if asked.get().unwrap_or_else(|| stands(&unsplit)) && (!stood || whole(&unsplit)) {
-        return unsplit;
+    let mut again = |readings: fn(&ContactReadings) -> ContactReadings| {
+        let answer = settling_contacts_held(
+            || {
+                asked.set(None);
+                let readings = CONTACTS.with(|c| readings(&c.borrow()));
+                reading_contacts(readings, &mut attempt)
+            },
+            ask,
+            refute,
+        );
+        let stands = asked.get().unwrap_or_else(|| stands(&answer));
+        (answer, stands)
+    };
+    if split.get() {
+        let (unsplit, stands) = again(ContactReadings::strict);
+        if stands && (!stood || whole(&unsplit)) {
+            return unsplit;
+        }
+    }
+    if left_edge.get() && !stood {
+        let (on_edge, stands) = again(ContactReadings::on_loose_edges);
+        if stands {
+            return on_edge;
+        }
     }
     DETAIL.with(|d| d.replace(words));
     CODE.with(|c| c.set(code));
