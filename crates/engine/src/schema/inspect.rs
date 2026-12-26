@@ -1153,6 +1153,37 @@ pub struct TimelineSummary {
     pub rolled_back: Option<bool>,
 }
 
+/// `inspect.slowest_features`'s parameters.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SlowestFeaturesParams {
+    /// At most this many features, slowest first. Default: 10.
+    #[serde(default, deserialize_with = "page_limit")]
+    #[schemars(range(min = 1))]
+    pub top: Option<usize>,
+}
+
+/// What `inspect.slowest_features` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SlowestFeaturesResult {
+    /// The features whose last evaluation has a timing, slowest first, at most `top` of them.
+    pub features: Vec<SlowestFeatureRow>,
+    /// How many features the design's timeline has in all.
+    pub total_features: usize,
+}
+
+/// One feature's last-evaluation timing.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SlowestFeatureRow {
+    /// The feature's name.
+    pub name: String,
+    /// The feature's kind, such as `Extrude`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// How long its last evaluation took (ms).
+    pub ms: f64,
+}
+
 /// `document.inspect`'s bodies: each in full, or only their names with `bodies: "names"`.
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(untagged)]

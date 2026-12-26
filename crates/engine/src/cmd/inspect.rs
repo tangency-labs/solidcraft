@@ -25,8 +25,8 @@ use crate::schema::inspect::{
     KernelFaceKind, KernelFeatureTime, KernelSplineNet, ListedMaterial, MaterialAssignParams, MaterialAssignResult, MaterialListParams,
     MaterialListResult, MeasureParams, MeasureResult, MeasureTotal, Measured, MeasuredBodies, MeasuredBody, ModelBodyFeatures, ModelEdge, ModelEdges,
     ModelFace, ModelFaces, ModelThread, ModelThreads, ModelThreadsParams, PointFixedBy, RevisionResult, SketchConstraint, SketchCurve,
-    SketchInspectParams, SketchInspected, SketchPoint, SketchProfile, SketchWire, SplineTangentHandle, SurfaceType, SurfaceTypesParams,
-    SurfaceTypesResult, TimelineEntry, TimelineSummary, WireArcInfo, WireControlInfo,
+    SketchInspectParams, SketchInspected, SketchPoint, SketchProfile, SketchWire, SlowestFeatureRow, SlowestFeaturesParams, SlowestFeaturesResult,
+    SplineTangentHandle, SurfaceType, SurfaceTypesParams, SurfaceTypesResult, TimelineEntry, TimelineSummary, WireArcInfo, WireControlInfo,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -48,6 +48,7 @@ const SKETCH_INSPECT_CONTRACT: TypedContract<SketchInspectParams> = TypedContrac
 const MATERIAL_ASSIGN_CONTRACT: TypedContract<MaterialAssignParams> = TypedContract::new();
 const MATERIAL_LIST_CONTRACT: TypedContract<MaterialListParams> = TypedContract::new();
 const COMMANDS_CONTRACT: TypedContract<CommandsParams> = TypedContract::new();
+const SLOWEST_FEATURES_CONTRACT: TypedContract<SlowestFeaturesParams> = TypedContract::new();
 
 #[path = "appearance_chain.rs"]
 mod appearance_chain;
@@ -130,6 +131,12 @@ pub static COMMANDS: &[CommandSpec] = &[
              limit?: integer (>=1, at most this many entries in bodies and in timeline; adds bodies_total, bodies_truncated, timeline_total, timeline_truncated, offset and truncated); \
              offset?: integer (>=0, skip this many entries first in bodies and in timeline)",
         ),
+    CommandSpec::new("inspect.slowest_features", "Slowest Features", crate::checked!("inspect.slowest_features", slowest_features))
+        .icon("inspect")
+        .noundo().read_only()
+        .contract(&SLOWEST_FEATURES_CONTRACT)
+        .output(output_schema_for::<SlowestFeaturesResult>)
+        .params("top?: integer (default 10, >=1) → the slowest evaluated features of the last rebuild, slowest first"),
     CommandSpec::new("document.revision", "Design Revision", crate::checked!("document.revision", revision))
         .icon("inspect")
         .noundo()
@@ -912,6 +919,25 @@ impl Session {
 fn design_file_info(s: &mut Session, _p: &Value) -> Result<Value> {
     let info = s.plugin_state.caller_design.clone().filter(|c| c.document_id == s.document_id).unwrap_or_else(|| s.doc_info());
     reply("doc.info", info)
+}
+
+/// `inspect.slowest_features`: the features of the last rebuild whose evaluation has a timing,
+/// slowest first, at most `top` of them.
+fn slowest_features(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "inspect.slowest_features";
+    let top = read_limit(p.get("top")).map_err(|e| bad(cmd, e))?.unwrap_or(10);
+    let mut rows: Vec<SlowestFeatureRow> = s
+        .doc
+        .features
+        .iter()
+        .filter_map(|f| {
+            let ms = s.model.result(f.id)?.ms;
+            Some(SlowestFeatureRow { name: f.name.clone(), kind: f.kind.type_name().to_string(), ms })
+        })
+        .collect();
+    rows.sort_by(|a, b| b.ms.partial_cmp(&a.ms).unwrap_or(std::cmp::Ordering::Equal));
+    rows.truncate(top);
+    reply(cmd, SlowestFeaturesResult { features: rows, total_features: s.doc.features.len() })
 }
 
 fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
