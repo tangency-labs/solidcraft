@@ -533,6 +533,33 @@ App Store provisioning profiles of `io.tangencylabs.solidcraft` and its two Quic
 through the API, so they never go into a secret. Every upload gets the run number as
 `CFBundleVersion`, which App Store Connect requires to grow.
 
+## Windows signing (SSL.com eSigner)
+
+When the `ES_CREDENTIAL_ID` secret exists, the release workflow's Windows jobs Authenticode-sign
+with the SSL.com eSigner (cloud) OV code-signing certificate, from the Blacksmith runners.
+`packaging/windows/esigner-sign.ps1` downloads SSL.com's CodeSignTool at a pinned version (its
+SHA-256 is checked), signs each file with a SHA-256 digest and an RFC 3161 timestamp from
+`ts.ssl.com`, and checks every signed file with `signtool verify /pa`: the job fails unless each
+signature is valid, SHA-256 and timestamped. As with SignPath, each architecture signs twice:
+`solidcraft.exe`, `solidcraft-cli.exe` and `solidcraft-cli-full.exe` first, so the MSI, the
+portable zip and the CLI zip hold signed binaries, then the MSI.
+
+- **Secrets** (repository Settings > Secrets and variables > Actions > New repository secret):
+  `ES_USERNAME` and `ES_PASSWORD` (the SSL.com account), `ES_CREDENTIAL_ID` (the certificate's
+  eSigner credential ID: SSL.com dashboard > Orders > the certificate > signing credentials, or
+  `CodeSignTool get_credential_ids`), and `ES_TOTP_SECRET` (the base64 secret shown when setting
+  up eSigner's 2FA as "automated signing", not a 6-digit code).
+- **When it signs:** pushes to `release` only, since every signature counts against the
+  certificate's signing plan. The `ESIGNER_SIGNING` repository variable set to `all` also signs
+  nightlies and dispatched dry runs (to try the certificate: `gh variable set ESIGNER_SIGNING -b
+  all`, dispatch a dry run, then `gh variable delete ESIGNER_SIGNING`); `off` turns eSigner off
+  without deleting the secrets.
+- When eSigner does not sign (no `ES_CREDENTIAL_ID` secret, forks, the release gate, and by
+  default nightlies and dry runs) the SignPath settings below decide, as before. eSigner wins when
+  both could sign. `WINDOWS_SIGNING=off` turns off SignPath only.
+- Updating CodeSignTool: change the version and SHA-256 at the top of `esigner-sign.ps1`, from
+  SSL.com's release (github.com/SSLcom/CodeSignTool).
+
 ## Windows signing (SignPath Foundation)
 
 When the `SIGNPATH_API_TOKEN` secret (the API token of the SignPath CI user) exists, the release
@@ -555,8 +582,8 @@ that every file came back signed. Without the secret (forks) the jobs build unsi
   <branch> -f draft=false`, then check the Windows jobs' summaries and the `release-assets`
   artifact.
 - SignPath only signs runs whose jobs all ran on GitHub-hosted runners. Every release job now
-  runs on Blacksmith, so SignPath stays off (`WINDOWS_SIGNING=off`) until Azure Artifact Signing
-  replaces it.
+  runs on Blacksmith, so SignPath stays off (`WINDOWS_SIGNING=off`); the SSL.com eSigner path
+  above signs instead.
 
 ## Homebrew tap
 
