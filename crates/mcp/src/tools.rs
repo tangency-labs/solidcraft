@@ -2116,6 +2116,7 @@ pub(crate) fn enrich_command_error(command: &str, params: &Value, error: String)
         _ => {}
     }
     if error.contains("unknown key ")
+        && !error.contains("has an unknown key ")
         && !error.contains("valid keys:")
         && let Some(contract) = solidcraft_engine::find_command(command).and_then(|spec| spec.contract)
     {

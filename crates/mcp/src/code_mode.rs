@@ -155,6 +155,8 @@ struct Steps {
     failed: Option<Value>,
     /// Whether the last failed command was a pure read-only command (`is_pure_read`).
     failed_is_pure_read: bool,
+    /// Whether any non-read command returned an error during execution (it may have mutated state).
+    had_failed_write: bool,
 }
 
 /// How `run_script` was asked to run.
@@ -230,6 +232,7 @@ fn command(
         Err(e) => {
             steps.failed = Some(fail_row(json!(e)));
             steps.failed_is_pure_read = is_pure_read(id);
+            steps.had_failed_write |= !is_pure_read(id);
             return Err(command_error(id, e));
         }
     };
@@ -482,9 +485,10 @@ pub(crate) fn run_script(b: &mut dyn Backend, a: &Map<String, Value>, opts: Opti
     let skip_read_rollback = !dry_run
         && rollback
         && !rollback_on_read_error
+        && !steps.had_failed_write
         && result.is_err()
         && steps.failed_is_pure_read
-        && matches!(&result, Err(ScriptError::Command { .. }));
+        && matches!(&result, Err(ScriptError::Command { command, .. }) if is_pure_read(command));
     let go_back = dry_run || (result.is_err() && rollback && !skip_read_rollback);
     if go_back && needs_rollback {
         let (went_back, undone) = if rollback_steps == 0 && matches!(start, Undo::None) { (false, 0) } else { start.rollback(b, rollback_steps) };

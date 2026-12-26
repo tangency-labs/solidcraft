@@ -11638,9 +11638,21 @@ fn run_script_rollback_on_read_error_and_unknown_key_hints() {
     assert_eq!(r["rolled_back"], true, "{r}");
     assert_eq!(tool(&mut s, "measure", json!({}))["body_count"], 0, "JS throw rolls back");
 
-    // 5. 0-key command does not append a dangling "; valid keys: ".
+    // 5. Caught failed write reaching exec() followed by uncaught read error still rolls back.
+    let mut s = Server::new(Box::new(plain_headless()));
+    let caught_write_then_read = "\
+        solid.box({ length: 10, width: 10, height: 10 });\n\
+        try { solid.extrude({ distance: 10 }); } catch (_) {}\n\
+        inspect.measure({ bogus: true });";
+    let r = failed_script(&mut s, json!({"source": caught_write_then_read, "rollback_on_read_error": false}));
+    assert_eq!(r["rolled_back"], true, "{r}");
+    assert_eq!(tool(&mut s, "measure", json!({}))["body_count"], 0, "caught failed write forces rollback");
+
+    // 6. 0-key command and nested object unknown-key errors do not append top-level valid keys.
     let zero_key = crate::tools::enrich_command_error("material.list", &json!({"x": 1}), "unknown key `x`".into());
     assert!(!zero_key.contains("valid keys:"), "{zero_key}");
+    let nested = crate::tools::enrich_command_error("surface.blend", &json!({}), "`from` has an unknown key `bogus`".into());
+    assert!(!nested.contains("valid keys:"), "nested unknown key must not list root keys: {nested}");
 }
 
 /// The run stops at the first wrong step, and no `catch` gets past it: an expectation that does not
