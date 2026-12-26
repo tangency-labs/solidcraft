@@ -3920,7 +3920,7 @@ impl SurfaceSheet {
     /// from the virtual sharp, and each corner one bend: the first line's angle to the sheet makes
     /// the first bend, the turn between two lines the next, which way it turns which way it
     /// bends. Returns each flange's bend joint, in order.
-    pub fn add_path_flange(&mut self, pick: Vec3, path: &[Vec3], radius: f64) -> Result<Vec<usize>> {
+    pub fn add_path_flange(&mut self, pick: Vec3, named: Option<FreeEdge>, path: &[Vec3], radius: f64) -> Result<Vec<usize>> {
         let max = crate::sheet::MAX_PATH_LINES;
         if path.len() < 2 || path.len() > max + 1 {
             return err(format!("a path flange's path must have 1…{max} lines"));
@@ -3928,7 +3928,12 @@ impl SurfaceSheet {
         if !path.iter().all(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
             return err("the path flange's path is not finite");
         }
-        let edge = self.free_edge_at(pick)?.ok_or_else(|| DocError::Invalid("pick an edge of the sheet's top or bottom face".into()))?;
+        // An edge found by its name may have moved away from the pick.
+        let was = named.is_some().then_some(pick);
+        let edge = match named {
+            Some(edge) => edge,
+            None => self.free_edge_at(pick)?.ok_or_else(|| DocError::Invalid("pick an edge of the sheet's top or bottom face".into()))?,
+        };
         // The path says which way each bend turns, from the surface, whichever face was picked.
         let edge = FreeEdge { far_face: false, ..edge };
         let (a, _, d) = straight(&edge)?;
@@ -3939,10 +3944,13 @@ impl SurfaceSheet {
         let at = place.point(Vec3::new(a.x, a.y, 0.0));
         let dir = |v: Vec3| place.vector(v);
         let (along, out, up) = (dir(Vec3::new(d.x, d.y, 0.0)), dir(Vec3::new(d.y, -d.x, 0.0)), dir(Vec3::new(0.0, 0.0, -1.0)));
-        let off = |p: Vec3| {
-            let q = p - at;
+        // The path starts at the end nearer the edge: where it is now, or where it was picked, for
+        // a path left where it was drawn.
+        let from = |p: Vec3, o: Vec3| {
+            let q = p - o;
             (q - along * q.dot(along)).len()
         };
+        let off = |p: Vec3| was.map_or(from(p, at), |was| from(p, at).min(from(p, was)));
         let path: Vec<Vec3> = match (path.first(), path.last()) {
             (Some(&f), Some(&l)) if off(l) < off(f) => path.iter().rev().copied().collect(),
             _ => path.to_vec(),
@@ -7893,7 +7901,7 @@ mod tests {
         let tool =
             solidcraft_kernel::extrude_planar_regions(&cad_values::Plane::XY, &[Region2 { outer: cut_loop, holes: vec![] }], -25.0, 25.0).unwrap();
         let cut_body = solidcraft_kernel::boolean(&flat_body, &tool, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
-        let (mut s, _) = crate::sheet_surface_cuts::cut(&s, &flat_body, &cut_body, true, None).unwrap();
+        let (mut s, _) = crate::sheet_surface_cuts::cut(&s, &flat_body, &cut_body, true, None, None).unwrap();
         let dev = s.develop().unwrap();
         let pieces = crate::sheet_surface::pieces(&dev, &[], &[], &mut crate::sheet::FlatWork::new()).unwrap().geometry;
         let panel_area: f64 = pieces.iter().filter(|(p, _)| matches!(p, crate::sheet_surface::Piece::Panel(_))).map(|(_, r)| r.area()).sum();
@@ -7923,7 +7931,7 @@ mod tests {
             let tool2 =
                 solidcraft_kernel::extrude_planar_regions(&cad_values::Plane::XY, &[Region2 { outer: cut2, holes: vec![] }], -25.0, 25.0).unwrap();
             let cut_body2 = solidcraft_kernel::boolean(&flat_body, &tool2, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
-            let (mut s2, _) = crate::sheet_surface_cuts::cut(&flat_sheet, &flat_body, &cut_body2, true, None).unwrap();
+            let (mut s2, _) = crate::sheet_surface_cuts::cut(&flat_sheet, &flat_body, &cut_body2, true, None, None).unwrap();
             s2.unfolded = false;
             let refolded2 = s2.build().unwrap();
             assert_eq!(s2.bend_infos().len(), 1, "shift={shift:e}: bend lost");

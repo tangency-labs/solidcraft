@@ -3438,13 +3438,21 @@ impl OffsetExecutive {
             // of a body with a ball's zone in a round: where the round's corner stands on the
             // cavity's own end wall, that wall cuts a sliver off the zone, the merge closes only
             // the sliver, and the difference gave the body back unhollowed.
+            // (solidcraft#38155) So is an inset with a face of several loops rebuilt beside its
+            // seam, one of whose loops can still cross itself: the one region the merge closed
+            // could then be a sliver outside the body, and the difference gave the body back
+            // unhollowed. Refused, the shell is tried again with the seam turned clear of the
+            // holes (`shell_trying_clearances`). `merge::leaves_doubled_edge` is not asked there:
+            // it reads the merge before `make_manifold` drops the loose pieces, and could refuse a
+            // sound cavity.
             //
             // A pocket the merge did not close leaves its pieces with one region on both sides,
             // and they are dropped: any shell that drops a piece looks behind it.
             let along_walls = self.rebuilt_with_seam
                 || self.outer_loop_cut
                 || self.inset()
-                    && (!self.round_ends.faces.is_empty()
+                    && (self.rebuilt_beside_seam
+                        || !self.round_ends.faces.is_empty()
                         || super::cavity::has_ball_zone(original)?);
             if manifold_ok
                 && self.operation() == OffsetOperation::SolidOffset
@@ -6251,6 +6259,14 @@ fn shell_trying_splits(
     faces: &[FaceId],
 ) -> Result<SimpleShell> {
     kernel.work_counters.add_shell();
+    if faces.is_empty() && options.create_offset_solid && options.offset.merge_results {
+        if let Some(shell) = super::patch_solid::build(kernel, original, options.offset.distance)? {
+            return Ok(SimpleShell {
+                shell,
+                seams: SeamReport::default(),
+            });
+        }
+    }
     let refused =
         match shell_trying_clearances(kernel, original, options, faces, OpenSplits::Joined) {
             Err(e) if !e.is_cancelled() => e,
