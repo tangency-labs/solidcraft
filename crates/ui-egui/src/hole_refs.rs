@@ -183,7 +183,7 @@ pub(crate) fn stand_on_round_edge(s: &Session, d: &mut Dialog) {
     let first = references.first().filter(|_| face.items.is_empty()).and_then(|inp| inp.items.first());
     let Some(Sel::Edge { body, index, .. }) = first else { return };
     let Some((centre, ..)) = crate::dialogs::edge_circle(s, body, *index) else { return };
-    let faces = crate::open_meshing::session_world(s).body(body).map(|b| b.body.edge_faces(*index)).unwrap_or_default();
+    let faces = crate::open_meshing::session_world(s).body(body).map(|b| b.body.topology().edge_faces(*index)).unwrap_or_default();
     let flat = faces.into_iter().find(|f| crate::dialogs::planar_face(s, body, *f).is_some());
     face.items = vec![match flat {
         Some(index) => Sel::Face { body: body.clone(), index, point: centre },
