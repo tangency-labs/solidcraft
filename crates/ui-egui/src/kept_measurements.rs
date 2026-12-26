@@ -6,24 +6,39 @@
 //! the list is open. Until its answer is in, a row says it is updating and never shows the number
 //! it had before. Every action is a `measurement.*` command, so undo takes it back like any other.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 use serde::Deserialize as _;
 use serde_json::{Value, json};
+use solidcraft_engine::doc::Mat;
 use solidcraft_engine::doc::ids::ObjectId;
+use solidcraft_engine::doc::joints::PlacedPose;
 use solidcraft_engine::doc::measurements::KeptMeasurement;
 use solidcraft_engine::doc::progress::Progress;
-use solidcraft_engine::{NotKept, Sel};
+use solidcraft_engine::{NotKept, Sel, Session};
 use solidcraft_ui_intent::form::{Accessory, Content, Control, Field, Readout, ReadoutAction};
 
 use crate::SolveApp;
 use crate::dialogs::tool_body::ToolBody;
 use crate::dialogs::{Dialog, Kind, measured_design};
 
-/// The design a list was measured in ([`measured_design`]).
-type Design = (String, usize, u64);
+/// What a list was measured in: the design ([`measured_design`]) with its parts where they showed,
+/// as the results above the list are measured (an exploded view, a motion being previewed).
+#[derive(Clone, PartialEq)]
+struct Design {
+    model: (String, usize, u64),
+    moves: BTreeMap<u64, Mat>,
+    dragged: BTreeMap<u64, Mat>,
+    poses: Option<Vec<PlacedPose>>,
+}
+
+impl Design {
+    fn shown(s: &Session) -> Self {
+        Design { model: measured_design(s), moves: s.pending_moves.clone(), dragged: s.drag_moves().clone(), poses: s.pending_poses.clone() }
+    }
+}
 
 /// The kept measurements as they were measured last, and the measuring that runs.
 #[derive(Default)]
@@ -152,9 +167,9 @@ pub(crate) fn keep(app: &mut SolveApp, d: &mut Dialog, params: Value) {
 /// Run a `measurement.*` command. It changes the list and nothing any measurement measures, so the
 /// numbers in hand stay good and only its own row is new.
 fn change(app: &mut SolveApp, command: &str, params: Value) -> Result<Value, String> {
-    let before = measured_design(&app.session);
+    let before = Design::shown(&app.session);
     let reply = app.run(command, params).map_err(|e| crate::friendly_error(command, &e))?;
-    let now = measured_design(&app.session);
+    let now = Design::shown(&app.session);
     if let Some(Measured { design, rows: Ok(rows) }) = &mut app.kept_measurements.measured
         && *design == before
     {
@@ -184,7 +199,7 @@ pub(crate) fn tick(app: &mut SolveApp) {
 /// Take a measuring that is in, and measure the design as it is now unless that is done or
 /// running. Whether the numbers for it are still to come.
 fn measure(app: &mut SolveApp) -> bool {
-    let now = measured_design(&app.session);
+    let now = Design::shown(&app.session);
     let kept = &mut app.kept_measurements;
     if let Some(job) = &kept.job {
         match job.reply.try_recv() {
@@ -230,7 +245,7 @@ fn by_id(list: Value) -> HashMap<ObjectId, Value> {
 
 /// Measure on a copy of the session, off the window's thread (the web has no threads: here).
 fn start(app: &mut SolveApp, design: Design) {
-    let mut copy = app.session.scratch();
+    let mut copy = crate::control_job::copy_session_for_read(&app.session, "measurement.list");
     let progress = Arc::new(Progress::default());
     let watched = progress.clone();
     let (tx, reply) = std::sync::mpsc::channel();
@@ -354,7 +369,7 @@ fn list(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody, draft: &mu
     if measure(app) {
         host.request_frame_after(std::time::Duration::from_millis(30));
     }
-    let now = measured_design(&app.session);
+    let now = Design::shown(&app.session);
     let measured = app.kept_measurements.measured.as_ref().filter(|m| m.design == now);
     let known = measured.and_then(|m| m.rows.as_ref().ok());
     let failed = measured.and_then(|m| m.rows.as_ref().err()).cloned();

@@ -27,7 +27,8 @@ fn trailing(ui: &mut egui::Ui, namespace: &str, i: usize, entry: &Readout, size:
             })
             .inner;
         crate::scenario::publish_target(&format!("{namespace}:{}:{key}", action.key), response.rect);
-        if response.clicked() {
+        // One press, one action: once a row is deleted, the next one is under the pointer.
+        if response.clicked() && !response.double_clicked() {
             *acted = Some(i);
         }
     }

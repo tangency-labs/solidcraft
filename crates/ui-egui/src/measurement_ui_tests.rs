@@ -1105,6 +1105,35 @@ fn the_kept_list_measures_again_beside_the_window_and_shows_no_old_number() {
     assert_painted(&mut h, &["KEPT (4)", "To the stop", "About 0.300 mm"], &[]);
 }
 
+/// A part that shows away from where the design has it (an exploded view, a motion being previewed)
+/// is measured where it shows, as the results above the list are.
+#[test]
+fn kept_measurements_are_read_where_the_parts_show() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    for (id, params) in [
+        ("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Base"})),
+        ("component.create", json!({"name": "Part"})),
+        ("solid.box", json!({"corner": [20, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new_body", "body_name": "Cube"})),
+        ("component.activate", json!({"component": "root"})),
+    ] {
+        h.app.run(id, params).unwrap();
+    }
+    let face = |body: &str, x: f64| json!({"type": "face", "body": body, "at": [x, 5.0, 5.0]});
+    h.app.run("measurement.add", json!({"value": "distance", "items": [face("Base", 10.0), face("Cube", 20.0)]})).unwrap();
+    h.app.start("inspect.measure");
+    crate::kept_measurements::settle(&mut h);
+    assert_painted(&mut h, &["Distance 1", "10.0 mm"], &[]);
+    let (id, mut pose) = h.app.session.doc.occurrences.first().map(|o| (o.id, o.transform)).unwrap();
+    pose[3][0] += 5.0;
+    h.app.session.drag_preview = Some(solidcraft_engine::DragPreview { design: h.app.session.doc.clone(), moves: [(id, pose)].into() });
+    crate::kept_measurements::settle(&mut h);
+    assert_painted(&mut h, &["15.0 mm"], &["10.0 mm"]);
+    h.app.session.drag_preview = None;
+    crate::kept_measurements::settle(&mut h);
+    assert_painted(&mut h, &["10.0 mm"], &["15.0 mm"]);
+}
+
 /// Nothing is measured while nobody looks: not with the list folded, and not once Measure is closed.
 #[test]
 fn kept_measurements_are_measured_only_while_their_list_is_open() {
@@ -1189,8 +1218,10 @@ fn a_kept_measurement_is_lit_renamed_picked_again_and_deleted_from_its_list() {
     assert!((number - 35.3).abs() < 1e-6, "{}", list["measurements"][0]);
     assert_painted(&mut h, &["Pin gap", "35.300 mm"], &[]);
 
-    // Delete, and undo.
-    press(&mut h, &format!("measure:delete:kept_{}", ids[1]));
+    // Delete, and undo. A double-click deletes the one it is on, not the next one as well.
+    press(&mut h, &format!("dialog:list:kept_{}", ids[0]));
+    h.step(&json!({"click": {"handle": format!("measure:delete:kept_{}", ids[1])}, "double": true})).unwrap();
+    h.frames(30);
     assert_eq!(kept_in_design(&h).iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["Pin gap", "Pin diameter"]);
     h.app.run("edit.undo", json!({})).unwrap();
     crate::kept_measurements::settle(&mut h);
