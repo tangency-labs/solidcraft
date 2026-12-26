@@ -779,7 +779,7 @@ fn extrude_to_next_stops_on_a_revolved_spline() {
 fn extrude_to_next_stops_on_a_ball_under_the_whole_profile() {
     let mut s = Session::default();
     run(&mut s, "solid.sphere", json!({"center":[0,0,-15.093],"radius":15.093,"operation":"new","body_name":"Ball"}));
-    let (from, to) = ([-3.427, 0.286], [8.757, 3.228]);
+    let (from, to) = ([-3.427_f64, 0.286], [8.757, 3.228]);
     let along = [to[0] - from[0], to[1] - from[1]];
     let half = 1.24 / (along[0] * along[0] + along[1] * along[1]).sqrt();
     let corner = |p: [f64; 2], side: f64| [p[0] - side * half * along[1], p[1] + side * half * along[0]];

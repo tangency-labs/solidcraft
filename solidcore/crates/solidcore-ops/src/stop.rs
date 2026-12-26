@@ -1793,15 +1793,36 @@ mod tests {
         let down = [0.0, 0.0, -1.0];
         let ball = crate::make_sphere([0.0, 0.0, -15.0], 15.0).unwrap();
         let column = |x: f64, a: f64| make_cylinder([x, 0.0, -40.0], a, 46.0).unwrap();
-        for a in [5.0_f64, 9.0, 12.0, 14.5] {
+        // each with the root of `15^2 - a^2`
+        for (a, root) in [(4.2, 14.4), (9.0, 12.0), (12.0, 9.0), (14.4, 4.2)] {
             let (v, hit, inside) = kept(next_of(&column(0.0, a), &[&ball], down));
-            let root = (225.0 - a * a).sqrt();
             let want = 21.0 * PI * a * a - 2.0 * PI / 3.0 * (3375.0 - root * root * root);
             assert!(
                 (v - want).abs() < 1e-6 * want && hit == [0] && !inside,
                 "{a}: {v} against {want}"
             );
         }
+        // from a direction along no axis of the ball too
+        let ball = crate::make_sphere([0.0; 3], 15.0).unwrap();
+        for (a, root) in [(9.0, 12.0), (12.0, 9.0), (14.4, 4.2)] {
+            let tilted = make_cylinder([0.0, 0.0, -25.0], a, 46.0).unwrap();
+            let (one, two) = (1.0 / 3.0, 2.0 / 3.0);
+            tilted
+                .transform(&[
+                    [two, -one, two, 0.0],
+                    [two, two, -one, 0.0],
+                    [-one, two, two, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ])
+                .unwrap();
+            let (v, hit, inside) = kept(next_of(&tilted, &[&ball], [one, -two, -two]));
+            let want = 21.0 * PI * a * a - 2.0 * PI / 3.0 * (3375.0 - root * root * root);
+            assert!(
+                (v - want).abs() < 1e-6 * want && hit == [0] && !inside,
+                "tilted {a}: {v} against {want}"
+            );
+        }
+        let ball = crate::make_sphere([0.0, 0.0, -15.0], 15.0).unwrap();
         for (x, a) in [(0.0, 16.0), (8.0, 9.0)] {
             assert!(matches!(
                 next_of(&column(x, a), &[&ball], down),
