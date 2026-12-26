@@ -229,7 +229,7 @@ CommandSpec::new("view.normal_to", "Normal to Selection", crate::checked!("view.
         .enabled(|s| normal_target(s).map(|_| ()).ok_or_else(|| NORMAL_TO_NEEDS.into()))
         .contract(&NORMAL_TO_CONTRACT)
         .output(output_schema_for::<CameraReply>)
-        .params("camera?: Camera (default: current session camera or home view) → camera; Look At the first selected planar face, plane or profile of a finished sketch, centered on the picked point (a profile: its centroid); repeat while aligned to flip the side; preserves scale and projection"),
+        .params("camera?: Camera (default: current session camera or home view) → camera; look along a straight edge or normal to a planar edge, flat face, cut face of a section, plane, finished sketch curve or profile; use the first supported pick and aim at the circle center for rims and arcs; repeat while aligned to flip the side; preserves scale and projection"),
 CommandSpec::new("view.front", "Front View", crate::checked!("view.front", front)).icon("view_front").noundo().key("Ctrl+1").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
 CommandSpec::new("view.back", "Back View", crate::checked!("view.back", back)).icon("view_back").noundo().key("Ctrl+2").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
 CommandSpec::new("view.left", "Left View", crate::checked!("view.left", left)).icon("view_left").noundo().key("Ctrl+3").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
@@ -319,7 +319,8 @@ fn turn_to(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
     camera_reply(cmd, cam)
 }
 
-const NORMAL_TO_NEEDS: &str = "select a planar face, a plane or a sketch profile";
+const NORMAL_TO_NEEDS: &str =
+    "select a planar face, a cut face of a section, a plane, a straight or planar edge, or a finished sketch curve or profile";
 
 fn normal_target(s: &Session) -> Option<(cad_values::Vec3, cad_values::Vec3)> {
     let state = s.world_state().ok()?;
@@ -327,6 +328,39 @@ fn normal_target(s: &Session) -> Option<(cad_values::Vec3, cad_values::Vec3)> {
         Sel::Face { body, index, point } if point.is_finite() => {
             let plane = state.body(body)?.body.planar_face(*index)?;
             Some((*point, plane.normal()))
+        }
+        // The section's own plane, its normal towards the side it hides: that is where its cut
+        // face is seen from.
+        Sel::CutFace { plane, point, .. } => Some((*point, s.cut_plane_at(*plane, *point)?.normal)),
+        Sel::Edge { body, index, point } if s.active_sketch.is_none() && point.is_finite() => {
+            let shape = &state.body(body)?.body;
+            // A line has no unique supporting plane. Sight along it instead. For an
+            // arc the centre of its underlying circle can lie well outside the trim.
+            if let Ok((_, direction)) = solidcraft_kernel::datum::edge_line(shape, *index) {
+                return Some((*point, direction));
+            }
+            if let Ok((center, axis, _)) = solidcraft_kernel::datum::edge_circle(shape, *index) {
+                return Some((center, axis));
+            }
+            let plane = solidcraft_kernel::edge_wire_plane(shape, &[*index]).ok()??;
+            Some((*point, plane.normal()))
+        }
+        // Sketch picks carry an entity id, not a hit point. Only planar entities
+        // live in curves; a spatial wire must not inherit the sketch's base plane.
+        Sel::ExternalSketchCurve { sketch, id } | Sel::SketchCurve { sketch: Some(sketch), id } if s.active_sketch.is_none() => {
+            let solved = state.sketch(*sketch)?;
+            let sk = &solved.sketch;
+            let index = sk.curve_index(id)?;
+            let at = sk.center(index).or_else(|| {
+                // A bowed curve can lie entirely outside a tight view of its chord midpoint.
+                match &sk.curves.get(index)?.kind {
+                    // The control points of a closed spline need not lie on it.
+                    solidcraft_sketch::CurveKind::Spline { .. } => sk.polyline(index).first().copied(),
+                    solidcraft_sketch::CurveKind::Conic { a, .. } => sk.point(*a),
+                    _ => Some(sk.line_or_arc_seg(index)?.mid()),
+                }
+            })?;
+            Some((solved.plane.to_world(at), solved.plane.normal()))
         }
         Sel::Plane { name, feature: picked } => {
             // The design's world planes keep the precedence they always had: `XY` looks at the
@@ -1104,6 +1138,132 @@ mod tests {
         }
         assert!(s.undo.is_empty());
         assert!(s.execute("view.top", &json!({"camera": Camera { distance: -1.0, ..Default::default() }})).is_err());
+    }
+
+    fn check_edge_view(s: &mut Session, pick: [f64; 3], target: Vec3, axis: Vec3) {
+        let name = s.world_state().unwrap().bodies[0].name.clone();
+        s.execute("select.set", &json!({"items":[{"type":"edge","body":name,"point":pick}]})).unwrap();
+        let selection = s.selection.clone();
+        let cam = Camera { distance: 123.0, fov: 0.6, yaw: 0.3, pitch: 0.4, ..Default::default() };
+        s.execute("view.normal_to", &json!({"camera":cam})).unwrap();
+        let first = s.camera.unwrap();
+        // Each pole view stops one microradian short of vertical. Compare each
+        // direction to the exact axis rather than adding the two camera offsets.
+        let side = if first.back().dot(axis) > 0.0 { axis } else { -axis };
+        assert!(first.back().dist(side) < 2e-6);
+        s.execute("view.normal_to", &json!({})).unwrap();
+        let other = s.camera.unwrap();
+        assert!(other.back().dist(-side) < 2e-6);
+        for view in [first, other] {
+            assert!(view.target.dist(target) < 1e-8, "{view:?}");
+            assert_eq!((view.distance, view.fov, view.up), (cam.distance, cam.fov, cam.up));
+        }
+        assert_eq!(s.selection, selection);
+    }
+
+    #[test]
+    fn normal_to_selection_looks_along_lines_and_centres_arcs_and_placed_rims() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":40,"width":30,"height":20})).unwrap();
+        check_edge_view(&mut s, [7., 0., 20.], Vec3::new(7., 0., 20.), Vec3::X);
+        s.selection.clear();
+        s.execute("solid.fillet", &json!({"edges":[[40,30,10]],"radius":5})).unwrap();
+        // A 3-4-5 offset from the centre of the top quarter circle.
+        check_edge_view(&mut s, [38., 29., 20.], Vec3::new(35., 25., 20.), Vec3::Z);
+
+        let mut s = Session::default();
+        s.execute("component.create", &json!({"name":"Part","grounded":false})).unwrap();
+        s.execute("solid.cylinder", &json!({"radius":5,"height":10})).unwrap();
+        s.execute("occurrence.move", &json!({"occurrence":"Part:1","axis":[1,0,0],"angle":"90 deg","translate":[50,20,10]})).unwrap();
+        // The rim at local z=10 now lies at world y=10.
+        check_edge_view(&mut s, [53., 10., 14.], Vec3::new(50., 10., 10.), Vec3::Y);
+    }
+
+    #[test]
+    fn normal_to_selection_uses_a_planar_elliptical_edge_at_the_pick() {
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane":"XY","name":"Oval"})).unwrap();
+        s.execute("sketch.ellipse", &json!({"center":[30,20],"major":[45,20],"minor_radius":8})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.extrude", &json!({"sketch":"Oval","distance":10,"operation":"new"})).unwrap();
+        check_edge_view(&mut s, [39., 26.4, 10.], Vec3::new(39., 26.4, 10.), Vec3::Z);
+    }
+
+    #[test]
+    fn normal_to_selection_uses_the_placed_plane_of_an_open_curve_only_after_finishing() {
+        let mut s = Session::default();
+        s.execute("component.create", &json!({"name":"Part","grounded":false})).unwrap();
+        s.execute("sketch.create", &json!({"plane":"XY"})).unwrap();
+        let sketch = s.active_sketch.unwrap();
+        let line = s.execute("sketch.line", &json!({"points":[[2,3],[12,3]]})).unwrap();
+        let id = line["curves"][0].as_str().unwrap().to_owned();
+        let curve = Sel::SketchCurve { sketch: Some(sketch), id: id.clone() };
+        s.selection = vec![curve.clone()];
+        assert!(s.execute("view.normal_to", &json!({})).is_err());
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("occurrence.move", &json!({"occurrence":"Part:1","axis":[1,0,0],"angle":"90 deg","translate":[50,20,10]})).unwrap();
+        for selected in [curve, Sel::ExternalSketchCurve { sketch, id }] {
+            s.selection = vec![selected];
+            s.execute("view.normal_to", &json!({})).unwrap();
+            let cam = s.camera.unwrap();
+            assert!(cam.back().dot(Vec3::Y).abs() > 0.999999);
+            assert!(cam.target.dist(Vec3::new(57., 20., 13.)) < 1e-8);
+        }
+    }
+
+    #[test]
+    fn normal_to_selection_aims_at_the_start_of_a_bowed_conic() {
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane":"XY"})).unwrap();
+        let sketch = s.active_sketch.unwrap();
+        let conic = s.execute("sketch.conic", &json!({"start":[0,50],"end":[20,50],"apex":[10,70],"rho":0.5})).unwrap();
+        let id = conic["curves"][0].as_str().unwrap().to_owned();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.selection = vec![Sel::ExternalSketchCurve { sketch, id }];
+        s.execute("view.normal_to", &json!({})).unwrap();
+        assert!(s.camera.unwrap().target.dist(Vec3::new(0., 50., 0.)) < 1e-8);
+    }
+
+    /// The closed cubic over these control points touches none of them. Its first piece starts at
+    /// (P1 + 4 P2 + P3) / 6 = ((0 + 480 + 120) / 6, (0 + 0 + 120) / 6).
+    #[test]
+    fn normal_to_selection_aims_at_a_point_on_a_closed_control_spline() {
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane":"XY"})).unwrap();
+        let sketch = s.active_sketch.unwrap();
+        let points = [[0, 0], [120, 0], [120, 120], [0, 120]];
+        s.execute("sketch.spline.control_point", &json!({"points":points,"degree":3,"periodic":true})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let id = s.world_state().unwrap().sketch(sketch).unwrap().sketch.curves[0].id.clone();
+        s.selection = vec![Sel::ExternalSketchCurve { sketch, id }];
+        s.execute("view.normal_to", &json!({})).unwrap();
+        let target = s.camera.unwrap().target;
+        assert!(target.dist(Vec3::new(100., 20., 0.)) < 1e-8, "{target:?}");
+    }
+
+    #[test]
+    fn normal_to_selection_rejects_spatial_wires_and_stale_or_invalid_picks() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"body_name":"Block","length":10,"width":10,"height":10})).unwrap();
+        s.execute("sketch.create", &json!({"plane":"XY"})).unwrap();
+        let sketch = s.active_sketch.unwrap();
+        s.execute("sketch.options", &json!({"sketch_3d":true})).unwrap();
+        let wire = s.execute("sketch.line3d", &json!({"points":[[0,0,0],[24,5,12]]})).unwrap();
+        let id = wire["created"]["wires"][0].as_str().unwrap().to_owned();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let before = s.camera;
+        for bad in [
+            Sel::ExternalSketchCurve { sketch, id },
+            Sel::ExternalSketchCurve { sketch, id: "gone".into() },
+            Sel::SketchCurve { sketch: None, id: "unknown".into() },
+            Sel::Edge { body: "missing".into(), index: 0, point: Vec3::ZERO },
+            Sel::Edge { body: "Block".into(), index: usize::MAX, point: Vec3::ZERO },
+            Sel::Edge { body: "Block".into(), index: 0, point: Vec3::new(f64::NAN, 0., 0.) },
+        ] {
+            s.selection = vec![bad];
+            assert!(s.execute("view.normal_to", &json!({})).is_err());
+            assert_eq!(s.camera, before);
+        }
     }
 
     #[test]

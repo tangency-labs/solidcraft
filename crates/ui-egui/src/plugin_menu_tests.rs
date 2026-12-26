@@ -31,6 +31,14 @@ fn form_frame(ctx: &egui::Context, paint: impl FnMut(&mut egui::Ui)) -> egui::Fu
     output
 }
 
+/// A harness whose first frames' scan of its plugins folder has ended. The scan asks for a frame when
+/// it ends, and on a busy machine that came while a test counted a dialog's frames at rest.
+fn harness_after_plugin_scan() -> Harness {
+    let mut h = Harness::new();
+    crate::plugin_slots::wait_for_discovery(&mut h.app);
+    h
+}
+
 fn gear_schema() -> Value {
     json!({"type":"object","required":["module","teeth"],"properties":{
         "module":{"type":"number","title":"Module","description":"Tooth size","unit":"mm","exclusiveMinimum":0,"maximum":50,"default":2},
@@ -3702,7 +3710,7 @@ fn a_docked_plugin_dialog_widens_for_its_longest_choice_beside_a_long_label() {
         }
         let mut form = entry("pocket", "edit", json!([]));
         form.input_schema = json!({"type":"object","properties":properties});
-        let mut h = crate::scenario::Harness::new();
+        let mut h = harness_after_plugin_scan();
         h.call("ui.resize", json!({"width":size[0],"height":size[1]}));
         h.app.plugin_menu.listed = vec![listed("cam", vec![form])];
         h.app.plugin_menu.loaded = true;
@@ -3749,6 +3757,86 @@ fn a_docked_plugin_dialog_widens_for_its_longest_choice_beside_a_long_label() {
             assert!(frames <= rest + 2, "{size:?} {label}: {frames} frames at rest, {rest} without the label");
         }
     }
+}
+
+/// Long field labels that cross the wide-card label threshold and dropdowns at fractional display
+/// scales must settle at one stable position and width without oscillating sideways.
+#[test]
+fn a_docked_plugin_dialog_stays_still_with_long_labels_and_at_fractional_scales() {
+    let long_label = "Radial support spacing along outer rim";
+    let very_long_label = "Radial support spacing measured along the outer rim perimeter";
+    for &scale in &[1.0_f32, 1.25, 1.5] {
+        for &(name, label, choices) in &[
+            ("long_label_short_choice", long_label, Some(["In", "Out"])),
+            ("long_label_no_choice", long_label, None),
+            ("short_label_medium_choice", "Radial supports", Some(["Concentric Circles", "Hexagonal"])),
+            ("very_long_label_medium_choice", very_long_label, Some(["Concentric Circles", "Hexagonal"])),
+        ] {
+            let mut properties = json!({
+                "spacing": {"type": "number", "title": label, "default": 6.0, "unit": "mm"},
+            });
+            if let Some(choices) = choices {
+                properties["shape"] = json!({"type": "string", "title": "Cell shape", "enum": choices, "default": choices[0]});
+            }
+            let mut form = entry("pattern_grid", "edit", json!([]));
+            form.input_schema = json!({"type": "object", "properties": properties});
+            let mut h = harness_after_plugin_scan();
+            h.screen_scale = Some(scale);
+            h.ctx.options_mut(|o| o.max_passes = 2.try_into().unwrap());
+            h.app.plugin_menu.listed = vec![listed("grid", vec![form])];
+            h.app.plugin_menu.loaded = true;
+            open_entry(&mut h.app, 0, 0);
+            h.app.plugin_menu.dialogs[0].preview = false;
+            h.frames(4);
+            let window = dialog_window_id(&h.app.plugin_menu.dialogs[0], false);
+            let settled = h.ctx.memory(|m| m.area_rect(window)).expect("the dialog is drawn");
+            for step in 0..12 {
+                h.frame();
+                let now = h.ctx.memory(|m| m.area_rect(window)).expect("the dialog is drawn");
+                assert!(
+                    (now.left() - settled.left()).abs() < 0.01 && (now.width() - settled.width()).abs() < 0.01,
+                    "{name} at scale {scale} frame {step}: shifted sideways from {settled:?} to {now:?}"
+                );
+            }
+            let rest = h.frames_at_rest(1.0, 0.016);
+            assert!(rest <= 2, "{name} at scale {scale}: kept redrawing at rest ({rest} frames)");
+        }
+    }
+    // When a conditional dropdown with long options hides, the card narrows back and settles.
+    let mut form = entry("conditional_width", "edit", json!([]));
+    form.input_schema = json!({
+        "type": "object",
+        "properties": {
+            "show": {"type": "boolean", "title": "Advanced", "default": true},
+            "shape": {
+                "type": "string",
+                "title": "Cell shape",
+                "enum": ["Concentric Circles With Radial Ribs", "Hex"],
+                "default": "Concentric Circles With Radial Ribs",
+                "x-solidcraft-visible-when": {"field": "show", "eq": true}
+            }
+        }
+    });
+    let mut h = harness_after_plugin_scan();
+    h.screen_scale = Some(1.25);
+    h.app.plugin_menu.listed = vec![listed("grid", vec![form])];
+    h.app.plugin_menu.loaded = true;
+    open_entry(&mut h.app, 0, 0);
+    h.app.plugin_menu.dialogs[0].preview = false;
+    h.frames(4);
+    let window = dialog_window_id(&h.app.plugin_menu.dialogs[0], false);
+    let wide = h.ctx.memory(|m| m.area_rect(window)).unwrap();
+    if let Some(fields) = &mut h.app.plugin_menu.dialogs[0].fields {
+        for (field, input) in fields {
+            if field.key == "show" {
+                *input = Input::Boolean(false);
+            }
+        }
+    }
+    h.frames(4);
+    let narrow = h.ctx.memory(|m| m.area_rect(window)).unwrap();
+    assert!(narrow.width() < wide.width() - 20.0, "hiding long dropdown narrows card: {wide:?} -> {narrow:?}");
+    assert!(h.frames_at_rest(1.0, 0.016) <= 2, "narrowed card settles at rest");
 }
 
 /// While Redefine Sketch Plane's card holds the docked place, a plugin dialog floats beside it
@@ -6922,7 +7010,7 @@ fn every_plugin_dialog_message_has_text() {
 fn a_plugin_dialog_at_rest_stops_redrawing_on_the_frame_clock() {
     let mut form = entry("pocket", "edit", json!([]));
     form.input_schema = json!({"type":"object","properties":{"safe_z":{"type":"number","title":"Safe height","default":10,"unit":"mm"}}});
-    let mut h = crate::scenario::Harness::new();
+    let mut h = harness_after_plugin_scan();
     h.app.plugin_menu.listed = vec![listed("cam", vec![form])];
     h.app.plugin_menu.loaded = true;
     open_entry(&mut h.app, 0, 0);
@@ -6941,4 +7029,93 @@ fn a_plugin_dialog_at_rest_stops_redrawing_on_the_frame_clock() {
     assert!(busy.count() < 30, "the preview settles within 30 frames (0.5 s of frame time)");
     let rest = h.frames_at_rest(1.0, 0.016);
     assert!(rest <= 2, "{rest} frames drawn in a second at rest");
+}
+
+/// Several files for one `file_first` importer, dropped or handed over together, do not replace
+/// each other's form, and a design opened with them does not take the form's tab.
+#[test]
+fn several_files_for_an_importer_form_are_none_of_them_dropped() {
+    let root = solidcraft_engine::io::vfs::temp_dir().join(format!("sc-plugin-several-files-{}", std::process::id()));
+    let folder = root.join("plugins/sample");
+    std::fs::create_dir_all(&folder).unwrap();
+    let manifest = json!({"id":"sample","name":"Sample","version":"1","capabilities":["formats@0.2"],"runtime":{
+        "module":"sample.wasm","commands":[],"entries":[file_first_entry()]}});
+    std::fs::write(folder.join("plugin.json"), manifest.to_string()).unwrap();
+    std::fs::write(folder.join("sample.wasm"), b"not a module").unwrap();
+    let a = root.join("a.smp").to_string_lossy().into_owned();
+    let b = root.join("b.smp").to_string_lossy().into_owned();
+    let design = root.join("c.sc").to_string_lossy().into_owned();
+    std::fs::write(&a, b"header").unwrap();
+    std::fs::write(&b, b"header").unwrap();
+    let mut saved = solidcraft_engine_app::session();
+    saved.execute("solid.box", &json!({"length":10,"width":10,"height":10})).unwrap();
+    saved.execute("file.save", &json!({"path":design,"cache":false})).unwrap();
+    let harness = || {
+        let mut h = crate::scenario::Harness::new();
+        h.app.session.plugin_state.plugins_dir = Some(root.join("plugins"));
+        h
+    };
+    let settle = |h: &mut crate::scenario::Harness| {
+        for _ in 0..1000 {
+            h.frames(1);
+            if h.app.file_load.idle() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the files did not finish loading");
+    };
+
+    for handed in [false, true] {
+        let mut h = harness();
+        let uid = h.app.session.uid;
+        if handed {
+            h.app.open_handed_files([(a.clone(), false), (b.clone(), false)]);
+        } else {
+            h.app.drop_paths(&[a.clone(), b.clone()]);
+        }
+        assert_eq!(h.app.plugin_menu.dialogs.len(), 1, "handed={handed}");
+        let form = &h.app.plugin_menu.dialogs[0];
+        assert_eq!((form.session, form.source.as_deref()), (uid, Some(a.as_str())), "handed={handed}: the first file keeps the form");
+        // The second file goes to the importer without the form (here it is refused: no module).
+        settle(&mut h);
+        assert!(h.app.status.as_ref().is_some_and(|s| s.2), "handed={handed}: the second file was tried, {:?}", h.app.status);
+    }
+    // One file dropped on the open form still takes the other's place.
+    let mut h = harness();
+    h.app.drop_paths(std::slice::from_ref(&a));
+    h.app.drop_paths(std::slice::from_ref(&b));
+    assert_eq!(h.app.plugin_menu.dialog().unwrap().source.as_deref(), Some(b.as_str()));
+    // A design among the files opens in a tab of its own, in either order.
+    for paths in [[a.clone(), design.clone()], [design.clone(), a.clone()]] {
+        let mut h = harness();
+        h.app.drop_paths(&paths);
+        settle(&mut h);
+        assert_eq!(h.app.docs.count(), 2, "{paths:?}: {:?}", h.app.status);
+        let form = h.app.plugin_menu.dialogs.first().expect("the form stays");
+        let session = form.session;
+        let open = h.app.session.uid == session || h.app.docs.background().any(|s| s.uid == session);
+        assert!(open, "{paths:?}: the form's design is still open");
+    }
+    // With every tab taken, the form's Open still goes into its own blank design.
+    let mut h = harness();
+    while h.app.docs.count() < crate::documents::MAX_OPEN {
+        crate::documents::new_tab(&mut h.app);
+    }
+    h.app.session.plugin_state.plugins_dir = Some(root.join("plugins"));
+    h.app.drop_paths(std::slice::from_ref(&a));
+    for _ in 0..1000 {
+        if h.app.plugin_menu.dialog().is_some_and(|d| d.file.is_some()) {
+            break;
+        }
+        h.frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let id = h.app.plugin_menu.dialog().unwrap().id;
+    // An open picker holds file operations back, so the request can be seen waiting.
+    h.app.services.pick_open = Some(Box::new(|_| Box::pin(std::future::pending())));
+    h.app.pick_open_for(&["smp"], |_, _| {});
+    run_dialog(&mut h.app, id).unwrap();
+    assert_eq!(h.app.file_load.queued_requests().back().map(|r| r.path.as_str()), Some(a.as_str()), "{:?}", h.app.status);
+    std::fs::remove_dir_all(root).unwrap();
 }

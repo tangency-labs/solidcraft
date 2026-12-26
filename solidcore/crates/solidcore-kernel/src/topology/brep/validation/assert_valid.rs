@@ -455,7 +455,7 @@ pub fn check_brep_local(
             "an edge to check is not an edge of the B-rep",
         ));
     }
-    let recorded = b.geometry_owner_keys().clone();
+    let recorded = b.shared_geometry_owner_keys();
     let keys =
         |e: EntityRef| crate::topology::owner_identity_of(naming, recorded.get(&e).copied(), e);
     let lacking = faces.iter().any(|&f| {
