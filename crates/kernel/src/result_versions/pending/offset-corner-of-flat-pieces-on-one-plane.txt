@@ -1,0 +1,1 @@
+offset: a corner where four flat faces meet is split only at points their planes fix within tolerance, where two pieces of one flat face, their planes a rounding apart, gave points a millimetre off and parted the faces at the corner (#27963)

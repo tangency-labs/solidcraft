@@ -2512,6 +2512,36 @@ fn three_planes(planes: [(Point3, Vec3); 3]) -> Option<Point3> {
     Some(sum * (1.0 / det))
 }
 
+/// [`three_planes`] where the planes as they are stored fix the point within `tol`; `None` where
+/// they do not, as where two of them are one plane but for the rounding of their coordinates.
+///
+/// The point is `Σ (n_j × n_k) (n_i · p_i) / det`. A stored plane lies across its normal only
+/// to the rounding of the coordinates the normal reads, `u |n_i|·|p_i|` (componentwise) for
+/// its point and again for its normal, and `n_i · p_i` is rounded by `γ_3` of that (Higham's
+/// dot-product bound, `docs/definitions-and-certificates.md` §4.4). So the sum is known to a
+/// few `u S`, `S = Σ |n_i|·|p_i|`. `det` is rounded too, by a few `u` for unit normals, which
+/// moves the point `x` by that share of itself however near the origin the planes are stored:
+/// a few `u R`, `R = |x| + |y| + |z|`. Both are divided by `det`. 64 roundings of `S + R` are
+/// allowed for, as the plane check of a flat patch allows them (`PlanarTensor::of`): the point
+/// is taken where `64 ε (S + R) ≤ tol |det|`.
+///
+/// `three_planes` alone asks `|det| ≥ 1e-12`, whatever the coordinates. Two pieces of one flat
+/// face 12 m from the origin have normals 1e-12 to 6e-12 apart, the rounding of coordinates
+/// near 8000 over an extent of a few mm, and with a face across them `det` is that small:
+/// their point is known to about `ε (S + R) / det`, a millimetre and more.
+fn three_planes_within(planes: [(Point3, Vec3); 3], tol: f64) -> Option<Point3> {
+    let [(_, n1), (_, n2), (_, n3)] = planes;
+    let det = n1.dot(n2.cross(n3));
+    let read = |(p, n): (Point3, Vec3)| {
+        n.x.abs() * p.x.abs() + n.y.abs() * p.y.abs() + n.z.abs() * p.z.abs()
+    };
+    let scale: f64 = planes.into_iter().map(read).sum();
+    let point = three_planes(planes)?;
+    let reach = point.x.abs() + point.y.abs() + point.z.abs();
+    // (a value that is not a number fixes no point)
+    (64.0 * f64::EPSILON * (scale + reach) <= tol * det.abs()).then_some(point)
+}
+
 /// An edge at a corner of four faces, as [`corner_edges`] reads it.
 struct CornerEdge {
     /// Its two faces, as places in the corner's list of faces.
@@ -2630,7 +2660,8 @@ struct CornerSplit {
 
 /// The split of the original's vertex `v0` (see
 /// [`OffsetExecutive::split_corner_vertices`]), `None` where `v0` is no convex corner
-/// of four plane faces or its four offset planes still meet in one point (to `tol`).
+/// of four plane faces, its four offset planes still meet in one point (to `tol`), or they do
+/// not fix the two points of a split within `tol`.
 fn corner_split(
     original: &Brep,
     b: &Brep,
@@ -2723,8 +2754,12 @@ fn corner_split(
         if pairs.iter().any(|p| p.contains(&fa) && p.contains(&fc)) {
             continue;
         }
-        let (Some(t_b), Some(t_d)) = (three_planes([pa, pb, pc]), three_planes([pc, pd, pa]))
-        else {
+        // (each point where its three planes fix it within `tol`: two of a corner's faces can be
+        // pieces of one flat face, whose planes meet a third in no point that is known)
+        let (Some(t_b), Some(t_d)) = (
+            three_planes_within([pa, pb, pc], tol),
+            three_planes_within([pc, pd, pa], tol),
+        ) else {
             continue;
         };
         if inside(t_b, pd) && inside(t_d, pb) {
@@ -6013,5 +6048,63 @@ mod tests {
         }
         let two = [Some(true), Some(false), Some(true), Some(false)];
         assert_eq!(side_of_other(&edges, &two, 0), None);
+    }
+    /// The plane z = 3, the plane through (c, 2, 3) leaning `lean` from it about x, and the
+    /// plane x = c meet in (c, 2, 3), with `|det|` = `lean`: (0, 0, 1) · ((0, lean, 1) ×
+    /// (1, 0, 0)) = (0, 0, 1) · (0, 1, -lean) = -lean. `S` is 3 + (2 lean + 3) + c and `R` is
+    /// c + 5.
+    ///
+    /// 12 m out, c = 12000, 64 ε (S + R) = 64 × 2.22e-16 × 24011 = 3.4e-10, so within 1e-4 the
+    /// point is fixed down to a lean of 3.4e-6: at 1e-5 it is taken, known to ε (S + R) / det
+    /// = 5.3e-7, and at 1e-6 and at 2e-12, what rounding leaves between two pieces of one
+    /// plane there, it is not, though `three_planes` gives one for both. At c = 1, 64 ε (S + R)
+    /// = 64 × 2.22e-16 × 13 = 1.8e-13, and a lean of 1e-8 is taken where 2e-12 is still not.
+    /// Planes square to each other are taken at any of these.
+    ///
+    /// The planes y = 0 and z = 0 are stored at the origin, and a third through (100, 0, 0)
+    /// lies 1e-10 beside their line, its normal (1e-10, 1, 0): `|det|` = 1e-10 and `S` =
+    /// 1e-10 × 100 = 1e-8, so by `S` alone the point (100, 0, 0) would be taken within 8e-5
+    /// (1.4e-22 against 8e-15). But a rounding of 1e-16 in that normal is 1e-6 of `det` and
+    /// moves the point by 1e-4. With `R` = 100, 64 ε (S + R) = 1.4e-12 and it is not taken.
+    #[test]
+    fn three_planes_fix_a_point_only_where_their_rounding_leaves_it_within_the_tolerance() {
+        let planes = |c: f64, lean: f64| {
+            let at = Point3::new(c, 2.0, 3.0);
+            [
+                (at, Vec3::new(0.0, 0.0, 1.0)),
+                (at, Vec3::new(0.0, lean, 1.0)),
+                (at, Vec3::new(1.0, 0.0, 0.0)),
+            ]
+        };
+        for (c, taken, left) in [(12000.0, 1e-5, 1e-6), (1.0, 1e-8, 2e-12)] {
+            let at = Point3::new(c, 2.0, 3.0);
+            let found = three_planes_within(planes(c, taken), 1e-4).unwrap();
+            assert!(found.distance(at) < 1e-6, "{c}: {found:?}");
+            for lean in [left, 2e-12] {
+                assert!(three_planes(planes(c, lean)).is_some(), "{c} {lean}");
+                assert!(
+                    three_planes_within(planes(c, lean), 1e-4).is_none(),
+                    "{c} {lean}"
+                );
+            }
+            let square = [
+                (at, Vec3::new(0.0, 0.0, 1.0)),
+                (at, Vec3::new(0.0, 1.0, 0.0)),
+                (at, Vec3::new(1.0, 0.0, 0.0)),
+            ];
+            assert_eq!(three_planes_within(square, 1e-4), three_planes(square));
+            assert!(three_planes(square).unwrap().distance(at) < 1e-12);
+        }
+        let far = [
+            (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)),
+            (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0)),
+            (Point3::new(100.0, 0.0, 0.0), Vec3::new(1e-10, 1.0, 0.0)),
+        ];
+        assert!(three_planes(far).is_some());
+        assert!(three_planes_within(far, 8e-5).is_none());
+        // a plane that is not a number fixes no point
+        let mut broken = planes(1.0, 1.0);
+        broken[1].1 = Vec3::new(f64::NAN, 0.0, 1.0);
+        assert!(three_planes_within(broken, 1e-4).is_none());
     }
 }

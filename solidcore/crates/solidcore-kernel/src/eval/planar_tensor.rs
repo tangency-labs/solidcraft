@@ -33,11 +33,31 @@ impl PlanarTensor {
             point.is_finite().then_some(point)
         };
         let anchor = project(nurbs.ctrl().first()?)?;
+        // A point's distance from the plane is read through the normal, so a coordinate's
+        // rounding moves it across the plane only as far as the normal reads that coordinate:
+        // by u |n|·|p| at most (u the unit roundoff, |·| componentwise), for each of its inputs'
+        // roundings (the stored coordinate and the stored weight) and its own (the quotient by
+        // the weight). The offset from the anchor and the dot product round by u and γ_3 of
+        // |n|·|offset| ≤ |offset| (Higham's dot-product bound,
+        // `docs/definitions-and-certificates.md` §4.4). So the scale is the larger of the hull's
+        // extent and |n|·|p|, which by Cauchy-Schwarz is at most |p|. Far along a plane square
+        // to an axis the far coordinates are not read: a curvature that tilts the normal by t
+        // adds only t |p|, so a bump b over an extent L stays refused while |p| / L < 1 / (64ε),
+        // about 7e13. In a slanted plane the far coordinates are read and round across it, so
+        // the bound grows with them, as it does far across. The check's own rounding against
+        // the plane it returns is then at most (7u + γ_3) scale (the point and the anchor three
+        // times each, the offset and the dot product), about 5ε scale; the rest of the 64ε is
+        // the allowance, unchanged, for the rounding the hull was made with and for the normal,
+        // which is read off the derivatives at the middle.
+        let across = |p: Vec3| {
+            normal.x.abs() * p.x.abs() + normal.y.abs() * p.y.abs() + normal.z.abs() * p.z.abs()
+        };
         let mut scale: f64 = 0.0;
         let mut distance = (origin - anchor).dot(normal).abs();
         for control in nurbs.ctrl() {
-            let offset = project(control)? - anchor;
-            scale = scale.max(offset.len());
+            let point = project(control)?;
+            let offset = point - anchor;
+            scale = scale.max(offset.len()).max(across(point));
             distance = distance.max(offset.dot(normal).abs());
         }
         if !scale.is_finite() || distance > 64.0 * f64::EPSILON * scale {
@@ -215,6 +235,81 @@ mod tests {
         assert!(
             PlanarTensor::of(&SurfaceEval::new(&tensor(4.001)).unwrap(), [[0.0, 1.0]; 2]).is_none()
         );
+    }
+
+    /// Whether the bilinear patch with the rows of corners `a`, `b` and `c`, `d` is taken as a
+    /// plane.
+    fn bilinear_is_flat(a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]) -> bool {
+        let tensor = Surface::Spline {
+            u_knots: vec![0.0, 0.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![vec![a, b], vec![c, d]],
+        };
+        PlanarTensor::of(&SurfaceEval::new(&tensor).unwrap(), [[0.0, 1.0]; 2]).is_some()
+    }
+
+    // A patch 1.7 across in the plane x + y = 8192, 5793 from the origin and as far across the
+    // plane: its normal reads coordinates of 4096, which round at 4.5e-13. Its corner d pushed
+    // e along y twists it: at the middle S_u = (1, -1 + e/2, 0) and S_v = (0, e/2, 1), so
+    // n ∝ (-1 + e/2, -1, e/2) and c - a = (1, -1, 0) lies e / (2 √2) off the plane through a.
+    // That is 1.4e-12 for e = 4e-12: 58 times inside the 64 roundings of the coordinates the
+    // normal reads, |n|·|p| = 8192 / √2 = 5793 (64 × 2.2e-16 × 5793 = 8.2e-11), and 57 times
+    // outside those of the patch's extent (64 × 2.2e-16 × 1.73 = 2.5e-14), which the bound
+    // asked for before. 3.5e-10 for e = 1e-9 is four times beyond the new bound.
+    #[test]
+    fn a_tensor_far_across_its_plane_is_flat_within_the_rounding_of_its_coordinates() {
+        let flat = |e: f64| {
+            bilinear_is_flat(
+                [4096.0, 4096.0, 0.0],
+                [4096.0, 4096.0, 1.0],
+                [4097.0, 4095.0, 0.0],
+                [4097.0, 4095.0 + e, 1.0],
+            )
+        };
+        assert!(flat(0.0));
+        assert!(flat(4e-12));
+        assert!(!flat(1e-9));
+    }
+
+    // The same patch mirrored into the plane x + y = 0, through the origin, at (4096, -4096):
+    // c - a = (1, -1, 0) lies in it, and d pushed e along y puts c - a e / (2 √2) off it, as
+    // above. Its normal still reads coordinates of 4096, each with its own sign, so the bound is
+    // the 64 roundings of |n|·|p| = 5793 (8.2e-11): 1.4e-12 off for e = 4e-12 is flat, 3.5e-10
+    // for e = 1e-9 is not. The plain dot product n · p is about 0 here and would leave the
+    // extent's bound (2.5e-14), refusing e = 4e-12.
+    #[test]
+    fn a_tensor_across_from_the_origin_is_flat_within_the_rounding_of_its_coordinates() {
+        let flat = |e: f64| {
+            bilinear_is_flat(
+                [4096.0, -4096.0, 0.0],
+                [4096.0, -4096.0, 1.0],
+                [4097.0, -4097.0, 0.0],
+                [4097.0, -4097.0 + e, 1.0],
+            )
+        };
+        assert!(flat(0.0));
+        assert!(flat(4e-12));
+        assert!(!flat(1e-9));
+    }
+
+    // The same twist in the plane z = 0, 8192 from the origin along it: d pushed e along z gives
+    // S_u = (1, 0, e/2), S_v = (0, 1, e/2), n ∝ (-e/2, -e/2, 1), and c - a = (1, 0, 0) lies e/2
+    // off the plane through a. The normal reads z, which is 0 or e, and x and y only through its
+    // e/2 tilt, so |n|·|p| = 1.7e-8 at most for e = 4e-12, below the extent √2: the bound stays
+    // 64 × 2.2e-16 × √2 = 2.0e-14, and 2e-12 off is curved. Measured by the distance from the
+    // origin, 8193, the bound would be 1.2e-10 and take it as a plane.
+    #[test]
+    fn a_tensor_far_along_its_plane_stays_curved() {
+        let flat = |e: f64| {
+            bilinear_is_flat(
+                [8192.0, 0.0, 0.0],
+                [8192.0, 1.0, 0.0],
+                [8193.0, 0.0, 0.0],
+                [8193.0, 1.0, e],
+            )
+        };
+        assert!(flat(0.0));
+        assert!(!flat(4e-12));
     }
 
     #[test]

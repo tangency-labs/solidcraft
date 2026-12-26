@@ -622,4 +622,44 @@ mod tests {
             assert!(error.contains("takes more than 32768 points") && !error.to_lowercase().contains("pipe"), "{error}");
         }
     }
+    // The hexagon of the review of #40246: corners 5.326 mm out, the others at (2.663, 4.612451)
+    // and its mirror images, in a slanted plane 12 m from the origin, 22.38 mm long. With eight
+    // segments two of its six sides have a point in their middle, where two pieces of that side
+    // and two of the end's four meet. Finish takes every piece as a plane of its own, and the
+    // planes of two pieces of one face lean 1e-12 to 6e-12 apart, the rounding of coordinates
+    // near 8000. At that point of the near end, which stays closed, the offset split the corner
+    // at two points that such planes do not fix, and Shell refused the wall: "face 16 and face 21
+    // no longer meet at their corner".
+    //
+    // A click on the far end opens all of it, since its pieces lie on one plane, as picking each
+    // of the four does. The hexagon as drawn has 2 (5.326 + 2.663) 4.612451 = 73.697742 mm2, and
+    // 0.8 mm inside it corners at (4.4022396, 0) and (2.2011198, 3.812451): 2 (4.4022396 +
+    // 2.2011198) 3.812451 = 50.349968 mm2. The wall is 73.697742 x 22.38 - 50.349968 x 21.58 =
+    // 1649.355466 - 1086.552309 = 562.803157 mm3.
+    #[test]
+    fn form_extrude_of_a_hexagon_12_m_out_in_a_slanted_plane_shells_open_at_its_far_end() {
+        let origin = [-7883.707245, 3717.445933, -8247.894022];
+        let x = [0.6682900640667584, 0.6493308282808826, -0.3629846631935171];
+        let y = [0.1666370957109258, 0.34487897660935435, 0.9237372839860434];
+        let normal = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
+        // The point (u, v) of the sketch on the far end.
+        let on_end = |[u, v]: [f64; 2]| -> [f64; 3] { std::array::from_fn(|k| origin[k] + u * x[k] + v * y[k] + 22.38 * normal[k]) };
+        let whole = [[0.1, 0.2], [-0.1, 0.2], [-0.1, -0.2], [0.1, -0.2]];
+        for picks in [&whole[..1], &whole[..]] {
+            let mut s = Session::default();
+            s.execute("sketch.create", &json!({"plane":{"origin":origin,"x_dir":x,"y_dir":y},"name":"W"})).unwrap();
+            let corners = [[5.326, 0.0], [2.663, 4.612451], [-2.663, 4.612451], [-5.326, 0.0], [-2.663, -4.612451], [2.663, -4.612451], [5.326, 0.0]];
+            s.execute("sketch.line", &json!({"points":corners})).unwrap();
+            s.execute("sketch.finish", &json!({})).unwrap();
+            let sketch = s.doc.find_feature("W").unwrap().id;
+            s.execute("form.extrude", &json!({"sketch":sketch,"distance":22.38,"segments":8})).unwrap();
+            s.execute("form.prototype.commit", &json!({"name":"F"})).unwrap();
+            let faces: Vec<[f64; 3]> = picks.iter().map(|at| on_end(*at)).collect();
+            s.execute("solid.shell", &json!({"thickness":0.8,"faces":faces})).unwrap_or_else(|e| panic!("{} picked: {e}", picks.len()));
+            let m = measured(&mut s);
+            assert_eq!(m["bodies"][0]["closed"], true, "{m}");
+            let volume = m["total"]["volume_mm3"].as_f64().unwrap();
+            assert!((volume - 562.803_157).abs() < 1e-3, "{} picked: {volume}", picks.len());
+        }
+    }
 }
