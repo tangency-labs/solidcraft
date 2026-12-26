@@ -32168,17 +32168,10 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
             None if f.kind.spline_start_slot(k) => {
                 notes.push(format!("the face the teeth start from, `{n}`, was not found again: they start at the end nearest where it was"))
             }
-            // A deleted face is picked by its point as well: when its name is gone (a design saved by
-            // an older version names merged faces differently), the face is the one face of the same
-            // body that holds the point. With none, or with several (the point on an edge they share),
-            // nothing is deleted: the feature asks for the face to be picked again (#14206).
+            // A deleted face is picked by its point as well. Where that finds no face either, nothing
+            // is deleted: the feature asks for the face to be picked again (#14206).
             None if matches!(f.kind, FeatureKind::DeleteFace { .. }) => {
-                let mut holders = state
-                    .bodies
-                    .iter()
-                    .filter(|b| !b.body.is_mesh() && f.kind.face_body().is_none_or(|name| b.name == name))
-                    .flat_map(|b| crate::appearance::faces_within(b, *p, b.body.size() * 1e-3 + 1e-6));
-                if holders.next().is_none() || holders.next().is_some() {
+                if deleted_face_at_point(state, &f.kind, *p).is_none() {
                     return Err(DocError::reselect(n.as_str()));
                 }
                 notes.push(format!("face `{n}` is no longer named so: the one face at [{}, {}, {}] is used", p.x, p.y, p.z));
@@ -43512,6 +43505,23 @@ pub fn face_point_state<'a>(doc: &Document, st: &'a ModelState, kind: &FeatureKi
         FeatureKind::Revolve { .. } | FeatureKind::Form { .. } => state_in_frame(doc, st, comp),
         _ => Ok(std::borrow::Cow::Borrowed(st)),
     }
+}
+
+/// The face a Delete Face (`kind`) takes by its saved point `p` when the name saved with it finds
+/// none in `st` (a design saved by an older version names merged faces differently, #14206): the
+/// one face of the feature's body that holds the point, as its body's index and its own. `None`
+/// where no face holds it or several do (the point on an edge they share), and for other features.
+pub fn deleted_face_at_point(st: &ModelState, kind: &FeatureKind, p: Vec3) -> Option<(usize, usize)> {
+    if !matches!(kind, FeatureKind::DeleteFace { .. }) {
+        return None;
+    }
+    let mut holders = st
+        .bodies
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| !b.body.is_mesh() && kind.face_body().is_none_or(|name| b.name == name))
+        .flat_map(|(i, b)| crate::appearance::faces_within(b, p, b.body.size() * 1e-3 + 1e-6).into_iter().map(move |face| (i, face)));
+    holders.next().filter(|_| holders.next().is_none())
 }
 
 /// The model face point `slot` of `kind` is named and found again in, when the slot names its own
