@@ -758,6 +758,10 @@ pub struct SurfaceIntersector<'s> {
     pub curve_points: Vec<TsectId>,
     /// `m_vStartPoints`.
     pub(crate) start_points: Vec<TsectId>,
+    /// The pairs of start points [`SurfaceIntersector::add_start_point`] kept apart that upstream
+    /// takes for one: a touch on a side and the crossing of the side beside it (not upstream,
+    /// tangency-labs/solidcraft#38770).
+    pub(crate) kept_touches: Vec<[TsectId; 2]>,
     /// `m_vThroughPoints`.
     pub(crate) through_points: Vec<TsectId>,
     /// Touching points [`SurfaceIntersector::find_boundary_start_points`] left out
@@ -989,6 +993,7 @@ impl<'s> SurfaceIntersector<'s> {
             end_point: None,
             curve_points: Vec::new(),
             start_points: Vec::new(),
+            kept_touches: Vec::new(),
             through_points: Vec::new(),
             deferred_touching: Vec::new(),
             advanced: false,
@@ -1757,6 +1762,7 @@ impl<'s> SurfaceIntersector<'s> {
         }
 
         // check every StartPoint for a match to input point
+        let mut kept_touches = Vec::new();
         for &tid in &self.start_points {
             let tsp = self.point(tid)?;
             let bounded_target = tsp.is_bounded_start(scaled_zero);
@@ -1843,9 +1849,12 @@ impl<'s> SurfaceIntersector<'s> {
                             .or_else(|| super::p3::touch_beside(self, tsp, &start))
                             .is_some();
                     let ang = start.crv_deriv().angle_between(tsp.crv_deriv());
-                    if !touch && ang.is_ok_and(|ang_between_rad| ang_between_rad < ang_tol_rad) {
-                        found_match = true;
-                        break;
+                    if ang.is_ok_and(|ang_between_rad| ang_between_rad < ang_tol_rad) {
+                        if !touch {
+                            found_match = true;
+                            break;
+                        }
+                        kept_touches.push([tid, id]);
                     }
                 }
             }
@@ -1866,6 +1875,7 @@ impl<'s> SurfaceIntersector<'s> {
 
         // add Point to m_vStartPoints list
         if !found_match {
+            self.kept_touches.append(&mut kept_touches);
             // put crossing points in front of tangent, coincident, and singular points
             if start.point_type == IntersectionPointType::Crossing {
                 self.start_points.push(id);

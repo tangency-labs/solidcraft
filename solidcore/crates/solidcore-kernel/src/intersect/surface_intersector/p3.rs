@@ -4617,7 +4617,7 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
                     if bends_in_along_side(v.intersector(), p1, next)? {
                         return Ok(Some(false));
                     }
-                    if let Some(touch) = touch_past_side_point(v.intersector(), next)? {
+                    if let Some(touch) = touch_past_side_point(v.intersector(), start, next)? {
                         if snap_trace_point(v, k, p1, next, touch, None)? {
                             unlink(&mut v.intersector_mut().start_points, touch);
                         }
@@ -4867,11 +4867,23 @@ fn bends_in_along_side(si: &SurfaceIntersector<'_>, prev: TsectId, next: TsectId
 }
 
 /// Not upstream (tangency-labs/solidcraft#38770): the start point where the curve through
-/// `at_side` touches the side `at_side` is on, a little further along it ([`touch_beside`]).
-fn touch_past_side_point(si: &SurfaceIntersector<'_>, at_side: TsectId) -> Result<Option<TsectId>> {
-    let from = si.point(at_side)?;
+/// `next`, the trace's point at the start point `at_side`, touches the side `at_side` is on, a
+/// little further along the trace ([`touch_beside`]; `at_side` can point against it). Only
+/// for a pair [`SurfaceIntersector::add_start_point`] kept apart that upstream takes for one:
+/// where upstream has both points (a round groove swept along a hub's own profile,
+/// tangency-labs/solidcraft#4280), its trace ends at the first, and the pieces on both sides of
+/// it meet there.
+fn touch_past_side_point(
+    si: &SurfaceIntersector<'_>,
+    at_side: TsectId,
+    next: TsectId,
+) -> Result<Option<TsectId>> {
+    let from = si.point(next)?;
     for &id in si.start_points.iter().rev() {
-        if id != at_side && touch_beside(si, from, si.point(id)?).is_some_and(|ahead| ahead > 0.0) {
+        let kept = |pair: &[TsectId; 2]| *pair == [id, at_side] || *pair == [at_side, id];
+        if si.kept_touches.iter().any(kept)
+            && touch_beside(si, from, si.point(id)?).is_some_and(|ahead| ahead > 0.0)
+        {
             return Ok(Some(id));
         }
     }
@@ -5859,13 +5871,35 @@ mod tests {
         let before = on_side(0.4999, -1.0e-6);
         let inside_before = on_side(0.4999, 1.0e-6);
         let far = on_side(0.2, -1.0e-6);
+        let mut reversed = si.point(before).expect("point").clone();
+        *reversed.crv_deriv_mut() = -reversed.crv_deriv();
+        for s in [SrfIndex::First, SrfIndex::Second] {
+            *reversed.uv_deriv_mut(s) = -reversed.uv_deriv(s);
+        }
+        let before_reversed = si.alloc_point(reversed);
 
         assert!(bends_in_along_side(&si, touch, after).expect("touch"));
         assert!(!bends_in_along_side(&si, touch, before).expect("points out"));
 
         si.start_points = vec![touch];
-        let found = |id| touch_past_side_point(&si, id).expect("points");
+        // a pair upstream has as two points too is left to it
+        assert_eq!(
+            touch_past_side_point(&si, before, before).expect("points"),
+            None
+        );
+        si.kept_touches = vec![
+            [touch, before],
+            [touch, before_reversed],
+            [inside_before, touch],
+            [touch, after],
+            [far, touch],
+        ];
+        let found = |id| touch_past_side_point(&si, id, id).expect("points");
         assert_eq!(found(before), Some(touch));
+        // the trace's direction counts, not the start point's
+        let against = |id, next| touch_past_side_point(&si, id, next).expect("points");
+        assert_eq!(against(before, before_reversed), None);
+        assert_eq!(against(before_reversed, before), Some(touch));
         // it points in, it is past the touch, or it is too far from it
         assert_eq!(found(inside_before), None);
         assert_eq!(found(after), None);
