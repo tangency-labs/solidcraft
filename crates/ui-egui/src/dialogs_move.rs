@@ -183,6 +183,7 @@ fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
     if let (Some([cx, cy, cz]), Kind::Move { x, y, z, .. }) = (carried, &mut d.kind) {
         (*x, *y, *z) = (cx, cy, cz);
     }
+    clear_directions(d);
     d.inputs = inputs(m);
     if let Some(i) = d.inputs.first_mut() {
         i.items = bodies;
@@ -903,6 +904,20 @@ fn single_joint_world_transform(app: &SolveApp, d: &Dialog, j: &SingleJointConst
 /// picked (or, with Create Copy, the bodies and components) move by solid.move. Empty when only
 /// components are picked, nothing moved them and nothing is left to capture: OK then just closes.
 pub fn commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, String> {
+    commands_for(app, d, false)
+}
+
+pub(crate) fn commands_for(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(String, Value)>, String> {
+    // Keep showing the last angle while picking, but never commit an incomplete or stale pair.
+    if !preview && d.extra.contains_key(TURN_MODEL) {
+        if d.extra.get(TURN_MODEL).and_then(Value::as_u64) != Some(app.session.model_revision()) {
+            return Err(tr!("move.direction_stale").into());
+        }
+        if d.extra.get(TURN_PICKS) != Some(&direction_picks(d)) {
+            direction_angle(app, d)?;
+            return Err(tr!("move.direction_needed").into());
+        }
+    }
     if several_destinations(d) {
         // One copy at each To point, each moved from From to it; the original stays (#22900).
         let mut out = Vec::new();
@@ -2119,6 +2134,113 @@ pub fn pivot_rows(host: &mut impl ToolBody, k: &Kind, inputs: &[SelInput], extra
         }
     }
     enter
+}
+
+const TURN_PICKS: &str = "move_turn_picks";
+const TURN_REVERSE: &str = "move_turn_reverse";
+const TURN_MODEL: &str = "move_turn_model";
+
+fn begin_directions(app: &SolveApp, d: &mut Dialog) {
+    d.inputs.push(SelInput::new("move.direction_from", EDGES, false).tip("move.direction_from_tip"));
+    d.inputs.push(SelInput::new("move.direction_to", EDGES, false).tip("move.direction_to_tip"));
+    d.extra.insert(TURN_MODEL.into(), json!(app.session.model_revision()));
+    d.extra.insert(TURN_REVERSE.into(), json!(false));
+    d.active = 3;
+    d.awaiting_pick = true;
+    d.focus = false;
+    d.pick_refused = None;
+    d.error = None;
+}
+
+pub(crate) fn clear_directions(d: &mut Dialog) {
+    if d.extra.remove(TURN_MODEL).is_some() {
+        d.inputs.truncate(3);
+        d.extra.remove(TURN_PICKS);
+        d.extra.remove(TURN_REVERSE);
+        if d.active >= 3 {
+            d.active = 1;
+        }
+        d.awaiting_pick = false;
+        d.pick_refused = None;
+    }
+}
+
+fn direction_picks(d: &Dialog) -> Value {
+    json!([items(d, 0), items(d, 1), items(d, 3), items(d, 4), d.extra.get(TURN_REVERSE)])
+}
+
+// Read the exact lines in the placed model, carrying only the earlier steps of this move.
+// The angle currently being edited must not feed back into its own measurement.
+fn direction_angle(app: &SolveApp, d: &Dialog) -> Result<f64, &'static str> {
+    if d.extra.get(TURN_MODEL).and_then(Value::as_u64) != Some(app.session.model_revision()) {
+        return Err(tr!("move.direction_stale"));
+    }
+    let (_, axis) = items(d, 1).first().and_then(|s| axis_line(app, d, s)).ok_or(tr!("move.direction_axis"))?;
+    let world = crate::open_meshing::session_world(&app.session);
+    let direction = |slot: usize| {
+        let [pick @ Sel::Edge { body, index, .. }] = items(d, slot) else {
+            return Err(tr!("move.direction_needed"));
+        };
+        let b = world.body(body).ok_or(tr!("move.direction_stale"))?;
+        if *index >= b.body.edge_count() {
+            return Err(tr!("move.direction_stale"));
+        }
+        let (_, v) = solidcraft_kernel::datum::edge_line(&b.body, *index).map_err(|_| tr!("move.direction_straight"))?;
+        Ok(match chain(d) {
+            Some(m) if on_moved(&bodies_of(app, d), pick) => apply_vector(&m, v),
+            _ => v,
+        })
+    };
+    let reverse = d.extra.get(TURN_REVERSE).and_then(Value::as_bool).unwrap_or(false);
+    cad_geom::axis_geom::projected_turn(axis, direction(3)?, direction(4)?, reverse).ok_or(tr!("move.direction_parallel"))
+}
+
+fn fill_direction_angle(app: &SolveApp, d: &mut Dialog) -> Result<(), &'static str> {
+    let picks = direction_picks(d);
+    if d.extra.get(TURN_PICKS) == Some(&picks) && d.extra.get(TURN_MODEL).and_then(Value::as_u64) == Some(app.session.model_revision()) {
+        return Ok(());
+    }
+    d.extra.remove(TURN_PICKS);
+    let turn = direction_angle(app, d)?;
+    if let Kind::Move { angle, .. } = &mut d.kind {
+        *angle = saved_deg(turn);
+    }
+    // A later ring drag or typed correction wins until a reference or the target sense changes.
+    d.extra.insert(TURN_PICKS.into(), picks);
+    d.error = None;
+    Ok(())
+}
+
+pub(crate) fn direction_rows(host: &mut impl ToolBody, app: &SolveApp, d: &mut Dialog) {
+    if d.editing.is_some() || !matches!(d.kind, Kind::Move { mode: ROTATE, .. }) {
+        return;
+    }
+    let mut clicked = false;
+    if !d.extra.contains_key(TURN_MODEL) {
+        let enabled = !bodies_empty(d) && !items(d, 1).is_empty() && can_edit_values(app, d);
+        host.show([
+            Field::action("angle_from_edges", tr!("move.angle_from_edges"), enabled, &mut clicked).with_help(tr!("move.angle_from_edges_tip"))
+        ]);
+        if clicked {
+            begin_directions(app, d);
+            host.clear_focus();
+        }
+        return;
+    }
+    let mut reverse = d.extra.get(TURN_REVERSE).and_then(Value::as_bool).unwrap_or(false);
+    host.show([
+        Field::toggle(TURN_REVERSE, "move.reverse_target", &mut reverse).with_help(tr!("move.reverse_target_tip")),
+        Field::action("angle_only", tr!("move.angle_only"), true, &mut clicked).with_help(tr!("move.angle_only_tip")),
+    ]);
+    if clicked {
+        clear_directions(d);
+        d.error = None;
+        return;
+    }
+    d.extra.insert(TURN_REVERSE.into(), json!(reverse));
+    if let Err(message) = fill_direction_angle(app, d) {
+        host.show([Field::hint("move_direction_hint", message)]);
+    }
 }
 
 /// Rotate's Pivot pick (input `index`) is optional: after the axis the Axis stays active, and a

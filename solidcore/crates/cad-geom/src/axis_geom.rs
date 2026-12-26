@@ -29,6 +29,21 @@ pub fn direction_in_plane(plane: &Plane, direction: Vec3) -> Option<Vec2> {
     Vec2::new(direction.dot(plane.x), direction.dot(plane.y)).normalized()
 }
 
+/// Signed turn in radians from one direction to another as viewed along the axis.
+/// Reversing the target uses its opposite ray. A direction parallel to the axis
+/// has no projection and therefore no turn.
+#[must_use]
+pub fn projected_turn(axis: Vec3, from: Vec3, to: Vec3, reverse_target: bool) -> Option<f64> {
+    use crate::plane_geom::PlaneGeom;
+
+    let plane = Plane::from_normal(Vec3::ZERO, axis)?;
+    let project =
+        |v: Vec3| direction_in_plane(&plane, v.normalized()?).map(|p| plane.dir_to_world(p));
+    let start = project(from)?;
+    let end = project(if reverse_target { -to } else { to })?;
+    crate::vector::signed_unit_angle(plane.normal().into(), start.into(), end.into())
+}
+
 /// How far the run of points `points` turns round the axis through `on_axis` along `axis`, in
 /// radians: the sum of the turns from each point to the next, each the shorter way round (from
 /// -π up to π), positive from `zero` toward `axis × zero`. The angle of a point is measured
@@ -122,6 +137,25 @@ mod tests {
         assert!(is_square_to(x, Vec3::new(1e-10, 1.0, 0.0), 1e-9));
         assert!(!is_square_to(x, Vec3::new(1e-8, 1.0, 0.0), 1e-9));
         assert!(!is_square_to(x, x, 1e-9));
+    }
+
+    #[test]
+    fn projected_turn_ignores_axial_components_and_keeps_the_sign() {
+        let from = Vec3::new(2.0, 0.0, 3.0);
+        let to = Vec3::new(0.0, 4.0, -5.0);
+        let quarter = PI / 2.0;
+        for (axis, reverse, expected) in [
+            (Vec3::Z, false, quarter),
+            (Vec3::Z, true, -quarter),
+            (-Vec3::Z, false, -quarter),
+        ] {
+            assert!(
+                projected_turn(axis, from, to, reverse)
+                    .is_some_and(|a| (a - expected).abs() < 1e-12)
+            );
+        }
+        assert_eq!(projected_turn(Vec3::Z, Vec3::Z, to, false), None);
+        assert_eq!(projected_turn(Vec3::Z, from, -Vec3::Z, true), None);
     }
 
     /// A direction slanted out of the xy plane runs along its shadow there; one along the normal
