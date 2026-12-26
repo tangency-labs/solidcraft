@@ -3114,7 +3114,13 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(picks_past_marker(cmd, &f.name, "reference edges"));
             } else {
                 s.flush_deferred_edits();
-                nf.edge_names = solidcraft_doc::hole_reference::reference_edge_names(&s.model.state_before(id), position.0, &edges(a));
+                nf.edge_names = solidcraft_doc::hole_reference::resent_reference_edge_names(
+                    &s.model.state_before(id),
+                    position.0,
+                    &edges(a),
+                    &edges(b),
+                    &f.edge_names,
+                );
             }
         }
     }
@@ -3131,7 +3137,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(picks_past_marker(cmd, &f.name, "reference edges"));
             } else {
                 s.flush_deferred_edits();
-                nf.edge_names = solidcraft_doc::hole_reference::cylinder_edge_names(&s.model.state_before(id), base, a);
+                let at = solidcraft_doc::hole_reference::base_point(base);
+                nf.edge_names =
+                    solidcraft_doc::hole_reference::resent_reference_edge_names(&s.model.state_before(id), at, &edges(a), &edges(b), &f.edge_names);
             }
         }
     }
@@ -3244,7 +3252,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             nf.face_names = solidcraft_doc::face_point_names(&s.doc, &before, &nf.kind, nf.component)?;
             nf.sheet_walls = solidcraft_doc::sheet_walls(&s.doc, &before, &nf.kind, &nf.face_names, nf.component);
             nf.plain_face_names = false;
-            nf.piece_face_names = false;
+            nf.piece_face_names = solidcraft_doc::offset_face_names_one_piece(&before, &nf.kind, &nf.face_names);
         }
     }
     // Hole edits refuse out-of-range drill tip angles (#9088), matching `solid.hole` while leaving
@@ -3507,6 +3515,7 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
             }
             let (distance2, flip) = match style {
                 FilletStyle::Constant => (None, false),
+                FilletStyle::AcrossChamfer => return Err("remove this fillet to restore the earlier chamfer".into()),
                 FilletStyle::FullRound => return Err("cannot convert a full round to a chamfer".into()),
                 FilletStyle::TwoDistance { distance2, flip } => (Some(distance2.clone()), *flip),
                 FilletStyle::Chord => return Err("cannot convert a chord-length fillet to a chamfer".into()),
@@ -5113,6 +5122,7 @@ fn input_keys(kind: &FeatureKind, edge_names: &[String]) -> Vec<(String, solidcr
                 }
             }
             solidcraft_doc::FilletStyle::Constant
+            | solidcraft_doc::FilletStyle::AcrossChamfer
             | solidcraft_doc::FilletStyle::FullRound
             | solidcraft_doc::FilletStyle::Chord
             | solidcraft_doc::FilletStyle::Curvature => {}

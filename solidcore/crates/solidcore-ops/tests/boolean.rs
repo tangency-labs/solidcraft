@@ -20255,6 +20255,86 @@ fn a_sphere_cut_by_a_cylinder_touching_its_pole_passes_the_check() {
     }
 }
 
+/// solidcraft#38652: a cylinder of radius 7.006 cut by a crossing one that is a hair thinner and
+/// touches its wall from inside on one side. On the other side the two walls cross in two lines
+/// that pass each other a neck apart (0.079 mm for the first case); the trace that starts at the
+/// touching point stepped from one line to the other there, and the extra line it drew parted the
+/// result, which kept one of its two pieces with no message. Checked against the volume from the
+/// two cylinders' formulas: at a height `y` square to both axes each is a strip, and the strips
+/// share a parallelogram.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own formula, not ops computing geometry
+fn a_cylinder_cut_by_a_thinner_one_touching_its_wall_keeps_both_ends() {
+    const R: f64 = 7.006;
+    const SEAM: f64 = 0.6131;
+    all_fixes();
+    let common = |r: f64, d: f64, angle: f64| {
+        let n = 20_000;
+        let (lo, hi) = ((-R).max(-d - r), R.min(r - d));
+        let (mid, half) = ((lo + hi) / 2.0, (hi - lo) / 2.0);
+        let sum: f64 = (0..n)
+            .map(|i| {
+                let t = -PI / 2.0 + PI * (f64::from(i) + 0.5) / f64::from(n);
+                let y = mid + half * t.sin();
+                let wide = |r: f64, y: f64| (r * r - y * y).max(0.0).sqrt();
+                4.0 * wide(R, y) * wide(r, y + d) * half * t.cos()
+            })
+            .sum();
+        sum * PI / f64::from(n) / angle.sin()
+    };
+    let turned =
+        |x: [f64; 3], y: [f64; 3]| [0, 1, 2].map(|i| x[i] * SEAM.cos() + y[i] * SEAM.sin());
+    let cylinder = |base: [f64; 3], axis: [f64; 3], reference: [f64; 3], radius: f64| {
+        let circle = Curve::Arc {
+            center: base,
+            axis,
+            reference,
+            radius,
+            start: 0.0,
+            end: TAU,
+        };
+        extrude(&[circle], axis, 60.0, 0.0, DraftCorner::default(), true).unwrap()
+    };
+    let (x, y) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    // How much thinner the tool is, the angle between the axes, how far its axis lies off the
+    // other's as a share of that (1: the walls touch), and which way its seam faces.
+    for (thinner, degrees, share, seam) in [
+        (5.517785501396588e-05, 65.6873446653226_f64, 1.0, 0),
+        (1e-5, 50.0, 1.0, 0),
+        (1e-5, 50.0, 1.0, 1),
+        (1e-5, 90.0, 1.0, 0),
+        (3e-5, 65.6873446653226, 1.001, 0),
+        (1e-5, 70.0, 1.001, 0),
+        (1e-4, 30.0, 1.0, 0),
+        (1e-3, 40.0, 1.0, 0),
+    ] {
+        let case = format!("{thinner:e} thinner at {degrees} degrees, {share}, seam {seam}");
+        let angle = degrees.to_radians();
+        let (s, c) = (angle.sin(), angle.cos());
+        let (r, d) = (R - thinner, thinner * share);
+        let reference = if seam == 0 {
+            turned(y, [-c, 0.0, s])
+        } else {
+            turned([c, 0.0, -s], y)
+        };
+        let a = cylinder([0.0, 0.0, -30.0], [0.0, 0.0, 1.0], turned(x, y), R);
+        let b = cylinder([-30.0 * s, -d, -30.0 * c], [s, 0.0, c], reference, r);
+        let cut = boolean(a, b, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{case}: {e}"))
+            .unwrap_or_else(|| panic!("{case}: nothing left"));
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{case}: {}", report.text);
+        let (volume, want) = (
+            cut.volume(1e-6).unwrap(),
+            PI * R * R * 60.0 - common(r, d, angle),
+        );
+        assert!(
+            (volume - want).abs() < 1e-3,
+            "{case}: {volume} mm3, want {want}"
+        );
+    }
+}
+
 /// tangency-labs/solidcraft#35134: two capped lofts sharing their middle 100-segment planar
 /// section at `x = -30.5304`, where loft A (`x = -30.5344` -> `-30.5304`) is 0.004 mm thick
 /// and loft B (`x = -30.5304` -> `-30.45`) is 0.0804 mm thick, must join cleanly into one
