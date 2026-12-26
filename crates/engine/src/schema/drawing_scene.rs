@@ -89,7 +89,8 @@ impl JsonSchema for SheetPathSegResult {
 }
 
 /// One view on the sheet: `drawn`, `placeholder` (nothing to measure, so no lines) or `failed`,
-/// with why. A drawn view can say why too, as a note does: its position names joints that are gone.
+/// with why. A drawn view can say why too, as a note does: its position names joints that are gone, or
+/// a flat pattern view leaves its perforations' holes out.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SheetSceneView {
     pub view: String,
@@ -125,7 +126,7 @@ impl From<ViewState> for SheetSceneView {
         SheetSceneView {
             view: ids::encode(v.view),
             status: v.status.name(),
-            reason: v.status.reason().or(v.why),
+            reason: v.status.reason().or(v.why).or(v.left_out),
             stats: v.stats.map(Into::into),
             label,
             hatches: v

@@ -622,7 +622,7 @@ fn lines_in_others(mesh: &solidcraft_geom::Mesh, others: &[&solidcraft_geom::Mes
         let mut nearest = (f64::INFINITY, false);
         for t in &m.triangles {
             let [a, b, c] = t.map(|k| m.positions[k as usize]);
-            let off = p - solidcraft_geom::compare::closest_on_triangle(p, a, b, c);
+            let off = p - cad_geom::simplify::closest_on_triangle(p, a, b, c);
             if off.len() < nearest.0 {
                 nearest = (off.len(), off.dot((b - a).cross(c - a)) < 0.0);
             }

@@ -621,6 +621,52 @@ pub(crate) fn remap_link(source: &mut solidcraft_sketch::LinkSource, ids: &BTree
     }
 }
 
+impl crate::AxisRef {
+    /// Point the sketch whose line this is, or the construction axis kept as model geometry, at
+    /// its copy. (An axis kept as a construction feature is one of the feature's references.)
+    pub(crate) fn remap_owner(&mut self, ids: &BTreeMap<u64, u64>) {
+        let owner = match self {
+            Self::SketchLine { sketch: Some(sketch), .. } => sketch,
+            Self::Model { geo: crate::construct::GeoRef::Axis { feature } } => &mut feature.0,
+            _ => return,
+        };
+        if let Some(new) = ids.get(owner) {
+            *owner = *new;
+        }
+    }
+
+    /// A fixed X, Y or Z axis, or a stated line, carried by `moved` and then seen from the frame
+    /// `into` leads to. A fixed axis becomes the line it lands on, or stays the fixed axis when it
+    /// is only slid along. `None` for any other axis: it is found again on what it lies on.
+    fn carried(&self, moved: &crate::Mat, into: &crate::Mat) -> Option<Self> {
+        if matches!(self, Self::World { .. } | Self::Line { .. }) && crate::is_identity(moved) {
+            return Some(self.clone());
+        }
+        match self {
+            Self::World { axis } => {
+                let at = crate::apply_point(moved, cad_values::Vec3::ZERO);
+                let (dir, beside) = match axis.to_ascii_uppercase().as_str() {
+                    "X" => (cad_values::Vec3::X, [at.y, at.z]),
+                    "Y" => (cad_values::Vec3::Y, [at.x, at.z]),
+                    "Z" => (cad_values::Vec3::Z, [at.x, at.y]),
+                    _ => return None,
+                };
+                let turned = crate::apply_vector(moved, dir);
+                if turned == dir && beside == [0.0; 2] {
+                    return Some(self.clone());
+                }
+                Some(Self::Line { origin: crate::point_expr(crate::apply_point(into, at)), dir: crate::Dir(crate::apply_vector(into, turned)) })
+            }
+            Self::Line { origin, dir } => {
+                let mut origin = origin.clone();
+                crate::map_point_expr(moved, &mut origin);
+                Some(Self::Line { origin, dir: crate::Dir(crate::apply_vector(moved, dir.0)) })
+            }
+            _ => None,
+        }
+    }
+}
+
 impl crate::Feature {
     /// Clone identities through typed reference fields. Sketch-local entity IDs stay local.
     pub fn remap_clone(
@@ -765,6 +811,11 @@ impl crate::Feature {
         // Typed feature references are remapped once here. The geometry pass handles
         // occurrence paths, topology and sketch IDs embedded in geometry references.
         self.kind.remap_refs(ids, names);
+        for fid in &mut self.participant_features {
+            if let Some(&mapped) = ids.get(&fid.0) {
+                fid.0 = mapped;
+            }
+        }
         for n in &mut self.body_names {
             mapped_name(n, bodies);
         }
@@ -775,6 +826,9 @@ impl crate::Feature {
             mapped_name(n, parameters);
         }
         for n in &mut self.face_names {
+            *n = remap_frozen_faces(n, ids, bodies, frozen_faces)?;
+        }
+        for n in self.sheet_walls.iter_mut().flat_map(|w| w.walls.iter_mut().chain([&mut w.face])) {
             *n = remap_frozen_faces(n, ids, bodies, frozen_faces)?;
         }
         for (i, n) in self.edge_names.iter_mut().enumerate() {
@@ -1000,6 +1054,35 @@ impl crate::Feature {
 }
 
 impl crate::FeatureKind {
+    /// The axis a revolve or coil turns its profile about.
+    pub fn turning_axis(&self) -> Option<&crate::AxisRef> {
+        match self {
+            Self::Revolve { axis, .. } | Self::SurfaceRevolve { axis, .. } | Self::Coil { axis_ref: Some(axis), .. } => Some(axis),
+            _ => None,
+        }
+    }
+
+    /// Give a revolve or coil another axis to turn about. Any other feature has none.
+    pub fn set_turning_axis(&mut self, new: crate::AxisRef) {
+        if let Self::Revolve { axis, .. } | Self::SurfaceRevolve { axis, .. } | Self::Coil { axis_ref: Some(axis), .. } = self {
+            *axis = new;
+        }
+    }
+
+    /// The axis this revolve or coil has once it is copied or moved and its profile has gone by
+    /// `motion`, from where the feature's component saw it to where the new one does: the axis goes
+    /// with the profile, so the shape stays. `from` and `to` place the two components. `None` for
+    /// an axis that follows what it lies on.
+    pub fn axis_with_profile(&self, motion: &crate::Mat, from: &crate::Mat, to: &crate::Mat) -> Option<crate::AxisRef> {
+        let axis = self.turning_axis()?;
+        if let (Self::Coil { .. }, crate::AxisRef::World { .. }) = (self, axis) {
+            // A coil's fixed axis is the design's, not its component's.
+            let world = crate::mat_mul(to, &crate::mat_mul(motion, &crate::mat_inverse(from)?));
+            return axis.carried(&world, &crate::mat_inverse(to)?);
+        }
+        axis.carried(motion, &crate::IDENTITY)
+    }
+
     /// Rename the parameters its expressions name (`parameters`, old to new, all at once): its
     /// inputs, placements, a sketch's texts and equations, and a Capture Position's joint values.
     pub fn clone_expressions(&mut self, parameters: &BTreeMap<String, String>) {
@@ -1217,6 +1300,7 @@ mod clone_tests {
             json!({"type": "construction_axis", "def": {"type": "two_points", "a": {"type": "construct_point", "feature": 5}, "b": {"type": "point", "p": [1, 2, 3]}}}),
             json!({"type": "construction_point", "def": {"type": "edge_and_plane", "edge": {"type": "axis", "feature": 5}, "plane": origin}}),
             json!({"type": "construction_plane", "plane": {"type": "perpendicular", "plane": origin, "line": {"type": "axis", "feature": 5}}}),
+            json!({"type": "revolve", "sketch": 7, "profiles": {"type": "all"}, "axis": {"type": "model", "geo": {"type": "axis", "feature": 5}}, "angle": "360 deg"}),
         ] {
             let mut value = kind;
             value["id"] = json!(1);

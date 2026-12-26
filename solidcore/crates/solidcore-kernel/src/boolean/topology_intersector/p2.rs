@@ -1452,6 +1452,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         ti: O,
     ) -> Result<Vec<O>> {
         crate::profile::profile_scope!(k, "boolean::intersect_insert_relate");
+        self.dropped_definition = None;
         // Capture Distance (see upstream's [B669] note)
         let mut capture_distance = 0.01;
 
@@ -1527,6 +1528,9 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         // definition without a final vertex, or a MakeEdgeInFace that finds no vertex
         // sector before its first edit) leaves the Breps consistent, and upstream goes on;
         // so does a failing GlueCoincidentBrepVertices (UB-242 addendum, glue failure).
+        // Not upstream (#35699): the first edge definition left out that way is kept, so a
+        // merge that fails later names it as the cause (`take_dropped_definition`).
+        let mut dropped = None;
         let outcome = self
             .imprint_intersections_reporting_edits(k, brep)
             .and_then(|o| {
@@ -1535,9 +1539,11 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                 } else {
                     // If that didn't work, inform the public (SE_MSG: the status is
                     // overwritten below).
+                    dropped = o.dropped;
                     Ok(o.deleted)
                 }
             });
+        self.dropped_definition = dropped;
         match outcome {
             Ok(d) => deleted.extend(d),
             Err(e) => {

@@ -159,7 +159,8 @@ pub struct TableResult {
     pub sheet: String,
     /// The record, as the drawing saves it.
     pub record: Value,
-    /// Its view's item numbers couldn't be saved, so they can still move, and why.
+    /// Its view's item numbers couldn't be saved, so they can still move, and why; an override just
+    /// given that names no row.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }

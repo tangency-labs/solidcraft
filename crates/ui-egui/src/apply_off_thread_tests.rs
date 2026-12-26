@@ -1062,6 +1062,43 @@ fn answered(h: &mut Harness, reply: &std::sync::mpsc::Receiver<serde_json::Value
     reply.try_recv().expect("answered")
 }
 
+/// #13480: the reported plate must be built beside the window, including adoption of each
+/// successive modelled thread. Count evaluations on the window instead of timing frames.
+/// Priming reuses feature results while still visiting the timeline. The cumulative
+/// recomputed counter counts actual feature builds, unlike Progress::features(), which
+/// counts visits even when a primed result supplies the exact geometry.
+#[test]
+fn four_modelled_plate_threads_do_not_evaluate_on_the_window() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.preferences.agent_off_thread = true;
+    let mut commands = vec![("solid.box", json!({"length": "60", "width": "40", "height": "5"}))];
+    for (x, y) in [(15, 10), (45, 10), (15, 30), (45, 30)] {
+        commands.push(("solid.hole", json!({"position": [x, y, 5], "diameter": "5"})));
+    }
+    for (x, y) in [(12.5, 10), (42.5, 10), (12.5, 30), (42.5, 30)] {
+        commands.push(("solid.thread", json!({"face": [x, y, 2.5], "designation": "M6", "modeled": true})));
+    }
+    for (index, (command, params)) in commands.into_iter().enumerate() {
+        let built_before = h.app.session.model.recomputed;
+        {
+            let (req, reply) = crate::control::ControlRequest::new("engine.execute", json!({"command": command, "params": params}));
+            assert!(req.ticket.take());
+            let left = h.app.offload_control_into(&h.ctx, req, crate::control_job::JobTarget::App);
+            assert!(left.is_none(), "{command} computes beside the window");
+            let response = answered(&mut h, &reply);
+            assert_eq!(response["ok"], true, "{command}: {response}");
+        }
+        // Model::evaluate increments recomputed only on a cache/primed miss that builds
+        // a feature. Progress counts every timeline visit, so its nonzero count cannot
+        // establish window-thread geometry work. No feature needs rebuilding on adoption.
+        assert_eq!(h.app.session.model.recomputed, built_before, "{command}: adoption must reuse the worker's geometry");
+        assert_eq!(h.app.session.doc.features.len(), index + 1);
+    }
+    h.step(&json!({"expect": {"bodies": 1}})).unwrap();
+}
+
 /// A reply without its times (`ms`, `*_ms`), which differ from one run to the next.
 fn untimed(v: &serde_json::Value) -> serde_json::Value {
     use serde_json::Value;
