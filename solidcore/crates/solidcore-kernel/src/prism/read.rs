@@ -1004,7 +1004,125 @@ fn read_curves(
             return Some(segs.into_iter().map(PlanarPiece::Seg).collect());
         }
     }
-    one_spline(k, run, frame, tol, work, nets, parallel_only).map(|s| vec![PlanarPiece::Spline(s)])
+    let spline = one_spline(k, run, frame, tol, work, nets, parallel_only)?;
+    Some(vec![simplify_cusped_projection(k, frame, spline, tol)])
+}
+
+/// Collapses a projected clamped B-spline to its exact chord segment when its positive-weight
+/// control hull lies within the kernel's straightness tolerance (`bend_tol`) of `[a, b]` without
+/// reversing past `bend_tol` AND the spline itself is degenerate (has a collapsed control leg or
+/// fails `SmBSplineCurve::Test #13/#14 Bad CurveCusp` or `Test #15 Bad Repeated CPts`).
+///
+/// Smooth near-straight splines (such as a gentle cubic or a short certified arc that passes the
+/// curvature check) are left untouched as `PlanarPiece::Spline`.
+fn simplify_cusped_projection(
+    k: &Kernel,
+    frame: &Frame,
+    spline: PlanarSpline,
+    tol: f64,
+) -> PlanarPiece {
+    if spline.degree < 2
+        || spline.points.len() <= spline.degree
+        || spline.points.len() > SMALL_NET
+        || !(tol.is_finite() && tol > 0.0)
+    {
+        return PlanarPiece::Spline(spline);
+    }
+    let (Some(&a), Some(&b)) = (spline.points.first(), spline.points.last()) else {
+        return PlanarPiece::Spline(spline);
+    };
+    let chord = b - a;
+    let length = chord.length();
+    if !(length.is_finite() && length > tol) {
+        return PlanarPiece::Spline(spline);
+    }
+    let o_len = Vec3::new(frame.origin[0], frame.origin[1], frame.origin[2]).length();
+    let max_coord = spline
+        .points
+        .iter()
+        .fold(o_len, |m, p| m.max(p.x.abs() + p.y.abs()));
+    let error = (max_coord + o_len) * f64::EPSILON * 256.0;
+    let zone = if k.tolerances.zone_tol_3d.is_finite() && k.tolerances.zone_tol_3d > 0.0 {
+        k.tolerances.zone_tol_3d
+    } else {
+        tol
+    };
+    let bend_tol = tol.min(zone);
+    if !(bend_tol > error) {
+        return PlanarPiece::Spline(spline);
+    }
+    let d = Vec2::new(chord.x / length, chord.y / length);
+    let mut max_t = f64::NEG_INFINITY;
+    let mut has_collapsed_leg = false;
+    let mut prev: Option<Point2> = None;
+    for &p in &spline.points {
+        let v = p - a;
+        let t = v.dot(d);
+        if cross2(v, d).abs() + error > bend_tol
+            || t < -bend_tol + error
+            || t > length + bend_tol - error
+            || t < max_t - bend_tol
+        {
+            return PlanarPiece::Spline(spline);
+        }
+        max_t = max_t.max(t);
+        if let Some(q) = prev {
+            if q.distance(p) <= error {
+                has_collapsed_leg = true;
+            }
+        }
+        prev = Some(p);
+    }
+    if has_collapsed_leg || spline_has_cusp_or_pole(k, &spline) {
+        PlanarPiece::Seg(Seg2::Line { a, b })
+    } else {
+        PlanarPiece::Spline(spline)
+    }
+}
+
+/// Whether `spline` fails `SmBSplineCurve::Test #13/#14` (`Bad CurveCusp`) or `Test #15`
+/// (`Bad Repeated CPts`) when evaluated in its plane (`z = 0`).
+fn spline_has_cusp_or_pole(k: &Kernel, spline: &PlanarSpline) -> bool {
+    let rational = !spline.weights.is_empty();
+    let cpts: Vec<crate::nurbs::math::CPoint> = if rational {
+        if spline.weights.len() != spline.points.len() {
+            return false;
+        }
+        spline
+            .points
+            .iter()
+            .zip(&spline.weights)
+            .map(|(p, &w)| crate::nurbs::math::CPoint::new(p.x * w, p.y * w, 0.0, w))
+            .collect()
+    } else {
+        spline
+            .points
+            .iter()
+            .map(|p| crate::nurbs::math::CPoint::new(p.x, p.y, 0.0, 1.0))
+            .collect()
+    };
+    let Ok(nurb) = crate::nurbs::crv_basic::Curve::new(cpts, spline.degree, spline.knots.clone())
+    else {
+        return false;
+    };
+    let bs = BSplineCurve::from_nurb(nurb, 3, rational);
+    let mut list = crate::geom::assert_array::AssertArray::new();
+    let Ok(ok) = bs.assert_valid_on_edge(
+        k,
+        Some(&mut list),
+        false,
+        crate::geom::assert_array::ObjectKey(1),
+        None,
+        None,
+    ) else {
+        return false;
+    };
+    if ok {
+        return false;
+    }
+    list.reports()
+        .iter()
+        .any(|r| !r.ok && matches!(r.test_index, 13..=15))
 }
 
 /// The run's net over its interval, the way it runs, as one clamped B-spline in `frame`.

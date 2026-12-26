@@ -1,0 +1,1 @@
+sketch: degenerate cusped near-line NURBS edges project as lines (#35509)

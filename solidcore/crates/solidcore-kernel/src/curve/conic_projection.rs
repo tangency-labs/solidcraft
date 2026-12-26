@@ -549,28 +549,62 @@ pub fn project_arcs(
                 true,
                 max_coord,
             )?;
-            if matches!(g.as_slice(), [Projection::Spline { .. }])
-                && points
-                    .iter()
-                    .enumerate()
-                    .all(|(i, p)| points.iter().skip(i + 1).all(|q| distance2(*p, *q) > 1e-7))
-            {
-                let [Some(a), Some(apex), Some(b)] = [points.first(), points.get(1), points.get(2)]
+            if matches!(g.as_slice(), [Projection::Spline { .. }]) {
+                let [Some(p0), Some(p1), Some(p2)] = [points.first(), points.get(1), points.get(2)]
                 else {
                     return Err(invalid("invalid conic controls"));
                 };
-                out.push(Projection::Conic {
-                    a: *a,
-                    apex: *apex,
-                    b: *b,
-                    rho: w / (1.0 + w),
-                });
+                if conic_is_cusped_near_line(*p0, *p1, *p2, w) {
+                    out.push(line_or_point(*p0, *p2));
+                } else if distance2(*p0, *p1) > 1e-7
+                    && distance2(*p1, *p2) > 1e-7
+                    && distance2(*p0, *p2) > 1e-7
+                {
+                    out.push(Projection::Conic {
+                        a: *p0,
+                        apex: *p1,
+                        b: *p2,
+                        rho: w / (1.0 + w),
+                    });
+                } else {
+                    out.extend(g);
+                }
             } else {
                 out.extend(g);
             }
         }
     }
     Ok(Some(coalesce_linear(out)))
+}
+
+/// Whether a projected rational quadratic Bézier `(p0, p1, p2)` with weights `[1, w, 1]` lies
+/// within the kernel's zone tolerance (`1e-5 mm`) of its chord `p0 -> p2` and has a cusp at
+/// either end below `SmBSplineCurve::Test #13/#14`'s `1e-4 * chord` radius bound (or a collapsed
+/// control leg `<= 1e-7 mm`).
+fn conic_is_cusped_near_line(p0: Vec2, p1: Vec2, p2: Vec2, w: f64) -> bool {
+    const ZONE_TOL: f64 = 1e-5;
+    const MIN_RADIUS_RATIO: f64 = 1e-4;
+    let chord = p2 - p0;
+    let len = length2(chord);
+    if !(len.is_finite() && len > ZONE_TOL && w.is_finite() && w > 0.0) {
+        return false;
+    }
+    let v = p1 - p0;
+    let t = (v.x * chord.x + v.y * chord.y) / len;
+    let area2 = (v.x * chord.y - v.y * chord.x).abs();
+    let off = area2 / len;
+    if !(off <= ZONE_TOL && t >= -ZONE_TOL && t <= len + ZONE_TOL) {
+        return false;
+    }
+    let leg0 = distance2(p0, p1);
+    let leg1 = distance2(p1, p2);
+    let min_leg = leg0.min(leg1);
+    if min_leg <= 1e-7 {
+        return true;
+    }
+    // End radius of curvature of rational quadratic (1, w, 1): R = 2 * w^2 * leg^3 / area2.
+    // Fails Test #13/#14 when R < 1e-4 * len, i.e. 2 * w^2 * min_leg^3 < 1e-4 * len * area2.
+    2.0 * w * w * min_leg * min_leg * min_leg < MIN_RADIUS_RATIO * len * area2
 }
 
 #[cfg(test)]
@@ -650,5 +684,29 @@ mod tests {
     fn representability_is_checked_before_a_projection_is_stored() {
         let pts = vec![Vec2::new(1e10, 0.), Vec2::new(1e10, 5.)];
         assert!(classify_control(pts, 1, None, 1e10, true, 1e9).is_err());
+    }
+
+    #[test]
+    fn a_nearly_edge_on_certified_quarter_arc_collapses_to_its_chord_line() {
+        // Quarter-circle arc of radius 1.262 mm whose plane is tilted 3.6e-7 rad from
+        // perpendicular to XY: its projected middle control point sits ~4.5e-7 mm from P0,
+        // producing a start cusp (< 1e-12 mm) if emitted as a conic.
+        let eps = 3.6e-7_f64;
+        let cos_e = (1.0 - eps * eps).sqrt();
+        let source = frame([0., 0., 0.], [eps, 0., cos_e], [0., 1., 0.]);
+        let target = frame([0., 0., 0.], [1., 0., 0.], [0., 1., 0.]);
+        let arc = PlanarPiece::Seg(Seg2::Arc {
+            center: Vec2::ZERO,
+            radius: 1.262,
+            start: 0.,
+            sweep: std::f64::consts::FRAC_PI_2,
+        });
+        let projected = project_arcs(&target, &source, &[arc], 1e9)
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(projected.as_slice(), [Projection::Line(a, b)] if a.distance(Vec2::new(1.262 * eps, 0.)) < 1e-12 && b.distance(Vec2::new(0., 1.262)) < 1e-12),
+            "nearly edge-on cusped quarter arc must collapse to its chord line: {projected:?}"
+        );
     }
 }
