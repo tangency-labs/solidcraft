@@ -185,7 +185,9 @@ use crate::math::{max2, max3, max4, min2, Point2, Point3, Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::{gamma, NOW, NOZ};
-use crate::surface::surface::exact_pieces::{common_trim_interval, trim_unsnapped};
+use crate::surface::surface::exact_pieces::{
+    common_trim_interval, exact_nurbs_surface, trim_unsnapped,
+};
 use crate::surface::surface::p2::SurfaceKind;
 use crate::topology::brep::p5::{make_edge_in_face_in, EdgeInFace};
 use crate::topology::VertexId;
@@ -4999,6 +5001,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// touch of an edge with a face at the edge's end: one at a vertex and the other on an edge
     /// that ends there, both on the same face of the other B-rep, with every point of the edge
     /// between them so near that face that the vertex's tolerance covers it without growing.
+    /// `false` for a face whose surface has no exact net (a blend, a sweep): the distance is
+    /// bounded to the net.
     ///
     /// Where an edge only touches a face, it leaves it as the square of the distance along it, so
     /// their computed crossing is known along the edge no better than the root of the tolerance: a
@@ -5063,6 +5067,11 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 let Some(surface) = surface else {
                     continue;
                 };
+                // The bound below is to the surface's net. A blend's or a sweep's net only
+                // approximates it, so nothing is proved of the surface itself.
+                if exact_nurbs_surface(k, surface)?.is_none() {
+                    continue;
+                }
                 let curve = curve_of(brep, Some(edge_curve_of(brep, edge)?))?;
                 let uv = [on, at].map(|d| d.brep_point_classif(other).uv_param());
                 let gap = crate::query::curve_surface_gap::curve_piece_gap_bound(
