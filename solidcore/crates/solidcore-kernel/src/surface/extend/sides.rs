@@ -40,9 +40,10 @@
 //!   side's edge row is proved one ellipse's arc, the side is extended up to a quarter of the
 //!   turn the source leaves open there (the shorter of its two edge rows'), as an analytic's
 //!   round its axis, and said so; one proved a full turn already is closed (solidcore#3481).
-//!   A revolution's generator proved such an arc is held to that quarter only where the sides
-//!   asked at its ends would together take the whole turn left open, which was refused before
-//!   (#19788); a shorter distance is extended in full.
+//!   A revolution's generator proved a circle's arc, and a B-spline whose edge rows are such arcs
+//!   with the turn out of their reach, are held to that quarter only where the sides asked at the
+//!   arc's ends would together take the whole turn left open, or where the distance is refused
+//!   (#19788); any other distance is extended in full.
 //!
 //! - **Ball patches as themselves.** A ball patch (the sphere's triangle with a pole) is
 //!   extended by its own net continued Natural (the source bit for bit, every point still on
@@ -409,26 +410,30 @@ impl Surface {
             // Natural round a B-spline's edge row that closes on an ellipse: up to a quarter of
             // the turn the source leaves open there, as an analytic's round its axis, and said
             // so; a source proved a full turn there already is closed (solidcore#3481). A
-            // revolution's generator is held to it only where the sides asked at its ends
-            // would close the turn between them: refused until then (#19788, pinned by
-            // `a_revolved_arc_asked_past_its_open_turn_at_both_ends_takes_a_quarter_at_each`),
-            // so nothing it built before changes
+            // circle's arc whose rows do not reach the turn is held to it only where the sides
+            // asked at its ends would close the turn between them, or where the whole distance
+            // is refused: both were refused until then (#19788, pinned by
+            // `a_revolved_arc_asked_past_its_open_turn_at_both_ends_takes_a_quarter_at_each` and
+            // `a_revolved_arc_carried_on_before_takes_a_quarter_of_what_is_left`), so nothing
+            // built before changes
             let mut ask = distance;
+            let mut quarter = None;
             if how == Continuity::Natural {
                 match own.natural_turn_across(k, &face, &face, source_side)? {
                     Some(Turn::Closed) => {
                         *done = SideExtension::Closed;
                         continue;
                     }
-                    Some(Turn::Across(lower, _)) => {
+                    Some(Turn::Across(lower, _)) => ask = ask.min(0.25 * lower),
+                    Some(Turn::Open(open)) => {
                         let ends = BoxSide::ALL
                             .iter()
                             .filter(|s| s.is_u() == source_side.is_u() && asked.contains(s))
                             .count();
-                        let closes = ends as f64 * distance >= lower;
-                        if closes || !matches!(own.kind(), SurfaceKind::SurfOfRevolution(_)) {
-                            ask = ask.min(0.25 * lower);
+                        if ends as f64 * distance >= open {
+                            ask = ask.min(0.25 * open);
                         }
+                        quarter = Some(0.25 * open);
                     }
                     None => {}
                 }
@@ -438,9 +443,16 @@ impl Surface {
             }
             let from = run.as_ref().and_then(|r| r.1.as_ref()).unwrap_or(self);
             let by = own.continuity_at(k, source_side, how)?;
-            let Some(grown) =
-                surface.extended_by_distance_from(k, &dom, &at, side, by, ask, Some(from))?
-            else {
+            let grow =
+                |ask| surface.extended_by_distance_from(k, &dom, &at, side, by, ask, Some(from));
+            let grown = match (grow(ask), quarter) {
+                (Err(SolidError::ExtendRefused { .. }), Some(less)) if less < ask => {
+                    ask = less;
+                    grow(ask)?
+                }
+                (grown, _) => grown?,
+            };
+            let Some(grown) = grown else {
                 *done = SideExtension::Unchanged;
                 continue;
             };

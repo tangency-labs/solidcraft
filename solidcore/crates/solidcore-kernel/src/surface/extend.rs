@@ -586,6 +586,9 @@ pub(super) enum Turn {
     /// The length across the side at the turn: its certified enclosure `(lower, upper)`,
     /// converged, `0 < lower <= upper < inf`.
     Across(f64, f64),
+    /// The length of the circle that an arc leaves open, less its rounding, where the rows do not
+    /// tell how far the continuation reaches round it.
+    Open(f64),
 }
 
 impl Surface {
@@ -595,7 +598,9 @@ impl Surface {
     /// leaves open, from the arc itself. The rows cannot tell it there: past one arc of equal end
     /// weights the continuation comes no farther than the point opposite the arc's middle, so
     /// its turn is never in reach until the other end is carried on, and then what is left was
-    /// taken already (#19788). `None` for any other kind (an analytic's turn is its label's,
+    /// taken already (#19788). It is told apart, as [`Turn::Open`], and so is a B-spline whose
+    /// edge rows are such arcs with the turn out of their reach: the same round once it was
+    /// carried on at both ends, for a second round beside it. `None` for any other kind (an analytic's turn is its label's,
     /// [`Surface::continued`]) and where the side is not its form's clamped end.
     pub(super) fn natural_turn_across(
         &self,
@@ -624,7 +629,10 @@ impl Surface {
         if side.at(dom) != end {
             return Ok(None);
         }
-        turn_across(k, net, &source, at, side)
+        match turn_across(k, net, &source, at, side)? {
+            None => Ok(source.open_circle()?.map(Turn::Open)),
+            turn => Ok(turn),
+        }
     }
 }
 
@@ -653,7 +661,7 @@ impl Surface {
         let radius = (Vec3::new(end.x / w, end.y / w, end.z / w) - centre).length();
         let open = radius * (2.0 * std::f64::consts::PI - angle);
         let slack = 1e-8 * radius;
-        Ok((open > slack && open.is_finite()).then_some(Turn::Across(open - slack, open + slack)))
+        Ok((open > slack && open.is_finite()).then_some(Turn::Open(open - slack)))
     }
 }
 
@@ -2059,6 +2067,24 @@ impl Local {
         Ok(turn)
     }
 
+    /// The length of the circle that the side's edge rows leave open, the shorter of the two
+    /// ([`circle_left_open`]); `None` where one of them is not proved an arc of a circle.
+    fn open_circle(&self) -> Result<Option<f64>> {
+        let (Some(first), Some(last)) = (self.rows.first(), self.rows.last()) else {
+            return Ok(None);
+        };
+        if !self.rational || self.p != 2 {
+            return Ok(None);
+        }
+        let open = |row| -> Result<Option<f64>> {
+            Ok(circle_left_open(&bezier_pieces(row, &self.knots, self.p)?))
+        };
+        Ok(match (open(first)?, open(last)?) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            _ => None,
+        })
+    }
+
     /// Ruled: each row continued by the homogeneous line `H_n + s D`, `D = (p / h) (rho
     /// H_n - H_(n-1))` with one `rho`, the rows' largest `w_(n-1) / w_n` (module docs),
     /// written by degree elevation over `[b, b + e]`: the points `H_n + (i e / h) (rho H_n -
@@ -2685,6 +2711,57 @@ fn row_turn(pts: &[H], h: f64) -> Option<f64> {
     (r < -1.0).then_some(())?;
     Some(-h / (1.0 + r))
 }
+
+/// The length of its circle that a rational quadratic row, in Bezier pieces `pts`
+/// ([`bezier_pieces`]), leaves open: `None` where a piece is not an arc of the last piece's
+/// circle turning the same way, to 1e-8 of the radius, or the row makes the whole turn.
+///
+/// A piece is a circle's arc of half angle `a` where its normalised middle weight is `cos a`, its
+/// legs are as long as each other and its chord is `2 cos a` legs; the circle's centre then lies
+/// `r / cos a` from the middle point, through the middle of the chord.
+fn circle_left_open(pts: &[H]) -> Option<f64> {
+    let euclid = |x: &H| (x[3] > 0.0).then(|| Vec3::new(x[0] / x[3], x[1] / x[3], x[2] / x[3]));
+    // the arc's half angle, radius, centre and the normal it turns about
+    let arc = |piece: &[H]| -> Option<(f64, f64, Vec3, Vec3)> {
+        let [a, b, c] = piece else {
+            return None;
+        };
+        let cos = b[3] / det::sqrt(a[3] * c[3]);
+        let (a, b, c) = (euclid(a)?, euclid(b)?, euclid(c)?);
+        let (leg, other) = ((b - a).length(), (c - b).length());
+        let half = 0.5 * (c - a).length();
+        let arc = cos > 0.0
+            && cos < 1.0
+            && (leg - other).abs() <= CIRCLE * leg
+            && (half - cos * leg).abs() <= CIRCLE * leg;
+        arc.then_some(())?;
+        let radius = half / det::sqrt(1.0 - cos * cos);
+        let to_centre = ((a + c) * 0.5 - b).unitize().ok()?;
+        let normal = (b - a).cross(c - b).unitize().ok()?;
+        Some((
+            det::acos(cos),
+            radius,
+            b + to_centre * (radius / cos),
+            normal,
+        ))
+    };
+    let mut pieces = pts.windows(3).step_by(2).rev();
+    let (half, radius, centre, normal) = arc(pieces.next()?)?;
+    let mut turn = 2.0 * half;
+    for piece in pieces {
+        let (half, r, c, n) = arc(piece)?;
+        let same = (r - radius).abs() <= CIRCLE * radius
+            && (c - centre).length() <= CIRCLE * radius
+            && (n - normal).length() <= CIRCLE;
+        same.then_some(())?;
+        turn += 2.0 * half;
+    }
+    let open = radius * (2.0 * std::f64::consts::PI - turn - CIRCLE);
+    (open > 0.0 && open.is_finite()).then_some(open)
+}
+
+/// How far from one circle's, relative to its radius, the arcs of [`circle_left_open`] may be.
+const CIRCLE: f64 = 1e-8;
 
 /// (#2878) The product of the curve `a` and the scalar curve `w`, both in Bezier pieces of
 /// degree `q` ([`bezier_pieces`]), in Bezier pieces of degree `2 q`; `pm` is the Bernstein
