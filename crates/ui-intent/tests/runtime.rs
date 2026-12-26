@@ -18,6 +18,8 @@ struct Context {
     seen: Vec<Intent>,
     override_root: Option<Node>,
     row_badges: Vec<Node>,
+    details_removed: bool,
+    inline: Option<RowWindow>,
 }
 
 struct Counter {
@@ -58,7 +60,7 @@ impl Module<Context> for Counter {
             shape: CollectionShape::List,
             columns: vec![],
             total_rows: 10,
-            window: RowWindow { start: 0, rows: vec![] },
+            window: cx.inline.clone().unwrap_or(RowWindow { start: 0, rows: vec![] }),
             selection_actions: vec![],
             reorder: None,
             drag: None,
@@ -92,8 +94,21 @@ impl Module<Context> for Counter {
         outcome
     }
 
-    fn fill(&self, _cx: &Context, key: &str) -> Option<Node> {
-        (key == "details").then(|| node(self.id.as_node_id().child("details").unwrap(), NodeKind::Separator))
+    fn handle_from(&mut self, cx: &mut Context, _: HostInstance, input: Intent) -> Result<Outcome, Rejection> {
+        if input.act == Act::Activate && input.node == id("counter/more") {
+            cx.details_removed = true;
+            cx.row_badges.clear();
+            let mut removed = vec![id("counter/details"), id("counter/badge")];
+            if let Some(window) = cx.inline.take() {
+                removed.extend(window.rows.into_iter().map(|row| row.id));
+            }
+            return Err(Rejection::Invalidated(removed));
+        }
+        Ok(self.handle(cx, input))
+    }
+
+    fn fill(&self, cx: &Context, key: &str) -> Option<Node> {
+        (key == "details" && !cx.details_removed).then(|| node(self.id.as_node_id().child("details").unwrap(), NodeKind::Separator))
     }
 
     fn rows(&self, cx: &Context, collection: &NodeId, start: u32, len: u32) -> Option<RowWindow> {
@@ -385,6 +400,70 @@ fn filled_node_receives_intents_after_validation() {
 }
 
 #[test]
+fn rejection_revokes_removed_fill_and_row_targets_but_keeps_the_rest() {
+    let (mut runtime, mut cx, mut host) = fixture();
+    cx.row_badges.push(node(id("counter/badge"), NodeKind::Separator));
+    runtime.frame(&mut cx, &mut host);
+    let module = ModuleId::new("counter").unwrap();
+    let target = runtime.fill(&cx, &module, "details").unwrap();
+    runtime.rows(&cx, host.find(&id("counter/items")).unwrap(), 6, 1).unwrap();
+    let trigger = Intent { node: id("counter/more"), ..intent(Act::Activate, Phase::Commit) };
+    let removed = Intent { node: target.id, ..set(12, Phase::Commit) };
+    let badge = Intent { node: id("counter/badge"), ..intent(Act::Focus, Phase::Commit) };
+    let row = Intent { node: id("counter/items/6"), ..intent(Act::Focus, Phase::Commit) };
+    let posted = runtime.post().post_tracked(trigger).unwrap();
+    for input in [removed.clone(), badge.clone(), row.clone()] {
+        runtime.post().post(input).unwrap();
+    }
+    let report = runtime.frame(&mut cx, &mut host);
+    assert_eq!(report.outcomes[&posted], IntentOutcome::Invalid);
+    assert_eq!(report.unroutable, [removed, badge]);
+    assert_eq!(cx.seen, [row]);
+    assert_eq!(cx.count, 0);
+    assert_eq!(runtime.fill(&cx, &module, "details"), None);
+}
+
+#[test]
+fn invalidated_rows_cannot_return_through_old_frames_or_placements() {
+    let (mut runtime, mut cx, mut host) = fixture();
+    runtime.frame(&mut cx, &mut host);
+    let list = host.find(&id("counter/items")).unwrap().clone();
+    let window = runtime.rows(&cx, &list, 6, 1).unwrap();
+    cx.inline = Some(window.clone());
+    runtime.rows(&cx, &list, 7, 1).unwrap();
+    let frame = runtime.describe_all(&cx);
+    let placement = &frame.modules[0];
+    let row = Intent { node: id("counter/items/6"), ..intent(Act::Focus, Phase::Commit) };
+    let other = Intent { node: id("counter/items/7"), ..intent(Act::Focus, Phase::Commit) };
+    let revoke = Intent { node: id("counter/more"), ..intent(Act::Activate, Phase::Commit) };
+    let sink = runtime.post();
+    sink.post(revoke.clone()).unwrap();
+    runtime.dispatch_presented(&mut cx, &frame, &mut host);
+    sink.post(row.clone()).unwrap();
+    let report = runtime.dispatch_presented(&mut cx, &frame, &mut host);
+    assert_eq!(report.unroutable, std::slice::from_ref(&row));
+    sink.post(row.clone()).unwrap();
+    sink.post(other.clone()).unwrap();
+    let report = runtime.dispatch_placement(&mut cx, placement, &mut host);
+    assert_eq!(report.unroutable, std::slice::from_ref(&row));
+    assert_eq!(cx.seen, [other]);
+
+    // A validated description can restore the inline row. A subsequent
+    // invalidation can also be lifted by fetching just that window again.
+    cx.inline = Some(window);
+    let fresh = runtime.describe_all(&cx);
+    sink.post(row.clone()).unwrap();
+    assert_eq!(runtime.dispatch_presented(&mut cx, &fresh, &mut host).handled, 1);
+    sink.post(revoke).unwrap();
+    runtime.dispatch_placement(&mut cx, placement, &mut host);
+    sink.post(row.clone()).unwrap();
+    assert_eq!(runtime.dispatch_placement(&mut cx, placement, &mut host).handled, 0);
+    runtime.rows(&cx, &list, 6, 1).unwrap();
+    sink.post(row).unwrap();
+    assert_eq!(runtime.dispatch_placement(&mut cx, placement, &mut host).handled, 1);
+}
+
+#[test]
 fn returned_window_must_fit_the_collection_snapshot() {
     let (mut runtime, mut cx, mut host) = fixture();
     runtime.frame(&mut cx, &mut host);
@@ -440,4 +519,436 @@ fn test_host_declares_every_act_and_agent_input() {
     let schema = schemars::schema_for!(ActKind);
     assert_eq!(caps.producible.len(), schema.get("enum").unwrap().as_array().unwrap().len());
     assert_eq!(serde_json::from_value::<HostCaps>(serde_json::to_value(&caps).unwrap()).unwrap(), caps);
+}
+
+mod manipulation_edits {
+    use super::*;
+    use manipulation::{Binding, Candidate, Capture, Datum, Edit, EditSession, ManipulationSet, Motion, Operation};
+
+    const FIRST: HostInstance = HostInstance(1);
+    const SECOND: HostInstance = HostInstance(2);
+    const TOKEN: Capture = Capture { id: 8, revision: 3 };
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct Draft {
+        xy: [f64; 2],
+        expression: String,
+        sum: f64,
+    }
+
+    fn initial() -> Draft {
+        Draft { xy: [2.0, 3.0], expression: "1 + 1".into(), sum: 5.0 }
+    }
+
+    fn reduce(draft: &mut Draft, values: &[(NodeId, ValueData)]) -> Result<(), String> {
+        for (field, value) in values {
+            let ValueData::Length(n) = value else { return Err("wrong unit".into()) };
+            match field.as_str() {
+                "panel/x" => {
+                    draft.xy[0] = *n;
+                    draft.expression = n.to_string();
+                }
+                "panel/y" => draft.xy[1] = *n,
+                _ => return Err("unknown field".into()),
+            }
+        }
+        draft.sum = draft.xy.iter().sum();
+        if draft.sum > 20.0 {
+            return Err("combined travel exceeds 20 mm".into());
+        }
+        Ok(())
+    }
+
+    fn describe(draft: &Draft, revision: u64) -> Node {
+        let field = |key: &str, n| {
+            node(
+                id(key),
+                NodeKind::Value(ValueNode {
+                    label: Some(Text::User(key.into())),
+                    ty: ValueType::Length,
+                    value: ValueData::Length(n),
+                    revision,
+                    availability: Availability::Enabled,
+                    commit: CommitPolicy::OnRelease,
+                    help: None,
+                }),
+            )
+        };
+        let children = vec![field("panel/x", draft.xy[0]), field("panel/y", draft.xy[1])];
+        let fallback = node(id("panel/fields"), NodeKind::Group { purpose: GroupPurpose::Section, label: None, children });
+        let mut x = Binding::length(id("panel/x"));
+        x.min = Some(0.0);
+        let operation = Operation {
+            id: id("panel/slide"),
+            datum: Datum { reference: id("panel/base"), frame: manipulation::Frame::World, origin_mm: [0.0; 3] },
+            motion: Motion::Translate { offsets: [id("panel/x"), id("panel/y")], directions: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] },
+        };
+        let set = ManipulationSet::new(vec![x, Binding::length(id("panel/y"))], vec![operation]);
+        node(id("panel"), set.canvas(fallback).unwrap())
+    }
+
+    fn epoch(instance: u64) -> InstanceEpoch {
+        InstanceEpoch { module: "panel".into(), instance }
+    }
+
+    fn session(instance: u64) -> EditSession<Draft> {
+        EditSession::new(epoch(instance), &describe(&initial(), TOKEN.revision), initial()).unwrap()
+    }
+
+    struct Panel(ModuleId);
+
+    impl Module<EditSession<Draft>> for Panel {
+        fn id(&self) -> &ModuleId {
+            &self.0
+        }
+
+        fn role(&self) -> Role {
+            Role::ToolPanel
+        }
+
+        fn instance(&self) -> InstanceEpoch {
+            epoch(1)
+        }
+
+        fn describe(&self, cx: &EditSession<Draft>) -> Node {
+            describe(cx.draft(), cx.revision())
+        }
+
+        fn handle(&mut self, _: &mut EditSession<Draft>, _: Intent) -> Outcome {
+            panic!("the queue must preserve source identity")
+        }
+
+        fn handle_from(&mut self, cx: &mut EditSession<Draft>, host: HostInstance, input: Intent) -> Result<Outcome, Rejection> {
+            cx.handle(host, input, reduce)
+        }
+    }
+
+    fn panel() -> Runtime<EditSession<Draft>> {
+        let mut runtime = Runtime::new();
+        let module = ModuleId::new("panel").unwrap();
+        runtime.visible.insert(module.clone());
+        runtime.register(Box::new(Panel(module)));
+        runtime
+    }
+
+    fn send(edit: Edit) -> Intent {
+        edit.intent(epoch(1), id("panel")).unwrap()
+    }
+
+    fn begin() -> Intent {
+        send(Edit::Begin { operation: id("panel/slide"), capture: TOKEN })
+    }
+
+    fn update(sequence: u64, xy: [f64; 2]) -> Intent {
+        send(Edit::Update { capture: TOKEN, sequence, value: Candidate::Translate(xy) })
+    }
+
+    fn commit(sequence: u64, xy: [f64; 2]) -> Intent {
+        send(Edit::Commit { capture: TOKEN, sequence, value: Candidate::Translate(xy) })
+    }
+
+    fn exact(value: f64, phase: Phase) -> Intent {
+        Intent { node: id("panel/x"), instance: epoch(1), act: Act::Set(ValueData::Length(value)), phase }
+    }
+
+    #[test]
+    fn canvas_posts_stay_ordered_and_conflicting_hosts_cannot_take_the_draft() {
+        let mut runtime = panel();
+        let mut cx = session(1);
+        let mut host = TestHost::default();
+        let a = runtime.post().for_host(FIRST);
+        let b = a.for_host(SECOND);
+        a.post(begin()).unwrap();
+        let conflict = b.post_tracked(begin()).unwrap();
+        a.post(update(1, [4.0, 5.0])).unwrap();
+        let interference = b.post_tracked(exact(9.0, Phase::Live)).unwrap();
+        let stolen = b.post_tracked(send(Edit::Cancel { capture: TOKEN })).unwrap();
+        a.post(update(2, [6.0, 7.0])).unwrap();
+        a.post(commit(3, [8.0, 9.0])).unwrap();
+        let report = runtime.frame(&mut cx, &mut host);
+        for sequence in [conflict, interference, stolen] {
+            assert_eq!(report.outcomes[&sequence], IntentOutcome::Stale);
+        }
+        assert_eq!(report.handled, 4);
+        assert!(report.undo.iter().all(|(_, class)| *class == UndoClass::None));
+        assert_eq!(report.repaint_after_ms, Some(0));
+        assert_eq!(host.frames.len(), 2);
+        assert_eq!(cx.revision(), 6);
+        assert_eq!(cx.draft().xy, [8.0, 9.0]);
+        assert_eq!(cx.draft().sum, 17.0);
+        assert!(cx.can_apply());
+    }
+
+    #[test]
+    fn adjacent_exact_edits_from_two_hosts_cannot_coalesce_across_the_lock() {
+        let mut runtime = panel();
+        let mut cx = session(1);
+        let a = runtime.post().for_host(FIRST);
+        a.post(exact(4.0, Phase::Live)).unwrap();
+        let other = a.for_host(SECOND).post_tracked(exact(8.0, Phase::Live)).unwrap();
+        let report = runtime.frame(&mut cx, &mut TestHost::default());
+        assert_eq!(report.outcomes[&other], IntentOutcome::Stale);
+        assert_eq!(cx.draft().xy, [4.0, 3.0]);
+        let live = cx.preview().unwrap().clone();
+        cx.handle(FIRST, exact(0.0, Phase::Cancel), reduce).unwrap();
+        assert!(!cx.accepts_preview(&live));
+        assert!(cx.preview().is_some());
+        assert_eq!(cx.draft(), &initial());
+        cx.handle(SECOND, exact(4.0, Phase::Commit), reduce).unwrap();
+        let mut direct = session(1);
+        direct.handle(FIRST, begin(), reduce).unwrap();
+        direct.handle(FIRST, commit(1, [4.0, 3.0]), reduce).unwrap();
+        assert_eq!(direct.draft(), cx.draft());
+    }
+
+    #[test]
+    fn begin_keeps_the_pending_commit_preview_until_the_draft_changes() {
+        let mut cx = session(1);
+        cx.handle(FIRST, begin(), reduce).unwrap();
+        cx.handle(FIRST, commit(1, [5.0, 6.0]), reduce).unwrap();
+        let pending = cx.preview().unwrap().clone();
+        let capture = Capture { revision: cx.revision(), ..TOKEN };
+        cx.handle(SECOND, send(Edit::Begin { operation: id("panel/slide"), capture }), reduce).unwrap();
+        assert!(cx.accepts_preview(&pending));
+        cx.handle(SECOND, send(Edit::Cancel { capture }), reduce).unwrap();
+        assert_eq!(cx.draft().xy, [5.0, 6.0]);
+        assert!(!cx.accepts_preview(&pending));
+        assert!(cx.accepts_preview(cx.preview().unwrap()));
+    }
+
+    #[test]
+    fn late_results_cannot_survive_a_new_candidate_cancel_or_instance_change() {
+        let mut cx = session(1);
+        cx.handle(FIRST, begin(), reduce).unwrap();
+        cx.handle(FIRST, update(1, [5.0, 6.0]), reduce).unwrap();
+        let first = cx.preview().unwrap().clone();
+        cx.handle(FIRST, update(3, [7.0, 8.0]), reduce).unwrap();
+        let latest = cx.preview().unwrap().clone();
+        assert!(!cx.accepts_preview(&first));
+        assert!(cx.accepts_preview(&latest));
+        assert!(matches!(cx.handle(FIRST, update(2, [1.0, 2.0]), reduce), Err(Rejection::Stale(_))));
+        assert_eq!(cx.preview(), Some(&latest));
+        cx.handle(FIRST, send(Edit::Cancel { capture: TOKEN }), reduce).unwrap();
+        assert_eq!(cx.draft(), &initial());
+        assert!(!cx.accepts_preview(&latest));
+        assert!(cx.preview().is_some());
+        assert!(matches!(cx.handle(FIRST, begin(), reduce), Err(Rejection::Stale(_))));
+        assert!(matches!(cx.handle(FIRST, commit(4, [1.0, 2.0]), reduce), Err(Rejection::Stale(_))));
+
+        // A replaced target can reuse both the revision and the host's local capture ID.
+        let mut replacement = session(2);
+        for input in [begin(), update(1, [5.0, 6.0])] {
+            replacement.handle(FIRST, Intent { instance: epoch(2), ..input }, reduce).unwrap();
+        }
+        assert!(!replacement.accepts_preview(&first));
+        assert!(matches!(replacement.handle(FIRST, send(Edit::Cancel { capture: TOKEN }), reduce), Err(Rejection::Stale(_))));
+        assert_eq!(replacement.draft().xy, [5.0, 6.0]);
+        assert!(!replacement.disconnect(SECOND));
+        assert!(replacement.disconnect(FIRST));
+        assert_eq!(replacement.draft(), &initial());
+        assert!(replacement.preview().is_some());
+    }
+
+    #[test]
+    fn invalid_final_pair_never_partially_mutates_or_commits_the_draft() {
+        let mut cx = session(1);
+        cx.handle(FIRST, begin(), reduce).unwrap();
+        cx.handle(FIRST, update(1, [5.0, 6.0]), reduce).unwrap();
+        let last = cx.draft().clone();
+        assert_eq!(cx.handle(FIRST, commit(2, [-1.0, 1.0]), reduce), Err(Rejection::Invalid));
+        assert_eq!(cx.handle(FIRST, commit(3, [18.0, 9.0]), reduce), Err(Rejection::Invalid));
+        assert_eq!(cx.draft(), &last);
+        assert_eq!(cx.revision(), 4);
+        assert!(cx.preview().is_none());
+        assert!(!cx.can_apply());
+        assert!(cx.error().is_some());
+        assert!(matches!(cx.handle(FIRST, commit(2, [1.0, 2.0]), reduce), Err(Rejection::Stale(_))));
+        cx.handle(FIRST, commit(4, [6.0, 7.0]), reduce).unwrap();
+        assert!(cx.can_apply());
+        assert_eq!(cx.draft().xy, [6.0, 7.0]);
+        assert_eq!(cx.draft().sum, 13.0);
+    }
+
+    #[test]
+    fn malformed_payloads_and_wrong_capture_do_not_mutate_the_draft() {
+        let mut cx = session(1);
+        let infinite = Edit::Update { capture: TOKEN, sequence: 1, value: Candidate::Translate([f64::INFINITY, 0.0]) };
+        assert!(infinite.intent(epoch(1), id("panel")).is_err());
+        let wrong_phase = Intent { phase: Phase::Commit, ..begin() };
+        let wrong_target = Intent { node: id("panel/x"), ..begin() };
+        for input in [wrong_phase, wrong_target] {
+            assert_eq!(cx.handle(FIRST, input, reduce), Err(Rejection::Invalid));
+        }
+        assert!(cx.can_apply());
+        cx.handle(FIRST, begin(), reduce).unwrap();
+        let cancel = send(Edit::Cancel { capture: TOKEN });
+        let malformed = Intent { act: Act::Canvas(serde_json::json!({"cancel": {"capture": TOKEN, "patch": {}}})), ..cancel.clone() };
+        assert_eq!(cx.handle(FIRST, malformed, reduce), Err(Rejection::Invalid));
+        assert!(!cx.can_apply());
+        cx.handle(FIRST, cancel, reduce).unwrap();
+        assert!(cx.can_apply());
+
+        let mut cx = session(1);
+        cx.handle(FIRST, begin(), reduce).unwrap();
+        let wrong = send(Edit::Cancel { capture: Capture { id: 9, ..TOKEN } });
+        assert!(matches!(cx.handle(FIRST, wrong, reduce), Err(Rejection::Stale(_))));
+        let wrong_unit = send(Edit::Commit { capture: TOKEN, sequence: 1, value: Candidate::Turn(1.0) });
+        assert_eq!(cx.handle(FIRST, wrong_unit, reduce), Err(Rejection::Invalid));
+        assert_eq!(cx.draft(), &initial());
+        assert!(!cx.can_apply());
+        cx.handle(FIRST, send(Edit::Cancel { capture: TOKEN }), reduce).unwrap();
+        let nan = exact(f64::NAN, Phase::Commit);
+        assert_eq!(cx.handle(FIRST, nan, reduce), Err(Rejection::Invalid));
+        assert_eq!(cx.draft(), &initial());
+        assert!(!cx.can_apply());
+        cx.handle(FIRST, exact(0.0, Phase::Cancel), reduce).unwrap();
+        assert!(cx.can_apply());
+    }
+
+    fn pair() -> manipulation::PairEdit {
+        manipulation::PairEdit { operation: id("panel/slide"), accept: id("panel/accept"), cancel: id("panel/cancel"), current: initial().xy }
+    }
+
+    fn actions(cx: &EditSession<Draft>) -> [Intent; 2] {
+        pair().actions(cx.attempt_revision()).unwrap().map(|node| Intent { node, instance: epoch(1), act: Act::Activate, phase: Phase::Commit })
+    }
+
+    #[test]
+    fn corrected_partial_pair_reissues_the_pending_canonical_preview() {
+        let mut cx = session(1);
+        cx.handle(FIRST, exact(4.0, Phase::Commit), reduce).unwrap();
+        let prior = cx.preview().unwrap().clone();
+        let draft = cx.draft().clone();
+        let revision = cx.revision();
+        let route = || manipulation::PairEdit { current: draft.xy, ..pair() };
+        assert_eq!(cx.handle_pair(FIRST, exact(-1.0, Phase::Live), route(), reduce), Err(Rejection::Invalid));
+        assert!(cx.error().is_some());
+        assert!(cx.preview().is_none());
+        cx.handle_pair(FIRST, exact(7.0, Phase::Live), route(), reduce).unwrap();
+        assert!(cx.error().is_none());
+        assert!(!cx.can_apply());
+        assert_eq!(cx.draft(), &draft);
+        assert_eq!(cx.revision(), revision);
+        assert_eq!(cx.staged_pair().unwrap().1, [Some(7.0), Some(3.0)]);
+        let retry = cx.preview().unwrap().clone();
+        assert!(!cx.accepts_preview(&prior));
+        cx.handle_pair(FIRST, exact(8.0, Phase::Live), route(), reduce).unwrap();
+        assert!(cx.accepts_preview(&retry));
+    }
+
+    #[test]
+    fn exact_pair_validates_both_fields_together_and_restores_expressions() {
+        let mut cx = session(1);
+        let [accept, cancel] = actions(&cx);
+        let y = |n| Intent { node: id("panel/y"), ..exact(n, Phase::Live) };
+        cx.handle_pair(FIRST, exact(19.0, Phase::Commit), pair(), reduce).unwrap();
+        assert_eq!(cx.draft(), &initial());
+        assert_eq!(cx.staged_pair().unwrap().1, [Some(19.0), Some(3.0)]);
+        assert!(!cx.can_apply());
+        assert!(matches!(cx.handle_pair(SECOND, y(1.0), pair(), reduce), Err(Rejection::Stale(_))));
+        assert!(matches!(cx.handle(FIRST, begin(), reduce), Err(Rejection::Stale(_))));
+        cx.handle_pair(FIRST, y(1.0), pair(), reduce).unwrap();
+        assert_eq!(cx.draft().sum, 20.0);
+        let preview = cx.preview().unwrap().clone();
+        assert_eq!(cx.handle_pair(FIRST, exact(-1.0, Phase::Live), pair(), reduce), Err(Rejection::Invalid));
+        assert_eq!(cx.handle_pair(FIRST, accept, pair(), reduce), Err(Rejection::Invalid));
+        assert!(!cx.accepts_preview(&preview));
+        cx.handle_pair(FIRST, cancel, pair(), reduce).unwrap();
+        assert_eq!(cx.draft(), &initial());
+        cx.handle_pair(SECOND, y(1.0), pair(), reduce).unwrap();
+        cx.handle_pair(SECOND, exact(19.0, Phase::Live), pair(), reduce).unwrap();
+        let [accept, _] = actions(&cx);
+        cx.handle_pair(SECOND, accept, pair(), reduce).unwrap();
+        assert_eq!(cx.draft().xy, [19.0, 1.0]);
+        assert!(cx.can_apply());
+    }
+
+    #[test]
+    fn accepting_y_alone_checks_the_pair_without_rewriting_x() {
+        let mut cx = session(1);
+        let y = |n| Intent { node: id("panel/y"), ..exact(n, Phase::Commit) };
+        let [accept, _] = actions(&cx);
+        cx.handle_pair(FIRST, y(19.0), pair(), reduce).unwrap();
+        assert_eq!(cx.handle_pair(FIRST, accept.clone(), pair(), reduce), Err(Rejection::Invalid));
+        assert_eq!(cx.draft(), &initial());
+        cx.handle_pair(FIRST, y(1.0), pair(), reduce).unwrap();
+        cx.handle_pair(FIRST, accept, pair(), reduce).unwrap();
+        assert_eq!(cx.draft(), &Draft { xy: [2.0, 1.0], expression: "1 + 1".into(), sum: 3.0 });
+        assert!(cx.can_apply());
+    }
+
+    #[test]
+    fn pair_actions_are_bound_to_the_attempt_even_on_the_same_host() {
+        let mut cx = session(1);
+        let old = actions(&cx);
+        cx.handle_pair(FIRST, exact(7.0, Phase::Live), pair(), reduce).unwrap();
+        let y = Intent { node: id("panel/y"), ..exact(1.0, Phase::Live) };
+        cx.handle_pair(FIRST, y.clone(), pair(), reduce).unwrap();
+        assert_eq!(old, actions(&cx));
+        let preview = cx.preview().unwrap().clone();
+        assert!(cx.disconnect(FIRST));
+        assert!(!cx.accepts_preview(&preview));
+        assert!(cx.preview().is_some());
+        assert_eq!(cx.draft(), &initial());
+        let next = actions(&cx);
+        cx.handle_pair(FIRST, y.clone(), pair(), reduce).unwrap();
+        for delayed in old {
+            assert!(matches!(cx.handle_pair(FIRST, delayed, pair(), reduce), Err(Rejection::Stale(_))));
+        }
+        assert!(matches!(cx.handle_pair(FIRST, exact(0.0, Phase::Cancel), pair(), reduce), Err(Rejection::Stale(_))));
+        assert_eq!(cx.staged_pair().unwrap().1, [Some(2.0), Some(1.0)]);
+        let [accept, cancel] = next;
+        cx.handle_pair(FIRST, cancel, pair(), reduce).unwrap();
+        cx.handle_pair(FIRST, y, pair(), reduce).unwrap();
+        assert!(matches!(cx.handle_pair(FIRST, accept, pair(), reduce), Err(Rejection::Stale(_))));
+        let [accept, cancel] = actions(&cx);
+        cx.handle_pair(FIRST, accept, pair(), reduce).unwrap();
+        let mut updated = pair();
+        updated.current = cx.draft().xy;
+        cx.handle_pair(FIRST, exact(6.0, Phase::Live), updated, reduce).unwrap();
+        assert!(matches!(cx.handle_pair(FIRST, cancel, pair(), reduce), Err(Rejection::Stale(_))));
+        assert_eq!(cx.staged_pair().unwrap().1, [Some(6.0), Some(1.0)]);
+    }
+
+    #[test]
+    fn invalid_commit_revokes_preview_repaints_and_rejects_delayed_updates() {
+        let mut runtime = panel();
+        let mut cx = session(1);
+        let posts = runtime.post().for_host(FIRST);
+        posts.post(begin()).unwrap();
+        posts.post(update(1, [4.0, 5.0])).unwrap();
+        runtime.frame(&mut cx, &mut TestHost::default());
+        let preview = cx.preview().unwrap().clone();
+        let mut host = TestHost::default();
+        let wrong = send(Edit::Commit { capture: TOKEN, sequence: 3, value: Candidate::Turn(1.0) });
+        let seq = posts.post_tracked(wrong).unwrap();
+        let report = runtime.frame(&mut cx, &mut host);
+        assert_eq!(report.outcomes[&seq], IntentOutcome::Invalid);
+        assert_eq!(report.handled, 0);
+        assert_eq!(report.repaint_after_ms, Some(0));
+        assert_eq!(host.frames.len(), 2);
+        assert!(!cx.accepts_preview(&preview));
+        assert!(cx.error().is_some());
+        assert!(matches!(cx.handle(FIRST, update(2, [1.0, 1.0]), reduce), Err(Rejection::Stale(_))));
+        cx.handle(FIRST, commit(4, [1.0, 1.0]), reduce).unwrap();
+        assert!(cx.can_apply());
+    }
+
+    #[test]
+    fn session_rejects_ambiguous_routes_and_mixed_driver_revisions() {
+        let mut canvas = describe(&initial(), TOKEN.revision);
+        canvas.id = id("panel/slide");
+        assert!(EditSession::new(epoch(1), &canvas, initial()).is_err());
+        let mut canvas = describe(&initial(), TOKEN.revision);
+        let NodeKind::Canvas { data, fallback, .. } = &mut canvas.kind else { panic!() };
+        let NodeKind::Group { children, .. } = &mut fallback.kind else { panic!() };
+        let NodeKind::Value(field) = &mut children[0].kind else { panic!() };
+        field.revision += 1;
+        assert!(ManipulationSet::decode(data, fallback).is_err());
+        let mut canvas = describe(&initial(), TOKEN.revision);
+        let NodeKind::Canvas { data, fallback, .. } = &mut canvas.kind else { panic!() };
+        let NodeKind::Group { children, .. } = &mut fallback.kind else { panic!() };
+        children.push(node(id("panel/slide"), NodeKind::FocusScope { children: vec![] }));
+        assert!(ManipulationSet::decode(data, fallback).is_err());
+    }
 }

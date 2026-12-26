@@ -8061,7 +8061,9 @@ fn can_start_tool(app: &crate::SolveApp, id: &str) -> bool {
         || solidcraft_engine::find_command(id)
             .and_then(crate::workspace::destination)
             .is_some_and(|(tab, panel)| tab == "SKETCH" && matches!(panel, "CREATE" | "REFERENCE"))
-        || app.interactive(id)
+        // Include starts with their own value source, such as the
+        // selection-backed opacity prompt. These bypass Dialog::for_command.
+        || app.starts_its_own_way(id)
 }
 
 #[test]
@@ -8072,6 +8074,7 @@ fn command_registry_rejects_conditional_dialogs_and_delegated_tool_starts() {
     let invalid: &[(&str, registration::Definition)] = &[
         ("sketch.edit_ink", || Ok(Registration::NonInteractive { command: "sketch.edit_ink", reason: "no stroke selected" })),
         ("sketch.scale_ink", || Ok(Registration::NonInteractive { command: "sketch.scale_ink", reason: "no stroke selected" })),
+        ("browser.opacity", || Ok(Registration::NonInteractive { command: "browser.opacity", reason: "no selection" })),
         ("solid.press_pull", || Ok(Registration::NonInteractive { command: "solid.press_pull", reason: "delegates to another tool" })),
     ];
     for &(command, definition) in invalid {

@@ -204,6 +204,32 @@ and register the whole command. The exemption list can only shrink. So can
 `xtask/viewport-tools-in-review.txt`, the tools that were in review before
 definitions were required.
 
+**Editing a version 1 set.** The payload of `Act::Canvas` follows
+`manipulation_edit_schema()`. Begin (Live) names the operation and capture
+at the current driver revision. Update (Live) and Commit supply an increasing
+sequence and an absolute span, turn or pair. Cancel names the capture. The
+queue supplies the host identity. It preserves all canvas events and only
+coalesces adjacent live field sets from the same host, instance and node.
+
+The owning module routes these events through `handle_from` to one
+`EditSession` per coupled draft. All independent fields share a revision.
+Route scalar Set through the same reducer. For coupled exact input, route
+both fields and their accept and cancel actions through `handle_pair`.
+The reducer checks current references and constraints on a draft copy.
+Rejecting a candidate blocks Apply and invalidates outstanding work. Keep
+the last valid drawing visible with the error. A preview worker must return
+its tag and the module must check it before publishing geometry or errors.
+
+Cancel or disconnect restores the captured draft including expression text.
+Request a replacement drawing using the new preview tag for that revision.
+An acquisition without movement keeps the current drawing request valid.
+Replace the session with a new instance epoch on a mode or target change.
+
+Release commits to the draft only. In the owning module's Apply handler,
+check `EditSession::can_apply()` before reading `draft()`. Run the existing
+command once through `Session::execute` and report document undo only for a
+successful document mutation.
+
 ### D8. Vocabulary governance
 Node kinds, value types, hints, roles, presenter variants and canvas kinds change only by amending this document in the same PR (label `vocabulary`, owner review). The counts are stated here (18 node kinds; their purpose sub-enums count as vocabulary too) so drift is visible.
 
