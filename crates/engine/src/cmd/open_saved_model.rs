@@ -143,16 +143,17 @@ pub(crate) fn difference(saved: &ModelBody, rebuilt: Option<&ModelBody>) -> Opti
 }
 
 /// Whether a spline face of `b` runs along one of `a`'s flat faces, all round its edges, and leaves
-/// its plane in between ([`FlatSide::left_by`]), where that flat face was: not over a hole in it. A face whose net is not read cannot tell. Asked
-/// only of two bodies already known to differ, to say how.
+/// its plane in between ([`FlatSide::left_by`]), where that flat face was: not over a hole in it. A
+/// face whose net is not read cannot tell. Asked only of two bodies already known to differ, to say
+/// how.
 fn bulged(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool {
     use solidcraft_kernel::{FaceSurface, FaceSurfaceKind, face_surface_kind, nets};
     let near = body_tolerance(a).max(body_tolerance(b)) + BASE_TOL;
-    let flat: Vec<(usize, FlatSide)> = (0..a.face_count())
+    let flat: Vec<(usize, FaceSurface, FlatSide)> = (0..a.face_count())
         .filter_map(|f| match face_surface_kind(a, f) {
-            FaceSurfaceKind::Analytic(FaceSurface::Plane { normal, point }) => {
+            FaceSurfaceKind::Analytic(plane @ FaceSurface::Plane { normal, point }) => {
                 let (n, p) = (normal.vec(), point);
-                Some((f, FlatSide { normal: [n.x, n.y, n.z], point: [p.x, p.y, p.z] }))
+                Some((f, plane, FlatSide { normal: [n.x, n.y, n.z], point: [p.x, p.y, p.z] }))
             }
             _ => None,
         })
@@ -161,16 +162,16 @@ fn bulged(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool {
     let (saved, query) = (solidcraft_kernel::query::Query::of(a), solidcraft_kernel::query::Query::of(b));
     // Whether flat face `i` of `a` was under face `f` of `b`: a plate with a hole has the edges of a dome
     // over the hole in its plane too, but was never that dome.
-    let under = |i: usize, was: &FlatSide, f: usize| {
+    let under = |i: usize, plane: FaceSurface, f: usize| {
         let Ok(inside) = b.point_inside_face(f) else { return false };
-        let n = solidcraft_values::Vec3::from(was.normal);
-        let foot = inside - n * (inside - solidcraft_values::Vec3::from(was.point)).dot(n);
-        saved.face_contains(i, foot, near)
+        solidcraft_kernel::datum::surface_foot_and_normal(plane, inside).is_ok_and(|(foot, _)| saved.face_contains(i, foot, near))
     };
     (0..b.face_count()).any(|f| {
         let Ok(net) = nets::face_net(b, f, nets::MAX_NET_POINTS) else { return false };
         let rim: Vec<[f64; 3]> = edges.get(f).into_iter().flatten().flat_map(|e| edge_points(b, *e)).collect();
-        let Some((_, was)) = flat.iter().find(|(i, was)| !rim.is_empty() && was.holds(&rim, near) && under(*i, was, f)) else { return false };
+        let Some((_, _, was)) = flat.iter().find(|(i, plane, was)| !rim.is_empty() && was.holds(&rim, near) && under(*i, *plane, f)) else {
+            return false;
+        };
         let along = [0, 1].map(|k| Along { knots: &net.knots[k], domain: net.domain[k], degree: net.degree[k] });
         was.left_by(
             along,
