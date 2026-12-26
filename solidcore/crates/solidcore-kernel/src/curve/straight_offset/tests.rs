@@ -263,12 +263,13 @@ fn a_spline_face_curved_both_ways_offsets_square_and_as_far() {
     });
     let k = Kernel::default();
     let tol = 1e-4;
-    let along = |side: Side, t: f64| {
-        geodesic_end(&k, &face.0, &face.1, &source, t, 12.0, side, 1e-6)
+    let along = |side: Side, t: f64, length: f64| {
+        geodesic_end(&k, &face.0, &face.1, &source, t, length, side, 1e-6)
             .unwrap()
             .0
     };
-    let side = if along(Side::Left, 0.5).x > 9.0 {
+    // told by a short one: 12 the other way runs off the face at x = 0
+    let side = if along(Side::Left, 0.5, 1.0).x > 9.0 {
         Side::Left
     } else {
         Side::Right
@@ -290,7 +291,7 @@ fn a_spline_face_curved_both_ways_offsets_square_and_as_far() {
         // on the face: its height over (x, y), at most 0.65 up a unit across there
         let off = (q.z - height(q.x / 30.0, q.y / 30.0)).abs();
         assert!(off <= 2.0 * tol, "{t}: {q:?} {off}");
-        let g = along(side, t);
+        let g = along(side, t, 12.0);
         nearer = nearer.max(12.0 - g.distance(p));
         out = out.max((g - p).dot(dir).abs());
     }
