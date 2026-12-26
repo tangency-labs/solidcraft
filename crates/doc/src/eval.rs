@@ -5775,6 +5775,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
             "nested-body-copy-undo-32727".hash(&mut h);
         }
     }
+    if matches!(f.kind, FeatureKind::BodyTransfer { .. }) {
+        // Saved Move Bodies results predating a closed surface body staying a surface, which held
+        // a solid instead, rebuild once (#37344). No kernel family numbers them.
+        "transferred-closed-surface-37344".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::Move { rotate_about: Some(_), .. }) {
         // Saved turns about an edge of a moved component, made with another component active,
         // turned the bodies about the line as found in the Move's frame, not theirs: rebuild once
