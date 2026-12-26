@@ -6326,6 +6326,26 @@ pub(crate) fn placed_world_axis(frame: &solidcraft_engine::doc::Mat, axis: &Axis
     Some(json!({"origin": pt(solidcraft_engine::doc::apply_point(frame, Vec3::ZERO)), "dir": pt(solidcraft_engine::doc::apply_vector(frame, dir))}))
 }
 
+/// The axis of the revolve `id` as it is saved, `{type: world, axis}`, its component's own X, Y or Z,
+/// where the window `d` shows that one. The window is rolled back to the revolve, while OK runs on
+/// the whole design: a move captured after the revolve has the component elsewhere there, and the
+/// line or letter shown here would name another axis (#37646).
+fn revolve_axis_as_saved(s: &Session, d: &Dialog, id: u64) -> Option<Value> {
+    let feature = s.doc.feature(id)?;
+    let (FeatureKind::Revolve { axis, .. } | FeatureKind::SurfaceRevolve { axis, .. }) = &feature.kind else { return None };
+    let letter = match (sels(d, 1).first(), axis) {
+        (None, AxisRef::World { axis }) => axis.to_ascii_uppercase(),
+        // Where the component is shown in place, the world's axes are its own.
+        (Some(Sel::Axis { name, feature: None }), _)
+            if matches!(name.as_str(), "X" | "Y" | "Z") && solidcraft_engine::doc::is_identity(&feature_frame(s, feature.component)) =>
+        {
+            name.clone()
+        }
+        _ => return None,
+    };
+    Some(json!({"type": "world", "axis": letter}))
+}
+
 /// A Coil's saved axis line in world coordinates, its origin still written as the expressions it
 /// was given so that editing another field leaves it following its parameters.
 fn coil_line_axis_value(frame: &solidcraft_engine::doc::Mat, origin: &solidcraft_engine::doc::PointExpr, dir: Vec3) -> Value {
@@ -11663,6 +11683,9 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
                     }
                 }
             }
+        }
+        if let Some(axis) = revolve_axis_as_saved(&app.session, d, id) {
+            params["axis"] = axis;
         }
         // A dialog's values are world ones, also where they match the saved numbers (#37460).
         let mut cmds = vec![("timeline.redefine".into(), json!({"feature": id, "command": cmd, "params": params, "world": true}))];

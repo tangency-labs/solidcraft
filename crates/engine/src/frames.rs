@@ -2224,13 +2224,21 @@ fn map_local_with_input(
             }
         }
         // A revolve saved about X, Y or Z turns about its component's own axis, wherever the
-        // component is now. Its saved form sent back (`timeline.inspect`), or the line Edit Feature
-        // shows for it, keeps it; X, Y or Z by name is the world's axis (#37646). In a component left
-        // in place the two are one axis, which Edit Feature shows and gives back by name.
-        if let ("solid.revolve", solidcraft_doc::FeatureKind::Revolve { axis: solidcraft_doc::AxisRef::World { axis }, .. })
-        | ("surface.revolve", solidcraft_doc::FeatureKind::SurfaceRevolve { axis: solidcraft_doc::AxisRef::World { axis }, .. }) =
-            (cmd, &feature.kind)
-            && let Some(given) = params.get("params").and_then(|p| p.get("axis"))
+        // component is now. An edit takes the saved form (`timeline.inspect`, Edit Feature) as that
+        // axis, and keeps the axis for the line it is in the world; X, Y or Z by name is the world's
+        // axis (#37646). In a component left in place the two are one axis.
+        let saved_axis = match (cmd, &feature.kind) {
+            ("solid.revolve", solidcraft_doc::FeatureKind::Revolve { axis, .. })
+            | ("surface.revolve", solidcraft_doc::FeatureKind::SurfaceRevolve { axis, .. }) => Some(axis),
+            _ => None,
+        };
+        let given_axis = params.get("params").and_then(|p| p.get("axis"));
+        if saved_axis.is_some()
+            && let Some((name, _)) = given_axis.filter(|v| v.is_object()).and_then(named_world_axis)
+        {
+            inner["axis"] = serde_json::json!({"type": "world", "axis": name});
+        } else if let Some(solidcraft_doc::AxisRef::World { axis }) = saved_axis
+            && let Some(given) = given_axis
             && let saved = serde_json::json!({"type": "world", "axis": axis.to_ascii_uppercase()})
             && let Some((name, dir)) = named_world_axis(&saved)
         {
@@ -2241,7 +2249,7 @@ fn map_local_with_input(
                 given.get(key).and_then(crate::params::vec3).is_some_and(|g| close(g.x, shown.x) && close(g.y, shown.y) && close(g.z, shown.z))
             };
             let shown = || !is_identity(&frame) && near("origin", apply_point(&frame, Vec3::ZERO)) && near("dir", apply_vector(&frame, dir));
-            let named = (given.is_object() || is_identity(&frame)) && named_world_axis(given).is_some_and(|(given, _)| given == name);
+            let named = is_identity(&frame) && named_world_axis(given).is_some_and(|(given, _)| given == name);
             if named || shown() {
                 inner["axis"] = saved;
             }
