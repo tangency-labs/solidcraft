@@ -2141,6 +2141,49 @@ const AS_DRAWN: [[f64; 4]; 4] = [
     [0.0, 0.0, 0.0, 1.0],
 ];
 
+/// Checks that `part`, of [`stepped_hole_over_a_bore`] as drawn, has a face at points on the bore,
+/// both holes' walls, the floor between them and the block's bottom, each point worked out from
+/// those surfaces, and that the narrow hole is open where it goes into the bore.
+#[allow(clippy::disallowed_methods)] // the test's expected points, not ops computing geometry
+fn stands_on_its_surfaces(
+    part: &Body,
+    size: [f64; 3],
+    [big, wide, narrow]: [f64; 3],
+    [floor, bottom, _]: [f64; 3],
+) {
+    let [x, y, middle] = [size[0] / 2.0, size[1] / 2.0, size[2] / 2.0];
+    let above_the_bore = middle + (big * big - narrow * narrow).sqrt();
+    let mut on_faces = vec![
+        [0.25 * x, y + 0.6 * big, middle + 0.8 * big],
+        [0.25 * x, y, middle - big],
+        [x + 0.6 * wide, y + 0.8 * wide, 0.5 * (floor + size[2])],
+        [x, y - 0.5 * (narrow + wide), floor],
+        [x, y + narrow, 0.5 * (above_the_bore + floor)],
+        [x, y - narrow, 0.5 * (above_the_bore + floor)],
+        [0.25 * x, 0.5 * y, 0.0],
+    ];
+    let mut open = vec![[x, y, middle + 0.999 * big], [x, y, floor + 0.01]];
+    if bottom <= 0.0 {
+        on_faces.push([x + narrow, y, 0.5 * (middle - big)]);
+        open.push([x, y, 0.5 * (middle - big)]);
+    }
+    let (_, order) = part.to_record().unwrap();
+    let faces: Vec<usize> = (0..part.counts().unwrap()[0]).collect();
+    for at in on_faces {
+        let closest = part.closest_to_point(&order, &faces, &[], at);
+        let distance = closest.unwrap().unwrap().distance;
+        // written to accept: a NaN distance fails
+        assert!(distance <= 1e-9, "{at:?} is {distance:e} off the result");
+    }
+    for at in open {
+        assert_eq!(
+            part.classify_point(at).unwrap(),
+            PointClass::Outside,
+            "{at:?}"
+        );
+    }
+}
+
 /// tangency-labs/solidcraft#40935: a block with a bore along x, a wide hole from the top whose
 /// flat floor touches the bore along a line, then a narrow hole through that floor. The narrow
 /// hole's wall inside the empty bore bounds nothing, so the cut leaves the block less the bore,
@@ -2196,6 +2239,15 @@ fn a_hole_through_a_floor_that_touches_a_bore_opens_into_the_bore() {
                 report.text
             );
             assert_eq!(part.solid_count().unwrap(), 1, "bore {big}, depth {depth}");
+            // the block's six faces, the bore, the wide wall, the floor, and the narrow wall in two
+            // wedges, one on either side of the line they touch along; below the bore, it is whole
+            let counts = if depth > size[2] {
+                [12, 28, 17]
+            } else {
+                [11, 25, 15]
+            };
+            assert_eq!(part.counts().unwrap(), counts, "bore {big}, depth {depth}");
+            stands_on_its_surfaces(&part, size, radii, heights);
             assert!(
                 near(volume(&part), want),
                 "bore {big}, depth {depth}: {}, expected {want}",
@@ -2266,6 +2318,17 @@ fn a_hole_through_a_floor_touching_a_bore_opens_into_it_in_every_pose_and_size()
             Ok(part) => {
                 let report = part.check(CheckLevel::All).unwrap();
                 let got = volume(&part);
+                // beside the line, the narrow wall's seam parts one of its two wedges; a lifted floor
+                // no longer meets the bore in that line alone
+                let counts = match (off == 0.0, lift == 0.0) {
+                    (true, true) => Some([11, 25, 15]),
+                    (false, true) => Some([12, 28, 17]),
+                    (_, false) => None,
+                };
+                let found = part.counts().unwrap();
+                if counts.is_some_and(|c| c != found) {
+                    wrong.push(format!("{row}: {found:?}, expected {counts:?}"));
+                }
                 if !report.is_valid() || !near(got, want) || part.solid_count().unwrap() != 1 {
                     wrong.push(format!("{row}: {got}, expected {want}; {}", report.text));
                 }
