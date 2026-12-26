@@ -72,8 +72,8 @@ fn from_section(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// `p` with the plane of the section it is about written out as `plane`, to run on a copy of the
-/// session: a copy has no section ([`Session::scratch`]). None when the section has no such plane;
-/// the command run on the session itself then says why.
+/// session or in a replay of the crash journal: neither has the section ([`Session::scratch`]).
+/// None when the section has no such plane; the command run on the session itself then says why.
 pub fn section_plane_written_out(s: &Session, p: &Value) -> Option<Value> {
     let (origin, normal) = cut_place(s, p).ok()?;
     let mut out = p.clone();
