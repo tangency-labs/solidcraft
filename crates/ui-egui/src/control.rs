@@ -1462,7 +1462,11 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, in
         // What is selected, described for an agent (the MCP server adds it to every reply).
         "document.selection" => ok(document_selection(app, in_chat_turn)),
         // A host that keeps the files itself (an editing embed, #8517).
-        "document.export" => wrap(crate::documents::export(&mut app.session)),
+        "document.export" => {
+            // As a save, it has the part where a release still computing puts it.
+            crate::joint_drag::land(app);
+            wrap(crate::documents::export(&mut app.session))
+        }
         "document.import" => wrap(crate::documents::import(app, p)),
         "document.saved" => wrap(crate::documents::saved(&mut app.session, p)),
         "document.close" => wrap(crate::documents::close_clean(app, p)),
@@ -2574,8 +2578,10 @@ fn app_quit(app: &mut SolveApp, ctx: &egui::Context, q: params::Quit) -> Outcome
     if q.force {
         if !q.ask {
             // An explicit noninteractive discard also drops the recovery copies at shutdown.
+            app.take_release();
             app.session.discard_unsaved();
             for slot in app.docs.background_mut() {
+                slot.jobs.take_release();
                 slot.session.discard_unsaved();
             }
         }
@@ -2830,6 +2836,14 @@ pub(crate) fn handle_background_slot(
     #[cfg(feature = "usage-stats")]
     let _source = solidcraft_engine::usage::from(solidcraft_engine::usage::Source::Agent);
 
+    // A change or a save takes the design with the part where a release still computing puts it;
+    // one its scope refuses leaves the release computing.
+    if !crate::control_job::is_read_only_request(req)
+        && request_scope_for_control(&slot.session, req).is_ok()
+        && let Err(e) = crate::joint_drag::land_behind(slot)
+    {
+        log::warn!("a dragged part went back: {e}");
+    }
     let crate::documents::DocSlot { session, agent_chat, cam, big_operation, sketch_last_views, .. } = slot;
     let background = session.background_checks();
     session.set_background_checks(false);
@@ -5041,7 +5055,7 @@ pub(crate) mod tests {
     #[test]
     fn touchpad_automation_moves_with_modifiers_and_releases_without_buttons() {
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.nav = "touchpad".into();
+        h.app.preferences.navigation.nav = "touchpad".into();
         h.call("ui.move", json!({"x":800,"y":500}));
         let before = h.app.cam;
         h.call("ui.move", json!({"x":800,"y":500,"shift":true}));
@@ -5160,7 +5174,7 @@ pub(crate) mod tests {
     #[test]
     fn touchpad_drag_positioning_releases_previous_motion_modifiers() {
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.nav = "touchpad".into();
+        h.app.preferences.navigation.nav = "touchpad".into();
         h.call("ui.move", json!({"x":800,"y":500}));
         for modifier in ["shift", "alt"] {
             let mut params = json!({"x":800,"y":500});
@@ -5181,8 +5195,8 @@ pub(crate) mod tests {
         h.app.home.open = false;
         h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
         h.settle();
-        crate::prefs::choose_nav_preset(&mut h.app.preferences, crate::prefs::nav_preset("fusion"));
-        h.app.preferences.nav_drag_keeps_mode = false;
+        h.app.preferences.navigation.choose_preset(crate::prefs::nav_preset("fusion"));
+        h.app.preferences.navigation.nav_drag_keeps_mode = false;
         let before = h.app.cam;
         h.call("ui.drag", json!({"x0":640,"y0":400,"x1":760,"y1":400,"button":"middle","shift":true,"chord_tap":"right","steps":10}));
         h.frames(5);
