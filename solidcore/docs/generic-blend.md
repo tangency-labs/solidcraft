@@ -825,6 +825,10 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   refusal stands. (`blend::consume`, ops `blend::consume::blend_consuming_faces`.) Test: `blend_room.rs`
   `a_corner_of_rounds_swallows_a_small_cut_of_its_upright_edge`,
   `a_round_that_takes_a_flat_with_its_end_edges_is_the_round_of_the_wedge`.
+  Wide chamfers of edges that share no corner can run through each other, which the check of the
+  result does not read: two flat faces of it that cross away from their edges
+  (`blend::crossed_flats`) give it up, and the part is cut by each chamfer's plane where it is that,
+  else refused. Test: `blend.rs` `chamfers_that_meet_without_a_common_corner_are_cut_by_each_plane`.
   Two rounds that meet at a turn of a fraction of a degree, just where their common face bends (a
   flat top running on into a round), are tangent to it and to each other where their shared edge
   starts, and two curves of their intersection cross there. Where the intersector finds no curve

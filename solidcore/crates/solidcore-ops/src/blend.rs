@@ -1490,6 +1490,9 @@ struct PolygonLimit {
     /// Some taken nearly whole, within the fit margin of the limit
     /// ([`FilletSession::polygons_near_their_limit`]).
     near: bool,
+    /// Built with two flat faces that pass through each other, and not taken
+    /// ([`solidcore::blend::crossed_flats`]).
+    crossed: bool,
 }
 
 impl ConcaveTrim {
@@ -6214,11 +6217,12 @@ fn blend_routes(
     // (not upstream) blends that take a polygon face nearly whole, a strip of it narrower than
     // the fit margin left, which the traced build failed to make: each blend alone, the bodies
     // intersected, which keeps the strip ([`taken_whole::at_limit_apart`]). Refusals are not
-    // this: they say what to change
+    // this: they say what to change. Chamfers built through each other likewise
+    // ([`solidcore::blend::crossed_flats`])
     let blended = match blended {
         Err(failed)
             if in_turn == InTurn::No
-                && limit.get().near
+                && (limit.get().near || limit.get().crossed)
                 && matches!(kind, Blend::Round | Blend::Chamfer)
                 && corners == Corners::Filled
                 && setbacks.is_empty()
@@ -8724,6 +8728,7 @@ fn blend_session(
         let (mut all, noted) = (limit.get(), trim.limit.get());
         all.at |= noted.at;
         all.near |= noted.near;
+        all.crossed |= noted.crossed;
         limit.set(all);
         let made = ran??;
         // (not upstream, #33887) an asked edge a larger blend took off whole, its own blend
@@ -8922,11 +8927,21 @@ fn blend_session_on(
     crossing: &mut Vec<[usize; 2]>,
     trim: &ConcaveTrim,
 ) -> solidcore::Result<Result<Blended>> {
-    with_made_faces(k, b, |k, b| {
+    let made = with_made_faces(k, b, |k, b| {
         blend_on_body(
             k, b, order, kind, edges, each, edge_turns, setbacks, corners, options, crossing, trim,
         )
-    })
+    })?;
+    // chamfers that run through each other, which no check of the result reads (solidcraft#39335)
+    if let (Ok(blended), Blend::Chamfer) = (&made, kind) {
+        if solidcore::blend::crossed_flats::crosses_itself(k, b, &blended.made)? {
+            let mut limit = trim.limit.get();
+            limit.crossed = true;
+            trim.limit.set(limit);
+            return Ok(Err(Error::NotSolidBecause(crate::SolidTest::Invalid)));
+        }
+    }
+    Ok(made)
 }
 
 /// `build` on the kernel's body, with [`Blended::made`] the faces it made, as the kernel's

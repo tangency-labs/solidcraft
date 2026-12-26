@@ -19109,6 +19109,74 @@ fn every_edge_of_a_block_chamfered_at_half_its_least_side_is_cut_by_every_chamfe
     }
 }
 
+/// solidcraft#39335: seven edges of a hexagonal prism of side 20, 26 high, chamfered together. An
+/// upright edge's chamfer takes `d` of a side, and an end edge's from that side's other corner
+/// `2 d / sqrt(3)` of its end: past `20 / (1 + 2 / sqrt(3)) = 9.282` the two cross, though their
+/// edges share no corner. At 9.5 the body came out inside out with a sliver there, closed and
+/// passing its check, so that nothing said so until it was measured. A chamfer of a straight edge
+/// between planes at convex corners is the part cut by its plane, so the volumes are the prism
+/// clipped by the seven planes, worked out apart from the kernel: 9 and 9.28 stay as they were.
+#[test]
+fn chamfers_that_meet_without_a_common_corner_are_cut_by_each_plane() {
+    solidcore_ops::session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let corners = [
+        [17.3205, 10.0],
+        [0.0, 20.0],
+        [-17.3205, 10.0],
+        [-17.3205, -10.0],
+        [0.0, -20.0],
+        [17.3205, -10.0],
+    ];
+    let profile: Vec<Curve> = (0..6)
+        .map(|i| {
+            let (a, b): ([f64; 2], [f64; 2]) = (corners[i], corners[(i + 1) % 6]);
+            Curve::Line {
+                start: [a[0], a[1], 0.0],
+                end: [b[0], b[1], 0.0],
+            }
+        })
+        .collect();
+    let picks = [
+        [-8.66025, -15.0, 0.0],
+        [8.66025, 15.0, 0.0],
+        [8.66025, -15.0, 0.0],
+        [-8.66025, 15.0, 26.0],
+        [-17.3205, 0.0, 26.0],
+        [8.66025, -15.0, 26.0],
+        [17.3205, 10.0, 13.0],
+    ];
+    for (d, want) in [
+        (9.0, 21192.066229),
+        (9.28, 20822.24793),
+        (9.3, 20795.406844),
+        (9.5, 20523.920704),
+        (9.9, 19964.577868),
+    ] {
+        let b = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            26.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let edges = solidcore_ops::pick::edges(&b, &picks, 1e-3)
+            .unwrap()
+            .unwrap();
+        blend(&b, Blend::Chamfer, &edges, &[d], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("at {d}: {e:?}"));
+        // no side is taken whole: the eight faces and one more a chamfer, no sliver beside them
+        assert_eq!(b.counts().unwrap()[0], 15, "at {d}");
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "at {d}");
+        assert!(
+            rel(volume(&b), want) < 1e-8,
+            "at {d}: {} vs {want}",
+            volume(&b)
+        );
+    }
+}
+
 /// Past half its width no round fits, and the refusal names the size that does: half the width,
 /// the ball or the capsule. A cube 20 across asked at 10.001 or 10.1 named 9.99, the kernel's
 /// bound of 10 less its margin, though 9.9999 builds, and 10 the ball.
