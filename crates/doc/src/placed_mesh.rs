@@ -58,6 +58,8 @@ impl ModelBody {
     }
 }
 
+pub(super) type RunningOnCell = Arc<std::sync::Mutex<Option<(Body, Arc<kernel::RunningOn>)>>>;
+
 #[derive(Debug)]
 pub(super) struct PlacedMesh {
     body: Body,
@@ -72,6 +74,11 @@ pub(super) struct PlacedMesh {
     /// The definition's refinement steps refused (behaviour decision 45), which every placement
     /// shares.
     refine_refused: RefineRefused,
+    /// The definition's whole-edge continuation table ([`ModelBody::running_on`]), shared by
+    /// every proper rigid placement: edge continuation depends only on topology, surface
+    /// identity, tangency and crease closings, all invariant under rigid motion, and matches the
+    /// definition's display edge indices in `mesh`.
+    running_on: RunningOnCell,
     /// The definition's own opposite hand: a copy of a copy is a rigid move of that.
     opposite_hand: Arc<OnceLock<OppositeHand>>,
     transform: crate::Mat,
@@ -124,6 +131,7 @@ impl PlacedMesh {
                 plan_meshes: original.plan_meshes.clone(),
                 sampled: original.sampled.clone(),
                 refine_refused: original.refine_refused.clone(),
+                running_on: original.running_on.clone(),
                 opposite_hand: original.opposite_hand.clone(),
                 transform: crate::mat_mul(transform, &original.transform),
                 tolerance: original.tolerance,
@@ -135,6 +143,7 @@ impl PlacedMesh {
                 plan_meshes: source.plan_mesh.clone(),
                 sampled: source.sampled.clone(),
                 refine_refused: source.refine_refused.clone(),
+                running_on: source.running_on.clone(),
                 opposite_hand: source.opposite_hand.clone(),
                 transform: *transform,
                 tolerance: source.display_tol(),
@@ -165,6 +174,11 @@ impl PlacedMesh {
     /// The definition's body, in the definition's place.
     pub(super) fn body(&self) -> &Body {
         &self.body
+    }
+
+    /// The definition's body and whole-edge continuation cache ([`ModelBody::running_on`]).
+    pub(super) fn running_on_cell(&self) -> (&Body, &std::sync::Mutex<Option<(Body, Arc<kernel::RunningOn>)>>) {
+        (&self.body, &self.running_on)
     }
 
     /// Where this placement puts the definition.
@@ -280,6 +294,7 @@ impl ModelBody {
             self.sampled = old.sampled.clone();
             self.refine_refused = old.refine_refused.clone();
             self.opposite_hand = old.opposite_hand.clone();
+            self.running_on = old.running_on.clone();
         }
     }
 

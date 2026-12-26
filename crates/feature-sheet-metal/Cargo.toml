@@ -23,3 +23,7 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
+
+[features]
+# `the_flat_fails_from_now_on`, for the test that builds sheet parts with no flat; on in tests only.
+test-support = []

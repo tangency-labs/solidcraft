@@ -12,7 +12,7 @@ use scx_num::vector3d::{Point3, Vec3 as XVec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_values::{Plane, Seg2, Vec3};
 
-use crate::body::Body;
+use crate::body::{Body, PointClass};
 use crate::failure::location::{Placed, Site, place};
 use crate::scx::{made, with_cx};
 use crate::splitface::{CutFailed, Held, Reach as SideReach, SplitTool, ToolSide, zone_of};
@@ -71,8 +71,21 @@ pub fn trim(body: &Body, tool: &SplitTool, keep: Vec3) -> Result<Body> {
 /// `keep` (`scx_boolean::trim`). A multi-face sheet has no single global side: `Side` picks its
 /// connected region, as it does for a tool of several sketch curves. The result's history is
 /// over `[body]`.
+///
+/// The tool may be a solid (main's #34048): the surface is cut where the solid's boundary meets
+/// it, and `Side` keeps every region on the side of the solid its point is on, inside the material
+/// or outside it, while `Regions` picks regions as for a sheet. `body` holds no material either
+/// way: a surface that closes on itself comes emptied ([`crate::as_surface`]).
 pub fn trim_sheet_keep(body: &Body, sheet: &Body, keep: TrimKeep) -> Result<Body> {
-    sheet_trim(body, sheet, keep)?.map_err(|uncut| trim_error("trim sheet", &BooleanError::Refused(BooleanRefusal::Trim(uncut))))
+    sheet_trim(body, sheet, keep)?.map_err(|uncut| {
+        if sheet.is_surface() {
+            trim_error("trim sheet", &BooleanError::Refused(BooleanRefusal::Trim(uncut)))
+        } else {
+            KernelError::Invalid(
+                "the cutting solid does not part this surface: the surface lies wholly inside or outside it, or only touches it".into(),
+            )
+        }
+    })
 }
 
 /// scx's answer that the tool separates no region of the sheet, where `e` is one: it misses it or
@@ -95,8 +108,15 @@ fn sheet_trim(body: &Body, sheet: &Body, keep: TrimKeep) -> Result<std::result::
     if std::ptr::eq(body, sheet) {
         return Err(KernelError::Invalid("a surface cannot trim itself".into()));
     }
-    if !body.is_surface() || !sheet.is_surface() {
-        return Err(KernelError::Invalid("a whole-sheet trim takes two surface bodies".into()));
+    if !body.is_surface() {
+        return Err(KernelError::Invalid("a trim by a whole body takes a surface body to trim".into()));
+    }
+    if !sheet.is_surface() {
+        // The solid's boundary cuts as the closed surface it is.
+        let boundary = crate::surfaces::as_surface(sheet)?;
+        let TrimKeep::Side(side) = keep else { return sheet_trim(body, &boundary, keep) };
+        let Some(points) = regions_beside_solid(body, sheet, &boundary, side)? else { return Ok(Err(TrimRefusal::DoesNotCut)) };
+        return sheet_trim(body, &boundary, TrimKeep::Regions(&points));
     }
     let points: Vec<Point3> = keep.points().iter().map(|p| xp(*p)).collect();
     let (target, tool) = (body.scx()?, sheet.scx()?);
@@ -104,6 +124,56 @@ fn sheet_trim(body: &Body, sheet: &Body, keep: TrimKeep) -> Result<std::result::
         Ok(done) => held(body, done).map(Ok),
         Err(e) => uncut(&e).map(Err).ok_or_else(|| trim_error("trim sheet", &e)),
     }
+}
+
+/// A point inside each region `boundary` (the boundary of the solid `tool`) parts `body` into that
+/// lies on the side of `tool` that `side` is on. `None` where it parts `body` into no regions, or
+/// all of them lie there: then the trim would change nothing.
+fn regions_beside_solid(body: &Body, tool: &Body, boundary: &Body, side: Vec3) -> Result<Option<Vec<Vec3>>> {
+    let inside = match tool.classify_point(side)? {
+        PointClass::Inside => true,
+        PointClass::Outside => false,
+        PointClass::OnBoundary => {
+            return Err(KernelError::Invalid(
+                "the point to keep lies on the solid's boundary: pick a point inside the solid to keep the surface inside it, or outside it to keep the rest"
+                    .into(),
+            ));
+        }
+    };
+    let Some(regions) = split_sheet_where_it_cuts(body, boundary)? else { return Ok(None) };
+    let mut kept = Vec::new();
+    for region in &regions {
+        // Its faces tell its side; one on the solid's boundary tells nothing.
+        let mut told: Option<(bool, Vec3)> = None;
+        for face in 0..region.face_count() {
+            let p = region.point_inside_face(face)?;
+            let within = match tool.classify_point(p)? {
+                PointClass::Inside => true,
+                PointClass::Outside => false,
+                PointClass::OnBoundary => continue,
+            };
+            if told.is_some_and(|(was, _)| was != within) {
+                return Err(KernelError::Invalid(
+                    "a part of the surface runs both inside and outside the solid: the solid did not cut it where it crosses the solid's boundary"
+                        .into(),
+                ));
+            }
+            told.get_or_insert((within, p));
+        }
+        let Some((within, p)) = told else {
+            return Err(KernelError::Invalid(
+                "a part of the surface lies on the solid's boundary, so its side can't be told: pick the parts to keep with a list of points instead"
+                    .into(),
+            ));
+        };
+        if within == inside {
+            kept.push(p);
+        }
+    }
+    if kept.is_empty() {
+        return Err(KernelError::Invalid("no part of the surface lies on that side of the solid".into()));
+    }
+    Ok((kept.len() < regions.len()).then_some(kept))
 }
 
 /// A trim's refusal in the user's words; anything else as scx's failure.
@@ -1908,6 +1978,30 @@ mod tests {
         measure(b).unwrap().area
     }
 
+    /// A closed can's surface (radius 10, 20 high, 600π in area) trimmed by a solid block over
+    /// z = 8 (#34048): 100π + 160π = 260π outside the block and 340π inside it, still a surface. A
+    /// point to keep on the block's boundary, a block that holds the whole can and a solid to trim
+    /// are refused.
+    #[test]
+    fn a_solid_trims_a_surface_by_its_side() {
+        use std::f64::consts::PI;
+        let tank = crate::as_surface(&crate::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap()).unwrap();
+        let block = crate::box_solid(Vec3::new(-15.0, -15.0, 8.0), Vec3::new(15.0, 15.0, 30.0)).unwrap();
+        for (keep, want) in [(Vec3::new(0.0, 0.0, 2.0), 260.0 * PI), (Vec3::new(0.0, 0.0, 15.0), 340.0 * PI)] {
+            let cut = trim_sheet_keep(&tank, &block, TrimKeep::Side(keep)).unwrap();
+            assert!(rel(area(&cut), want) < 1e-9 && cut.face_count() == 2 && cut.is_surface(), "{} vs {want}", area(&cut));
+        }
+        let low = Vec3::new(0.0, 0.0, 2.0);
+        let says = |r: Result<Body>| r.unwrap_err().to_string();
+        let on = says(trim_sheet_keep(&tank, &block, TrimKeep::Side(Vec3::new(0.0, 0.0, 8.0))));
+        assert!(on.contains("on the solid's boundary"), "{on}");
+        let whole = crate::box_solid(Vec3::new(-15.0, -15.0, -5.0), Vec3::new(15.0, 15.0, 30.0)).unwrap();
+        let held = says(trim_sheet_keep(&tank, &whole, TrimKeep::Side(low)));
+        assert!(held.contains("wholly inside or outside"), "{held}");
+        let of_solid = says(trim_sheet_keep(&block, &tank, TrimKeep::Side(low)));
+        assert!(of_solid.contains("takes a surface body"), "{of_solid}");
+    }
+
     /// A pick far from the sheet still finds the face nearest it. The sheet: the slanted strip
     /// (0, 0), (1, 0), (11, 10), (10, 10) and, apart from it, the square 4.5…5.5 × −0.5…0.5, on
     /// XY. The pick p = (R + 8, −(R − 1), 0), R a hundred times the sheet's size: the square is
@@ -2115,7 +2209,8 @@ mod tests {
             vec![Seg2::Line { a: Vec2::new(3.0, -5.0), b: Vec2::new(3.0, 15.0) }],
             vec![Seg2::Line { a: Vec2::new(7.0, -5.0), b: Vec2::new(7.0, 15.0) }],
         ];
-        let tool = SplitTool::Curves { plane: Plane { origin: Vec3::new(0.0, 0.0, 5.0), ..Plane::XY }, curves: lines, along: None };
+        let tool =
+            SplitTool::Curves { plane: Plane { origin: Vec3::new(0.0, 0.0, 5.0), ..Plane::XY }, curves: lines, along: None, one_curve: Vec::new() };
         let mid = trim(&sq, &tool, Vec3::new(5.0, 5.0, 0.0)).unwrap();
         assert!(rel(area(&mid), 40.0) < 1e-9, "{}", area(&mid));
         let outer = trim_keep(&sq, &tool, TrimKeep::Regions(&[Vec3::new(1.0, 5.0, 0.0), Vec3::new(9.0, 5.0, 0.0)])).unwrap();
@@ -2130,10 +2225,10 @@ mod tests {
         let sq = rect(&Plane::XY, 0.0, 0.0, 20.0, 20.0);
         let plane = Plane { origin: Vec3::new(0.0, 0.0, 10.0), ..Plane::XY };
         let curves = vec![vec![Seg2::Line { a: Vec2::new(5.0, -5.0), b: Vec2::new(5.0, 25.0) }]];
-        let tool = SplitTool::Curves { plane, curves: curves.clone(), along: Some(Vec3::new(1.0, 0.0, -1.0)) };
+        let tool = SplitTool::Curves { plane, curves: curves.clone(), along: Some(Vec3::new(1.0, 0.0, -1.0)), one_curve: Vec::new() };
         let t = trim(&sq, &tool, Vec3::new(1.0, 5.0, 0.0)).unwrap();
         assert!(rel(area(&t), 300.0) < 1e-9, "{}", area(&t));
-        let flat = SplitTool::Curves { plane, curves, along: Some(Vec3::X) };
+        let flat = SplitTool::Curves { plane, curves, along: Some(Vec3::X), one_curve: Vec::new() };
         assert!(trim(&sq, &flat, Vec3::new(1.0, 5.0, 0.0)).is_err());
     }
 
@@ -2153,7 +2248,7 @@ mod tests {
             Seg2::Arc { center: Vec2::new(0.0, 12.0), radius: a, start: PI, sweep: PI },
         ];
         let front = Plane { y: Vec3::Z, ..Plane::XZ };
-        let tool = SplitTool::Curves { plane: front, curves: vec![slot], along: None };
+        let tool = SplitTool::Curves { plane: front, curves: vec![slot], along: None, one_curve: Vec::new() };
         // The round ends: x = a·sin φ, the disc's height 2a·cos φ, dx = a·cos φ dφ (Simpson).
         let n = 4000;
         let f = |phi: f64| 2.0 * a * a * phi.det_cos().det_powi(2) * r / (r * r - (a * phi.det_sin()).det_powi(2)).sqrt();

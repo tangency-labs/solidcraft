@@ -85,7 +85,8 @@ pub fn read_airfoil(text: &str, format: Option<AirfoilFormat>) -> Result<Airfoil
     if text.len() > MAX_AIRFOIL_BYTES {
         return Err(IoError::Invalid("the airfoil file is too large".into()));
     }
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    // A line also ends in a carriage return alone (files saved as "CSV (Macintosh)").
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text).replace("\r\n", "\n").replace('\r', "\n");
     let rows: Vec<Row<'_>> = text
         .split('\n')
         .enumerate()
@@ -416,6 +417,12 @@ mod tests {
         assert_eq!(a.format.name(), "selig");
         assert_eq!(AirfoilFormat::parse("Lednicer"), Some(AirfoilFormat::Lednicer));
         assert_eq!(AirfoilFormat::parse("csv"), None);
+    }
+
+    #[test]
+    fn lines_that_end_in_a_carriage_return_alone_are_read() {
+        let a = read_airfoil("Wedge\r1 0\r0.5 0.1\r0 0\r0.5 -0.1\r1 0\r", None).unwrap();
+        assert_eq!((a.name.as_str(), a.points.len(), a.leading_edge), ("Wedge", 5, 2));
     }
 
     /// Hostile text never panics (`catch_unwind` turns one into a failed test).

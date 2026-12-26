@@ -323,7 +323,7 @@ pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
             // A thinner wall is offered only where it builds and keeps a cavity: a trial whose
             // walls meet, or whose cavity is under the resolution, is the body as it was with a
             // gone-cavity warning, not a shell (t2 zzLG (b)).
-            Err(shell_said(hinted_shell_refusal(e, thickness, |t| attempt(t).is_ok_and(|done| keeps_cavity(&done.report.warnings)))))
+            Err(shell_said(hinted_refusal_on(Some(b), e, thickness, |t| attempt(t).is_ok_and(|done| keeps_cavity(&done.report.warnings)))))
         }
         Err(e) => Err(shell_said(refused_on(Some(b), "shell", Some(thickness), e))),
     }
@@ -435,7 +435,16 @@ pub(crate) fn cavity_gone(b: &Body, warnings: &[scx_brep::op::Warning], wall: f6
 /// solid), with the first thinner wall that `builds` named ([`thinner_shell_hint`]). Where none
 /// builds, the refusal is scx's own in the operation's words ([`refused`]), which names no wall
 /// that was not built. A fold is the pin's WallFolds as it is, with no thinner wall tried.
+#[cfg(test)]
 pub(crate) fn hinted_shell_refusal(e: OffsetError, thickness: f64, builds: impl FnMut(f64) -> bool) -> KernelError {
+    hinted_refusal_on(None, e, thickness, builds)
+}
+
+/// [`hinted_shell_refusal`] of a shell of `b`, whose faces and corners are named.
+fn hinted_refusal_on(b: Option<&Body>, e: OffsetError, thickness: f64, builds: impl FnMut(f64) -> bool) -> KernelError {
+    if let Some((said, at)) = parted_words(b, &e) {
+        return parted_refusal(thickness, &said, builds).at(at);
+    }
     // scx PF5742: a fold is the pin's WallFolds, which names its room as the largest wall and
     // gives no thinner-wall hint, so none is tried.
     if matches!(e, OffsetError::WallTooThin { limit: WallLimit::Fold, .. }) {
@@ -448,6 +457,29 @@ pub(crate) fn hinted_shell_refusal(e: OffsetError, thickness: f64, builds: impl 
     };
     let first = refused("shell", Some(thickness), e);
     thinner_shell_hint(thickness, largest, &cause, first, builds)
+}
+
+/// The faces a shell's walls part, in words, with the place they name: `None` for a refusal of
+/// another cause, and where scx doesn't say which faces part.
+fn parted_words(b: Option<&Body>, e: &OffsetError) -> Option<(String, Placed)> {
+    use scx_local::GapCause as G;
+    let OffsetError::Unsupported(OffsetUnsupported::TopologyChanges { cause: Some(scx_offset::TopologyCause::Gap(gap)), .. }) = e else {
+        return None;
+    };
+    if matches!(gap, G::NoCurve { .. } | G::NoPoint { .. } | G::OffSurface { .. }) { gap_words(b, *gap) } else { None }
+}
+
+/// The refusal of a shell of `thickness` whose walls part at a corner, `said` naming it (main's
+/// #37063): the first of the thinner walls that `builds`, however wide the gap is (it doesn't
+/// shrink in step with the wall), and what helps.
+pub(crate) fn parted_refusal(thickness: f64, said: &str, mut builds: impl FnMut(f64) -> bool) -> KernelError {
+    let mm = crate::blend::trimmed_mm;
+    let thinner =
+        thinner_walls(thickness, None).into_iter().find(|w| builds(*w)).map_or_else(String::new, |w| format!("; a wall of {} mm builds", mm(w)));
+    KernelError::Invalid(format!(
+        "shell: with a wall of {} mm {said}{thinner}; shell the body first, and round or shape that corner after the Shell",
+        mm(thickness)
+    ))
 }
 
 /// The shell's refusal `e`, its words kept with the shell's failure code ([`crate::failure::said`]).
@@ -617,6 +649,63 @@ pub(crate) fn say_offset(b: &Body, moved: &Body, warnings: &[scx_brep::op::Warni
         .copied()
         .collect();
     crate::scx::warned::say_all("offset", Some(b), &others);
+    rounds_rolled_past(b, moved).into_iter().for_each(crate::validation::notice);
+}
+
+thread_local! {
+    static KEPT_ROUNDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The rounds [`kept_rounds_scope`] named, until it is dropped, when those before it are back.
+#[must_use = "the rounds are named only while the scope is kept"]
+#[derive(Debug)]
+pub struct KeptRounds {
+    before: Vec<usize>,
+}
+
+impl Drop for KeptRounds {
+    fn drop(&mut self) {
+        KEPT_ROUNDS.with(|r| r.replace(std::mem::take(&mut self.before)));
+    }
+}
+
+/// Every Offset Face this thread makes until the returned scope is dropped is told that the
+/// faces `faces` of its body (in the body's face order) are rounds made keeping the far edges of
+/// faces they are bigger than (main's #30685). scx rolls a round beside a moved face past such an
+/// edge and has no way to keep it, so one that comes to end elsewhere is said on the feature
+/// ([`rounds_rolled_past`]).
+pub fn kept_rounds_scope(faces: Vec<usize>) -> KeptRounds {
+    KeptRounds { before: KEPT_ROUNDS.with(|r| r.replace(faces)) }
+}
+
+/// What to say of the rounds [`kept_rounds_scope`] named on `b` that have other faces beside them
+/// on `moved`, the body an Offset Face made of it: the move rolled them past an edge they kept.
+fn rounds_rolled_past(b: &Body, moved: &Body) -> Vec<String> {
+    use crate::history::FaceOrigin;
+    use std::collections::BTreeSet;
+    let kept: Vec<usize> = KEPT_ROUNDS.with(|r| r.borrow().iter().copied().filter(|&f| f < b.face_count()).collect());
+    let Some(history) = moved.history().filter(|_| !kept.is_empty()) else { return Vec::new() };
+    let origins = |f: usize| -> BTreeSet<usize> {
+        let of = history.faces.get(f).map(|made| made.origins.as_slice()).unwrap_or_default();
+        of.iter().filter_map(|o| if let FaceOrigin::Face { operand: 0, face } = o { Some(*face) } else { None }).collect()
+    };
+    let mut said = Vec::new();
+    for round in kept {
+        let was: BTreeSet<usize> = crate::surface_kind::face_neighbours(b, round).into_iter().collect();
+        let now: BTreeSet<usize> = (0..moved.face_count())
+            .filter(|&f| origins(f).contains(&round))
+            .flat_map(|f| crate::surface_kind::face_neighbours(moved, f))
+            .flat_map(origins)
+            .filter(|&f| f != round)
+            .collect();
+        if !now.is_empty() && now != was {
+            said.push(format!(
+                "offset faces: the round on face {} was made keeping the edges beside it; the move rolled it past one, as rounds can't keep such an edge through a move yet",
+                solidcraft_values::numbering::shown(round)
+            ));
+        }
+    }
+    said
 }
 
 /// Whether the ledge at `at` is the rim of an opening in the face `entity` of `moved`: the moved face
@@ -935,6 +1024,13 @@ fn edge_between(b: Option<&Body>, edge: scx_brep::EdgeId) -> String {
     }
 }
 
+/// A largest draft angle in radians, in degrees to four places rounded toward zero, so that the
+/// angle shown is within the limit too (rounding 84.99999° up to 85° could name one past it).
+fn fitting_degrees(radians: f64) -> String {
+    let degrees = radians * (180.0 / std::f64::consts::PI);
+    format!("{:.4}", (degrees * 1e4).trunc() / 1e4)
+}
+
 /// The error for scx's refusal of a draft: a refusal is the input's (`Invalid`), in the
 /// draft's words; a drafted wall scx does not build yet is told as such; anything else is the
 /// kernel's failure. A drafted wall's net is typed since PF2645: refused where the wall's shape
@@ -966,6 +1062,11 @@ fn draft_refused(b: &Body, e: scx_local::LocalError) -> KernelError {
                     trimmed_mm(t.depth)
                 )).at(crate::failure::location::Site::at([t.at.x, t.at.y, t.at.z]))
         }
+        // Main's words (#29743), with the largest angle scx proves the face can turn by.
+        LocalError::Refused(LocalRefusal::Draft(DraftRefusal::AngleTooSteep { clear: Some(largest), .. })) => KernelError::Invalid(format!(
+            "draft: a drafted plane's line on the neutral plane is too near the pull for the draft angle; the face can turn by at most {}°",
+            fitting_degrees(largest)
+        )),
         // What does not follow the drafted faces, and where (scx PF7212).
         LocalError::Refused(LocalRefusal::Replace(ReplaceRefusal::GapDoesNotClose { cause, .. })) if gap_words(Some(b), cause).is_some() => {
             let (said, at) = gap_words(Some(b), cause).unwrap_or_default();

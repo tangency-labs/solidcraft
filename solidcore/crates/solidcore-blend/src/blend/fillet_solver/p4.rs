@@ -907,6 +907,16 @@ fn c1_collect_points(
                 .copied()
                 .ok_or_else(|| invalid("G1 knot index out of range"))?,
         };
+        // Not upstream: a knot of the edge's curve outside this trace's interval (the curve
+        // runs on past the edge's end) is no point of the edge. At the end of an edge where
+        // its faces turn tangent, no cross-section exists there to be found (#35160).
+        let inside = (st.ivl.max() - st.ivl.min()).abs() * 1e-9;
+        if k < ops.solver().g1_knots.len()
+            && !(knot > st.ivl.min() + inside && knot < st.ivl.max() - inside)
+        {
+            k += 1;
+            continue;
+        }
         st.edge_curve.evaluate(cx.k, knot, 1, true, false)?;
 
         // guess point: GetSurface(0) point nearest to the end of the binormal (half
@@ -1568,6 +1578,40 @@ mod tests_c1 {
         assert_eq!(e.entity(), None);
         assert_eq!(ops.0.g1_knots, vec![0.5]);
         assert_eq!(st.split_tsect_pnt, None);
+    }
+
+    /// #35160: a G1 knot of the edge's curve at or past an end of the trace's interval (the
+    /// curve runs on past the edge's end) is no through point: no cross-section is sought
+    /// there, so the collection ends as with no knot. A knot inside is sought (and fails
+    /// here, its edge use in no loop).
+    #[test]
+    fn a_g1_knot_outside_the_trace_interval_is_no_through_point() {
+        let k = Kernel::default();
+        let run = |knot: Option<f64>| {
+            let (mut tb, eus) = target(Some(line_curve([0.0, 0.0, 0.0], [2.0, 0.0, 0.0], 3)));
+            let (mut fb, _, _) = fillets(&k, ROWS);
+            let mut ops = solver(&k, eus);
+            let mut cx = Cx {
+                k: &k,
+                target: &mut tb,
+                fillets: &mut fb,
+                solvers: GeometrySolvers::Indexed(&[]),
+                error_info: None,
+            };
+            let mut st = c1_setup(&mut ops, &mut cx).unwrap();
+            let (low, high) = (st.ivl.min(), st.ivl.max());
+            if let Some(knot) = knot {
+                ops.0.g1_knots = vec![low + knot * (high - low)];
+            }
+            c1_collect_points(&mut ops, &mut cx, &mut st, 0).err()
+        };
+        let none = run(None);
+        let inside = run(Some(0.5)).unwrap();
+        assert_eq!(inside.operation(), "topology::edgeuse::p3");
+        assert_ne!(none.as_ref(), Some(&inside));
+        for knot in [0.0, 1.0, -0.5, 1.5] {
+            assert_eq!(run(Some(knot)), none, "knot at {knot} of the interval");
+        }
     }
 
     /// A closed degree-1 B-spline triangle over [0,1] in the UV plane.
@@ -4603,6 +4647,20 @@ fn c6_compute_point_values(
         // tangent point, where the intersection curve ends or branches, takes the forward
         // step alone when it found one (`bFoundForw && bFoundBack && !bTangentPoint`).
         let tangent_point = point.point_type == IntersectionPointType::TangentPoint;
+        // Not upstream (tangency-labs/solidcraft#40741): a neighbour lies in the plane one step
+        // along the seed direction. On a whole rim the step back from the first point can end
+        // elsewhere on the rim, where the edge's curve is read before its start: that point is
+        // no neighbour, and the other side gives the tangent alone. 100 steps away is over
+        // 89 degrees off the seed direction.
+        let near = |pts: &(Point3, Point3)| {
+            ((pts.0 + pts.1) / 2.0 - point.crv_pos()).length() <= 100.0 * step.abs()
+        };
+        // (a tangent point's steps are checked above)
+        let (forw_pts, back_pts) = match (forw_pts.filter(near), back_pts.filter(near)) {
+            (None, None) => (forw_pts, back_pts),
+            found if !tangent_point => found,
+            _ => (forw_pts, back_pts),
+        };
         let (step_pt_forw, step_pt_back) = match (forw_pts, back_pts) {
             (Some((f0, f1)), Some((b0, b1))) if !tangent_point => {
                 let fw = (f0 + f1) / 2.0;
@@ -5478,6 +5536,21 @@ impl crate::blend::fillet_intersector::FilletSolverOps for IntersectorSolver<'_>
         self.ops.offset_radii_can_change()
     }
 
+    fn has_variable_radius_law(&self) -> bool {
+        self.ops.has_variable_radius_law()
+    }
+
+    fn offset_radius_at(&mut self, point: &TsectPnt) -> Result<Option<f64>> {
+        if !self.ops.has_variable_radius_law() || !self.ops.offset_radii_can_change()? {
+            return Ok(None);
+        }
+        self.ops.law_radius_at(point)
+    }
+
+    fn extension_radius_floor(&mut self, point: &TsectPnt) -> Result<Option<f64>> {
+        self.ops.extension_radius_floor(point)
+    }
+
     /// The solver's virtual `GetRadiusCornerParameters` (the fork's 6eecf04).
     fn radius_corner_parameters(&mut self) -> Result<Vec<f64>> {
         self.ops.radius_corner_parameters()
@@ -5627,7 +5700,7 @@ impl crate::blend::fillet_intersector::FilletSolverOps for IntersectorSolver<'_>
             };
         // a chamfer's chord and sizes, for the linear generator's definition (#2486)
         let chord = if solver_type == crate::blend::fillet_solver::p1::FilletSolverType::ConstDist
-            && self.ops.solver().station_setbacks().is_none()
+            && self.ops.solver().station_size().is_none()
         {
             self.ops.constant_distance().ok()
         } else {

@@ -30,10 +30,10 @@ bundled-render-library = ["solidcraft-engine/bundled-render-library"]
 profile = ["solidcraft-engine/profile"]
 # Convert Mesh's Standard method and its Repair option, which still need solidcore (#25258's
 # mesh-fit port is not done); left out of the kernel stub build.
-mesh-convert = ["solidcraft-engine/mesh-convert"]
+mesh-convert = ["solidcraft-engine/mesh-convert", "solidcraft-ui-egui/mesh-convert"]
 # FreeCAD, Rhino, OpenUSD and IGES bodies as exact shapes, which need solidcore-cadir (RFC 0021);
 # left out of the kernel stub build.
-cadir = ["solidcraft-engine/cadir"]
+cadir = ["solidcraft-engine/cadir", "solidcraft-ui-egui/cadir"]
 
 [dependencies]
 solidcraft-engine = { workspace = true }

@@ -541,7 +541,6 @@ crates/doc/src/project.rs:at_vertices components=2,dot=1,normalized=1
 crates/doc/src/project.rs:circle3 components=1,cross=3,dot=1,normalized=1
 crates/doc/src/project.rs:circumcircle components=18
 crates/doc/src/project.rs:closest_on_segment dot=1
-crates/doc/src/project.rs:closest_on_triangle cross=4,dot=4,normalized=1
 crates/doc/src/project.rs:extruded_along cross=1,normalized=1
 crates/doc/src/project.rs:face_facing dot=3
 crates/doc/src/project.rs:first_hits components=1,normalized=1,raycast=1

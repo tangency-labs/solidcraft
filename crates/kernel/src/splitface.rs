@@ -159,10 +159,282 @@ pub fn curves3d_tool(body: &Body, faces: &[usize], wires: Vec<Vec<PathSeg>>, alo
             })
         })?;
         let d = dir.as_vec();
+        let segs = reach_short_ends(body, faces, segs, Vec3::new(d.x, d.y, d.z))?;
         let segs = segs.iter().map(space_seg).collect::<Option<Vec<_>>>().ok_or_else(|| helix_split(n))?;
-        out.push(SweptCurve { segs, along: Vec3::new(d.x, d.y, d.z) });
+        out.push(SweptCurve { segs, along: Vec3::new(d.x, d.y, d.z), span: None });
     }
     Ok(SplitTool::Curves3d { wires: out })
+}
+
+/// Most points of one closed 3D curve the span of its sheet is measured at.
+const MAX_SPAN_SAMPLES: usize = 128;
+
+/// `tool` with each closed 3D curve that lies on the faces `faces` of `body` cutting them along
+/// itself only: its sheet ends half way to the next place its sweep meets those faces, so a loop
+/// on the front of a cylinder leaves the back whole (#37175). An open curve keeps its whole sweep
+/// (a cut on one side of a closed face divides nothing), and so does a curve off the faces.
+/// `None` where that changes no curve, and for any other tool. Where the tool this gives cuts
+/// nothing, `tool` as it was is the one to split with.
+///
+/// # Errors
+/// Stopped work; unported where a curve needs a span its sheet can't be ended at
+/// ([`spanned_patches`]).
+pub fn curves3d_on_faces(body: &Body, faces: &[usize], tool: &SplitTool<'static>) -> Result<Option<SplitTool<'static>>> {
+    let SplitTool::Curves3d { wires } = tool else { return Ok(None) };
+    let mut wires = wires.clone();
+    let mut changed = false;
+    for w in &mut wires {
+        w.span = span_on_faces(body, faces, w)?;
+        if w.span.is_some() {
+            changed = true;
+            // Said here: a caller takes a split that fails for one that divides nothing.
+            wire_patches(w, &reach_of(body)?, resolution_of(body)?)?;
+        }
+    }
+    Ok(changed.then_some(SplitTool::Curves3d { wires }))
+}
+
+/// What the kernel answered, `None` where it could not; work that stopped is passed on.
+fn unless_stopped<T>(answer: Result<T>) -> Result<Option<T>> {
+    match answer {
+        Err(e @ KernelError::Stopped(_)) => Err(e),
+        other => Ok(other.ok()),
+    }
+}
+
+/// Times a line is halved to find the face each part of it lies on.
+const MAX_FACE_HALVINGS: usize = 12;
+
+/// Whether the whole of the line from `a` to `b`, not only its ends, lies within `lies` of the
+/// faces `faces` of `body`: a chord across a cylinder ends on it and does not. A part lies on a
+/// face when its ends and its middle do and scx proves all of it within `lies` of the face's
+/// surface (`scx_surface::curve_surface_gap`); a line over an edge is halved, each part on its
+/// own face.
+fn line_lies_on_faces(body: &Body, faces: &[usize], [a, b]: [Vec3; 2], lies: f64) -> Result<bool> {
+    let line = line_piece(a, b)?;
+    let brep = body.scx()?;
+    let mut parts = vec![([0.0, 1.0], 0)];
+    while let Some(([from, to], halvings)) = parts.pop() {
+        let mid = 0.5 * (from + to);
+        let mut on = false;
+        for f in faces {
+            let mut touches = true;
+            for t in [from, mid, to] {
+                touches &= unless_stopped(body.point_lies_on_face(*f, a + (b - a) * t, lies))?.flatten().is_some();
+            }
+            let Some(face) = brep.face(body.face_id(*f)?).filter(|_| touches) else { continue };
+            let Some(over) = Extent1d::new(from, to) else { continue };
+            let (mut budget, stop) = (crate::scx::budget(), crate::scx::call_stop());
+            let aim = scx_surface::Aim::Decide { allowance: lies, width: 0.01 * lies };
+            match scx_surface::curve_surface_gap(&line.curve, &over, face.surface(), aim, &mut budget, &stop) {
+                Ok(gap) => on = gap.exceeds(lies) == Some(false),
+                Err(scx_surface::GapError::Undecided { why: scx_surface::Short::Stopped, .. }) => {
+                    return Err(KernelError::Stopped("split face: stopped".into()));
+                }
+                Err(_) => {}
+            }
+            if on {
+                break;
+            }
+        }
+        if on {
+            continue;
+        }
+        if halvings == MAX_FACE_HALVINGS {
+            return Ok(false);
+        }
+        // An end off every face settles it: no part of the line there lies on one.
+        for t in [from, mid, to] {
+            let mut held = false;
+            for f in faces {
+                held |= unless_stopped(body.point_lies_on_face(*f, a + (b - a) * t, lies))?.flatten().is_some();
+            }
+            if !held {
+                return Ok(false);
+            }
+        }
+        parts.extend([([mid, to], halvings + 1), ([from, mid], halvings + 1)]);
+    }
+    Ok(true)
+}
+
+/// The heights along the sweep of `w`, below and above the curve, that its sheet may span to meet
+/// the faces `faces` of `body` along the curve alone ([`curves3d_on_faces`]): half way to the next
+/// place the sweep meets them from any of the curve's points, infinite on a side where it meets
+/// them nowhere else. `None` where the curve keeps its whole sweep: it is open or off the faces,
+/// its sweep meets them nowhere else, runs along them within [`cs::ALONG_FACE`] somewhere, or meets
+/// them again too near the curve to be told from it; also where the kernel can't say what the
+/// sweep meets. Work that stopped is an error.
+fn span_on_faces(body: &Body, faces: &[usize], w: &SweptCurve) -> Result<Option<[f64; 2]>> {
+    let segs = path_segs(w)?;
+    let pts = chain_points(&segs, (body.size() * 1e-3).max(1e-6));
+    let (Some(first), Some(last)) = (pts.first(), pts.last()) else { return Ok(None) };
+    if !cs::closes(xp(*first), xp(*last)) {
+        return Ok(None);
+    }
+    let lies = (body.size() * 1e-4).max(1e-6);
+    let step = pts.len().div_ceil(MAX_SPAN_SAMPLES).max(1);
+    // The distance to the next of the faces along `d`, past the curve's own place on them.
+    let next = |p: Vec3, d: Vec3, own: f64| -> Result<Option<f64>> {
+        let hits = unless_stopped(body.face_hits_by_ray([p.x, p.y, p.z], [d.x, d.y, d.z]))?;
+        Ok(hits.map(|hits| hits.iter().filter(|h| faces.contains(&h.face) && h.distance > own).map(|h| h.distance).fold(f64::INFINITY, f64::min)))
+    };
+    let (mut behind, mut ahead, mut own) = (f64::INFINITY, f64::INFINITY, 0.0_f64);
+    for (i, p) in pts.iter().enumerate() {
+        // The nearest of the faces there, and how the sweep leans to it.
+        let mut near: Option<(f64, usize, Vec3)> = None;
+        for f in faces {
+            let Some(foot) = unless_stopped(body.point_lies_on_face(*f, *p, lies))?.flatten() else { continue };
+            let off = (foot - *p).len();
+            if near.is_none_or(|(least, ..)| off < least) {
+                near = Some((off, *f, foot));
+            }
+        }
+        let Some((off, face, foot)) = near else { return Ok(None) };
+        // Every point of the curve is on the faces; what its sweep meets is asked at some of them.
+        if i % step != 0 {
+            continue;
+        }
+        let Some(normal) = unless_stopped(body.face_normal_at(face, foot))?.flatten() else { return Ok(None) };
+        let slant = normal.dot(w.along).abs();
+        if slant.is_nan() || slant < cs::ALONG_FACE {
+            return Ok(None);
+        }
+        // The sweep's meeting with the face the curve is on: `off` away square to the face, so
+        // `off / slant` along the sweep, twice that for the face's bend in between.
+        let here = 2.0 * (off + 1e-3 * lies) / slant;
+        own = own.max(here);
+        let (Some(up), Some(down)) = (next(*p, w.along, here)?, next(*p, -w.along, here)?) else { return Ok(None) };
+        (ahead, behind) = (ahead.min(up), behind.min(down));
+    }
+    let nearest = 0.5 * behind.min(ahead);
+    if !(nearest.is_finite() && nearest > 2.0 * own) {
+        return Ok(None);
+    }
+    // The points of a line are its ends alone: the rest of it is on the faces too.
+    for s in &segs {
+        if let PathSeg::Line { a, b } = s
+            && !line_lies_on_faces(body, faces, [*a, *b], lies)?
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some([-0.5 * behind, 0.5 * ahead]))
+}
+
+/// The furthest short of the faces' edge (mm) an open 3D curve's end may stop and still be taken
+/// to reach it: Offset Curve's default tolerance, within which its curve may be from the true one.
+const SHORT_END: f64 = 0.01;
+
+/// The shortest such gap (mm): an end nearer the edge than this, or past it, is left as it is.
+const ON_EDGE: f64 = 1e-5;
+
+/// `segs`, an open chain swept along `dir`, with each end that stops within [`SHORT_END`] of the
+/// edge of `faces` lengthened along its own curve past that edge (#37174). The cut then reaches the
+/// edge as one edge, not as the curve and a sliver of the line it is continued by. A line is left:
+/// its continuation lengthens the line itself. So is an end whose own curve turns away before the
+/// edge.
+fn reach_short_ends(body: &Body, faces: &[usize], mut segs: Vec<PathSeg>, dir: Vec3) -> Result<Vec<PathSeg>> {
+    let (Some(first), Some(last)) = (segs.first(), segs.last()) else { return Ok(segs) };
+    if cs::closes(xp(first.start()), xp(last.end())) {
+        return Ok(segs);
+    }
+    if let Some(s) = segs.first_mut()
+        && let Some(longer) = reaching(body, faces, s, true, dir)?
+    {
+        *s = longer;
+    }
+    if let Some(s) = segs.last_mut()
+        && let Some(longer) = reaching(body, faces, s, false, dir)?
+    {
+        *s = longer;
+    }
+    Ok(segs)
+}
+
+/// `s` lengthened at its start or its end until it is past the edge of `faces`, where that end
+/// stops within [`SHORT_END`] of it. The length is added to first order only, so the longer curve
+/// is taken only where its end has left the face still heading the same way, within 60°.
+fn reaching(body: &Body, faces: &[usize], s: &PathSeg, at_start: bool, dir: Vec3) -> Result<Option<PathSeg>> {
+    let ending = |s: &PathSeg| {
+        let (p, t) = s.along(if at_start { 0.0 } else { 1.0 })?;
+        Some((p, if at_start { -t } else { t }))
+    };
+    let Some((end, out)) = ending(s) else { return Ok(None) };
+    if matches!(s, PathSeg::Line { .. }) || !leaves(body, faces, end, out, end + out * SHORT_END, dir)? {
+        return Ok(None);
+    }
+    // Twice the longest gap, so the edge is passed, not only reached; less for a short span,
+    // which can't be carried on that far.
+    for share in [2.0, 1.0] {
+        let Some(longer) = lengthened(s, share * SHORT_END, at_start) else { continue };
+        let Some((past, heading)) = ending(&longer) else { continue };
+        if (heading - out).len() < 1.0 && leaves(body, faces, end, out, past, dir)? {
+            return Ok(Some(longer));
+        }
+    }
+    Ok(None)
+}
+
+/// `s` made longer along its own curve by `more` mm at its start or its end: an arc turned further
+/// about its axis, a free-form span over a wider part of its own parameter
+/// (`scx_nurbs::NurbsCurve::lengthened`; the length added is `more` to first order). `None` for a
+/// line, for an arc made longer than a whole turn, and for a span that would take more than its
+/// own parameter range again or keeps no positive weights.
+fn lengthened(s: &PathSeg, more: f64, at_start: bool) -> Option<PathSeg> {
+    match *s {
+        PathSeg::Line { .. } | PathSeg::Helix { .. } => None,
+        PathSeg::Arc { a, center, axis, angle } => {
+            let radius = s.length()? / angle.abs();
+            let turn = more / radius * angle.signum();
+            let turned = angle + turn;
+            if !(radius > 0.0 && turned.abs() <= std::f64::consts::TAU) {
+                return None;
+            }
+            // The start turned back is the end of the arc that turns there.
+            let a = if at_start { PathSeg::Arc { a, center, axis, angle: -turn }.end() } else { a };
+            Some(PathSeg::Arc { a, center, axis, angle: turned })
+        }
+        PathSeg::Curve { plane, seg: seg @ (Seg2::Line { .. } | Seg2::Arc { .. }) } => lengthened(&PathSeg::of_sketch(&plane, &seg), more, at_start),
+        PathSeg::Curve { .. } | PathSeg::Bezier(_) => {
+            let b = s.space_bezier()?;
+            let share = more / b.derivative(if at_start { 0.0 } else { 1.0 })?.len();
+            if !(share > 0.0 && share <= 1.0 + 1e-9) {
+                return None;
+            }
+            let to = if at_start { Extent1d::new(-share, 1.0) } else { Extent1d::new(0.0, 1.0 + share) }?;
+            let piece = path_piece(&PathSeg::Bezier(b)).ok()?;
+            let Curve::Nurbs(n) = &piece.curve else { return None };
+            let n = n.lengthened(to).ok()?;
+            let ctrl: Vec<solidcraft_geom::bspline::HPoint> = n
+                .points()
+                .iter()
+                .enumerate()
+                .map(|(i, q)| {
+                    let w = n.weights().map_or(Some(1.0), |w| w.get(i).copied())?;
+                    Some(solidcraft_geom::bspline::HPoint::weighted(Vec3::new(q[0], q[1], q[2]), w))
+                })
+                .collect::<Option<_>>()?;
+            crate::point_path::SpaceBezier::new(&ctrl).map(PathSeg::Bezier)
+        }
+    }
+}
+
+/// Whether a curve's end at `end`, heading `out`, lies over one of `faces` (as the sweep along
+/// `dir` sees it) and `past`, a point a little further on, does not. Where the kernel can't say
+/// what the sweep meets, the end is left as it is; stopped work is an error.
+fn leaves(body: &Body, faces: &[usize], end: Vec3, out: Vec3, past: Vec3, dir: Vec3) -> Result<bool> {
+    let reach = reach_of(body)?;
+    // Where the line along the sweep through `p` meets the faces.
+    let met = |p: Vec3| -> Result<Vec<(usize, Vec3)>> {
+        let from = p - dir * cs::reach_past(&reach, xp(p));
+        let hits = unless_stopped(body.face_hits_by_ray([from.x, from.y, from.z], [dir.x, dir.y, dir.z]))?.unwrap_or_default();
+        Ok(hits.iter().filter(|h| faces.contains(&h.face)).map(|h| (h.face, Vec3::from(h.point))).collect())
+    };
+    let past = met(past)?;
+    // A meeting near the one before it: along a sweep at 1° to a face, the least one cuts at, the
+    // meeting moves 57 times the step.
+    Ok(met(end + out * ON_EDGE)?.iter().any(|(f, p)| !past.iter().any(|(g, q)| g == f && (*p - *q).len() <= 100.0 * SHORT_END)))
 }
 
 /// The points of a chain of segments in order, from its start, each segment within `tol` of
@@ -368,6 +640,181 @@ fn swept_patches(pieces: &[Piece], dir: Vec3, reach: &Extent3d, res: Resolution)
     Ok(strips.into_iter().map(|swept| Patch { swept, flip: false }).collect())
 }
 
+/// One 3D curve swept along its direction, over its span where it has one.
+fn wire_patches(w: &SweptCurve, reach: &Extent3d, res: Resolution) -> Result<Vec<Patch>> {
+    let segs = path_segs(w)?;
+    if segs.is_empty() {
+        return Err(invalid("an empty 3D split curve"));
+    }
+    let pieces = segs.iter().map(path_piece).collect::<Result<Vec<_>>>()?;
+    let patches = swept_patches(&pieces, w.along, reach, res)?;
+    match w.span {
+        Some(span) => spanned_patches(patches, &segs, w.along, span, reach),
+        None => Ok(patches),
+    }
+}
+
+/// The patches of the closed chain `segs` swept along `along` ([`swept_patches`]) ended at the
+/// heights `span` below and above the curve ([`SweptCurve::span`]), an infinite one past `reach`:
+/// a cylinder strip and an extrusion over those heights, a line's plane strip too where the line is
+/// square to the sweep, else as the ruled patch between the line at the two heights.
+///
+/// # Errors
+/// Unported for a curved piece in a plane along the sweep, whose strips are planes of the parts
+/// between its folds and hold no height over the curve.
+fn spanned_patches(patches: Vec<Patch>, segs: &[PathSeg], along: Vec3, span: [f64; 2], reach: &Extent3d) -> Result<Vec<Patch>> {
+    let bad = || invalid("the span of a 3D split curve's sheet leaves no height");
+    let d = along.normalized().ok_or_else(|| invalid("the split direction must be a nonzero vector"))?;
+    let far = segs.iter().map(|s| cs::reach_past(reach, xp(s.start()))).fold(0.0, f64::max);
+    let [low, high] = [span[0].max(-far), span[1].min(far)];
+    let heights = Extent1d::new(low, high).filter(|_| low < high).ok_or_else(bad)?;
+    let against = Extent1d::new(-high, -low).ok_or_else(bad)?;
+    let mut lines = segs.iter().filter_map(|s| match s {
+        PathSeg::Line { a, b } => Some((*a, *b)),
+        PathSeg::Curve { plane, seg: Seg2::Line { a, b } } => Some((plane.to_world(*a), plane.to_world(*b))),
+        _ => None,
+    });
+    let folded = || -> KernelError {
+        crate::scx::gaps::unported(
+            crate::scx::gaps::Gap::CurveSheetTools,
+            "Split Face along a closed 3D curve on one side of the face only, where a curved piece of it lies in a plane along the split direction: \
+             give a direction, or sweep it through",
+        )
+        .into()
+    };
+    let out = patches
+        .into_iter()
+        .map(|p| {
+            let Swept { surface, u, v } = p.swept;
+            let swept = match &surface {
+                // `u` runs along the sweep from the line's start.
+                Surface::Plane(_) => {
+                    let (a, b) = lines.next().ok_or_else(folded)?;
+                    let run = b - a;
+                    if run.dot(d).abs() <= 1e-12 * run.len() {
+                        Swept { surface, u: Some(heights), v }
+                    } else {
+                        leaning_strip([a, b], d, [low, high])?
+                    }
+                }
+                // The heights along the cylinder's axis, which runs with the sweep or against it.
+                Surface::Cylinder(c) => {
+                    let with = c.frame().z().as_vec().dot(xv(d)) >= 0.0;
+                    Swept { u, v: Some(if with { heights } else { against }), surface }
+                }
+                // Extruded against the sweep: `v` is the height below the curve.
+                Surface::Procedural(_) => {
+                    let over = v.ok_or_else(bad)?;
+                    let (lo, hi) = (over.min().max(-high), over.max().min(-low));
+                    Swept { surface, u, v: Some(Extent1d::new(lo, hi).filter(|_| lo < hi).ok_or_else(bad)?) }
+                }
+                _ => return Err(folded()),
+            };
+            Ok(Patch { swept, flip: p.flip })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if lines.next().is_some() {
+        return Err(folded());
+    }
+    Ok(out)
+}
+
+/// The line from `a` to `b` swept along the unit `d` between the two heights `span` as the ruled
+/// patch it is: `u` along the sweep and `v` along the line, so its front is the line's left.
+fn leaning_strip([a, b]: [Vec3; 2], d: Vec3, span: [f64; 2]) -> Result<Swept> {
+    let bad = || invalid("a line of the 3D curve cannot be swept over its span");
+    let knots = || KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0]).map_err(|_| bad());
+    let points = span.iter().flat_map(|h| [a, b].map(|p| p + d * *h)).map(|p| [p.x, p.y, p.z]).collect();
+    let net = scx_nurbs_surface::Net::new(2, 2, points).map_err(|_| bad())?;
+    let surface = scx_nurbs_surface::NurbsSurface::new(knots()?, knots()?, net, None).map_err(|_| bad())?;
+    let whole = Extent1d::new(0.0, 1.0);
+    Ok(Swept { surface: Surface::Nurbs(std::sync::Arc::new(surface)), u: whole, v: whole })
+}
+
+/// Whether `t` carries on `s` as one smooth curve: free-form pieces of one degree with no corner
+/// between them.
+fn carries_on(s: &Seg2, t: &Seg2) -> bool {
+    use crate::build::free_form_degree;
+    let (u, v) = (s.end_tangent(), t.start_tangent());
+    let (lu, lv) = (u.len(), v.len());
+    free_form_degree(s).is_some_and(|d| free_form_degree(t) == Some(d))
+        && lu > 0.0
+        && lv > 0.0
+        && (s.end() - t.start()).len() <= 1e-9 * (1.0 + t.start().len())
+        && u.dot(v) > 0.0
+        && u.cross(v).abs() <= 1e-6 * lu * lv
+}
+
+/// `segs` in runs that each cut as one curve: a segment joins the run before it where `one_curve`
+/// says it is a span of the same curve and it [`carries_on`] smoothly. A closed chain starts
+/// where a run starts, so no run wraps round its end (a chain that is all one run stays as it
+/// is).
+fn curve_runs(segs: &[Seg2], one_curve: &[bool]) -> Vec<Vec<Seg2>> {
+    let n = segs.len();
+    let closed = chain_closed(segs);
+    let joined = |i: usize| {
+        let before = if i == 0 { if closed { n.checked_sub(1) } else { None } } else { Some(i - 1) };
+        one_curve.get(i) == Some(&true) && matches!((before.and_then(|j| segs.get(j)), segs.get(i)), (Some(s), Some(t)) if carries_on(s, t))
+    };
+    let start = if closed { (0..n).find(|i| !joined(*i)).unwrap_or(0) } else { 0 };
+    let mut runs: Vec<Vec<Seg2>> = Vec::new();
+    for k in 0..n {
+        let i = (start + k) % n;
+        let Some(&s) = segs.get(i) else { continue };
+        match runs.last_mut() {
+            Some(run) if k > 0 && joined(i) => run.push(s),
+            _ => runs.push(vec![s]),
+        }
+    }
+    runs
+}
+
+/// The free-form segments of `run`, spans of one curve, as the one B-spline they are
+/// (`scx_make::loft::joined_pieces`, scx's join of a drawn curve's pieces), so that the cut along
+/// it is one edge. `None` for a curve that may cross or touch itself, and for spans that do not
+/// join after all: they cut one by one, which cuts them where they cross.
+fn joined_run(plane: &Plane, run: &[Seg2]) -> Result<Option<Piece>> {
+    let mut curves = Vec::with_capacity(run.len());
+    for s in run {
+        match seg_piece(plane, s)?.curve {
+            Curve::Nurbs(n) => curves.push((*n).clone()),
+            _ => return Ok(None),
+        }
+    }
+    let spans: Option<Vec<Vec<solidcraft_geom::bspline::HPoint>>> = run
+        .iter()
+        .map(|s| {
+            // The segment's control points in its sketch.
+            let b = PathSeg::Curve { plane: Plane::XY, seg: *s }.space_bezier()?;
+            Some(b.ctrl().to_vec())
+        })
+        .collect();
+    if spans.is_none_or(|s| solidcraft_geom::bspline::chain_meets_itself(&s, chain_closed(run))) {
+        return Ok(None);
+    }
+    let Ok(whole) = scx_make::loft::joined_pieces(&curves, Resolution::DEFAULT.zone().mm()) else { return Ok(None) };
+    let span = whole.domain();
+    Ok(Some(Piece { curve: Curve::Nurbs(std::sync::Arc::new(whole)), span }))
+}
+
+/// A sketch curve's segments as pieces to sweep, each run of spans `one_curve` marks as one curve
+/// ([`curve_runs`]) one piece.
+fn curve_pieces(plane: &Plane, segs: &[Seg2], one_curve: &[bool]) -> Result<Vec<Piece>> {
+    let mut out = Vec::with_capacity(segs.len());
+    for run in curve_runs(segs, one_curve) {
+        if run.len() > 1
+            && let Some(whole) = joined_run(plane, &run)?
+        {
+            out.push(whole);
+            continue;
+        }
+        for s in &run {
+            out.push(seg_piece(plane, s)?);
+        }
+    }
+    Ok(out)
+}
+
 /// The tool as patches, one group for each field (a sketch tool: one for each curve), at the
 /// resolution `res` of the body it splits.
 fn cutters(tool: &SplitTool, reach: &Extent3d, res: Resolution) -> Result<Vec<Vec<Patch>>> {
@@ -377,18 +824,19 @@ fn cutters(tool: &SplitTool, reach: &Extent3d, res: Resolution) -> Result<Vec<Ve
             Ok(vec![vec![Patch::whole(Surface::Plane(scx_surface::Plane::new(frame)), false)]])
         }
         SplitTool::Face { body, face } => Ok(vec![vec![face_patch(body, *face)?]]),
-        SplitTool::Curves { plane, curves, along } => {
+        SplitTool::Curves { plane, curves, along, one_curve } => {
             let sweep = sweep_of(plane, *along)?;
             if curves.iter().map(Vec::len).sum::<usize>() > MAX_SEGMENTS {
                 return Err(invalid("too many split curves"));
             }
             curves
                 .iter()
-                .map(|c| {
+                .enumerate()
+                .map(|(i, c)| {
                     if c.is_empty() {
                         return Err(invalid("an empty split curve"));
                     }
-                    let pieces = c.iter().map(|s| seg_piece(plane, s)).collect::<Result<Vec<_>>>()?;
+                    let pieces = curve_pieces(plane, c, one_curve.get(i).map_or(&[], Vec::as_slice))?;
                     swept_patches(&pieces, sweep, reach, res)
                 })
                 .collect()
@@ -397,17 +845,7 @@ fn cutters(tool: &SplitTool, reach: &Extent3d, res: Resolution) -> Result<Vec<Ve
             if wires.iter().map(|w| w.segs.len()).sum::<usize>() > MAX_SEGMENTS {
                 return Err(invalid("too many split curves"));
             }
-            wires
-                .iter()
-                .map(|w| {
-                    let segs = path_segs(w)?;
-                    if segs.is_empty() {
-                        return Err(invalid("an empty 3D split curve"));
-                    }
-                    let pieces = segs.iter().map(path_piece).collect::<Result<Vec<_>>>()?;
-                    swept_patches(&pieces, w.along, reach, res)
-                })
-                .collect()
+            wires.iter().map(|w| wire_patches(w, reach, res)).collect()
         }
     }
 }
@@ -446,6 +884,18 @@ pub fn split_body_not_continued(body: &Body, sheet: &Body, face: usize) -> Resul
         }
     }
     Ok(None)
+}
+
+/// Where `plane` crosses a place at which `body` touches itself, so that it has no thickness (or
+/// no gap) there, which main names in the refusal of a Split Body (#37661).
+///
+/// # Errors
+/// A mesh body; else unported: scx has no such search, so the refusal keeps its own words.
+pub fn touch_on_plane(body: &Body, plane: &Plane) -> Result<Option<Vec3>> {
+    let _ = plane;
+    body.require_brep("split body")?;
+    Err(crate::scx::gaps::unported(crate::scx::gaps::Gap::Helper, "where a plane crosses a place at which a body touches itself (main #37661)")
+        .into())
 }
 
 /// The surface of face `face` of `body`, whole, facing out of the body.
@@ -1382,6 +1832,33 @@ pub struct PieceSides {
     pub sides: Vec<Vec<Option<bool>>>,
 }
 
+/// The heights a closed 3D curve's sheet spans about it ([`SweptCurve::span`]).
+struct Span {
+    points: Vec<Vec3>,
+    along: Vec3,
+    heights: [f64; 2],
+}
+
+impl Span {
+    fn of(w: &SweptCurve, size: f64) -> Option<Span> {
+        let heights = w.span?;
+        let points = chain_points(&path_segs(w).ok()?, (size * 1e-3).max(1e-6));
+        Some(Span { points, along: w.along, heights })
+    }
+
+    /// Whether `p` is above or below the sheet: its height over the point of the curve nearest it
+    /// as seen along the sweep.
+    fn passed_by(&self, p: Vec3) -> bool {
+        let [low, high] = self.heights;
+        let seen = |q: &Vec3| {
+            let d = p - *q;
+            let h = d.dot(self.along);
+            ((d - self.along * h).len(), h)
+        };
+        self.points.iter().map(seen).min_by(|a, b| a.0.total_cmp(&b.0)).is_some_and(|(_, h)| h < low || h > high)
+    }
+}
+
 /// Which side of each field of `tool` each of the faces `faces` of `split` (a body `tool` split
 /// with [`split_faces`](crate::split_faces)) lies on: the tool's field at a point inside the
 /// face (`scx_brep::Face::inner_point`). Each piece of a split face lies wholly on one side of
@@ -1424,6 +1901,10 @@ pub fn split_piece_sides(split: &Body, faces: &[usize], tool: &SplitTool) -> Res
     if kinds.len() != fields.len() {
         return Err(invalid("a split tool's fields and curves differ"));
     }
+    let spans: Vec<Option<Span>> = match tool {
+        SplitTool::Curves3d { wires } => wires.iter().map(|w| Span::of(w, split.size())).collect(),
+        _ => Vec::new(),
+    };
     let points = inner_points(split)?;
     let tol = (split.size() * 1e-6).max(1e-9);
     let sides = faces
@@ -1433,8 +1914,14 @@ pub fn split_piece_sides(split: &Body, faces: &[usize], tool: &SplitTool) -> Res
             fields
                 .iter()
                 .zip(&kinds)
-                .map(|(field, (_, ahead))| {
+                .enumerate()
+                .map(|(k, (field, (_, ahead)))| {
                     let ahead = (*ahead)?;
+                    // Past the end of a curve's sheet: outside its loop, whichever side the
+                    // sheet's end gives.
+                    if spans.get(k).is_some_and(|s| s.as_ref().zip(p).is_some_and(|(s, p)| s.passed_by(p))) {
+                        return Some(false);
+                    }
                     let side = field.at(p?);
                     (side.is_finite() && side.abs() > tol).then_some((side > 0.0) == ahead)
                 })
@@ -1643,7 +2130,37 @@ fn split_or_none(body: &Body, faces: &[usize], tool: &SplitTool) -> std::result:
 
 /// [`split_or_none`], where a tool that ends inside the faces, cutting none through, is the failure
 /// `short` makes of the face it ends in.
+///
+/// Spans of one sketch curve are joined into one edge ([`curve_runs`]) only where every listed
+/// face is flat; a curved face is cut span by span. Where the joined cut is refused, it is made
+/// span by span instead, if that one builds.
 fn split_or(
+    body: &Body,
+    faces: &[usize],
+    tool: &SplitTool,
+    short: &dyn Fn(Option<usize>) -> KernelError,
+) -> std::result::Result<Option<(Body, Vec<usize>, Vec<usize>)>, CutFailed> {
+    let SplitTool::Curves { plane, curves, along, one_curve } = tool else { return split_as_given(body, faces, tool, short) };
+    if !one_curve.iter().flatten().any(|one| *one) {
+        return split_as_given(body, faces, tool, short);
+    }
+    let spans = SplitTool::Curves { plane: *plane, curves: curves.clone(), along: *along, one_curve: Vec::new() };
+    if !faces.iter().all(|f| body.planar_face(*f).is_some()) {
+        return split_as_given(body, faces, &spans, short);
+    }
+    let joined = split_as_given(body, faces, tool, short);
+    if matches!(joined, Ok(_) | Err(CutFailed::Where(KernelError::Stopped(_)) | CutFailed::Otherwise(KernelError::Stopped(_)))) {
+        return joined;
+    }
+    match split_as_given(body, faces, &spans, short) {
+        Ok(made) => Ok(made),
+        Err(stopped @ (CutFailed::Where(KernelError::Stopped(_)) | CutFailed::Otherwise(KernelError::Stopped(_)))) => Err(stopped),
+        Err(_) => joined,
+    }
+}
+
+/// [`split_or`] with the tool as it is given.
+fn split_as_given(
     body: &Body,
     faces: &[usize],
     tool: &SplitTool,
@@ -2082,7 +2599,12 @@ mod tests {
         let side = c.faces(0.01).unwrap().iter().position(|f| f.plane_normal.is_none()).unwrap();
         // A horizontal line seen from the front (XZ sketch) at z = 5, swept along y.
         let xz = Plane { y: Vec3::Z, ..Plane::XZ };
-        let tool = SplitTool::Curves { plane: xz, curves: vec![vec![Seg2::Line { a: Vec2::new(-20.0, 5.0), b: Vec2::new(20.0, 5.0) }]], along: None };
+        let tool = SplitTool::Curves {
+            plane: xz,
+            curves: vec![vec![Seg2::Line { a: Vec2::new(-20.0, 5.0), b: Vec2::new(20.0, 5.0) }]],
+            along: None,
+            one_curve: Vec::new(),
+        };
         let s = split_faces(&c, &[side], &tool).unwrap();
         let m = measure(&s).unwrap();
         // (Measured on meshes: curved faces agree to about 1e-4.)
@@ -2645,7 +3167,7 @@ mod tests {
         let t = top(&b, 30.0);
         let arc = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 6.0, start: 0.0, sweep: std::f64::consts::FRAC_PI_2 };
         let plane = Plane { origin: Vec3::new(0.0, 0.0, 30.0), ..Plane::XY };
-        let tool = SplitTool::Curves { plane, curves: vec![vec![arc]], along: None };
+        let tool = SplitTool::Curves { plane, curves: vec![vec![arc]], along: None, one_curve: Vec::new() };
         let (s, map) = split_faces_with_map(&b, &[t], &tool).unwrap();
         assert_eq!(map.len(), s.face_count());
         assert_eq!(map.iter().filter(|o| **o == t).count(), 2);
@@ -2818,7 +3340,8 @@ mod tests {
         let picks = [Vec3::new(91.464074, 37.88566, 10.0), Vec3::new(91.464074, -37.88566, 10.0)];
 
         let run_case = |segs: Vec<Seg2>| {
-            let split = split_faces(&tube, &[target], &SplitTool::Curves { plane: sk_plane, curves: vec![segs], along: None }).unwrap();
+            let split = split_faces(&tube, &[target], &SplitTool::Curves { plane: sk_plane, curves: vec![segs], along: None, one_curve: Vec::new() })
+                .unwrap();
             // Even a second heal after degree-2 vertex merging must keep the pocket separate.
             let healed_once = crate::boolean_record::healed(&split).unwrap().with_split_lines(split.splits.clone());
             let healed_twice = crate::boolean_record::healed(&healed_once).unwrap().with_split_lines(split.splits.clone());

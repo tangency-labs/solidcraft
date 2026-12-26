@@ -5569,6 +5569,28 @@ impl AnalyticSupport {
     /// row, or is not the derived one's parametrisation; those of the derivation and the
     /// evaluations.
     pub fn derive_revolution(k: &Kernel, form: &BSplineSurface) -> Result<Surface> {
+        Self::derive_revolution_measuring(k, form, &[false])
+    }
+
+    /// The surface of revolution a NURBS form labelled as one is: [`Self::derive_revolution`],
+    /// or, where that finds none, with its angles measured on the form's widest circle
+    /// (solidcraft#39126, [`Self::revolution_from_rows`]). For a reader of a form that was
+    /// written as a surface of revolution, which has no other surface to take for it.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::derive_revolution`].
+    pub fn derive_labelled_revolution(k: &Kernel, form: &BSplineSurface) -> Result<Surface> {
+        Self::derive_revolution_measuring(k, form, &[false, true])
+    }
+
+    /// [`Self::derive_revolution`] with each of `measured` in turn, on each direction:
+    /// [`Self::revolution_from_rows`]'s `widest`.
+    fn derive_revolution_measuring(
+        k: &Kernel,
+        form: &BSplineSurface,
+        measured: &[bool],
+    ) -> Result<Surface> {
         use crate::nurbs::b_spline_surface::SurfParamType;
         let not_kind = || {
             SolidError::invalid_input(
@@ -5583,8 +5605,11 @@ impl AnalyticSupport {
             (form.degree(SurfParamType::U) == 2).then_some(true),
             (form.degree(SurfParamType::V) == 2).then_some(false),
         ];
-        for sweep_along_u in candidates.into_iter().flatten() {
-            let candidate = match Self::revolution_from_rows(k, form, sweep_along_u) {
+        let tries = measured
+            .iter()
+            .flat_map(|&widest| candidates.into_iter().flatten().map(move |u| (u, widest)));
+        for (sweep_along_u, widest) in tries {
+            let candidate = match Self::revolution_from_rows(k, form, sweep_along_u, widest) {
                 Ok(Some(surface)) => surface,
                 Err(
                     e @ (SolidError::Unported { .. }
@@ -5617,13 +5642,20 @@ impl AnalyticSupport {
     /// ([`bezier_arc_circle`]: wide spans project the tangent-leg centre onto the chord's
     /// perpendicular bisector; shallow spans use the chord and middle weight). The x axis
     /// points to the start of the sweep circle on which the surface's polar converter measures
-    /// the NURB's angles (`RebuildPolarConverter`: the sweep iso at the generator's start, or
-    /// at 0.45 of its range where that one lies on the axis), and the sweep ends at the angle
+    /// the NURB's angles (`RebuildPolarConverter`: the sweep iso at the generator's start, at
+    /// 0.45 of its range where that one lies on the axis, or at its end where the start's is
+    /// too narrow for its angles to hold there), and the sweep ends at the angle
     /// of that circle's end (disambiguated past half a turn from the sum of its half-span
     /// turns). The generator is the iso curve at the start of the sweep. `form` is installed
     /// as `rev.base` before rebuilding the polar converter so trimmed or non-uniform sweep
     /// knots keep their exact parametrisation. `None` where no row has a triangle, both sweep
     /// isos lie on the axis, or the generator is degenerate.
+    ///
+    /// With `widest`, the angles are measured instead on the widest of the sweep isos at the
+    /// generator's start, middle and end; `None` where that is the start's. A direction read off
+    /// a circle carries its points' rounding over its radius. The corner piece of a round 5e-5
+    /// smaller than the round it runs into starts 5e-5 from its axis, so 700 mm from the origin
+    /// its start circle turned the whole piece by 2e-9, past what [`evaluates_as`] allows.
     ///
     /// # Errors
     ///
@@ -5635,10 +5667,12 @@ impl AnalyticSupport {
         k: &Kernel,
         form: &BSplineSurface,
         sweep_along_u: bool,
+        widest: bool,
     ) -> Result<Option<Surface>> {
         use crate::curve::curve::Curve;
         use crate::math::EFF_ZERO;
         use crate::nurbs::b_spline_surface::{IsoCurveOptions, SurfParamType};
+        use crate::surface::surf_of_revolution::p1::start_direction_may_be_lost;
         use crate::surface::surf_of_revolution::SurfOfRevolution;
         type WeightedPatch = Vec<Vec<(Vec3, f64)>>;
         let Some(nurb) = form.gw_nurb() else {
@@ -5716,8 +5750,8 @@ impl AnalyticSupport {
             return Ok(None);
         };
         // the sweep circle the polar converter measures the NURB's angles on
-        // (`RebuildPolarConverter`): the sweep iso at the generator's start, or at 0.45 of
-        // its range where that one lies on the axis
+        // (`RebuildPolarConverter`): the sweep iso at the generator's start, at 0.45 of its
+        // range where that one lies on the axis, or at its end where that one is too narrow
         let uv = form.natural_uv_domain();
         let sweep_iso = |fraction: f64| -> Result<BSplineCurve> {
             let at = uv.evaluate(fraction, fraction);
@@ -5730,11 +5764,52 @@ impl AnalyticSupport {
                 .create_iso_parametric_curve(k, param, value, IsoCurveOptions::default())?
                 .curve)
         };
+        let radial = |p: Vec3| {
+            let d = p - centre;
+            d - axis * d.dot(axis)
+        };
         let mut circle = sweep_iso(0.0)?;
+        let mut measured_at = None;
+        if widest {
+            let reach = |c: &BSplineCurve| -> Result<f64> {
+                Ok(radial(c.evaluate_point(c.natural_interval().min())?).length())
+            };
+            let mut most = reach(&circle)?;
+            for fraction in [0.5, 1.0] {
+                let other = sweep_iso(fraction)?;
+                let radius = reach(&other)?;
+                if radius > most {
+                    let at = uv.evaluate(fraction, fraction);
+                    measured_at = Some(if sweep_along_u { at.y } else { at.x });
+                    (circle, most) = (other, radius);
+                }
+            }
+            if measured_at.is_none() {
+                return Ok(None);
+            }
+        }
         if circle.is_degenerate(k, EFF_ZERO, None)? {
             circle = sweep_iso(0.45)?;
             if circle.is_degenerate(k, EFF_ZERO, None)? {
                 return Ok(None);
+            }
+        } else {
+            // the generator's end where its start is so near the axis that a coordinate's
+            // rounding there turns the angles read past the analytic check's tolerance at the
+            // end (#32353), as the polar converter takes it
+            let end = sweep_iso(1.0)?;
+            let start_of = |c: &BSplineCurve| c.evaluate_point(c.natural_interval().min());
+            let (p, q) = (start_of(&circle)?, start_of(&end)?);
+            let off = |p: Vec3| {
+                let d = p - centre;
+                (d - axis * d.dot(axis)).length()
+            };
+            let coordinate = centre
+                .max_dimension()
+                .max(p.max_dimension())
+                .max(q.max_dimension());
+            if start_direction_may_be_lost(off(p), off(q), coordinate) {
+                circle = end;
             }
         }
         let ends = circle.natural_interval();
@@ -5742,10 +5817,6 @@ impl AnalyticSupport {
             circle.evaluate_point(ends.min())?,
             circle.evaluate_point(ends.max())?,
         );
-        let radial = |p: Vec3| {
-            let d = p - centre;
-            d - axis * d.dot(axis)
-        };
         let Ok(x) = radial(start).unitize() else {
             return Ok(None);
         };
@@ -5813,9 +5884,12 @@ impl AnalyticSupport {
         // Install `form` before rebuilding the polar converter so trimmed or non-uniform
         // sweep knots keep `form`'s own parametrisation (as `Torus::on_support` does).
         rev.base = form.copy();
-        crate::error::ignore_status(
-            rev.rebuild_polar_converter(k, &SurfOfRevolution::own_sweep_iso),
-        )?;
+        crate::error::ignore_status(match measured_at {
+            None => rev.rebuild_polar_converter(k, &SurfOfRevolution::own_sweep_iso),
+            Some(t) => {
+                rev.rebuild_polar_converter(k, &|rev, k, param, _| rev.own_sweep_iso(k, param, t))
+            }
+        })?;
         Ok(Some(Surface::from(rev)))
     }
 

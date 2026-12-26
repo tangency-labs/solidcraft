@@ -421,6 +421,17 @@ pub fn planar_faces_on(body: &Body, plane: &Plane, tolerance: f64) -> Result<Vec
     Ok(out)
 }
 
+/// The region of every planar face of `body` lying in `plane`, in the plane's coordinates and the
+/// body's face order, a sheet's faces too ([`planar_faces_on`] leaves those out: they have no
+/// outward side), to the body's own tolerance.
+pub(crate) fn face_regions_on(body: &Body, plane: &Plane) -> Result<Vec<Region2>> {
+    let tol = scx_num::units::Resolution::new(scx_num::units::Length::from_mm(body.tolerance()))
+        .ok_or_else(|| KernelError::Internal("the regions of a body's flat faces: its tolerance is not a length".into()))?;
+    let faces = scx_boolean::planar_faces_on(body.scx()?, &scx_plane(plane)?, tol)
+        .map_err(|e| KernelError::Failed(format!("the regions of a body's flat faces: {e}")))?;
+    faces.iter().map(|f| loose::region_from(&f.region)).collect()
+}
+
 /// `body`'s faces seen along `plane`'s normal: its planar faces parallel to the plane as regions
 /// in the plane's coordinates ([`planar_faces_on`] at the face's level), each with its level and
 /// whether it faces along the normal, and the counts of walls (planes square to the plane,
@@ -481,6 +492,57 @@ pub fn plane_section_regions(body: &Body, plane: &Plane, tolerance: f64) -> Resu
     let regions =
         crate::scx::with_cx(|cx| scx_boolean::plane_section_regions(brep, &p, cx)).map_err(|e| KernelError::Failed(format!("plane section: {e}")))?;
     regions.iter().map(loose::region_from).collect()
+}
+
+/// `body`'s section by `plane` ([`plane_section_regions`]), each region measured as the flat sheet
+/// it is: its area, the length of its loops and its centroid with the error scx's integration on
+/// its exact curves gives each (`scx_mass::mass`, `scx_mass::edge_length`) (main's #36406).
+///
+/// # Errors
+/// A `tolerance` that is not above 0, a mesh body, and what [`plane_section_regions`] refuses.
+pub fn section_measure(body: &Body, plane: &Plane, tolerance: f64) -> Result<Vec<solidcraft_kernel_api::SectionRegion>> {
+    if !(tolerance.is_finite() && tolerance > 0.0) {
+        return Err(KernelError::Invalid("measuring a section needs a tolerance above 0".into()));
+    }
+    if body.is_mesh() {
+        return Err(KernelError::Invalid("measuring a section needs an exact body".into()));
+    }
+    plane_section_regions(body, plane, tolerance)?.iter().map(|region| region_measured(plane, region)).collect()
+}
+
+/// `region` of `plane` measured, for [`section_measure`].
+fn region_measured(plane: &Plane, region: &Region2) -> Result<solidcraft_kernel_api::SectionRegion> {
+    /// The relative accuracy each value is integrated to.
+    const ACCURACY: f64 = 1e-12;
+    /// The work of one region.
+    const WORK: u64 = 50_000_000;
+    let failed = |e: &dyn std::fmt::Display| KernelError::Failed(format!("section measure: {e}"));
+    let sheet = crate::surfaces::patch_region(plane, region)?;
+    let brep = sheet.scx()?;
+    let accuracy = scx_mass::RelAccuracy::new(ACCURACY).map_err(|e| failed(&e))?;
+    let stop = crate::scx::call_stop();
+    let mut budget = scx_num::budget::Budget::new(WORK);
+    let mass =
+        scx_mass::mass(brep, &scx_mass::MassSpec::new(accuracy), &mut scx_brep::op::Scratch::new(), &mut budget, &stop).map_err(|e| failed(&e))?;
+    let c = mass.area_centroid().ok_or_else(|| failed(&"a region with no area"))?;
+    let (mut perimeter, mut perimeter_bound) = (0.0, 0.0);
+    for edge in brep.edges() {
+        let length = scx_mass::edge_length(edge, accuracy, &mut budget, &stop).map_err(|e| failed(&e))?;
+        perimeter += length.value;
+        perimeter_bound += length.error;
+    }
+    // The centroid is the first moment, taken from the reference point, over the area.
+    let arm = (c - mass.about).length();
+    let centroid_bound = (mass.error.area_first.length() + arm * mass.error.area) / mass.area;
+    Ok(solidcraft_kernel_api::SectionRegion {
+        area: mass.area,
+        area_bound: mass.error.area,
+        perimeter,
+        perimeter_bound,
+        centroid: solidcraft_values::Vec3::new(c.x, c.y, c.z),
+        centroid_bound,
+        holes: region.holes.len(),
+    })
 }
 
 /// Whether `a` and `b` share area, by `eps`; `None` where that is not decided
@@ -1086,5 +1148,52 @@ mod planar_tests {
         assert!(planar_regions_boolean(&[bad], &[], BoolOp::Union, 1e-7).is_err());
         let many = vec![plate; MAX_PLANAR_SEGMENTS / 4 + 1];
         assert!(planar_regions_boolean(&many, &[], BoolOp::Union, 1e-7).is_err());
+    }
+}
+
+#[cfg(test)]
+mod section_measure_tests {
+    use super::*;
+    use crate::{box_solid, cylinder};
+    use solidcraft_values::Vec3;
+    use std::f64::consts::{FRAC_1_SQRT_2, PI};
+
+    /// #34014: the section of a 60 x 40 x 25 block with a radius 8 hole along Z at (20, 15), by
+    /// z = 10, is 2400 - 64π in area and 200 + 16π round, with one hole; its centroid is the
+    /// block's less the hole's moment, ((2400·30 - 64π·20) / A, (2400·20 - 64π·15) / A, 10).
+    #[test]
+    fn a_section_of_a_drilled_block_is_measured_exactly() {
+        let block = box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 25.0)).unwrap();
+        let drill = cylinder(Vec3::new(20.0, 15.0, -5.0), Vec3::Z, 8.0, 40.0).unwrap();
+        let body = crate::boolean(&block, &drill, BoolOp::Cut).unwrap().unwrap();
+        let at = |z: f64| Plane { origin: Vec3::new(0.0, 0.0, z), ..Plane::XY };
+        let cut = section_measure(&body, &at(10.0), 1e-6).unwrap();
+        assert_eq!((cut.len(), cut[0].holes), (1, 1));
+        let hole = 64.0 * PI;
+        let area = 2400.0 - hole;
+        assert!((cut[0].area - area).abs() < 1e-9 && cut[0].area_bound < 1e-6, "{cut:?}");
+        assert!((cut[0].perimeter - (200.0 + 16.0 * PI)).abs() < 1e-9 && cut[0].perimeter_bound < 1e-6, "{cut:?}");
+        let c = cut[0].centroid;
+        let (x, y) = ((2400.0 * 30.0 - hole * 20.0) / area, (2400.0 * 20.0 - hole * 15.0) / area);
+        assert!((c.x - x).hypot(c.y - y) < 1e-9 && (c.z - 10.0).abs() < 1e-9 && cut[0].centroid_bound < 1e-6, "{cut:?}");
+        assert!(section_measure(&body, &at(30.0), 1e-6).unwrap().is_empty());
+        assert!(section_measure(&body, &at(10.0), 0.0).is_err());
+    }
+
+    /// The cylinder of radius 5 about Z cut by the plane through (0, 0, 20) at 45 degrees is the
+    /// ellipse of semi-axes 5√2 and 5: area 25√2 π, perimeter 4 · 5√2 · E(1/2) with the complete
+    /// elliptic integral E(m = 1/2) = 1.350643881047675 (Abramowitz & Stegun, table 17.1),
+    /// centroid on the axis.
+    #[test]
+    fn a_slanted_section_of_a_cylinder_is_measured_as_its_ellipse() {
+        let body = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 40.0).unwrap();
+        let plane = Plane { origin: Vec3::new(0.0, 0.0, 20.0), x: Vec3::new(FRAC_1_SQRT_2, 0.0, FRAC_1_SQRT_2), y: Vec3::Y };
+        let cut = section_measure(&body, &plane, 1e-6).unwrap();
+        assert_eq!((cut.len(), cut[0].holes), (1, 0));
+        let root2 = 2.0_f64.sqrt();
+        assert!((cut[0].area - 25.0 * root2 * PI).abs() < 1e-6, "{cut:?}");
+        assert!((cut[0].perimeter - 20.0 * root2 * 1.350_643_881_047_675).abs() < 1e-6, "{cut:?}");
+        let c = cut[0].centroid;
+        assert!(c.x.abs() < 1e-6 && c.y.abs() < 1e-6 && (c.z - 20.0).abs() < 1e-6, "{c:?}");
     }
 }

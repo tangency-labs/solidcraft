@@ -9,7 +9,53 @@ pub mod form_affine;
 pub use scx_bodyq::BodyqError as Error;
 pub use scx_deform::morph;
 pub use scx_forms::guide_curves as form_guide_curves;
-pub use scx_forms::transform as form_transform;
+/// The Forms gestures' point transforms and readouts (`scx_forms::transform`), and main's stepped
+/// scale factors.
+pub mod form_transform {
+    pub use scx_forms::transform::*;
+
+    /// 2^52 steps: beyond it adjacent whole steps cannot be represented reliably.
+    const MAX_STEPS: f64 = 4_503_599_627_370_496.0;
+
+    /// Scale factors stepped to `1 + k * step` for a whole `k`, so a factor of one stays one (main's
+    /// `quantise_factors`, #39166). A factor that would step to zero or below takes the smallest
+    /// positive one of the steps instead. `None` for a step that is not finite and positive, or a
+    /// factor that is not finite.
+    #[must_use]
+    pub fn quantise_factors(factors: [f64; 3], step: f64) -> Option<[f64; 3]> {
+        if !step.is_finite() || step <= 0.0 {
+            return None;
+        }
+        // For a step that divides one, such as 1/49, the division can round to a `k` one too low,
+        // where `1 + k * step` is zero but for rounding.
+        let mut lowest = (-1.0 / step).floor() + 1.0;
+        if 1.0 + lowest * step <= f64::EPSILON {
+            lowest += 1.0;
+        }
+        let stepped = factors.map(|factor| {
+            let count = ((factor - 1.0) / step).round().max(lowest);
+            (factor.is_finite() && count.abs() <= MAX_STEPS).then_some(1.0 + count * step).filter(|f| f.is_finite() && *f > 0.0)
+        });
+        let [Some(x), Some(y), Some(z)] = stepped else { return None };
+        Some([x, y, z])
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::quantise_factors;
+
+        /// Factors step to the nearest whole step from one, and never to zero or below: with a step
+        /// of 1/49, -3 takes 1 - 48/49.
+        #[test]
+        fn factors_step_from_one_and_stay_positive() {
+            assert_eq!(quantise_factors([1.3, 1.0, 1.0], 0.25), Some([1.25, 1.0, 1.0]));
+            let least = quantise_factors([-3.0, 0.0, 1.0], 1.0 / 49.0);
+            assert!(least.is_some_and(|[x, y, z]| (x - 1.0 / 49.0).abs() < 1e-12 && x == y && z == 1.0), "{least:?}");
+            assert_eq!(quantise_factors([1.0; 3], 0.0), None);
+            assert_eq!(quantise_factors([f64::NAN, 1.0, 1.0], 0.1), None);
+        }
+    }
+}
 /// Source facets and swept profile descriptors, before the importer builds bodies.
 pub use scx_interchange as faceted_exchange;
 pub use scx_num::mesh_edit;
@@ -18,6 +64,14 @@ pub use scx_p21 as p21;
 /// them (#30541: cad-geom's `constraint` module, which scx's `wire::num` does not have).
 pub mod constraint {
     pub use scx_sketch::wire::num::*;
+
+    /// The length of the arc from `s` through `m` to `e`. The angle at `m` between the two ends is half
+    /// a turn less half the arc's sweep, so this holds for arcs of more than half a turn too (main's
+    /// `constraint::arc_length`).
+    pub fn arc_length<T: Num>(s: V<T>, m: V<T>, e: V<T>) -> T {
+        let (u, v) = (s - m, m - e);
+        circumradius(s, m, e) * T::num(2.0) * u.cross(v).len().atan2(u.dot(v))
+    }
 
     /// Whether a feasible target correction made measurable progress. The positional threshold is
     /// the caller's constraint acceptance tolerance, in the same units (main's
@@ -104,6 +158,20 @@ pub mod constraint {
             assert_eq!(rigid_anchors(&solid, 1e-9), vec![0, 1, 3, 2]);
             assert_eq!(rigid_anchors(&[[1.0, 1.0, 1.0]; 3], 1e-9), vec![0]);
             assert!(rigid_anchors(&[], 1e-9).is_empty());
+        }
+
+        #[test]
+        fn an_arc_length_covers_less_and_more_than_half_a_turn() {
+            use solidcraft_math::det;
+            // Radius 10 about (1, 2, 3) in a plane square to Y, from 0 to `sweep`.
+            let at = |a: f64| V::<f64>::of([1.0 + 10.0 * det::cos(a), 2.0, 3.0 + 10.0 * det::sin(a)]);
+            for degrees in [1.0_f64, 90.0, 180.0, 270.0, 359.0] {
+                let sweep = degrees.to_radians();
+                for middle in [0.5, 0.2] {
+                    let length = arc_length(at(0.0), at(sweep * middle), at(sweep));
+                    assert!((length - 10.0 * sweep).abs() < 1e-7, "{degrees}: {length}");
+                }
+            }
         }
 
         #[test]

@@ -46,6 +46,7 @@ pub mod revision;
 mod ring;
 mod scx_values;
 pub mod section;
+pub mod simple_shape;
 pub mod simplify;
 pub mod spline_space;
 pub mod stderr;
@@ -83,6 +84,7 @@ pub use mesh::Mesh;
 pub use mesh::MeshBufferLimits;
 pub use mesh::MeshGeom;
 pub use mesh::MeshMeasure;
+pub use mesh::RayFrame;
 pub use mesh::SurfacePatches;
 pub use mesh::TANGENT_CHAIN;
 pub use mesh::find_close_pair;
@@ -109,6 +111,8 @@ pub use solidcraft_math::Vec3Geom;
 pub use solidcraft_math::bezier;
 pub use solidcraft_math::chord_step;
 pub use solidcraft_math::cubic_cleanup_corners;
+pub use solidcraft_math::cubic_cleanup_corners_for_diagonal;
+pub use solidcraft_math::cubic_widest_placement;
 pub use solidcraft_math::regions_apart;
 
 /// The geometry traits of the record's plain data ([`solidcraft_values::Vec3`],

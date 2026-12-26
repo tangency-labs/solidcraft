@@ -27,7 +27,7 @@ use scx_blend::{BlendAsk, BlendOptions, Chamfer, InsertError, SetBack, Size, Tur
 use scx_brep::{EdgeId, FaceId, VertexId};
 use scx_num::units::Length;
 use scx_surface::blend::Section;
-use solidcraft_kernel_api::{BackendError, ChamferSide, FilletTurn, HeldBody, Vec3};
+use solidcraft_kernel_api::{BackendError, ChamferSide, FilletTurn, FirstFace, HeldBody, Vec3};
 
 use super::{size_ok, turn_choice};
 use crate::scx::gaps::{Gap, unported};
@@ -55,8 +55,8 @@ impl What {
 
 /// Solidcore's checks of the inputs (the same refusals, so solidcore's run gives the same).
 fn inputs_ok(what: What, edges: &[Vec3], sizes: &[f64]) -> Result<(), BackendError> {
-    if edges.is_empty() || edges.len() > 1000 {
-        return Err(BackendError::Invalid(format!("{}: select 1…1000 edges", what.word())));
+    if edges.is_empty() || edges.len() > crate::blend::MAX_BLEND_EDGES {
+        return Err(BackendError::Invalid(format!("{}: select 1…{} edges", what.word(), crate::blend::MAX_BLEND_EDGES)));
     }
     if edges.iter().any(|p| ![p.x, p.y, p.z].into_iter().all(f64::is_finite)) {
         return Err(BackendError::Invalid("edge picks must be finite points".into()));
@@ -204,9 +204,16 @@ pub(crate) fn fillet_each(k: &ScxKernel, body: &dyn HeldBody, edges: &[Vec3], ra
 }
 
 /// The face of `edge` that takes a two-sided chamfer's first distance: the one leaning most
-/// along up (down with `flip`), as the old kernel chose it before the port to scx.
-fn first_face(b: &ScxBody, edge: EdgeId, flip: bool) -> Result<FaceId, BackendError> {
-    let dir = crate::scx::vector([0.0, 0.0, if flip { -1.0 } else { 1.0 }]);
+/// along up, or the direction `first` gives (the other way with `flip`), as the old kernel chose it
+/// before the port to scx. A held body has no history, so a surface it was sewn from is not told here
+/// (`crate::route::chamfer_sides_carrying_face` asks SolidCraft's own chamfer for that).
+fn first_face(b: &ScxBody, edge: EdgeId, first: FirstFace) -> Result<FaceId, BackendError> {
+    if first.sewn_from.is_some() {
+        return Err(unported(Gap::ChamferSides, "a chamfer's first distance along the surface an edge's face was sewn from, on a held body"));
+    }
+    let way = if first.flip { -1.0 } else { 1.0 };
+    let [x, y, z] = first.along.map_or([0.0, 0.0, 1.0], crate::scx::arr);
+    let dir = crate::scx::vector([way * x, way * y, way * z]);
     let [(f0, l0), (f1, l1)] = with_cx(|cx| {
         let mut budget = cx.budget();
         scx_blend::edge_faces_along(&b.body, edge, dir, &mut budget, cx.stop)
@@ -222,7 +229,7 @@ fn first_face(b: &ScxBody, edge: EdgeId, flip: bool) -> Result<FaceId, BackendEr
     Ok(if l1 > l0 { f1 } else { f0 })
 }
 
-fn chamfer_by_sides(b: &ScxBody, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Made {
+fn chamfer_by_sides(b: &ScxBody, edges: &[Vec3], d1: f64, side: ChamferSide, first: FirstFace) -> Made {
     // Each refusal names the size that is wrong: a second distance of 0 is not an angle.
     match side {
         ChamferSide::Distance(d) if !size_ok(d) => {
@@ -239,7 +246,7 @@ fn chamfer_by_sides(b: &ScxBody, edges: &[Vec3], d1: f64, side: ChamferSide, fli
     // One ask per first face: an ask's first face must be one of each of its edges' faces.
     let mut by_face: Vec<(FaceId, Vec<EdgeId>)> = Vec::new();
     for &e in &asked {
-        let f = first_face(b, e, flip)?;
+        let f = first_face(b, e, first)?;
         match by_face.iter_mut().find(|(g, _)| *g == f) {
             Some((_, list)) => list.push(e),
             None => by_face.push((f, vec![e])),
@@ -262,7 +269,7 @@ fn chamfer_by_sides(b: &ScxBody, edges: &[Vec3], d1: f64, side: ChamferSide, fli
 
 pub(crate) fn chamfer_sides(k: &ScxKernel, body: &dyn HeldBody, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Option<Made> {
     let _ = k;
-    Some(ours(body).and_then(|b| chamfer_by_sides(b, edges, d1, side, flip)))
+    Some(ours(body).and_then(|b| chamfer_by_sides(b, edges, d1, side, flip.into())))
 }
 
 /// The vertex of `b` nearest `at`, within solidcore's pick reach (5% of the body's size).
@@ -363,9 +370,10 @@ pub(crate) fn chamfer_sides_carrying_face(
     edges: &[Vec3],
     d1: f64,
     side: ChamferSide,
-    flip: bool,
+    first: FirstFace,
 ) -> Option<Made> {
-    chamfer_sides(k, body, edges, d1, side, flip).map(|m| or_carried(m, edges))
+    let _ = k;
+    Some(or_carried(ours(body).and_then(|b| chamfer_by_sides(b, edges, d1, side, first)), edges))
 }
 
 pub(crate) fn chamfer(k: &ScxKernel, body: &dyn HeldBody, edges: &[Vec3], distance: f64) -> Option<Made> {

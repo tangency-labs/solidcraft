@@ -1190,6 +1190,105 @@ pub fn field_plus(field: &FaceField, moves: &[WeightedMove]) -> Result<FaceField
     if moves.is_empty() { Ok(field.clone()) } else { Err(NetEditRefused::WeightedMoves) }
 }
 
+/// How a falloff's weight goes from 1 at the picked points to 0 past its radius.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FalloffShape {
+    /// Flat at the picks and at the radius's edge.
+    #[default]
+    Smooth,
+    /// Straight down.
+    Linear,
+}
+
+/// The points around the picked ones move too, by a weight that falls with the steps between them
+/// on the net ([`soft_points`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Falloff {
+    /// The most steps from a pick a point moves at: 0 moves the picks alone.
+    pub radius: u32,
+    pub shape: FalloffShape,
+}
+
+/// The points a move of `picks` with `falloff` takes on a net of `count` points, each with its
+/// weight: 1 at a pick, less at each step from the nearest one (scx's `falloff_weight`), a step
+/// going to any of a point's eight neighbours. The points of each of `ties` are one point
+/// ([`FaceNet::ties`]), so a closed face has no end at its seam. A point `locks` holds stays, and
+/// so do the points tied to it, unless it is a pick (which the field then refuses).
+///
+/// # Errors
+/// [`NetEditRefused::Argument`]: no picks, or one outside the net.
+pub fn soft_points(
+    count: [usize; 2],
+    ties: &[Vec<[usize; 2]>],
+    picks: &[[usize; 2]],
+    falloff: Falloff,
+    locks: FieldLocks,
+) -> Result<Vec<([usize; 2], f64)>, NetEditRefused> {
+    use scx_nurbs_surface::net_edit;
+    const OUTSIDE: NetEditRefused = NetEditRefused::Argument("the picked points are not on the face's net");
+    let [rows, cols] = count;
+    let total = rows.checked_mul(cols).filter(|&n| n > 0 && n <= net_edit::MAX_NET_POINTS).ok_or(OUTSIDE)?;
+    let shape = match falloff.shape {
+        FalloffShape::Smooth => net_edit::FalloffShape::Smooth,
+        FalloffShape::Linear => net_edit::FalloffShape::Linear,
+    };
+    let falloff = net_edit::Falloff { radius: falloff.radius, shape };
+    let locks = scx_locks(locks);
+    let place = |[i, j]: [usize; 2]| (i < rows && j < cols).then(|| i * cols + j);
+    let mut group_of = vec![None; total];
+    for (g, group) in ties.iter().enumerate() {
+        for n in group.iter().filter_map(|&at| place(at)) {
+            if let Some(slot) = group_of.get_mut(n) {
+                *slot = Some(g);
+            }
+        }
+    }
+    // The points that are one with point `n`, itself among them.
+    let one_with = |n: usize| {
+        let tied = group_of.get(n).copied().flatten().and_then(|g| ties.get(g));
+        std::iter::once(n).chain(tied.into_iter().flatten().filter_map(move |&at| place(at)))
+    };
+    let held = |n: usize| one_with(n).any(|m| locks.holds((m / cols, m % cols), (rows, cols)));
+    let mut reached = vec![false; total];
+    let mark = |n: usize, reached: &mut Vec<bool>, out: &mut Vec<usize>| {
+        for m in one_with(n) {
+            if let Some(slot) = reached.get_mut(m).filter(|slot| !**slot) {
+                *slot = true;
+                out.push(m);
+            }
+        }
+    };
+    let mut front = Vec::new();
+    for &at in picks {
+        mark(place(at).ok_or(OUTSIDE)?, &mut reached, &mut front);
+    }
+    if front.is_empty() {
+        return Err(OUTSIDE);
+    }
+    let mut points: Vec<([usize; 2], f64)> = front.iter().map(|&n| ([n / cols, n % cols], 1.0)).collect();
+    let mut steps = 0;
+    while !front.is_empty() {
+        steps += 1;
+        let weight = net_edit::falloff_weight(Some(falloff), steps);
+        if weight <= 0.0 {
+            break;
+        }
+        let mut next = Vec::new();
+        for n in front {
+            let (i, j) = (n / cols, n % cols);
+            for a in i.saturating_sub(1)..=(i + 1).min(rows - 1) {
+                for b in j.saturating_sub(1)..=(j + 1).min(cols - 1) {
+                    mark(a * cols + b, &mut reached, &mut next);
+                }
+            }
+        }
+        points.extend(next.iter().filter(|&&n| !held(n)).map(|&n| ([n / cols, n % cols], weight)));
+        front = next;
+    }
+    points.sort_by_key(|(at, _)| *at);
+    Ok(points)
+}
+
 /// scx's offset field from the interface's ([`FaceField`]).
 fn scx_field(field: &FaceField) -> Result<OffsetField, NetEditRefused> {
     OffsetField::new(field.degree, field.knots.clone(), field.count, &field.vectors).map_err(|e| field_refused(LocalError::from(e), 0))
@@ -1222,6 +1321,11 @@ fn scx_lock(l: FieldLock) -> Lock {
         FieldLock::G1 => Lock::G1,
         FieldLock::G2 => Lock::G2,
     }
+}
+
+/// The interface's locks as scx's.
+fn scx_locks(l: FieldLocks) -> Locks {
+    Locks { u_min: scx_lock(l.u_min), u_max: scx_lock(l.u_max), v_min: scx_lock(l.v_min), v_max: scx_lock(l.v_max) }
 }
 
 /// Face `face` of `body` as scx holds it, or the interface's refusal.
@@ -1622,7 +1726,7 @@ pub fn field_face(body: &crate::Body, face: usize, field: &FaceField) -> Result<
 /// by a lock.
 pub fn face_field(body: &crate::Body, face: usize, moves: &[PointMove], locks: FieldLocks) -> Result<FaceField, NetEditRefused> {
     let (held, id) = field_target(body, face)?;
-    let locks = Locks { u_min: scx_lock(locks.u_min), u_max: scx_lock(locks.u_max), v_min: scx_lock(locks.v_min), v_max: scx_lock(locks.v_max) };
+    let locks = scx_locks(locks);
     let asked: Vec<((usize, usize), [f64; 3])> = moves.iter().map(|m| ((m.at[0], m.at[1]), m.by)).collect();
     let field = crate::scx::with_cx(|cx| scx_local::field_of_moves(held.brep(), id, &asked, locks, cx)).map_err(|e| field_refused(e, face))?;
     let net = field.vectors();
@@ -1720,5 +1824,58 @@ mod tests {
         assert_eq!(code(&knots(&[0.0, 0.0, 1.0, 0.5])), "knots");
         assert_eq!(code(&knots(&[0.0, 1.0, 1.0, 2.0])), "empty_domain");
         assert_eq!(code(&NetInput { weights: Some(vec![vec![1.0, 0.0], vec![1.0, 1.0]]), ..net(square(), [1, 1]) }), "weight");
+    }
+}
+
+#[cfg(test)]
+mod soft_point_tests {
+    use super::*;
+
+    fn weights(count: [usize; 2], ties: &[Vec<[usize; 2]>], picks: &[[usize; 2]], radius: u32, locks: FieldLocks) -> Vec<f64> {
+        let mut table = vec![0.0; count[0] * count[1]];
+        for ([i, j], w) in soft_points(count, ties, picks, Falloff { radius, shape: FalloffShape::Linear }, locks).unwrap() {
+            table[i * count[1] + j] = w;
+        }
+        table
+    }
+
+    /// A net closed along v (columns 0 and 8 one line): from column 7, column 0 is one step on and
+    /// column 1 two, and both ends of the seam weigh the same. The weight falls by a third a step.
+    #[test]
+    fn steps_go_on_over_a_seam() {
+        let got = weights([1, 9], &[vec![[0, 0], [0, 8]]], &[[0, 7]], 2, FieldLocks::default());
+        let want = [2.0, 1.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 2.0].map(|n| n / 3.0);
+        assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-15), "{got:?}");
+    }
+
+    /// A locked side's points stay, but a pick on it is kept for the field to refuse.
+    #[test]
+    fn a_locked_side_is_left_where_it_is() {
+        let locks = FieldLocks { u_min: FieldLock::G1, ..FieldLocks::default() };
+        let got = weights([5, 1], &[], &[[2, 0]], 9, locks);
+        assert_eq!((got[0], got[1], got[2]), (0.0, 0.0, 1.0));
+        assert!(got[3] > got[4] && got[4] > 0.0, "{got:?}");
+        assert_eq!(weights([5, 1], &[], &[[0, 0]], 0, locks), [1.0, 0.0, 0.0, 0.0, 0.0]);
+    }
+
+    /// A lock on one side of a seam holds both its ends, and the steps still go on past it.
+    #[test]
+    fn a_lock_on_one_side_of_a_seam_holds_both_its_ends() {
+        let min = FieldLocks { v_min: FieldLock::G0, ..FieldLocks::default() };
+        let max = FieldLocks { v_max: FieldLock::G0, ..FieldLocks::default() };
+        for locks in [min, max] {
+            let got = weights([1, 9], &[vec![[0, 0], [0, 8]]], &[[0, 7]], 2, locks);
+            assert_eq!((got[0], got[8], got[7]), (0.0, 0.0, 1.0), "{got:?}");
+            assert!(got[1] > 0.0 && got[6] > got[5] && got[5] > 0.0, "{got:?}");
+        }
+    }
+
+    #[test]
+    fn no_picks_or_a_pick_outside_the_net_is_refused() {
+        let falloff = Falloff { radius: 1, shape: FalloffShape::Smooth };
+        for picks in [&[][..], &[[2, 0]], &[[0, 2]]] {
+            assert!(soft_points([2, 2], &[], picks, falloff, FieldLocks::default()).is_err());
+        }
+        assert!(soft_points([0, 2], &[], &[[0, 0]], falloff, FieldLocks::default()).is_err());
     }
 }

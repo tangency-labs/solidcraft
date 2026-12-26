@@ -205,6 +205,13 @@ pub struct LoftShape {
     /// on it takes that one ([`Self::is_plain`] still tells them apart); its saved body is kept
     /// until the feature is edited (behaviour decision 115).
     pub homogeneous_spacing: bool,
+    /// An end above `g0` between two circles leaves by the distances between their arcs' control
+    /// points, as before #38055, so a loft made then keeps the shape it had, creased at the arcs'
+    /// ends. Off, it leaves by the distances between the circles' points. scx takes one distance
+    /// for the whole section (`scx_make::loft`, "Ends"), which leaves no crease, so an older loft
+    /// built again on it takes that one; its saved body is kept until the feature is edited, as
+    /// for [`Self::homogeneous_spacing`].
+    pub control_point_ends: bool,
 }
 
 impl Default for LoftShape {
@@ -216,6 +223,7 @@ impl Default for LoftShape {
             continuity: [crate::Continuity::G0; 2],
             draft: [0.0; 2],
             homogeneous_spacing: false,
+            control_point_ends: false,
         }
     }
 }
@@ -409,6 +417,43 @@ pub(crate) fn shown(list: Vec<Connector>, reversed: bool) -> Vec<LoftShown> {
         .collect()
 }
 
+/// Where a guide rail runs, for one that misses a section's curves.
+const RAIL_OUTSIDE: &str = "a guide rail runs along the outside of the loft, through a point of every section's outline (a single curve through the middle of every section is a centerline instead)";
+
+/// scx's refusal `e` of a rail that crosses a section's plane away from its curves, with how far
+/// away (#36713): the least distance from a crossing of the rail with the plane to the section's
+/// curves. `None` for any other refusal, or a rail that nowhere meets the plane.
+pub(crate) fn rail_off_section(e: &scx_make::MakeError, sections: &[(&Plane, &[Seg2])], rails: &[Vec<Vec3>]) -> Option<KernelError> {
+    /// How near the section's curves are followed (mm): the refusal shows thousandths.
+    const CHORD: f64 = 1e-5;
+    let scx_make::MakeError::Loft(scx_make::loft::LoftError::Refused(LoftRefusal::OffSection { rail, section })) = e else { return None };
+    let (plane, segs) = sections.get(*section)?;
+    let points = rails.get(*rail)?;
+    let normal = plane.normal();
+    let height = |p: Vec3| (p - plane.origin).dot(normal);
+    let outline: Vec<Vec<Vec2>> = segs.iter().map(|s| s.polyline(CHORD)).collect();
+    let mut least = f64::INFINITY;
+    for w in points.windows(2) {
+        let [a, b] = w else { continue };
+        let (h, k) = (height(*a), height(*b));
+        if h * k > 0.0 {
+            continue;
+        }
+        let part = if h == k { 0.0 } else { h / (h - k) };
+        let hit = plane.to_local(*a + (*b - *a) * part);
+        for piece in outline.iter().flat_map(|line| line.windows(2)) {
+            let [p, q] = piece else { continue };
+            let along = *q - *p;
+            let square = along.dot(along);
+            let t = if square > 0.0 { ((hit - *p).dot(along) / square).clamp(0.0, 1.0) } else { 0.0 };
+            least = least.min(hit.dist(*p + along * t));
+        }
+    }
+    least.is_finite().then(|| {
+        KernelError::Invalid(format!("guide rail {} crosses section {}'s plane {least:.3} mm from its curves: {RAIL_OUTSIDE}", rail + 1, section + 1))
+    })
+}
+
 /// The matching's refusal as a sentence, sections numbered as the app gives them (`count` of
 /// them, matched `reversed`), connectors and rails by their place in the lists, from 1.
 pub(crate) fn refusal(r: &LoftRefusal, count: usize, reversed: bool) -> KernelError {
@@ -420,11 +465,7 @@ pub(crate) fn refusal(r: &LoftRefusal, count: usize, reversed: bool) -> KernelEr
             section(s)
         ),
         LoftRefusal::OffSection { rail, section: s } => {
-            format!(
-                "a guide rail crosses a section's plane away from its curves: a rail has to pass through every section (guide rail {} does not meet section {})",
-                rail + 1,
-                section(s)
-            )
+            format!("guide rail {} crosses section {}'s plane away from its curves: {RAIL_OUTSIDE}", rail + 1, section(s))
         }
         LoftRefusal::RailCrossing { rail, at: scx_make::loft::WireAt::Section(s), fault } => {
             let why = match fault {
@@ -435,7 +476,11 @@ pub(crate) fn refusal(r: &LoftRefusal, count: usize, reversed: bool) -> KernelEr
                 scx_make::RailFault::TooNear => "runs too near to tell where it crosses the plane of",
                 _ => "does not cross once the plane of",
             };
-            format!("guide rail {} {why} section {}", rail + 1, section(s))
+            let whole = match fault {
+                scx_make::RailFault::Short => ": a rail has to run from the first section to the last, through every one",
+                _ => "",
+            };
+            format!("guide rail {} {why} section {}{whole}", rail + 1, section(s))
         }
         LoftRefusal::CenterlineMissesPlane { section: s } => format!(
             "the loft's centerline does not reach a section's plane (section {}): it has to cross or touch the plane of every section",

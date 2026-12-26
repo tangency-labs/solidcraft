@@ -211,3 +211,99 @@ fn adopting_saved_model_restores_missing_glyph_warning_without_reevaluation_or_d
     assert_eq!(adopted_current.last_recomputed, 0);
     assert_eq!(adopted_current.result(sketch_id).and_then(|r| r.warning.as_deref()), Some(eval_warning.as_str()));
 }
+
+#[test]
+fn a_linked_font_parameter_giving_an_uninstalled_family_rebuilds_with_warning_and_keeps_outlines() {
+    let mut doc = Document::new("linked missing font");
+    doc.text_params.push(crate::text_params::TextParam {
+        name: "LabelFont".into(),
+        text: "NoSuchFamily".into(),
+        comment: String::new(),
+        built: false,
+    });
+
+    let mut sketch = Sketch::default();
+    let [a, b, c, d] = [Vec2::ZERO, Vec2::new(2.0, 0.0), Vec2::new(2.0, 6.0), Vec2::new(0.0, 6.0)];
+    let source = LinkSource::Text {
+        text: "ABC".into(),
+        at: Vec2::ZERO,
+        height: 6.0,
+        angle: 0.0,
+        font: Some("NoSuchFamily".into()),
+        color: None,
+        style: Default::default(),
+        exprs: Box::new(solidcraft_sketch::TextExprs { font: Some("LabelFont".into()), ..Default::default() }),
+    };
+    let link_id = sketch
+        .add_link(
+            solidcraft_sketch::LinkKind::Text,
+            source,
+            &[LinkGeom::Line(a, b), LinkGeom::Line(b, c), LinkGeom::Line(c, d), LinkGeom::Line(d, a)],
+        )
+        .unwrap();
+    let saved_ids: Vec<String> = sketch.curves.iter().map(|curve| curve.id.clone()).collect();
+    let sketch_id = doc.add_feature(crate::FeatureKind::Sketch { plane: crate::PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
+    let extrude_id = doc
+        .add_feature(
+            crate::FeatureKind::Extrude {
+                sketch: crate::SketchId(sketch_id),
+                profiles: crate::ProfileSel::All,
+                extent: serde_json::from_str(r#"{"distance":"2"}"#).unwrap(),
+                operation: crate::Operation::NewBody,
+                targets: Vec::new(),
+                target_features: Vec::new(),
+                thin: None,
+            },
+            None,
+        )
+        .unwrap();
+
+    // Opening and rebuilding on a computer without the linked family preserves the saved outlines
+    // and curve IDs, warns about the missing family, and lets downstream features succeed.
+    let mut model = crate::Model::new();
+    model.evaluate(&doc);
+    let sketch_res = model.result(sketch_id).expect("sketch result");
+    assert_eq!(sketch_res.error, None, "unexpected error: {:?}", sketch_res.error);
+    let warning = sketch_res.warning.as_deref().expect("missing font warning");
+    assert!(warning.contains("NoSuchFamily") && warning.contains("kept saved outlines"), "{warning}");
+    let state = model.state();
+    let evaluated = state.sketch(sketch_id).expect("evaluated sketch");
+    let eval_ids: Vec<String> = evaluated.sketch.curves.iter().map(|curve| curve.id.clone()).collect();
+    assert_eq!(eval_ids, saved_ids);
+    assert_eq!(evaluated.profiles.len(), 1);
+    assert!((evaluated.profiles[0].area - 12.0).abs() < 1e-9);
+    assert!(matches!(
+        &evaluated.sketch.link(&link_id).unwrap().source,
+        LinkSource::Text { font: Some(f), exprs, .. } if f == "NoSuchFamily" && exprs.font.as_deref() == Some("LabelFont")
+    ));
+    assert_eq!(model.result(extrude_id).and_then(|r| r.error.as_deref()), None);
+    assert!(!model.state().bodies.is_empty());
+
+    // Changing the parameter to another uninstalled family still rebuilds without error using the
+    // built-in font fallback and names the missing family in the sketch warning.
+    doc.text_params[0].text = "OtherMissingFamily".into();
+    model.evaluate(&doc);
+    let changed_res = model.result(sketch_id).expect("changed sketch result");
+    assert_eq!(changed_res.error, None, "unexpected error: {:?}", changed_res.error);
+    let changed_warning = changed_res.warning.as_deref().expect("fallback warning");
+    assert!(changed_warning.contains("OtherMissingFamily") && changed_warning.contains("built-in font"), "{changed_warning}");
+    let changed_state = model.state();
+    let changed = changed_state.sketch(sketch_id).expect("rebuilt sketch");
+    assert!(!changed.sketch.curves.is_empty());
+    assert!(!changed.profiles.is_empty());
+    assert!(matches!(
+        &changed.sketch.link(&link_id).unwrap().source,
+        LinkSource::Text { font: Some(f), exprs, .. } if f == "OtherMissingFamily" && exprs.font.as_deref() == Some("LabelFont")
+    ));
+    assert_eq!(model.result(extrude_id).and_then(|r| r.error.as_deref()), None);
+
+    // Non-family values (empty, file path, missing parameter) still fail sketch evaluation.
+    for invalid in ["", "fonts/custom.ttf"] {
+        doc.text_params[0].text = invalid.into();
+        model.evaluate(&doc);
+        assert!(model.result(sketch_id).and_then(|r| r.error.as_deref()).is_some(), "expected error for invalid font parameter value `{invalid}`");
+    }
+    doc.text_params.clear();
+    model.evaluate(&doc);
+    assert!(model.result(sketch_id).and_then(|r| r.error.as_deref()).is_some(), "expected error when linked font parameter is missing");
+}

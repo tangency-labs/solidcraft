@@ -71,6 +71,7 @@ pub mod scx;
 pub mod scx_values;
 pub use scx_algo::geom::endpoint_incidence;
 mod eval_geometry;
+mod extend_crossing;
 pub mod face_cross;
 mod face_debug;
 #[cfg(test)]
@@ -88,6 +89,7 @@ pub mod sampled_check;
 pub use scx_forms::curves as form_curves;
 #[cfg(test)]
 mod edge_of_three_tests;
+mod flat_region;
 pub mod form_queries;
 mod freeform;
 pub mod fuzz;
@@ -97,6 +99,9 @@ pub mod history;
 pub mod hlr;
 mod iges_in;
 mod iges_out;
+mod inset;
+#[cfg(test)]
+mod inset_tests;
 mod intersection;
 #[cfg(test)]
 mod intersection_curve_tests;
@@ -293,17 +298,23 @@ pub use blend::BlendFit;
 pub use blend::ChamferSide;
 pub use blend::FilletTurn;
 pub use blend::FitSearch;
+pub use blend::MAX_BLEND_EDGES;
 pub use blend::SETBACK_AT_LEAST;
 pub use blend::blend_edge_groups;
 pub use blend::blend_edge_middles;
 pub use blend::blend_edges;
+pub use blend::blend_edges_along;
 pub use blend::blend_too_large;
+pub use blend::chamfer_angle_builds;
 pub use blend::chamfer_max;
 pub use blend::chamfer_max_why;
 pub use blend::chamfer_sides_max_why;
+pub use blend::edge_beside;
 pub use blend::fillet_g2;
 pub use blend::fillet_g2_corners;
+pub use blend::fillet_g2_corners_removing;
 pub use blend::fillet_g2_with_g2_corners;
+pub use blend::fillet_g2_with_g2_corners_removing;
 pub use blend::fillet_keep_edge;
 pub use blend::fillet_least_setback;
 pub use blend::fillet_max;
@@ -326,10 +337,12 @@ pub use blend::tangent_chain_edges;
 pub use blend::tangent_chain_sampled;
 pub use blend::with_fit_note;
 pub use blend::without_fit_note;
+pub use blend::{EdgeBeside, EdgeSought};
 pub use blend_corner::fillet_radii;
 pub use blend_variable::RadiusSpline;
 pub use blend_variable::Taper;
 pub use blend_variable::fillet_chord;
+pub use blend_variable::fillet_chord_removing;
 pub use blend_variable::fillet_tapered;
 pub use blend_variable::fillet_variable;
 pub use blend_variable::fillet_variable_points;
@@ -479,6 +492,7 @@ pub use eval_geometry::face_geometry;
 pub use eval_geometry::face_parameter_span;
 pub use eval_geometry::has_rectangular_trim;
 pub use eval_geometry::trimmed_guides;
+pub use extend_crossing::extension_crossings;
 pub use face_debug::{BlendKind, CurveKind, FaceDebug, FaceKind, SplineNet, face_debug, face_kinds};
 pub use face_set::{FaceSetRefusal, FaceSetTool, face_set_tool};
 pub use faces_solid::solid_from_faces;
@@ -503,6 +517,7 @@ pub use fill::patch_edges_across;
 pub use fill::patch_edges_crowned;
 pub use fill::patch_edges_report;
 pub use fill::patch_edges_with;
+pub use flat_region::flat_space_region;
 pub use helix::HELIX_CURVE_MAX_TURNS;
 pub use helix::MAX_HELIX_TURNS;
 pub use helix::helix_curve;
@@ -516,6 +531,7 @@ pub use iges_in::iges_to_step_bytes;
 pub use iges_in::max_bytes as iges_max_bytes;
 pub use iges_in::set_max_bytes as set_iges_max_bytes;
 pub use iges_out::iges_export_bodies;
+pub use inset::inset_face;
 pub use intersection::MeetingEdge;
 pub use intersection::meeting_edges;
 pub use iso::IsoLine;
@@ -565,8 +581,11 @@ pub use native::shared_brep_record;
 pub use native::{EncodedIdentity, encoded_identity};
 pub use native::{SavedBody, decode_native_body, decode_saved_body};
 pub use offset::with_same_surface;
+pub use offset_backend::{KeptRounds, kept_rounds_scope};
+pub use offset_curve::CurveSide;
 pub use offset_curve::FaceOffset;
 pub use offset_curve::OffsetFrom;
+pub use offset_curve::OffsetToward;
 pub use offset_curve::offset_on_face;
 pub use offset_curve::offset_on_face_to;
 pub use ops::BoolOp;
@@ -616,6 +635,7 @@ pub use point_path::project_onto_face;
 pub use point_path::projection_folds;
 pub use point_path::sketch_record_curve;
 pub use point_path::space_loft_curve_point;
+pub use point_path::{PastFace, Turning, project_onto_face_with_turns, project_past_face, projection_hidden};
 pub use polybool::faceted_boolean;
 pub use polyhedron::HalfSpace;
 pub use polyhedron::convex_polyhedron;
@@ -627,6 +647,7 @@ pub use prism::bridge_walls;
 pub use prism::fill_channel;
 pub use prism::fill_margin;
 pub use prism::parallel_faces;
+pub use prism::section_measure;
 pub use prism::{
     BoundaryLoop, InputBoundary, RegionWithHistory, planar_faces_on, planar_regions_boolean, planar_regions_boolean_with_history,
     plane_section_regions, region_place, region_reach_lower, regions_overlap,
@@ -656,6 +677,7 @@ pub use route::chamfer_carrying_face;
 pub use route::chamfer_sides;
 pub use route::chamfer_sides_carrying_face;
 pub use route::curves;
+pub use route::cut_in_turn;
 pub use route::cylinder;
 pub use route::developables;
 pub use route::draft;
@@ -753,6 +775,7 @@ pub use solidcraft_kernel_api::PATH_JOIN;
 /// The cosine between two directions of any length: main's `solidcraft_kernel` name for it.
 pub use solidcraft_math::affine::direction_cosine;
 pub use support::{leaves_support_edge, trim_and_union};
+pub use sweeps::folded_sweep_words;
 pub use swept_volume::{TURN_AXIS_INSIDE, TURN_CORNER, TURN_GAP, WHOLE_TURN_TILTED};
 pub use swept_volume::{swept_parts, swept_volume_along, swept_volume_direct};
 
@@ -763,6 +786,60 @@ pub struct GuidedMesh {
     pub mesh: solidcraft_geom::Mesh,
     /// Each guide's points in the order given: its stations and every mesh node between.
     pub guides: Vec<Vec<solidcraft_values::Vec3>>,
+}
+
+/// Where an edge is and what it is, under main's module name: each by its index in the body.
+pub mod picks {
+    pub use crate::{
+        CombTooth, EdgeBeside, EdgeCircle, EdgeSought, comb_edge_near, edge_beside, edge_circle, edge_closest_point, edge_distance, edge_middle,
+        edge_middle_offset, face_edge_indices,
+    };
+}
+
+/// The Forms editor's screen maths and stepped factors, under main's module name.
+pub mod form_maths {
+    pub use crate::form_queries::view::{
+        BoundsIndex, Projection, curve_hits, distance2, occludes, pixel_component, pixel_distance, pixel_segment_distance, ring_angle, segment_hit,
+        visibility,
+    };
+    pub use crate::services::form_transform::quantise_factors;
+    use solidcraft_geom::prelude::*;
+    use solidcraft_values::Vec3;
+
+    /// The signed component of `vector` along `direction`; for two unit directions, their alignment.
+    #[must_use]
+    pub fn component_along(vector: Vec3, direction: Vec3) -> f64 {
+        vector.dot(direction)
+    }
+}
+
+/// The plane questions of the midsurface feature with main's names and arguments: the nearness
+/// scx asks for ([`midsurface_ops::Near`]) is taken from the question itself.
+pub mod midsurface {
+    pub use crate::midsurface_ops::{Error, OutwardPlane, PlanesAngle, onto_plane};
+
+    /// The coincidence a question over `reach` mm is asked to (a millionth of it, never under a
+    /// millionth of a millimetre), as Joints asks it.
+    fn near(reach: f64) -> Result<crate::midsurface_ops::Near, Error> {
+        crate::midsurface_ops::near((reach * 1e-6).max(1e-6), reach)
+    }
+
+    /// How far from `point` along `axis` the plane `on` lies; `None` where the axis runs along it.
+    ///
+    /// # Errors
+    /// A plane, point or axis scx refuses.
+    pub fn along_axis_to_plane(on: &OutwardPlane, point: [f64; 3], axis: [f64; 3]) -> Result<Option<f64>, Error> {
+        let reach = on.point.iter().zip(point).map(|(a, b)| (a - b).abs()).fold(1.0, f64::max);
+        crate::midsurface_ops::along_axis_to_plane(on, point, axis, &near(reach)?)
+    }
+
+    /// The angle between the planes `a` and `b`, from 0 (parallel) to a right angle.
+    ///
+    /// # Errors
+    /// A normal that is not finite or of zero length.
+    pub fn planes_angle(a: &OutwardPlane, b: &OutwardPlane) -> Result<PlanesAngle, Error> {
+        crate::midsurface_ops::planes_angle(a, b, &near(1.0)?)
+    }
 }
 
 /// A body's straight edges ([`Body::side_edges`]).
@@ -781,6 +858,8 @@ pub mod api {
         pub const SOLIDCORE: &str = "solidcore";
     }
 }
+/// Which of an edge's two faces a chamfer measures from ([`chamfer_sides`]): kernel-api's.
+pub use solidcraft_kernel_api::FirstFace;
 /// A wall Shell left thicker than asked ([`shell_with_walls`]): kernel-api's.
 pub use solidcraft_kernel_api::ThickWall;
 /// The facts about a body's faces against a pull: kernel-api's types.
@@ -857,6 +936,14 @@ pub use scx::ops::blend::{FilletOverflowScope, fillet_overflow_scope};
 /// How the rounds made while the scope is held end on a curved face that stops at the wall under
 /// them, as scx's `BlendOptions` takes it (scx PF6136, behaviour decision 182).
 pub use scx::ops::blend::{RoundEndScope, round_end_scope};
+
+/// Main: `[width, asked]` of a chamfer this thread built narrower than asked, on a rim that leaves no
+/// room for its whole width, forgetting it. scx builds a chamfer of the width asked or refuses it by
+/// name, so there is none to tell of.
+#[must_use]
+pub fn take_narrow_rim_chamfer() -> Option<[f64; 2]> {
+    None
+}
 
 /// What [`chamfers_as_before_scope`] holds: nothing to restore, as scx's chamfers have one way.
 #[must_use = "the setting holds only while the scope is kept"]
@@ -943,7 +1030,7 @@ pub use splitface::has_sweep_end_cap_at;
 pub use splitface::split_at_facing_side;
 pub use splitface::split_body_not_continued;
 pub use splitface::{FieldKind, PieceSides, split_piece_sides};
-pub use splitface::{SplitTool, SweptCurve, curves3d_tool};
+pub use splitface::{SplitTool, SweptCurve, curves3d_on_faces, curves3d_tool, touch_on_plane};
 pub use step::step_export;
 pub use step::step_export_with_face_ids;
 pub use step_in::FileMaterial;
@@ -994,6 +1081,7 @@ pub use step_in::records::records_import;
 pub use step_in::records::records_import_shared;
 pub use step_in::records::records_import_shared_with_workers;
 pub use step_in::records::records_noted;
+pub use step_in::records::records_stating_their_gaps;
 pub use step_in::records::records_text;
 pub use step_in::records::scx_record_text;
 pub use step_in::set_import_store;
@@ -1009,6 +1097,7 @@ pub use step_in::step_orientation_errors;
 pub use step_in::step_validate;
 pub use step_in::wait_for_kept_imports;
 pub use step_in::with_import_store;
+pub use step_out::Ap242Edition;
 pub use step_out::ExportBody;
 pub use step_out::ExportProduct;
 pub use step_out::StepExport;
@@ -1054,10 +1143,13 @@ pub use surface_kind::FaceLabel;
 pub use surface_kind::FaceSurface;
 pub use surface_kind::FaceSurfaceKind;
 pub use surface_kind::RoundFeature;
+pub use surface_kind::Terminal;
+pub use surface_kind::TerminalKind;
 pub use surface_kind::axial_face_section;
 pub use surface_kind::common_axis;
 pub use surface_kind::edge_circle;
 pub use surface_kind::extended_levels;
+pub use surface_kind::extended_rounds;
 pub use surface_kind::face_edge_indices;
 pub use surface_kind::face_label;
 pub use surface_kind::face_neighbours;
@@ -1077,6 +1169,7 @@ pub use surface_kind::same_surface;
 pub use surface_kind::same_surface_bounded;
 pub use surface_kind::sweep_face_count;
 pub use surface_kind::sweep_faces;
+pub use surface_kind::terminals;
 pub use surface_kind::turns_about;
 pub use surface_kind::walls_draft_to;
 pub use surface_kind::{RimCircle, circle_edge_at, rim_circle};
@@ -1150,6 +1243,7 @@ pub use surfaces::sweep_sheet_with;
 pub use surfaces::thicken_opposite_sides;
 pub use surfaces::unstitch;
 pub use surfaces::{check_round_picks, faces_crossed_from, rounded_parts};
+pub use surfaces::{loft_sheet_relimited, stitch_as_surface, stitch_order, stitch_ranked, unstitch_edges};
 pub use surfaces::{sewn_along_whole_edges, sewn_seams};
 pub use sweep_path::RailFit;
 pub use sweep_path::SweepControl;
@@ -1182,6 +1276,7 @@ pub use topo::exact_cylinder_face;
 pub use topo::material_in_ring;
 pub use topo::merged_topology;
 pub use topo::running_on_vertices;
+pub use topo::seam_face_pairs;
 pub use topo::seam_flags;
 pub use topo::whole_edge;
 pub use tspline::fitted_nurbs_region_sheet;
@@ -1193,6 +1288,7 @@ pub use tspline::tspline_sheet;
 pub use validation::CheckFailure;
 pub use validation::FailedTest;
 pub use validation::KeptCheck;
+pub use validation::NotedFolds;
 pub use validation::Recorded;
 pub use validation::Validation;
 pub use validation::check_kept;
@@ -1204,6 +1300,7 @@ pub use validation::is_result_only_check_refusal;
 pub use validation::kept_check_intact;
 pub use validation::largest_gap;
 pub use validation::not_recordable;
+pub use validation::noted_folds;
 pub use validation::signed_degrees;
 pub use validation::take_check_warnings;
 pub use validation::take_export_provenance;

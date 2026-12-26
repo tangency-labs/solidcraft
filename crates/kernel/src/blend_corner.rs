@@ -463,8 +463,8 @@ pub(crate) fn rebase(h: &History, later: &Later, body: &Body) -> Option<History>
 /// Fillet each edge nearest a point with its own radius.
 pub fn fillet_radii(body: &Body, edges: &[(Vec3, f64)]) -> Result<Body> {
     body.require_brep("fillet")?;
-    if edges.is_empty() || edges.len() > 1000 {
-        return Err(KernelError::Invalid("select 1…1000 edges".into()));
+    if edges.is_empty() || edges.len() > crate::blend::MAX_BLEND_EDGES {
+        return Err(KernelError::Invalid(format!("select 1…{} edges", crate::blend::MAX_BLEND_EDGES)));
     }
     if edges.iter().any(|(p, _)| !p.is_finite()) {
         return Err(KernelError::Invalid("the edge points must be finite".into()));
@@ -802,8 +802,8 @@ mod tests {
         // R25 on a overflows both its faces and goes first: its circle about (x, z) = (-5, -5)
         // takes all of the top, and with it b. R25 alone leaves the square [0, 20]² inside that
         // circle, with t = x + 5, ∫₅^√600 √(625 − t²) dt − 5 (√600 − 5), along 20.
-        // Test change (decision 18, scx's triage of merge item 20): b's pick is carried, not
-        // dropped, so its R2 round is cut too where it lies inside what R25 leaves. Its strip
+        // Test change (decision 18, scx's triage of merge item 20; main since #33887 too): b's
+        // pick is carried, not dropped, so its R2 round is cut too where it lies inside what R25 leaves. Its strip
         // (axis y = 2, z = 18 along x) is w(z) = 2 − √(4 − (z − 18)²) wide in y at height z, and
         // R25's body reaches x < X(z) = √(625 − (z + 5)²) − 5 there, so the strip takes
         // ∫ w X dz over z from 18 to where X is 0, √600 − 5 (smooth there: Simpson's rule).

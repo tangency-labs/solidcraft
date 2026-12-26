@@ -483,7 +483,17 @@ pub(crate) fn moved(b: &ScxBody, matrix: [[f64; 4]; 4]) -> Option<Result<Arc<dyn
         let mut draft = b.body.edit();
         draft.transform(&a, &doc).map_err(|e| failed("move", e))?;
         let (body, _) = draft.finish(&doc).map_err(|e| failed("move", e))?;
-        let moved = ScxBody::hold(body);
+        let mut moved = ScxBody::hold(body);
+        // A sweep that folds through itself stays marked, or a Boolean would take the moved one as sound.
+        if let Some(tool) = &b.folded {
+            let mut tool = (**tool).clone();
+            tool.body = (*moved.body).clone();
+            for fold in &mut tool.faces.folds {
+                fold.at = a.apply(fold.at);
+                fold.toward = fold.toward.map(|t| a.apply_vec(t));
+            }
+            moved.folded = Some(Arc::new(tool));
+        }
         // Numbered as before, or the move's history would not be the identity.
         if moved.ids().faces != b.ids().faces || moved.ids().edges != b.ids().edges || moved.ids().vertices != b.ids().vertices {
             return Err(unported(Gap::Queries, "the moved body's ids are not the body's"));

@@ -18,12 +18,14 @@ use solidcraft_math::det::DetMath;
 use solidcraft_values::Vec3;
 
 mod basis;
+mod chain;
 mod curve;
 mod interval;
 mod parameter_line;
 mod rim_coincidence;
 
 pub use crate::surface_jet::SurfaceJet;
+pub use chain::chain_meets_itself;
 pub use curve::{CurvePiece, NurbsCurve};
 pub use rim_coincidence::{rational_rim_gap, rational_rim_to_native_gap};
 

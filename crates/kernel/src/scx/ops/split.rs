@@ -116,7 +116,7 @@ fn face_tools(tool: &HeldSplitTool<'_>) -> Result<Vec<Surface>, BackendError> {
             let s = t.body.face(f).map(|f| f.surface().clone()).ok_or_else(|| BackendError::Invalid(format!("no face {face}")))?;
             Ok(vec![s])
         }
-        HeldSplitTool::Curves { plane, curves, along } => {
+        HeldSplitTool::Curves { plane, curves, along, one_curve: _ } => {
             let sweep = sweep_of(plane, *along)?;
             curves
                 .iter()
@@ -195,7 +195,7 @@ fn body_tool(tool: &HeldSplitTool<'_>) -> Result<Surface, BackendError> {
                 surface => surface.reversed(scx_nurbs_surface::ParamAxis::U).0,
             })
         }
-        HeldSplitTool::Curves { plane, curves, along } => {
+        HeldSplitTool::Curves { plane, curves, along, one_curve: _ } => {
             let sweep = sweep_of(plane, *along)?;
             match curves {
                 [c] => match curve_surface(plane, c, sweep)? {

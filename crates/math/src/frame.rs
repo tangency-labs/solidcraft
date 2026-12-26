@@ -4,7 +4,7 @@
 //! z); scx has no shortest turn from +Z, so that part is copied (scx PF6092 decides how scx gives
 //! it).
 
-use crate::vector::{cross, length_and_unit};
+use crate::vector::{cross, dot, length_and_unit};
 use scx_num::frame::Frame;
 use scx_num::vector3d::{Point3, Vec3};
 
@@ -87,23 +87,25 @@ pub fn tilt_turns([x, y, z]: [[f64; 3]; 3], against: bool, tilt: f64) -> Option<
     (finite(x) && finite(y) && finite(z) && turn.is_finite() && spin.is_finite() && tilt.is_finite()).then_some([turn, spin])
 }
 
+/// Whether `x`, `y` and `z` are a proper (right-handed) orthonormal frame to within `tolerance`:
+/// each finite and of squared length within `tolerance` of 1, each pair's dot product within
+/// `tolerance` of 0 and `(x × y) · z` at least `1 - tolerance`. `tolerance` must be finite and in
+/// `[0, 1)`.
+#[must_use]
+pub(crate) fn proper_axes([x, y, z]: [[f64; 3]; 3], tolerance: f64) -> bool {
+    tolerance.is_finite()
+        && (0.0..1.0).contains(&tolerance)
+        && [x, y, z].iter().all(|&v| v.iter().all(|x| x.is_finite()) && (dot(v, v) - 1.0).abs() <= tolerance)
+        && dot(x, y).abs() <= tolerance
+        && dot(y, z).abs() <= tolerance
+        && dot(z, x).abs() <= tolerance
+        && dot(cross(x, y), z) >= 1.0 - tolerance
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::vector::dot;
-
-    /// Unit, square and right-handed to `tolerance`.
-    fn proper_axes([x, y, z]: [[f64; 3]; 3], tolerance: f64) -> bool {
-        let unit = |v: [f64; 3]| (dot(v, v) - 1.0).abs() <= tolerance;
-        unit(x)
-            && unit(y)
-            && unit(z)
-            && dot(x, y).abs() <= tolerance
-            && dot(y, z).abs() <= tolerance
-            && dot(z, x).abs() <= tolerance
-            && dot(cross(x, y), z) >= 1.0 - tolerance
-    }
 
     /// Main's test of `z_frame` (#33934).
     #[test]

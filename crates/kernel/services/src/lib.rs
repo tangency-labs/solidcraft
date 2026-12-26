@@ -6,8 +6,8 @@
 
 /// What a forms service refuses (scx-forms).
 pub use scx_forms::FormsError;
-/// Subdivision control cages (scx-forms `cage`).
-pub use scx_forms::cage as form_cage;
+/// Subdivision control cages (scx-forms `cage`), and main's cage services scx does not have.
+pub mod form_cage;
 /// Ordered source-curve controls and rim tests (scx-forms `curves`).
 pub use scx_forms::curves as form_curves;
 /// Fills: Coons nets, quad caps, recharting, linkage and regularity (scx-forms `fill`).

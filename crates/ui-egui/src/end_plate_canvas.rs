@@ -21,6 +21,7 @@ use crate::{
 use egui::{Color32, CursorIcon, FontId, Key, PointerButton, Pos2, Rect, Sense, Shape, Stroke, Vec2, pos2, vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::expr;
+use solidcraft_engine::doc::tolerance::DIAMETER_SIGN;
 use solidcraft_theme::Tokens;
 use solidcraft_viewport::Camera;
 
@@ -252,7 +253,7 @@ fn member_outline(k: &EndPlate) -> [Option<&Value>; 2] {
 }
 
 /// The Mating Surface's holes: radius, slot centre to centre, top and bottom chamfers (mm). Its
-/// own Ø, else the end plate's.
+/// own ⌀, else the end plate's.
 fn mating_hole(params: &Value, vals: &Vals) -> (f64, f64, f64, f64) {
     let end = hole_size(params, false, vals).0;
     let get = |key: &str| crate::end_plate_geom::num(params.pointer(&format!("/mating/{key}")), vals).filter(|v| *v >= 0.0);
@@ -753,7 +754,7 @@ fn paint_dim(painter: &egui::Painter, view: &View, d: &Dim, ink: Color32, t: &To
     let text = match (text, d.key) {
         (Some(text), _) => text.to_string(),
         (_, "cor") => format!("{} × 45°", fmt(d.value)),
-        (_, "dia") => format!("Ø{}", fmt(d.value)),
+        (_, "dia") => format!("{DIAMETER_SIGN}{}", fmt(d.value)),
         _ => fmt(d.value.abs()),
     };
     let galley = painter.layout_no_wrap(text, FontId::monospace(t.font_small), ink);
@@ -1190,11 +1191,11 @@ pub(crate) fn split(app: &mut SolveApp, (feature, ends): (u64, Vec<u64>)) {
     }
 }
 
-/// `4 × Ø18`, or `4 × Ø18 · Slot c-c 20` for slots: the plate's holes, for the preview.
+/// `4 × ⌀18`, or `4 × ⌀18 · Slot c-c 20` for slots: the plate's holes, for the preview.
 fn hole_label(k: &EndPlate, vals: &Vals) -> Option<String> {
     let n = holes(&k.params, vals).len();
     let (r, slot) = hole_size(&k.params, k.face, vals);
-    let round = format!("{n} × Ø{}", fmt(2.0 * r));
+    let round = format!("{n} × {DIAMETER_SIGN}{}", fmt(2.0 * r));
     (n > 0).then(|| if slot > 0.0 { format!("{round} · {} {}", tr!("ui.end_plate.slot"), fmt(slot)) } else { round })
 }
 

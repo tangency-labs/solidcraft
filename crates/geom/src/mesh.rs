@@ -1166,20 +1166,21 @@ fn smooth_seam(mesh: &Mesh, i: usize, cos: f64, face_tris: Option<&mut Option<Fa
 
 /// A ray's frame for watertight triangle hits (scx-forms `view_queries::RayFrame`), on
 /// SolidCraft's vectors.
-pub(crate) struct RayFrame(solidcraft_kernel_services::forms_view_queries::RayFrame);
+pub struct RayFrame(solidcraft_kernel_services::forms_view_queries::RayFrame);
 
 impl RayFrame {
-    pub(crate) fn new(o: Vec3, dir: Vec3) -> Option<Self> {
+    /// The frame of the ray from `o` along `dir`; `None` for a direction zero or not finite.
+    pub fn new(o: Vec3, dir: Vec3) -> Option<Self> {
         solidcraft_kernel_services::forms_view_queries::RayFrame::new(crate::scx_values::point(o), crate::scx_values::vector(dir)).map(Self)
     }
 
     /// The distance along the ray to a triangle, in units of the direction's length.
-    pub(crate) fn hit(&self, triangle: [Vec3; 3]) -> Option<f64> {
+    pub fn hit(&self, triangle: [Vec3; 3]) -> Option<f64> {
         self.0.hit(triangle.map(crate::scx_values::point))
     }
 
     /// The foremost hit among `triangles` and its index; the first wins a tie.
-    pub(crate) fn nearest(&self, triangles: impl Iterator<Item = Option<[Vec3; 3]>>) -> Option<(f64, usize)> {
+    pub fn nearest(&self, triangles: impl Iterator<Item = Option<[Vec3; 3]>>) -> Option<(f64, usize)> {
         self.0.nearest(triangles.map(|t| t.map(|t| t.map(crate::scx_values::point))))
     }
 }

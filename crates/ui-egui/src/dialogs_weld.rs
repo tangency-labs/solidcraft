@@ -140,6 +140,8 @@ struct Built {
     stake_size: Option<f64>,
     /// Why it has no other side on these parts (Other side and Both greyed), if it has none.
     no_other: Option<&'static str>,
+    /// For a fillet, whether All around would lay nothing more.
+    no_around: bool,
     /// For a butt weld, whether it joins a T whose stem is cut from one face only.
     t_one_face: bool,
     /// What it was built from: the weld and the model.
@@ -494,6 +496,7 @@ fn show_preview(state: &mut WeldDialog, built: Result<solidcraft_engine::weld_be
             state.panel.path_run = built.path_run;
             state.panel.path_course = built.path_course;
             state.panel.section_runs = built.sections;
+            state.panel.no_corners = !built.beads.is_empty() && built.corners.is_empty();
             state.panel.preview_corners = built.corners;
             (built.beads, built.course)
         }
@@ -506,6 +509,7 @@ fn show_preview(state: &mut WeldDialog, built: Result<solidcraft_engine::weld_be
             state.panel.path_course.clear();
             state.panel.section_runs.clear();
             state.panel.preview_corners.clear();
+            state.panel.no_corners = false;
             (Vec::new(), None)
         }
     };
@@ -684,16 +688,21 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             if !matches!(&d.kind, Kind::Weld(state) if state.panel.floating) {
                 fields.remove("groove");
             }
-            fields.remove("symbol");
-            // (nor its colour or texture: the beads previewed take those as they are)
-            fields.remove("bead_colour");
-            fields.remove("plain_texture");
+            // (nor its colour or texture: the beads previewed take those as they are; nor what only
+            // the symbol, its tail or the lists say, W120)
+            for look in ["symbol", "bead_colour", "plain_texture", "symbol_look", "field_weld", "tail_text", "wps", "filler", "ndt", "density"] {
+                fields.remove(look);
+            }
         }
         asked.to_string()
     };
     let Kind::Weld(state) = &mut d.kind else { return false };
     restyle(state);
-    // one preview is worked out at a time: a newer one starts when the one running is done
+    // one preview is worked out at a time: a newer one starts when the one running is done, but
+    // Done does not wait for one no longer asked for: it ends by itself, its beads dropped (W122)
+    if key != state.previewed && d.op_auto.ok_waiting.is_some() && state.jobs.build.take().is_some() {
+        state.jobs.stand_in = None;
+    }
     let waiting = key != state.previewed && state.jobs.build.is_some();
     if waiting {
         // (curved beads stop where they next ask; every other build runs to its end)
@@ -707,35 +716,51 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
         match plan {
             Ok(Some((mut settings, world))) => {
                 let task = state.jobs.editor.0.next_task();
+                // an edited weld's own beads, while nothing but its look changed: not built again,
+                // and Done has nothing to wait for (W120, W122)
+                let standing = state.editing.and_then(|id| app.session.standing_weld_preview(id, &settings, &world));
                 // curved beads take seconds: Done need not wait for them
-                let slow = solidcraft_engine::weld_beads::weld_goes_curved(&settings, &world)
+                let slow = standing.is_none()
+                    && solidcraft_engine::weld_beads::weld_goes_curved(&settings, &world)
                     && settings.weld_type == "fillet"
                     && settings.path.is_none()
                     && settings.extent.is_none()
                     && settings.spans.is_none();
-                state.jobs.drafted = slow;
+                state.jobs.drafted = slow || standing.is_some();
                 if slow {
                     app.session.keep_weld_draft(settings.clone(), &world, Vec::new());
                     state.jobs.since = Some(web_time::Instant::now());
                 }
                 // a weld whose exact build takes seconds shows a quick stand-in first
                 let (quick, on, asked) = (settings.clone(), world.clone(), task.clone());
-                state.jobs.stand_in = Some((key.clone(), off_thread(move || solidcraft_engine::weld_beads::weld_stand_in_for(&asked, &quick, &on))));
+                state.jobs.stand_in = standing
+                    .is_none()
+                    .then(|| (key.clone(), off_thread(move || solidcraft_engine::weld_beads::weld_stand_in_for(&asked, &quick, &on))));
                 let last = state.jobs.last.clone();
                 state.jobs.build = Some((
                     key,
-                    off_thread(move || Built {
-                        groove: solidcraft_engine::weld_beads::weld_groove_shape(&settings, &world),
-                        closed: solidcraft_engine::weld_beads::weld_runs_closed(&settings, &world),
-                        stake: solidcraft_engine::weld_beads::weld_is_stake(&settings, &world),
-                        stake_size: solidcraft_engine::weld_beads::weld_stake_size(&settings, &world),
-                        no_other: solidcraft_engine::weld_beads::weld_no_other_side(&settings, &world),
-                        t_one_face: solidcraft_engine::weld_beads::weld_t_cut_one_face(&settings, &world),
-                        // (the start its From/To or intermittent lengths chose afresh is saved in
-                        // the settings kept with the preview, for OK to place)
-                        beads: solidcraft_engine::weld_beads::build_weld_preview_for(&task, &mut settings, &world, last.as_deref()),
-                        task,
-                        from: (settings, world),
+                    off_thread(move || {
+                        let mut built = Built {
+                            groove: solidcraft_engine::weld_beads::weld_groove_shape(&settings, &world),
+                            closed: false,
+                            stake: solidcraft_engine::weld_beads::weld_is_stake(&settings, &world),
+                            stake_size: solidcraft_engine::weld_beads::weld_stake_size(&settings, &world),
+                            no_other: solidcraft_engine::weld_beads::weld_no_other_side(&settings, &world),
+                            no_around: solidcraft_engine::weld_beads::weld_no_way_around(&settings, &world),
+                            t_one_face: solidcraft_engine::weld_beads::weld_t_cut_one_face(&settings, &world),
+                            // (the start its From/To or intermittent lengths chose afresh is saved in
+                            // the settings kept with the preview, for OK to place)
+                            beads: standing.map_or_else(
+                                || solidcraft_engine::weld_beads::build_weld_preview_for(&task, &mut settings, &world, last.as_deref()),
+                                Ok,
+                            ),
+                            task,
+                            from: (settings, world),
+                        };
+                        // (read with what the build left out: a side with no bead is not all around)
+                        let notices = built.beads.as_ref().map_or(&[][..], |preview| &preview.notices);
+                        built.closed = solidcraft_engine::weld_beads::weld_runs_closed(&built.from.0, &built.from.1, notices);
+                        built
                     }),
                 ));
             }
@@ -743,6 +768,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
                 show_preview(state, Ok(Default::default()));
                 read_closed(state, false);
                 state.panel.no_other_side = None;
+                state.panel.no_way_around = false;
                 state.panel.t_one_face = false;
             }
             Err(why) => show_preview(state, Err(why)),
@@ -789,7 +815,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             // the corners that turn either way get a ghost of the shape a click gives (pg2 W2):
             // built once more after the beads are shown, so the preview never waits for it
             let turned: Vec<([f64; 3], &'static str)> = built.beads.as_ref().map_or(Vec::new(), |preview| {
-                preview.corners.iter().filter(|c| c.2).map(|&(at, now, _)| (at, state.panel.corner_next(now))).collect()
+                preview.corners.iter().filter(|c| c.2).map(|&(at, now, _, rounds)| (at, state.panel.corner_next(now, rounds))).collect()
             });
             state.jobs.ghosts = (!turned.is_empty()).then(|| {
                 let (settings, world) = (built.from.0.clone(), built.from.1.clone());
@@ -814,6 +840,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             state.panel.stake_size = built.stake_size;
             // no other side on these parts: the arrow side, the choice greyed with why (pg2 W2)
             state.panel.no_other_side = built.no_other;
+            state.panel.no_way_around = built.no_around;
             if built.no_other.is_some() {
                 state.panel.side = 0;
                 state.panel.both_sides = false;
@@ -860,7 +887,9 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
     // waiting, one frame after it lands (the panel may read it into its settings), so it places
     // those beads instead of building them again on the window thread (F9); drafted curved beads
     // never hold it (Done places them before they are ready)
-    let hold = waiting || ((state.jobs.build.is_some() || (landed && d.op_auto.ok_waiting.is_some())) && !state.jobs.drafted);
+    // (nor for beads being measured, a long chain's: placing them would measure them here, W121)
+    let measuring = app.session.weld_preview_measuring();
+    let hold = waiting || measuring || ((state.jobs.build.is_some() || (landed && d.op_auto.ok_waiting.is_some())) && !state.jobs.drafted);
     d.op_auto.pending |= hold;
     let told = hold && d.op_auto.ok_waiting.is_some();
     if told && !state.jobs.told_waiting {

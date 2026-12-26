@@ -209,6 +209,14 @@ impl<'a> Query<'a> {
         scx_bodyq::edge_distance(b, id, p3(p), &mut budget(), &self.stop).ok().map(|d| d.mm())
     }
 
+    /// As [`Query::edge_distance`], for a caller that holds the edge's own [`Query::edge_points`]
+    /// (main's #29013). scx's distance is exact and asked of the edge itself, so the points are
+    /// unused and the answer is the same.
+    #[must_use]
+    pub fn edge_distance_from(&self, e: usize, _points: &[(f64, Vec3)], p: Vec3, sag: f64) -> Option<f64> {
+        self.edge_distance(e, p, sag)
+    }
+
     /// Parameter spans `[t_lo, t_hi]` along edges whose two faces meet convexly by more than
     /// `min_angle_rad` radians: each edge scx proves convex all along, or within that angle of
     /// tangent, and convex past it somewhere (`scx_bodyq::convex_along` with the angle as its

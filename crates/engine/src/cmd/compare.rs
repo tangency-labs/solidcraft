@@ -306,7 +306,7 @@ enum CutFailure {
 
 /// Whether the work running on this thread was cancelled by whoever waits for it: the token over
 /// it (a design closing, a job's Cancel) or the watch over it (an agent's request cancelled).
-fn caller_cancelled() -> bool {
+pub(crate) fn caller_cancelled() -> bool {
     solidcraft_kernel::stop_token().is_some_and(|t| t.is_cancelled()) || solidcraft_kernel::watch::cancelled()
 }
 

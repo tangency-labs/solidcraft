@@ -68,6 +68,11 @@
 //!   faces turn back. Upstream aimed at the tolerance along a line through 0, and faces
 //!   parting at a small angle settled short of it until their steady distance read as a
 //!   coincidence.
+//! - **A reading that crossed back** (not upstream). Faces that cross again before they are the
+//!   tolerance apart are read past the second crossing, on the other side. The stepped
+//!   classification says so (`SideRead::CrossedBack`), and
+//!   [`crate::topology::edge::find_radial_sector_between`] asks the edge's other points for one
+//!   where the faces part on the side they leave the edge on.
 //! - **Loops.** The step-off loops of both classifications keep upstream's bound (20
 //!   rounds of growing step-offs). No recursion.
 
@@ -198,6 +203,27 @@ pub fn edge_faces(brep: &Brep, edge: EdgeId) -> Result<Vec<FaceId>> {
 }
 
 // ---- bounding boxes ---------------------------------------------------------------------
+
+/// Not upstream (solidcraft#37439): the edges of `brep` between two vertices nearer each other
+/// than a hundredth of the smallest of `sizes`, the sizes of the blends built on it. One the body
+/// did not have before the blends is a speck left where two of them only just cross, not a
+/// feature of theirs.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dead edge or vertex.
+pub fn speck_edges(brep: &Brep, sizes: &[f64]) -> Result<usize> {
+    let speck = sizes.iter().copied().fold(f64::INFINITY, f64::min) / 100.0;
+    let mut count = 0;
+    for &e in brep.edge_list() {
+        if let [v, w] = *edge_vertices(brep, e)?.as_slice() {
+            if v != w && (brep.vertex(v)?.point - brep.vertex(w)?.point).length() < speck {
+                count += 1;
+            }
+        }
+    }
+    Ok(count)
+}
 
 /// `SmEdge::CalculateBoundingBox`: the asked-for boxes of the edge's curve over the
 /// edge's interval. With `tight` the axis aligned box is
@@ -717,6 +743,33 @@ pub fn radial_sector_classify_between(
     other_brep: Option<&mut Brep>,
     classify_eu: EdgeuseId,
 ) -> Result<RadialSectorClass> {
+    radial_sector_classify_stepped(
+        k,
+        brep,
+        edge,
+        normalized_param,
+        sector_eu,
+        other_brep,
+        classify_eu,
+    )
+    .map(|(class, _)| class)
+}
+
+/// [`radial_sector_classify_between`], and how its side compares with the one the faces leave the
+/// edge on (not upstream, [`SideRead`]).
+///
+/// # Errors
+///
+/// As [`radial_sector_classify_between`].
+pub(crate) fn radial_sector_classify_stepped(
+    k: &Kernel,
+    brep: &mut Brep,
+    edge: EdgeId,
+    normalized_param: f64,
+    sector_eu: EdgeuseId,
+    other_brep: Option<&mut Brep>,
+    classify_eu: EdgeuseId,
+) -> Result<(RadialSectorClass, SideRead)> {
     let point = edge_point(
         k,
         brep,
@@ -725,7 +778,8 @@ pub fn radial_sector_classify_between(
         other_brep.as_deref(),
         classify_eu,
     )?;
-    sector_classify(
+    let mut steps = Steps::default();
+    let class = sector_classify(
         k,
         brep,
         edge,
@@ -734,11 +788,13 @@ pub fn radial_sector_classify_between(
         other_brep,
         classify_eu,
         true,
+        &mut steps,
     )?
     .ok_or(SolidError::port_invariant(
         OP_RADIAL,
         "the sector classification steps off the edge and so always classifies",
-    ))
+    ))?;
+    Ok((class, side_read(steps, class)))
 }
 
 /// [`radial_sector_classify_between`] where the binormals at the edge decide (not
@@ -777,6 +833,7 @@ pub fn radial_sector_classify_at_edge(
         other_brep,
         classify_eu,
         false,
+        &mut Steps::default(),
     )
 }
 
@@ -982,6 +1039,7 @@ pub fn lamina_side_classify_at_edge(
             Some(brep),
             lamina_eu,
             true,
+            &mut Steps::default(),
         )?;
         if sector == Some(RadialSectorClass::Inside) {
             return Ok(Some(s1.tangent.dot(s3.tangent) < 0.0));
@@ -1084,18 +1142,77 @@ fn inside_by_steps(
         return None;
     }
     let ([to1, to2, to3], [bin1, bin2, bin3]) = (steps, binormals);
-    let (beside, along) = if (to3 - to1).length() <= (to3 - to2).length() {
-        (bin1, to1)
-    } else {
-        (bin2, to2)
-    };
-    let gap = along.cross(to3).length() / along.length();
+    let beside = if nearer_first(steps) { bin1 } else { bin2 };
     let angle = beside.angle_between(bin3).ok()?;
-    side_by_points(angle, gap, reach).then(|| to3.is_inside_sector(to1, normal, to2))
+    side_by_points(angle, parting(steps), reach).then(|| to3.is_inside_sector(to1, normal, to2))
+}
+
+/// Whether the third of `steps`, the classified face's, ends nearer the first than the second.
+fn nearer_first([to1, to2, to3]: [Vec3; 3]) -> bool {
+    (to3 - to1).length() <= (to3 - to2).length()
+}
+
+/// How far the third of `steps`, the classified face's, has parted from the line of the nearer of
+/// the other two ([`inside_by_steps`]). Not a number for a line of no length.
+fn parting(steps: [Vec3; 3]) -> f64 {
+    let [to1, to2, to3] = steps;
+    let along = if nearer_first(steps) { to1 } else { to2 };
+    along.cross(to3).length() / along.length()
+}
+
+/// What the steps of a classification have shown, for [`side_read`] (not upstream).
+#[derive(Clone, Copy, Default)]
+struct Steps {
+    /// Whether the classified face leaves the edge inside the sector, `None` where it leaves it
+    /// parallel to one of the sector's faces and shows no side there.
+    at_edge: Option<bool>,
+    /// Whether the last step has parted from the faces beside it, square to them, by more than
+    /// the two edges may lie apart.
+    parted: bool,
+}
+
+/// How a side read off the edge compares with the one the faces leave the edge on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SideRead {
+    /// Inside the sector, though the face leaves the edge outside it.
+    CrossedBack,
+    /// Inside the sector, where the face leaves the edge into it, and read where the two have
+    /// parted by more than the tolerance.
+    Parted,
+    /// Anything else.
+    Other,
+}
+
+/// How the side of `class` compares with the one the faces leave the edge on (not upstream).
+///
+/// The steps go on until the faces are more than the tolerance apart. Two faces that cross in two
+/// lines near each other part between them only by the hump of [`parting_step`]'s parabola. Under
+/// the tolerance that is no exit, and the steps run on over the second line to where the faces
+/// part on the other side. A cylinder of radius r that leaves a plane at a small angle α along its
+/// axis crosses it in a hairpin, its two branches 2w apart at a distance w² / (2 r α) from the
+/// tip. Between them the two part by w² / (2 r): with r = 4.5, by under 2e-5 where w is under
+/// 0.0134, though by 3e-4 where the hairpin is widest (solidcraft#38174).
+///
+/// Two faces that only touch look the same from one point. Their edge lies near the line of
+/// contact, not on it: at x beside it, faces whose curvatures across it differ by κ leave the edge
+/// κ x apart in direction, towards each other on the contact's side, and the steps cross that line
+/// to where the faces part, which is the right side. What tells the two apart is the rest of the
+/// edge. Touching faces are at most κ x² / 2 apart at their edge, which is within its tolerance,
+/// so they part by no more than that on the wrong side at any point; faces that cross in a hairpin
+/// part by more than the tolerance where it is wide ([`SideRead::Parted`]). A coil of wire radius
+/// 0.65 in a rod of 13 has κ = 1.46, and an edge 0.005 beside the contact is within 2e-5 of both,
+/// though the two leave it 0.4 degrees apart.
+fn side_read(steps: Steps, class: RadialSectorClass) -> SideRead {
+    match (steps.at_edge, class) {
+        (Some(false), RadialSectorClass::Inside) => SideRead::CrossedBack,
+        (Some(true), RadialSectorClass::Inside) if steps.parted => SideRead::Parted,
+        _ => SideRead::Other,
+    }
 }
 
 /// The body of [`radial_sector_classify_between`] (`step` set) and
 /// [`radial_sector_classify_at_edge`] (`step` clear: `None` instead of the first step).
+/// `shown` is given what the steps show, for [`side_read`].
 #[allow(clippy::too_many_arguments)] // upstream's arguments and the step choice
 fn sector_classify(
     k: &Kernel,
@@ -1106,6 +1223,7 @@ fn sector_classify(
     mut other_brep: Option<&mut Brep>,
     classify_eu: EdgeuseId,
     step: bool,
+    shown: &mut Steps,
 ) -> Result<Option<RadialSectorClass>> {
     // locals
     let eu_radial =
@@ -1345,7 +1463,9 @@ fn sector_classify(
             ];
             // A face already left keeps an earlier, shorter step than the classified face's: the
             // distance between the two is no parting, and the binormals decide.
-            let by_steps = if sector_left || radial_left {
+            let left = sector_left || radial_left;
+            shown.parted = !left && parting(steps) > tolerance.max(reach);
+            let by_steps = if left {
                 None
             } else {
                 inside_by_steps(steps, [s1.binormal, s2.binormal, bin3], norm1, reach)
@@ -1408,6 +1528,12 @@ fn sector_classify(
         ang1 = vec_status(s1.binormal.angle_between(s2.binormal), OP_RADIAL)?;
         ang2 = vec_status(s1.binormal.angle_between(bin3), OP_RADIAL)?;
         ang3 = vec_status(s2.binormal.angle_between(bin3), OP_RADIAL)?;
+
+        // the side at the edge, where the binormals show one: faces closer than this are
+        // parallel there, as for the zero sector above
+        if count == 0 && !lamina_edge && ang2.min(ang3) > EFF_ZERO_SQRT {
+            shown.at_edge = Some(inside);
+        }
 
         // when any of the binormal angles are less than 10 degrees then classify the
         // surfaces at an increased step off distance from the edge
@@ -2136,6 +2262,38 @@ mod tests {
             assert_eq!(read(across), None, "{across}");
         }
         assert_eq!((read(7e-5), read(-7e-5)), (Some(true), Some(false)));
+    }
+
+    /// solidcraft#38174: a face read inside the sector has crossed back only where it leaves the
+    /// edge outside it, and is sure only where it leaves it into the sector and has parted. A face
+    /// parallel to the sector's at the edge shows neither, nor does a coincidence.
+    #[test]
+    fn a_side_is_compared_with_the_one_at_the_edge() {
+        use RadialSectorClass::{CoincidentSector, Inside, Outside, ZeroSector};
+        let read = |at_edge, parted, class| side_read(Steps { at_edge, parted }, class);
+        for parted in [true, false] {
+            assert_eq!(read(Some(false), parted, Inside), SideRead::CrossedBack);
+            assert_eq!(read(None, parted, Inside), SideRead::Other);
+            for at_edge in [Some(true), Some(false), None] {
+                for class in [Outside, CoincidentSector, ZeroSector] {
+                    assert_eq!(read(at_edge, parted, class), SideRead::Other);
+                }
+            }
+        }
+        assert_eq!(read(Some(true), true, Inside), SideRead::Parted);
+        assert_eq!(read(Some(true), false, Inside), SideRead::Other);
+    }
+
+    /// The parting is square to the nearer face's step: 0.001 across for steps of 0.1 along x, one
+    /// of them 0.02 longer than the other, whichever way along x the face goes.
+    #[test]
+    fn a_parting_is_square_to_the_nearer_step() {
+        let (x, back) = (Vec3::X, Vec3::new(-1.0, 0.0, 0.0));
+        for along in [0.12, -0.12] {
+            let gap = parting([0.1 * x, 0.1 * back, Vec3::new(along, 1e-3, 0.0)]);
+            assert!((gap - 1e-3).abs() < 1e-15, "{gap}");
+        }
+        assert!(parting([Vec3::ZERO; 3]).is_nan());
     }
 
     #[test]

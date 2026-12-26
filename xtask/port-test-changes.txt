@@ -112,6 +112,14 @@ crates/engine/src/cmd/frame_tests.rs::assert_box_tube_fit_as_on_main unknown mai
 crates/engine/src/cmd/motion_analysis_tests.rs::interference_is_deepest_where_the_parts_share_the_most_volume D91 the depth was a certified lower bound, at most the true 5 mm
 crates/engine/src/cmd/motion_collide_tests.rs::degenerate_and_non_finite_bodies_are_checked_or_named D92 a body in an overlapping pair whose depth is not resolved against the tolerance is named DepthUnresolved...
 crates/engine/src/cmd/motion_tests.rs::contact_check_decides_a_spline_shell_by_its_shared_volume unknown main asserts the shell holds a face solidcore keeps as an offset blend record (Surface::Blend with...
+crates/engine/src/cmd/open_kept_tests.rs::a_body_an_older_version_kept_hides_one_that_came_out_differently D180 our words, and one undo step to the rebuilt body
+crates/engine/src/cmd/open_kept_tests.rs::a_body_renamed_before_the_rebuild_ended_is_there_once_under_its_new_name D180 a body that came out differently is said in our words
+crates/engine/src/cmd/open_kept_tests.rs::a_configuration_that_leaves_an_older_versions_copy_out_still_does D180 only a body that came out differently is said
+crates/engine/src/cmd/open_kept_tests.rs::a_design_that_went_through_0_69_2_has_its_form_body_once D180 the copy is left out only where the rebuilt body is proved the same
+crates/engine/src/cmd/open_kept_tests.rs::a_drawing_of_an_older_versions_copy_keeps_its_dimension D180 nothing is said where the two are the same
+crates/engine/src/cmd/open_kept_tests.rs::a_kept_body_that_builds_again_beside_the_window_stays_the_only_one D180 the copy proved the same is left out, with no undo step
+crates/engine/src/cmd/open_kept_tests.rs::a_kept_body_that_builds_again_stays_the_only_one D180 the copy proved the same is left out, with no undo step
+crates/engine/src/cmd/open_kept_tests.rs::a_linked_design_that_went_through_0_69_2_comes_in_with_its_body_once D180 the copy is left out only where the rebuilt body is proved the same
 crates/engine/src/cmd/open_saved_model.rs::an_edit_while_the_rebuild_is_pending_keeps_the_saved_shape_as_the_same_edit_after_it_does D100 the pinned gap (APP-25) is closed by main's #36535: the saved shape is kept either way
 crates/engine/src/cmd/open_saved_model.rs::reordered_faces_compare_equal D97 this also counted the old comparison's exact solves a point; that comparison is gone, the outcome stays
 crates/engine/src/cmd/sheet_dxf_tests.rs::byte_regressions D42 these 54 outputs were pinned by length and SHA-256 as first recorded from upstream main (c0fb2cbce9) and...
@@ -131,6 +139,7 @@ crates/engine/src/cmd/surface.rs::a_large_patch_saved_by_0_64_0_is_made_again_an
 crates/engine/src/cmd/surface.rs::extend_at_the_middle_only_says_why_the_offset_is_too_far unknown scx's reason is the true one (ruling 2026-12-23): 20 mm towards a centre 10 mm away folds over itself
 crates/engine/src/cmd/surface.rs::extend_both_sloping_tops_of_two_whole_box_flat_walls D124 each top moves exactly the 5 typed, so the walls end at different heights and the crease has a step
 crates/engine/src/cmd/surface.rs::extend_refuses_a_face_that_must_move_on_with_a_second_pick D124 no edge moves on past the 5 typed, so nothing refuses; areas and step derived
+crates/engine/src/cmd/surface_boundary_tests.rs::a_network_of_curves_that_run_past_saved_by_0_71_0_opens_live D180 the kept body stays, one undo step from the rebuilt one
 crates/engine/src/kernel_case_tests.rs::wall PF5383 the refused fillet was the two top edges of a 30 x 2 x 10 wall at R1.5, which rule B builds as the two...
 crates/engine/src/plugin/tests.rs::nested_plugin_edits_save_their_current_token_without_retagging_at_acceptance D10 a save here stamps the design with scx's route (owner ruling 2026-12-09
 crates/engine/src/schema/features_tests.rs::fillet_replies_match_its_output_schema D39 r 15 on the plate's edge builds under rule B, so it applies no reduced radius
@@ -140,7 +149,6 @@ crates/engine/src/tests.rs::a_chamfer_along_a_tangent_chain_into_a_round_is_not_
 crates/engine/src/tests.rs::a_chamfer_whose_band_overlaps_a_chain_chamfer_is_refused_naming_a_size_that_builds PF8867 two of the four windows fit beside the right rail and build; the other two stay refused
 crates/engine/src/tests.rs::a_pattern_of_a_reduced_fillet_rounds_each_copy_alike D39 the copies were a 6 mm wide post on the plate with its four uprights at 3.5 reduced to 3
 crates/engine/src/tests.rs::a_round_whose_contact_line_misses_the_seam_it_joins_across_builds_to_the_opening D39 at 6 the pin refuses the round as too large, naming about 3.72, the largest ball that touches the...
-crates/engine/src/tests.rs::a_round_whose_edge_a_larger_round_removes_mitres_into_it D18+PF2689 this asserted solidcore's outcome, the upright dropped with the warning "the edge at (0, 0, 10) was...
 crates/engine/src/tests.rs::a_size_past_the_kernels_limit_is_refused_naming_the_limit unknown main builds a bore of radius 0.0000005 mm along a spline; scx refuses it on purpose, below its resolution of...
 crates/engine/src/tests.rs::a_sketch_on_a_face_stays_on_that_face PF5388 the message says the name without the marks (`?`), which only the file keeps
 crates/engine/src/tests.rs::a_variable_round_peaking_halfway_round_a_cone_rim_builds_at_every_height D3+PF2614+PF2670 5 faces became 6: the corner ball's sphere patch at the law minimum is a face
@@ -167,10 +175,10 @@ crates/engine/src/tests/blend_fit.rs::crease_round_too_large_for_a_narrow_round_
 crates/engine/src/tests/blend_fit.rs::oversized_fillet_reports_the_fit_size_that_applies_cleanly D39 the two oversized fillets were the 14 x 6 x 10 bar's four uprights at 3.5 (fit 3) and the 80 x 15 x 20...
 crates/engine/src/tests/blend_fit.rs::shallow_circle_boss_round_above_its_height_is_the_edge_contact_round D39+PF4599 0.6 was refused naming 0.29 mm, as the pin refuses it
 crates/engine/src/tests/chamfer_beside_a_seam_saved.rs::a_chamfer_0_69_0_made_too_wide_beside_a_seam_gets_its_size PF7481+PF8804 the volume is the integral of a chamfer held at 3.5 along each face, 2143589.01; main's 2143595.471 leaves 6.456 more
-crates/engine/src/tests/chord_g2_band_features.rs::a_round_0_69_0_lost_a_piece_of_a_pin_to_says_so_when_opened D125+PF7468 the rebuild keeps the pin in the round, at the derived volume
+crates/engine/src/tests/chord_g2_band_features.rs::a_round_that_would_remove_the_middle_of_a_short_pin_is_refused D125+PF7468 the rounds keep the pin, at the derived volume
 crates/engine/src/tests/chord_g2_band_features.rs::chord_and_g2_rounds_beside_a_pin_keep_it D125+PF7468 scx builds these rounds with the pin whole where main refuses them
 crates/engine/src/tests/chord_g2_band_features.rs::rounds_0_69_0_lost_a_pin_and_a_hole_to_say_so_when_opened D125+PF7468 the rebuild has the chord round and the pin, not a refusal
-crates/engine/src/tests/chord_g2_band_features.rs::rounds_that_would_remove_a_piece_of_a_short_pin_are_refused D125+PF7468 the rounds keep the pin, at the derived volume
+crates/engine/src/tests/chord_g2_band_features.rs::rounds_keep_the_piece_of_a_short_pin_that_stands_out D125+PF7468 the rounds keep the pin, at the derived volume
 crates/engine/src/tests/drafted_off_xy_saved.rs::a_feature_refused_at_a_narrow_bump_names_it D181 a refusal names a size that builds, not the largest that fits
 crates/engine/src/tests/fillet_cone_run_out_saved.rs::a_round_run_out_onto_cone_frusta_saved_by_0_67_1_opens_rebuilt_on_the_cones D97 the round's ends capped by the cones and not by spline faces on them: the same solid, opened as rebuilt
 crates/engine/src/tests/fillet_inside_out_saved.rs::a_fillet_0_69_0_turned_inside_out_is_refused_when_its_design_is_opened unknown scx's reason is the true one (ruling 2026-12-23): the body is turned inside out
@@ -185,8 +193,6 @@ crates/engine/src/tests/rim_blend_past_the_side_saved.rs::a_refused_rim_blend_bu
 crates/engine/src/tests/robustness.rs::rounds_wider_than_half_the_wall_meet_in_a_mitre_and_never_open_the_surface D39 radius 1 was refused, as the pin refuses it
 crates/engine/src/tests/transform_face_through_saved.rs::a_block_0_69_0_lost_to_its_hollow_is_back_when_the_step_runs_again unknown main looks for solidcore's words of the refusal; scx refuses the same step in its own, and the test now names the step
 crates/engine/src/tests/tube_under_a_fillet.rs::a_chamfer_0_70_0_filled_a_bore_with_says_so_when_opened D160+PF8899 the rebuilt chamfer was refused; it covers the tube and leaves the bore open, at the derived volume
-crates/engine/src/tests/tube_under_a_fillet.rs::a_fillet_over_a_tube_leaves_nothing_in_its_bores D170+PF8695+PF8899 the fillet covers the tube's ring and leaves the bores open, at the derived volume
-crates/engine/src/tests/tube_under_a_fillet.rs::a_round_on_the_wall_s_top_does_not_let_the_bores_be_filled D170+PF8695+PF8899 the fillet covers the tube's ring and leaves the bores open, at the derived volume
 crates/engine/src/thread_tests.rs::a_modelled_thread_keeps_each_flank_as_one_face D58 the saved pick is a point of the exact flank (the face's spot projected onto it, as a named face's point...
 crates/engine/src/thread_tests.rs::a_tapped_hole_saved_with_half_turn_flanks_keeps_them_through_an_edit D25 main proved the old faces kept, split at every half turn (more than twice the continuous count)
 crates/engine/src/thread_tests.rs::a_threaded_rims_chamfer_below_a_counterbore_does_not_notch_its_wall D181 a refusal names a size that builds, not the largest that fits

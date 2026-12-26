@@ -312,7 +312,7 @@ fn placeholder_identifier(n: &str) -> bool {
         || ["none", "unknown", "any"].iter().any(|v| n.eq_ignore_ascii_case(v))
 }
 
-fn usable_identifier(text: &str) -> bool {
+pub(super) fn usable_identifier(text: &str) -> bool {
     !generic_name(text) && !placeholder_identifier(text)
 }
 

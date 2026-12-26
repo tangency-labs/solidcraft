@@ -7,6 +7,39 @@ use scx_step::write::{self as sw, Colour, ContextUncertainty, WriteError, WriteO
 use crate::body::{Body, colour_name};
 use crate::{KernelError, Result};
 
+/// An edition of AP242 a written file declares.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Ap242Edition {
+    /// Edition 1: `{ 1 0 10303 442 1 1 4 }`.
+    #[default]
+    First,
+    /// Edition 2: `{ 1 0 10303 442 3 1 4 }`.
+    Second,
+    /// Edition 3: `{ 1 0 10303 442 4 1 4 }`.
+    Third,
+    /// Edition 4: `{ 1 0 10303 442 7 1 4 }`.
+    Fourth,
+}
+
+impl Ap242Edition {
+    /// The edition's number, 1 to 4.
+    #[must_use]
+    pub fn number(self) -> u8 {
+        self.scx().number()
+    }
+
+    /// scx's name for it.
+    fn scx(self) -> scx_p21::protocol::Ap242Edition {
+        use scx_p21::protocol::Ap242Edition as Scx;
+        match self {
+            Self::First => Scx::First,
+            Self::Second => Scx::Second,
+            Self::Third => Scx::Third,
+            Self::Fourth => Scx::Fourth,
+        }
+    }
+}
+
 /// A named, optionally coloured body to export (coordinates in its part's frame, mm).
 pub struct ExportBody<'a> {
     pub name: String,
@@ -41,6 +74,9 @@ pub struct StepHeader {
     pub organization: String,
     /// FILE_DESCRIPTION text; `SolidCraft model` when empty.
     pub description: String,
+    /// The AP242 edition a STEP file declares (IGES has none). The first, the default, stands for the
+    /// lowest edition that holds all the file says.
+    pub edition: Ap242Edition,
 }
 
 /// STEP text and the exact written identity of each input body's faces.
@@ -71,7 +107,8 @@ fn options(h: &StepHeader) -> WriteOptions {
     o.file_name.preprocessor_version = PREPROCESSOR.into();
     o.file_name.originating_system = "SolidCraft".into();
     o.description = vec![if h.description.is_empty() { "SolidCraft model".into() } else { h.description.clone() }];
-    o
+    // One asked for by name must hold everything: what it does not is refused, as above.
+    if h.edition == Ap242Edition::First { o } else { o.in_edition(h.edition.scx()) }
 }
 
 /// A colour as the writer takes it; a colour's name is cleaned as an imported one is
@@ -258,6 +295,18 @@ mod tests {
     use solidcraft_geom::prelude::*;
     use solidcraft_math::det::DetMath as _;
     use solidcraft_values::Vec3;
+
+    /// A file declares the AP242 edition asked for, the first unless one is (#38947).
+    #[test]
+    fn a_file_declares_the_edition_asked_for() {
+        let b = crate::box_solid(Vec3::ZERO, Vec3::new(1.0, 2.0, 3.0)).unwrap();
+        for (edition, number, arc) in [(Ap242Edition::default(), 1, 1), (Ap242Edition::Third, 3, 4), (Ap242Edition::Fourth, 4, 7)] {
+            assert_eq!(edition.number(), number);
+            let header = StepHeader { edition, ..Default::default() };
+            let text = step_export_bodies(&[ExportBody { name: "Box".into(), body: &b, color: None }], &header).unwrap();
+            assert!(text.contains(&format!("{{ 1 0 10303 442 {arc} 1 4 }}")), "edition {number}");
+        }
+    }
 
     #[test]
     fn exported_face_ids_find_the_same_faces_after_import() {

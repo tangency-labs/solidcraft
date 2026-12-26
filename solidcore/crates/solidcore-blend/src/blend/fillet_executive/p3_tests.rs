@@ -841,7 +841,9 @@ fn state() -> FilletExecutive<Handle> {
         fit_open_limit: -1.0,
         fit_setback: -1.0,
         rollover_adjusting: false,
+        awaiting_rollover: Vec::new(),
         rail_retry: None,
+        held_end: None,
         polygons_at_their_limit: false,
         polygons_near_their_limit: false,
     }

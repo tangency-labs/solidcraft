@@ -199,6 +199,23 @@ fn words(what: &str, on: Option<&Body>, w: &Warning, sites: &mut Vec<Site>) -> S
             let place = edge_place(on, w.entity, sites);
             format!("could not check whether the {what} still reaches both faces beside {place}")
         }
+        // The edge is one of the finished body, whose numbers aren't at hand here.
+        WarningKind::LineContactKept => "two parts of the body touch each other along a line. The shape is as asked, but a later feature may refuse that line: move the cut a little to avoid it".to_string(),
+        // `largest` is rounded down, so that the wall shown is whole.
+        WarningKind::ThinBesideOpening { thinnest, largest } => {
+            let place = face(on, w.entity, sites);
+            let thin = thinnest.map_or_else(|| "thinner than asked".to_string(), |t| format!("only {} mm thick", trimmed_mm(t.mm())));
+            let whole = trimmed_mm((largest.mm() * 1e6).floor() / 1e6);
+            format!("the {what}: the wall beside {place}, next to the opening, is {thin}. A wall up to {whole} mm keeps its full thickness there")
+        }
+        WarningKind::StepFootKeptItsPlace { needs, has } => {
+            let place = edge_place(on, w.entity, sites);
+            format!(
+                "the {what}: the flat below the step at {place} is {} mm wide and the round there needs {} mm, so that round kept its place and the one on the step's top moved to meet it",
+                trimmed_mm(has.mm()),
+                trimmed_mm(needs.mm())
+            )
+        }
         // The quiet ones, and what a later scx adds.
         other => {
             let name = format!("{other:?}");

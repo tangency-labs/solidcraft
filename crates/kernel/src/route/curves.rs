@@ -316,6 +316,79 @@ pub fn curve_point(curve: &Curve, t: f64) -> Option<Vec3> {
     (p.x.is_finite() && p.y.is_finite() && p.z.is_finite()).then(|| v3(p))
 }
 
+/// How much of a curve [`curve_at`] reads at a parameter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CurveOrder {
+    /// The point only.
+    Point,
+    /// The point and the first derivative along the curve's own parameter.
+    Velocity,
+    /// The point, unit tangent and curvature vector ([`CurveAt::Jet`]); at a spline's knot, of
+    /// the knot span that starts there.
+    Jet,
+    /// As [`CurveOrder::Jet`], but at a spline's knot of the knot span that ends there: the curve
+    /// arriving at the parameter, for a piece of it that ends there.
+    JetBelow,
+}
+
+/// A curve at one parameter ([`curve_at`]), as far as the [`CurveOrder`] asked.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CurveAt {
+    /// The point.
+    Point(Vec3),
+    /// The point and the first derivative along the curve's parameter.
+    Velocity {
+        /// The point.
+        point: Vec3,
+        /// The first derivative.
+        first: Vec3,
+    },
+    /// The curve's differential geometry.
+    Jet {
+        /// The point.
+        point: Vec3,
+        /// The unit tangent, along the curve's parameter.
+        tangent: Vec3,
+        /// The curvature vector `κ N`, 1/mm: towards the centre of curvature, its length the
+        /// curvature; zero where the curve is straight.
+        curvature: Vec3,
+    },
+}
+
+impl CurveAt {
+    /// The point, whatever the order.
+    pub fn point(&self) -> Vec3 {
+        match *self {
+            CurveAt::Point(point) | CurveAt::Velocity { point, .. } | CurveAt::Jet { point, .. } => point,
+        }
+    }
+}
+
+/// `curve` at parameter `t`, as far as `order` asks (scx's [`Curve::jet`]). `None` where it has no
+/// such value: `t` is not finite, or the tangent vanishes there.
+///
+/// # Errors
+/// None: scx reads every curve it holds (the `Result` is main's signature).
+pub fn curve_at(curve: &Curve, t: f64, order: CurveOrder) -> Result<Option<CurveAt>, CurveRefused> {
+    let Some(point) = curve_point(curve, t) else { return Ok(None) };
+    let out = |v: XVec3| Vec3::new(v.x, v.y, v.z);
+    let side = if order == CurveOrder::JetBelow { Approach::Below } else { Approach::Above };
+    let [d1, d2] = curve.jet::<2>(t, side).d;
+    Ok(match order {
+        CurveOrder::Point => Some(CurveAt::Point(point)),
+        CurveOrder::Velocity => d1.is_finite().then(|| CurveAt::Velocity { point, first: out(d1) }),
+        CurveOrder::Jet | CurveOrder::JetBelow => {
+            let s2 = d1.dot(d1);
+            if !s2.is_finite() || s2 <= 0.0 {
+                return Ok(None);
+            }
+            // Of `d2`, the part square to the curve over the speed squared (as `scx_bodyq::edge_comb`).
+            let curvature = d1.cross(d2).cross(d1) * (1.0 / (s2 * s2));
+            curvature.is_finite().then(|| CurveAt::Jet { point, tangent: out(d1 * (1.0 / s2.sqrt())), curvature: out(curvature) })
+        }
+    })
+}
+
 /// How closely an arc length is bracketed (mm).
 const LENGTH_WIDTH: f64 = 1e-9;
 
@@ -1160,6 +1233,22 @@ mod tests {
         assert!((len - std::f64::consts::PI).abs() < 1e-9, "{len}");
         let near = closest_point(&arc, [0.0, 2.0, 0.0], 1e-9).unwrap().unwrap();
         assert!((near.distance - 1.0).abs() < 1e-9);
+    }
+
+    /// The unit half circle at its top: the point, its tangent along the turn, and its curvature
+    /// vector of length 1 back towards the centre.
+    #[test]
+    fn a_curve_at_a_parameter_gives_its_tangent_and_curvature() {
+        let arc = arc_through([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]]).unwrap();
+        for order in [CurveOrder::Jet, CurveOrder::JetBelow] {
+            let Some(CurveAt::Jet { point, tangent, curvature }) = curve_at(&arc, std::f64::consts::FRAC_PI_2, order).unwrap() else {
+                panic!("{order:?}: no jet")
+            };
+            for (got, want) in [(point, [0.0, 1.0, 0.0]), (tangent, [-1.0, 0.0, 0.0]), (curvature, [0.0, -1.0, 0.0])] {
+                assert!((got.x - want[0]).abs() < 1e-9 && (got.y - want[1]).abs() < 1e-9 && (got.z - want[2]).abs() < 1e-9, "{order:?}: {got:?}");
+            }
+        }
+        assert_eq!(curve_at(&arc, f64::NAN, CurveOrder::Point).unwrap(), None);
     }
 }
 

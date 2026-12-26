@@ -1,7 +1,7 @@
 //! The router's body-making operations ([`solidcraft_kernel_api::Modelling`]).
 
 use solidcraft_kernel_api::{
-    Axis2, BoolOp, ChamferSide, DraftCorner, ExtrudeSides, FilletTurn, Helix, OpKind, Primitive, RailFit, RevolveSides, Taper, TrimKeep,
+    Axis2, BoolOp, ChamferSide, DraftCorner, ExtrudeSides, FilletTurn, FirstFace, Helix, OpKind, Primitive, RailFit, RevolveSides, Taper, TrimKeep,
 };
 use solidcraft_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
@@ -251,6 +251,25 @@ pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
     held_boolean(a, b, op)?.map(|made| crate::validation::check_step("boolean", made)).transpose()
 }
 
+/// `body` cut by `tools` one after the other: what each left, up to the first that left nothing
+/// (`None`). Each cut is [`crate::boolean`]'s, so the answers are those of calling it for one tool at
+/// a time.
+///
+/// # Errors
+/// The first cut that fails.
+pub fn cut_in_turn(body: &Body, tools: &[&Body]) -> Result<Vec<Option<Body>>> {
+    let mut steps: Vec<Option<Body>> = Vec::with_capacity(tools.len());
+    for tool in tools {
+        let made = crate::boolean(steps.last().and_then(Option::as_ref).unwrap_or(body), tool, BoolOp::Cut)?;
+        let emptied = made.is_none();
+        steps.push(made);
+        if emptied {
+            break;
+        }
+    }
+    Ok(steps)
+}
+
 /// `made`, checked as the evaluation's validation mode says ([`crate::validation::check_step`]).
 fn checked(what: &str, made: Result<Body>) -> Result<Body> {
     made.and_then(|b| crate::validation::check_step(what, b))
@@ -430,7 +449,7 @@ fn held_tool<'a>(tool: &'a SplitTool, held: &dyn solidcraft_kernel_api::HeldBody
             let sheet = held_sheet(body, held)?;
             HeldSplitTool::Face { body: sheet, face: held_face_ids(body, &[*face])?.first().copied()? }
         }
-        SplitTool::Curves { plane, curves, along } => HeldSplitTool::Curves { plane: *plane, curves, along: *along },
+        SplitTool::Curves { plane, curves, along, one_curve } => HeldSplitTool::Curves { plane: *plane, curves, along: *along, one_curve },
         SplitTool::Curves3d { wires } => HeldSplitTool::Curves3d { wires },
     })
 }
@@ -545,12 +564,16 @@ pub fn chamfer_carrying_face(body: &Body, edges: &[Vec3], distance: f64) -> Resu
     checked("chamfer", held_one(body, OpKind::Chamfer, |k, o| k.chamfer_carrying_face(o.h, edges, distance)))
 }
 
-/// [`chamfer_sides`], carrying a flat face on as [`chamfer_carrying_face`].
-pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<Body> {
-    if held_by_scx(body) {
-        return checked("chamfer", crate::blend::chamfer_sides_carrying_face(body, edges, d1, side, flip));
+/// [`chamfer_sides`], carrying a flat face on as [`chamfer_carrying_face`], its first face the
+/// one `first` says.
+pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: impl Into<FirstFace>) -> Result<Body> {
+    let first = first.into();
+    // Which surface a face was sewn from is in `body`'s history, which a body another kernel holds
+    // need not have.
+    if held_by_scx(body) || first.sewn_from.is_some() {
+        return checked("chamfer", crate::blend::chamfer_sides_carrying_face(body, edges, d1, side, first));
     }
-    checked("chamfer", held_one(body, OpKind::Chamfer, |k, o| k.chamfer_sides_carrying_face(o.h, edges, d1, side, flip)))
+    checked("chamfer", held_one(body, OpKind::Chamfer, |k, o| k.chamfer_sides_carrying_face(o.h, edges, d1, side, first)))
 }
 
 /// An equal chamfer of the edges nearest to the given points.

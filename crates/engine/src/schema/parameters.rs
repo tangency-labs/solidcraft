@@ -623,6 +623,15 @@ pub struct ParamChanged {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+    /// One line for each assembly joint (mate) that held before the change and no longer does:
+    /// its name, the occurrences it joins and how far off it is, in the design's length unit.
+    /// The change itself is kept. Left out when every joint still holds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mate_warnings: Vec<String>,
+    /// The sketch constraints and dimensions that were on copies a sketch pattern no longer makes
+    /// after the change: they went with those copies. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lost_with_copies: Vec<super::sketch_modify::LostWithCopy>,
 }
 
 /// The shapes of a `parameters.change` reply.
@@ -953,6 +962,8 @@ pub enum ParameterUser {
     /// A part number built from an expression (its `part_number_expression`): a component's, or
     /// the design's own (component 0).
     PartNumber { component: u64, name: String },
+    /// A weld sized by an expression (`field` says which of its settings, e.g. `size.a`).
+    Weld { weld: u64, name: String, field: String },
 }
 
 impl From<ParamUser> for ParameterUser {
@@ -969,6 +980,7 @@ impl From<ParamUser> for ParameterUser {
             ParamUser::Mirror { occurrence, name, input } => ParameterUser::Mirror { occurrence, name, input },
             ParamUser::Occurrence { occurrence, name, input } => ParameterUser::Occurrence { occurrence, name, input },
             ParamUser::PartNumber { component, name } => ParameterUser::PartNumber { component, name },
+            ParamUser::Weld { weld, name, field } => ParameterUser::Weld { weld, name, field },
         }
     }
 }
@@ -1135,6 +1147,11 @@ pub struct ParamImportResult {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+    /// One line for each assembly joint (mate) that held before the import and no longer does:
+    /// its name, the occurrences it joins and how far off it is, in the design's length unit.
+    /// The import itself is kept. Left out when every joint still holds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mate_warnings: Vec<String>,
 }
 
 /// What `expr.evaluate` takes, as the handler reads it: see [`ExprEvaluateParams`].

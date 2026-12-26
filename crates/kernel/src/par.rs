@@ -96,6 +96,8 @@ pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl
     let end = crate::scx::ops::blend::round_end_held();
     // And whether a blend may open a closed cavity (#34666).
     let voids = crate::scx::ops::blend::voids_kept();
+    // And whether the work is a second try of work whose result the check refused (#35484).
+    let second = crate::rigor::is_second_try();
     let caller = std::thread::current().id();
     let kept_elsewhere = std::sync::atomic::AtomicU64::new(0);
     let one = |item: &T| {
@@ -109,7 +111,9 @@ pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl
                     crate::watch::scoped(watch.clone(), || {
                         crate::stop::scoped(stop.clone(), || {
                             crate::validation::within(scope.clone(), || {
-                                guard("parallel item", || Ok(crate::scx::ops::blend::within_voids(voids, || f(item)))).ok()
+                                crate::rigor::second_try(second, || {
+                                    guard("parallel item", || Ok(crate::scx::ops::blend::within_voids(voids, || f(item)))).ok()
+                                })
                             })
                         })
                     })
@@ -294,6 +298,18 @@ mod tests {
         assert!(map_on_threads(&items, 4, slow).iter().all(|r| *r == Some(ChamferCorner::Facet)));
         drop(facet);
         assert!(map_on_threads(&items, 4, slow).iter().all(|r| *r == Some(ChamferCorner::Mitre)));
+    }
+
+    /// Work tried again because the check refused its first result hands that to its worker threads,
+    /// and a worker thread keeps nothing of it (#35484).
+    #[test]
+    fn map_on_threads_carries_a_second_try() {
+        use crate::rigor::{is_second_try, second_try};
+        let items: Vec<u32> = (0..64).collect();
+        let seen = || map_on_threads(&items, 4, |_| is_second_try());
+        assert!(second_try(true, seen).iter().all(|r| *r == Some(true)));
+        assert!(!is_second_try());
+        assert!(seen().iter().all(|r| *r == Some(false)));
     }
 
     /// How two chamfers wider than their flat meet reaches the worker threads (decision 168), and is

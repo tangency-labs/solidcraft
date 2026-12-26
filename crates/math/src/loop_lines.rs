@@ -15,7 +15,7 @@
 //!
 //! Main keeps these in `cad_geom::loop_lines` (#27746); they moved here unchanged.
 
-use solidcraft_values::{Loop2, Seg2, Vec2};
+use solidcraft_values::{Loop2, Region2, Seg2, Vec2};
 
 use crate::vec_geom::Vec2Geom;
 use crate::{Loop2Geom, Seg2Geom};
@@ -237,6 +237,14 @@ pub fn join_stretches(mut stretches: Vec<[Vec2; 2]>, on_line: f64) -> Vec<[Vec2;
     out
 }
 
+/// The rectangle between the stretch `along` (from, to) of the line that starts at `start` and runs
+/// the unit direction `way`, and the same stretch moved by `aside`: its outer loop anticlockwise.
+#[must_use]
+pub fn band_beside(start: Vec2, way: Vec2, along: (f64, f64), aside: Vec2) -> Region2 {
+    let (from, to) = (start + way * along.0, start + way * along.1);
+    Region2 { outer: Loop2::polygon(&[from, to, to + aside, from + aside]).ccw(), holes: Vec::new() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -363,5 +371,17 @@ mod tests {
             join_stretches(vec![line(8.0, 9.0, 0.0), line(2.0, 5.0, 0.0), line(0.0, 1.0, 1.0), line(0.0, 2.0, 0.0), line(4.0, 6.0, 0.0),], 1e-7),
             [line(0.0, 6.0, 0.0), line(0.0, 1.0, 1.0), line(8.0, 9.0, 0.0)]
         );
+    }
+
+    /// The stretch 2..5 of a line up from (1, 0), moved 4 to either side: 3 x 4 = 12, anticlockwise
+    /// whichever side it lies on.
+    #[test]
+    fn a_band_beside_a_line_is_the_rectangle_on_that_side() {
+        let band = |aside: f64| band_beside(Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0), (2.0, 5.0), Vec2::new(aside, 0.0));
+        for (aside, inside) in [(4.0, Vec2::new(3.0, 3.0)), (-4.0, Vec2::new(-1.0, 3.0))] {
+            let r = band(aside);
+            assert!((r.outer.signed_area() - 12.0).abs() < 1e-12, "{aside}");
+            assert!(r.outer.contains(inside), "{aside}");
+        }
     }
 }

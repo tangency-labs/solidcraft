@@ -584,6 +584,8 @@ pub fn parse(text: &str) -> Result<ThemeFile, String> {
     if text.len() > MAX_BYTES {
         return Err(format!("a theme file is at most {} KiB", MAX_BYTES / 1024));
     }
+    // An editor may put a byte order mark in front; it is not part of the JSON.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let v: Value = serde_json::from_str(text).map_err(|e| format!("not a theme file: {e}"))?;
     from_value(&v)
 }
@@ -1767,6 +1769,12 @@ pub mod fixtures {
 mod tests {
     use super::fixtures::*;
     use super::*;
+
+    #[test]
+    fn a_theme_file_with_a_byte_order_mark_reads() {
+        let text = json!({"format":FORMAT,"name":"Night","base":"dark"}).to_string();
+        assert_eq!(parse(&format!("\u{feff}{text}")).unwrap(), parse(&text).unwrap());
+    }
 
     #[test]
     fn card_fill_defaults_and_theme_file_colours() {

@@ -531,8 +531,19 @@ pub(crate) fn fillet(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn)
 
 /// [`fillet`], with the picks whose edges a larger, overflowing round removed whole.
 pub(crate) fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
-    let (b, dropped) = imp::blend_dropping(body, "fillet", Kind::Round(turn), edges, &vec![radius; edges.len()])?;
+    removing(body, "fillet", Kind::Round(turn), edges, radius)
+}
+
+/// The blend of `edges`, all of one size, and the picks whose edges a larger, overflowing one
+/// removed whole.
+fn removing(body: &Body, what: &str, kind: Kind, edges: &[Vec3], size: f64) -> Result<(Body, Vec<Vec3>)> {
+    let (b, dropped) = imp::blend_dropping(body, what, kind, edges, &vec![size; edges.len()])?;
     Ok((b, edges.iter().zip(dropped).filter(|(_, d)| *d).map(|(p, _)| *p).collect()))
+}
+
+/// How far a pick may lie from the edge a blend takes for it.
+pub(crate) fn pick_reach(body: &Body) -> f64 {
+    imp::pick_tolerance(body)
 }
 
 /// Each edge rounded at its own radius ([`crate::fillet_each`]), turning at side edges as `turn`
@@ -582,12 +593,22 @@ pub(crate) fn fillet_setback_open(body: &Body, edges: &[Vec3], radius: f64, setb
 
 /// Curvature-continuous rounds with the setback of a round of `radius` ([`crate::fillet_g2`]).
 pub(crate) fn fillet_g2(body: &Body, edges: &[Vec3], radius: f64) -> Result<Body> {
-    imp::blend(body, "G2 fillet", Kind::Curvature, edges, &vec![radius; edges.len()])
+    fillet_g2_removing(body, edges, radius).map(|(b, _)| b)
+}
+
+/// [`fillet_g2`], with the picks whose edges a larger, overflowing round removed whole.
+pub(crate) fn fillet_g2_removing(body: &Body, edges: &[Vec3], radius: f64) -> Result<(Body, Vec<Vec3>)> {
+    removing(body, "G2 fillet", Kind::Curvature, edges, radius)
 }
 
 /// Rounds `chord` wide from contact to contact ([`crate::fillet_chord`]).
 pub(crate) fn fillet_chord(body: &Body, edges: &[Vec3], chord: f64) -> Result<Body> {
-    imp::blend(body, "chord fillet", Kind::Chord, edges, &vec![chord; edges.len()])
+    fillet_chord_removing(body, edges, chord).map(|(b, _)| b)
+}
+
+/// [`fillet_chord`], with the picks whose edges a larger, overflowing round removed whole.
+pub(crate) fn fillet_chord_removing(body: &Body, edges: &[Vec3], chord: f64) -> Result<(Body, Vec<Vec3>)> {
+    removing(body, "chord fillet", Kind::Chord, edges, chord)
 }
 
 /// An equal-distance chamfer ([`crate::chamfer`]).
@@ -605,6 +626,11 @@ pub(crate) fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: crate::C
 /// leans most along `first` (the first of the edge's two faces where they lean alike).
 pub(crate) fn chamfer_sides_along(body: &Body, edges: &[Vec3], d1: f64, side: crate::ChamferSide, first: Vec3) -> Result<Body> {
     imp::sides_along(body, edges, d1, side, first)
+}
+
+/// [`chamfer_sides_along`] with a direction of its own for each edge, in `edges`' order.
+pub(crate) fn chamfer_sides_each_along(body: &Body, edges: &[Vec3], d1: f64, side: crate::ChamferSide, firsts: &[Vec3]) -> Result<Body> {
+    imp::sides_each_along(body, edges, d1, side, firsts)
 }
 
 pub(crate) fn fillet_two_distances(body: &Body, edges: &[Vec3], distances: [f64; 2], flip: bool) -> Result<Body> {

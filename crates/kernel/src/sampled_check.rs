@@ -243,7 +243,8 @@ impl SampledCheck {
             | Owed::NetOwnPlane
             | Owed::NetPlaneUntold
             | Owed::NetOverTolerance
-            | Owed::BlendFaceFold => Self::RoundShape,
+            | Owed::BlendFaceFold
+            | Owed::MovedRoundBeside => Self::RoundShape,
             Owed::FitSize | Owed::FitFoot | Owed::FitSheet | Owed::BandCutSections | Owed::BandSectionSolve | Owed::RoomCross | Owed::StallFit => {
                 Self::RoundSize
             }
@@ -346,7 +347,9 @@ impl SampledCheck {
             | Owed::FitNetRead
             | Owed::GateLiftSampled
             | Owed::OffsetLength
-            | Owed::CutInSampled => Self::OffsetFace,
+            | Owed::CutInSampled
+            | Owed::FoldPast
+            | Owed::LegacyPole => Self::OffsetFace,
             Owed::CreaseStations | Owed::PartingSamples | Owed::ThickenSweep => Self::Thickened,
             Owed::CoonsFold | Owed::GuidedFit | Owed::MatchedFill | Owed::HeightFieldRoute | Owed::IsoOrderJump | Owed::ChannelFill => {
                 Self::PatchShape

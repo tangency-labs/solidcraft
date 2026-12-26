@@ -161,7 +161,12 @@ fn a_box_split_by_a_sketch_line() {
     let curves = vec![vec![Seg2::Line { a: Vec2::new(5.0, -5.0), b: Vec2::new(5.0, 30.0) }]];
     let parts = compare_split(
         || solidcraft_kernel::box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 20.0)).unwrap(),
-        |_| SplitTool::Curves { plane: plane(v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)), curves: curves.clone(), along: None },
+        |_| SplitTool::Curves {
+            plane: plane(v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)),
+            curves: curves.clone(),
+            along: None,
+            one_curve: Vec::new(),
+        },
     );
     assert_eq!(parts.len(), 2);
 }
@@ -210,7 +215,7 @@ fn a_top_face_split_by_a_sketch_circle() {
     let (count, _) = compare_split_faces(
         || solidcraft_kernel::box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 20.0)).unwrap(),
         |b| vec![top_face(b, 20.0)],
-        &SplitTool::Curves { plane: plane(v(0.0, 0.0, 20.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)), curves, along: None },
+        &SplitTool::Curves { plane: plane(v(0.0, 0.0, 20.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)), curves, along: None, one_curve: Vec::new() },
     );
     assert_eq!(count, 7);
 }

@@ -149,10 +149,35 @@ fn mesh_error(error: MeshFitError) -> ReconstructionError {
 /// Malformed source geometry, an invalid tolerance, an original input over its hard budget,
 /// cancellation, or scx's failure while constructing the solid.
 pub fn reconstruct(positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> Result<MeshReconstruction, ReconstructionError> {
+    reconstruct_with(positions, triangles, tolerance, Strips::Close)
+}
+
+/// What becomes of the sides that strips of zero-area triangles leave open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Strips {
+    /// They are split at the strip's corners, so both sides of the strip share them.
+    Close,
+    /// They stay open, and the mesh is refused for them. For a mesh a repair changed: the repair
+    /// can cut a notch where both sides of a strip share a split point, and the strip's triangles
+    /// still join the notch's sides, so closed along them the notch would become part of the solid
+    /// without a word (#38555).
+    LeaveOpen,
+}
+
+/// [`reconstruct`], with what becomes of open strips.
+///
+/// # Errors
+/// As [`reconstruct`].
+pub fn reconstruct_with(
+    positions: &[Vec3],
+    triangles: &[[u32; 3]],
+    tolerance: f64,
+    strips: Strips,
+) -> Result<MeshReconstruction, ReconstructionError> {
     if !tolerance.is_finite() || !(1e-6..=1.).contains(&tolerance) {
         return Err(invalid("tolerance must be between 0.000001 and 1 mm"));
     }
-    let mesh = weld(positions, triangles, tolerance)?;
+    let mesh = weld(positions, triangles, tolerance, strips)?;
     let mut edges: BTreeMap<(u32, u32), (usize, i32)> = BTreeMap::new();
     for &[a, b, c] in &mesh.triangles {
         for (a, b) in [(a, b), (b, c), (c, a)] {
@@ -201,7 +226,7 @@ fn check_budget(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<(), Recons
 }
 
 /// Merge nearby source vertices, discard degenerate triangles and unused vertices, and enforce bounded welding work.
-fn weld(source_positions: &[Vec3], source_triangles: &[[u32; 3]], tolerance: f64) -> Result<TriMesh, ReconstructionError> {
+fn weld(source_positions: &[Vec3], source_triangles: &[[u32; 3]], tolerance: f64, strips: Strips) -> Result<TriMesh, ReconstructionError> {
     check_budget(source_positions, source_triangles)?;
     let size = mesh_size(source_positions);
     let epsilon = (size.max(1.) * 1e-7).min(tolerance * 0.01).max(1e-9);
@@ -266,6 +291,9 @@ fn weld(source_positions: &[Vec3], source_triangles: &[[u32; 3]], tolerance: f64
     }
     remove_fins(&mut kept);
     resolve_slivers(&mut kept, &slivers)?;
+    if strips == Strips::Close {
+        close_strips(&mut kept, &slivers, &positions, epsilon)?;
+    }
     let mut used: Vec<Option<u32>> = vec![None; positions.len()];
     let mut kept_positions = Vec::new();
     let mut triangles = Vec::new();
@@ -364,6 +392,113 @@ fn resolve_slivers(kept: &mut Vec<[u32; 3]>, slivers: &[(u32, u32, u32)]) -> Res
         // The split's two halves of the long side are the only sides it newly makes for others.
         for side in [edge(x, middle), edge(middle, y)] {
             ready.extend(waiting.remove(&side).into_iter().flatten());
+        }
+    }
+    Ok(())
+}
+
+/// Close the sides a strip of slivers leaves open. A strip says only in what order points lie on
+/// one straight edge. Where both its sides split that edge, at different points, two slivers can
+/// share a long side that no kept triangle runs, so neither splits a neighbour and
+/// [`resolve_slivers`] leaves the two sides of the strip with different points (#38555). Each
+/// side still open that a sliver runs is split at every corner of its strip (the slivers joined
+/// to it by shared sides) that lies on it, within the weld distance. Sides two triangles already
+/// share are not touched, so a mesh that was closed without this is left as it is.
+fn close_strips(kept: &mut Vec<[u32; 3]>, slivers: &[(u32, u32, u32)], positions: &[Vec3], epsilon: f64) -> Result<(), ReconstructionError> {
+    let edge = |a: u32, b: u32| (a.min(b), a.max(b));
+    let sides = |[a, b, c]: [u32; 3]| [(a, b, c), (b, c, a), (c, a, b)];
+    let mut uses = BTreeMap::<(u32, u32), usize>::new();
+    for &t in kept.iter() {
+        for (a, b, _) in sides(t) {
+            *uses.entry(edge(a, b)).or_default() += 1;
+        }
+    }
+    let mut on_side = BTreeMap::<(u32, u32), Vec<usize>>::new();
+    for (i, &(u, v, middle)) in slivers.iter().enumerate() {
+        for (a, b, _) in sides([u, v, middle]) {
+            on_side.entry(edge(a, b)).or_default().push(i);
+        }
+    }
+    // Each open side a strip runs, with that strip's place in `strips`.
+    let mut open = BTreeMap::<(u32, u32), usize>::new();
+    let mut strips: Vec<Vec<u32>> = Vec::new();
+    let mut seen = vec![false; slivers.len()];
+    for start in 0..slivers.len() {
+        match seen.get_mut(start) {
+            Some(s) if !*s => *s = true,
+            _ => continue,
+        }
+        let mut corners = Vec::new();
+        let mut stack = vec![start];
+        while let Some(i) = stack.pop() {
+            let Some(&(u, v, middle)) = slivers.get(i) else {
+                continue;
+            };
+            corners.extend([u, v, middle]);
+            for (a, b, _) in sides([u, v, middle]) {
+                if uses.get(&edge(a, b)) == Some(&1) {
+                    open.insert(edge(a, b), strips.len());
+                }
+                // Every sliver on a side joins the strip the first time the side is read.
+                for j in on_side.remove(&edge(a, b)).into_iter().flatten() {
+                    if let Some(s) = seen.get_mut(j).filter(|s| !**s) {
+                        *s = true;
+                        stack.push(j);
+                    }
+                }
+            }
+        }
+        corners.sort_unstable();
+        corners.dedup();
+        strips.push(corners);
+    }
+    if open.is_empty() {
+        return Ok(());
+    }
+    let mut tests = 0usize;
+    let mut todo = std::mem::take(kept);
+    todo.reverse();
+    while let Some(t) = todo.pop() {
+        let mut cut = None;
+        for (a, b, apex) in sides(t) {
+            let Some(corners) = open.get(&edge(a, b)).and_then(|&s| strips.get(s)) else {
+                continue;
+            };
+            let (Some(&p), Some(&q)) = (positions.get(a as usize), positions.get(b as usize)) else {
+                return Err(invalid("missing triangle vertex"));
+            };
+            let along = q - p;
+            let length = along.length();
+            tests = tests.saturating_add(corners.len());
+            if tests > 8_000_000 {
+                return Err(invalid("closing strips of zero-area triangles exceeds its work budget"));
+            }
+            let mut on: Vec<(f64, u32)> = corners
+                .iter()
+                .filter(|&&c| c != a && c != b && c != apex)
+                .filter_map(|&c| {
+                    let from = *positions.get(c as usize)? - p;
+                    let at = from.dot(along);
+                    let margin = epsilon * length;
+                    (at > margin && at < length * length - margin && from.cross(along).length() <= margin).then_some((at, c))
+                })
+                .collect();
+            if !on.is_empty() {
+                on.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
+                cut = Some((a, b, apex, on));
+                break;
+            }
+        }
+        let Some((a, b, apex, on)) = cut else {
+            kept.push(t);
+            continue;
+        };
+        // The pieces run round the way the triangle did; each is looked at again for its other
+        // sides.
+        let mut from = a;
+        for c in on.into_iter().map(|(_, c)| c).chain([b]) {
+            todo.push([from, c, apex]);
+            from = c;
         }
     }
     Ok(())

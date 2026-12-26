@@ -141,6 +141,29 @@ pub fn scaling(center: [f64; 3], factor: f64) -> Result<Matrix, AffineRefused> {
     Map::uniform_scaling(p(center), factor).map(matrix).map_err(refused)
 }
 
+/// The scale by `factors` that keeps `fixed`, along X, Y and Z or, with `turn`, along the images of
+/// X, Y and Z under that rotation (main's, #37968). Along a direction `t` by the factor `k` it adds
+/// `(k - 1) t tᵀ` to the identity, so a direction with the factor 1 stays exactly as it was.
+pub fn scaling_along(fixed: [f64; 3], factors: [f64; 3], turn: Option<&Matrix>) -> Matrix {
+    let [kx, ky, kz] = factors;
+    let Some(turn) = turn else {
+        let [x, y, z] = fixed;
+        return [[kx, 0.0, 0.0, 0.0], [0.0, ky, 0.0, 0.0], [0.0, 0.0, kz, 0.0], [x * (1.0 - kx), y * (1.0 - ky), z * (1.0 - kz), 1.0]];
+    };
+    let mut out = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let [x, y, z, _] = *turn;
+    for ([a, b, c, _], k) in [(x, kx), (y, ky), (z, kz)] {
+        let [fx, fy, fz] = fixed;
+        let shares = [a, b, c, -(a * fx + b * fy + c * fz)];
+        for (row, share) in out.iter_mut().zip(shares) {
+            for (to, t) in row.iter_mut().zip([a, b, c]) {
+                *to += share * t * (k - 1.0);
+            }
+        }
+    }
+    out
+}
+
 /// `first`, then `second`: steps stacked into one map.
 pub fn then(first: &Matrix, second: &Matrix) -> Result<Matrix, AffineRefused> {
     if !finite(first.as_flattened()) || !finite(second.as_flattened()) {
@@ -798,6 +821,22 @@ mod tests {
         assert_eq!(along_own_axes(&flat, [1.0, 0.0, 0.0]), Err(AxisRefusal::FlatMap));
         assert_eq!(extent_along([f64::NAN, 0.0, 0.0], hi, &id, [1.0, 0.0, 0.0]), Err(AxisRefusal::NotFinite));
         assert_eq!(square_plane_offset(&id, [0.0, 0.0, 2.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]), Ok(Some(2.0)));
+    }
+
+    /// Along the axes the scale is the diagonal of its factors; along axes turned 45 degrees about Z,
+    /// a stretch by 3 along (1, 1) takes (1, 0) to (2, 1) and leaves (1, -1). `fixed` stays.
+    #[test]
+    fn a_scale_along_turned_directions_stretches_them_only() {
+        let fixed = [1.0, 2.0, 3.0];
+        let near = |a: [f64; 3], b: [f64; 3]| assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-12), "{a:?} vs {b:?}");
+        let plain = scaling_along(fixed, [2.0, 1.0, 0.5], None);
+        near(apply_point(&plain, fixed), fixed);
+        near(apply_point(&plain, [2.0, 3.0, 5.0]), [3.0, 3.0, 4.0]);
+        let turn = rotation([0.0; 3], [0.0, 0.0, 1.0], std::f64::consts::FRAC_PI_4).unwrap();
+        let along = scaling_along(fixed, [3.0, 1.0, 1.0], Some(&turn));
+        near(apply_point(&along, fixed), fixed);
+        near(apply_point(&along, [2.0, 2.0, 3.0]), [3.0, 3.0, 3.0]);
+        near(apply_point(&along, [2.0, 1.0, 3.0]), [2.0, 1.0, 3.0]);
     }
 
     #[test]

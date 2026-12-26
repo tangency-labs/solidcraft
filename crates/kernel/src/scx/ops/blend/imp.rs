@@ -2,10 +2,10 @@ use super::refusal::{Refusal, size_word};
 use super::*;
 
 /// The most edges or corners one blend takes.
-const MAX_POINTS: usize = 1000;
+const MAX_POINTS: usize = crate::blend::MAX_BLEND_EDGES;
 
 /// How far a pick may lie from its edge.
-fn pick_tolerance(body: &Body) -> f64 {
+pub(super) fn pick_tolerance(body: &Body) -> f64 {
     body.size() * 0.05 + 1e-3
 }
 
@@ -733,13 +733,22 @@ pub(super) fn face_along(body: &Body, edge: EdgeId, dir: Vec3) -> Result<FaceId>
 }
 
 pub(super) fn sides_along(body: &Body, edges: &[Vec3], d1: f64, side: crate::ChamferSide, first: Vec3) -> Result<Body> {
+    sides_each_along(body, edges, d1, side, &vec![first; edges.len()])
+}
+
+/// [`sides_along`] with a direction of its own for each pick (`firsts` in `edges`' order; a second
+/// pick of one edge takes the first's).
+pub(super) fn sides_each_along(body: &Body, edges: &[Vec3], d1: f64, side: crate::ChamferSide, firsts: &[Vec3]) -> Result<Body> {
     body.require_brep("chamfer")?;
+    if firsts.len() != edges.len() {
+        return Err(KernelError::Invalid("one direction per edge".into()));
+    }
     sizes_ok("chamfer", &vec![d1; edges.len()])?;
     let picked = resolve(body, edges)?;
     let next = crate::blend::unfinished_chain(body, edges, &picked.edges, &[])?;
     let mut asks: Vec<BlendAsk> = Vec::new();
     let mut seen: Vec<EdgeId> = Vec::new();
-    for &e in &picked.ids {
+    for (&e, &first) in picked.ids.iter().zip(firsts) {
         if seen.contains(&e) {
             continue;
         }

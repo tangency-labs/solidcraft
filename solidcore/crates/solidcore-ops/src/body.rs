@@ -348,7 +348,7 @@ fn prove_naming(
 ///
 /// # Errors
 /// The kernel's cancellation and unported statuses.
-fn give_missing_trims(k: &Kernel, b: &mut Brep) -> solidcore::Result<()> {
+pub(crate) fn give_missing_trims(k: &Kernel, b: &mut Brep) -> solidcore::Result<()> {
     match create_missing_uv_trim_curves(k, b) {
         Err(e) if e.is_unported_or_cancelled() => Err(e),
         Ok(()) | Err(_) => Ok(()),
@@ -1717,6 +1717,9 @@ fn invalid_as_held(
     let Some(c) = level2(k, b)? else {
         return Ok(None);
     };
+    if !c.is_valid() {
+        crate::session::keep_findings(&c.lines());
+    }
     Ok(if c.is_valid() {
         None
     } else if !c.pointers.is_passed() || c.assert_valid.is_none() {
@@ -1866,6 +1869,20 @@ pub fn make_wedge(
     let o = point(origin)?;
     run("create_wedge", |k| {
         primitives::create_wedge(k, o, size, top_x, top_z)
+    })
+    .map(Body::new)
+}
+
+/// The tetrahedron with its corners at `corners`, in either order round.
+///
+/// # Errors
+/// [`Error::Argument`] for a corner that is not finite; [`Error::Refused`] for corners in one
+/// plane.
+pub fn make_tetrahedron(corners: [[f64; 3]; 4]) -> Result<Body> {
+    let [p, q, r, s] = corners;
+    let corners = [point(p)?, point(q)?, point(r)?, point(s)?];
+    run("create_tetrahedron", |k| {
+        primitives::create_tetrahedron(k, corners)
     })
     .map(Body::new)
 }

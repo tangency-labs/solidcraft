@@ -1,0 +1,41 @@
+{
+  "ar": {
+    "ui.drawing_gdt.why_runout_needs_surface": "يتحكم الانحراف في سطح: اختر وجهه أو حافته أو، في اللوحة، بُعد قطره."
+  },
+  "ca": {
+    "ui.drawing_gdt.why_runout_needs_surface": "L'excentricitat controla una superfície: trieu-ne la cara, l'aresta o, en un dibuix, la cota de diàmetre."
+  },
+  "cs": {
+    "ui.drawing_gdt.why_runout_needs_surface": "Házení předepisuje plochu: vyberte její plochu, hranu nebo na výkresu kótu jejího průměru."
+  },
+  "de": {
+    "ui.drawing_gdt.why_runout_needs_surface": "Lauf toleriert eine Fläche: Wählen Sie die Fläche, ihre Kante oder, in einer Zeichnung, ihr Durchmessermaß."
+  },
+  "en": {
+    "ui.drawing_gdt.why_runout_needs_surface": "Runout controls a surface: pick its face, its edge or, on a drawing, its diameter dimension."
+  },
+  "es": {
+    "ui.drawing_gdt.why_runout_needs_surface": "El alabeo controla una superficie: elige su cara, su arista o, en un dibujo, su cota de diámetro."
+  },
+  "he": {
+    "ui.drawing_gdt.why_runout_needs_surface": "פעימה שולטת במשטח: בחרו את הפאה שלו, את הקצה שלו או, בשרטוט, את מידת הקוטר שלו."
+  },
+  "ja": {
+    "ui.drawing_gdt.why_runout_needs_surface": "振れは表面を規制します: その面、エッジ、または図面ではその直径寸法を選択してください。"
+  },
+  "ko": {
+    "ui.drawing_gdt.why_runout_needs_surface": "흔들림은 표면을 규제합니다: 그 면이나 모서리를 선택하거나, 도면에서는 지름 치수를 선택하세요."
+  },
+  "pl": {
+    "ui.drawing_gdt.why_runout_needs_surface": "Bicie kontroluje powierzchnię: wskaż jej ścianę, krawędź lub, na rysunku, wymiar jej średnicy."
+  },
+  "tr": {
+    "ui.drawing_gdt.why_runout_needs_surface": "Salgı bir yüzeyi denetler: yüzünü, kenarını veya teknik resimde çap ölçüsünü seçin."
+  },
+  "vi": {
+    "ui.drawing_gdt.why_runout_needs_surface": "Độ đảo kiểm soát một bề mặt: hãy chọn mặt, cạnh hoặc, trên bản vẽ, kích thước đường kính của nó."
+  },
+  "zh": {
+    "ui.drawing_gdt.why_runout_needs_surface": "跳动控制表面：请选择其面、边，或在图纸中选择其直径尺寸。"
+  }
+}

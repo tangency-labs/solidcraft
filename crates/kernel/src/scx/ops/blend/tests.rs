@@ -693,7 +693,7 @@ fn every_held_blend_path_classifies_refusals_as_the_kernel_does() {
             ("chamfer", held(held::chamfer(&k, h, picks, size)), &chamfer),
             ("chamfer_carrying_face", held(held::chamfer_carrying_face(&k, h, picks, size)), &chamfer),
             ("chamfer_sides", held(held::chamfer_sides(&k, h, side_picks, size, sides, false)), &by_sides),
-            ("chamfer_sides_carrying_face", held(held::chamfer_sides_carrying_face(&k, h, side_picks, size, sides, false)), &by_sides),
+            ("chamfer_sides_carrying_face", held(held::chamfer_sides_carrying_face(&k, h, side_picks, size, sides, false.into())), &by_sides),
         ] {
             assert_eq!(kind(&got), kind(want), "{path} at {picks:?}: held {got:?}, kernel {want:?}");
             if let Err(e @ (KernelError::TooLarge(_) | KernelError::Refused(_))) = &got {

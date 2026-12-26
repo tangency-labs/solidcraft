@@ -38,6 +38,8 @@ thread_local! {
     static FOLLOW_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// This thread's rigor ([`with_rigor`]).
     static RIGOR: std::cell::Cell<Rigor> = const { std::cell::Cell::new(Rigor::Certified) };
+    /// This thread's work is a second try ([`second_try`]).
+    static SECOND_TRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// From now on, each design's work runs with the rigor of the design's own "Certify geometry"
@@ -178,6 +180,29 @@ fn set(rigor: Rigor) -> Rigor {
     RIGOR.with(|c| c.replace(rigor))
 }
 
+/// Runs `f` with this thread's kernel work a second try of work whose result the body check refused,
+/// where `on` (main's #38767). scx gives no result it knows to be less exact than one its check
+/// refused, so its operations answer a second try as they answer a first; the scope is kept so that
+/// the evaluation can say which run it is, and the workers it starts with it
+/// ([`crate::par::map_on_threads`]). The thread's own setting is back afterwards, also when `f`
+/// panics.
+pub fn second_try<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SECOND_TRY.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(SECOND_TRY.with(|c| c.replace(on)));
+    f()
+}
+
+/// Whether this thread's work is a second try ([`second_try`]).
+#[must_use]
+pub(crate) fn is_second_try() -> bool {
+    SECOND_TRY.with(std::cell::Cell::get)
+}
+
 /// What proving a body's unchecked faces gave ([`crate::Body::prove`]): how many faces each
 /// certainty, the certainty of every face looked at, and the faces' certainty after.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -290,6 +315,14 @@ mod tests {
         let caught = std::panic::catch_unwind(|| with_rigor(Rigor::Fast, || panic!("inside")));
         assert!(caught.is_err());
         assert_eq!(rigor(), Rigor::Certified, "restored after a panic too");
+    }
+
+    #[test]
+    fn a_second_try_lasts_for_its_own_work() {
+        assert!(!is_second_try());
+        assert_eq!(second_try(true, || (is_second_try(), second_try(false, is_second_try))), (true, false));
+        assert!(std::panic::catch_unwind(|| second_try(true, || panic!("inside"))).is_err());
+        assert!(!is_second_try(), "restored after a panic too");
     }
 
     #[test]

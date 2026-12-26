@@ -357,6 +357,8 @@ pub(super) fn body_mass(s: &mut Session, p: &Value) -> Result<Value> {
     if bodies.is_empty() {
         return Err(bad(cmd, "`bodies` is empty"));
     }
+    // A body named as another placement of its part shows it is the part's own.
+    let bodies = s.own_body_names(bodies);
     // One set of the model's names: a Select All can send tens of thousands of bodies.
     let known: HashSet<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
     if let Some(name) = bodies.iter().find(|name| !known.contains(name.as_str())) {
@@ -370,6 +372,7 @@ pub(super) fn body_mass(s: &mut Session, p: &Value) -> Result<Value> {
             doc.massless_bodies.insert(b.clone());
         }
     }
+    crate::cmd::component_link::keep_mass_set_here(s, &bodies);
     Ok(json!({"bodies": bodies, "include": include}))
 }
 
@@ -393,6 +396,8 @@ pub(super) fn body_edge_lines(s: &mut Session, p: &Value) -> Result<Value> {
     if bodies.is_empty() {
         return Err(bad(cmd, "`bodies` is empty"));
     }
+    // A body named as another placement of its part shows it is the part's own.
+    let bodies = s.own_body_names(bodies);
     // One set of the model's names: a Select All can send tens of thousands of bodies.
     let state = s.model.state();
     let known: std::collections::HashSet<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
@@ -435,6 +440,7 @@ pub(super) fn body_triangle_edges(s: &mut Session, p: &Value) -> Result<Value> {
     if bodies.is_empty() {
         return Err(bad(cmd, "`bodies` is empty"));
     }
+    let bodies = s.own_body_names(bodies);
     // One map of the model's bodies: a Select All can send tens of thousands of names.
     let state = s.model.state();
     let mesh: std::collections::HashMap<&str, bool> = state.bodies.iter().map(|b| (b.name.as_str(), b.body.is_mesh())).collect();
@@ -489,8 +495,9 @@ pub(super) fn physical_override(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(bad(
                     cmd,
                     format!(
-                        "`mass` must be above 0 and at most {}, and `com` and `inertia` usable numbers, with the inertia's first three above 0",
-                        PhysicalOverride::MAX_MASS
+                        "`mass` must be above 0 and at most {}, and `com` and `inertia` usable numbers of at most {} either way, with the inertia's first three above 0",
+                        PhysicalOverride::MAX_MASS,
+                        solidcraft_doc::format::MAX_REAL
                     ),
                 ));
             }

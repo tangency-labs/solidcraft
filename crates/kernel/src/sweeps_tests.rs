@@ -739,6 +739,81 @@ fn a_sweep_follows_a_free_form_path_as_a_curve() {
     close(volume(&b), 16.0 * 46.220575543, 1e-3, "twisted square along a Bézier");
 }
 
+#[test]
+fn a_sweep_wider_than_a_free_form_bend_is_refused_with_the_place_and_sizes() {
+    // #30862. The quadratic (-10, 10), (0, -10), (10, 10) is the parabola y = x² / 10, x from -10
+    // to 10: its tightest bend is at the origin, radius 1 / y'' = 5. The profile's x is the
+    // inside of the bend, square to the path's start direction (1, -2).
+    let seg = Seg2::Conic { a: Vec2::new(-10.0, 10.0), apex: Vec2::new(0.0, -10.0), b: Vec2::new(10.0, 10.0), w: 1.0 };
+    let path = [crate::PathSeg::Curve { plane: Plane::XY, seg }];
+    let across = Vec3::new(2.0, 1.0, 0.0).normalized().unwrap();
+    let plane = Plane { origin: Vec3::new(-10.0, 10.0, 0.0), x: across, y: Vec3::Z };
+    let rect = |lo: f64, hi: f64| region(Loop2::polygon(&[Vec2::new(lo, -2.0), Vec2::new(hi, -2.0), Vec2::new(hi, 2.0), Vec2::new(lo, 2.0)]));
+    let disc = |r: f64| region(Loop2::circle(Vec2::ZERO, r));
+    for profile in [disc(6.0), rect(-2.0, 6.0)] {
+        // Test change (port): scx builds the folded sweep marked, for a cut alone to take, so the
+        // reason is read off the body, not off its check.
+        let swept = sweeps::sweep(&plane, &pieces_of(&profile), &path, false).unwrap();
+        let e = sweeps::folded_sweep_words(&swept).unwrap();
+        assert!(e.contains("the path's radius is 5 mm and the profile reaches 6 mm towards the inside"), "{e}");
+    }
+    // The length is 10 (sqrt 5 + asinh(2) / 2) = 29.578857151. A disc 0.01 inside the bend's
+    // radius, centred on the path: V = pi r² L (Pappus).
+    let length = 29.578857151;
+    let b = sweeps::sweep(&plane, &pieces_of(&disc(4.99)), &path, false).unwrap();
+    close(volume(&b), PI * 4.99 * 4.99 * length, 1e-3, "disc just inside the bend");
+    // 6 to the outside of the bend and 2 inside: nothing folds. The centroid lies 2 outside, so
+    // it travels L + 2 x the path's turn, 2 atan(2) = 2.214297435588; the area is 32.
+    let b = sweeps::sweep(&plane, &pieces_of(&rect(-6.0, 2.0)), &path, false).unwrap();
+    close(volume(&b), 32.0 * (length + 2.0 * 2.214297435588), 1e-3, "rectangle reaching outwards");
+}
+
+/// #38767. The disc of radius 6 along the parabola above: joined to a block it is refused with the
+/// reason the sweep itself gives, and the tool's notes give it too. A disc that fits has none.
+///
+/// Test change (port): main builds the joined body and refuses it when it is checked; scx refuses
+/// the join itself, since only a cut takes a sweep that folds.
+#[test]
+fn a_sweep_wider_than_a_bend_says_so_moved_and_in_a_boolean() {
+    let seg = Seg2::Conic { a: Vec2::new(-10.0, 10.0), apex: Vec2::new(0.0, -10.0), b: Vec2::new(10.0, 10.0), w: 1.0 };
+    let path = [crate::PathSeg::Curve { plane: Plane::XY, seg }];
+    let plane = Plane { origin: Vec3::new(-10.0, 10.0, 0.0), x: Vec3::new(2.0, 1.0, 0.0).normalized().unwrap(), y: Vec3::Z };
+    let disc = |r: f64| sweeps::sweep(&plane, &pieces_of(&region(Loop2::circle(Vec2::ZERO, r))), &path, false).unwrap();
+    let wide = disc(6.0);
+    let block = crate::box_solid(Vec3::new(-300.0, 0.0, 0.0), Vec3::new(-290.0, 10.0, 10.0)).unwrap();
+    let own = sweeps::folded_sweep_words(&wide).unwrap();
+    let in_boolean = crate::boolean(&block, &wide, crate::BoolOp::Union).unwrap_err().to_string();
+    let noted = crate::noted_folds([&wide]).refusal().unwrap().to_string();
+    assert!(in_boolean.contains(&own) && noted.contains(&own), "{own}: {in_boolean}; {noted}");
+    // Moved 100 mm along x, the sweep still says so, with its place moved along.
+    let far = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [100.0, 0.0, 0.0, 1.0]];
+    let moved = crate::transform_matrix(&wide, far).unwrap();
+    let from_moved = sweeps::folded_sweep_words(&moved).unwrap();
+    let moved_in_boolean = crate::boolean(&block, &moved, crate::BoolOp::Union).unwrap_err().to_string();
+    assert!(from_moved.contains("the path's radius is 5 mm and the profile reaches 6 mm towards the inside"), "{from_moved}");
+    assert!(moved_in_boolean.contains(&from_moved), "{from_moved}: {moved_in_boolean}");
+    assert_eq!(crate::noted_folds([&disc(4.99)]).refusal().map(|e| e.to_string()), None);
+}
+
+/// #38767. A sweep that fails to build gives the reason where its work is certified. A fast run
+/// keeps the failure's own kind, so the certified run after it still tries.
+#[test]
+#[ignore = "scx gap: a folded sweep is built and marked, for a cut to take, and its words give no reach for a profile tilted to the path"]
+fn a_fast_sweep_that_fails_is_left_to_its_certified_run() {
+    let points = [[0.0, 0.0], [13.59, -20.33], [25.99, 13.92], [2.23, 6.13]].map(|[x, y]| Vec2::new(x, y));
+    let seg = Seg2::Cubic { p0: points[0], p1: points[1], p2: points[2], p3: points[3] };
+    let path = [crate::PathSeg::Curve { plane: Plane::XY, seg }];
+    let x = Vec3::new(0.336_566_328_899_417_23, 0.941_659_761_405_981_1, 0.0);
+    let profile = region(Loop2::circle(Vec2::ZERO, 7.837_326_267_686_239));
+    let failure = |rigor| {
+        crate::rigor::with_rigor(rigor, || sweeps::sweep(&Plane { origin: Vec3::ZERO, x, y: Vec3::Z }, &pieces_of(&profile), &path, false))
+            .unwrap_err()
+    };
+    let (fast, certified) = (failure(crate::rigor::Rigor::Fast), failure(crate::rigor::Rigor::Certified));
+    assert!(fast.failed_words().is_some(), "{fast}");
+    assert!(certified.to_string().contains("the profile, tilted to the path as it is, reaches 6.29"), "{certified}");
+}
+
 /// A ring about the origin: `outer` radius with a hole of radius `bore`.
 fn ring(outer: f64, bore: f64) -> Region2 {
     Region2 { outer: Loop2::circle(Vec2::ZERO, outer), holes: vec![Loop2::circle(Vec2::ZERO, bore)] }

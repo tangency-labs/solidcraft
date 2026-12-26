@@ -29,7 +29,7 @@ pub fn watching<R>(watch: Arc<dyn Watch>, f: impl FnOnce() -> R) -> R {
 }
 
 /// Run `f` with `watch` installed (or cleared when `None`), restoring the previous watch on exit.
-pub(crate) fn scoped<R>(watch: Option<Arc<dyn Watch>>, f: impl FnOnce() -> R) -> R {
+pub fn scoped<R>(watch: Option<Arc<dyn Watch>>, f: impl FnOnce() -> R) -> R {
     let previous = CURRENT.with(|c| c.replace(watch));
     struct Restore(Option<Option<Arc<dyn Watch>>>);
     impl Drop for Restore {

@@ -12,20 +12,27 @@
 
 mod aabb2;
 pub mod affine;
+pub mod analytic;
 pub mod annotation;
+pub mod arc_bands;
 pub mod axis_geom;
+pub mod bands;
 pub mod bend_side;
 mod chain;
 /// The spacing of copies along a path by a straight line (a Pattern on Path's chain links).
 pub mod chord_step;
 pub mod circle_points;
 pub mod cover;
+pub mod curve_joins;
 pub mod cylinder;
 pub mod det;
 pub mod dimension;
+pub mod edge_ends;
 pub mod ellipse_distance;
 pub mod exact;
 pub mod extrude;
+pub mod facet_side;
+pub mod facing;
 pub mod frame;
 pub mod interval;
 pub mod label_place;
@@ -42,18 +49,28 @@ pub mod planar;
 mod plane;
 pub mod plane_geom;
 pub mod plate_samples;
+pub mod polyline;
 mod profile;
 pub mod rigid;
+pub mod rigid_match;
+pub mod round_step;
+pub mod sheet_crossing;
+pub mod sheet_tear;
+pub mod simplify;
 pub mod sketch;
+pub mod space_section;
 pub mod split_curve;
+pub mod stepped_lines;
 pub mod symmetry;
 pub mod tangent_chain;
+pub mod tangent_draft;
 mod text_corner;
 pub mod torus_view;
 mod unit_vec3;
 mod vec;
 /// The vector maths under main's module name (`cad_geom::vec_geom`).
 pub mod vec_geom {
+    pub use crate::EPS;
     pub use crate::vec::*;
 }
 pub mod vector;
@@ -76,7 +93,7 @@ pub use profile::coordinates;
 pub use profile::regions_apart;
 pub use rigid::{Rigid2, Rigid3};
 pub use solidcraft_values::{Loop2, MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Plane, Region2, Seg2, Vec2, Vec3};
-pub use text_corner::{TextCorner, cubic_cleanup_corners};
+pub use text_corner::{TextCorner, WidestPlacement, cubic_cleanup_corners, cubic_cleanup_corners_for_diagonal, cubic_widest_placement};
 pub use unit_vec3::UnitVec3;
 pub use vec::UNIT_ZERO_SQ;
 pub use vec::Vec2Geom;

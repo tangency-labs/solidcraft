@@ -804,11 +804,22 @@ pub struct FilletExecutive<O> {
     /// smooth vertex that waited for the rails' rollover is built in. An End that would wait
     /// again then has no later pass to build its edges, so it fails instead.
     pub rollover_adjusting: bool,
+    /// Not upstream (tangency-labs/solidcraft#38477): the corners whose end rib waits for the
+    /// rails' rollover to place a rail's end, with that end, where the rail's traced end stands
+    /// in until then. The rails' classification computes the edges of each, and fails a corner
+    /// whose end still stands in (`FilletVertex::stands_in`) or is not solved, so no corner
+    /// goes on without its rib and none is built to the stand-in.
+    pub awaiting_rollover: Vec<(O, crate::topology::VertexId)>,
     /// Not the fork's (#29989): a refusal of a rail below the solvers' resolution
     /// ([`NoRoomReason::RailBelowResolution`]) held back while the blend is built fitted at
     /// the part's own tolerance, with the refusal's record as it stood. The filleting puts
     /// it back if that build fails or its result fails the level-2 check.
     pub rail_retry: Option<RailRetry<O>>,
+    /// Not the fork's: a refusal of an End for its size, held back while the blend is built
+    /// with that End's round carried on to the one facing it. The filleting puts it back if
+    /// that build fails without naming a size; a built blend keeps it, for a caller that then
+    /// finds the result unusable.
+    pub held_end: Option<HeldEnd<O>>,
     /// Not the fork's: set where [`Self::refuse_polygons_taken_whole`] refused blends that
     /// take a polygon face whole at its limit, every such face's blends within the edge's
     /// tolerance of the size that leaves a point or a segment of it (not past it). There the
@@ -822,6 +833,21 @@ pub struct FilletExecutive<O> {
     /// caller then builds each blend alone and intersects the bodies, keeping that strip
     /// ([`super::session::FilletSession::polygons_near_their_limit`]).
     pub polygons_near_their_limit: bool,
+}
+
+/// Not the fork's: a held-back refusal of an End for its size ([`FilletExecutive::held_end`]).
+#[derive(Debug, Clone)]
+pub struct HeldEnd<O> {
+    /// The refusal.
+    pub refusal: crate::blend::blend_corner::end::EndRefusal,
+    /// The blended edge its fit names.
+    pub edge: Option<O>,
+    /// The middle of that edge, which the built blend no longer has.
+    pub at: Option<Point3>,
+    /// The error record as the refusal found it.
+    pub error: ErrorInfo<O>,
+    /// [`FilletExecutive::fit_setback`] as the refusal found it.
+    pub fit_setback: f64,
 }
 
 /// Not the fork's (#29989): a held-back refusal of a rail below the solvers' resolution
@@ -869,6 +895,62 @@ impl<O: Copy> FilletExecutive<O> {
             edge: self.fit_edge,
             kind: self.fit_kind,
         })
+    }
+}
+
+impl<O: Copy + PartialEq> FilletExecutive<O> {
+    /// The fork's `NoteError(SM_FILERR_NO_ROOM, comment)` and `NoteFitRadius(fit, edge)` of an
+    /// End's `refusal`, whose fit names `edge`, with its typed reason where it has one, for an
+    /// application to answer (not the fork's).
+    pub(crate) fn note_end_refusal(
+        &mut self,
+        refusal: &crate::blend::blend_corner::end::EndRefusal,
+        edge: Option<O>,
+    ) {
+        self.error
+            .note_error(FilletErrorType::NoRoom, Some(&refusal.comment));
+        if refusal.reason.is_some() {
+            self.error.no_room = refusal.reason;
+        }
+        self.note_fit_radius(refusal.fit, edge, FitKind::Radius);
+    }
+
+    /// Not the fork's: holds back `refusal` ([`Self::held_end`]), of the End whose round is
+    /// carried on; of several, the one naming the least size stays.
+    pub(crate) fn hold_end(
+        &mut self,
+        refusal: crate::blend::blend_corner::end::EndRefusal,
+        edge: Option<O>,
+        at: Option<Point3>,
+    ) {
+        if self
+            .held_end
+            .as_ref()
+            .is_none_or(|held| refusal.fit < held.refusal.fit)
+        {
+            self.held_end = Some(HeldEnd {
+                refusal,
+                edge,
+                at,
+                error: self.error.clone(),
+                fit_setback: self.fit_setback,
+            });
+        }
+    }
+
+    /// Not the fork's: puts back the refusal [`Self::held_end`] held, as the End would have
+    /// made it then.
+    ///
+    /// # Errors
+    /// The refusal.
+    pub(crate) fn refuse_held_end(&mut self, held: HeldEnd<O>) -> Result<()> {
+        self.error = held.error;
+        self.fit_setback = held.fit_setback;
+        self.note_end_refusal(&held.refusal, held.edge);
+        Err(SolidError::blend(
+            "SmBlendCorner::CalcEndEdgeGeom",
+            BlendFailure::CornerRefused,
+        ))
     }
 }
 
@@ -4670,6 +4752,8 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                 "Fillet Error: a blend's contact line runs past the other side of the face the blend ends on (its end would take all of the turn that face leaves open: the blend is larger than the faces allow)",
             );
         }
+        // (#38477) a pass that failed before its rollover may have left some behind
+        self.awaiting_rollover.clear();
         let mut index = 0;
         while let Some(corner) = self.corners.get(index).copied() {
             k.check_cancelled(OP)?;
@@ -4691,29 +4775,36 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             }
             let noted_before = self.error.code;
             if let Err(stage) = caught(access.edges_calculate(k, corner, self))? {
-                // SolidCraft change (the fork's, 41a39ec): a corner that noted why it refused,
-                // or one refused as one the blends cannot pass (SM_FILERR_NO_ROOM, noted by
-                // the corner), keeps that reason
-                if self.error.code != noted_before
-                    || self.error.code == FilletErrorType::NoRoom as i32
-                {
-                    return Err(failure_after(stage));
-                }
-                // (not upstream) noted as the other corner steps are, and failing as the step it
-                // is ([`BlendFailure::CornerEdgesNotComputed`]), so a caller tells it by its kind
-                let view = access.vertices_error_info(corner, self)?;
-                self.note_corner_failure(
-                    view,
-                    "Fillet Corner Error: Corner Edge Computation Failure",
-                );
-                return Err(keeping_cause(
-                    SolidError::blend(OP, BlendFailure::CornerEdgesNotComputed),
-                    stage,
-                ));
+                return self.corner_edges_failure(access, corner, noted_before, stage);
             }
             index += 1;
         }
         Ok(())
+    }
+
+    /// The failure of a corner's edges for `cause`, `noted_before` the error noted before they
+    /// were computed.
+    fn corner_edges_failure(
+        &mut self,
+        access: &impl CornerVertexAccess<O>,
+        corner: O,
+        noted_before: i32,
+        cause: SolidError,
+    ) -> Result<()> {
+        // SolidCraft change (the fork's, 41a39ec): a corner that noted why it refused,
+        // or one refused as one the blends cannot pass (SM_FILERR_NO_ROOM, noted by
+        // the corner), keeps that reason
+        if self.error.code != noted_before || self.error.code == FilletErrorType::NoRoom as i32 {
+            return Err(failure_after(cause));
+        }
+        // (not upstream) noted as the other corner steps are, and failing as the step it
+        // is ([`BlendFailure::CornerEdgesNotComputed`]), so a caller tells it by its kind
+        let view = access.vertices_error_info(corner, self)?;
+        self.note_corner_failure(view, "Fillet Corner Error: Corner Edge Computation Failure");
+        Err(keeping_cause(
+            SolidError::blend(OP, BlendFailure::CornerEdgesNotComputed),
+            cause,
+        ))
     }
 
     /// Trim every solver's rails after all corner boundary geometry is complete.
@@ -4852,8 +4943,18 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                 }
                 index += 1;
             }
+            // (#38477) the corners that waited have no edges yet, whether or not the rollover
+            // adjusted them. All stay listed while the edges are computed: an adjusted corner
+            // does not say that its waiting end was solved
+            let waited: Vec<O> = self.awaiting_rollover.iter().map(|w| w.0).collect();
+            for &corner in &waited {
+                if !adjusted.contains(&corner) {
+                    adjusted.push(corner);
+                }
+            }
             for corner in adjusted.iter().copied() {
                 ignore(access.rails_reinitialize_corner(k, corner, self))?;
+                let noted_before = self.error.code;
                 self.rollover_adjusting = true;
                 let edges = caught(access.edges_calculate(k, corner, self));
                 self.rollover_adjusting = false;
@@ -4863,14 +4964,19 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                     if self.error.no_room_reason() == Some(NoRoomReason::EndPassesOverEndFace) {
                         return Err(failure_after(stage));
                     }
-                    self.corner_vertex_failure(
-                        access,
-                        corner,
-                        "Fillet Corner Error: Edge Computation Failure After Rollover Adjustment",
-                        stage,
-                    )?;
+                    if waited.contains(&corner) {
+                        self.corner_edges_failure(access, corner, noted_before, stage)?;
+                    } else {
+                        self.corner_vertex_failure(
+                            access,
+                            corner,
+                            "Fillet Corner Error: Edge Computation Failure After Rollover Adjustment",
+                            stage,
+                        )?;
+                    }
                 }
             }
+            self.awaiting_rollover.clear();
         }
         Ok(adjusted)
     }

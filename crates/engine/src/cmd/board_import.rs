@@ -268,19 +268,32 @@ fn insert_gerber(s: &mut Session, p: &Value) -> Result<Value> {
     let read = solidcraft_io::read_gerber_outline(&outline_text).map_err(|e| EngineError::Other(format!("{outline_name}: {e}")))?;
     warnings.extend(read.warnings.iter().map(|w| format!("{outline_name}: {w}")));
     let mut drills = Drills::default();
-    let mut sources: Vec<(String, String)> = Vec::new();
+    let mut sources: Vec<(String, String, Option<bool>)> = Vec::new();
     for path in &drill_paths {
-        sources.push(fetch(set_ref, path)?);
+        let job_plated = set_ref.and_then(|s| s.file(path)).and_then(|f| f.plated);
+        let (label, text) = fetch(set_ref, path)?;
+        sources.push((label, text, job_plated));
     }
     for (i, text) in drill_texts.iter().enumerate() {
         if text.len() > MAX_DRAWING_BYTES {
             return Err(bad(CMD, "a drill file is too large"));
         }
-        sources.push((format!("drill text {}", i + 1), text.clone()));
+        sources.push((format!("drill text {}", i + 1), text.clone(), None));
     }
     let outline_box = bounds_of(&read.geom);
-    for (label, text) in &sources {
-        let mut d = solidcraft_io::read_excellon(text).map_err(|e| EngineError::Other(format!("{label}: {e}")))?;
+    for (label, text, job_plated) in &sources {
+        let mut d = solidcraft_io::read_drill_file(text).map_err(|e| EngineError::Other(format!("{label}: {e}")))?;
+        if let Some(p) = *job_plated {
+            for h in &mut d.hits {
+                h.plated = h.plated.or(Some(p));
+            }
+            for sl in &mut d.slots {
+                sl.plated = sl.plated.or(Some(p));
+            }
+            for arc in &mut d.arcs {
+                arc.plated = arc.plated.or(Some(p));
+            }
+        }
         if let (Some(dec), Some(bounds)) = (d.guessed_decimals, outline_box) {
             fit_guessed_places(&mut d, dec, bounds, label, &mut warnings);
         }
@@ -297,7 +310,7 @@ fn insert_gerber(s: &mut Session, p: &Value) -> Result<Value> {
             .filter(|stem| !stem.is_empty())
             .unwrap_or_else(|| "Board".to_string()),
     };
-    let drill_files: Vec<String> = sources.into_iter().map(|(label, _)| label).collect();
+    let drill_files: Vec<String> = sources.into_iter().map(|(label, _, _)| label).collect();
     let layers = board_layers::read(&layer_sources, set_ref, &mut warnings)?;
     let board = Board {
         outline: &read.geom,
@@ -1283,19 +1296,38 @@ impl Holes {
     fn pick(outline: &Outline, drills: &Drills, warnings: &mut Vec<String>) -> Holes {
         let mut out = Holes { geom: Vec::new(), hits: 0, vias: Vec::new(), slots: 0, skipped: 0, plated: Vec::new() };
         let mut seen = HashSet::new();
+        let mut seen_arcs = HashSet::new();
         let mut repeated = 0;
         let usable = |d: f64, ps: &[Vec2]| d.is_finite() && d > JOIN && ps.iter().all(|p| p.x.is_finite() && p.y.is_finite());
         // A key that is the same for a hole drilled twice at one place.
         let key = |p: Vec2, d: f64| ((p.x / JOIN).round() as i64, (p.y / JOIN).round() as i64, (d / JOIN).round() as i64);
+        // Reconcile explicit plating and via metadata across duplicate drill hits before applying
+        // the `VIA_MAX` fallback, so drill-file order cannot turn a non-plated hole into a via.
+        let mut hit_indices: HashMap<((i64, i64, i64), Option<(i64, i64, i64)>), usize> = HashMap::new();
+        let mut merged_hits: Vec<solidcraft_io::DrillHit> = Vec::new();
         for h in &drills.hits {
-            let r = h.diameter / 2.0;
             if !usable(h.diameter, &[h.at]) {
                 warnings.push(format!("skipped a hole at {} whose diameter is not a usable size", at(h.at)));
                 out.skipped += 1;
-            } else if !seen.insert((key(h.at, h.diameter), None)) {
+                continue;
+            }
+            let k = (key(h.at, h.diameter), None);
+            if let Some(&idx) = hit_indices.get(&k) {
+                if let Some(existing) = merged_hits.get_mut(idx) {
+                    existing.plated = existing.plated.or(h.plated);
+                    existing.via = existing.via.or(h.via);
+                }
                 repeated += 1;
                 out.skipped += 1;
-            } else if !outline.fits_hole(h.at, r) {
+            } else {
+                seen.insert(k);
+                hit_indices.insert(k, merged_hits.len());
+                merged_hits.push(h.clone());
+            }
+        }
+        for h in &merged_hits {
+            let r = h.diameter / 2.0;
+            if !outline.fits_hole(h.at, r) {
                 warnings.push(format!("skipped the {} mm hole at {}: it is not wholly inside the board", mm(h.diameter), at(h.at)));
                 out.skipped += 1;
             } else if h.plated != Some(false) && h.via.unwrap_or(h.diameter <= VIA_MAX) {
@@ -1333,7 +1365,10 @@ impl Holes {
             if !usable(sl.diameter, &[sl.a, sl.b]) {
                 warnings.push(format!("skipped a slot from {} to {} whose width is not a usable size", at(sl.a), at(sl.b)));
                 out.skipped += 1;
-            } else if !seen.insert((key(sl.a, sl.diameter), Some(key(sl.b, sl.diameter)))) {
+            } else if !seen.insert({
+                let (ka, kb) = (key(sl.a, sl.diameter), key(sl.b, sl.diameter));
+                (ka.min(kb), Some(ka.max(kb)))
+            }) {
                 repeated += 1;
                 out.skipped += 1;
             } else if !outline.fits_slot(sl.a, sl.b, r) {
@@ -1363,6 +1398,22 @@ impl Holes {
             match Edge::path(arc.c, arc.a, arc.b).filter(|_| !outline_geom.is_empty()) {
                 None => {
                     warnings.push(format!("skipped a curved slot from {} to {} that can't be a slot", at(arc.a), at(arc.b)));
+                    out.skipped += 1;
+                }
+                Some(_)
+                    if !seen_arcs.insert({
+                        let kc = key(arc.c, arc.diameter);
+                        if arc.a.dist(arc.b) <= JOIN {
+                            let kr = key(Vec2::new(arc.c.dist(arc.a), 0.0), arc.diameter);
+                            (kc, kr, kr)
+                        } else {
+                            // Both readers store arcs counter-clockwise from `a` to `b`, so keeping
+                            // order deduplicates identical arcs while keeping complementary ones apart.
+                            (kc, key(arc.a, arc.diameter), key(arc.b, arc.diameter))
+                        }
+                    }) =>
+                {
+                    repeated += 1;
                     out.skipped += 1;
                 }
                 Some(path) if !outline.fits_arc(&path, r) => {

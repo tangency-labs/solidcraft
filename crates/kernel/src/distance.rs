@@ -10,7 +10,7 @@
 //! exact.
 
 use solidcraft_geom::prelude::*;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use scx_brep::{Brep, EdgeId, EdgeShape, FaceId};
 use scx_num::budget::Budget;
@@ -59,7 +59,8 @@ pub struct BodyDistance {
 /// queries that involve its body.
 pub struct DistanceShape<'a> {
     body: &'a Body,
-    set: TriangleSet,
+    /// Read only once built, so shapes of one mesh where it stands may share it.
+    set: Arc<TriangleSet>,
     chord: f64,
     /// The body's scx ids in its face and edge order, read once an exact query runs.
     ids: OnceLock<Option<(Vec<FaceId>, Vec<EdgeId>)>>,
@@ -76,6 +77,12 @@ impl<'a> DistanceShape<'a> {
     /// `chord` of `body`, which is in the same place. Does not read the body's B-rep until an
     /// exact query runs.
     pub fn with_triangle_set(body: &'a Body, set: TriangleSet, chord: f64) -> DistanceShape<'a> {
+        Self::with_shared_triangle_set(body, Arc::new(set), chord)
+    }
+
+    /// [`DistanceShape::with_triangle_set`] with a set another shape may hold too: one built
+    /// before from the same mesh and placement, so it is not built again.
+    pub fn with_shared_triangle_set(body: &'a Body, set: Arc<TriangleSet>, chord: f64) -> DistanceShape<'a> {
         let chord = if chord.is_finite() && chord > 0.0 { chord } else { 0.0 };
         DistanceShape { body, set, chord, ids: OnceLock::new() }
     }

@@ -122,6 +122,7 @@ pub fn encoded_identity(body: &Body) -> EncodedIdentity {
         display_of: _,
         meshes: _,
         rounds: _,
+        rounds_extended: _,
         material: _,
     } = body;
     EncodedIdentity {

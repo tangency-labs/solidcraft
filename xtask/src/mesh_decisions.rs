@@ -119,6 +119,10 @@ pub const SKIPPED_FUNCTIONS: &[(&str, &str)] = &[
         "mesh bodies: normal-turn radius estimates for imported meshes; B-rep faces use exact surfaces",
     ),
     (
+        "crates/engine/src/version_compare.rs:display_triangles",
+        "the triangles a version compare colours; whether each piece changed is measured on the other version's exact faces",
+    ),
+    (
         "crates/kernel/src/body.rs:Body::classify_in_mesh",
         "mesh bodies: a point against an imported mesh's facets (a B-rep is classified by the kernel)",
     ),

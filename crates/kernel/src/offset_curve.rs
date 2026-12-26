@@ -59,6 +59,33 @@ pub struct FaceOffset {
     /// From an edge: the edge's point nearest the point asked, where the link finds the edge
     /// again next time (so it follows the edge as the model changes).
     pub edge_at: Option<Vec3>,
+    /// From curves: the side of them that was asked for (before any flip), which
+    /// [`OffsetToward::Side`] asks for again wherever the curves go. None from an edge, and where
+    /// a point lies on the left of some of the curves and on the right of others.
+    pub side: Option<CurveSide>,
+}
+
+/// A side of a curve lying on a face, seen along the curve's direction with the normal of the
+/// face's surface (`S_u x S_v`) pointing up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CurveSide {
+    Left,
+    Right,
+}
+
+/// The side of curves lying on a face that their offset goes to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OffsetToward {
+    /// The side of each curve that this point of the face is on.
+    Point(Vec3),
+    /// This side of every curve, which stays the same side however the curves move.
+    Side(CurveSide),
+}
+
+impl From<Vec3> for OffsetToward {
+    fn from(point: Vec3) -> Self {
+        Self::Point(point)
+    }
 }
 
 /// One source curve on its range, and the side to offset to.
@@ -117,15 +144,16 @@ pub fn offset_on_face(body: &Body, face: usize, from: OffsetFrom<'_>, distance: 
     offset_on_face_to(body, face, from, distance, toward, tolerance, false)
 }
 
-/// [`offset_on_face`], to the other side of curves lying on the face than `toward` when `flip`
-/// (the side point stays where it was picked; the offset goes the other way). From a face's edge
-/// the offset always goes into the face, so `flip` is refused there.
+/// [`offset_on_face`], to the side of curves lying on the face that `toward` gives (the side a
+/// point is on, or a side named by the curves' own direction), or to the other side when `flip`
+/// (`toward` stays what was picked; the offset goes the other way). From a face's edge the offset
+/// always goes into the face, so `toward` is not read and `flip` is refused there.
 pub fn offset_on_face_to(
     body: &Body,
     face: usize,
     from: OffsetFrom<'_>,
     distance: f64,
-    toward: Vec3,
+    toward: impl Into<OffsetToward>,
     tolerance: f64,
     flip: bool,
 ) -> Result<FaceOffset> {
@@ -148,6 +176,7 @@ pub fn offset_on_face_to(
     let size = body.size().max(1e-9);
     let on = OnFace { trims: &trims, accept: size * 1e-6 + 1e-6, eps: trims.widths(size * 1e-6 + 1e-7) };
     let mut edge_at = None;
+    let mut picked = None;
     let sources = match from {
         OffsetFrom::Edge(at) => {
             let (mut s, on_edge) = edge_source(body, face, at, size)?;
@@ -159,21 +188,27 @@ pub fn offset_on_face_to(
             if curves.is_empty() {
                 return Err(KernelError::Invalid("offset curve: no curve to offset".into()));
             }
+            let toward = toward.into();
             let mut out = Vec::new();
+            let mut sides = Vec::new();
             for (curve, range) in curves {
                 on.check_on_face(curve, *range)?;
-                let side = curve_side(curve, *range, &sheet, toward, distance, size, on.accept)?;
+                let side = match toward {
+                    OffsetToward::Point(point) => curve_side(curve, *range, &sheet, point, distance, size, on.accept)?,
+                    OffsetToward::Side(side) => side,
+                };
+                sides.push(side);
                 let side = match (flip, side) {
-                    (false, side) => side,
-                    (true, OffsetSide::Left) => OffsetSide::Right,
-                    (true, OffsetSide::Right) => OffsetSide::Left,
+                    (false, CurveSide::Left) | (true, CurveSide::Right) => OffsetSide::Left,
+                    (false, CurveSide::Right) | (true, CurveSide::Left) => OffsetSide::Right,
                 };
                 out.push(Source { curve: curve.clone(), range: *range, side });
             }
+            picked = sides.first().copied().filter(|first| sides.iter().all(|side| side == first));
             out
         }
     };
-    let mut out = FaceOffset { curves: Vec::new(), deviation: 0.0, clipped: false, edge_at };
+    let mut out = FaceOffset { curves: Vec::new(), deviation: 0.0, clipped: false, edge_at, side: picked };
     for s in sources {
         let offset = |range: [f64; 2]| sheet.offset(&s.curve, range, distance, s.side, tolerance);
         let offsets = match offset(s.range) {
@@ -324,7 +359,7 @@ fn edge_source(body: &Body, face: usize, at: Vec3, size: f64) -> Result<(Source,
 /// whether its nearest point to `toward` is nearer than the curve's (each scx's closest point). A
 /// point within `on` (the face's own tolerance) of the curve lies on it; the step is less than
 /// the point's distance, so a point near the curve still has its side.
-fn curve_side(curve: &Curve, range: [f64; 2], sheet: &OnSurface<'_>, toward: Vec3, distance: f64, size: f64, on: f64) -> Result<OffsetSide> {
+fn curve_side(curve: &Curve, range: [f64; 2], sheet: &OnSurface<'_>, toward: Vec3, distance: f64, size: f64, on: f64) -> Result<CurveSide> {
     let here =
         closest(curve, range, toward).map(|(d, _)| d).ok_or_else(|| KernelError::Failed("offset curve: the curve does not evaluate".into()))?;
     let on_curve = || KernelError::Invalid("offset curve: the side point lies on the curve; pick a point on the side to offset to".into());
@@ -332,8 +367,7 @@ fn curve_side(curve: &Curve, range: [f64; 2], sheet: &OnSurface<'_>, toward: Vec
         return Err(on_curve());
     }
     let step = (size * 1e-3).min(0.5 * distance).min(0.5 * here);
-    for (probe, toward_is) in [(OffsetSide::Left, [OffsetSide::Left, OffsetSide::Right]), (OffsetSide::Right, [OffsetSide::Right, OffsetSide::Left])]
-    {
+    for (probe, toward_is) in [(OffsetSide::Left, [CurveSide::Left, CurveSide::Right]), (OffsetSide::Right, [CurveSide::Right, CurveSide::Left])] {
         let Ok(o) = sheet.offset(curve, range, step, probe, step * 1e-2) else { continue };
         let Some((there, _)) = closest(&o.curve, range, toward) else { continue };
         if (there - here).abs() <= step * 1e-3 {

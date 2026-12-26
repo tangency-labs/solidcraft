@@ -118,6 +118,13 @@ pub fn centre_cross_ends(centre: Vec2, [rx, ry]: [f64; 2], [px, py, nx, ny]: [f6
     ends.iter().flatten().all(|p| p.is_finite()).then_some(ends)
 }
 
+/// Whether every one of `points` stands within `tol` of the line through `a` and `b`. False where
+/// those two coincide or a point is not finite.
+#[must_use]
+pub fn on_line(a: Vec2, b: Vec2, points: &[Vec2], tol: f64) -> bool {
+    (b - a).normalized().is_some_and(|along| points.iter().all(|&p| off_line(a, along, p).abs() <= tol))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

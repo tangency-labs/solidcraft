@@ -492,6 +492,43 @@ mod tests {
         assert_eq!(got.tolerances.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), kinds.map(|k| k.2));
     }
 
+    /// The file reads back the same whichever AP242 edition it declares, its bodies and its PMI
+    /// (#36562; main's `bodies_and_pmi_read_back_the_same_from_every_edition`, the PMI read by scx).
+    #[test]
+    fn bodies_and_pmi_read_back_the_same_from_every_edition() {
+        let bodies = bodies();
+        let [block, pin] = &bodies;
+        let pmi = StepPmi {
+            datums: vec![PmiDatum { label: "A".into(), items: vec![PmiItem::Face(end(block, 2, false))] }],
+            tolerances: vec![PmiTolerance {
+                kind: PmiToleranceKind::Perpendicularity,
+                name: "F1".into(),
+                value_mm: 0.1,
+                zone: PmiZone::Width,
+                material: None,
+                datums: vec![PmiDatumRef { label: "A".into(), material: None }],
+                items: vec![PmiItem::Face(side(pin))],
+            }],
+            dimensions: Vec::new(),
+        };
+        let list = [ExportBody { name: "Block".into(), body: block, color: None }, ExportBody { name: "Pin".into(), body: pin, color: None }];
+        let read_as = |edition| {
+            let header = StepHeader { edition, ..Default::default() };
+            let text = step_export_bodies_with_pmi(&list, &header, |_, _| String::new(), &pmi).unwrap().text;
+            let imported = crate::step_import(&text).unwrap();
+            assert!(imported.warnings.is_empty(), "{edition:?}: {:?}", imported.warnings);
+            let volumes: Vec<f64> = imported.bodies.iter().map(|b| crate::measure(&b.body).unwrap().volume).collect();
+            (read(&text), volumes, text)
+        };
+        let (first, volumes, one) = read_as(crate::Ap242Edition::First);
+        assert_eq!((first.datums.len(), first.tolerances.len(), volumes.len()), (1, 1, 2));
+        for edition in [crate::Ap242Edition::Third, crate::Ap242Edition::Fourth] {
+            let (annotations, sizes, text) = read_as(edition);
+            assert_ne!(text, one, "{edition:?} is declared");
+            assert_eq!((annotations, sizes), (first.clone(), volumes.clone()), "{edition:?}");
+        }
+    }
+
     /// Datums and distances on edges and vertices name the `EDGE_CURVE`s and `VERTEX_POINT`s; a
     /// record scx's writer refuses, or an item no body has, refuses the whole export.
     #[test]

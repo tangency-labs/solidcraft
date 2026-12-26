@@ -44,6 +44,7 @@ mod pending;
 mod plugin_examples;
 mod port_tests;
 mod python;
+mod raw_files;
 mod render_assets;
 mod rustfmt;
 mod shared;
@@ -71,7 +72,8 @@ commands:
   ui-modules      check toolkit-free modules and the shrinking inventory of in-situ surfaces
   layers          enforce the crate dependency layering (plan/architecture.md §3), that no crate
                   depends on solidcore (SolidCraft runs on scx), and that outside crates/kernel
-                  crates use only scx's base crates (xtask/scx-base.txt)
+                  crates use only scx's base crates (xtask/scx-base.txt);
+                  and every app that has the window turns on all default features of solidcraft-ui-egui
   shared          check that each shared crate (layers' Shared class) has workspace lints, a licence,
                   a README and no includes from outside its directory, then build and test it in a
                   scratch workspace holding only it and the shared crates it uses
@@ -273,6 +275,11 @@ commands:
                   the listed tests main changed between the two commits, main's new tests in an
                   area with a port decision (xtask/port-test-areas.txt) and main's new notes.
                   --print writes every note with its test
+  raw-files [--print]
+                  check that engine code reaches the disk through solidcraft_io::vfs: fails on a
+                  non-test file of crates/engine/src that calls std::fs directly and
+                  xtask/raw-files.txt does not list, and on a listed one that no longer does.
+                  --print lists today's calls
   ui-text-ids [--add-imports] [--base REF]
                   check that new code reads interface text with tr!(id), not a string key
                   (tr(id), app.tr(id) with a literal): fails on a file with more string-key calls than at
@@ -318,7 +325,7 @@ commands:
   ci [--all] [--base REF] [--status-file PATH]
                   the check before a push: runs what the change needs. Always fmt --check,
                   assets, icons, licences --check, lists, skills, layers, shared, ui-containers, ui-modules,
-                  mesh-decisions, app-geometry, math-api, maths-copies, maths-signatures, drawn-samplers, port-tests, ui-text-ids, clippy -D warnings, then the tests with the wasm
+                  mesh-decisions, app-geometry, math-api, maths-copies, raw-files, maths-signatures, drawn-samplers, port-tests, ui-text-ids, clippy -D warnings, then the tests with the wasm
                   check alongside, then web-offline-test when Chrome is installed; and, when the
                   branch (against the merge-base with REF, default origin/main) changes their
                   paths, i18n --check, kernel-cases --coverage, plugin-examples, the
@@ -376,6 +383,7 @@ fn main() -> ExitCode {
         Some("maths-copies") => maths_copies::run(&root(), &rest),
         Some("maths-signatures") => maths_signatures::run(&root(), &rest),
         Some("port-tests") => port_tests::run(&root(), &rest),
+        Some("raw-files") => raw_files::run(&root(), &rest),
         Some("ui-text-ids") => ui_text_ids::run(&root(), &rest),
         Some("fmt") => match rest[..] {
             [] => rustfmt::run(&root(), false),
@@ -476,7 +484,19 @@ fn cmd_plugin_ui() -> Result<(), String> {
 pub fn cargo() -> Command {
     let mut c = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     c.current_dir(root());
+    drop_package_env(&mut c, std::env::vars_os().map(|(name, _)| name));
     c
+}
+
+/// Keep xtask's own `CARGO_PKG_*` and `CARGO_MANIFEST_*` from the cargo it starts. `cargo xtask` runs with them set, and
+/// `ring`'s build script asks to run again when they change: cargo started from xtask and cargo started from a shell,
+/// sharing a target directory, each found the other's `ring` stale and rebuilt it and everything above it.
+fn drop_package_env(c: &mut Command, names: impl Iterator<Item = OsString>) {
+    for name in names {
+        if name.to_str().is_some_and(|n| n.starts_with("CARGO_PKG_") || n.starts_with("CARGO_MANIFEST_")) {
+            c.env_remove(name);
+        }
+    }
 }
 
 /// `cargo clippy --workspace --all-targets --profile ci -- -D warnings`, as CI runs it, in a target
@@ -563,7 +583,9 @@ fn cmd_layers() -> Result<(), String> {
     violations.extend(layers::no_solidcore_check(&crates));
     violations.extend(layers::standalone_check(&layers::read_solidcore_manifests(&root())?));
     let cadmpeg = std::fs::read_to_string(root().join(layers::CADMPEG_LIST)).map_err(|e| format!("{}: {e}", layers::CADMPEG_LIST))?;
-    violations.extend(layers::cadmpeg_check(&layers::read_all_manifests(&root())?, &cadmpeg));
+    let manifests = layers::read_all_manifests(&root())?;
+    violations.extend(layers::cadmpeg_check(&manifests, &cadmpeg));
+    violations.extend(layers::window_features_check(&manifests));
     let scx_base = std::fs::read_to_string(root().join(layers::SCX_BASE_LIST)).map_err(|e| format!("{}: {e}", layers::SCX_BASE_LIST))?;
     violations.extend(layers::scx_base_check(&crates, &scx_base));
     // The base list is scx's: where the sibling checkout is there, the two must agree.
@@ -778,6 +800,15 @@ mod tests {
         ] {
             assert!(package_includes::scan(package, file, source).unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn cargo_does_not_inherit_xtasks_package_variables() {
+        let mut c = Command::new("cargo");
+        let names = ["CARGO_PKG_NAME", "CARGO_MANIFEST_DIR", "CARGO_TARGET_DIR", "CARGO", "PATH"];
+        drop_package_env(&mut c, names.into_iter().map(OsString::from));
+        let removed: Vec<_> = c.get_envs().filter(|(_, value)| value.is_none()).map(|(name, _)| name.to_owned()).collect();
+        assert_eq!(removed, ["CARGO_MANIFEST_DIR", "CARGO_PKG_NAME"]);
     }
 
     #[test]

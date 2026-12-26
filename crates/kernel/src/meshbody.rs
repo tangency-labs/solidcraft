@@ -493,6 +493,35 @@ impl Body {
     }
 }
 
+impl Body {
+    /// An authored vertex on a mesh facet group, avoiding a rounded area centroid
+    /// when choosing the group's attachment plane origin.
+    pub fn mesh_facet_point(&self, face: usize, tol: f64) -> Result<Option<Vec3>> {
+        if !self.is_mesh() {
+            return Err(KernelError::Invalid("facet point requires a mesh body".into()));
+        }
+        let mesh = self.mesh(&crate::MeshTolerance::chord(tol))?;
+        Ok(facet_triangles(&mesh, face).map(|[a, _, _]| a).next())
+    }
+
+    /// Distance to a flat facet group of a mesh body, whose triangles are its model geometry.
+    /// B-rep callers must use the exact face queries instead.
+    pub fn mesh_facet_distance(&self, face: usize, at: Vec3, tol: f64) -> Result<f64> {
+        if !self.is_mesh() {
+            return Err(KernelError::Invalid("facet distance requires a mesh body".into()));
+        }
+        let mesh = self.mesh(&crate::MeshTolerance::chord(tol))?;
+        Ok(facet_triangles(&mesh, face)
+            .map(|[a, b, c]| crate::mesh_distance::closest_on_triangle(at, a, b, c).dist(at))
+            .fold(f64::INFINITY, f64::min))
+    }
+}
+
+/// The triangles of facet group `face` of `mesh`, malformed ones skipped.
+fn facet_triangles(mesh: &Mesh, face: usize) -> impl Iterator<Item = [Vec3; 3]> + '_ {
+    mesh.triangles.iter().zip(&mesh.tri_face).filter(move |(_, group)| **group as usize == face).filter_map(|(triangle, _)| mesh.tri(triangle))
+}
+
 #[cfg(test)]
 mod reduction_tests {
     use super::*;
@@ -588,5 +617,24 @@ mod point_inside_tests {
         let moved = placed.point_inside_face(0).unwrap();
         assert!(near(moved, Vec3::new(13.0, 2.0, 5.0)), "the placed copy's point is placed: {moved:?}");
         assert!(body.point_inside_face(7).is_err(), "a facet with no triangle has no inside point");
+    }
+}
+
+#[cfg(test)]
+mod facet_tests {
+    use super::*;
+
+    /// Main's `mesh_facet_queries_use_only_the_requested_group` (cad-geom).
+    #[test]
+    fn mesh_facet_queries_use_only_the_requested_group() {
+        let mesh = Mesh {
+            positions: vec![Vec3::ZERO, Vec3::new(4.0, 0.0, 0.0), Vec3::new(0.0, 4.0, 0.0), Vec3::new(0.0, 0.0, 3.0)],
+            triangles: vec![[99, 1, 2], [0, 1, 2], [3, 1, 2]],
+            tri_face: vec![7, 7, 8],
+            ..Default::default()
+        };
+        assert_eq!(facet_triangles(&mesh, 7).collect::<Vec<_>>(), [[Vec3::ZERO, Vec3::new(4.0, 0.0, 0.0), Vec3::new(0.0, 4.0, 0.0)]]);
+        assert_eq!(facet_triangles(&mesh, 8).count(), 1);
+        assert_eq!(facet_triangles(&mesh, 9).count(), 0);
     }
 }

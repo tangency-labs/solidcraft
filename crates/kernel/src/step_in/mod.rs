@@ -7,7 +7,9 @@
 //! every count and nesting depth is capped, and what cannot be read becomes a warning rather
 //! than a failure wherever the rest of the file is still usable.
 
+mod angles;
 mod checks;
+mod free_curves;
 pub mod frozen;
 mod metadata;
 #[cfg(test)]
@@ -33,6 +35,8 @@ pub use checks::ImportChecks;
 pub use checks::ImportHeals;
 use p21::{Exchange, Param};
 pub use read_as::StepReadAs;
+use scx_p21::product::representation_params;
+use scx_p21::units::{UndefinedPrefix, UnitKind};
 pub use store::{ImportStore, finish_kept_imports, set_import_store, wait_for_kept_imports, with_import_store};
 
 /// A body read from a STEP file.
@@ -601,12 +605,6 @@ impl Materials {
     }
 }
 
-/// [`scx_step::import`] with its bodies built on up to `workers` threads, each body on a context
-/// of its own ([`crate::scx::with_cx`]: the stop and work budget of the work over the caller's
-/// thread), and the watch told as each body is done ("converting", done of total). scx builds
-/// the bodies one after another in one call, which reads an assembly of a few thousand parts for
-/// an hour with no word of progress; each body is built independently, so the result is the
-/// same, in the read's order.
 /// What a STEP read's refusal tells the user. A file whose topology no representation lists is
 /// read in its one geometric context (PF3017); where that context names no unit the read refuses
 /// (`UnlistedNoUnits`), worded for the user rather than for a caller of scx.
@@ -620,6 +618,37 @@ fn step_error_message(e: &scx_step::StepError) -> String {
     }
 }
 
+/// The looks of the items a file styles on their outside, where it styles any surface's inside
+/// apart (`SURFACE_STYLE_USAGE`'s `.NEGATIVE.`), read as if it gave no inside; `None` where it
+/// styles none apart. A body shows its outside, so an item takes this look before the one scx
+/// gives it, the first of either side (#38496).
+fn outside_styles(ex: &Exchange) -> Option<BTreeMap<u64, scx_step::presentation::Style>> {
+    let inside = |e: &p21::Instance| e.name() == "SURFACE_STYLE_USAGE" && e.params().first().and_then(Param::as_enum) == Some("NEGATIVE");
+    if !ex.instances().any(|(_, e)| inside(e)) {
+        return None;
+    }
+    // Only what a look is read from.
+    let looks = |e: &p21::Instance| e.records().iter().any(|r| r.name.contains("STYLE") || r.name.contains("COLOUR"));
+    let kept = ex.instances().filter(|(_, e)| looks(e) && !inside(e)).map(|(id, e)| (id, e.clone())).collect();
+    let styles = Exchange::new(ex.header.clone(), scx_p21::DataSection::new(None, kept).0);
+    Some(scx_step::presentation::presentation(&styles).styles)
+}
+
+/// Whether the bodies read in each representation have an angle to read ([`angles::reads_angle`]).
+fn angles_read(ex: &Exchange, bodies: &[scx_step::ImportedBody]) -> HashMap<Option<u64>, bool> {
+    let mut items: HashMap<Option<u64>, Vec<u64>> = HashMap::new();
+    for b in bodies {
+        items.entry(b.representation).or_default().push(b.entity);
+    }
+    items.into_iter().map(|(r, items)| (r, angles::reads_angle(ex, &items, &mut HashSet::new()))).collect()
+}
+
+/// [`scx_step::import`] with its bodies built on up to `workers` threads, each body on a context
+/// of its own ([`crate::scx::with_cx`]: the stop and work budget of the work over the caller's
+/// thread), and the watch told as each body is done ("converting", done of total). scx builds
+/// the bodies one after another in one call, which reads an assembly of a few thousand parts for
+/// an hour with no word of progress; each body is built independently, so the result is the
+/// same, in the read's order.
 fn import_bodies(
     ex: &Exchange,
     opts: &scx_step::ReadOptions,
@@ -749,9 +778,12 @@ impl Reading {
         }
         let ex = Arc::new(ex);
         let pres = scx_step::presentation::presentation(&ex);
+        let outside = outside_styles(&ex);
         let (mut colors, mut color_names, mut opacity) = (HashMap::new(), HashMap::new(), HashMap::new());
         let unit = |x: f64| if x.is_finite() { x.clamp(0.0, 1.0) as f32 } else { 1.0 };
         for (item, style) in &pres.styles {
+            // The outside's style whole, its opacity too, where the file styles the two sides apart.
+            let style = outside.as_ref().and_then(|o| o.get(item)).unwrap_or(style);
             colors.insert(*item, style.colour.map(unit));
             if let Some(name) = style.name.as_deref().and_then(crate::body::colour_name) {
                 color_names.insert(*item, name);
@@ -1312,6 +1344,10 @@ impl Reading {
             );
         }
         let mut not_reached = None;
+        // Whether a body read in each representation has an angle to read, and the representations
+        // whose angle unit is already said.
+        let angles_read = angles_read(&self.ex, &imp.read.bodies);
+        let mut angles_said: HashSet<Option<u64>> = HashSet::new();
         // The plies, cores and stock materials a laminate table places, said with the table.
         let mut layer_products: HashSet<u64> = HashSet::new();
         for w in &imp.read.report.warnings {
@@ -1358,6 +1394,14 @@ impl Reading {
                 scx_step::ImportWarning::AlternativeBodies { .. } => {}
                 // Said once, below.
                 scx_step::ImportWarning::ProductsNotReached { .. } => not_reached = Some(w.to_string()),
+                // Said only where an angle is read (#37899).
+                scx_step::ImportWarning::UnreadableUnit { representation, kind: UnitKind::Angle, .. }
+                | scx_step::ImportWarning::UnknownPrefix { representation, undefined: UndefinedPrefix { kind: UnitKind::Angle, .. } } => {
+                    angles_said.insert(*representation);
+                    if angles_read.get(representation).copied().unwrap_or(true) {
+                        self.note(IssueKind::File, None, 0, w.to_string());
+                    }
+                }
                 scx_step::ImportWarning::Protocol(doubt) => self.note(IssueKind::File, None, 0, doubt.to_string()),
                 scx_step::ImportWarning::SeveralUncertainties { representation } => self.note(
                     IssueKind::File,
@@ -1380,6 +1424,19 @@ impl Reading {
                 format!("the file gives parts alternative shapes too: only their main shapes are imported ({left} left out)"),
             );
         }
+        // Curves on their own are left out: the import takes solids and surfaces only.
+        let items: Vec<Vec<u64>> = self
+            .ex
+            .instances()
+            .filter_map(|(_, e)| representation_params(e)?.get(1)?.as_list())
+            .map(|items| items.iter().filter_map(Param::as_ref_id).collect())
+            .collect();
+        let free = free_curves::find(&self.ex, items.iter().map(Vec::as_slice));
+        let free_note =
+            free.as_ref().map(|free| format!("{} not imported: curves that belong to no face or edge can't be imported yet", free.counted()));
+        if let Some(said) = &free_note {
+            self.note(IssueKind::File, None, 0, said.clone());
+        }
         // A unit the file doesn't name, for a body read in it: the same words for every such body. A
         // representation written without a context (`$`) is read in millimetres and radians, as main
         // reads it, and nothing is said.
@@ -1389,6 +1446,8 @@ impl Reading {
             context.is_some_and(|c| c.as_ref_id().is_none())
         };
         let read_in: HashSet<Option<u64>> = imp.read.bodies.iter().map(|b| b.representation).collect();
+        // The contexts whose missing angle unit is said: once for each, and only where an angle is read.
+        let mut contexts_said: HashSet<Option<u64>> = HashSet::new();
         for a in imp.read.report.assumed.iter().filter(|a| read_in.contains(&a.representation) && !no_context(a.representation)) {
             if a.which.length {
                 self.note(
@@ -1398,13 +1457,12 @@ impl Reading {
                     format!("the file names no length unit for some of its shapes, so they are read at {} mm per unit", a.units.len),
                 );
             }
-            if a.which.angle {
-                self.note(
-                    IssueKind::File,
-                    None,
-                    0,
-                    "the file names no angle unit for some of its shapes, so their angles are read in radians".into(),
-                );
+            if a.which.angle && !angles_said.contains(&a.representation) && angles_read.get(&a.representation).copied().unwrap_or(false) {
+                let context = a.representation.and_then(|r| representation_params(ex.get(r)?)?.get(2)?.as_ref_id());
+                if contexts_said.insert(context) {
+                    let whose = context.map_or_else(|| "the file".to_string(), |id| format!("representation context #{id}: it"));
+                    self.note(IssueKind::File, None, 0, format!("{whose} names no plane angle unit, so angles are read as radians"));
+                }
             }
         }
         // A product no top-level product reaches is never walked: say its structure is left out (its
@@ -1436,8 +1494,14 @@ impl Reading {
                 .filter(|issue| matches!(issue.kind, IssueKind::NotImported | IssueKind::Refused))
                 .map(|issue| issue.detail.as_str())
                 .collect();
-            let why =
-                if failures.is_empty() { warnings.first().cloned().unwrap_or_else(|| "the file has no solids".into()) } else { failures.join("; ") };
+            let why = if !failures.is_empty() {
+                failures.join("; ")
+            } else if let Some(free) = free.filter(|free| free.only) {
+                format!("the file holds only free curves, which can't be imported yet: {}", free.counted())
+            } else {
+                // The note on free curves is not why nothing was built.
+                warnings.iter().find(|w| free_note.as_ref() != Some(w)).cloned().unwrap_or_else(|| "the file has no solids".into())
+            };
             return Err(KernelError::Failed(match body_index {
                 Some(index) => format!("STEP body_index {index} could not be imported ({why})"),
                 None => format!("STEP import: no bodies ({why})"),

@@ -727,6 +727,16 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
     Ok((records, imp))
 }
 
+/// `records` with each edge's tolerance raised to the gap its record really has to a face it bounds,
+/// at most `most` mm (#39228: a body main's solidcore built with a gap its record did not state).
+/// `None` where nothing is to be raised: always, since the records are scx's, which keeps the
+/// tolerance each edge was built to and is read back with it.
+#[must_use]
+pub fn records_stating_their_gaps(records: &ImportRecords, most: f64) -> Option<SharedRecords> {
+    let _ = (records, most);
+    None
+}
+
 fn issue_kind_tag(kind: IssueKind) -> &'static str {
     match kind {
         IssueKind::NotImported => "not_imported",

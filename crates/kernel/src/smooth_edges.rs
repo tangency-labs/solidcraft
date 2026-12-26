@@ -313,7 +313,7 @@ mod tests {
         )
         .unwrap();
         let ring: Vec<Seg2> = Loop2::circle(Vec2::ZERO, 4.).segs;
-        let tool = crate::SplitTool::Curves { plane: Plane::XY, curves: vec![ring], along: None };
+        let tool = crate::SplitTool::Curves { plane: Plane::XY, curves: vec![ring], along: None, one_curve: Vec::new() };
         let holed = crate::trim(&sheet, &tool, Vec3::new(9., 9., 0.)).unwrap();
         assert!(holed.scx().unwrap().edges().any(|e| e.start().id() == e.end().id()), "a closed edge");
         let mesh = holed.mesh(&crate::MeshTolerance::chord(0.02)).unwrap();

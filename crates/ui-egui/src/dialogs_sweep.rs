@@ -110,15 +110,33 @@ const RAIL_LABELS: &[&str] = &[
     "Rail 16",
 ];
 
-/// The input that picks rail `k`'s curves (from 0), in order along the rail; optional.
-pub fn rail_input(k: usize) -> SelInput {
-    SelInput::new(RAIL_LABELS.get(k).copied().unwrap_or("Rail"), CURVES, true)
+/// What a sweep's rail rows say on hover, as a message id. A sweep's rails run beside its path.
+pub const SWEEP_RAIL_TIP: &str = "ui.sweep_rail_tip";
+/// What a Loft's rail rows say on hover, as a message id: they pick its centerline too.
+pub const LOFT_RAIL_TIP: &str = "ui.loft_rail_tip";
+/// What a Surface Loft's rail rows say on hover, as a message id: with rails or a centerline it
+/// takes fewer kinds of section and end than a Loft.
+pub const SURFACE_LOFT_RAIL_TIP: &str = "ui.surface_loft_rail_tip";
+
+/// The input that picks rail `k`'s curves (from 0), in order along the rail; optional. `tip` is
+/// what its row says on hover (a message id).
+fn rail_input(k: usize, tip: Option<&'static str>) -> SelInput {
+    let mut input = SelInput::new(RAIL_LABELS.get(k).copied().unwrap_or("Rail"), CURVES, true);
+    input.tip = tip;
+    input
 }
 
-/// The inputs that pick a sweep's guide rails: the first rail's curves and the second's, in order
-/// along each rail; both optional.
-pub fn rail_inputs() -> [SelInput; 2] {
-    [rail_input(0), rail_input(1)]
+/// The inputs that pick a sweep's or a loft's first two guide rails: the first rail's curves and
+/// the second's, in order along each rail; both optional. `tip` is what the rows say on hover, and
+/// the rows a loft adds after them say the same ([`grow_rails`]).
+pub fn rail_inputs(tip: &'static str) -> [SelInput; 2] {
+    [rail_input(0, Some(tip)), rail_input(1, Some(tip))]
+}
+
+/// Adds the next rail row to a loft's (the inputs from `first` on), with the first row's hover text.
+fn push_rail(inputs: &mut Vec<SelInput>, first: usize) {
+    let tip = inputs.get(first).and_then(|rail| rail.tip);
+    inputs.push(rail_input(inputs.len().saturating_sub(first), tip));
 }
 
 /// Keeps a loft's rail rows (the inputs from `first` on) as one list that grows as rails are picked
@@ -126,13 +144,13 @@ pub fn rail_inputs() -> [SelInput; 2] {
 /// rows, and at most one empty row at the end beyond the first two.
 pub fn grow_rails(inputs: &mut Vec<SelInput>, first: usize) {
     while inputs.len() < first + 2 {
-        inputs.push(rail_input(inputs.len() - first));
+        push_rail(inputs, first);
     }
     while inputs.len() > first + 2 && inputs[inputs.len() - 1].items.is_empty() && inputs[inputs.len() - 2].items.is_empty() {
         inputs.pop();
     }
     if inputs.last().is_some_and(|input| !input.items.is_empty()) && inputs.len() - first < MAX_LOFT_RAILS {
-        inputs.push(rail_input(inputs.len() - first));
+        push_rail(inputs, first);
     }
 }
 
@@ -141,7 +159,7 @@ pub fn grow_rails(inputs: &mut Vec<SelInput>, first: usize) {
 pub fn fill_rails(inputs: &mut Vec<SelInput>, first: usize, rails: impl IntoIterator<Item = Vec<Sel>>) {
     for (k, items) in rails.into_iter().enumerate() {
         if inputs.len() <= first + k {
-            inputs.push(rail_input(k));
+            push_rail(inputs, first);
         }
         inputs[first + k].items = items;
     }
@@ -234,7 +252,7 @@ pub fn advanced_rows(host: &mut impl ToolBody, o: &mut SweepOpts, id: &str) -> b
             vec![
                 Field::expr("twist", "Twist", &mut o.twist, ""),
                 Field::positive("end_scale", "End Scale", &mut o.scale, ""),
-                Field::choice(&format!("{id}_rail_fit"), "Rail Fit", &mut o.rail_fit, &RAIL_FITS),
+                rail_fit_field(&format!("{id}_rail_fit"), &mut o.rail_fit),
             ],
         )],
     )
@@ -242,7 +260,12 @@ pub fn advanced_rows(host: &mut impl ToolBody, o: &mut SweepOpts, id: &str) -> b
 
 /// The Rail Fit row: `fit` an index into [`RAIL_FITS`].
 pub fn rail_fit_row(host: &mut impl ToolBody, id: &str, fit: &mut usize) {
-    render(host, [Field::choice(&format!("{id}_rail_fit"), "Rail Fit", fit, &RAIL_FITS)]);
+    render(host, [rail_fit_field(&format!("{id}_rail_fit"), fit)]);
+}
+
+/// The Rail Fit choice, saying on hover what each fit does: `fit` an index into [`RAIL_FITS`].
+fn rail_fit_field<'a>(id: &'a str, fit: &'a mut usize) -> Field<'a> {
+    Field::choice(id, "Rail Fit", fit, &RAIL_FITS).with_help(tr!("ui.rail_fit_tip"))
 }
 
 /// A stored rail fit as an index into [`RAIL_FITS`].

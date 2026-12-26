@@ -1081,6 +1081,135 @@ fn analytic_of(s: &FaceSurface) -> Option<Analytic> {
     })
 }
 
+/// The axes of the cylinders, cones and tori Offset Face extended beside the faces it moved to make
+/// `b`, each a point on the axis and its unit direction (a bent sheet's end moved across its bends).
+/// None for a body another operation made since, and for a body read from a file. A sphere has no
+/// axis of its own, so it is not told of.
+#[must_use]
+pub fn extended_rounds(b: &Body) -> &[([f64; 3], [f64; 3])] {
+    b.rounds_extended()
+}
+
+/// The axes ([`extended_rounds`]) of the round faces beside the faces `chosen` of `before` that are
+/// larger in `after`, the body Offset Face made of it: the move ran them on. One it cut shorter is
+/// not told of. None where `after` has no history to find them by.
+///
+/// # Errors
+/// scx's failure to measure a face.
+pub(crate) fn rounds_grown(before: &Body, chosen: &[usize], after: &Body) -> Result<Vec<([f64; 3], [f64; 3])>> {
+    use crate::history::FaceOrigin;
+    let Some(history) = after.history() else { return Ok(Vec::new()) };
+    let beside: std::collections::BTreeSet<usize> = chosen.iter().flat_map(|&f| face_neighbours(before, f)).filter(|f| !chosen.contains(f)).collect();
+    let mut out = Vec::new();
+    for face in beside {
+        let (at, axis) = match face_surface(before, face) {
+            Some(
+                FaceSurface::Cylinder { origin: at, axis, .. }
+                | FaceSurface::Cone { apex: at, axis, .. }
+                | FaceSurface::Torus { center: at, axis, .. },
+            ) => (at, axis.vec()),
+            _ => continue,
+        };
+        let Some(was) = before.face_area(face)? else { continue };
+        let mut now = 0.0;
+        for (f, made) in history.faces.iter().enumerate() {
+            if made.origins.contains(&FaceOrigin::Face { operand: 0, face }) {
+                now += after.face_area(f)?.unwrap_or(0.0);
+            }
+        }
+        // (each area is measured to a relative accuracy far under this)
+        if now > was * (1.0 + 1e-6) {
+            out.push((at.into(), axis.into()));
+        }
+    }
+    Ok(out)
+}
+
+/// What a terminal face is ([`terminals`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalKind {
+    /// Every boundary edge convex: the end of something that stands out.
+    Tip,
+    /// Every boundary edge concave: the floor of something cut in.
+    Floor,
+}
+
+/// A terminal face of a body ([`terminals`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Terminal {
+    /// The face, by its index in the body's face order.
+    pub face: usize,
+    /// Tip or floor.
+    pub kind: TerminalKind,
+    /// The centroid of the face's area: its centre. On an L-shaped or ring-shaped face it can lie
+    /// outside the face.
+    pub centroid: [f64; 3],
+    /// A point inside the face, anywhere in it: often near an edge.
+    pub point: [f64; 3],
+    /// The face's outward unit normal at `point`.
+    pub normal: [f64; 3],
+    /// The face's area, mm².
+    pub area: f64,
+}
+
+/// The terminal faces of `b` no larger than `max_area` (mm²), in face order: the small flat faces
+/// where a wire, a plug or a probe meets a part (main's #32651). A plane face every boundary edge of
+/// which is convex is a tip, one every edge of which is concave a floor; scx proves each edge's side
+/// over its whole length ([`crate::Query::sharp_edge_side`]). A face with a tangent edge, one that
+/// changes side, or one that cannot be read is neither, and is left out, as is a face scx cannot
+/// measure.
+///
+/// # Errors
+///
+/// [`KernelError::Failed`] for a mesh body or a `max_area` that is not finite or is negative;
+/// [`KernelError::Stopped`] for a cancel.
+pub fn terminals(b: &Body, max_area: f64) -> Result<Vec<Terminal>> {
+    if !max_area.is_finite() || max_area < 0.0 {
+        return Err(KernelError::Failed(format!("terminals: the largest area must be a number of mm² from 0, not {max_area}")));
+    }
+    if b.is_mesh() {
+        return Err(KernelError::Failed("terminals: a mesh body has no exact faces".into()));
+    }
+    // The angle from tangent past which an edge has a side.
+    const SHARP: f64 = 1e-3;
+    let query = crate::route::query::Query::of(b);
+    let mut out = Vec::new();
+    for face in 0..b.face_count() {
+        if crate::watch::stopped() {
+            break;
+        }
+        if !matches!(face_surface(b, face), Some(FaceSurface::Plane { .. })) {
+            continue;
+        }
+        let Ok(Some(area)) = b.face_area(face) else { continue };
+        if area > max_area {
+            continue;
+        }
+        let edges = face_edge_indices(b, face);
+        let mut sides = edges.iter().map(|&e| query.sharp_edge_side(e, SHARP, 0.0));
+        let Some(Some(convex)) = sides.next() else { continue };
+        if !sides.all(|s| s == Some(convex)) {
+            continue;
+        }
+        let Ok(Some((area, centroid))) = b.face_centroid(face) else { continue };
+        let Ok(point) = b.point_inside_face(face) else { continue };
+        let Ok(Some(normal)) = b.face_normal_at(face, point) else { continue };
+        out.push(Terminal {
+            face,
+            kind: if convex { TerminalKind::Tip } else { TerminalKind::Floor },
+            centroid: centroid.into(),
+            point: point.into(),
+            normal: normal.into(),
+            area,
+        });
+    }
+    // (a stop in the middle of a face reads as a face that cannot be measured)
+    if crate::watch::stopped() {
+        return Err(KernelError::Stopped("terminals cancelled".into()));
+    }
+    Ok(out)
+}
+
 /// How many faces of `b` hold their surface by its definition as a sweep: a modelled thread's
 /// flanks, and the exact offsets Offset Face makes of them (#14683), scx's procedural sweeps
 /// and normal offsets of them ([`sweep_faces`]). Zero for a mesh body.

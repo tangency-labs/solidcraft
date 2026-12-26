@@ -30,18 +30,22 @@
 //!
 //! Deviations: the B-spline cut and the knot span search are kept here ([`segment`],
 //! [`find_span`]) as the routine had them.
+use super::boundary_mobius::mobius;
 use super::boundary_reparam::reparametrised;
 use super::spline::{EvalSurface, Nurbs};
 use super::uv::{self, Domain};
 use super::vec::{v3, VecExt};
 use super::{Axes, Curve, Curve2, CurveEval, EvalError, Surface, SurfaceEval};
+use crate::geom::certified::{next_down, next_up};
 use crate::math::det;
 use crate::math::Vec3;
 use crate::nurbs::crv_basic::Curve as NlCurve;
 use crate::nurbs::crv_deviation::{certified_distance, norm_up};
+use crate::nurbs::knots::Side;
 use crate::nurbs::math::{gamma, CPoint, NOW, UNIT};
 use crate::nurbs::srf_basic::{Direction, Surface as NlSurface};
 use crate::nurbs::srf_tool::p1::extract_iso_crv;
+use crate::surface::side::BoxSide;
 use crate::SolidError;
 use std::collections::HashMap;
 
@@ -405,7 +409,8 @@ const MAX_BOUNDARY_POINTS: usize = 4096;
 /// A pcurve running along a whole boundary curve of a spline patch, and the bound that proves it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoundaryIso {
-    /// The straight line in (u, v) along the boundary, on the edge's interval.
+    /// The pcurve along the boundary, on the edge's interval: a straight line in (u, v), at one
+    /// pace or, where the edge runs at a pace of its own, at the edge's.
     pub pcurve: Curve2,
     /// A proved bound (mm) on how far the edge is from the surface at the pcurve's lift, at
     /// every parameter: the largest distance between the edge and the boundary curve at the
@@ -416,10 +421,10 @@ pub struct BoundaryIso {
     pub side: usize,
 }
 
-/// The pcurve of an edge that is a whole boundary curve of the polynomial patch `surface`, with
-/// a proved bound on its gap, or `None` where that cannot be proved within `cap` mm (another
-/// surface, a rational or periodic patch, an edge that is not a whole line or B-spline curve,
-/// one that lies on no boundary or runs on it at another pace than a straight (u, v) line).
+/// The pcurve of an edge that is a whole boundary curve of the spline patch `surface`, with a
+/// proved bound on its gap, or `None` where that cannot be proved within `cap` mm (another
+/// surface, a periodic patch, an edge that is not a whole line or B-spline curve, one that lies
+/// on no boundary).
 ///
 /// The four boundary curves of the patch are its end iso-curves, which are copies of control
 /// rows. Each is put on the edge's interval by an affine map of its knots (a B-spline's own
@@ -455,6 +460,96 @@ pub fn boundary_iso(
             boundary_of(&n, curve, interval, cap, None)
         }
         _ => None,
+    })
+}
+
+/// How far a pcurve's control points may stray from a side of their patch's box, as a share of
+/// 1 + the box's range, for [`near_side`]: a pcurve made for an edge that is itself a fit strays
+/// by the fits' accuracy (2 x 10⁻⁸ on a box of [0, 1], on an offset of a lofted sheet).
+const SIDE_BAND: f64 = 1e-7;
+
+/// The farthest (mm) the patch at such a pcurve may be from its boundary curve on that side: a
+/// hundredth of 0.001 mm, so a cut that close to a side stays a trim.
+const SIDE_GAP: f64 = 1e-5;
+
+/// The side of the clamped polynomial patch `surface`'s box that `pcurve` runs along to a fit's
+/// accuracy, or `None`.
+///
+/// All the pcurve's control points are within 10⁻⁷ of the side, as a share of 1 + the box's
+/// range across it, so by their convex hull the whole pcurve is, and the patch at the pcurve is
+/// within 10⁻⁵ mm of the patch's boundary curve on that side: the farthest control point's
+/// distance from the side, times the largest control point of the derivative across the side in
+/// the patch's last knot span there, which by the convex hull bounds that derivative.
+///
+/// `None` for a surface that is not a clamped polynomial spline, a pcurve that is not a
+/// polynomial spline, and a pcurve that no side holds so.
+#[must_use]
+pub fn near_side(surface: &Surface, pcurve: &Curve2) -> Option<BoxSide> {
+    let Surface::Spline {
+        u_knots,
+        v_knots,
+        points,
+    } = surface
+    else {
+        return None;
+    };
+    let Curve2::Spline { points: uv, .. } = pcurve else {
+        return None;
+    };
+    let counts = [points.len(), points.first()?.len()];
+    BoxSide::ALL.into_iter().find(|&side| {
+        // the parameter held on the side (0 for u, 1 for v), and whether at its range's end
+        let (held, high) = match side {
+            BoxSide::UMin => (0, false),
+            BoxSide::UMax => (0, true),
+            BoxSide::VMin => (1, false),
+            BoxSide::VMax => (1, true),
+        };
+        let within = || -> Option<bool> {
+            let knots: &[f64] = if held == 0 { u_knots } else { v_knots };
+            let (&count, &along) = (counts.get(held)?, counts.get(1 - held)?);
+            let degree = knots.len().checked_sub(count.checked_add(1)?)?;
+            let (lo, hi) = (*knots.first()?, *knots.last()?);
+            let clamped = degree > 0
+                && degree < count
+                && knots.get(degree) == Some(&lo)
+                && knots.get(count) == Some(&hi);
+            if !clamped {
+                return None;
+            }
+            let (at, span) = if high {
+                (hi, hi - knots.get(count - 1)?)
+            } else {
+                (lo, knots.get(degree + 1)? - lo)
+            };
+            let band = SIDE_BAND * (1.0 + (hi - lo));
+            let off = uv.iter().try_fold(0.0_f64, |most, x| {
+                let off = (x.get(held)? - at).abs();
+                (off <= band && off <= span).then(|| most.max(off))
+            })?;
+            let first = if high { count - 1 - degree } else { 0 };
+            let order = f64::from(u32::try_from(degree).ok()?);
+            let mut speed = 0.0_f64;
+            for j in first..first + degree {
+                let width = knots.get(j + degree + 1)? - knots.get(j + 1)?;
+                #[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing
+                if !(width > 0.0) {
+                    return None;
+                }
+                for i in 0..along {
+                    let point = |across: usize| {
+                        let (row, column) = if held == 0 { (across, i) } else { (i, across) };
+                        points
+                            .get(row)?
+                            .get(column)
+                            .map(|&[x, y, z]| Vec3::new(x, y, z))
+                    };
+                    speed = speed.max(order * point(j)?.dist(point(j + 1)?) / width);
+                }
+            }
+            Some(off * speed <= SIDE_GAP)
+        };
+        within() == Some(true)
     })
 }
 
@@ -745,9 +840,17 @@ fn boundary_of(
         (Direction::V, u0, [u0, v0], [u0, v1]),
         (Direction::V, u1, [u1, v0], [u1, v1]),
     ];
+    // The edge's ends: its curve's own where the interval reaches them.
+    let end = |t: f64, knot: Option<&f64>, own: Option<&CPoint>| {
+        if knot == Some(&t) {
+            point_of(own?)
+        } else {
+            edge.derivs(t, Side::Left, 0).ok()?.first().copied()
+        }
+    };
     let (e0, e1) = (
-        point_of(edge.cpts().first()?)?,
-        point_of(edge.cpts().last()?)?,
+        end(t0, edge.knots().first(), edge.cpts().first())?,
+        end(t1, edge.knots().last(), edge.cpts().last())?,
     );
     let mut best: Option<BoundaryIso> = None;
     for (side, (dir, at, a, b)) in sides.into_iter().enumerate() {
@@ -776,7 +879,8 @@ fn boundary_of(
             };
             // The straight line at the edge's own pace where it is proved; failing that (an edge
             // that lies on the boundary at a pace of its own is far from it at equal parameter),
-            // the line along the boundary with the pace the edge has ([`reparametrised`]).
+            // the line along the boundary with the pace the edge has ([`reparametrised`], and
+            // [`mobius`] for a rational one).
             let line = proved.filter(|g| *g <= cap).map(|gap| {
                 let (from, to) = if reversed { (b, a) } else { (a, b) };
                 (
@@ -789,7 +893,14 @@ fn boundary_of(
             });
             let found = line.or_else(|| {
                 if edge.is_rational() || iso.is_rational() {
-                    return None;
+                    // A polynomial one against a rational one has no proof here.
+                    return (edge.is_rational() && iso.is_rational())
+                        .then(|| -> Option<(f64, Curve2)> {
+                            let natural = [[u0, u1], [v0, v1]];
+                            let held = (dir, at, pace_across(nl, dir, at)?);
+                            rational_along(&edge, &iso, reversed, [t0, t1], held, natural)
+                        })
+                        .flatten();
                 }
                 // Asked at the policy's own cap whatever the caller's, so one answer serves every
                 // ask of the edge; the caller's cap is applied to it below.
@@ -822,6 +933,119 @@ fn boundary_of(
     best
 }
 
+/// The pcurve of a rational edge along the boundary curve `iso` (the parameter of the other
+/// direction than `dir` held at `at`, across which the patch moves at most `across` mm a unit) at
+/// the edge's own pace, and its proved gap: a rational spline of degree 1 ([`mobius`]). A rim held
+/// as a circle on a face whose net writes the circle as arcs (#33440).
+///
+/// Claim: the gap bounds the edge's distance from the lift of the pcurve *as stored*, its numbers
+/// taken as the real numbers they are.
+///
+/// Proof. [`mobius`] bounds the edge against the lift of the map through its own breaks `x_k`,
+/// `at` held exactly. A stored point is `h / w_k` with `h` a double near `x_k w_k`, off `x_k` by
+/// `ε_k = |x_k w_k - h| / w_k`. The numerator is the remainder of a rounded product, a double (but
+/// for an underflow, allowed for by four subnormal steps), so one fused multiply-add gives it
+/// exactly and the quotient rounds once. The pcurve's weights are positive, so at every parameter
+/// each coordinate is a convex combination of its stored values, off the intended one by at most
+/// the largest `ε_k` of that coordinate. The boundary moves at most [`Mobius`]' `pace` a unit of
+/// its parameter and the patch at most `across` a unit of the other, so the lift moves by at most
+/// `ε pace + ε' across`, `ε` and `ε'` the largest of the running and of the held coordinate. The
+/// sum is rounded up by `γ₈`. The term is nothing on knots near zero (1e-13 mm) and what counts on
+/// knots far from zero against their spacing (1e-6 mm at 1e6 with a span of 0.01 and 0.3 m).
+fn rational_along(
+    edge: &NlCurve,
+    iso: &NlCurve,
+    reversed: bool,
+    interval: [f64; 2],
+    (dir, at, across): (Direction, f64, f64),
+    [ru, rv]: [[f64; 2]; 2],
+) -> Option<(f64, Curve2)> {
+    let m = mobius(edge, iso, reversed, interval)?;
+    // `x` times the weight `w`, as the double that divided by `w` is `x` again where there is
+    // one, else inside the patch's range: a rounded product may land a unit past the patch.
+    let weighted = |x: f64, w: f64, [lo, hi]: [f64; 2]| {
+        let h = x * w;
+        let near = [h, next_down(h), next_up(h)];
+        let found = near.into_iter().find(|h| h / w == x);
+        found
+            .or_else(|| near.into_iter().find(|h| h / w >= lo && h / w <= hi))
+            .unwrap_or(h)
+    };
+    let off = |x: f64, h: f64, w: f64| {
+        if x == 0.0 && h == 0.0 {
+            0.0
+        } else {
+            (x.mul_add(w, -h).abs() + 4.0 * f64::from_bits(1)) / w
+        }
+    };
+    let (mut off_run, mut off_held) = (0.0_f64, 0.0_f64);
+    let mut homogeneous = Vec::new();
+    for (g, w) in m.iso.iter().zip(&m.weights) {
+        let (run_range, held_range) = if dir == Direction::U {
+            (ru, rv)
+        } else {
+            (rv, ru)
+        };
+        let (run, held) = (weighted(*g, *w, run_range), weighted(at, *w, held_range));
+        off_run = off_run.max(off(*g, run, *w));
+        off_held = off_held.max(off(at, held, *w));
+        homogeneous.push(if dir == Direction::U {
+            [run, held, *w]
+        } else {
+            [held, run, *w]
+        });
+    }
+    let gap = (m.gap + off_run * m.pace + off_held * across) * (1.0 + gamma(8));
+    // What the B-rep record takes of a pcurve (`cad_values::brep`): weights of 1e-12 or more, and
+    // no number past 1e12. Two curves whose weights run apart by more than that have no pcurve
+    // here, as one whose gap is too large.
+    let fits = homogeneous
+        .iter()
+        .all(|q| q[2] >= 1e-12 && q.iter().all(|x| x.abs() <= 1e12));
+    if !(gap.is_finite() && fits) {
+        return None;
+    }
+    let mut knots = vec![*m.params.first()?];
+    knots.extend(&m.params);
+    knots.push(*m.params.last()?);
+    Some((gap, Curve2::RationalSpline { knots, homogeneous }))
+}
+
+/// The most (mm) the clamped patch `nl` moves per unit of the parameter that is held at its end
+/// `at` along the side running in `dir`, in the knot span at that end.
+///
+/// With the running parameter fixed the patch is a rational B-spline of degree `q` in the held
+/// one, `C = Σ N_j w_j P_j / D`: each `P_j` in the hull of the net, each `w_j` within its weights
+/// `[w_min, w_max]`. Then `C' = Σ N_j' w_j (P_j - C) / D`, `D ≥ w_min`, and by the derivative
+/// formula of B-splines `Σ |N_j'| ≤ 2 q / g`, `g` the width of the span the parameter is in. No
+/// two points of the hull are farther apart than twice the farthest of the net from its first, so
+/// `|C'| ≤ 2 q (w_max / w_min) 2 R / g`, rounded up.
+fn pace_across(nl: &NlSurface, dir: Direction, at: f64) -> Option<f64> {
+    let (p, q) = nl.degrees();
+    let (degree, knots) = if dir == Direction::U {
+        (q, nl.v_knots())
+    } else {
+        (p, nl.u_knots())
+    };
+    let width = knots
+        .iter()
+        .map(|k| (k - at).abs())
+        .filter(|g| *g > 0.0)
+        .fold(f64::INFINITY, f64::min);
+    let first = point_of(&nl.cpt(0, 0).ok()?)?;
+    let (mut reach, mut least, mut most) = (0.0_f64, f64::INFINITY, 0.0_f64);
+    for i in 0..=nl.n() {
+        for j in 0..=nl.m() {
+            let c = nl.cpt(i, j).ok()?;
+            let (at, w) = (point_of(&c)?, if c.w == NOW { 1.0 } else { c.w });
+            reach = reach.max(norm_up(at.x - first.x, at.y - first.y, at.z - first.z)?);
+            (least, most) = (least.min(w), most.max(w));
+        }
+    }
+    let pace = 4.0 * degree as f64 * (most / least) * reach / width * (1.0 + gamma(16));
+    pace.is_finite().then_some(pace)
+}
+
 /// A curve whose weights are all exactly 1 as the polynomial curve it is (the weighted
 /// coordinates are the coordinates, so nothing is computed): the boundary of a rational patch
 /// along a direction in which it is not rational is such a curve.
@@ -850,8 +1074,9 @@ fn point_of(p: &CPoint) -> Option<Vec3> {
 }
 
 /// The edge's curve as a polynomial NLib curve over exactly `[t0, t1]`, and the most (mm) that
-/// forming it moved it. `None` for any record but a line or a B-spline that covers `[t0, t1]`
-/// as its whole domain.
+/// forming it moved it. `None` for any record but a line, a B-spline that covers `[t0, t1]` as
+/// its whole domain, or a rational one that covers `[t0, t1]`, given whole (its domain may be
+/// longer: a part arc on its circle's form).
 ///
 /// Claim: the formed curve is within `moved` of the record at every parameter of `[t0, t1]`.
 ///
@@ -874,7 +1099,10 @@ fn edge_form(curve: &Curve, [t0, t1]: [f64; 2]) -> Option<(NlCurve, f64)> {
             return None;
         }
         let degree = knots.len().checked_sub(homogeneous.len() + 1)?;
-        if degree == 0 || knots.first() != Some(&t0) || knots.last() != Some(&t1) {
+        // An arc's form may run past the arc (it stands on the quarter grid of its circle).
+        let covers =
+            knots.first().is_some_and(|a| *a <= t0) && knots.last().is_some_and(|b| *b >= t1);
+        if degree == 0 || !covers {
             return None;
         }
         let pw = homogeneous
@@ -1420,6 +1648,22 @@ struct On {
     face: Option<[[f64; 2]; 2]>,
 }
 
+/// One way to place a loop's trims by whole periods ([`On::close`]): how badly it fits the face's
+/// box, whether it turns the right way, its moves beside the pole and at it, and the offsets.
+type Placed = (u64, bool, [usize; 2], Vec<f64>);
+
+/// Why the offset of a loop's junction is free ([`On::close`]).
+#[derive(Clone, Copy, PartialEq)]
+enum Free {
+    /// The use after the junction starts at a pole.
+    AtPole,
+    /// Only the use before it ends at the pole; the next starts beside it.
+    Beside,
+    /// Neither end is at a pole, and they lie half a period apart, to rounding: either offset
+    /// is as near.
+    Halfway,
+}
+
 impl On {
     fn new(s: &Surface) -> Result<Self> {
         let flat = flat_patch(s);
@@ -1832,7 +2076,12 @@ impl On {
     /// Where uses meet at a pole (within `tol`) the periodic parameter is free: there the offsets
     /// that turn the loop counter-clockwise in (u, v) (a face boundary seen from the natural
     /// normal) by more than rounding are taken, else the nearest. A seam used twice from pole to
-    /// pole thus encloses its face, never nothing.
+    /// pole thus encloses its face, never nothing. Where only the use before a junction ends at
+    /// the pole and the next starts beside it, the parameter of the next is known, so a move
+    /// there is taken only where the loop turns clockwise without one, to turn it round. So it is
+    /// where the two ends lie half a period apart, just past `tol` from the pole: either offset is
+    /// as near. That one is moved only where the loop then spans the face's box, as the face's
+    /// outer loop does: a hole is to turn clockwise.
     fn close(&self, uses: &mut [(Curve2, bool)], tol: f64) -> Result<()> {
         let n = uses.len();
         let mut ends = Vec::new();
@@ -1856,29 +2105,57 @@ impl On {
             else {
                 continue;
             };
-            // Start after a pole junction if there is one: from there continuity fixes the
-            // offsets up to the next pole.
-            let at_pole: Vec<bool> = ends
-                .iter()
-                .map(|(s, _)| Ok(self.pole(*s, tol)?.get(d).copied().unwrap_or(false)))
-                .collect::<Result<_>>()?;
-            let first = at_pole.iter().position(|&p| p).unwrap_or(0);
+            // Start after a pole junction if there is one, a use that starts at the pole first:
+            // from there continuity fixes the offsets up to the next pole.
+            // A junction is at a pole where either of the two ends that meet there is: the
+            // parameter of that end is free, whatever the other's is (#29854: an edge ending on
+            // a sphere's pole, the next one starting 2e-5 beside it, half a turn round).
+            let pole = |uv: [f64; 2]| -> Result<bool> {
+                Ok(self.pole(uv, tol)?.get(d).copied().unwrap_or(false))
+            };
+            let starts: Vec<bool> = ends.iter().map(|&(s, _)| pole(s)).collect::<Result<_>>()?;
+            let stops: Vec<bool> = ends.iter().map(|&(_, e)| pole(e)).collect::<Result<_>>()?;
+            let at_pole: Vec<bool> = (stops.last().into_iter().chain(&stops))
+                .zip(&starts)
+                .map(|(&before, &start)| before || start)
+                .collect();
+            let first = (starts.iter().position(|&p| p))
+                .or_else(|| at_pole.iter().position(|&p| p))
+                .unwrap_or(0);
             let order: Vec<usize> = (first..n).chain(0..first).collect();
             let mut shift = vec![0.0; n];
-            let mut free: Vec<usize> = Vec::new();
+            // The junctions whose offset is free, each with why.
+            let mut free: Vec<(usize, Free)> = Vec::new();
             let mut prev: Option<f64> = None;
             for (k, &i) in order.iter().enumerate() {
                 let (Some(&(s, e)), Some(slot)) = (ends.get(i), shift.get_mut(i)) else {
                     continue;
                 };
-                if k > 0 && at_pole.get(i).copied().unwrap_or(false) {
-                    free.push(k);
+                let turns = prev.map_or(0.0, |p| (p - at(s, d)) / period);
+                // (to a millionth of a period, as the box's fit below)
+                let halfway = ((turns - turns.round()).abs() - 0.5).abs() < 1e-6;
+                let why = if starts.get(i).copied().unwrap_or(false) {
+                    Some(Free::AtPole)
+                } else if at_pole.get(i).copied().unwrap_or(false) {
+                    Some(Free::Beside)
+                } else {
+                    halfway.then_some(Free::Halfway)
+                };
+                if let Some(why) = why.filter(|_| k > 0) {
+                    free.push((k, why));
                 }
-                *slot = prev.map_or(0.0, |p| ((p - at(s, d)) / period).round() * period);
+                *slot = turns.round() * period;
                 prev = Some(at(e, d) + *slot);
             }
+            if free.len() > 6 {
+                free.retain(|&(_, why)| why == Free::AtPole);
+            }
             // After each later pole one period less, none or more: the right turn, then the
-            // fewest moves.
+            // fewest moves. A use that starts beside the pole has its own parameter: its offset
+            // stays where continuity puts it, unless the loop then has the wrong turn and a move
+            // there gives the right one with no worse fit. The fit alone doesn't decide it: it
+            // measures a trim by its control points, and a rational trim's can lie far outside
+            // the face's box though the trim is in it.
             if !free.is_empty() && free.len() <= 6 {
                 // Less than this is rounding: a loop that encloses nothing (a seam's two uses
                 // on one line) has no turn, whatever the sign of its area.
@@ -1916,15 +2193,20 @@ impl On {
                         ((b - a - width).abs() / period * 1e6).round() as u64
                     }
                 };
-                let mut best: Option<(u64, bool, usize, Vec<f64>)> = None;
+                // the best with no move beside the pole, and the best with one
+                let mut best: [Option<Placed>; 2] = [None, None];
                 for combo in 0..3usize.pow(free.len() as u32) {
-                    let (mut code, mut moved, mut add) = (combo, 0, 0.0);
+                    let (mut code, mut moved, mut add) = (combo, [0, 0], 0.0);
+                    let mut halfway = false;
                     let mut extra = shift.clone();
                     for (k, &i) in order.iter().enumerate() {
-                        if free.contains(&k) {
+                        if let Some(&(_, why)) = free.iter().find(|f| f.0 == k) {
                             let step = (code % 3) as f64 - 1.0;
                             code /= 3;
-                            moved += usize::from(step != 0.0);
+                            let [beside, at] = &mut moved;
+                            let count = if why == Free::AtPole { at } else { beside };
+                            *count += usize::from(step != 0.0);
+                            halfway |= why == Free::Halfway && step != 0.0;
                             add += step * period;
                         }
                         if let Some(slot) = extra.get_mut(i) {
@@ -1933,13 +2215,29 @@ impl On {
                     }
                     let right = area(uses, &extra, d) > flat;
                     let fit = misfit(&extra);
-                    if best.as_ref().is_none_or(|(f, r, m, _)| {
+                    if halfway && (width.is_none() || fit > 0) {
+                        continue;
+                    }
+                    let [kept, turned] = &mut best;
+                    let slot = if moved[0] == 0 {
+                        kept
+                    } else if right {
+                        turned
+                    } else {
+                        continue;
+                    };
+                    if slot.as_ref().is_none_or(|(f, r, m, _)| {
                         fit < *f || (fit == *f && ((right && !r) || (right == *r && moved < *m)))
                     }) {
-                        best = Some((fit, right, moved, extra));
+                        *slot = Some((fit, right, moved, extra));
                     }
                 }
-                if let Some((_, _, _, extra)) = best {
+                let [kept, turned] = best;
+                let turned = turned.filter(|(fit, ..)| {
+                    kept.as_ref()
+                        .is_none_or(|(kept_fit, right, ..)| !right && fit <= kept_fit)
+                });
+                if let Some((_, _, _, extra)) = turned.or(kept) {
                     shift = extra;
                 }
             }
@@ -2506,7 +2804,7 @@ pub fn restart_curve(curve: &Curve, start: f64) -> crate::Result<Curve> {
     // positive w preserves that enclosure; outward rounding of the two divisions
     // therefore encloses p. Compare each coordinate
     // separately: neither model tolerances nor another axis can widen this bound.
-    let up = crate::geom::certified::next_up;
+    let up = next_up;
     let down = |x: f64| -up(-x);
     let enclosure = |x: f64, w: f64| [down(down(x) / w), up(up(x) / w)];
     for (t, h) in [tx, ty, tz].into_iter().zip([hx, hy, hz]) {

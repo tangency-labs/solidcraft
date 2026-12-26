@@ -11,6 +11,31 @@ use solidcraft_values::Vec3;
 
 use crate::Body;
 
+/// What becomes of parts of a source mesh that run through each other, where its own facets are
+/// kept.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Overlaps {
+    /// They are united into one solid.
+    #[default]
+    Unite,
+    /// main's designs from before 0.72.0 keep each part's closed shell, the shared volume counted
+    /// twice. scx unites parts wherever it takes a mesh apart (`scx_mesh`'s `joined`), and has no
+    /// such body: these designs are united too.
+    Keep,
+}
+
+/// A source mesh as it is handed to the kernel: its corners (mm), and its triangles over them.
+pub type SourceMesh<'a> = (&'a [Vec3], &'a [[u32; 3]]);
+
+/// Which mesh a repaired mesh's solid was made of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConvertedMesh {
+    /// The repaired mesh.
+    Repaired,
+    /// The mesh as it was given: the repaired one was refused for its open edges.
+    Given,
+}
+
 /// Why a mesh was not made a solid.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MeshFitError {

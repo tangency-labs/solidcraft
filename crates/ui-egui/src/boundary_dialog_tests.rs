@@ -123,7 +123,7 @@ fn edges_and_curves_make_a_network_and_come_back_in_an_edit() {
     ok(&mut h);
     let name = h.app.session.doc.features.last().unwrap().name.clone();
     let network = |h: &Harness| match &h.app.session.doc.find_feature(&name).unwrap().kind {
-        FeatureKind::SurfaceNetwork { u, v, operation } => (u.clone(), v.clone(), *operation),
+        FeatureKind::SurfaceNetwork { u, v, operation, .. } => (u.clone(), v.clone(), *operation),
         k => panic!("{k:?}"),
     };
     let (u, v, operation) = network(&h);

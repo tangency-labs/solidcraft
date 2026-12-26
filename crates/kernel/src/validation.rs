@@ -909,6 +909,29 @@ fn verdict(what: &str, check: Result<Verdict>) -> Result<()> {
     }
 }
 
+/// The sweeps among a feature's tools that fold through themselves at a bend of the path
+/// ([`noted_folds`]), kept to say why an operation with them failed (main's #38767).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotedFolds {
+    /// The first one's words ([`crate::folded_sweep_words`]).
+    folded: Option<String>,
+}
+
+impl NotedFolds {
+    /// Why an operation with the tools failed, where one of them folds through itself
+    /// ([`crate::folded_sweep_words`]); `None` where none does.
+    #[must_use]
+    pub fn refusal(&self) -> Option<KernelError> {
+        self.folded.clone().map(KernelError::Invalid)
+    }
+}
+
+/// The sweeps of `bodies` that fold through themselves ([`Body::is_folded_sweep`]).
+pub fn noted_folds<'a>(bodies: impl IntoIterator<Item = &'a Body>) -> NotedFolds {
+    let words = |b: &Body| crate::folded_sweep_words(b).unwrap_or_else(|| crate::FOLDED_SWEEP.into());
+    NotedFolds { folded: bodies.into_iter().find(|b| b.is_folded_sweep()).map(words) }
+}
+
 /// The largest distance between two points of `body` that should coincide (an edge's end and
 /// its vertex, a use's curve and its edge), as the shared check measures it
 /// (`scx_check::largest_gap`, from a fixed set of samples: a lower bound on the true largest gap);

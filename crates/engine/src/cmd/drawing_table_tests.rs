@@ -299,6 +299,39 @@ fn a_list_of_a_linked_design_is_never_filled_from_this_one() {
     assert_eq!((reply["status"].as_str(), reply["listed"].as_u64()), (Some("failed"), Some(0)), "{reply}");
 }
 
+/// An override may name its row by the part number the row shows: it is saved under that row's key,
+/// so it holds when the list's order changes. One that names no row is kept as given, and said
+/// (#29787).
+#[test]
+fn an_override_names_its_row_by_part_number() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    let overrides = json!([{"row": "B-200", "column": "name", "text": "Bolt, M10"}, {"row": "Z-999", "column": "name", "text": "Lost"}]);
+    let reply = run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list", "set": {"overrides": overrides}}));
+    let id = id_of(&reply);
+    let d = s.drawing("test").unwrap();
+    let record = d.tables.by_id(id).unwrap();
+    let rows = crate::drawing_table_paper::rows_of(&s, d, record).unwrap();
+    let bolt = rows.iter().find(|row| row.fields.get("part_number").is_some_and(|number| number == "B-200")).unwrap();
+    let saved: Vec<(&str, &str)> = record.table.overrides.iter().map(|o| (o.row.as_str(), o.text.as_str())).collect();
+    assert_eq!(saved, [(bolt.key.as_str(), "Bolt, M10"), ("Z-999", "Lost")], "{reply}");
+    let said = |reply: &Value| reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>();
+    let warnings = said(&reply);
+    assert_eq!(warnings.iter().filter(|w| w.contains("`Z-999` names no row")).count(), 1, "{reply}");
+    assert!(!warnings.iter().any(|w| w.contains("B-200")), "{reply}");
+
+    // Edit says the same; an override by key, or none given, says nothing.
+    let key = bolt.key.clone();
+    let edited = run(&mut s, EDIT, json!({"table": ids::encode(id), "set": {"overrides": [{"row": "P-100", "column": "name", "text": "Plate"}]}}));
+    let saved = &s.drawing("test").unwrap().tables.by_id(id).unwrap().table.overrides;
+    assert!(saved.len() == 1 && saved[0].row != "P-100" && saved[0].row != key, "{edited}");
+    assert!(!said(&edited).iter().any(|w| w.contains("names")), "{edited}");
+    let edited = run(&mut s, EDIT, json!({"table": ids::encode(id), "set": {"overrides": [{"row": key, "column": "name", "text": "Bolt"}]}}));
+    assert!(!said(&edited).iter().any(|w| w.contains("names")), "{edited}");
+    let edited = run(&mut s, EDIT, json!({"table": ids::encode(id), "set": {"heading": "bottom"}}));
+    assert!(!said(&edited).iter().any(|w| w.contains("names")), "{edited}");
+}
+
 /// Inspect gives what a placed table shows: its outline (the scene's box round it), each row with its
 /// key and rectangle, a cell an override changed with the value it replaced, named by its column even
 /// past a column that isn't printed, a filter that leaves nothing, and a word wider than its column.

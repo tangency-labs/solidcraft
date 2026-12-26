@@ -8,6 +8,8 @@ use crate::tool_form::{Accessory, Content, Field, Numeric, Swatch};
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::pbr_appearance::PbrParameters;
+use solidcraft_engine::doc::{Document, ModelState};
+use std::sync::{Arc, Weak};
 
 use crate::SolveApp;
 use crate::dialogs::Kind;
@@ -220,6 +222,17 @@ pub struct Ap {
     pub live: bool,
     /// What the last drop or Apply did.
     pub note: Option<String>,
+    /// The "In This Design" list, kept until the document or its evaluated bodies are replaced.
+    used: Option<DesignList>,
+}
+
+/// `appearance.list` reads both the document and its evaluated bodies; like the Render
+/// workspace's library, the list is tied to their identities (weak, so a closed design can go).
+#[derive(Clone, Debug)]
+struct DesignList {
+    document: Weak<Document>,
+    model: Weak<ModelState>,
+    looks: Vec<(Look, usize, Vec<String>)>,
 }
 
 /// The dialog for the Appearance command.
@@ -263,6 +276,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
                 applied: None,
                 live: false,
                 note: None,
+                used: None,
             }),
             vec![SelInput::new(if faces { "Faces" } else { "Bodies" }, if faces { FACES } else { BODIES }, true)],
         )
@@ -360,15 +374,28 @@ fn drop_target(app: &SolveApp, faces: bool) -> Vec<Sel> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times `in_design` ran, for the tests.
+    static LISTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The looks in this design (colour, how many items show it, and where it comes from:
 /// `assigned`, `material`, `imported`): the engine's list when it has one, else the body colours.
 fn in_design(app: &mut SolveApp) -> Vec<(Look, usize, Vec<String>)> {
+    in_design_listed(app).0
+}
+
+/// `in_design`, and whether the engine's list answered (the body-colour fallback is not worth keeping).
+fn in_design_listed(app: &mut SolveApp) -> (Vec<(Look, usize, Vec<String>)>, bool) {
+    #[cfg(test)]
+    LISTINGS.with(|n| n.set(n.get() + 1));
     if let Ok(v) = app.session.execute("appearance.list", &json!({}))
         && let Some(list) = v.get("in_design").and_then(Value::as_array)
     {
         let count =
             |x: &Value| IN_DESIGN_USERS.iter().filter_map(|k| x.get(*k).and_then(Value::as_array)).map(Vec::len).fold(0, usize::saturating_add);
-        return list
+        let looks = list
             .iter()
             .filter_map(|x| {
                 Some((
@@ -385,6 +412,7 @@ fn in_design(app: &mut SolveApp) -> Vec<(Look, usize, Vec<String>)> {
                 ))
             })
             .collect();
+        return (looks, true);
     }
     let mut out: Vec<(Look, usize, Vec<String>)> = Vec::new();
     for l in app.session.doc.appearances.bodies.values() {
@@ -394,7 +422,25 @@ fn in_design(app: &mut SolveApp) -> Vec<(Look, usize, Vec<String>)> {
             None => out.push((look, 1, vec!["assigned".into()])),
         }
     }
-    out
+    (out, false)
+}
+
+/// `in_design`, asked again only when the document or its evaluated bodies have been replaced.
+fn design_looks(app: &mut SolveApp, k: &mut Ap) -> Vec<(Look, usize, Vec<String>)> {
+    let same = |app: &SolveApp, kept: &DesignList| {
+        kept.document.as_ptr() == Arc::as_ptr(&app.session.doc) && kept.model.as_ptr() == Arc::as_ptr(&app.session.model.state())
+    };
+    if let Some(kept) = k.used.as_ref().filter(|kept| same(app, kept)) {
+        return kept.looks.clone();
+    }
+    let (looks, listed) = in_design_listed(app);
+    // A refused listing is asked again next frame rather than kept as an incomplete list.
+    k.used = listed.then(|| {
+        // A model-reading command can finish a pending evaluation before it answers.
+        let (document, model) = (Arc::downgrade(&app.session.doc), Arc::downgrade(&app.session.model.state()));
+        DesignList { document, model, looks: looks.clone() }
+    });
+    looks
 }
 
 /// The lists of an `appearance.list` `in_design` entry that name the items showing its look.
@@ -627,7 +673,7 @@ pub(crate) fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inp
     crate::dialogs_library::rows(app, host, k, inputs);
     let before = look_state(k);
     // In this design.
-    let used = in_design(app);
+    let used = design_looks(app, k);
     if !used.is_empty() {
         let (mut chosen, mut dragged) = (None, None);
         let items = used
@@ -773,6 +819,25 @@ mod tests {
         assert_eq!(k.opacity, 1.0);
         let params = selected_params(k, &h.app.dialog.as_ref().unwrap().inputs[0].items).unwrap();
         assert_eq!(params["pbr"]["roughness"], 0.5);
+    }
+
+    /// The list of looks in the design is read once per design revision, not once per frame.
+    #[test]
+    fn in_design_list_is_kept_until_the_design_changes() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+        h.app.session.selection = vec![Sel::Body { name: "Body1".into() }];
+        h.app.start("appearance.assign");
+        h.frames(2);
+        let before = LISTINGS.with(std::cell::Cell::get);
+        h.frames(10);
+        assert_eq!(LISTINGS.with(std::cell::Cell::get), before, "an unchanged design is not listed again");
+        h.app.run("appearance.assign", json!({"bodies": ["Body1"], "color": "#abcdef"})).unwrap();
+        h.frames(3);
+        let after = LISTINGS.with(std::cell::Cell::get);
+        assert!(after > before, "a design change refreshes the list");
+        h.frames(10);
+        assert_eq!(LISTINGS.with(std::cell::Cell::get), after, "and it is kept again");
     }
 
     #[test]

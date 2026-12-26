@@ -495,7 +495,7 @@ fn group_only_next_id_change(source: &solidcraft_engine::doc::Document, current:
 }
 
 /// Compare the complete authoring source, excluding saved Render settings, drawings, review
-/// pictures and user parameter groups.
+/// pictures, modelling-only identification colours and user parameter groups.
 /// Stable body labels alone do not prove that geometry or its material is unchanged.
 pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solidcraft_engine::doc::Document>) -> bool {
     if app.session.model.is_stale() {
@@ -514,10 +514,13 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
                 drawings: _,
                 markup_images: _,
                 unread_bodies: _,
+                identification: _,
                 view_frame: _,
                 load_warnings: _,
                 faces_renumbered: _,
                 pieces_named_before: _,
+                pieces_never_asked: _,
+                joins_saved_as_one: _,
                 weld_touches: _,
                 midsurface_facing_unsaid: _,
                 body_name_log: _,
@@ -525,7 +528,11 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
                 kernel: _,
                 deleted_feature_names: _,
                 upgrade_evaluation: _,
+                // Which rebuilt face a kept body's face is: only Use Rebuilt Body reads it.
+                kept_faces: _,
                 user_parameter_groups: _,
+                // Design notes record changes; they draw nothing.
+                design_notes: _,
                 weld_symbol_look: _,
                 next_id,
                 $($field),*
@@ -592,6 +599,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         weld_execution_class,
         bend_notes,
         visibility,
+        hidden_sketch_copies,
         weld_sequence,
         plugin_data,
         plugin_data_omissions,

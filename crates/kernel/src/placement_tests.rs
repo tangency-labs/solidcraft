@@ -288,3 +288,39 @@ fn a_mirrored_sheet_is_its_image() {
         }
     }
 }
+
+/// #26513: a rigidly moved part measures where the move puts it. By hand: a box
+/// 10 x 20 x 30 from the origin holds 6000 with the area 2 (200 + 300 + 600) = 2200 and the centre
+/// (5, 10, 15). The rotation takes x to (0.36, 0.48, -0.8), y to (-0.8, 0.6, 0) and z to (0.48,
+/// 0.64, 0.6), so the box reaches from -16 to 3.6 + 14.4 along x, 0 to 4.8 + 12 + 19.2 along y and
+/// -8 to 18 along z, its centre at (1, 18, 5); the move adds (5, -7, 3).
+///
+/// Test change (port): main's test also holds that its copy's record stays unmoved; scx has no such record.
+#[test]
+fn a_placed_copy_measures_where_it_is() {
+    let turn = [[0.36, 0.48, -0.8, 0.0], [-0.8, 0.6, 0.0, 0.0], [0.48, 0.64, 0.6, 0.0], [5.0, -7.0, 3.0, 1.0]];
+    let source = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+    let got = crate::measure_mass(&transform_matrix(&source, turn).unwrap()).unwrap();
+    assert!((got.volume - 6000.0).abs() < 1e-9 * 6000.0 && (got.area - 2200.0).abs() < 1e-9 * 2200.0, "{got:?}");
+    assert!(got.centroid.dist(Vec3::new(6.0, 11.0, 8.0)) < 1e-9, "{got:?}");
+    assert!(got.bbox.min.dist(Vec3::new(-11.0, -7.0, -5.0)) < 1e-9 && got.bbox.max.dist(Vec3::new(23.0, 29.0, 21.0)) < 1e-9, "{got:?}");
+    for (what, body) in rounded_bodies() {
+        let before = crate::measure_mass(&body).unwrap();
+        let after = crate::measure_mass(&transform_matrix(&body, turn).unwrap()).unwrap();
+        assert!((after.volume - before.volume).abs() < 1e-7 * before.volume, "{what}: {} against {}", after.volume, before.volume);
+        assert!((after.area - before.area).abs() < 1e-7 * before.area, "{what}: {} against {}", after.area, before.area);
+        assert!(after.centroid.dist(moved(turn, before.centroid)) < 1e-6, "{what}: {after:?}");
+    }
+}
+
+/// #26513: far from the origin even a turn under 1e-12 moves a part by more than rounding. By
+/// hand: a turn of 9e-13 about z moves a point at x = 1e8 by 0.00009 along y, so the box
+/// 10 x 20 x 30 there reaches from y = 0.00009 to 20.00009, its centre at 10.00009.
+#[test]
+fn a_tiny_turn_of_a_far_part_is_measured_where_it_moves_it() {
+    let turn = [[1.0, 9e-13, 0.0, 0.0], [-9e-13, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let source = crate::box_solid(Vec3::new(1e8, 0.0, 0.0), Vec3::new(1e8 + 10.0, 20.0, 30.0)).unwrap();
+    let got = crate::measure_mass(&transform_matrix(&source, turn).unwrap()).unwrap();
+    assert!((got.bbox.min.y - 9e-5).abs() < 1e-9 && (got.bbox.max.y - 20.00009).abs() < 1e-9, "{got:?}");
+    assert!((got.centroid.y - 10.00009).abs() < 1e-9 && (got.volume - 6000.0).abs() < 1e-9 * 6000.0, "{got:?}");
+}

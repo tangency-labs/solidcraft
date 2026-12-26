@@ -45,9 +45,10 @@ use solidcraft_values::Vec3;
 
 use crate::design_text::DesignText;
 use crate::drawing::Drawing;
-use crate::name_lookup::{LEGACY_MARK, Marked, legacy_name, pick_reach};
+use crate::name_lookup::{LEGACY_MARK, Marked, legacy_name, pick_reach, shares_cap_name, split_top_level_bars};
 use crate::naming::{Former, Numbering, edge_names, face_names, names_identity, strip_edge_piece, strip_piece};
 use crate::persistent_name::{Base, EdgeName, FaceName, Qualifier, Role, Rounds, Suffix};
+use crate::piece_names::strip_edge_number;
 use crate::{Document, Model, ModelBody, ModelState};
 
 /// What the format steps of one read of a design share beside its JSON.
@@ -61,6 +62,8 @@ struct Reading {
     followed: bool,
     /// The format number the design was saved with.
     version: u32,
+    /// The changes of a format still pending that the design was saved with.
+    applied: Option<Vec<String>>,
 }
 
 thread_local! {
@@ -79,9 +82,13 @@ pub(crate) fn with_drawings<T>(drawings: Vec<Drawing>, upgrade: impl FnOnce() ->
     done.map(|done| (done, reading.drawings, reading.warnings))
 }
 
-/// Says that the design being read was saved with format number `version`.
-pub(crate) fn saved_in(version: u32) {
-    READING.with(|r| r.borrow_mut().version = version);
+/// Says that the design being read was saved with format number `version` and the pending changes `applied`.
+pub(crate) fn saved_in(version: u32, applied: Option<&[String]>) {
+    READING.with(|r| {
+        let mut r = r.borrow_mut();
+        r.version = version;
+        r.applied = applied.map(<[String]>::to_vec);
+    });
 }
 
 /// The last format whose designs may name pieces that solidcore itself made whole after (#1014, a
@@ -1338,8 +1345,14 @@ fn rewrite(
     if holding.is_empty() && sections.is_empty() && drawn.is_empty() {
         return Ok(None);
     }
-    // Deserialize directly: calling the public reader here would reenter upgrades.
-    let Ok(mut doc) = crate::format::typed(text) else {
+    // Deserialize directly: calling the public reader here would reenter upgrades. What reading marks
+    // once the steps are done (the old names of caps, a mesh's parts kept apart) is marked here too:
+    // the names are looked for on the bodies the design will have.
+    let (version, applied) = READING.with(|r| {
+        let r = r.borrow();
+        (r.version, r.applied.clone())
+    });
+    let Ok(mut doc) = crate::format::typed_for_upgrade(text, version, applied.as_deref()) else {
         wait_all(design, drawings, pass, warnings)?;
         return Ok(None);
     };
@@ -1426,6 +1439,15 @@ fn rewrite(
         // Whether the feature is a round or chamfer that does not run on past the piece picked.
         let along_piece = std::cell::Cell::new(false);
         let asks_where = doc.features.get(index).is_some_and(|f| f.kind.asks_where_a_face_lies());
+        // The names the feature has from before format 52 of the caps of two-sided extrudes: the
+        // number of one says which cap it is, the lower first ([`crate::old_cap_names`]).
+        let old_caps: Vec<String> = doc.features.get(index).map(|f| f.old_cap_names.clone()).unwrap_or_default();
+        let names_old_cap = |name: &str| {
+            !old_caps.is_empty()
+                && split_top_level_bars(strip_edge_number(name))
+                    .into_iter()
+                    .any(|part| old_caps.iter().any(|old| old == part) && state.bodies.iter().any(|b| shares_cap_name(b, part)))
+        };
         // The names with a number first: a pick of the wall's own name is a seam's piece beside one.
         let beside = std::cell::Cell::new(false);
         let mut one = |what: &str, s: Saved<'_>| {
@@ -1439,6 +1461,10 @@ fn rewrite(
             let numbered = taken.is_some();
             let (set, bare) = taken.unwrap_or((0, s.name.as_str()));
             let bare = bare.to_string();
+            // No numbering of pieces: it is given its name of today once the design is evaluated.
+            if names_old_cap(&bare) {
+                return;
+            }
             // The component its part is of; a part that is gone owns no body.
             let component = s.part.map(|part| if part == 0 { Some(0) } else { doc.occurrences.iter().find(|o| o.id == part).map(|o| o.component) });
             let world = s.body.filter(|_| s.frame == Frame::World).map(&placed);
@@ -1531,7 +1557,13 @@ fn rewrite(
                 warnings.push(older_reader(&what));
             }
             changed |= whole.is_some();
-            if changed && let Some(Ok(feature)) = design.features.get(index).map(|part| crate::format::typed_feature(part)) {
+            if changed && let Some(Ok(mut feature)) = design.features.get(index).map(|part| crate::format::typed_feature(part)) {
+                // Marked on the document alone, as reading marks it.
+                if let Some(marked) = own.doc.features.get(index) {
+                    feature.old_cap_names.clone_from(&marked.old_cap_names);
+                    feature.pattern_names_in_order = marked.pattern_names_in_order;
+                    keep_marks(&marked.kind, &mut feature.kind);
+                }
                 if let Some(place) = lifted.borrow_mut().as_mut().and_then(|l| l.doc.features.get_mut(index)) {
                     *place = crate::Feature { suppressed: false, ..feature.clone() };
                 }
@@ -1560,6 +1592,15 @@ fn rewrite(
         }
     }
     Ok(Some(own.model))
+}
+
+/// The marks reading gives a feature's kind and no step does, of `marked` on `kind`, the same
+/// feature read again from its text.
+fn keep_marks(marked: &crate::FeatureKind, kind: &mut crate::FeatureKind) {
+    use crate::FeatureKind::MeshConvert;
+    if let (MeshConvert { parts_apart: true, .. }, MeshConvert { parts_apart, .. }) = (marked, kind) {
+        *parts_apart = true;
+    }
 }
 
 /// How many between-faces origins in `v` say themselves which wall gives their z.

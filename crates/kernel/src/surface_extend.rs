@@ -382,9 +382,13 @@ fn off_seams(body: &Body, at: &[Vec3]) -> Result<Vec<Vec3>> {
                 .and_then(|&e| brep.edge(e))
                 .is_some_and(|e| [e.start().point(), e.end().point()].into_iter().any(|q| Vec3::new(q.x, q.y, q.z).dist(*p) <= on))
         };
-        // Only a pick at an end of the unextendable edge moves: one along its middle is on it.
+        // Only a pick at an end moves: one along an edge's middle is on it. A closed rim moves too
+        // where an edge that can't be extended ends on it (#37398): a later pick there can take
+        // that one.
         let Some((d, taken)) = nearest_edge(brep, &ids.edges, *p)? else { continue };
-        if d > on || on_an_outline(taken) || !ends_here(taken) {
+        let closed = |i: usize| ids.edges.get(i).and_then(|&e| brep.edge(e)).is_some_and(|e| e.start().id() == e.end().id());
+        let seam_ends_here = || (0..ids.edges.len()).any(|i| !on_an_outline(i) && ends_here(i));
+        if d > on || !ends_here(taken) || (on_an_outline(taken) && !(closed(taken) && seam_ends_here())) {
             continue;
         }
         let rim = (0..ids.edges.len()).find(|&i| ends_here(i) && on_an_outline(i));
@@ -1791,7 +1795,7 @@ mod tests {
     fn a_law_extension_of_an_offset_sheets_arc() {
         let s = square();
         let arc = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 8.0, start: 0.0, sweep: FRAC_PI_2 }];
-        let cut = SplitTool::Curves { plane: Plane::XY, curves: vec![arc], along: None };
+        let cut = SplitTool::Curves { plane: Plane::XY, curves: vec![arc], along: None, one_curve: Vec::new() };
         let disc = crate::trim(&s, &cut, Vec3::new(1.0, 1.0, 0.0)).unwrap();
         assert!(rel(area(&disc), 16.0 * PI) < 1e-6, "{}", area(&disc));
         let off = crate::offset_surface(&disc, &[0], 2.0, 1e-3).unwrap();
@@ -1918,7 +1922,7 @@ mod tests {
         let s = square();
         let at = [Vec3::new(10.0, 5.0, 0.0)];
         let line = vec![Seg2::Line { a: Vec2::new(17.0, -5.0), b: Vec2::new(17.0, 15.0) }];
-        let curves = SplitTool::Curves { plane: Plane::XY, curves: vec![line], along: None };
+        let curves = SplitTool::Curves { plane: Plane::XY, curves: vec![line], along: None, one_curve: Vec::new() };
         let out = extend_surface(&s, &at, &law(0.0, ExtendLimit::UpTo(&curves))).unwrap();
         assert!(rel(area(&out), 170.0) < 1e-9, "{}", area(&out));
         let out = extend_surface(&s, &at, &law(30.0, ExtendLimit::UpTo(&curves))).unwrap();
@@ -2019,7 +2023,7 @@ mod tests {
         let e = extend_surface(&s, &at, &law(0.0, ExtendLimit::UpTo(&behind))).unwrap_err();
         assert!(matches!(&e, KernelError::Invalid(m) if m.contains("never reaches")), "{e}");
         let line = vec![Seg2::Line { a: Vec2::new(17.0, -5.0), b: Vec2::new(17.0, 15.0) }];
-        let curves = SplitTool::Curves { plane: Plane::XY, curves: vec![line, vec![]], along: None };
+        let curves = SplitTool::Curves { plane: Plane::XY, curves: vec![line, vec![]], along: None, one_curve: Vec::new() };
         let e = extend_surface(&s, &at, &law(0.0, ExtendLimit::UpTo(&curves))).unwrap_err();
         assert!(matches!(&e, KernelError::Invalid(m) if m.contains("empty split curve")), "{e}");
     }
@@ -2169,6 +2173,160 @@ mod tests {
         // A target the extension never reaches (behind the edge).
         let behind = SplitTool::Plane(Plane::from_normal(Vec3::new(-5.0, 0.0, 0.0), Vec3::X).unwrap());
         assert!(extend_surface(&s, &at, &with(ExtendMode::Natural, ExtendLimit::UpTo(&behind), true)).is_err());
+    }
+
+    /// A sheet 20 wide (x) and 40 high (z), 800 mm^2, one edge extended by 5: a side edge gives
+    /// 25 × 40 = 1000, the top or bottom 20 × 45 = 900. A point on an edge picks that edge however
+    /// near its end it lies, nearer than half of a 32nd of the edge (#37541).
+    #[test]
+    fn a_pick_near_the_end_of_an_edge_takes_the_edge_it_lies_on() {
+        let line = vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(20.0, 0.0) }];
+        let sheet = crate::extrude_sheet(&Plane::XY, &[line], 0.0, 40.0).unwrap();
+        let picks = [
+            ([20.0, 0.0, 20.0], 1000.0),
+            ([20.0, 0.0, 0.5], 1000.0),
+            ([20.0, 0.0, 0.3], 1000.0),
+            ([0.0, 0.0, 39.7], 1000.0),
+            ([0.2, 0.0, 0.0], 900.0),
+            ([0.2, 0.0, 40.0], 900.0),
+        ];
+        for ([x, y, z], want) in picks {
+            for neighbours in [true, false] {
+                let opts = with(ExtendMode::Natural, ExtendLimit::Distance(5.0), neighbours);
+                let out = extend_surface(&sheet, &[Vec3::new(x, y, z)], &opts).unwrap();
+                assert!(rel(area(&out), want) < 1e-9, "({x}, {y}, {z}), neighbours {neighbours}: {}", area(&out));
+            }
+        }
+    }
+
+    /// The half tube of radius 10 about Z, heights 0…20, x > 0: a whole circle extruded, cut by
+    /// the plane x = 0. The circle closes at (10, 0), so it is two quarter faces sewn there.
+    fn half_tube() -> Body {
+        let circle = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: 2.0 * PI }];
+        let tube = crate::extrude_sheet(&Plane::XY, &[circle], 0.0, 20.0).unwrap();
+        let cut = SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, 0.0), Vec3::X).unwrap());
+        crate::trim_keep(&tube, &cut, TrimKeep::Side(Vec3::new(10.0, 0.0, 10.0))).unwrap()
+    }
+
+    /// #38414: the half tube has the half turn its trim took away, 10 π = 31.416, before its side
+    /// comes round to the other one. By 31 it builds, 20 (10 π + 31) = 1248.3185 in area; by 32
+    /// it is refused as wrapping round past a full turn, naming the distance that fits, at which
+    /// it builds. Both sides out together have half of it each: 15 builds, 20 (10 π + 30), 16
+    /// is refused.
+    #[test]
+    fn a_trimmed_tube_extends_to_the_turn_its_trim_left() {
+        let tube = half_tube();
+        assert_eq!(tube.face_count(), 2);
+        assert!(rel(area(&tube), 200.0 * PI) < 1e-9, "{}", area(&tube));
+        let (side, other) = (Vec3::new(0.0, -10.0, 10.0), Vec3::new(0.0, 10.0, 10.0));
+        for (at, d, most) in [(vec![side], 31.0, 10.0 * PI), (vec![side, other], 15.0, 5.0 * PI)] {
+            let grown = |d: f64| 20.0 * (10.0 * PI + d * at.len() as f64);
+            let out = extend_surface(&tube, &at, &natural(d)).unwrap();
+            assert!(rel(area(&out), grown(d)) < 1e-6, "{d}: {} vs {}", area(&out), grown(d));
+            let e = extend_surface(&tube, &at, &natural(d + 1.0)).unwrap_err().to_string();
+            assert!(e.contains("wrap round its surface past a full turn"), "{e}");
+            let fits = crate::blend::named_fit(&e).unwrap_or_else(|| panic!("{e}"));
+            assert!(fits <= most && most - fits < 1e-3, "{e}");
+            let out = extend_surface(&tube, &at, &natural(fits)).unwrap();
+            assert!(rel(area(&out), grown(fits)) < 1e-6, "{fits}: {} vs {}", area(&out), grown(fits));
+        }
+    }
+
+    /// The half tube sewn from two sheets, a quarter arc each, -90° to 0° and 0° to 90°: each face is all of its own
+    /// quarter of the cylinder, no closed one. Its side at y = -10 has the same half turn, 10 π,
+    /// before it comes to the other face's. That is past nothing of its own surface, which has
+    /// three quarters of a turn left, so 32 is refused naming the distance that fits, and it builds:
+    /// 20 (10 π + that) in area.
+    #[test]
+    fn a_half_tube_of_two_sewn_quarters_names_the_distance_that_fits() {
+        let quarter = |start: f64| {
+            let arc = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start, sweep: PI / 2.0 }];
+            crate::extrude_sheet(&Plane::XY, &[arc], 0.0, 20.0).unwrap()
+        };
+        let tube = crate::stitch(&[&quarter(-PI / 2.0), &quarter(0.0)], 0.0).unwrap();
+        assert_eq!(tube.face_count(), 2);
+        let at = [Vec3::new(0.0, -10.0, 10.0)];
+        let e = extend_surface(&tube, &at, &natural(32.0)).unwrap_err().to_string();
+        assert!(e.contains("wrap round its surface past a full turn"), "{e}");
+        let fits = crate::blend::named_fit(&e).unwrap_or_else(|| panic!("{e}"));
+        assert!(fits <= 10.0 * PI && 10.0 * PI - fits < 1e-3, "{e}");
+        let out = extend_surface(&tube, &at, &natural(fits)).unwrap();
+        let want = 20.0 * (10.0 * PI + fits);
+        assert!(rel(area(&out), want) < 1e-6, "{fits}: {} vs {want}", area(&out));
+    }
+
+    /// The half tube split all round at z = 10, its side at y = -10 picked below the split and the
+    /// one at y = 10 above it. Across the smooth split both sides grow at every height, so they
+    /// share the half turn as two whole sides do: 5 π = 15.708 each, not the 10 π that a side
+    /// facing no picked edge would have. 15 builds, 20 (10 π + 30) in area, and so does the
+    /// distance that 32 is refused naming.
+    #[test]
+    fn picks_across_a_smooth_split_share_the_turn() {
+        let split = SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, 10.0), Vec3::Z).unwrap());
+        let tube = crate::split_faces(&half_tube(), &[0, 1], &split).unwrap();
+        assert_eq!(tube.face_count(), 4);
+        let at = [Vec3::new(0.0, -10.0, 5.0), Vec3::new(0.0, 10.0, 15.0)];
+        let e = extend_surface(&tube, &at, &natural(32.0)).unwrap_err().to_string();
+        assert!(e.contains("wrap round its surface past a full turn"), "{e}");
+        let fits = crate::blend::named_fit(&e).unwrap_or_else(|| panic!("{e}"));
+        assert!(fits <= 5.0 * PI && 5.0 * PI - fits < 1e-3, "{e}");
+        for d in [15.0, fits] {
+            let out = extend_surface(&tube, &at, &natural(d)).unwrap_or_else(|e| panic!("{d}: {e}"));
+            let want = 20.0 * (10.0 * PI + 2.0 * d);
+            assert!(rel(area(&out), want) < 1e-6, "{d}: {} vs {want}", area(&out));
+            assert_eq!(out.face_count(), 4);
+        }
+    }
+
+    /// The other half of the tube, x < 0, is one face. Its top arc picked 0.1 from either end goes
+    /// 40 up along the axis, to 10 π · 60 = 1884.956 in area: the corner beside the pick is as
+    /// near by samples to the side that ends there, but the arc is what is extended, and the
+    /// side's 10 π = 31.4 round the turn is no limit of it.
+    #[test]
+    fn a_rim_picked_beside_a_corner_has_no_turn_to_keep_to() {
+        let circle = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: 2.0 * PI }];
+        let tube = crate::extrude_sheet(&Plane::XY, &[circle], 0.0, 20.0).unwrap();
+        let cut = SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, 0.0), Vec3::X).unwrap());
+        let half = crate::trim_keep(&tube, &cut, TrimKeep::Side(Vec3::new(-10.0, 0.0, 10.0))).unwrap();
+        assert_eq!(half.face_count(), 1);
+        let (x, y) = (-10.0 * 0.01f64.det_sin(), 10.0 * 0.01f64.det_cos());
+        for y in [y, -y] {
+            let out = extend_surface(&half, &[Vec3::new(x, y, 20.0)], &natural(40.0)).unwrap();
+            assert!(rel(area(&out), 600.0 * PI) < 1e-6, "{y}: {}", area(&out));
+        }
+    }
+
+    /// The cylinder strip run off a short way (#35351): nothing crosses the face at any distance
+    /// (the run-off is tangent to the circle), so each builds as one face, of area
+    /// 5π · 20 + d · 20, with nothing said.
+    #[test]
+    fn a_short_tangent_run_off_of_the_issues_strip_is_checked_without_a_note() {
+        let c = cylinder_strip(FRAC_PI_2);
+        let side = Vec3::new(0.0, 10.0, 10.0);
+        for d in [5.0, 8.0, 10.0, 12.0, 15.0] {
+            let (out, notes) = extend_surface_noted(&c, &[side], &with(ExtendMode::Tangent, ExtendLimit::Distance(d), true)).unwrap();
+            assert_eq!(out.face_count(), 1, "{d}");
+            assert!(notes.is_empty(), "{d}: {notes:?}");
+            let want = 5.0 * PI * 20.0 + d * 20.0;
+            let got = measure(&out).unwrap().area;
+            assert!((got - want).abs() < want * 1e-6, "{d}: {got} vs {want}");
+        }
+    }
+
+    /// The strip run off 5 mm, then split by the plane x = 0, which runs along the old edge, and
+    /// thickened 1 mm: what the unsplit sheet thickens to, the quarter annulus from radius 10 to
+    /// 11 and the 5 × 1 slab off the run-off, 20 tall: 20 · (π/4 · (11² − 10²) + 5).
+    #[test]
+    fn a_short_run_off_split_along_the_old_edge_still_thickens() {
+        let c = cylinder_strip(FRAC_PI_2);
+        let (out, _) = extend_surface_noted(&c, &[Vec3::new(0.0, 10.0, 10.0)], &with(ExtendMode::Tangent, ExtendLimit::Distance(5.0), true)).unwrap();
+        let along = SplitTool::Plane(Plane::from_normal(Vec3::ZERO, Vec3::X).unwrap());
+        let split = crate::split_faces(&out, &[0], &along).unwrap();
+        assert_eq!(split.face_count(), 2);
+        let thick = crate::thicken(&split, 1.0, false).unwrap();
+        let want = 20.0 * (FRAC_PI_4 * (121.0 - 100.0) + 5.0);
+        let got = measure(&thick).unwrap().volume;
+        assert!((got - want).abs() < want * 1e-6, "{got} vs {want}");
     }
 
     /// A pick along the middle of a tube's seam stays there, though an outline edge ends at it: the

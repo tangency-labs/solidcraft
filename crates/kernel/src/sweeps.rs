@@ -180,6 +180,28 @@ fn renamed(what: &str, made: Arc<dyn HeldBody>, numbers: Option<&[Vec<usize>]>, 
     )
 }
 
+/// Why the sweep `body` folds through itself, where it does ([`Body::is_folded_sweep`]): the place
+/// of its tightest bend, the path's radius there and how far the profile reaches (main's #38478,
+/// #39597). `None` for any other body.
+pub fn folded_sweep_words(body: &Body) -> Option<String> {
+    let held = body.scx_held().ok()?;
+    let folds = &held.folded.as_ref()?.faces.folds;
+    folds.iter().min_by(|a, b| a.radius.total_cmp(&b.radius)).map(fold_words)
+}
+
+/// [`folded_sweep_words`] of one bend.
+pub(crate) fn fold_words(fold: &scx_paths::Fold) -> String {
+    let mm = crate::blend::trimmed_mm;
+    format!(
+        "the profile reaches too far into a bend in the path: at ({}, {}, {}) the path's radius is {} mm and the profile reaches {} mm towards the inside of the bend: keep it within the radius there, or widen the bend",
+        mm(fold.at.x),
+        mm(fold.at.y),
+        mm(fold.at.z),
+        mm(fold.radius),
+        mm(fold.reach)
+    )
+}
+
 /// `body`, `what` made from no operands, with the history scx gave it as the body's own
 /// ([`Body::history`]), checked over no operands (a history that does not hold is refused),
 /// and the body checked as the evaluation's validation mode says ([`crate::validation`]).

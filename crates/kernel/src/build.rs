@@ -1342,6 +1342,13 @@ fn loft_error(e: scx_make::MakeError, count: usize) -> KernelError {
     loft_shape::make_error("loft", e)
 }
 
+/// [`loft_error`] of a loft along the guide rails `rails`, which says how far a rail misses a
+/// section ([`loft_shape::rail_off_section`]).
+fn railed_loft_error(e: scx_make::MakeError, sections: &[(Plane, Loop2)], rails: &[Vec<Vec3>]) -> KernelError {
+    let given: Vec<(&Plane, &[Seg2])> = sections.iter().map(|(p, l)| (p, l.segs.as_slice())).collect();
+    loft_shape::rail_off_section(&e, &given, rails).unwrap_or_else(|| loft_error(e, sections.len()))
+}
+
 /// The loft's sections checked as a loft takes them: 2…50, none empty or too large, no two
 /// neighbours in one plane.
 fn loft_sections_ok(sections: &[(Plane, Loop2)]) -> Result<()> {
@@ -1380,7 +1387,8 @@ fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Ve
     }
     let given = loft_sections(sections, joins)?;
     let how = loft_how(shape)?;
-    let rails = rails.iter().map(|r| loft_shape::rail_curve(r, sections.first().map(|(p, _)| p))).collect::<Result<Vec<_>>>()?;
+    let drawn = rails;
+    let rails = drawn.iter().map(|r| loft_shape::rail_curve(r, sections.first().map(|(p, _)| p))).collect::<Result<Vec<_>>>()?;
     let fit = rail_fit(fit);
     let made = crate::scx::with_cx(|cx| {
         if rails.is_empty() && joins.is_none() {
@@ -1396,7 +1404,7 @@ fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Ve
             scx_make::loft::loft_rails(&given, &how, &rails, fit, tolerance, cx)
         }
     })
-    .map_err(|e| loft_error(e, sections.len()))?;
+    .map_err(|e| railed_loft_error(e, sections, drawn))?;
     let counts: Vec<usize> = sections.iter().map(|(_, l)| l.segs.len()).collect();
     loft_shape::loft_body(made, &counts)
 }
@@ -1427,7 +1435,8 @@ pub fn loft_sections_to_point(sections: &[(Plane, Loop2)], joins: &[bool], apex:
     }
     let given = loft_sections(sections, joins.contains(&true).then_some(joins))?;
     let end = scx_num::vector3d::Point3::new(apex.x, apex.y, apex.z);
-    let rails = rails.iter().map(|r| loft_shape::rail_curve(r, Some(plane))).collect::<Result<Vec<_>>>()?;
+    let drawn = rails;
+    let rails = drawn.iter().map(|r| loft_shape::rail_curve(r, Some(plane))).collect::<Result<Vec<_>>>()?;
     let fit = rail_fit(fit);
     let made = crate::scx::with_cx(|cx| {
         if rails.is_empty() {
@@ -1441,7 +1450,7 @@ pub fn loft_sections_to_point(sections: &[(Plane, Loop2)], joins: &[bool], apex:
         scx_make::MakeError::Loft(scx_make::loft::LoftError::Refused(scx_make::loft::LoftRefusal::ApexNotAhead)) => {
             KernelError::Invalid("loft to a point: the point must lie past the last section, on the side away from the section before it".into())
         }
-        _ => loft_error(e, sections.len()),
+        _ => railed_loft_error(e, sections, drawn),
     })?;
     // Named after the base's segments alone, as a loft of one profile to a point.
     loft_shape::loft_body(made, &[base.segs.len()])

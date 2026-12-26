@@ -98,6 +98,9 @@ pub struct Body {
     /// again with it. Anything else that makes a body leaves it out, and so does every new
     /// history: the rounds are over the body its history is over.
     pub(crate) rounds: Option<std::sync::Arc<crate::blend_corner::Rounds>>,
+    /// The axes of the round faces Offset Face extended to make this body
+    /// ([`crate::extended_rounds`]). Left out as `rounds` is, and never saved.
+    pub(crate) rounds_extended: Option<std::sync::Arc<Vec<([f64; 3], [f64; 3])>>>,
     /// The physical material an export states for the body ([`Body::with_material`]); set by the
     /// document on export copies, dropped by operations.
     pub(crate) material: Option<std::sync::Arc<PhysicalMaterial>>,
@@ -211,6 +214,7 @@ impl Body {
             meshes: None,
             material: None,
             rounds: None,
+            rounds_extended: None,
         }
     }
 
@@ -1038,6 +1042,23 @@ impl Body {
         Some(b.face(self.face_id(face).ok()?)?.surface().clone())
     }
 
+    /// The knots along u and v and the rows of control points of face `face`'s surface, where that is
+    /// a polynomial B-spline surface or is exactly one (an extruded spline). `None` for any other.
+    pub fn face_spline(&self, face: usize) -> Option<(Vec<f64>, Vec<f64>, Vec<Vec<[f64; 3]>>)> {
+        use scx_nurbs_surface::ParamAxis;
+        let surface = self.face_exact(face)?;
+        let net = match &surface {
+            scx_surface::Surface::Nurbs(net) => net,
+            scx_surface::Surface::Procedural(p) if p.net_pad() == 0.0 => p.net(),
+            _ => return None,
+        };
+        if net.is_rational() {
+            return None;
+        }
+        let rows = net.points().rows().map(<[_]>::to_vec).collect();
+        Some((net.knots(ParamAxis::U).to_vec(), net.knots(ParamAxis::V).to_vec(), rows))
+    }
+
     /// Which way face `face` faces: `true` when its normal out of the material is the normal of
     /// its surface ([`Body::face_exact`]), `false` when the reverse. A sheet face (no material
     /// on either side) faces as its surface does. `None` past the body's faces.
@@ -1239,7 +1260,7 @@ impl Body {
     /// A proved no-op: keep the geometry with identity history over this step's input.
     /// The preceding fillet's rounds refer to its own input, not to this one.
     pub(crate) fn unchanged_step(&self) -> Body {
-        Body { history: Some(self.kept_identity()), rounds: None, ..self.clone() }
+        Body { history: Some(self.kept_identity()), rounds: None, rounds_extended: None, ..self.clone() }
     }
 
     /// Attach the history of the operation that made this body from `operands`, after checking
@@ -1248,6 +1269,7 @@ impl Body {
         history.check(&self, operands)?;
         self.history = Some(std::sync::Arc::new(history));
         self.rounds = None;
+        self.rounds_extended = None;
         Ok(self)
     }
 
@@ -1256,6 +1278,7 @@ impl Body {
         history.check_counts((self.face_count(), self.edge_count()), operands)?;
         self.history = Some(std::sync::Arc::new(history));
         self.rounds = None;
+        self.rounds_extended = None;
         Ok(self)
     }
 
@@ -1272,6 +1295,7 @@ impl Body {
             }
         });
         self.rounds = None;
+        self.rounds_extended = None;
         self
     }
 
@@ -1288,6 +1312,18 @@ impl Body {
             None => None,
         };
         self.with_checked_history(given, &counts)
+    }
+
+    /// This body with the axes of the round faces Offset Face extended to make it, each a point and
+    /// a unit direction ([`crate::extended_rounds`]).
+    pub(crate) fn with_rounds_extended(mut self, extended: Vec<([f64; 3], [f64; 3])>) -> Self {
+        self.rounds_extended = (!extended.is_empty()).then(|| std::sync::Arc::new(extended));
+        self
+    }
+
+    /// What [`Body::with_rounds_extended`] was given; empty where nothing was.
+    pub(crate) fn rounds_extended(&self) -> &[([f64; 3], [f64; 3])] {
+        self.rounds_extended.as_deref().map_or(&[], Vec::as_slice)
     }
 
     /// This body as the rounds of `edges` (each an edge of `before`, in its edge order, with its
@@ -1358,6 +1394,7 @@ impl Body {
     pub(crate) fn without_history(mut self) -> Self {
         self.history = None;
         self.rounds = None;
+        self.rounds_extended = None;
         self
     }
 
@@ -1724,6 +1761,20 @@ impl Body {
     pub fn face_at_point(&self, p: Vec3) -> Result<Option<usize>> {
         let tolerance = self.tolerance();
         Ok(self.nearest_face_query(p, tolerance)?.filter(|(d, _)| *d <= tolerance).map(|(_, face)| face))
+    }
+
+    /// [`Body::face_at_point`] of each of `pts`, in order. (Main measures them in one solidcore pass;
+    /// scx's face query is asked point by point.) `Err` as [`Body::face_at_point`] fails, for a point
+    /// that is not finite too.
+    pub fn faces_at_points(&self, pts: &[Vec3]) -> Result<Vec<Option<usize>>> {
+        pts.iter().map(|p| self.face_at_point(*p)).collect()
+    }
+
+    /// [`Body::face_and_dist_at`] of each of `pts`, in order. A point that is not finite has no
+    /// face, as its own call answers. `Err` where a point cannot be measured: each point's own call
+    /// still answers then.
+    pub fn faces_and_dists_at(&self, pts: &[Vec3], tol: f64) -> Result<Vec<Option<(f64, usize)>>> {
+        pts.iter().map(|p| if p.is_finite() { Ok(self.nearest_face_query(*p, tol)?.filter(|(d, _)| *d <= tol)) } else { Ok(None) }).collect()
     }
 
     /// The face nearest `p` by exact trimmed-face distance, provided it lies within `reach`.
@@ -3202,9 +3253,17 @@ impl Body {
         if self.mesh.is_none() && p.is_finite() {
             return self.nearest_edge_exact(p, tol);
         }
-        let edges = self.edge_polylines(tol)?;
+        Ok(Body::nearest_edge_on_lines(&self.edge_polylines(tol)?, p))
+    }
+
+    /// The edge of `lines` (each edge's polyline, as [`Body::edge_polylines`] gives them) closest
+    /// to `p`, and its distance, for a caller that samples them once for many points. For a B-rep
+    /// [`Body::nearest_edge`] measures the exact curves instead, so the two agree within the
+    /// polylines' tolerance only. Edges in order, a segment replacing the best only when strictly
+    /// nearer, so the first of equally near edges; `None` with no segment.
+    pub fn nearest_edge_on_lines(lines: &[Vec<Vec3>], p: Vec3) -> Option<(usize, f64)> {
         let mut best: Option<(usize, f64)> = None;
-        for (index, points) in edges.iter().enumerate() {
+        for (index, points) in lines.iter().enumerate() {
             for w in points.windows(2) {
                 if let (Some(a), Some(b)) = (w.first(), w.get(1)) {
                     let d = p.dist_to_segment(*a, *b);
@@ -3214,7 +3273,7 @@ impl Body {
                 }
             }
         }
-        Ok(best)
+        best
     }
 
     /// [`Body::nearest_edge`] of a B-rep body, exactly.
@@ -4184,6 +4243,7 @@ impl Body {
                 }
             }
         }
+        let closed = out.is_empty();
         // A plan that cannot be made is named, its error said; one that leaves faces out says
         // how many ([`Body::unmeshed_faces`]).
         match self.unmeshed_faces_or_why() {
@@ -4193,27 +4253,13 @@ impl Body {
         }
         match self.validated_volume() {
             Ok(volume) if volume.is_finite() && volume > 0.0 => {}
-            // A closed sheet has no material for scx to measure. Main measures its record's shell,
-            // so one of flat faces facing out is sound there and any other is not (#31037).
-            Ok(_) if out.is_empty() && self.flat_sheet_facing_out() => {}
+            // A closed surface, no material on any side, holds no volume by what it is, whichever
+            // way its faces look (#35179).
+            Ok(_) if closed && self.material_region_count() == 0 && self.shell_count() > 0 => {}
             Ok(volume) => out.push(format!("volume {volume}")),
             Err(e) => out.push(format!("no measure: {e}")),
         }
         out
-    }
-
-    /// Whether the body is a closed sheet (no material on any side) of flat faces with straight
-    /// edges, each facing away from what the sheet encloses: the sheets main's validity passes,
-    /// their faceted volume being positive.
-    fn flat_sheet_facing_out(&self) -> bool {
-        let Ok(b) = self.scx() else { return false };
-        let void = |f: scx_brep::Face<'_>, side| {
-            let region = f.shell(side).region();
-            (!region.is_solid()).then(|| region.is_outside())
-        };
-        b.faces().len() > 0
-            && b.faces().all(|f| void(f, scx_brep::FaceSide::Back) == Some(false) && void(f, scx_brep::FaceSide::Front).is_some())
-            && scx_mass::faceted_volume(b).is_ok()
     }
 
     /// Whether a shell of the body's faces is closed: some face has another region behind it than

@@ -63,7 +63,7 @@ pub const PATH_GATES: &[Gate] = &[
 
 /// The checks every run makes, in order, for the report.
 const ALWAYS: &str = "fmt --check, assets, icons, licences --check, lists, skills, layers, shared, ui-containers, ui-modules, \
-mesh-decisions, app-geometry, math-api, maths-copies, maths-signatures, drawn-samplers, port-tests, ui-text-ids, clippy -D warnings, tests with the wasm check, web-offline-test (when Chrome is installed)";
+mesh-decisions, app-geometry, math-api, maths-copies, raw-files, maths-signatures, drawn-samplers, port-tests, ui-text-ids, clippy -D warnings, tests with the wasm check, web-offline-test (when Chrome is installed)";
 
 #[derive(Debug, Default, PartialEq)]
 struct Options {
@@ -181,7 +181,7 @@ fn runner(check: &str) -> Option<Runner> {
 }
 
 /// The steps [`run`] always makes, whatever changed: one for each `p.step(` call there.
-const ALWAYS_STEPS: usize = 24;
+const ALWAYS_STEPS: usize = 25;
 
 /// How many steps a run makes: the ones every run makes and the path gates that are on.
 fn total_steps(plan: &[(&'static Gate, bool, String)]) -> usize {
@@ -294,6 +294,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     p.step("maths-signatures", || crate::maths_signatures::run(root, &[]))?;
     p.step("drawn-samplers", || crate::drawn_samplers::run(root, &[]))?;
     p.step("port-tests", || crate::port_tests::run(root, &[]))?;
+    p.step("raw-files", || crate::raw_files::run(root, &[]))?;
     p.step("ui-text-ids", || crate::ui_text_ids::run(root, &base))?;
     let (c, what) = crate::clippy_workspace();
     p.step("clippy -D warnings", || crate::run(c, what))?;

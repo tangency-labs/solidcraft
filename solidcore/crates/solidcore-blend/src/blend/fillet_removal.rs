@@ -42,6 +42,9 @@
 //!   corner is where that edge's curve crosses the other tangent surface
 //!   (`corner_on_touching_side`), not the srf/srf/srf intersection, which is singular there
 //!   and finds no corner.
+//! - **An elliptical side edge running on (not upstream).** A side edge that is an arc of an
+//!   ellipse (a sloping wall's section of the next round) and stops short of the new corner
+//!   runs on along its own ellipse, except in exact-only mode, which refuses it.
 //! - **A circular side edge running on (not upstream).** A side edge that is an arc and
 //!   stops short of the new corner runs on along its own circle where the corner lies on
 //!   it (a bottom round's arc on a wall, cut short by an upright round in a pocket's
@@ -1225,16 +1228,18 @@ impl FilletRemoval {
         }
 
         // Not upstream (WR-606 in exact-only mode, now in every mode): a side edge too short
-        // to reach the new corner runs on along its own geometry where it is a line or a
-        // circle (its end span continued: the same line, or for a rational arc the same
-        // circle), instead of a fitted intersection joined onto it; in exact-only mode any
-        // other curve would need a fitted intersection and is refused.
+        // to reach the new corner runs on along its own geometry where it is a line, a circle
+        // or an ellipse (its end span continued: the same line, or for a rational arc the same
+        // conic), instead of a fitted intersection, which cannot be joined onto a conic. An
+        // ellipse is where a plane leaning along the next round cuts it (a sloping wall across
+        // the round of the wall beside it). In exact-only mode an ellipse is refused, as any
+        // other curve is, so that what Move and Offset Faces make stays as it was.
         let reached = stat_ok && success && crv_dist <= tol;
         let runs_on = match side_edge {
             Some(side) if !reached => {
                 let c = edge_curve(b, side)?;
                 bspline_part(c).is_some()
-                    && (matches!(c.kind(), CurveKind::Ellipse(e) if e.is_circle())
+                    && (matches!(c.kind(), CurveKind::Ellipse(e) if !self.exact_only || e.is_circle())
                         || c.is_linear(k, tol, false)?.linear)
             }
             _ => false,
@@ -1416,8 +1421,8 @@ impl FilletRemoval {
             )?;
             let start_dir: Vec3 = new_vtx_pt - b.vertex(vtx)?.point;
 
-            let end_surf = out_of_bounds_copy(b, self.end_face(which_end)?)?;
-            let tan_surf = out_of_bounds_copy(b, self.tan_face(which_side)?)?;
+            let mut end_surf = out_of_bounds_copy(b, self.end_face(which_end)?)?;
+            let mut tan_surf = out_of_bounds_copy(b, self.tan_face(which_side)?)?;
             let mut uv_domain_end = end_surf.natural_uv_domain_with_nurb(k)?;
             let mut uv_domain_tan = tan_surf.natural_uv_domain_with_nurb(k)?;
 
@@ -1425,20 +1430,47 @@ impl FilletRemoval {
             uv_domain_end.expand_relative(2.0);
             uv_domain_tan.expand_relative(2.0);
 
-            let int = end_surf
-                .point_based_surface_intersect(
-                    k,
-                    &uv_domain_end,
-                    &tan_surf,
-                    &uv_domain_tan,
-                    &surface0_points,
-                    &surface1_points,
-                    [false, false],
-                    [Some(start_dir), None],
-                    Some(tol),
-                    None,
-                )
-                .map_err(|e| stopped_after(RemovalStop::SideExtensionNotFound, e))?;
+            // Not upstream: traced within the surfaces' own domains first; a trace that stops
+            // short of the new corner is made again with planes continued, as for the new
+            // edge (a plane imported or extruded at its face's size ends at the old corner).
+            // An edge that does not reach its vertex is no edge: refused.
+            let reach = 10.0 * tol;
+            let mut found = None;
+            for continued in [false, true] {
+                if continued {
+                    continue_plane(&mut end_surf, &uv_domain_end);
+                    continue_plane(&mut tan_surf, &uv_domain_tan);
+                }
+                let int = end_surf
+                    .point_based_surface_intersect(
+                        k,
+                        &uv_domain_end,
+                        &tan_surf,
+                        &uv_domain_tan,
+                        &surface0_points,
+                        &surface1_points,
+                        [false, false],
+                        [Some(start_dir), None],
+                        Some(tol),
+                        None,
+                    )
+                    .map_err(|e| stopped_after(RemovalStop::SideExtensionNotFound, e))?;
+                let Some(curve) = int.curve_3d.as_ref() else {
+                    continue;
+                };
+                let span = curve.natural_interval();
+                let mut reaches = false;
+                for t in [span.min(), span.max()] {
+                    reaches |= curve.evaluate_point(k, t)?.closer_than(reach, new_vtx_pt);
+                }
+                if reaches {
+                    found = Some(int);
+                    break;
+                }
+            }
+            let Some(int) = found else {
+                return Err(stopped(RemovalStop::SideExtensionNotFound));
+            };
             let Some(int_crv_3d) = int.curve_3d else {
                 return Err(stopped(RemovalStop::SideExtensionNotFound));
             };

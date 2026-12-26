@@ -716,10 +716,10 @@ fn a_body_whose_frame_is_missing_may_hold_the_edge() {
 fn the_numbers_a_linked_design_gave_are_told_of() {
     let mut doc = design(vec![block(0.0, "40", "new_body")]);
     for (name, told) in [("F1:+z#2", true), ("F1:+z", false)] {
-        doc.features[0].link_faces = vec![vec![name.into()]];
+        doc.features[0].link_faces = std::sync::Arc::new(vec![vec![name.into()]]);
         for (by, told) in [(By::Poles, told), (By::ThisBuild, false)] {
             let opened = open(&saved(&doc, by));
-            assert_eq!(opened.features[0].link_faces, [[name]]);
+            assert_eq!(*opened.features[0].link_faces, [[name]]);
             assert_eq!(opened.load_warnings.iter().any(|w| w.contains("check it after an update")), told, "{name}: {:?}", opened.load_warnings);
         }
     }

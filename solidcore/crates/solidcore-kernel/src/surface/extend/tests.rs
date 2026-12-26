@@ -4604,6 +4604,66 @@ fn a_side_is_uniform_where_one_step_makes_one_distance_on_every_row() {
     assert!((low - high).abs() > 1e-3, "{low} and {high}");
 }
 
+/// A torus carried on once is a B-spline with no label (solidcraft#38230). [`TorusForm`] reads the
+/// torus off it and carries it on again on the torus, round its tube past the quarter of the open
+/// turn a B-spline is given: a quarter turn of a tube of radius 2 about a circle of radius 6 leaves
+/// 270 degrees of it open, `3 PI` long. By 0.5 at each end and then 3 (a quarter of what is left is
+/// 2.106), `3 PI - 7` is left. Either way round the parameters run.
+#[test]
+fn a_torus_carried_on_twice_stays_on_its_torus() {
+    use crate::surface::implicit::{AnalyticSupport, Implicit};
+    use crate::surface::torus::{Torus, TorusOptions};
+    let kk = k();
+    for swap_uv in [false, true] {
+        let opts = TorusOptions {
+            swap_uv,
+            ..TorusOptions::default()
+        };
+        let anal = Extent2d::from_bounds(0.0, 0.0, 120.0, 90.0);
+        let s = Surface::from(
+            Torus::new(&kk, Vec3::ZERO, Vec3::X, Vec3::Y, anal, 6.0, 2.0, opts).unwrap(),
+        );
+        // a labelled torus is not read
+        assert!(TorusForm::read(&kk, &s).unwrap().is_none());
+        let on = AnalyticSupport::check(&kk, &s).unwrap().implicit();
+        let Implicit::Torus {
+            centre,
+            axis,
+            major,
+            minor,
+        } = on
+        else {
+            panic!("not a torus: {on:?}");
+        };
+        let tube: Vec<BoxSide> = BoxSide::ALL
+            .into_iter()
+            .filter(|&side| round_the_axis(&s, side) == Some(false))
+            .collect();
+        let once = s
+            .extended_sides_keeping_parameters(&kk, &BoxSide::ALL, Continuity::Natural, 0.5)
+            .unwrap()
+            .surface;
+        let form = TorusForm::read(&kk, &once).unwrap().expect("a torus");
+        for side in BoxSide::ALL {
+            assert_eq!(form.round_the_axis(side), !tube.contains(&side), "{side:?}");
+        }
+        assert!((form.minor() - 2.0).abs() < 1e-9);
+        assert!((form.tube_open_length() - (3.0 * PI - 1.0)).abs() < 1e-9);
+        let twice = form.extended(&kk, &once, &tube, 3.0).unwrap();
+        let SurfaceKind::BSpline(grown) = twice.kind() else {
+            panic!("not a B-spline: {:?}", twice.kind());
+        };
+        let off = |x: Vec3| {
+            let d = x - centre;
+            let h = axis.dot(d);
+            det::hypot((d - axis * h).length() - major, h) - minor
+        };
+        on_its_analytic(grown, &on, off, 1e-11);
+        let again = TorusForm::read(&kk, &twice).unwrap().expect("a torus");
+        assert!((again.tube_open_length() - (3.0 * PI - 7.0)).abs() < 1e-9);
+    }
+}
+
 /// [`Surface::distance_is_uniform`] on every kind and side (#32916).
 #[test]
 fn distance_is_uniform_on_every_kind_and_side() {

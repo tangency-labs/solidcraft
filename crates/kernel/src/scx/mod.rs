@@ -550,7 +550,7 @@ impl HeldKernel for ScxKernel {
             }
             if let Some(tool) = &b.folded {
                 let done = with_cx(|cx| scx_paths::combine_folded(&a.body, tool, op, cx)).map_err(|e| match e {
-                    scx_paths::PathSweepCause::Folds(_) => BackendError::Invalid(crate::FOLDED_SWEEP.into()),
+                    scx_paths::PathSweepCause::Folds(fold) => BackendError::Invalid(crate::sweeps::fold_words(&fold)),
                     e => failed("boolean of a folded sweep", format!("{e:?}")),
                 })?;
                 // Said by `pinched_boolean`, for a result that is one solid.
@@ -648,9 +648,9 @@ impl HeldKernel for ScxKernel {
         edges: &[solidcraft_kernel_api::Vec3],
         d1: f64,
         side: solidcraft_kernel_api::ChamferSide,
-        flip: bool,
+        first: solidcraft_kernel_api::FirstFace,
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
-        ops::blend::held::chamfer_sides_carrying_face(self, body, edges, d1, side, flip)
+        ops::blend::held::chamfer_sides_carrying_face(self, body, edges, d1, side, first)
     }
     fn chamfer(&self, body: &dyn HeldBody, edges: &[solidcraft_kernel_api::Vec3], distance: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         ops::blend::held::chamfer(self, body, edges, distance)

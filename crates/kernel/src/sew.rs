@@ -722,7 +722,9 @@ type Corner = (usize, usize, usize);
 /// Where the faces meeting at a point form several fans, joined to each other by no edge (two
 /// caps touching at a corner), the fan each corner there is in, from 1 for every fan past the
 /// first (corners not listed are in fan 0). Each fan gets its own vertex, so that pieces of
-/// material touching at a point share no vertex.
+/// material touching at a point share no vertex. Two loops of one face that meet there (a hole
+/// touching the outline from inside, or another hole) are joined by the face: it lies between
+/// them, from an edge of the one to an edge of the other (#31849).
 fn corner_fans(faces: &[FaceSpec], sheets: &HashMap<EdgeUse, usize>) -> HashMap<Corner, usize> {
     type EdgeId = (Key, Key, Option<Key>, usize);
     let id = |fi: usize, li: usize, ei: usize, e: &EdgeSpec| -> EdgeId {
@@ -760,7 +762,16 @@ fn corner_fans(faces: &[FaceSpec], sheets: &HashMap<EdgeUse, usize>) -> HashMap<
             i
         }
         let mut by_edge: HashMap<&EdgeId, usize> = HashMap::new();
-        for (k, (_, edges)) in corners.iter().enumerate() {
+        // The first corner of each face there, and its loop.
+        let mut by_face: HashMap<usize, (usize, usize)> = HashMap::new();
+        for (k, ((face, lp, _), edges)) in corners.iter().enumerate() {
+            let (first_loop, first) = *by_face.entry(*face).or_insert((*lp, k));
+            if first_loop != *lp {
+                let (a, b) = (root(&mut parent, k), root(&mut parent, first));
+                if let Some(slot) = parent.get_mut(a) {
+                    *slot = b;
+                }
+            }
             for e in edges {
                 match by_edge.get(e) {
                     Some(&other) => {
@@ -1312,6 +1323,44 @@ mod tests {
         let body = sew_touching(&faces).unwrap();
         assert!((crate::measure(&body).unwrap().volume - 118.0).abs() < 1e-9);
         let caps = body.scx().unwrap().faces().filter(|f| f.loops().len() == 1 && f.loops().all(|l| l.len() == 8)).count();
+        assert_eq!(caps, 2, "each cap one loop of the outline's five edges and the cut-out's three");
+        let v = crate::validity(&body);
+        assert!(v.ok(), "{v:?}");
+    }
+
+    /// #31849: the same plate and cut-out, with 5 mm more plate past the edge the cut-out touches,
+    /// as caps of its own (a sheet's flat beside its bend). No wall stands on that edge, so only the
+    /// cap the two loops bound joins them at the corner: it is one vertex there, on one loop.
+    #[test]
+    fn a_cut_out_touching_the_line_two_caps_meet_along_shares_its_vertex() {
+        let ring = |pts: &[(f64, f64)], z: f64| -> Vec<EdgeSpec> {
+            let at = |i: usize| pts.get(i % pts.len()).map(|(x, y)| Vec3::new(*x, *y, z)).unwrap();
+            (0..pts.len()).map(|i| EdgeSpec::Line { a: at(i), b: at(i + 1) }).collect()
+        };
+        let down = |l: Vec<EdgeSpec>| -> Vec<EdgeSpec> { l.into_iter().rev().map(|e| e.reversed()).collect() };
+        let outline: &[(f64, f64)] = &[(0.0, 0.0), (10.0, 0.0), (10.0, 6.0), (0.0, 6.0), (0.0, 3.0)];
+        // Clockwise: a hole.
+        let hole: &[(f64, f64)] = &[(0.0, 3.0), (2.0, 3.5), (2.0, 2.5)];
+        let beside: &[(f64, f64)] = &[(-5.0, 0.0), (0.0, 0.0), (0.0, 3.0), (0.0, 6.0), (-5.0, 6.0)];
+        let mut faces = Vec::new();
+        for loops in [vec![outline, hole], vec![beside]] {
+            faces.push(FaceSpec { loops: loops.iter().map(|l| ring(l, 2.0)).collect(), surface: SurfSpec::Plane, probe: None });
+            faces.push(FaceSpec { loops: loops.iter().map(|l| down(ring(l, 0.0))).collect(), surface: SurfSpec::Plane, probe: None });
+        }
+        for (a, b) in [outline, hole, beside].iter().flat_map(|l| ring(l, 0.0)).map(|e| e.ends()) {
+            // No wall along the line the caps meet along.
+            if a.x == 0.0 && b.x == 0.0 {
+                continue;
+            }
+            let up = Vec3::new(0.0, 0.0, 2.0);
+            faces.push(quad(a, b, b + up, a + up));
+        }
+        let body = sew_touching(&faces).unwrap();
+        // (10 x 6 - 1) x 2 and 5 x 6 x 2.
+        assert!((crate::measure(&body).unwrap().volume - 178.0).abs() < 1e-9);
+        let brep = body.scx().unwrap();
+        assert_eq!(brep.vertices().count(), 18, "the outline's five, the cut-out's other two and the far two on each side");
+        let caps = brep.faces().filter(|f| f.loops().len() == 1 && f.loops().all(|l| l.len() == 8)).count();
         assert_eq!(caps, 2, "each cap one loop of the outline's five edges and the cut-out's three");
         let v = crate::validity(&body);
         assert!(v.ok(), "{v:?}");

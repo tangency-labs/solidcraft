@@ -123,6 +123,7 @@ fn step_export_is_deterministic_and_reads_back() {
         author: "a".into(),
         organization: "o".into(),
         description: "d".into(),
+        ..Default::default()
     };
     let out = step_export_products(&products, 0, &header).unwrap();
     assert_eq!(out, step_export_products(&products, 0, &header).unwrap(), "the assembly's two exports differ");

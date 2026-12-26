@@ -16,7 +16,8 @@
 //!    edge stays as it was.
 //! 2. A loop of free edges left is a missing face: a patch on that loop is offered (and made,
 //!    when asked: `scx_repair::patch_holes`), planar where the loop is certified on one plane,
-//!    else meeting the faces around it.
+//!    else meeting the faces around it. Patches that would only double a loose flat sheet (they
+//!    close its whole edge) are refused, the part unchanged.
 //!
 //! Faces rebuilt for the old kernel, inside-out solids and bad gaps are no longer the repair's: scx
 //! records every gap as an accuracy and orients a solid by its certified volume when it makes
@@ -97,10 +98,21 @@ pub struct Hole {
     pub why: Option<String>,
 }
 
-/// Why a repair that found no gap or hole does nothing ([`KernelError::Repair`]): the check of
-/// the part decides which.
+fn loose_face_numbers(faces: &[usize]) -> String {
+    match faces {
+        [] => String::new(),
+        [face] => format!(" (face {} before patching)", face.saturating_add(1)),
+        _ => format!(" (faces before patching: {})", faces.iter().map(|f| f.saturating_add(1).to_string()).collect::<Vec<_>>().join(", ")),
+    }
+}
+
+/// Why Repair Part cannot make a usable part ([`KernelError::Repair`]).
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum RepairRefusal {
+    /// Patches would only double a loose flat sheet: its faces as the part given to the repair
+    /// numbers them (zero-based), those of them it can tell.
+    #[error("Patch holes would double a loose sheet{}. It encloses no volume. The part is unchanged.", loose_face_numbers(.faces))]
+    LooseFaces { faces: Vec<usize> },
     /// The check passes: the part needs no repair.
     #[error("nothing to repair: the part's check passes and it has no gaps or holes")]
     NothingToRepair,
@@ -205,8 +217,12 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
     } else {
         None
     };
+    // For each face of the part as it stands, the face of the part given it is: the steps can remove
+    // and reorder faces, and a refusal names faces the user can pick.
+    let mut source: Vec<Option<usize>> = (0..body.face_count()).map(Some).collect();
     let mut current = match healed {
         Some((healed, heal)) => {
+            source = carried_faces(&source, heal.face_source.iter().copied().map(Some));
             report.healed = Some(heal);
             healed
         }
@@ -219,6 +235,7 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
     if opts.heal_first && own.is_none_or(|check| check.is_some()) {
         match crate::tolerance_heal::heal_curve_cusps_given_check(&current, own.flatten()) {
             Ok(Some((healed, cusps))) => {
+                source = carried_faces(&source, cusps.face_source.iter().copied().map(Some));
                 report.cusp_healed = Some(cusps);
                 current = healed;
             }
@@ -248,6 +265,7 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
                 report.sewn.push(SewnGap { faces: p.faces, gap: p.gap, at: p.at });
             }
             current = Body::held(crate::scx::made(done.body, &done.changes, &[current.scx_held()?])?).with_color(body.color());
+            source = current.history().map_or_else(Vec::new, |h| carried_faces(&source, h.faces.iter().map(sewn_from)));
         }
     }
 
@@ -261,7 +279,7 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
         report.holes.push(hole(&current, current.scx()?, l));
     }
     if opts.patch_holes && !report.holes.is_empty() {
-        current = patch_holes(current, &loops, &mut report.holes)?;
+        current = patch_holes(current, &loops, &mut report.holes, &source)?;
     }
     if !report.changed() {
         let holes = hole_descriptions(&report.holes, opts.patch_holes);
@@ -445,16 +463,15 @@ fn hole(body: &Body, b: &scx_brep::Brep, edges: &[EdgeId]) -> Hole {
     Hole { faces, edges: at, continuity: if flat { Continuity::G0 } else { Continuity::G1 }, patched: false, why: None }
 }
 
-/// The plane of a closed polygon's points (Newell's normal, through their centroid); `None`
-/// where they enclose no area.
+/// The plane through `pts`, in whatever order they come (a loop's edges are found edge by edge, not
+/// one after another round it, #39571): the first point, the farthest from it and the farthest from
+/// the line of the two. `None` where all lie on one line.
 fn plane_through(pts: &[Vec3]) -> Option<(Vec3, Vec3)> {
-    let n = pts.len();
-    if n < 3 {
-        return None;
-    }
-    let c = pts.iter().fold(Vec3::ZERO, |s, p| s + *p) * (1.0 / n as f64);
-    let normal = (0..n).filter_map(|i| Some((pts.get(i)?, pts.get((i + 1) % n)?))).fold(Vec3::ZERO, |s, (p, q)| s + (*p - c).cross(*q - c));
-    Some((c, normal.normalized()?))
+    let far = |of: &dyn Fn(Vec3) -> f64| pts.iter().copied().max_by(|a, b| of(*a).total_cmp(&of(*b)));
+    let o = *pts.first()?;
+    let along = far(&|p| (p - o).len())? - o;
+    let up = far(&|p| along.cross(p - o).len())? - o;
+    Some((o, along.cross(up).normalized()?))
 }
 
 /// Each hole as the refusal names it; with `patch_asked`, the reason its patch failed too.
@@ -476,11 +493,23 @@ fn hole_descriptions(holes: &[Hole], patch_asked: bool) -> Vec<String> {
 }
 
 /// `body` with its holes patched by `scx_repair::patch_holes` (each `loops[i]` the edges of
-/// `holes[i]`); a hole whose patch fails keeps why.
-fn patch_holes(body: Body, loops: &[Vec<EdgeId>], holes: &mut [Hole]) -> Result<Body> {
+/// `holes[i]`); a hole whose patch fails keeps why. Patches that would only double a loose flat sheet
+/// are refused ([`refuse_doubled_sheet`], which `source` is for).
+fn patch_holes(body: Body, loops: &[Vec<EdgeId>], holes: &mut [Hole], source: &[Option<usize>]) -> Result<Body> {
     let held = body.scx_held()?;
-    let patched = crate::scx::with_cx(|cx| scx_repair::patch_holes(held.brep(), scx_repair::OnItemFailure::Skip, cx))
-        .map_err(|e| crate::scx::failed("repair: patch holes", e))?;
+    let patched = match crate::scx::with_cx(|cx| scx_repair::patch_holes(held.brep(), scx_repair::OnItemFailure::Skip, cx)) {
+        Ok(patched) => patched,
+        Err(e) => {
+            // Every hole was patched, and the whole closes on nothing.
+            if matches!(&e, scx_repair::RepairError::Cause(scx_repair::RepairCause::Patch(scx_repair::PatchCause::EnclosesNoVolume { .. }))) {
+                let along: Vec<&[EdgeId]> = loops.iter().map(Vec::as_slice).collect();
+                refuse_doubled_sheet(&body, held.brep(), &along, source)?;
+            }
+            return Err(crate::scx::failed("repair: patch holes", e).into());
+        }
+    };
+    let along: Vec<&[EdgeId]> = patched.holes.iter().map(|h| h.edges.as_slice()).collect();
+    refuse_doubled_sheet(&body, held.brep(), &along, source)?;
     crate::scx::warned::say_all("repair", None, &patched.done.report.warnings);
     let which = |edges: &[EdgeId]| {
         let set: std::collections::BTreeSet<EdgeId> = edges.iter().copied().collect();
@@ -502,6 +531,105 @@ fn patch_holes(body: Body, loops: &[Vec<EdgeId>], holes: &mut [Hole]) -> Result<
     }
     let done = patched.done;
     Ok(Body::held(crate::scx::made(done.body, &done.changes, &[held])?).with_color(body.color()))
+}
+
+/// Refuses patches (`along`: the edges of `b` each runs along) that would only double a loose flat
+/// sheet, which encloses no volume (main's `sheet_doubled_by`): beside another shell
+/// the closed pair hides behind that shell's volume. Faces and patches that share an edge are one
+/// piece; a piece is closed when a patch runs along every edge only one face uses. A closed piece
+/// whose faces all lie in one plane, within the body's largest accuracy, is such a sheet. A patch along
+/// some of a sheet's edges, or one that joins it to faces out of its plane, does not double it.
+/// `source` is, for each face of `body`, the face of the part given to the repair it is.
+fn refuse_doubled_sheet(body: &Body, b: &scx_brep::Brep, along: &[&[EdgeId]], source: &[Option<usize>]) -> Result<()> {
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while let Some(&up) = parent.get(i) {
+            if up == i {
+                break;
+            }
+            let over = parent.get(up).copied().unwrap_or(up);
+            if let Some(slot) = parent.get_mut(i) {
+                *slot = over;
+            }
+            i = over;
+        }
+        i
+    }
+    let Some(ids) = body.ids() else { return Ok(()) };
+    let faces = body.face_count();
+    // The faces, then the patches, joined where they share an edge: a piece's root is its lowest.
+    let mut parent: Vec<usize> = (0..faces + along.len()).collect();
+    let mut patched: std::collections::HashMap<EdgeId, Vec<usize>> = std::collections::HashMap::new();
+    for (i, edges) in along.iter().enumerate() {
+        for &e in *edges {
+            patched.entry(e).or_default().push(faces + i);
+        }
+    }
+    for e in b.edges() {
+        let mut sides = e.fins().filter_map(|f| ids.face_index(f.face)).chain(patched.get(&e.id()).into_iter().flatten().copied());
+        let Some(first) = sides.next() else { continue };
+        for side in sides {
+            let (x, y) = (root(&mut parent, first), root(&mut parent, side));
+            if let Some(slot) = parent.get_mut(x.max(y)) {
+                *slot = x.min(y);
+            }
+        }
+    }
+    let mut closed: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
+    for patch in faces..parent.len() {
+        closed.insert(root(&mut parent, patch), Vec::new());
+    }
+    for e in scx_stitch::open_edges(b) {
+        if !patched.contains_key(&e)
+            && let Some(f) = face_of(body, b, e)
+        {
+            closed.remove(&root(&mut parent, f));
+        }
+    }
+    for f in 0..faces {
+        if let Some(piece) = closed.get_mut(&root(&mut parent, f)) {
+            piece.push(f);
+        }
+    }
+    for piece in closed.into_values() {
+        if in_one_plane(body, b, &piece)? {
+            let mut faces: Vec<usize> = piece.iter().filter_map(|&f| source.get(f).copied().flatten()).collect();
+            faces.sort_unstable();
+            faces.dedup();
+            return Err(RepairRefusal::LooseFaces { faces }.into());
+        }
+    }
+    Ok(())
+}
+
+/// Whether `faces` are all flat and in one plane: each one's edges, which bound it, lie in the first
+/// one's plane within the body's largest accuracy. Not for no faces.
+fn in_one_plane(body: &Body, b: &scx_brep::Brep, faces: &[usize]) -> Result<bool> {
+    let tol = largest_tolerance(b);
+    let mut support = None;
+    for &f in faces {
+        let Some(face) = b.face(body.face_id(f)?) else { return Ok(false) };
+        let scx_surface::Surface::Plane(plane) = face.surface() else { return Ok(false) };
+        let z = plane.frame().z().as_vec();
+        let (o, n) = *support.get_or_insert((v3(plane.frame().origin()), Vec3::new(z.x, z.y, z.z)));
+        if face.uses().any(|u| points(b, u.record().edge, 8).iter().any(|p| (*p - o).dot(n).abs() > tol)) {
+            return Ok(false);
+        }
+    }
+    Ok(support.is_some())
+}
+
+/// `source` (for each face of a body, the face of the part given to the repair it is) carried over
+/// a step whose result's faces were the faces `was` of that body; `None` where either is not known.
+fn carried_faces(source: &[Option<usize>], was: impl IntoIterator<Item = Option<usize>>) -> Vec<Option<usize>> {
+    was.into_iter().map(|f| source.get(f?).copied().flatten()).collect()
+}
+
+/// The face of the one body sewn that a sewn face is; `None` where the history does not name one.
+fn sewn_from(face: &crate::history::FaceProv) -> Option<usize> {
+    match face.origins.as_slice() {
+        [crate::history::FaceOrigin::Face { operand: 0, face }] => Some(*face),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -545,6 +673,76 @@ mod tests {
         // A gap wider than asked for is not sewn: the free edges then bound holes.
         let err = repair(&part, &RepairOptions { gap: 0.01, patch_holes: false, heal_first: true }).unwrap_err().to_string();
         assert!(err.contains("nothing sewn"), "{err}");
+    }
+
+    /// Main's #39571: a missing flat side of a box calls for a plane, whichever side it is and however
+    /// the box is turned; the free edges come in no order round the loop. A flat rim on a cylinder's
+    /// wall still calls for a tangent patch.
+    #[test]
+    fn every_missing_flat_side_calls_for_its_plane() {
+        let block = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 10.0)).unwrap();
+        let axis = Vec3::new(1.0, 2.0, 3.0).normalized().unwrap();
+        let turned = transform(&block, Vec3::ZERO, Vec3::ZERO, axis, std::f64::consts::FRAC_PI_6).unwrap();
+        let around = |solid: &Body, face: usize| {
+            let open = crate::remove_faces(solid, &[face]).unwrap();
+            let b = open.scx().unwrap();
+            let loops = loops_of(b, &free_edges(b).unwrap());
+            assert_eq!(loops.len(), 1);
+            hole(&open, b, &loops[0]).continuity
+        };
+        for solid in [&block, &turned] {
+            for face in 0..solid.face_count() {
+                assert_eq!(around(solid, face), Continuity::G0, "face {face}");
+            }
+        }
+        let rod = crate::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
+        let top = rod.face_at(Vec3::new(0.0, 0.0, 10.0), 1e-6).unwrap();
+        assert_eq!(around(&rod, top), Continuity::G1);
+    }
+
+    /// Main's: patches that only double a loose flat sheet are refused, the part unchanged, whether the
+    /// sheet stands alone or beside a box whose volume would hide it. The sheet is named as the part
+    /// numbers it. Without it the box closes round its 6000 mm³.
+    #[test]
+    fn patching_a_loose_lid_cannot_hide_behind_the_volume_of_the_box() {
+        let faces = box_faces();
+        let open = open_box(&faces);
+        let lid = transform(&faces[1], Vec3::new(0.0, 0.0, 0.5), Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 0.0).unwrap();
+        let part = stitch(&[&open, &lid], 1e-6).unwrap();
+        let opts = RepairOptions { gap: 0.2, patch_holes: true, heal_first: true };
+        for input in [&part, &lid] {
+            let loose = input.face_at(Vec3::new(5.0, 10.0, 30.5), 1e-3).unwrap();
+            let err = repair(input, &opts).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("Patch holes would double a loose sheet (face {} before patching). It encloses no volume. The part is unchanged.", loose + 1)
+            );
+            assert!(matches!(&err, KernelError::Repair(RepairRefusal::LooseFaces { faces }) if *faces == [loose]), "{err:?}");
+        }
+        let (fixed, report) = repair(&open, &opts).unwrap();
+        assert!(report.closed && report.modelling, "{report:?}");
+        assert_eq!(fixed.face_count(), 6);
+        assert!((measure(&fixed).unwrap().volume - 6000.0).abs() < 1e-6);
+    }
+
+    /// Main's: a loose sheet with a hole in it is doubled only by patches that close both its loops.
+    #[test]
+    fn a_loose_sheet_with_a_hole_is_refused_only_when_patches_close_all_of_it() {
+        let block = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let post = box_solid(Vec3::new(3.0, 3.0, -1.0), Vec3::new(7.0, 7.0, 11.0)).unwrap();
+        let plate = crate::boolean(&block, &post, crate::BoolOp::Cut).unwrap().unwrap();
+        let sheet = copy_faces(&plate, &[Vec3::new(1.0, 1.0, 10.0)]).unwrap();
+        let b = sheet.scx().unwrap();
+        let loops = loops_of(b, &free_edges(b).unwrap());
+        assert_eq!((sheet.face_count(), loops.len()), (1, 2));
+        for alone in &loops {
+            refuse_doubled_sheet(&sheet, b, &[alone.as_slice()], &[Some(0)]).unwrap();
+        }
+        let both: Vec<&[EdgeId]> = loops.iter().map(Vec::as_slice).collect();
+        let opts = RepairOptions { gap: 0.2, patch_holes: true, heal_first: true };
+        for err in [refuse_doubled_sheet(&sheet, b, &both, &[Some(0)]).unwrap_err(), repair(&sheet, &opts).unwrap_err()] {
+            assert!(matches!(&err, KernelError::Repair(RepairRefusal::LooseFaces { faces }) if *faces == [0]), "{err}");
+        }
     }
 
     #[test]
