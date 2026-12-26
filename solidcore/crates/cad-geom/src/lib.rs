@@ -123,6 +123,7 @@ pub mod torus_view;
 pub mod values;
 pub mod vec_geom;
 pub mod vector;
+pub mod view_handle;
 pub mod view_orientation;
 
 #[cfg(test)]
