@@ -1,0 +1,279 @@
+{
+ "area": "fillets",
+ "bodies": {
+  "b13": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b15": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b19": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b2": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b21": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b6": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b9": {
+   "keeping_splines": false,
+   "trusted": true
+  }
+ },
+ "calls": [
+  {
+   "inputs": [
+    "b2"
+   ],
+   "op": "tagged",
+   "outputs": [
+    "b3"
+   ],
+   "params": {
+    "operand": 0
+   }
+  },
+  {
+   "inputs": [
+    "b3"
+   ],
+   "op": "stitch_at_requested_tolerance",
+   "outputs": [
+    "b4"
+   ],
+   "params": {
+    "tolerance": 0.0001384772708486752
+   }
+  },
+  {
+   "inputs": [
+    "b4"
+   ],
+   "op": "copy",
+   "outputs": [
+    "b5"
+   ],
+   "params": {}
+  },
+  {
+   "inputs": [
+    "b6"
+   ],
+   "op": "copy",
+   "outputs": [
+    "b7"
+   ],
+   "params": {}
+  },
+  {
+   "inputs": [
+    "b9"
+   ],
+   "op": "tagged",
+   "outputs": [
+    "b10"
+   ],
+   "params": {
+    "operand": 0
+   }
+  },
+  {
+   "inputs": [
+    "b10"
+   ],
+   "op": "stitch_at_requested_tolerance",
+   "outputs": [
+    "b11"
+   ],
+   "params": {
+    "tolerance": 0.0001384772708486752
+   }
+  },
+  {
+   "inputs": [
+    "b11"
+   ],
+   "op": "copy",
+   "outputs": [
+    "b12"
+   ],
+   "params": {}
+  },
+  {
+   "inputs": [
+    "b13"
+   ],
+   "op": "copy",
+   "outputs": [
+    "b14"
+   ],
+   "params": {}
+  },
+  {
+   "inputs": [
+    "b15"
+   ],
+   "op": "tagged",
+   "outputs": [
+    "b16"
+   ],
+   "params": {
+    "operand": 0
+   }
+  },
+  {
+   "inputs": [
+    "b16"
+   ],
+   "op": "shell",
+   "outputs": [
+    "b17"
+   ],
+   "params": {
+    "open_faces": {
+     "kind": "face",
+     "picked": [
+      {
+       "at": [],
+       "index": 0
+      },
+      {
+       "at": [],
+       "index": 1
+      }
+     ]
+    },
+    "thickness": -2.2
+   }
+  },
+  {
+   "inputs": [
+    "b13",
+    "b19"
+   ],
+   "op": "boolean_tagged",
+   "outputs": [
+    "b20"
+   ],
+   "params": {
+    "op": "subtract"
+   }
+  },
+  {
+   "inputs": [
+    "b21"
+   ],
+   "op": "tagged",
+   "outputs": [
+    "b23"
+   ],
+   "params": {
+    "operand": 0
+   }
+  },
+  {
+   "inputs": [
+    "b23"
+   ],
+   "op": "blend_dropping",
+   "outputs": [
+    "b26"
+   ],
+   "params": {
+    "edges": {
+     "kind": "edge",
+     "picked": [
+      {
+       "at": [],
+       "index": 4
+      }
+     ]
+    },
+    "kind": "round",
+    "sizes": [
+     3.0
+    ],
+    "turn": "mitre_first"
+   }
+  }
+ ],
+ "case": "41389-fillet-inside-a-shelled-curved-wall",
+ "expected": {
+  "body_count": 1,
+  "method": "The wall is the cone r = 60 - 2 z / 3 moved in by 2.2 along its normal, R(z) = 60 - 2 z / 3 - 2.2 sqrt(13) / 3, up to z = 27.8: half its frustum is (pi / 2) (27.8 / 3) (A^2 + A B + B^2) = 102235.882044, A = R(0), B = R(27.8). The fillet takes, by Pappus over the half turn, pi (x_k K - x_s S): K the kite of the corner, the two contacts and the ball's centre, S the ball's sector between the contacts, x_k and x_s their centroids' radii, with the corner's angle acos(-2 / sqrt(13)) inside the body (47.879492). The shelled wall is a fit of the offset within 1e-5, over an area of 5048: 5e-7 of the volume.",
+  "source": "analytic",
+  "sources": [
+   "tangency-labs/solidcraft#41389"
+  ],
+  "tolerance": {
+   "rel": 5e-07
+  },
+  "volume_mm3": [
+   102187.9515,
+   102188.0536
+  ],
+  "what": "a boundary surface between half circles of radius 60 and 40, 30 high, shelled at 2.2 and cut from its solid: a 3 fillet on the edge between the flat top and the curved wall of what is left, which crosses the old border of the extended wall at the ends of the edge"
+ },
+ "expressible": true,
+ "operation_expressible": true,
+ "outcome": {
+  "ran": true,
+  "raw_counts": {
+   "edges": 9,
+   "faces": 5,
+   "vertices": 6
+  }
+ },
+ "result": [
+  {
+   "body": "Part",
+   "made": "b26"
+  }
+ ],
+ "rig": {
+  "error": null,
+  "known_failing": null,
+  "measured": {
+   "area_mm2": 15223.093365884146,
+   "body_count": 1,
+   "edges": 9,
+   "faces": 5,
+   "vertices": 6,
+   "volume_mm3": 102187.97832054786
+  },
+  "refused_with": null,
+  "status": "pass"
+ },
+ "sources": [
+  "tangency-labs/solidcraft#41389"
+ ],
+ "traced_ops": [
+  "tagged",
+  "stitch_at_requested_tolerance",
+  "copy",
+  "copy",
+  "tagged",
+  "stitch_at_requested_tolerance",
+  "copy",
+  "copy",
+  "tagged",
+  "shell",
+  "boolean_tagged",
+  "tagged",
+  "blend_dropping"
+ ],
+ "ungraded": [],
+ "what": "a boundary surface between half circles of radius 60 and 40, 30 high, shelled at 2.2 and cut from its solid: a 3 fillet on the edge between the flat top and the curved wall of what is left, which crosses the old border of the extended wall at the ends of the edge",
+ "why_not": [],
+ "records": "41389-fillet-inside-a-shelled-curved-wall.bodies.json.gz"
+}
