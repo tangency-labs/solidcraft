@@ -932,7 +932,7 @@ pub(crate) fn draft<'a>(b: &Body, faces: impl Into<Drafting<'a>>, neutral: &soli
         Draft::At(at) => picked_faces(DRAFT, b, &sb, order.as_ref(), at, false)?,
         Draft::Numbered(faces) => numbered(b, &sb, order.as_ref(), faces)?,
     };
-    let (r, carried) = draft_picked(b, &sb, order, picked, neutral, (pull, normal, angle), rounds)?;
+    let (r, carried) = draft_picked(b, &sb, order, picked, neutral, (pull, normal, angle), (rounds, followed.is_some()))?;
     if let Some(slot) = followed {
         *slot.borrow_mut() = carried;
     }
@@ -1044,8 +1044,9 @@ fn numbered(b: &Body, sb: &Brep, order: Option<&Order>, faces: &[usize]) -> Resu
 
 /// The record face of `b` each SMLib face `faces` of `sb` lies on, where SMLib numbers its
 /// faces apart from `b`'s record ([`numbered_apart`] the other way): the record face its own
-/// inside point lies on; one it can't place is left out.
-fn record_faces_apart(op: &str, b: &Body, sb: &Brep, faces: &[usize]) -> Result<Vec<usize>> {
+/// inside point lies on; one it can't place is left out, so a round that followed and can't be
+/// placed reads as not followed (a caller then refuses it rather than calling it followed).
+pub(crate) fn record_faces_apart(op: &str, b: &Body, sb: &Brep, faces: &[usize]) -> Result<Vec<usize>> {
     let probe = sb.try_clone().map_err(|e| failed(op, "copy for face points", e))?;
     let inside = probe.face_points().map_err(|e| failed(op, "a point inside each face", e))?;
     let reach = exact_pick_reach(b);
@@ -1094,7 +1095,10 @@ pub(crate) fn one_each(op: &str, on: &[Option<usize>], faces: &[usize]) -> Resul
 }
 
 /// The draft of the faces `picked` of `b` (`sb` the SMLib form `b` keeps, `order` its numbering) about
-/// `neutral` (its unit `normal`) along the unit `pull`.
+/// `neutral` (its unit `normal`) along the unit `pull`, the full rounds following where `rounds`;
+/// with the record faces of those that followed where `report` (else none: a draft that doesn't
+/// ask reads nothing more of the body, so where SMLib numbers its faces apart it runs no face
+/// points after it built).
 #[allow(clippy::too_many_arguments)]
 fn draft_picked(
     b: &Body,
@@ -1103,7 +1107,7 @@ fn draft_picked(
     picked: PickedFaces,
     neutral: &solidcore_record::Plane,
     (pull, normal, angle): (Vec3, Vec3, f64),
-    rounds: bool,
+    (rounds, report): (bool, bool),
 ) -> Result<(Body, Vec<usize>)> {
     const NAME: &str = DRAFT;
     let tagged = sb.tagged(0).map_err(|e| failed(NAME, "tag", e))?;
@@ -1116,8 +1120,8 @@ fn draft_picked(
         })?;
     // (the rounds that followed, by SMLib's numbering of the copy, as the body's record faces)
     let followed = match order.as_ref() {
+        _ if !report || followed.is_empty() => Vec::new(),
         Some(o) => followed.into_iter().filter_map(|f| record_face(Some(o), f, b.face_count())).collect(),
-        None if followed.is_empty() => Vec::new(),
         None => record_faces_apart(NAME, b, sb, &followed)?,
     };
     let (r, h) = finish_run(NAME, b, sb, order, r)?;

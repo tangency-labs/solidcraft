@@ -1392,7 +1392,7 @@ fn a_full_round_one_side_can_t_carry_is_listed_at_that_side_s_angle() {
     let group = group_of(&e, RefusedWhy::TooLittle);
     assert!(!group.faces.is_empty() && group.faces.iter().all(|f| f.feature.as_deref() == Some("Round")), "{group:?}");
     let words = e.to_string();
-    assert!(words.contains("pos side:") && words.contains("can't follow the drafted walls yet"), "{words}");
+    assert!(words.contains("pos side: ") && words.contains(" at 5°") && words.contains("can't follow the drafted walls yet"), "{words}");
     assert!((measure(&mut s).0 - before).abs() < 1e-9 * before);
 }
 
