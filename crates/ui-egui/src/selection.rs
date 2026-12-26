@@ -140,10 +140,24 @@ pub const CURVE_PLACES: Accept = 524288;
 /// only those, `Dialog::candidate_on`).
 pub const AXIS_PICKS: Accept = AXES | EDGES | FACES;
 
+/// What a pick field is for. The purpose decides the field's filter, its hint, what it draws in
+/// the view and how its chips read, so every field of one purpose behaves the same (#39314).
+/// Never guess it from [`SelInput::accept`]: ask the purpose ([`SelInput::is_axis`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Purpose {
+    /// No shared purpose: the field goes by the kinds it accepts alone.
+    #[default]
+    Other,
+    /// One axis in space ([`SelInput::axis`]).
+    Axis,
+}
+
 /// One selection input of a command dialog ("Profiles", "Edges", "Plane", ...).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SelInput {
     pub label: &'static str,
+    /// What the pick is for. Set by the purpose's constructor, with the kinds it takes.
+    pub purpose: Purpose,
     pub accept: Accept,
     /// Many items (clicks toggle them), or one (a click replaces it).
     pub multi: bool,
@@ -197,6 +211,7 @@ impl SelInput {
     pub fn new(label: &'static str, accept: Accept, multi: bool) -> SelInput {
         SelInput {
             label,
+            purpose: Purpose::Other,
             accept,
             multi,
             places: false,
@@ -212,6 +227,18 @@ impl SelInput {
             follows_control: false,
             vertices_only: false,
         }
+    }
+
+    /// A field for one axis: it takes [`AXIS_PICKS`], an edge or face only where that has an axis
+    /// (`dialogs::takes_as_axis`), says so in its hint, draws the axis a round pick stands for and
+    /// names it on the chip.
+    pub fn axis(label: &'static str) -> SelInput {
+        SelInput { purpose: Purpose::Axis, ..SelInput::new(label, AXIS_PICKS, false) }
+    }
+
+    /// Is this a field for an axis ([`SelInput::axis`])?
+    pub fn is_axis(&self) -> bool {
+        self.purpose == Purpose::Axis
     }
 
     /// This input drawn by the control that shows it (see [`SelInput::follows_control`]).
