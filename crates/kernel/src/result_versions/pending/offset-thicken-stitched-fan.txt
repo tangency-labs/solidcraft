@@ -1,0 +1,1 @@
+offset: Thicken mitres each stitched sheet separately at coincident seams and caps stepped walls where a crease ends.

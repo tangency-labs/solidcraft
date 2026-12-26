@@ -128,6 +128,8 @@
 //!   mapped members in order (upstream links them through the copied `m_pNext` /
 //!   `m_pLast`), so every member must be mapped (`NER` otherwise). Every face use of
 //!   the source is copied, so both agree on every reachable path.
+//! - On an open sheet with multiple seams between the same vertices, a tied
+//!   orientation vote keeps the side chosen by geometry (see `keep_reverse_side`).
 //! - **No recursion.** Every loop is bounded by its input lists; `DeleteFace`'s shell
 //!   split loop removes at least one vertex per pass.
 
@@ -4938,11 +4940,44 @@ fn delete_faceuses(b: &mut Brep, faceuses: [FaceuseId; 2]) -> Result<()> {
 /// The bound on [`split_disconnected_shells`]' splits of one shell (the fork's 1024 passes).
 const MAX_SHELL_SPLITS: usize = 1024;
 
+/// Merging coplanar faces can leave a piece of their former dividing edge
+/// as a loop that goes out and straight back. Both ends belong to this
+/// loop alone. Deleting the edge leaves a vertex loop at each end.
+fn remove_isolated_slit(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    uses: &[EdgeuseId],
+) -> Result<bool> {
+    let &[out, back] = uses else {
+        return Ok(false);
+    };
+    if eu1::radial(b, out)? != Some(back) {
+        return Ok(false);
+    }
+    let e = eu1::edge(b, out)?.ok_or_else(|| broken_link(EU_NO_EDGE))?;
+    let (_, a) = eu_vertex(b, out)?;
+    let (_, z) = eu_vertex(b, back)?;
+    if a == z
+        || !edge::is_manifold(b, e)?
+        || b.vertex(a)?.vertexuses.len() != 2
+        || b.vertex(z)?.vertexuses.len() != 2
+        || edge::is_seam(k, b, e)?
+    {
+        return Ok(false);
+    }
+    delete_edge(k, b, env, e, None)?;
+    delete_vertex(k, b, env, a)?;
+    delete_vertex(k, b, env, z)?;
+    Ok(true)
+}
+
 /// Not upstream (tangency-labs/solidcore#746, the fork's
 /// `SmBrep::RemoveSlitLoopsWhereSolidsTouch`): removes the inner loops of no area a
 /// volumetric Boolean leaves where solids touch along a curve inside a face (a cylinder
 /// resting on the top of a box, united), then splits the shells joined only through
-/// them ([`split_disconnected_shells`]). An inner loop is removed only when each of its
+/// them ([`split_disconnected_shells`]). Apart from an isolated edge left by
+/// a face merge ([`remove_isolated_slit`]), an inner loop goes only when each of its
 /// edges is used exactly twice by the loop and also bounds another face, which keeps
 /// it; its uses go as [`delete_face`] removes a face's (edge uses destroyed through
 /// `env`, vertex uses taken off their vertices, the loop uses off their face uses).
@@ -4968,6 +5003,10 @@ pub fn remove_slit_loops_where_solids_touch(
             let lu = b.loop_(l)?.loopuse.ok_or_else(|| broken_link(LOOP_NO_LU))?;
             let uses = lu1::edgeuses(b, lu, None, None)?;
             if uses.len() < 2 {
+                continue;
+            }
+            if remove_isolated_slit(k, b, env, &uses)? {
+                removed = true;
                 continue;
             }
             // every edge used twice by the loop, and bounding another face too
@@ -6917,6 +6956,89 @@ fn orient_trimmed_surfaces_in(
     res
 }
 
+/// A seam whose endpoints are also joined by a separate pair of faces.
+fn parallel_seam(
+    k: &Kernel,
+    b: &Brep,
+    faces: impl Iterator<Item = FaceId>,
+) -> Result<Option<EdgeId>> {
+    for face in faces {
+        for e in crate::topology::face::p4::edges(b, face, None, false, None)? {
+            if !edge::is_manifold(b, e)? {
+                continue;
+            }
+            let (Some(a), Some(z)) = edge::start_end_vertices(b, e)? else {
+                continue;
+            };
+            for other in vertex::common_edges(b, a, Some(z), None)? {
+                if other != e
+                    && edge::is_manifold(b, other)?
+                    && crate::heal::stitch::p2::same_seam(k, b, e, other)?
+                {
+                    let pair = edge::faces(b, e, None)?;
+                    if edge::faces(b, other, None)?
+                        .iter()
+                        .all(|f| !pair.contains(f))
+                    {
+                        return Ok(Some(e));
+                    }
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// A manifold stitch of several sheets on one stretch leaves distinct pairs
+/// of faces on edges with the same ends. Use the edge tangent and face
+/// normals at the midpoint to locate the smaller sector of a tied pair. A
+/// choice by vertex order alone can face one pair into its corner and
+/// the other out of it. For flat pairs and larger sheets keep the input
+/// sense at the first vertex unique to one side of the vote.
+fn keep_reverse_side(
+    k: &Kernel,
+    b: &mut Brep,
+    same: &[FaceId],
+    reverse: &[FaceId],
+) -> Result<bool> {
+    use std::collections::BTreeSet;
+
+    let Some(seam) = parallel_seam(k, b, same.iter().chain(reverse).copied())? else {
+        return Ok(false);
+    };
+    if let ([a], [_]) = (same, reverse) {
+        let eu = edge::upward_edgeuse_of_face(b, seam, Some(*a))?
+            .ok_or(null_deref("seam without upward edge use"))?;
+        let t = edge::interval(b, seam)?.mid();
+        let angle = eu3::calc_sector_angle(k, b, eu, t)?;
+        if (angle - crate::math::PI).abs() > crate::math::EFF_ZERO_RAD {
+            // Keep the straight fan's positive offset inside. Along a
+            // curved seam the inward wall is the negative offset, with
+            // both normals facing out of the smaller sector.
+            let curve = edge::curve(b, seam)?.ok_or(null_deref("seam without curve"))?;
+            let straight = curve.is_linear(k, b.tolerance(), false)?.linear;
+            return Ok((angle > crate::math::PI) == straight);
+        }
+    }
+    let vertices = |faces: &[FaceId]| -> Result<BTreeSet<VertexId>> {
+        let mut set = BTreeSet::new();
+        for &f in faces {
+            set.extend(face_vertices(b, f)?);
+        }
+        Ok(set)
+    };
+    let (kept, flipped) = (vertices(same)?, vertices(reverse)?);
+    let mut first = None;
+    for &v in kept.symmetric_difference(&flipped) {
+        let p = vertex::point(b, v)?;
+        let xyz = [p.x, p.y, p.z];
+        if first.is_none_or(|(q, _)| xyz < q) {
+            first = Some((xyz, flipped.contains(&v)));
+        }
+    }
+    Ok(first.is_some_and(|(_, reverse)| reverse))
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn orient_body(
     k: &Kernel,
@@ -7065,7 +7187,12 @@ fn orient_body(
         }
 
         // If more sReverse votes than sSame votes, we flip the sSameFaces
-        if n_reverse > n_same {
+        if n_reverse > n_same
+            || (just_unify_normals
+                && n_reverse == n_same
+                && faces_to_swap_uv.is_none()
+                && keep_reverse_side(k, b, &same_faces, &reverse_faces)?)
+        {
             swap_faces.extend(same_faces);
         } else {
             swap_faces.extend(reverse_faces);

@@ -2153,7 +2153,7 @@ fn native<T>(r: Result<T>) -> Result<Option<T>> {
 // `SmTemporaryChangeValue<SmBoolean> sChange(m_bEditingEnabled, FALSE)`, reusing the
 // prepared boundary faces across repeated rays. Distribution changes shell membership
 // without changing these boundary faces.
-fn fire_at_inner_target(
+fn fire_at_split_boundary(
     k: &mut Kernel,
     brep: &mut Brep,
     query: &qbrep::BrepQuery<'_>,
@@ -2206,7 +2206,11 @@ fn distribute_faceuses(
 ) -> Result<()> {
     let mark = lock.mark_type();
     let mut more_replaced = Vec::new();
-    let mut target = shell::ShellRayTarget::new(k, brep, BrepId::from_index(0), rays.inner)?;
+    // The new shell contains only the boundary that just closed.
+    // When the old shell is the inner one it still holds the pieces being
+    // classified, so a ray can hit its own starting face. A hit identifies
+    // the region on the ray's side regardless of which side owns the target.
+    let mut target = shell::ShellRayTarget::new(k, brep, BrepId::from_index(0), split.new_shell)?;
     // for every unmarked oldShell original faceuse - ray cast to find containing shell
     let mut ii = 0;
     while let Some(&fu) = faceuses.get(ii) {
@@ -2274,9 +2278,9 @@ fn distribute_faceuses(
                 .point
             };
 
-            // fire a ray from faceuse to the shell known to be an InnerShell
+            // Classify this face use against the split boundary.
             let (query, brep_radius) = ray_ctx.query_and_radius(k, brep)?;
-            let attempt = fire_at_inner_target(
+            let attempt = fire_at_split_boundary(
                 k,
                 brep,
                 query,
@@ -2360,7 +2364,7 @@ fn distribute_wires(
             classification: PointClassification::<CacheObject>::new(wire_zone_tol),
         };
         let (query, brep_radius) = ray_ctx.query_and_radius(k, brep)?;
-        let attempt = fire_at_inner_target(
+        let attempt = fire_at_split_boundary(
             k,
             brep,
             query,
@@ -2480,7 +2484,7 @@ fn nest_shells(
         let found = if target.may_contain(point, cull_margin) {
             let (query, brep_radius) = ray_ctx.query_and_radius(k, brep)?;
             let hit = fire_nest_ray(ray, brep_zone_tol, |dir, state| {
-                fire_at_inner_target(
+                fire_at_split_boundary(
                     k,
                     brep,
                     query,

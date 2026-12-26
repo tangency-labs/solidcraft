@@ -1,0 +1,1 @@
+boolean: a union of walls whose end faces merge drops an isolated edge traced both ways inside the face, so its zero-area loop no longer prevents the solid from building

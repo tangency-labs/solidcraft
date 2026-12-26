@@ -6995,6 +6995,137 @@ mod tests {
         assert_eq!(kind(&s, "T"), (false, true), "a redefine keeps what the design built");
     }
 
+    /// In section A0/A3 and A1/A2 make two corners. Each inward mitre removes
+    /// two triangles of combined area t² cot(half-angle) from the four strips.
+    /// At +0.5 mm this gives 10.929 (0.5 × 82.369 − 0.25 (1 + cot(15.688…°))) = 437.65 mm³.
+    /// Outward the triangles add. Subtract the overlap with the A0/A3 wall, in units
+    /// of t², using unit rays (xi, yi). Above y = 0 it is 1 + 1/y2 − x1/(2 y1),
+    /// below it is a trapezoid of area (2 − y1)/(2 x1).
+    #[test]
+    fn thicken_four_stitched_sheets_on_one_line() {
+        for order in [["A0", "A3", "A2", "A1"], ["A1", "A2", "A3", "A0"], ["A0", "A1", "A2", "A3"], ["A3", "A1", "A0", "A2"]] {
+            let mut s = Session::default();
+            let sheets = [(-0.0, -1.0, 13.557), (0.358521479, 0.933521478, 20.212), (-0.179951113, 0.983675555, 19.976), (-1.0, 0.0, 28.624)];
+            for (i, (x, y, length)) in sheets.into_iter().enumerate() {
+                let plane = json!({"origin":[0,0,0], "x_dir":[x,y,0.0], "y_dir":[-y,x,0.0]});
+                let sketch = format!("SA{i}");
+                run(&mut s, "sketch.create", json!({"plane":plane, "name":sketch}));
+                run(&mut s, "sketch.line", json!({"points":[[0,0],[length,0]]}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(
+                    &mut s,
+                    "surface.extrude",
+                    json!({"sketch":sketch, "curves":["l1"], "distance":10.929, "body_name":format!("A{i}"), "name":format!("EA{i}")}),
+                );
+            }
+            run(&mut s, "surface.stitch", json!({"bodies":order, "allow_open":true, "body_name":"Z"}));
+            let params = |t| json!({"bodies":["Z"], "thickness":t, "body_name":"T"});
+            let check = |s: &Session, expected: f64| {
+                let st = s.world_state().unwrap();
+                let solid = st.body("T").unwrap();
+                assert!(solid.is_closed() && !solid.is_surface());
+                assert!(solid.body.validity().is_empty());
+                let volume = solidcraft_kernel::measure(&solid.body).unwrap().volume;
+                assert!((volume - expected).abs() < 1e-6, "{order:?}: {volume} vs {expected}");
+                solid.feature
+            };
+            run(&mut s, "surface.thicken", params("0.5 mm"));
+            let feature = check(&s, 437.645150);
+
+            // Editing the saved thicken must replace the old wall.
+            let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            run(&mut reopened, "timeline.redefine", json!({"feature":feature, "command":"surface.thicken", "params":params("-0.5 mm")}));
+            check(&reopened, 453.516719);
+        }
+    }
+
+    fn stitched_fan(sheets: &[(f64, f64, f64, f64)], order: &[&str]) -> Session {
+        let mut s = Session::default();
+        for (i, &(x, y, length, height)) in sheets.iter().enumerate() {
+            let plane = json!({"origin":[0,0,0], "x_dir":[x,y,0.0], "y_dir":[-y,x,0.0]});
+            let sketch = format!("SA{i}");
+            run(&mut s, "sketch.create", json!({"plane":plane, "name":sketch}));
+            run(&mut s, "sketch.line", json!({"points":[[0,0],[length,0]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch":sketch, "curves":["l1"], "distance":height, "body_name":format!("A{i}")}));
+        }
+        run(&mut s, "surface.stitch", json!({"bodies":order, "allow_open":true, "body_name":"Z"}));
+        s
+    }
+
+    fn check_fan_walls(mut s: Session, walls: &[(f64, bool, f64)]) {
+        for (i, &(thickness, symmetric, expected)) in walls.iter().enumerate() {
+            let params = json!({"bodies":["Z"], "thickness":thickness, "symmetric":symmetric, "body_name":"T"});
+            if i == 0 {
+                run(&mut s, "surface.thicken", params);
+            } else {
+                let feature = s.world_state().unwrap().body("T").unwrap().feature;
+                run(&mut s, "timeline.redefine", json!({"feature":feature, "command":"surface.thicken", "params":params}));
+            }
+            let st = s.world_state().unwrap();
+            let solid = st.body("T").unwrap();
+            assert!(solid.is_closed() && !solid.is_surface());
+            assert!(solid.body.validity().is_empty());
+            let volume = solidcraft_kernel::measure(&solid.body).unwrap().volume;
+            assert!((volume - expected).abs() < 1e-6, "{thickness}, symmetric={symmetric}: {volume} vs {expected}");
+        }
+    }
+
+    /// The two mitres join W0/W1 and W2/W3. In the radial section an offset d
+    /// moves a corner to d (n1 + n2) / (1 + n1·n2). Clip the strips at their
+    /// intersections and revolve their union through π/3. Each oriented edge
+    /// p→q contributes (π/18) (px + qx) (px qy − py qx) to the volume.
+    #[test]
+    fn thicken_sheets_stitched_along_an_arc() {
+        for order in [["W0", "W1", "W2", "W3"], ["W3", "W1", "W0", "W2"]] {
+            let mut s = Session::default();
+            for (i, end) in [[26.43398, -0.616029], [33.805765, -17.887883], [46.12409, -5.286173], [48.529792, -0.05955]].into_iter().enumerate() {
+                let sketch = format!("SW{i}");
+                run(&mut s, "sketch.create", json!({"plane":{"origin":[0,0,0],"x_dir":[1,0,0],"y_dir":[0,0,1]}, "name":sketch}));
+                run(&mut s, "sketch.line", json!({"points":[[40,0],end]}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.revolve", json!({"sketch":sketch,"curves":["l1"],"axis":"Z","angle":"60 deg","body_name":format!("W{i}")}));
+            }
+            run(&mut s, "surface.stitch", json!({"bodies":order, "allow_open":true, "body_name":"Z"}));
+            check_fan_walls(s, &[(-0.5, false, 936.351203032), (0.5, true, 967.871053581), (0.5, false, 982.291775642)]);
+        }
+    }
+
+    /// In each height interval take the union of the strips from the seam
+    /// to the tips, mitred as above. A0/A1 continue above 9.787. Below it
+    /// A3/A4 form the second corner and A2 ends square against the seam.
+    #[test]
+    fn thicken_stitched_fan_with_two_tall_sheets() {
+        let sheets = [
+            (-0.54839392, -0.836220132, 20.139, 18.584),
+            (1., 0., 16.05, 18.584),
+            (0., -1., 18.788, 9.787),
+            (-1., 0., 23.09, 9.787),
+            (-0.474034148, 0.88050646, 15.134, 9.787),
+        ];
+        for order in [["A2", "A1", "A3", "A0", "A4"], ["A4", "A0", "A3", "A1", "A2"], ["A0", "A1", "A2", "A3", "A4"]] {
+            check_fan_walls(stitched_fan(&sheets, &order), &[(0.5, false, 604.189599), (-0.5, false, 613.710044), (0.5, true, 610.074537)]);
+        }
+    }
+
+    /// A0 continues straight through A1. The inward wall loses only
+    /// 10.414 t² cot(θ/2) from t times the sheet area, θ the A2/A3 angle.
+    #[test]
+    fn thicken_stitched_fan_with_one_tall_sheet() {
+        let sheets = [
+            (0., -1., 22.305, 22.337),
+            (0., 1., 13.859, 10.414),
+            (0.464852444, 0.885388167, 21.956, 10.414),
+            (0.552481772, -0.83352498, 29.856, 10.414),
+        ];
+        for order in [["A0", "A2", "A1", "A3"], ["A3", "A1", "A2", "A0"]] {
+            check_fan_walls(
+                stitched_fan(&sheets, &order),
+                &[(0.5, false, 589.521415), (0.6, false, 707.055888), (-0.5, false, 582.290089), (-0.6, false, 696.642779), (0.5, true, 585.905752)],
+            );
+        }
+    }
+
     /// #2693: thickening a closed hexagonal torus sheet (`surface.sweep` of a closed hexagon round
     /// a circle) produces a hollow two-shell solid with exact Pappus volume, both one-sided and
     /// symmetric; an inward thickness past the hexagon's inradius is refused clearly.

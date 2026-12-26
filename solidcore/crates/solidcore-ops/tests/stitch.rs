@@ -83,6 +83,238 @@ fn two_squares_sharing_an_edge_sew_into_one_open_sheet() {
     assert_eq!(gather(&[&a, &a]).unwrap().counts().unwrap()[..2], [1, 4]);
     assert_eq!(gather(&[]).unwrap_err(), Error::Argument);
 }
+
+/// Identify sheets by their outer corners, independent of record order. Record
+/// each shared stretch with the sheet traversing it upwards first. This also
+/// catches flipping the entire result when the orientation vote ties.
+fn directed_seams(body: &Body, levels: &[f64], outer: &[(f64, f64)]) -> Vec<(usize, usize, usize)> {
+    let (record, _) = body.to_record().unwrap();
+    let point = |v: u32| record.vertices.get(v as usize).unwrap().point;
+    let mut sheet = std::collections::BTreeMap::new();
+    for edge in &record.edges {
+        for v in edge.vertices {
+            let [x, y, _] = point(v);
+            // Extruding an oblique line can round its far endpoint.
+            if let Some(id) = outer
+                .iter()
+                .position(|&(u, v)| (x - u).abs() < 1e-9 && (y - v).abs() < 1e-9)
+            {
+                sheet.insert(edge.uses.first().unwrap().face, id);
+            }
+        }
+    }
+    assert_eq!(sheet.len(), outer.len(), "{sheet:?}");
+    let mut seams = Vec::new();
+    for edge in &record.edges {
+        if let [a, b] = edge.uses.as_slice() {
+            assert_ne!(a.upper, b.upper);
+            let [z0, z1] = edge.vertices.map(|v| {
+                let [x, y, z] = point(v);
+                assert_eq!([x, y], [0., 0.]);
+                z
+            });
+            let span = levels
+                .iter()
+                .zip(levels.iter().skip(1))
+                .position(|(&lo, &hi)| {
+                    (z0.min(z1) - lo).abs() < 1e-9 && (z0.max(z1) - hi).abs() < 1e-9
+                })
+                .unwrap();
+            let (up, down) = if a.upper == (z0 > z1) { (a, b) } else { (b, a) };
+            seams.push((
+                span,
+                *sheet.get(&up.face).unwrap(),
+                *sheet.get(&down.face).unwrap(),
+            ));
+        }
+    }
+    seams.sort_unstable();
+    seams
+}
+
+/// The sheets run along +x, +y, -x, -y. Each split on the axis needs one
+/// edge per pair of sheets plus one for an unpaired sheet. On the first
+/// example that gives 2 + 2 + 1 + 1 edges, plus three outer edges per sheet.
+/// The five axis vertices and the eight outer corners make thirteen.
+#[test]
+fn four_sheets_on_one_line_sew_in_every_order() {
+    all_fixes();
+    let outer = [(30., 0.), (0., 30.), (-30., 0.), (0., -30.)];
+    let common = &[0., 11., 14., 20., 24.][..];
+    for (starts, heights, counts, area, levels) in [
+        ([0.; 4], [20., 14., 24., 11.], [4, 18, 13], 2070., common),
+        ([0.; 4], [24., 20., 14., 11.], [4, 18, 13], 2070., common),
+        // Both ends of the common line impose a pair (A-D and B-D).
+        (
+            [0., 10., 5., 0.],
+            [20., 20., 20., 30.],
+            [4, 20, 14],
+            2700.,
+            &[0., 5., 10., 20., 25., 30.],
+        ),
+    ] {
+        let sheets = std::array::from_fn::<_, 4, _>(|i| {
+            let (x, y) = outer[i];
+            let z = starts[i];
+            extrude(
+                &[Curve::Line {
+                    start: [0., 0., z],
+                    end: [x, y, z],
+                }],
+                [0., 0., 1.],
+                heights[i],
+                0.,
+                DraftCorner::Curvature,
+                false,
+            )
+            .unwrap()
+        });
+        // Rotate each sheet into first place, then each remaining sheet
+        // into second place, then take both orders of the last two.
+        let mut order = [0, 1, 2, 3];
+        let mut reference = None;
+        for _ in 0..4 {
+            for _ in 0..3 {
+                for _ in 0..2 {
+                    let sewn = sew(&order.map(|i| &sheets[i]), 1e-6).unwrap();
+                    let body = sewn.body;
+                    assert!(!sewn.closed);
+                    assert_eq!(body.counts().unwrap(), counts, "{order:?}");
+                    let measured = body.area(1e-9).unwrap();
+                    assert!((measured - area).abs() < 1e-9, "{order:?}: {measured}");
+                    let check = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+                    assert!(check.is_valid(), "{order:?}: {}", check.text);
+
+                    let seams = directed_seams(&body, levels, &outer);
+                    assert_eq!(seams.len(), if levels.len() == 5 { 4 } else { 6 });
+                    assert_eq!(reference.get_or_insert_with(|| seams.clone()), &seams);
+                    order.swap(2, 3);
+                }
+                order[1..].rotate_left(1);
+            }
+            order.rotate_left(1);
+        }
+    }
+}
+
+/// B and D both join E at the ends. They therefore traverse the axis
+/// alike. On [3, 4] C must oppose them, forcing A to oppose E on [1, 2].
+#[test]
+fn stitch_preserves_both_even_fans_in_every_order() {
+    all_fixes();
+    let outer = [
+        (30., 0.),
+        (10., 30.),
+        (-30., 20.),
+        (-30., -20.),
+        (10., -30.),
+    ];
+    let sheets = std::array::from_fn::<_, 5, _>(|i| {
+        let (x, y) = outer[i];
+        let (lo, hi) = [(1., 3.), (0., 4.), (1., 4.), (2., 5.), (0., 5.)][i];
+        extrude(
+            &[Curve::Line {
+                start: [0., 0., lo],
+                end: [x, y, lo],
+            }],
+            [0., 0., 1.],
+            hi - lo,
+            0.,
+            DraftCorner::Curvature,
+            false,
+        )
+        .unwrap()
+    });
+    let mut reference = None;
+    let mut order = [0, 1, 2, 3, 4];
+    for _ in 0..5 {
+        for _ in 0..4 {
+            for _ in 0..3 {
+                for _ in 0..2 {
+                    let sewn = sew(&order.map(|i| &sheets[i]), 1e-6).unwrap();
+                    let body = sewn.body;
+                    assert!(!sewn.closed);
+                    let seams = directed_seams(&body, &[0., 1., 2., 3., 4., 5.], &outer);
+                    let spans: Vec<_> = seams.iter().map(|s| s.0).collect();
+                    assert_eq!(spans, [0, 1, 1, 2, 2, 3, 3, 4], "{order:?}: {seams:?}");
+                    assert_eq!(reference.get_or_insert_with(|| seams.clone()), &seams);
+                    let check = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+                    assert!(check.is_valid(), "{order:?}: {}", check.text);
+                    order.swap(3, 4);
+                }
+                order[2..].rotate_left(1);
+            }
+            order[1..].rotate_left(1);
+        }
+        order.rotate_left(1);
+    }
+}
+
+/// Coupled four-sheet fans with tied sheet degrees and interleaved discovery fans produce
+/// identical seam pairings regardless of input body order or sheet extrusion direction.
+#[test]
+fn coupled_fans_keep_identical_seams_across_vertex_orders() {
+    all_fixes();
+    let outer = [
+        (30., 0.),
+        (10., 30.),
+        (-30., 20.),
+        (-30., -20.),
+        (10., -30.),
+        (30., -10.),
+    ];
+    // Six sheets across three stretches [0,1], [1,2], [2,3]:
+    // F0 = [0,1]: {0, 1, 2, 3}
+    // F1 = [1,2]: {0, 2, 4, 5}
+    // F2 = [2,3]: {1, 3, 4, 5}
+    // Every sheet participates in two four-sheet fans (equal degree 2), with interleaved discovery.
+    let intervals = [
+        (0., 2., 1.),
+        (0., 1., -1.),
+        (0., 2., -1.),
+        (0., 1., 1.),
+        (1., 3., 1.),
+        (1., 3., -1.),
+    ];
+    let sheets = std::array::from_fn::<_, 6, _>(|i| {
+        let (x, y) = outer[i];
+        let (lo, hi, dir) = intervals[i];
+        let z0 = if dir > 0. { lo } else { hi };
+        extrude(
+            &[Curve::Line {
+                start: [0., 0., z0],
+                end: [x, y, z0],
+            }],
+            [0., 0., dir],
+            hi - lo,
+            0.,
+            DraftCorner::Curvature,
+            false,
+        )
+        .unwrap()
+    });
+    let orders = [
+        [0, 1, 2, 3, 4, 5],
+        [5, 4, 3, 2, 1, 0],
+        [4, 0, 5, 2, 1, 3],
+        [3, 5, 1, 4, 2, 0],
+        [2, 4, 0, 5, 3, 1],
+    ];
+    let mut reference = None;
+    for order in orders {
+        let sewn = sew(&order.map(|i| &sheets[i]), 1e-6).unwrap();
+        let body = sewn.body;
+        let seams = directed_seams(&body, &[0., 1., 2., 3.], &outer);
+        assert_eq!(
+            reference.get_or_insert_with(|| seams.clone()),
+            &seams,
+            "{order:?}"
+        );
+        let check = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{order:?}: {}", check.text);
+    }
+}
+
 #[test]
 fn a_boxs_six_faces_as_six_sheets_sew_closed() {
     all_fixes();
@@ -101,6 +333,104 @@ fn a_boxs_six_faces_as_six_sheets_sew_closed() {
     assert!(sewn.open_edges.is_empty());
     assert_eq!(sewn.body.counts().unwrap(), [6, 12, 8]);
     assert!((sewn.body.volume(1e-6).unwrap() - 1.0).abs() < 1e-9);
+}
+
+fn box_sheets([x, y, z]: [f64; 3], [u, v, w]: [f64; 3]) -> Vec<Body> {
+    let panel = |start, end, direction, height| {
+        extrude(
+            &[Curve::Line { start, end }],
+            direction,
+            height,
+            0.,
+            DraftCorner::Curvature,
+            false,
+        )
+        .unwrap()
+    };
+    let up = [0., 0., 1.];
+    let back = [0., 1., 0.];
+    vec![
+        panel([x, y, z], [u, y, z], up, w - z),
+        panel([x, v, z], [u, v, z], up, w - z),
+        panel([x, y, z], [x, v, z], up, w - z),
+        panel([u, y, z], [u, v, z], up, w - z),
+        panel([x, y, z], [u, y, z], back, v - y),
+        panel([x, y, w], [u, y, w], back, v - y),
+    ]
+}
+
+fn check_touching_boxes(boxes: &[Vec<Body>], volumes: &[f64], total: f64) {
+    use solidcore_ops::check::CheckLevel;
+
+    let grouped: Vec<_> = boxes.iter().flatten().collect();
+    let reversed: Vec<_> = boxes.iter().rev().flatten().collect();
+    let mixed: Vec<_> = [4, 1, 3, 5, 0, 2]
+        .into_iter()
+        .flat_map(|i| boxes.iter().map(move |faces| faces.get(i).unwrap()))
+        .collect();
+    for (order, faces) in [
+        ("grouped", grouped),
+        ("reversed", reversed),
+        ("mixed", mixed),
+    ] {
+        let sewn = sew(&faces, 1e-6).unwrap();
+        assert!(sewn.closed && sewn.open_edges.is_empty(), "{order}");
+        let body = sewn.body;
+        let measured = body.volume(1e-9).unwrap();
+        assert!((measured - total).abs() < 1e-9, "{order}: {measured}");
+        assert_eq!(body.solid_count().unwrap(), boxes.len(), "{order}");
+        let check = body.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{order}: {}", check.text);
+
+        // Export must keep each box as a separate, outward material region.
+        let (record, _) = body.to_record().unwrap();
+        let mut parts = Vec::new();
+        for r in record.material_regions() {
+            let part = record.part(&[r]).unwrap();
+            let (solid, _) = Body::from_record(&part.brep, false).unwrap();
+            solid.check_solid().unwrap();
+            parts.push(solid.volume(1e-9).unwrap());
+        }
+        parts.sort_by(f64::total_cmp);
+        assert_eq!(parts.len(), volumes.len(), "{order}");
+        for (actual, expected) in parts.iter().zip(volumes) {
+            assert!((actual - expected).abs() < 1e-9, "{order}: {parts:?}");
+        }
+    }
+}
+
+#[test]
+fn touching_boxes_share_the_bottom_of_an_edge() {
+    all_fixes();
+    let a = box_sheets([0.; 3], [22., 22., 24.]);
+    let b = box_sheets([-25., -13., 0.], [0., 0., 14.]);
+    check_touching_boxes(&[a, b], &[4550., 11616.], 16166.);
+}
+
+#[test]
+fn touching_boxes_overlap_only_from_five_to_nine() {
+    all_fixes();
+    let a = box_sheets([0.; 3], [8., 14., 9.]);
+    let b = box_sheets([-13., -10., 5.], [0., 0., 29.]);
+    check_touching_boxes(&[a, b], &[1008., 3120.], 4128.);
+}
+
+#[test]
+fn touching_boxes_share_an_unsplit_edge() {
+    all_fixes();
+    let a = box_sheets([0.; 3], [8., 14., 9.]);
+    let b = box_sheets([-13., -10., 0.], [0., 0., 9.]);
+    check_touching_boxes(&[a, b], &[1008., 1170.], 2178.);
+}
+
+/// Two disjoint boxes touch the same edge of the tall box on separate stretches.
+#[test]
+fn three_touching_boxes_on_one_edge() {
+    all_fixes();
+    let a = box_sheets([0.; 3], [22., 22., 24.]);
+    let b = box_sheets([-25., -13., 0.], [0., 0., 14.]);
+    let c = box_sheets([-8., -14., 15.], [0., 0., 24.]);
+    check_touching_boxes(&[a, b, c], &[1008., 4550., 11616.], 17174.);
 }
 
 /// Entity tolerances describe uncertainty, not permission to close a wider gap.

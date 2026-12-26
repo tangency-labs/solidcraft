@@ -2111,6 +2111,12 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
         if let Some(first) = meetings.first() {
             return thicken_sheet_by_sheet(body, &meetings, first.at, thickness, symmetric);
         }
+        // The mitre ends at the step. A wall ruled from the end of the
+        // crease to the mitre overlaps the projecting sheet on an inward
+        // turn. Cap each section at the step and remove their common area.
+        if let Some(parts) = crate::seam_ends::stepped_wall_parts(body)? {
+            return thicken_parts(body, parts.into_iter().map(Ok), thickness, symmetric, || failed("thicken: the walls at the step do not join"));
+        }
     }
     imp::thicken(body, thickness, symmetric).or_else(|refused| {
         // SMLib may still build with the proofs what it refused without them (a symmetric wall
@@ -2397,18 +2403,55 @@ fn thicken_sheet_by_sheet(body: &Body, meetings: &[Meeting], at: Vec3, thickness
     for (f, &of) in sheet.iter().enumerate() {
         sheets.entry(of).or_default().push((f, false));
     }
+    // Join mitres first. An unpaired rim ends square at the seam and can
+    // split a mitre there before its neighbour has been joined to it.
+    let mut sheets: Vec<_> = sheets.into_values().collect();
+    sheets.sort_by_key(|picked| picked.len() == 1);
+    let parts = sheets.iter().map(|picked| taken(body, r, picked));
+    thicken_parts(body, parts, thickness, symmetric, || refused_where_sheets_meet(at, "sheets whose walls do not join"))
+}
+
+/// Thicken each part and unite its wall with the rest, keeping the history over the original sheet.
+fn thicken_parts(
+    body: &Body,
+    parts: impl Iterator<Item = Result<Body>>,
+    thickness: f64,
+    symmetric: bool,
+    disjoint: impl Fn() -> KernelError,
+) -> Result<Body> {
     let mut made: Option<Body> = None;
-    for picked in sheets.values() {
-        let part = taken(body, r, picked)?;
-        let wall = thicken(&part, thickness, symmetric)?;
+    for part in parts {
+        let part = part?;
+        let wall = if symmetric && part.face_count() == 2 {
+            // Offsetting an offset can move a curved mitre, or lose the
+            // intersection of nearly coplanar skins. Build both halves
+            // from the source for curves and when a straight mitre fails.
+            let curved = part
+                .record()
+                .edges
+                .iter()
+                .enumerate()
+                .any(|(i, edge)| matches!(edge.uses.as_slice(), [a, b] if a.face != b.face) && part.edge_line(i).is_none());
+            if curved {
+                thicken_opposite_sides(&part, thickness)?.0
+            } else {
+                thicken(&part, thickness, true).or_else(|err| {
+                    if crate::watch::cancelled() {
+                        return Err(err);
+                    }
+                    thicken_opposite_sides(&part, thickness).map(|(wall, _)| wall).map_err(|_| err)
+                })?
+            }
+        } else {
+            thicken(&part, thickness, symmetric)?
+        };
         // The wall's history over `body`, through the sheet taken from it.
         let history = wall.history().cloned().zip(part.history()).and_then(|(mut h, inner)| h.substitute(0, inner).ok().map(|()| h));
         let wall = wall.with_checked_history(history, &record::counts(&[body]));
         made = Some(match made {
             None => wall,
             Some(so_far) => {
-                let joined = crate::boolean(&so_far, &wall, crate::BoolOp::Union)?
-                    .ok_or_else(|| refused_where_sheets_meet(at, "sheets whose walls do not join"))?;
+                let joined = crate::boolean(&so_far, &wall, crate::BoolOp::Union)?.ok_or_else(&disjoint)?;
                 let history = joined.history().cloned().zip(so_far.history()).zip(wall.history()).and_then(|((mut h, a), b)| {
                     h.substitute(1, b).ok()?;
                     h.substitute(0, a).ok()?;
@@ -8364,6 +8407,50 @@ mod tests {
         let t = thicken(&s, 2.0, true).unwrap();
         let m = measure(&t).unwrap();
         assert!(rel(m.volume, 200.0) < 1e-9 && (m.bbox.min.z + 1.0).abs() < 1e-9, "{:?}", m.bbox);
+    }
+
+    /// Where a crease ends on a straight rim, only the common height
+    /// acquires a mitre. Its two triangles add or remove h t² cot(θ/2).
+    /// In a symmetric wall the two corrections cancel.
+    #[test]
+    fn thicken_a_stepped_acute_crease_on_either_side() {
+        let sheet = |x: f64, y: f64, length: f64, height: f64| {
+            let end = Vec2::new(x, y) * (length / x.det_hypot(y));
+            extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: Vec2::ZERO, b: end }]], 0., height).unwrap()
+        };
+        let (x, y) = (0.552481772, -0.83352498);
+        let a = sheet(0., -1., 22.305, 22.337);
+        let b = sheet(x, y, 29.856, 10.414);
+        let area = 22.305 * 22.337 + 29.856 * 10.414;
+        let cot = (x.det_hypot(y) - y) / x;
+        let pair = stitch(&[&a, &b], 0.).unwrap();
+        for t in [0.5, 0.6] {
+            let volume = |d, symmetric| {
+                let wall = thicken(&pair, d, symmetric).unwrap();
+                assert!(!wall.is_surface() && wall.validity().is_empty());
+                measure(&wall).unwrap().volume
+            };
+            let mut sides = [volume(t, false), volume(-t, false)];
+            sides.sort_by(f64::total_cmp);
+            let correction = 10.414 * t * t * cot;
+            assert!((sides[0] - (area * t - correction)).abs() < 1e-6, "{sides:?}");
+            assert!((sides[1] - (area * t + correction)).abs() < 1e-6, "{sides:?}");
+            assert!((volume(t, true) - area * t).abs() < 1e-6);
+        }
+    }
+
+    /// Two semicircles at the middle of a split cylinder have the same
+    /// endpoints. Their interiors lie on opposite sides of the diameter.
+    #[test]
+    fn opposite_semicircles_are_not_a_sheet_meeting() {
+        use std::f64::consts::PI;
+        let half = |start, z| {
+            let arc = Seg2::Arc { center: Vec2::ZERO, radius: 5., start, sweep: PI };
+            extrude_sheet(&Plane::XY, &[vec![arc]], z, z + 10.).unwrap()
+        };
+        let sheets = [half(0., 0.), half(PI, 0.), half(0., 10.), half(PI, 10.)];
+        let cylinder = stitch(&sheets.each_ref(), 0.).unwrap();
+        assert!(meetings(&cylinder).unwrap().is_empty());
     }
 
     /// Three 40 × 20 sheets on the Z axis, 120° apart, stitched and thickened by 1 half each way
