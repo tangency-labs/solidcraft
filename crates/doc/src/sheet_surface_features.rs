@@ -3503,8 +3503,8 @@ impl SurfaceSheet {
         // A bend's panel made on a rim across or past another bend's end: that rim as the copy's
         // build reports it.
         for (_, made) in &mut self.recipes {
-            if let PanelMade::Bend { on: Some(part), .. } = made {
-                turn_part(part);
+            if let PanelMade::Bend { on, edge, .. } = made {
+                on.iter_mut().chain(edge).for_each(turn_part);
             }
         }
     }
@@ -3920,7 +3920,7 @@ impl SurfaceSheet {
     /// from the virtual sharp, and each corner one bend: the first line's angle to the sheet makes
     /// the first bend, the turn between two lines the next, which way it turns which way it
     /// bends. Returns each flange's bend joint, in order.
-    pub fn add_path_flange(&mut self, pick: Vec3, path: &[Vec3], radius: f64) -> Result<Vec<usize>> {
+    pub fn add_path_flange(&mut self, pick: Vec3, named: Option<FreeEdge>, path: &[Vec3], radius: f64) -> Result<Vec<usize>> {
         let max = crate::sheet::MAX_PATH_LINES;
         if path.len() < 2 || path.len() > max + 1 {
             return err(format!("a path flange's path must have 1…{max} lines"));
@@ -3928,7 +3928,12 @@ impl SurfaceSheet {
         if !path.iter().all(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
             return err("the path flange's path is not finite");
         }
-        let edge = self.free_edge_at(pick)?.ok_or_else(|| DocError::Invalid("pick an edge of the sheet's top or bottom face".into()))?;
+        // An edge found by its name may have moved away from the pick.
+        let was = named.is_some().then_some(pick);
+        let edge = match named {
+            Some(edge) => edge,
+            None => self.free_edge_at(pick)?.ok_or_else(|| DocError::Invalid("pick an edge of the sheet's top or bottom face".into()))?,
+        };
         // The path says which way each bend turns, from the surface, whichever face was picked.
         let edge = FreeEdge { far_face: false, ..edge };
         let (a, _, d) = straight(&edge)?;
@@ -3939,10 +3944,13 @@ impl SurfaceSheet {
         let at = place.point(Vec3::new(a.x, a.y, 0.0));
         let dir = |v: Vec3| place.vector(v);
         let (along, out, up) = (dir(Vec3::new(d.x, d.y, 0.0)), dir(Vec3::new(d.y, -d.x, 0.0)), dir(Vec3::new(0.0, 0.0, -1.0)));
-        let off = |p: Vec3| {
-            let q = p - at;
+        // The path starts at the end nearer the edge: where it is now, or where it was picked, for
+        // a path left where it was drawn.
+        let from = |p: Vec3, o: Vec3| {
+            let q = p - o;
             (q - along * q.dot(along)).len()
         };
+        let off = |p: Vec3| was.map_or(from(p, at), |was| from(p, at).min(from(p, was)));
         let path: Vec<Vec3> = match (path.first(), path.last()) {
             (Some(&f), Some(&l)) if off(l) < off(f) => path.iter().rev().copied().collect(),
             _ => path.to_vec(),
@@ -4272,6 +4280,48 @@ impl SurfaceSheet {
                 .fold(0.0, f64::max)
         };
         [back(a, b), back(b, a)]
+    }
+
+    /// Diagnostic only: a hem and an edge flange sharing a panel, with at least one
+    /// made by the current feature. Contour bends retain their separate stopping rule;
+    /// folds already give their flat panels tangent boundaries. No geometry is changed.
+    /// Without the folded places nothing is said: a warning never fails its feature.
+    pub(crate) fn hem_bend_overruns_since(&self, first: usize) -> Vec<(Vec3, f64)> {
+        use cad_geom::sheet_crossing::bend_end_overruns;
+        let mut found = Vec::new();
+        let mut folded = None;
+        for (h, hem) in self.sheet.joints.iter().enumerate() {
+            let JointKind::Bend(hb) = &hem.kind else { continue };
+            if hb.angle != std::f64::consts::PI || self.bend_feature(h).is_none() {
+                continue;
+            }
+            for (k, joint) in self.sheet.joints.iter().enumerate() {
+                let JointKind::Bend(bend) = &joint.kind else { continue };
+                // A path flange's bends past its first are flange bends too.
+                let chain = self.sheet.panels.get(joint.b.panel).is_some_and(|p| {
+                    self.recipes.iter().any(|(key, made)| *key == p.name && matches!(made, crate::sheet_surface_convert::PanelMade::Chain { .. }))
+                });
+                if (h < first && k < first) || bend.angle == std::f64::consts::PI || (self.bend_feature(k).is_none() && !chain) {
+                    continue;
+                }
+                for (anchor, inward) in [(&joint.a, 1.0), (&joint.b, -1.0)] {
+                    if anchor.panel != hem.a.panel {
+                        continue;
+                    }
+                    let ends = [hem.a.origin, hem.a.origin + hem.a.dir * hb.length];
+                    let over = bend_end_overruns(ends, anchor.origin, anchor.dir, bend.length, inward, bend.setback(self.sheet.thickness), 1e-6);
+                    for (point, distance) in ends.into_iter().zip(over) {
+                        if distance > 1e-6 {
+                            let places = folded.get_or_insert_with(|| self.folded_places().unwrap_or_default());
+                            if let Some(place) = places.get(hem.a.panel).copied().flatten() {
+                                found.push((place.point(point.extend(0.0)), distance));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        found
     }
 
     /// [`SurfaceSheet::add_hem`] on an edge already found.
@@ -6221,6 +6271,7 @@ mod tests {
                 PanelMade::Bend {
                     feature: makers[0],
                     on: Some(SheetPart::Rim { panel: "support".into(), edge: RimEdge::Sketch { curve: "l1".into() } }),
+                    edge: None,
                 },
             ),
             (
@@ -6228,6 +6279,7 @@ mod tests {
                 PanelMade::Bend {
                     feature: makers[1],
                     on: Some(SheetPart::Rim { panel: "support".into(), edge: RimEdge::Sketch { curve: "l2".into() } }),
+                    edge: None,
                 },
             ),
         ];
@@ -7849,7 +7901,7 @@ mod tests {
         let tool =
             solidcraft_kernel::extrude_planar_regions(&cad_values::Plane::XY, &[Region2 { outer: cut_loop, holes: vec![] }], -25.0, 25.0).unwrap();
         let cut_body = solidcraft_kernel::boolean(&flat_body, &tool, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
-        let (mut s, _) = crate::sheet_surface_cuts::cut(&s, &flat_body, &cut_body, true, None).unwrap();
+        let (mut s, _) = crate::sheet_surface_cuts::cut(&s, &flat_body, &cut_body, true, None, None).unwrap();
         let dev = s.develop().unwrap();
         let pieces = crate::sheet_surface::pieces(&dev, &[], &[], &mut crate::sheet::FlatWork::new()).unwrap().geometry;
         let panel_area: f64 = pieces.iter().filter(|(p, _)| matches!(p, crate::sheet_surface::Piece::Panel(_))).map(|(_, r)| r.area()).sum();
@@ -7879,7 +7931,7 @@ mod tests {
             let tool2 =
                 solidcraft_kernel::extrude_planar_regions(&cad_values::Plane::XY, &[Region2 { outer: cut2, holes: vec![] }], -25.0, 25.0).unwrap();
             let cut_body2 = solidcraft_kernel::boolean(&flat_body, &tool2, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
-            let (mut s2, _) = crate::sheet_surface_cuts::cut(&flat_sheet, &flat_body, &cut_body2, true, None).unwrap();
+            let (mut s2, _) = crate::sheet_surface_cuts::cut(&flat_sheet, &flat_body, &cut_body2, true, None, None).unwrap();
             s2.unfolded = false;
             let refolded2 = s2.build().unwrap();
             assert_eq!(s2.bend_infos().len(), 1, "shift={shift:e}: bend lost");

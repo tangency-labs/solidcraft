@@ -435,11 +435,35 @@ pub(crate) fn loop_box(l: &Loop2) -> Box2 {
     l.segs.iter().flat_map(|s| extremes(s, &[Vec2::X, Vec2::Y])).collect()
 }
 
+#[cfg(feature = "test-support")]
+static SWITCHED_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Makes every [`develop`] and [`super::fold`] fail for the rest of the process, whichever way they are
+/// called: the test that builds every sheet part without a flat (#6748, check 8 of the sheet metal plan,
+/// #34174) runs in a process of its own.
+#[cfg(feature = "test-support")]
+pub fn the_flat_fails_from_now_on() {
+    SWITCHED_OFF.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// How often [`super::fold`] was called in this process: the same test asks that no part's solid comes from it.
+#[cfg(feature = "test-support")]
+pub fn folds_so_far() -> usize {
+    FOLDS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) static FOLDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// The sheet's thickness and K-factor are a rule's, bounded as the rule's own check bounds them:
 /// a thickness of more than 0, and a K-factor from 0 to 1 that keeps the neutral surface within
 /// the thickness. Anything else (a NaN, a negative thickness) would lay every zone out NaN or
 /// wrongly wide, and place every panel past it nowhere.
 pub(crate) fn check_rule(sheet: &Sheet) -> Result<(), Refusal> {
+    #[cfg(feature = "test-support")]
+    if SWITCHED_OFF.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(Refusal::SwitchedOff);
+    }
     if !(sheet.thickness > 0.0 && sheet.thickness.is_finite()) {
         return Err(Refusal::Rule(RuleRefusal::Thickness));
     }
@@ -1631,17 +1655,25 @@ fn torn(sheet: &Sheet, bend: &Bend, frame: &JointFrame, (normal, offset): (Vec3,
         let [sheet, deep] = need(phi);
         if normal.x > 0.0 { deep > sheet } else { deep < sheet }
     };
-    let at = |phi: f64| -> Vec2 {
+    let at_depth = |phi: f64, use_deep: bool| -> Vec2 {
         let [sheet, deep] = need(phi);
-        let along = if normal.x > 0.0 { sheet.max(deep) } else { sheet.min(deep) };
+        let along = if use_deep { deep } else { sheet };
         frame.at(along, phi * neutral - bend.setback(t))
     };
+    let at = |phi: f64| -> Vec2 { at_depth(phi, deep(phi)) };
     // The curve is smooth but where the face that keeps the metal off changes: there it turns a
-    // corner. Each smooth run is a cubic spline through it.
+    // corner. Check the end intervals [0, mid(0)] and [mid(last), theta] too so a flip within half
+    // a sample of either tangent line is split cleanly. When a split would leave a stub shorter than
+    // TEAR_TOL, omit that split and keep the endpoint on the neighbouring branch so the spline
+    // stays smooth and exact on the tangent line without creating a degenerate edge.
     let mut breaks = vec![0.0];
-    let mid = |k: usize| theta * (k as f64 + 0.5) / TEAR_SAMPLES as f64;
-    for k in 1..TEAR_SAMPLES {
-        let (mut lo, mut hi) = (mid(k - 1), mid(k));
+    let (mut start_branch, mut end_branch) = (None, None);
+    let mut samples = Vec::with_capacity(TEAR_SAMPLES + 2);
+    samples.push(0.0);
+    samples.extend((0..TEAR_SAMPLES).map(|k| theta * (k as f64 + 0.5) / TEAR_SAMPLES as f64));
+    samples.push(theta);
+    for w in samples.windows(2) {
+        let [mut lo, mut hi] = *w else { continue };
         if deep(lo) != deep(hi) {
             let side = deep(lo);
             for _ in 0..60 {
@@ -1652,14 +1684,53 @@ fn torn(sheet: &Sheet, bend: &Bend, frame: &JointFrame, (normal, offset): (Vec3,
                     hi = m;
                 }
             }
-            breaks.push((lo + hi) / 2.0);
+            let split = (lo + hi) / 2.0;
+            if split * neutral <= TEAR_TOL {
+                start_branch = Some((split, !side));
+            } else if (theta - split) * neutral <= TEAR_TOL {
+                end_branch = Some((split, side));
+            } else {
+                breaks.push(split);
+            }
         }
     }
     breaks.push(theta);
+    let at_smooth = |phi: f64| -> Vec2 {
+        if let Some((split, branch)) = start_branch
+            && phi <= split
+        {
+            at_depth(phi, branch)
+        } else if let Some((split, branch)) = end_branch
+            && phi >= split
+        {
+            at_depth(phi, branch)
+        } else {
+            at(phi)
+        }
+    };
     let mut out = Vec::new();
     for w in breaks.windows(2) {
         if let [p0, p1] = w {
-            out.extend(spline(&at, *p0, *p1)?);
+            out.extend(spline(&at_smooth, *p0, *p1)?);
+        }
+    }
+    // Keep the outer loop endpoints exactly on `at(0)` and `at(theta)` so the zone closes to the bit.
+    if start_branch.is_some()
+        && let Some(first) = out.first_mut()
+    {
+        match first {
+            Seg2::Line { a, .. } => *a = at(0.0),
+            Seg2::Cubic { p0, .. } => *p0 = at(0.0),
+            _ => {}
+        }
+    }
+    if end_branch.is_some()
+        && let Some(last) = out.last_mut()
+    {
+        match last {
+            Seg2::Line { b, .. } => *b = at(theta),
+            Seg2::Cubic { p3, .. } => *p3 = at(theta),
+            _ => {}
         }
     }
     Some(out)
@@ -2460,6 +2531,8 @@ struct Course {
     /// Where each edge that is no line turns along its way ([`outline_bends`]): the place, as
     /// `at`, and how far.
     bends: Vec<Vec<(Vec2, f64)>>,
+    /// How deep each edge that is no line crosses the bend's end, in order along it.
+    over: Vec<Vec<f64>>,
 }
 
 impl Course {
@@ -2472,13 +2545,23 @@ impl Course {
     /// The same past an end of the strip's own, where a cut-out's far side may lean.
     const LEANING_CORNER: f64 = PI / 12.0;
 
-    fn of(outline: &[Seg2], at: impl Fn(Vec2) -> (f64, f64)) -> Self {
+    /// `end` is a line along the bend's end, past the outline both ways.
+    fn of(outline: &[Seg2], end: Seg2, at: impl Fn(Vec2) -> (f64, f64)) -> Self {
         let place = |p: Vec2| {
             let (past, deep) = at(p);
             Vec2::new(past, deep)
         };
+        let over = |s: &Seg2| {
+            if matches!(s, Seg2::Line { .. }) {
+                return Vec::new();
+            }
+            let mut met: Vec<(f64, f64)> = crossings(&[end], std::slice::from_ref(s)).into_iter().map(|c| (c.3, at(c.4).1)).collect();
+            met.sort_by(|a, b| a.0.total_cmp(&b.0));
+            met.into_iter().map(|(_, deep)| deep).collect()
+        };
         Self {
             at: outline.iter().map(|s| at(s.start())).collect(),
+            over: outline.iter().map(over).collect(),
             turn: outline_turns(outline),
             bends: outline_bends(outline).into_iter().map(|bends| bends.into_iter().map(|(p, turn)| (place(p), turn)).collect()).collect(),
         }
@@ -2491,10 +2574,6 @@ impl Course {
         // `i` edges on from `k`, forwards or backwards round the loop.
         let on = |k: usize, i: usize, fwd: bool| if fwd { (k + i) % n } else { (k + n - i % n) % n };
         let (past, within) = (|p: (f64, f64)| p.0 > EDGE_TOL, |d: f64| (-EDGE_TOL..=depth + EDGE_TOL).contains(&d));
-        // How deep an edge between a place short of the bend's end and one past it crosses that.
-        let crossing = |p: (f64, f64), q: (f64, f64)| {
-            if (q.0 - p.0).abs() > EDGE_TOL { p.1 + (q.1 - p.1) * ((-p.0 / (q.0 - p.0)).clamp(0.0, 1.0)) } else { p.1 }
-        };
         let mut found = Vec::new();
         for (k, &a) in self.at.iter().enumerate() {
             for fwd in [true, false] {
@@ -2504,12 +2583,24 @@ impl Course {
                     let along = self.turn.get(on(k, if fwd { i - 1 } else { i }, fwd)).map_or(0.0, |t| t.1);
                     (self.turn.get(on(k, i, fwd)).map_or(0.0, |t| t.0), along)
                 };
-                let out = crossing(a, place(1));
+                // How deep the edge that leads to the place `i` edges on crosses the bend's end, one of
+                // its ends being past that: a curve where it does so next to that end, not its chord (a
+                // cut-out's rounded inner corner crosses further out than its chord, #38093).
+                let crossing = |i: usize| {
+                    let (p, q) = (place(i - 1), place(i));
+                    let over = self.over.get(on(k, if fwd { i - 1 } else { i }, fwd)).map(Vec::as_slice).unwrap_or_default();
+                    let starts_past = past(if fwd { p } else { q });
+                    let met = if starts_past { over.first() } else { over.last() };
+                    let along_the_chord =
+                        || if (q.0 - p.0).abs() > EDGE_TOL { p.1 + (q.1 - p.1) * ((-p.0 / (q.0 - p.0)).clamp(0.0, 1.0)) } else { p.1 };
+                    met.copied().unwrap_or_else(along_the_chord)
+                };
+                let out = crossing(1);
                 if past(a) || !past(place(1)) || !within(out) {
                     continue;
                 }
                 let Some(back) = (2..=n).find(|&i| !past(place(i)) || place(i).1 < -EDGE_TOL) else { continue };
-                let home = crossing(place(back), place(back - 1));
+                let home = crossing(back);
                 // Over the band's outer line, round the panel (a corner's side runs on into it, and
                 // the outline comes back above the band), or the same way seen from its other end.
                 if past(place(back)) || !within(home) || home <= out {
@@ -2524,12 +2615,15 @@ impl Course {
                             + usize::from(i > 1 && along > Self::STRAIGHT) * if along > 0.75 * PI { 2 } else { 1 }
                     })
                     .sum();
-                // Back along the bend (at less than 1 : 2), round an end of the strip's own, it may
-                // turn up as far past the tangent line again, or as deep as the bend's relief: a closed
-                // corner's side is steeper.
-                let ((u0, d0), (u1, d1)) = (place(back - 1), place(back));
+                // Back along the bend (at less than 1 : 2) somewhere in the band, round an end of the
+                // strip's own, it may turn up as far past the tangent line again, or as deep as the bend's
+                // relief: a closed corner's side is steeper. A strip's top does so before the cut-out's
+                // rounded inner corner, which may cross the bend's end where it is steeper already.
+                let runs_back = |p: (f64, f64), q: (f64, f64)| {
+                    p.1.max(q.1) >= -EDGE_TOL && p.1.min(q.1) <= depth + EDGE_TOL && p.0 - q.0 > 2.0 * (q.1 - p.1).abs()
+                };
                 let own_end = sides > 1;
-                let along_the_bend = own_end && (u1 - u0).abs() > 2.0 * (d1 - d0).abs();
+                let along_the_bend = own_end && ((2..=back).any(|i| runs_back(place(i - 1), place(i))) || runs_back(place(back - 1), (0.0, home)));
                 let up_to = if along_the_bend { depth.max(2.0 * tangent) } else { tangent - EDGE_TOL };
                 // Its way from there: on till it is that deep, so a round drawn as short lines is seen
                 // whole.
@@ -2568,7 +2662,12 @@ impl Overhang {
         // How far into the band a place across the bend lies, from the line away from the panel.
         let inward = |v: f64| (v - band.1) * (band.0 - band.1).signum();
         let outline: Vec<Seg2> = region.outer.segs.iter().map(|s| place.seg(s)).collect();
-        let course = Course::of(&outline, |q| {
+        // Along the bend's end, from as far off one way as nothing of the outline reaches to as far
+        // the other.
+        let b: Box2 = outline.iter().flat_map(|s| extremes(s, &[Vec2::X, Vec2::Y])).collect();
+        let far = (b.min - frame.origin).len() + b.size().len() + 1.0;
+        let end = Seg2::Line { a: frame.at(u, -far), b: frame.at(u, far) };
+        let course = Course::of(&outline, end, |q| {
             let (x, v) = frame.coords(q);
             ((x - u) * out_dir, inward(v))
         });
