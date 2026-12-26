@@ -474,7 +474,8 @@ its stations, and is not certified.
 There is no fourth class. A face that is none of these (a bare NURBS a blend made) is a defect, and
 `blend::definition_check::bare_blend_faces` lists it. The kinds still bare are named in the ledger
 `crates/solidcore/tests/data/blend_definition_ledger/` (today `offset.md`: the offset of a round is
-an offset surface of its net, #2487), which only shrinks; `tests/issue_2489_blend_faces_are_definitions.rs`
+an offset surface of its net, #2487; `exact-round.md`: a conic fillet of the circle class;
+`chamfer.md`: a distance and an angle held beside a curved face, whose definition has no record), which only shrinks; `tests/issue_2489_blend_faces_are_definitions.rs`
 fails on a bare kind not listed, or a listed kind that no longer appears.
 
 **Exact to rounding is enough.** The floors of §4.4 are the rounding of computing the numbers at

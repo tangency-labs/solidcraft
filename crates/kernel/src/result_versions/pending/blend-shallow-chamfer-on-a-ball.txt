@@ -1,0 +1,1 @@
+blend: a shallow chamfer on a ball's rim or along a rod's flat (2 along a dome of radius 5 at 20 degrees, or 2 on it and 0.3 on the flat) is the size asked; it was measured on the round face's tangent plane and took nearly four times too much (#20162)

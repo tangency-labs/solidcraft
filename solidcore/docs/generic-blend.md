@@ -79,6 +79,11 @@ or a law r(t).
   square to the edge: on the faces' circles where that section is the same all along the edge, and
   between a cone and a flat on the cone's own section at the edge's middle, from where the distances
   drift to the ends as the cone narrows (`blend::chamfer_section`, #38176).
+  Where a face bends towards the other, a shallow chamfer's foot on that other face can be nearer
+  the edge than the bending face has come in by at its own foot (2 along a dome of radius 5 has come
+  in 0.4). The point that stands off both feet is then past the bending face, and no chamfer of the
+  edge's own wedge has its offsets. A narrower wedge has them, and the definition keeps that one
+  (`chamfer_section::offsets_past_the_edge`, `ChamferDefinition::of_signed_offsets`).
   A smooth chain can also connect planar edges with different wedges. Each planar strip keeps
   its requested setbacks. For equal setbacks the curved strips solve for the rolling radius
   at each pair of support feet. The local tangent planes give the radius from their wedge and
@@ -92,6 +97,23 @@ or a law r(t).
   the distance's is 0; past it that offset is negative (the normals at the two feet meet behind the
   distance's face). The solver's radius is therefore the other offset, positive wherever the angle
   fits, and each rail's offset is a signed multiple of it (`StationSize::scale`).
+  They are held on an open edge and round a closed rim alike, wherever the faces' wedge changes
+  along it (a slanted cut through a cylinder or a cone, a cross hole), as equal distances are
+  (`prepare_sized_offsets`). Where a closed rim was held and can't be built so, it takes the offsets
+  of its sharpest wedge, and is noted as narrower than asked if a setback then falls under nine
+  tenths of its size there (`take_narrow_rim_chamfer`). A closed rim of one edge, or of edges with
+  one narrowest wedge, whose widest wedge the angle closes no triangle at is not held in the first
+  place: it takes the offsets of its sharpest wedge with no note. So does an open edge, wherever it
+  can't be held.
+  A rim that is one section all round isn't held: a ball cut by a plane is a circle, and where the
+  ball's seams split it, its pieces' wedges differ only by the rounding of their ends. It is measured
+  on that section, as a rim in one piece is (`one_exact_section`). Held, its sizes would be read on
+  the tangent planes at the chamfer's edges, up to 28% off there.
+  The proof of a held band can take a minute, and a later step may still refuse the chamfer. So a
+  chamfer by an angle is tried with its held bands sampled first (`Kernel::trying_size`), and
+  built with them proved only where that builds (`tried_first`).
+  Beside a curved face the held chamfer is stored as its certified net: the record has no form for a
+  held angle (`blend_definition_ledger/chamfer.md`).
   A second chamfer kind, setbacks held at every station (each foot a straight line of its size
   from the edge, in the plane square to it), is defined but not built: its record
   (`ChamferKindRecord::Setbacks`, its radius `RadiusRecord::Edge`, the edge as its leader) is
