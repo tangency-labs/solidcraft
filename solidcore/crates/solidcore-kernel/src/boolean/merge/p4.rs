@@ -2798,6 +2798,15 @@ fn open_loop_evidence(
 /// one side or the other, is within what a boolean's tolerances leave open, and is no fault.
 const LOST_PIECE_DEPTH: f64 = 5e-4;
 
+/// Whether `operation` keeps a face by the side of the other operand it lies on, which is what
+/// [`sector_conflict`] reads.
+fn keeps_by_side(operation: BooleanOperation) -> bool {
+    matches!(
+        operation,
+        BooleanOperation::Union | BooleanOperation::Difference | BooleanOperation::Intersection
+    )
+}
+
 /// A class the clear edges of a face set refute ([`clear_edges_disagree`]).
 struct Refuted {
     /// The sector that gives the other class with a point of the face that proves it.
@@ -3031,10 +3040,7 @@ fn sector_conflict(
     clear: f64,
     proved: &mut Vec<Misplaced>,
 ) -> Result<()> {
-    if !matches!(
-        operation,
-        BooleanOperation::Union | BooleanOperation::Difference | BooleanOperation::Intersection
-    ) {
+    if !keeps_by_side(operation) {
         return Ok(());
     }
     let (primary_classes, other_classes) = (
@@ -5110,8 +5116,11 @@ fn editing_stages(
     // A closed loop does not show it either (tangency-labs/solidcraft#39067): where two crossings a
     // hair apart are drawn as one, the loop closes round one piece and the other goes with the
     // wrong side. There only a point clear of the other operand by [`LOST_PIECE_DEPTH`] counts.
+    // A merge has no wrong side to put a piece on, so with its loop closed it is not asked
+    // (tangency-labs/solidcraft#41016): the operands put back after the reading have lost the
+    // caches of their surfaces, and the steps of an offset that follow can depend on those.
     let closed = state.intersection_loop_closed;
-    let proofs = if settled {
+    let proofs = if settled && (!closed || keeps_by_side(operation)) {
         let clear = if closed { LOST_PIECE_DEPTH } else { 0.0 };
         open_loop_evidence(kernels, primary, other, state, operation, faces, clear)?
     } else {
