@@ -684,20 +684,33 @@ fn an_edge_left_on_a_crease_is_seen_and_a_rounded_one_is_not() {
     }
 }
 
-/// The second try of a blend ([`or_with_trace_ends_closed`], #38700) whose first is refused so,
-/// with its traces left as `left` says.
+const SHORT: TracesLeft = TracesLeft {
+    short: true,
+    across: false,
+};
+const ACROSS: TracesLeft = TracesLeft {
+    short: false,
+    across: true,
+};
+const BOTH: TracesLeft = TracesLeft {
+    short: true,
+    across: true,
+};
+
+/// A blend ([`or_with_trace_ends_closed`], #38700) whose first try is refused so, with its traces
+/// left as `left` says, and whose later tries give what `later` does; and how many there were.
 fn refused_then<T>(
-    left: TraceTry,
+    left: TracesLeft,
     refusal: &Error,
-    second: impl Fn() -> Result<T>,
+    later: impl Fn() -> Result<T>,
 ) -> (Result<T>, usize) {
     let tries = std::cell::Cell::new(0);
     let made = or_with_trace_ends_closed(|| {
         tries.set(tries.get() + 1);
-        if tries.get() == 2 {
-            return second();
+        if tries.get() > 1 {
+            return later();
         }
-        TRACE_TRY.with(|c| c.set(left));
+        TRACE_TRY.with(|c| c.set(TraceTry::First(left)));
         Err(refusal.clone())
     });
     assert_eq!(trace_try(), TraceTry::Outside);
@@ -705,38 +718,54 @@ fn refused_then<T>(
 }
 
 #[test]
-fn a_second_try_comes_only_after_a_refusal_it_can_cure() {
+fn a_brief_try_comes_only_after_a_refusal_it_can_cure() {
     for refusal in [
         Error::NotSolid,
         Error::NotSolidBecause(crate::SolidTest::Invalid),
     ] {
-        assert!(matches!(
-            refused_then(TraceTry::RanAcross, &refusal, || Ok(7)),
-            (Ok(7), 2)
-        ));
+        let (made, tries) = refused_then(ACROSS, &refusal, || {
+            assert!(in_brief_try());
+            Ok(7)
+        });
+        assert!(matches!(made, Ok(7)) && tries == 2);
     }
-    let (made, tries) = refused_then(TraceTry::RanAcross, &Error::NoRoom, || Ok(7));
+    let (made, tries) = refused_then(ACROSS, &Error::NoRoom, || Ok(7));
     assert!(matches!(made, Err(Error::NoRoom)) && tries == 1);
 }
 
-/// After a trace left short the second try comes whatever the refusal is, with every retry and
-/// without a limit to its work.
+/// After a trace left short the next try comes whatever the refusal is, a whole one with every
+/// retry and no limit to its work; the brief one only after that is refused too, and only for a
+/// trace that ran on.
 #[test]
-fn a_second_try_after_a_trace_left_short_is_a_whole_one() {
-    let (made, tries) = refused_then(TraceTry::LeftShort, &Error::NoRoom, || {
-        assert!(!in_brief_try());
-        for _ in 0..=BRIEF_TRY_POLLS {
-            assert!(!crate::cancel::is_cancelled());
+fn a_whole_try_after_a_trace_left_short_comes_before_the_brief_one() {
+    for left in [SHORT, BOTH] {
+        let (made, tries) = refused_then(left, &Error::NoRoom, || {
+            assert!(!in_brief_try());
+            for _ in 0..=BRIEF_TRY_POLLS {
+                assert!(!crate::cancel::is_cancelled());
+            }
+            Ok(7)
+        });
+        assert!(matches!(made, Ok(7)) && tries == 2);
+        let (made, tries) = refused_then(left, &Error::NotSolid, || {
+            if in_brief_try() {
+                Ok(7)
+            } else {
+                Err(Error::NoRoom)
+            }
+        });
+        if left.across {
+            assert!(matches!(made, Ok(7)) && tries == 3);
+        } else {
+            assert!(matches!(made, Err(Error::NotSolid)) && tries == 2);
         }
-        Ok(7)
-    });
-    assert!(matches!(made, Ok(7)) && tries == 2);
+    }
 }
 
 /// A brief one spends its work and no more, and the first refusal stands; a cancellation of the
 /// caller's ends it at once, and is the answer.
 #[test]
-fn a_second_try_ends_with_its_work_or_a_cancellation() {
+fn a_brief_try_ends_with_its_work_or_a_cancellation() {
     let checks = std::cell::Cell::new(0_u64);
     let until_stopped = || {
         while !crate::cancel::is_cancelled() {
@@ -744,14 +773,14 @@ fn a_second_try_ends_with_its_work_or_a_cancellation() {
         }
         Err::<(), _>(Error::Cancelled)
     };
-    let (made, _) = refused_then(TraceTry::RanAcross, &Error::NotSolid, until_stopped);
+    let (made, _) = refused_then(ACROSS, &Error::NotSolid, until_stopped);
     assert!(matches!(made, Err(Error::NotSolid)), "{made:?}");
     assert_eq!(checks.get(), BRIEF_TRY_POLLS);
 
     checks.set(0);
     let caller = crate::cancel::CancelToken::new();
     let (made, _) = crate::cancel::within(&caller, || {
-        refused_then(TraceTry::RanAcross, &Error::NotSolid, || {
+        refused_then(ACROSS, &Error::NotSolid, || {
             caller.cancel();
             until_stopped()
         })
@@ -760,10 +789,10 @@ fn a_second_try_ends_with_its_work_or_a_cancellation() {
     assert_eq!(checks.get(), 0);
 }
 
-/// Of the retries inside a blend only the one at a looser tolerance runs in the brief second try
+/// Of the retries inside a blend only the one at a looser tolerance runs in the brief try
 /// of one whose traces stopped on no knot line.
 #[test]
-fn a_second_try_starts_only_the_retries_it_needs() {
+fn a_brief_try_starts_only_the_retries_it_needs() {
     let runs = std::cell::Cell::new(0);
     let blend = || -> Result<Blended> {
         or_without_knot_stops(|| {
@@ -776,7 +805,7 @@ fn a_second_try_starts_only_the_retries_it_needs() {
             })
         })
     };
-    let (made, tries) = refused_then(TraceTry::RanAcross, &Error::NotSolid, blend);
+    let (made, tries) = refused_then(ACROSS, &Error::NotSolid, blend);
     assert!(matches!(made, Err(Error::NotSolid)) && tries == 2);
     assert_eq!(runs.get(), 2, "at the tolerance and at the looser one");
 }

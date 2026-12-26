@@ -99,6 +99,7 @@ use solidcore::blend::touching_faces::{plan as touching_plan, round_face, Touchi
 use solidcore::error::blend::BlendFailure;
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
 use solidcore::intersect::surface_intersector::p3::{noting_knot_stops, without_knot_stops};
+use solidcore::kernel::{TraceEnding, TracesLeft};
 use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore::query::api_queries::point_distance;
 use solidcore::query::edge::edge_faces;
@@ -5215,20 +5216,17 @@ fn with_seam_split<T>(state: SeamSplit, run: impl FnOnce() -> T) -> (T, SeamSpli
     (made, left)
 }
 
-/// Which try at a blend this thread is in ([`or_with_trace_ends_closed`]).
+/// Which try at a blend this thread is in ([`or_with_trace_ends_closed`]), with what the traces
+/// left as they are could have done so far.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TraceTry {
     /// None yet: outside the blend.
     Outside,
-    /// The first: a trace that stops just short of its boundary end point is left so.
-    First,
-    /// The first, where a trace was left short.
-    LeftShort,
-    /// The first, where none was, but one ran on past the place where it could end.
-    RanAcross,
-    /// The second: such a trace is closed onto its end point, or ends there.
-    Closed,
-    /// The second after [`Self::RanAcross`] alone, kept short.
+    /// The first: every trace ends as it is traced.
+    First(TracesLeft),
+    /// After one that stopped just short of its boundary end point: such a trace is closed onto it.
+    Closed(TracesLeft),
+    /// After one that ran on past the place where it could end: it ends there. Kept brief.
     Brief,
 }
 
@@ -5237,14 +5235,22 @@ thread_local! {
 }
 
 /// `run` with the kernel's traces ending as the try this thread is in asks, and noted in it
-/// where one was left short.
+/// where one could have ended elsewhere.
 fn as_this_try_asks<T>(k: &mut Kernel, run: impl FnOnce(&mut Kernel) -> T) -> T {
-    let closed = matches!(trace_try(), TraceTry::Closed | TraceTry::Brief);
-    let (made, left) = k.with_trace_ends_closed(closed, run);
+    let ending = match trace_try() {
+        TraceTry::Outside | TraceTry::First(_) => TraceEnding::AsTraced,
+        TraceTry::Closed(_) => TraceEnding::Closed,
+        TraceTry::Brief => TraceEnding::ClosedOrAcross,
+    };
+    let (made, now) = k.with_trace_ends_closed(ending, run);
+    let with = |left: TracesLeft| TracesLeft {
+        short: left.short || now.short,
+        across: left.across || now.across,
+    };
     let noted = match trace_try() {
-        TraceTry::First | TraceTry::RanAcross if left.short => TraceTry::LeftShort,
-        TraceTry::First if left.across => TraceTry::RanAcross,
-        _ => return made,
+        TraceTry::First(left) => TraceTry::First(with(left)),
+        TraceTry::Closed(left) => TraceTry::Closed(with(left)),
+        other => other,
     };
     let _ = TRACE_TRY.try_with(|c| c.set(noted));
     made
@@ -5256,19 +5262,19 @@ fn trace_try() -> TraceTry {
         .unwrap_or(TraceTry::Outside)
 }
 
-/// Whether this thread is in a second try that is kept short ([`or_with_trace_ends_closed`]), in
+/// Whether this thread is in the try that is kept brief ([`or_with_trace_ends_closed`]), in
 /// which only the retries that need it start: each multiplies its work.
 fn in_brief_try() -> bool {
     trace_try() == TraceTry::Brief
 }
 
-/// The most checks of the kernel a brief second try of [`or_with_trace_ends_closed`] runs for: a
+/// The most checks of the kernel the brief try of [`or_with_trace_ends_closed`] runs for: a
 /// count of work, the same on every machine. The rounds beside a chamfer it built, of some 700
 /// drafted parts, took up to 134,000.
 const BRIEF_TRY_POLLS: u64 = 200_000;
 
 /// Whether `e` is how a blend is refused that a trace run on past its end leaves open: made, and
-/// then not a closed or not a valid solid. Every round the second try built was refused so before.
+/// then not a closed or not a valid solid. Every round the brief try built was refused so before.
 fn trace_ends_can_cure(e: &Error) -> bool {
     matches!(
         e,
@@ -5290,62 +5296,74 @@ fn in_trace_try<T>(state: TraceTry, run: impl FnOnce() -> T) -> (T, TraceTry) {
 
 /// (not upstream, tangency-labs/solidcraft#36057) `run`, a whole blend with all it tries; where it
 /// is refused and one of its traces was left just short of the boundary point it was to end on,
-/// once more with such a trace closed onto it ([`Kernel::with_trace_ends_closed`]). Rounds beside
-/// a chamfer on a drafted tray meet in such traces, and left short they do not close the solid.
-/// So it is with one that runs on past the place where it leaves across two boundaries that only
-/// touch, as the seam between the round of a straight edge and that of the corner after it does
-/// (tangency-labs/solidcraft#38700): the second try ends it there.
+/// once more with such a trace closed onto it ([`TraceEnding::Closed`]). Rounds beside a chamfer
+/// on a drafted tray meet in such traces, and left short they do not close the solid.
 /// Closed, a round that builds without gets edges up to 5e-4 mm away, which a later Shell can fail
 /// on, so only a refused blend comes to it. The same holds for the larger tolerance the corners
 /// a blend makes take to cover their own distance to their faces and edges (#33644): the second
 /// try gives it to every corner, the first only to those of a blend that ends past the start of
-/// a foot round. The second try's result passes the checks every blend's does, and where it does
-/// not build the first refusal stands. A blend inside a blend is part of its try.
+/// a foot round.
 ///
-/// After a trace left short the second try is a whole one, with every retry. After one that only
-/// ran on it is kept short, as most such blends stay refused:
+/// Where that does not build it either, or no trace was left short, and one ran on past the place
+/// where it leaves across two boundaries that only touch, as the seam between the round of a
+/// straight edge and that of the corner after it does (tangency-labs/solidcraft#38700), once more
+/// with such a trace ended there ([`TraceEnding::ClosedOrAcross`]). It comes last, so it changes
+/// no blend that builds without it, and is kept brief, as most blends it comes to stay refused:
 /// - It comes only after a refusal it can cure ([`trace_ends_can_cure`]).
 /// - Of the retries inside a blend it runs only the two some rounds need beside it, at a looser
 ///   tolerance ([`or_at_a_looser_tolerance`]) and without stops at knot lines
 ///   ([`or_without_knot_stops`]); the others find [`in_brief_try`] and leave their refusal as it
 ///   is.
 /// - It ends after [`BRIEF_TRY_POLLS`] checks of the kernel, and at once on a cancellation.
+///
+/// Every try's result passes the checks every blend's does, and where none builds the first
+/// refusal stands. A blend inside a blend is part of its try.
 fn or_with_trace_ends_closed<T>(run: impl Fn() -> Result<T>) -> Result<T> {
     if trace_try() != TraceTry::Outside {
         return run();
     }
-    let (refused, second) = match in_trace_try(TraceTry::First, &run) {
-        (Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)), _) => {
-            return Err(e)
-        }
-        (Err(e), TraceTry::LeftShort) => (e, TraceTry::Closed),
-        (Err(e), TraceTry::RanAcross) if trace_ends_can_cure(&e) => (e, TraceTry::Brief),
+    let stops = |e: &Error| {
+        matches!(
+            e,
+            Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+        )
+    };
+    let (refused, mut left) = match in_trace_try(TraceTry::First(TracesLeft::default()), &run) {
+        (Err(e), TraceTry::First(left)) if !stops(&e) => (e, left),
         (made, _) => return made,
     };
     let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
-    let work =
-        (second == TraceTry::Brief).then(|| crate::cancel::CancelToken::with_fuel(BRIEF_TRY_POLLS));
-    let again = in_trace_try(second, || {
-        let run = || crate::attempts::run("ops.blend.trace_ends_closed", &run);
-        match &work {
-            Some(work) => crate::cancel::within(work, run),
-            None => run(),
+    let as_refused = || {
+        crate::session::note_back(note);
+        crate::session::failure_back(failed.clone());
+    };
+    if left.short {
+        match in_trace_try(TraceTry::Closed(left), || {
+            crate::attempts::run("ops.blend.trace_ends_closed", &run)
+        }) {
+            (Err(e), TraceTry::Closed(now)) if !stops(&e) => left = now,
+            (made, _) => return made,
         }
+        as_refused();
+    }
+    if !(left.across && trace_ends_can_cure(&refused)) {
+        return Err(refused);
+    }
+    let work = crate::cancel::CancelToken::with_fuel(BRIEF_TRY_POLLS);
+    let (made, _) = in_trace_try(TraceTry::Brief, || {
+        crate::cancel::within(&work, || {
+            crate::attempts::run("ops.blend.trace_ends_across", &run)
+        })
     });
     // the try's own work spent is no stop of the caller's: that one is asked for beside it
-    let spent = work.is_some_and(|work| work.out_of_fuel().is_some());
-    match again.0 {
+    let spent = work.out_of_fuel().is_some();
+    match made {
         Ok(made) => Ok(made),
-        Err(Error::Cancelled | Error::OutOfFuel { .. })
-            if spent && crate::cancel::is_cancelled() =>
-        {
-            Err(Error::Cancelled)
-        }
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) if !spent => Err(e),
         Err(Error::ChangedMeanwhile) => Err(Error::ChangedMeanwhile),
+        Err(e) if stops(&e) && !spent => Err(e),
+        Err(e) if stops(&e) && crate::cancel::is_cancelled() => Err(Error::Cancelled),
         Err(_) => {
-            crate::session::note_back(note);
-            crate::session::failure_back(failed);
+            as_refused();
             Err(refused)
         }
     }

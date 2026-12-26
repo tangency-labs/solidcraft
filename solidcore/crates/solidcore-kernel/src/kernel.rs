@@ -318,15 +318,29 @@ const _: () = {
 /// is known to the caller that made it.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TraceEnds {
-    /// Such a trace is closed onto its end point or ends there; else it is left as it is, and noted.
+    /// A trace that stops short is closed onto its end point; else it is left as it is, and noted.
     pub(crate) closed: bool,
+    /// One that leaves across two sides that only touch ends there; else it runs on, and is noted.
+    pub(crate) across: bool,
     left_short: Arc<AtomicBool>,
     ran_across: Arc<AtomicBool>,
 }
 
+/// How the traces of a [`Kernel::with_trace_ends_closed`] end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TraceEnding {
+    /// As they are traced.
+    AsTraced,
+    /// One that stops just short of the boundary point it was to end on is closed onto it.
+    Closed,
+    /// So too, and one that leaves across a side of both surfaces' domains where the two sides
+    /// only touch ends there.
+    ClosedOrAcross,
+}
+
 /// What traces left as they are could have done with their ends closed
 /// ([`Kernel::with_trace_ends_closed`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TracesLeft {
     /// One stopped just short of the point it was to end on, or a corner's tolerance was not grown.
     pub short: bool,
@@ -3896,18 +3910,17 @@ impl Kernel {
         self.caches.took_rim_reach.set(true);
     }
 
-    /// Runs `f` with every trace that stops just short of the boundary point it was to end on
-    /// closed onto it, and every trace that leaves across a side of both surfaces' domains where
-    /// the two sides only touch ended there (`closed`), or both left as they are, and gives with
-    /// its result whether one was left; then restores the previous mode
-    /// (tangency-labs/solidcraft#36057, tangency-labs/solidcraft#38700).
+    /// Runs `f` with its traces ending as `ending` says, and gives with its result which could have
+    /// ended elsewhere; then restores the previous mode (tangency-labs/solidcraft#36057,
+    /// tangency-labs/solidcraft#38700).
     pub fn with_trace_ends_closed<T>(
         &mut self,
-        closed: bool,
+        ending: TraceEnding,
         f: impl FnOnce(&mut Kernel) -> T,
     ) -> (T, TracesLeft) {
         let ends = TraceEnds {
-            closed,
+            closed: ending != TraceEnding::AsTraced,
+            across: ending == TraceEnding::ClosedOrAcross,
             ..TraceEnds::default()
         };
         let noted = ends.clone();
@@ -3921,14 +3934,14 @@ impl Kernel {
         (out, left)
     }
 
-    /// Whether this kernel runs a refused round's second try ([`Self::with_trace_ends_closed`]).
+    /// Whether this kernel runs a refused round's later tries ([`Self::with_trace_ends_closed`]).
     #[must_use]
     pub fn trace_ends_closed(&self) -> bool {
         self.caches.trace_ends.closed
     }
 
     /// Notes for [`Self::with_trace_ends_closed`]'s caller that something was left as traced
-    /// which the second try does: there, a round's corner whose tolerance was not grown.
+    /// which a later try does: there, a round's corner whose tolerance was not grown.
     pub fn note_left_short(&self) {
         self.caches.trace_ends.note_left_short();
     }

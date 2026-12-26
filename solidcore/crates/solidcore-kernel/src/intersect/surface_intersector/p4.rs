@@ -4194,18 +4194,19 @@ mod tests {
         assert!(si.point(ep).unwrap().curve_parameter >= 0.0);
 
         // The same, where the caller does not ask for it: left as traced, and noted.
-        let (closed, left) = Kernel::default().with_trace_ends_closed(false, |k| {
-            let mut si = SurfaceIntersector::new(k, &a, &unit(), &b, &unit(), false).unwrap();
-            si.this_approx_tol_3d = tol;
-            let p0 = si.alloc_point(make_pt(&si, 0.5, 0.0));
-            let p1 = si.alloc_point(make_pt(&si, 1.0 - 0.5 * tol, 0.5 - 0.5 * tol));
-            let ep = si.alloc_point(make_pt(&si, 1.0, -1.0));
-            si.add_point_to_curve(p0).unwrap();
-            si.add_point_to_curve(p1).unwrap();
-            si.end_point = Some(ep);
-            close_to_boundary_end_point(&mut si, k).unwrap();
-            si.curve_points().len() == 3
-        });
+        let (closed, left) =
+            Kernel::default().with_trace_ends_closed(crate::kernel::TraceEnding::AsTraced, |k| {
+                let mut si = SurfaceIntersector::new(k, &a, &unit(), &b, &unit(), false).unwrap();
+                si.this_approx_tol_3d = tol;
+                let p0 = si.alloc_point(make_pt(&si, 0.5, 0.0));
+                let p1 = si.alloc_point(make_pt(&si, 1.0 - 0.5 * tol, 0.5 - 0.5 * tol));
+                let ep = si.alloc_point(make_pt(&si, 1.0, -1.0));
+                si.add_point_to_curve(p0).unwrap();
+                si.add_point_to_curve(p1).unwrap();
+                si.end_point = Some(ep);
+                close_to_boundary_end_point(&mut si, k).unwrap();
+                si.curve_points().len() == 3
+            });
         assert!(!closed && left.short);
 
         // Behind the trace's end: must not append.
