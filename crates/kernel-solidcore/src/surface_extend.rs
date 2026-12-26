@@ -500,7 +500,8 @@ fn past_seams(body: &Body, at: &[Vec3]) -> Result<Vec<Vec3>> {
 /// A single face extended by its own distance (`exact`) meets it all along the side
 /// ([`Measure::AllAlong`]), saying where it could not ([`ExtendNote`]); one built long to be
 /// trimmed back, and each of several faces, meets its length at the middle of its side
-/// ([`Measure::AtMiddle`]), with no note.
+/// ([`Measure::AtMiddle`]), with no note but for a side of a face trimmed within its surface, which
+/// moves all along where it can.
 ///
 /// A side that runs on free past a corner of the face beside it ([`grown`]) is sewn to that face
 /// along its first part, its edge split where the corner lies on it; the part past the corner is
@@ -588,6 +589,7 @@ fn continued(
         // its own past it: by (side, its vertex there), the faces that did
         let mut past: BTreeMap<(usize, u32), BTreeSet<usize>> = BTreeMap::new();
         let mut grew = Vec::new();
+        let mut notes = Vec::new();
         for (faces, kept) in groups.iter().zip(rests.iter()) {
             let mut pieces = Vec::new();
             // The moved edges of each of those pieces, named as the edges they were.
@@ -607,7 +609,11 @@ fn continued(
                     }),
                     None => one_face(&alone, &points, &corners, distance, mode, Measure::AtMiddle, keep_side_splits),
                 };
-                let (longer, ..) = extended(keep_side_splits).map_err(|e| (e, false))?;
+                let (longer, said, _) = extended(keep_side_splits).map_err(|e| (e, false))?;
+                // (what is built long is trimmed back: the target sets where it ends)
+                if exact {
+                    notes.extend(said);
+                }
                 let mut count = longer.edge_count();
                 if !keep_side_splits && count < alone.edge_count() {
                     // Fewer because a neighbour is gone, or because the pieces of a side were joined
@@ -668,7 +674,7 @@ fn continued(
             if (out.face_count(), out.edge_count()) != (body.face_count(), edges_now + free.len()) {
                 return Err((parted().into(), true));
             }
-            return Ok((out, grow.clone(), free.iter().map(|(f, _, _)| *f).collect(), Vec::new(), grew));
+            return Ok((out, grow.clone(), free.iter().map(|(f, _, _)| *f).collect(), notes, grew));
         }
         if along.is_empty() {
             // One shell is sewn in place; of several, each is sewn first, then all put in one body.
@@ -683,7 +689,7 @@ fn continued(
             if (out.face_count(), out.edge_count()) != (body.face_count(), edges_now) {
                 return Err((parted().into(), true));
             }
-            return Ok((out, grow.clone(), BTreeSet::new(), Vec::new(), grew));
+            return Ok((out, grow.clone(), BTreeSet::new(), notes, grew));
         }
         let (out, splits) = if shells.len() == 1 {
             crate::surfaces::sheet_of_split(shells.into_iter().flat_map(|(pieces, _)| pieces).collect(), &[body]).map_err(|e| (e.into(), true))?
@@ -701,7 +707,7 @@ fn continued(
             (crate::surfaces::sheet_of(joined, false, &[body]).map_err(|e| (e.into(), true))?, splits)
         };
         sewn_along(body, &out, &along, &grow, &splits).map_err(|e| (e.into(), true))?;
-        Ok((out, grow.clone(), BTreeSet::new(), Vec::new(), grew))
+        Ok((out, grow.clone(), BTreeSet::new(), notes, grew))
     };
     match attempt(false) {
         Ok(res) => Ok(res),

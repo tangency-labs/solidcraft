@@ -369,9 +369,10 @@ fn a_trimmed_curved_face_grows_its_trim_across_its_surface() {
 /// in closed form, the moved top carried on to the sides at z = 15 + 2.5 sqrt 5, one face.
 /// Moved 25, the top's ends (sloping at atan(1/2) unrolled) go round the axis
 /// 25 sin(atan(1/2)) = 11.2, past the half cylinder's continuation (a quarter of its open
-/// turn, 5 pi / 2 = 7.85): refused as too far, by the kernel's reason (it leaves the surface),
-/// naming no distance (the fold past the top's radius of curvature, 20, is the kernel's own test
-/// on a whole cylinder).
+/// turn, 5 pi / 2 = 7.85): the offset leaves the surface, so the top goes up the rulings instead,
+/// 25 along each, whichever measure is asked, and the note says so with the kernel's reason and no
+/// distance (the fold past the top's radius of curvature, 20, is the kernel's own test on a whole
+/// cylinder). The strip added is 10 pi by 25.
 #[test]
 fn a_slanted_trim_of_a_cylinder_grows_up_it() {
     let (sheet, order) = half_wall(false, SLANTED_CUT);
@@ -390,12 +391,27 @@ fn a_slanted_trim_of_a_cylinder_grows_up_it() {
             assert!(has_vertex(&out, [x, 0.0, SLANTED_CORNER]), "{how:?}: {x}");
         }
     }
-    match extend_sheet(&sheet, &order, top, 25.0, Continuation::Natural) {
-        Err(Error::TooFar {
-            largest: None,
-            why: ExtendRefusal::LeavesSurface,
-        }) => {}
-        other => panic!("{other:?}"),
+    let was = sheet.area(1e-9).unwrap();
+    for measure in [Measure::AllAlong, Measure::AtMiddle] {
+        let natural = Continuation::Natural;
+        let (out, note) = extend_sheet_measured(&sheet, &order, top, 25.0, natural, measure)
+            .unwrap_or_else(|e| panic!("{measure:?}: {e:?}"));
+        assert_eq!(
+            note,
+            Some(ExtendNote::MiddleOnly {
+                uniform_up_to: None,
+                why: Error::TooFar {
+                    largest: None,
+                    why: ExtendRefusal::LeavesSurface,
+                },
+            }),
+            "{measure:?}"
+        );
+        let a = out.area(1e-9).unwrap();
+        assert!(rel(a, was + 250.0 * PI) < 1e-6, "{measure:?}: {a}");
+        for x in [10.0, -10.0] {
+            assert!(has_vertex(&out, [x, 0.0, 40.0]), "{measure:?}: {x}");
+        }
     }
     // a distance within the body's tolerance moves nothing
     for d in [1e-9, f64::MIN_POSITIVE] {

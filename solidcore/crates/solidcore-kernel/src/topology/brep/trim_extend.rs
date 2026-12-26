@@ -28,6 +28,7 @@
 pub mod corner;
 pub mod curved;
 mod ends;
+mod middle;
 pub mod turn;
 
 use std::collections::BTreeMap;

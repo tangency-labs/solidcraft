@@ -1251,6 +1251,56 @@ fn an_arc_about_a_point_on_a_sphere_is_the_small_circle() {
     );
 }
 
+/// Round the cylinder of radius 5 the curve that keeps 30 degrees to the circles round it from
+/// (5, 0, 1) up to z = 9 is the helix its geodesic is, on the height gone, across the seam: 8 / tan 30
+/// round, 2.771 rad. One that runs down, or along the circle, does not come to z = 9, and one up past
+/// the wall's top (z = 10) leaves it.
+#[test]
+fn a_curve_at_a_constant_angle_round_a_cylinder_is_the_helix() {
+    let mut k = Kernel::default();
+    let (s, dom) = wall(&mut k);
+    let at = |z: f64| {
+        let foot = s
+            .drop_point::<NoObject>(
+                &k,
+                Vec3::new(0.0, 5.0, z),
+                &dom,
+                &DropPointOptions::default(),
+            )
+            .unwrap();
+        assert!(foot.success);
+        foot.result_uv
+    };
+    let (low, high) = (at(1.0), at(9.0));
+    let on_u = (high.x - low.x).abs() > (high.y - low.y).abs();
+    let (across, low, high) = if on_u {
+        (SurfParamType::U, low.x, high.x)
+    } else {
+        (SurfParamType::V, low.y, high.y)
+    };
+    let shoot = Shoot::new(&k, &s, &dom, None, 1.0, Side::Left, 1e-7).unwrap();
+    let from = Vec3::new(5.0, 0.0, 1.0);
+    let run =
+        |direction: Vec3, to: f64| at_constant_angle(&shoot, from, direction, across, to, 1e-7);
+    let a = std::f64::consts::FRAC_PI_6;
+    let (ca, sa) = (det::cos(a), det::sin(a));
+    let g = run(Vec3::new(0.0, ca, sa), high).unwrap();
+    assert!(g.worst <= 1e-7, "{}", g.worst);
+    for (i, p) in along(&k, &g.curve).into_iter().enumerate() {
+        let up = 8.0 * i as f64 / 200.0;
+        let th = up * ca / sa / 5.0;
+        let want = Vec3::new(5.0 * det::cos(th), 5.0 * det::sin(th), 1.0 + up);
+        assert!(p.distance(want) <= 1e-6, "{up}: {p:?} vs {want:?}");
+    }
+    assert!(run(Vec3::new(0.0, ca, -sa), high).is_err());
+    assert!(run(Vec3::new(0.0, 1.0, 0.0), high).is_err());
+    let past = high + 0.5 * (high - low);
+    assert!(matches!(
+        run(Vec3::new(0.0, ca, sa), past),
+        Err(GeodesicError::Overrun(Overrun::Leaves))
+    ));
+}
+
 /// Directions the same or opposite have no short way round; a radius or tolerance that is not
 /// positive is refused.
 #[test]

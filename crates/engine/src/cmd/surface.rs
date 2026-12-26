@@ -11359,8 +11359,9 @@ mod tests {
     /// to the whole block: the top's offset folds past 20 (its radius of curvature on the
     /// cylinder, unrolled), far short of the long extension an up-to builds first, so a shorter
     /// one is built; at most 15 is needed (z 10 to 25 at its middle). Each is the half cylinder
-    /// 25 high, π · 10 · 25 = 250π, one face. Extended 25 (past the fold) it is refused with the
-    /// kernel's reason, not as a failure, and the design is as it was.
+    /// 25 high, π · 10 · 25 = 250π, one face. Extended 25 (past the fold) the top goes up the
+    /// rulings, 25 along each, and the reply says it is met at its middle only and why: the half
+    /// cylinder up to the cut, 150π - 100, and 10π · 25 more.
     #[test]
     fn extend_a_slanted_trimmed_edge_up_to_a_target_and_past_its_fold() {
         let want = 250.0 * std::f64::consts::PI;
@@ -11387,14 +11388,12 @@ mod tests {
             assert_eq!(s.world_state().unwrap().body("Half").unwrap().body.face_count(), 1, "{ask}");
             run(&mut s, "edit.undo", json!({}));
         }
-        let before = s.doc.features.len();
-        let was = area(&s, "Half");
-        let far = json!({"body": "Half", "edges": [top], "distance": 25});
-        let e = s.execute("surface.extend", &far).unwrap_err().to_string();
-        assert!(e.contains("cannot be extended 25 mm") && e.contains("folds over itself"), "{e}");
-        assert!(!e.contains("failed"), "{e}");
-        assert_eq!(s.doc.features.len(), before);
-        assert_eq!(area(&s, "Half"), was);
+        let reply = run(&mut s, "surface.extend", json!({"body": "Half", "edges": [top], "distance": 25}));
+        let said = reply["warning"].as_str().unwrap_or_default();
+        assert!(said.contains("extended 25 mm at its middle only") && said.contains("folds over itself"), "{reply}");
+        let (a, want) = (area(&s, "Half"), 400.0 * std::f64::consts::PI - 100.0);
+        assert!((a - want).abs() < want * 1e-6, "{a} vs {want}");
+        assert_eq!(s.world_state().unwrap().body("Half").unwrap().body.face_count(), 1);
     }
 
     /// #30989 on a sheet of two faces: an S of two half circles r 10 meeting tangent at the

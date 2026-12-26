@@ -466,11 +466,14 @@ fn lines_past_the_built_surface_are_not_followed() {
     let asked = Asked {
         own: &on.surface,
         whole: &whole,
+        base: &on.surface,
+        base_box: &whole,
         outer,
         at: outer.iter().position(|u| u.edge == side).expect("on it"),
         distance: 2.0,
         left: winds_left(&k, &b, f, true).expect("its winding"),
         all_carried: false,
+        moves: Moves::AllAlong,
         tol: 1e-6,
     };
     let ways = ways_of(&k, &asked, |_| Ok(false)).expect("read");
@@ -494,7 +497,7 @@ fn a_line_past_a_moved_edge_that_cannot_run_on_makes_no_corner() {
         moved: &moved,
         end: (on.at)(9.0, 9.5),
         t: moved.natural_interval().max(),
-        away: Vec3::Z,
+        away: Some(Vec3::Z),
     };
     let low = cylinder_part(&k, Extent2d::from_bounds(0.0, 0.0, 180.0, 9.8));
     for (surface, meets) in [(&on.surface, true), (&low, false)] {
@@ -1188,5 +1191,129 @@ fn a_whole_cone_s_straight_side_moves_the_distance_all_along() {
                 assert!(z.abs().min((z - 40.0).abs()) < 2e-6, "{p:?} {d}: z {z}");
             }
         }
+    }
+}
+
+/// The flat patch x = u (1 + v / 10), y = v over 0 to 10 both ways: the lines that cross its side
+/// y = 10 fan out from x = 0, straight up, to x = 10 + y.
+fn fanned_patch() -> On {
+    use crate::nurbs::b_spline_surface::BSplineSurface;
+    use crate::nurbs::math::CPoint;
+    let row = |u: f64| {
+        vec![
+            CPoint::new(u, 0.0, 0.0, 1.0),
+            CPoint::new(2.0 * u, 10.0, 0.0, 1.0),
+        ]
+    };
+    let net = [row(0.0), row(10.0)];
+    let knots = [0.0, 0.0, 10.0, 10.0];
+    let patch = BSplineSurface::from_data(1, 1, 1, 1, 3, 3, &net, &knots, &knots);
+    On {
+        name: "fanned patch",
+        surface: Surface::from(patch.expect("a patch")),
+        at: Box::new(|x, y| Point3::new(x, y, 0.0)),
+        strip: Box::new(|d| d),
+    }
+}
+
+/// The part of [`fanned_patch`] up to y = `top`.
+fn fanned(on: &On, top: f64) -> Vec<Curve> {
+    vec![
+        on.line([0.0, 0.0], [10.0, 0.0]),
+        on.line([10.0, 0.0], [10.0 + top, top]),
+        on.line([10.0 + top, top], [0.0, top]),
+        on.line([0.0, top], [0.0, 0.0]),
+    ]
+}
+
+/// Edge `[s, h]` of `(b, f)` moved `d` at its middle.
+fn at_middle(k: &mut Kernel, on: &On, (b, f): (&Brep, FaceId), at: [f64; 2], d: f64) -> AtMiddle {
+    let e = on.edge(k, b, at[0], at[1]);
+    let beside = Neighbours::default();
+    extend_trim_at_middle_on_surface(k, b, f, e, d, Continuity::Natural, beside)
+        .unwrap_or_else(|e| panic!("{} {at:?} {d}: {e:?}", on.name))
+}
+
+/// A side of the box moved 3 at its middle, after the side beside it moved 2 all along and so left
+/// the face trimmed. The side x = 10 + y is then x = 10 + y + 2 sqrt 2, and the side y = 10 runs to
+/// u = 10 + sqrt 2, its middle at m = 5 + 1 / sqrt 2. The line there runs sqrt(1 + (m / 10)^2) for 1
+/// of y, so the side goes to y = 10 + 3 / that, all of it: the sheet between 0 and
+/// x = 10 + y + 2 sqrt 2 up to there. A side of no box, y = 8 of the sheet cut there, goes by the same
+/// step of y everywhere too, from its middle at u = 5.
+#[test]
+fn a_side_met_at_its_middle_moves_with_the_surface_beside_one_moved_all_along() {
+    let mut k = Kernel::default();
+    let on = fanned_patch();
+    let step = |m: f64| 3.0 / (1.0 + m * m / 100.0).sqrt();
+    let area_to = |y: f64, wider: f64| y * (10.0 + wider) + 0.5 * y * y;
+    let out = 2.0 * 2f64.sqrt();
+
+    let (b, f) = on.face(&mut k, fanned(&on, 10.0));
+    let side = grown_by(&mut k, &on, (&b, f), [15.0, 5.0], 2.0, Continuity::Natural);
+    let top = 10.0 + step(5.0 + 0.5f64.sqrt());
+    let AtMiddle { mut trim, uniform } =
+        at_middle(&mut k, &on, (&side.brep, side.face), [5.0, 10.0], 3.0);
+    assert!(!uniform);
+    assert_eq!((trim.brep.edge_list().len(), trim.added.len()), (4, 0));
+    on.assert_corners(&trim.brep, &[[0.0, top], [10.0 + top + out, top]]);
+    let a = area(&k, &mut trim.brep, trim.face);
+    assert!((a - area_to(top, out)).abs() < 1e-5, "{a}");
+
+    let (b, f) = on.face(&mut k, fanned(&on, 8.0));
+    let top = 8.0 + step(5.0);
+    let AtMiddle { mut trim, uniform } = at_middle(&mut k, &on, (&b, f), [5.0, 8.0], 3.0);
+    assert!(!uniform);
+    assert_eq!((trim.brep.edge_list().len(), trim.added.len()), (4, 0));
+    on.assert_corners(&trim.brep, &[[0.0, top], [10.0 + top, top]]);
+    let a = area(&k, &mut trim.brep, trim.face);
+    assert!((a - area_to(top, 0.0)).abs() < 1e-5, "{a}");
+}
+
+/// The torus of [`tube`] over -40 to 50 degrees of its tube, the meridian at 90 degrees round z
+/// moved out all along, then one or both of the circles beside it, which lie on the box's sides, at
+/// the middle: round the tube that is all along them too.
+///
+/// Moved 12, the meridian's own geodesic comes to both circles moved 12. Moved 25 it leans 31.912
+/// degrees from the meridian at the upper corner and 24.490 at the lower, and its geodesic turns
+/// back 127.08 (148.58) degrees round the tube, before the circle moved 25, at 193.24 (183.24): it
+/// keeps that angle instead. The areas were worked out apart from the kernel: the offset's points and
+/// the geodesics by Runge-Kutta steps, and the area under them by Gauss's rule, which give this
+/// sheet's areas with all sides picked together too.
+#[test]
+fn a_neighbour_whose_geodesic_turns_back_keeps_its_angle() {
+    let mut k = Kernel::default();
+    let on = On {
+        name: "torus",
+        surface: tube(&k, -40.0, 50.0),
+        at: Box::new(|turn, h| on_tube(h, turn)),
+        strip: Box::new(|d| d),
+    };
+    let outline = vec![
+        on.line([0.0, -40.0], [90.0, -40.0]),
+        on.line([90.0, -40.0], [90.0, 50.0]),
+        on.line([90.0, 50.0], [0.0, 50.0]),
+        on.line([0.0, 50.0], [0.0, -40.0]),
+    ];
+    let (b, f) = on.face(&mut k, outline);
+    let (low, high) = ([45.0, -40.0], [45.0, 50.0]);
+    for (d, circles, want) in [
+        (12.0, vec![high], 1440.4179),
+        (12.0, vec![low], 1467.2819),
+        (12.0, vec![low, high], 2003.1814),
+        (12.0, vec![high, low], 2003.1814),
+        (25.0, vec![high], 2283.9237),
+        (25.0, vec![low], 2294.3623),
+    ] {
+        let side = grown_by(&mut k, &on, (&b, f), [90.0, 5.0], d, Continuity::Natural);
+        let mut now = (side.brep, side.face);
+        for at in &circles {
+            let AtMiddle { trim, uniform } = at_middle(&mut k, &on, (&now.0, now.1), *at, d);
+            assert!(uniform, "{d} {at:?}");
+            let counts = (trim.brep.edge_list().len(), trim.added.len());
+            assert_eq!(counts, (4, 0), "{d} {at:?}");
+            now = (trim.brep, trim.face);
+        }
+        let a = area(&k, &mut now.0, now.1);
+        assert!((a - want).abs() < 1e-5 * want, "{d} {circles:?}: {a}");
     }
 }

@@ -47,7 +47,11 @@
 //! along the surface's own parameter line where it runs along one, else along the geodesic
 //! leaving its end along its tangent (or, at a rounded or an inside corner, kept or cut back; one
 //! whose corner another face has too by an edge of its own, [`extend_sheet_keeping`]), its holes
-//! kept, and the surface continued as asked past the sides of its box the new trim crosses.
+//! kept, and the surface continued as asked past the sides of its box the new trim crosses. Where
+//! that offset cannot be built the edge moves by one step of the surface's parameters instead, the
+//! distance met at its middle ([`extend_trim_at_middle_on_surface`]), said so as for a whole side
+//! ([`ExtendNote::MiddleOnly`]): so a side can still be extended after another one, moved all
+//! along, has left the face trimmed.
 //!
 //! The edge is a record index ([`Order`]); which edge a pick means is the application's.
 //!
@@ -75,7 +79,9 @@ use solidcore::topology::brep::sheet::{
 };
 use solidcore::topology::brep::side_extend::{extended_side, faces_of};
 use solidcore::topology::brep::trim_extend::corner::corner_distances;
-use solidcore::topology::brep::trim_extend::curved::{extend_trim_keeping_on_surface, Neighbours};
+use solidcore::topology::brep::trim_extend::curved::{
+    extend_trim_at_middle_on_surface, extend_trim_keeping_on_surface, Neighbours,
+};
 use solidcore::topology::brep::trim_extend::turn::room_to_a_turn;
 /// The room a sheet's edges have round their cylinder ([`extend_room_to_a_turn`]).
 pub use solidcore::topology::brep::trim_extend::turn::TurnRoom;
@@ -119,7 +125,8 @@ pub enum Measure {
     /// ([`Surface::distance_is_uniform`]); otherwise its trim grows within the surface
     /// ([`extend_trim_keeping_on_surface`]: the edge's geodesic offset), and where that cannot be
     /// built the surface grows past the side as [`Measure::AtMiddle`] has it, with
-    /// [`ExtendNote::MiddleOnly`].
+    /// [`ExtendNote::MiddleOnly`]. A face trimmed within its surface is extended the same way
+    /// whichever is asked.
     AllAlong,
     /// At the middle of the side of its surface's box the edge runs along, for a curved face
     /// that is that whole box: one extension parameter for the whole side, solved there
@@ -133,10 +140,11 @@ pub enum Measure {
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum ExtendNote {
-    /// Asked [`Measure::AllAlong`], the distance is met at the middle of the side only: the
-    /// edge's offset across the surface could not be built at that distance (it folds over
-    /// itself, leaves the surface, or the surface cannot be continued under it), so the surface
-    /// grew past the side by one parameter, as [`Measure::AtMiddle`] has it.
+    /// The distance is met at the middle of the edge only: the edge's offset across the surface
+    /// could not be built at that distance (it folds over itself, leaves the surface, or the
+    /// surface cannot be continued under it), so the surface grew past the side by one parameter, as
+    /// [`Measure::AtMiddle`] has it; or, a face trimmed within its surface, the edge moved by one
+    /// step of that parameter ([`extend_trim_at_middle_on_surface`]), whatever was asked.
     MiddleOnly {
         /// The longest distance the offset route names that it builds, where it names one.
         uniform_up_to: Option<f64>,
@@ -637,7 +645,7 @@ fn one_face(
                     kept: keep.corners,
                     all_carried: false,
                 };
-                return Ok(curved_trim_grown(k, b, f, picked, how, distance, beside)?.map(plain));
+                return trimmed_side(k, b, f, picked, how, distance, beside);
             }
             Err(e) => return Ok(Err(e)),
         };
@@ -725,11 +733,7 @@ fn all_along(
         Ok(Err(why)) => why,
         Err(e) => refused(e),
     };
-    let uniform_up_to = match why {
-        Error::TooFar { largest, .. } => largest,
-        _ => None,
-    };
-    let note = Some(ExtendNote::MiddleOnly { uniform_up_to, why });
+    let note = Some(middle_only(why));
     Ok(surface_grown(
         k,
         b,
@@ -743,6 +747,60 @@ fn all_along(
         keep.side_splits,
     )?
     .map(|r| (r, note)))
+}
+
+/// [`one_face`] on a curved face trimmed within its surface: its trim grown by the edge's offset
+/// across the surface ([`curved_trim_grown`]), or where that is refused by one step of the surface's
+/// parameters, the distance met at the edge's middle ([`trim_grown_at_middle`]), as [`all_along`]
+/// has it for a whole side. Said ([`ExtendNote::MiddleOnly`], with why the offset was refused) but
+/// where that step is the distance all along the edge too. Refused as the offset is where neither is
+/// built: that reason says which shorter distance to ask.
+fn trimmed_side(
+    k: &mut Kernel,
+    b: &Brep,
+    f: FaceId,
+    picked: EdgeId,
+    how: Continuity,
+    distance: f64,
+    beside: Neighbours<'_>,
+) -> solidcore::Result<Result<(Brep, Option<ExtendNote>)>> {
+    let why = match curved_trim_grown(k, b, f, picked, how, distance, beside)? {
+        Ok(r) => return Ok(Ok(plain(r))),
+        // no route extends an edge of a hole, or by less than the tolerance
+        Err(why @ (Error::Argument | Error::NoEffect)) => return Ok(Err(why)),
+        Err(why) => why,
+    };
+    match trim_grown_at_middle(k, b, f, picked, how, distance, beside) {
+        Ok(Ok((r, true))) => Ok(Ok(plain(r))),
+        Ok(Ok((r, false))) => Ok(Ok((r, Some(middle_only(why))))),
+        Err(e) if e.is_cancelled() => Err(e),
+        Ok(Err(_)) | Err(_) => Ok(Err(why)),
+    }
+}
+
+/// [`ExtendNote::MiddleOnly`] of an edge whose offset was refused for `why`.
+fn middle_only(why: Error) -> ExtendNote {
+    let uniform_up_to = match why {
+        Error::TooFar { largest, .. } => largest,
+        _ => None,
+    };
+    ExtendNote::MiddleOnly { uniform_up_to, why }
+}
+
+/// The face `f` of `b` with its trim grown past `picked`, the edge moved by one step of the surface's
+/// parameters with the distance met at its middle ([`extend_trim_at_middle_on_surface`]), and whether
+/// that is the distance all along it.
+fn trim_grown_at_middle(
+    k: &mut Kernel,
+    b: &Brep,
+    f: FaceId,
+    picked: EdgeId,
+    how: Continuity,
+    distance: f64,
+    beside: Neighbours<'_>,
+) -> solidcore::Result<Result<(Brep, bool)>> {
+    let made = extend_trim_at_middle_on_surface(k, b, f, picked, distance, how, beside)?;
+    Ok(trim_finished(k, b, f, picked, made.trim)?.map(|r| (r, made.uniform)))
 }
 
 /// [`one_face`] on a plane face by its trim ([`extend_trim`]): the edge, on its outer loop,
