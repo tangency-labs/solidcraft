@@ -790,8 +790,9 @@ fn round_face(body: &Body, q: &Query, f: usize, tol: f64) -> Option<RoundFace> {
 }
 
 /// A point inside face `f`, decided on the face by the kernel: a flat face's region's inner
-/// point; a round face's first edge's middle, moved a little along the axis or round it, onto
-/// whichever side the face lies.
+/// point; a round face's first edge's middle, moved a little off the edge, along the axis or
+/// round it, onto whichever side the face lies. A point left on the edge would name the face
+/// across it as often as `f` ([`face_at`]).
 fn inside_point(body: &Body, q: &Query, f: usize, flat: Option<&Flat>, axis: Option<Vec3>, tol: f64) -> Option<[f64; 3]> {
     if let Some(flat) = flat {
         let p = flat.region.interior_point();
@@ -801,13 +802,24 @@ fn inside_point(body: &Body, q: &Query, f: usize, flat: Option<&Flat>, axis: Opt
     let e = *face_edges(q, f).first()?;
     let [t0, t1] = q.edge_interval(e)?;
     let (p, tangent) = q.edge_at(e, 0.5 * (t0 + t1))?;
-    let directions = round_directions(array(axis), array(tangent)).ok()?;
+    let mut directions = round_directions(array(axis), array(tangent)).ok()?;
+    if directions.len() < 4 {
+        // The edge runs along the axis (where a bend runs into its leg), so a step along the axis
+        // stays on it: only the two round the axis leave it, the last two the kernel gives.
+        let n = q.face_normal(f, q.face_uv(f, p, tol)?)?;
+        directions = wall_steps(array(axis), array(n)).ok()?.into_iter().skip(2).collect();
+    }
     // A narrow wall (a short band, a small radius in a large body) holds no probe a thousandth of
     // the body out: each failed round tries a quarter as far, down to ten times the slack.
     let floor = tol * 10.0;
-    std::iter::successors(Some((body.size() * 1e-3).max(floor)), |s| Some(s * 0.25).filter(|s| *s >= floor))
-        .find_map(|step| directions.iter().find_map(|d| body.point_lies_on_face(f, p + vec3(*d) * step, step * 0.5).ok().flatten()))
-        .map(array)
+    let (step, on) = std::iter::successors(Some((body.size() * 1e-3).max(floor)), |s| Some(s * 0.25).filter(|s| *s >= floor)).find_map(|step| {
+        directions.iter().find_map(|d| body.point_lies_on_face(f, p + vec3(*d) * step, step * 0.5).ok().flatten()).map(|on| (step, on))
+    })?;
+    // The probe passes up to half a step past an edge, so on a face about a step wide (a shallow
+    // bend of a small radius in a long part), or beside a hole, it can lie on or past another edge:
+    // the kernel's point nearest it that is clear of every edge of the face. A probe that is clear
+    // already is that point; one with no such point is kept.
+    Some(array(body.face_point_clear_of_edges(f, on, step * 0.25).ok().flatten().unwrap_or(on)))
 }
 
 /// Face `f`'s loops read in `frame` as closed polygons through its edges' exact points (a
@@ -6209,6 +6221,23 @@ mod tests {
         // 8 profile sides and 2 ends: 6 paired; the leg tips and the two ends are rims.
         let c = completeness(&a, &confident(&a));
         assert_eq!((c.faces, c.paired.len(), c.rims.len(), c.reported.len()), (10, 6, 4, 0), "{c:?}");
+    }
+
+    #[test]
+    fn a_bends_stored_points_lie_off_its_tangent_edges_and_find_it_again() {
+        // The bend's faces run a quarter turn about (0, 5), from the edges at x = 0 to those at
+        // y = 5: a point on one of them is a leg's as much as the bend's (#38570).
+        let part = leg_bend_leg();
+        let a = analyze(&part, &opts(5.0)).unwrap();
+        let round: Vec<&Pair> = a.pairs.iter().filter(|p| p.is_round()).collect();
+        assert_eq!(round.len(), 1, "{:?}", a.pairs);
+        for p in round[0].points {
+            assert!(p[0] > 1e-3 && p[1] < 5.0 - 1e-3, "{p:?}");
+            assert!((0.0..=20.0).contains(&p[2]), "{p:?}");
+        }
+        let points: Vec<[[f64; 3]; 2]> = a.pairs.iter().map(|p| p.points).collect();
+        let again = pairs_at(&part, &a, &points).unwrap();
+        assert_eq!(again.iter().map(|p| p.faces).collect::<Vec<_>>(), a.pairs.iter().map(|p| p.faces).collect::<Vec<_>>());
     }
 
     /// A plate 40 x 30 x 3 with two slots 12 x 20 (x 4..16 and 24..36, y 5..25).

@@ -360,6 +360,75 @@ fn a_wall_half_covered_by_a_pad_is_left_for_a_decision() {
     assert!(warning.contains("2 pairs need a decision"), "{warning}");
 }
 
+/// #38570: a bend's stored points lie inside its two round faces, off the tangent edges where it
+/// runs into its legs, so the feature finds the bend again and not a leg. A strip 2 thick and 20
+/// wide with one quarter bend of radii 6 and 8 (halfway 7) and legs of 53 beside it: the bend made
+/// by two fillets or drawn as arcs, 2 x 53 x 20 + 7 pi / 2 x 20 = 2339.911 mm² in one sheet of
+/// three faces. A quarter ring of radii 27.5 and 30 on its own: 28.75 pi / 2 x 20 = 903.208 mm².
+#[test]
+fn a_bend_between_two_flat_legs_is_built_with_them() {
+    use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
+    let strip = 2.0 * 53.0 * 20.0 + 7.0 * FRAC_PI_2 * 20.0;
+    let ring = 28.75 * FRAC_PI_2 * 20.0;
+    let extruded = || ("solid.extrude", json!({"distance": 20, "operation": "new", "body_name": "Part"}));
+    let corner = json!({"points": [[0, -1], [61, -1], [61, 60], [59, 60], [59, 1], [0, 1]], "closed": true});
+    let filleted = vec![
+        ("sketch.create", json!({"plane": "XY", "name": "K"})),
+        ("sketch.line", corner),
+        ("sketch.finish", json!({})),
+        extruded(),
+        ("solid.fillet", json!({"edges": [[59, 1, 10]], "radius": 6, "body": "Part"})),
+        ("solid.fillet", json!({"edges": [[61, -1, 10]], "radius": 8, "body": "Part"})),
+    ];
+    // The bend's centre is (53, 7): the middle of an arc of radius r is r / sqrt 2 off it each way.
+    let mid = |r: f64| json!([53.0 + r * FRAC_1_SQRT_2, 7.0 - r * FRAC_1_SQRT_2]);
+    let drawn = vec![
+        ("sketch.create", json!({"plane": "XY", "name": "K"})),
+        ("sketch.line", json!({"points": [[0, -1], [53, -1]]})),
+        ("sketch.arc.three_point", json!({"start": [53, -1], "through": mid(8.0), "end": [61, 7]})),
+        ("sketch.line", json!({"points": [[61, 7], [61, 60], [59, 60], [59, 7]]})),
+        ("sketch.arc.three_point", json!({"start": [59, 7], "through": mid(6.0), "end": [53, 1]})),
+        ("sketch.line", json!({"points": [[53, 1], [0, 1], [0, -1]]})),
+        ("sketch.finish", json!({})),
+        extruded(),
+    ];
+    let through = |r: f64| json!([r * FRAC_1_SQRT_2, -r * FRAC_1_SQRT_2]);
+    let alone = vec![
+        ("sketch.create", json!({"plane": "XZ", "name": "S"})),
+        ("sketch.arc.three_point", json!({"start": [30, 0], "through": through(30.0), "end": [0, -30]})),
+        ("sketch.arc.three_point", json!({"start": [27.5, 0], "through": through(27.5), "end": [0, -27.5]})),
+        ("sketch.line", json!({"points": [[30, 0], [27.5, 0]]})),
+        ("sketch.line", json!({"points": [[0, -30], [0, -27.5]]})),
+        ("sketch.finish", json!({})),
+        extruded(),
+    ];
+    // A bend of 30 degrees and radii 1 and 2 about (0, 2), 40 wide between legs of 350: its inner
+    // arc is pi / 6 = 0.524 long, less than the thousandth of the part (0.68) a point is first
+    // moved off its edge. 2 x 350 x 40 + 1.5 pi / 6 x 40 = 28031.416 mm².
+    let (sin_15, cos_15, cos_30) = (0.258_819_045_102_520_74, 0.965_925_826_289_068_3, 0.866_025_403_784_438_6);
+    let along = |[x, y]: [f64; 2]| [x + 350.0 * cos_30, y + 175.0];
+    let (outer, inner) = ([1.0, 2.0 - 2.0 * cos_30], [0.5, 2.0 - cos_30]);
+    let shallow = vec![
+        ("sketch.create", json!({"plane": "XY", "name": "K"})),
+        ("sketch.line", json!({"points": [[-350, 0], [0, 0]]})),
+        ("sketch.arc.three_point", json!({"start": [0, 0], "through": [2.0 * sin_15, 2.0 - 2.0 * cos_15], "end": outer})),
+        ("sketch.line", json!({"points": [outer, along(outer), along(inner), inner]})),
+        ("sketch.arc.three_point", json!({"start": inner, "through": [sin_15, 2.0 - cos_15], "end": [0, 1]})),
+        ("sketch.line", json!({"points": [[0, 1], [-350, 1], [-350, 0]]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"distance": 40, "operation": "new", "body_name": "Part"})),
+    ];
+    let long = 2.0 * 350.0 * 40.0 + 1.5 * FRAC_PI_2 / 3.0 * 40.0;
+    let cases = [("fillets", filleted, strip, 3), ("arcs", drawn, strip, 3), ("ring", alone, ring, 1), ("shallow", shallow, long, 3)];
+    for (what, commands, expected, faces) in cases {
+        let mut s = design(&commands);
+        let (area, warning) = midsurface_area(&mut s, "Part", json!({}));
+        assert!((area - expected).abs() < 1e-3, "{what}: {area} against {expected}, {warning}");
+        assert!(warning.is_empty(), "{what}: {warning}");
+        assert_eq!(s.model.state().body("Mid").map(|b| b.body.face_count()), Some(faces), "{what}");
+    }
+}
+
 /// A bore of radius 0.33 runs along a whole wall 125.78 x 34.47, 2.43 thick, on a 125.78 x 67.71 x
 /// 3.86 plate: the wall is left for a decision, also where the bore breaks into a small recess. Only
 /// the plate's sheet beside the wall is built: 125.78 (67.71 - 2.43) = 8210.9184.
