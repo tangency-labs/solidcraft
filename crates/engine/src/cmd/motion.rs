@@ -17,8 +17,8 @@ use solidcraft_kernel::{Body, KernelError};
 
 use super::CommandSpec;
 use super::joints::{
-    apply_solution, apply_solution_in_place, cam_rounds, cams_left_behind, cannot_move, drive_solution, drive_solution_on, effective_values,
-    joint_id, link_sets, occurrence_id, set_recoupled, value,
+    apply_solution, apply_solution_in_place, cam_rounds, cam_seats, cams_left_behind, cannot_move, drive_solution, drive_solution_on,
+    effective_values, joint_id, link_sets, occurrence_id, set_recoupled, value,
 };
 use crate::params::{bad, bool_, move3, str_, unique_reference, vec3};
 use crate::schema::motion::{
@@ -873,12 +873,12 @@ fn drive_with_contact_within(
     };
     // A position that moves the part a cam turns on is placed again from the start, with the cam's
     // table for where the part stands there: the follower goes with it, and contacts see it so.
-    let rounds = cam_rounds(&s.doc);
+    let seats = cam_seats(&s.doc);
     let mut set = |s: &mut Session, t: f64| {
-        let mut cams = CamTables::new();
+        let (mut seats, mut cams) = (seats.clone(), CamTables::new());
         let mut sol = place(s, t, &cams);
-        for _ in 0..rounds {
-            let behind = cams_left_behind(&s.doc, &s.model.state());
+        for _ in 0..cam_rounds(&seats) {
+            let behind = cams_left_behind(&s.doc, &s.model.state(), &mut seats);
             if behind.is_empty() {
                 break;
             }
@@ -1223,7 +1223,7 @@ fn stretch(cache: &contact_sweep::ContactGeometry, path: &[&[Mat]], values: &[&[
 }
 
 /// Cam tables (`MotionLink::lift`, with the link's ratio) by the index of their link.
-type CamTables = std::collections::BTreeMap<usize, (f64, Vec<f64>)>;
+type CamTables = BTreeMap<usize, (f64, Vec<f64>)>;
 
 /// The design a drive placed its last position in. It is held weakly: while it is remembered, no
 /// other design can take its address, so a design at that address is that design.
