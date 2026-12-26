@@ -4245,7 +4245,7 @@ fn turn_end_seams(
     let faces_of = |b: &Brep, e: EdgeId| {
         let mut faces = edge::faces(b, e, None)?;
         faces.sort();
-        Ok::<_, solidcore::SolidError>(faces)
+        Ok::<_, SolidError>(faces)
     };
     let one_size = asked.sizes.len() == 1;
     let size = |i: usize| asked.sizes.get(if one_size { 0 } else { i }).copied();
