@@ -1422,7 +1422,7 @@ pub(super) fn read_left_out_bodies_with_repairs(
                         realigned = Some((out.inherited, out.removed));
                     }
                     f.kind = kind;
-                    f.link_faces = faces;
+                    f.link_faces = faces.into();
                     update_source_names = true;
                 }
             }
@@ -2908,11 +2908,6 @@ fn linked_bodies(
     // An importer's file keeps no components (Insert Design refuses `structure` for one).
     let (mut read, source, images, failing) =
         design_bodies_failing(&Source::File(file.to_path_buf()), &made.design, None, s.validation(), false, false, false)?;
-    // What `design_bodies` remembers is keyed by the bytes it read: for this link, the file's.
-    // Not for a design with a failing feature: a later update must refuse it unless it allows it.
-    if !failing {
-        remember_read(file, None, None, StepImportMode::default(), digest(bytes), &read.1, &read.2, &read.4, &read.3, &read.5, &read.6);
-    }
     read.1.warnings.extend(made.notes);
     if let Some(kept) = s.doc_mut().links.get_mut(&comp).and_then(|l| l.importer.as_mut()) {
         kept.version = Some(made.version);
@@ -4224,9 +4219,9 @@ fn inherit_faces(
             replaced.push(old);
         } else {
             if let Some(face_name) = &old.name {
-                let named: Vec<usize> = (0..body.body.face_count()).filter(|i| solidcraft_doc::naming::face_has_name(body, *i, face_name)).collect();
+                let named: Vec<usize> = (0..body.body.face_count()).filter(|i| solidcraft_doc::naming::face_has_look(body, *i, face_name)).collect();
                 if solidcraft_doc::naming::is_split_piece_match(body, face_name, &named) {
-                    blocked.extend(named);
+                    blocked.extend(solidcraft_doc::appearance::seam_connected_split_pieces(body, face_name, &named));
                 } else {
                     blocked.extend(solidcraft_doc::naming::faces_with_stem(body, face_name));
                 }
@@ -4245,7 +4240,7 @@ fn inherit_faces(
             // Keep that baseline as a tombstone if the local override is later removed.
             if let Some(old) = previous.iter().find(|old| {
                 names.get(*index).is_some_and(|name| old.name.as_ref() == Some(name))
-                    || old.name.as_deref().is_some_and(|old_name| solidcraft_doc::naming::face_has_name(body, *index, old_name))
+                    || old.name.as_deref().is_some_and(|old_name| solidcraft_doc::naming::face_has_look(body, *index, old_name))
             }) {
                 let mut old = old.clone();
                 old.body = name.into();
@@ -5254,22 +5249,6 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
         LinkedImages { images, warnings: image_warnings, .. },
     ) = taken;
     if let Some((_, notes)) = produced {
-        // What `design_bodies` remembers is keyed by the bytes it read: for this link, the file's.
-        if let Some(file) = source.file() {
-            remember_read(
-                file,
-                None,
-                None,
-                StepImportMode::default(),
-                digest(bytes.as_slice()),
-                &sf,
-                &faces,
-                &properties,
-                &metadata,
-                &meshes,
-                &repair_notes,
-            );
-        }
         sf.warnings.extend(notes);
     }
     sf.warnings.extend(repair_notes);
@@ -5305,13 +5284,30 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
         c.properties = free_properties(&metadata);
     }
     let source_names = sf.body_names.clone();
+    // A suppressed or rolled-back feature's body is not in the model, but the design still keeps
+    // the component and frame of its name: number the new bodies past such a name (#30982). The
+    // link keeps the file's own names (`source_names`), which Update Links matches bodies by.
+    // A link that keeps the design's components also writes such a record for each of its
+    // bodies, which would move an older body of the same name that has none.
+    let held = if structure { stored_body_names(&s.doc) } else { Default::default() };
+    super::file::import::avoid_stale_body_names(s, &sf.kind, Some(&sf.import), &[], &held, &mut sf.body_names);
+    // The names the solid bodies will have, which the mesh bodies' names must be numbered past.
+    let solid_names: Vec<String> = match &sf.kind {
+        FeatureKind::Import { skip, .. } if !meshes.is_empty() => {
+            solidcraft_doc::import_body_names(&s.model.state(), &sf.body_names, &sf.import, skip).into_iter().flatten().collect()
+        }
+        _ => Vec::new(),
+    };
     let id = s.doc_mut().add_feature(sf.kind, Some(&name))?;
     if let Some(f) = s.doc_mut().feature_mut(id) {
         f.component = comp;
         f.body_names = sf.body_names;
-        f.link_faces = faces;
+        f.link_faces = faces.into();
     }
     let mesh_feature = add_link_meshes(s, comp, &name, &source.mesh_file(), meshes)?;
+    if let Some(mesh) = mesh_feature {
+        number_new_link_meshes(s, mesh, &solid_names, &held);
+    }
     if let Some(o) = s.doc_mut().occurrences.iter_mut().find(|o| Some(o.id) == occ) {
         o.transform = transform;
         if let Some(expressed) = expressed {
@@ -5970,7 +5966,7 @@ fn apply_evaluated_link(
     }
     let took = mesh_changed || threads_changed || took;
     let same = matches!(&eval.kind, FeatureKind::Import { step, records, .. } if *step == old.0 && *records == old.1);
-    let kept = ctx.s.doc.feature(link.feature).map(|f| &f.link_faces);
+    let kept = ctx.s.doc.feature(link.feature).map(|f| &*f.link_faces);
     if same && kept == Some(&eval.faces) {
         if ctx.s.doc.links.get(&comp).is_some_and(|kept| kept.source_names != eval.body_names)
             && let Some(kept) = ctx.s.doc_mut().links.get_mut(&comp)
@@ -6090,7 +6086,7 @@ fn apply_evaluated_link(
             f.kind = eval.kind;
         }
         // A link made before the design's face names were kept gets them here.
-        f.link_faces = eval.faces;
+        f.link_faces = eval.faces.into();
     }
     if realigned.is_some() || (!same && old_names.is_empty()) {
         ctx.realigned_features.insert(link.feature);
@@ -6583,44 +6579,9 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
                 if only_if_unchanged {
                     continue;
                 }
-                let kept_faces = s
-                    .doc
-                    .feature(link.feature)
-                    .filter(|_| {
-                        link.step_names.is_some() || (!link.inherited.is_empty() && link.inherited.iter().all(LinkedBodyProperties::is_recorded))
-                    })
-                    .filter(|_| !holds_unsettled_expressions(&s.doc, comp, &link))
-                    .map(|f| digest(f.link_faces.as_slice()));
-                if let Some((known, properties, metadata, body_names)) = kept_faces.and_then(|faces| {
-                    let meshes = link_meshes(s, comp, &link);
-                    unchanged_read(
-                        &file,
-                        selected_configuration(&link),
-                        link.step_names.as_deref(),
-                        StepImportMode::default(),
-                        digest(bytes.as_slice()),
-                        import_source_digest(&old.0, old.1.as_deref()),
-                        faces,
-                        meshes,
-                    )
-                }) {
-                    if let Some(kept) = s.doc_mut().links.get_mut(&comp) {
-                        kept.file_sha256 = Some(read);
-                        if kept.source_names != body_names {
-                            kept.source_names = body_names;
-                        }
-                    }
-                    link_warnings[slot].extend(known);
-                    let (took, kept) = inherit_metadata(s, comp, &metadata);
-                    link_warnings[slot].extend(kept);
-                    let threads_changed = apply_link_threads(s, link.feature, &properties);
-                    if threads_changed {
-                        needs_first_refresh = true;
-                    }
-                    post_entries.push(PostRefreshEntry::Inherit { comp, cname, properties, changed: took || threads_changed });
-                    read_components.push(comp);
-                    continue;
-                }
+                // The plugin reads every changed file. What an earlier read of these bytes gave is not
+                // taken for it: it depends on the plugin and on the link's options, and may depend
+                // on the plugin's settings and on files beside this one.
                 let (linked, source, images, failing) = match linked_bodies(s, comp, &file, &bytes, &link, false, false) {
                     Ok(read_linked) => read_linked,
                     Err(e) if go_on => {
@@ -7113,6 +7074,33 @@ fn add_link_meshes(s: &mut Session, comp: u64, name: &str, file: &str, meshes: V
     Ok(Some(id))
 }
 
+/// Every body name the design's features keep, of bodies the model has now or not: consumed,
+/// removed, suppressed and rolled-back ones too.
+fn stored_body_names(doc: &Document) -> std::collections::HashSet<String> {
+    let mut names = std::collections::HashSet::new();
+    for f in &doc.features {
+        names.extend(f.body_names.iter().chain(&f.kept_names).filter(|n| !n.is_empty()).cloned());
+        if let FeatureKind::FrameMember { names: members, .. } = &f.kind {
+            names.extend(members.values().cloned());
+        }
+    }
+    names
+}
+
+/// Number the bodies of a link's new Mesh Import feature `mesh` past the names held by others
+/// ([`super::file::import::avoid_stale_body_names`], #30982).
+fn number_new_link_meshes(s: &mut Session, mesh: u64, also_taken: &[String], also_held: &std::collections::HashSet<String>) {
+    let mut names = Vec::new();
+    if let Some(f) = s.doc.feature(mesh) {
+        super::file::import::avoid_stale_body_names(s, &f.kind, None, also_taken, also_held, &mut names);
+    }
+    if !names.is_empty()
+        && let Some(f) = s.doc_mut().feature_mut(mesh)
+    {
+        f.body_names = names;
+    }
+}
+
 /// Give `link`'s Mesh Import feature in the linked component `comp` the name of the design
 /// `file` alone ([`mesh_file_name`]) when it keeps another, such as the whole path a design saved
 /// before kept. The document is touched only when the name changes (#35923).
@@ -7125,6 +7113,36 @@ fn name_link_meshes(s: &mut Session, comp: u64, link: &DesignLink, file: &Path) 
     if kept_other && let Some(FeatureKind::MeshImport { file: kept, .. }) = s.doc_mut().feature_mut(id).map(|f| &mut f.kind) {
         *kept = name;
     }
+}
+
+/// The names a link's Mesh Import feature stores for `new`, its design's mesh bodies now, given the
+/// names `stored` for `old`. A name goes with its mesh, which the design's own name tells (the first
+/// `Cube` stays the first `Cube`). A number given to a mesh that is gone goes with it, so a feature
+/// that uses that body does not take another mesh for it; a name the user gave stays in its place.
+fn names_of_updated_meshes(stored: &[String], old: &[MeshData], new: &[MeshData]) -> Vec<String> {
+    if stored.iter().all(String::is_empty) {
+        return stored.to_vec();
+    }
+    let mut places: std::collections::HashMap<&str, std::collections::VecDeque<usize>> = std::collections::HashMap::new();
+    for (k, mesh) in old.iter().enumerate() {
+        places.entry(mesh.name.as_str()).or_default().push_back(k);
+    }
+    let was: Vec<Option<usize>> = new.iter().map(|m| places.get_mut(m.name.as_str())?.pop_front()).collect();
+    let stays: std::collections::HashSet<usize> = was.iter().flatten().copied().collect();
+    let numbered = |name: &str, k: usize| {
+        let base = old.get(k).map_or("", |m| m.name.trim());
+        let number = name.strip_prefix(if base.is_empty() { "Body" } else { base }).and_then(|n| n.strip_prefix(" (")?.strip_suffix(')'));
+        number.is_some_and(|n| n.parse::<u64>().is_ok())
+    };
+    let name = |k: usize| stored.get(k).cloned().unwrap_or_default();
+    was.iter()
+        .enumerate()
+        .map(|(k, was)| match was {
+            Some(was) => name(*was),
+            None if stays.contains(&k) || numbered(&name(k), k) => String::new(),
+            None => name(k),
+        })
+        .collect()
 }
 
 /// Give the linked component `comp` its design's mesh bodies `meshes`: its Mesh Import feature
@@ -7149,11 +7167,22 @@ fn set_link_meshes(s: &mut Session, comp: u64, link: &DesignLink, name: &str, fi
         }
         Some((id, false)) => {
             if let Some(f) = s.doc_mut().feature_mut(id) {
+                if let FeatureKind::MeshImport { meshes: old, .. } = &f.kind {
+                    f.body_names = names_of_updated_meshes(&f.body_names, old, &meshes);
+                }
                 f.kind = FeatureKind::MeshImport { file: file.to_string(), meshes };
             }
             Ok(true)
         }
-        None => add_link_meshes(s, comp, name, file, meshes).map(|id| id.is_some()),
+        None => {
+            // The link's first mesh bodies: no body there now is renamed.
+            let held = if link.tree.is_some() { stored_body_names(&s.doc) } else { Default::default() };
+            let made = add_link_meshes(s, comp, name, file, meshes)?;
+            if let Some(mesh) = made {
+                number_new_link_meshes(s, mesh, &[], &held);
+            }
+            Ok(made.is_some())
+        }
     }
 }
 
@@ -8979,7 +9008,7 @@ fn take_design(
     let source_names = sf.body_names.clone();
     let geometry_changed =
         !s.doc.feature(link.feature).is_some_and(|f| same_import_source(&f.kind, &sf.kind)) || link_meshes(s, comp, link) != meshes.as_slice();
-    let faces_changed = s.doc.feature(link.feature).is_none_or(|f| f.link_faces != faces);
+    let faces_changed = s.doc.feature(link.feature).is_none_or(|f| *f.link_faces != faces);
     let path = stored(s.path.as_deref(), file);
     let mut warnings = sf.warnings;
     warnings.extend(repair_notes);
@@ -9086,7 +9115,7 @@ fn take_design(
             f.body_names = old_names;
         }
         f.kind = sf.kind;
-        f.link_faces = faces;
+        f.link_faces = faces.into();
     }
     warnings.extend(lost_body_overrides(&s.doc, link.feature, &removed, &other_bodies, &names_before, &link.inherited));
     remove_stale_body_properties(s.doc_mut(), link.feature, &removed, &other_bodies);
@@ -10482,6 +10511,8 @@ mod tests {
 
     #[test]
     fn update_links_reads_again_only_the_designs_that_changed() {
+        // The evaluation counts below rest on this test's READS cache entries, which other tests clear (#37675).
+        let _reads_guard = READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("solidcraft-link-reads-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (plate, block) = (dir.join("plate.solidcraft"), dir.join("block.solidcraft"));
@@ -10679,7 +10710,7 @@ mod tests {
         let mut s = Session::default();
         let feature = run(&mut s, "component.insert_design", json!({"path": path, "name": "Plate"}))["feature"].as_u64().unwrap();
         if older {
-            s.doc_mut().feature_mut(feature).unwrap().link_faces.clear();
+            s.doc_mut().feature_mut(feature).unwrap().link_faces = Default::default();
             s.refresh();
         }
         run(&mut s, "occurrence.ground", json!({"occurrence": "Plate:1", "grounded": true}));
@@ -11793,7 +11824,7 @@ mod tests {
         let feature = link.feature;
 
         // Simulate a positional tie-numbered carried face (`#2`) on the linked plate's bore wall.
-        let mut carried = s.doc.feature(feature).unwrap().link_faces.clone();
+        let mut carried = s.doc.feature(feature).unwrap().link_faces.to_vec();
         for body in &mut carried {
             for face in body {
                 if face.contains(":side") && !face.contains('#') {
@@ -11801,7 +11832,7 @@ mod tests {
                 }
             }
         }
-        s.doc_mut().feature_mut(feature).unwrap().link_faces = carried;
+        s.doc_mut().feature_mut(feature).unwrap().link_faces = carried.into();
         s.refresh();
         let tie_name = {
             let st = s.model.state();
@@ -11827,7 +11858,7 @@ mod tests {
         let update = run(&mut s, "component.update_links", json!({}));
         assert_eq!(update["updated"], json!(["Plate"]), "{update}");
         // Re-apply the tie-numbered carried name on the updated import and check the shift warning.
-        let mut after_carried = s.doc.feature(feature).unwrap().link_faces.clone();
+        let mut after_carried = s.doc.feature(feature).unwrap().link_faces.to_vec();
         for body in &mut after_carried {
             for face in body {
                 if face.contains(":side") && !face.contains('#') {
@@ -11835,7 +11866,7 @@ mod tests {
                 }
             }
         }
-        s.doc_mut().feature_mut(feature).unwrap().link_faces = after_carried;
+        s.doc_mut().feature_mut(feature).unwrap().link_faces = after_carried.into();
         s.refresh();
         let warnings = tie_numbered_joint_warnings(&s, "Plate", &before);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
@@ -12332,6 +12363,8 @@ mod tests {
 
     #[test]
     fn update_links_batches_refreshes_and_deduplicates_duplicate_sources() {
+        // The evaluation counts below rest on this test's READS cache entries, which other tests clear (#37675).
+        let _reads_guard = READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for with_sketch in [false, true] {
             let dir = std::env::temp_dir().join(format!("solidcraft-link-batch-par-{with_sketch}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
