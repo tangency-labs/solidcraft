@@ -18538,6 +18538,48 @@ fn copies_of_a_round_on_one_shared_face_blended_together_give_the_one_by_one_bod
     }
 }
 
+/// Copies of a chamfer that meet cannot be chamfered together. The pattern then chamfers them one
+/// by one, without first searching for the largest size that would have fitted together: that
+/// search built up to 22 more chamfers of every copy for a refusal nobody reads. A ring of radius
+/// 12, 8 round pockets of radius 2 on a circle of radius 7: neighbours are 14 sin(22.5°) = 5.358
+/// apart, more than their diameter 4 and less than 6, where 1 mm chamfers of both would only
+/// touch. The body is the one the copy-by-copy chamfers of an older pattern give.
+#[test]
+fn copies_of_a_chamfer_that_meet_are_chamfered_one_by_one_without_a_search_for_a_size_that_fits() {
+    let json = |v: serde_json::Value| -> FeatureKind { serde_json::from_value(v).unwrap() };
+    let made = |together: bool| {
+        let mut doc = Document::new("ring of pockets");
+        doc.add_feature(json(serde_json::json!({"type": "cylinder", "base": [0, 0, 0], "axis": [0, 0, 1], "radius": "12", "height": "6"})), None)
+            .unwrap();
+        let pocket = serde_json::json!({"type": "hole", "position": [7, 0, 6], "direction": [0, 0, -1], "diameter": "4", "depth": "4"});
+        let pocket = doc.add_feature(json(pocket), Some("Pocket")).unwrap();
+        let mouth = serde_json::json!({"type": "chamfer", "edges": [[5, 0, 6]], "distance": "1"});
+        let mouth = doc.add_feature(json(mouth), Some("Mouth")).unwrap();
+        let ring = serde_json::json!({
+            "type": "pattern", "features": [pocket, mouth],
+            "pattern": {"type": "circular", "origin": [0, 0, 0], "axis": [0, 0, 1], "count": "8", "angle": "360 deg"},
+            "blend_copies_together": together,
+        });
+        doc.add_feature(json(ring), Some("Pockets")).unwrap();
+        super::FILLET_COPIES_BLENDED_TOGETHER.with(|c| c.set(0));
+        super::FILLET_FIRST_COPIES_REDONE.with(|c| c.set(0));
+        super::CHAMFER_FIT_SEARCHES.with(|c| c.set(0));
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        assert!(m.results.iter().all(|r| r.error.is_none()), "together {together}: {:?}", m.results);
+        let b = &m.state().bodies[0];
+        let tried = (super::FILLET_COPIES_BLENDED_TOGETHER.with(Cell::get), super::FILLET_FIRST_COPIES_REDONE.with(Cell::get));
+        (b.body.face_count(), kernel::measure(&b.body).unwrap().volume, tried, super::CHAMFER_FIT_SEARCHES.with(Cell::get))
+    };
+    let (faces_one, volume_one, tried_one, _) = made(false);
+    let (faces, volume, tried, searches) = made(true);
+    assert_eq!(tried_one, (0, 0), "an older pattern goes one by one from the start");
+    assert_eq!(tried, (0, 1), "the copies were tried together, which failed, then made one by one");
+    assert_eq!(searches, 0, "the failed try looks for no size that fits");
+    assert_eq!(faces, faces_one);
+    assert!((volume - volume_one).abs() <= 1e-9 * volume_one, "{volume} mm³ together, {volume_one} mm³ one by one");
+}
+
 /// #27889: copies whose joint call would pass the kernel more picks than one blend call takes
 /// (1000) go one by one, and the shortcut sees that before it resolves a pick or blends a copy,
 /// so no copy is blended twice. The limit is lowered for the test: 4 holes, the original and 3
