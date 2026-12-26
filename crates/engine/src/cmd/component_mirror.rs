@@ -2,7 +2,7 @@
 //! as the same part or as a new opposite-hand part, following their source
 //! (`solidcraft_doc::occurrence_mirror`).
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use solidcraft_doc::occurrence_mirror::{self, OccurrenceMirror};
 use solidcraft_doc::{BodyName, FeatureKind, PlaneRef};
 use solidcraft_geom::prelude::*;
@@ -174,6 +174,12 @@ pub(crate) fn mirror(s: &mut Session, p: &Value, cmd: &str, frame: u64) -> Resul
     s.refresh();
     if let Some(e) = mirrored.iter().filter_map(|m| m.feature).find_map(|f| s.model.result(f).and_then(|r| r.error.clone())) {
         return Err(EngineError::Other(e));
+    }
+    // A new opposite-hand part looks like its source, as a mirrored body does.
+    for feature in mirrored.iter().filter_map(|m| m.feature) {
+        let Some(FeatureKind::Mirror { bodies, .. }) = s.doc.feature(feature).map(|f| &f.kind) else { continue };
+        let sources: Vec<String> = bodies.iter().map(|b| b.0.clone()).collect();
+        super::super::features::copies_keep_looks(s, &json!({"feature": feature}), &sources)?;
     }
     let reply = MirrorComponentsResult { occurrences: mirrored.iter().map(|m| m.occurrence).collect(), mirrored, param_warnings: Vec::new() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))

@@ -51,7 +51,7 @@ use solidcore::offset::offset_executive::p2::{
 use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
 use solidcore::offset::offset_executive::tube_pinch::offset_with_pinched_rims;
 use solidcore::offset::offset_faces::{
-    FollowedBlendMark, OffsetFacesExecutive, OffsetFacesRefusal, MARK_KEEP_EDGES,
+    outward_move, FollowedBlendMark, OffsetFacesExecutive, OffsetFacesRefusal, MARK_KEEP_EDGES,
 };
 use solidcore::offset::thin_features::shell_brep_with_walls;
 use solidcore::offset::wall_room::{
@@ -1206,7 +1206,9 @@ fn carry_face_attributes(b: &Brep, f: FaceId, made: &mut Brep) -> solidcore::Res
 
 /// Rotate one face's supporting surface about `axis` through `origin` by `angle` radians,
 /// then translate it. Lengths are in mm. The remaining faces stay on their supports and
-/// extend or trim to meet it. Returns `false` without rebuilding for an invariant support.
+/// extend or trim to meet it, except the fillets in the inside corners of a flat face moved
+/// straight out: they follow it at their sizes, as in [`offset_faces`]. Returns `false` without
+/// rebuilding for an invariant support.
 ///
 /// # Errors
 /// [`Error::Argument`] for an invalid record face, a body that is not an outward solid,
@@ -1372,6 +1374,19 @@ fn transform_face_once(
             Ok(None) => return Ok(Ok(false)),
             Err(e) => return Ok(Err(status(e, &in_order(order)))),
         };
+        // (solidcraft#37981) a flat face moved straight out takes the fillets in its inside
+        // corners along: left where they were, they stood in a pit as deep as the move, which
+        // nobody modelled. A fillet that cannot be taken along leaves the move as without this,
+        // and so does any other move, whose result designs already hold.
+        if angle == 0.0 && matches!(surface.kind(), SurfaceKind::Plane(_)) {
+            let by = Vec3::from_array(translate);
+            match moved_out_with_fillets(k, b, picked, by, &surface, contract, expect, kept) {
+                Ok(Ok(false)) => {}
+                Ok(stop) => return Ok(stop),
+                Err(e) if e.is_cancelled() => return Ok(Err(status(e, &in_order(order)))),
+                Err(_) => {}
+            }
+        }
         if let Err(e) = local_operation_simple(k, b, &[picked], vec![surface]) {
             return Ok(Err(status(e, &in_order(order))));
         }
@@ -1382,6 +1397,51 @@ fn transform_face_once(
         }
         .map(|()| true))
     })?
+}
+
+/// Moves the flat face `picked` of `b`, which `by` takes out of the body, onto `surface` with the
+/// fillets in its inside corners following ([`OffsetFacesExecutive::inside_corners`]): taken off,
+/// the face moved, put back at their sizes. `false`, with `b` as it came in, where the move does
+/// not go out, no such fillet is beside the face, or the body made does not meet `expect` under
+/// `contract`; the operation's error only where the check of the body made was cancelled or ran
+/// out of fuel.
+///
+/// # Errors
+/// The kernel's, from finding the fillets, the move or the proof; `b` is then as it came in.
+#[allow(clippy::too_many_arguments)] // the call's own state, handed on
+fn moved_out_with_fillets(
+    k: &mut Kernel,
+    b: &mut Brep,
+    picked: FaceId,
+    by: Vec3,
+    surface: &Surface,
+    contract: Contract,
+    expect: Expect,
+    kept: &mut Proof,
+) -> solidcore::Result<Result<bool>> {
+    if outward_move(k, b, picked, by)? <= b.tolerance() {
+        return Ok(Ok(false));
+    }
+    b.with_rollback(
+        |b| {
+            let mut exec = OffsetFacesExecutive::inside_corners();
+            let tol = b.tolerance();
+            if exec.collect(k, b, &[picked], tol)?.is_empty() {
+                return Ok(Ok(false));
+            }
+            exec.move_onto(k, b, &[picked], vec![surface.copy(k)?])?;
+            let moved = std::mem::take(b);
+            let made = match contract {
+                Contract::Proved => replace_keeping(k, b, moved, expect, kept)?,
+                Contract::Closed => replace_closed(k, b, moved, expect)?,
+            };
+            Ok(match made {
+                Ok(()) => Ok(true),
+                Err(e) => ring_failed(e).map_or(Ok(false), Err),
+            })
+        },
+        |r| matches!(r, Ok(Ok(true))),
+    )
 }
 
 /// The topology events that moving the record faces `faces` by `motion` causes, and how much of
