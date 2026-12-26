@@ -2543,8 +2543,20 @@ impl Line {
         }
 
         // trim the analytic interval
-        let step_min = self.convert_t_from_nurbs_to_step(trim_interval.min());
-        let step_max = self.convert_t_from_nurbs_to_step(trim_interval.max());
+        // Not upstream (tangency-labs/solidcraft#41119): where the two parameters are one, the
+        // step ends are the trim's as they are. Converted, `min + (t - min) / length * length`
+        // rounded them, and `edit_parameterization` below leaves an interval within the scaled
+        // zero of the asked one: the line kept the rounded interval, and an edge given the trim's
+        // ran past it by up to 2 units in the last place, over the 1e-12 its check allows on a
+        // line a few metres long.
+        let (step_min, step_max) = if !self.inside_out && nat_ivl == self.anal_domain {
+            (trim_interval.min(), trim_interval.max())
+        } else {
+            (
+                self.convert_t_from_nurbs_to_step(trim_interval.min()),
+                self.convert_t_from_nurbs_to_step(trim_interval.max()),
+            )
+        };
         let domain_status = if self.inside_out {
             self.anal_domain.set_min_max(step_max, step_min)
         } else {
