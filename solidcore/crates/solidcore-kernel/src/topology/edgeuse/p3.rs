@@ -3621,9 +3621,22 @@ pub(crate) struct TrimsBeforeMove {
 }
 
 impl TrimsBeforeMove {
-    /// These trims less those of `edges`, which the caller proves apart.
-    pub(crate) fn without(mut self, edges: &[EdgeId]) -> Self {
-        self.edges.retain(|edge| !edges.contains(&edge.e));
+    /// These trims less those of the edge uses `uses`, which the caller proves apart. The other
+    /// trims of the same edges stay.
+    pub(crate) fn without(self, uses: &std::collections::BTreeSet<EdgeuseId>) -> Self {
+        self.kept(|t| !uses.contains(&t.eu))
+    }
+
+    /// The trims of these that are on the edge uses `uses`.
+    pub(crate) fn only(self, uses: &std::collections::BTreeSet<EdgeuseId>) -> Self {
+        self.kept(|t| uses.contains(&t.eu))
+    }
+
+    fn kept(mut self, keep: impl Fn(&TrimBeforeMove) -> bool) -> Self {
+        for edge in &mut self.edges {
+            edge.trims.retain(&keep);
+        }
+        self.edges.retain(|edge| !edge.trims.is_empty());
         self
     }
 }
@@ -3713,7 +3726,7 @@ pub(crate) fn trims_before_mirror(b: &Brep, edges: &[EdgeId]) -> Result<TrimsBef
 /// each trim lies on the mirrored surface as far from the mirrored edge as it lay before.
 /// Making it again projects the edge onto the surface once more, for the same curve. That the
 /// data after is the image of the data before is checked for each trim and not assumed:
-/// [`moved_pair_image_room`] encloses how far the curve and the surface lie from the exact
+/// [`moved_pair_image_room`] gives how far the curve and the surface lie from the exact
 /// image of the old ones, in the same knots and weights. The trim is given back where that
 /// room is within [`TRIM_BOUND_FLOOR`] of the edge's tolerance, the part of a tolerance the
 /// proofs of a move do not resolve either. Every other edge use is left without a trim, for the
@@ -3755,18 +3768,20 @@ pub(crate) fn keep_mirrored_trims(
     Ok(())
 }
 
-/// The edges of `b` with an edge use on a face that has no UV trim, its own or its mate's.
+/// The edge uses of `edges` in `b` that have no UV trim, their own or their mate's.
 ///
 /// # Errors
 ///
 /// [`SolidError::NotFound`] for a dangling id.
-pub(crate) fn untrimmed_edges(b: &Brep, edges: &[EdgeId]) -> Result<Vec<EdgeId>> {
-    let mut out = Vec::new();
+pub(crate) fn untrimmed_uses(
+    b: &Brep,
+    edges: &[EdgeId],
+) -> Result<std::collections::BTreeSet<EdgeuseId>> {
+    let mut out = std::collections::BTreeSet::new();
     for &e in edges {
         for &eu in &b.edge(e)?.edgeuses {
             if uv_trim_curve(b, eu)?.0.is_none() {
-                out.push(e);
-                break;
+                out.insert(eu);
             }
         }
     }

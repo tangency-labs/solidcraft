@@ -87,11 +87,11 @@ use crate::topology::brep::p5::{
 use crate::topology::brep::validation::{check_brep_with_keys, CheckLevel};
 use crate::topology::edgeuse::p1::{edge, loopuse_edgeuses, uv_trim_curve};
 use crate::topology::edgeuse::p3::{
-    cover_moved_trims, keep_mirrored_trims, trims_before_mirror, trims_before_move,
-    untrimmed_edges, TrimsBeforeMove,
+    cover_moved_trims, keep_mirrored_trims, trims_before_mirror, trims_before_move, untrimmed_uses,
+    TrimsBeforeMove,
 };
 use crate::topology::face::p2::upward_faceuse;
-use crate::topology::{Brep, EdgeId, FaceId};
+use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId};
 use crate::EntityRef;
 
 const OP: &str = "topology::brep::mirror::mirror";
@@ -135,13 +135,13 @@ pub fn mirror_with_notifications(
 
 /// [`mirror_with_notifications`] without the proof that the trims it keeps are covered, for a
 /// step of a reflection by [`transform_matrix`], which proves them once, over the whole of it.
-/// Gives the edges with a trim it made again, whose tolerance covers that trim as it is now.
+/// Gives the edge uses whose trim it made again: their edge's tolerance covers that trim as made.
 fn mirror_step(
     k: &mut Kernel,
     b: &mut Brep,
     mirror_plane: &Axis2Placement,
     notifications: Option<&mut EditNotifyEnv<'_>>,
-) -> Result<Vec<EdgeId>> {
+) -> Result<std::collections::BTreeSet<EdgeuseId>> {
     if let Some(env) = notifications {
         mirror_in(k, b, mirror_plane, env)
     } else {
@@ -154,7 +154,7 @@ fn mirror_in(
     b: &mut Brep,
     mirror_plane: &Axis2Placement,
     env: &mut EditNotifyEnv<'_>,
-) -> Result<Vec<EdgeId>> {
+) -> Result<std::collections::BTreeSet<EdgeuseId>> {
     let owner_keys = env.key_of;
     let mut notifications = Some(env);
     let trims = trims_before_mirror(b, &brep_edges(b)?)?;
@@ -269,7 +269,7 @@ fn mirror_in(
 
     // Not upstream (#34228): the trims the mirror carries over exactly stay
     keep_mirrored_trims(k, b, &trims, mirror_plane.mirror_matrix())?;
-    let made = untrimmed_edges(b, &brep_edges(b)?)?;
+    let made = untrimmed_uses(b, &brep_edges(b)?)?;
 
     // Brep->Faces - rebuild UVTrimCurves (of the faces left without one: a face that kept all
     // of them is as its source was, with the gaps between them and at its vertices, which a
@@ -754,8 +754,8 @@ struct MatrixSteps {
     reflection: bool,
     /// The trims before the first step of a reflection, where they are proved at all.
     before: Option<TrimsBeforeMove>,
-    /// The edges with a trim that a mirror of the reflection made again.
-    made: Vec<EdgeId>,
+    /// The edge uses with a trim that a mirror of the reflection made again.
+    made: std::collections::BTreeSet<EdgeuseId>,
 }
 
 impl MatrixSteps {
@@ -768,7 +768,7 @@ impl MatrixSteps {
         Ok(Self {
             reflection,
             before,
-            made: Vec::new(),
+            made: std::collections::BTreeSet::new(),
         })
     }
 
@@ -791,7 +791,7 @@ impl MatrixSteps {
                 notifications,
             );
         }
-        let made = trims_before_move(k, b, &self.made)?;
+        let made = self.made_before(k, b)?;
         transform_without_proof(k, b, placement, scale, scale_tolerances, notifications)?;
         if let Some(made) = made {
             cover_moved_trims(k, b, &made, placement.matrix())?;
@@ -809,13 +809,23 @@ impl MatrixSteps {
         if !self.reflection {
             return mirror_with_notifications(k, b, plane, notifications);
         }
-        let earlier = trims_before_move(k, b, &self.made)?;
+        let earlier = self.made_before(k, b)?;
         let made = mirror_step(k, b, plane, notifications)?;
         if let Some(earlier) = earlier {
             cover_moved_trims(k, b, &earlier.without(&made), plane.mirror_matrix())?;
         }
         self.made.extend(made);
         Ok(())
+    }
+
+    /// The trims made again so far, as they are before the next step.
+    fn made_before(&self, k: &Kernel, b: &Brep) -> Result<Option<TrimsBeforeMove>> {
+        let mut edges = std::collections::BTreeSet::new();
+        for &eu in &self.made {
+            edges.extend(edge(b, eu)?);
+        }
+        let edges: Vec<EdgeId> = edges.into_iter().collect();
+        Ok(trims_before_move(k, b, &edges)?.map(|before| before.only(&self.made)))
     }
 
     /// Proves the trims a reflection of matrix `whole` carried over covered.
@@ -1215,7 +1225,8 @@ mod tests {
     }
 
     /// A trim whose drop left a failure on record is made again by a mirror, and so judged
-    /// anew: kept, it would come out without its record, as a good one.
+    /// anew: kept, it would come out without its record, as a good one. The other trim of its
+    /// edge is kept, and proved covered over the mirror as every kept trim is.
     #[test]
     fn a_mirror_makes_a_trim_with_a_failure_on_record_again() {
         use crate::error::topology::DropStop;
@@ -1228,6 +1239,7 @@ mod tests {
         for f in p1::faces(&b, None).unwrap() {
             crate::topology::face::p3::create_uv_trim_curves(&k, &mut b, f, true, None).unwrap();
         }
+        let plane = Axis2Placement::new(Vec3::new(2.0, 0.0, 0.0), Vec3::Y, Vec3::Z);
         let e = p1::edges(&b, None).unwrap()[0];
         let eu = b
             .edge(e)
@@ -1242,8 +1254,12 @@ mod tests {
             ..DropCurveFail::default()
         }));
         let built = k.work_counters.uv_trim_builds();
-        transform_matrix(&mut k, &mut b, &IN_X, true).unwrap();
+        let proved = k.work_counters.moved_trims_proved();
+        mirror(&mut k, &mut b, &plane).unwrap();
         assert_eq!(k.work_counters.uv_trim_builds() - built, 1);
+        // the box has 24 trims, 4 on each face: the 23 kept are proved over the mirror, the one
+        // on the same edge as the one made again too
+        assert_eq!(k.work_counters.moved_trims_proved() - proved, 23);
     }
 
     /// A mirrored cylinder, cone and sphere keep the numbers they were made with, to the last

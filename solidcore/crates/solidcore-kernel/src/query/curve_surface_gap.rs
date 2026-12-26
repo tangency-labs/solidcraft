@@ -8685,7 +8685,7 @@ pub(crate) fn moved_pair_data(
     }))
 }
 
-/// Not upstream (tangency-labs/solidcraft#34228): an upper bound on how far a curve and a
+/// Not upstream (tangency-labs/solidcraft#34228): a bound, up to rounding, on how far a curve and a
 /// surface after a move of matrix `m` lie from the exact image of the ones before it, at equal
 /// parameters, over `range` and over the UV trim `uv`, which is on both surfaces: the larger of
 /// the curve's and the surface's. `None` where the two have other knots, degrees or weights, or
@@ -8699,7 +8699,10 @@ pub(crate) fn moved_pair_data(
 /// cones, spheres or tori of the same radii and semi-angle ([`same_analytic_shape`]): their
 /// point is one function of those numbers and of the net's parametrisation in the frame that
 /// the move carries over, so it lies off the net alike before and after, and only what the
-/// bound after exceeds the bound before by is counted.
+/// bound after exceeds the bound before by is counted. Their evaluations round differently in
+/// the two frames, by some ulps of the coordinates, and that is not counted: for these surfaces
+/// the room says which trims are worth keeping and proves nothing of them. What a kept trim
+/// covers is proved on the data after the move (`cover_moved_trims`).
 ///
 /// Curves: the same by their control points, with what each lies off its data. Two lines are
 /// taken at the ends of `range` instead, because a line's data may span a domain far longer than
