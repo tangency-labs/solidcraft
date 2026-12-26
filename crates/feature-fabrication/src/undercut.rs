@@ -363,29 +363,29 @@ fn read_face(
         _ => return Ok(Err(Reason::CurvedFace)),
     };
     let Some(outline) = edges.outline(f, poll)? else { return Ok(Err(Reason::Unreadable)) };
-    let (shape, on) = match surface {
-        FaceSurface::Plane { normal, point } => (Shape::Plane { normal: normal.vec() }, point),
+    let shape = match surface {
+        FaceSurface::Plane { normal, point } => Shape::Plane { normal: normal.vec(), on: point },
         FaceSurface::Cylinder { origin, axis, radius } => {
             let place = edges.corner_normal(f, &outline).or_else(|| inner_normal(body, f));
             let Some(away) = place.and_then(|[point, normal]| faces_away(origin, axis.vec(), point, normal)) else {
                 return Ok(Err(Reason::Unreadable));
             };
-            (Shape::Cylinder { origin, axis: axis.vec(), radius, outward: if away { 1.0 } else { -1.0 } }, origin)
+            Shape::Cylinder { origin, axis: axis.vec(), radius, outward: if away { 1.0 } else { -1.0 } }
         }
         _ => return Ok(Err(Reason::CurvedFace)),
     };
     let patch = Patch { face: f, solid, shape, rings: outline.rings, error: SAG };
-    if let Some(reason) = mismatch(&patch, on, area, outline.gap, poll)? {
+    if let Some(reason) = mismatch(&patch, area, outline.gap, poll)? {
         return Ok(Err(reason));
     }
     let flat = matches!(shape, Shape::Plane { .. }) && outline.straight;
     Ok(Ok((patch, flat)))
 }
 
-/// Why the outline of a patch can't be this face's, if it can't. `on` is a point of its surface,
-/// `area` the kernel's area, and `gap` says that the outline has a gap.
-fn mismatch(patch: &Patch, on: Vec3, area: f64, gap: bool, poll: &mut Poll<'_>) -> std::result::Result<Option<Reason>, Halt> {
-    let Some([_, outermost]) = outline_offset(patch, on) else { return Ok(Some(Reason::Unreadable)) };
+/// Why the outline of a patch can't be this face's, if it can't. `area` is the kernel's area, and
+/// `gap` says that the outline has a gap.
+fn mismatch(patch: &Patch, area: f64, gap: bool, poll: &mut Poll<'_>) -> std::result::Result<Option<Reason>, Halt> {
+    let Some([_, outermost]) = outline_offset(patch) else { return Ok(Some(Reason::Unreadable)) };
     // A flat wall is looked up from its outermost corner, a round one from its radius: with that
     // corner further out, what ends at the wall is missed, and with every corner further in, the
     // outline is not this surface's. Corners that lie in the material do no harm while another
@@ -602,9 +602,10 @@ mod tests {
         Vec3::new(x, y, z)
     }
 
-    /// A flat face of solid 0 with these corners.
+    /// A flat face of solid 0 with these corners, the first of them in its plane.
     fn flat(face: usize, normal: Vec3, corners: &[Vec3]) -> Patch {
-        Patch { face, solid: 0, shape: Shape::Plane { normal }, rings: vec![corners.to_vec()], error: SAG }
+        let on = corners.first().copied().unwrap_or_default();
+        Patch { face, solid: 0, shape: Shape::Plane { normal, on }, rings: vec![corners.to_vec()], error: SAG }
     }
 
     /// The wall x = 10, y 0..30, z 10..20, with its last corner at `x`.
@@ -614,7 +615,7 @@ mod tests {
 
     fn told(patch: &Patch, area: f64, gap: bool) -> Option<Reason> {
         let stopped = || false;
-        mismatch(patch, v(10.0, 7.0, 3.0), area, gap, &mut Poll::new(&stopped, None)).ok().flatten()
+        mismatch(patch, area, gap, &mut Poll::new(&stopped, None)).ok().flatten()
     }
 
     /// A wall is looked up from its outermost corner. With one corner at x = 11 a roof that ends

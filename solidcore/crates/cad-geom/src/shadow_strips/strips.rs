@@ -27,9 +27,12 @@ pub(super) struct Covered {
     pub(super) widest: Option<(f64, Vec3)>,
     /// The faces that block some of it.
     pub(super) by: BTreeSet<usize>,
-    /// A stretch of a wall sloped: its own edge or a blocker over it was tilted or round.
-    /// Never set for a region, which is summed without steps.
+    /// A stretch of a wall was measured in steps, or by a height that is not quite the one at
+    /// the wall. Never set for a region, which is summed without steps.
     pub(super) sloped: bool,
+    /// How far the surface of a wall moves across the view from one end of its height to where
+    /// it is walked. 0 for a region, and for a wall that is upright.
+    pub(super) lean: f64,
     /// The outline doesn't close, or the view or a tolerance is not a finite number: none of
     /// these numbers can be trusted.
     pub(super) open: bool,
@@ -65,12 +68,13 @@ pub(super) fn covered(
         .collect();
     near.sort_by(|a, b| a.min[0].total_cmp(&b.min[0]));
     let limits = limits(region, &near, poll)?;
+    // Every edge is sorted into its sweep.
+    for seen in std::iter::once(&region).chain(&near) {
+        poll.tick(count(seen.edges.len()))?;
+    }
 
-    let mut own = Sweep::new(&region.edges);
-    let mut waiting = near
-        .into_iter()
-        .map(|b| (b, Sweep::new(&b.edges)))
-        .peekable();
+    let mut own = Sweep::new(region);
+    let mut waiting = near.into_iter().map(|b| (b, Sweep::new(b))).peekable();
     let mut live: Vec<(&Seen, Sweep)> = Vec::new();
     for pair in limits.windows(2) {
         let &[left, right] = pair else { continue };
@@ -81,57 +85,64 @@ pub(super) fn covered(
         };
         let (pieces, open) = own.pieces(strip);
         out.open |= open;
+        poll.tick(count(own.across.len()).saturating_add(1))?;
         while let Some(next) = waiting.next_if(|(b, _)| b.min[0] <= strip.middle) {
             live.push(next);
         }
         live.retain(|(b, _)| b.max[0] > strip.middle);
         let mut over = Vec::with_capacity(live.len());
         for (blocker, sweep) in &mut live {
-            poll.tick(1)?;
             let (mut theirs, open) = sweep.pieces(strip);
+            poll.tick(count(sweep.across.len()).saturating_add(1))?;
             if open {
                 // Where it lies here is not known: it may cover all that it spans.
                 theirs = vec![Piece::level(blocker.min[1], blocker.max[1])];
             }
             over.push((*blocker, theirs, open));
         }
+        let held = count(over.iter().map(|(_, theirs, _)| theirs.len()).sum());
 
         for piece in pieces {
+            poll.tick(held)?;
             out.total += measure.area(piece, strip);
             // What any blocker covers, and what a face that was read covers.
             let mut any = Vec::new();
             let mut known = Vec::new();
             for (blocker, theirs, open) in &over {
-                for shared in theirs.iter().filter_map(|t| piece.overlap(*t)) {
+                for (held, shared) in theirs.iter().filter_map(|t| Some((t, piece.overlap(*t)?))) {
                     // Reaching further than the region at all, it may lie over any of it.
                     if *open {
                         any.push((shared, blocker.face));
                         continue;
                     }
-                    let at = [strip.middle, shared.middle()];
-                    // A box counts with the end that faces the region.
-                    let height = if matches!(blocker.shape, Shape::Box) {
-                        if region.side > 0.0 {
+                    if matches!(blocker.shape, Shape::Box) {
+                        // It counts with the end that faces the region. It has one height and
+                        // may cross a leaning region, so it lies over all of the piece as soon
+                        // as it reaches further than any of it.
+                        let end = if region.side > 0.0 {
                             blocker.high
                         } else {
                             blocker.low
+                        };
+                        if region.side * end - nearest(region, view, shared, strip) > tol.height {
+                            any.push((shared, blocker.face));
                         }
-                    } else {
-                        blocker.height(view, at)
-                    };
-                    if region.side * (height - region.height(view, at)) <= tol.height {
                         continue;
                     }
-                    any.push((shared, blocker.face));
-                    if !matches!(blocker.shape, Shape::Box) {
+                    let at = [strip.middle, shared.middle()];
+                    let further = height(blocker, *held, view, tol, at)
+                        - height(region, piece, view, tol, at);
+                    if region.side * further > tol.height {
+                        any.push((shared, blocker.face));
                         known.push((shared, blocker.face));
                     }
                 }
             }
             let mut under_known = 0.0;
             // The width is asked of the joined pieces, or narrow faces side by side would
-            // cover nothing.
-            let wide = |(joined, _): &(Piece, Vec<usize>)| joined.width() > tol.overlap;
+            // cover nothing; and on the surface, as a steep face looks thin.
+            let wide =
+                |(joined, _): &(Piece, Vec<usize>)| joined.width() * measure.along() > tol.overlap;
             for (joined, faces) in union(known).into_iter().filter(wide) {
                 out.by.extend(faces);
                 let area = measure.area(joined, strip);
@@ -155,6 +166,55 @@ pub(super) fn covered(
     Ok(out)
 }
 
+/// How high a face lies at a point `at` of one of its pieces of a strip, in the strip's middle.
+fn height(seen: &Seen, piece: Piece, view: &View, tol: &Tolerances, at: [f64; 2]) -> f64 {
+    // A round face's outline lies a little beside its surface. On one that is steep the surface
+    // is far higher or lower there than the outline. Seen across its axis, one x is one of its
+    // straight lines, so the outline's own heights at the two ends of the piece tell better.
+    if let Shape::Cylinder { axis, .. } = seen.shape
+        && axis.dot(view.x).abs() <= SAME_LIMIT
+        && seen.error > tol.overlap * axis.cross(view.up).len()
+        && piece.width() > 0.0
+    {
+        let t = ((at[1] - piece.low.middle) / piece.width()).clamp(0.0, 1.0);
+        return piece.low.height + (piece.high.height - piece.low.height) * t;
+    }
+    seen.height(view, at)
+}
+
+/// No point of `region` within a piece of a strip lies nearer than this along its own side.
+fn nearest(region: &Seen, view: &View, piece: Piece, strip: Strip) -> f64 {
+    let ends = [
+        (strip.left, piece.low.left, piece.high.left),
+        (strip.right, piece.low.right, piece.high.right),
+    ];
+    let least = |points: &mut dyn Iterator<Item = [f64; 2]>| {
+        points
+            .map(|at| region.side * region.height(view, at))
+            .fold(f64::INFINITY, f64::min)
+    };
+    match region.shape {
+        // Lowest at a corner.
+        Shape::Plane { .. } | Shape::Box => least(
+            &mut ends
+                .iter()
+                .flat_map(|&(x, low, high)| [[x, low], [x, high]]),
+        ),
+        // Seen across its axis, the height is a sum of one part that goes with x, and is lowest
+        // at a side of the strip or over the axis, and one that goes evenly with y.
+        Shape::Cylinder { origin, .. } => {
+            let across = [
+                strip.left,
+                origin.dot(view.x).clamp(strip.left, strip.right),
+                strip.right,
+            ];
+            let ys = ends.map(|(_, low, high)| [low, high]);
+            let ys = ys.as_flattened();
+            least(&mut across.iter().flat_map(|&x| ys.iter().map(move |&y| [x, y])))
+        }
+    }
+}
+
 /// Whether `blocker` overlaps the region in the picture and reaches further than it.
 fn may_cover(blocker: &Seen, region: &Seen, height: f64) -> bool {
     let further = if region.side > 0.0 {
@@ -169,16 +229,22 @@ fn may_cover(blocker: &Seen, region: &Seen, height: f64) -> bool {
         && region.min[1] < blocker.max[1]
 }
 
+/// The steps counted for a crossing of two outlines that is kept. Each takes memory, and a
+/// strip of its own later on, so the limit on the work bounds how many there are.
+const CROSSING: u32 = 16;
+
 /// The values of x that bound the strips: every corner, and every crossing of two outlines,
 /// within the region's reach.
 fn limits(region: &Seen, near: &[&Seen], poll: &mut Poll<'_>) -> Result<Vec<f64>, Halt> {
     let (from, to) = (region.min[0], region.max[0]);
     let inside = |x: &f64| *x > from && *x < to;
+    poll.tick(count(region.edges.len()))?;
     let mut limits: Vec<f64> = region.edges.iter().flatten().map(|p| p[0]).collect();
     if !near.is_empty() {
         // Every edge with the outline it belongs to, its lower end first.
         let mut all: Vec<(Edge, usize)> = Vec::new();
         for (owner, seen) in std::iter::once(&region).chain(near).enumerate() {
+            poll.tick(count(seen.edges.len()))?;
             all.extend(
                 seen.edges
                     .iter()
@@ -189,6 +255,7 @@ fn limits(region: &Seen, near: &[&Seen], poll: &mut Poll<'_>) -> Result<Vec<f64>
                 limits.extend(seen.edges.iter().flatten().map(|p| p[0]).filter(inside));
             }
         }
+        poll.tick(count(all.len()))?;
         all.sort_by(|a, b| a.0[0][0].total_cmp(&b.0[0][0]));
         for (i, &(first, owner)) in all.iter().enumerate() {
             for &(second, other) in all.iter().skip(i + 1) {
@@ -197,15 +264,24 @@ fn limits(region: &Seen, near: &[&Seen], poll: &mut Poll<'_>) -> Result<Vec<f64>
                 }
                 poll.tick(1)?;
                 // An outline does not cross itself.
-                if owner != other {
-                    limits.extend(crossing(first, second).filter(inside));
+                if owner != other
+                    && let Some(x) = crossing(first, second).filter(inside)
+                {
+                    poll.tick(CROSSING)?;
+                    limits.push(x);
                 }
             }
         }
     }
+    poll.tick(count(limits.len()))?;
     limits.sort_by(f64::total_cmp);
     limits.dedup_by(|a, b| (*a - *b).abs() < SAME_LIMIT);
     Ok(limits)
+}
+
+/// A number of things looked at, as steps.
+pub(super) fn count(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
 }
 
 fn rightwards([a, b]: Edge) -> Edge {
@@ -242,6 +318,8 @@ struct Line {
     left: f64,
     middle: f64,
     right: f64,
+    /// How high it lies in the middle.
+    height: f64,
 }
 
 /// A four-sided piece of a strip: what an outline holds between two of its edges.
@@ -258,6 +336,7 @@ impl Piece {
             left: y,
             middle: y,
             right: y,
+            height: 0.0,
         };
         Piece {
             low: line(low),
@@ -314,14 +393,34 @@ fn union(mut pieces: Vec<(Piece, usize)>) -> Vec<(Piece, Vec<usize>)> {
 /// Walks an outline's edges from left to right: an edge joins once its left end is passed and
 /// leaves after its right end, so that each strip looks only at the edges across it.
 struct Sweep {
-    waiting: std::iter::Peekable<std::vec::IntoIter<Edge>>,
-    across: Vec<Edge>,
+    waiting: std::iter::Peekable<std::vec::IntoIter<Raised>>,
+    across: Vec<Raised>,
 }
 
+/// An edge, its left end first, and the heights of its two ends.
+type Raised = (Edge, [f64; 2]);
+
 impl Sweep {
-    fn new(edges: &[Edge]) -> Sweep {
-        let mut edges: Vec<Edge> = edges.iter().map(|e| rightwards(*e)).collect();
-        edges.sort_by(|a, b| a[0][0].total_cmp(&b[0][0]));
+    fn new(seen: &Seen) -> Sweep {
+        // A box has no heights along its edges.
+        let rises = seen
+            .rises
+            .iter()
+            .copied()
+            .chain(std::iter::repeat([0.0; 2]));
+        let mut edges: Vec<Raised> = seen
+            .edges
+            .iter()
+            .zip(rises)
+            .map(|(&[a, b], [at_a, at_b])| {
+                if a[0] <= b[0] {
+                    ([a, b], [at_a, at_b])
+                } else {
+                    ([b, a], [at_b, at_a])
+                }
+            })
+            .collect();
+        edges.sort_by(|(a, _), (b, _)| a[0][0].total_cmp(&b[0][0]));
         Sweep {
             waiting: edges.into_iter().peekable(),
             across: Vec::new(),
@@ -332,20 +431,22 @@ impl Sweep {
     /// without a partner, as only an outline that doesn't close leaves one. The strips must
     /// be asked for from left to right.
     fn pieces(&mut self, strip: Strip) -> (Vec<Piece>, bool) {
-        while let Some(edge) = self.waiting.next_if(|e| e[0][0] <= strip.middle) {
+        while let Some(edge) = self.waiting.next_if(|(e, _)| e[0][0] <= strip.middle) {
             self.across.push(edge);
         }
-        self.across.retain(|e| e[1][0] > strip.middle);
+        self.across.retain(|(e, _)| e[1][0] > strip.middle);
         let mut lines: Vec<Line> = self
             .across
             .iter()
-            .map(|&[a, b]| {
+            .map(|&([a, b], [at_a, at_b])| {
                 let slope = (b[1] - a[1]) / (b[0] - a[0]);
                 let y = |x: f64| a[1] + slope * (x - a[0]);
+                let way = (strip.middle - a[0]) / (b[0] - a[0]);
                 Line {
                     left: y(strip.left),
                     middle: y(strip.middle),
                     right: y(strip.right),
+                    height: at_a + (at_b - at_a) * way,
                 }
             })
             .collect();
@@ -359,12 +460,13 @@ impl Sweep {
 /// How an area of the picture measures on the region's surface.
 enum Measure {
     /// A plane: the seen area times `stretch`.
-    Flat { stretch: f64 },
+    Flat { stretch: f64, along: f64 },
     /// A cylinder whose axis runs along the strips, at `axis_x` in the picture.
     Round {
         axis_x: f64,
         radius: f64,
         stretch: f64,
+        along: f64,
     },
 }
 
@@ -372,9 +474,13 @@ impl Measure {
     /// `None` for a box, which has no surface to measure.
     fn of(region: &Seen, view: &View) -> Option<Measure> {
         match region.shape {
-            Shape::Plane { normal } => Some(Measure::Flat {
-                stretch: 1.0 / normal.dot(view.up).abs(),
-            }),
+            Shape::Plane { normal, .. } => {
+                let (rise, up) = (normal.dot(view.y), normal.dot(view.up));
+                Some(Measure::Flat {
+                    stretch: 1.0 / up.abs(),
+                    along: det::sqrt(rise * rise + up * up) / up.abs(),
+                })
+            }
             // The axis looks shorter than it is by the sine of its angle to the view.
             Shape::Cylinder {
                 origin,
@@ -385,8 +491,17 @@ impl Measure {
                 axis_x: origin.dot(view.x),
                 radius,
                 stretch: radius / axis.dot(view.y).abs(),
+                along: 1.0 / axis.dot(view.y).abs(),
             }),
             Shape::Box => None,
+        }
+    }
+
+    /// The way along the surface to one unit of y, at one x. A band of the surface is no wider
+    /// than any way across it, so none is taken for narrower than it is.
+    fn along(&self) -> f64 {
+        match *self {
+            Measure::Flat { along, .. } | Measure::Round { along, .. } => along,
         }
     }
 
@@ -395,7 +510,7 @@ impl Measure {
         let at_left = piece.high.left - piece.low.left;
         let at_right = piece.high.right - piece.low.right;
         match *self {
-            Measure::Flat { stretch } => 0.5 * (at_left + at_right) * width * stretch,
+            Measure::Flat { stretch, .. } => 0.5 * (at_left + at_right) * width * stretch,
             // With s the distance in x from the axis and h the piece's height in y, the
             // integral of h radius / sqrt(radius² - s²), over the sine. A nearly upright
             // edge can make a strip a hair wide with a very steep side, so it is written
@@ -404,6 +519,7 @@ impl Measure {
                 axis_x,
                 radius,
                 stretch,
+                ..
             } => {
                 let from = (strip.left - axis_x).clamp(-radius.abs(), radius.abs());
                 let to = (strip.right - axis_x).clamp(-radius.abs(), radius.abs());
@@ -467,7 +583,10 @@ pub(super) mod tests {
         Patch {
             face: 0,
             solid: 0,
-            shape: Shape::Plane { normal },
+            shape: Shape::Plane {
+                normal,
+                on: corners.first().copied().unwrap_or_default(),
+            },
             rings: vec![corners.to_vec()],
             error: 0.0,
         }
@@ -596,6 +715,131 @@ pub(super) mod tests {
         let (area, at) = got.widest.unwrap();
         near(area, 0.36, 1e-6);
         assert!(at.dist(v(19.0, 50.01, 0.0)) < 1e-9, "{at:?}");
+    }
+
+    /// A steep face looks thinner than any overlap that counts, whichever way it leans.
+    #[test]
+    fn a_steep_face_is_as_wide_as_it_is_not_as_it_looks() {
+        // 100 wide and 100 high, leaning 5e-6 off the view: 0.0005 deep in the picture.
+        let lean = 5e-6;
+        for angle in [0.0, FRAC_PI_4, FRAC_PI_2, 2.0] {
+            let (sin, cos) = det::sin_cos(angle);
+            let (out, along) = (v(cos, sin, 0.0), v(-sin, cos, 0.0));
+            let at = |s: f64, z: f64| along * s - out * (lean * z) + v(0.0, 0.0, z);
+            let wall = flat(
+                out + v(0.0, 0.0, lean),
+                &[
+                    at(0.0, 0.0),
+                    at(100.0, 0.0),
+                    at(100.0, 100.0),
+                    at(0.0, 100.0),
+                ],
+            );
+            let roof = rect(100.5, -200.0, 200.0, -200.0, 200.0, false);
+            near(
+                under(&wall, &[roof], &square_on(), 1.0).blocked,
+                10_000.0,
+                1e-3,
+            );
+        }
+        // Half of a cylinder of radius 5 and length 100 whose axis leans as little.
+        let axis = v(0.0, lean, 1.0).normalized().unwrap();
+        let view = View::across(v(0.0, 0.0, 1.0), axis).unwrap();
+        let roof = rect(100.5, -50.0, 50.0, -50.0, 50.0, false);
+        let got = under(&whole_cylinder(axis, 5.0, 100.0, 0.3), &[roof], &view, 1.0);
+        near(got.blocked, 500.0 * PI, 0.1);
+    }
+
+    /// The box is over the low part of the piece and under its high part.
+    #[test]
+    fn a_box_that_reaches_past_any_of_a_leaning_piece_leaves_it_unsure() {
+        let boxed = |y0: f64, z0: f64, z1: f64| {
+            let mut patch = rect(z0, 0.0, 10.0, y0, 10.0, false);
+            patch
+                .rings
+                .extend(rect(z1, 0.0, 10.0, y0, 10.0, false).rings);
+            Patch {
+                shape: Shape::Box,
+                ..patch
+            }
+        };
+        // The plane z = y, 10 × 10 in the picture and 10 × 10 √2 itself.
+        let up = flat(
+            v(0.0, -1.0, 1.0),
+            &[
+                v(0.0, 0.0, 0.0),
+                v(10.0, 0.0, 0.0),
+                v(10.0, 10.0, 10.0),
+                v(0.0, 10.0, 10.0),
+            ],
+        );
+        let down = flat(v(0.0, 1.0, -1.0), &up.rings[0]);
+        let whole = 100.0 * det::sqrt(2.0);
+        let unsure = |region: &Patch, side: f64, by: Patch| {
+            let got = under(region, &[by], &square_on(), side);
+            near(got.blocked, 0.0, 0.0);
+            near(got.total, whole, 1e-9);
+            got.unsure
+        };
+        near(unsure(&up, 1.0, boxed(0.0, 4.8, 4.9)), whole, 1e-9);
+        near(unsure(&down, -1.0, boxed(0.0, 5.1, 5.2)), whole, 1e-9);
+        // Below all of the plane; and below all of the part it spans, where z is 5 to 10.
+        near(unsure(&up, 1.0, boxed(0.0, -5.0, -4.0)), 0.0, 0.0);
+        near(unsure(&up, 1.0, boxed(5.0, 3.0, 4.0)), 0.0, 0.0);
+
+        // A cylinder of radius 5 rising at 45° over a length of 10 √2. Along each of its
+        // lines the upper half starts at most 5/√2 high and ends 10 higher.
+        let axis = v(0.0, 1.0, 1.0).normalized().unwrap();
+        let round = whole_cylinder(axis, 5.0, 10.0 * det::sqrt(2.0), 0.3);
+        let mut flat_box = rect(4.0, -20.0, 20.0, -20.0, 20.0, false);
+        flat_box
+            .rings
+            .extend(rect(5.0, -20.0, 20.0, -20.0, 20.0, false).rings);
+        let flat_box = Patch {
+            shape: Shape::Box,
+            ..flat_box
+        };
+        // Half of it: 5 π × 10 √2.
+        near(
+            under(&round, &[flat_box], &square_on(), 1.0).unsure,
+            222.144,
+            0.05,
+        );
+    }
+
+    /// Teeth beside each other, each a little longer than the last, on a spine at x = 0.
+    fn comb(teeth: u32) -> Patch {
+        let corners: Vec<Vec3> = (0..teeth)
+            .flat_map(|i| {
+                let (y, long) = (f64::from(i), 100.0 + f64::from(i) * 0.01);
+                [
+                    v(0.0, y, 0.0),
+                    v(long, y, 0.0),
+                    v(long, y + 0.5, 0.0),
+                    v(0.0, y + 0.5, 0.0),
+                ]
+            })
+            .chain([v(-1.0, f64::from(teeth), 0.0), v(-1.0, 0.0, 0.0)])
+            .collect();
+        flat(v(0.0, 0.0, 1.0), &corners)
+    }
+
+    /// Every strip goes through all the edges across it, also with nothing above.
+    #[test]
+    fn a_comb_with_nothing_above_it_counts_its_steps() {
+        let comb = seen(&comb(1000), &square_on(), 1.0);
+        let run = |stopped: &dyn Fn() -> bool, limit: Option<u64>| {
+            let mut poll = Poll::new(stopped, limit);
+            covered(&comb, &[], &square_on(), &tolerances(), &mut poll).err()
+        };
+        assert_eq!(run(&|| false, Some(100_000)), Some(Halt::Spent));
+        // Asked first at the start, then every 4,096 steps.
+        let asked = std::cell::Cell::new(0);
+        let later = || {
+            asked.set(asked.get() + 1);
+            asked.get() > 5
+        };
+        assert_eq!(run(&later, None), Some(Halt::Stopped));
     }
 
     #[test]
@@ -1046,12 +1290,14 @@ pub(super) mod tests {
                 "a normal",
                 shaped(Shape::Plane {
                     normal: v(0.0, 0.0, f64::NAN),
+                    on: v(0.0, 0.0, 0.0),
                 }),
             ),
             (
                 "no normal",
                 shaped(Shape::Plane {
                     normal: v(0.0, 0.0, 0.0),
+                    on: v(0.0, 0.0, 0.0),
                 }),
             ),
             (
@@ -1212,11 +1458,13 @@ pub(super) mod tests {
             left,
             middle: 0.5 * (left + right),
             right,
+            height: 0.0,
         };
         let round = Measure::Round {
             axis_x: 0.0,
             radius: 4.0,
             stretch: 4.0,
+            along: 1.0,
         };
         // And the same on the other side of the axis.
         for (left, right, at_left, at_right) in

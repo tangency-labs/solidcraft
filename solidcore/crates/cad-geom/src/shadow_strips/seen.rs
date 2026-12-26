@@ -25,14 +25,15 @@ pub(super) struct Seen {
     pub(super) side: f64,
     /// The surface, its directions made of length one.
     pub(super) shape: Shape,
-    /// A point of a flat face.
-    on_plane: Vec3,
     pub(super) edges: Vec<Edge>,
+    /// How high the two ends of each edge lie; none for a box.
+    pub(super) rises: Vec<[f64; 2]>,
     /// The least `[x, y]` of the outline.
     pub(super) min: [f64; 2],
     /// The greatest `[x, y]` of the outline.
     pub(super) max: [f64; 2],
-    /// No point of it lies lower along the view's `up`.
+    /// No point of it lies lower along the view's `up`, neither of its outline nor of its
+    /// surface there.
     pub(super) low: f64,
     /// No point of it lies higher.
     pub(super) high: f64,
@@ -60,7 +61,7 @@ impl Seen {
             edges.map(|(a, b)| [*a, *b]).collect()
         };
         let outline: Vec<[Vec3; 2]> = match &mut shape {
-            Shape::Plane { normal } => {
+            Shape::Plane { normal, .. } => {
                 *normal = normal.normalized().ok_or(Unusable)?;
                 if normal.dot(view.up) * side <= EPS {
                     return Ok(None);
@@ -91,15 +92,15 @@ impl Seen {
             Shape::Box => edges_as_given(),
         };
         let see = |p: Vec3| [p.dot(view.x), p.dot(view.y)];
-        let edges: Vec<Edge> = if matches!(shape, Shape::Box) {
-            hull(outline.iter().flatten().map(|p| see(*p)).collect())
+        let (edges, rises): (Vec<Edge>, Vec<[f64; 2]>) = if matches!(shape, Shape::Box) {
+            let edges = hull(outline.iter().flatten().map(|p| see(*p)).collect());
+            (edges, Vec::new())
         } else {
-            outline.iter().map(|&[p, q]| [see(p), see(q)]).collect()
+            let lines = outline.iter();
+            lines
+                .map(|line| (line.map(see), line.map(|p| p.dot(view.up))))
+                .unzip()
         };
-        let Some(&[on_plane, _]) = outline.first() else {
-            return Ok(None);
-        };
-
         let mut min = [f64::INFINITY; 2];
         let mut max = [f64::NEG_INFINITY; 2];
         for &[x, y] in edges.iter().flatten() {
@@ -113,18 +114,25 @@ impl Seen {
             .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), h| {
                 (low.min(h), high.max(h))
             });
-        // A round face can bulge past its outline, by less than its radius.
-        if let Shape::Cylinder { radius, .. } = shape {
-            low -= radius;
-            high += radius;
+        match shape {
+            // A corner a little off a steep plane lies far above or below it.
+            Shape::Plane { normal, on } => {
+                for &at in edges.iter().flatten() {
+                    let height = plane_height(normal, on, view, at);
+                    (low, high) = (low.min(height), high.max(height));
+                }
+            }
+            // A round face can bulge past its outline, by less than its radius.
+            Shape::Cylinder { radius, .. } => (low, high) = (low - radius, high + radius),
+            Shape::Box => {}
         }
         Ok((!edges.is_empty()).then_some(Seen {
             face: patch.face,
             solid: patch.solid,
             side,
             shape,
-            on_plane,
             edges,
+            rises,
             min,
             max,
             low,
@@ -136,9 +144,8 @@ impl Seen {
     /// How high the surface lies along the view's `up` at a point of the picture. For a box,
     /// its top when asked for the side that faces up, its bottom for the other.
     pub(super) fn height(&self, view: &View, at: [f64; 2]) -> f64 {
-        let base = view.x * at[0] + view.y * at[1];
         match self.shape {
-            Shape::Plane { normal } => normal.dot(self.on_plane - base) / normal.dot(view.up),
+            Shape::Plane { normal, on } => plane_height(normal, on, view, at),
             Shape::Cylinder {
                 origin,
                 axis,
@@ -146,7 +153,7 @@ impl Seen {
                 outward,
             } => {
                 // |from + t × rise| = radius, both taken square to the axis.
-                let from = base - origin;
+                let from = view.x * at[0] + view.y * at[1] - origin;
                 let from = from - axis * from.dot(axis);
                 let rise = view.up - axis * view.up.dot(axis);
                 let (a, b) = (rise.len2(), from.dot(rise));
@@ -162,6 +169,12 @@ impl Seen {
             }
         }
     }
+}
+
+/// How high the plane through `on` lies at a point of the picture.
+fn plane_height(normal: Vec3, on: Vec3, view: &View, at: [f64; 2]) -> f64 {
+    let base = view.x * at[0] + view.y * at[1];
+    normal.dot(on - base) / normal.dot(view.up)
 }
 
 /// Whether a point of the picture lies inside the outline with these edges, by the even-odd

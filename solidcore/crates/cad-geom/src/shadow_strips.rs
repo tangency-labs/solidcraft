@@ -80,6 +80,9 @@ pub enum Shape {
     Plane {
         /// The normal, out of the material.
         normal: Vec3,
+        /// A point of the plane. A corner of the outline may lie a little off it, which on a
+        /// steep plane is a long way up or down.
+        on: Vec3,
     },
     /// A face on a round cylinder.
     Cylinder {
@@ -122,7 +125,7 @@ impl Patch {
     /// Whether every number in it is finite.
     fn is_finite(&self) -> bool {
         let shape = match self.shape {
-            Shape::Plane { normal } => finite(normal),
+            Shape::Plane { normal, on } => finite(normal) && finite(on),
             Shape::Cylinder {
                 origin,
                 axis,
@@ -169,9 +172,14 @@ pub struct Shaded {
     pub blocked: f64,
     /// What only a face that could not be read may cover.
     pub unsure: f64,
-    /// `false` when a stretch of a wall sloped: its own edge, or what lies over it, was tilted
-    /// or round, which makes the areas approximate.
+    /// `false` when a wall was measured in steps, as where it or what lies over or under it is
+    /// round, or by heights that are not quite those at the wall itself, as under a face that
+    /// leans towards it. That makes the areas approximate.
     pub level: bool,
+    /// How far the surface of a wall that is not quite upright moves across the direction, from
+    /// one end of its height to where it was looked up: what is narrower than this and the
+    /// tolerances may be missed there. 0 for an upright wall and for a face that is no wall.
+    pub lean: f64,
     /// Some of it is blocked, and no part is free or unsure.
     pub whole: bool,
     /// The middle of the largest blocked piece.
@@ -556,6 +564,7 @@ struct Sum {
     blocked: f64,
     unsure: f64,
     sloped: bool,
+    lean: f64,
     widest: Option<(f64, Vec3)>,
     by: BTreeSet<usize>,
 }
@@ -567,6 +576,7 @@ impl Sum {
         self.blocked += found.blocked;
         self.unsure += found.unsure;
         self.sloped |= found.sloped;
+        self.lean = self.lean.max(found.lean);
         self.by.extend(found.by);
         if let Some(piece) = found.widest
             && self.widest.is_none_or(|(widest, _)| piece.0 > widest)
@@ -585,6 +595,7 @@ impl Sum {
             blocked: self.blocked,
             unsure: self.unsure,
             level: !self.sloped,
+            lean: self.lean,
             whole: self.blocked > 0.0 && free + self.unsure <= 1e-9 * self.total,
             at: self.widest.map(|(_, at)| at),
             blocked_by: self.by.into_iter().collect(),
@@ -700,7 +711,7 @@ fn bounds(part: &Part) -> Option<[[f64; 3]; 2]> {
 pub fn outline_area(patch: &Patch, poll: &mut Poll<'_>) -> Result<Option<f64>, Halt> {
     poll.tick(steps_to_read(patch))?;
     let along = match patch.shape {
-        Shape::Plane { normal } => normal,
+        Shape::Plane { normal, .. } => normal,
         Shape::Cylinder { axis, .. } => axis,
         Shape::Box => return Ok(None),
     };
@@ -732,12 +743,11 @@ fn steps_to_read(patch: &Patch) -> u32 {
 }
 
 /// How far the corners of a plane's or cylinder's outline lie off its surface: the least and
-/// the greatest, positive out of the material. `on` is a point of the plane; a cylinder has its
-/// own. [`outline_area`] can't tell an outline that lies beside its surface. `None` when there
-/// is no corner, or a number that can't be used.
+/// the greatest, positive out of the material. [`outline_area`] can't tell an outline that lies
+/// beside its surface. `None` when there is no corner, or a number that can't be used.
 #[must_use]
-pub fn outline_offset(patch: &Patch, on: Vec3) -> Option<[f64; 2]> {
-    if !(patch.is_finite() && finite(on)) {
+pub fn outline_offset(patch: &Patch) -> Option<[f64; 2]> {
+    if !patch.is_finite() {
         return None;
     }
     let corners = patch.rings.iter().flatten();
@@ -748,7 +758,7 @@ pub fn outline_offset(patch: &Patch, on: Vec3) -> Option<[f64; 2]> {
         })
     };
     let [low, high] = match patch.shape {
-        Shape::Plane { normal } => {
+        Shape::Plane { normal, on } => {
             let out = normal.normalized()?;
             reach(&|p| (p - on).dot(out))
         }
@@ -796,7 +806,7 @@ pub struct Tolerances {
     pub height: f64,
     /// How wide an overlap must be to count.
     pub overlap: f64,
-    /// The parts a stretch of wall is divided into where it is tilted or round.
+    /// The parts a stretch of wall is divided into where a height over it is no straight line.
     pub steps: usize,
 }
 
@@ -1117,14 +1127,20 @@ mod tests {
 
     #[test]
     fn an_outline_area_counts_its_steps_and_can_be_stopped() {
-        // One for the patch and one for each of its 4 corners.
+        // One for the patch and one for each of its 4 corners. Then its 4 edges, their 8 ends in
+        // order, the 4 edges again as they are set out for the strips, and one strip with the 2
+        // edges across it.
+        let steps = 5 + 4 + 8 + 4 + (1 + 2);
         let square = rect(0.0, 0.0, 10.0, 0.0, 10.0, true);
         let (running, stopped) = (|| false, || true);
-        let mut poll = Poll::new(&running, Some(5));
+        let mut poll = Poll::new(&running, Some(steps));
         assert!(outline_area(&square, &mut poll).unwrap().is_some());
-        assert_eq!(poll.used(), 5);
+        assert_eq!(poll.used(), steps);
         let halted = |poll: &mut Poll<'_>| outline_area(&square, poll).unwrap_err();
-        assert_eq!(halted(&mut Poll::new(&running, Some(4))), Halt::Spent);
+        assert_eq!(
+            halted(&mut Poll::new(&running, Some(steps - 1))),
+            Halt::Spent
+        );
         assert_eq!(halted(&mut Poll::new(&stopped, None)), Halt::Stopped);
     }
 
@@ -1135,11 +1151,18 @@ mod tests {
             v(2.0, 0.0, 0.0),
             &[v(10.0, 0.0, 0.0), v(9.7, 5.0, 0.0), v(10.1, 5.0, 8.0)],
         );
-        let [low, high] = outline_offset(&bowed, v(10.0, 50.0, -7.0)).unwrap();
+        let on = |on: Vec3| Patch {
+            shape: Shape::Plane {
+                normal: v(2.0, 0.0, 0.0),
+                on,
+            },
+            ..bowed.clone()
+        };
+        let [low, high] = outline_offset(&on(v(10.0, 50.0, -7.0))).unwrap();
         near(low, -0.3, 1e-12);
         near(high, 0.1, 1e-12);
         // All of it 0.05 inside a plane at x = 10.15.
-        let [low, high] = outline_offset(&bowed, v(10.15, 0.0, 0.0)).unwrap();
+        let [low, high] = outline_offset(&on(v(10.15, 0.0, 0.0))).unwrap();
         near(low, -0.45, 1e-12);
         near(high, -0.05, 1e-12);
 
@@ -1148,33 +1171,65 @@ mod tests {
         for (outward, want) in [(1.0, -1.0), (-1.0, 1.0)] {
             let rings = vec![circle(12.0, 0.0, SAG), circle(12.0, 30.0, SAG)];
             let round = cylinder(v(0.0, 0.0, 77.0), v(0.0, 0.0, -3.0), 13.0, outward, rings);
-            let [low, high] = outline_offset(&round, v(5.0, 5.0, 5.0)).unwrap();
+            let [low, high] = outline_offset(&round).unwrap();
             near(low, want, 1e-9);
             near(high, want, 1e-9);
         }
 
         let with = |shape: Shape| {
-            outline_offset(
-                &Patch {
-                    shape,
-                    ..bowed.clone()
-                },
-                z(),
-            )
+            outline_offset(&Patch {
+                shape,
+                ..bowed.clone()
+            })
         };
         assert_eq!(with(Shape::Box), None);
         assert_eq!(
             with(Shape::Plane {
-                normal: v(0.0, 0.0, 0.0)
+                normal: v(0.0, 0.0, 0.0),
+                on: z(),
             }),
             None
         );
-        assert_eq!(outline_offset(&bowed, v(f64::NAN, 0.0, 0.0)), None);
+        assert_eq!(outline_offset(&on(v(f64::NAN, 0.0, 0.0))), None);
         let bare = Patch {
             rings: vec![Vec::new()],
             ..bowed.clone()
         };
-        assert_eq!(outline_offset(&bare, z()), None);
+        assert_eq!(outline_offset(&bare), None);
+    }
+
+    /// A steep plane whose first corner lies a little out of it is as high as the plane is.
+    #[test]
+    fn a_corner_off_a_steep_plane_does_not_lift_it() {
+        let (sin, cos) = (0.001, det::sqrt(1.0 - 1e-6));
+        let (out, along) = (v(0.0, -cos, sin), v(0.0, sin, cos));
+        let at = |x: f64, t: f64, off: f64| v(x, 0.0, 0.0) + along * t + out * off;
+        let mut plane = flat(
+            out,
+            &[
+                at(0.0, 0.0, 0.0),
+                at(10.0, 0.0, 0.0),
+                at(10.0, 10.0, 0.0),
+                at(0.0, 10.0, 0.0),
+            ],
+        );
+        // `on` stays the corner that lies in the plane.
+        plane.rings[0][0] = at(0.0, 0.0, 0.0019);
+        // 0.0015 along the normal is 1.5 along the view.
+        let lid = flat(
+            out * -1.0,
+            &[
+                at(-5.0, -5.0, 0.0015),
+                at(15.0, -5.0, 0.0015),
+                at(15.0, 15.0, 0.0015),
+                at(-5.0, 15.0, 0.0015),
+            ],
+        );
+        let got = run(&numbered([plane, lid]), z());
+        let got = measured(&got, 0);
+        // The 10 × 10, and what the corner adds to the outline as seen: ½ × 10 × 0.0019 / 0.001.
+        near(got.blocked, 109.5, 1e-3);
+        near(got.up, 0.0, 0.0);
     }
 
     #[test]
@@ -1244,6 +1299,7 @@ mod tests {
         let no_normal = Patch {
             shape: Shape::Plane {
                 normal: v(0.0, 0.0, 0.0),
+                on: v(0.0, 0.0, 10.0),
             },
             ..good.clone()
         };
@@ -1328,8 +1384,8 @@ mod tests {
     #[test]
     fn a_scene_turned_as_a_whole_measures_the_same() {
         let turned = roofed().map(|mut p| {
-            if let Shape::Plane { normal } = &mut p.shape {
-                *normal = turn(*normal);
+            if let Shape::Plane { normal, on } = &mut p.shape {
+                (*normal, *on) = (turn(*normal), turn(*on));
             }
             for corner in p.rings.iter_mut().flatten() {
                 *corner = turn(*corner);
@@ -1383,25 +1439,29 @@ mod tests {
     }
 
     #[test]
-    fn a_wall_told_by_a_slope_is_not_level() {
-        // A roof that rises 10 over y 0..10, from 5.
-        let roof = flat(
-            v(0.0, 1.0, -1.0),
-            &[
-                v(10.0, 0.0, 5.0),
-                v(40.0, 0.0, 5.0),
-                v(40.0, 10.0, 15.0),
-                v(10.0, 10.0, 15.0),
-            ],
-        );
-        let parts = [
-            exact(0, upright_wall(0.0, 10.0, 0.0, 10.0)),
-            exact(1, roof),
-            exact(2, shelf(2, 0.0, 0.0, 10.0, true)),
-        ];
-        let got = run(&parts, z());
-        // The height 5 + y up to y = 5, then 10: 37.5 + 50 of 100.
-        areas(&got, 0, [0.0, 0.0, 12.5, 87.5, 0.0], 0.1);
+    fn a_wall_told_by_a_slope_beside_it_is_not_level() {
+        // A roof that rises 1 for each unit of the way `along`, from 5.
+        let under = |along: Vec3| {
+            let corners = [(10.0, 0.0), (40.0, 0.0), (40.0, 10.0), (10.0, 10.0)];
+            let corners = corners.map(|(x, y)| {
+                let at = v(x, y, 5.0);
+                at + z() * (at - v(10.0, 0.0, 0.0)).dot(along)
+            });
+            let parts = [
+                exact(0, upright_wall(0.0, 10.0, 0.0, 10.0)),
+                exact(1, flat(along - z(), &corners)),
+                exact(2, shelf(2, 0.0, 0.0, 10.0, true)),
+            ];
+            run(&parts, z())
+        };
+        // Along the wall the height is 5 + y up to y = 5, then 10: 37.5 + 50 of 100. The roof's
+        // edge is a straight line there, so this is exact.
+        let got = under(v(0.0, 1.0, 0.0));
+        areas(&got, 0, [0.0, 0.0, 12.5, 87.5, 0.0], 1e-9);
+        assert!((0..3).all(|i| measured(&got, i).level));
+        // Away from the wall it is 5 high at the wall, and 0.003 higher where it is looked up.
+        let got = under(v(1.0, 0.0, 0.0));
+        areas(&got, 0, [0.0, 0.0, 49.97, 50.03, 0.0], 1e-9);
         assert!(!measured(&got, 0).level);
         assert!(measured(&got, 1).level && measured(&got, 2).level);
     }
@@ -1580,8 +1640,8 @@ mod tests {
     }
 
     #[test]
-    fn a_short_stretch_under_a_steep_roof_is_not_level() {
-        // A wall 0.04 long, too short to be divided, under a roof that rises 4 over it.
+    fn a_short_stretch_is_level_under_a_steep_roof_and_not_under_a_round_one() {
+        // A wall 0.04 long under a roof that rises 4 over it.
         let roof = flat(
             v(0.0, 100.0, -1.0),
             &[
@@ -1591,14 +1651,25 @@ mod tests {
                 v(10.0, 0.04, 9.0),
             ],
         );
-        let parts = [
-            exact(0, upright_wall(0.0, 0.04, 0.0, 10.0)),
-            exact(1, roof),
-            exact(2, shelf(2, 0.0, 0.0, 0.04, true)),
-        ];
-        let got = run(&parts, z());
-        // Read at y = 0.02, where the roof is at 7: 0.04 × 7 of 0.04 × 10.
+        let under = |roof: Patch| {
+            let parts = [
+                exact(0, upright_wall(0.0, 0.04, 0.0, 10.0)),
+                exact(1, roof),
+                exact(2, shelf(2, 0.0, 0.0, 0.04, true)),
+            ];
+            run(&parts, z())
+        };
+        // From 5 to 9, 7 on average: 0.04 × 7 of 0.04 × 10.
+        let got = under(roof);
         areas(&got, 0, [0.0, 0.0, 0.12, 0.28, 0.0], 1e-9);
+        assert!(measured(&got, 0).level);
+        // The top of an arch of radius 5 about z = 2, off 7 by less than 0.0001.
+        let (up, y) = (z(), v(0.0, 1.0, 0.0));
+        let mut ring = arc(v(10.0, 0.0, 2.0), 5.0, y, up, 0.0, TAU / 2.0);
+        ring.extend(arc(v(40.0, 0.0, 2.0), 5.0, y, up, TAU / 2.0, 0.0));
+        let axis = v(1.0, 0.0, 0.0);
+        let got = under(cylinder(v(10.0, 0.0, 2.0), axis, 5.0, -1.0, vec![ring]));
+        areas(&got, 0, [0.0, 0.0, 0.12, 0.28, 0.0], 1e-5);
         assert!(!measured(&got, 0).level);
     }
 
@@ -1632,6 +1703,7 @@ mod tests {
         let broken = Patch {
             shape: Shape::Plane {
                 normal: v(0.0, 0.0, 0.0),
+                on: v(0.0, 0.0, 0.0),
             },
             ..lid.clone()
         };

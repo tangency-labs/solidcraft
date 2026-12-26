@@ -11,7 +11,7 @@ use std::f64::consts::{PI, TAU};
 use cad_values::Vec3;
 
 use super::seen::{Edge, Seen, holds};
-use super::strips::{Covered, SAME_LIMIT};
+use super::strips::{Covered, SAME_LIMIT, count};
 use super::{Halt, Patch, Poll, Shape, Tolerances, View, around};
 use crate::det;
 use crate::vec_geom::{EPS, Vec3Geom as _};
@@ -20,7 +20,8 @@ use crate::vec_geom::{EPS, Vec3Geom as _};
 /// ends at the wall could be missed.
 pub(super) const OFF: f64 = 3.0;
 
-/// A stretch of wall no longer than this is not divided.
+/// A stretch of wall no longer than this is one step. The outline of a round face makes a great
+/// many of those. It is still read at both ends and in the middle, and still not called exact.
 const SHORT: f64 = 0.05;
 
 /// Whether a face of this shape runs along `up`, within `angle` radians: a plane whose normal
@@ -30,7 +31,7 @@ pub(super) fn is_wall(shape: &Shape, up: Vec3, angle: f64) -> bool {
         return false;
     };
     match shape {
-        Shape::Plane { normal } => normal
+        Shape::Plane { normal, .. } => normal
             .normalized()
             .is_some_and(|n| n.dot(up).abs() <= angle),
         Shape::Cylinder { axis, .. } => axis
@@ -75,6 +76,7 @@ fn stuck_by(
         out.open = true;
         return Ok(out);
     };
+    out.lean = wall.lean;
     let mut near = wall.near(view.up, above, below, tol.height);
     for blocker in &mut near {
         let edges = &blocker.seen.edges;
@@ -116,34 +118,70 @@ fn stuck_by(
             }
         }
 
-        let sloping = own
+        let mut own: Vec<Heights> = own
             .iter()
-            .any(|&e| (height_at(e, right) - height_at(e, left)).abs() > SAME_LIMIT)
-            || over.iter().any(|b| !b.level);
-        let long = (right - left) * wall.course.scale() > SHORT;
-        out.sloped |= sloping;
-        let parts = if sloping && long { tol.steps.max(1) } else { 1 };
-        let width = (right - left) / parts as f64;
-        for part in 0..parts {
-            let from = left + width * part as f64;
-            let at = from + 0.5 * width;
-            poll.tick(count(own.len() + over.len()))?;
-            let mut heights: Vec<f64> = own.iter().map(|&e| height_at(e, at)).collect();
-            heights.sort_by(f64::total_cmp);
-            let (spans, alone) = heights.as_chunks::<2>();
-            out.open |= !alone.is_empty();
+            .map(|&e| [height_at(e, left), height_at(e, right)])
+            .collect();
+        own.sort_by(|a, b| (a[0] + a[1]).total_cmp(&(b[0] + b[1])));
+        let (spans, alone) = own.as_chunks::<2>();
+        out.open |= !alone.is_empty();
+        let long = (right - left) * wall.course.scale();
+        for &[low, high] in spans {
+            out.total += long * 0.5 * ((high[0] - low[0]) + (high[1] - low[1]));
+        }
+        // With nothing over it, or nothing under it, it is free.
+        if !(over.iter().any(|b| b.up) && over.iter().any(|b| !b.up)) {
+            continue;
+        }
 
+        // Between two limits every height that is a straight line can be measured exactly. For
+        // any other, the stretch is read at the ends and the middle of each step, and is a
+        // straight line between two of those: where one of them is stuck, so is some wall.
+        let stepped = over.iter().any(|b| b.rise == Rise::Curved);
+        out.sloped |= over.iter().any(|b| b.rise != Rise::Straight);
+        let halves = match (stepped, long > SHORT) {
+            (true, true) => tol.steps.max(1).saturating_mul(2),
+            (true, false) => 2,
+            (false, _) => 1,
+        };
+        let heights = |at: f64| -> Vec<f64> {
+            let over = over.iter();
+            over.map(|b| b.height(view, wall.course.beside(at, b.off)))
+                .collect()
+        };
+        let place = |half: usize| {
+            if half == halves {
+                right
+            } else {
+                left + (right - left) * (half as f64 / halves as f64)
+            }
+        };
+        let mut before = heights(left);
+        for half in 0..halves {
+            poll.tick(count(own.len() + over.len()))?;
+            let (from, to) = (place(half), place(half + 1));
+            let after = heights(to);
             let found: Vec<Found> = over
                 .iter()
-                .map(|b| b.found(view, wall.course.beside(at, b.off)))
+                .zip(before.iter().zip(&after))
+                .map(|(b, (&from, &to))| b.found([from, to]))
                 .collect();
             let read: Vec<Found> = found.iter().copied().filter(|f| f.face.is_some()).collect();
-            let run = [from, from + width];
-            for &[low, high] in spans {
-                out.total += wall.course.scale() * width * (high - low);
-            }
-            known.add(run, spans, &read, &wall.course, tol.height);
-            any.add(run, spans, &found, &wall.course, tol.height);
+            let [t0, t1] = [half, half + 1].map(|h| h as f64 / halves as f64);
+            let spans: Vec<[Heights; 2]> = spans
+                .iter()
+                .map(|span| span.map(|e| [mix(e, t0), mix(e, t1)]))
+                .collect();
+            let part = Part {
+                run: [from, to],
+                scale: wall.course.scale(),
+                spans: &spans,
+                height: tol.height,
+                sure: stepped && long > tol.overlap,
+            };
+            known.add(&part, &read, poll)?;
+            any.add(&part, &found, poll)?;
+            before = after;
         }
     }
 
@@ -172,10 +210,6 @@ fn stuck_by(
 pub(super) fn footprint(wall: &Patch, view: &View, tol: &Tolerances) -> Option<[[f64; 2]; 2]> {
     let (min, max) = Wall::of(wall, view, tol)?.reach(0.0);
     Some([min, max])
-}
-
-fn count(n: usize) -> u32 {
-    u32::try_from(n).unwrap_or(u32::MAX)
 }
 
 /// The height of an edge of the wall at a position it runs across.
@@ -339,6 +373,8 @@ struct Wall {
     high: f64,
     /// The line error of its outline.
     error: f64,
+    /// How far its surface moves out of the line or circle it is walked along, over its height.
+    lean: f64,
 }
 
 impl Wall {
@@ -363,8 +399,8 @@ impl Wall {
             });
         let ends = || patch.rings.iter().flat_map(|ring| around(ring));
 
-        let (course, edges, from, to) = match patch.shape {
-            Shape::Plane { normal } => {
+        let (course, edges, from, to, lean) = match patch.shape {
+            Shape::Plane { normal, .. } => {
                 let out = (normal - up * normal.dot(up)).normalized()?;
                 let along = up.cross(out);
                 // From the outermost corner, so that no corner is beyond the line off the wall.
@@ -386,7 +422,8 @@ impl Wall {
                     up,
                     seen: [see(along), see(out)],
                 };
-                (course, edges, from, to)
+                let lean = normal.normalized()?.dot(up).abs() * (high - low);
+                (course, edges, from, to, lean)
             }
             Shape::Cylinder {
                 origin,
@@ -428,7 +465,9 @@ impl Wall {
                     outward,
                     view: *view,
                 };
-                (course, edges, -PI, PI)
+                // It is walked round its middle.
+                let lean = axis.cross(up).len() * 0.5 * (high - low);
+                (course, edges, -PI, PI, lean)
             }
             Shape::Box => return None,
         };
@@ -440,6 +479,8 @@ impl Wall {
             low,
             high,
             error: patch.error,
+            // Less is the rounding of a direction.
+            lean: if lean > SAME_LIMIT { lean } else { 0.0 },
         })
     }
 
@@ -470,20 +511,37 @@ impl Wall {
                     && min[0] <= seen.max[0]
                     && seen.min[1] <= max[1]
                     && min[1] <= seen.max[1];
-                let level = match seen.shape {
-                    Shape::Plane { normal } => normal.cross(up).len() <= SAME_LIMIT,
-                    Shape::Cylinder { .. } => false,
-                    Shape::Box => true,
+                let rise = match seen.shape {
+                    Shape::Plane { normal, .. } => self.rise(normal, up, off),
+                    Shape::Cylinder { .. } => Rise::Curved,
+                    Shape::Box => Rise::Straight,
                 };
                 (reaches && close).then_some(Near {
                     seen,
                     up: above,
                     off,
-                    level,
+                    rise,
                     edges: Vec::new(),
                 })
             })
             .collect()
+    }
+
+    /// How the height of a plane, looked up `off` the wall, runs along it.
+    fn rise(&self, normal: Vec3, up: Vec3, off: f64) -> Rise {
+        match self.course {
+            Course::Straight { out, .. } => {
+                // From the wall to the place it is looked up the plane rises by this much.
+                let away = normal.dot(out).abs() * off;
+                if away <= SAME_LIMIT * normal.dot(up).abs() {
+                    Rise::Straight
+                } else {
+                    Rise::Beside
+                }
+            }
+            Course::Round { .. } if normal.cross(up).len() <= SAME_LIMIT => Rise::Straight,
+            Course::Round { .. } => Rise::Curved,
+        }
     }
 
     /// The corners of a rectangle of the picture that holds the line or circle `off` the wall.
@@ -577,22 +635,50 @@ struct Near<'a> {
     up: bool,
     /// How far off the wall it is looked up.
     off: f64,
-    /// Its height is the same everywhere.
-    level: bool,
+    /// How its height runs along the wall.
+    rise: Rise,
     /// The edges of its outline that this wall has to look at.
     edges: Vec<Edge>,
 }
 
+/// How the height of a blocker runs along a wall.
+#[derive(Clone, Copy, PartialEq)]
+enum Rise {
+    /// In a straight line, the same at the wall as where it is looked up.
+    Straight,
+    /// In a straight line, but at the wall itself it is another one.
+    Beside,
+    /// In no straight line.
+    Curved,
+}
+
+/// The heights of a line at the two ends of a part of a wall.
+type Heights = [f64; 2];
+
+/// The height at `t` of the way from one end to the other.
+fn mix([from, to]: Heights, t: f64) -> f64 {
+    from + (to - from) * t
+}
+
+/// Where between the two ends one line passes the other.
+fn meet(a: Heights, b: Heights) -> Option<f64> {
+    let (from, to) = (a[0] - b[0], a[1] - b[1]);
+    ((from > 0.0) != (to > 0.0)).then(|| from / (from - to))
+}
+
 impl Near<'_> {
-    /// How it stands over a point of the picture that it holds.
-    fn found(&self, view: &View, at: [f64; 2]) -> Found {
-        // A box is in the way from its bottom to its top.
+    /// How high it stands over a point of the picture that it holds. A box is in the way from
+    /// its bottom to its top.
+    fn height(&self, view: &View, at: [f64; 2]) -> f64 {
+        match (self.seen.shape, self.up) {
+            (Shape::Box, true) => self.seen.high,
+            (Shape::Box, false) => self.seen.low,
+            _ => self.seen.height(view, at),
+        }
+    }
+
+    fn found(&self, height: Heights) -> Found {
         let boxed = matches!(self.seen.shape, Shape::Box);
-        let height = match (boxed, self.up) {
-            (false, _) => self.seen.height(view, at),
-            (true, true) => self.seen.high,
-            (true, false) => self.seen.low,
-        };
         Found {
             up: self.up,
             height,
@@ -601,13 +687,60 @@ impl Near<'_> {
     }
 }
 
-/// A blocker at one place along the wall.
+/// A blocker over or under a part of a wall.
 #[derive(Clone, Copy)]
 struct Found {
     up: bool,
-    height: f64,
+    height: Heights,
     /// `None` for a box.
     face: Option<usize>,
+}
+
+/// A part of a wall along which every height is taken as a straight line.
+struct Part<'a> {
+    /// The positions it lies between.
+    run: [f64; 2],
+    /// The length of wall to one unit of position.
+    scale: f64,
+    /// What the wall itself holds there: each time its lower and its upper edge.
+    spans: &'a [[Heights; 2]],
+    /// How much must be stuck to count.
+    height: f64,
+    /// Any stuck piece of it counts, however short: it is a step of a longer stretch, and its
+    /// true length is not known.
+    sure: bool,
+}
+
+/// The highest of some lines all along a part: where each takes over, from 0 on, and the line.
+/// It goes through the lines once for each that it gives.
+fn highest(lines: &[Heights], poll: &mut Poll<'_>) -> Result<Vec<(f64, Heights)>, Halt> {
+    let steepness = |line: Heights| line[1] - line[0];
+    let mut found: Vec<(f64, Heights)> = Vec::new();
+    poll.tick(count(lines.len()))?;
+    let first = lines.iter().copied().reduce(|best, line| {
+        let ahead = line[0] > best[0] || (line[0] == best[0] && line[1] > best[1]);
+        if ahead { line } else { best }
+    });
+    let mut next = first.map(|line| (0.0, line));
+    while let Some((from, line)) = next.take() {
+        found.push((from, line));
+        poll.tick(count(lines.len()))?;
+        // Only a steeper line can pass it further on. Each one is steeper than the last, so
+        // this ends.
+        for &other in lines {
+            let gain = steepness(other) - steepness(line);
+            if gain > 0.0 && other[1] > line[1] {
+                let at = ((line[0] - other[0]) / gain).max(from);
+                let sooner = next.is_none_or(|(best, passing): (f64, Heights)| {
+                    at < best || (at == best && steepness(other) > steepness(passing))
+                });
+                if at < 1.0 && sooner {
+                    next = Some((at, other));
+                }
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Stuck wall without a break along it.
@@ -619,6 +752,8 @@ struct Run {
     by: BTreeSet<usize>,
     /// The largest single piece: its area, and the position and height of its middle.
     widest: Option<(f64, f64, f64)>,
+    /// It counts however short it is.
+    sure: bool,
 }
 
 /// The stuck wall found so far, in runs from one end to the other.
@@ -626,55 +761,108 @@ struct Run {
 struct Tally(Vec<Run>);
 
 impl Tally {
-    /// Adds what is stuck of one part of a stretch: of each span of wall there, what lies under
-    /// the highest blocker above and over the lowest below.
-    fn add(
-        &mut self,
-        [from, to]: [f64; 2],
-        spans: &[[f64; 2]],
-        found: &[Found],
-        course: &Course,
-        height: f64,
-    ) {
-        let heights = |up: bool| found.iter().filter(move |f| f.up == up).map(|f| f.height);
-        let up_to = heights(true).fold(f64::NEG_INFINITY, f64::max);
-        let down_to = heights(false).fold(f64::INFINITY, f64::min);
-        for &[low, high] in spans {
-            let (low, high) = (low.max(down_to), high.min(up_to));
-            if high - low <= height {
-                continue;
-            }
-            let area = course.scale() * (to - from) * (high - low);
-            if self.0.last().is_none_or(|run| from - run.to > SAME_LIMIT) {
-                self.0.push(Run {
-                    from,
-                    to,
-                    area: 0.0,
-                    by: BTreeSet::new(),
-                    widest: None,
-                });
-            }
-            let Some(run) = self.0.last_mut() else {
-                continue;
-            };
-            run.to = to;
-            run.area += area;
-            let blocks = |f: &&Found| {
-                if f.up {
-                    f.height - low > height
-                } else {
-                    high - f.height > height
-                }
-            };
-            run.by
-                .extend(found.iter().filter(blocks).filter_map(|f| f.face));
-            if run.widest.is_none_or(|(widest, ..)| area > widest) {
-                run.widest = Some((area, 0.5 * (from + to), 0.5 * (low + high)));
-            }
+    /// Adds what is stuck of one part: of each span of wall there, what lies under the highest
+    /// blocker above and over the lowest below.
+    fn add(&mut self, part: &Part<'_>, found: &[Found], poll: &mut Poll<'_>) -> Result<(), Halt> {
+        let lines = |up: bool| found.iter().filter(move |f| f.up == up).map(|f| f.height);
+        let above: Vec<Heights> = lines(true).collect();
+        let below: Vec<Heights> = lines(false).map(|h| h.map(|z| -z)).collect();
+        if above.is_empty() || below.is_empty() {
+            return Ok(());
         }
+        // From where one blocker takes over from another to the next such place, both ways.
+        let above = highest(&above, poll)?;
+        let below = highest(&below, poll)?;
+        let until = |lines: &[(f64, Heights)], i: usize| lines.get(i + 1).map_or(1.0, |l| l.0);
+        let (mut i, mut j, mut from) = (0, 0, 0.0);
+        while let (Some(&(_, roof)), Some(&(_, floor))) = (above.get(i), below.get(j)) {
+            let (roof_to, floor_to) = (until(&above, i), until(&below, j));
+            let to = roof_to.min(floor_to);
+            self.between([from, to], roof, floor.map(|z| -z), part, found, poll)?;
+            i += usize::from(roof_to <= to);
+            j += usize::from(floor_to <= to);
+            from = to;
+        }
+        Ok(())
     }
 
-    /// The runs longer along the wall than `overlap`. Round a whole turn, the last one goes on
+    /// Adds what is stuck between two places of a part, under one line and over another. Cut
+    /// where any two lines pass each other, each piece has four straight sides.
+    fn between(
+        &mut self,
+        [from, to]: [f64; 2],
+        roof: Heights,
+        floor: Heights,
+        part: &Part<'_>,
+        found: &[Found],
+        poll: &mut Poll<'_>,
+    ) -> Result<(), Halt> {
+        let own = part.spans.as_flattened();
+        poll.tick(count(own.len()))?;
+        let mut cuts: Vec<f64> = own
+            .iter()
+            .flat_map(|&edge| [meet(roof, edge), meet(floor, edge)])
+            .chain([meet(roof, floor)])
+            .flatten()
+            .filter(|t| from < *t && *t < to)
+            .chain([from, to])
+            .collect();
+        cuts.sort_by(f64::total_cmp);
+        let place = |t: f64| mix(part.run, t);
+        for ends in cuts.windows(2) {
+            let &[start, end] = ends else { continue };
+            poll.tick(count(part.spans.len()))?;
+            let middle = 0.5 * (start + end);
+            for &[low, high] in part.spans {
+                let higher = |a: Heights, b: Heights| mix(a, middle) > mix(b, middle);
+                let low = if higher(floor, low) { floor } else { low };
+                let high = if higher(high, roof) { roof } else { high };
+                let tall = mix(high, middle) - mix(low, middle);
+                if tall <= part.height || end <= start {
+                    continue;
+                }
+                poll.tick(count(found.len()))?;
+                let (at, until) = (place(start), place(end));
+                let area = part.scale * (until - at) * tall;
+                if self.0.last().is_none_or(|run| at - run.to > SAME_LIMIT) {
+                    self.0.push(Run {
+                        from: at,
+                        to: until,
+                        area: 0.0,
+                        by: BTreeSet::new(),
+                        widest: None,
+                        sure: false,
+                    });
+                }
+                let Some(run) = self.0.last_mut() else {
+                    continue;
+                };
+                run.to = until;
+                run.area += area;
+                run.sure |= part.sure;
+                // In the way of some of it, at least at one end.
+                let blocks = |f: &&Found| {
+                    [start, end].iter().any(|&t| {
+                        let past = if f.up {
+                            mix(f.height, t) - mix(low, t)
+                        } else {
+                            mix(high, t) - mix(f.height, t)
+                        };
+                        past > part.height
+                    })
+                };
+                run.by
+                    .extend(found.iter().filter(blocks).filter_map(|f| f.face));
+                if run.widest.is_none_or(|(widest, ..)| area > widest) {
+                    let half_way = 0.5 * (mix(low, middle) + mix(high, middle));
+                    run.widest = Some((area, place(middle), half_way));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The runs longer along the wall than `overlap`, and those that count anyway. Round a whole turn, the last one goes on
     /// into the first.
     fn counted(mut self, course: &Course, overlap: f64) -> Vec<Run> {
         let mut wrapped = 0.0;
@@ -688,6 +876,7 @@ impl Tally {
             wrapped = last.to - last.from;
             first.area += last.area;
             first.by.extend(last.by);
+            first.sure |= last.sure;
             if let Some(piece) = last.widest
                 && first.widest.is_none_or(|(widest, ..)| piece.0 > widest)
             {
@@ -701,7 +890,7 @@ impl Tally {
             } else {
                 0.0
             };
-            course.scale() * (run.to - run.from + joined) > overlap
+            run.sure || course.scale() * (run.to - run.from + joined) > overlap
         });
         self.0
     }
@@ -921,13 +1110,88 @@ pub(super) mod tests {
             };
             with(&wall, &scene(low), &upright(), &tol).blocked
         };
-        // The height 5 + y up to y = 5, then 10: 37.5 + 50.
-        near(stepped(5.0, 16), 87.5, 0.1);
-        // 4 + y up to y = 6, then 10: 42 + 40.
-        near(stepped(4.0, 4), 82.0, 1.0);
-        // One part, read at y = 5 where the roof is at 10: all 10 × 10. None is taken as one.
-        near(stepped(5.0, 1), 100.0, 1e-6);
-        near(stepped(5.0, 0), 100.0, 1e-6);
+        // The height 5 + y up to y = 5, then 10: 37.5 + 50. And 4 + y up to y = 6, then 10:
+        // 42 + 40. The roof's edge over the wall is straight, so no steps are needed.
+        for steps in [0, 1, 4, 16] {
+            near(stepped(5.0, steps), 87.5, 1e-9);
+            near(stepped(4.0, steps), 82.0, 1e-9);
+        }
+    }
+
+    /// The wall x = 10 over y 0..`long` and z 0..10, a floor under it, and over it a blade
+    /// z = `slope` (y - `zero`) for y in `from`..`to`.
+    fn under_a_blade(long: f64, slope: f64, zero: f64, from: f64, to: f64) -> Covered {
+        let at = |x: f64, y: f64| v(x, y, slope * (y - zero));
+        let blade = read(flat(
+            v(0.0, slope, -1.0),
+            &[at(10.0, from), at(20.0, from), at(20.0, to), at(10.0, to)],
+        ));
+        let floor = shelf(2, 0.0, 0.0, long, true);
+        measure(&upright_wall(0.0, long, 0.0, 10.0), &[blade, floor])
+    }
+
+    #[test]
+    fn a_stuck_wedge_is_found_wherever_it_lies() {
+        // The blade is above the floor from y = 5.02 on, and 5 high at its end: ½ × 0.02 × 5.
+        let got = under_a_blade(10.0, 250.0, 5.02, 5.0, 5.04);
+        near(got.blocked, 0.05, 1e-6);
+        // Above the floor from y = 0.484375 + 1/700 on. At 0.5 it is 700 × 0.015625 - 1 =
+        // 9.9375 high, 0.0141964 further: ½ × 0.0141964 × 9.9375.
+        let got = under_a_blade(0.5, 700.0, 0.484_375 + 1.0 / 700.0, 0.0, 0.5);
+        near(got.blocked, 0.070_538, 1e-6);
+        assert!(!got.sloped, "it is measured without steps");
+    }
+
+    /// Round a post the same blade is no straight line, so it is read in steps: a step that is
+    /// stuck at one end only still counts.
+    #[test]
+    fn a_step_stuck_at_one_end_is_not_lost() {
+        // Its corners are 2 apart, so that none lies between y = 0 and 0.5.
+        let rings = vec![circle(10.0, 0.0, 0.05), circle(10.0, 10.0, 0.05)];
+        let post = round(10.0, 1.0, rings);
+        let at = |x: f64, y: f64| v(x, y, 700.0 * (y - 0.484_375) - 1.0);
+        let blade = read(flat(
+            v(0.0, 700.0, -1.0),
+            &[at(9.0, 0.0), at(20.0, 0.0), at(20.0, 0.5), at(9.0, 0.5)],
+        ));
+        let got = with(
+            &post,
+            &[blade, disc(2, 20.0, 0.0, true, SAG)],
+            &square_on(),
+            &tolerances(),
+        );
+        // As on the flat wall, but for 0.1% of slant and 0.03% of offset.
+        near(got.blocked, 0.0705, 0.002);
+        assert!(got.sloped);
+    }
+
+    /// Blades side by side, each crossing the next: the ways up and down change over from one
+    /// to the other within the stretch.
+    #[test]
+    fn blades_that_cross_over_a_wall_are_each_taken_where_they_reach_furthest() {
+        let blade = |face: usize, slope: f64, at_0: f64| {
+            let at = |x: f64, y: f64| v(x, y, at_0 + slope * y);
+            read(Patch {
+                face,
+                ..flat(
+                    v(0.0, slope, -1.0),
+                    &[at(10.0, 0.0), at(20.0, 0.0), at(20.0, 10.0), at(10.0, 10.0)],
+                )
+            })
+        };
+        // The higher of 8 - 2y, 2 and 2y - 12: 8 to 2 over 3, 2 over 4, then 2 to 8 over 3.
+        // The last one down here, 1, is under them all.
+        let patches = [
+            blade(1, -2.0, 8.0),
+            blade(2, 0.0, 2.0),
+            blade(3, 2.0, -12.0),
+            blade(4, 0.0, 1.0),
+            shelf(5, 0.0, 0.0, 10.0, true),
+        ];
+        let got = measure(&upright_wall(0.0, 10.0, 0.0, 10.0), &patches);
+        // 15 + 8 + 15.
+        near(got.blocked, 38.0, 1e-9);
+        assert_eq!(got.by, BTreeSet::from([1, 2, 3, 4, 5]));
     }
 
     #[test]
@@ -1024,6 +1288,7 @@ pub(super) mod tests {
             let (sin, cos) = det::sin_cos(lean);
             let plane = Shape::Plane {
                 normal: v(cos, 0.0, sin) * 3.0,
+                on: v(0.0, 0.0, 0.0),
             };
             assert_eq!(is_wall(&plane, up * 2.0, 1e-6), wanted, "plane {lean}");
             for along in [1.0, -1.0] {
@@ -1121,7 +1386,7 @@ pub(super) mod tests {
                 *p = turn(*p);
             }
             match &mut patch.shape {
-                Shape::Plane { normal } => *normal = turn(*normal),
+                Shape::Plane { normal, on } => (*normal, *on) = (turn(*normal), turn(*on)),
                 Shape::Cylinder { origin, axis, .. } => {
                     (*origin, *axis) = (turn(*origin), turn(*axis));
                 }
@@ -1211,7 +1476,10 @@ pub(super) mod tests {
             })
         };
         let z = v(0.0, 0.0, 1.0);
-        let flat_along = |normal: Vec3| shaped(Shape::Plane { normal });
+        let flat_along = |normal: Vec3| {
+            let on = v(10.0, 0.0, 0.0);
+            shaped(Shape::Plane { normal, on })
+        };
         let bad = [
             ("no loop", ringed(Vec::new())),
             ("one corner", ringed(vec![vec![v(10.0, 0.0, 0.0)]])),
@@ -1320,6 +1588,10 @@ pub(super) mod tests {
         let got = measure(&wall, &[roof, shelf(2, 0.0, 0.0, 10.0, true)]);
         // 10 × 3400.
         near(got.blocked, 34_000.0, 1e-3);
+        near(got.lean, 0.00306, 1e-9);
+        // One that is upright but for rounding has none.
+        let upright = upright_wall(0.0, 10.0, 0.0, 10.0);
+        assert_eq!(measure(&upright, &[]).lean, 0.0);
     }
 
     #[test]
@@ -1454,9 +1726,9 @@ pub(super) mod tests {
         // The lid's 4 edges are looked at. The far one, at x = 40, is wholly on the other side
         // of the wall's line from where edges are counted: 3 are kept, and tried for crossings.
         // Two stretches, at y 0 to 1 and 1 to 10, each with the wall's 4 edges. The first: the
-        // lid's 3, then 2 own edges and 1 blocker read. The second: 1 for the lid passed over,
-        // then 2 own edges.
-        assert_eq!(poll.used(), 4 + 3 + (4 + 3 + 3) + (4 + 1 + 2));
+        // lid's 3. The second: 1 for the lid passed over. Nothing is under the wall, so no
+        // height is read.
+        assert_eq!(poll.used(), 4 + 3 + (4 + 3) + (4 + 1));
     }
 
     #[test]
@@ -1520,8 +1792,10 @@ pub(super) mod tests {
         for p in patch.rings.iter_mut().flatten() {
             *p += by;
         }
-        if let Shape::Cylinder { origin, .. } = &mut patch.shape {
-            *origin += by;
+        match &mut patch.shape {
+            Shape::Plane { on, .. } => *on += by,
+            Shape::Cylinder { origin, .. } => *origin += by,
+            Shape::Box => {}
         }
         patch
     }
