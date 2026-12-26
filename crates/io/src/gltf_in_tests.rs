@@ -588,6 +588,7 @@ fn component_key_budget_refuses_incomplete_keys() {
     let mut load = no_files;
     let mut reader = Reader {
         doc: &doc,
+        instancing: HashMap::new(),
         buffers: Buffers { blob: Some(&f.bin), data: HashMap::new(), total: 0, load: &mut load },
         meshes: Vec::new(),
         looks: Vec::new(),
@@ -615,4 +616,186 @@ fn component_key_budget_refuses_incomplete_keys() {
     let error = reader.key(root, &scale(1.0), 0).unwrap_err();
     assert!(error.to_string().contains("component key work limit"));
     assert_eq!(reader.key_work, MAX_KEY_WORK);
+}
+
+#[test]
+fn gpu_instancing_places_rigid_instances_as_shared_component_occurrences() {
+    let mut f = Fixture::default();
+    let mesh = f.cube_mesh("Bolt", 0.01);
+    let translations: [[f32; 3]; 4] = [[0.0, 0.0, 0.0], [0.02, 0.0, 0.0], [0.04, 0.0, 0.0], [0.06, 0.0, 0.0]];
+    let s = std::f32::consts::FRAC_1_SQRT_2;
+    let rotations: [[f32; 4]; 4] = [[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, s, s], [0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]];
+    let t_view = f.view(&translations.iter().flatten().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+    let r_view = f.view(&rotations.iter().flatten().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+    let t_acc = f.accessors.len();
+    f.accessors.push(json!({"bufferView": t_view, "componentType": 5126, "count": 4, "type": "VEC3"}));
+    let r_acc = f.accessors.len();
+    f.accessors.push(json!({"bufferView": r_view, "componentType": 5126, "count": 4, "type": "VEC4"}));
+    let root = f.node(json!({
+        "name": "Bolts",
+        "mesh": mesh,
+        "extensions": {
+            "EXT_mesh_gpu_instancing": {
+                "attributes": { "TRANSLATION": t_acc, "ROTATION": r_acc }
+            }
+        }
+    }));
+    f.roots = vec![root];
+    let mut j = f.json(None);
+    j["extensionsUsed"] = json!(["EXT_mesh_gpu_instancing"]);
+    j["extensionsRequired"] = json!(["EXT_mesh_gpu_instancing"]);
+    let g = read(&glb_container(j.to_string().as_bytes(), &f.bin)).unwrap();
+    assert_eq!(meshes(&g).len(), 1);
+    assert_eq!(g.plan.slots.len(), 1);
+    assert_eq!(g.plan.places.len(), 4);
+    assert!(g.feature.warnings.is_empty(), "{:?}", g.feature.warnings);
+    for (k, expected_x) in [0.0, 20.0, 40.0, 60.0].into_iter().enumerate() {
+        let m = g.plan.places[k].transform;
+        assert!((m[3][0] - expected_x).abs() < 1e-4, "instance {k} x={}", m[3][0]);
+    }
+    // Instance 1 has a 90° Z rotation: +X maps to +Y.
+    let m1 = g.plan.places[1].transform;
+    assert!(m1[0][0].abs() < 1e-5 && (m1[0][1] - 1.0).abs() < 1e-5, "{m1:?}");
+}
+
+#[test]
+fn gpu_instancing_keeps_slot_meshes_aligned_and_walks_children_once() {
+    let mut f = Fixture::default();
+    let bolt = f.cube_mesh("Bolt", 0.01);
+    let pin = f.cube_mesh("Pin", 0.01);
+    let cap = f.cube_mesh("Cap", 0.005);
+    let translations: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [0.02, 0.0, 0.0], [0.04, 0.0, 0.0]];
+    let t_view = f.view(&translations.iter().flatten().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+    let t_acc = f.accessors.len();
+    f.accessors.push(json!({"bufferView": t_view, "componentType": 5126, "count": 3, "type": "VEC3"}));
+
+    let child_cap = f.node(json!({"name": "CapNode", "mesh": cap, "translation": [0.0, 0.05, 0.0]}));
+    let inst_root = f.node(json!({
+        "name": "BoltArray",
+        "mesh": bolt,
+        "children": [child_cap],
+        "extensions": { "EXT_mesh_gpu_instancing": { "attributes": { "TRANSLATION": t_acc } } }
+    }));
+    let pin0 = f.node(json!({"name": "Pin.0", "mesh": pin, "translation": [0.1, 0.0, 0.0]}));
+    let pin1 = f.node(json!({"name": "Pin.1", "mesh": pin, "translation": [0.2, 0.0, 0.0]}));
+    f.roots = vec![inst_root, pin0, pin1];
+    let g = read(&f.glb()).unwrap();
+    // BoltArray slot + Bolt instance slot + Cap slot + shared Pin slot = 4 slots.
+    assert_eq!(g.plan.slots.len(), 4, "{:?}", g.plan.slots);
+    // Repeated Pin nodes with different node names rename the shared slot to its mesh name "Pin".
+    assert!(g.plan.slots.iter().any(|s| s == "Pin"), "{:?}", g.plan.slots);
+    // Child Cap is placed ONCE (not multiplied by the 3 GPU instances).
+    let cap_slot = g.plan.slots.iter().position(|s| s == "CapNode").unwrap();
+    assert_eq!(g.plan.places.iter().filter(|p| p.slot == cap_slot).count(), 1);
+    let bolt_slot = g.plan.slots.iter().position(|s| s == "Bolt").unwrap();
+    assert_eq!(g.plan.places.iter().filter(|p| p.slot == bolt_slot).count(), 3);
+}
+
+#[test]
+fn gpu_instancing_handles_mixed_scales_normalized_i16_rotation_and_custom_attributes() {
+    let mut f = Fixture::default();
+    let mesh = f.cube_mesh("Block", 0.01);
+    let translations: [[f32; 3]; 5] = [[0.0, 0.0, 0.0], [0.05, 0.0, 0.0], [0.1, 0.0, 0.0], [0.15, 0.0, 0.0], [0.2, 0.0, 0.0]];
+    let scales: [[f32; 3]; 5] = [[1.0, 1.0, 1.0], [1.0, 1.0, 1.0], [2.0, 1.0, 1.0], [-1.0, 1.0, 1.0], [0.0, 0.0, 0.0]];
+    let rotations: [[i16; 4]; 5] = [[0, 0, 0, 32767]; 5];
+    let custom: [f32; 5] = [1.0, 2.0, 3.0, 4.0, 5.0];
+
+    let t_view = f.view(&translations.iter().flatten().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+    let s_view = f.view(&scales.iter().flatten().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+    let r_view = f.view(&rotations.iter().flatten().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+    let c_view = f.view(&custom.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+
+    let t_acc = f.accessors.len();
+    f.accessors.push(json!({"bufferView": t_view, "componentType": 5126, "count": 5, "type": "VEC3"}));
+    let s_acc = f.accessors.len();
+    f.accessors.push(json!({"bufferView": s_view, "componentType": 5126, "count": 5, "type": "VEC3"}));
+    let r_acc = f.accessors.len();
+    f.accessors.push(json!({"bufferView": r_view, "componentType": 5122, "normalized": true, "count": 5, "type": "VEC4"}));
+    let c_acc = f.accessors.len();
+    f.accessors.push(json!({"bufferView": c_view, "componentType": 5126, "count": 5, "type": "SCALAR"}));
+
+    let root = f.node(json!({
+        "mesh": mesh,
+        "extensions": {
+            "EXT_mesh_gpu_instancing": {
+                "attributes": { "TRANSLATION": t_acc, "SCALE": s_acc, "ROTATION": r_acc, "_COLOR_0": c_acc }
+            }
+        }
+    }));
+    f.roots = vec![root];
+    let g = read(&f.glb()).unwrap();
+    // 4 valid placements: instances 0 & 1 share 1 slot, instance 2 (non-uniform) gets its own slot,
+    // instance 3 (mirror) gets its own slot, instance 4 (zero scale) is skipped cleanly.
+    assert_eq!(g.plan.slots.len(), 3);
+    assert_eq!(g.plan.places.len(), 4);
+    assert_eq!(meshes(&g).len(), 3);
+    assert!(g.feature.warnings.iter().any(|w| w.contains("1 instance(s) scaled to nothing")), "{:?}", g.feature.warnings);
+}
+
+#[test]
+fn gpu_instancing_rejects_malformed_and_caps_huge_counts_without_spurious_warnings() {
+    // Malformed extension JSON variants fail cleanly before Document::from_json.
+    for bad in [
+        r#"{"asset":{"version":"2.0"},"nodes":[{"extensions":{"EXT_mesh_gpu_instancing":42}}]}"#,
+        r#"{"asset":{"version":"2.0"},"nodes":[{"extensions":{"EXT_mesh_gpu_instancing":{"attributes":null}}}]}"#,
+        r#"{"asset":{"version":"2.0"},"nodes":[{"extensions":{"EXT_mesh_gpu_instancing":{"attributes":{"TRANSLATION":-1}}}}]}"#,
+        r#"{"asset":{"version":"2.0"},"nodes":[{"extensions":{"EXT_mesh_gpu_instancing":{"attributes":{"TRANSLATION":"bad"}}}}]}"#,
+        r#"{"asset":{"version":"2.0"},"nodes":[{"extensions":{"EXT_mesh_gpu_instancing":{"attributes":{"_COLOR_0":999}}}}]}"#,
+    ] {
+        let err = parse_document(bad.as_bytes()).err().unwrap().to_string();
+        assert!(err.contains("EXT_mesh_gpu_instancing"), "{bad} -> {err}");
+    }
+
+    // Mismatched custom attribute count, empty attributes, and invalid ROTATION type are refused cleanly.
+    let mut f = Fixture::default();
+    let mesh = f.cube_mesh("Cube", 0.01);
+    let t_view = f.view(&[[0.0f32, 0.0, 0.0]; 3].iter().flatten().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+    let c_view = f.view(&[1.0f32, 2.0].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+    let r_view = f.view(&[[0i16, 0, 0, 1]; 3].iter().flatten().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+    let t_acc = f.accessors.len();
+    f.accessors.push(json!({"bufferView": t_view, "componentType": 5126, "count": 3, "type": "VEC3"}));
+    let c_acc = f.accessors.len();
+    f.accessors.push(json!({"bufferView": c_view, "componentType": 5126, "count": 2, "type": "SCALAR"}));
+    let r_unnorm_acc = f.accessors.len();
+    f.accessors.push(json!({"bufferView": r_view, "componentType": 5122, "count": 3, "type": "VEC4"}));
+
+    // Mismatched custom attribute count.
+    f.nodes = vec![json!({"mesh": mesh, "extensions": {"EXT_mesh_gpu_instancing": {"attributes": {"TRANSLATION": t_acc, "_COLOR_0": c_acc}}}})];
+    f.roots = vec![0];
+    assert!(read(&f.glb()).is_err());
+
+    // Unnormalized I16 ROTATION.
+    f.nodes =
+        vec![json!({"mesh": mesh, "extensions": {"EXT_mesh_gpu_instancing": {"attributes": {"TRANSLATION": t_acc, "ROTATION": r_unnorm_acc}}}})];
+    assert!(read(&f.glb()).is_err());
+
+    // Empty attributes.
+    f.nodes = vec![json!({"mesh": mesh, "extensions": {"EXT_mesh_gpu_instancing": {"attributes": {}}}})];
+    assert!(read(&f.glb()).is_err());
+
+    // Truncated TRANSLATION buffer with huge count: decode fails cleanly and does NOT set cut_off warning.
+    let mut f_trunc = Fixture::default();
+    let mesh = f_trunc.cube_mesh("Big", 0.01);
+    let ok_mesh = f_trunc.cube_mesh("Keep", 0.01);
+    let tiny_view = f_trunc.view(&[0u8; 12]);
+    let big_acc = f_trunc.accessors.len();
+    f_trunc.accessors.push(json!({"bufferView": tiny_view, "componentType": 5126, "count": MAX_PLACEMENTS + 50, "type": "VEC3"}));
+    let bad_node = f_trunc.node(json!({"mesh": mesh, "extensions": {"EXT_mesh_gpu_instancing": {"attributes": {"TRANSLATION": big_acc}}}}));
+    let ok_node = f_trunc.node(json!({"mesh": ok_mesh}));
+    f_trunc.roots = vec![bad_node, ok_node];
+    let g = read(&f_trunc.glb()).unwrap();
+    assert!(!g.feature.warnings.iter().any(|w| w.contains("only the first")), "spurious cut_off warning: {:?}", g.feature.warnings);
+    assert!(g.feature.warnings.iter().any(|w| w.contains("TRANSLATION")), "{:?}", g.feature.warnings);
+
+    // Valid huge count (> MAX_PLACEMENTS) caps placements cleanly and emits cut_off warning.
+    let mut f_cap = Fixture::default();
+    let mesh = f_cap.cube_mesh("Many", 0.01);
+    let many_count = MAX_PLACEMENTS + 5;
+    let t_view = f_cap.view(&vec![0u8; many_count * 12]);
+    let t_acc = f_cap.accessors.len();
+    f_cap.accessors.push(json!({"bufferView": t_view, "componentType": 5126, "count": many_count, "type": "VEC3"}));
+    f_cap.roots = vec![f_cap.node(json!({"mesh": mesh, "extensions": {"EXT_mesh_gpu_instancing": {"attributes": {"TRANSLATION": t_acc}}}}))];
+    let g_cap = read(&f_cap.glb()).unwrap();
+    assert!(g_cap.plan.places.len() <= MAX_PLACEMENTS);
+    assert!(g_cap.feature.warnings.iter().any(|w| w.contains("only the first")), "{:?}", g_cap.feature.warnings);
 }
