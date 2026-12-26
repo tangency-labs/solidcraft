@@ -2141,4 +2141,4 @@ mod tests;
 
 #[cfg(test)]
 #[path = "clearance_unmeshed_tests.rs"]
-mod unmeshed_tests;
+pub(super) mod unmeshed_tests;

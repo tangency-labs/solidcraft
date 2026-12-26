@@ -415,7 +415,16 @@ fn compare(s: &Session, p: &Value, cmd: &str) -> Result<Compared> {
     };
     let threads = clearance_worker_limit(used.len(), solidcraft_kernel::available_memory_bytes());
     let measured = solidcraft_kernel::map_with_local_pools(&used, threads, |&i| Ok(bodies.seen(i)));
-    let seen: HashMap<usize, SeenBody> = used.iter().copied().zip(measured).filter_map(|(i, b)| Some((i, b.ok().flatten()?))).collect();
+    // Tests stand in for a worker that fails.
+    #[cfg(test)]
+    let measured = super::clearance::unmeshed_tests::lose_worker(measured);
+    let mut seen: HashMap<usize, SeenBody> = HashMap::with_capacity(used.len());
+    for (&i, body) in used.iter().zip(measured) {
+        // A worker that failed says nothing about its body's pairs: no answer, not one without them.
+        if let Some(body) = body.map_err(crate::EngineError::from)? {
+            seen.insert(i, body);
+        }
+    }
 
     let mut was_found = HashSet::new();
     let mut pairs = Vec::with_capacity(found.len());
