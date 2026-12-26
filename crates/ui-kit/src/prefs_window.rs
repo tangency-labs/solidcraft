@@ -509,15 +509,26 @@ fn page_body<S: Host>(ui: &mut Ui, host: &mut S, pages: &[Page<S>], options: &Op
             }
         }
         settings_search::rewind_search_layout(ui);
+        let mut first = true;
         for (index, page) in pages.iter().enumerate() {
             if !keep.get(index).copied().unwrap_or(false) {
                 continue;
             }
             settings_search::begin_page(ui, index, &page_path(pages, index));
+            let heading = settings_search::page_heading_space(ui, std::mem::take(&mut first));
             let before = settings_search::hits(ui);
             let mut child = settings_search::detached_child(ui, ("prefs-search-page", index), false);
             (page.host().draw)(&mut child, host);
             settings_search::commit_search_child(ui, &child, before);
+            settings_search::page_heading(ui, heading, child.min_rect().bottom());
+        }
+        if let Some((page, section)) = settings_search::take_opened_heading(ui.ctx()) {
+            open_result(host, page, &section, options.prefix);
+            // A page's own heading names no setting to scroll to: the page opens at its top.
+            if section.is_empty() {
+                ui.scroll_to_rect(egui::Rect::from_min_size(ui.max_rect().min, egui::Vec2::ZERO), Some(egui::Align::Min));
+                host.window().reveal = None;
+            }
         }
         if settings_search::hits(ui) == 0 {
             let t = Tokens::get();

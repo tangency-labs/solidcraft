@@ -132,16 +132,18 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         ui_kit::settings_section(ui, "files", tr!(app, "FILES"), |ui| {
             file_size_rows(app, ui, labels);
-            ui.horizontal(|ui| {
-                let width = (ui.available_width() - t.space_16 - ui.spacing().item_spacing.x).max(0.0);
-                ui.allocate_ui_with_layout(egui::vec2(width, t.control_height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    setting::network_locations(app, ui);
+            ui_kit::settings_search::fold_empty(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let width = (ui.available_width() - t.space_16 - ui.spacing().item_spacing.x).max(0.0);
+                    ui.allocate_ui_with_layout(egui::vec2(width, t.control_height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        setting::network_locations(app, ui);
+                    });
+                    ui_kit::help_icon(ui, tr!(app, "prefs.network_locations_note"));
                 });
-                ui_kit::help_icon(ui, tr!(app, "prefs.network_locations_note"));
             });
             if app.preferences.network_locations {
                 let mut remove = None;
-                ui.horizontal_wrapped(|ui| {
+                ui_kit::settings_search::wrapped_row(ui, |ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(t.space_6, t.space_6);
                     for (i, host) in app.preferences.network_hosts.iter().enumerate() {
                         let label = format!("\\\\{host}");
@@ -167,30 +169,36 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
             link_folders(app, ui);
             saved_model_compression_row(app, ui, labels);
-            ui.horizontal(|ui| {
-                let (single, tip) = (tr!(app, "ui.slicer_single_instance").to_string(), tr!(app, "ui.slicer_single_instance_tip").to_string());
-                let width = (ui.available_width() - t.space_16 - ui.spacing().item_spacing.x).max(0.0);
-                ui.allocate_ui_with_layout(egui::vec2(width, t.control_height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui_kit::checkbox(ui, &single, &mut app.preferences.slicer_single_instance).backing_on_hover_text(&tip);
+            ui_kit::settings_search::fold_empty(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (single, tip) = (tr!(app, "ui.slicer_single_instance").to_string(), tr!(app, "ui.slicer_single_instance_tip").to_string());
+                    let width = (ui.available_width() - t.space_16 - ui.spacing().item_spacing.x).max(0.0);
+                    ui.allocate_ui_with_layout(egui::vec2(width, t.control_height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui_kit::checkbox(ui, &single, &mut app.preferences.slicer_single_instance).backing_on_hover_text(&tip);
+                    });
+                    ui_kit::help_icon(ui, &tip);
                 });
-                ui_kit::help_icon(ui, &tip);
             });
-            ui.horizontal(|ui| {
-                let (only, tip) = (tr!(app, "ui.export_selects_only_body").to_string(), tr!(app, "ui.export_selects_only_body_tip").to_string());
-                let width = (ui.available_width() - t.space_16 - ui.spacing().item_spacing.x).max(0.0);
-                ui.allocate_ui_with_layout(egui::vec2(width, t.control_height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui_kit::checkbox(ui, &only, &mut app.preferences.export_selects_only_body).backing_on_hover_text(&tip);
+            ui_kit::settings_search::fold_empty(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (only, tip) = (tr!(app, "ui.export_selects_only_body").to_string(), tr!(app, "ui.export_selects_only_body_tip").to_string());
+                    let width = (ui.available_width() - t.space_16 - ui.spacing().item_spacing.x).max(0.0);
+                    ui.allocate_ui_with_layout(egui::vec2(width, t.control_height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui_kit::checkbox(ui, &only, &mut app.preferences.export_selects_only_body).backing_on_hover_text(&tip);
+                    });
+                    ui_kit::help_icon(ui, &tip);
                 });
-                ui_kit::help_icon(ui, &tip);
             });
-            ui.horizontal(|ui| {
-                let (keep, tip) = (tr!(app, "prefs.keep_print_faces").to_string(), tr!(app, "prefs.keep_print_faces_tip").to_string());
-                let width = (ui.available_width() - t.space_16 - ui.spacing().item_spacing.x).max(0.0);
-                ui.allocate_ui_with_layout(egui::vec2(width, t.control_height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    let response = ui_kit::checkbox(ui, &keep, &mut app.preferences.keep_print_faces).backing_on_hover_text(&tip);
-                    crate::scenario::publish_target("prefs:keep_print_faces", response.rect);
+            ui_kit::settings_search::fold_empty(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (keep, tip) = (tr!(app, "prefs.keep_print_faces").to_string(), tr!(app, "prefs.keep_print_faces_tip").to_string());
+                    let width = (ui.available_width() - t.space_16 - ui.spacing().item_spacing.x).max(0.0);
+                    ui.allocate_ui_with_layout(egui::vec2(width, t.control_height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let response = ui_kit::checkbox(ui, &keep, &mut app.preferences.keep_print_faces).backing_on_hover_text(&tip);
+                        crate::scenario::publish_target("prefs:keep_print_faces", response.rect);
+                    });
+                    ui_kit::help_icon(ui, &tip);
                 });
-                ui_kit::help_icon(ui, &tip);
             });
             ui_kit::settings_form(ui, labels, |ui| {
                 ui_kit::settings_row_help(ui, tr!(app, "prefs.print_face_highlight"), tr!(app, "prefs.print_face_highlight_tip"), |ui| {
@@ -245,18 +253,22 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             });
         }
         ui_kit::settings_section(ui, "crash_reports", tr!(app, "prefs.general.crash_reports"), |ui| {
-            ui.horizontal(|ui| {
-                let count = app.crashes.saved_count();
-                let label = tr!("prefs.reports_saved", n = &count.to_string());
-                let tone = if count == 0 { ui_kit::SettingsBadgeTone::Neutral } else { ui_kit::SettingsBadgeTone::Warning };
-                let badge = ui_kit::settings_state_badge(ui, &label, tone);
-                crate::scenario::publish_rect("prefs:crash_count", badge.rect);
-                if ui_kit::button(ui, tr!(app, "prefs.crash_reports"), ui_kit::Button::Normal)
-                    .backing_on_hover_text(tr!(app, "prefs.crash_reports_note"))
-                    .clicked()
-                {
-                    crate::crash_ui::open(app);
-                }
+            ui_kit::settings_search::fold_empty(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if !ui_kit::settings_search::suppress_chrome(ui) {
+                        let count = app.crashes.saved_count();
+                        let label = tr!("prefs.reports_saved", n = &count.to_string());
+                        let tone = if count == 0 { ui_kit::SettingsBadgeTone::Neutral } else { ui_kit::SettingsBadgeTone::Warning };
+                        let badge = ui_kit::settings_state_badge(ui, &label, tone);
+                        crate::scenario::publish_rect("prefs:crash_count", badge.rect);
+                    }
+                    if ui_kit::button(ui, tr!(app, "prefs.crash_reports"), ui_kit::Button::Normal)
+                        .backing_on_hover_text(tr!(app, "prefs.crash_reports_note"))
+                        .clicked()
+                    {
+                        crate::crash_ui::open(app);
+                    }
+                });
             });
             let accept_failed = setting::accept_failed_features(app, ui);
             crate::scenario::publish_target("prefs:accept_failed_features", accept_failed.rect);
@@ -329,13 +341,13 @@ fn file_size_rows(app: &mut SolveApp, ui: &mut egui::Ui, labels: f32) {
 fn link_folders(app: &mut SolveApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     // Wrapped, so a narrow window keeps the notes inside the page.
-    ui.horizontal_wrapped(|ui| ui_kit::settings_inline_note(ui, tr!(app, "prefs.link_folders_note")));
+    ui_kit::settings_search::wrapped_row(ui, |ui| ui_kit::settings_inline_note(ui, tr!(app, "prefs.link_folders_note")));
     if app.preferences.linked_file_folders.is_empty() {
-        ui.horizontal_wrapped(|ui| ui_kit::settings_inline_note(ui, tr!(app, "prefs.link_folders_none")));
+        ui_kit::settings_search::wrapped_row(ui, |ui| ui_kit::settings_inline_note(ui, tr!(app, "prefs.link_folders_none")));
         return;
     }
     let mut remove = None;
-    ui.horizontal_wrapped(|ui| {
+    ui_kit::settings_search::wrapped_row(ui, |ui| {
         ui.spacing_mut().item_spacing = egui::vec2(t.space_6, t.space_6);
         for (i, folder) in app.preferences.linked_file_folders.iter().enumerate() {
             let chip = ui_kit::SettingsChip {

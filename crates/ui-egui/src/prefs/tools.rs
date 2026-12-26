@@ -19,7 +19,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                         (setting::hole_several, "prefs.design_tools.hole_several_help", "hole_several", "Several holes on one face"),
                         (setting::hole_group, "prefs.design_tools.hole_group_help", "hole_group", "Group holes made together"),
                     ] {
-                        ui.horizontal_wrapped(|ui| {
+                        ui_kit::settings_search::wrapped_row(ui, |ui| {
                             let response = setting(app, ui).backing_on_hover_text(app.tr_by_id(help));
                             crate::scenario::publish_target(&format!("prefs:{key}"), response.rect);
                             crate::scenario::publish_target(&format!("dialog:{legacy}"), response.rect);
@@ -40,7 +40,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                         (setting::new_body_default, "prefs.new_body_default_note", "new_body_default"),
                         (setting::extrude_arrow_face_stops, "prefs.extrude_arrow_face_stops_note", "extrude_arrow_face_stops"),
                     ] {
-                        ui.horizontal_wrapped(|ui| {
+                        ui_kit::settings_search::wrapped_row(ui, |ui| {
                             let response = setting(app, ui).backing_on_hover_text(app.tr_by_id(help));
                             crate::scenario::publish_target(&format!("prefs:{key}"), response.rect);
                             if !crate::ui_kit::settings_search::suppress_chrome(ui) {
@@ -52,7 +52,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     let response = setting::extrude_view_isometric(app, ui);
                     crate::scenario::publish_target("prefs:extrude_view_isometric", response.rect);
                     let isometric = app.preferences.extrude_view_isometric;
-                    ui.add_enabled_ui(isometric, |ui| {
+                    ui_kit::settings_search::enabled_group(ui, isometric, |ui| {
                         let response = setting::extrude_view_return(app, ui);
                         crate::scenario::publish_target("prefs:extrude_view_return", response.rect);
                     });
@@ -61,14 +61,14 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 // Found by the name of every feature that has the marker, as well as by the label.
                 let placed = PLACED_FEATURES.iter().map(|key| app.tr_by_id(key)).collect::<Vec<_>>().join(" ");
                 create_row(ui, tr!(app, "prefs.design_tools.placement_group"), Some(&placed), &["rest", "boss", "snap_fit"], false, |ui| {
-                    ui.horizontal_wrapped(|ui| {
+                    ui_kit::settings_search::wrapped_row(ui, |ui| {
                         let response = setting::placement_handles(app, ui).backing_on_hover_text(tr!(app, "ui.placement_handles_tip"));
                         crate::scenario::publish_target("prefs:placement_handles", response.rect);
                         if !crate::ui_kit::settings_search::suppress_chrome(ui) {
                             ui_kit::help_icon(ui, tr!(app, "ui.placement_handles_tip"));
                         }
                     });
-                    ui.horizontal_wrapped(|ui| {
+                    ui_kit::settings_search::wrapped_row(ui, |ui| {
                         let response = setting::snap_points(app, ui);
                         crate::scenario::publish_target("prefs:snap_points", response.rect);
                     });
@@ -83,7 +83,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             tool_group(ui, "", ui_kit::paint_assembly_move, |ui| {
                 let response = setting::drive_joints_ghost(app, ui);
                 crate::scenario::publish_target("prefs:drive_joints_ghost", response.rect);
-                ui.horizontal_wrapped(|ui| {
+                ui_kit::settings_search::wrapped_row(ui, |ui| {
                     let tip = tr!(app, "prefs.move_drag_highlights_tip");
                     let response = setting::move_drag_highlights(app, ui).backing_on_hover_text(tip);
                     crate::scenario::publish_target("prefs:move_drag_highlights", response.rect);
@@ -129,13 +129,23 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 ("tool_cursor", app.tr_label("Show tool at cursor"), app.ui.tool_cursor, ui_kit::paint_tool_cursor),
                 ("direct_interaction", tr!(app, "ui.direct_interaction"), app.preferences.direct_interaction, ui_kit::paint_direct_interaction),
             ];
-            ui.horizontal_wrapped(|ui| {
+            ui_kit::settings_search::wrapped_row(ui, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(t.space_10, t.space_10);
                 for (key, label, selected, figure) in tiles {
-                    let response = ui_kit::toggle_tile(ui, &ui_kit::Card {
-                        label, sub: None, selected, enabled: true, options: None, check: false,
-                        aspect: 120.0 / 64.0, figure: &figure,
-                    }, width);
+                    let response = ui_kit::toggle_tile(
+                        ui,
+                        &ui_kit::Card {
+                            label,
+                            sub: None,
+                            selected,
+                            enabled: true,
+                            options: None,
+                            check: false,
+                            aspect: 120.0 / 64.0,
+                            figure: &figure,
+                        },
+                        width,
+                    );
                     crate::scenario::publish_target(&format!("prefs:{key}"), response.rect);
                     crate::scenario::publish_target(&format!("dialog:{label}"), response.rect);
                     match key {
@@ -287,26 +297,33 @@ fn create_row(ui: &mut egui::Ui, label: &str, hint: Option<&str>, icons: &[&str]
 fn extrude_start(app: &mut SolveApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     let help = tr!(app, "prefs.extrude_start_note");
-    ui.horizontal_wrapped(|ui| {
+    ui_kit::settings_search::wrapped_row(ui, |ui| {
         ui_kit::text(ui, tr!(app, "prefs.extrude_start"), ui_kit::Text::Inline);
         if !crate::ui_kit::settings_search::suppress_chrome(ui) {
             ui_kit::help_icon(ui, help);
         }
     });
-    ui.horizontal(|ui| {
-        ui_kit::settings_control_width(ui, t.space_24 * 6.0, |ui| {
-            let mut selected = ExtrudeStart::ALL.iter().position(|v| *v == app.preferences.extrude_start).unwrap_or(0);
-            let options = ExtrudeStart::ALL.map(|choice| app.tr_by_id(choice.label_id()));
-            let response = ui_kit::dropdown(ui, "pref_extrude_start", &mut selected, &options).backing_on_hover_text(help);
-            crate::scenario::publish_target("prefs:extrude_start", response.rect);
-            if let Some(choice) = ExtrudeStart::ALL.get(selected) {
-                app.preferences.extrude_start = *choice;
+    ui_kit::settings_search::fold_empty(ui, |ui| {
+        ui.horizontal(|ui| {
+            let before = ui_kit::settings_search::hits(ui);
+            ui_kit::settings_control_width(ui, t.space_24 * 6.0, |ui| {
+                let mut selected = ExtrudeStart::ALL.iter().position(|v| *v == app.preferences.extrude_start).unwrap_or(0);
+                let options = ExtrudeStart::ALL.map(|choice| app.tr_by_id(choice.label_id()));
+                let response = ui_kit::dropdown(ui, "pref_extrude_start", &mut selected, &options).backing_on_hover_text(help);
+                crate::scenario::publish_target("prefs:extrude_start", response.rect);
+                if let Some(choice) = ExtrudeStart::ALL.get(selected) {
+                    app.preferences.extrude_start = *choice;
+                }
+            });
+            // The length has no words of its own to search for: it shows with the choice it belongs to.
+            if ui_kit::settings_search::suppress_chrome(ui) && ui_kit::settings_search::hits(ui) == before {
+                return;
             }
-        });
-        ui.add_enabled_ui(app.preferences.extrude_start == ExtrudeStart::Custom, |ui| {
-            ui_kit::settings_control_width(ui, t.space_24 * 5.0, |ui| {
-                let (_, response) = ui_kit::text_field_reserving(ui, &mut app.preferences.extrude_custom_distance, "10 mm", 0.0);
-                crate::scenario::publish_target("prefs:extrude_custom_distance", response.rect);
+            ui.add_enabled_ui(app.preferences.extrude_start == ExtrudeStart::Custom, |ui| {
+                ui_kit::settings_control_width(ui, t.space_24 * 5.0, |ui| {
+                    let (_, response) = ui_kit::text_field_reserving(ui, &mut app.preferences.extrude_custom_distance, "10 mm", 0.0);
+                    crate::scenario::publish_target("prefs:extrude_custom_distance", response.rect);
+                });
             });
         });
     });

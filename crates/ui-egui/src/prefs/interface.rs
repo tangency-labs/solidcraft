@@ -462,14 +462,16 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
                 &mut app.preferences.pop_out_window_defaults.ribbon,
                 "pop_out_ribbon",
             );
-            ui.add_enabled_ui(app.preferences.pop_out_window_defaults.ribbon, |ui| {
-                layout_check(
-                    ui,
-                    tr!(app, "window_ribbon.auto_hide"),
-                    tr!(app, "window_ribbon.auto_hide_help"),
-                    &mut app.preferences.pop_out_window_defaults.ribbon_auto_hide,
-                    "pop_out_ribbon_auto_hide",
-                );
+            ui_kit::settings_search::fold_empty(ui, |ui| {
+                ui.add_enabled_ui(app.preferences.pop_out_window_defaults.ribbon, |ui| {
+                    layout_check(
+                        ui,
+                        tr!(app, "window_ribbon.auto_hide"),
+                        tr!(app, "window_ribbon.auto_hide_help"),
+                        &mut app.preferences.pop_out_window_defaults.ribbon_auto_hide,
+                        "pop_out_ribbon_auto_hide",
+                    );
+                });
             });
             layout_check(
                 ui,
@@ -795,7 +797,7 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
             );
         });
         ui_kit::settings_section(ui, "toolbar_tabs", tr!(app, "prefs.toolbar_tabs"), |ui| {
-            ui.horizontal_wrapped(|ui| {
+            ui_kit::settings_search::wrapped_row(ui, |ui| {
                 for tab in crate::workspace::choosable_tabs() {
                     let label = crate::toolbar::tab_title(app, tab);
                     let on = crate::workspace::tab_turned_on(app, tab);
@@ -951,19 +953,21 @@ fn timeline_check(ui: &mut egui::Ui, app: &mut SolveApp, label: &str, help: &str
 fn panel_visibility_check(ui: &mut egui::Ui, app: &mut SolveApp, label: &str, help: &str, mut visible: bool, target: &str, cmd: &str) {
     let t = Tokens::get();
     let width = (ui_kit::ContentWidth::label(ui, label) + t.space_14 + t.space_6 * 2.0 + t.space_16).min(ui.max_rect().width());
-    ui.allocate_ui_with_layout(egui::vec2(width.max(0.0), t.control_height), egui::Layout::top_down(egui::Align::Min), |ui| {
-        ui_kit::settings_form(ui, 0.0, |ui| {
-            ui_kit::row(ui, "", |ui| {
-                ui.spacing_mut().item_spacing.x = t.space_6;
-                let check_width = (ui.available_width() - t.space_16 - t.space_6).max(0.0);
-                let response =
-                    ui_kit::settings_control_width(ui, check_width, |ui| ui_kit::checkbox(ui, label, &mut visible).backing_on_hover_text(help));
-                crate::scenario::publish_target(target, response.rect);
-                ui_kit::help_icon(ui, help);
-                if response.changed() {
-                    let _ = app.run(cmd, json!({"visible": visible}));
-                }
-            })
+    ui_kit::settings_search::fold_empty(ui, |ui| {
+        ui.allocate_ui_with_layout(egui::vec2(width.max(0.0), t.control_height), egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui_kit::settings_form(ui, 0.0, |ui| {
+                ui_kit::row(ui, "", |ui| {
+                    ui.spacing_mut().item_spacing.x = t.space_6;
+                    let check_width = (ui.available_width() - t.space_16 - t.space_6).max(0.0);
+                    let response =
+                        ui_kit::settings_control_width(ui, check_width, |ui| ui_kit::checkbox(ui, label, &mut visible).backing_on_hover_text(help));
+                    crate::scenario::publish_target(target, response.rect);
+                    ui_kit::help_icon(ui, help);
+                    if response.changed() {
+                        let _ = app.run(cmd, json!({"visible": visible}));
+                    }
+                })
+            });
         });
     });
 }
@@ -979,8 +983,10 @@ fn locked_layout_check(ui: &mut egui::Ui, label: &str, help: &str, value: &mut b
     // A locked row is wider by its "Set by your organization" note.
     let note = if locked { crate::policy::note_width(ui) } else { 0.0 };
     let width = (ui_kit::ContentWidth::label(ui, label) + t.space_14 + t.space_6 * 2.0 + t.space_16 + note).min(ui.max_rect().width());
-    ui.allocate_ui_with_layout(egui::vec2(width.max(0.0), t.control_height), egui::Layout::top_down(egui::Align::Min), |ui| {
-        check_row(ui, label, help, value, key, locked, note);
+    ui_kit::settings_search::fold_empty(ui, |ui| {
+        ui.allocate_ui_with_layout(egui::vec2(width.max(0.0), t.control_height), egui::Layout::top_down(egui::Align::Min), |ui| {
+            check_row(ui, label, help, value, key, locked, note);
+        });
     });
 }
 

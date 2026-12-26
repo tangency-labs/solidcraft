@@ -35,8 +35,8 @@ pub fn scope_grow<R>(ui: &mut Ui, key: egui::Id, base_row_width: f32, add: impl 
 
 /// A deliberate label grid for multi-column settings, inherited by the existing shared rows.
 pub fn settings_form<R>(ui: &mut Ui, label_width: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
-    ui.scope_builder(egui::UiBuilder::new().ui_stack_info(egui::UiStackInfo::default().with_tag_value(FIXED_LABEL, dimension(label_width))), add)
-        .inner
+    let info = egui::UiStackInfo::default().with_tag_value(FIXED_LABEL, dimension(label_width));
+    super::settings_search::fold_empty(ui, |ui| ui.scope_builder(egui::UiBuilder::new().ui_stack_info(info), add).inner)
 }
 
 /// Mark a form without global state: children inherit this tag through their UI stack.
