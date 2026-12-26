@@ -1045,6 +1045,9 @@ fn drafted_through_bands(
 /// A face of a round in [`full_round_followers`]: the face, its surface and its tolerance.
 type Piece<'a> = (FaceId, &'a Surface, f64);
 
+/// Each face of a round that follows and the surface it takes ([`full_round_followers`]).
+type Grown = Vec<(FaceId, Surface)>;
+
 /// The full-round ends that follow drafted walls: each round of `b` beside a face in `picked`,
 /// not itself picked, on a cylinder tangent along shared edges to exactly two picked planes on
 /// opposite sides of it, with the surface each of its faces takes. A round is grown across its
@@ -1097,7 +1100,7 @@ pub fn full_round_followers_and_lines(
     picked: &[FaceId],
     drafted: &[Surface],
     draft: &Draft,
-) -> Result<(Vec<(FaceId, Surface)>, Vec<FollowedRound>)> {
+) -> Result<(Grown, Vec<FollowedRound>)> {
     use crate::surface::implicit::AnalyticSupport;
     use crate::topology::face::p2::tolerance as face_tolerance;
     use crate::topology::topology_traverser::face_edges;
@@ -1188,11 +1191,18 @@ pub fn full_round_followers_and_lines(
 /// `origin` (`along`), with `tol`, its faces' largest tolerance.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FollowedRound {
+    /// A point on the new cylinder's axis.
     pub origin: Point3,
+    /// The axis's unit direction, the old cylinder's.
     pub axis: Vec3,
+    /// The new cylinder's radius.
     pub radius: f64,
+    /// For each wall, `m` (from the axis to where the wall's drafted plane touches the
+    /// cylinder) and `w` (along that plane, away from the tip), both unit and square to the axis.
     pub walls: [(Vec3, Vec3); 2],
+    /// The round's extent along the axis from `origin`, low then high.
     pub along: (f64, f64),
+    /// The largest tolerance of the round's faces.
     pub tol: f64,
 }
 
@@ -1266,7 +1276,7 @@ fn follow_round(
     pull: Vec3,
     cylinder: &Cylinder,
     round: &[Piece<'_>],
-) -> Result<Option<(Vec<(FaceId, Surface)>, FollowedRound)>> {
+) -> Result<Option<(Grown, FollowedRound)>> {
     use crate::surface::implicit::AnalyticSupport;
     use crate::topology::face::p4::vertices;
     use crate::topology::topology_traverser::face_edges;
