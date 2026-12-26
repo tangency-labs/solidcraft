@@ -2960,6 +2960,48 @@ fn a_converted_sheets_panel_keeps_its_key_when_the_body_before_changes_its_faces
     assert_eq!(keys(&s), ["F3/F1:+z"]);
 }
 
+/// `sheet-converted-rips-0.69.1.sc`, saved by 0.69.1: a box 60 x 40 x 20 converted from its bottom
+/// face with a bend along each of its four edges, and a flange on the front wall's top edge.
+/// 0.69.1 kept the edge of the box that each corner's rip parts in a list beside the joints.
+/// Opened, as saved and with its results at this build's numbers (where only the salt rebuilds
+/// it), each of the four rips keeps its own edge of the box, the one between the two faces its
+/// panels are of, the body stays 8965.003 mm³, and nothing is said.
+#[test]
+fn a_converted_tray_saved_by_0_69_1_keeps_each_edge_on_the_rip_that_parts_it() {
+    use solidcraft_feature_sheet_metal::JointKind;
+    use std::collections::BTreeSet;
+    // The box's faces by their places in it, as the design makes it.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20}));
+    let faces: Vec<String> = s.model.state().bodies.iter().flat_map(|b| solidcraft_doc::naming::face_names(b).to_vec()).collect();
+    assert_eq!(faces.len(), 6, "{faces:?}");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-converted-rips-0.69.1.sc");
+    let dir = tempfile::tempdir().unwrap();
+    for file in [path.clone(), crate::tests::retagged(&path, dir.path())] {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": file.to_string_lossy()}));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("came out differently") && !said.contains("attach"), "{file:?}: {said:?}");
+        // Each rip's edge of the box, with that edge's two faces and the faces its two panels are of.
+        let mut own = BTreeSet::new();
+        let mut rips = 0;
+        for sk in &s.model.state().surface_sheets {
+            for j in &sk.sheet.joints {
+                let JointKind::Rip(rip) = &j.kind else { continue };
+                rips += 1;
+                let Some(source) = rip.source else { panic!("{file:?}: a rip has no edge of the box") };
+                own.insert(source.edge);
+                let faces: BTreeSet<String> = source.faces.iter().filter_map(|&f| faces.get(f).map(|n| format!("F2/{n}"))).collect();
+                let panels: BTreeSet<String> =
+                    [j.a.panel, j.b.panel].iter().filter_map(|&p| sk.sheet.panels.get(p).map(|p| p.name.clone())).collect();
+                assert_eq!((faces.len(), &faces), (2, &panels), "{file:?}: the box's edge {}", source.edge);
+            }
+        }
+        assert_eq!((rips, own.len()), (4, 4), "{file:?}: {own:?}");
+        assert!((volume(&mut s) - 8965.003).abs() < 0.01, "{file:?}: {}", volume(&mut s));
+    }
+}
+
 /// `sheet-converted-keys-0.66.0.sc`, saved by 0.66.0: the box `F1` converted by `F2` from its top
 /// face, the flange `F3` on its front edge, and a hole cut from a sketch on the sheet's top face.
 /// 0.66.0 keyed the converted panel by the face's place in the box (`F2/face0`). Opened, as saved

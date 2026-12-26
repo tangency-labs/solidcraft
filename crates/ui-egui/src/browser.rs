@@ -2056,7 +2056,7 @@ impl Lit {
                 // A picked face, edge or vertex lights the feature it belongs to (see
                 // `browser::features`), not the whole body as if the body were selected; its body
                 // keeps a faint bar. The origin's vertex belongs to no body.
-                Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => {
+                Sel::Face { body, .. } | Sel::CutFace { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => {
                     if !body.is_empty() {
                         holding.insert(Thing::Body(body.clone()));
                     }
@@ -2093,7 +2093,9 @@ impl Lit {
             selected.insert(thing);
         }
         let hovered = match &app.viewport.hover {
-            Some(Hit::Face { body, .. } | Hit::Edge { body, .. } | Hit::Vertex { body, .. }) => Some(Thing::Body(body.clone())),
+            Some(Hit::Face { body, .. } | Hit::CutFace { body, .. } | Hit::Edge { body, .. } | Hit::Vertex { body, .. }) => {
+                Some(Thing::Body(body.clone()))
+            }
             Some(
                 Hit::SketchPoint { sketch, .. }
                 | Hit::PlacedSketchPoint { sketch, .. }
@@ -4824,6 +4826,18 @@ fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &m
     for name in saved {
         let shown = saved_section_shown(app, &name);
         let key = format!("saved_section:{name}");
+        let stale = app
+            .session
+            .doc
+            .saved_sections
+            .iter()
+            .find(|s| s.name == name)
+            .and_then(|s| s.planes.iter().filter_map(|p| p.attachment.as_ref()).find(|a| a.stale))
+            .map(|a| crate::ui_kit::StatusTip {
+                head: app.session.section_support_label(&a.support),
+                warning: Some(tr!("section.stale").into()),
+                ..Default::default()
+            });
         let r = node_row(
             rows,
             Spec { key: &key, ..Default::default() },
@@ -4835,6 +4849,8 @@ fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &m
                 name: true,
                 rename: true,
                 dim: !shown || !folder_shown,
+                status: stale.as_ref().map(|_| Status::Warning),
+                status_tip: stale.as_ref(),
                 ..Default::default()
             },
         );
