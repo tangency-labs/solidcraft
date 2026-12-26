@@ -2345,9 +2345,8 @@ fn suppressing_a_feature_keeps_later_counted_body_names() {
 #[test]
 fn a_piece_made_while_a_cut_is_suppressed_keeps_its_move_when_that_cut_returns() {
     let measure = |s: &Session, volume: f64| {
-        let body = s
-            .model
-            .state()
+        let state = s.model.state();
+        let body = state
             .bodies
             .iter()
             .find(|b| (solidcraft_kernel::measure(&b.body).unwrap().volume - volume).abs() < 1e-4)
