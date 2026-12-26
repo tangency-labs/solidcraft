@@ -45119,3 +45119,78 @@ fn a_shell_whose_end_wall_holds_the_last_piece_of_a_round_builds() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// #41072: rounding the inside edge where a boss (R = 5 at (0, 19.2), H = 16) meets a drum
+/// (R = 19 at (0, 0), H = 24) when a previous join and cut left an extra degree-2 split vertex
+/// on the boss's top rim at `(4.997, 19.366, 16)`. Radii whose round ends past that leftover
+/// point (`1.5`, `2.0`, `3.0` mm) must build with their exact closed-form added volume, just
+/// like smaller radii (`0.5`, `1.0`, `1.2` mm).
+#[test]
+fn an_inside_edge_rounds_past_a_leftover_vertex_on_the_next_edge() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+
+    let rd = 19.0_f64;
+    let rb = 5.0_f64;
+    let d_centers = 19.2_f64;
+    let h_boss = 16.0_f64;
+
+    let drum = make_cylinder([0.0, 0.0, 0.0], rd, 24.0).unwrap();
+    let boss = make_cylinder([0.0, d_centers, 0.0], rb, h_boss).unwrap();
+    let base = boolean(drum, boss, BooleanOp::Union).unwrap().unwrap();
+    let base_vol = volume(&base);
+
+    // Join the lens `R=20 at (0, 0)` ∩ `R=5 at (0, 19.8)` on top of the boss (`z = 16..24`),
+    // then cut away the `R=19..20` ring (`z = 16..24`), leaving a degree-2 split vertex on the
+    // boss's top rim at `(4.99725, 19.365625, 16)`.
+    let outer20 = make_cylinder([0.0, 0.0, h_boss], 20.0, 8.0).unwrap();
+    let cap_cyl = make_cylinder([0.0, 19.8, h_boss], rb, 8.0).unwrap();
+    let cap = boolean(outer20, cap_cyl, BooleanOp::Intersect)
+        .unwrap()
+        .unwrap();
+    let with_cap = boolean(base, cap, BooleanOp::Union).unwrap().unwrap();
+    let ring_outer = make_cylinder([0.0, 0.0, h_boss], 20.0, 8.0).unwrap();
+    let ring_inner = make_cylinder([0.0, 0.0, h_boss], rd, 8.0).unwrap();
+    let ring = boolean(ring_outer, ring_inner, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let start = boolean(with_cap, ring, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    assert!((volume(&start) - base_vol).abs() < 1e-6);
+
+    // Exact closed-form volume added by one fillet of radius `r` over height `h_boss`:
+    // triangle O_d O_b C minus triangle O_d O_b P_0 and the three circular sectors.
+    let y0 = (rd * rd - rb * rb + d_centers * d_centers) / (2.0 * d_centers);
+    let x0 = (rd * rd - y0 * y0).sqrt();
+    let td0 = x0.atan2(y0);
+    let tb0 = x0.atan2(d_centers - y0);
+    let added_by_hand = |r: f64| -> f64 {
+        let cy =
+            ((rd + r) * (rd + r) - (rb + r) * (rb + r) + d_centers * d_centers) / (2.0 * d_centers);
+        let cx = ((rd + r) * (rd + r) - cy * cy).sqrt();
+        let td = cx.atan2(cy);
+        let tb = cx.atan2(d_centers - cy);
+        let tr = PI - td - tb;
+        let area = 0.5 * d_centers * (cx - x0)
+            - 0.5 * rd * rd * (td - td0)
+            - 0.5 * rb * rb * (tb - tb0)
+            - 0.5 * r * r * tr;
+        h_boss * area
+    };
+
+    for r in [0.5, 1.0, 1.2, 1.5, 2.0, 3.0, 8.0] {
+        let b = start.copy().unwrap();
+        let e = edge_at(&b, [x0, y0, 8.0]);
+        blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|err| panic!("radius {r}: {err}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "radius {r}: {}", report.text);
+        let got_added = volume(&b) - base_vol;
+        let want_added = added_by_hand(r);
+        assert!(
+            (got_added - want_added).abs() < 1e-3,
+            "radius {r}: added {got_added:.6}, want {want_added:.6}"
+        );
+    }
+}

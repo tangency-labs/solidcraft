@@ -1,0 +1,1 @@
+blend: an inside round whose end passes a leftover degree-2 split vertex on its side edge continues across it instead of failing (#41072)
