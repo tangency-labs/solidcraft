@@ -10261,3 +10261,250 @@ mod seam_beside_a_slanted_end {
         }
     }
 }
+
+/// solidcraft#40914: the whole front rim of a rectangular window with round corners, rounded in one
+/// fillet, whose ball rolls over the end of the flat front on one side only. The block is 40 x 40 x
+/// 120 with its front right upright rounded `R0`, so the front is flat up to x = 25; the window is x
+/// from 8 to `xe`, z from 30 to 90, its uprights rounded `CORNER`. The round on the side at `xe`
+/// rolls off the flat, and the far side's rail, on the same flat face across the window, was taken
+/// for a rail inside its band.
+mod window_rim {
+    use super::*;
+
+    const R0: f64 = 15.0;
+    const CORNER: f64 = 5.0;
+    const FLAT: f64 = 25.0;
+    const LEFT: f64 = 8.0;
+    const Z: [f64; 2] = [30.0, 90.0];
+
+    fn window(xe: f64) -> Body {
+        let b = make_box([0.0; 3], [40.0, 40.0, 120.0]).unwrap();
+        let e = edge_at(&b, [40.0, 0.0, 60.0]);
+        blend(&b, Blend::Round, &[e], &[R0], &[], Corners::Filled).unwrap();
+        let tool = make_box([LEFT, -10.0, Z[0]], [xe - LEFT, 60.0, Z[1] - Z[0]]).unwrap();
+        let b = boolean(b, tool, BooleanOp::Subtract).unwrap().unwrap();
+        let uprights = [LEFT, xe]
+            .map(|x| Z.map(|z| edge_at(&b, [x, 20.0, z])))
+            .concat();
+        blend(
+            &b,
+            Blend::Round,
+            &uprights,
+            &[CORNER; 4],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        b
+    }
+
+    /// The window's front rim: four sides and four corner arcs.
+    fn rim(b: &Body, xe: f64) -> Vec<usize> {
+        let diagonal = CORNER * (1.0 - 0.5_f64.sqrt());
+        let mut points = vec![
+            [LEFT, 0.0, 60.0],
+            [xe, 0.0, 60.0],
+            [0.5 * (LEFT + xe), 0.0, Z[0]],
+            [0.5 * (LEFT + xe), 0.0, Z[1]],
+        ];
+        for x in [LEFT + diagonal, xe - diagonal] {
+            for z in [Z[0] + diagonal, Z[1] - diagonal] {
+                points.push([x, 0.0, z]);
+            }
+        }
+        points.into_iter().map(|p| edge_at(b, p)).collect()
+    }
+
+    /// The front at `x`: the flat, then the upright's round.
+    fn front(x: f64) -> f64 {
+        R0 - (R0 * R0 - (x - FLAT).max(0.0).powi(2)).sqrt()
+    }
+
+    /// The centre's depth at `x` of the ball `r` touching the front, and the way from the centre to
+    /// the front.
+    fn centre(x: f64, r: f64) -> (f64, [f64; 2]) {
+        let past = (x - FLAT).max(0.0);
+        let y = R0 - ((R0 - r).powi(2) - past * past).sqrt();
+        let across = past / (R0 - r);
+        (y, [across, -(1.0 - across * across).sqrt()])
+    }
+
+    /// The sum of `f` over `[a, b]` in `n` panels, by the three-point Gauss rule.
+    fn integral(a: f64, b: f64, n: u32, f: impl Fn(f64) -> f64) -> f64 {
+        let h = (b - a) / f64::from(n);
+        let g = 0.6_f64.sqrt();
+        (0..n)
+            .map(|i| {
+                let m = a + h * (f64::from(i) + 0.5);
+                h / 18.0 * (5.0 * f(m - 0.5 * h * g) + 8.0 * f(m) + 5.0 * f(m + 0.5 * h * g))
+            })
+            .sum()
+    }
+
+    /// The section a round `r` takes off a side at `x = xe`: the wall x = xe, the front and the
+    /// ball, whose arc runs from the wall to the front.
+    fn side_section(xe: f64, r: f64) -> f64 {
+        let (y, [across, _]) = centre(xe + r, r);
+        let reach = xe + r + r * across;
+        // the depth of the ball's near side below the front, over the band
+        let depth = |s: f64| {
+            // x = xe + r (1 - cos s), smooth at the wall, where the arc stands upright
+            let x = xe + r * (1.0 - s.cos());
+            (y - r * s.sin() - front(x)) * r * s.sin()
+        };
+        let end = (1.0 - (reach - xe) / r).acos();
+        let kink = 1.0 - (FLAT - xe) / r;
+        if kink.abs() < 1.0 && kink.acos() < end {
+            integral(0.0, kink.acos(), 200, depth) + integral(kink.acos(), end, 200, depth)
+        } else {
+            integral(0.0, end, 200, depth)
+        }
+    }
+
+    /// What a round `r` takes off a corner arc whose axis is at x = `cx`, the corner turned to the
+    /// right (`side` 1) or left (-1). The ball's centre is `CORNER + r` from the axis, at the angle
+    /// `a`; it touches the corner's wall and the front, and between them its touching arc `phi`
+    /// sweeps the round: the volume is the depth below the front over the area swept in the (x, z)
+    /// plane.
+    fn corner(cx: f64, side: f64, r: f64) -> f64 {
+        let ring = CORNER + r;
+        let point = |a: f64, phi: f64| {
+            let (y, front) = centre(cx + side * ring * a.cos(), r);
+            let wall = [-side * a.cos(), 0.0, -a.sin()];
+            let front = [front[0], front[1], 0.0];
+            let turn = (wall[0] * front[0]).acos();
+            let (s, t) = ((turn * (1.0 - phi)).sin(), (turn * phi).sin());
+            let at = |i: usize, c: f64| c + r * (s * wall[i] + t * front[i]) / turn.sin();
+            [
+                at(0, cx + side * ring * a.cos()),
+                at(1, y),
+                at(2, ring * a.sin()),
+            ]
+        };
+        let h = 1e-5;
+        let slope = |f: &dyn Fn(f64) -> [f64; 3]| {
+            let (p, q) = (f(h), f(-h));
+            [(p[0] - q[0]) / (2.0 * h), (p[2] - q[2]) / (2.0 * h)]
+        };
+        let swept = |a: f64| {
+            integral(0.0, 1.0, 40, |phi| {
+                let p = point(a, phi);
+                let along = slope(&|d| point(a + d, phi));
+                let across = slope(&|d| point(a, phi + d));
+                (p[1] - front(p[0])) * (along[0] * across[1] - along[1] * across[0]).abs()
+            })
+        };
+        // in two parts where the ball leaves the flat inside the corner
+        let leaves = (FLAT - cx) / ring;
+        if side > 0.0 && leaves < 1.0 {
+            let a = leaves.acos();
+            integral(0.0, a, 60, swept) + integral(a, 0.5 * PI, 60, swept)
+        } else {
+            integral(0.0, 0.5 * PI, 120, swept)
+        }
+    }
+
+    /// What a round `r` takes off the whole rim.
+    fn taken(xe: f64, r: f64) -> f64 {
+        let flat = r * r * (1.0 - PI / 4.0);
+        let upright = Z[1] - Z[0] - 2.0 * CORNER;
+        flat * (upright + 2.0 * (xe - LEFT - 2.0 * CORNER))
+            + side_section(xe, r) * upright
+            + 2.0 * corner(LEFT + CORNER, -1.0, r)
+            + 2.0 * corner(xe - CORNER, 1.0, r)
+    }
+
+    /// The expected values themselves: on the flat a side takes the spandrel r^2 (1 - pi / 4), and a
+    /// corner that spandrel turned a quarter about the corner's axis (Pappus), its centroid
+    /// (10 - 3 pi) / (12 - 3 pi) r from the wall; past the flat a side takes [`removed_area`].
+    #[test]
+    fn the_expected_volumes_agree_with_pappus_and_the_straight_section() {
+        for r in [0.5, 1.0, 3.0, 5.0] {
+            let area = r * r * (1.0 - PI / 4.0);
+            let centroid = (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI) * r;
+            let turned = area * 0.5 * PI * (CORNER + centroid);
+            let got = corner(LEFT + CORNER, -1.0, r);
+            assert!((got - turned).abs() < 1e-7, "r {r}: {got}, not {turned}");
+            for flat in [0.1, 1.0, 2.9] {
+                let (got, want) = (side_section(FLAT - flat, r), removed_area(flat, R0, r));
+                assert!((got - want).abs() < 1e-8, "r {r} {flat}: {got}, not {want}");
+            }
+        }
+    }
+
+    fn assert_rim_rounds(xe: f64, r: f64, faces: usize) {
+        let b = window(xe);
+        let before = b.volume(1e-9).unwrap();
+        blend(
+            &b,
+            Blend::Round,
+            &rim(&b, xe),
+            &[r; 8],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|err| panic!("side at {xe}, r {r}: {err:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "side at {xe}, r {r}: {report}");
+        let order = b.to_record().unwrap().1;
+        assert_eq!(order.faces.len(), faces, "side at {xe}, r {r}");
+        let (got, want) = (before - b.volume(1e-9).unwrap(), taken(xe, r));
+        assert!(
+            (got - want).abs() < 1e-5 * want.max(1.0),
+            "side at {xe}, r {r}: takes {got}, not {want}"
+        );
+    }
+
+    #[test]
+    fn a_window_rim_whose_one_side_rolls_off_the_flat_rounds() {
+        fixes();
+        // wholly on the flat: eight faces of the round
+        for (xe, r) in [(19.0, 3.0), (24.0, 1.0)] {
+            assert_rim_rounds(xe, r, 23);
+        }
+        // past it: each corner arc on that side is split where its ball leaves the flat
+        for (xe, r) in [
+            (22.1, 3.0),
+            (23.0, 3.0),
+            (24.0, 1.1),
+            (24.0, 2.0),
+            (24.0, 3.0),
+            (24.0, 5.0),
+            (24.9, 3.0),
+        ] {
+            assert_rim_rounds(xe, r, 25);
+        }
+    }
+
+    /// A small slot in the flat between the window and the flat's end stands inside the band of the
+    /// round that rolls over: its edge rounds alone, but not together with the window's rim, and
+    /// the part is then left as it was.
+    #[test]
+    fn a_slot_inside_the_band_that_rolls_off_the_flat_is_still_refused() {
+        fixes();
+        let xe = 22.5;
+        let slotted = || {
+            let slot = make_box([23.3, -10.0, 58.0], [1.0, 60.0, 4.0]).unwrap();
+            boolean(window(xe), slot, BooleanOp::Subtract)
+                .unwrap()
+                .unwrap()
+        };
+        let slot_edge = |b: &Body| edge_at(b, [24.3, 0.0, 60.0]);
+        let b = slotted();
+        let e = slot_edge(&b);
+        blend(&b, Blend::Round, &[e], &[0.2], &[], Corners::Filled).unwrap();
+
+        let b = slotted();
+        let before = b.volume(1e-9).unwrap();
+        let mut edges = rim(&b, xe);
+        edges.push(slot_edge(&b));
+        let mut radii = vec![3.0; 8];
+        radii.push(0.2);
+        let got = blend(&b, Blend::Round, &edges, &radii, &[], Corners::Filled);
+        assert!(
+            matches!(got, Err(Error::NoRoom)),
+            "a slot inside the band: {got:?}"
+        );
+        assert_eq!(b.volume(1e-9).unwrap().to_bits(), before.to_bits());
+    }
+}

@@ -8995,7 +8995,8 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
                     continue;
                 };
                 // a face a round rolled off is taken whole beside its edge: another round's rail
-                // on it beside the edge's interior is inside its band
+                // on it beside the edge's interior is inside its band, unless it is across an
+                // opening from the edge
                 for &face in rolled_off.get(b).map_or(&[][..], Vec::as_slice) {
                     for (face_a, curve_a, kept_a) in rails_a.iter().filter(|(fa, _, _)| *fa == face)
                     {
@@ -9014,6 +9015,17 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
                             }
                             let e = curve_b.evaluate_point(k, on.parameter)?;
                             if (e - *q0).length() <= tol || (e - *q1).length() <= tol {
+                                continue;
+                            }
+                            if across_opening(
+                                k,
+                                self.target,
+                                edge_b,
+                                face,
+                                on.parameter,
+                                p - e,
+                                tol,
+                            )? {
                                 continue;
                             }
                             if !sample_off_face(k, self.target, *face_a, p)? {
@@ -9990,6 +10002,35 @@ fn drop_onto_edge(
         None,
         crate::geom::global_solver::SolverOperation::Minimize,
     )
+}
+
+/// Whether the point of the flat `face` at `offset` from its foot on `edge`, at the edge's parameter
+/// `t` and inside the edge, is proved to lie across an opening from the edge: on the side of the edge
+/// away from the face, by more than `tol`. The band of the edge's round runs from the edge into the
+/// face, and on a flat face it never comes back to the other side (solidcraft#40914).
+///
+/// A face that is not flat, one on both sides of the edge, and one whose side is not found are not
+/// proved.
+///
+/// # Errors
+/// Those of the topology queries and of the surface's and the binormal's evaluation.
+fn across_opening(
+    k: &Kernel,
+    target: &mut Brep,
+    edge: EdgeId,
+    face: FaceId,
+    t: f64,
+    offset: crate::math::Vec3,
+    tol: f64,
+) -> Result<bool> {
+    let faces = crate::topology::edge::faces(target, edge, None)?;
+    if !matches!(faces.as_slice(), [f, g] if f != g)
+        || crate::blend::band_room::plane_normal(k, target, face)?.is_none()
+    {
+        return Ok(false);
+    }
+    let into = crate::blend::fillet_tangent_rollover::face_binormal(k, target, edge, face, t)?;
+    Ok(into.is_some_and(|into| offset.dot(into) < -tol))
 }
 
 /// Whether `p` lies off `face` (the band check's classification of a sample).
