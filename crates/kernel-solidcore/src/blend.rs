@@ -16,7 +16,6 @@ use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Brep, Curve, Loop, OrientedEdge, Shell, Surface};
-use solidcraft_kernel_api::picks::{EdgeBeside, EdgeSought};
 
 use crate::body::Body;
 use crate::{KernelError, Result};
@@ -464,7 +463,7 @@ fn unless_overlapping<T>(body: &Body, edges: &[Vec3], radius: f64, out: Result<T
     }
 }
 
-/// Whether two of the edges picked at `edges` are parallel, share neither of their faces, and
+/// Whether two of the edges picked at `edges` are parallel, have no face in one plane, and
 /// have rounds of `radius` that remove a common part of the body, a convex solid with flat faces
 /// ([`opposite_rounds`]). `false` for any other body, where nothing is proved. Rounds of several
 /// edges roll past the far edge of a face they are bigger than whatever the overflow asked for
@@ -2202,103 +2201,6 @@ pub fn blend_edges(body: &Body, picks: &[Vec3]) -> Result<Vec<usize>> {
     crate::blend_smlib::picked_edges(body, picks).map(|(edges, _)| edges)
 }
 
-/// The least cosine between the direction an edge runs in and the one sought for the two to run
-/// the same way ([`blend_edges_along`]): 30 degrees. An edge that crosses the one sought, as the
-/// arc at the end of a round crosses the corner it rounded, is far past it. A rim moved off its
-/// own hole's axis turns by less while it is moved by no more than half its radius.
-const SAME_WAY: f64 = 0.866_025_403_784_438_6;
-
-/// How many times as far across as the nearest edge the next one has to be for the nearest to be
-/// the one sought ([`blend_edges_along`]).
-const CLEARLY_FURTHER: f64 = 2.0;
-
-/// The edge a copied blend takes for each edge of `sought`, and the point to blend it at. That is
-/// the edge [`blend_edges`] takes at the point sought, blended there, where it runs through that
-/// point and the same way. Otherwise it is the edge nearest across it, its line or circle
-/// continued past its ends, of the edges that:
-/// - run the same way there ([`SAME_WAY`]) and are no seam and no smooth join;
-/// - are within a blend's reach of a pick;
-/// - lie beside some of the copied edge, not wholly past its end, where the next edge along one
-///   line begins.
-///
-/// An edge that lies past its end from the point and runs on smoothly into one that lies beside it is
-/// left out: the round end of a short slot, near its straight side, is not another edge to choose.
-///
-/// Of edges along one line it is the nearer, and it is blended at its middle. `None` where there
-/// is no such edge, and where another is less than [`CLEARLY_FURTHER`] times as far across: a
-/// corner that is chamfered already leaves two, one on each side of where it was. Picks near no
-/// edge at all are refused, as [`blend_edges`] refuses them.
-pub fn blend_edges_along(body: &Body, sought: &[EdgeSought]) -> Result<Vec<Option<(usize, Vec3)>>> {
-    let at: Vec<Vec3> = sought.iter().map(|s| s.at).collect();
-    let mut found = Vec::with_capacity(sought.len());
-    for (s, e) in sought.iter().zip(blend_edges(body, &at)?) {
-        found.push(if edge_runs_through(body, e, s)? { Some((e, s.at)) } else { None });
-    }
-    let missing: Vec<Vec3> = sought.iter().zip(&found).filter(|(_, f)| f.is_none()).map(|(s, _)| s.at).collect();
-    if missing.is_empty() {
-        return Ok(found);
-    }
-    let mut near = crate::blend_smlib::sharp_edges_near(body, &missing)?.into_iter();
-    for (s, slot) in sought.iter().zip(&mut found) {
-        if slot.is_none() {
-            *slot = nearest_across(body, &near.next().unwrap_or_default(), s)?;
-        }
-    }
-    Ok(found)
-}
-
-/// Whether edge `e` runs through the point sought, within the body's and that edge's tolerance and
-/// the rounding of moving it there, and the way sought.
-fn edge_runs_through(body: &Body, e: usize, s: &EdgeSought) -> Result<bool> {
-    let allowed = body.tolerance() + body.edge_tolerance(e).unwrap_or(0.0) + 1e-12 * (1.0 + s.at.len());
-    if crate::curvature_comb::edge_distance(body, e, s.at)?.is_none_or(|d| d > allowed) {
-        return Ok(false);
-    }
-    Ok(crate::curvature_comb::edge_beside(body, e, s.at)?.is_none_or(|b| same_way(&b, s)))
-}
-
-fn same_way(b: &EdgeBeside, s: &EdgeSought) -> bool {
-    s.along.is_none_or(|a| solidcore_ops::measure::directions_aligned(a.direction.into(), b.direction.into(), SAME_WAY, true))
-}
-
-/// Of the edges `among`, the one [`blend_edges_along`] takes for `s`, with its middle.
-fn nearest_across(body: &Body, among: &[usize], s: &EdgeSought) -> Result<Option<(usize, Vec3)>> {
-    let tie = (body.size() * 1e-6).max(1e-6);
-    let mut fit: Vec<(usize, EdgeBeside)> = Vec::new();
-    for &e in among {
-        let Some(b) = crate::curvature_comb::edge_beside(body, e, s.at)? else { continue };
-        let beside = b.past <= tie || s.along.and_then(|a| a.to_end).is_none_or(|end| b.past + tie < end);
-        if beside && same_way(&b, s) {
-            fit.push((e, b));
-        }
-    }
-    // An edge past its end that runs on smoothly from one beside the point is that one's next piece.
-    if fit.len() > 1 {
-        let mut next: Vec<usize> = Vec::new();
-        for &(e, _) in fit.iter().filter(|(_, b)| b.past <= tie) {
-            next.extend(chain_of(body, &[e], &[])?);
-        }
-        fit.retain(|(e, b)| b.past <= tie || !next.contains(e));
-    }
-    let Some(&(nearest, near)) = fit.iter().min_by(|a, b| a.1.across.total_cmp(&b.1.across)) else { return Ok(None) };
-    let (mut taken, mut past) = (nearest, near.past);
-    for &(e, b) in fit.iter().filter(|(e, _)| *e != nearest) {
-        // another piece of the nearest edge's own line or circle, else an edge of its own
-        let on_its_line = match crate::curvature_comb::edge_middle(body, e)? {
-            Some(middle) => crate::curvature_comb::edge_beside(body, nearest, middle)?.is_some_and(|m| m.across <= tie),
-            None => false,
-        };
-        if on_its_line {
-            if b.past < past {
-                (taken, past) = (e, b.past);
-            }
-        } else if b.across < CLEARLY_FURTHER * near.across {
-            return Ok(None);
-        }
-    }
-    Ok(crate::curvature_comb::edge_middle(body, taken)?.map(|middle| (taken, middle)))
-}
-
 /// Whether each pick takes a smooth edge, as a blend takes it ([`blend_edges`]): its faces meet
 /// tangentially all along it, so a blend of it is refused (there is nothing to round). An edge
 /// solidcore's exact test leaves undecided is smooth where the blend would refuse it as smooth
@@ -3218,6 +3120,45 @@ mod tests {
         assert!(matches!(as_foot, Ok(None)), "{:?}", as_foot.map(|b| b.is_some()));
         let refused = fillet_removing(&body, &rim, 1.5, FilletTurn::Mitre).map(|_| ());
         assert!(matches!(refused, Err(KernelError::TooLarge(_))), "{refused:?}");
+    }
+
+    /// solidcraft#39492: the foot of a wall that leans over the floor by 112.714 degrees, rounded by
+    /// 5.346 over a hole of radius 0.932 square through the wall, 2.179 up it. The wall is carried on
+    /// for it, after the floor filled the hole behind the wall; what that first blend had over the
+    /// hole ends on the hole's own wall, and cutting it there failed, so the fillet was refused.
+    ///
+    /// By hand: the round adds the section `reach r - r^2 (pi - turn) / 2` along the wall, less the
+    /// hole's column through it, `r - sqrt(r^2 - (reach - u)^2)` over the hole's circle, `u` up the
+    /// wall and `reach = r / tan(turn / 2)`.
+    #[test]
+    fn a_leaning_wall_s_foot_is_rounded_over_a_hole_whose_wall_the_first_try_ended_on() {
+        let (turn, r, bore, up, long, width) = (112.714_f64.to_radians(), 5.346_f64, 0.932_f64, 2.179_f64, 24.894, 27.282);
+        let (cos, sin) = (turn.det_cos(), turn.det_sin());
+        let top = Vec2::new(-long * cos, long * sin);
+        let far = top.x + 12.0;
+        let outline = [Vec2::new(-23.539, -12.0), Vec2::new(far, -12.0), Vec2::new(far, top.y), top, Vec2::new(0.0, 0.0), Vec2::new(-23.539, 0.0)];
+        // across is y, up is z, along the wall is x
+        let side = Plane { origin: Vec3::ZERO, x: Vec3::Y, y: Vec3::Z };
+        let block = crate::build::extrude(&side, &[Region2 { outer: Loop2::polygon(&outline), holes: vec![] }], 0.0, width).unwrap().pop().unwrap();
+        let normal = Vec3::new(0.0, -sin, -cos);
+        let mouth = Vec3::new(9.549, -up * cos, up * sin);
+        let drill = crate::cylinder(mouth - normal * 40.0, normal, bore, 60.0).unwrap();
+        let body = crate::boolean(&block, &drill, crate::BoolOp::Cut).unwrap().unwrap();
+        let before = crate::measure(&body).unwrap().volume;
+        let (built, gone) = fillet_removing(&body, &[Vec3::new(0.7, 0.0, 0.0)], r, FilletTurn::Mitre).unwrap();
+        assert!(gone.is_empty());
+        let reach = r / (turn / 2.0).det_tan();
+        let steps = 20_000_u32;
+        let column: f64 = (0..steps)
+            .map(|i| {
+                let a = PI * (f64::from(i) + 0.5) / f64::from(steps);
+                let short = (reach - (up - bore * a.det_cos())).max(0.0);
+                (r - (r * r - short * short).sqrt()) * 2.0 * (bore * a.det_sin()).det_powi(2) * PI / f64::from(steps)
+            })
+            .sum();
+        let expected = width * (reach * r - r * r * (PI - turn) / 2.0) - column;
+        let added = crate::measure(&built).unwrap().volume - before;
+        assert!((added - expected).abs() < 1e-4, "{added} against {expected}");
     }
 
     /// The pick on the boss's concave base edge of [`boss_on_rounded_plate`].
@@ -4525,7 +4466,7 @@ mod tests {
             E::NoEffect,
             E::ToolStopsShort,
             E::NotExact,
-            E::Corner { why: solidcraft_smlib::sweeps::CornerRefusal::Apart, at },
+            E::Corner { why: solidcraft_smlib::sweeps::CornerRefusal::Apart, at, closing: None },
             E::Exception,
             E::Record(solidcraft_smlib::import::Unsupported::NotYet("a part")),
             E::Solidcore("smlib_chamfer_sides: the kernel's failure".into()),
