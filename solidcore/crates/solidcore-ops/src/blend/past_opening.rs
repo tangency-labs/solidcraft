@@ -53,6 +53,16 @@ fn v2(q: [f64; 2]) -> Vec2 {
 
 /// The opening's column: its floor's outline extruded along the walls' direction.
 fn column(p: &PastOpening) -> Result<Body> {
+    column_of(p.frame, &p.profile, p.levels)
+}
+
+/// The column of the outline `profile` in the plane of `frame` (its origin and unit `x` and
+/// `y`), between `levels` along the plane's normal from the origin.
+pub(super) fn column_of(
+    [origin, x, y]: [Vec3; 3],
+    profile: &[Vec<Piece>],
+    levels: [f64; 2],
+) -> Result<Body> {
     let seg = |piece: &Piece| match *piece {
         Piece::Line { a, b } => Seg2::Line { a: v2(a), b: v2(b) },
         Piece::Arc {
@@ -67,7 +77,7 @@ fn column(p: &PastOpening) -> Result<Body> {
             sweep,
         },
     };
-    let mut loops = p.profile.iter().map(|l| Loop2 {
+    let mut loops = profile.iter().map(|l| Loop2 {
         segs: l.iter().map(seg).collect(),
     });
     let Some(outer) = loops.next() else {
@@ -77,7 +87,6 @@ fn column(p: &PastOpening) -> Result<Body> {
         outer,
         holes: loops.collect(),
     };
-    let [origin, x, y] = p.frame;
     crate::prism::extrude_planar_regions(
         &Plane {
             origin: r3(origin),
@@ -85,14 +94,14 @@ fn column(p: &PastOpening) -> Result<Body> {
             y: r3(y),
         },
         &[region],
-        p.levels[0],
-        p.levels[1],
+        levels[0],
+        levels[1],
     )
 }
 
 /// The material of one of the round's faces carried on, within `column`: `None` where a
 /// boolean gives nothing.
-fn within(column: &Body, s: Support) -> Result<Option<Body>> {
+pub(super) fn within(column: &Body, s: Support) -> Result<Option<Body>> {
     match s {
         Support::Behind {
             origin,

@@ -215,7 +215,7 @@ fn invalid(why: &'static str) -> SolidError {
 /// The material of the face `f` beside the edge use `u` at its parameter `t`, as a solid
 /// reaching past the box of corners `corners` (a cone's ending at its apex where the box
 /// reaches it); `None` for a face not on a plane, cylinder or cone.
-fn support(
+pub(crate) fn support(
     k: &Kernel,
     b: &mut Brep,
     f: FaceId,

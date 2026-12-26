@@ -10227,22 +10227,34 @@ mod seam_beside_a_slanted_end {
     }
 
     /// The same part cut through the foot's own end of the seam: the wall x > 20 meets the cut
-    /// in that vertex only, and no edge of it is there for the round to end on. That end is not
-    /// built: the round is refused at every size, and the part is left as it was.
+    /// in that vertex only, and no edge of it is there for the round to end on. At every size
+    /// the round rolls over the seam and ends on the wall beyond, one new face on each wall.
     #[test]
-    fn a_round_whose_edge_ends_where_the_seam_meets_the_slanted_end_is_refused_part_unchanged() {
+    fn a_round_whose_edge_ends_where_the_seam_meets_the_slanted_end_ends_on_the_wall_beyond() {
         for walls in [Walls::Arcs, Walls::SplineAndFlat] {
             for r in [0.3, 1.0] {
-                let (b, e) = placed(walls, 0.0, false);
-                let (v0, n) = (b.volume(1e-9).unwrap(), faces(&b));
-                let got = blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled);
-                assert!(
-                    matches!(got, Err(Error::BlendFailed { status: 1001, .. })),
-                    "{walls:?} r {r}: {:?}",
-                    got.err()
-                );
-                assert_eq!(b.volume(1e-9).unwrap().to_bits(), v0.to_bits());
-                assert_eq!(faces(&b), n);
+                for mirrored in [false, true] {
+                    let what = format!("{walls:?} r {r} mirrored {mirrored}");
+                    let (b, e) = placed(walls, 0.0, mirrored);
+                    let (v0, n) = (b.volume(1e-9).unwrap(), faces(&b));
+                    blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+                        .unwrap_or_else(|err| panic!("{what}: {err:?}"));
+                    let report = b.check(CheckLevel::All).unwrap();
+                    assert!(report.is_valid(), "{what}: {report}");
+                    assert_eq!(faces(&b), n + 2, "{what}");
+                    let (taken, want) = (v0 - b.volume(1e-9).unwrap(), walls.removed(0.0, r));
+                    // as in the test above
+                    let allowed = 1e-5 * (13.5 * 0.5 * PI * r + 2.0);
+                    assert!(
+                        (taken - want).abs() <= allowed,
+                        "{what}: takes {taken}, not {want}"
+                    );
+                    for [x, y, z] in walls.vertices(0.0, r) {
+                        let at = [x, if mirrored { -y } else { y }, z];
+                        let near = nearest_vertex(&b, at);
+                        assert!(near <= 1e-5, "{what}: no vertex at {at:?} ({near})");
+                    }
+                }
             }
         }
     }

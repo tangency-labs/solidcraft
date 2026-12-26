@@ -50,6 +50,7 @@ pub use solidcore_kernel::blend::ids;
 pub mod law_corners;
 pub mod paired_riser;
 pub mod past_opening;
+pub mod past_seam;
 pub mod pinched_wall;
 pub mod rim_cone;
 pub mod rim_round;

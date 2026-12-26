@@ -44989,6 +44989,234 @@ fn a_law_round_ending_at_a_corner_with_a_curved_side_builds() {
     }
 }
 
+/// A pad of depth 16 and height 7 whose front wall runs along y = 0 from x = 8 to x = 24 and
+/// turns away at x = 8, tangentially, through 0.22 rad of an arc of radius 10 about
+/// (8, -10), to a side square to it. At x = 24 the wall steps back by `step`, `run` along x for each unit of depth. The
+/// flat top z = 7 runs on tangentially at x = `seam` into an arc of radius 10.77 up to 3 further
+/// on: a hollow rising from it, or with `falls` a hump. `mirrored` in the plane x = 0. With the
+/// seam at 24 the round of the top's front edge ends on the step at the seam's own end.
+fn pad_stepping_back_at([step, run]: [f64; 2], seam: f64, falls: bool, mirrored: bool) -> Body {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    let sx = if mirrored { -1.0 } else { 1.0 };
+    let turn = 0.22_f64;
+    let lines = |points: &[[f64; 3]]| -> Vec<Curve> {
+        points
+            .windows(2)
+            .map(|p| Curve::Line {
+                start: p[0],
+                end: p[1],
+            })
+            .collect()
+    };
+    let up = |curves: &[Curve], dir: [f64; 3], far: f64| {
+        extrude(curves, dir, far, 0.0, DraftCorner::default(), true).unwrap()
+    };
+    let plan = |x: f64, y: f64| [sx * x, y, 0.0];
+    let (s, c) = (det::sin(turn), det::cos(turn));
+    let on_side = |r: f64| plan(8.0 - r * s, r * c - 10.0);
+    let mut outline = lines(&[
+        on_side(10.0),
+        on_side(26.0),
+        plan(32.0, 16.0),
+        plan(32.0, step),
+        plan(24.0 + step * run, step),
+        plan(24.0, 0.0),
+        plan(8.0, 0.0),
+    ]);
+    outline.push(Curve::Arc {
+        center: plan(8.0, -10.0),
+        axis: [0.0, 0.0, sx],
+        reference: [0.0, 1.0, 0.0],
+        radius: 10.0,
+        start: 0.0,
+        end: turn,
+    });
+    let pad = up(&outline, [0.0, 0.0, 1.0], 9.0);
+    let bend = if falls { -1.0 } else { 1.0 };
+    let r = 10.77_f64;
+    let drop = (r * r - 9.0).sqrt();
+    let arc_end = 7.0 + bend * (r - drop);
+    let side = |x: f64, z: f64| [sx * x, -4.0, z];
+    let mut section = lines(&[
+        side(seam + 3.0, arc_end),
+        side(33.0, arc_end + bend * (30.0 - seam) * 3.0 / drop),
+        side(33.0, 14.0),
+        side(-1.0, 14.0),
+        side(-1.0, 7.0),
+        side(seam, 7.0),
+    ]);
+    section.push(Curve::Arc {
+        center: side(seam, 7.0 + bend * r),
+        axis: [0.0, -sx * bend, 0.0],
+        reference: [0.0, 0.0, -bend],
+        radius: r,
+        start: 0.0,
+        end: det::atan2(3.0, drop),
+    });
+    let top = up(&section, [0.0, 1.0, 0.0], 21.0);
+    boolean(pad, top, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// What a round of `radius` takes off the front edge of [`pad_stepping_back_at`] with its seam
+/// at 24, ended on the step's plane carried on into the pad: the section under the quarter
+/// circle, its area R^2 (1 - pi/4) and its first moment about the wall R^3 (5/6 - pi/4), along
+/// the 16 mm of straight wall, about the turned wall's axis, and up to the step's plane, `run`
+/// further on for each unit of depth. The top's bend past the seam changes that by less than
+/// 1e-3 of the last term.
+fn round_to_the_steps_plane(radius: f64, run: f64) -> f64 {
+    let area = radius * radius * (1.0 - PI / 4.0);
+    let moment = radius * radius * radius * (5.0 / 6.0 - PI / 4.0);
+    16.0 * area + 0.22 * (10.0 * area + moment) + run * moment
+}
+
+/// A round that ends on a step at the very vertex where its flat top runs on tangentially into
+/// a hollow or a hump: the contact line on the top crosses the seam and ends on the step's plane
+/// from the face past it, which no corner built ("the fillet executive could not compute the
+/// edges of a corner"), at any radius. The round is the one the part has with its wall carried
+/// on past the step, up to the step's plane.
+#[test]
+fn a_round_ends_on_a_step_at_the_vertex_its_tops_smooth_seam_starts_at() {
+    all_fixes();
+    for (step, radius, falls, mirrored) in [
+        ([0.5, 1.0], 1.0, false, false),
+        ([0.5, 1.0], 1.0, false, true),
+        ([0.5, 1.0], 1.0, true, false),
+        ([0.5, 1.0], 0.3, false, false),
+        ([0.5, 1.0], 1.3, false, false),
+        ([0.5, 1.0], 2.0, false, false),
+        ([0.2, 1.0], 1.0, false, false),
+        ([2.0, 1.0], 1.0, false, false),
+        ([0.5, 0.5], 1.0, false, false),
+        ([0.5, 1.6], 1.0, true, true),
+    ] {
+        let what = format!("step {step:?}, R{radius}, falls {falls}, mirrored {mirrored}");
+        let b = pad_stepping_back_at(step, 24.0, falls, mirrored);
+        let before = volume(&b);
+        let faces = b.counts().unwrap()[0];
+        let sx = if mirrored { -1.0 } else { 1.0 };
+        let straight = nearest_edge(&b, [sx * 16.0, 0.0, 7.0]);
+        let (s, c) = (det::sin(0.11), det::cos(0.11));
+        let turned = nearest_edge(&b, [sx * (8.0 - 10.0 * s), 10.0 * c - 10.0, 7.0]);
+        blend(
+            &b,
+            Blend::Round,
+            &[straight, turned],
+            &[radius; 2],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+        let taken = before - volume(&b);
+        let round = round_to_the_steps_plane(radius, step[1]);
+        assert!(
+            (taken - round).abs() < 1e-3 * step[1] * radius.powi(3) * 0.05 + 2e-5 * round,
+            "{what}: the round took {taken}, up to the step's plane it is {round}"
+        );
+        // the round of the straight wall, of the turned one and of the top's next face, and
+        // where the round is deeper than the step, no more than the step's plane carried on
+        let made = b.counts().unwrap()[0] - faces;
+        assert!((3..=4).contains(&made), "{what}: {made} faces more");
+    }
+}
+
+/// A round that ends on a step at its top's smooth seam, blended again together with an earlier
+/// one that was given another [`Turn`]: refused, the part as it was. The way past the seam takes
+/// one turn for all the edges, and would close the earlier round's inside corner with it.
+#[test]
+fn a_round_ending_on_a_step_at_a_seam_keeps_an_earlier_rounds_turn() {
+    use solidcore_ops::{blend_with_turns, boolean::boolean, BooleanOp, EdgeTurn};
+
+    all_fixes();
+    let lines = |points: &[[f64; 3]]| -> Vec<Curve> {
+        let ends = points.windows(2);
+        ends.map(|p| Curve::Line {
+            start: p[0],
+            end: p[1],
+        })
+        .collect()
+    };
+    let up = |curves: &[Curve], dir: [f64; 3], far: f64| {
+        extrude(curves, dir, far, 0.0, DraftCorner::default(), true).unwrap()
+    };
+    // an inside corner at (-7.336, 9), a step at x = 0, and a top z = 7.361 that falls away
+    // from x = 0 on through 0.4 rad of an arc of radius 3 and a ramp
+    let (inner, top) = (-7.336, 7.361);
+    let outline = [
+        [-16.336, 9.0],
+        [inner, 9.0],
+        [inner, 0.0],
+        [0.0, 0.0],
+        [0.03, 0.1],
+        [14.547, 0.1],
+        [14.547, 18.0],
+        [-16.336, 18.0],
+        [-16.336, 9.0],
+    ];
+    let pad = up(
+        &lines(&outline.map(|[x, y]| [x, y, 0.0])),
+        [0.0, 0.0, 1.0],
+        10.0,
+    );
+    let (s, c) = (det::sin(0.4), det::cos(0.4));
+    let side = |x: f64, z: f64| [x, -1.0, z];
+    let foot = [3.0 * s, top - 3.0 + 3.0 * c];
+    let mut section = lines(&[
+        side(foot[0], foot[1]),
+        side(16.0, foot[1] - (16.0 - foot[0]) * s / c),
+        side(16.0, 12.0),
+        side(-17.0, 12.0),
+        side(-17.0, top),
+        side(0.0, top),
+    ]);
+    section.push(Curve::Arc {
+        center: side(0.0, top - 3.0),
+        axis: [0.0, 1.0, 0.0],
+        reference: [0.0, 0.0, 1.0],
+        radius: 3.0,
+        start: 0.0,
+        end: 0.4,
+    });
+    let above = up(&section, [0.0, 1.0, 0.0], 20.0);
+    let part = boolean(pad, above, BooleanOp::Subtract).unwrap().unwrap();
+    let before = volume(&part);
+    let edges = [
+        [inner, 4.5, top],
+        [-11.836, 9.0, top],
+        [inner, 0.0, top / 2.0],
+        [inner / 2.0, 0.0, top],
+    ]
+    .map(|p| nearest_edge(&part, p));
+    let options = BlendOptions {
+        turn: Turn::MitreFirst,
+        ..BlendOptions::default()
+    };
+    let turned = |turns: &[EdgeTurn]| {
+        let b = part.copy().unwrap();
+        let made = blend_with_turns(
+            &b,
+            Blend::Round,
+            &edges,
+            &[1.0; 4],
+            turns,
+            &[],
+            Corners::Filled,
+            options,
+        );
+        (made, b)
+    };
+    // one turn for all of them: built
+    let (made, b) = turned(&[]);
+    made.unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    // the first three from the earlier round, swept where they can be
+    let [earlier, later] =
+        [(Turn::Auto, 0), (Turn::MitreFirst, 1)].map(|(turn, group)| EdgeTurn { turn, group });
+    let (made, b) = turned(&[earlier, earlier, earlier, later]);
+    assert!(made.is_err(), "took {}", before - volume(&b));
+    assert!(rel(volume(&b), before) < 1e-12);
+}
+
 /// A concave round along a short straight edge between orthogonal planes whose ends meet
 /// concentric circular rims (`R_in = 20`, `R_out = 25`): for `r > sqrt(25^2 - 20^2) = 15`,
 /// the rail on the planar annulus lies strictly past the inner end of the blended edge
