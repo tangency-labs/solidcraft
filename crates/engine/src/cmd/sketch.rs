@@ -534,6 +534,23 @@ pub fn edit<T>(
     Ok((out, info.and_then(|info| serde_json::to_value(info).ok()).unwrap_or(Value::Null)))
 }
 
+/// [`edit`] with a last check of the sketch it is about to store, as the edit's own solve left it
+/// (`check` gets what `f` returned and that sketch): for a command that promises something about
+/// the stored geometry, which a solve inside `f` cannot vouch for. Nothing changes on a refusal.
+/// For a sketch of the design: its commands are not offered on a drawing sheet's sketch.
+pub(super) fn edit_checked<T>(
+    s: &mut Session,
+    p: &Value,
+    cmd: &str,
+    strict: bool,
+    f: impl FnOnce(&mut Sketch, &mut solidcraft_doc::Document) -> Result<T>,
+    check: impl FnOnce(&T, &Sketch) -> Result<()>,
+) -> Result<(T, Value)> {
+    let id = sketch_store::target(s, p, cmd)?;
+    let (out, rep) = edit_solved_checked(s, id, strict, Analysis::Freedom, |sk, doc| Ok((f(sk, doc)?, Left::Unsolved)), check)?;
+    Ok((out, rep.as_ref().map(solve_info).and_then(|info| serde_json::to_value(info).ok()).unwrap_or(Value::Null)))
+}
+
 /// [`edit`] with the solve as its typed value (`None`: the edit did not solve the sketch again).
 pub(super) fn edit_solve<T>(
     s: &mut Session,
@@ -603,6 +620,18 @@ pub(super) fn edit_solved<T>(
     analysis: Analysis,
     f: impl FnOnce(&mut Sketch, &mut solidcraft_doc::Document) -> Result<(T, Left)>,
 ) -> Result<(T, Option<SolveReport>)> {
+    edit_solved_checked(s, id, strict, analysis, f, |_, _| Ok(()))
+}
+
+/// [`edit_solved`] with [`edit_checked`]'s check of the solved sketch before it is stored.
+fn edit_solved_checked<T>(
+    s: &mut Session,
+    id: u64,
+    strict: bool,
+    analysis: Analysis,
+    f: impl FnOnce(&mut Sketch, &mut solidcraft_doc::Document) -> Result<(T, Left)>,
+    check: impl FnOnce(&T, &Sketch) -> Result<()>,
+) -> Result<(T, Option<SolveReport>)> {
     #[cfg(test)]
     design_copies::record();
     let mut doc = (*s.doc).clone();
@@ -615,6 +644,7 @@ pub(super) fn edit_solved<T>(
     let (mut sk, steps) = EditSteps::start(s, &doc, id, strict, fresh)?;
     let (out, left) = f(&mut sk, &mut doc)?;
     let rep = steps.finish(&doc, &mut sk, left, analysis)?;
+    check(&out, &sk)?;
     sketch_store::write(&mut doc, id, sk)?;
     s.set_doc(doc);
     Ok((out, rep))
@@ -805,6 +835,18 @@ fn shown_if_shrunk(
 ) -> Option<Sketch> {
     // The evaluated sketch says whether a curve shrank, so any other sketch costs no solve here.
     shrunk(sk, &s.model.state().sketch(id)?.sketch)?;
+    solved_now(doc, live_driven, sk).filter(|solved| shrunk(sk, solved).is_some())
+}
+
+/// The stored sketch `sk` solved for the values it has now (`live_driven`: what the evaluated
+/// model's driven dimensions measure, as the edit's own solve reads them), which is the sketch as
+/// it shows: the stored one is solved for the values of its last edit, and a measurement another
+/// sketch takes may have changed since. `None` when that does not solve or throws points far away.
+fn solved_now(
+    doc: &solidcraft_doc::Document,
+    live_driven: Option<&std::collections::BTreeMap<String, solidcraft_doc::expr::Value>>,
+    sk: &Sketch,
+) -> Option<Sketch> {
     let mut solved = sk.clone();
     solved.refresh_offsets().ok()?;
     #[cfg(test)]
@@ -813,7 +855,22 @@ fn shown_if_shrunk(
     let rep = doc.solve_sketch_with_analysis(&values, &mut solved, &sk.driving_values(), None, Analysis::StatusOnly).ok()?;
     // Its 3D curves are checked against the stored ones here: the edit's own check compares with
     // the sketch it starts from, so a 3D curve this solve moved too far would pass it.
-    (rep.keeps_orientation() && shrunk(sk, &solved).is_some() && !flung(sk, &solved) && wire_collapse(sk, &solved).is_none()).then_some(solved)
+    (rep.keeps_orientation() && !flung(sk, &solved) && wire_collapse(sk, &solved).is_none()).then_some(solved)
+}
+
+/// [`solved_now`] for a command that works on the geometry as it shows, inside its `edit`: `None`
+/// also when the solve shrinks a curve to a point, which the edit's own solve is left to judge.
+/// The 3D curves are left as they are stored: such a command changes none, and a strict edit
+/// judges the ones that changed.
+pub(super) fn as_shown(
+    doc: &solidcraft_doc::Document,
+    live_driven: Option<&std::collections::BTreeMap<String, solidcraft_doc::expr::Value>>,
+    sk: &Sketch,
+) -> Option<Sketch> {
+    let mut solved = solved_now(doc, live_driven, sk).filter(|solved| shrunk(sk, solved).is_none())?;
+    solved.wires.clone_from(&sk.wires);
+    solved.wire_constraints.clone_from(&sk.wire_constraints);
+    Some(solved)
 }
 
 /// An edit's solve outcome: with `strict`, a solve that fails or turns the sketch over is an

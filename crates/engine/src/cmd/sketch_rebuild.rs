@@ -12,11 +12,12 @@
 
 use cad_values::Vec2;
 use serde_json::Value;
+use solidcraft_doc::Document;
 use solidcraft_kernel::api::record::brep::Curve;
 use solidcraft_kernel::curves::{RebuiltSpline, SplineSource, rebuild_spline};
-use solidcraft_sketch::{MAX_SPLINE_POINTS, RebuildSource};
+use solidcraft_sketch::{MAX_SPLINE_POINTS, RebuildSource, Replaced, Sketch};
 
-use super::sketch::edit;
+use super::sketch::{as_shown, edit_checked};
 use super::{CommandSpec, in_sketch};
 use crate::params::{bad, num, str_};
 use crate::schema::sketch_rebuild::{RebuildParams, RebuildResult};
@@ -66,7 +67,14 @@ fn rebuild(s: &mut Session, p: &Value) -> Result<Value> {
     if tolerance.is_none() && most.is_none() {
         return Err(bad(cmd, "give a `tolerance`, a number of control `points`, or both"));
     }
-    let ((reply, removed), info) = edit(s, p, cmd, true, |sk, doc| {
+    // What the driven dimensions measure now, as the edit's own solve reads them.
+    let live = (!s.model.results.is_empty()).then(|| s.model.state().driven_params());
+    let change = |sk: &mut Sketch, doc: &mut Document| -> Result<(RebuildResult, Replaced, Vec<Vec2>)> {
+        // The curve to rebuild is the one that shows, not the one stored before a measurement it
+        // follows changed: the bound is from that one, and the edit's solve then has nothing to move.
+        if let Some(shown) = as_shown(doc, live.as_ref(), sk) {
+            *sk = shown;
+        }
         let ci = sk.curve_index(&id).ok_or_else(|| match sk.wire_index(&id) {
             Some(_) => bad(cmd, format!("`{id}` is a 3D sketch curve; 3D sketch splines are not rebuilt yet")),
             None => bad(cmd, format!("unknown curve `{id}`")),
@@ -131,20 +139,7 @@ fn rebuild(s: &mut Session, p: &Value) -> Result<Value> {
         let ctrl: Vec<Vec2> = points.iter().map(|q| Vec2::new(q[0], q[1])).collect();
         let degree_u8 = u8::try_from(degree).map_err(|_| bad(cmd, "`degree` must be a whole number from 1 to 9"))?;
         let removed = sk.replace_with_control_spline(ci, &ctrl, degree_u8, knots).map_err(|e| bad(cmd, e.to_string()))?;
-        // The bound is the rebuilt curve's: a constraint on the curve that the solve would
-        // satisfy by moving its control points (a point held on it, a tangent inside it) would
-        // leave a curve the bound does not describe, so such a rebuild is refused.
         let placed = spline_points(sk, &id);
-        super::sketch::solve_current(sk, doc)?;
-        let solved = spline_points(sk, &id);
-        // Exact: the bound is for the control points as placed, and a solve with nothing to
-        // satisfy on them leaves them as they are.
-        if placed != solved {
-            return Err(bad(
-                cmd,
-                "constraints on the spline would move the rebuilt control points away from the certified fit; remove the constraints on its inside (points on it, tangents, Divide points) first",
-            ));
-        }
         let reply = RebuildResult {
             curve: id.clone(),
             points: ctrl.len(),
@@ -157,14 +152,29 @@ fn rebuild(s: &mut Session, p: &Value) -> Result<Value> {
             created: None,
             param_warnings: Vec::new(),
         };
-        Ok((reply, removed))
-    })?;
+        Ok((reply, removed, placed))
+    };
+    // The bound is the rebuilt curve's: a constraint on the curve that the solve satisfies by
+    // moving its control points (a point held on it, a tangent inside it) leaves a curve the bound
+    // does not describe, so such a rebuild is refused. The sketch checked is the one the edit is
+    // about to store. Exact: the bound is for the control points as placed, and a solve with
+    // nothing to satisfy on them leaves them as they are.
+    let as_placed = |(_, _, placed): &(RebuildResult, Replaced, Vec<Vec2>), stored: &Sketch| {
+        if spline_points(stored, &id) == *placed {
+            return Ok(());
+        }
+        Err(bad(
+            cmd,
+            "constraints on the spline would move the rebuilt control points away from the certified fit; remove the constraints on its inside (points on it, tangents, Divide points) first",
+        ))
+    };
+    let ((reply, removed, _), info) = edit_checked(s, p, cmd, true, change, as_placed)?;
     let reply = RebuildResult { removed_points: removed.points, removed_constraints: removed.constraints, sketch: info, ..reply };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 /// The positions of spline `id`'s points, in order (none for another curve).
-fn spline_points(sk: &solidcraft_sketch::Sketch, id: &str) -> Vec<Vec2> {
+fn spline_points(sk: &Sketch, id: &str) -> Vec<Vec2> {
     let kind = sk.curve_index(id).and_then(|c| sk.curves.get(c)).map(|c| &c.kind);
     match kind {
         Some(solidcraft_sketch::CurveKind::Spline { pts, .. }) => pts.iter().filter_map(|q| sk.point(*q)).collect(),

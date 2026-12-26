@@ -668,3 +668,44 @@ fn an_end_stationary_past_the_fourth_derivative_leaves_toward_its_first_other_po
         );
     }
 }
+
+/// The reported bound is the returned curve's, the rounding of its knots onto `[0, 1]` included.
+/// The polyline is on `[0, 49]`: along x to (1, 0, 0) at 24.5, up a leg of 1 within `49 * 2^-30`,
+/// and along x again. All its knots are halvings of the domain, so 32 control points (the 30
+/// halvings down to that span) give the polyline itself, within its rounding on its own domain.
+/// Mapped, 24.5 becomes `1/2 - 2^-54` (1/49 is rounded down), so at 1/2, where the polyline is
+/// still at y = 0, the returned curve is `2^-54 / 2^-30 = 2^-24` up the leg: 6e-8 mm, which the
+/// bound must hold. It counts four roundings a knot, `4 * 2^-53 / 2^-30 = 2^-21`. A tolerance between the two bounds is not met.
+#[test]
+fn the_bound_counts_the_rounding_of_the_knots_onto_zero_to_one() {
+    let w = 49.0;
+    let near = 0.5 + det::powi(2.0_f64, -30);
+    let source = Curve::Spline {
+        knots: vec![0.0, 0.0, w * 0.5, w * near, w, w],
+        points: vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [2.0, 1.0, 0.0],
+        ],
+    };
+    let (c, bound) = rebuild_spline(&source, 1, None, 32).unwrap();
+    clamped_on_unit(&c, 1);
+    let (knots, points) = spline(&c);
+    let at = points
+        .iter()
+        .zip(&knots[1..])
+        .rposition(|(_, &k)| k <= 0.5)
+        .unwrap();
+    let (from, to) = (knots[at + 1], knots[at + 2]);
+    let up = points[at][1] + (0.5 - from) / (to - from) * (points[at + 1][1] - points[at][1]);
+    assert!(up > 5e-8, "the case's own rounding: {up}");
+    assert!(up <= bound, "{up} at 1/2 past the bound {bound}");
+    assert!(bound < 5e-7, "{bound}");
+    match rebuild_spline(&source, 1, Some(1e-9), 500) {
+        Err(Error::PastTolerance { bound }) => assert!(bound >= up, "{bound}"),
+        other => panic!("{other:?}"),
+    }
+    let (_, within) = rebuild_spline(&source, 1, Some(1e-6), 500).unwrap();
+    assert!(up <= within && within <= 1e-6, "{within}");
+}

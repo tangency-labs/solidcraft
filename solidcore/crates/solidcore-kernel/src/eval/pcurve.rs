@@ -1208,7 +1208,12 @@ fn edge_form(curve: &Curve, [t0, t1]: [f64; 2]) -> Option<(NlCurve, f64)> {
 /// a weight that underflows (a product with a share below one is the one thing `norm_up` does not
 /// scale). A leg whose coordinates differ by so little that their squares underflow
 /// is read as its true length, not as zero.
-fn knot_shift_bound(points: &[CPoint], knots: &[f64], degree: usize, delta: f64) -> Option<f64> {
+pub(crate) fn knot_shift_bound(
+    points: &[CPoint],
+    knots: &[f64],
+    degree: usize,
+    delta: f64,
+) -> Option<f64> {
     let n = points.len();
     #[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing
     if degree == 0
