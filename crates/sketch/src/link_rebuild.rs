@@ -416,6 +416,9 @@ pub(super) enum PairedBy {
     PickedCurve,
 }
 
+/// The pairs of a link that is one curve before and after a rebuild: its only curve is that curve.
+pub(super) const ONE_CURVE: &[(usize, usize)] = &[(0, 0)];
+
 /// Names have already fixed a one-to-one whole-edge correspondence. Returns
 /// `old_curve_idx -> (fresh_curve_idx, direction)` where `direction` is `Some(reversed)` when
 /// traversal direction is witnessed and `None` when a moved open curve's direction is not yet
@@ -554,20 +557,36 @@ fn paired_points(map: &mut [Option<usize>], cur: &[LCurve], lay: &Layout, identi
 
 impl Sketch {
     /// Whether the design names a curve or point of this sketch by an id that it would only have
-    /// if link `id` were made anew as `lay`, with nothing said to be the old curve. Builds up to
-    /// 0.72.0 did that with a projected spline whose source gained or lost a point, each time the
-    /// design was evaluated, so features made after that name the new ids, and so do the faces
-    /// they made (`F3:side:s2`). Such a link is still made anew, so that they build as they did.
-    /// Once the sketch is edited its new curve is the saved one, which later points then keep.
-    /// Only ids this sketch doesn't have are listed, so one that a curve of it has is that curve's.
-    pub(super) fn new_ids_named(&self, id: &str, lay: &Layout, points: &[usize], curves: &[usize], cur: Option<&[LCurve]>) -> bool {
+    /// if link `id` were made anew as `lay`, with nothing said to be the old curve, rather than
+    /// with its one curve kept ([`ONE_CURVE`], paired by `kept`). Builds up to 0.73.0 made it anew
+    /// when the spline it follows gained or lost a point, each time the design was evaluated, so
+    /// features made after that name the new ids, and so do the faces they made (`F3:side:s2`).
+    /// Such a link is still made anew, so that they build as they did. Once the sketch is edited
+    /// its new curve is the saved one, which later points then keep. A point that it gets either
+    /// way (a new fit point) says nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new_ids_named(
+        &self,
+        id: &str,
+        lay: &Layout,
+        points: &[usize],
+        curves: &[usize],
+        cur: Option<&[LCurve]>,
+        kept: PairedBy,
+        depths: Option<&Depths>,
+    ) -> bool {
         let named = &self.named_outside.0;
-        let held = |sk: &Sketch, id: &str| sk.curve_index(id).is_some() || sk.point_index(id).is_some();
-        if !named.iter().any(|n| !held(self, n)) {
+        if named.is_empty() {
             return false;
         }
-        let mut anew = self.clone();
-        anew.rebuild_link(id, lay, points, curves, cur, &[], PairedBy::Edge, None).is_ok() && named.iter().any(|n| held(&anew, n) && !held(self, n))
+        let made = |pairs: &[(usize, usize)], by: PairedBy, depths: Option<&Depths>| {
+            let mut sk = self.clone();
+            sk.rebuild_link(id, lay, points, curves, cur, pairs, by, depths).is_ok().then_some(sk)
+        };
+        let held = |sk: &Sketch, id: &str| sk.curve_index(id).is_some() || sk.point_index(id).is_some();
+        let Some(anew) = made(&[], PairedBy::Edge, None) else { return false };
+        let kept = made(ONE_CURVE, kept, depths);
+        named.iter().any(|n| held(&anew, n) && !kept.as_ref().is_some_and(|kept| held(kept, n)))
     }
 
     /// Rebuild link `id`, whose entities are `points` and `curves` (laid out as `cur`, when they

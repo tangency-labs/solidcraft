@@ -2154,6 +2154,16 @@ impl Sketch {
         self.update_link_read_checked(id, geom, false, &[], false, None, false).map(|(update, _)| update)
     }
 
+    /// Whether link `id` holds a spline and `geom` is one with another number of points, or closed
+    /// where that is open: what [`Sketch::update_link`] makes a new spline for.
+    pub fn link_spline_changes(&self, id: &str, geom: &[LinkGeom]) -> bool {
+        let [LinkGeom::Spline { pts, control, periodic, .. }] = geom else { return false };
+        self.link_curves(id).iter().filter_map(|i| self.curves.get(*i)).any(|c| match &c.kind {
+            CurveKind::Spline { pts: held, control: poles, periodic: closed, .. } => (held.len(), poles, closed) != (pts.len(), control, periodic),
+            _ => false,
+        })
+    }
+
     /// Record which model edge each curve of link `id` stands for: `names[i]` is the persistent
     /// name of the edge `geom[i]` was projected from, `geom` the geometry the link was just made
     /// or refreshed from. Only a link whose curves are `geom` one for one keeps them; any other
@@ -2601,6 +2611,7 @@ impl Sketch {
         // same-shape updates that keep their IDs and bypass rebuild_link's transaction.
         let saved = self.is_closed_group_text_link(id).then(|| self.clone());
         let result = self.update_link_read(id, geom, in_name_order, identities, by_face, precomputed_lay, picked);
+        self.named_outside.0.clear();
         let result = result.and_then(|updated| {
             if saved.is_some() && !updated.0.rebuilt && !self.try_recapture_group_text(id) {
                 return Err(SketchError::Invalid("updated text cannot be captured by its group".into()));
@@ -3172,12 +3183,12 @@ impl Sketch {
             && geometric.is_none()
             && matches!(cur, Some([LCurve::Spline(..)]))
             && matches!(lay.curves.as_slice(), [LCurve::Spline(..)])
-            && self.link(id).is_some_and(|l| matches!(l.source, LinkSource::SketchCurve { .. }))
-            && !self.new_ids_named(id, &lay, &points, &curves, cur);
-        let (identities, by) = match (one_spline, picked) {
-            (false, _) => (identities, by),
-            (true, false) => ([(0, 0)].as_slice(), rebuild::PairedBy::SketchCurve),
-            (true, true) => ([(0, 0)].as_slice(), rebuild::PairedBy::PickedCurve),
+            && self.link(id).is_some_and(|l| matches!(l.source, LinkSource::SketchCurve { .. }));
+        let followed = if picked { rebuild::PairedBy::PickedCurve } else { rebuild::PairedBy::SketchCurve };
+        let (identities, by) = if one_spline && !self.new_ids_named(id, &lay, &points, &curves, cur, followed, depths.as_ref()) {
+            (rebuild::ONE_CURVE, followed)
+        } else {
+            (identities, by)
         };
         self.rebuild_link(id, &lay, &points, &curves, cur, if one_for_one { identities } else { &[] }, by, depths.as_ref())?;
         // What the rebuild could not move to a matching new entity went: those constraints are

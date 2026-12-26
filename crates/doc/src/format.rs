@@ -1385,7 +1385,6 @@ fn finish_decode(
             }
         }
     }
-    crate::projected_ids::mark(&mut d);
     d.format = format_string(FORMAT);
     d.format_pending = pending_names();
     Ok(d)

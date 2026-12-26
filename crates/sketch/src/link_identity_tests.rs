@@ -2910,7 +2910,7 @@ fn a_projected_control_point_spline_keeps_its_curve_when_its_source_loses_a_poin
     assert_eq!(ends_of(&sk, &line), [Vec2::new(30.0, 5.0), Vec2::new(50.0, 0.0)]);
 }
 
-/// Builds up to 0.72.0 gave a refined projection a new id each time the design was evaluated. A
+/// Builds up to 0.73.0 gave a refined projection a new id each time the design was evaluated. A
 /// design that names that id outside the sketch gets it still, with everything else as those builds
 /// had it, and again for the next refinement of the same saved sketch. When the sketch is saved
 /// with the new curve, that is the curve kept from then on. A name of anything else changes nothing.
@@ -2945,6 +2945,24 @@ fn a_projection_whose_new_id_the_design_names_is_made_anew_as_before() {
         assert!(sk.update_link_detail(&link, &[fit(&fresh)]).unwrap().dropped.is_empty(), "{other}");
         assert!(sk.curve_index(&spline).is_some(), "{other}");
     }
+}
+
+/// A new fit point has the same id whether the projection keeps its curve or is made anew, so a
+/// design that names it says nothing about the curve: it is kept, with what is constrained on it.
+#[test]
+fn a_projection_whose_new_fit_point_the_design_names_keeps_its_curve() {
+    let fresh = [fit(&[[-30.0, 0.0], [-15.0, 9.0], [0.0, 14.0], [30.0, 0.0]])];
+    let (saved, link, spline, ..) = projected_arch();
+    let mut kept = saved.clone();
+    assert!(kept.update_link_detail(&link, &fresh).unwrap().dropped.is_empty());
+    let new = kept.points.iter().find(|p| p.pos == Vec2::new(-15.0, 9.0)).unwrap().id.clone();
+    assert!(saved.point_index(&new).is_none(), "{new} is new");
+    let mut named = saved.clone();
+    named.named_outside.0.insert(new);
+    assert!(named.update_link_detail(&link, &fresh).unwrap().dropped.is_empty());
+    assert!(named.curve_index(&spline).is_some());
+    assert_eq!(named, kept);
+    assert!(named.named_outside.0.is_empty(), "the ids are for one update");
 }
 
 /// The same for the new point that 0.72.0 gave a projection whose end moved far: a construction

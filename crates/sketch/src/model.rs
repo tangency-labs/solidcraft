@@ -1106,9 +1106,9 @@ impl PartialEq for SketchFrame {
 }
 
 /// The ids that the rest of a design names in a sketch and the sketch doesn't have
-/// ([`Sketch::named_outside`]). A projection that builds up to 0.72.0 made anew had such ids
-/// ([`Sketch::update_link`]). Derived from the design when it is read, so two sketches compare
-/// equal whatever they are.
+/// ([`Sketch::named_outside`]). A projection that builds up to 0.73.0 made anew had such ids
+/// ([`Sketch::update_link`]). Read from the design, not a part of the sketch, so two sketches
+/// compare equal whatever they are.
 #[derive(Clone, Debug, Default)]
 pub struct NamedOutside(pub std::collections::BTreeSet<String>);
 
@@ -1241,7 +1241,8 @@ pub struct Sketch {
     #[serde(skip)]
     pub frame: SketchFrame,
     /// The ids of splines and points that this sketch doesn't have but that the rest of the design
-    /// names in it. Not saved; found when a design is read.
+    /// names in it, for the next [`Sketch::update_link`] or [`Sketch::relink`], which takes them.
+    /// Not saved: whoever updates a link of a design's sketch reads them from the design then.
     #[serde(skip)]
     pub named_outside: NamedOutside,
     /// Curves drawn from formulas (#8352): the fit point splines they place, with their formulas.
@@ -1275,7 +1276,7 @@ impl Sketch {
             wire_constraints,
             wires_joined,
             plane_translation: _, // Already included in the resolved frame.
-            named_outside: _,     // Read when a link is refreshed, before the solve.
+            named_outside: _,     // Taken when a link is updated, before the solve.
             equations,
             counters: _,
             view: _,

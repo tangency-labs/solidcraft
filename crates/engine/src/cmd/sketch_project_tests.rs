@@ -9754,3 +9754,121 @@ fn features_on_a_refined_projection_saved_by_0_72_0_still_build() {
     refine(&mut other);
     builds(&other, REFINED, "`Lower` edited, saved, opened, then refined");
 }
+
+/// Every error and warning of the timeline.
+fn said(s: &Session) -> Vec<String> {
+    s.model.results.iter().flat_map(|r| [r.error.as_ref().map(|e| e.to_string()), r.warning.clone()]).flatten().collect()
+}
+
+/// One more fit point for the closed spline of radius 20 by 10 about (`x`, 0) in sketch `name`.
+fn refine_ring(s: &mut Session, name: &str, x: f64) {
+    run(s, "sketch.edit", json!({"sketch": name}));
+    run(s, "sketch.spline.insert_point", json!({"curve": "s1", "at": [x - 14.0, -7]}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// `projection-ids-named-0.73.0.sc`, saved by the 0.73.0 release: three closed splines, each
+/// projected into another sketch and then given a point more, so that release has the projection
+/// as `s2` while the saved sketch has `s1`. Each `s2` is named in one place only: the connector of
+/// a solid loft whose sections take every profile, the red colour of a side face (`F7:side:s2`) of
+/// an extrude, and a surface loft from a sketch that also has an edge of the body `Block`.
+fn projection_ids_named() -> Session {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/projection-ids-named-0.73.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert_eq!(s.settle_recheck(true), Vec::<String>::new());
+    s
+}
+
+/// The bodies have `areas`, in order, and nothing failed or warned.
+fn has_areas(s: &Session, areas: &[f64], what: &str) {
+    assert_eq!(said(s), Vec::<String>::new(), "{what}");
+    let got: Vec<f64> = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure_mass(&b.body).unwrap().area).collect();
+    assert!(got.len() == areas.len() && got.iter().zip(areas).all(|(a, b)| (a - b).abs() < 1e-3), "{what}: {got:?}, not {areas:?}");
+}
+
+/// The areas of `projection-ids-named-0.73.0.sc` in the 0.73.0 release, as saved and after one more
+/// point on each source.
+const NAMED: [f64; 4] = [5057.360385, 1703.419207, 600.0, 3835.844154];
+const NAMED_REFINED: [f64; 4] = [5040.188622, 1722.56861, 600.0, 3843.896774];
+
+/// The id 0.73.0 gave a refined projection is found wherever the design names it: only in a loft's
+/// connector, which says no sketch, or only in the colour of a face. Without it the loft fails, its
+/// connector's curve gone, and the colour is on a face that no longer has its name.
+#[test]
+fn a_projection_named_only_by_a_connector_or_a_face_colour_builds_as_in_0_73_0() {
+    let mut s = projection_ids_named();
+    has_areas(&s, &NAMED, "opened");
+    for (sketch, x) in [("Ring", 0.0), ("Ring 2", 100.0), ("Ring 3", 200.0)] {
+        refine_ring(&mut s, sketch, x);
+    }
+    has_areas(&s, &NAMED_REFINED, "refined again");
+    for sketch in [2, 6, 10] {
+        assert!(s.model.state().sketch(sketch).unwrap().sketch.curve_index("s2").is_some(), "sketch {sketch}");
+    }
+}
+
+/// Renaming a body writes the sketches that project its edges anew. The projected spline of such a
+/// sketch still gets the id the loft names, then and after another refinement.
+#[test]
+fn renaming_a_body_keeps_the_ids_named_in_a_sketch_that_projects_its_edge() {
+    let mut s = projection_ids_named();
+    run(&mut s, "body.rename", json!({"body": "Block", "name": "Brick"}));
+    has_areas(&s, &NAMED, "renamed");
+    refine_ring(&mut s, "Ring 3", 200.0);
+    has_areas(&s, &[NAMED[0], NAMED[1], NAMED[2], NAMED_REFINED[3]], "renamed, then refined");
+}
+
+/// A copy of the sketch and the loft builds as they do, and so does the design made again by adding
+/// its features one by one, each a saved record, where the loft comes after its sketch was evaluated.
+#[test]
+fn a_projection_named_by_its_new_id_can_be_pasted_and_added_again() {
+    let mut s = projection_ids_named();
+    run(&mut s, "timeline.copy", json!({"features": ["Both", "Upper 3", "SurfaceLoft1"]}));
+    run(&mut s, "timeline.paste", json!({}));
+    has_areas(&s, &[NAMED[0], NAMED[1], NAMED[2], NAMED[3], NAMED[3]], "pasted");
+
+    let saved = projection_ids_named();
+    let mut again = Session::default();
+    for f in &saved.doc.features {
+        run(&mut again, "timeline.add", json!({"feature": serde_json::to_value(f).unwrap()}));
+    }
+    has_areas(&again, &NAMED, "added again");
+}
+
+/// What the user calls something is no reference to a curve: an extrude and its body called `s2`, by
+/// a distance from the parameter `p9`, leave the refined projection its curve `s1`, which the loft
+/// names. So does a construction point on the new fit point, whose id the projection has either way.
+/// The design builds the same before it is saved and after. A closed spline on both sides 20 apart.
+#[test]
+fn a_label_or_a_new_fit_point_does_not_change_a_refined_projection_on_reopening() {
+    let mut s = Session::default();
+    let ring = json!({"points": [[20, 0], [0, 10], [-20, 0], [0, -10]], "periodic": true});
+    for (name, offset) in [("Ring", 0), ("Upper", 20)] {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": offset, "name": name}));
+        run(&mut s, "sketch.spline.fit_point", ring.clone());
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let lower = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Lower"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.project", json!({"refs": [{"sketch": "Ring", "curve": "s1"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.loft", json!({"sections": [{"sketch": "Lower", "curves": ["s1"]}, {"sketch": "Upper", "curves": ["s1"]}]}));
+    run(&mut s, "parameters.add", json!({"name": "p9", "expression": "5"}));
+    let made = run(&mut s, "solid.extrude", json!({"sketch": "Lower", "distance": "p9", "operation": "new_body", "name": "s2"}));
+    run(&mut s, "body.rename", json!({"body": made["bodies"].as_array().unwrap().last().unwrap(), "name": "s2"}));
+    refine_ring(&mut s, "Ring", 0.0);
+    let ids = |sk: &solidcraft_sketch::Sketch| -> std::collections::BTreeSet<String> { sk.points.iter().map(|p| p.id.clone()).collect() };
+    let shown = ids(&s.model.state().sketch(lower).unwrap().sketch);
+    let stored = ids(s.doc.sketch(lower).unwrap());
+    let new: Vec<&String> = shown.difference(&stored).collect();
+    assert_eq!(new.len(), 1, "{new:?}");
+    run(&mut s, "construct.point.vertex", json!({"point": {"sketch": "Lower", "point": new[0]}}));
+
+    let areas: Vec<f64> = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure_mass(&b.body).unwrap().area).collect();
+    has_areas(&s, &areas, "refined");
+    let mut opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    has_areas(&opened, &areas, "opened");
+    run(&mut opened, "timeline.compute_all", json!({}));
+    has_areas(&opened, &areas, "computed again");
+    assert!(opened.model.state().sketch(lower).unwrap().sketch.curve_index("s1").is_some());
+}
