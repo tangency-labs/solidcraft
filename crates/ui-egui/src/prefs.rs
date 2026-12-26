@@ -4,6 +4,7 @@
 use crate::ui_kit::BackingTooltipExt as _;
 use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_ui_kit::prefs_navigation::{ARCBALL_SENSITIVITY, HOME_FIT_SIZE, LOOK_AT_SPEED, WHEEL_ZOOM_SPEED};
 use std::collections::BTreeMap;
 
 use cad_values::Vec3;
@@ -39,7 +40,6 @@ mod interface;
 pub(crate) mod level_key;
 mod mouse3d;
 mod navbar;
-pub(crate) mod navigation;
 mod panel_layout;
 mod pen;
 mod platform;
@@ -67,518 +67,14 @@ pub enum GroundShadowStyle {
 }
 
 pub const UNITS: &[&str] = &["mm", "cm", "m", "in", "ft"];
-pub const OPENSCAD_NAV: &str = "openscad";
-pub const TOUCHPAD_NAV: &str = "touchpad";
-pub const FREECAD_GESTURE_NAV: &str = "freecad-gesture";
-/// A mouse button that can drag the camera.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NavButton {
-    Left,
-    Middle,
-    Right,
-    /// The side "back" button (it still goes Back on a plain click).
-    Extra1,
-    /// The side "forward" button.
-    Extra2,
-    /// A further button of a mouse with many, by its number (6 to 16, as
-    /// [`egui::PointerButton::number`] counts them). Make one with [`NavButton::of_pointer`] or
-    /// [`NavButton::from_id`].
-    Numbered(u8),
-}
-
-/// The setting's names of the further buttons, from button 6.
-const NUMBERED_IDS: [&str; 11] =
-    ["button6", "button7", "button8", "button9", "button10", "button11", "button12", "button13", "button14", "button15", "button16"];
-
-impl NavButton {
-    /// The five buttons every mouse mapping names; the further ones are listed only once mapped.
-    pub const ALL: [NavButton; 5] = [NavButton::Left, NavButton::Middle, NavButton::Right, NavButton::Extra1, NavButton::Extra2];
-
-    /// The name the setting and the control channel use: `left`, `middle`, `right`, `extra1`,
-    /// `extra2`, or `button6` to `button16`.
-    pub fn id(self) -> &'static str {
-        match self {
-            NavButton::Left => "left",
-            NavButton::Middle => "middle",
-            NavButton::Right => "right",
-            NavButton::Extra1 => "extra1",
-            NavButton::Extra2 => "extra2",
-            NavButton::Numbered(n) => usize::from(n).checked_sub(6).and_then(|i| NUMBERED_IDS.get(i)).copied().unwrap_or(""),
-        }
-    }
-
-    /// The button a setting's name names.
-    pub fn from_id(id: &str) -> Option<NavButton> {
-        Self::ALL.into_iter().find(|b| b.id() == id).or_else(|| {
-            let i = NUMBERED_IDS.iter().position(|n| *n == id)?;
-            Some(NavButton::Numbered(u8::try_from(i + 6).ok()?))
-        })
-    }
-
-    /// The button egui reports as `button`.
-    pub fn of_pointer(button: egui::PointerButton) -> NavButton {
-        match button {
-            egui::PointerButton::Primary => NavButton::Left,
-            egui::PointerButton::Secondary => NavButton::Right,
-            egui::PointerButton::Middle => NavButton::Middle,
-            egui::PointerButton::Extra1 => NavButton::Extra1,
-            egui::PointerButton::Extra2 => NavButton::Extra2,
-            further => NavButton::Numbered(u8::try_from(further.number()).unwrap_or(u8::MAX)),
-        }
-    }
-
-    /// The button egui reports for this one.
-    pub fn pointer(self) -> Option<egui::PointerButton> {
-        match self {
-            NavButton::Left => Some(egui::PointerButton::Primary),
-            NavButton::Right => Some(egui::PointerButton::Secondary),
-            NavButton::Middle => Some(egui::PointerButton::Middle),
-            NavButton::Extra1 => Some(egui::PointerButton::Extra1),
-            NavButton::Extra2 => Some(egui::PointerButton::Extra2),
-            NavButton::Numbered(n) => egui::PointerButton::from_number(u16::from(n)).filter(|b| b.number() >= 6),
-        }
-    }
-
-    /// A button no mouse mapping uses: it does nothing until the user maps it.
-    pub fn is_side(self) -> bool {
-        matches!(self, NavButton::Extra1 | NavButton::Extra2 | NavButton::Numbered(_))
-    }
-
-    /// The further buttons the user mapped, in order of their numbers.
-    pub fn mapped_numbered(prefs: &Prefs) -> impl Iterator<Item = NavButton> {
-        let mut numbered: Vec<NavButton> =
-            prefs.nav_button_map.keys().filter_map(|id| NavButton::from_id(id)).filter(|b| matches!(b, NavButton::Numbered(_))).collect();
-        numbered.sort_by_key(|b| b.pointer().map(egui::PointerButton::number));
-        numbered.into_iter()
-    }
-}
-
-/// A drag the user chose for a button in Preferences › Navigation: the action and the keys that
-/// must be held. `mode: None` is "Nothing".
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NavChoice {
-    pub keys: NavKeys,
-    pub mode: Option<NavMode>,
-}
-
-impl NavChoice {
-    /// The setting's text: `orbit`, `pan`, `zoom` or `none`, after the keys (`shift+`, `ctrl+`, `alt+`).
-    pub fn parse(text: &str) -> Option<NavChoice> {
-        let mut keys = NavKeys::NONE;
-        let mut rest = text;
-        loop {
-            if let Some(r) = rest.strip_prefix("shift+") {
-                keys.shift = true;
-                rest = r;
-            } else if let Some(r) = rest.strip_prefix("ctrl+") {
-                keys.ctrl = true;
-                rest = r;
-            } else if let Some(r) = rest.strip_prefix("alt+") {
-                keys.alt = true;
-                rest = r;
-            } else {
-                break;
-            }
-        }
-        let mode = match rest {
-            "orbit" => Some(NavMode::Orbit),
-            "pan" => Some(NavMode::Pan),
-            "zoom" => Some(NavMode::Zoom),
-            "none" => None,
-            _ => return None,
-        };
-        Some(NavChoice { keys, mode })
-    }
-
-    pub fn text(self) -> String {
-        let mut out = String::new();
-        for (on, name) in [(self.keys.shift, "shift+"), (self.keys.ctrl, "ctrl+"), (self.keys.alt, "alt+")] {
-            if on {
-                out.push_str(name);
-            }
-        }
-        out.push_str(match self.mode {
-            Some(NavMode::Orbit) => "orbit",
-            Some(NavMode::Pan) => "pan",
-            Some(NavMode::Zoom) => "zoom",
-            None => "none",
-        });
-        out
-    }
-}
+pub use solidcraft_ui_kit::prefs_navigation::{
+    FREECAD_GESTURE_NAV, FreeOrbitKey, MiddleDoubleClick, NAV_PRESETS, NavBinding, NavButton, NavChoice, NavKeys, NavPreset, NavigatorStyle,
+    NavigatorTexture, OPENSCAD_NAV, OrbitAround, TOUCHPAD_NAV, TrackpadZoomModifier, nav_preset,
+};
 
 /// What the user chose for dragging `button` in Preferences, if anything (the preset decides otherwise).
 pub fn nav_choice(prefs: &Prefs, button: NavButton) -> Option<NavChoice> {
-    prefs.nav_button_map.get(button.id()).and_then(|text| NavChoice::parse(text))
-}
-
-/// Modifier keys a binding needs held (others may be held too).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub struct NavKeys {
-    pub shift: bool,
-    pub ctrl: bool,
-    pub alt: bool,
-}
-
-impl NavKeys {
-    const NONE: NavKeys = NavKeys { shift: false, ctrl: false, alt: false };
-    const SHIFT: NavKeys = NavKeys { shift: true, ctrl: false, alt: false };
-    const CTRL: NavKeys = NavKeys { shift: false, ctrl: true, alt: false };
-    const ALT: NavKeys = NavKeys { shift: false, ctrl: false, alt: true };
-    const SHIFT_ALT: NavKeys = NavKeys { shift: true, ctrl: false, alt: true };
-    const SHIFT_CTRL: NavKeys = NavKeys { shift: true, ctrl: true, alt: false };
-
-    /// All of these keys are held (Ctrl is Cmd on macOS).
-    fn held(self, m: Modifiers) -> bool {
-        (!self.shift || m.shift) && (!self.ctrl || m.ctrl || m.command) && (!self.alt || m.alt)
-    }
-}
-
-/// One camera binding: dragging `button` with `keys` held does `mode`.
-#[derive(Clone, Copy, Debug)]
-pub struct NavBinding {
-    pub button: NavButton,
-    pub keys: NavKeys,
-    pub mode: NavMode,
-}
-
-const fn bind(button: NavButton, keys: NavKeys, mode: NavMode) -> NavBinding {
-    NavBinding { button, keys, mode }
-}
-
-/// A mouse mapping: its bindings, most specific first (the first one whose button is dragged
-/// with all its keys held wins).
-pub struct NavPreset {
-    pub id: &'static str,
-    pub label_id: &'static str,
-    /// What the mouse does, for the Preferences page.
-    pub help: &'static str,
-    /// Choosing the preset turns the wheel the other way.
-    pub reverse_zoom: bool,
-    /// Dragging down zooms in instead of out (independent of the wheel preference).
-    pub reverse_drag_zoom: bool,
-    /// Choosing the preset sets what a middle double-click does (`None` leaves it as it is).
-    pub middle_double_click: Option<&'static str>,
-    /// Choosing the preset sets "Right drag orbits" (`None` leaves it as it is).
-    pub right_drag_orbits: Option<bool>,
-    pub bindings: &'static [NavBinding],
-    /// While the middle button drags, holding one of these buttons too does its mode instead (NX:
-    /// middle + right pans, middle + left zooms, #22063). Empty: a second button changes nothing.
-    pub chords: &'static [(NavButton, NavMode)],
-    /// A chord's second button let go while the middle button stays down switches the rest of
-    /// that middle drag to this mode, until the second button is pressed again (CATIA: zoom,
-    /// #14589). `None`: letting go goes back to the middle drag's own mode.
-    pub chord_release: Option<NavMode>,
-    /// A middle click (no drag) brings the point under the pointer to the middle of the view,
-    /// which the next orbit then turns about (CATIA and FreeCAD Gesture).
-    pub middle_click_centres: bool,
-}
-
-impl NavPreset {
-    /// What dragging `button` with `mods` held does, if anything.
-    pub fn mode(&self, button: NavButton, mods: Modifiers) -> Option<NavMode> {
-        self.bindings.iter().find(|b| b.button == button && b.keys.held(mods)).map(|b| b.mode)
-    }
-}
-
-use NavButton::{Left, Middle, Right};
-use NavMode::{Orbit, Pan, Zoom};
-
-/// The mouse mappings. The first is the default.
-pub const NAV_PRESETS: &[NavPreset] = &[
-    NavPreset {
-        id: "fusion",
-        label_id: "nav.preset.fusion",
-        help: "Middle drag pans, Shift+middle orbits, Ctrl+Shift+middle zooms, right drag orbits",
-        reverse_zoom: false,
-        reverse_drag_zoom: false,
-        middle_double_click: None,
-        right_drag_orbits: None,
-        bindings: &[
-            bind(Middle, NavKeys::SHIFT_CTRL, Zoom),
-            bind(Middle, NavKeys::SHIFT, Orbit),
-            bind(Middle, NavKeys::NONE, Pan),
-            bind(Right, NavKeys::NONE, Orbit),
-        ],
-        chords: &[],
-        chord_release: None,
-        middle_click_centres: false,
-    },
-    // Public navigation documentation; no product code or assets are used.
-    // https://cad.onshape.com/help/Content/View/view_navigation_and_the_view_cube.htm
-    NavPreset {
-        id: "right-drag-orbit",
-        label_id: "nav.right-drag-orbit.label",
-        help: "Right drag orbits; middle drag or Ctrl/Cmd+right drag pans; wheel zooms",
-        reverse_zoom: false,
-        reverse_drag_zoom: false,
-        middle_double_click: None,
-        // Restore orbit even when the previous mapping left the right button to its menu.
-        right_drag_orbits: Some(true),
-        bindings: &[bind(Right, NavKeys::CTRL, Pan), bind(Right, NavKeys::NONE, Orbit), bind(Middle, NavKeys::NONE, Pan)],
-        chords: &[],
-        chord_release: None,
-        middle_click_centres: false,
-    },
-    NavPreset {
-        id: "solidworks",
-        label_id: "nav.preset.solidworks",
-        help: "Middle drag orbits, Ctrl+middle pans, Shift+middle zooms, right drag orbits",
-        reverse_zoom: true,
-        reverse_drag_zoom: false,
-        // Picked here, the right button is left to the context menu and mouse gestures (#6492).
-        middle_double_click: Some("fit"),
-        right_drag_orbits: Some(false),
-        bindings: &[
-            bind(Middle, NavKeys::CTRL, Pan),
-            bind(Middle, NavKeys::SHIFT, Zoom),
-            bind(Middle, NavKeys::NONE, Orbit),
-            bind(Right, NavKeys::NONE, Orbit),
-        ],
-        chords: &[],
-        chord_release: None,
-        middle_click_centres: false,
-    },
-    // Public Creo Parametric dynamic-viewing bindings; no product code or assets are used.
-    // https://support.ptc.com/help/creo/creo_pma/r12/usascii/fundamentals/fundamentals/About_Dynamic_Viewing.html
-    NavPreset {
-        id: "creo",
-        label_id: "nav.preset.creo",
-        help: "Middle drag orbits, Shift+middle pans, Ctrl+middle drag vertically zooms (down to zoom in); scroll the wheel to zoom",
-        reverse_zoom: false,
-        reverse_drag_zoom: true,
-        middle_double_click: None,
-        right_drag_orbits: None,
-        bindings: &[bind(Middle, NavKeys::CTRL, Zoom), bind(Middle, NavKeys::SHIFT, Pan), bind(Middle, NavKeys::NONE, Orbit)],
-        chords: &[],
-        chord_release: None,
-        middle_click_centres: false,
-    },
-    // CATIA V5's mouse (#14589): the middle button alone pans; holding left or right too turns the
-    // view (the chords); letting that button go with the middle one still down zooms for the rest
-    // of the drag (`chord_release`). A middle click centres the view on the point under the
-    // pointer. From public descriptions of CATIA-compatible navigation; no product code or
-    // assets are used.
-    // https://support.ptc.com/help/wnc/r12.1.0.0/en/Windchill_Help_Center/common_thingview/Mouse_Navigation_Modes_CATIA.html
-    NavPreset {
-        id: "catia",
-        label_id: "nav.preset.catia",
-        help: "Middle drag pans; hold middle and hold left or right to orbit; press and release that side button with middle still held to zoom; Shift+middle orbits and Ctrl+middle zooms; middle double-click fits, a middle click centers the view",
-        reverse_zoom: false,
-        // CATIA zooms in by pushing the pointer away, which is the drag up this build already does.
-        reverse_drag_zoom: false,
-        middle_double_click: Some("fit"),
-        right_drag_orbits: None,
-        bindings: &[bind(Middle, NavKeys::SHIFT, Orbit), bind(Middle, NavKeys::CTRL, Zoom), bind(Middle, NavKeys::NONE, Pan)],
-        chords: &[(Left, Orbit), (Right, Orbit)],
-        chord_release: Some(Zoom),
-        middle_click_centres: true,
-    },
-    NavPreset {
-        id: "nx",
-        label_id: "nav.preset.nx",
-        // NX's CAD1 scheme drags middle to rotate, middle + left to zoom and middle + right to
-        // pan (the chords, #22063); Shift and Ctrl with the middle drag do the same.
-        help: "Middle drag orbits, middle + right drag or Shift+middle pans, middle + left drag or Ctrl+middle zooms; right drag leaves the camera",
-        reverse_zoom: false,
-        reverse_drag_zoom: false,
-        middle_double_click: Some("fit"),
-        right_drag_orbits: Some(false),
-        bindings: &[bind(Middle, NavKeys::SHIFT, Pan), bind(Middle, NavKeys::CTRL, Zoom), bind(Middle, NavKeys::NONE, Orbit)],
-        chords: &[(Right, Pan), (Left, Zoom)],
-        chord_release: None,
-        middle_click_centres: false,
-    },
-    NavPreset {
-        id: "inventor",
-        label_id: "nav.preset.inventor",
-        help: "Middle drag pans, Shift+middle orbits, Ctrl+middle zooms, right drag orbits",
-        reverse_zoom: false,
-        reverse_drag_zoom: false,
-        middle_double_click: None,
-        right_drag_orbits: None,
-        bindings: &[
-            bind(Middle, NavKeys::SHIFT, Orbit),
-            bind(Middle, NavKeys::CTRL, Zoom),
-            bind(Middle, NavKeys::NONE, Pan),
-            bind(Right, NavKeys::NONE, Orbit),
-        ],
-        chords: &[],
-        chord_release: None,
-        middle_click_centres: false,
-    },
-    NavPreset {
-        id: "alias",
-        label_id: "nav.preset.alias",
-        help: "Shift+Alt+left drag orbits, Shift+Alt+middle pans, Shift+Alt+right zooms; middle drag also pans and right drag orbits",
-        reverse_zoom: false,
-        reverse_drag_zoom: false,
-        middle_double_click: None,
-        right_drag_orbits: None,
-        bindings: &[
-            bind(Left, NavKeys::SHIFT_ALT, Orbit),
-            bind(Middle, NavKeys::SHIFT_ALT, Pan),
-            bind(Right, NavKeys::SHIFT_ALT, Zoom),
-            bind(Middle, NavKeys::CTRL, Zoom),
-            bind(Middle, NavKeys::NONE, Pan),
-            bind(Right, NavKeys::NONE, Orbit),
-        ],
-        chords: &[],
-        chord_release: None,
-        middle_click_centres: false,
-    },
-    NavPreset {
-        id: "maya",
-        label_id: "nav.preset.maya",
-        help: "Alt+left drag orbits, Alt+middle pans, Alt+right zooms; middle drag also pans",
-        reverse_zoom: false,
-        reverse_drag_zoom: false,
-        middle_double_click: None,
-        right_drag_orbits: None,
-        bindings: &[
-            bind(Left, NavKeys::ALT, Orbit),
-            bind(Middle, NavKeys::ALT, Pan),
-            bind(Right, NavKeys::ALT, Zoom),
-            bind(Middle, NavKeys::NONE, Pan),
-        ],
-        chords: &[],
-        chord_release: None,
-        middle_click_centres: false,
-    },
-    NavPreset {
-        id: "blender",
-        label_id: "nav.preset.blender",
-        help: "Middle drag orbits, Shift+middle pans, Ctrl+middle zooms; right drag leaves the camera alone",
-        reverse_zoom: false,
-        reverse_drag_zoom: false,
-        middle_double_click: None,
-        right_drag_orbits: None,
-        bindings: &[bind(Middle, NavKeys::SHIFT, Pan), bind(Middle, NavKeys::CTRL, Zoom), bind(Middle, NavKeys::NONE, Orbit)],
-        chords: &[],
-        chord_release: None,
-        middle_click_centres: false,
-    },
-    NavPreset {
-        id: "tinkercad",
-        label_id: "nav.preset.tinkercad",
-        help: "Right drag orbits, middle or Shift+right drag pans",
-        reverse_zoom: false,
-        reverse_drag_zoom: false,
-        middle_double_click: None,
-        right_drag_orbits: None,
-        bindings: &[bind(Right, NavKeys::SHIFT, Pan), bind(Right, NavKeys::NONE, Orbit), bind(Middle, NavKeys::NONE, Pan)],
-        chords: &[],
-        chord_release: None,
-        middle_click_centres: false,
-    },
-    NavPreset {
-        id: OPENSCAD_NAV,
-        label_id: "nav.preset.openscad",
-        help: "Left drag on empty space orbits, Shift+left drag box-selects, sketch geometry drags edit; right or middle drag pans, Shift+right or Shift+middle drag zooms",
-        reverse_zoom: false,
-        reverse_drag_zoom: false,
-        middle_double_click: None,
-        right_drag_orbits: None,
-        bindings: &[
-            bind(Left, NavKeys::NONE, Orbit),
-            bind(Right, NavKeys::SHIFT, Zoom),
-            bind(Middle, NavKeys::SHIFT, Zoom),
-            bind(Right, NavKeys::NONE, Pan),
-            bind(Middle, NavKeys::NONE, Pan),
-        ],
-        chords: &[],
-        chord_release: None,
-        middle_click_centres: false,
-    },
-    // FreeCAD's default CAD navigation scheme: middle drags pan, and with the middle held the
-    // left or right button orbits (the wiki's two rotate methods); the right button alone stays
-    // for the context menu. https://wiki.freecad.org/Mouse_navigation
-    NavPreset {
-        id: "freecad",
-        label_id: "nav.preset.freecad",
-        help: "Middle drag pans, middle + left or middle + right drag orbits; right drag leaves the camera",
-        reverse_zoom: false,
-        reverse_drag_zoom: false,
-        middle_double_click: None,
-        right_drag_orbits: Some(false),
-        bindings: &[bind(Middle, NavKeys::NONE, Pan)],
-        chords: &[(Left, Orbit), (Right, Orbit)],
-        chord_release: None,
-        middle_click_centres: false,
-    },
-    // FreeCAD's public Gesture navigation guide describes left drag to rotate, right drag to
-    // pan, wheel zoom and a middle click to choose the rotation centre. In an edit mode, Alt
-    // takes the left drag for rotation. No FreeCAD code or assets are used.
-    // https://github.com/FreeCAD/FreeCAD-documentation/blob/main/wiki/Mouse_navigation.md
-    NavPreset {
-        id: FREECAD_GESTURE_NAV,
-        label_id: "nav.preset.freecad_gesture",
-        help: "Left drag orbits, right drag pans, left+right sideways drag tilts, wheel or two-finger scroll zooms; in a sketch hold Alt and left drag to orbit; middle click sets the rotation center",
-        reverse_zoom: false,
-        reverse_drag_zoom: false,
-        middle_double_click: None,
-        right_drag_orbits: None,
-        bindings: &[bind(Left, NavKeys::ALT, Orbit), bind(Left, NavKeys::NONE, Orbit), bind(Right, NavKeys::NONE, Pan)],
-        chords: &[],
-        chord_release: None,
-        middle_click_centres: true,
-    },
-    NavPreset {
-        id: "hfss",
-        label_id: "nav.preset.hfss",
-        help: "Alt+left drag pans, Shift+Alt+left zooms, Ctrl+left drag on empty space orbits",
-        reverse_zoom: false,
-        reverse_drag_zoom: false,
-        middle_double_click: None,
-        right_drag_orbits: None,
-        // Ctrl+left orbit is the drag from empty space every preset has: as a binding it would
-        // also take a Ctrl+click on geometry, which adds to the selection.
-        bindings: &[bind(Left, NavKeys::SHIFT_ALT, Zoom), bind(Left, NavKeys::ALT, Pan)],
-        chords: &[],
-        chord_release: None,
-        middle_click_centres: false,
-    },
-    NavPreset {
-        id: TOUCHPAD_NAV,
-        label_id: "nav.touchpad.label",
-        help: "Hold Shift and move the pointer to pan; hold Alt/Option and move it to orbit. No mouse button is needed. Vertical scroll zooms.",
-        reverse_zoom: false,
-        reverse_drag_zoom: false,
-        middle_double_click: None,
-        right_drag_orbits: None,
-        bindings: &[bind(Middle, NavKeys::NONE, Pan), bind(Right, NavKeys::NONE, Orbit)],
-        chords: &[],
-        chord_release: None,
-        middle_click_centres: false,
-    },
-];
-
-impl NavPreset {
-    /// Button-free motion has exact modifiers, unlike the additive drag bindings.
-    pub fn motion_mode(&self, mods: Modifiers) -> Option<NavMode> {
-        if self.id != TOUCHPAD_NAV || mods.ctrl || mods.command || mods.mac_cmd {
-            return None;
-        }
-        match (mods.shift, mods.alt) {
-            (true, false) => Some(Pan),
-            (false, true) => Some(Orbit),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn translated_label(&self) -> &str {
-        solidcraft_ui_text::tr_by_id(self.label_id)
-    }
-
-    pub(crate) fn translated_help(&self) -> &str {
-        match self.id {
-            "catia" => tr!("nav.catia.help"),
-            "creo" => tr!("nav.creo.help"),
-            FREECAD_GESTURE_NAV => tr!("nav.freecad-gesture.help"),
-            "right-drag-orbit" => tr!("nav.right-drag-orbit.help"),
-            _ => solidcraft_ui_text::tr_label(self.help),
-        }
-    }
+    solidcraft_ui_kit::prefs_navigation::nav_choice(&prefs.navigation, button)
 }
 
 /// What a two-finger trackpad scroll does in a navigation preset (#15079).
@@ -622,7 +118,7 @@ impl Prefs {
     /// Touchpad scroll zooms in presets where two fingers mean zoom, without overwriting the
     /// user's preference for other presets.
     pub fn trackpad_pans(&self) -> bool {
-        self.nav != TOUCHPAD_NAV && self.nav != FREECAD_GESTURE_NAV && self.trackpad_pan
+        !matches!(self.navigation.nav.as_str(), TOUCHPAD_NAV | FREECAD_GESTURE_NAV) && self.navigation.trackpad_pan
     }
 
     /// The 3D view's own background: `viewport_background` alone gives one colour (#7688), with
@@ -638,7 +134,7 @@ impl Prefs {
 
     /// What a two-finger trackpad scroll does in the chosen preset (#15079).
     pub fn trackpad_scroll(&self) -> TrackpadScroll {
-        match self.nav.as_str() {
+        match self.navigation.nav.as_str() {
             "fusion" => TrackpadScroll::ShiftOrbits,
             "blender" => TrackpadScroll::BareOrbits,
             _ => TrackpadScroll::Pans,
@@ -646,23 +142,6 @@ impl Prefs {
     }
 }
 
-/// The preset with this id (the default for an unknown one).
-pub fn nav_preset(id: &str) -> &'static NavPreset {
-    NAV_PRESETS.iter().find(|p| p.id == id).unwrap_or(&NAV_PRESETS[0])
-}
-
-/// Picks `preset` the way the Preferences page does: its bindings, wheel direction and, when the
-/// preset names them, middle double-click and "Right drag orbits".
-pub fn choose_nav_preset(prefs: &mut Prefs, preset: &NavPreset) {
-    prefs.nav = preset.id.into();
-    prefs.zoom_reverse = preset.reverse_zoom;
-    if let Some(double_click) = preset.middle_double_click {
-        prefs.middle_double_click = double_click.into();
-    }
-    if let Some(orbits) = preset.right_drag_orbits {
-        prefs.right_drag_orbits = orbits;
-    }
-}
 /// Stable control-channel names; presentation labels may be shorter.
 pub const PAGES: &[&str] = &[
     "General",
@@ -863,28 +342,6 @@ pub const MSAA: [u32; 4] = [1, 2, 4, 8];
 /// Supersampling factors (#1288): off, 1.5× and 2× the viewport's pixels each way.
 pub const SUPERSAMPLING: [f32; 3] = [1.0, 1.5, 2.0];
 
-/// View navigators, independent of the mouse navigation preset.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NavigatorStyle {
-    /// Also what a navigator this version doesn't know reads as (`lenient`).
-    #[default]
-    Axes,
-    /// A body of the user's choice ([`crate::view_gizmo`]); the signed axes until one is chosen.
-    Custom,
-}
-
-impl NavigatorStyle {
-    pub const ALL: [Self; 2] = [Self::Axes, Self::Custom];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Axes => "Signed axes",
-            Self::Custom => "Custom",
-        }
-    }
-}
-
 /// Which corner of the 3D viewport displays the view navigator (#28233).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -916,18 +373,6 @@ impl NavigatorPosition {
             Self::BottomRight => "navbar.custom.anchor.bottom_right",
         }
     }
-}
-
-/// How the custom view gizmo colours its body.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NavigatorTexture {
-    /// The navigator's colours.
-    Themed,
-    /// The body's own appearance, as the viewport shows it (the default). Also what a value this
-    /// version doesn't know reads as (`lenient`).
-    #[default]
-    Modeled,
 }
 
 /// How the History at the left lists sketches (Preferences: "Sketches", #6489). The timeline
@@ -1180,53 +625,6 @@ impl TouchTwistSnap {
             Self::Fifteen => "prefs.touch_twist_snap_15",
             Self::FortyFive => "prefs.touch_twist_snap_45",
             Self::Ninety => "prefs.touch_twist_snap_90",
-        }
-    }
-}
-
-/// What an orbit turns around (Preferences: "Orbit around").
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OrbitAround {
-    /// The world origin: the view turns about it and keeps it still on screen.
-    Origin,
-    /// The view's centre: what Pan moves and Fit frames (the default, as it always was).
-    #[default]
-    ViewCentre,
-    /// The model point under the cursor when the drag began.
-    Cursor,
-}
-
-/// The sole modifier that turns vertical scroll into wheel-style zoom.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TrackpadZoomModifier {
-    Cmd,
-    Alt,
-    Ctrl,
-    /// The default: scroll keeps its usual meaning until a key is chosen.
-    #[default]
-    Off,
-}
-
-impl TrackpadZoomModifier {
-    pub const ALL: [Self; 4] = [Self::Cmd, Self::Alt, Self::Ctrl, Self::Off];
-
-    pub fn modifiers(self) -> Option<egui::Modifiers> {
-        match self {
-            Self::Cmd => Some(egui::Modifiers::COMMAND),
-            Self::Alt => Some(egui::Modifiers::ALT),
-            Self::Ctrl => Some(egui::Modifiers::CTRL),
-            Self::Off => None,
-        }
-    }
-
-    pub fn label_id(self, platform: crate::tool_modifiers::Platform) -> &'static str {
-        match self {
-            Self::Cmd if platform == crate::tool_modifiers::Platform::Mac => "prefs.trackpad_zoom_modifier.cmd",
-            Self::Alt => "prefs.trackpad_zoom_modifier.alt",
-            Self::Cmd | Self::Ctrl => "prefs.trackpad_zoom_modifier.ctrl",
-            Self::Off => "prefs.trackpad_zoom_modifier.off",
         }
     }
 }
@@ -1746,12 +1144,16 @@ macro_rules! preference_settings {
         #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
         #[serde(default)]
         pub struct Prefs {
+            /// The Navigation page's settings, kept in the kit; flattened, so the saved file keeps
+            /// their keys at the top level.
+            #[serde(flatten)]
+            pub navigation: solidcraft_ui_kit::prefs_navigation::NavigationSettings,
             $($(#[$doc])* pub $field: $ty,)*
             $(#[serde(skip_serializing)] pub $legacy: $legacy_ty,)*
         }
 
         impl Default for Prefs {
-            fn default() -> Self { Self { $($field: $default,)* $($legacy: $legacy_default,)* } }
+            fn default() -> Self { Self { navigation: Default::default(), $($field: $default,)* $($legacy: $legacy_default,)* } }
         }
 
         const LEGACY_PANEL_FIELDS: &[&str] = &[$(stringify!($legacy),)*];
@@ -1762,12 +1164,25 @@ macro_rules! preference_settings {
             }
         }
 
-        /// Every stored field and the page whose Defaults resets it (`None`: no page).
-        pub(crate) const FIELD_PAGES: &[(&str, Option<usize>)] = &[$((stringify!($field), preference_settings!(@page $($page)?)),)*];
+        /// Every stored field of the table and the page whose Defaults resets it (`None`: no page).
+        const TABLE_FIELD_PAGES: &[(&str, Option<usize>)] = &[$((stringify!($field), preference_settings!(@page $($page)?)),)*];
 
         fn reset_preferences(p: &mut Prefs, page: usize) {
             let d = Prefs::default();
             $($(if page == $page { p.$field = d.$field; })?)*
+            if page == PAGE_NAVIGATION {
+                p.navigation = d.navigation;
+            }
+        }
+
+        /// Every stored field and the page whose Defaults resets it (`None`: no page): the table's
+        /// fields, then the Navigation page's, whose names are the keys its settings are stored under.
+        pub(crate) fn field_pages() -> Vec<(&'static str, Option<usize>)> {
+            TABLE_FIELD_PAGES
+                .iter()
+                .copied()
+                .chain(solidcraft_ui_kit::prefs_navigation::FIELDS.iter().map(|key| (*key, Some(PAGE_NAVIGATION))))
+                .collect()
         }
 
         mod accepted {
@@ -1839,78 +1254,6 @@ all_preferences! {
         agent_chat_side: String = "right".into();
         agent_chat_width: f32 = 380.0;
         agent_chat_minimized: bool = false;
-    }
-}
-
-/// What a middle-button double-click in the view does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MiddleDoubleClick {
-    /// Go Home (the iso view, framing what is shown).
-    Home,
-    /// Frame what is shown, keeping the orientation.
-    Fit,
-    Off,
-}
-
-impl MiddleDoubleClick {
-    pub const ALL: [(MiddleDoubleClick, &'static str, &'static str); 3] =
-        [(MiddleDoubleClick::Home, "home", "Home"), (MiddleDoubleClick::Fit, "fit", "Fit"), (MiddleDoubleClick::Off, "off", "Off")];
-
-    /// The preference's setting (Home for an unknown one).
-    pub fn of(app: &SolveApp) -> MiddleDoubleClick {
-        Self::parse(&app.preferences.middle_double_click).unwrap_or(MiddleDoubleClick::Home)
-    }
-
-    pub fn parse(id: &str) -> Option<MiddleDoubleClick> {
-        Self::ALL.iter().find(|(_, i, _)| *i == id).map(|(m, _, _)| *m)
-    }
-
-    pub fn label(self) -> &'static str {
-        Self::ALL.iter().find(|(m, _, _)| *m == self).map_or("Home", |(_, _, l)| l)
-    }
-}
-
-/// The key that turns a mouse orbit drag into the other orbit style (`free_orbit_key`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FreeOrbitKey {
-    Off,
-    Alt,
-    Ctrl,
-}
-
-impl FreeOrbitKey {
-    pub const ALL: &[(FreeOrbitKey, &str)] = &[(FreeOrbitKey::Off, "none"), (FreeOrbitKey::Alt, "alt"), (FreeOrbitKey::Ctrl, "ctrl")];
-
-    /// The preference's setting (no key for an unknown one).
-    pub fn of(app: &SolveApp) -> FreeOrbitKey {
-        Self::parse(&app.preferences.free_orbit_key).unwrap_or(FreeOrbitKey::Off)
-    }
-
-    /// The Roll key (`roll_key`, #22691), from the same keys (no key for an unknown one).
-    pub fn roll_of(app: &SolveApp) -> FreeOrbitKey {
-        Self::parse(&app.preferences.roll_key).unwrap_or(FreeOrbitKey::Off)
-    }
-
-    pub fn parse(id: &str) -> Option<FreeOrbitKey> {
-        Self::ALL.iter().find(|(_, i)| *i == id).map(|(k, _)| *k)
-    }
-
-    /// Whether this key is down in `mods` (Ctrl is Cmd on macOS). No key is never held.
-    pub fn held(self, mods: Modifiers) -> bool {
-        match self {
-            FreeOrbitKey::Off => false,
-            FreeOrbitKey::Alt => mods.alt,
-            FreeOrbitKey::Ctrl => mods.ctrl || mods.command,
-        }
-    }
-
-    /// `mods` with this key let go.
-    pub fn released(self, mods: Modifiers) -> Modifiers {
-        match self {
-            FreeOrbitKey::Off => mods,
-            FreeOrbitKey::Alt => Modifiers { alt: false, ..mods },
-            FreeOrbitKey::Ctrl => Modifiers { ctrl: false, command: false, ..mods },
-        }
     }
 }
 
@@ -2184,7 +1527,7 @@ impl Snapshot {
         // as it was while the dialog is open, so the viewport keeps navigating by touchpad.
         let mut prefs = app.preferences.clone();
         if let Some(chosen) = crate::touchpad_auto::saved_nav(app) {
-            prefs.nav = chosen.to_owned();
+            prefs.navigation.nav = chosen.to_owned();
         }
         Snapshot {
             prefs,
@@ -2252,8 +1595,8 @@ impl Snapshot {
         // preset the user chose. Putting the settings back leaves the viewport navigating by
         // touchpad as it did before the dialog opened; a preset chosen in the dialog has ended the
         // borrow, and that choice stays.
-        if app.touchpad_borrowed.is_some() && app.preferences.touchpad_auto_preset {
-            app.preferences.nav = TOUCHPAD_NAV.into();
+        if app.touchpad_borrowed.is_some() && app.preferences.navigation.touchpad_auto_preset {
+            app.preferences.navigation.nav = TOUCHPAD_NAV.into();
         }
         app.preferences.library_places = library_places;
         app.preferences.my_library_folder = my_library_folder;
@@ -2350,7 +1693,7 @@ impl Snapshot {
             // dialog has to apply. Only while a borrow is live — a preset chosen in the dialog ends
             // it, and that choice is a change.
             if crate::touchpad_auto::saved_nav(app).is_some() {
-                held.nav.clone_from(&app.preferences.nav);
+                held.navigation.nav.clone_from(&app.preferences.navigation.nav);
             }
             held.library_places.clone_from(&app.preferences.library_places);
             held.my_library_folder.clone_from(&app.preferences.my_library_folder);
@@ -2994,9 +2337,9 @@ pub fn nav_mode(app: &SolveApp, button: NavButton, mods: Modifiers) -> Option<Na
     if let Some(choice) = nav_choice(&app.preferences, button) {
         return choice.mode.filter(|_| choice.keys.held(mods));
     }
-    let mode = nav_preset(&app.preferences.nav).mode(button, mods);
+    let mode = nav_preset(&app.preferences.navigation.nav).mode(button, mods);
     // "Right drag orbits" off leaves the right button to the context menu (#6492).
-    if button == NavButton::Right && mode == Some(NavMode::Orbit) && !app.preferences.right_drag_orbits {
+    if button == NavButton::Right && mode == Some(NavMode::Orbit) && !app.preferences.navigation.right_drag_orbits {
         return None;
     }
     mode
@@ -3009,7 +2352,7 @@ pub fn nav_chord(app: &SolveApp, other: NavButton) -> Option<NavMode> {
     if nav_choice(&app.preferences, NavButton::Middle).is_some() {
         return None;
     }
-    nav_preset(&app.preferences.nav).chords.iter().find(|(button, _)| *button == other).map(|(_, mode)| *mode)
+    nav_preset(&app.preferences.navigation.nav).chords.iter().find(|(button, _)| *button == other).map(|(_, mode)| *mode)
 }
 
 /// What the rest of a middle drag does once a chord's second button is let go with the middle
@@ -3018,28 +2361,28 @@ pub fn nav_chord_release(app: &SolveApp) -> Option<NavMode> {
     if nav_choice(&app.preferences, NavButton::Middle).is_some() {
         return None;
     }
-    nav_preset(&app.preferences.nav).chord_release
+    nav_preset(&app.preferences.navigation.nav).chord_release
 }
 
 /// Whether a middle click centres the view on the point under the pointer. Off
 /// when the middle button is mapped to something of the user's own in Preferences.
 pub fn middle_click_centres(app: &SolveApp) -> bool {
-    nav_choice(&app.preferences, NavButton::Middle).is_none() && nav_preset(&app.preferences.nav).middle_click_centres
+    nav_choice(&app.preferences, NavButton::Middle).is_none() && nav_preset(&app.preferences.navigation.nav).middle_click_centres
 }
 
 /// +1, or −1 when horizontal scrolling pans the other way (#2007).
 pub fn pan_sign_x(app: &SolveApp) -> f32 {
-    if app.preferences.pan_reverse_x { -1.0 } else { 1.0 }
+    if app.preferences.navigation.pan_reverse_x { -1.0 } else { 1.0 }
 }
 
 /// +1, or −1 when vertical scrolling pans the other way.
 pub fn pan_sign_y(app: &SolveApp) -> f32 {
-    if app.preferences.pan_reverse_y { -1.0 } else { 1.0 }
+    if app.preferences.navigation.pan_reverse_y { -1.0 } else { 1.0 }
 }
 
 /// +1, or −1 when Shift with two-finger scrolling orbits the other way (#8410).
 pub fn orbit_sign(app: &SolveApp) -> f64 {
-    if app.preferences.orbit_reverse { -1.0 } else { 1.0 }
+    if app.preferences.navigation.orbit_reverse { -1.0 } else { 1.0 }
 }
 
 /// Whether the configured suppress-snap chord is held.
@@ -3063,7 +2406,7 @@ pub fn manipulator_free_held(app: &SolveApp, m: Modifiers) -> bool {
 
 /// +1, or −1 when the wheel zooms the other way.
 pub fn zoom_sign(app: &SolveApp) -> f64 {
-    if app.preferences.zoom_reverse { -1.0 } else { 1.0 }
+    if app.preferences.navigation.zoom_reverse { -1.0 } else { 1.0 }
 }
 
 /// The point of a face, vertex, edge or sketch curve under a screen position, or of a section's
@@ -3649,7 +2992,85 @@ fn panel_restore_banner(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
     ui.add_space(t.space_16);
 }
 
-fn draw_page(app: &mut SolveApp, ui: &mut egui::Ui, index: usize, t: &Tokens) {
+/// The Navigation page's settings are the kit's; the app adds its profile tag, the mouse gesture
+/// rings, the radial menu's editor, the Keep level key, the browser's scroll-wheel choice and what only it knows about the platform and the view
+/// navigator.
+impl solidcraft_ui_kit::prefs_navigation_page::PrefsHost for SolveApp {
+    fn navigation(&self) -> solidcraft_ui_kit::prefs_navigation::NavigationSettings {
+        self.preferences.navigation.clone()
+    }
+    fn set_navigation(&mut self, settings: solidcraft_ui_kit::prefs_navigation::NavigationSettings) {
+        self.preferences.navigation = settings;
+    }
+    fn heading_tag(&self) -> Option<fn(&mut egui::Ui)> {
+        Some(crate::settings_profiles::tag)
+    }
+    fn mouse_gesture_rows(&mut self, settings: &mut solidcraft_ui_kit::prefs_navigation::NavigationSettings, ui: &mut egui::Ui) {
+        crate::mouse_gesture::nav_rows(self, settings, ui, &Tokens::get());
+    }
+    fn has_radial_menu_editor(&self) -> bool {
+        true
+    }
+    fn open_radial_menu_editor(&mut self) {
+        self.menu.radial_editor = true;
+        self.menu.radial_editor_sketch = self.session.active_sketch.is_some();
+    }
+    fn orbit_key_rows(&mut self, ui: &mut egui::Ui) {
+        level_key::row(self, ui, &Tokens::get());
+    }
+    fn platform_delivers(&self, option: solidcraft_ui_kit::prefs_navigation_page::PlatformOption) -> bool {
+        use solidcraft_ui_kit::prefs_navigation_page::PlatformOption;
+        let needs = match option {
+            PlatformOption::TrackpadTwist => platform::Needs::TrackpadTwist,
+            PlatformOption::CursorWarp => platform::Needs::CursorWarp,
+        };
+        platform::shown(self, needs)
+    }
+    fn custom_navigator_needs_body(&self) -> bool {
+        self.view_gizmo.shape.is_none()
+    }
+    fn wheel_row_label(&self) -> Option<&'static str> {
+        Some(tr!(self, "prefs.browser_scroll_wheel"))
+    }
+    fn wheel_rows(&mut self, ui: &mut egui::Ui) {
+        navigation_wheel_rows(self, ui, &Tokens::get());
+    }
+}
+
+/// The Scroll wheel choice: SolidCraft's own row in the kit page's Wheel and trackpad section.
+fn navigation_wheel_rows(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
+    ui_kit::row(ui, tr!(app, "prefs.browser_scroll_wheel"), |ui| {
+        let choice = &mut app.preferences.browser_scroll_wheel;
+        let label_id = |value| match value {
+            BrowserScrollWheel::Automatic => "prefs.browser_scroll_wheel.automatic",
+            BrowserScrollWheel::AlwaysZoom => "prefs.browser_scroll_wheel.always_zoom",
+            BrowserScrollWheel::AlwaysPan => "prefs.browser_scroll_wheel.always_pan",
+        };
+        let options: &[(&str, BrowserScrollWheel)] = if cfg!(target_arch = "wasm32") {
+            &[
+                ("automatic", BrowserScrollWheel::Automatic),
+                ("always_zoom", BrowserScrollWheel::AlwaysZoom),
+                ("always_pan", BrowserScrollWheel::AlwaysPan),
+            ]
+        } else {
+            &[("automatic", BrowserScrollWheel::Automatic), ("always_zoom", BrowserScrollWheel::AlwaysZoom)]
+        };
+        let help = if cfg!(target_arch = "wasm32") { tr!("prefs.browser_scroll_wheel.help") } else { tr!("prefs.browser_scroll_wheel.help_desktop") };
+        ui_kit::settings_control_width(ui, t.space_24 * 7.0 + t.space_12, |ui| {
+            let response = ui_kit::dropdown_menu(ui, "pref_browser_scroll_wheel", solidcraft_ui_text::tr_by_id(label_id(*choice)), |ui| {
+                for &(id, value) in options {
+                    if ui_kit::list_picker(ui, id, solidcraft_ui_text::tr_by_id(label_id(value)), *choice == value).clicked() {
+                        *choice = value;
+                    }
+                }
+            })
+            .backing_on_hover_text(help);
+            crate::scenario::publish_target("prefs:browser_scroll_wheel", response.rect);
+        });
+    });
+}
+
+fn draw_page(app: &mut SolveApp, ui: &mut egui::Ui, index: usize, _t: &Tokens) {
     match index {
         PAGE_SHORTCUTS => {
             let show = |ui: &mut egui::Ui| {
@@ -3676,7 +3097,7 @@ fn draw_page(app: &mut SolveApp, ui: &mut egui::Ui, index: usize, t: &Tokens) {
         PAGE_DESIGN => design::show(app, ui),
         PAGE_SECURITY => security::show(app, ui),
         PAGE_PRIVACY => privacy::show(app, ui),
-        PAGE_NAVIGATION => navigation::show(app, ui, t),
+        PAGE_NAVIGATION => solidcraft_ui_kit::prefs_navigation_page::navigation_page(ui, app),
         PAGE_GRAPHICS => graphics::show(app, ui),
         PAGE_SKETCH => sketch::show(app, ui),
         _ => {}
@@ -5225,7 +4646,7 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     // not; it reads as the new default, Modeled, once. The next save says so, and Themed chosen
     // from then on stays.
     if !p.navigator_texture_migrated {
-        p.navigator_texture = NavigatorTexture::Modeled;
+        p.navigation.navigator_texture = NavigatorTexture::Modeled;
         p.navigator_texture_migrated = true;
     }
     // Every file saved while double Esc finished a sketch by default carries it on, chosen or
@@ -5254,14 +4675,14 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     if !p.joint_rotation_fine.is_finite() || !(0.001..=180.0).contains(&p.joint_rotation_fine) {
         p.joint_rotation_fine = 0.1;
     }
-    if !accepted::wheel_zoom_speed(&p) {
-        p.wheel_zoom_speed = Prefs::default().wheel_zoom_speed;
+    if !WHEEL_ZOOM_SPEED.contains(&p.navigation.wheel_zoom_speed) {
+        p.navigation.wheel_zoom_speed = Prefs::default().navigation.wheel_zoom_speed;
     }
-    if !accepted::look_at_speed(&p) {
-        p.look_at_speed = Prefs::default().look_at_speed;
+    if !LOOK_AT_SPEED.contains(&p.navigation.look_at_speed) {
+        p.navigation.look_at_speed = Prefs::default().navigation.look_at_speed;
     }
-    if !accepted::home_fit_size(&p) {
-        p.home_fit_size = Prefs::default().home_fit_size;
+    if !HOME_FIT_SIZE.contains(&p.navigation.home_fit_size) {
+        p.navigation.home_fit_size = Prefs::default().navigation.home_fit_size;
     }
     if !accepted::constraint_glyph_scale(&p) {
         p.constraint_glyph_scale = Prefs::default().constraint_glyph_scale;
@@ -5281,12 +4702,12 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     if !accepted::mass_decimals(&p) {
         p.mass_decimals = Prefs::default().mass_decimals;
     }
-    if !accepted::arcball_sensitivity(&p) {
-        p.arcball_sensitivity = Prefs::default().arcball_sensitivity;
+    if !ARCBALL_SENSITIVITY.contains(&p.navigation.arcball_sensitivity) {
+        p.navigation.arcball_sensitivity = Prefs::default().navigation.arcball_sensitivity;
     }
-    if p.orbit_cursor {
-        p.orbit_around = OrbitAround::Cursor;
-        p.orbit_cursor = false;
+    if p.navigation.orbit_cursor {
+        p.navigation.orbit_around = OrbitAround::Cursor;
+        p.navigation.orbit_cursor = false;
     }
     if !crate::space_mouse::drives_each_once(p.space_mouse_axis_source) {
         log::warn!("preferences: the 3D mouse axis assignment {:?} doesn't drive each axis once; using the default", p.space_mouse_axis_source);
@@ -5665,10 +5086,10 @@ fn prepare_preferences(
     if let Some(update) = p.get("theme_options") {
         merge_theme_options(&mut new, followed, update)?;
     }
-    if !accepted::wheel_zoom_speed(&new) {
+    if !WHEEL_ZOOM_SPEED.contains(&new.navigation.wheel_zoom_speed) {
         return Err("`wheel_zoom_speed` must be 0.25…4".into());
     }
-    if !accepted::arcball_sensitivity(&new) {
+    if !ARCBALL_SENSITIVITY.contains(&new.navigation.arcball_sensitivity) {
         return Err("`arcball_sensitivity` must be 0.25…4".into());
     }
     // Before `migrate`, which puts a template this version doesn't have back to the default.
@@ -5679,7 +5100,7 @@ fn prepare_preferences(
             return Err(format!("`{key}` must be one of {}, or a .scdwgt, .scdwg or .json template file", templates_for(assembly).join(", ")));
         }
     }
-    if !accepted::home_fit_size(&new) {
+    if !HOME_FIT_SIZE.contains(&new.navigation.home_fit_size) {
         return Err("`home_fit_size` must be 0.1…1".into());
     }
     if !accepted::constraint_glyph_scale(&new) {
@@ -5701,7 +5122,7 @@ fn prepare_preferences(
         return Err(format!("`mass_decimals` must be 0…{}", solidcraft_engine::doc::display_units::MAX_DECIMALS));
     }
     // Before `migrate`, which puts a saved speed out of range back to the default.
-    if !accepted::ui_scale(&new) || !accepted::look_at_speed(&new) {
+    if !accepted::ui_scale(&new) || !LOOK_AT_SPEED.contains(&new.navigation.look_at_speed) {
         return Err("`ui_scale` must be 0.5…2.5 and `look_at_speed` 0.25…4".into());
     }
     // A saved unit that isn't a mass reads as kilograms (`show_mass`); one asked for is refused.
@@ -5726,7 +5147,7 @@ fn prepare_preferences(
     if !WINDOW_SYSTEMS.contains(&new.window_system.as_str()) {
         return Err(format!("`window_system` must be one of {}", WINDOW_SYSTEMS.join(", ")));
     }
-    if !NAV_PRESETS.iter().any(|p| p.id == new.nav) || !MSAA.contains(&new.msaa) {
+    if !NAV_PRESETS.iter().any(|p| p.id == new.navigation.nav) || !MSAA.contains(&new.msaa) {
         return Err(format!("`nav` must be one of {} and `msaa` 1, 2, 4 or 8", NAV_PRESETS.iter().map(|p| p.id).collect::<Vec<_>>().join(", ")));
     }
     if new.msaa != app.preferences.msaa && !app.msaa_supported.is_empty() && !app.msaa_supported.contains(&new.msaa) {
@@ -5851,7 +5272,7 @@ fn prepare_preferences(
     if !accepted::joint_symbols(&new) {
         return Err("`joint_symbols` must be 0 (ring and axis), 1 (white on dark), 2 (solid accent), 3 (solid amber), 4 (outline), 5 (colour by type) or 6 (dots)".into());
     }
-    if !accepted::home_fit_size(&new) {
+    if !HOME_FIT_SIZE.contains(&new.navigation.home_fit_size) {
         return Err("`home_fit_size` must be 0.1…1".into());
     }
     if !accepted::perspective_fov(&new) {
@@ -5885,13 +5306,13 @@ fn prepare_preferences(
     if !SUPERSAMPLING.contains(&new.supersampling) {
         return Err("`supersampling` must be 1 (off), 1.5 or 2".into());
     }
-    if FreeOrbitKey::parse(&new.free_orbit_key).is_none() {
+    if FreeOrbitKey::parse(&new.navigation.free_orbit_key).is_none() {
         return Err("`free_orbit_key` must be none, alt or ctrl".into());
     }
     // The same key as `free_orbit_key` is allowed here, so a profile that sets the two one at a
     // time never trips over the other's current value; the free-orbit key then wins and the
     // Roll key does nothing (`decide_orbit_roll`), and Preferences greys the clash out.
-    if FreeOrbitKey::parse(&new.roll_key).is_none() {
+    if FreeOrbitKey::parse(&new.navigation.roll_key).is_none() {
         return Err("`roll_key` must be none, alt or ctrl".into());
     }
     // Likewise a key something else has is allowed here: that one wins and the Keep level key does
@@ -5899,10 +5320,10 @@ fn prepare_preferences(
     if level_key::LevelKey::parse(&new.level_key).is_none() {
         return Err("`level_key` must be none, alt, ctrl or the name of a key, such as K, 7 or Space".into());
     }
-    if MiddleDoubleClick::parse(&new.middle_double_click).is_none() {
+    if MiddleDoubleClick::parse(&new.navigation.middle_double_click).is_none() {
         return Err("`middle_double_click` must be home, fit or off".into());
     }
-    for (button, choice) in &new.nav_button_map {
+    for (button, choice) in &new.navigation.nav_button_map {
         if NavButton::from_id(button).is_none() || NavChoice::parse(choice).is_none() {
             return Err("`nav_button_map` maps left, middle, right, extra1, extra2 or button6 to button16 to orbit, pan, zoom or none, after shift+, ctrl+ or alt+".into());
         }
@@ -6404,50 +5825,50 @@ mod tests {
 
     #[test]
     fn navigator_turn_around_defaults_on_persists_and_resets() {
-        assert!(Prefs::default().navigator_turn_around);
-        assert!(serde_json::from_value::<Prefs>(json!({})).unwrap().navigator_turn_around);
+        assert!(Prefs::default().navigation.navigator_turn_around);
+        assert!(serde_json::from_value::<Prefs>(json!({})).unwrap().navigation.navigator_turn_around);
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
-        assert!(app.preferences.navigator_turn_around);
+        assert!(app.preferences.navigation.navigator_turn_around);
         let reply = control(&mut app, &json!({"navigator_turn_around":false})).unwrap();
         assert_eq!(reply["navigator_turn_around"], false);
         assert_eq!(serde_json::to_value(&app.preferences).unwrap()["navigator_turn_around"], false);
         let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         restored.load_prefs(&app.prefs());
-        assert!(!restored.preferences.navigator_turn_around);
+        assert!(!restored.preferences.navigation.navigator_turn_around);
         super::reset_preferences(&mut app.preferences, super::PAGE_NAVIGATION);
-        assert!(app.preferences.navigator_turn_around);
+        assert!(app.preferences.navigation.navigator_turn_around);
     }
 
     /// #10254: the invert toggle is off by default, persists, and the Navigation page's
     /// Defaults resets it.
     #[test]
     fn invert_navigator_arrows_defaults_off_persists_and_resets() {
-        assert!(!Prefs::default().invert_navigator_arrows);
+        assert!(!Prefs::default().navigation.invert_navigator_arrows);
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
-        assert!(!app.preferences.invert_navigator_arrows);
-        app.preferences.invert_navigator_arrows = true;
+        assert!(!app.preferences.navigation.invert_navigator_arrows);
+        app.preferences.navigation.invert_navigator_arrows = true;
         assert_eq!(serde_json::to_value(&app.preferences).unwrap()["invert_navigator_arrows"], true);
         let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         restored.load_prefs(&app.prefs());
-        assert!(restored.preferences.invert_navigator_arrows);
+        assert!(restored.preferences.navigation.invert_navigator_arrows);
         super::reset_preferences(&mut app.preferences, super::PAGE_NAVIGATION);
-        assert!(!app.preferences.invert_navigator_arrows);
+        assert!(!app.preferences.navigation.invert_navigator_arrows);
     }
 
     /// #10483: the curved-roll invert toggle is off by default, persists, and the Navigation
     /// page's Defaults resets it.
     #[test]
     fn invert_curved_roll_arrows_defaults_off_persists_and_resets() {
-        assert!(!Prefs::default().invert_curved_roll_arrows);
+        assert!(!Prefs::default().navigation.invert_curved_roll_arrows);
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
-        assert!(!app.preferences.invert_curved_roll_arrows);
-        app.preferences.invert_curved_roll_arrows = true;
+        assert!(!app.preferences.navigation.invert_curved_roll_arrows);
+        app.preferences.navigation.invert_curved_roll_arrows = true;
         assert_eq!(serde_json::to_value(&app.preferences).unwrap()["invert_curved_roll_arrows"], true);
         let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         restored.load_prefs(&app.prefs());
-        assert!(restored.preferences.invert_curved_roll_arrows);
+        assert!(restored.preferences.navigation.invert_curved_roll_arrows);
         super::reset_preferences(&mut app.preferences, super::PAGE_NAVIGATION);
-        assert!(!app.preferences.invert_curved_roll_arrows);
+        assert!(!app.preferences.navigation.invert_curved_roll_arrows);
     }
 
     #[test]
@@ -6663,7 +6084,7 @@ mod tests {
 
     #[test]
     fn trackpad_zoom_modifier_roundtrips_and_validates_control_values() {
-        assert_eq!(Prefs::default().trackpad_zoom_modifier, TrackpadZoomModifier::Off);
+        assert_eq!(Prefs::default().navigation.trackpad_zoom_modifier, TrackpadZoomModifier::Off);
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         for (id, value) in [
             ("cmd", TrackpadZoomModifier::Cmd),
@@ -6672,25 +6093,25 @@ mod tests {
             ("off", TrackpadZoomModifier::Off),
         ] {
             set(&mut app, &json!({"trackpad_zoom_modifier": id})).unwrap();
-            assert_eq!(app.preferences.trackpad_zoom_modifier, value);
+            assert_eq!(app.preferences.navigation.trackpad_zoom_modifier, value);
             let saved = serde_json::to_value(&app.preferences).unwrap();
             assert_eq!(saved["trackpad_zoom_modifier"], id);
-            assert_eq!(lenient(&saved).trackpad_zoom_modifier, value);
+            assert_eq!(lenient(&saved).navigation.trackpad_zoom_modifier, value);
             let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
             restored.load_prefs(&app.prefs());
-            assert_eq!(restored.preferences.trackpad_zoom_modifier, value);
+            assert_eq!(restored.preferences.navigation.trackpad_zoom_modifier, value);
         }
 
         for invalid in [json!("super"), json!(""), json!(42), json!(null)] {
             assert!(set(&mut app, &json!({"trackpad_zoom_modifier": invalid})).is_err());
-            assert_eq!(app.preferences.trackpad_zoom_modifier, TrackpadZoomModifier::Off);
-            assert_eq!(lenient(&json!({"trackpad_zoom_modifier": invalid})).trackpad_zoom_modifier, TrackpadZoomModifier::Off);
+            assert_eq!(app.preferences.navigation.trackpad_zoom_modifier, TrackpadZoomModifier::Off);
+            assert_eq!(lenient(&json!({"trackpad_zoom_modifier": invalid})).navigation.trackpad_zoom_modifier, TrackpadZoomModifier::Off);
         }
         app.load_prefs(&json!({"preferences": {"trackpad_zoom_modifier": "future"}}).to_string());
-        assert_eq!(app.preferences.trackpad_zoom_modifier, TrackpadZoomModifier::Off);
-        app.preferences.trackpad_zoom_modifier = TrackpadZoomModifier::Cmd;
+        assert_eq!(app.preferences.navigation.trackpad_zoom_modifier, TrackpadZoomModifier::Off);
+        app.preferences.navigation.trackpad_zoom_modifier = TrackpadZoomModifier::Cmd;
         reset_preferences(&mut app.preferences, PAGE_NAVIGATION);
-        assert_eq!(app.preferences.trackpad_zoom_modifier, TrackpadZoomModifier::Off);
+        assert_eq!(app.preferences.navigation.trackpad_zoom_modifier, TrackpadZoomModifier::Off);
     }
 
     #[test]
@@ -7661,7 +7082,7 @@ mod tests {
         assert_eq!(p.space_mouse_offered, before.space_mouse_offered);
         assert_eq!(p.space_mouse_adopted, before.space_mouse_adopted);
         assert!(p.space_mouse_offer_never && !p.space_mouse_enabled);
-        assert_eq!(p.nav, before.nav);
+        assert_eq!(p.navigation.nav, before.navigation.nav);
         assert_eq!(h.app.cam, camera);
         // And it asks first: the real button only arms it (see cancelling_the_restore_question_changes_nothing).
         assert!(!h.app.space_mouse.restore_pending);
@@ -7693,41 +7114,41 @@ mod tests {
         assert!(!h.app.preferences.space_mouse_model_pivot, "classic again");
         open_at(&mut h.app, PAGE_NAVIGATION);
         h.frames(4);
-        assert!(!h.app.preferences.zoom_stop_at_model, "stop-at-model zoom is off by default");
+        assert!(!h.app.preferences.navigation.zoom_stop_at_model, "stop-at-model zoom is off by default");
         scroll_to_and_click(&mut h, "prefs:zoom_stop_at_model");
-        assert!(h.app.preferences.zoom_stop_at_model, "stop-at-model zoom is opt-in");
-        assert!(h.app.preferences.zoom_to_cursor, "the wheel preference is unchanged");
+        assert!(h.app.preferences.navigation.zoom_stop_at_model, "stop-at-model zoom is opt-in");
+        assert!(h.app.preferences.navigation.zoom_to_cursor, "the wheel preference is unchanged");
     }
 
     #[test]
     fn model_navigation_is_opt_in_and_persists() {
         for to_cursor in [false, true] {
             let old = serde_json::from_value::<Prefs>(json!({"zoom_to_cursor": to_cursor})).unwrap();
-            assert!(!old.zoom_stop_at_model && !old.space_mouse_model_pivot, "older saved preferences keep legacy navigation");
-            assert_eq!(old.zoom_to_cursor, to_cursor);
+            assert!(!old.navigation.zoom_stop_at_model && !old.space_mouse_model_pivot, "older saved preferences keep legacy navigation");
+            assert_eq!(old.navigation.zoom_to_cursor, to_cursor);
         }
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
-        assert!(!app.preferences.zoom_stop_at_model && !app.preferences.space_mouse_model_pivot);
+        assert!(!app.preferences.navigation.zoom_stop_at_model && !app.preferences.space_mouse_model_pivot);
         let enabled = json!({"open": "Navigation", "zoom_stop_at_model": true, "space_mouse_model_pivot": true});
         control(&mut app, &enabled).unwrap();
         control(&mut app, &json!({"button": "cancel"})).unwrap();
-        assert!(!app.preferences.zoom_stop_at_model && !app.preferences.space_mouse_model_pivot);
+        assert!(!app.preferences.navigation.zoom_stop_at_model && !app.preferences.space_mouse_model_pivot);
         let reply = control(&mut app, &enabled).unwrap();
         assert_eq!(reply["zoom_stop_at_model"], true);
         assert_eq!(reply["space_mouse_model_pivot"], true);
         control(&mut app, &json!({"button": "apply"})).unwrap();
         let mut other = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         other.load_prefs(&app.prefs());
-        assert!(other.preferences.zoom_stop_at_model && other.preferences.space_mouse_model_pivot);
-        assert!(other.preferences.zoom_to_cursor, "enabling model navigation leaves wheel zoom alone");
+        assert!(other.preferences.navigation.zoom_stop_at_model && other.preferences.space_mouse_model_pivot);
+        assert!(other.preferences.navigation.zoom_to_cursor, "enabling model navigation leaves wheel zoom alone");
         control(&mut app, &json!({"button": "defaults"})).unwrap();
-        assert!(!app.preferences.zoom_stop_at_model);
+        assert!(!app.preferences.navigation.zoom_stop_at_model);
         assert!(app.preferences.space_mouse_model_pivot, "Navigation defaults leave 3D mouse settings alone");
         control(&mut app, &json!({"open":"3D mouse", "button":"defaults"})).unwrap();
         assert!(!app.preferences.space_mouse_model_pivot);
-        assert!(app.preferences.zoom_to_cursor, "Navigation defaults still anchor the wheel");
+        assert!(app.preferences.navigation.zoom_to_cursor, "Navigation defaults still anchor the wheel");
         control(&mut app, &json!({"button": "cancel"})).unwrap();
-        assert!(app.preferences.zoom_stop_at_model && app.preferences.space_mouse_model_pivot, "Cancel restores the last Apply");
+        assert!(app.preferences.navigation.zoom_stop_at_model && app.preferences.space_mouse_model_pivot, "Cancel restores the last Apply");
     }
 
     /// Opens Preferences on the 3D mouse page with its section open and these settings
@@ -8849,7 +8270,7 @@ mod tests {
         assert!(error.contains("mass_unit") && error.contains("no_such_setting") && error.contains("other settings were applied"), "{out}");
         assert!(!error.contains("length_decimals") && !error.contains("zoom_reverse"), "{out}");
         let now = &h.app.preferences;
-        assert_eq!((now.length_decimals, now.zoom_reverse, now.mass_unit.as_str()), (4, true, "kg"));
+        assert_eq!((now.length_decimals, now.navigation.zoom_reverse, now.mass_unit.as_str()), (4, true, "kg"));
 
         // The same with the dialog's Apply in the call.
         let out = h.call("ui.prefs", json!({"length_decimals": 5, "mass_unit": "oz", "open": "Design", "button": "apply"}));
@@ -9385,7 +8806,7 @@ mod tests {
             WINDOW_PAGES.iter().map(host_page).enumerate().filter_map(|(i, p)| p.group.map(|g| (i, solidcraft_ui_text::tr_by_id(g)))).collect();
         assert_eq!(groups, [(PAGE_APPEARANCE, "Look"), (PAGE_DESIGN, "Work"), (PAGE_NAVIGATION, "Input"), (PAGE_ASSISTANT, "Extend")]);
         let mut fields = std::collections::BTreeSet::new();
-        for (field, page) in FIELD_PAGES {
+        for (field, page) in field_pages() {
             assert!(fields.insert(field), "duplicate home for {field}");
             assert!(page.is_none_or(|p| p < PAGES.len()), "invalid page for {field}");
         }
@@ -11470,10 +10891,10 @@ mod tests {
             h.call("ui.prefs", json!({"button":"defaults"}));
             let reset = serde_json::to_value(&h.app.preferences).unwrap();
             let defaults = serde_json::to_value(Prefs::default()).unwrap();
-            for (field, owner) in FIELD_PAGES {
+            for (field, owner) in field_pages() {
                 assert_eq!(
-                    &reset[*field],
-                    if *owner == Some(PAGE_SKETCH) { &defaults[*field] } else { &expected[*field] },
+                    &reset[field],
+                    if owner == Some(PAGE_SKETCH) { &defaults[field] } else { &expected[field] },
                     "{field}: only Sketch resets"
                 );
             }
@@ -11584,7 +11005,7 @@ mod tests {
                 assert_eq!(h.app.preferences.custom_themes.len(), 2);
                 assert!(h.app.preferences.custom_themes[0].tabs.is_empty());
                 assert_eq!(h.app.preferences.custom_themes[1].tabs, file.tabs);
-                assert!(h.app.preferences.zoom_reverse);
+                assert!(h.app.preferences.navigation.zoom_reverse);
             }
             let out = control(&mut h.app, &json!({"custom_themes":[source],"theme":file.id,"theme_options":{&file.id:{"tab_colours":false,"tab_fade_ms":123}},"theme_export":true})).unwrap();
             assert_eq!(out["theme_file"]["tabs"], serde_json::to_value(&file.tabs).unwrap());
@@ -11671,7 +11092,7 @@ mod tests {
             assert!(restored.preferences.custom_themes[0].overlays.is_empty());
             assert_eq!(restored.preferences.custom_themes[0].colors, restored.preferences.custom_themes[1].colors);
             assert!(!restored.preferences.custom_themes[1].options.is_empty());
-            assert!(restored.preferences.zoom_reverse);
+            assert!(restored.preferences.navigation.zoom_reverse);
             apply(&mut restored, &egui::Context::default());
             assert_eq!(
                 resolved_theme(&restored.preferences, &restored.preferences.custom_themes[0]).panel,
@@ -11681,7 +11102,7 @@ mod tests {
             assert_eq!(out["theme_option_defs"].as_array().map(|d| d.len()), Some(1), "only the default accent");
             assert_eq!(out["theme_option_values"], json!({"accent": 0.0}));
             assert_eq!(out["theme_options"]["options-a"]["amount"], 99);
-            assert!(restored.preferences.zoom_reverse);
+            assert!(restored.preferences.navigation.zoom_reverse);
         }
 
         // Reserved fields ignored by import must also be ignored before serde sees an update.
@@ -11753,7 +11174,7 @@ mod tests {
         saved["zoom_reverse"] = json!(true);
         saved["ui_scale"] = json!("bad saved field");
         h.app.preferences = lenient(&saved);
-        assert!(h.app.preferences.zoom_reverse);
+        assert!(h.app.preferences.navigation.zoom_reverse);
         let out = control(&mut h.app, &json!({"look_at_anim":false})).unwrap();
         assert_eq!(out["theme_options"], saved["theme_options"]);
         assert_eq!(out["theme_option_values"], json!({"enabled":false,"amount":5.0,"style":"warm","blur":0.0}));
@@ -11767,7 +11188,7 @@ mod tests {
         let mut other = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
         other.load_prefs(&h.app.prefs());
         assert_eq!(other.preferences.theme_options, h.app.preferences.theme_options);
-        assert!(other.preferences.zoom_reverse);
+        assert!(other.preferences.navigation.zoom_reverse);
     }
 
     #[test]
@@ -12428,9 +11849,9 @@ mod tests {
         // A navigator, a field of the wrong type and a key from another release.
         let saved = json!({"nav": "solidworks", "navigator_style": "hologram", "ui_scale": "big", "zoom_reverse": true, "from_the_future": 3});
         let p = super::lenient(&saved);
-        assert_eq!(p.nav, "solidworks");
-        assert!(p.zoom_reverse);
-        assert_eq!(p.navigator_style, super::NavigatorStyle::Axes);
+        assert_eq!(p.navigation.nav, "solidworks");
+        assert!(p.navigation.zoom_reverse);
+        assert_eq!(p.navigation.navigator_style, super::NavigatorStyle::Axes);
         assert_eq!(p.ui_scale, super::Prefs::default().ui_scale);
         assert_eq!(super::lenient(&json!("garbage")), super::Prefs::default());
         // Hand-edited toolbar tab lists keep only the tabs each can hold, each once (#5717).
@@ -12441,7 +11862,7 @@ mod tests {
         // Whole-app load: the other saved state is kept too, and nothing panics.
         let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
         app.load_prefs(&json!({"grid": false, "preferences": saved}).to_string());
-        assert!(!app.ui.show_grid && app.preferences.nav == "solidworks" && app.preferences.zoom_reverse);
+        assert!(!app.ui.show_grid && app.preferences.navigation.nav == "solidworks" && app.preferences.navigation.zoom_reverse);
         for junk in ["", "{", "[]", "null", "{\"preferences\": 7, \"recent\": {}, \"shortcuts\": 1, \"toolbar\": \"x\"}"] {
             crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default()).load_prefs(junk);
         }
@@ -12722,7 +12143,7 @@ mod tests {
         h.app.autosave_minutes = 7.0;
         super::set_autosave(&mut h.app);
         h.app.preferences.language = "en".into();
-        h.app.preferences.nav = "tinkercad".into();
+        h.app.preferences.navigation.nav = "tinkercad".into();
         h.app.preferences.reopen_designs = false;
         h.app.run("settings.profile.save", json!({"name":"Working"})).unwrap();
         let profiles = h.app.settings_profiles.list.clone();
@@ -12762,7 +12183,7 @@ mod tests {
         assert_eq!(h.app.autosave.as_ref().unwrap().interval, Duration::from_secs(300));
         assert_eq!(h.app.preferences.language, solidcraft_ui_text::SYSTEM);
         assert!(h.app.preferences.reopen_designs);
-        assert_eq!(h.app.preferences.nav, "tinkercad", "General's reset leaves other pages alone");
+        assert_eq!(h.app.preferences.navigation.nav, "tinkercad", "General's reset leaves other pages alone");
         assert_eq!(h.app.settings_profiles.list, profiles);
         assert_eq!(h.app.settings_profiles.active.as_deref(), Some("Working"));
         h.step(&json!({"click":{"handle":"prefs:cancel"}})).unwrap();
@@ -13783,7 +13204,7 @@ mod tests {
         for old in ["zigzag", "cube"] {
             let saved = json!({"navigator_style": old, "length_decimals": 4});
             let p = super::lenient(&saved);
-            assert_eq!(p.navigator_style, NavigatorStyle::Axes, "{old} reads as the axes navigator");
+            assert_eq!(p.navigation.navigator_style, NavigatorStyle::Axes, "{old} reads as the axes navigator");
             assert_eq!(p.length_decimals, 4, "the rest of the saved preferences are kept");
             assert!(serde_json::from_value::<NavigatorStyle>(json!(old)).is_err());
         }
@@ -13792,7 +13213,7 @@ mod tests {
         assert!(control(&mut h.app, &json!({"navigator_style":"zigzag"})).is_err());
         assert_eq!(h.app.preferences, before);
         assert!(h.app.run("view.navigator", json!({"style":"zigzag"})).is_err());
-        assert_eq!(h.app.preferences.navigator_style, NavigatorStyle::Axes);
+        assert_eq!(h.app.preferences.navigation.navigator_style, NavigatorStyle::Axes);
     }
 
     /// Preferences saved with the cube navigator, gone since 0.43, say once why the signed axes
@@ -13802,7 +13223,7 @@ mod tests {
         let note = |app: &SolveApp| app.messages.iter().filter(|m| m.text == tr!(app, "ui.navigator.cube_removed")).count();
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         app.load_prefs(&json!({"preferences": {"navigator_style": "cube", "length_decimals": 4}}).to_string());
-        assert_eq!(app.preferences.navigator_style, NavigatorStyle::Axes);
+        assert_eq!(app.preferences.navigation.navigator_style, NavigatorStyle::Axes);
         assert_eq!(note(&app), 1);
         assert_eq!(app.status.as_ref().map(|s| s.0.as_str()), Some(tr!(app, "ui.navigator.cube_removed")));
         let saved = app.prefs();
@@ -13819,35 +13240,35 @@ mod tests {
     #[test]
     fn navigator_picker_preserves_axes_and_follows_preferences_transactions() {
         let old: Prefs = serde_json::from_value(json!({"nav":"solidworks"})).unwrap();
-        assert_eq!(old.navigator_style, NavigatorStyle::Axes);
+        assert_eq!(old.navigation.navigator_style, NavigatorStyle::Axes);
         let mut h = crate::scenario::Harness::new();
         assert!(crate::scenario::handle_at("axis_view:z").is_some());
         let camera = h.app.cam;
         let design = h.app.session.doc.to_json();
-        let nav = h.app.preferences.nav.clone();
+        let nav = h.app.preferences.navigation.nav.clone();
         h.call("ui.prefs", json!({"open":"Navigation"}));
         super::reveal_preference(&mut h, "prefs:navigator");
         let custom = crate::scenario::rect_of("prefs:navigator:Custom").unwrap().center();
         assert!(crate::scenario::rect_of("prefs:navigator:Signed axes").is_some());
         h.call("ui.click", json!({"x":custom.x,"y":custom.y}));
-        assert_eq!(h.app.preferences.navigator_style, NavigatorStyle::Custom);
-        assert_eq!(h.app.preferences.nav, nav);
+        assert_eq!(h.app.preferences.navigation.navigator_style, NavigatorStyle::Custom);
+        assert_eq!(h.app.preferences.navigation.nav, nav);
         assert_eq!(h.app.cam, camera);
         assert_eq!(h.app.session.doc.to_json(), design);
         let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         restored.load_prefs(&h.app.prefs());
-        assert_eq!(restored.preferences.navigator_style, NavigatorStyle::Axes, "a change that was not applied is not saved (#9730)");
+        assert_eq!(restored.preferences.navigation.navigator_style, NavigatorStyle::Axes, "a change that was not applied is not saved (#9730)");
         let before = h.app.preferences.clone();
         assert!(control(&mut h.app, &json!({"navigator_style":"unknown"})).is_err());
         assert_eq!(h.app.preferences, before, "a refused style changes nothing");
         h.call("ui.prefs", json!({"button":"cancel"}));
-        assert_eq!(h.app.preferences.navigator_style, NavigatorStyle::Axes);
+        assert_eq!(h.app.preferences.navigation.navigator_style, NavigatorStyle::Axes);
         h.call("ui.prefs", json!({"open":"Navigation","navigator_style":"custom"}));
         h.call("ui.prefs", json!({"button":"apply"}));
         h.call("ui.prefs", json!({"button":"defaults"}));
-        assert_eq!(h.app.preferences.navigator_style, NavigatorStyle::Axes);
+        assert_eq!(h.app.preferences.navigation.navigator_style, NavigatorStyle::Axes);
         h.call("ui.prefs", json!({"button":"cancel"}));
-        assert_eq!(h.app.preferences.navigator_style, NavigatorStyle::Custom);
+        assert_eq!(h.app.preferences.navigation.navigator_style, NavigatorStyle::Custom);
         h.call("ui.prefs", json!({"navigator_style":"axes", "look_at_anim":false}));
         h.call("ui.view", json!({"view":"front"}));
         let axis = crate::scenario::handle_at("axis_view:-y").unwrap();
@@ -13867,15 +13288,15 @@ mod tests {
         let revision = h.app.session.revision;
         let history = h.app.session.undo.len();
         let camera = h.app.cam;
-        let nav = h.app.preferences.nav.clone();
+        let nav = h.app.preferences.navigation.nav.clone();
         let hint = "Close Preferences, right-click the navigator and choose Custom. Pick a body in the view to use it as the navigator.";
-        assert_eq!(h.app.preferences.navigator_style, NavigatorStyle::Axes);
+        assert_eq!(h.app.preferences.navigation.navigator_style, NavigatorStyle::Axes);
         h.call("ui.prefs", json!({"open": "Navigation"}));
         super::reveal_preference(&mut h, "prefs:navigator");
         assert!(h.widget(hint).is_none(), "Axes needs no custom body");
         let custom = crate::scenario::rect_of("prefs:navigator:Custom").unwrap().center();
         h.call("ui.click", json!({"x": custom.x, "y": custom.y}));
-        assert_eq!(h.app.preferences.navigator_style, NavigatorStyle::Custom);
+        assert_eq!(h.app.preferences.navigation.navigator_style, NavigatorStyle::Custom);
         assert!(h.widget(hint).is_some(), "Custom explains why it still shows axes without a body");
 
         h.app.run("view.navigator", json!({"body": "Body1"})).unwrap();
@@ -13885,19 +13306,19 @@ mod tests {
         h.app.run("view.navigator", json!({"body": null})).unwrap();
         h.frames(3);
         assert!(h.widget(hint).is_some(), "clearing the body restores the hint");
-        assert_eq!(h.app.preferences.nav, nav);
+        assert_eq!(h.app.preferences.navigation.nav, nav);
         assert_eq!(h.app.cam, camera);
         assert_eq!(h.app.session.doc.to_json(), design);
         assert_eq!(h.app.session.revision, revision);
         assert_eq!(h.app.session.undo.len(), history);
         assert!(!h.app.session.is_dirty());
         h.call("ui.prefs", json!({"button": "cancel"}));
-        assert_eq!(h.app.preferences.navigator_style, NavigatorStyle::Axes);
+        assert_eq!(h.app.preferences.navigation.navigator_style, NavigatorStyle::Axes);
 
         // The hinted route remains reachable while Custom has no body and shows axes.
         h.call("ui.prefs", json!({"open": "Navigation", "navigator_style": "custom"}));
         h.call("ui.prefs", json!({"button": "ok"}));
-        assert_eq!(h.app.preferences.navigator_style, NavigatorStyle::Custom);
+        assert_eq!(h.app.preferences.navigation.navigator_style, NavigatorStyle::Custom);
         assert!(h.app.view_gizmo.shape.is_none());
         assert_eq!(crate::view_gizmo::style(&h.app), NavigatorStyle::Axes);
         let fallback = crate::scenario::rect_of("axis_view:outer").unwrap().center();
@@ -14042,12 +13463,12 @@ mod tests {
             (json!("hidden"), Hidden, json!(true)),
         ] {
             let read = lenient(&json!({"hide_origin":saved, "zoom_reverse":true}));
-            assert_eq!((read.hide_origin, read.zoom_reverse), (choice, true), "{saved}");
+            assert_eq!((read.hide_origin, read.navigation.zoom_reverse), (choice, true), "{saved}");
             assert_eq!(serde_json::to_value(&read).unwrap()["hide_origin"], written, "{saved}");
         }
         for unknown in [json!("sometimes"), json!(1), json!(null), json!([true]), json!({"hidden":true})] {
             let read = lenient(&json!({"hide_origin":unknown, "zoom_reverse":true}));
-            assert_eq!((read.hide_origin, read.zoom_reverse), (Automatic, true), "{unknown}");
+            assert_eq!((read.hide_origin, read.navigation.zoom_reverse), (Automatic, true), "{unknown}");
         }
 
         let mut h = crate::scenario::Harness::new();
@@ -14128,7 +13549,10 @@ mod tests {
             h.call("ui.prefs", json!({"button":"defaults"}));
             assert!(h.app.preferences.live_panel_drag_preview);
             assert!(!h.app.preferences.history_in_browser);
-            assert!(h.app.preferences.quick_measure && h.app.preferences.invert_curved_roll_arrows, "Layout reset retains Graphics and Navigation");
+            assert!(
+                h.app.preferences.quick_measure && h.app.preferences.navigation.invert_curved_roll_arrows,
+                "Layout reset retains Graphics and Navigation"
+            );
             h.call("ui.prefs", json!({"button":"cancel"}));
             assert!(h.app.preferences.history_in_browser, "Cancel after Apply returns to the applied state");
             assert!(!h.app.preferences.live_panel_drag_preview);
@@ -14298,15 +13722,15 @@ mod tests {
     #[test]
     fn the_catia_preset_pans_turns_with_a_second_button_and_zooms_once_it_is_let_go() {
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
-        choose_nav_preset(&mut app.preferences, nav_preset("catia"));
+        app.preferences.navigation.choose_preset(nav_preset("catia"));
         assert_eq!(nav_mode(&app, NavButton::Middle, Modifiers::NONE), Some(NavMode::Pan));
         assert_eq!(nav_chord(&app, NavButton::Left), Some(NavMode::Orbit));
         assert_eq!(nav_chord(&app, NavButton::Right), Some(NavMode::Orbit));
         assert_eq!(nav_chord_release(&app), Some(NavMode::Zoom));
         assert!(middle_click_centres(&app));
-        assert_eq!(app.preferences.middle_double_click, "fit");
+        assert_eq!(app.preferences.navigation.middle_double_click, "fit");
         // The user's own middle drag wins over the preset's two-button gestures.
-        app.preferences.nav_button_map.insert(NavButton::Middle.id().to_owned(), "orbit".to_owned());
+        app.preferences.navigation.nav_button_map.insert(NavButton::Middle.id().to_owned(), "orbit".to_owned());
         assert_eq!((nav_chord(&app, NavButton::Right), nav_chord_release(&app), middle_click_centres(&app)), (None, None, false));
         // No other preset zooms on letting a button go.
         for preset in NAV_PRESETS.iter().filter(|p| p.id != "catia") {
@@ -14319,13 +13743,13 @@ mod tests {
     fn freecad_gesture_preset_maps_mouse_buttons_without_changing_the_default() {
         assert_eq!(NAV_PRESETS[0].id, "fusion");
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
-        choose_nav_preset(&mut app.preferences, nav_preset("freecad-gesture"));
+        app.preferences.navigation.choose_preset(nav_preset("freecad-gesture"));
         assert_eq!(nav_mode(&app, NavButton::Left, Modifiers::NONE), Some(NavMode::Orbit));
         assert_eq!(nav_mode(&app, NavButton::Left, Modifiers::ALT), Some(NavMode::Orbit));
         assert_eq!(nav_mode(&app, NavButton::Right, Modifiers::NONE), Some(NavMode::Pan));
         assert_eq!(nav_mode(&app, NavButton::Middle, Modifiers::NONE), None);
         assert!(middle_click_centres(&app));
-        assert!(app.preferences.right_drag_orbits, "the right-orbit preference stays available for other presets");
+        assert!(app.preferences.navigation.right_drag_orbits, "the right-orbit preference stays available for other presets");
         assert!(!app.preferences.trackpad_pans(), "two-finger scrolling zooms in Gesture navigation");
     }
 
@@ -14358,7 +13782,7 @@ mod tests {
                 if ["Input", "Action"].contains(&text.galley.text()) && viewport.contains(text.pos))));
             let first = crate::scenario::rect_of("dialog:table:mouse_mapping:0").unwrap();
             assert!((first.top() - viewport.top()).abs() <= 0.5, "no header allocation");
-            for (index, (keys, _)) in navigation::mapping_rows(&h.app).iter().enumerate() {
+            for (index, (keys, _)) in solidcraft_ui_kit::prefs_navigation_page::mapping_rows(&h.app.preferences.navigation).iter().enumerate() {
                 let cell = crate::scenario::rect_of(&format!("dialog:table:mouse_mapping:{index}:cell:input")).unwrap();
                 for key in keys {
                     assert!(h.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
@@ -14372,9 +13796,9 @@ mod tests {
     fn navigation_legend_follows_all_presets_and_runtime_options_without_mutating_them() {
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         for preset in NAV_PRESETS {
-            choose_nav_preset(&mut app.preferences, preset);
+            app.preferences.navigation.choose_preset(preset);
             let before = app.preferences.clone();
-            let rows = navigation::mapping_rows(&app);
+            let rows = solidcraft_ui_kit::prefs_navigation_page::mapping_rows(&app.preferences.navigation);
             assert!(!rows.is_empty());
             assert!(rows.iter().all(|(keys, action)| !keys.is_empty() && !action.is_empty()));
             assert_eq!(app.preferences, before);
@@ -14391,18 +13815,20 @@ mod tests {
             if preset.id == "nx" {
                 let chord = |other: NavButton, mode: &str| {
                     rows.iter().any(|(keys, action)| {
-                        keys == &[navigation::button_label(NavButton::Middle), navigation::button_label(other)]
-                            && action == solidcraft_ui_text::tr_by_id(mode)
+                        keys == &[
+                            solidcraft_ui_kit::prefs_navigation_page::button_label(NavButton::Middle),
+                            solidcraft_ui_kit::prefs_navigation_page::button_label(other),
+                        ] && action == solidcraft_ui_text::tr_by_id(mode)
                     })
                 };
                 assert!(chord(NavButton::Right, "prefs.gesture_pan") && chord(NavButton::Left, "prefs.gesture_zoom"), "{rows:?}");
             }
             // CATIA lists its two-button turns and the tap that zooms (#14589).
             if preset.id == "catia" {
-                let middle = navigation::button_label(NavButton::Middle);
+                let middle = solidcraft_ui_kit::prefs_navigation_page::button_label(NavButton::Middle);
                 let orbit = solidcraft_ui_text::tr_by_id("prefs.gesture_orbit");
                 for other in [NavButton::Left, NavButton::Right] {
-                    let keys = [middle.clone(), navigation::button_label(other)];
+                    let keys = [middle.clone(), solidcraft_ui_kit::prefs_navigation_page::button_label(other)];
                     assert!(rows.iter().any(|(k, action)| k == &keys && action == orbit), "{rows:?}");
                 }
                 let tap = [middle, tr!("nav.chord.side").to_owned(), tr!("nav.chord.tap").to_owned()];
@@ -14418,9 +13844,9 @@ mod tests {
                 assert!(!app.preferences.trackpad_pans());
             }
         }
-        choose_nav_preset(&mut app.preferences, nav_preset(crate::mouse_gesture::MOUSE_MODE));
-        app.preferences.mouse_gestures.enabled = true;
-        let rows = navigation::mapping_rows(&app);
+        app.preferences.navigation.choose_preset(nav_preset(crate::mouse_gesture::MOUSE_MODE));
+        app.preferences.navigation.mouse_gestures.enabled = true;
+        let rows = solidcraft_ui_kit::prefs_navigation_page::mapping_rows(&app.preferences.navigation);
         assert!(rows.iter().any(|(_, action)| action == solidcraft_ui_text::tr_by_id("prefs.context_menu_ring")));
         assert!(!rows.iter().any(|(keys, action)| keys.contains(&solidcraft_ui_text::tr_by_id("prefs.button_right").to_owned())
             && action == solidcraft_ui_text::tr_by_id("prefs.gesture_orbit")));
@@ -14445,7 +13871,7 @@ mod tests {
             Some(NavChoice { keys: NavKeys { ctrl: true, ..NavKeys::NONE }, mode: Some(NavMode::Pan) })
         );
         let mut expected = h.app.preferences.clone();
-        expected.nav_button_map.clear();
+        expected.navigation.nav_button_map.clear();
         scroll_to_and_click(&mut h, "prefs:nav_button_reset");
         assert_eq!(h.app.preferences, expected, "reset only clears the button overrides");
         assert!(crate::scenario::rect_of("dialog:table:nav_buttons:viewport").is_some());
@@ -14512,8 +13938,8 @@ mod tests {
     #[test]
     fn orbit_picture_cards_keep_legacy_migration_and_preferences_transactions() {
         let legacy = migrate(serde_json::from_value::<Prefs>(json!({"orbit_cursor":true})).unwrap());
-        assert_eq!(legacy.orbit_around, OrbitAround::Cursor);
-        assert!(!legacy.orbit_cursor);
+        assert_eq!(legacy.navigation.orbit_around, OrbitAround::Cursor);
+        assert!(!legacy.navigation.orbit_cursor);
         for theme in ["light", "dark"] {
             let mut h = crate::scenario::Harness::new();
             h.app.home.open = false;
@@ -14523,15 +13949,15 @@ mod tests {
             for (key, value) in [("Origin", OrbitAround::Origin), ("View center", OrbitAround::ViewCentre), ("Under the cursor", OrbitAround::Cursor)]
             {
                 scroll_to_and_click(&mut h, &format!("prefs:orbit_around:{key}"));
-                assert_eq!(h.app.preferences.orbit_around, value);
+                assert_eq!(h.app.preferences.navigation.orbit_around, value);
                 assert_eq!(h.app.cam, camera, "choosing the pivot does not turn the camera");
-                assert!(!h.app.preferences.orbit_cursor);
+                assert!(!h.app.preferences.navigation.orbit_cursor);
             }
             h.call("ui.prefs", json!({"button":"apply"}));
             h.call("ui.prefs", json!({"button":"defaults"}));
-            assert_eq!(h.app.preferences.orbit_around, OrbitAround::ViewCentre);
+            assert_eq!(h.app.preferences.navigation.orbit_around, OrbitAround::ViewCentre);
             h.call("ui.prefs", json!({"button":"cancel"}));
-            assert_eq!(h.app.preferences.orbit_around, OrbitAround::Cursor);
+            assert_eq!(h.app.preferences.navigation.orbit_around, OrbitAround::Cursor);
         }
     }
 
@@ -14542,7 +13968,7 @@ mod tests {
         use platform::{Facts, Needs, available};
         let rows = [("prefs:trackpad_twist_turns", Needs::TrackpadTwist), ("prefs:orbit_cursor_wrap", Needs::CursorWarp)];
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.trackpad_twist_turns = true;
+        h.app.preferences.navigation.trackpad_twist_turns = true;
         h.call("ui.prefs", json!({"open":"Navigation"}));
         h.frames(2);
         for (handle, needs) in rows {
@@ -14561,7 +13987,26 @@ mod tests {
             }
         }
         h.call("ui.prefs", json!({"button":"apply"}));
-        assert!(h.app.preferences.trackpad_twist_turns, "a hidden option keeps its value");
+        assert!(h.app.preferences.navigation.trackpad_twist_turns, "a hidden option keeps its value");
+    }
+
+    /// The desktop has the Scroll wheel row too (#20825), in line with the rows around it, with the
+    /// two choices that differ there: Always pan is the browser's only.
+    #[test]
+    fn navigation_offers_the_scroll_wheel_choice_on_the_desktop() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":1600,"height":1100}));
+        h.call("ui.prefs", json!({"language":"en","open":"Navigation"}));
+        scroll_to_and_click(&mut h, "prefs:browser_scroll_wheel");
+        assert!(crate::scenario::handle_at("dialog:list:automatic").is_some());
+        assert!(crate::scenario::handle_at("dialog:list:always_pan").is_none());
+        h.step(&json!({"click": {"handle": "dialog:list:always_zoom"}})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.preferences.browser_scroll_wheel, BrowserScrollWheel::AlwaysZoom);
+        let rect = |name| crate::scenario::rect_of(name).unwrap();
+        let (wheel, below) = (rect("prefs:browser_scroll_wheel"), rect("prefs:trackpad_zoom_modifier"));
+        assert!((wheel.left() - below.left()).abs() < 1.0 && wheel.bottom() < below.top(), "{wheel:?} {below:?}");
     }
 
     /// The window buttons' option is drawn only where the app draws its own window buttons
@@ -14584,74 +14029,74 @@ mod tests {
     #[test]
     fn option_drag_rotation_is_saved_as_an_opt_in_navigation_preference() {
         let old: Prefs = serde_json::from_value(json!({"nav":"maya"})).unwrap();
-        assert!(!old.prefer_option_drag_rotation);
+        assert!(!old.navigation.prefer_option_drag_rotation);
         let mut h = crate::scenario::Harness::new();
         h.call("ui.prefs", json!({"open":"Navigation"}));
         scroll_to_and_click(&mut h, "prefs:prefer_option_drag_rotation");
-        assert!(h.app.preferences.prefer_option_drag_rotation);
+        assert!(h.app.preferences.navigation.prefer_option_drag_rotation);
         h.call("ui.prefs", json!({"button":"apply"}));
         let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         restored.load_prefs(&h.app.prefs());
-        assert!(restored.preferences.prefer_option_drag_rotation);
+        assert!(restored.preferences.navigation.prefer_option_drag_rotation);
         h.call("ui.prefs", json!({"button":"defaults"}));
-        assert!(!h.app.preferences.prefer_option_drag_rotation);
+        assert!(!h.app.preferences.navigation.prefer_option_drag_rotation);
     }
 
     #[test]
     fn orbit_cursor_wrap_defaults_on_and_can_be_turned_off() {
         let old: Prefs = serde_json::from_value(json!({"nav":"solidworks"})).unwrap();
-        assert!(old.orbit_cursor_wrap, "saved preferences from before the option wrap");
+        assert!(old.navigation.orbit_cursor_wrap, "saved preferences from before the option wrap");
         let mut h = crate::scenario::Harness::new();
         h.call("ui.prefs", json!({"open":"Navigation"}));
         h.step(&json!({"click":{"handle":"prefs:orbit_cursor_wrap"}})).unwrap();
-        assert!(!h.app.preferences.orbit_cursor_wrap);
+        assert!(!h.app.preferences.navigation.orbit_cursor_wrap);
         h.call("ui.prefs", json!({"button":"apply"}));
         let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         restored.load_prefs(&h.app.prefs());
-        assert!(!restored.preferences.orbit_cursor_wrap);
+        assert!(!restored.preferences.navigation.orbit_cursor_wrap);
         h.call("ui.prefs", json!({"button":"defaults"}));
-        assert!(h.app.preferences.orbit_cursor_wrap);
+        assert!(h.app.preferences.navigation.orbit_cursor_wrap);
         h.call("ui.prefs", json!({"orbit_cursor_wrap":false,"button":"apply"}));
-        assert!(!h.app.preferences.orbit_cursor_wrap);
+        assert!(!h.app.preferences.navigation.orbit_cursor_wrap);
     }
 
     #[test]
     fn mark_orbit_point_defaults_on_and_can_be_turned_off() {
         let old: Prefs = serde_json::from_value(json!({"nav":"solidworks"})).unwrap();
-        assert!(old.mark_orbit_point, "saved preferences from before the option mark the point");
+        assert!(old.navigation.mark_orbit_point, "saved preferences from before the option mark the point");
         let mut h = crate::scenario::Harness::new();
         h.call("ui.prefs", json!({"open":"Navigation"}));
         scroll_to_and_click(&mut h, "prefs:mark_orbit_point");
-        assert!(!h.app.preferences.mark_orbit_point);
+        assert!(!h.app.preferences.navigation.mark_orbit_point);
         h.call("ui.prefs", json!({"button":"apply"}));
         let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         restored.load_prefs(&h.app.prefs());
-        assert!(!restored.preferences.mark_orbit_point);
+        assert!(!restored.preferences.navigation.mark_orbit_point);
         h.call("ui.prefs", json!({"button":"defaults"}));
-        assert!(h.app.preferences.mark_orbit_point);
+        assert!(h.app.preferences.navigation.mark_orbit_point);
         h.call("ui.prefs", json!({"mark_orbit_point":false,"button":"apply"}));
-        assert!(!h.app.preferences.mark_orbit_point);
+        assert!(!h.app.preferences.navigation.mark_orbit_point);
     }
 
     #[test]
     fn orbit_around_selection_is_off_by_default_and_can_be_turned_on() {
         let old: Prefs = serde_json::from_value(json!({"nav":"solidworks"})).unwrap();
-        assert!(!old.orbit_around_selection, "saved preferences from before the option keep the old orbit point");
+        assert!(!old.navigation.orbit_around_selection, "saved preferences from before the option keep the old orbit point");
         let mut h = crate::scenario::Harness::new();
         h.call("ui.prefs", json!({"open":"Navigation"}));
         scroll_to_and_click(&mut h, "prefs:orbit_around_selection");
-        assert!(h.app.preferences.orbit_around_selection);
+        assert!(h.app.preferences.navigation.orbit_around_selection);
         h.call("ui.prefs", json!({"button":"apply"}));
         let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         restored.load_prefs(&h.app.prefs());
-        assert!(restored.preferences.orbit_around_selection);
-        assert!(!old.orbit_keep_selection_centre, "Keep the orbit center is off by default");
+        assert!(restored.preferences.navigation.orbit_around_selection);
+        assert!(!old.navigation.orbit_keep_selection_centre, "Keep the orbit center is off by default");
         h.call("ui.prefs", json!({"open":"Navigation"}));
         scroll_to_and_click(&mut h, "prefs:orbit_keep_selection_centre");
-        assert!(h.app.preferences.orbit_keep_selection_centre);
+        assert!(h.app.preferences.navigation.orbit_keep_selection_centre);
         h.call("ui.prefs", json!({"button":"defaults"}));
-        assert!(!h.app.preferences.orbit_around_selection);
-        assert!(!h.app.preferences.orbit_keep_selection_centre);
+        assert!(!h.app.preferences.navigation.orbit_around_selection);
+        assert!(!h.app.preferences.navigation.orbit_keep_selection_centre);
     }
 
     /// An agent's slow commands compute off the window thread unless a person turned that off:
@@ -14671,33 +14116,33 @@ mod tests {
     #[test]
     fn free_orbit_defaults_off_and_follows_preferences_transactions() {
         let old: Prefs = serde_json::from_value(json!({"nav":"solidworks"})).unwrap();
-        assert!(!old.free_orbit);
+        assert!(!old.navigation.free_orbit);
         let mut h = crate::scenario::Harness::new();
         h.call("ui.prefs", json!({"open":"Navigation"}));
-        h.app.preferences.free_orbit_upright = true;
+        h.app.preferences.navigation.free_orbit_upright = true;
         h.frames(2);
         scroll_to_and_click(&mut h, "prefs:free_orbit_upright");
-        assert!(h.app.preferences.free_orbit_upright, "the disabled upright control preserves its saved value");
-        assert!(!h.app.preferences.free_orbit);
+        assert!(h.app.preferences.navigation.free_orbit_upright, "the disabled upright control preserves its saved value");
+        assert!(!h.app.preferences.navigation.free_orbit);
         scroll_to_and_click(&mut h, "prefs:free_orbit");
-        assert!(h.app.preferences.free_orbit);
+        assert!(h.app.preferences.navigation.free_orbit);
         let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         restored.load_prefs(&h.app.prefs());
-        assert!(!restored.preferences.free_orbit, "a change that was not applied is not saved (#9730)");
+        assert!(!restored.preferences.navigation.free_orbit, "a change that was not applied is not saved (#9730)");
         h.call("ui.prefs", json!({"button":"cancel"}));
-        assert!(!h.app.preferences.free_orbit);
+        assert!(!h.app.preferences.navigation.free_orbit);
         h.call("ui.prefs", json!({"open":"Navigation","free_orbit":true,"button":"apply"}));
         h.call("ui.prefs", json!({"button":"defaults"}));
-        assert!(!h.app.preferences.free_orbit);
+        assert!(!h.app.preferences.navigation.free_orbit);
         h.call("ui.prefs", json!({"button":"cancel"}));
-        assert!(h.app.preferences.free_orbit);
+        assert!(h.app.preferences.navigation.free_orbit);
     }
 
     #[test]
     fn radial_context_menu_defaults_off_and_follows_preferences_transactions() {
-        assert!(!Prefs::default().radial_context_menu);
+        assert!(!Prefs::default().navigation.radial_context_menu);
         let old: Prefs = serde_json::from_value(json!({"nav":"solidworks","zoom_reverse":true})).unwrap();
-        assert!(!old.radial_context_menu && old.zoom_reverse && old.nav == "solidworks");
+        assert!(!old.navigation.radial_context_menu && old.navigation.zoom_reverse && old.navigation.nav == "solidworks");
         assert_eq!(old.radial_tools, crate::radial_context::Config::default());
         let mut h = crate::scenario::Harness::new();
         h.call("ui.prefs", json!({"open":"Navigation"}));
@@ -14710,20 +14155,20 @@ mod tests {
             h.frames(20);
         }
         h.step(&json!({"widget":"Radial context menu"})).unwrap();
-        assert!(h.app.preferences.radial_context_menu, "the actual checkbox enables radial menus");
+        assert!(h.app.preferences.navigation.radial_context_menu, "the actual checkbox enables radial menus");
         let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         restored.load_prefs(&h.app.prefs());
-        assert!(!restored.preferences.radial_context_menu, "a change that was not applied is not saved (#9730)");
+        assert!(!restored.preferences.navigation.radial_context_menu, "a change that was not applied is not saved (#9730)");
         h.call("ui.prefs", json!({"button":"cancel"}));
-        assert!(!h.app.preferences.radial_context_menu, "Cancel restores the default-off setting");
+        assert!(!h.app.preferences.navigation.radial_context_menu, "Cancel restores the default-off setting");
         h.call("ui.prefs", json!({"open":"Navigation","radial_context_menu":true}));
         h.app.preferences.radial_tools.set_tools(false, vec!["undo".into()]);
         h.call("ui.prefs", json!({"button":"apply"}));
         h.call("ui.prefs", json!({"button":"defaults"}));
-        assert!(!h.app.preferences.radial_context_menu, "Navigation defaults disable the ring");
+        assert!(!h.app.preferences.navigation.radial_context_menu, "Navigation defaults disable the ring");
         assert_eq!(h.app.preferences.radial_tools, crate::radial_context::Config::default());
         h.call("ui.prefs", json!({"button":"cancel"}));
-        assert!(h.app.preferences.radial_context_menu, "Cancel restores the last Apply");
+        assert!(h.app.preferences.navigation.radial_context_menu, "Cancel restores the last Apply");
         assert_eq!(h.app.preferences.radial_tools.tools(false), ["undo"]);
     }
 
@@ -15382,56 +14827,62 @@ mod tests {
 
     #[test]
     fn wheel_smoothing_persists_and_follows_dialog_buttons() {
-        assert!(serde_json::from_value::<Prefs>(json!({})).unwrap().smooth_wheel_zoom);
+        assert!(serde_json::from_value::<Prefs>(json!({})).unwrap().navigation.smooth_wheel_zoom);
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         control(&mut app, &json!({"open":"Navigation", "smooth_wheel_zoom":false})).unwrap();
         control(&mut app, &json!({"button":"cancel"})).unwrap();
-        assert!(app.preferences.smooth_wheel_zoom);
+        assert!(app.preferences.navigation.smooth_wheel_zoom);
         control(&mut app, &json!({"open":"Navigation", "smooth_wheel_zoom":false})).unwrap();
         control(&mut app, &json!({"button":"apply"})).unwrap();
         control(&mut app, &json!({"smooth_wheel_zoom":true, "button":"cancel"})).unwrap();
-        assert!(!app.preferences.smooth_wheel_zoom);
+        assert!(!app.preferences.navigation.smooth_wheel_zoom);
         let mut other = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         other.load_prefs(&app.prefs());
-        assert!(!other.preferences.smooth_wheel_zoom);
+        assert!(!other.preferences.navigation.smooth_wheel_zoom);
         control(&mut app, &json!({"open":"Navigation", "button":"defaults"})).unwrap();
-        assert!(app.preferences.smooth_wheel_zoom);
+        assert!(app.preferences.navigation.smooth_wheel_zoom);
         control(&mut app, &json!({"button":"cancel"})).unwrap();
-        assert!(!app.preferences.smooth_wheel_zoom);
+        assert!(!app.preferences.navigation.smooth_wheel_zoom);
     }
 
     #[test]
     fn touchpad_preset_persists_and_obeys_preference_transactions() {
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         control(&mut app, &json!({"open":"Navigation", "nav":"touchpad"})).unwrap();
-        assert_eq!(app.preferences.nav, "touchpad");
-        assert!(app.preferences.trackpad_pan, "choosing Touchpad must not overwrite the saved scroll preference");
+        assert_eq!(app.preferences.navigation.nav, "touchpad");
+        assert!(app.preferences.navigation.trackpad_pan, "choosing Touchpad must not overwrite the saved scroll preference");
         control(&mut app, &json!({"button":"cancel"})).unwrap();
-        assert_eq!(app.preferences.nav, "fusion");
+        assert_eq!(app.preferences.navigation.nav, "fusion");
         control(&mut app, &json!({"open":"Navigation", "nav":"touchpad", "button":"apply"})).unwrap();
         let mut other = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         other.load_prefs(&app.prefs());
-        assert_eq!(other.preferences.nav, "touchpad");
+        assert_eq!(other.preferences.navigation.nav, "touchpad");
         control(&mut app, &json!({"button":"defaults"})).unwrap();
-        assert_eq!(app.preferences.nav, "fusion");
+        assert_eq!(app.preferences.navigation.nav, "fusion");
         control(&mut app, &json!({"button":"cancel"})).unwrap();
-        assert_eq!(app.preferences.nav, "touchpad");
+        assert_eq!(app.preferences.navigation.nav, "touchpad");
     }
 
     #[test]
     fn choosing_the_solidworks_preset_frees_the_right_button_and_fits_on_middle_double_click() {
         let none = Modifiers::default();
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
-        app.preferences.middle_double_click = "off".into();
+        app.preferences.navigation.middle_double_click = "off".into();
         set(&mut app, &json!({"nav": "solidworks"})).unwrap();
-        assert!(app.preferences.right_drag_orbits, "a saved SolidWorks preset keeps its right-drag orbit");
+        assert!(app.preferences.navigation.right_drag_orbits, "a saved SolidWorks preset keeps its right-drag orbit");
         assert_eq!(nav_mode(&app, NavButton::Right, none), Some(NavMode::Orbit));
-        choose_nav_preset(&mut app.preferences, nav_preset("fusion"));
+        app.preferences.navigation.choose_preset(nav_preset("fusion"));
         let p = &app.preferences;
-        assert_eq!((p.nav.as_str(), p.zoom_reverse, p.middle_double_click.as_str(), p.right_drag_orbits), ("fusion", false, "off", true));
-        choose_nav_preset(&mut app.preferences, nav_preset("solidworks"));
+        assert_eq!(
+            (p.navigation.nav.as_str(), p.navigation.zoom_reverse, p.navigation.middle_double_click.as_str(), p.navigation.right_drag_orbits),
+            ("fusion", false, "off", true)
+        );
+        app.preferences.navigation.choose_preset(nav_preset("solidworks"));
         let p = &app.preferences;
-        assert_eq!((p.nav.as_str(), p.zoom_reverse, p.middle_double_click.as_str(), p.right_drag_orbits), ("solidworks", true, "fit", false));
+        assert_eq!(
+            (p.navigation.nav.as_str(), p.navigation.zoom_reverse, p.navigation.middle_double_click.as_str(), p.navigation.right_drag_orbits),
+            ("solidworks", true, "fit", false)
+        );
         assert_eq!(nav_mode(&app, NavButton::Right, none), None, "right drag is left to the context menu (#6492)");
         assert_eq!(nav_mode(&app, NavButton::Middle, none), Some(NavMode::Orbit));
         set(&mut app, &json!({"nav": "openscad"})).unwrap();
@@ -15444,17 +14895,17 @@ mod tests {
     fn right_drag_orbit_picker_enables_orbit_and_persists_only_after_apply() {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
-        choose_nav_preset(&mut h.app.preferences, nav_preset("solidworks"));
-        assert!(!h.app.preferences.right_drag_orbits);
+        h.app.preferences.navigation.choose_preset(nav_preset("solidworks"));
+        assert!(!h.app.preferences.navigation.right_drag_orbits);
         let before = h.app.preferences.clone();
         for apply in [false, true] {
             h.call("ui.prefs", json!({"open":"Navigation"}));
             scroll_to_and_click(&mut h, "prefs:nav");
             h.step(&json!({"click":{"handle":"dialog:list:right-drag-orbit"}})).unwrap();
-            assert_eq!(h.app.preferences.nav, "right-drag-orbit");
-            assert!(h.app.preferences.right_drag_orbits);
-            assert!(!h.app.preferences.zoom_reverse);
-            assert_eq!(h.app.preferences.free_orbit, before.free_orbit, "orbit style remains a separate preference");
+            assert_eq!(h.app.preferences.navigation.nav, "right-drag-orbit");
+            assert!(h.app.preferences.navigation.right_drag_orbits);
+            assert!(!h.app.preferences.navigation.zoom_reverse);
+            assert_eq!(h.app.preferences.navigation.free_orbit, before.navigation.free_orbit, "orbit style remains a separate preference");
             if apply {
                 h.call("ui.prefs", json!({"button":"apply"}));
             }
@@ -15465,8 +14916,8 @@ mod tests {
         }
         let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         restored.load_prefs(&h.app.prefs());
-        assert_eq!(restored.preferences.nav, "right-drag-orbit");
-        assert!(restored.preferences.right_drag_orbits);
+        assert_eq!(restored.preferences.navigation.nav, "right-drag-orbit");
+        assert!(restored.preferences.navigation.right_drag_orbits);
         assert_eq!(nav_mode(&restored, NavButton::Right, Modifiers::NONE), Some(NavMode::Orbit));
         for mods in [Modifiers::CTRL, Modifiers::COMMAND] {
             assert_eq!(nav_mode(&restored, NavButton::Right, mods), Some(NavMode::Pan));
@@ -15478,10 +14929,10 @@ mod tests {
     #[test]
     fn creo_preset_maps_navigation_and_persists() {
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
-        assert_eq!(app.preferences.nav, "fusion");
-        choose_nav_preset(&mut app.preferences, nav_preset("creo"));
-        assert_eq!(app.preferences.nav, "creo");
-        assert!(!app.preferences.zoom_reverse);
+        assert_eq!(app.preferences.navigation.nav, "fusion");
+        app.preferences.navigation.choose_preset(nav_preset("creo"));
+        assert_eq!(app.preferences.navigation.nav, "creo");
+        assert!(!app.preferences.navigation.zoom_reverse);
         for (mods, mode) in [
             (Modifiers::NONE, NavMode::Orbit),
             (Modifiers::SHIFT, NavMode::Pan),
@@ -15499,7 +14950,7 @@ mod tests {
         }
         let mut other = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         other.load_prefs(&app.prefs());
-        assert_eq!(other.preferences.nav, "creo");
+        assert_eq!(other.preferences.navigation.nav, "creo");
         assert_eq!(nav_mode(&other, NavButton::Middle, Modifiers::NONE), Some(NavMode::Orbit));
     }
 
@@ -15544,14 +14995,14 @@ mod tests {
     fn creo_preset_obeys_preference_transactions() {
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         control(&mut app, &json!({"open":"Navigation", "nav":"creo"})).unwrap();
-        assert_eq!(app.preferences.nav, "creo");
+        assert_eq!(app.preferences.navigation.nav, "creo");
         control(&mut app, &json!({"button":"cancel"})).unwrap();
-        assert_eq!(app.preferences.nav, "fusion");
+        assert_eq!(app.preferences.navigation.nav, "fusion");
         control(&mut app, &json!({"open":"Navigation", "nav":"creo", "button":"apply"})).unwrap();
         control(&mut app, &json!({"button":"defaults"})).unwrap();
-        assert_eq!(app.preferences.nav, "fusion");
+        assert_eq!(app.preferences.navigation.nav, "fusion");
         control(&mut app, &json!({"button":"cancel"})).unwrap();
-        assert_eq!(app.preferences.nav, "creo");
+        assert_eq!(app.preferences.navigation.nav, "creo");
     }
 
     #[test]
@@ -15565,24 +15016,24 @@ mod tests {
         assert_eq!(nav_mode(&app, NavButton::Left, Modifiers::default()), Some(NavMode::Orbit));
         let mut other = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         other.load_prefs(&app.prefs());
-        assert_eq!(other.preferences.nav, OPENSCAD_NAV);
+        assert_eq!(other.preferences.navigation.nav, OPENSCAD_NAV);
     }
 
     #[test]
     fn pan_reverse_x_defaults_off_persists_and_flips_the_sign() {
-        assert!(!serde_json::from_value::<Prefs>(json!({})).unwrap().pan_reverse_x);
+        assert!(!serde_json::from_value::<Prefs>(json!({})).unwrap().navigation.pan_reverse_x);
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         assert_eq!(pan_sign_x(&app), 1.0);
         set(&mut app, &json!({"pan_reverse_x": true})).unwrap();
         assert_eq!(pan_sign_x(&app), -1.0);
         let mut other = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         other.load_prefs(&app.prefs());
-        assert!(other.preferences.pan_reverse_x);
+        assert!(other.preferences.navigation.pan_reverse_x);
     }
 
     #[test]
     fn orbit_reverse_defaults_off_persists_and_flips_the_sign() {
-        assert!(!serde_json::from_value::<Prefs>(json!({})).unwrap().orbit_reverse);
+        assert!(!serde_json::from_value::<Prefs>(json!({})).unwrap().navigation.orbit_reverse);
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         assert_eq!(orbit_sign(&app), 1.0);
         set(&mut app, &json!({"orbit_reverse": true})).unwrap();
@@ -15590,12 +15041,12 @@ mod tests {
         assert_eq!((pan_sign_x(&app), pan_sign_y(&app)), (1.0, 1.0));
         let mut other = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         other.load_prefs(&app.prefs());
-        assert!(other.preferences.orbit_reverse);
+        assert!(other.preferences.navigation.orbit_reverse);
     }
 
     #[test]
     fn pan_reverse_y_defaults_off_persists_and_flips_the_sign() {
-        assert!(!serde_json::from_value::<Prefs>(json!({})).unwrap().pan_reverse_y);
+        assert!(!serde_json::from_value::<Prefs>(json!({})).unwrap().navigation.pan_reverse_y);
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         assert_eq!(pan_sign_y(&app), 1.0);
         set(&mut app, &json!({"pan_reverse_y": true})).unwrap();
@@ -15607,27 +15058,27 @@ mod tests {
         set(&mut app, &json!({"pan_reverse_y": true})).unwrap();
         let mut other = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         other.load_prefs(&app.prefs());
-        assert!(other.preferences.pan_reverse_y);
+        assert!(other.preferences.navigation.pan_reverse_y);
     }
 
     #[test]
     fn trackpad_pan_defaults_on_persists_and_follows_dialog_buttons() {
-        assert!(serde_json::from_value::<Prefs>(json!({})).unwrap().trackpad_pan);
-        assert!(Prefs::default().trackpad_pan);
+        assert!(serde_json::from_value::<Prefs>(json!({})).unwrap().navigation.trackpad_pan);
+        assert!(Prefs::default().navigation.trackpad_pan);
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         control(&mut app, &json!({"open":"Navigation", "trackpad_pan":false})).unwrap();
         control(&mut app, &json!({"button":"cancel"})).unwrap();
-        assert!(app.preferences.trackpad_pan);
+        assert!(app.preferences.navigation.trackpad_pan);
         control(&mut app, &json!({"open":"Navigation", "trackpad_pan":false})).unwrap();
         control(&mut app, &json!({"button":"apply"})).unwrap();
-        assert!(!app.preferences.trackpad_pan);
+        assert!(!app.preferences.navigation.trackpad_pan);
         let mut other = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         other.load_prefs(&app.prefs());
-        assert!(!other.preferences.trackpad_pan);
+        assert!(!other.preferences.navigation.trackpad_pan);
         control(&mut app, &json!({"open":"Navigation", "button":"defaults"})).unwrap();
-        assert!(app.preferences.trackpad_pan);
+        assert!(app.preferences.navigation.trackpad_pan);
         control(&mut app, &json!({"button":"cancel"})).unwrap();
-        assert!(!app.preferences.trackpad_pan);
+        assert!(!app.preferences.navigation.trackpad_pan);
     }
 
     #[test]
@@ -15650,7 +15101,7 @@ mod tests {
         assert_eq!(zoom_sign(&app), 1.0, "the wheel turns the usual way");
         let mut other = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         other.load_prefs(&app.prefs());
-        assert_eq!(other.preferences.nav, "blender");
+        assert_eq!(other.preferences.navigation.nav, "blender");
     }
 
     #[test]
@@ -15850,7 +15301,7 @@ mod tests {
         assert_eq!(zoom_sign(&app), 1.0);
         let mut other = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         other.load_prefs(&app.prefs());
-        assert_eq!(other.preferences.nav, "hfss");
+        assert_eq!(other.preferences.navigation.nav, "hfss");
     }
 
     /// The templates of new drawings: ISO A3 for a part and ISO A2 for an assembly unless chosen, each
@@ -15897,17 +15348,17 @@ mod tests {
     #[test]
     fn maya_zoom_axis_preference_is_saved_and_reset_with_navigation() {
         let mut h = crate::scenario::Harness::new();
-        assert!(h.app.preferences.maya_horizontal_zoom);
+        assert!(h.app.preferences.navigation.maya_horizontal_zoom);
         control(&mut h.app, &json!({"open":"Navigation","nav":"maya","maya_horizontal_zoom":false})).unwrap();
         control(&mut h.app, &json!({"button":"apply"})).unwrap();
         let mut other = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         other.load_prefs(&h.app.prefs());
-        assert_eq!(other.preferences.nav, "maya");
-        assert!(!other.preferences.maya_horizontal_zoom, "the legacy direction survives reopening");
+        assert_eq!(other.preferences.navigation.nav, "maya");
+        assert!(!other.preferences.navigation.maya_horizontal_zoom, "the legacy direction survives reopening");
         control(&mut h.app, &json!({"button":"defaults"})).unwrap();
-        assert!(h.app.preferences.maya_horizontal_zoom);
+        assert!(h.app.preferences.navigation.maya_horizontal_zoom);
         control(&mut h.app, &json!({"button":"cancel"})).unwrap();
-        assert!(!h.app.preferences.maya_horizontal_zoom, "Cancel restores the applied legacy choice");
+        assert!(!h.app.preferences.navigation.maya_horizontal_zoom, "Cancel restores the applied legacy choice");
         assert!(set(&mut h.app, &json!({"maya_horizontal_zoom":"sideways"})).is_err());
     }
 
@@ -15923,14 +15374,14 @@ mod tests {
         app.keymap.custom.insert("solid.extrude".into(), vec!["Shift+E".into()]);
         let v = control(&mut app, &json!({"button": "cancel"})).unwrap();
         assert_eq!(v["dialog"], serde_json::Value::Null);
-        assert!(app.ui.dark && app.preferences.theme == "dark" && app.preferences.ui_scale == 1.0 && app.preferences.zoom_to_cursor);
+        assert!(app.ui.dark && app.preferences.theme == "dark" && app.preferences.ui_scale == 1.0 && app.preferences.navigation.zoom_to_cursor);
         assert!(app.keymap.custom.is_empty(), "a rebinding made while the dialog was open is undone too");
 
         control(&mut app, &json!({"open": "Navigation", "nav": "alias", "look_at_anim": false})).unwrap();
         control(&mut app, &json!({"button": "apply"})).unwrap();
         control(&mut app, &json!({"nav": "tinkercad"})).unwrap();
         control(&mut app, &json!({"button": "cancel"})).unwrap();
-        assert_eq!(app.preferences.nav, "alias", "Cancel goes back to the last Apply");
+        assert_eq!(app.preferences.navigation.nav, "alias", "Cancel goes back to the last Apply");
         let to = {
             let mut c = app.cam;
             c.set_view(solidcraft_viewport::StandardView::Top);
@@ -15941,8 +15392,8 @@ mod tests {
 
         control(&mut app, &json!({"open": "Navigation"})).unwrap();
         control(&mut app, &json!({"button": "defaults"})).unwrap();
-        assert_eq!(app.preferences.nav, "fusion");
-        assert!(app.preferences.look_at_anim);
+        assert_eq!(app.preferences.navigation.nav, "fusion");
+        assert!(app.preferences.navigation.look_at_anim);
         control(&mut app, &json!({"button": "ok"})).unwrap();
         assert!(!app.prefs_window.shell.open);
 
@@ -15989,7 +15440,7 @@ mod tests {
         let apply = crate::scenario::handle_at("dialog:apply").unwrap();
         draw(&mut app, crate::test_support::pointer(apply, true));
         draw(&mut app, crate::test_support::pointer(apply, false));
-        assert!(app.prefs_window.shell.open && !app.preferences.zoom_to_cursor, "Apply keeps the dialog and the change");
+        assert!(app.prefs_window.shell.open && !app.preferences.navigation.zoom_to_cursor, "Apply keeps the dialog and the change");
         assert_eq!(draw(&mut app, vec![]), Some(0.0), "after Apply: Apply is disabled");
         // A disabled Apply does nothing when clicked.
         draw(&mut app, crate::test_support::pointer(apply, true));
@@ -16210,8 +15661,8 @@ mod tests {
         app.run("solid.box", json!({"length": 40, "width": 40, "height": 40})).unwrap();
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
         app.fit_view();
-        assert_eq!(app.preferences.orbit_around, OrbitAround::ViewCentre, "the view centre stays the default");
-        app.preferences.orbit_around = OrbitAround::Origin;
+        assert_eq!(app.preferences.navigation.orbit_around, OrbitAround::ViewCentre, "the view centre stays the default");
+        app.preferences.navigation.orbit_around = OrbitAround::Origin;
         app.cam.pan(60.0, -25.0, 600.0);
         let was = (app.cam.yaw, app.cam.pitch);
         let before = crate::viewport::projection(&app, rect).to_screen(Vec3::ZERO).unwrap();
@@ -16225,17 +15676,17 @@ mod tests {
     /// the control channel still accepts the old key.
     #[test]
     fn saved_cursor_preference_migrates_to_the_origin_option() {
-        assert_eq!(lenient(&json!({"orbit_cursor": true})).orbit_around, OrbitAround::Cursor);
-        assert_eq!(lenient(&json!({"orbit_cursor": false})).orbit_around, OrbitAround::ViewCentre);
-        assert_eq!(lenient(&json!({})).orbit_around, OrbitAround::ViewCentre);
-        assert_eq!(lenient(&json!({"orbit_around": "origin"})).orbit_around, OrbitAround::Origin);
+        assert_eq!(lenient(&json!({"orbit_cursor": true})).navigation.orbit_around, OrbitAround::Cursor);
+        assert_eq!(lenient(&json!({"orbit_cursor": false})).navigation.orbit_around, OrbitAround::ViewCentre);
+        assert_eq!(lenient(&json!({})).navigation.orbit_around, OrbitAround::ViewCentre);
+        assert_eq!(lenient(&json!({"orbit_around": "origin"})).navigation.orbit_around, OrbitAround::Origin);
 
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         set(&mut app, &json!({"orbit_around": "origin"})).unwrap();
-        assert_eq!(app.preferences.orbit_around, OrbitAround::Origin);
+        assert_eq!(app.preferences.navigation.orbit_around, OrbitAround::Origin);
         set(&mut app, &json!({"orbit_cursor": true})).unwrap();
-        assert_eq!(app.preferences.orbit_around, OrbitAround::Cursor, "the old key still moves the choice");
-        assert!(!app.preferences.orbit_cursor, "and is folded away");
+        assert_eq!(app.preferences.navigation.orbit_around, OrbitAround::Cursor, "the old key still moves the choice");
+        assert!(!app.preferences.navigation.orbit_cursor, "and is folded away");
     }
 
     /// Constraint glyphs keep their size unless a larger one is chosen (#10794); `ui.prefs` takes
@@ -16258,16 +15709,16 @@ mod tests {
     #[test]
     fn a_saved_look_at_speed_out_of_range_reads_as_the_default() {
         for bad in [0.001, 0.1, 40.0] {
-            assert_eq!(lenient(&json!({"look_at_speed": bad})).look_at_speed, 1.0, "{bad}");
+            assert_eq!(lenient(&json!({"look_at_speed": bad})).navigation.look_at_speed, 1.0, "{bad}");
         }
-        assert_eq!(lenient(&json!({"look_at_speed": 2.5})).look_at_speed, 2.5, "a value in range is kept");
+        assert_eq!(lenient(&json!({"look_at_speed": 2.5})).navigation.look_at_speed, 2.5, "a value in range is kept");
         // `ui.prefs` still refuses one out of range, and keeps the value it had.
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         set(&mut app, &json!({"look_at_speed": 2.5})).unwrap();
         for bad in [0.1, 40.0] {
             assert!(set(&mut app, &json!({"look_at_speed": bad})).is_err(), "{bad} is refused");
         }
-        assert_eq!(app.preferences.look_at_speed, 2.5, "a refused value changes nothing");
+        assert_eq!(app.preferences.navigation.look_at_speed, 2.5, "a refused value changes nothing");
     }
 
     /// The Rounded Arcball's speed takes only 0.25…4 through `ui.prefs`, as the wheel zoom speed
@@ -16276,33 +15727,36 @@ mod tests {
     fn arcball_sensitivity_out_of_range_is_refused() {
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         set(&mut app, &json!({"arcball_sensitivity": 3.0})).unwrap();
-        assert_eq!(app.preferences.arcball_sensitivity, 3.0);
+        assert_eq!(app.preferences.navigation.arcball_sensitivity, 3.0);
         for bad in [0.1, 4.5, -1.0, 100.0] {
             assert!(set(&mut app, &json!({"arcball_sensitivity": bad})).is_err(), "{bad} is refused");
         }
-        assert_eq!(app.preferences.arcball_sensitivity, 3.0, "a refused value changes nothing");
+        assert_eq!(app.preferences.navigation.arcball_sensitivity, 3.0, "a refused value changes nothing");
     }
 
     #[test]
     fn the_custom_navigator_starts_modeled_and_keeps_themed_once_chosen() {
         // A fresh profile, and a file with no texture.
-        assert_eq!(Prefs::default().navigator_texture, NavigatorTexture::Modeled);
-        assert_eq!(SolveApp::new(solidcraft_engine::Session::default(), Default::default()).preferences.navigator_texture, NavigatorTexture::Modeled);
-        assert_eq!(lenient(&json!({})).navigator_texture, NavigatorTexture::Modeled);
-        assert_eq!(lenient(&json!({"navigator_texture": "velvet"})).navigator_texture, NavigatorTexture::Modeled, "an unknown texture");
+        assert_eq!(Prefs::default().navigation.navigator_texture, NavigatorTexture::Modeled);
+        assert_eq!(
+            SolveApp::new(solidcraft_engine::Session::default(), Default::default()).preferences.navigation.navigator_texture,
+            NavigatorTexture::Modeled
+        );
+        assert_eq!(lenient(&json!({})).navigation.navigator_texture, NavigatorTexture::Modeled);
+        assert_eq!(lenient(&json!({"navigator_texture": "velvet"})).navigation.navigator_texture, NavigatorTexture::Modeled, "an unknown texture");
         // Saved while Themed was the default: every such file says `themed`, so it reads as Modeled,
         // on the strict read and on the one that drops a value it doesn't understand.
-        assert_eq!(lenient(&json!({"navigator_texture": "themed"})).navigator_texture, NavigatorTexture::Modeled);
-        assert_eq!(lenient(&json!({"navigator_texture": "themed", "msaa": "lots"})).navigator_texture, NavigatorTexture::Modeled);
+        assert_eq!(lenient(&json!({"navigator_texture": "themed"})).navigation.navigator_texture, NavigatorTexture::Modeled);
+        assert_eq!(lenient(&json!({"navigator_texture": "themed", "msaa": "lots"})).navigation.navigator_texture, NavigatorTexture::Modeled);
         // Themed chosen since is kept across a save and a restart.
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         control(&mut app, &json!({"navigator_texture": "themed"})).unwrap();
-        assert_eq!(app.preferences.navigator_texture, NavigatorTexture::Themed);
+        assert_eq!(app.preferences.navigation.navigator_texture, NavigatorTexture::Themed);
         let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         restored.load_prefs(&app.prefs());
-        assert_eq!(restored.preferences.navigator_texture, NavigatorTexture::Themed);
+        assert_eq!(restored.preferences.navigation.navigator_texture, NavigatorTexture::Themed);
         assert_eq!(
-            lenient(&json!({"navigator_texture": "themed", "navigator_texture_migrated": true, "msaa": "lots"})).navigator_texture,
+            lenient(&json!({"navigator_texture": "themed", "navigator_texture_migrated": true, "msaa": "lots"})).navigation.navigator_texture,
             NavigatorTexture::Themed
         );
     }
@@ -16364,7 +15818,7 @@ mod tests {
     fn orbiting_around_the_cursor_keeps_that_point_still() {
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         app.run("solid.box", json!({"length": 40, "width": 40, "height": 40})).unwrap();
-        app.preferences.orbit_around = OrbitAround::Cursor;
+        app.preferences.navigation.orbit_around = OrbitAround::Cursor;
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
         app.fit_view();
         let at = egui::pos2(500.0, 250.0);
@@ -16381,7 +15835,7 @@ mod tests {
         use crate::viewport::Hit;
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         app.run("solid.box", json!({"length": 200, "width": 40, "height": 40})).unwrap();
-        app.preferences.orbit_around = OrbitAround::Cursor;
+        app.preferences.navigation.orbit_around = OrbitAround::Cursor;
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
         app.fit_view();
         let proj = crate::viewport::projection(&app, rect);
@@ -16414,7 +15868,7 @@ mod tests {
         app.run("sketch.create", json!({"plane": "XY"})).unwrap();
         app.run("sketch.line", json!({"points": [[-100, 0], [100, 0]]})).unwrap();
         app.run("sketch.finish", json!({})).unwrap();
-        app.preferences.orbit_around = OrbitAround::Cursor;
+        app.preferences.navigation.orbit_around = OrbitAround::Cursor;
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
         app.fit_view();
         let proj = crate::viewport::projection(&app, rect);
@@ -16430,7 +15884,7 @@ mod tests {
     fn orbiting_from_empty_space_turns_around_the_visible_geometry() {
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         app.run("solid.box", json!({"length": 40, "width": 40, "height": 40})).unwrap();
-        app.preferences.orbit_around = OrbitAround::Cursor;
+        app.preferences.navigation.orbit_around = OrbitAround::Cursor;
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
         app.fit_view();
         let corner = egui::pos2(10.0, 10.0);
@@ -16443,7 +15897,7 @@ mod tests {
         assert_eq!(app.viewport.orbit_pivot, Some(centre));
 
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
-        app.preferences.orbit_around = OrbitAround::Cursor;
+        app.preferences.navigation.orbit_around = OrbitAround::Cursor;
         app.cam.target = cad_values::Vec3::new(5.0, -3.0, 2.0);
         orbit(&mut app, rect, 40.0, 25.0, Some(corner));
         assert_eq!(app.viewport.orbit_pivot, Some(cad_values::Vec3::new(5.0, -3.0, 2.0)));
@@ -18592,7 +18046,7 @@ mod appearance_kit_tests {
         let saved = serde_json::to_value(Prefs::default()).expect("prefs serialise");
         let kit = serde_json::to_value(AppearanceSettings::default()).expect("the kit's settings serialise");
         for key in FIELDS {
-            let page = FIELD_PAGES.iter().find(|(field, _)| field == key).map(|(_, page)| *page);
+            let page = field_pages().into_iter().find(|(field, _)| field == key).map(|(_, page)| page);
             assert_eq!(page, Some(Some(PAGE_APPEARANCE)), "{key} is a preference of the Appearance page");
             assert_eq!(saved.get(*key), kit.get(*key), "{key}: the kit's default is SolidCraft's, stored the same way");
         }
@@ -18730,5 +18184,79 @@ mod plane_facing_tests {
         assert_eq!(OriginPlaneNames::PLANES.map(|p| shown.label(p)), ["Front", "Top", "Right"], "Y up: Front is XY, Top is XZ");
         assert_eq!(shown.label("Plane1"), "Plane1", "construction planes keep their own names");
         assert_eq!(OriginPlaneNames::Xyz.facing(&y_up), OriginPlaneNames::Xyz, "XY, XZ and YZ stay");
+    }
+}
+
+#[cfg(test)]
+mod navigation_file_tests {
+    use super::*;
+    use solidcraft_ui_kit::prefs_navigation::{FIELDS, MouseGestureSettings};
+
+    /// A preferences file as a release before the Navigation settings moved into the kit wrote it:
+    /// every Navigation key at the top level, set away from its default.
+    const SAVED_BEFORE_THE_KIT: &str = r#"{
+        "nav": "blender", "touchscreen_navigation": true, "free_orbit": true, "free_orbit_upright": true,
+        "right_drag_orbits": false, "nav_drag_keeps_mode": false, "orbit_cursor_wrap": false,
+        "mark_orbit_point": false, "upright_orbit_unrolls": false, "navigator_style": "custom",
+        "navigator_texture": "modeled", "navigator_arrows": false, "navigator_home": false,
+        "radial_context_menu": true, "quick_menu_after_selection": true,
+        "mouse_gestures": {"enabled": true, "wheels": {"part": ["undo"]}},
+        "zoom_reverse": true, "catia_edge_roll": true, "maya_horizontal_zoom": false, "orbit_around": "origin",
+        "orbit_cursor": false,
+        "browser_arrow_keys": false, "zoom_to_cursor": false, "wheel_zoom_speed": 2.5, "zoom_stop_at_model": true,
+        "smooth_wheel_zoom": false, "keep_hover_while_navigating": false, "trackpad_pan": false,
+        "trackpad_zoom_modifier": "cmd", "pan_reverse_x": true, "pan_reverse_y": true, "orbit_reverse": true,
+        "trackpad_twist_turns": true, "look_at_anim": false, "look_at_speed": 3.0, "middle_double_click": "off",
+        "navigator_fit": true, "invert_navigator_arrows": true, "invert_curved_roll_arrows": true, "home_fit_size": 0.5,
+        "nav_button_map": {"extra1": "shift+orbit"}, "arcball_orbit": true, "arcball_sensitivity": 3.0,
+        "free_orbit_key": "alt", "roll_key": "ctrl", "orbit_around_selection": true, "orbit_keep_selection_centre": true,
+        "trackpad_twist_rolls": true, "navigator_turn_around": false, "prefer_option_drag_rotation": true,
+        "touchpad_auto_preset": true,
+        "level_key": "K", "navigator_position": "bottom_left"
+    }"#;
+
+    #[test]
+    fn a_file_saved_before_the_settings_moved_loads_every_navigation_value() {
+        let saved: serde_json::Value = serde_json::from_str(SAVED_BEFORE_THE_KIT).expect("the fixture is JSON");
+        for key in FIELDS {
+            assert!(saved.get(key).is_some(), "the fixture sets {key}");
+        }
+        let p = lenient(&saved);
+        let n = &p.navigation;
+        assert_eq!(n.nav, "blender");
+        assert!(p.touchscreen_navigation && n.free_orbit && n.free_orbit_upright);
+        assert!(!n.right_drag_orbits && !n.nav_drag_keeps_mode && !n.orbit_cursor_wrap);
+        assert!(!n.mark_orbit_point && !n.upright_orbit_unrolls);
+        assert_eq!((n.navigator_style, n.navigator_texture), (NavigatorStyle::Custom, NavigatorTexture::Modeled));
+        assert!(!n.navigator_arrows && !n.navigator_home && n.radial_context_menu && n.quick_menu_after_selection);
+        assert_eq!(n.mouse_gestures, MouseGestureSettings { enabled: true, wheels: [("part".to_string(), vec!["undo".to_string()])].into() });
+        assert!(n.zoom_reverse && n.catia_edge_roll && !n.maya_horizontal_zoom);
+        assert_eq!(n.orbit_around, OrbitAround::Origin);
+        assert!(!n.orbit_cursor && !n.browser_arrow_keys && !n.zoom_to_cursor);
+        assert_eq!(n.wheel_zoom_speed, 2.5);
+        assert!(n.zoom_stop_at_model && !n.smooth_wheel_zoom && !n.keep_hover_while_navigating && !n.trackpad_pan);
+        assert_eq!(n.trackpad_zoom_modifier, TrackpadZoomModifier::Cmd);
+        assert!(n.pan_reverse_x && n.pan_reverse_y && n.orbit_reverse && n.trackpad_twist_turns);
+        assert!(!n.look_at_anim);
+        assert_eq!(n.look_at_speed, 3.0);
+        assert_eq!(n.middle_double_click, "off");
+        assert!(n.navigator_fit && n.invert_navigator_arrows && n.invert_curved_roll_arrows);
+        assert_eq!(n.home_fit_size, 0.5);
+        assert_eq!(nav_choice(&p, NavButton::Extra1).map(NavChoice::text).as_deref(), Some("shift+orbit"));
+        assert_eq!((n.arcball_orbit, n.arcball_sensitivity), (true, 3.0));
+        assert_eq!((n.free_orbit_key.as_str(), n.roll_key.as_str(), p.level_key.as_str()), ("alt", "ctrl", "K"));
+        assert!(n.orbit_around_selection && n.orbit_keep_selection_centre && n.trackpad_twist_rolls);
+        assert!(!n.navigator_turn_around && n.prefer_option_drag_rotation && n.touchpad_auto_preset);
+        assert_eq!(p.navigator_position, NavigatorPosition::BottomLeft);
+    }
+
+    #[test]
+    fn the_saved_shape_keeps_the_navigation_keys_at_the_top_level() {
+        let value = serde_json::to_value(Prefs::default()).expect("prefs serialise");
+        let object = value.as_object().expect("prefs are an object");
+        for key in FIELDS {
+            assert!(object.contains_key(*key), "{key} stays a top-level key, as the saved files have it");
+        }
+        assert!(!object.contains_key("navigation"), "the nested struct is flattened, not stored under its own key");
     }
 }

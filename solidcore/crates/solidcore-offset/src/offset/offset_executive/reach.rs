@@ -6583,6 +6583,218 @@ fn corner_refusal(
     side_misses_face(b, [first, second], &[Some(vertex)], is_moved)
 }
 
+/// (not in the fork, solidcraft#29693) The circle in which the plane through `at` with the unit
+/// normal `n` cuts the cone `q` (a cylinder is one with `tan_angle = 0`) whose axis is square to
+/// it: its centre, its radius and the radius's change per unit of height along `n`. `None` for
+/// another surface, or an axis tilted by more than what moves a point by `tolerance` over the
+/// sizes in play.
+fn section_circle(at: Vec3, n: Vec3, q: &Implicit, tolerance: f64) -> Option<(Vec3, f64, f64)> {
+    let Implicit::Cone {
+        origin,
+        axis,
+        radius,
+        tan_angle,
+    } = *q
+    else {
+        return None;
+    };
+    let along = (at - origin).dot(n) / axis.dot(n);
+    let centre = origin + axis * along;
+    let scale = [origin, centre, at]
+        .iter()
+        .flat_map(|v| [v.x.abs(), v.y.abs(), v.z.abs()])
+        .fold(radius.abs(), f64::max);
+    let square = n.cross(axis).length() * scale <= tolerance;
+    let slope = tan_angle / axis.dot(n);
+    square.then_some((centre, radius + tan_angle * along, slope))
+}
+
+/// A kept cone and a kept cylinder that cross in a moved plane's old place and lie side by side
+/// in its new one ([`sections_apart`]): their circles in the new plane.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SectionsApart {
+    /// The way the plane moves, a unit vector.
+    pub(super) up: Vec3,
+    /// How far it moves.
+    pub(super) rise: f64,
+    /// The cone's circle: its centre and radius, and the radius's change per unit of height
+    /// along `up`, below 0.
+    pub(super) side: (Vec3, f64, f64),
+    /// The cylinder's circle: its centre and radius.
+    pub(super) wall: (Vec3, f64),
+}
+
+/// (not in the fork, solidcraft#29693) Where the plane `planes[0]` moves to the parallel
+/// `planes[1]`, the cone `side` narrowing on the way and the cylinder `wall`, both square to it,
+/// are circles that cross in the old plane and lie outside each other in the new one, by more
+/// than `tolerance`, the side's still of a radius over `tolerance` ([`section_circle`]). The
+/// side's radius is linear in the height, so the two part once. `None` for anything else.
+///
+/// # Errors
+///
+/// Those of the surfaces' exact classes.
+pub(super) fn sections_apart(
+    k: &Kernel,
+    planes: [&Surface; 2],
+    side: &Surface,
+    wall: &Surface,
+    tolerance: f64,
+) -> Result<Option<SectionsApart>> {
+    let class = |s: &Surface| exact_class(k, s, tolerance);
+    let (
+        Some(Exact::Plane(old)),
+        Some(Exact::Plane(new)),
+        Some(Exact::Quadric(side)),
+        Some(Exact::Quadric(wall)),
+    ) = (
+        class(planes[0])?,
+        class(planes[1])?,
+        class(side)?,
+        class(wall)?,
+    )
+    else {
+        return Ok(None);
+    };
+    if sections_part(old, new, &side, &wall, tolerance).is_none() {
+        return Ok(None);
+    }
+    let n = new.normal;
+    let up = if n.dot(new.point - old.point) > 0.0 {
+        n
+    } else {
+        n * -1.0
+    };
+    let circle = |q: &Implicit| section_circle(new.point, up, q, tolerance);
+    let (Some(side), Some((centre, radius, straight))) = (circle(&side), circle(&wall)) else {
+        return Ok(None);
+    };
+    let between = centre - side.0;
+    let apart = (between - up * between.dot(up)).length() - side.1 - radius;
+    let left = straight == 0.0 && side.2 < 0.0 && side.1 > tolerance && apart > tolerance;
+    Ok(left.then_some(SectionsApart {
+        up,
+        rise: up.dot(new.point - old.point),
+        side,
+        wall: (centre, radius),
+    }))
+}
+
+/// (not in the fork, solidcraft#29693) Whether `surfaces` are one cone or cylinder square to `up`
+/// between the heights `heights` over `at`: at both ends their circles ([`section_circle`]) are
+/// the same within `tolerance`, and so at every height between, where centres and radii are
+/// linear.
+///
+/// # Errors
+///
+/// Those of the surfaces' exact classes.
+pub(super) fn one_cone(
+    k: &Kernel,
+    surfaces: [&Surface; 2],
+    at: Vec3,
+    up: Vec3,
+    heights: [f64; 2],
+    tolerance: f64,
+) -> Result<bool> {
+    let (Some(Exact::Quadric(a)), Some(Exact::Quadric(b))) = (
+        exact_class(k, surfaces[0], tolerance)?,
+        exact_class(k, surfaces[1], tolerance)?,
+    ) else {
+        return Ok(false);
+    };
+    Ok(heights.iter().all(|&h| {
+        let circle = |q: &Implicit| section_circle(at + up * h, up, q, tolerance);
+        let (Some((p, r, _)), Some((q, t, _))) = (circle(&a), circle(&b)) else {
+            return false;
+        };
+        p.distance(q) <= tolerance && (r - t).abs() <= tolerance
+    }))
+}
+
+/// (not in the fork, solidcraft#29693) Whether `surface` runs along the unit vector `up` near
+/// `at`: a plane or cylinder that is its own image moved that way, within `tolerance` over the
+/// sizes in play.
+///
+/// # Errors
+///
+/// Those of the surface's exact class.
+pub(super) fn runs_along(
+    k: &Kernel,
+    surface: &Surface,
+    up: Vec3,
+    at: Vec3,
+    tolerance: f64,
+) -> Result<bool> {
+    Ok(match exact_class(k, surface, tolerance)? {
+        Some(Exact::Plane(plane)) => {
+            let size = (at - plane.point).length().max(1.0);
+            plane.normal.dot(up).abs() * size <= tolerance
+        }
+        Some(Exact::Quadric(q)) => {
+            section_circle(at, up, &q, tolerance).is_some_and(|(_, _, slope)| slope == 0.0)
+        }
+        _ => false,
+    })
+}
+
+/// (not in the fork, solidcraft#29693) Whether the band of the cylinder `wall` (a point of its
+/// axis and its radius) along `up`, between the heights `heights` over that point, lies more than
+/// `tolerance` (less than 0: up to so far past the face) inside the material of the face on `surface` whose outward normal at `at` is
+/// `outward`. Exact for a plane, and for a cone or cylinder whose axis runs along `up`, where the
+/// two are circles about fixed centres at each height, of radii linear in it: the band's two ends
+/// decide. For another surface, whether [`beyond_surface`] proves it of the band's box; `false`
+/// where nothing is decided.
+///
+/// # Errors
+///
+/// Those of the surface's exact class.
+pub(super) fn band_within(
+    k: &Kernel,
+    surface: &Surface,
+    (at, outward): (Vec3, Vec3),
+    up: Vec3,
+    (centre, radius): (Vec3, f64),
+    heights: [f64; 2],
+    tolerance: f64,
+) -> Result<bool> {
+    let ends = heights.map(|h| centre + up * h);
+    match exact_class(k, surface, tolerance)? {
+        Some(Exact::Plane(plane)) => {
+            let out = if plane.normal.dot(outward) > 0.0 {
+                plane.normal
+            } else {
+                plane.normal * -1.0
+            };
+            // the farthest a circle square to `up` reaches along the normal
+            let reach = radius * out.cross(up).length();
+            return Ok(ends
+                .iter()
+                .all(|&p| out.dot(p - plane.point) + reach < -tolerance));
+        }
+        Some(Exact::Quadric(q)) => {
+            let sections = ends.map(|p| section_circle(p, up, &q, tolerance));
+            if let [Some(low), Some(high)] = sections {
+                let across = at - low.0;
+                let solid_inside = (across - up * across.dot(up)).dot(outward) > 0.0;
+                return Ok([(ends[0], low), (ends[1], high)]
+                    .iter()
+                    .all(|(p, (other, r, _))| {
+                        let d = (*p - *other).length();
+                        let room = if solid_inside {
+                            r - d - radius
+                        } else {
+                            d - r - radius
+                        };
+                        *r > 0.0 && room > tolerance
+                    }));
+            }
+        }
+        _ => {}
+    }
+    let grow = tolerance.max(0.0);
+    let extent = super::covered_recess::band_box(centre, up, radius, heights, grow);
+    beyond_surface(k, surface, at, outward * -1.0, &extent, grow)
+}
+
 /// (not in the fork, solidcraft#29693) How far the plane `old` of a moved face could move towards
 /// its new plane `new` before the two kept cones `a` and `c` (a cylinder is one with
 /// `tan_angle = 0`), which cross in `old`, no longer meet in it, where `new` is at or past
@@ -6608,28 +6820,8 @@ fn sections_part(
     if old.normal.cross(n).length() > EFF_ZERO {
         return None;
     }
-    // the circle in the old plane: its centre, its radius, the radius's change per unit of height
-    let section = |q: &Implicit| match *q {
-        Implicit::Cone {
-            origin,
-            axis,
-            radius,
-            tan_angle,
-        } => {
-            let along = (old.point - origin).dot(n) / axis.dot(n);
-            let centre = origin + axis * along;
-            let scale = [origin, centre, old.point]
-                .iter()
-                .flat_map(|v| [v.x.abs(), v.y.abs(), v.z.abs()])
-                .fold(radius.abs(), f64::max);
-            let square = n.cross(axis).length() * scale <= tolerance;
-            let slope = tan_angle / axis.dot(n);
-            square.then_some((centre, radius + tan_angle * along, slope))
-        }
-        _ => None,
-    };
-    let (centre_a, ra, ma) = section(a)?;
-    let (centre_c, rc, mc) = section(c)?;
+    let (centre_a, ra, ma) = section_circle(old.point, n, a, tolerance)?;
+    let (centre_c, rc, mc) = section_circle(old.point, n, c, tolerance)?;
     let between = centre_c - centre_a;
     let d = (between - n * between.dot(n)).length();
     let crossing = (ra - rc).abs() < d && d < ra + rc;

@@ -1,6 +1,6 @@
 use super::*;
 use cad_geom::det::DetMath;
-use cad_values::Vec3;
+use cad_values::{Seg2, Vec2, Vec3};
 use solidcraft_derive::json;
 use solidcraft_doc::drawing::view::{View, ViewKind, ViewPlace};
 use solidcraft_doc::drawing_view::{ViewDirection, ViewOverrides};
@@ -256,6 +256,34 @@ fn centre_marks_and_lines_use_split_arc_centres_but_radial_dimensions_stay_face_
         assert!(s.execute(ADD, &json!({"view": ids::encode(top), "edge": picked, "overshoot_mm": 2.0})).is_err());
         assert_eq!(s.undo.len(), before);
     }
+}
+
+/// The outline of a round face traces the face's rim only where the view draws that rim as a circle.
+/// The plate's split hole, Ø12 along Y, has open rims: in the front view a point 6 mm right of their
+/// centre is on them. In the isometric view they are ellipses, so the point 6 mm right of the centre
+/// is on no rim, though a center mark can still be put on such an arc.
+#[test]
+fn an_outline_traces_a_rim_only_where_the_view_draws_a_circle() {
+    let (mut s, [left, _], ..) = split_arc_plate();
+    let mut view = |name: &str| {
+        let reply = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": name, "scale": "1:1"}));
+        ids::decode(reply["view"].as_str().unwrap()).unwrap()
+    };
+    let (front, iso) = (view("front"), view("iso"));
+    let bounds = |face: usize| {
+        s.doc.face_round_edges(&s.model, &solidcraft_doc::drawing::dimension::EdgePick::Index { body: "Plate".into(), index: face }, &[])
+    };
+    let faces = s.model.state().body("Plate").unwrap().body.face_count();
+    let face = (0..faces).find(|&face| bounds(face).contains(&left)).expect("the split hole's wall");
+    let rim = |id: u64| {
+        let drawing = s.drawing("test").unwrap();
+        let on = crate::drawing_view::view_on_sheet(&s, drawing, id, true, ADD).unwrap();
+        let centre = on.centre + on.frame.to_paper(Vec3::new(30.0, 0.0, 20.0));
+        let stroke = [Seg2::Arc { center: centre, radius: 6.0, start: 0.0, sweep: std::f64::consts::FRAC_PI_2 }];
+        crate::cmd::drawing_traced_edge(&s, id, "Plate", face, &[], &stroke, centre + Vec2::new(6.0, 0.0), true)
+    };
+    assert!(rim(front).is_some_and(|edge| bounds(face).contains(&edge)));
+    assert_eq!(rim(iso), None);
 }
 
 #[test]

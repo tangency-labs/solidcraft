@@ -462,6 +462,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              `warning` for `cpu`). `view` first turns the camera to a standard view or a saved named view (view.save), \
              `camera` to any camera (as view.apply). \
              `grid: false` and `axes: false` leave the ground grid (on Z 0) and the origin's axes out of a model render. \
+             `threads: true` draws the marks of cosmetic threads in a headless render; connected to the app, a model render draws \
+             them unless `threads` is false. \
              `labels: \"bodies\"` adds names or numbered callouts to a model render and reports the labelled, unlabelled and hidden bodies. \
              A model render shows the bodies the design shows, as browser.visibility and browser.opacity set them; \
              `isolate`, `hide` and `opacity` change that for this one picture only (the design, what it shows and its undo history stay as they are): \
@@ -481,6 +483,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "source": {"type": "string", "enum": ["window", "model"], "description": "window = app screenshot, model = model render"},
                     "grid": {"type": "boolean", "description": "false: leave the ground grid out of the render. It lies on Z 0 and cuts through a part that straddles it. Model renders only: default true, or as the app shows it when connected; with `grid` or `axes` a connected screenshot is a model render, and source \"window\" is an error"},
                     "axes": {"type": "boolean", "description": "false: leave the origin's three axes out of the render (see `grid`). Axes hidden with browser.visibility stay hidden"},
+                    "threads": {"type": "boolean", "description": "Draw the marks of cosmetic threads. Model renders only: default false headless, true when connected (as the app draws them); with `threads` a connected screenshot is a model render, and source \"window\" is an error"},
                     "labels": {"type": "string", "enum": ["bodies"], "description": "Label visible bodies or placed parts. Implies source \"model\"; source \"window\" is an error"},
                     "transparent": {"type": "boolean", "description": "true: no background, clear pixels around the model (as `solidcraft-cli snapshot --transparent`). Implies source \"model\"; source \"window\" and `labels` are errors"},
                     "isolate": {"type": "array", "description": "This picture only: show just these, as browser.visibility with isolate: true: body names, or occurrence paths ([ids]), not both. Implies source \"model\"", "items": {}},
@@ -620,9 +623,15 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "render_setup": string("usd: the saved render setup whose image textures a .usdz package holds (default: none)"),
                     "purpose": {"type": "string", "enum": ["interchange", "distribution"], "description": "usd: what the file is for: interchange (exact shapes beside meshes, for CAD) or distribution (meshes only with the pictures shown on the model, a grey material on each body with no colour and Y up, for viewers such as AR Quick Look on an iPhone, and game engines; Z up with physics); exact_brep and images override it (default interchange)"},
                     "exact_brep": {"type": "boolean", "description": "usd: write each body's exact shape beside its mesh (default: true for interchange, false for distribution)"},
+                    "self_collision": {"type": "boolean", "description": "usd physics: whether an articulation's links collide with each other (default: not written, the simulator decides)"},
+                    "floating_base": {"type": "boolean", "description": "usd physics: leave grounded parts free, not fixed to the world; the articulation stays rooted there (default false)"},
+                    "physics_scene": {"type": "boolean", "description": "usd physics: write a physics scene (default true)"},
+                    "couplings": {"type": "string", "enum": ["joints", "mimic"], "description": "usd physics: motion links as PhysX gear and rack-and-pinion joints beside the articulation (joints, the default) or as mimic constraints on the driven joints, which Newton and Isaac Sim read (mimic)"},
+                    "follower_margin": {"type": "number", "minimum": 0, "maximum": 360, "description": "usd physics with couplings: mimic: how far past its driver's range a driven joint without limits may move, degrees (mm for a slider) (default 0)"},
+                    "link_names": {"type": "string", "enum": ["occurrence", "component"], "description": "usd: name each part placed once after its component (component) or as the design names the placement (occurrence, the default)"},
                     "tendons": {"anyOf": [{"type": "boolean"}, {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}}], "description": "mjcf: the cable routes written as spatial tendons through a site at each anchor: true for every route, or a list of route names (default: none)"},
                     "mimic": {"type": "boolean", "description": "urdf: write <mimic> for motion links (default false)"},
-                    "name": string("sdf: the model's name (default: the folder's name)"),
+                    "name": string("sdf: the model's name (default: the folder's name); usd: the root prim's name (default: the design's name)"),
                     "static": {"type": "boolean", "description": "sdf: scenery Gazebo never moves (default true; false with kinematics); false gives it the bodies' mass"},
                     "gravity": {"type": "boolean", "description": "sdf: false writes <gravity>false</gravity> on every link, so Gazebo does not pull them down (default true)"},
                     "mesh_uris": {"type": "string", "enum": ["relative", "model", "file", "both"], "description": "sdf: how model.sdf names its meshes and images: relative to model.sdf (default), model://<folder>/<file> for Gazebo, file:// and the model folder's full path for RViz, or both (model.sdf with model://, model_file_uris.sdf with file://)"},
@@ -988,7 +997,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
         tool(
             "open",
             "Open a design",
-            "Open a .sc design file (or a .solidcraft one from an earlier release), a STEP file (.step/.stp: a new design whose bodies come from the file, as an \
+            "Open a .sc design file (or a .solidcraft one from an earlier release), a STEP file (.step/.stp, or packed as .stpZ or .step.gz: a new design whose bodies come from the file, as an \
              Import base feature in a component named after the file; an assembly's parts become nested components) or a \
              mesh (.3mf/.stl/.obj/.glb/.gltf: mesh bodies in such a component; a glTF file's nodes become nested components and its \
              materials appearances) or a KiCad board (.kicad_pcb, or the project's .kicad_pro: a new design with the board as a solid, its copper, \
@@ -1008,7 +1017,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              folders is refused with the folder named, and the user allows it with `--allow-path`.",
             object(
                 open_properties(json!({
-                    "path": string("Path to a .sc (or .solidcraft), .step/.stp, .3mf, .stl, .obj, .glb, .gltf, OpenUSD (.usd, .usda, .usdc, .usdz) or KiCad board (.kicad_pcb, or the project's .kicad_pro) file"),
+                    "path": string("Path to a .sc (or .solidcraft), .step/.stp (or packed: .stpZ, .step.gz), .3mf, .stl, .obj, .glb, .gltf, OpenUSD (.usd, .usda, .usdc, .usdz) or KiCad board (.kicad_pcb, or the project's .kicad_pro) file"),
                     "up": {"type": "string", "enum": ["z", "y"], "description": "STEP, glTF and OpenUSD only. z keeps the file's axes; y: the file has Y up, so its bodies are turned to stand Z up. Default: z for STEP, y for glTF, the stage's own up axis for OpenUSD"},
                     "geometry": {"type": "string", "enum": ["meshes", "exact"], "description": "OpenUSD only. meshes (default): its meshes as mesh bodies; exact: its exact B-rep where it has one as B-rep bodies of an Import feature, and only its meshes with no B-rep as mesh bodies"},
                     "new_tab": {"type": "boolean", "description": "Open the file in a tab of its own, after the active one, and show it, even when the active design is empty, so the design that was open stays open. Desktop app only. Default: false: a design that is not empty is kept in its tab and the file gets one, an empty one is replaced"},
@@ -2552,6 +2561,12 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
                     "expand_linked",
                     "pose",
                     "kinematics",
+                    "floating_base",
+                    "physics_scene",
+                    "couplings",
+                    "follower_margin",
+                    "link_names",
+                    "self_collision",
                     "tendons",
                 ],
             ),
@@ -2978,6 +2993,12 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
                     "expand_linked",
                     "pose",
                     "kinematics",
+                    "floating_base",
+                    "physics_scene",
+                    "couplings",
+                    "follower_margin",
+                    "link_names",
+                    "self_collision",
                     "tendons",
                 ],
             ),
@@ -3296,7 +3317,7 @@ fn script_file(a: &Map<String, Value>) -> Result<Option<Vec<Value>>, String> {
     if a.contains_key("commands") {
         return Err("give `commands` or `path`, not both".into());
     }
-    let text = vfs::read_to_string(path, MAX_SCRIPT_BYTES).map_err(|e| format!("script file `{path}`: {e}"))?;
+    let text = vfs::read_to_string(path, MAX_SCRIPT_BYTES).map_err(|e| format!("script file `{path}`: {}", vfs::reason(path, &e)))?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let script: Value = serde_json::from_str(text).map_err(|e| format!("script file `{path}` is not JSON: {e}"))?;
     let steps = match script {
@@ -4975,6 +4996,35 @@ fn compare_picture(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -
     }
 }
 
+/// Reading back a file the app writes for this server. An app a server follows without
+/// `--allow-path` judges the write with its open design's folder, which this server does not know
+/// (`Backend::design_path`), so for the reads made through this the file counts too (#39798). Its
+/// folder does not, and a server with `--allow-path` keeps to its own folders.
+///
+/// Where the path leads is taken before the app is asked to write, and only a file there counts: a
+/// link put in its place afterwards is refused, not followed. Read only what the app confirmed.
+pub(crate) struct ReadBack(Option<std::path::PathBuf>);
+
+impl ReadBack {
+    pub(crate) fn before_writing(b: &dyn Backend, path: &str) -> ReadBack {
+        let scope = vfs::current_scope().filter(|s| !b.in_process() && s.follows_open_design());
+        ReadBack(scope.and_then(|s| vfs::destination(path).filter(|file| !s.contains(file))))
+    }
+
+    /// Whether the file is read only because the app wrote it: this server's own folders did not
+    /// hold it before the app was asked. Never judged again, as the path may lead elsewhere since.
+    pub(crate) fn needed(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub(crate) fn run<T>(&self, read: impl FnOnce() -> T) -> T {
+        match (vfs::current_scope(), &self.0) {
+            (Some(scope), Some(file)) => vfs::scoped(Some(scope.with_file_to_read(file)), read),
+            _ => read(),
+        }
+    }
+}
+
 fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Value), String> {
     // Reject degree-valued FOV upfront with a clear radians suggestion instead of a generic camera failure.
     if let Some(fov) = a.get("camera").and_then(|c| c.get("fov")).and_then(Value::as_f64)
@@ -4984,8 +5034,9 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
             "screenshot: camera `fov` is {fov}, but must be a number of radians from 0 up to, but not including, π (0 is orthographic; e.g. 0.56 rad ≈ 32°), not degrees"
         ));
     }
-    // Guides and labels shape a model render; the window shows what it shows.
-    let guides: Vec<(&str, bool)> = ["grid", "axes"].into_iter().filter_map(|k| a.get(k).and_then(Value::as_bool).map(|v| (k, v))).collect();
+    // Guides, thread marks and labels shape a model render; the window shows what it shows.
+    let guides: Vec<(&str, bool)> =
+        ["grid", "axes", "threads"].into_iter().filter_map(|k| a.get(k).and_then(Value::as_bool).map(|v| (k, v))).collect();
     let labels = match a.get("labels").filter(|v| !v.is_null()) {
         Some(v) if v.as_str() == Some("bodies") => true,
         Some(_) => return Err("screenshot: `labels` must be \"bodies\"".into()),
@@ -5007,7 +5058,9 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
             return Err("screenshot: `hide`, `isolate` and `opacity` apply to model renders; use source \"model\"".into());
         }
         Some("window") if !guides.is_empty() => {
-            return Err("screenshot: `grid` and `axes` apply to model renders; use source \"model\" (the window shows what it shows)".into());
+            return Err(
+                "screenshot: `grid`, `axes` and `threads` apply to model renders; use source \"model\" (the window shows what it shows)".into()
+            );
         }
         Some("window") => true,
         _ => b.has_ui() && guides.is_empty() && !targeted_document && !labels && !transparent && shown.is_empty(),
@@ -5045,6 +5098,7 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
         let dir = crate::scratch_dir().unwrap_or_else(vfs::temp_dir);
         dir.join(format!("shot-{n}.png")).to_string_lossy().to_string()
     });
+    let back = ReadBack::before_writing(b, &path);
     let size = |k: &str, d: u64| a.get(k).and_then(Value::as_u64).unwrap_or(d).clamp(16, 4096);
     let render = |b: &mut dyn Backend| {
         let mut params = json!({"path": path, "width": size("width", 960), "height": size("height", 600)});
@@ -5081,7 +5135,19 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
     } else {
         (render(b)?, "model")
     };
-    let read = vfs::read(&path, MAX_IMAGE_BYTES).map_err(|e| format!("{path}: {e} (is the app on another machine?)"));
+    let read = back
+        .run(|| vfs::read(&path, MAX_IMAGE_BYTES))
+        .map_err(|e| format!("{path}: {e} (is the app on another machine?)"))
+        // The path may name another file here than it does for an app on another machine, so
+        // outside this server's folders only a picture is handed over. In them the app may have
+        // written another format, by the file's extension.
+        .and_then(|picture| {
+            if picture.starts_with(b"\x89PNG") || !back.needed() {
+                Ok(picture)
+            } else {
+                Err(format!("{path}: not a PNG picture (is the app on another machine?)"))
+            }
+        });
     if keep.is_none() {
         let _ = vfs::remove(&path);
     }
