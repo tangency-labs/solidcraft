@@ -33,7 +33,7 @@ use crate::blend::fillet_solver::p1::{
 use crate::blend::fillet_tangent_rollover::planar_section;
 use crate::curve::curve::Curve;
 use crate::curve::line::Line;
-use crate::error::Result;
+use crate::error::{ignored, Result, SolidError};
 use crate::geom::extent2d::Extent2d;
 use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec3};
@@ -118,6 +118,51 @@ fn chords_of(k: &Kernel, own: &Surface, tol: f64) -> Result<Option<Chords>> {
     };
     let width = chords.at(k, own, middle)?.length();
     Ok((width > tol).then_some(chords))
+}
+
+/// A chamfer's face `own` ([`chords_of`]) continued past its sides, for a blend that runs off that
+/// face at its end and is cut there by its surface (the crease trim's open ends, #39817): along
+/// the chamfered edge first, which is only done on whole chords, and then along the chords.
+///
+/// The chords carry on by any `distance`. Along the edge the chamfer's definition is solved on,
+/// each way by `distance` or, where it does not go so far, by the longest distance it names. A
+/// way it does not go at all is left as it is. Where the surface then does not reach across the
+/// blend, the cut leaves the blend's face whole, as it does with any section that does not part
+/// it, and the crease trim ends it on the body's faces or refuses it. `None` for a surface that is
+/// no such chamfer.
+///
+/// # Errors
+/// Those of reading the surface's net, of the continuation along the chords, and a cancellation.
+pub(crate) fn continued_chamfer_face(
+    k: &Kernel,
+    own: &Surface,
+    distance: f64,
+    tol: f64,
+) -> Result<Option<Surface>> {
+    let Some(chords) = chords_of(k, own, tol)? else {
+        return Ok(None);
+    };
+    let ways = if chords.along_u {
+        [BoxSide::VMin, BoxSide::VMax]
+    } else {
+        [BoxSide::UMin, BoxSide::UMax]
+    };
+    let mut surface = own.copy(k)?;
+    for way in ways {
+        let asked = |reach: f64| surface.extended_sides(k, &[way], Continuity::Natural, reach);
+        let made = match asked(distance) {
+            Err(SolidError::ExtendRefused {
+                distance: Some(reach),
+                ..
+            }) if reach > 0.0 && reach < distance => asked(reach),
+            made => made,
+        };
+        if let Some(made) = ignored(made)? {
+            surface = made.surface;
+        }
+    }
+    let along = surface.extended_sides(k, chords.sides, Continuity::Natural, distance)?;
+    Ok(Some(along.surface))
 }
 
 /// The end face's surface `own` continued by `distance` along its chords only, where the band of

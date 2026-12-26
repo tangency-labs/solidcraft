@@ -77,6 +77,8 @@ use crate::blend::fillet_cliff_overflow::{
     Refusal, SectionEnd,
 };
 use crate::blend::fillet_corner::p3::FilletCorner;
+use crate::blend::fillet_corner::topology::nx1_end::chord_end::continued_chamfer_face;
+use crate::blend::fillet_corner::topology::nx1_end::find_surface_extension_dist_at_corner;
 use crate::blend::fillet_executive::p3::NoRoomReason;
 use crate::blend::fillet_geom::p1::{
     FilletEdgeType, FilletErrorType, FilletGeomId, FilletSurfaceStorage,
@@ -91,7 +93,7 @@ use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::line::Line;
 use crate::error::blend::{BlendFailure, CliffInput, CreaseTrimStop, CrossingInput, OverflowInput};
-use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
+use crate::error::{ignored, EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::attribute::ids;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::object::ObjectRef;
@@ -2589,11 +2591,9 @@ impl SessionObjects<'_> {
                         let target = &*self.target;
                         let surface = face::p2::surface(target, end_face)?
                             .ok_or_else(|| input_missing(OverflowInput::FaceSurface))?;
-                        if plane_of(k, surface)?.is_some()
-                            || !OffsetSurface::continues_as_itself(surface)
-                        {
+                        if plane_of(k, surface)?.is_some() {
                             surface.clone_for_evaluation()?
-                        } else {
+                        } else if OffsetSurface::continues_as_itself(surface) {
                             // not the fork's: an end face that is not planar but continues as
                             // itself (a cylinder, cone, sphere or torus) cuts the fillet by its
                             // surface continued past the fillet's corners
@@ -2607,6 +2607,31 @@ impl SessionObjects<'_> {
                                 continued_surface(k, target, end_face, &corners, solver_tol)?;
                             continued = surface.exact;
                             surface.surface
+                        } else {
+                            // not the fork's (#39817): an earlier chamfer's face is continued
+                            // by that chamfer, as far as an End on it is; any other surface
+                            // does not continue, and the cut refuses it
+                            let solver = self
+                                .solvers
+                                .get_mut(id.0 as usize)
+                                .and_then(Option::as_mut)
+                                .ok_or_else(|| invalid("solver is not live in this session"))?;
+                            let reach = ignored(find_surface_extension_dist_at_corner(
+                                target, eu, solver, v,
+                            ))?
+                            .filter(|&reach| reach > solver_tol);
+                            let chamfer = match reach {
+                                Some(reach) => {
+                                    ignored(continued_chamfer_face(k, surface, reach, solver_tol))?
+                                        .flatten()
+                                }
+                                None => None,
+                            };
+                            continued = chamfer.is_some();
+                            match chamfer {
+                                Some(chamfer) => chamfer,
+                                None => surface.clone_for_evaluation()?,
+                            }
                         }
                     }
                 };

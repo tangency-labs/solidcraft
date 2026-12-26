@@ -34384,6 +34384,74 @@ fn a_leaning_loft_foot_chamfer_held_at_the_size_asked_notes_nothing() {
     assert!(20.0 < removed && removed < 26.5, "{removed}");
 }
 
+/// #39817: a chamfer whose edge ends on an earlier chamfer's face keeps its width where it is
+/// wider than that face. The end is cut by the earlier chamfer's face, which was not continued past
+/// its own rails unless it was flat: the chamfer held at every station was refused, and one offset
+/// built it 0.393 to 0.513 wide where 0.45 was asked, or was refused too, from 0.485 up.
+///
+/// The loft runs 20 up from (0, 0), (20, 0), (26, 20), (0, 20) to the 20 x 20 square, so the wall at
+/// x = 20 runs along (6 s, 20) at height z, s = 1 - z / 20. The upright edge at (20, 0) is square to
+/// each level, where a chamfer of d takes the triangle d^2 sin(w) / 2, sin w = 20 / sqrt(400 + 36
+/// s^2): 10 d^2 asinh(0.3) / 0.3 in all. The earlier chamfer of 0.4 along the wall's foot reaches
+/// 0.4 sqrt(436) / 20 = 0.4176 along the front, and what it took is not taken again. `want` is the
+/// triangles less that, integrated level by level: in the plane square to the foot at each place
+/// along it, the earlier chamfer is the line between the points 0.4 along the bottom and 0.4 up the
+/// wall. The first size, narrower than 0.4176, built before too.
+#[test]
+fn a_chamfer_wider_than_the_earlier_chamfer_it_ends_on_keeps_its_width() {
+    all_fixes();
+    let section = |corners: [[f64; 2]; 4], z: f64| -> Vec<Curve> {
+        (0..4)
+            .map(|i| {
+                let ([x0, y0], [x1, y1]) = (corners[i], corners[(i + 1) % 4]);
+                Curve::Line {
+                    start: [x0, y0, z],
+                    end: [x1, y1, z],
+                }
+            })
+            .collect()
+    };
+    let low = section([[0.0, 0.0], [20.0, 0.0], [26.0, 20.0], [0.0, 20.0]], 0.0);
+    let high = section([[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]], 20.0);
+    let loft = solidcore_ops::sweep::loft(&[low, high], 1, true).unwrap();
+    let part = chamfered_copy(&loft, &[edge_at(&loft, [23.0, 10.0, 0.0])], 0.4).unwrap();
+    let before = volume(&part);
+    let upright = edge_at(&part, [20.0, 0.0, 10.0]);
+    for (d, want) in [
+        (0.41, 1.63509),
+        (0.42, 1.71609),
+        (0.45, 1.97092),
+        (0.48, 2.24350),
+        (0.6, 3.51121),
+        (1.0, 9.78690),
+    ] {
+        let made = chamfered_copy(&part, &[upright], d).unwrap_or_else(|e| panic!("{d}: {e:?}"));
+        assert!(made.check(CheckLevel::All).unwrap().is_valid(), "{d}");
+        assert_eq!(made.own_order().faces.len(), 8, "{d}");
+        let removed = before - volume(&made);
+        assert!(
+            (removed - want).abs() < 1e-3,
+            "{d}: {removed} against {want}"
+        );
+        // an edge on the front is d from the corner at every height
+        let (k, brep) = kernel_copy(&made);
+        for z in [1.0, 10.0, 19.0] {
+            let at = Vec3::new(20.0 - d, 0.0, z);
+            let off = brep
+                .edge_list()
+                .iter()
+                .map(|&e| {
+                    edge_closest_point(&k, &brep, e, at)
+                        .unwrap()
+                        .closest
+                        .distance
+                })
+                .fold(f64::INFINITY, f64::min);
+            assert!(off < 1e-4, "{d}: no edge within {off} at height {z}");
+        }
+    }
+}
+
 /// #38005: the one-offset retry is for rims whose walls meet in creases. A ball cut into a
 /// rounded block runs from the flat top onto the rounds, which join it smoothly: 1.956 does
 /// not fit held at every station, and is refused as before, not built with one offset, about

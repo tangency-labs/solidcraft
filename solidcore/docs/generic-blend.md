@@ -1352,7 +1352,9 @@ Each cause is decided from its own geometry, before the construction that it wou
   check refuses (`NotEnclosed`) names its size from the edge's points alone: the contacts only lift
   a refusal, and a ball refused already keeps the cap of the face's least radius along the edge
   (a leaning slot's end wall names its tip radius).
-- **An open end of an overflow.** An overflow's open end whose end face does not cut the blend,
+- **An open end of an overflow.** An overflow's open end is cut by its end face continued: a plane,
+  a cylinder, cone, sphere or torus as itself, and an earlier chamfer's face along that chamfer and
+  its chords (`nx1_end/chord_end.rs`). One whose end face does not cut the blend,
   and a trimmed blend that keeps no length where no corner takes any, names where the blend stays
   on its faces (`LargestSizeOnItsFaces`, open).
 - **A closed edge's law ending at another radius.** A variable round of a closed edge ends twice at
