@@ -1101,13 +1101,20 @@ fn count_once(k: &Kernel, found: &mut [(Shape, Vec<Extent1d>)]) -> Result<()> {
     Ok(())
 }
 
-/// Whether the inset by `wall` of a strip of `original` closes along a part of its length and not
-/// all of it (`open`: the shell's open faces): the one event that the offset cannot tell in a face.
-/// A strip closed along all of it, as the chamfers of a block are at a wall 1.71 times as wide, has
-/// no inset, and the offset leaves it out itself.
+/// Whether the inset by `wall` of a strip of `original` closes where the offset cannot tell it
+/// itself (`open`: the shell's open faces).
 ///
-/// Pinned by `a_shell_thicker_than_a_chamfer_drops_the_chamfer_from_its_cavity` (solidcore-ops):
-/// split for its whole strips too, that block's shell was refused with a gap in its loops.
+/// - Closed along a part of its length and not all of it: the offset leaves a face out or keeps it,
+///   never half of it.
+/// - Closed along all of it, on a B-spline that keeps no definition ([`is_free`]): the foot of the
+///   dome of #25995 from a 3.75 mm wall up. The offset leaves out by itself a plane, a band round an
+///   axis or a ball's strip (`eliminated_strip`), as the chamfers of a block at a wall 1.71 times as
+///   wide, and bridges the gap at a chamfer kept as one by its definition (#20432).
+///
+/// Pinned by `a_shell_thicker_than_a_chamfer_drops_the_chamfer_from_its_cavity` and
+/// `a_coiled_rounded_square_with_a_chamfered_rim_shells_three_millimetres` (solidcore-ops): split for
+/// those strips too, both are refused with a gap in their loops; and by
+/// `the_dome_of_25995_shells_at_every_wall` (the engine's `shell_regressions`).
 ///
 /// # Errors
 ///
@@ -1124,12 +1131,21 @@ pub(super) fn any(
         for strip in strips(k, &mut b, f, open, tan_tol)? {
             k.check_cancelled(OP)?;
             let runs = closing(k, &mut b, strip, open, wall)?.map(|(_, runs)| runs);
-            if runs.is_some_and(|runs| runs.iter().any(|r| r.min() > 0.0 || r.max() < 1.0)) {
+            let in_part = |runs: &[Extent1d]| runs.iter().any(|r| r.min() > 0.0 || r.max() < 1.0);
+            if runs.is_some_and(|runs| in_part(&runs) || is_free(&b, f)) {
                 return Ok(true);
             }
         }
     }
     Ok(false)
+}
+
+/// Whether face `f` lies on a B-spline that says nothing of what it was made as.
+fn is_free(b: &Brep, f: FaceId) -> bool {
+    let surface = b.face(f).ok().and_then(|f| f.surface.as_ref());
+    surface.is_some_and(|s| {
+        matches!(s.kind(), SurfaceKind::BSpline(_)) && s.procedural_definition().is_none()
+    })
 }
 
 /// The part of the wall that a proof of it leaves open: a wall of 3 mm is proved to 2.997 mm, and one
