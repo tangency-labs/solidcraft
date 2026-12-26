@@ -481,6 +481,8 @@ The change applies the next time SolidCraft starts.</string>
       <string id="Theme_akari">Akari</string>
       <string id="Theme_amber-phosphor">Amber Phosphor</string>
       <string id="Theme_blueprint">Blueprint</string>
+      <string id="Theme_cadmium-dark">Cadmium Dark</string>
+      <string id="Theme_cadmium-light">Cadmium Light</string>
       <string id="Theme_catppuccin-mocha">Catppuccin Mocha</string>
       <string id="Theme_cga">CGA</string>
       <string id="Theme_clay-dark">Clay Dark</string>
