@@ -6,7 +6,7 @@
 //! down to the one they mean (chapter 5 of the CAx-IF recommended practices for model styling and
 //! organization). In another context, such as a saved view, they are part of that view.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::p21::{Exchange, Param};
 use super::{NotUsedKind, SurfaceLook};
@@ -18,33 +18,102 @@ const HIDDEN_IN_VIEW: &str = "CONTEXT_DEPENDENT_INVISIBILITY";
 
 /// The placements `ex` gives a look of their own, each once for its colour and once for its
 /// visibility, however many styles say so (a body's and its faces'), with the record that says so
-/// and the style's id. A style that changes nothing of the one it over-rides is none, nor is one
-/// for a placement the file does not have.
+/// and the style's id. A placement that ends with the look the part has anyway is none, nor is one
+/// the file does not have.
 pub(super) fn find(ex: &Exchange) -> Vec<(NotUsedKind, &'static str, u64)> {
-    let styles: Vec<(u64, &[Param])> = ex.entities.iter().filter(|(_, e)| e.name() == STYLE).map(|(&id, e)| (id, e.params())).collect();
-    if styles.is_empty() {
+    let written: Vec<(u64, &[Param])> = ex.entities.iter().filter(|(_, e)| e.name() == STYLE).map(|(&id, e)| (id, e.params())).collect();
+    if written.is_empty() {
         return Vec::new();
     }
     let marks = Marks::new(ex);
-    let look = |styles: Option<&Param>| SurfaceLook::read(ex, 0, 0, styles).map(|look| (look.color, look.opacity.unwrap_or(1.0)));
+    let styles: BTreeMap<u64, Style> = written.into_iter().map(|(id, params)| (id, Style::new(ex, &marks, id, params))).collect();
+    let mut left: HashMap<u64, Left> = HashMap::new();
+    let mut replaced: HashSet<u64> = HashSet::new();
+    let order = bottom_up(&styles);
+    for (id, style) in order.iter().filter_map(|id| styles.get_key_value(id)) {
+        let below = style.over.and_then(|over| Some((over, styles.get(&over)?, left.get(&over)?)));
+        let part = match below {
+            Some((_, _, below)) => below.part,
+            // One that over-rides itself down its chain is over none of the part's.
+            None => style.over.filter(|over| !styles.contains_key(over)),
+        };
+        // It takes the place of a style for the same item at the same placement.
+        let same = below.filter(|(_, below, _)| style.place.is_some() && (&below.place, below.item) == (&style.place, style.item));
+        replaced.extend(same.map(|(over, ..)| over));
+        let look = style.look.or(same.and_then(|(_, _, below)| below.look));
+        left.insert(*id, Left { part, look });
+    }
     let mut found = Vec::new();
-    let mut coloured: HashSet<Vec<u64>> = HashSet::new();
-    let mut shown: HashSet<Vec<u64>> = HashSet::new();
-    for (id, params) in styles {
-        let Some(place) = marks.place(ex, params.get(4)) else { continue };
-        let replaced = params.get(3).and_then(Param::as_ref_id).filter(|replaced| *replaced != id);
-        let own = look(params.get(1));
-        if own.is_some() && own != replaced.and_then(|id| look(ex.get(id)?.params().get(1))) && coloured.insert(place.clone()) {
+    let mut coloured: HashSet<&[u64]> = HashSet::new();
+    let mut shown: HashSet<&[u64]> = HashSet::new();
+    for (&id, style) in styles.iter().filter(|(id, _)| !replaced.contains(id)) {
+        let (Some(place), Some(left)) = (style.place.as_deref(), left.get(&id)) else { continue };
+        let part_look = || look(ex, ex.get(left.part?)?.params().get(1));
+        if left.look.is_some() && left.look != part_look() && coloured.insert(place) {
             found.push((NotUsedKind::PlacementColor, STYLE, id));
         }
         // An over-riding style shows what the style it names hides, unless it is hidden too.
         let hidden = marks.hidden.get(&id).copied();
-        let part_hidden = replaced.is_some_and(|id| marks.hidden.get(&id) == Some(&HIDDEN));
+        let part_hidden = left.part.is_some_and(|part| marks.hidden.get(&part) == Some(&HIDDEN));
         if hidden.is_some() != part_hidden && shown.insert(place) {
             found.push((NotUsedKind::PlacementVisibility, hidden.unwrap_or(STYLE), id));
         }
     }
     found
+}
+
+/// A surface colour and how opaque it is.
+type Look = ([f32; 3], f32);
+
+/// What the style list `styles` says of a surface; none without a surface colour.
+fn look(ex: &Exchange, styles: Option<&Param>) -> Option<Look> {
+    SurfaceLook::read(ex, 0, 0, styles).map(|look| (look.color, look.opacity.unwrap_or(1.0)))
+}
+
+/// An over-riding style that holds in a context.
+struct Style {
+    look: Option<Look>,
+    /// The item it styles.
+    item: Option<u64>,
+    /// The style it over-rides, when that is another one.
+    over: Option<u64>,
+    /// The placement it is for, when its context is one the file has.
+    place: Option<Vec<u64>>,
+}
+
+impl Style {
+    fn new(ex: &Exchange, marks: &Marks, id: u64, params: &[Param]) -> Self {
+        let ref_at = |at: usize| params.get(at).and_then(Param::as_ref_id);
+        Style { look: look(ex, params.get(1)), item: ref_at(2), over: ref_at(3).filter(|over| *over != id), place: marks.place(ex, params.get(4)) }
+    }
+}
+
+/// What holds where a style does, with the ones it over-rides there.
+struct Left {
+    /// The first style down its chain that holds in no context: the one the import shows.
+    part: Option<u64>,
+    /// Its own look, else the one of the style whose place it takes.
+    look: Option<Look>,
+}
+
+/// The ids of `styles`, each after the one it over-rides, but where they over-ride each other in
+/// a ring.
+fn bottom_up(styles: &BTreeMap<u64, Style>) -> Vec<u64> {
+    let mut seen: HashSet<u64> = HashSet::new();
+    let mut order: Vec<u64> = Vec::with_capacity(styles.len());
+    for &id in styles.keys() {
+        let mut chain = Vec::new();
+        let mut next = Some(id);
+        while let Some(id) = next
+            && let Some(style) = styles.get(&id)
+            && seen.insert(id)
+        {
+            chain.push(id);
+            next = style.over;
+        }
+        order.extend(chain.into_iter().rev());
+    }
+    order
 }
 
 /// What the other records of a file say of its styles and placements.
@@ -81,7 +150,9 @@ impl Marks {
         for id in context?.as_list()?.iter().filter_map(Param::as_ref_id) {
             let e = ex.get(id)?;
             if e.name() == "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION" {
-                place.extend(e.params().first().and_then(Param::as_ref_id));
+                let relationship = e.params().first()?.as_ref_id()?;
+                ex.get(relationship)?;
+                place.push(relationship);
             } else if self.placing.contains(&id) || e.has("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION") || e.has("MAPPED_ITEM") {
                 place.push(id);
             }

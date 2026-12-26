@@ -286,6 +286,61 @@ fn a_look_of_no_placement_is_left_out() {
     assert_eq!(counts, [(NotUsedKind::PlacementColor, 1), (NotUsedKind::PlacementVisibility, 1)]);
 }
 
+/// A placement whose own record places it by a relationship the file does not have, or by none, is
+/// one the file does not have either.
+#[test]
+fn a_look_of_a_placement_without_its_relationship_is_left_out() {
+    let style = |context: &str, placing: &str| {
+        placed(&format!(
+            "#90=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION({placing},$);\n\
+             #70=CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM('',(#52),#30,#40,({context}));\n#80=INVISIBILITY((#70));\n"
+        ))
+    };
+    for context in ["#90", "#11,#90", "#90,#21"] {
+        assert_eq!(style(context, "#21").len(), 2, "{context}");
+        for placing in ["#9999", "$", "*", "''"] {
+            assert_eq!(style(context, placing), [], "{context} by {placing}");
+        }
+    }
+}
+
+/// Styles that over-ride each other at one placement: what the last one leaves counts, beside the
+/// part's own look, and not what is between them.
+#[test]
+fn a_chain_of_styles_counts_by_its_last_one() {
+    use NotUsedKind::{PlacementColor, PlacementVisibility};
+    let style = |id: u64, look: u64, item: u64, replaced: u64, context: &str| {
+        format!("#{id}=CONTEXT_DEPENDENT_OVER_RIDING_STYLED_ITEM('',(#{look}),#{item},#{replaced},({context}));\n")
+    };
+    let kinds = |more: &str| -> Vec<_> { placed(more).into_iter().map(|n| (n.0, n.1)).collect() };
+    // Grey, red and grey again, in both orders of the records, and by the placement's own record.
+    let red = style(75, 52, 30, 40, "#11,#21");
+    for last in [70, 78] {
+        assert_eq!(kinds(&(red.clone() + &style(last, 51, 30, 75, "#11,#21"))), [], "#{last}");
+        assert_eq!(kinds(&(red.clone() + &style(last, 51, 30, 75, "#111,#121"))), [], "#{last}");
+        // Red, then see-through or red again.
+        assert_eq!(kinds(&(red.clone() + &style(last, 53, 30, 75, "#11,#21"))), [(PlacementColor, 1)], "#{last}");
+        assert_eq!(kinds(&(red.clone() + &style(last, 52, 30, 75, "#11,#21"))), [(PlacementColor, 1)], "#{last}");
+        // A line's colour and none leave the surface red.
+        for look in [54, 55] {
+            assert_eq!(kinds(&(red.clone() + &style(last, look, 30, 75, "#11,#21"))), [(PlacementColor, 1)], "#{last} #{look}");
+        }
+    }
+    let grey = style(76, 51, 30, 75, "#11,#21");
+    assert_eq!(kinds(&(red.clone() + &grey + &style(77, 52, 30, 76, "#11,#21"))), [(PlacementColor, 1)]);
+    // Grey again for one face only, or at one placement of the red sub-assembly: the red stays.
+    assert_eq!(kinds(&(red.clone() + &style(76, 51, 31, 75, "#11,#21"))), [(PlacementColor, 1)]);
+    assert_eq!(kinds(&(style(75, 52, 30, 40, "#21") + &style(76, 51, 30, 75, "#11,#21"))), [(PlacementColor, 1)]);
+    // The red is a saved view's, which the import does not take either.
+    assert_eq!(kinds(&(style(75, 52, 30, 40, "#60") + &grey)), []);
+    // Hidden, and shown again as the part is; shown and hidden again; both where the part is hidden.
+    let hide = |styles: &str| format!("#80=INVISIBILITY(({styles}));\n");
+    let two = style(75, 55, 30, 40, "#11,#21") + &style(76, 55, 30, 75, "#11,#21");
+    for (hidden, expected) in [("#75", 0), ("#76", 1), ("#75,#76", 1), ("#40", 1), ("#40,#75", 1), ("#40,#76", 0)] {
+        assert_eq!(kinds(&(two.clone() + &hide(hidden))), vec![(PlacementVisibility, 1); expected], "{hidden}");
+    }
+}
+
 /// The PMI is counted as its reader takes it: every item that reader brings or lists is one.
 #[test]
 fn the_pmi_count_is_what_the_pmi_reader_reads_or_lists() {
