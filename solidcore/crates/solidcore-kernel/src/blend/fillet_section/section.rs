@@ -133,6 +133,65 @@ pub const GN_HALVING_BUDGET: usize = 128;
 /// 16^4 = 65,536 times over its target.
 pub const GN_HALVINGS_PER_SPAN: usize = 15;
 
+/// The spans the halving rounds of a radius law's certificate leave unproved (without a finite
+/// bound: the feet's enclosure failing on every piece), round by round. Not upstream.
+///
+/// Where the enclosure holds once a span is short enough, each round leaves fewer. At a place it
+/// never holds, near a knife edge, the unproved spans around it are halved for minutes until the
+/// budget stops them, so the proof is given up once the rounds show it is not closing in
+/// ([`Self::stuck_after`]). How many the first round leaves says nothing: on 123 variable rounds
+/// on rims, half bores and knife edges (2026-12-23) it was up to 64 for the proofs that close,
+/// and from 5 for those that do not. Counted, not timed, so the same on every machine.
+#[derive(Default)]
+struct UnprovedRounds(Vec<usize>);
+
+impl UnprovedRounds {
+    /// So few unproved spans are left to their halvings: each costs little beside the round.
+    const FEW: usize = 8;
+
+    /// Takes a round that left `now` spans unproved: whether the proof is given up. It is where
+    /// - two rounds in a row proved fewer than a quarter of the halves of the spans the round
+    ///   before left (over 1.5 times as many unproved), or
+    /// - three rounds of halving left no fewer spans unproved than there were.
+    ///
+    /// Of the proofs that close, none measured had two such rounds, and all left fewer three
+    /// rounds on.
+    fn stuck_after(&mut self, now: usize) -> bool {
+        self.0.push(now);
+        let ago = |n: usize| self.0.iter().rev().nth(n).copied();
+        let grew = |n: usize| {
+            ago(n)
+                .zip(ago(n + 1))
+                .is_some_and(|(after, before)| after > Self::FEW && 2 * after > 3 * before)
+        };
+        now > Self::FEW && ((grew(0) && grew(1)) || ago(3).is_some_and(|before| now >= before))
+    }
+}
+
+/// The finest level a short proof ([`GnSectionFsg::proving_shortly`]) cuts a span to: 2^2 = 4
+/// pieces, not the certificate's own 64 ([`super::certificate::SPAN_MAX_LEVEL`]). A span four
+/// pieces do not prove is halved, and its halves start from those pieces. Measured with
+/// 8,000 pieces a proof and [`GN_SHORT_WAIT`] on 503 variable rounds on knife edges, half bores
+/// and rims (#32976, 2026-12-23): a sixth of level 6's time on the refused ones, and every round
+/// level 6 builds, to the same volumes, but one that took it three minutes. Level 0 lost two more.
+pub const GN_SHORT_FINEST: u32 = 2;
+
+/// The pieces the short proofs ([`GnSectionFsg::proving_shortly`]) of one fillet enclose before
+/// they are given up, all its edges and tries together ([`crate::blend::fillet_law::ProofWork`]).
+/// The three-edge chain #32976 reports needs 2,262, its hardest single edge 1,870. Of the 165
+/// rounds in a set of 688 that build since #32976 and were refused before (2026-12-23), 2,000 and
+/// 3,000 both lose the same one, a knife edge asked for with and without its proof. It counts the
+/// proofs' work, not their spans: a long rim starts from many spans, each proved at once, and is no
+/// harder for it. Counted, not timed, so the same on every machine.
+pub const GN_SHORT_PIECES: usize = 2500;
+
+/// The first rounds of a short proof ([`GnSectionFsg::proving_shortly`]) that [`UnprovedRounds`]
+/// does not judge. Its pieces start 16 times longer than the certificate's own, on which that rule
+/// was measured, so its first rounds may leave more spans unproved and still close in: 0.2 to
+/// 0.05 mm on the knife edge of crossing R = 18 cylinders builds with one round's wait and is
+/// refused with none. Two, one to spare.
+const GN_SHORT_WAIT: u32 = 2;
+
 /// The fork's stop: a certificate past this many stations is refused
 /// ([`crate::error::blend::BlendFailure::NotCertified`]), whatever its halvings.
 const GN_MAX_STATIONS: usize = 4096;
@@ -173,6 +232,11 @@ pub struct GnSectionFsg {
     /// The certificate's budget of halvings beyond [`GN_HALVINGS_PER_SPAN`] per first span:
     /// [`GN_HALVING_BUDGET`] (lowered only by this module's tests).
     halving_budget: usize,
+    /// The pieces its certificate enclosed, refused or not ([`SpanReuse::pieces`]). Not upstream.
+    pub pieces: usize,
+    /// The pieces enclosed at most, where the proof is a short one ([`Self::proving_shortly`]).
+    /// Not upstream.
+    short: Option<usize>,
     /// `m_sArcs` (3aae1c4): order 1, how the ball's circles are built.
     pub arcs: ArcSection,
 }
@@ -1317,6 +1381,8 @@ impl GnSectionFsg {
             certifications: 0,
             halvings: 0,
             halving_budget: GN_HALVING_BUDGET,
+            pieces: 0,
+            short: None,
             arcs: ArcSection {
                 approximate_arcs: true,
                 tol_percent_radius: 0.05,
@@ -1338,6 +1404,8 @@ impl GnSectionFsg {
             certifications: 0,
             halvings: 0,
             halving_budget: GN_HALVING_BUDGET,
+            pieces: 0,
+            short: None,
             arcs: ArcSection {
                 approximate_arcs: true,
                 tol_percent_radius: 0.05,
@@ -1359,6 +1427,8 @@ impl GnSectionFsg {
             certifications: 0,
             halvings: 0,
             halving_budget: GN_HALVING_BUDGET,
+            pieces: 0,
+            short: None,
             arcs,
         }
     }
@@ -1578,6 +1648,14 @@ impl GnSectionFsg {
             }
             s
         }))
+    }
+
+    /// This generator proving its surface shortly: spans cut to [`GN_SHORT_FINEST`] at the
+    /// finest, and the proof given up past `most` pieces enclosed.
+    #[must_use]
+    pub const fn proving_shortly(mut self, most: usize) -> Self {
+        self.short = Some(most);
+        self
     }
 
     /// The chord (order 0, a chamfer; solidcore's, #2486) between the feet of the point at
@@ -1988,7 +2066,8 @@ impl GnSectionFsg {
         }
 
         // the certificate
-        let (mut stations, bound, spans, [certifications, halvings]) = self.certify(
+        let mut pieces = 0;
+        let certified = self.certify(
             k,
             faces,
             leader,
@@ -2000,7 +2079,10 @@ impl GnSectionFsg {
             equal_area,
             gn_law,
             law_round.is_some(),
-        )?;
+            &mut pieces,
+        );
+        self.pieces = pieces;
+        let (mut stations, bound, spans, [certifications, halvings]) = certified?;
         self.certified_bound = bound;
         self.certified_spans = spans;
         self.certifications = certifications;
@@ -2255,7 +2337,13 @@ impl GnSectionFsg {
         // its bound sampled, not proved ("Certify geometry" off): marked so a reader proves it.
         // A chamfer held at every station is proved either way (T-7073): its stations are
         // solved from the feet's normals, which sampling the rails does not check
-        if k.uncertified() && chamfer.and_then(ChamferDefinition::station_size).is_none() {
+        // (a size only tried is sampled: [`Kernel::trying_size`])
+        let sampled = match chamfer.and_then(ChamferDefinition::station_size) {
+            None => k.uncertified(),
+            Some(StationSize::Angle(_)) => k.trying_size,
+            Some(StationSize::Setbacks(_)) => false,
+        };
+        if sampled {
             blend.mark_uncertified();
         }
         Ok(Some((Surface::from(blend), new_center)))
@@ -2283,12 +2371,18 @@ impl GnSectionFsg {
         equal_area: bool,
         law: Option<&GnLaw<'_>>,
         net_law: bool,
+        pieces: &mut usize,
     ) -> Result<(Vec<GnStation>, f64, usize, [usize; 2])> {
         // "Certify geometry" off: each span is decided by its sampled error, not proved
         // "Certify geometry" off does not skip the proof of a chamfer held at every station
         // (T-7073): sampled, its section can stand off its feet's setbacks unseen
-        let uncertified =
-            k.uncertified() && !matches!(law, Some(GnLaw::EqualSetback(_) | GnLaw::HeldAngle(_)));
+        // An angle's is sampled where the size is only tried ([`Kernel::trying_size`]): near the
+        // largest that fits one setback grows without bound, and the proof takes seconds a strip.
+        let uncertified = match law {
+            Some(GnLaw::EqualSetback(_)) => false,
+            Some(GnLaw::HeldAngle(_)) => k.trying_size,
+            _ => k.uncertified(),
+        };
         let sampled_sys = StationSystem {
             faces,
             leader: center,
@@ -2628,6 +2722,7 @@ impl GnSectionFsg {
                 inherit: item.inherit,
                 start: item.start,
                 over_is_halved: true,
+                finest: self.short.map(|_| GN_SHORT_FINEST),
                 ..SpanReuse::default()
             };
             let bound = gn_certify_span_reusing(
@@ -2652,6 +2747,7 @@ impl GnSectionFsg {
                 bound,
                 first: reuse.first,
                 kept: reuse.kept,
+                pieces: reuse.pieces,
                 vary: copy,
                 counts: counts_since(before, wk.blend_counts.get()),
             }
@@ -2660,6 +2756,8 @@ impl GnSectionFsg {
         // a span's finest proved level, kept while it is over the target: its halves start
         // from its pieces (not the fork's, which certifies each half afresh)
         let mut levels: Vec<Option<Arc<CertifiedLevel>>> = vec![None; bounds.len()];
+        // the certified spans each round left without a finite bound
+        let mut unproved_rounds = UnprovedRounds::default();
         // the span certifications made, and the spans halved (against the budget)
         let (mut certifications, mut halvings) = (0_usize, 0_usize);
         let budget = bounds
@@ -2675,6 +2773,7 @@ impl GnSectionFsg {
         let mut rounds = 0_u32;
         loop {
             let mut all = true;
+            let mut unproved = 0_usize;
             // a span's first level tried, where it inherits none (not the fork's, which
             // tries every level from 0): one coarser than the span before first proved
             let mut hint = 0_u32;
@@ -2761,6 +2860,7 @@ impl GnSectionFsg {
                         inherit: lj.as_deref(),
                         start: hint,
                         over_is_halved: true,
+                        finest: self.short.map(|_| GN_SHORT_FINEST),
                         ..SpanReuse::default()
                     };
                     let reads = reuse.reads_start(a.s, b.s);
@@ -2786,6 +2886,7 @@ impl GnSectionFsg {
                         }
                         *bj = made.bound?;
                         reuse.kept = made.kept;
+                        reuse.pieces = made.pieces;
                         made.first
                     } else {
                         *bj = gn_certify_span_reusing(
@@ -2807,6 +2908,19 @@ impl GnSectionFsg {
                         )?;
                         reuse.first
                     };
+                    *pieces = pieces.saturating_add(reuse.pieces);
+                    if self.short.is_some_and(|most| *pieces > most) {
+                        return Err(SolidError::blend(
+                            OP_CERTIFY,
+                            BlendFailure::NotCertified {
+                                halvings,
+                                stations: stations.len(),
+                            },
+                        ));
+                    }
+                    if !bj.is_finite() {
+                        unproved += 1;
+                    }
                     // the next span's first level: one coarser than this one's first proved
                     hint = start_after(first);
                     if let (Some(&parent), Some(count)) = (parents.get(j), stalled.get_mut(j)) {
@@ -2840,6 +2954,17 @@ impl GnSectionFsg {
             }
             if all {
                 break;
+            }
+            let judged = self.short.is_none() || rounds >= GN_SHORT_WAIT;
+            if net_law && judged && unproved_rounds.stuck_after(unproved) {
+                // the budget's refusal, only earlier, so a caller acts on it the same
+                return Err(SolidError::blend(
+                    OP_CERTIFY,
+                    BlendFailure::NotCertified {
+                        halvings,
+                        stations: stations.len(),
+                    },
+                ));
             }
             // the spans this round halves (a bound that is no number is over the target)
             let over = bounds
@@ -3059,6 +3184,8 @@ struct SpanAhead {
     first: Option<u32>,
     /// [`SpanReuse::kept`].
     kept: Option<CertifiedLevel>,
+    /// [`SpanReuse::pieces`].
+    pieces: usize,
     /// Its copy of the varying thumbweight, where the section's varies.
     vary: Option<GnVarying>,
     /// The blend counts its worker's kernel added while working it out ([`BlendCounts`]).
@@ -3171,6 +3298,7 @@ fn work_ahead(
                 )),
                 first: None,
                 kept: None,
+                pieces: 0,
                 vary: None,
                 counts: BlendCounts::default(),
             },
@@ -3301,6 +3429,44 @@ mod tests {
     use crate::geom::extent2d::Extent2d;
     use crate::math::Vec2;
     use crate::surface::plane::Plane;
+
+    /// #32976: the spans left unproved round by round, as measured on variable rounds. A proof
+    /// that does not close in is given up after three rounds of halving that did not help, or
+    /// two that nearly doubled them; one that closes is not, however many it starts from.
+    #[test]
+    fn a_proof_that_does_not_close_in_is_given_up() {
+        let stops_after = |rounds: &[usize]| {
+            let mut seen = UnprovedRounds::default();
+            rounds.iter().position(|&now| seen.stuck_after(now))
+        };
+        for (stuck, at) in [
+            // knife edges between two bars
+            (&[38, 67, 133, 265, 529][..], 2),
+            (&[36, 65, 116, 230, 460], 2),
+            (&[33, 46, 87, 172, 344], 3),
+            (&[34, 62, 89, 138, 261], 3),
+            (&[5, 6, 7, 13, 25, 48], 3),
+            (&[15, 2, 3, 4, 6, 9, 17, 30], 5),
+            (&[23, 35, 24, 19, 12, 12, 12, 14, 19], 7),
+        ] {
+            assert_eq!(stops_after(stuck), Some(at), "{stuck:?}");
+        }
+        for closes in [
+            // rims cut by notches
+            &[64, 0][..],
+            &[48, 0],
+            // half bores and knife edges
+            &[10, 0, 0, 0],
+            &[22, 28, 30, 0, 0],
+            &[15, 22, 14, 5, 4, 2],
+            &[14, 22, 14, 10, 8, 5],
+            &[17, 14, 14, 6, 4, 2, 0],
+            &[22, 18, 13, 5, 2, 1, 1, 1, 1, 1],
+            &[21, 16, 13, 9, 5, 4, 1, 0],
+        ] {
+            assert_eq!(stops_after(closes), None, "{closes:?}");
+        }
+    }
 
     /// A curved patch: one bicubic span over [0, 1] x [0, 1].
     fn dome() -> Surface {
@@ -3629,6 +3795,43 @@ mod tests {
             .unwrap();
     }
 
+    /// #32976: a short proof builds the round to the same target, and is refused as not certified
+    /// once it has enclosed more pieces than it may.
+    #[test]
+    fn a_short_proof_builds_the_round_or_stops_at_its_pieces() {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                let k = Kernel::default();
+                let round = |short: Option<usize>| {
+                    let budget = GN_HALVING_BUDGET;
+                    round_at_cylinder_root_proved(&k, 1, 1e-4, 1.0, budget, &[0.0, 1.0], short)
+                };
+                let shortly =
+                    GnSectionFsg::circle(ArcSection::default()).proving_shortly(GN_SHORT_PIECES);
+                assert_eq!(shortly.short, Some(GN_SHORT_PIECES));
+                let (built, g) = round(shortly.short);
+                built.unwrap();
+                assert!(g.certified_bound <= 0.1 * 1e-4);
+                let needed = g.pieces;
+                assert!(needed > 4 && needed <= GN_SHORT_PIECES, "{needed}");
+                assert!(round(Some(needed)).0.is_ok());
+                let (refused, g) = round(Some(needed - 1));
+                assert!(g.pieces >= needed);
+                let error = refused.unwrap_err();
+                assert!(
+                    matches!(
+                        error.blend_failure(),
+                        Some(BlendFailure::NotCertified { .. })
+                    ),
+                    "{error:?}"
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     /// A round that halves every first span through two full levels builds on the per-span
     /// part of the budget alone ([`GN_HALVINGS_PER_SPAN`], fifteen halvings per first span): the
     /// same ball with 15 knots inserted in its centre line (16 first spans, the same geometry)
@@ -3714,6 +3917,19 @@ mod tests {
         scale: f64,
         budget: usize,
         wall_knots: &[f64],
+    ) -> (Result<Surface>, GnSectionFsg) {
+        round_at_cylinder_root_proved(k, knots, tol, scale, budget, wall_knots, None)
+    }
+
+    /// [`round_at_cylinder_root`] with the short proof's pieces.
+    fn round_at_cylinder_root_proved(
+        k: &Kernel,
+        knots: usize,
+        tol: f64,
+        scale: f64,
+        budget: usize,
+        wall_knots: &[f64],
+        short: Option<usize>,
     ) -> (Result<Surface>, GnSectionFsg) {
         use crate::geom::vector3d::Point3;
         use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
@@ -3802,6 +4018,7 @@ mod tests {
         });
         assert_eq!(g.halving_budget, GN_HALVING_BUDGET);
         g.halving_budget = budget;
+        g.short = short;
         let built = g.build_with_radius(
             k,
             &center,
@@ -3827,6 +4044,7 @@ mod tests {
                     bound: Ok(bound),
                     first: Some(start + 1),
                     kept: None,
+                    pieces: 0,
                     vary: None,
                     counts: BlendCounts::default(),
                 },

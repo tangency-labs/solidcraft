@@ -3,7 +3,8 @@
 //! the inputs (`solidcraft_kernel_solidcore::checks`), and has the adapter adopt what it made;
 //! else solidcore runs it.
 //!
-//! Faces taken out or away: [`copy_faces`], [`unstitch`], [`remove_faces`], [`reverse_faces`].
+//! Faces taken out or away: [`copy_faces`], [`unstitch`], [`unstitch_edges`], [`remove_faces`],
+//! [`reverse_faces`].
 //! Faces added or grown: [`patch_edges`], [`patch_edges_on_face`], [`extend`],
 //! [`extend_surface`], [`extend_surface_growing_target`], [`blend_between`].
 //! Bodies joined or reshaped: [`stitch`], [`morph_surface`].
@@ -164,6 +165,17 @@ pub fn unstitch(body: &Body, at: &[Vec3]) -> Result<(Vec<Body>, Option<Body>)> {
     crate::held_kernel::reran("unstitch", || adapter::unstitch(body, at))
 }
 
+/// A body opened along the picked edges: each picked edge an open edge of each face it bounded,
+/// and each set of faces the cuts separate off a surface body of its own; the faces left, one body
+/// ([`adapter::unstitch_edges`]). Solidcore runs it: no kernel interface takes it yet.
+///
+/// # Errors
+/// The kernel's refusal (a point near no edge, an edge open already, a solid with a cavity).
+pub fn unstitch_edges(body: &Body, at: &[Vec3]) -> Result<(Vec<Body>, Option<Body>)> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Split);
+    crate::held_kernel::reran("unstitch edges", || adapter::unstitch_edges(body, at))
+}
+
 /// A surface body with the picked faces turned over ([`adapter::reverse_faces`]).
 ///
 /// # Errors
@@ -204,6 +216,28 @@ pub fn stitch(bodies: &[&Body], tol: f64) -> Result<Body> {
     crate::held_kernel::reran("stitch", || adapter::stitch(bodies, tol))
 }
 
+/// [`stitch`], the faces numbered by the `rank` of the body each came from
+/// ([`adapter::surfaces::stitch_ranked`]).
+///
+/// # Errors
+/// [`stitch`]'s.
+pub fn stitch_ranked(bodies: &[&Body], tol: f64, rank: &[usize]) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
+    checks::stitch(bodies.len())?;
+    crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_ranked(bodies, tol, rank))
+}
+
+/// The body each face of `bodies` sewn as [`stitch`] sews them comes from, in face order
+/// ([`adapter::surfaces::stitch_order`]).
+///
+/// # Errors
+/// The kernel's refusal (no bodies, or ones it cannot sew).
+pub fn stitch_order(bodies: &[&Body], tol: f64) -> Result<Option<Vec<usize>>> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
+    checks::stitch(bodies.len())?;
+    crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_order(bodies, tol))
+}
+
 /// Sew for the explicit Sew command at its requested gap limit.
 ///
 /// # Errors
@@ -212,6 +246,18 @@ pub fn stitch_at_requested_tolerance(bodies: &[&Body], tol: f64) -> Result<Body>
     let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
     checks::stitch(bodies.len())?;
     crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_at_requested_tolerance(bodies, tol))
+}
+
+/// Surface bodies sewn as [`stitch`] sews them (with `requested`, as
+/// [`stitch_at_requested_tolerance`]), a result whose shells close staying a surface with nothing
+/// inside ([`adapter::surfaces::stitch_as_surface`]).
+///
+/// # Errors
+/// The kernel's refusal when the bodies cannot be sewn.
+pub fn stitch_as_surface(bodies: &[&Body], tol: f64, requested: bool) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
+    checks::stitch(bodies.len())?;
+    crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_as_surface(bodies, tol, requested))
 }
 
 /// A planar surface's picked straight edges moved outward by `distance` ([`adapter::extend`]).
@@ -264,6 +310,15 @@ pub fn extend_surface_noted(body: &Body, at: &[Vec3], opts: &adapter::ExtendOpti
     adapter::extend_surface_noted(body, at, opts)
 }
 
+/// Where the sheet `out`, extended from `body`, now runs through another of its own faces
+/// ([`adapter::extension_crossings`]): a point for each pair of faces that did not cross before.
+///
+/// # Errors
+/// The work was stopped.
+pub fn extension_crossings(body: &Body, out: &Body) -> Result<Vec<Vec3>> {
+    adapter::extension_crossings(body, out)
+}
+
 /// A blend surface between edge chains of two bodies, sewn to them when `stitch` says, with the
 /// largest gap left at its boundaries ([`adapter::blend_between`]).
 ///
@@ -296,8 +351,9 @@ pub fn blend_between(
         if !stitch {
             return Ok((blend, gap));
         }
-        // Sewn as solidcore's blend is: the stitch asks the same kernel.
-        return Ok((self::stitch(&[a, b, &blend], gap * 1.05 + 1e-9)?, gap));
+        // Sewn as solidcore's blend is, by the same kernel; the plain fit is solidcore's.
+        let plain = || adapter::plain_blend(a, picks_a, b, picks_b, orders, crown, align, seam, samples);
+        return adapter::sew_blend((a, picks_a), (b, picks_b), (blend, gap), plain, self::stitch);
     }
     crate::held_kernel::reran("blend", || adapter::blend_between(a, picks_a, b, picks_b, orders, crown, align, seam, samples, stitch))
 }
@@ -439,6 +495,43 @@ mod tests {
         assert!((got_box.min.z - want_box.min.z).abs() < 1e-9 && (want_box.min.z - 5.0).abs() < 0.1, "morph: the block raised 5: {got_box:?}");
         for body in [&held, &held_a, &held_b, &held_block, &held_low, &held_high] {
             assert!(!body.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+        }
+    }
+
+    /// Slots 5 above one another whose blend SMLib's check refuses sewn within its gap: 80 x 2 and
+    /// 80 x 3, left apart from it, and 40 x 20 and 40 x 2 across it, one solid of the plain fit. A
+    /// registered kernel sews them as solidcore does, with the same gap.
+    #[test]
+    fn a_registered_kernel_sews_a_blend_that_strays_from_its_edges_as_solidcore_does() {
+        use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2};
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME, hold};
+        use std::f64::consts::{FRAC_PI_2, PI};
+        let slot = |r: f64, h: f64, quarter: f64, z: f64, rim: f64| {
+            let turned = |x: f64, y: f64| if quarter == 0.0 { Vec2::new(x, y) } else { Vec2::new(-y, x) };
+            let segs = vec![
+                Seg2::Line { a: turned(-h, -r), b: turned(h, -r) },
+                Seg2::Arc { center: turned(h, 0.0), radius: r, start: quarter - FRAC_PI_2, sweep: PI },
+                Seg2::Line { a: turned(h, r), b: turned(-h, r) },
+                Seg2::Arc { center: turned(-h, 0.0), radius: r, start: quarter + FRAC_PI_2, sweep: PI },
+            ];
+            let body = crate::extrude(&Plane::XY, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], z, z + 10.0).unwrap().remove(0);
+            let picks = [(0.0, -r), (h + r, 0.0), (0.0, r), (-h - r, 0.0)].map(|(x, y)| turned(x, y));
+            (body, picks.map(|p| Vec3::new(p.x, p.y, rim)))
+        };
+        for (low, high, shells, faces, solid) in [
+            (slot(1.0, 39.0, 0.0, 0.0, 10.0), slot(1.5, 38.5, 0.0, 15.0, 15.0), 3, 13, false),
+            (slot(10.0, 10.0, 0.0, 0.0, 10.0), slot(1.0, 19.0, FRAC_PI_2, 15.0, 15.0), 1, 11, true),
+        ] {
+            let ((low, rim_low), (high, rim_high)) = (low, high);
+            let blend = |a: &Body, b: &Body| blend_between(a, &rim_low, b, &rim_high, [Continuity::G0; 2], [0.0; 2], None, None, 41, true).unwrap();
+            let (want, want_gap) = blend(&low, &high);
+            let (held_low, held_high) = (hold(low.clone()), hold(high.clone()));
+            let (got, got_gap) = crate::held_kernel::with(Arc::new(LoopbackKernel), || blend(&held_low, &held_high));
+            assert!(got.held_body().is_some_and(|b| b.backend().0 == NAME), "the loopback holds the result");
+            assert_eq!(got_gap, want_gap);
+            let counts = |b: &Body| (b.shell_count(), b.face_count(), b.edge_count());
+            assert_eq!((want.shell_count(), want.face_count(), !want.is_surface()), (shells, faces, solid));
+            assert_eq!((counts(&got), got.is_surface()), (counts(&want), want.is_surface()));
         }
     }
 }

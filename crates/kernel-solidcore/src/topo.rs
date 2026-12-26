@@ -101,8 +101,9 @@ struct Faces<'a> {
     /// The body, for what the kernel is asked of it.
     body: &'a Body,
     /// The vertices where a crease closes ([`crate::blend::crease_closings_read`]), asked the
-    /// first time one is; `None` where the query failed, which leaves the faces incomplete.
-    closings: OnceCell<Option<Vec<usize>>>,
+    /// first time one is; [`crate::blend::CreaseClosings::Interrupted`] leaves the faces
+    /// incomplete.
+    closings: OnceCell<crate::blend::CreaseClosings>,
     /// [`Faces::same`]'s answer for each pair of faces asked: the walks of a whole edge ask it
     /// again at every end, and for two free-form faces each answer compares their surfaces
     /// and recognises a revolution in each (#7961: 1.6 s of a ball screw's first hover).
@@ -146,15 +147,14 @@ impl<'a> Faces<'a> {
         }
     }
 
-    /// Whether every item a body another kernel holds was asked for so far was given: false
-    /// once its kernel gave no answer for one, or once the crease query failed. Otherwise
-    /// always true for a record.
+    /// Whether every item a body another kernel holds was asked for so far was given, and no
+    /// crease query was transiently interrupted (`Reentered`, `Cancelled`, `OutOfFuel`).
     fn complete(&self) -> bool {
         let given = match &self.shape {
             Shape::Record(_) => true,
             Shape::Held(h) => !h.missing.get(),
         };
-        given && !matches!(self.closings.get(), Some(None))
+        given && !matches!(self.closings.get(), Some(crate::blend::CreaseClosings::Interrupted))
     }
 
     fn face_count(&self) -> usize {
@@ -257,14 +257,13 @@ impl<'a> Faces<'a> {
         }
     }
 
-    /// Whether a crease closes at vertex `v` ([`crate::blend::crease_closings_read`]). Where the
-    /// query failed (cancelled mid-pick, #30729 review) the crease counts as closing, so the
-    /// pieces stay apart, and [`Self::complete`] is false: a table read from these faces is not
-    /// kept, and the next pick asks again.
+    /// Whether a crease closes at vertex `v` ([`crate::blend::crease_closings_read`]). When the
+    /// query was refused or interrupted, the crease counts as closing so the pieces stay apart;
+    /// only a transient interruption leaves [`Self::complete`] false so the next pick asks again.
     fn closes(&self, v: u32) -> bool {
         match self.closings.get_or_init(|| crate::blend::crease_closings_read(self.body)) {
-            Some(closings) => closings.binary_search(&(v as usize)).is_ok(),
-            None => true,
+            crate::blend::CreaseClosings::Known(closings) => closings.binary_search(&(v as usize)).is_ok(),
+            crate::blend::CreaseClosings::Refused | crate::blend::CreaseClosings::Interrupted => true,
         }
     }
 
@@ -383,6 +382,26 @@ fn is_seam(faces: &Faces, e: usize, fs: &[usize]) -> bool {
 pub fn seam_flags(b: &Body, _mesh: &Mesh) -> Vec<bool> {
     let faces = Faces::of(b, surface_tol(b));
     (0..faces.edge_count()).map(|e| is_seam(&faces, e, &faces.edge_faces(e))).collect()
+}
+
+/// Pairs of distinct faces `(x, y)` that meet along a seam of one curved surface and not along an
+/// authored Split Face line ([`Body::split_keep`]): e.g. the two pieces of a split cylinder half
+/// that crosses the cylinder's own periodic seam. Reads exact geometry only.
+pub fn seam_face_pairs(b: &Body) -> Vec<(usize, usize)> {
+    let faces = Faces::of(b, surface_tol(b));
+    let keep = b.split_keep();
+    let mut pairs = Vec::new();
+    for e in 0..faces.edge_count() {
+        let fs = faces.edge_faces(e);
+        if let [x, y] = fs.as_slice()
+            && *x != *y
+            && is_seam(&faces, e, &fs)
+            && (keep.is_empty() || !on_split_line(&faces.edge_points(e), keep))
+        {
+            pairs.push((*x, *y));
+        }
+    }
+    pairs
 }
 
 /// Most record edges [`whole_edge`] gathers into one edge.
@@ -713,10 +732,19 @@ fn polygon_area(faces: &Faces, f: usize) -> f64 {
 /// (#35280).
 pub fn merged_topology(b: &Body) -> Result<TopoCounts> {
     let body_tol = b.tolerance().max(1e-9);
-    let faces = Faces::of(b, body_tol);
+    // Of a moved part, its record is not made for the counts: that proves the bound of every
+    // offset face again, which nothing here reads (#26513).
+    let looked_at = b.record.moved_to_look_at();
+    let faces = match &looked_at {
+        Some(record) => Faces::new(b, record, body_tol),
+        None => Faces::of(b, body_tol),
+    };
     let nf = faces.face_count();
     let tiny = (body_tol * 1e-3).min(1e-9).det_powi(2);
-    let degenerate: Vec<bool> = (0..nf).map(|f| polygon_area(&faces, f) < tiny && face_area_exact(b, f) < tiny).collect();
+    // A move keeps every area, so a moved part's faces are measured where it was made.
+    let made_at = OnceCell::new();
+    let area = |f: usize| face_area_exact(made_at.get_or_init(|| b.before_its_move()).as_ref().unwrap_or(b), f);
+    let degenerate: Vec<bool> = (0..nf).map(|f| polygon_area(&faces, f) < tiny && area(f) < tiny).collect();
     let is_deg = |f: usize| degenerate.get(f).copied().unwrap_or(false);
 
     // Edge → faces, edge → vertices. Vertices and edges lying on each other count once (two

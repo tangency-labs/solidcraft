@@ -23,7 +23,6 @@ crates/design-preview/src/model.rs:Mesh::corners triangles=1
 crates/design-preview/src/model.rs:Mesh::decode triangles=1
 crates/design-preview/src/model.rs:decode triangles=1
 crates/design-preview/src/model.rs:unit hypot=2
-crates/doc/src/appearance.rs:closest_on_triangle dot=6
 crates/doc/src/appearance.rs:nearest_face closest_on_triangle=1,triangles=1
 crates/doc/src/assembly.rs:CapturedOccurrenceMove::eval_delta components=5
 crates/doc/src/assembly.rs:apply_point components=6
@@ -290,7 +289,6 @@ crates/doc/src/project.rs:at_vertices components=2,dot=1,normalized=1
 crates/doc/src/project.rs:circle3 components=1,cross=3,dot=1,normalized=1
 crates/doc/src/project.rs:circumcircle components=18
 crates/doc/src/project.rs:closest_on_segment dot=1
-crates/doc/src/project.rs:closest_on_triangle cross=4,dot=4,normalized=1
 crates/doc/src/project.rs:extruded_along cross=1,normalized=1
 crates/doc/src/project.rs:face_facing dot=3
 crates/doc/src/project.rs:first_hits normalized=1,raycast=1
@@ -370,7 +368,6 @@ crates/doc/src/sheet_surface_convert.rs:read_surfaces acos=3,components=2,cross=
 crates/doc/src/sheet_surface_convert.rs:rigid_seg cross=1
 crates/doc/src/sheet_surface_convert.rs:rip_plane cross=2,dot=1,normalized=1
 crates/doc/src/sheet_surface_convert.rs:settle dot=1,normalized=2
-crates/doc/src/sheet_surface_convert.rs:tear dot=1,normalized=1
 crates/doc/src/sheet_surface_convert.rs:to_sharp cross=1,dot=3,normalized=3
 crates/doc/src/sheet_surface_cuts.rs:arcs_near normalized=1
 crates/doc/src/sheet_surface_cuts.rs:curve_line_near dot=2,normalized=1
@@ -393,7 +390,7 @@ crates/doc/src/sheet_surface_features.rs:SurfaceSheet::curved_edge_at components
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::edge_left_by_cuts dot=2
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::edge_slants dot=2,normalized=1
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::far_edge cross=1
-crates/doc/src/sheet_surface_features.rs:SurfaceSheet::flanges_on cross=3,dot=18,normalized=1
+crates/doc/src/sheet_surface_features.rs:SurfaceSheet::flanges_on_checked cross=3,dot=18,normalized=1
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::fold_markers components=2
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::fold_panel_at components=1,normalized=1
 crates/doc/src/sheet_surface_features.rs:SurfaceSheet::fold_setup components=1,normalized=1
@@ -1305,7 +1302,6 @@ crates/geom/src/bvh.rs:farthest_along components=2
 crates/geom/src/bvh.rs:nearest_along components=2
 crates/geom/src/compare.rs:TriangleTree::nearest closest_on_triangle=1
 crates/geom/src/compare.rs:TriangleTree::new triangles=3
-crates/geom/src/compare.rs:closest_on_triangle dot=6
 crates/geom/src/compare.rs:deviate triangles=2
 crates/geom/src/compare.rs:for_each_sample cross=1
 crates/geom/src/compare.rs:pieces_estimate cross=1
@@ -1495,7 +1491,6 @@ crates/kernel-solidcore/src/body.rs:placed_mesh components=6
 crates/kernel-solidcore/src/boundary.rs:check_input normalized=1
 crates/kernel-solidcore/src/bridge.rs:ChainLine::nearest_with_distance dot=1
 crates/kernel-solidcore/src/bridge.rs:Support::station components=2,cross=1,dot=8,normalized=1
-crates/kernel-solidcore/src/bridge.rs:blend_between normalized=4
 crates/kernel-solidcore/src/bridge.rs:frames_across cross=1,normalized=1
 crates/kernel-solidcore/src/bridge.rs:frames_on cross=1,dot=1,normalized=3
 crates/kernel-solidcore/src/bridge.rs:pair_with dot=1
@@ -1889,7 +1884,6 @@ crates/sketch/src/curves.rs:conic_rho_from_point dot=1
 crates/sketch/src/curves.rs:ellipse_axes components=12,dot=2
 crates/sketch/src/curves.rs:end_curvature dot=1
 crates/sketch/src/curves.rs:fit_tangent_handles normalized=3
-crates/sketch/src/curves.rs:polyline_signed_dist cross=1,dot=1
 crates/sketch/src/curves.rs:spline_end_tangent normalized=4
 crates/sketch/src/curves.rs:spline_end_tangent_mode normalized=2
 crates/sketch/src/curves.rs:spline_end_tangent_with_handles normalized=2
@@ -2086,10 +2080,9 @@ crates/sketch/src/wire_solve.rs:WireConstraintKind::residuals atan2=1,cross=6,do
 crates/sketch/src/wire_solve.rs:lm_with_threshold solve=1
 crates/smlib/src/core/convert.rs:analytic_edge_curve cross=1
 crates/smlib/src/core/convert.rs:classify distance=2
-crates/smlib/src/core/convert.rs:conic_domain_of_nurbs cross=1,dot=4
+crates/smlib/src/core/convert.rs:conic_domain_of_nurbs cross=1,dot=3
 crates/smlib/src/core/convert.rs:flat_from_brep components=6
 crates/smlib/src/core/convert.rs:good_frame cross=1
-crates/smlib/src/core/convert.rs:make_edge_curve cross=2
 crates/smlib/src/core/convert.rs:placement cross=1
 crates/smlib/src/core/convert.rs:put_enclosing_shells_first components=2
 crates/smlib/src/core/sweep.rs:arc dot=1

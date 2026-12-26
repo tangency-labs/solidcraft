@@ -3,6 +3,8 @@ use super::*;
 
 mod bridge_panel;
 mod circular_panel;
+mod face_points_panel;
+mod interpolate_panel;
 mod mirror_panel;
 mod pipe_panel;
 mod pull_panel;
@@ -15,12 +17,14 @@ const SURFACE_LEVELS: crate::ui_kit::continuity::Levels = crate::ui_kit::continu
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Mode {
+    AddFace,
     Bridge,
     Collapse,
     EraseFill,
     Extrude,
     Fill,
     Flatten,
+    Interpolate,
     MakeCircular,
     MakeSymmetric,
     Match,
@@ -36,12 +40,14 @@ pub(super) enum Mode {
 impl Mode {
     fn title(self) -> &'static str {
         match self {
+            Self::AddFace => "forms.prototype.add_face",
             Self::Bridge => "forms.prototype.bridge",
             Self::Collapse => "forms.prototype.collapse",
             Self::EraseFill => "forms.prototype.erase_and_fill",
             Self::Extrude => "cmd.form.extrude",
             Self::Fill => "forms.prototype.fill_hole",
             Self::Flatten => "forms.prototype.flatten",
+            Self::Interpolate => "forms.interpolate.interpolate",
             Self::MakeCircular => "forms.circular.make_circular",
             Self::MakeSymmetric => "forms.symmetry.make_symmetric",
             Self::Match => "forms.prototype.match",
@@ -95,6 +101,8 @@ pub(super) struct State {
     circular: Option<circular_panel::Inputs>,
     pull: Option<pull_panel::Inputs>,
     smooth: Option<smooth_panel::Inputs>,
+    /// Add face's picked points, in order around the new face.
+    face_points: Vec<usize>,
     bridge: Option<bridge_panel::Inputs>,
     surface_partition: bool,
     surface_segments: [String; 2],
@@ -162,6 +170,7 @@ pub(super) fn inspect(app: &SolveApp) -> serde_json::Value {
 // Entry checks explain known state restrictions; command validation still qualifies the actual geometry.
 pub(super) fn topology_mode(tool: &str) -> Option<Mode> {
     match tool {
+        "add_face" => Some(Mode::AddFace),
         "thicken" => Some(Mode::Thicken),
         "match" => Some(Mode::Match),
         "fill_hole" => Some(Mode::Fill),
@@ -180,6 +189,9 @@ fn form_state_unavailable(form: &solidcraft_engine::forms_prototype::Form, mode:
     }
     if form.profile.is_some() && !matches!(mode, Some(Mode::Surface | Mode::Flatten | Mode::Smooth | Mode::Straighten | Mode::Pull)) {
         return Some("forms.prototype.surface_fixed_grid");
+    }
+    if form.matching.is_some() && mode == Some(Mode::Interpolate) {
+        return Some("forms.symmetry.detach_match");
     }
     if form.hierarchy.as_ref().is_some_and(|h| h.has_quad_cap()) && matches!(mode, Some(Mode::Bridge | Mode::Match)) {
         return Some("forms.fill.cap_topology_unavailable");
@@ -208,8 +220,11 @@ fn form_state_unavailable(form: &solidcraft_engine::forms_prototype::Form, mode:
             return Some("forms.collapse.source_unavailable");
         }
     }
-    if form.hierarchy.is_some() && matches!(mode, Some(Mode::Thicken | Mode::Weld)) {
+    if form.hierarchy.is_some() && matches!(mode, Some(Mode::AddFace | Mode::Thicken | Mode::Weld)) {
         return Some("forms.prototype.base_tool_required");
+    }
+    if mode == Some(Mode::AddFace) && form.matching.is_some() {
+        return Some("forms.symmetry.detach_match");
     }
     if mode == Some(Mode::Unweld)
         && let Some(hierarchy) = &form.hierarchy
@@ -265,7 +280,7 @@ pub(super) fn unavailable(app: &SolveApp, mode: Mode) -> Option<&'static str> {
             return Some("forms.symmetry.detach_match");
         }
     }
-    if matches!(mode, Mode::Flatten | Mode::Smooth | Mode::Straighten | Mode::Pull) && surface::cap_selected(app) {
+    if matches!(mode, Mode::Flatten | Mode::Interpolate | Mode::Smooth | Mode::Straighten | Mode::Pull) && surface::cap_selected(app) {
         return Some("forms.fill.cap_rim_editing");
     }
     if mode == Mode::Fill
@@ -486,6 +501,7 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
         circular: (mode == Mode::MakeCircular).then(|| circular_panel::Inputs::new(app)),
         pull: (mode == Mode::Pull).then(pull_panel::Inputs::new),
         smooth,
+        face_points: Vec::new(),
         bridge: (mode == Mode::Bridge).then(bridge_panel::Inputs::new),
         surface_partition: form.profile.as_ref().map_or(app.preferences.forms_surface_partition, |p| p.partition),
         surface_segments: form.profile.as_ref().map_or(["2".into(), "2".into()], |p| p.segments.map(|v| v.to_string())),
@@ -574,6 +590,12 @@ fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
     }
     if state.mode == Mode::Smooth {
         return smooth_panel::params(app, state);
+    }
+    if state.mode == Mode::Interpolate {
+        return Ok(interpolate_panel::params(state));
+    }
+    if state.mode == Mode::AddFace {
+        return face_points_panel::params(state);
     }
     if state.mode == Mode::Surface {
         let (body, _) = state.supports.get(state.support).ok_or_else(|| tr!(app, "forms.prototype.surface_required").to_owned())?;
@@ -761,6 +783,12 @@ fn show_body(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     }
     if state.mode == Mode::Smooth {
         smooth_panel::show(app, ui, state);
+    }
+    if state.mode == Mode::Interpolate {
+        interpolate_panel::show(app, ui, state);
+    }
+    if state.mode == Mode::AddFace {
+        face_points_panel::show(app, ui, state);
     }
     if state.mode == Mode::Pull {
         pull_panel::show(app, ui, state);
@@ -1017,6 +1045,9 @@ fn show_body(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     let now = ui.input(|i| i.time);
     let request = params(app, state);
     update_request(state, request, now);
+    if state.mode == Mode::AddFace {
+        face_points_panel::drop_stale_preview(app, state);
+    }
     if state.pending.is_none()
         && state.desired != state.applied
         && !state.failed.as_ref().is_some_and(|(given, _)| state.desired.as_ref() == Some(given))
@@ -1034,7 +1065,9 @@ fn show_body(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
             ui.label(tr!(app, "forms.prototype.previewing"));
         });
     }
-    if let Some(error) = state.error.as_ref().or(app.forms_prototype.live.error.as_ref()).or(app.forms_prototype.context.error.as_ref()) {
+    // An empty error shows no message (Add face before its third point); Apply waits because nothing is desired.
+    let errors = [state.error.as_ref(), app.forms_prototype.live.error.as_ref(), app.forms_prototype.context.error.as_ref()];
+    if let Some(error) = errors.into_iter().flatten().find(|error| !error.is_empty()) {
         ui.add(egui::Label::new(egui::RichText::new(error).color(Tokens::get().error)).wrap());
     }
 }
@@ -1057,6 +1090,11 @@ pub(super) fn pointer(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, input: &cr
     }
     if state.mode == Mode::Pull {
         pull_panel::pointer(app, ui, proj, input, &mut state);
+        app.forms_prototype.tool_panel = Some(state);
+        return;
+    }
+    if state.mode == Mode::AddFace {
+        face_points_panel::pointer(app, ui, proj, input, &mut state);
         app.forms_prototype.tool_panel = Some(state);
         return;
     }
@@ -1184,6 +1222,24 @@ fn update_request(state: &mut State, request: Result<serde_json::Value, String>,
         }
     }
 }
+/// What a preview's reply tells about the tool's result, for the tools that show it: Pull and
+/// Interpolate.
+fn told(reply: &serde_json::Value) -> Option<serde_json::Value> {
+    ["pull", "interpolate"].into_iter().find_map(|key| reply.get(key).cloned())
+}
+/// The report of the preview on screen; none while its inputs are not the panel's.
+fn shown_report(state: &State) -> Option<&serde_json::Value> {
+    state.report.as_ref().filter(|_| state.desired.is_some() && state.desired == state.applied && state.error.is_none())
+}
+/// A tool's result in words, each line in the text colour or, where it is no good news, as a
+/// warning.
+fn show_lines(ui: &mut egui::Ui, lines: Vec<(String, bool)>) {
+    let tokens = Tokens::get();
+    for (line, good) in lines {
+        let color = if good { tokens.text } else { tokens.warning };
+        ui.add(egui::Label::new(egui::RichText::new(line).color(color)).wrap());
+    }
+}
 fn can_apply(state: &State) -> bool {
     state.pending.is_none() && state.desired.is_some() && state.desired == state.applied && state.error.is_none()
 }
@@ -1256,7 +1312,7 @@ fn compute(app: &mut SolveApp, ctx: &egui::Context, state: &mut State, given: se
 fn compute_sync(app: &mut SolveApp, state: &mut State, given: serde_json::Value) {
     match app.session.execute("form.prototype.tool.preview", &given) {
         Ok(reply) => {
-            state.report = reply.get("pull").cloned();
+            state.report = told(&reply);
             state.applied = Some(given);
             state.failed = None;
             state.error = None;
@@ -1288,7 +1344,7 @@ pub(super) fn tick(app: &mut SolveApp) {
     if current {
         match result.and_then(|prepared| app.session.accept_commands(prepared).map_err(|e| e.to_string())) {
             Ok(replies) => {
-                state.report = replies.iter().find_map(|(_, reply)| reply.get("pull").cloned());
+                state.report = replies.iter().find_map(|(_, reply)| told(reply));
                 state.applied = Some(given);
                 state.failed = None;
                 state.error = None;
@@ -1317,6 +1373,15 @@ pub(super) fn cancel(app: &mut SolveApp) {
     }
 }
 
+/// Whether Add face is open with a point picked, so [`take_back_point`] has one to take back.
+pub(super) fn can_take_back_point(app: &SolveApp) -> bool {
+    app.forms_prototype.tool_panel.as_ref().is_some_and(|state| state.mode == Mode::AddFace && !state.face_points.is_empty())
+}
+/// Backspace or the Undo key in Add face: take back the last picked point. False when another tool
+/// is open or no point is picked.
+pub(super) fn take_back_point(app: &mut SolveApp) -> bool {
+    app.forms_prototype.tool_panel.as_mut().is_some_and(|state| state.mode == Mode::AddFace && face_points_panel::take_back(state))
+}
 #[cfg(all(test, not(target_arch = "wasm32")))]
 /// Tests: wait for the open tool's preview (see [`super::wait_for_workers`]).
 pub(super) fn wait_for_worker(app: &mut SolveApp) {
@@ -1800,6 +1865,71 @@ mod tests {
         assert_eq!(app.session.forms_prototype.as_ref().unwrap().definition(), original);
         assert!(app.session.forms_prototype.as_ref().unwrap().pipe_segments.is_empty());
         assert!(!matching(&app));
+    }
+    #[test]
+    fn pipe_ribbon_sends_the_end_shapes_and_reopens_with_the_forms_own() {
+        use solidcraft_feature_forms::pipe_network::EndShape;
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.session.execute("sketch.create", &json!({"plane":"XY","name":"Rod"})).unwrap();
+        app.session.execute("sketch.line", &json!({"points":[[0,0],[40,0]]})).unwrap();
+        app.session.execute("sketch.finish", &json!({})).unwrap();
+        app.start("form.pipe");
+        assert!(matching(&app));
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        // The rows open on the default and send it by name.
+        assert_eq!(pipe_panel::ends_for_test(&state), [EndShape::Soft; 2]);
+        let given = params(&app, &state).unwrap();
+        assert_eq!((&given["pipe"]["start"], &given["pipe"]["end"]), (&json!("soft"), &json!("soft")));
+        pipe_panel::set_ends_for_test(&mut state, [EndShape::Point, EndShape::Open]);
+        let given = params(&app, &state).unwrap();
+        assert_eq!((&given["pipe"]["start"], &given["pipe"]["end"]), (&json!("point"), &json!("open")));
+        app.forms_prototype.tool_panel = Some(state);
+        let revision = app.session.forms_prototype.as_ref().unwrap().revision;
+        let prepared = app.session.scratch().compute_commands(&[("form.prototype.tool.preview".into(), given.clone())], None).unwrap();
+        inject(&mut app, revision, given, prepared);
+        tick(&mut app);
+        // The preview: a creased tip control one radius before the start, and the end left open.
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        assert_eq!(form.cage.vertex_creases.len(), 1);
+        assert!(form.control_positions()[form.cage.vertex_creases[0].vertex].dist(Vec3::new(-5.0, 0.0, 0.0)) < 1e-9);
+        assert_eq!(form.cage.boundary_loops().unwrap().len(), 1);
+        assert!(run(&mut app, "form.prototype.tool.apply", json!({})));
+        let settings = &app.session.forms_prototype.as_ref().unwrap().pipe.as_ref().unwrap().settings;
+        assert_eq!([settings.start, settings.end], [EndShape::Point, EndShape::Open]);
+        // Pipe settings opens the panel on the Form's own shapes.
+        start(&mut app, Mode::Pipe);
+        let state = app.forms_prototype.tool_panel.take().unwrap();
+        assert_eq!(pipe_panel::ends_for_test(&state), [EndShape::Point, EndShape::Open]);
+        let given = params(&app, &state).unwrap();
+        assert_eq!((&given["pipe"]["start"], &given["pipe"]["end"]), (&json!("point"), &json!("open")));
+        app.forms_prototype.tool_panel = Some(state);
+        cancel(&mut app);
+    }
+    /// The start dot follows the network's word on closure: a line's segment starts at the
+    /// line's first point, a circle's closed loop has no start.
+    #[test]
+    fn pipe_start_dot_marks_an_open_segment_and_not_a_closed_loop() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        let line = app.session.execute("sketch.create", &json!({"plane":"XY","name":"Rod"})).unwrap()["sketch"].as_u64().unwrap();
+        app.session.execute("sketch.line", &json!({"points":[[0,0],[40,0]]})).unwrap();
+        app.session.execute("sketch.finish", &json!({})).unwrap();
+        let circle = app.session.execute("sketch.create", &json!({"plane":"XY","name":"Ring"})).unwrap()["sketch"].as_u64().unwrap();
+        app.session.execute("sketch.circle.center", &json!({"center":[0,50],"radius":10})).unwrap();
+        app.session.execute("sketch.finish", &json!({})).unwrap();
+
+        app.session.execute("form.pipe", &json!({"sketch":line,"diameter":4})).unwrap();
+        let segments = &app.session.forms_prototype.as_ref().unwrap().pipe_segments;
+        assert_eq!(segments.len(), 1);
+        assert!(!segments[0].closed);
+        let start = pipe_panel::start_dot_for_test(&app, 0).expect("an open segment has a start");
+        assert!(start.dist(Vec3::ZERO) < 1e-9, "{start:?}");
+        app.session.execute("form.prototype.close", &json!({})).unwrap();
+
+        app.session.execute("form.pipe", &json!({"sketch":circle,"diameter":4})).unwrap();
+        let segments = &app.session.forms_prototype.as_ref().unwrap().pipe_segments;
+        assert_eq!(segments.len(), 1);
+        assert!(segments[0].closed);
+        assert_eq!(pipe_panel::start_dot_for_test(&app, 0), None);
     }
     #[test]
     fn extrude_ribbon_previews_a_sketch_profile_with_expression_fields_and_cancels_to_its_source() {
@@ -2375,7 +2505,7 @@ mod tests {
             update_request(state, Ok(given.clone()), 0.0);
             compute_sync(&mut app, state, given);
             assert!(state.error.is_none(), "{:?}", state.error);
-            let report = pull_panel::shown(state).unwrap().clone();
+            let report = shown_report(state).unwrap().clone();
             (pull_panel::lines(&app, &report), pull_panel::marks(&report).len())
         };
         let (lines, marks) = told(&mut state, false, "");
@@ -2383,7 +2513,7 @@ mod tests {
         assert_eq!((lines.len(), marks), (1, 1), "{lines:?}");
         let (lines, marks) = told(&mut state, true, "");
         assert!(lines[0].0.starts_with("Offset kept") && lines[0].0.contains("0.005") && lines[0].1, "{lines:?}");
-        let raised = &pull_panel::shown(&state).unwrap()["clearance"]["raised"];
+        let raised = &shown_report(&state).unwrap()["clearance"]["raised"];
         assert!(lines[1].0.starts_with(&format!("Points raised: {raised}, ")), "{raised}: {lines:?}");
         assert_eq!(marks, 0);
         // The six points over the middles of the box's faces are 6.5 mm off it, the others nearer.
@@ -2391,7 +2521,7 @@ mod tests {
         assert!(lines.last().unwrap().0.ends_with("6 (out of reach)."), "{lines:?}");
         // With other inputs in the panel the result is not shown.
         update_request(&mut state, Ok(json!({"pull":{}})), 1.0);
-        assert!(pull_panel::shown(&state).is_none());
+        assert!(shown_report(&state).is_none());
         // What the rest of the Form does is a line of its own, and every verdict has words.
         for (verdict, reason, says) in
             [("unproven", "work_limit", "not proved"), ("not_measured", "sheet", "surface body"), ("not_measured", "form_kind", "refinement")]

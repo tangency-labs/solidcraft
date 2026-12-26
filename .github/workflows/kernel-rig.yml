@@ -84,7 +84,6 @@ env:
   # The build job keeps target/ on a Blacksmith sticky disk that main's pushes write, as ci.yml's
   # build jobs do (WARM_TARGET there); change it to start the disk afresh.
   WARM_TARGET: target-v2
-  SCCACHE_IDLE_TIMEOUT: "0"
 
 jobs:
   plan:
@@ -215,9 +214,6 @@ jobs:
       tree: ${{ steps.merged.outputs.tree }}
     env:
       CARGO_INCREMENTAL: "0"
-      RUSTC_WRAPPER: sccache
-      SCCACHE_DIR: /home/runner/.cache/sccache
-      SCCACHE_CACHE_SIZE: 10G
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/merge-main
@@ -230,15 +226,6 @@ jobs:
       - name: Size parallel compiles to the job's memory
         run: scripts/ci/build-jobs.sh
       - uses: dtolnay/rust-toolchain@1.99.1
-      # Only pushes to main and develop commit the cache; pull requests, merge groups and forks
-      # mount a clone and never write back.
-      - name: Mount the compiler cache
-        uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
-        continue-on-error: true
-        with:
-          key: ${{ github.repository }}-sccache-kernel-rig
-          path: /home/runner/.cache/sccache
-          commit: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') && 'on-change' || 'false' }}
       # target/ from main's last rig build; scripts/ci/warm_target.py marks what changed since its
       # tree, so Cargo rebuilds only those crates and what depends on them.
       - name: Mount the build directory
@@ -257,19 +244,11 @@ jobs:
           key: kernel-rig
           cache-targets: "false"
           save-if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') }}
-      - name: Set up compiler cache
-        id: sccache
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        with:
-          version: v0.16.0
-        # A failed download of sccache (GitHub release outages answer 504) must not fail the build.
-        continue-on-error: true
-      - name: Build without the compiler cache if it could not be set up
-        if: steps.sccache.outcome == 'failure'
-        run: echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
       # The profiling profile is the release profile without LTO: the same opt-level 3 code, and
       # the thin-LTO link alone took about 11 minutes and 10.8 GB (#25070). On all 1044 cases the
       # results were the same as the release build's, with 2 percent more instructions.
+      # Without sccache: target/ is warm, so it never hit, and Cargo then starts a crate only when the ones
+      # it needs are compiled to the end. 11.2 minutes without it, 15.0 with it, after a kernel change.
       - name: "Build the CLI (profiling: release without LTO) and the rig's runner"
         run: |
           cargo build --profile profiling --locked -p solidcraft-cli
@@ -400,7 +379,11 @@ jobs:
       - name: Pack the binaries
         if: needs.plan.outputs.shards != '[]'
         run: |
-          tar -cf "$RUNNER_TEMP/kernel-rig-bin.tar" -C target profiling/solidcraft-cli debug/xtask
+          # What the CLI was built from, beside it: the commit, then the binary's SHA-256. On a pull
+          # request the commit is the merge onto main (merge-main), not the pull request's head.
+          git rev-parse HEAD > target/profiling/solidcraft-cli.commit
+          sha256sum target/profiling/solidcraft-cli | cut -d' ' -f1 >> target/profiling/solidcraft-cli.commit
+          tar -cf "$RUNNER_TEMP/kernel-rig-bin.tar" -C target profiling/solidcraft-cli profiling/solidcraft-cli.commit debug/xtask
           # Main's recorded results for the result-number check, when fetched: target/base/.
           if [ -d "$RUNNER_TEMP/bin/base" ]; then tar -rf "$RUNNER_TEMP/kernel-rig-bin.tar" -C "$RUNNER_TEMP/bin" base; fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -409,9 +392,6 @@ jobs:
           name: kernel-rig-bin
           path: ${{ runner.temp }}/kernel-rig-bin.tar
           retention-days: 1
-      - name: Compiler cache statistics
-        if: always()
-        run: if command -v sccache >/dev/null; then sccache --show-stats; else echo "sccache was not set up; built without it"; fi
 
   shard:
     name: Kernel rig (${{ matrix.group.name }})

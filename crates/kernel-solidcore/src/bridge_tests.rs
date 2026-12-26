@@ -661,6 +661,99 @@ fn the_solid_of_two_cylinders_joined_by_a_blend_shells() {
     assert_eq!((grown.face_count(), grown.edge_count(), grown.vertex_count()), (5, 7, 4), "outward");
 }
 
+/// #38505's cylinders, both 10 high: radius 4 from z = 0, and radius 18 from `gap` above it,
+/// turned by `turn` about the axis (its rims' vertices with it).
+fn coaxial_cylinders(gap: f64, turn: f64) -> (Body, Body) {
+    let low = cylinder(Vec3::ZERO, Vec3::Z, 4.0, 10.0).unwrap();
+    let high = cylinder(Vec3::new(0.0, 0.0, 10.0 + gap), Vec3::Z, 18.0, 10.0).unwrap();
+    (low, crate::transform(&high, Vec3::ZERO, Vec3::ZERO, Vec3::Z, turn).unwrap())
+}
+
+/// The two rims of [`coaxial_cylinders`] blended at 41 stations (Blend Surface's own count) and
+/// stitched: its faces and its volume, checked closed.
+fn coaxial_blend(gap: f64, turn: f64, orders: [Continuity; 2]) -> (usize, f64) {
+    let (low, high) = coaxial_cylinders(gap, turn);
+    let (rim_low, rim_high) = ([Vec3::new(4.0, 0.0, 10.0)], [Vec3::new(18.0, 0.0, 10.0 + gap)]);
+    let (made, _) = blend_between(&low, &rim_low, &high, &rim_high, orders, [0.0, 0.0], None, None, 41, true)
+        .unwrap_or_else(|e| panic!("gap {gap}, turned {turn}, {orders:?}: {e}"));
+    assert!(!made.is_surface(), "gap {gap}, turned {turn}, {orders:?}: not closed");
+    (made.face_count(), made.volume_at(1e-6).unwrap())
+}
+
+/// Rims whose vertices stand at one angle pair vertex to vertex at any size: the second rim's
+/// stations start on its vertex itself, not a rounding error to one side of it (#38505).
+#[test]
+fn a_closed_rim_in_line_with_the_first_starts_on_its_own_vertex() {
+    for gap in [2.0, 5.0, 10.0, 20.0, 30.0] {
+        let (low, high) = coaxial_cylinders(gap, 0.0);
+        let line = |body: &Body, pick: Vec3| ChainLine::of(body, &chain(body, &[pick]).unwrap()).unwrap();
+        let low = line(&low, Vec3::new(4.0, 0.0, 10.0));
+        let high = line(&high, Vec3::new(18.0, 0.0, 10.0 + gap));
+        let (start, backwards) = pair_with(&low.stations(41, 0.0, false).unwrap(), &high, None).unwrap();
+        for count in [41, 81] {
+            let paired = high.stations(count, start, backwards).unwrap();
+            assert_eq!(paired[0].p, high.samples[0].p, "gap {gap}, {count} stations: the blend's seam is off the rim's vertex");
+        }
+    }
+}
+
+/// Station `i` of a closed chain lies at `total * i / (count - 1)`, rounded in that order. That keeps
+/// a blend between closed chains, if not refitted, the same to the last bit as in earlier versions.
+/// At `total * (i / (count - 1))` it is a rounding error off.
+#[test]
+fn a_closed_chains_stations_are_rounded_in_one_order() {
+    let (low, high) = coaxial_cylinders(5.0, 1.0);
+    for (body, pick) in [(&low, Vec3::new(4.0, 0.0, 10.0)), (&high, Vec3::new(18.0, 0.0, 15.0))] {
+        let line = ChainLine::of(body, &chain(body, &[pick]).unwrap()).unwrap();
+        let total = line.length();
+        for (start, backwards, sign) in [(0.0, false, 1.0), (0.3 * total, false, 1.0), (0.3 * total, true, -1.0)] {
+            let stations: Vec<Vec3> = line.stations(41, start, backwards).unwrap().iter().map(|s| s.p).collect();
+            let at = |along: &dyn Fn(f64) -> f64| (0..41).map(|i| line.at(start + sign * along(f64::from(i))).unwrap().p).collect::<Vec<_>>();
+            assert_eq!(stations, at(&|i| total * i / 40.0), "from {start}, backwards {backwards}");
+            assert_ne!(stations, at(&|i| total * (i / 40.0)), "from {start}, backwards {backwards}: the two orders agree here");
+        }
+    }
+}
+
+/// #38505: a G0 blend between coaxial round rims is the cone between them, at every distance
+/// (5 was refused; 2, 10 and 20 were not), and whatever the angle between the rims' vertices.
+///
+/// Volume: pi 4^2 10 + pi 18^2 10 + pi gap / 3 (4^2 + 4 18 + 18^2) = 3400 pi + 412 pi gap / 3.
+/// The rims are cubics through 40 even steps of 2 pi / 40 round the circle, off it by at most
+/// R h^4 / 384 = 18 (0.15708)^4 / 384 = 2.9e-5 mm, so the blend holds within
+/// 2 pi 18 (2.9e-5) 20 = 0.066 mm3 of the cone's volume at the widest gap. The sliver between a
+/// cubic and its circle, at most 2 pi 18 (2.9e-5) = 0.0033 mm2, is in neither face: summed over
+/// the faces as flux of p / 3, with p at most 44 mm, it can leave out 0.049 mm3 more.
+#[test]
+fn a_blend_between_coaxial_round_rims_is_the_cone_between_them() {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    for (gap, turn) in [(2.0, 0.0), (5.0, 0.0), (10.0, 0.0), (20.0, 0.0), (5.0, FRAC_PI_2), (5.0, 1.0)] {
+        let (faces, volume) = coaxial_blend(gap, turn, [Continuity::G0; 2]);
+        let want = 3400.0 * PI + 412.0 * PI * gap / 3.0;
+        assert_eq!(faces, 5, "gap {gap}, turned {turn}: two walls, two caps and the blend");
+        assert!((volume - want).abs() < 0.12, "gap {gap}, turned {turn}: volume {volume}, {want} by the frustum");
+    }
+}
+
+/// The same rims 5 apart joined G1: each cross-section leaves both walls straight along the axis.
+///
+/// Its Bezier has the control points (r, z) = (4, 10), (4, 10 + a), (18, 15 - a), (18, 15) with
+/// a = chord / 9, chord = sqrt(14^2 + 5^2). So r = 4 + 14 s with s = 3 v^2 - 2 v^3, and
+/// dz/dv = 3 a (1 - v)^2 + 6 (5 - 2 a) v (1 - v) + 3 a v^2. The integrals over v of dz, s dz and
+/// s^2 dz are 5, 5/2 and 5/3 + 4 a / 35, so the volume under the blend is
+/// pi (16 5 + 112 5/2 + 196 (5/3 + 4 a / 35)) = pi (360 + 980/3 + 22.4 a), and the two cylinders
+/// add 3400 pi. The cubic round the rims keeps within 2 pi 18 (2.9e-5) 5 = 0.017 mm3 of it, and
+/// the sliver beside it (as for the cone, p at most 31 mm) within 0.034 mm3 more.
+#[test]
+fn a_tangent_blend_between_coaxial_round_rims_holds_its_sections_volume() {
+    use std::f64::consts::PI;
+    let a = 221f64.sqrt() / 9.0;
+    let want = PI * (3400.0 + 360.0 + 980.0 / 3.0 + 22.4 * a);
+    let (faces, volume) = coaxial_blend(5.0, 0.0, [Continuity::G1; 2]);
+    assert_eq!(faces, 5);
+    assert!((volume - want).abs() < 0.06, "volume {volume}, {want} by its cross-section");
+}
+
 /// A block whose top outline has a 0.019 mm edge between two long ones (#35276): picking the two
 /// long edges only is refused with the two picks named, the gap measured and the edge between
 /// them pointed out; picking that edge too chains all three.
@@ -967,6 +1060,196 @@ fn blends_between_the_rims_of_two_boxes_sew_to_them() {
                 assert!((volume - 10753.5).abs() < 0.5, "{order:?}: {volume}");
             }
         }
+    }
+}
+
+/// A slot 10 tall from height `z`: half cylinders of radius `r` round points `h` either side of the
+/// z axis, along x or along y, and the flat sides between them. With a point on each edge of its
+/// rim at height `rim`.
+fn slot(r: f64, h: f64, along_x: bool, z: f64, rim: f64) -> (Body, [Vec3; 4]) {
+    use solidcore_record::{Seg2, Vec2};
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let turned = |x: f64, y: f64| if along_x { Vec2::new(x, y) } else { Vec2::new(-y, x) };
+    let quarter = if along_x { 0.0 } else { FRAC_PI_2 };
+    let segs = vec![
+        Seg2::Line { a: turned(-h, -r), b: turned(h, -r) },
+        Seg2::Arc { center: turned(h, 0.0), radius: r, start: quarter - FRAC_PI_2, sweep: PI },
+        Seg2::Line { a: turned(h, r), b: turned(-h, r) },
+        Seg2::Arc { center: turned(-h, 0.0), radius: r, start: quarter + FRAC_PI_2, sweep: PI },
+    ];
+    let region = solidcore_record::Region2 { outer: solidcore_record::Loop2 { segs }, holes: vec![] };
+    let body = crate::extrude(&solidcore_record::Plane::XY, &[region], z, z + 10.0).unwrap().remove(0);
+    let picks = [(0.0, -r), (h + r, 0.0), (0.0, r), (-h - r, 0.0)].map(|(x, y)| {
+        let p = turned(x, y);
+        Vec3::new(p.x, p.y, rim)
+    });
+    (body, picks)
+}
+
+/// The largest distance of 8000 points along each boundary of `made` from the outlines it runs
+/// between: a slot along x of radius `r0` and half length `h0`, and one along x or y.
+fn off_slots(made: &Body, (r0, h0): (f64, f64), (r1, h1, along_x): (f64, f64, bool)) -> f64 {
+    let off = |x: f64, y: f64, r: f64, h: f64| ((x - x.clamp(-h, h)).det_hypot(y) - r).abs();
+    let (surf, [[u0, u1], [v0, v1]]) = the_face(made).unwrap();
+    (0..8000)
+        .map(|i| {
+            let u = u0 + (u1 - u0) * f64::from(i) / 8000.0;
+            let (p, q) = (surf.point([u, v0]).unwrap(), surf.point([u, v1]).unwrap());
+            let (x, y) = if along_x { (q.x, q.y) } else { (q.y, q.x) };
+            off(p.x, p.y, r0, h0).max(off(x, y, r1, h1))
+        })
+        .fold(0.0, f64::max)
+}
+
+#[test]
+fn a_blend_refined_between_two_slots_keeps_the_pairing_of_its_first_stations() {
+    // The slots of `blend-ending-on-a-slot-0.71.0.sc`. The cubic through 41 stations lies 0.032 off
+    // their rims beside the rounds' ends, so the blend takes more stations, along the pairing the
+    // 41 have: its seam still ends on the upper rim where 0.71.0 put it. Paired again on more
+    // stations, it ends 0.51 further round.
+    //
+    // The volume, by the divergence theorem: both slots, 24768.637, and the region inside the
+    // cross-sections between them (each a cubic up the lower wall to its partner, at equal fractions
+    // of the two rims' lengths, measured as the kernel does, in 64 chords per edge), 33803.885.
+    let (low, rim_low) = slot(10.0, 10.0, true, 0.0, 10.0);
+    let (high, rim_high) = slot(15.042234337, 17.481777999, false, 40.0, 40.0);
+    let blend =
+        |stitch: bool| blend_between(&low, &rim_low, &high, &rim_high, [Continuity::G2, Continuity::G0], [0.0; 2], None, None, 41, stitch).unwrap();
+    let (made, gap) = blend(false);
+    assert!(gap <= BLEND_FIT, "the boundary lies on the rims: {gap}");
+    let (surf, [[u0, _], [_, v1]]) = the_face(&made).unwrap();
+    let seam = surf.point([u0, v1]).unwrap();
+    assert!(seam.dist(Vec3::new(-13.421931, -24.272991, 40.0)) < 1e-3, "the seam ends at {seam:?}");
+    let (solid, _) = blend(true);
+    assert!(solid.is_manifold_solid().unwrap(), "one closed solid");
+    let volume = crate::measure(&solid).unwrap().volume;
+    assert!((volume - 58572.522).abs() < 0.02, "the volume is {volume}");
+}
+
+#[test]
+fn a_refined_blend_between_two_slots_reports_its_gap_and_sews_within_it() {
+    // Beside a round's end the boundary strays most between the samples of its gap: read at the
+    // samples alone, each of these gaps is 6 to 7 % short, more than the twentieth Stitch is given
+    // over it, and the blend stays open. The distances here are from the slots' own outlines.
+    for (r0, h0, r1, h1, rise, orders) in [
+        (11.35, 18.47, 5.43, 6.08, 9.67, [Continuity::G2, Continuity::G0]),
+        (8.23, 18.13, 15.66, 7.79, 27.64, [Continuity::G1, Continuity::G1]),
+        (7.29, 21.24, 11.48, 18.10, 26.91, [Continuity::G1, Continuity::G1]),
+    ] {
+        let (low, rim_low) = slot(r0, h0, true, 0.0, 10.0);
+        let (high, rim_high) = slot(r1, h1, false, 10.0 + rise, 10.0 + rise);
+        let blend = |stitch: bool| blend_between(&low, &rim_low, &high, &rim_high, orders, [0.0; 2], None, None, 41, stitch).unwrap();
+        let (made, gap) = blend(false);
+        let real = off_slots(&made, (r0, h0), (r1, h1, false));
+        assert!(gap <= BLEND_FIT && (gap - real).abs() < 0.01 * real, "radius {r0} to {r1}: a gap of {gap}, {real} measured");
+        assert!(blend(true).0.is_manifold_solid().unwrap(), "radius {r0} to {r1}: one closed solid");
+    }
+}
+
+#[test]
+fn a_blend_that_cuts_across_the_ends_of_two_narrow_slots_is_left_apart_not_refused() {
+    // Slots 80 x 2 and 80 x 3: 41 stations, 4 apart, cut across their ends, and no fit lies on the
+    // rims. The plain one is kept, 0.834 off at its peak and 0.771 at the largest of 257 even
+    // points. SMLib's check refuses the body sewn within the peak ("Face Near missing Seam").
+    let (low, rim_low) = slot(1.0, 39.0, true, 0.0, 10.0);
+    let (high, rim_high) = slot(1.5, 38.5, true, 15.0, 15.0);
+    for orders in [[Continuity::G0; 2], [Continuity::G1; 2]] {
+        let blend = |stitch: bool| blend_between(&low, &rim_low, &high, &rim_high, orders, [0.0; 2], None, None, 41, stitch).unwrap();
+        let (made, gap) = blend(false);
+        let real = off_slots(&made, (1.0, 39.0), (1.5, 38.5, true));
+        assert!(real > 0.8 && (gap - real).abs() < 0.01 * real, "{orders:?}: a gap of {gap}, {real} measured");
+        let (sewn, said) = blend(true);
+        assert_eq!(said, gap, "{orders:?}: the gap reported");
+        assert_eq!((sewn.shell_count(), sewn.face_count()), (3, 13), "{orders:?}: two slots of six faces and the blend");
+    }
+}
+
+#[test]
+fn a_blend_that_does_not_close_is_made_of_the_plain_fit_in_every_validation_mode() {
+    use crate::validation::{Validation, check_kept, detach_kept, validating_recorded};
+    // A slot 40 x 2 across one of 40 x 20, 5 above it. Sewn to them, the fit nearest the rims leaves
+    // three shells. The plain one makes one solid, of 10105.383892 mm³ in 0.70.0.
+    let ((low, rim_low), (high, rim_high)) = (slot(10.0, 10.0, true, 0.0, 10.0), slot(1.0, 19.0, false, 15.0, 15.0));
+    let blend = |stitch: bool| blend_between(&low, &rim_low, &high, &rim_high, [Continuity::G0; 2], [0.0; 2], None, None, 41, stitch).unwrap();
+    let (_, plain_gap) = plain_blend(&low, &rim_low, &high, &rim_high, [Continuity::G0; 2], [0.0; 2], None, None, 41).unwrap();
+    assert!(plain_gap > 0.1 && blend(false).1 < BLEND_FIT, "not sewn, the nearest fit is kept");
+    let one_solid = |(made, gap): &(Body, f64), when: &str| {
+        assert_eq!(*gap, plain_gap, "{when}: the gap of the fit that was sewn");
+        assert!(made.is_manifold_solid().unwrap(), "{when}: one closed solid");
+        let volume = crate::measure(made).unwrap().volume;
+        assert!((volume - 10105.383892).abs() < 1e-3, "{when}: {volume}");
+        detach_kept(made).run().unwrap_or_else(|e| panic!("{when}: {e}"));
+        check_kept(made).unwrap_or_else(|e| panic!("{when}: {e}"));
+    };
+    one_solid(&blend(true), "called directly");
+    for (mode, record) in [(Validation::EachFeature, false), (Validation::EachStep, false), (Validation::Off, false), (Validation::Off, true)] {
+        let when = format!("{mode:?}, recorded {record}");
+        let (made, recorded) = validating_recorded(mode, record, || blend(true));
+        assert_eq!(recorded.deferred, record || mode == Validation::EachFeature, "{when}: whether a check is left to the feature's end");
+        one_solid(&made, &when);
+    }
+}
+
+#[test]
+fn of_the_ways_to_sew_a_blend_the_first_that_comes_out_best_is_kept() {
+    // Those of 10 and more come out open, those of 20 and more closed; 30 and more are refused by
+    // the check.
+    let judge = |made: &u8, best: Option<Sewn>| -> Result<Option<Sewn>> {
+        let came = [Sewn::Unmeasured, Sewn::Open, Sewn::Closed].get(usize::from(*made / 10)).copied();
+        let came = came.ok_or_else(|| KernelError::Failed("SMLib stitch: refused".into()))?;
+        Ok(Some(came).filter(|came| best.is_none_or(|best| *came > best)))
+    };
+    let tried = std::cell::Cell::new(0);
+    let sewn = |made: u8| {
+        let tried = &tried;
+        move || -> Result<Option<u8>> {
+            tried.set(tried.get() + 1);
+            Ok(Some(made))
+        }
+    };
+    let failed = || -> Result<Option<u8>> { Err(KernelError::Failed("bridge: sample".into())) };
+    let same = || -> Result<Option<u8>> { Ok(None) };
+    let kept = |tries: &[&dyn Fn() -> Result<Option<u8>>], enough: Sewn| {
+        tried.set(0);
+        (best_sewn(tries, enough, judge).unwrap(), tried.get())
+    };
+    assert_eq!(kept(&[&sewn(21), &sewn(22), &sewn(23)], Sewn::Closed), (Some(21), 1), "closed: nothing else is tried");
+    assert_eq!(kept(&[&sewn(11), &sewn(12), &sewn(23)], Sewn::Closed), (Some(23), 3), "the one that closes");
+    assert_eq!(kept(&[&sewn(11), &sewn(12), &sewn(13)], Sewn::Closed), (Some(11), 3), "none closes: the first");
+    assert_eq!(kept(&[&sewn(1), &sewn(12), &sewn(3)], Sewn::Closed), (Some(12), 3), "the one that can be measured");
+    assert_eq!(kept(&[&sewn(11), &sewn(22), &sewn(23)], Sewn::Open), (Some(11), 1), "open is enough");
+    assert_eq!(kept(&[&sewn(31), &same, &sewn(13)], Sewn::Open), (Some(13), 2), "the first is refused by the check");
+    assert_eq!(kept(&[&failed, &sewn(12), &failed], Sewn::Closed), (Some(12), 1), "the others don't build");
+    assert_eq!(kept(&[&sewn(31), &failed, &same], Sewn::Closed), (None, 1), "none passes");
+}
+
+#[test]
+fn a_cancelled_sewing_of_a_blend_ends_with_the_stitch_under_way() {
+    let ((low, rim_low), (high, rim_high)) = (slot(1.0, 39.0, true, 0.0, 10.0), slot(1.5, 38.5, true, 15.0, 15.0));
+    let fit = || plain_blend(&low, &rim_low, &high, &rim_high, [Continuity::G0; 2], [0.0; 2], None, None, 41);
+    // Cancelled as the evaluation cancels (the kernel's stop) and as solidcore's own calls are.
+    for own in [false, true] {
+        let (stop, token) = (solidcraft_smlib::stop::Stop::new(), solidcore_ops::cancel::CancelToken::new());
+        let (stitches, plain) = (std::cell::Cell::new(0), std::cell::Cell::new(false));
+        let sew = || {
+            let plain = || {
+                plain.set(true);
+                fit()
+            };
+            sew_blend((&low, &rim_low), (&high, &rim_high), fit().unwrap(), plain, |bodies, tol| {
+                stitches.set(stitches.get() + 1);
+                let sewn = crate::stitch(bodies, tol);
+                if own {
+                    token.cancel()
+                } else {
+                    stop.stop()
+                }
+                sewn
+            })
+        };
+        let ended = if own { solidcore_ops::cancel::within(&token, sew) } else { stop.within(sew) };
+        assert!(ended.is_err(), "own {own}: cancelled");
+        assert_eq!((stitches.get(), plain.get()), (1, false), "own {own}: nothing else is sewn or fitted");
     }
 }
 
