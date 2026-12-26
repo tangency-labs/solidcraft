@@ -256,8 +256,8 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, c: &mut CheckBody, inp
     if let Some(report) = &mut c.report {
         answer_rows(host, report);
         list(app, host, report);
-        checked_row(host, report);
         actions(app, host, report);
+        checked_row(host, report);
         if report.run.is_some() {
             host.request_frame_after(std::time::Duration::from_millis(100));
         }
