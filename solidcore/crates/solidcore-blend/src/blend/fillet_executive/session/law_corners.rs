@@ -62,7 +62,8 @@ use crate::blend::fillet_corner::p1::nurbs_curve;
 use crate::blend::fillet_executive::p3::FaceStitchAccess;
 use crate::blend::fillet_geom::p1::{FilletGeomId, FilletSurfaceStorage};
 use crate::blend::law_corners::{
-    arc_between, curve_between, find_law_corner_pieces, sphere_zone, LawCornerKind, LawCornerPieces,
+    arc_between, curve_between, find_law_corner_pieces, note_built_before_the_trim, sphere_zone,
+    LawCornerKind, LawCornerPieces,
 };
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::{BlendFailure, LawCornerSearch};
@@ -381,6 +382,7 @@ impl FilletSession<'_> {
         if rounds.is_empty() {
             return Ok(());
         }
+        note_built_before_the_trim();
         let sheet = self.objects.round_body(RoundBody::Sheet)?;
         let editing = sheet.editing_enabled();
         sheet.set_editing_enabled(true);
