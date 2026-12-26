@@ -1285,12 +1285,17 @@ solid.cell_grid .cell_origin<PointExpr2>.y LengthExpr
 solid.cell_grid .cell_origin<PointExpr2>[] LengthExpr
 solid.cell_grid .corner_radius LengthExpr
 solid.cell_grid .depth LengthExpr
+solid.cell_grid .depth_far LengthExpr
+solid.cell_grid .grade_range LengthExpr
 solid.cell_grid .margin LengthExpr
 solid.cell_grid .pitch_x LengthExpr
 solid.cell_grid .pitch_y LengthExpr
 solid.cell_grid .profiles<Profiles>[].point Point2
 solid.cell_grid .size LengthExpr
+solid.cell_grid .size_far LengthExpr
+solid.cell_grid .size_min LengthExpr
 solid.cell_grid .web LengthExpr
+solid.cell_grid .web_far LengthExpr
 solid.chamfer .distance LengthExpr
 solid.chamfer .distance2 LengthExpr
 solid.chamfer .edges<EdgeRefs>[]<EdgeRef> Point3

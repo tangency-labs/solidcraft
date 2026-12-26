@@ -533,6 +533,13 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
         direction,
         targets,
         target_features,
+        grade_from,
+        grade_range,
+        grade_curve,
+        size_far,
+        web_far,
+        depth_far,
+        size_min,
         ..
     } = kind
     else {
@@ -605,6 +612,26 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
         input.items = crate::dialogs::body_and_feature_sels(targets, target_features);
     }
     let mut extra = Map::new();
+    // The grade has no fields in the form yet: it stays as stored, so editing a graded grid here
+    // keeps its grade.
+    if let Some(from) = grade_from {
+        extra.insert(
+            "grade_from".into(),
+            match from {
+                solidcraft_engine::doc::GradeFromRef::Point(id) => json!({ "point": id }),
+                solidcraft_engine::doc::GradeFromRef::Curve(id) => json!({ "curve": id }),
+            },
+        );
+    }
+    for (key, value) in [("grade_range", grade_range), ("size_far", size_far), ("web_far", web_far), ("depth_far", depth_far), ("size_min", size_min)]
+    {
+        if let Some(e) = value {
+            extra.insert(key.into(), json!(length(e)));
+        }
+    }
+    if let Some(curve) = grade_curve {
+        extra.insert("grade_curve".into(), json!(curve));
+    }
     // The cell's origin is not a field of the form: it stays as typed.
     if let (Some(x), Some(y)) = (cell_origin_x, cell_origin_y) {
         extra.insert("cell_origin".into(), json!([length(x), length(y)]));

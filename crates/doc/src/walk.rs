@@ -153,6 +153,8 @@ impl Walk for crate::document::SolidSweepMotion {}
 impl Walk for solidcraft_feature_cell_grid::data::CellShape {}
 impl Walk for solidcraft_feature_cell_grid::data::DotGrid {}
 impl Walk for solidcraft_feature_cell_grid::data::Clip {}
+impl Walk for solidcraft_feature_cell_grid::data::GradeCurve {}
+impl Walk for crate::GradeFromRef {}
 impl Walk for solidcraft_feature_cell_grid::living_hinge::data::HingeClip {}
 impl Walk for crate::document::FilletFit {}
 impl Walk for crate::document::FilletCorner {}

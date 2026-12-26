@@ -2274,6 +2274,31 @@ fn cell_grid_edit_keeps_an_anchor_expression_after_a_parameter_change() {
     assert_eq!(commands[0].1.get("anchor"), Some(&crate::selection::point_value(Vec3::new(9.0, 2.0, 0.0))), "{commands:?}");
 }
 
+/// A graded grid (made by the command: the form has no grade fields yet) edited through the
+/// dialog keeps its grade.
+#[test]
+fn cell_grid_edit_keeps_a_grade_the_form_does_not_show() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 62, "width": 62, "height": 3, "body_name": "Plate"})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Field"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [62, 62]})).unwrap();
+    h.app.run("sketch.point", json!({"point": [6, 6], "id": "P"})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let grade = json!({"grade_from": {"point": "P"}, "grade_range": "48 mm", "grade_curve": "smooth", "size_far": "4 mm", "depth_far": "2 mm", "size_min": "1 mm"});
+    let mut p = json!({"sketch": "Field", "shape": "square", "size": 10, "web": 2, "anchor": [6, 6, 0], "depth": 1});
+    for (k, v) in grade.as_object().cloned().unwrap() {
+        p[k] = v;
+    }
+    h.app.run("solid.cell_grid", p).unwrap();
+    let kind = h.app.session.doc.find_feature("CellGrid1").unwrap().kind.clone();
+    let (Kind::CellGrid(c), inputs, extra) = crate::dialogs_cell_grid::for_feature(&h.app, &kind).unwrap() else { panic!() };
+    let commands = crate::dialogs_cell_grid::commands(&h.app, &c, &inputs, &extra).unwrap();
+    for (k, v) in grade.as_object().unwrap() {
+        assert_eq!(commands[0].1.get(k), Some(v), "{k}: {commands:?}");
+    }
+    assert_eq!(commands[0].1.get("clip"), Some(&json!("whole")), "a graded grid is whole: {commands:?}");
+}
+
 /// The same grid, edited through the dialog: after a parameter change the user clears the anchor
 /// and picks the vertex at the point the field first showed. That is a new anchor, so numbers go.
 #[test]

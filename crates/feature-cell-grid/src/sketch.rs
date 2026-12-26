@@ -559,6 +559,9 @@ fn hit_kinds(region: &Region, cell: &[Prim], pieces: &[(Vec<Prim>, f64)]) -> (bo
 /// [`crate::MAX_SIDES`] pieces: the cells together hold at most as many pieces as the largest
 /// built-in grid.
 pub fn plan_sketch(field: &[Loop2], cell: &SketchCell, spec: &CellGridSpec) -> Result<CellGridPlan, CellGridError> {
+    if spec.grade.is_some() {
+        return Err(CellGridError::Parameter("a grade does not apply to sketched cells yet".into()));
+    }
     let prep = prepare(cell, spec)?;
     let mut warnings = Vec::new();
     let (loops, edges, flattened) = lattice_loops(field, spec, &mut warnings)?;
@@ -621,7 +624,7 @@ pub fn plan_sketch(field: &[Loop2], cell: &SketchCell, spec: &CellGridSpec) -> R
                     continue;
                 }
             }
-            push(&mut out, spec, (i, j, c), CellKind::Whole, vec![cl.prims.clone()], prep.area);
+            push(&mut out, spec, (i, j, c, 0.0), CellKind::Whole, vec![cl.prims.clone()], prep.area);
             continue;
         }
         if pieces.is_empty() {
@@ -646,7 +649,7 @@ pub fn plan_sketch(field: &[Loop2], cell: &SketchCell, spec: &CellGridSpec) -> R
         }
         let area: f64 = pieces.iter().map(|p| p.1).sum();
         if area > 1e-9 {
-            push(&mut out, spec, (i, j, c), CellKind::Free, pieces.into_iter().map(|p| p.0).collect(), area);
+            push(&mut out, spec, (i, j, c, 0.0), CellKind::Free, pieces.into_iter().map(|p| p.0).collect(), area);
         }
     }
     Ok(out)

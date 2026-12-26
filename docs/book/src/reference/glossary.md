@@ -590,6 +590,18 @@ Radius of the surface neighbourhood used to estimate illumination from nearby ph
 
 - **In SolidCraft:** Caustics `radius_mm`; smaller values preserve sharper details and require more photons to reduce noise.
 
+### grade
+
+A blend of a pattern's values by distance from an origin: each cell's value runs from its own value
+at the origin to a far value at a set range.
+
+- **In SolidCraft:** the Cell Grid's `grade_from` (the point, line or arc it is measured from),
+  `grade_range`, `grade_curve`, and the far values `size_far`, `web_far` and `depth_far`, with
+  `size_min`; the same keys in the design file.
+- **Don't use:** gradient (a colour or a slope), attractor, falloff.
+- **Elsewhere:** attractor pattern, graded pattern, field-driven pattern.
+- **For translators:** not a slope or a draft angle, and not a grade of material or quality.
+
 ### group
 
 A named container that someone makes, in the browser or in the timeline, to keep items together.

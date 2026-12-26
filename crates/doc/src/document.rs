@@ -3275,6 +3275,34 @@ pub enum FeatureKind {
         targets: Vec<BodyName>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         target_features: Vec<FeatureId>,
+        /// The point, line or arc of the field's sketch that the grade is measured from: with it,
+        /// each cell's size, web or depth blends from its own value at the origin to its far
+        /// value at `grade_range`. Saved by designs of a newer format.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grade_from: Option<GradeFromRef>,
+        /// The distance from the grade's origin at which a graded value reaches its far value.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Grade range")]
+        grade_range: Option<Expr>,
+        /// How a graded value moves from the origin to the range (default: linear).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grade_curve: Option<solidcraft_feature_cell_grid::data::GradeCurve>,
+        /// The cell size at the grade's range and beyond.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Cell size far")]
+        size_far: Option<Expr>,
+        /// The web at the grade's range and beyond.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Web far")]
+        web_far: Option<Expr>,
+        /// The depth at the grade's range and beyond.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Depth far")]
+        depth_far: Option<Expr>,
+        /// Graded cells smaller than this are left out (default 0: none are).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Size min")]
+        size_min: Option<Expr>,
     },
     /// A living hinge (#17484): rows of staggered slots cut through a plate inside a sketch's
     /// closed profiles (an outer loop is the area, a loop inside it a keep-out), so the plate can
@@ -5822,6 +5850,17 @@ impl MeshData {
         self.corner_normals = values.into();
         Ok(())
     }
+}
+
+/// The point, line or arc of a cell grid's own sketch that its grade is measured from, by its id
+/// in that sketch, so the grade follows the sketch as it changes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GradeFromRef {
+    /// A sketch point.
+    Point(String),
+    /// A sketch line or arc.
+    Curve(String),
 }
 
 /// Points of a sketch, by id.
