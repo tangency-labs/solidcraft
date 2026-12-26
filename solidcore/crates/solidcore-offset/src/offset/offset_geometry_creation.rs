@@ -257,6 +257,7 @@
 //! existing meaning.
 //!
 
+mod contact_branches;
 mod net_cells;
 mod thread_cap_rail;
 mod thread_corner;
@@ -10234,6 +10235,31 @@ impl OffsetGeometryCreation {
                 tol,
                 tangency,
             )?,
+        }
+
+        // (not upstream, solidcore#3776) where the edge's two faces touch at an end of it, so do
+        // their offsets, and their intersection's branches cross there: the marched curves,
+        // which can turn from one branch onto the other, run through that point. Where a step of
+        // that fails, the intersection stays as it is. Only by the rules of a shell's second try.
+        let contacts = if k.touching_wall_rules() {
+            let ends = [edgeuse, other_edgeuse];
+            let found = self.contacts_at_ends(k, brep, &*executive, ends, tol);
+            contact_branches::as_found_unless_defect(found)?.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if !contacts.is_empty() {
+            let through = contact_branches::run_through_contacts(
+                k,
+                &ssi,
+                [(&s1, &domain1), (other, &domain2)],
+                &contacts,
+                tol,
+                tangency,
+            );
+            if let Some(Some(through)) = contact_branches::as_found_unless_defect(through)? {
+                ssi = through;
+            }
         }
 
         let mut curves_3d: Vec<O> = Vec::new();

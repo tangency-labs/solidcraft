@@ -80,6 +80,7 @@ pub mod timing;
 pub mod title_block_text;
 #[cfg(feature = "usage-stats")]
 pub mod usage;
+pub mod version_compare;
 pub mod view;
 mod view_context;
 pub mod weld_beads;
@@ -1857,6 +1858,8 @@ pub struct Session {
     /// `Session::new` (so for each New, Open and Recover), the same for the life of the document.
     /// Not saved.
     pub uid: u64,
+    /// Which list `checkpoints` is, unlike every other design's ([`Session::checkpoint_list`]).
+    checkpoint_list: u64,
     /// The file as it was opened or last saved, for detecting another writer's changes.
     pub disk: Option<solidcraft_io::design_lock::FileStamp>,
     /// Opened read-only (`doc.open {read_only}`, the "open elsewhere" notice): saving to its own
@@ -2138,6 +2141,9 @@ pub struct Session {
     history_traversals: u64,
     /// Features copied with `timeline.copy` (pasted by `timeline.paste`).
     pub clipboard: Vec<solidcraft_doc::Feature>,
+    /// For each copied revolve and coil, how it saw its profile sketch and where its component
+    /// stood when it was copied: a paste moves its axis as it moves that profile.
+    pub(crate) copied_profiles: std::collections::BTreeMap<u64, cmd::CopiedProfile>,
     /// For each Surface Chamfer in [`Self::clipboard`], the feature that made the surface whose frame
     /// its `up` is in, and the way from that frame to the one the surface was made in (#38421).
     pub(crate) clipboard_ups: std::collections::BTreeMap<u64, (u64, solidcraft_doc::Mat)>,
@@ -2531,7 +2537,7 @@ pub struct ContinuitySeam {
 /// The thickness of material behind each point of a body's display mesh, as a Thickness
 /// analysis measures it ([`Session::thickness_map`]): exact, from the body's faces, at the mesh's
 /// positions. View state only: the design is untouched.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ThicknessMap {
     /// The body measured.
     pub body: String,
@@ -3170,6 +3176,7 @@ impl Session {
             ids: solidcraft_doc::ids::IdSource::from_entropy(),
             issued_ids,
             uid: NEXT_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            checkpoint_list: NEXT_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             disk: None,
             read_only: false,
             provenance_chain: None,
@@ -3255,6 +3262,7 @@ impl Session {
             doc_generation: 0,
             history_traversals: 0,
             clipboard: Vec::new(),
+            copied_profiles: Default::default(),
             clipboard_ups: Default::default(),
             clipboard_doc: None,
             sketch_clipboard: None,
@@ -3360,6 +3368,7 @@ impl Session {
         let render_viewport = self.render_viewport.clone();
         let render_jobs = self.render_jobs.scratch();
         let mut checkpoints = std::mem::take(&mut self.checkpoints);
+        let checkpoint_list = self.checkpoint_list;
         for checkpoint in &mut checkpoints {
             checkpoint.strip_evaluations();
         }
@@ -3406,6 +3415,7 @@ impl Session {
         self.render_viewport = render_viewport;
         self.render_jobs = render_jobs;
         self.checkpoints = checkpoints;
+        self.checkpoint_list = checkpoint_list;
         self.next_checkpoint = next_checkpoint;
         self.replacements = replacements;
         self.ids = ids;
@@ -4611,9 +4621,15 @@ impl Session {
     /// (or after waiting for them, with `wait`), and when one refused a feature's bodies,
     /// evaluate the design again, which fails that feature with the check's error: except during
     /// a live edit, which a refresh would end (a later call does it). Returns whether it
-    /// refreshed.
+    /// refreshed. Without `wait`, an evaluation that would build the refused feature a second time
+    /// is made beside the caller first, and a later call takes what it made
+    /// ([`solidcraft_doc::Model::retry_beside`]).
     pub fn settle_feature_checks(&mut self, wait: bool) -> bool {
         if self.model.settle_feature_checks(wait) && self.live_links.is_none() {
+            // The model's own switch is on only while a refresh evaluates: the session's says it.
+            if !wait && self.background_checks && !self.is_copy && self.model.retry_beside(&self.doc) {
+                return false;
+            }
             self.refresh();
             return true;
         }
@@ -5433,6 +5449,7 @@ impl Session {
         let mut by_place: Vec<(u64, bool)> = Vec::new();
         let mut kept_pins: Vec<(u64, Vec<String>)> = Vec::new();
         let mut piece_pins: Vec<(u64, Vec<(u64, String)>)> = Vec::new();
+        let mut sheet_pins: Vec<(u64, Vec<solidcraft_doc::SheetWalls>)> = Vec::new();
         let mut reserve: Vec<String> = Vec::new();
         // The names of the bodies each feature made, kept with the state they were read from:
         // every command pins, and reading them again searched every result's bodies (features ×
@@ -5481,6 +5498,13 @@ impl Session {
                 && let Some(kept_by) = r.state.name_kept_by(f.id)
             {
                 piece_pins.push((f.id, kept_by.to_vec()));
+            }
+            // A sheet of a Midsurface picked in an older design keeps the walls it is between (#39192).
+            if f.face_names.iter().any(|name| name.contains(":face:")) {
+                let walls = solidcraft_doc::sheet_walls_in_use(&self.doc, &self.model.state_before(f.id), f);
+                if !walls.is_empty() {
+                    sheet_pins.push((f.id, walls));
+                }
             }
             // A join of an older design that split no body when it opened stores it now.
             if let Some(record) = cmd::piece_names::first_record(&self.doc, f, &r.state) {
@@ -5558,7 +5582,7 @@ impl Session {
             }
         }
         self.made_bodies = made_bodies;
-        if pins.is_empty() && by_place.is_empty() && kept_pins.is_empty() && piece_pins.is_empty() && reserve.is_empty() {
+        if pins.is_empty() && by_place.is_empty() && kept_pins.is_empty() && piece_pins.is_empty() && sheet_pins.is_empty() && reserve.is_empty() {
             return;
         }
         // The fingerprints that stand: taken before the pins change the design.
@@ -5568,6 +5592,7 @@ impl Session {
             .map(|(id, _)| *id)
             .chain(by_place.iter().map(|(id, _)| *id))
             .chain(piece_pins.iter().map(|(id, _)| *id))
+            .chain(sheet_pins.iter().map(|(id, _)| *id))
             .collect();
         let keep = self.model.pinned_prefix(&self.doc, &renamed);
         let doc = self.doc_mut();
@@ -5592,6 +5617,11 @@ impl Session {
             if let Some(f) = doc.feature_mut(id) {
                 // Nothing kept: the face order, as older cuts have it.
                 f.name_kept_by = (!kept_by.is_empty()).then_some(kept_by);
+            }
+        }
+        for (id, walls) in sheet_pins {
+            if let Some(f) = doc.feature_mut(id) {
+                f.sheet_walls.extend(walls);
             }
         }
         doc.reserved_body_names.extend(reserve);
@@ -6432,6 +6462,7 @@ impl Session {
         }
         // Before an open edit is finished for it: a refused sheet sketch leaves the model's open.
         cmd::refuse_outside_drawing(self, spec)?;
+        cmd::refuse_step_placement(self, spec, params)?;
         self.note_edit_entry(spec, params);
         let event = self.prepare_command_edit(spec, params)?;
         let prepared = self.take_prepared_edit_source(spec, params);
@@ -7229,6 +7260,24 @@ impl Session {
         id
     }
 
+    /// The checkpoints that can be gone back to, oldest first, without the internal ones.
+    pub fn checkpoints(&self) -> impl DoubleEndedIterator<Item = u64> + '_ {
+        self.checkpoints.iter().filter(|c| !c.internal).map(|c| c.id)
+    }
+
+    /// Which list the checkpoints are in: each open design numbers its own, so a number says
+    /// which checkpoint only together with this. The same as long as the checkpoints stay, also
+    /// when another design takes this one's place ([`Session::replace_design`]).
+    pub fn checkpoint_list(&self) -> u64 {
+        self.checkpoint_list
+    }
+
+    /// The Form being edited and its revision, which [`Session::design_revision`] leaves out;
+    /// going back to a checkpoint puts the Form back too.
+    pub fn form_revision(&self) -> Option<(u64, u64)> {
+        self.forms_prototype.as_ref().map(|form| form.source_revision())
+    }
+
     /// Go back to checkpoint `id` as if nothing since had happened (the undo history too). It
     /// and later checkpoints are used up.
     pub fn restore_checkpoint(&mut self, id: u64) -> Result<()> {
@@ -7348,6 +7397,7 @@ impl Session {
             redo_watch: None,
             ids: solidcraft_doc::ids::IdSource::from_entropy(),
             uid: NEXT_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            checkpoint_list: NEXT_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             source_path: None,
             document_id: solidcraft_doc::ids::new_document_id(),
             scratch_visibility: None,
@@ -7413,6 +7463,7 @@ impl Session {
             ids: self.ids.clone(),
             issued_ids: self.issued_ids,
             uid: self.uid,
+            checkpoint_list: self.checkpoint_list,
             disk: self.disk,
             read_only: self.read_only,
             provenance_chain: self.provenance_chain.clone(),
@@ -7507,6 +7558,7 @@ impl Session {
             doc_generation: self.doc_generation,
             history_traversals: self.history_traversals,
             clipboard: self.clipboard.clone(),
+            copied_profiles: self.copied_profiles.clone(),
             clipboard_ups: self.clipboard_ups.clone(),
             clipboard_doc: self.clipboard_doc.clone(),
             sketch_clipboard: self.sketch_clipboard.clone(),
@@ -7709,6 +7761,7 @@ impl Session {
             ids: self.ids.clone(),
             issued_ids: self.issued_ids,
             uid: self.uid,
+            checkpoint_list: self.checkpoint_list,
             disk: None,
             read_only: self.read_only,
             provenance_chain: None,
@@ -7799,6 +7852,7 @@ impl Session {
             doc_generation: self.doc_generation,
             history_traversals: self.history_traversals,
             clipboard: Vec::new(),
+            copied_profiles: Default::default(),
             clipboard_ups: Default::default(),
             clipboard_doc: None,
             sketch_clipboard: None,
@@ -8550,6 +8604,7 @@ impl Session {
             rebase_hidden(&mut before.visibility.disabled_occurrences, &live.disabled_occurrences, &start.disabled_occurrences);
             rebase_hidden(&mut before.visibility.hidden_folders, &live.hidden_folders, &start.hidden_folders);
             rebase_hidden(&mut before.visibility.hidden_joint_origins, &live.hidden_joint_origins, &start.hidden_joint_origins);
+            rebase_hidden(&mut before.visibility.hidden_routes, &live.hidden_routes, &start.hidden_routes);
         }
         // The rest of what is shown, in the copy's names, before the remap below takes this
         // session's hidden bodies into it.
@@ -9246,6 +9301,7 @@ fn merge_view(live: &mut Visibility, start: &Visibility, ran: Visibility) {
     live.hidden_sketches.extend(ran.hidden_sketches.iter().filter(|id| moved.contains(id)));
     live.shown_sketches.extend(ran.shown_sketches.iter().filter(|id| moved.contains(id)));
     merge_hidden(&mut live.hidden_joints, &start.hidden_joints, &ran.hidden_joints);
+    merge_hidden(&mut live.hidden_routes, &start.hidden_routes, &ran.hidden_routes);
     merge_hidden(&mut live.shown_component_origins, &start.shown_component_origins, &ran.shown_component_origins);
     merge_hidden(&mut live.hidden_profiles, &start.hidden_profiles, &ran.hidden_profiles);
     merge_hidden(&mut live.shown_dimensions, &start.shown_dimensions, &ran.shown_dimensions);
