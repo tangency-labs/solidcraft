@@ -7,7 +7,14 @@
 //! each saved body is one of the pieces, the join stores which piece keeps the name, as one made now
 //! does ([`solidcraft_doc::Feature::name_kept_by`]): it holds from then on, whatever is undone or
 //! edited. Where that cannot be told, the join stores the names as this build gives them, so no later
-//! edit moves them, and the later steps to check are named.
+//! edit moves them, and the later steps to check are named. A join that made nothing as the design
+//! opened (suppressed, or after the history marker) does the same once it is brought back
+//! ([`brought_back`]).
+//!
+//! 0.71.0 stores the names, but opened some of those designs without looking and saved them with the
+//! names it gave the pieces itself (#38829). A step with no record there was never looked at, and its
+//! saved bodies can't tell: the later steps to check are named for it too. Not where 0.71.0 made the
+//! step itself, which it leaves without a record where it splits several bodies at once ([`never_asked`]).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -21,11 +28,13 @@ use crate::Session;
 /// `saved` has them under, or say which later steps to check. Nothing for a design this build
 /// saved. The record is no unsaved change and no undo step.
 pub(crate) fn settle(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String> {
+    super::cap_names::settle(s);
     if !s.doc.pieces_named_before {
         return Vec::new();
     }
     let clean = !s.document_differs();
     let ids: Vec<u64> = s.doc.features.iter().map(|f| f.id).collect();
+    let never_asked = never_asked(&s.doc);
     let splits = |s: &Session| ids.iter().any(|id| s.model.result(*id).is_some_and(|r| !r.state.split_off(*id).is_empty()));
     let (mut unsure, mut sure): (Vec<(u64, SplitBody)>, Vec<(u64, SplitBody)>) = Default::default();
     // The bodies that joins keep as one, as they were saved.
@@ -44,23 +53,21 @@ pub(crate) fn settle(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String>
             }
             let Some(after) = state_after(s, *id).filter(|state| !state.split_off(*id).is_empty()) else { continue };
             let mut bodies = after.bodies_split_by_join(*id);
-            if bodies.is_empty() && !fresh {
-                // Results taken from a saved model don't say what their faces came from.
+            if !fresh && (bodies.is_empty() || !after.has_face_history()) {
+                // Results taken from a saved model don't say what their faces came from, and what was made
+                // from them may have its pieces in another order.
                 fresh = true;
-                let mut model = solidcraft_doc::Model::new();
-                model.set_validation(s.validation());
-                model.evaluate_shared(&s.doc);
-                s.model = model;
-                s.refresh();
+                evaluate_afresh(s);
                 bodies = state_after(s, *id).map(|state| state.bodies_split_by_join(*id)).unwrap_or_default();
             }
             for split in bodies {
                 let body = whole(&split).to_string();
-                if !stored && !name_as_saved(s, *id, &split, states.get(at).and_then(Option::as_deref)) {
+                if !stored && (never_asked.contains(id) || !name_as_saved(s, *id, &split, states.get(at).and_then(Option::as_deref))) {
                     unsure.push((*id, split));
                 } else {
-                    // Its pieces are as they were saved here, so what was done to it before is too.
-                    let (told, rest) = unsure.into_iter().partition(|(_, earlier)| whole(earlier) == body);
+                    // Its pieces are as they were saved here, so what was done to it before is too. Not
+                    // by a step nobody looked at: this one may have been made after it.
+                    let (told, rest) = unsure.into_iter().partition(|(id, earlier)| whole(earlier) == body && !never_asked.contains(id));
                     unsure = rest;
                     sure.extend(told);
                 }
@@ -82,7 +89,8 @@ pub(crate) fn settle(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String>
     for (id, split) in unsure.iter().chain(&sure) {
         keep_as_named(s, *id, split);
     }
-    s.doc_mut().pieces_named_before = false;
+    let doc = s.doc_mut();
+    (doc.pieces_named_before, doc.pieces_never_asked) = (false, false);
     if clean {
         s.saved = s.doc.clone();
         s.forget_dirty_answer();
@@ -94,27 +102,123 @@ pub(crate) fn settle(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String>
             .is_ok_and(|was| was.bodies.len() == shown.bodies.len() && was.bodies.iter().all(|b| difference(b, shown.body(&b.name)).is_none()))
     };
     let kept_one = said_one(s, &one);
-    if unsure.is_empty() {
-        return kept_one;
+    if !unsure.is_empty() && saved.is_some_and(same) {
+        // So the pieces have the names they were saved with too, which says nothing of the steps
+        // nobody looked at.
+        unsure.retain(|(id, _)| never_asked.contains(id));
     }
-    if saved.is_some_and(same) {
-        // So the pieces have the names they were saved with too.
+    if unsure.is_empty() {
         return kept_one;
     }
     // One line for each body, however many steps split it.
     let bodies: BTreeSet<&str> = unsure.iter().map(|(_, split)| whole(split)).collect();
-    let checks = bodies.iter().filter_map(|body| to_check(s, &unsure.iter().filter(|(_, split)| whole(split) == *body).collect::<Vec<_>>()));
+    let checks = bodies.iter().filter_map(|body| {
+        to_check(s, &unsure.iter().filter(|(_, split)| whole(split) == *body).collect::<Vec<_>>(), "The version of SolidCraft that saved this design")
+    });
     kept_one.into_iter().chain(checks).collect()
+}
+
+/// The steps of `doc`, saved by 0.71.0 or a build beside it, that have no record of their pieces' names
+/// because nobody looked at them. Every join, pattern and mirror those builds made has a record, an
+/// empty one where it split nothing, but for one that split several bodies at once. Ids only go up, so
+/// a step made after one with a record is theirs.
+fn never_asked(doc: &Document) -> BTreeSet<u64> {
+    if !doc.pieces_never_asked {
+        return BTreeSet::new();
+    }
+    let joins = || doc.features.iter().filter(|f| solidcraft_doc::records_kept_piece(f) && !solidcraft_doc::names_pieces_by_size(f));
+    let first = joins().filter(|f| f.name_kept_by.is_some()).map(|f| f.id).min().unwrap_or(u64::MAX);
+    joins().filter(|f| f.name_kept_by.is_none() && f.id < first).map(|f| f.id).collect()
 }
 
 /// Whether an older build saved `doc` with a join that may split a body into pieces
 /// and stores no name for them, which [`settle`] has not looked at yet.
 pub(crate) fn unsettled(doc: &Document) -> bool {
-    let unnamed = |f: &solidcraft_doc::Feature| {
-        !f.suppressed && f.name_kept_by.is_none() && solidcraft_doc::records_kept_piece(f) && !solidcraft_doc::names_pieces_by_size(f)
-    };
-    doc.pieces_named_before && doc.features.iter().any(unnamed)
+    doc.pieces_named_before && doc.features.iter().any(|f| !f.suppressed && nameless(f))
 }
+
+/// Whether `f` is a join that may split a body into pieces and stores no name for them.
+fn nameless(f: &solidcraft_doc::Feature) -> bool {
+    f.name_kept_by.is_none() && solidcraft_doc::records_kept_piece(f) && !solidcraft_doc::names_pieces_by_size(f)
+}
+
+/// Whether the settled `doc` has a join without a record, suppressed or not, that a command may have
+/// split a body for the first time ([`evaluate_first_splits`]).
+pub(crate) fn may_split_first(doc: &Document) -> bool {
+    !doc.pieces_named_before && doc.features.iter().any(nameless)
+}
+
+/// A result says which piece has the name of the body a join split ([`ModelState::name_kept_by`])
+/// where that and all it was built on were evaluated with the history of their faces. Where a join without a record splits a body
+/// that it did not split in `was`, the state before the command, and its result doesn't say it, the
+/// design is evaluated here, once, for the names to be stored.
+pub(crate) fn evaluate_first_splits(s: &mut Session, was: &ModelState) {
+    let untold = |f: &solidcraft_doc::Feature| {
+        !f.suppressed
+            && nameless(f)
+            && was.split_off(f.id).is_empty()
+            && state_after(s, f.id).is_some_and(|after| !after.split_off(f.id).is_empty() && after.name_kept_by(f.id).is_none_or(<[_]>::is_empty))
+    };
+    if !s.doc.pieces_named_before && s.doc.features.iter().any(untold) {
+        evaluate_afresh(s);
+    }
+}
+
+/// Evaluate the design with no result taken from a saved model. Cancelled part way, it keeps the
+/// model it has, which is whole.
+fn evaluate_afresh(s: &mut Session) {
+    let mut model = solidcraft_doc::Model::new();
+    model.set_validation(s.validation());
+    // A linked file that can't be read now keeps the shape it has.
+    model.take_last_imports(&s.model);
+    model.evaluate_shared(&s.doc);
+    if solidcraft_doc::progress::cancelled() {
+        return;
+    }
+    s.model = model;
+    s.refresh();
+}
+
+/// The record that keeps the names the pieces of join `f` of `doc` have in `after`, the state just
+/// after it, for one that has none though the design is settled. `None` when there is nothing to store.
+pub(crate) fn first_record(doc: &Document, f: &solidcraft_doc::Feature, after: &ModelState) -> Option<Vec<(u64, String)>> {
+    if doc.pieces_named_before || !nameless(f) || after.split_off(f.id).is_empty() {
+        return None;
+    }
+    after.name_kept_by(f.id).filter(|record| !record.is_empty()).map(<[_]>::to_vec)
+}
+
+/// What to say of the joins without a record that a command brought back: they were suppressed or
+/// after the history marker in `was`, the design before it, and split a body now. An older version
+/// may have named the pieces otherwise, and nothing saved says how. Asked before the names are
+/// stored ([`Session::pin_body_names`]), so it is said once.
+pub(crate) fn brought_back(s: &Session, was: &Document) -> Vec<String> {
+    if s.doc.pieces_named_before {
+        return Vec::new();
+    }
+    let was_off =
+        |id: u64| was.features.iter().position(|f| f.id == id).is_some_and(|at| was.features[at].suppressed || was.marker.is_some_and(|m| at >= m));
+    let mut splits: Vec<(u64, SplitBody)> = Vec::new();
+    for f in s.doc.features.iter().filter(|f| nameless(f) && was_off(f.id)) {
+        let Some(after) = state_after(s, f.id).filter(|after| !after.split_off(f.id).is_empty()) else { continue };
+        let named = |pieces: Vec<String>| SplitBody { source: 0, pieces: pieces.into_iter().map(|name| (name, None)).collect() };
+        splits.extend(after.pieces_kept_apart(f.id).into_iter().map(|pieces| (f.id, named(pieces))));
+    }
+    let bodies: BTreeSet<&str> = splits.iter().map(|(_, split)| whole(split)).collect();
+    let of = |body: &str| splits.iter().filter(|(_, split)| whole(split) == body).collect::<Vec<_>>();
+    bodies.iter().filter_map(|body| to_check(s, &of(body), "An older version of SolidCraft")).collect()
+}
+
+/// Add `notes` to the warnings of a command's reply.
+pub(crate) fn warn(reply: &mut serde_json::Value, notes: Vec<String>) {
+    let Some(out) = reply.as_object_mut().filter(|_| !notes.is_empty()) else { return };
+    if let Some(warnings) = out.entry("warnings").or_insert_with(|| serde_json::json!([])).as_array_mut() {
+        warnings.extend(notes.into_iter().map(Into::into));
+    }
+}
+
+/// What every message about the steps to check says, for the window to find it in a reply.
+pub const STEPS_TO_CHECK: &str = "may have named these pieces otherwise or kept them as one body, so check that";
 
 /// The name of the body that was split, which its first piece has.
 fn whole(split: &SplitBody) -> &str {
@@ -295,8 +399,9 @@ fn difference_free(was: &ModelState, now: &ModelState, name: &str) -> bool {
 }
 
 /// What to say of a body that the features of `splits` split into pieces the saved design may have
-/// named otherwise: the later steps made on one of them. `None` when there is none.
-fn to_check(s: &Session, splits: &[&(u64, SplitBody)]) -> Option<String> {
+/// named otherwise: the later steps made on one of them. `version` is who may have. `None` when there
+/// is none.
+fn to_check(s: &Session, splits: &[&(u64, SplitBody)], version: &str) -> Option<String> {
     let (first, (_, split)) = (splits.first()?.0, splits.last()?);
     let names: BTreeSet<&str> = splits.iter().flat_map(|(_, split)| &split.pieces).map(|(name, _)| name.as_str()).collect();
     let later: Vec<String> = s
@@ -313,7 +418,7 @@ fn to_check(s: &Session, splits: &[&(u64, SplitBody)]) -> Option<String> {
     let by: Vec<&str> = splits.iter().filter_map(|(id, _)| s.doc.feature(*id)).map(|f| f.name.as_str()).collect();
     let pieces: Vec<&str> = split.pieces.iter().map(|(name, _)| name.as_str()).collect();
     Some(format!(
-        "{} {} {} into {}. The version of SolidCraft that saved this design may have named these pieces otherwise or kept them as one body, so check that {}",
+        "{} {} {} into {}. {version} {STEPS_TO_CHECK} {}",
         listed(&by),
         if by.len() == 1 { "splits" } else { "split" },
         whole(split),
@@ -351,7 +456,7 @@ fn on_a_piece(s: &Session, f: &solidcraft_doc::Feature, names: &BTreeSet<&str>) 
 /// Take into `doc` the pieces' names stored in `from`, the same design as it was settled beside
 /// the window, for the joins that have none of their own, and which joins keep one body as saved.
 pub(crate) fn take(doc: &mut Document, from: &Document) -> bool {
-    let mut taken = false;
+    let mut taken = super::cap_names::take(doc, from);
     for f in &from.features {
         if is_one_as_saved(from, f)
             && let Some(mine) = doc.feature_mut(f.id).filter(|mine| mine.name_kept_by.is_none() && mine.touching == Touching::Separate)

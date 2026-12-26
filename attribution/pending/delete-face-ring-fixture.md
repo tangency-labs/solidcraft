@@ -1,0 +1,1 @@
+| crates/engine/src/tests/fixtures/delete-face-ring-curved-wall-refused-0.70.0.sc | SolidCraft contributors | a pocket with one round wall, the rounds along its floor refused by Delete Face, saved by the released SolidCraft 0.70.0; no user part, no third-party geometry; saved-design test fixture | MIT OR Apache-2.0 |
