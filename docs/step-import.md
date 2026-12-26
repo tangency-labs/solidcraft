@@ -59,9 +59,9 @@ were not checked, the limit in percent and the largest deviation with its part.
 | `result` | Meaning |
 |---|---|
 | `can_be_checked_again` | every row that is checked passed |
-| `incomplete` | nothing is wrong, but something could not be checked, such as a part without values |
+| `incomplete` | nothing is wrong, but something could not be checked, such as a part without values, a value that could not be read, or the volume of a file without a solid |
 | `no_check_values` | the file states no volume, area or centre for its parts, so there was nothing to compare |
-| `failed` | the file or a part of it did not read whole, or a value differs |
+| `failed` | the file or a part of it did not read whole, a body it lists is missing, or a value differs |
 
 A damaged STEP file gets a report with `failed`. A file that is no STEP file is refused. SolidCraft
 writes no such values into its own exports yet, so a plain export is `no_check_values`. The check

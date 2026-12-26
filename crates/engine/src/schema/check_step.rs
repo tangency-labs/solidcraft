@@ -23,7 +23,8 @@ pub enum StepCheckResult {
     /// The file reads, its edition is known, and the volume, area and centre of every part match
     /// the values the file states for them.
     CanBeCheckedAgain,
-    /// Nothing was found wrong, but some of it could not be checked.
+    /// Nothing was found wrong, but some of it could not be checked: a part without values, say, or
+    /// the volume of a file without a solid.
     Incomplete,
     /// The file states no volume, area or centre for any of its parts, so there was nothing to
     /// compare them with. Never a match.

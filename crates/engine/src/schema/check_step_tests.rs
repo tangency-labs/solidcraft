@@ -212,6 +212,36 @@ fn a_file_with_a_face_removed_fails() {
     }
 }
 
+/// A body the file lists and does not hold, or holds as a solid of a kind that isn't read, is a
+/// body that didn't come in: the check fails and names the part. That part counts, with nothing
+/// stated for it, though nothing of it was read.
+#[test]
+fn a_file_that_lost_a_body_fails() {
+    let dir = folder("lost");
+    let mut s = strict();
+    let good = stating(&frame(), &[PLATE]);
+    let without = |entity: &str| -> String {
+        let kept: Vec<&str> = good.lines().filter(|l| !l.contains(entity)).collect();
+        assert_eq!(kept.len() + 1, good.lines().count(), "one {entity}");
+        kept.join("\n")
+    };
+    let solid = "MANIFOLD_SOLID_BREP('Post',";
+    for (text, why) in [
+        (without(solid), "it lists are missing"),
+        (without("ADVANCED_BREP_SHAPE_REPRESENTATION('Post',"), "it is missing"),
+        (good.replace(solid, "CSG_SOLID('Post',"), "given as CSG_SOLID"),
+    ] {
+        let report = check(&mut s, &dir, &text);
+        use StepCheckStatus::{Failed, Incomplete, Passed};
+        let expected = [Failed, Passed, Incomplete, Incomplete, Incomplete];
+        assert_eq!((report.result, statuses(&report)), (StepCheckResult::Failed, expected), "{report:?}");
+        assert!(report.rows[0].text.contains("'Post'") && report.rows[0].text.contains(why), "{report:?}");
+        for row in 2..5 {
+            assert_eq!(counts(&report, row), [2, 1, 1, 0, 0], "{report:?}");
+        }
+    }
+}
+
 /// A file that states no values has nothing to match, and the report never says that it does.
 #[test]
 fn a_file_without_check_values_never_matches() {
@@ -256,6 +286,81 @@ fn a_file_with_some_check_values_is_incomplete() {
     assert_eq!((unknown.protocol.as_deref(), unknown.edition), (Some("AP242"), None));
 }
 
+/// A file of closed surfaces, whose area and centre match, has no solid and so no volume to check:
+/// the result doesn't say that the volume of every part matches.
+#[test]
+fn a_file_without_a_solid_is_incomplete() {
+    let dir = folder("surfaces");
+    let mut text = stating(&frame(), &[Stated { volume: None, ..PLATE }, Stated { volume: None, ..POST }])
+        .replace("'surface area measure'", "'independent surface area measure'")
+        .replace("'centre point'", "'surface centre point'");
+    for part in ["Plate", "Post"] {
+        let solid = format!("MANIFOLD_SOLID_BREP('{part}',");
+        let at = text.find(&solid).unwrap_or_else(|| panic!("no {solid} in {text}"));
+        let shell = at + solid.len();
+        let end = shell + text[shell..].find(')').unwrap();
+        text = format!("{}SHELL_BASED_SURFACE_MODEL('{part}',({}){}", &text[..at], &text[shell..end], &text[end..]);
+    }
+    let report = check(&mut strict(), &dir, &text);
+    use StepCheckStatus::{NotChecked, Passed};
+    assert_eq!((report.result, statuses(&report)), (StepCheckResult::Incomplete, [Passed, Passed, NotChecked, Passed, Passed]), "{report:?}");
+    assert_eq!((counts(&report, 2), counts(&report, 3)), ([0; 5], [2, 2, 2, 0, 0]), "{report:?}");
+    assert!(report.text.contains("not for every part: volume.") && !report.text.contains("match"), "{}", report.text);
+}
+
+/// A value that wasn't read may be any: no row passes, or says that the file states none, as long
+/// as there is one. That goes for an entry that is no reference or leads nowhere, for a property
+/// without its values, and for what comes after the most values that are read.
+#[test]
+fn a_value_that_was_not_read_is_never_said_to_be_none() {
+    let dir = folder("unread");
+    let mut s = strict();
+    use StepCheckStatus::{Incomplete, Passed};
+    let unread = [Passed, Passed, Incomplete, Incomplete, Incomplete];
+    let good = stating(&frame(), &[PLATE, POST]);
+    let nothing = Stated { part: "Plate", volume: None, area: None, centre: None };
+    let bare = stating(&frame(), &[nothing]);
+    for (from, to, matches) in [
+        (&good, "(#90013,#90014,#90015,7.)", 6),
+        (&good, "(#90013,#90014,#90015,#99999)", 6),
+        (&bare, "(7.)", 0),
+        (&bare, "(#99999)", 0),
+        (&bare, "()", 0),
+    ] {
+        let list = if matches > 0 { "(#90013,#90014,#90015)" } else { "()" };
+        let text = from.replace(&format!("#90011=REPRESENTATION('',{list},"), &format!("#90011=REPRESENTATION('',{to},"));
+        let report = check(&mut s, &dir, &text);
+        assert_eq!((report.result, statuses(&report)), (StepCheckResult::Incomplete, unread), "{to}: {report:?}");
+        assert!(report.rows[2].text.ends_with(" The file has check values that were not read, and a volume may be one of them."), "{report:?}");
+        let checks = report.checks.as_ref().unwrap();
+        assert_eq!((checks.matches, checks.differs, checks.not_checked), (matches, 0, 1), "{to}: {report:?}");
+    }
+
+    // The most figures kept are 50,000, here all centres: the volume and the area come after them.
+    let ids = 100_000..150_000;
+    let list: String = ids.clone().map(|id| format!("#{id},")).collect();
+    let points: String = ids.map(|id| format!("#{id}=CARTESIAN_POINT('centre point',(20.,2.,10.));\n")).collect();
+    let text = good.replace("(#90013,#90014,#90015)", &format!("({list}#90013,#90014)")).replace("#90010=", &format!("{points}#90010="));
+    let long = check(&mut s, &dir, &text);
+    assert_eq!((long.result, statuses(&long)), (StepCheckResult::Incomplete, unread), "{:?}", long.rows);
+    let said = "No volume was read for any part. The file has check values that were not read, and a volume may be one of them.";
+    assert_eq!(long.rows[2].text, said);
+    assert_eq!(counts(&long, 2), [2, 0, 0, 0, 0], "{:?}", long.rows);
+}
+
+/// A STEP file is known by the start the reader takes: comments and white space may stand before
+/// its first keyword, and before the semicolon after it.
+#[test]
+fn a_file_with_a_comment_before_its_header_is_a_step_file() {
+    let dir = folder("start");
+    let mut s = strict();
+    let good = stating(&frame(), &[PLATE, POST]);
+    for start in ["ISO-10303-21 ;", "/* sent by a supplier */\nISO-10303-21;", "\u{feff} ISO-10303-21\n/* */;", "iso-10303-21;"] {
+        let report = check(&mut s, &dir, &good.replacen("ISO-10303-21;", start, 1));
+        assert_eq!(report.result, StepCheckResult::CanBeCheckedAgain, "{start:?}: {report:?}");
+    }
+}
+
 /// A damaged file gets a report, never a crash and never a good result; what is no STEP file, or
 /// isn't there, is refused.
 #[test]
@@ -286,6 +391,28 @@ fn a_damaged_file_gets_a_report_and_no_crash() {
         assert!(refused(&path).contains("not a STEP file"), "{name}: {}", refused(&path));
     }
     assert!(refused(&dir.join("gone.step")).contains("gone.step"));
+}
+
+/// The check reads nothing of the open design, so a model that a drag has left behind its sketch is
+/// not worked out for it.
+#[test]
+fn a_model_left_stale_is_not_evaluated() {
+    let dir = folder("stale");
+    let mut s = strict();
+    for (id, p) in [
+        ("sketch.create", json!({"plane": "XY"})),
+        ("sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [25, 20]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"distance": 5})),
+        ("sketch.edit", json!({"sketch": "Sketch1", "restore_marker": false})),
+        ("sketch.drag", json!({"entity": "l1.start", "from": [5, 5], "to": [4, 5], "live": true})),
+    ] {
+        s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    }
+    assert!(s.model.is_stale());
+    s.evaluations = 0;
+    check(&mut s, &dir, &frame());
+    assert_eq!((s.model.is_stale(), s.evaluations), (true, 0));
 }
 
 /// The check leaves the open design as it is, whatever the file is: its features, its undo and redo

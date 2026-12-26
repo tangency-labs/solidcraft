@@ -33,6 +33,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CHECK, "Check STEP File
     .any_part()
     .icon("shield")
     .noundo()
+    .doc_only()
     .read_only()
     .contract(&CONTRACT)
     .output(output_schema_for::<StepFileCheck>)
@@ -224,15 +225,14 @@ impl Measure {
             Some(StatedReason::PartNotImported) => missing,
             _ => false,
         });
-        // Values the reader had no room for may have been this figure's.
-        let too_many = stated.rows.iter().any(|r| r.reason == Some(StatedReason::TooMany));
+        let unknown = stated.rows.iter().any(of_unknown_kind);
         let status = if rows.is_empty() && parts == 0 && stated.parts.all > 0 && stated.parts.loose_bodies == 0 {
             StepCheckStatus::NotChecked
-        } else if rows.is_empty() {
+        } else if rows.is_empty() && !unknown {
             StepCheckStatus::NoCheckValues
         } else if differs > 0 || not_whole {
             StepCheckStatus::Failed
-        } else if not_checked > 0 || parts_with_value < parts || stated.parts.loose_bodies > 0 || too_many {
+        } else if not_checked > 0 || parts_with_value < parts || stated.parts.loose_bodies > 0 || unknown {
             StepCheckStatus::Incomplete
         } else {
             StepCheckStatus::Passed
@@ -241,6 +241,7 @@ impl Measure {
         let mut text = match status {
             StepCheckStatus::NotChecked => format!("No part of the file is a solid, so there is no {name} to check."),
             StepCheckStatus::NoCheckValues => format!("No check values: the file states no {name} for its parts."),
+            _ if rows.is_empty() => format!("No {name} was read for any part."),
             _ => {
                 let limit = percent(limit_percent);
                 let said = [
@@ -261,12 +262,30 @@ impl Measure {
         if not_whole {
             text.push_str(" A part did not come in whole, so its value has nothing to match.");
         }
+        if unknown && status != StepCheckStatus::NotChecked {
+            text.push_str(&format!(" The file has check values that were not read, and a {name} may be one of them."));
+        }
         if stated.parts.loose_bodies > 0 && !rows.is_empty() {
             let loose = counted(stated.parts.loose_bodies, "body is in no part and has", "bodies are in no part and have");
             text.push_str(&format!(" {loose} no value."));
         }
         let values = StepCheckValues { parts, parts_with_value, matches, differs, not_checked, limit_percent, largest_deviation };
         StepCheckRow { id: self.id, status, text, values: Some(values) }
+    }
+}
+
+/// Whether `r` stands for values of a part that may be of any kind: the reader had no room for them,
+/// or found nothing that says what they are.
+fn of_unknown_kind(r: &solidcraft_kernel::StatedCheck) -> bool {
+    match r.reason {
+        Some(StatedReason::TooMany) => true,
+        // An entry that leads to no value has no name, and a property without any value its own.
+        Some(StatedReason::ValueNotRead) => {
+            r.quantity == StatedQuantity::Other
+                && !matches!(r.scope, StatedScope::Assembly | StatedScope::Placement)
+                && (r.name.is_empty() || r.name.eq_ignore_ascii_case("geometric validation property"))
+        }
+        _ => false,
     }
 }
 
@@ -304,8 +323,8 @@ fn verdict(rows: &[StepCheckRow]) -> (StepCheckResult, String) {
         let text = "No check values: the file states no volume, surface area or centre for its parts, so their shape can't be checked again.";
         (StepCheckResult::NoCheckValues, text.into())
     } else {
-        let open: Vec<String> =
-            [StepCheckStatus::Incomplete, StepCheckStatus::NoCheckValues].map(names).into_iter().filter(|n| !n.is_empty()).collect();
+        let open = [StepCheckStatus::Incomplete, StepCheckStatus::NoCheckValues, StepCheckStatus::NotChecked];
+        let open: Vec<String> = open.map(names).into_iter().filter(|n| !n.is_empty()).collect();
         if open.is_empty() {
             let text =
                 "The volume, surface area and centre of every part can be checked again, and match. Different shapes can have the same values.";
