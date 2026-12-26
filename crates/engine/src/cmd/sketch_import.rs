@@ -485,6 +485,8 @@ fn drawing_bounds(_s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The most a drawing may be simplified by, in mm: `simplify` is brought inside this.
 const MAX_SIMPLIFY_MM: f64 = 100.0;
+/// The most `tolerance` joins ends across, mm.
+const MAX_JOIN_MM: f64 = 10.0;
 
 /// The join tolerance the insert commands use when the caller gives none, in mm of the drawing's
 /// place.
@@ -775,7 +777,7 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
         let r = (super::find_command("sketch.create").ok_or_else(|| bad(cmd, "sketch.create"))?.run)(s, &cp)?;
         created = r.get("sketch").and_then(Value::as_u64);
     }
-    let tol = num_any(p, "tolerance").filter(|t| t.is_finite() && *t > 0.0).unwrap_or(1e-4).clamp(1e-9, 10.0);
+    let tol = num_any(p, "tolerance").filter(|t| t.is_finite() && *t > 0.0).unwrap_or(1e-4).clamp(1e-9, MAX_JOIN_MM);
     let f = placement(pivot, Vec2::new(k, k), angle, off);
     // `simplify` is measured on the drawing as it is drawn, so it means the same at any size
     // factor: the preview, imported at scale 1, then simplifies exactly as the confirmed command
@@ -815,6 +817,7 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
         edit_solved(s, target, false, Analysis::Freedom, |sk, _| {
             let first = sk.points.len();
             let (cs, texts, dropped) = add_geometry_counting(sk, geom, &f, k, tol)?;
+            let gap = small_gap(sk, &(first..sk.points.len()));
             let ids = ids_of(sk, &cs);
             let mut group_ids = ids.clone();
             let (remaining_texts, n_text_in_group) = if group {
@@ -890,10 +893,10 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
                     batch.add_constraint(ConstraintKind::Fix { p: *q }, None)?;
                 }
             }
-            Ok(((ids, remaining_texts, n_text_in_group, to_fix.len(), made, dropped), Left::Unsolved))
+            Ok(((ids, remaining_texts, n_text_in_group, to_fix.len(), made, dropped, gap), Left::Unsolved))
         })
     };
-    let ((curves, texts, n_text_in_group, n_fixed, made, dropped), report) = match place(s, &geom) {
+    let ((curves, texts, n_text_in_group, n_fixed, made, dropped, gap), report) = match place(s, &geom) {
         // The drawing could not be added with its long splines kept whole (#10875), whatever the reason:
         // too many points or curves for the sketch, no room left for a group's axis. Nothing the drawing
         // imported before may be refused, so it is read as it was before, each SPLINE past the point cap
@@ -919,6 +922,7 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
     if !svg {
         warnings.extend(dropped_notes(&dropped));
     }
+    warnings.extend(gap);
     if group && made.is_none() {
         warnings.push("the drawing has no curves to make a group of; nothing was made a group".into());
     }
@@ -942,6 +946,25 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
             param_warnings: Vec::new(),
         },
     )
+}
+
+/// A warning for a drawing whose outline comes in open by a hair (#38823): how many ends of the
+/// curves at the points `added` touch no other curve, and the gap between two of them that reads as
+/// an outline left open ([`solidcraft_sketch::outline_gap`]) and that `tolerance` can close. None
+/// without such a gap: a drawing has loose ends on purpose too, in dashes, centre marks and hatching.
+fn small_gap(sk: &Sketch, added: &std::ops::Range<usize>) -> Option<String> {
+    let ends = solidcraft_sketch::loose_ends(sk);
+    let open: Vec<usize> = ends.open.into_iter().filter(|p| added.contains(p)).collect();
+    let (p, _, apart) = solidcraft_sketch::outline_gap(sk, &open, &ends.untied, MAX_JOIN_MM)?;
+    let at = sk.point(p)?;
+    let apart = format!("{apart:.6}");
+    Some(format!(
+        "an outline in the drawing may be open: {} ends touch no other curve, and two of them are {} mm apart, at ({:.3}, {:.3}); a `tolerance` above that joins them",
+        open.len(),
+        apart.trim_end_matches('0').trim_end_matches('.'),
+        at.x,
+        at.y
+    ))
 }
 
 /// The `layers` of a DXF insert: `None` when not given.
@@ -1111,7 +1134,7 @@ fn insert_airfoil(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
         Some(v) => Some(v.as_str().and_then(AirfoilFormat::parse).ok_or_else(|| bad(cmd, "`format` must be \"selig\" or \"lednicer\""))?),
     };
-    let tol = num_any(p, "tolerance").filter(|t| t.is_finite() && *t > 0.0).unwrap_or(1e-4).clamp(1e-9, 10.0);
+    let tol = num_any(p, "tolerance").filter(|t| t.is_finite() && *t > 0.0).unwrap_or(1e-4).clamp(1e-9, MAX_JOIN_MM);
     let off = opt_vec2(cmd, p, "at")?.unwrap_or(Vec2::ZERO);
     let airfoil = solidcraft_io::read_airfoil(&text, format).map_err(|e| airfoil_error(p, e.to_string()))?;
     if airfoil.points.len() > solidcraft_sketch::MAX_SPLINE_POINTS {
@@ -1713,6 +1736,48 @@ mod tests {
     use solidcraft_io::Geom2;
 
     use crate::Session;
+
+    /// #38823: an outline open by a hair says so, with the gap a larger `tolerance` closes, also in a
+    /// drawing that has a centre mark. Ends a drawing leaves loose on purpose say nothing: those of an
+    /// open outline, a short line, a centre mark, a dashed line, an arrow and hatching, near or far
+    /// apart, beside a plate that closes.
+    #[test]
+    fn a_small_gap_in_a_drawing_is_said() {
+        let dxf = |lines: &[[f64; 4]]| {
+            let line = |[a, b, c, d]: &[f64; 4]| format!("0\nLINE\n8\n0\n10\n{a}\n20\n{b}\n11\n{c}\n21\n{d}\n");
+            format!("0\nSECTION\n2\nENTITIES\n{}0\nENDSEC\n0\nEOF\n", lines.iter().map(line).collect::<String>())
+        };
+        let said = |lines: &[[f64; 4]], tolerance: f64| {
+            let r = Session::default().execute("sketch.insert_dxf", &json!({"text": dxf(lines), "tolerance": tolerance})).unwrap();
+            r.get("warnings").and_then(|w| w.as_array()).and_then(|w| w.first()).and_then(|w| w.as_str()).unwrap_or_default().to_string()
+        };
+        let plate = |gap: f64| vec![[0.0, 0.0, 100.0, 0.0], [100.0, gap, 100.0, 60.0], [100.0, 60.0, 0.0, 60.0], [0.0, 60.0, 0.0, 0.0]];
+        // A cross 6 long with 1.2 out of its middle on each arm, so its pieces are 2.4 long.
+        let mark = |x: f64, y: f64| vec![[x - 3.0, y, x - 0.6, y], [x + 0.6, y, x + 3.0, y], [x, y - 3.0, x, y - 0.6], [x, y + 0.6, x, y + 3.0]];
+        let dashes: Vec<[f64; 4]> = (0..25).map(|k| [10.0 + 3.0 * f64::from(k), 30.0, 12.0 + 3.0 * f64::from(k), 30.0]).collect();
+        let hatch = |step: f64| -> Vec<[f64; 4]> { (0..40).map(|k| [20.0 + step * f64::from(k), 1.0, 20.0 + step * f64::from(k), 59.0]).collect() };
+        let arrow = vec![[10.0, 70.0, 90.0, 70.0], [11.0, 70.5, 13.0, 71.0], [11.0, 69.5, 13.0, 69.0]];
+        let with = |gap: f64, more: Vec<[f64; 4]>| [plate(gap), more].concat();
+
+        for (lines, ends) in [(plate(0.001), 2), (with(0.001, mark(50.0, 30.0)), 10), (with(0.3, dashes.clone()), 52)] {
+            let gap = lines[1][1];
+            let w = said(&lines, 1e-4);
+            assert!(w.contains(&format!("{ends} ends touch no other curve, and two of them are {gap} mm apart, at (100.000, 0.")), "{w}");
+            assert_eq!(said(&lines, gap * 1.1), "", "closed by the tolerance it asks for");
+        }
+        for (what, more) in [
+            ("nothing", vec![]),
+            ("a short line", vec![[10.0, 10.0, 10.1, 10.0]]),
+            ("a centre mark", mark(50.0, 30.0)),
+            ("dashes", dashes),
+            ("hatching 0.5 apart", hatch(0.5)),
+            ("hatching 1 apart", hatch(1.0)),
+            ("an arrow", arrow),
+        ] {
+            assert_eq!(said(&with(0.0, more), 1e-4), "", "{what}");
+        }
+        assert_eq!(said(&plate(0.0)[..2], 1e-4), "", "an open outline");
+    }
 
     /// A flat DXF insert says what it assumed or dropped that no entity kind explains: the length
     /// unit when `$INSUNITS` is a code the DXF reference does not list (the lengths are read as mm,

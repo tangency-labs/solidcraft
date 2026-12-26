@@ -117,6 +117,7 @@ pub use ends::EndReport;
 pub use ends::EndTouch;
 pub use ends::UntiedEnd;
 pub use ends::loose_ends;
+pub use ends::outline_gap;
 pub use equation::EquationCurve;
 pub use equation::MAX_EQUATION_TEXT;
 pub use equation::VariableUnit;
