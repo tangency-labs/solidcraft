@@ -356,6 +356,10 @@ In the port (`do_intersection_with_caches`, `intersect/surface_intersector/p5.rs
    the intersection: it is no start point (`BoundaryPointClass::beside_seam`, `p2.rs`). The trace
    passes through a start point on a boundary it runs along, so the point put the curve's UV image
    on the seam where the intersection, a wall 7e-8 beside the seam's plane, never is.
+   A boundary curve of an offset surface is fitted, and at a parameter it can be further along the
+   side than the surface is. A ring traced from such a start point ends beside it, on the
+   intersection; that start point is moved along its side to where the surfaces meet when this closes
+   the ring (`close_ring_at_its_side`, `p3.rs`, #39719). Every other trace keeps its start point.
    For two cylinder surfaces, the marcher first uses start points whose surface positions agree
    to rounding and whose tangent grazes at least two domain sides and crosses another
    (`prioritize_grazing_cylinder_starts`, `p5.rs`). The sides can belong to different domains.

@@ -1,0 +1,1 @@
+offset: a shell or offset whose wall is cut in a ring traced from a point beside the other surface closes that ring, and builds (#39719)

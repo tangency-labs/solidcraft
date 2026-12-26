@@ -347,6 +347,72 @@ fn a_wall_never_follows_the_wrong_one_of_two_crossings() {
     }
 }
 
+/// #39719: a loft through three ellipses along three rails, its first end open. The inside of
+/// the closed end cuts the wall in a ring; the wall's fitted seam curve is up to 2e-4 mm further
+/// along the seam than the wall itself, so that ring started beside the end, never closed, and the
+/// shell was refused at some walls (1.12, 1.14 and 1.28 mm) and built between them. The volumes are 0.69.0's.
+#[test]
+fn a_loft_along_rails_shells_where_its_seam_curve_runs_ahead() {
+    let mut s = crate::session();
+    let mut z = 0.0;
+    for (major, minor, rise) in [(17.232, 15.9224, 36.453), (18.051, 12.7982, 49.231), (20.643, 11.8904, 0.0)] {
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [1077, -650, 2500.0 + z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [major, 0], "minor_radius": minor}));
+        run(&mut s, "sketch.finish", json!({}));
+        z += rise;
+    }
+    let mut rails = Vec::new();
+    for (k, (x_dir, at)) in
+        [([1, 0, 0], [17.232, 18.051, 20.643]), ([0, 1, 0], [15.922_368, 12.798_159, 11.890_368]), ([1, 0, 0], [-17.232, -18.051, -20.643])]
+            .into_iter()
+            .enumerate()
+    {
+        run(
+            &mut s,
+            "sketch.create",
+            json!({"plane": {"origin": [1077, -650, 2500], "x_dir": x_dir, "y_dir": [0, 0, 1]}, "name": format!("Rail{k}")}),
+        );
+        let through = [[at[0], 0.0], [at[1], 36.453], [at[2], 85.684]];
+        run(&mut s, "sketch.spline.fit_point", json!({"points": through}));
+        run(&mut s, "sketch.finish", json!({}));
+        rails.push(json!({"sketch": format!("Rail{k}"), "curves": ["s1"]}));
+    }
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Sketch1"}, {"sketch": "Sketch2"}, {"sketch": "Sketch3"}], "rails": rails}));
+    run(&mut s, "solid.shell", json!({"faces": [[1077, -650, 2500]], "thickness": 1.1, "name": "Shell"}));
+    for (wall, want) in [(1.12, 10_002.65), (1.14, 10_172.89), (1.28, 11_356.42)] {
+        run(&mut s, "timeline.edit", json!({"feature": "Shell", "set": {"thickness": wall}}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{wall}: {:?}", s.model.results);
+        let said = run(&mut s, "inspect.measure", json!({}));
+        let got = said["bodies"][0]["volume_mm3"].as_f64().unwrap();
+        assert!((got - want).abs() < 0.02, "{wall}: {got} mm³, not {want}");
+    }
+}
+
+/// #39719: the spiral pipe again, radius 5 to 12, with a 1.75 mm wall. The ring its larger end's
+/// plane cuts in the wall started 5e-4 mm beside that plane and never closed, so the wall was
+/// refused while 1.74 and 1.76 mm built. The volume is 0.69.0's.
+#[test]
+fn a_narrow_spiral_pipe_shells_where_its_end_ring_started_beside_the_plane() {
+    let mut s = crate::session();
+    let mut ends = Vec::new();
+    for k in 0..9 {
+        let angle = f64::from(20 + 40 * k).to_radians();
+        let (x, y) = (angle.det_cos(), angle.det_sin());
+        let r = 5.0 + 7.0 * f64::from(k) / 8.0;
+        let centre = [(46.0 + r) * x, (46.0 + r) * y, 0.0];
+        run(&mut s, "sketch.create", json!({"plane": {"origin": centre, "x_dir": [x, y, 0], "y_dir": [0, 0, 1]}}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": r}));
+        run(&mut s, "sketch.finish", json!({}));
+        ends.push(centre);
+    }
+    let sections: Vec<_> = (1..=9).map(|k| json!({"sketch": format!("Sketch{k}")})).collect();
+    run(&mut s, "solid.loft", json!({"sections": sections}));
+    run(&mut s, "solid.shell", json!({"faces": [ends[0], ends[8]], "thickness": 1.75}));
+    let said = run(&mut s, "inspect.measure", json!({}));
+    let got = said["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    assert!((got - 25_797.6).abs() < 0.05, "{got} mm³");
+}
+
 /// Every edge of the mesh lies between two triangles that run along it opposite ways, so the
 /// mesh is closed (corners at one point are one, whatever face they belong to), and its volume.
 fn closed_volume(mesh: &solidcraft_geom::Mesh) -> f64 {

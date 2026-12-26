@@ -2573,6 +2573,7 @@ mod leaning_common_saved;
 mod leaning_loft_shell_saved;
 mod leg_foot_cut_saved;
 mod loft_connector_after_a_gap_saved;
+mod loft_rail_shell_saved;
 mod loft_ring;
 mod loft_round_rims_import_saved;
 mod loft_spacing;

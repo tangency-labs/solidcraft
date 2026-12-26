@@ -1,0 +1,1 @@
+boolean: a ring cut across an offset or fitted wall closes on itself where it was traced from a point beside the other surface and stayed open (#39719)
