@@ -269,7 +269,8 @@ pub(crate) fn planar_section(
 /// [`planar_section`] of an edge that is a straight stretch of a curve that is no line. A round
 /// of a bent wall's upright leaves the wall's foot on one curve (a line, an arc and a line), and
 /// each edge of the foot is its own stretch of it: straight within the body's tolerance, which
-/// holds the rounding of a part far from the origin too, though the curve is not. `None` also where the whole curve is a line, whose section [`planar_section`] gives.
+/// holds the rounding of a part far from the origin too, though the curve is not. `None` also
+/// where the whole curve is a line, whose section [`planar_section`] gives.
 ///
 /// # Errors
 ///

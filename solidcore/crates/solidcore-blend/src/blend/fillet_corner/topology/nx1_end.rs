@@ -618,7 +618,7 @@ pub(crate) fn rolled_rail_turns_back(
 ///   through the section's contact on S, in closed form ([`planar_section`]), and it crosses E's
 ///   line at R. Where the other rail rolled onto the face beyond its own, a plane or a cylinder
 ///   along the edge, the contact is that of the ball on S and that face
-///   ([`contact_beside_rolled_rail`]): the ball between the two planes is not the round's;
+///   ([`contact_beside_rolled_rail`]): the ball between the two planes is not the round's.
 ///   An edge that is a straight stretch of a longer curve ([`planar_section_of_stretch`]: the
 ///   foot of a bent wall) counts too, where W is farther from R than a loop's gap closes
 ///   ([`LOOP_GAP_ZONES`]): nearer, the corner's end at W is closed without the cap edge;
