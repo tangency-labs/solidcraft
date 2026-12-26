@@ -86,14 +86,27 @@ fn a_box_side_a_hair_inside_a_chamfered_bore_combines() {
     }
 }
 
-/// A tube a quarter of a millimetre high joined with a box whose side stops a hair inside its chamfered
-/// bore: 0.72.0 joined it right. The joined body's wall lies further off the tube's than its own small
-/// tolerance, which is no proof that it is wrong.
+/// Tubes a quarter of a millimetre high and less joined with a box whose side stops a hair inside their
+/// chamfered bore: 0.72.0 joined both right. The first one's joined wall lies further off the tube's than
+/// its own small tolerance, and the kernel reads most of the second one's upper chamfer as not there:
+/// neither proves the body wrong.
 #[test]
 fn a_box_joined_to_a_tiny_tube_a_hair_inside_its_bore_is_not_refused() {
-    let [outside, bore, height, chamfer] = [0.21601988115589227, 0.1316647713617975, 0.24811493722245348, 0.011988015631998616];
-    let corner = [0.13163637030105366, -0.2592238573870707, -0.02481149372224535];
-    let size = [0.12758748708601705, 0.5184477147741414, 0.2977379246669442];
+    joined_to_a_tiny_tube(
+        [0.21601988115589227, 0.1316647713617975, 0.24811493722245348, 0.011988015631998616],
+        [0.13163637030105366, -0.2592238573870707, -0.02481149372224535],
+        [0.12758748708601705, 0.5184477147741414, 0.2977379246669442],
+    );
+    joined_to_a_tiny_tube(
+        [0.2846618885228835, 0.15777567562474568, 0.1364678557896244, 0.03881039166334037],
+        [0.15774341112527096, -0.3415942662274602, -0.01364678557896244],
+        [0.18385085510218924, 0.6831885324549204, 0.16376142694754928],
+    );
+}
+
+/// Joins the tube (`outside` and `bore` radius, height, chamfer) with the box and holds the volume
+/// against the formula.
+fn joined_to_a_tiny_tube([outside, bore, height, chamfer]: [f64; 4], corner: [f64; 3], size: [f64; 3]) {
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": outside, "height": height, "axis": [0, 0, 1], "body_name": "Tube"}));
     run(

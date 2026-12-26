@@ -49,9 +49,11 @@ use solidcore::topology::proto_topology::p1::CopyBrepMap;
 use solidcore::Result as KernelResult;
 use solidcore::{Brep, EntityRef, SolidError};
 
-use crate::body::{finish_under, finish_under_or_keep, Body, Contract, Expect, Outward, Proof};
+use crate::body::{
+    finish_under, finish_under_or_keep, make_box, Body, Contract, Expect, Outward, Proof,
+};
 use crate::measure::{locate_points_with_tolerances, Located};
-use crate::session::{read_locked, run_on, run_taking, BallReading};
+use crate::session::{failed_so_far, failure_back, read_locked, run_on, run_taking, BallReading};
 use crate::{Error, Order, PointLocation, Result};
 
 /// Which boolean.
@@ -206,12 +208,48 @@ fn operation(op: BooleanOp) -> BooleanOperation {
     }
 }
 
+/// Whether `body` has a wall within `reach` of `at`: a face reads as that near, or a cube about `at`
+/// that lies within `reach` of it is partly material. The cube tells where the faces do not: a joined
+/// tube's chamfer can read as not there for most of its length while the body is right
+/// (tangency-labs/solidcraft#39348). `false` where the cube cannot be cut.
+///
+/// # Errors
+/// Those of [`Body::to_record`] and [`Body::face_distances_within`]; a stop of the work.
+#[allow(
+    clippy::float_arithmetic,
+    reason = "where to put the cube and how full it came out: a question to the kernel, not a geometric quantity (docs/layers.md)"
+)]
+fn has_wall_within(body: &Body, at: [f64; 3], reach: f64) -> Result<bool> {
+    let order = body.to_record()?.1;
+    let near = body.face_distances_within(&order, &[at], reach)?;
+    if near.iter().flatten().flatten().any(|d| *d <= reach) {
+        return Ok(true);
+    }
+    // (its corners lie 0.87 of its side from its middle)
+    let side = reach;
+    let before = failed_so_far();
+    let held = make_box(at.map(|x| x - side / 2.0), [side; 3])
+        .and_then(|cube| boolean(body.copy()?, cube, BooleanOp::Intersect))
+        .and_then(|part| part.map_or(Ok(0.0), |p| Ok(p.mass_properties(1e-6)?.volume)));
+    match held {
+        Ok(volume) => {
+            let share = volume / (side * side * side);
+            Ok(share > 1e-3 && share < 1.0 - 1e-3)
+        }
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        Err(_) => {
+            failure_back(before);
+            Ok(false)
+        }
+    }
+}
+
 /// The first of `points` that shows `result` is not `a` op `b` (`None`: the result is empty), where the
 /// boundary of one of the two goes through the other's material or its void, clear of its boundary.
 /// The result's boundary, its material or its void is known there from the two alone. A point that
 /// does not lie so, or that the kernel cannot place, shows nothing. Nor does one the result's boundary
-/// is known to go through where a face of the result lies within `reach` of it: the operation moved
-/// its wall by that little (0: only as far as [`Body::locate_points`] allows for).
+/// is known to go through where the result has a wall within `reach` of it: the operation moved its
+/// wall by that little (0: only as far as [`Body::locate_points`] allows for).
 ///
 /// # Errors
 /// Those of [`Body::locate_points`], and with a `reach` those of [`Body::face_distances_within`].
@@ -260,9 +298,7 @@ pub fn refuting_point(
         };
         if *found != known {
             if let (Some(result), true, PointLocation::OnBoundary) = (result, reach > 0.0, &known) {
-                let order = result.to_record()?.1;
-                let near = result.face_distances_within(&order, &[*point], reach)?;
-                if near.iter().flatten().flatten().any(|d| *d <= reach) {
+                if has_wall_within(result, *point, reach)? {
                     continue;
                 }
             }
@@ -1569,7 +1605,7 @@ mod tests {
 
     use super::*;
     use crate::session::{self, set_failure_hook, Failure};
-    use crate::{make_box, make_cylinder, CheckLevel};
+    use crate::{make_cylinder, CheckLevel};
     use solidcore_record::brep::Brep as Record;
 
     fn all_fixes() {
