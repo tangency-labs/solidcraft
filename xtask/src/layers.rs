@@ -1,4 +1,4 @@
-//! Dependency layering rules (plan/architecture.md §3).
+//! Dependency layering rules (solidcore/docs/layers.md).
 //!
 //! Adapted from CADCraft's xtask (MIT OR Apache-2.0), see ATTRIBUTION.md.
 //!
@@ -356,7 +356,7 @@ impl std::fmt::Display for Violation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Violation::Unregistered { krate } => {
-                write!(f, "{krate}: unknown workspace crate; register it in xtask/src/layers.rs TABLE (see plan/architecture.md §3)")
+                write!(f, "{krate}: unknown workspace crate; register it in xtask/src/layers.rs TABLE (see docs/layers.md §3)")
             }
             Violation::Upward { krate, dep, from, to, kind } => {
                 write!(f, "{krate} (L{from}) -> {dep} (L{to}) [{kind:?}]: may only depend on strictly lower layers")

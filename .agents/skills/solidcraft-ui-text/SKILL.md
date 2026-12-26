@@ -24,7 +24,7 @@ New strings go in a new `assets/locales/pending/<slug>.json` (lowercase, dashes,
 ## Other sorted lists
 - Languages (`crates/ui-egui/src/i18n.rs`): one per line, English first, then by id; a test checks it. Adding a language is an embedded catalog plus one registration there.
 - `mod` lines: one per line, in the sorted group they belong to.
-- `docs/features.md` and `THIRD-PARTY-LICENSES.txt` are generated on `main` after each merge: never edit or regenerate them in a PR.
+- `docs/features.md` and `THIRD-PARTY-LICENSES.txt` are generated on `main` once a night: never edit or regenerate them in a PR.
 
 ## Wording
 Use the terms in the glossary (`docs/book/src/reference/glossary.md`); words with several meanings (Construction, Flat, Round, Normal, Gap, Clearance) have one catalogue entry per meaning. A new idea adds its glossary term. Command labels are Title Case, other text sentence case. Tests also require tabs, panels, menu labels and command labels to be in `en.json`.

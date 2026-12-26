@@ -15,7 +15,7 @@ Work: ROADMAP.md, CONTRIBUTING.md, `help wanted`, `good first issue`, `needs-tri
 - Model decisions (operations, bodies, face/edge picks and names, depths, nearness) use exact geometry; meshes only for display, export, previews, mesh bodies (`xtask/mesh-decisions/` only shrinks): `cargo xtask mesh-decisions`.
 - Everything is a command; programmatic calls never open dialogs: `.agents/skills/solidcraft-commands/SKILL.md`.
 - All geometry maths goes in `solidcore/`, from every crate; feature crates keep only choices: `.agents/skills/solidcraft-layers/SKILL.md`.
-- Only `crates/kernel` uses truck; solidcore only via the adapter, except `cad-values`, `cad-mesh` and its open maths crates: `cargo xtask layers`/`app-geometry`, `solidcore/docs/layers.md`.
+- solidcore only via adapters (`crates/kernel-solidcore`, `crates/smlib`), except `cad-values`, `cad-mesh` and its open maths crates: `cargo xtask layers`/`app-geometry`, `solidcore/docs/layers.md`.
 - One outer UI container, one camera path (`navigation::handle`), colours from theme tokens: `cargo xtask ui-containers`.
 - Rust-only app code; builds for wasm: `cargo xtask wasm`, `cargo xtask web-offline-test`.
 - Name: SolidCraft; old name: `docs/compatibility.md`.

@@ -67,7 +67,7 @@ usage: cargo xtask <command>
 commands:
   ui-containers   enforce the universal container for all UI hosts and the kit's tooltips
   ui-modules      check toolkit-free modules and the shrinking inventory of in-situ surfaces
-  layers          enforce the crate dependency layering (plan/architecture.md §3)
+  layers          enforce the crate dependency layering (solidcore/docs/layers.md)
                   and the per-crate count of paths into solidcore internals (xtask/solidcore-paths.txt);
                   `layers --paths [crate]` lists those paths; also the kernel-coupling ratchet: no app
                   crate gains a solidcore dependency or reference over the merge base with origin/main,
@@ -528,7 +528,7 @@ fn cmd_action_matrix(bless: bool, results: Option<&str>, from: Option<&str>) -> 
 fn cmd_layers(base: Option<&str>) -> Result<(), String> {
     let meta = metadata()?;
     let crates = layers::from_metadata(&meta, Some(&root()))?;
-    println!("Dependency layering (plan/architecture.md §3)\n");
+    println!("Dependency layering (solidcore/docs/layers.md)\n");
     println!("{:<28} {:<14} workspace deps", "crate", "layer");
     for c in &crates {
         let ws: Vec<String> = c
