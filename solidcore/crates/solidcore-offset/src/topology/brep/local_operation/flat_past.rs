@@ -1343,7 +1343,8 @@ struct Foot {
 /// Nor does a surface that runs along the wall bring it back, if it comes from the side on which
 /// it leaves the other of what the wall has there below (the slanted side of a head, over an
 /// upright side of the hole along its axis: it comes through the solid beside the hole and leaves
-/// the void). Past it there is the same on both sides of the wall.
+/// the void). Past it there is the same on both sides of the wall. The surface that the wall ends
+/// on is no such one: it covers both sides of the wall, or neither.
 fn turns_over(
     k: &Kernel,
     b: &Brep,
@@ -1380,7 +1381,7 @@ fn turns_over(
                     let out = bound.faces_along(foot.at, n, n.cross(m.n))?;
                     Some(if *is { -out } else { out })
                 });
-                if from.is_none_or(|x| x.abs() <= m.tol || (x < 0.0) == solid) {
+                if f == foot.on || from.is_none_or(|x| x.abs() <= m.tol || (x < 0.0) == solid) {
                     into.push(solid);
                 }
             }
@@ -1562,6 +1563,11 @@ fn cells_on(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: Brep, depth: f64
             return Ok(Found::Answer(None));
         }
         cells = next;
+    }
+    // told by whole cells: the pieces taken out of them below can hold the strip between a hole
+    // that closes and a pocket's side that comes back beside it
+    if m.adds && passes_a_wall(k, b, m, &supports, &tools, &mut cells, depth)? {
+        return Ok(Found::Answer(None));
     }
     // where each cell stands on the old plane: on a moved face, off them, or not at all
     let mut taken: Vec<Option<Option<FaceId>>> = Vec::new();
@@ -1825,9 +1831,6 @@ fn cells_on(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: Brep, depth: f64
         if !says.is_empty() && says.iter().all(Option::is_some) {
             return Ok(Found::Answer(None));
         }
-    }
-    if m.adds && passes_a_wall(k, b, m, &supports, &tools, &mut cells, depth)? {
-        return Ok(Found::Answer(None));
     }
     let mut standing: Vec<(Brep, FaceId)> = Vec::new();
     for ((cell, _), from) in cells.into_iter().zip(taken) {

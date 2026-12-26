@@ -25349,7 +25349,8 @@ fn a_flat_moved_out_closes_a_side_hole_beside_any_number_of_holes_pockets_and_no
 /// has left only the two ends, on the pocket's floor (its corners ran on over the hole). And for a
 /// notch over whose foot a slot leans, flat-sided: the slot closes with its other side, not with
 /// the one the notch stands on. And for a rib over whose foot a post leans, the same the other way
-/// round.
+/// round. And for a hole along the side of a pocket, or along a side of the block, its axis on
+/// either side of that wall (the strip between the hole and the wall was missing, 0.07 too small).
 ///
 /// The expected volume is that of the same plate drawn at the new height.
 #[test]
@@ -25473,6 +25474,44 @@ fn a_flat_moved_out_past_a_hole_that_took_a_whole_side_of_its_outline_keeps_that
                 wrong.push(format!("leaning post, out {d}: {v}, expected {want}"));
             }
             _ => {}
+        }
+    }
+    // a pocket, x 10 to 20, and a hole of radius 1 along its side x = 10, or along the block's
+    // side x = 30: 0.2 below the top, so that it closes 0.8 above it
+    let along = |height: f64, x: f64| {
+        let b = make_box([0.0; 3], [30.0, 20.0, height]).unwrap();
+        let b = cut(b, make_box([10.0, 5.0, 4.0], [10.0, 10.0, 60.0]).unwrap());
+        let bore = x_cylinder(-20.0, 0.0, 9.8, 1.0, 40.0);
+        let swing = crate::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], 0.5 * PI).unwrap();
+        bore.transform(&swing).unwrap();
+        let place = crate::affine::translation([x, 10.0, 0.0]).unwrap();
+        bore.transform(&place).unwrap();
+        // and, as above, a hole that closes on the way
+        cut(cut(b, bore), x_cylinder(-5.0, 17.5, 9.3, 1.0, 9.0))
+    };
+    for x in [9.3, 9.5, 9.8, 10.2, 10.5, 10.7, 29.5, 29.8, 30.2, 30.5] {
+        for d in [0.4, 0.75] {
+            let want = volume(&along(10.0 + d, x));
+            let b = along(10.0, x);
+            let o = order(&b);
+            let top: Vec<usize> = {
+                let k = Kernel::default();
+                let brep = b.lock();
+                (0..o.faces.len())
+                    .filter(|&i| {
+                        let extent = face_bounding_box(&k, &brep, o.faces[i], true).unwrap();
+                        extent.min().z > 9.99
+                    })
+                    .collect()
+            };
+            if offset_faces_with(&b, &o, &top, d, Contract::Proved).is_ok()
+                && rel(volume(&b), want) > 1e-9
+            {
+                let got = volume(&b);
+                wrong.push(format!(
+                    "along a wall, {x}, out {d}: {got}, expected {want}"
+                ));
+            }
         }
     }
     for depth in [4.0, 9.0] {
