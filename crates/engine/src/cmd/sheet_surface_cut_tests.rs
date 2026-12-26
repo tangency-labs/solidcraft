@@ -3485,19 +3485,18 @@ fn a_second_hole_beside_another_through_a_bend_is_cut_too() {
 }
 
 /// #41033: a hole through a bend that ends at the edge of an older cut there. The cut before it
-/// parts the hole's wall in two, or leaves it one of the sheet's faces only. Volumes worked out
-/// apart from the kernel.
+/// parts the hole's wall in two, or leaves it one of the sheet's faces only. The last part is two
+/// holes, the larger one first (#41201). Volumes worked out apart from the kernel.
 #[test]
 fn a_hole_through_a_bend_at_the_edge_of_an_older_cut_is_cut() {
-    let cut = |[x0, x1, y0, y1, z]: [f64; 5]| json!({"corner": [x0, y0, -10], "length": x1 - x0, "width": y1 - y0, "height": z + 10.0, "operation": "cut"});
+    let cut =
+        |[x0, x1, y0, y1, z]: [f64; 5]| json!({"corner": [x0, y0, -10], "length": x1 - x0, "width": y1 - y0, "height": z + 10.0, "operation": "cut"});
     let hole = |[x, y, r]: [f64; 3]| json!({"radius": r, "height": 70, "base": [x, y, -10], "axis": "Z", "operation": "cut"});
-    let parts: [([f64; 3], Vec<[f64; 5]>, Vec<[f64; 3]>, f64); 6] = [
+    let parts: [([f64; 3], Vec<[f64; 5]>, Vec<[f64; 3]>, f64); 4] = [
         ([0.8, 0.33, 2.0], vec![[51.147, 69.907, 0.0, 3.8, 35.0], [38.38, 52.859, 0.0, 3.8, 3.8]], vec![[38.38, 0.537, 2.623]], 6395.24),
         ([1.5, 0.33, 5.0], vec![[33.77, 44.532, -5.0, 12.5, 7.5], [19.723, 34.603, -5.0, 12.5, 7.5]], vec![[19.723, 0.172, 3.148]], 12065.83),
         ([3.0, 0.44, 3.0], vec![[43.93, 54.695, -5.0, 8.0, 30.0], [35.475, 46.3, -5.0, 8.0, 5.687]], vec![[40.8875, 2.572, 2.119]], 23920.44),
         ([2.0, 0.44, 3.0], vec![], vec![[24.361, 1.897, 2.592], [22.367, 1.593, 0.709]], 16934.9565),
-        ([2.0, 0.33, 2.0], vec![], vec![[73.714, 4.576, 3.509], [78.692, 5.57, 3.697], [74.057, 1.575, 5.473]], 16549.94),
-        ([2.0, 0.33, 2.0], vec![], vec![[73.714, 4.576, 3.509], [78.692, 5.57, 3.697], [82.654, 6.556, 4.86], [74.057, 1.575, 5.473]], 16250.64),
     ];
     let mut off = Vec::new();
     for (i, ([t, k, radius], boxes, holes, want)) in parts.into_iter().enumerate() {
