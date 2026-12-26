@@ -609,7 +609,7 @@ These are the pairs solved in closed form; every other pair is traced.
 | sphere/sphere | not concentric | a circle, or a touch point | `Sphere::intersect_with_sphere` |
 | sphere/cone or cylinder | centre on the axis | circles of the cone or cylinder | `Sphere::intersect_with_cone` |
 | cylinder/cylinder | parallel axes | lines from the circle/circle section | `Cone::intersect_with_cone` |
-| cylinder/cylinder | equal radii, axes meeting | two ellipses | same |
+| cylinder/cylinder | equal radii, axes meeting, each to the tolerance | two ellipses, on the first wall; the second can be off them by both differences, so a trim asks its nearest point | same |
 | plane/surface of revolution | plane through the axis; square to it | the generator rotated in; circles | `surface/surf_of_revolution/p1.rs` |
 | revolution/revolution | same axis, planar generators | circles at the generators' intersections | `surf_of_revolution/p3.rs` |
 | torus/sphere, cone, cylinder or revolution | same axis, planar generators | circles at the generators' intersections, in either order | `surface/surface/p2.rs`, `torus_special_cases_into` |
