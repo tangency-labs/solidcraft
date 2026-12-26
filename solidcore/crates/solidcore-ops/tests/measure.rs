@@ -1460,6 +1460,149 @@ fn points_beside_a_surface_read_none() {
     }
 }
 
+/// The quarter ring between radii 10 and 12 about (40, 0, 0) in the plane y = 0, on the side of
+/// +x and +z: the section of the bends below.
+fn quarter_ring() -> Vec<SweepCurve> {
+    let center = [40.0, 0.0, 0.0];
+    let quarter = 0.5 * PI;
+    vec![
+        // (40 + 12, 0, 0) to (40, 0, 12)
+        SweepCurve::Arc {
+            center,
+            axis: [0.0, -1.0, 0.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 12.0,
+            start: 0.0,
+            end: quarter,
+        },
+        SweepCurve::Line {
+            start: [40.0, 0.0, 12.0],
+            end: [40.0, 0.0, 10.0],
+        },
+        // (40, 0, 10) to (40 + 10, 0, 0)
+        SweepCurve::Arc {
+            center,
+            axis: [0.0, 1.0, 0.0],
+            reference: [0.0, 0.0, 1.0],
+            radius: 10.0,
+            start: 0.0,
+            end: quarter,
+        },
+        SweepCurve::Line {
+            start: [50.0, 0.0, 0.0],
+            end: [52.0, 0.0, 0.0],
+        },
+    ]
+}
+
+/// [`quarter_ring`] turned a ninth of a half turn (20 degrees) about z: a bend whose two round
+/// faces are quarter rounds of the tori of ring radius 40 and tube radii 12 and 10.
+fn quarter_ring_bend() -> Body {
+    solidcore_ops::sweep::revolve(&quarter_ring(), [0.0; 3], [0.0, 0.0, 1.0], PI / 9.0, true)
+        .unwrap()
+}
+
+/// The point of the tube of radius `r` of [`quarter_ring_bend`]'s tori at 3-4-5 round the tube,
+/// `(40 + 0.6 r, 0.8 r)` in (distance from the axis, height), turned atan(20/99), 11.4 degrees,
+/// about the axis: inside the bend's 20 degrees.
+fn on_the_bend(r: f64) -> [f64; 3] {
+    let from_axis = 40.0 + 0.6 * r;
+    [from_axis * 99.0 / 101.0, from_axis * 20.0 / 101.0, 0.8 * r]
+}
+
+/// A small round's torus is read whole, however far the points lie: a torus of ring radius 40 and
+/// tube radius r about z is |hypot(d - 40, z) - r| from a point d from the axis at height z. The
+/// points are at tube distances 100, 50, 15 and 5 (6-8-10, 3-4-5 and 9-12-15 triangles), all
+/// round the axis and the tube, most of them over no part of the quarter round itself. The
+/// surface used to be continued past the quarter round by the distance to the farthest point,
+/// which it can be by no more than 3 pi / 4 r (28.3 and 23.6), and the whole reading was refused.
+#[test]
+fn points_far_from_a_small_round_read_their_distance_off_its_whole_torus() {
+    all_fixes();
+    let b = quarter_ring_bend();
+    let (_, order) = b.to_record().unwrap();
+    let points = [
+        ([100.0, 0.0, 80.0], 100.0),
+        ([-70.0, 0.0, -40.0], 50.0),
+        ([0.0, 31.0, -12.0], 15.0),
+        ([0.0, -43.0, 4.0], 5.0),
+        ([24.0, -32.0, 5.0], 5.0),
+    ];
+    let at: Vec<[f64; 3]> = points.iter().map(|(p, _)| *p).collect();
+    for r in [12.0, 10.0] {
+        let face = face_holding(&b, &order, on_the_bend(r));
+        let gaps = b.face_surface_gaps(&order, face, &at).unwrap();
+        assert_eq!(gaps.len(), points.len());
+        for ((p, from_tube), gap) in points.iter().zip(&gaps) {
+            let want = (from_tube - r).abs();
+            assert!(
+                gap.is_some_and(|g| near(g, want, 1e-9)),
+                "tube {r}, {p:?}: {gap:?}, not {want}"
+            );
+        }
+    }
+}
+
+/// The bend's wall, 2 thick, holds the point halfway through it and none far from it: on the far
+/// side of the ring, and 60 along the straight run a bend goes on into (over no part of the bend).
+#[test]
+fn a_small_rounds_wall_holds_no_point_far_from_it() {
+    all_fixes();
+    let b = quarter_ring_bend();
+    let (_, order) = b.to_record().unwrap();
+    let faces = [12.0, 10.0].map(|r| face_holding(&b, &order, on_the_bend(r)));
+    let holds = |p: [f64; 3]| {
+        solidcore_ops::offset_wall::offset_wall_holds(&b, &order, faces, 2.0, &[p], 1e-6).unwrap()
+    };
+    assert!(holds(on_the_bend(11.0)));
+    assert!(!holds([-51.0, 0.0, 0.0]));
+    assert!(!holds([51.0, -60.0, 0.0]));
+}
+
+/// A bend that goes on into a straight run is one wall, 2 thick with nothing inside it, however
+/// long the run is. The run's flat side at x = 40 shares no edge with the bend's round faces, so
+/// its middle is tried against their wall; from a run about 28 long on, that point was too far
+/// for the round's continuation, and the pair was refused.
+#[test]
+fn a_bend_is_read_as_a_wall_beside_a_run_of_any_length() {
+    all_fixes();
+    let limits = solidcore_ops::offset_wall::WallLimits {
+        min_thickness: 0.1,
+        max_thickness: 3.5,
+        max_draft_degrees: 10.0,
+        slack: 1e-6,
+        tolerance: 0.05,
+        tolerance_share: 0.01,
+    };
+    for length in [20.0, 60.0] {
+        let run = solidcore_ops::sweep::extrude(
+            &quarter_ring(),
+            [0.0, -1.0, 0.0],
+            length,
+            0.0,
+            solidcore_ops::sweep::DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let b = solidcore_ops::boolean::union_all(vec![quarter_ring_bend(), run]).unwrap();
+        let (_, order) = b.to_record().unwrap();
+        let mut faces = [12.0, 10.0].map(|r| face_holding(&b, &order, on_the_bend(r)));
+        faces.sort_unstable();
+        let walls =
+            solidcore_ops::offset_wall::offset_walls(&b, &order, &faces, &[], &limits).unwrap();
+        assert_eq!(walls.len(), 1, "run {length}: {walls:?}");
+        let wall = &walls[0];
+        assert_eq!(wall.faces, faces);
+        assert_eq!(wall.refused, None, "run {length}");
+        assert_eq!(wall.blocked, None, "run {length}");
+        let thickness = wall.thickness.unwrap();
+        assert!(
+            thickness.iter().all(|&t| near(t, 2.0, 1e-6)),
+            "run {length}: {thickness:?}"
+        );
+    }
+}
+
 /// A point that is not finite, or a face past the faces, is refused.
 #[test]
 fn face_surface_gaps_refuse_hostile_input() {

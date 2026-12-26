@@ -1,0 +1,1 @@
+make: Midsurface reads a small round as a wall however far the body's other faces reach, where the pair was refused and left out
