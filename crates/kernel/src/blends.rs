@@ -256,14 +256,14 @@ pub fn asks_fillet_between_faces() -> bool {
 /// ([`HeldKernel::fillet_between_faces`]), its refusal in its own words.
 ///
 /// # Errors
-/// Inputs that name no such round; the kernel's refusal; [`crate::NO_ROUND_BETWEEN_FACES`] when
-/// no kernel of this build makes such rounds.
+/// Inputs that name no such round; the kernel's refusal, or why it could not import `body`;
+/// [`crate::NO_ROUND_BETWEEN_FACES`] when no kernel of this build makes such rounds.
 pub fn fillet_between_faces(body: &Body, side_a: &[usize], side_b: &[usize], radius: f64, near: Option<Vec3>) -> Result<Body> {
     let op = OpKind::Fillet;
     checks::fillet_between_faces(body.face_count(), side_a, side_b, radius, near)?;
     let none = || Err(crate::KernelError::Failed(crate::NO_ROUND_BETWEEN_FACES.into()));
     crate::result_versions::mark(op);
-    let held = match crate::held_kernel::holds(body, op.name()) {
+    let held = match crate::held_kernel::holds_only(body, op.name()) {
         Some(held) => held?,
         None => return none(),
     };

@@ -342,6 +342,28 @@ pub(crate) fn holds<'a>(body: &'a crate::Body, what: &str) -> Option<crate::Resu
     }
 }
 
+/// [`holds`] for an operation solidcore has no form of ([`only`]): nothing runs in the kernel's
+/// place, so a body it does not hold is counted as that and never as a fallback, and why an import
+/// failed is the answer. `None` when no kernel is asked, or it imports nothing.
+#[cfg(feature = "solidcore")]
+pub(crate) fn holds_only<'a>(body: &'a crate::Body, what: &str) -> Option<crate::Result<Operand<'a>>> {
+    use solidcraft_kernel_api::asked::{Outcome, counted_with};
+    let kernel = solidcraft_kernel_api::asked::active_for(what)?;
+    let name = kernel.backend().0;
+    let not_held = |why: &str| counted_with(what, name, Outcome::NotHeld, Some(&format!("does not hold its operand (it is {why})")));
+    match operand(body, &*kernel, what) {
+        Ok(Some(operand)) => Some(Ok(operand)),
+        Ok(None) => {
+            not_held(&whose(body));
+            None
+        }
+        Err(e) => {
+            not_held(&format!("{}, and importing it failed: {e}", whose(body)));
+            Some(Err(crate::KernelError::Failed(format!("the kernel {name} could not import the body: {e}"))))
+        }
+    }
+}
+
 /// `body` as `kernel` holds it for operation `what`: its own body, or imported from its record
 /// (`adopt::import`) the first time an operation sends it there, counted
 /// ([`solidcraft_kernel_api::asked::Outcome::Imported`]) and timed. `Ok(None)` when it is not its
@@ -360,7 +382,7 @@ pub(crate) fn operand<'a>(body: &'a crate::Body, kernel: &dyn HeldKernel, what: 
             counted(what, name, Outcome::Imported);
             import_took(what, name, started.elapsed());
         }
-        Err(e) if fresh => log::warn!("{what}: the kernel {name} did not import {} body ({e}); solidcore runs it", whose(body)),
+        Err(e) if fresh => log::warn!("{what}: the kernel {name} did not import {} body ({e})", whose(body)),
         _ => {}
     }
     Ok(made?.map(Operand::Imported))

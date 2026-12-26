@@ -2412,6 +2412,50 @@ mod tests {
         assert!(unsupported(crate::fillet_between_faces(&solid, &[1], &[4], 6.0, None)), "no kernel at all");
     }
 
+    /// A body the kernel failed to import is the reason there is no round between its faces, never
+    /// "not supported", and no fallback is counted: solidcore has no such round to run instead. A
+    /// kernel that imports nothing cannot take the body.
+    #[test]
+    fn a_round_between_faces_gives_the_reason_its_body_was_not_imported() {
+        use solidcraft_kernel_api::{BackendError, BackendId, Exported, HeldKernel, Imported};
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Import {
+            Fails,
+            Panics,
+            None,
+        }
+        #[derive(Debug)]
+        struct Unread(Import, &'static str);
+        impl HeldKernel for Unread {
+            fn backend(&self) -> BackendId {
+                BackendId(self.1)
+            }
+            fn import(&self, _: &Exported) -> Option<std::result::Result<Imported, BackendError>> {
+                match self.0 {
+                    Import::Fails => Some(Err(BackendError::Invalid("face 3 has a loop that does not close".into()))),
+                    Import::Panics => panic!("a kernel's own bug"),
+                    Import::None => None,
+                }
+            }
+        }
+        for (import, name) in [(Import::Fails, "unread fails"), (Import::Panics, "unread panics"), (Import::None, "unread none")] {
+            let solid = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+            let round =
+                || crate::held_kernel::with(std::sync::Arc::new(Unread(import, name)), || crate::fillet_between_faces(&solid, &[1], &[4], 6.0, None));
+            // The import is kept with the body, and so is its failure.
+            for _ in 0..2 {
+                let err = round().unwrap_err().to_string();
+                assert_eq!(err.contains(crate::NO_ROUND_BETWEEN_FACES), import == Import::None, "{import:?}: {err}");
+                assert_eq!(err.contains("face 3 has a loop that does not close"), import == Import::Fails, "{import:?}: {err}");
+                assert_eq!(err.contains(name), import != Import::None, "{import:?}: {err}");
+            }
+            let fell: Vec<_> = crate::held_kernel::fallbacks().into_iter().filter(|(what, _)| what.contains(name)).collect();
+            assert!(fell.is_empty(), "{import:?}: {fell:?}");
+            let not_held = crate::held_kernel::counts().into_iter().find(|((_, kernel), _)| kernel == name).map(|(_, c)| c.not_held);
+            assert_eq!(not_held, Some(2), "{import:?}");
+        }
+    }
+
     /// Faces picked by index on a body a kernel holds (a stub with no solidcore form, not the
     /// loopback, whose ids are not the record's indices) are offset into a surface by that
     /// kernel, asked with its own ids of the picked faces: the surface is held by it, is
