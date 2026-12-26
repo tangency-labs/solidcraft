@@ -788,7 +788,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                     None => modified_or_created_bodies_owned_by(doc, components, before, after, f.component, true),
                 }
         }
-        FeatureKind::PartingDraft { plane, angle: _, method: _, split: _, normal: _, body, exclude: _ } => {
+        FeatureKind::PartingDraft { plane, angle: _, angle2: _, method: _, split: _, normal: _, body, exclude: _ } => {
             no_edge_attachments(f)
                 && local_plane(plane, 0)
                 && face_names_owned_by(doc, components, before, f, f.component)
@@ -1506,6 +1506,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         piece_face_names,
         old_cap_names,
         participants,
+        participant_features,
         touching,
         keep_removed,
         kept_names,
@@ -1542,6 +1543,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *piece_face_names == b.piece_face_names
         && *old_cap_names == b.old_cap_names
         && *participants == b.participants
+        && *participant_features == b.participant_features
         && *touching == b.touching
         && *keep_removed == b.keep_removed
         && *kept_names == b.kept_names

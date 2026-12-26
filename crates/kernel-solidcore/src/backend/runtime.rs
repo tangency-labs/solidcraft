@@ -83,6 +83,10 @@ impl Runtime for Solidcore {
     fn set_thread_rigor(&self, rigor: Rigor) -> Rigor {
         if session::set_thread_certify(rigor == Rigor::Certified) { Rigor::Certified } else { Rigor::Fast }
     }
+
+    fn set_thread_second_try(&self, on: bool) -> bool {
+        session::set_thread_second_try(on)
+    }
 }
 
 #[cfg(test)]
