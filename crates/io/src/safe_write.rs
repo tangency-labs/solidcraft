@@ -2541,7 +2541,7 @@ mod rename_retry_tests {
     #[test]
     fn atomic_writers_refuse_a_read_only_folder() {
         let dir = |tag: &str| {
-            let d = std::env::temp_dir().join(format!("solidcraft-safe-write-{tag}-{}", std::process::id()));
+            let d = crate::vfs::temp_dir().join(format!("solidcraft-safe-write-{tag}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&d);
             fs::create_dir_all(&d).unwrap();
             d
