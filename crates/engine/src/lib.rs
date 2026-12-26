@@ -2565,7 +2565,7 @@ pub struct ThicknessMap {
     /// many positions.
     pub skipped: Option<&'static str>,
     /// Positions left unmeasured because the analysis's work for the body was spent (a large or
-    /// blended body: the points measured are spread over every face).
+    /// blended body: the points measured are spread over its faces, as far as they go).
     pub over_budget: usize,
     /// The work the measuring did: closed-form face tests, general ray fires and rays measured by
     /// every hit along them (see `THICKNESS_FACE_TESTS` and the others).
@@ -2579,6 +2579,15 @@ pub struct ThicknessMap {
 }
 
 impl ThicknessMap {
+    /// How many faces the body's points lie on, and how many of those have a measured point.
+    fn faces_measured(&self) -> (usize, usize) {
+        let mut faces: std::collections::BTreeMap<u32, bool> = std::collections::BTreeMap::new();
+        for (f, t) in self.face.iter().zip(&self.thickness).filter(|(f, _)| **f != u32::MAX) {
+            *faces.entry(*f).or_default() |= t.is_finite();
+        }
+        (faces.len(), faces.values().filter(|measured| **measured).count())
+    }
+
     /// Why points were left unmeasured, in words, when some were for a reason other than having
     /// no normal or no hit there.
     #[must_use]
@@ -2586,24 +2595,31 @@ impl ThicknessMap {
         if self.stopped {
             return Some("stopped before it was done; run Thickness Analysis again to measure the rest".to_string());
         }
+        let (all, measured) = self.faces_measured();
+        // Whatever the reason a face has none, a thin wall there is not in the result.
+        let missed = if measured > 0 && measured < all {
+            format!("; no point was measured on {} of the {all} faces, so a thin wall there can be missed", all - measured)
+        } else {
+            String::new()
+        };
         if self.over_budget > 0 && self.unsettled > 0 {
             return Some(format!(
-                "{} points were not measured to keep the analysis to about a second, and {} rolling-ball points did not settle within the iteration cap",
+                "{} points were not measured to keep the analysis to about a second, and {} rolling-ball points did not settle within the iteration cap{missed}",
                 self.over_budget, self.unsettled
             ));
         }
         if self.unsettled > 0 {
-            return Some(format!("{} rolling-ball points did not settle within the iteration cap", self.unsettled));
+            return Some(format!("{} rolling-ball points did not settle within the iteration cap{missed}", self.unsettled));
         }
         (self.over_budget > 0).then(|| {
-            if self.thickness.iter().any(|t| t.is_finite()) {
-                format!(
-                    "{} points were not measured, to keep the analysis to about a second: the points measured are spread over every face, and each face is coloured from its own",
-                    self.over_budget
-                )
+            let spread = if measured == 0 {
+                ": no points were measured"
+            } else if missed.is_empty() {
+                ": the points measured are spread over every face, and each face is coloured from its own"
             } else {
-                format!("{} points were not measured, to keep the analysis to about a second: no points were measured", self.over_budget)
-            }
+                missed.as_str()
+            };
+            format!("{} points were not measured, to keep the analysis to about a second{spread}", self.over_budget)
         })
     }
 }
