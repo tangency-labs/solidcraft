@@ -510,6 +510,12 @@ impl OperationScope {
         }
         Self { depth }
     }
+
+    /// Not upstream: whether a blend operation runs on `k`.
+    #[must_use]
+    pub fn is_open(k: &Kernel) -> bool {
+        k.blend_operation_scopes.load(Ordering::Relaxed) != 0
+    }
 }
 
 impl Drop for OperationScope {

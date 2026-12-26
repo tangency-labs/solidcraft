@@ -1,0 +1,1 @@
+blend: an intersection made for a round is followed again where it touches the side of a surface; every other one stops there as in 0.73.0 (#36044, #38770)
