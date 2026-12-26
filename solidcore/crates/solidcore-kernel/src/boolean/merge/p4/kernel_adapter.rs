@@ -909,7 +909,12 @@ impl ManifoldKernelAdapter<'_> {
         {
             return Ok(());
         }
-        let pairs = crate::boolean::api_brep::copies_sharing_ends(b, &[keep, old])?;
+        let pairs = crate::boolean::api_brep::copies_sharing_ends(
+            k,
+            b,
+            &[keep, old],
+            crate::boolean::api_brep::Cracks::Left,
+        )?;
         let Some(pair) = pairs.first() else {
             return Ok(());
         };
