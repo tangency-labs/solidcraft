@@ -1,0 +1,1 @@
+make: a new feature can rule out a join target when parallel support planes prove a gap between cylindrical faces that the contact search left undecided

@@ -23,7 +23,9 @@
 //!   surface's closest point and back ([`crate::query::api_queries::surface_closest_point`],
 //!   a few times), so two surfaces that cross reach a distance of their rounding.
 //!
-//! **Meets.** At a tolerance `tol`: `Yes` when `upper <= tol` (with the witness); when
+//! **Meets.** First try to separate complete bodies by parallel support planes
+//! suggested by their cylindrical faces. Otherwise, at a tolerance `tol`: `Yes` when
+//! `upper <= tol` (with the witness); when
 //! `lower > tol`, the boundaries do not touch, and the bodies meet only if one encloses the
 //! other: a point of each boundary is classified in the other body, `Yes` when one is
 //! inside its material, `No` when both are outside. A classification on the other's boundary
@@ -1058,6 +1060,87 @@ pub fn classified_material(
     }
 }
 
+/// A separating direction for side-by-side cylinders. A cap's untrimmed plane
+/// extends past its rim, so subdivision can keep finding overlapping boxes
+/// even when the trimmed faces are apart. Use one candidate per body to keep
+/// the search linear in the face count.
+///
+/// The axes only suggest the planes. Check every face of both bodies against
+/// them, including the caps and any other shells. A linear projection takes
+/// its extrema on the boundary, so this rules out containment too.
+fn cylinder_gap_lower(
+    k: &Kernel,
+    a: &Brep,
+    pa: &Prepared,
+    b: &Brep,
+    pb: &Prepared,
+    tol: f64,
+) -> Result<Option<f64>> {
+    // Closest points of the axes to the common origin. For parallel axes
+    // their difference points along the shortest gap.
+    let candidate = |body: &Prepared| {
+        body.faces.iter().find_map(|face| {
+            let SurfaceKind::Cone(cone) = face.surface.kind() else {
+                return None;
+            };
+            if !cone.is_cylinder() {
+                return None;
+            }
+            let c = cone.canonical();
+            let p = c.origin.origin();
+            let z = c.origin.z_axis().unitize().ok()?;
+            Some((p + z * (body.origin - p).dot(z), c.radius.abs()))
+        })
+    };
+    let (Some((x, ra)), Some((y, rb))) = (candidate(pa), candidate(pb)) else {
+        return Ok(None);
+    };
+    let d = y - x;
+    let gap = d.length() - ra - rb;
+    if !gap.is_finite() || gap <= tol {
+        return Ok(None);
+    }
+    let Ok(n) = d.unitize() else {
+        return Ok(None);
+    };
+    // Leave half the surplus for the support tests, split equally between
+    // the two sides. Only the final planes enter the distance proof.
+    let spare = (gap - tol) * 0.25;
+    let left = x + n * (ra + spare);
+    let right = y - n * (rb + spare);
+    let eps = brep_zone_tol_3d(k, a, SmallTopoType::NormalSize)
+        + brep_zone_tol_3d(k, b, SmallTopoType::NormalSize)
+        + gamma(32) * (left.length() + right.length() + pa.origin.length());
+    if !eps.is_finite() {
+        return Ok(None);
+    }
+    // (right - left) · n, less the allowance on each side, divided by
+    // |n|. Round outwards even if the plane origins are far from zero.
+    let mut projection = Interval::ZERO;
+    let mut norm2 = Interval::ZERO;
+    for ((l, r), u) in left
+        .to_array()
+        .into_iter()
+        .zip(right.to_array())
+        .zip(n.to_array())
+    {
+        projection = projection.add(Interval::point(r).sub(Interval::point(l)).scale(u));
+        norm2 = norm2.add(Interval::point(u).square());
+    }
+    let lower = projection
+        .sub(Interval::point(2.0 * eps))
+        .div(norm2.sqrt())
+        .lo;
+    if lower.is_finite()
+        && lower > tol
+        && body_on_plane_side(k, a, pa, left, n, eps)?
+        && body_on_plane_side(k, b, pb, right, -n, eps)?
+    {
+        return Ok(Some(lower));
+    }
+    Ok(None)
+}
+
 /// Whether `a` and `b` meet at `tol` (module docs), `a` prepared once for several `b`s.
 ///
 /// # Errors
@@ -1078,6 +1161,14 @@ pub fn meets_prepared(
         ));
     }
     let pb = Prepared::new(k, b, pa.origin)?;
+    if let Some(lower) = cylinder_gap_lower(k, a, pa, b, &pb, tol)? {
+        return Ok(Contact {
+            verdict: Verdict::No,
+            lower,
+            upper: f64::INFINITY,
+            witness: None,
+        });
+    }
     let stop = |lower: f64, upper: f64| upper <= tol || lower > tol;
     // A radial gap costs far less to prove than the pairs of a close fit: try it as soon as
     // the first pairs leave the answer open, and walk the rest only where it proves nothing
@@ -3066,6 +3157,67 @@ fn analytic_separating_cylinder_certifies_disjoint(
 mod tests {
     use super::*;
     use crate::primitive::api_primitives::{create_box, create_cone};
+
+    #[test]
+    fn a_gap_between_cylinder_rims_separates_the_solids() {
+        use crate::primitive::api_primitives::create_cylinder;
+
+        let mut k = Kernel::default();
+        let at = Point3::new(1200.0, -700.0, 20.0);
+        let mut a = create_cylinder(&mut k, at, 40.0, 90.0).unwrap();
+        // Offsetting the axes along (3, 4, 0) leaves the coordinate boxes overlapping.
+        // The heights overlap, so the gap is the axis spacing less the two radii.
+        for gap in [0.05, 0.5] {
+            let d = 100.0 + gap;
+            let center = at + Vec3::new(d * 0.6, d * 0.8, 12.0);
+            let mut b = create_cylinder(&mut k, center, 60.0, 30.0).unwrap();
+            let tol = 0.03;
+            for result in [
+                meets(&k, &mut a, &mut b, tol).unwrap(),
+                meets(&k, &mut b, &mut a, tol).unwrap(),
+            ] {
+                assert_eq!(result.verdict, Verdict::No);
+                assert!(result.lower > tol && result.lower <= gap);
+                assert!(result.witness.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_cylinder_axis_alone_cannot_certify_separation() {
+        use crate::primitive::api_primitives::{create_cylinder, create_cylinder_on};
+
+        let mut k = Kernel::default();
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let mut a = create_cylinder(&mut k, origin, 2.0, 10.0).unwrap();
+        let pa = Prepared::new(&k, &a, origin).unwrap();
+        let tol = 0.03;
+        for spacing in [3.99, 4.0, 4.02, 4.03] {
+            let b = create_cylinder(&mut k, Point3::new(spacing, 0.0, 0.0), 2.0, 10.0).unwrap();
+            let pb = Prepared::new(&k, &b, origin).unwrap();
+            assert!(cylinder_gap_lower(&k, &a, &pa, &b, &pb, tol)
+                .unwrap()
+                .is_none());
+        }
+        // The closest point of the horizontal axis to the origin is 5 mm
+        // away, yet the axis crosses the upright cylinder at half height.
+        let frame = Axis2Placement::new(
+            Point3::new(-5.0, 0.0, 5.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        let mut b = create_cylinder_on(&mut k, &frame, 1.0, 10.0).unwrap();
+        let pb = Prepared::new(&k, &b, origin).unwrap();
+        assert!(cylinder_gap_lower(&k, &a, &pa, &b, &pb, tol)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            meets_prepared(&k, &mut a, &pa, &mut b, tol)
+                .unwrap()
+                .verdict,
+            Verdict::Yes
+        );
+    }
 
     #[test]
     fn a_trim_curve_charges_for_extracting_its_bezier_spans() {
