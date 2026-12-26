@@ -53,13 +53,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("rib")
         .contract(&RIB_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("operation?: join (default) or new (keep fitted walls separate); sketch, curves: [open curve ids, in order]; thickness (across the sketch plane, or across the curves when normal); depth? (default: to the next face); draft?: angle (default zero, positive narrows both wall faces along the pull); pull?: X|Y|Z|[x,y,z] (default against growth); flip?: bool (fill to the other side); direction?: in_plane|normal (grow across the sketch plane, the default, or along its normal); extend?: bool (run the curves' open ends on to the body; default false); whole_curves?: bool (default true: in the plane, the wall's side along the curves follows them exactly, one face per spline or ellipse, and the far side too with a depth the body does not cut short; along the normal, both sides are the curves' exact offsets, one face per spline or ellipse on each side; false: they follow samples of the curves, as ribs saved before it keep); symmetric?: bool (grow to both sides of the curves, or of the sketch plane with direction normal; default false)", feature_common_doc!())),
+        .params(concat!("operation?: join (default) or new (keep fitted walls separate); sketch, curves: [open curve ids, in order]; thickness (across the sketch plane, or across the curves when normal); depth? (default: to the next face); draft?: angle (default zero, positive narrows both wall faces along the pull); pull?: X|Y|Z|[x,y,z] (default against growth); flip?: bool (fill to the other side); direction?: in_plane|normal (grow across the sketch plane, the default, or along its normal); extend?: bool (run the curves' open ends on to the body; default false); whole_curves?: bool (default true: in the plane, the wall's side along the curves follows them exactly, one face per spline or ellipse, and the far side too with a depth the body does not cut short; along the normal, both sides are the curves' exact offsets, one face per spline or ellipse on each side; false: they follow samples of the curves, as ribs saved before it keep); symmetric?: bool (grow to both sides of the curves, or of the sketch plane with direction normal; default false); copies_keep_side?: bool (default true: with direction normal, a mirrored or patterned copy of a one-sided wall grows to the side of the sketch the wall took; false: each copy decides again, as ribs saved before it keep)", feature_common_doc!())),
     CommandSpec::new("solid.web", "Web", crate::checked!("solid.web", web)).begins_edit()
         .at("SOLID", "CREATE")
         .icon("web")
         .contract(&RIB_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("operation?: join (default) or new (keep fitted walls separate); sketch, curves: [open curve ids] (one wall each); thickness; depth? (default: to the next face); draft?: angle (default zero, positive narrows both wall faces along the pull); pull?: X|Y|Z|[x,y,z] (default against growth); flip?: bool; direction?: in_plane|normal; extend?: bool (default false); whole_curves?: bool (default true, as solid.rib); symmetric?: bool (grow to both sides of the curves, or of the sketch plane with direction normal; default false)", feature_common_doc!())),
+        .params(concat!("operation?: join (default) or new (keep fitted walls separate); sketch, curves: [open curve ids] (one wall each); thickness; depth? (default: to the next face); draft?: angle (default zero, positive narrows both wall faces along the pull); pull?: X|Y|Z|[x,y,z] (default against growth); flip?: bool; direction?: in_plane|normal; extend?: bool (default false); whole_curves?: bool (default true, as solid.rib); symmetric?: bool (grow to both sides of the curves, or of the sketch plane with direction normal; default false); copies_keep_side?: bool (default true: with direction normal, a mirrored or patterned copy of a one-sided wall grows to the side of the sketch the wall took; false: each copy decides again, as ribs saved before it keep)", feature_common_doc!())),
     CommandSpec::new("solid.emboss", "Emboss", crate::checked!("solid.emboss", emboss)).begins_edit()
         .at("SOLID", "CREATE")
         .icon("emboss")
@@ -87,7 +87,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("align")
         .contract(&ALIGN_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("bodies: [names]; from: [x,y,z] | \"origin\" | {snap: vertex|edge_mid|face_center|circle_center, at: [x,y,z]} | from_face: [x,y,z] | from_plane: XY|XZ|YZ|plane name or id|{origin, normal} | from_frame: a joint origin as joint.create takes one, or {sketch, point|curve}; to, to_face, to_plane, to_frame: the same (a plane or frame is found again when the design changes: the bodies follow it); a face or face_center faces along its normal, a circle_center along its axis out of its body, a plane or frame along its normal or z, a point, vertex or edge_mid no way; flip?: bool (two facing sides meet, or point the same way; one: flip turns the bodies half round about an axis square to its way; none: flip refused); axes?: [x, y, z] (two points only: the world axes the move keeps); angle?: expr (a turn about the target's direction); coaxial?: bool (two round sides, circle_center snaps or frames: the bodies come onto the target's axis, turning the least way, and keep their place along it)", feature_common_doc!())),
+        .params(concat!("bodies: [names]; from: [x,y,z] | \"origin\" | {snap: vertex|edge_mid|face_center|circle_center, at: [x,y,z]} | from_face: [x,y,z] | from_plane: XY|XZ|YZ|plane name or id|{origin, normal} | from_frame: a joint origin as joint.create takes one, or {sketch, point|curve}; to, to_face, to_plane, to_frame: the same (a plane or frame is found again when the design changes: the bodies follow it); a face or face_center faces along its normal, a circle_center along its axis out of its body, a plane or frame along its normal or z, a point, vertex or edge_mid no way; flip?: bool (two facing sides meet, or point the same way; one: flip turns the bodies half round about an axis square to its way; none: flip refused); match_axes?: [tx, ty, tz, rx, ry, rz] (six booleans to match both frames along selected local directions of the From frame); axes?: [x, y, z] (two points only: the world axes the move keeps); angle?: expr (a turn about the target's direction); coaxial?: bool (two round sides, circle_center snaps or frames: the bodies come onto the target's axis, turning the least way, and keep their place along it)", feature_common_doc!())),
     CommandSpec::new("solid.remove", "Remove", crate::checked!("solid.remove", remove)).begins_edit()
         .at("SOLID", "MODIFY")
         .icon("delete")
@@ -159,6 +159,16 @@ fn coil_body(s: &mut Session, p: &Value) -> Result<Value> {
         None => coil_expr(p, "turns", cmd)?,
     };
     let (height, pitch) = (coil_expr(p, "height", cmd)?, coil_expr(p, "pitch", cmd)?);
+    // Each one given is read here: with all three given, a height that can't be read would be
+    // dropped without a word.
+    for (value, kind, what) in [(&turns, Kind::Unitless, "revolutions"), (&height, Kind::Length, "height"), (&pitch, Kind::Length, "pitch")] {
+        if let Some(value) = value {
+            check_expr(s, value, kind, cmd, what)?;
+        }
+    }
+    // The height as typed and which of the three were given, kept with the feature so an edit
+    // reopens the coil as it was sized (#31021); the overall measure works the height out below.
+    let (typed_height, has_turns, has_pitch) = (height.clone(), turns.is_some(), pitch.is_some());
     let height = overall_height(s, p, cmd, profile_mode, height.clone(), pitch.as_ref())?.or(height);
     // The pitch or the revolutions from the height keep the units the lengths were given in.
     let unit = typed_length_unit(s);
@@ -183,6 +193,7 @@ fn coil_body(s: &mut Session, p: &Value) -> Result<Value> {
             ),
         ));
     }
+    let mut from_height = None;
     let (turns, pitch) = match (turns, height, pitch) {
         (Some(n), _, Some(pt)) => (n, pt),
         (Some(n), Some(h), None) => {
@@ -190,6 +201,7 @@ fn coil_body(s: &mut Session, p: &Value) -> Result<Value> {
             (n.clone(), format!("({h}) / ({})", solidcraft_doc::expr::without_formula_marker(&n)).into())
         }
         (None, Some(h), Some(pt)) => {
+            from_height = Some((h.clone(), pt.clone()));
             let [h, by] = length_operands(s, [(&h, &unit), (&pt, &unit)]);
             (format!("({h}) / ({by})").into(), pt)
         }
@@ -197,6 +209,23 @@ fn coil_body(s: &mut Session, p: &Value) -> Result<Value> {
     };
     check_expr(s, &turns, Kind::Unitless, cmd, "revolutions")?;
     check_expr(s, &pitch, Kind::Length, cmd, "pitch")?;
+    if let Some((h, pt)) = from_height {
+        coil_height_refusal(s, p, cmd, &turns, &h, &pt)?;
+    }
+    // The Size by mode, the height as typed and the measure, kept with the feature so editing
+    // reopens the coil as it was made (#31021); absent when revolutions and pitch sized it.
+    let size_by = match (typed_height.is_some(), has_turns, has_pitch) {
+        (true, false, true) => Some("height_pitch".to_owned()),
+        (true, true, false) => Some("height_revolutions".to_owned()),
+        _ => None,
+    };
+    let height_measure = str_(p, "height_measure").is_some_and(|m| m.eq_ignore_ascii_case("overall")).then(|| "overall".to_owned());
+    // A bare height means the design's units as it was typed, so it is stored with that unit
+    // written in: an edit's field reads a bare number as millimetres otherwise, and would
+    // re-derive the turns from a height ten times too small in a cm design.
+    let typed_height = typed_height.map(|h| s.doc.with_design_unit(h.as_ref(), Kind::Length).into());
+    let sizing =
+        (size_by.is_some() || height_measure.is_some()).then_some(solidcraft_doc::CoilSizing { size_by, height: typed_height, height_measure });
     let section_size = if profile_mode {
         None
     } else {
@@ -247,11 +276,39 @@ fn coil_body(s: &mut Session, p: &Value) -> Result<Value> {
             start_angle,
             clockwise,
             end_cut,
+            sizing,
             operation,
             targets: string_list(cmd, p, "targets")?.into_iter().map(BodyName).collect(),
             target_features,
         },
     )
+}
+
+/// A coil whose revolutions come from its height and pitch is refused when they work out to none:
+/// the cause is the height (or its sign against the pitch), not a count the user never gave.
+fn coil_height_refusal(s: &Session, p: &Value, cmd: &str, turns: &Expr, height: &Expr, pitch: &Expr) -> Result<()> {
+    // The lengths as the coil reads them: a bare number is in the design's units, as in the turns above.
+    let unit = typed_length_unit(s);
+    let [height, pitch] = length_operands(s, [(height, &unit), (pitch, &unit)]);
+    let (Ok(n), Ok(h), Ok(pt)) = (s.doc.eval(turns, Kind::Unitless), built_length(s, &height), built_length(s, &pitch)) else { return Ok(()) };
+    if n > 0.0 {
+        return Ok(());
+    }
+    let overall = str_(p, "height_measure").is_some_and(|m| m.eq_ignore_ascii_case("overall"));
+    let square = str_(p, "end_cut").is_some_and(|c| c.eq_ignore_ascii_case("square"));
+    Err(bad(
+        cmd,
+        match (h > 0.0, overall) {
+            (false, false) => format!("the coil's height must be more than 0 mm (`height` is {h} mm)"),
+            (false, true) if square => format!(
+                "the coil's overall height must be more than the section's extent along the axis, which square ends and the pitch decide (the overall height less that extent, the height its turns climb, is {h} mm)"
+            ),
+            (false, true) => format!(
+                "the coil's overall height must be more than its section size (the overall height less the section size, the height its turns climb, is {h} mm)"
+            ),
+            (true, _) => format!("`height` ({h} mm) and `pitch` ({pt} mm) must have the same sign: their quotient is the revolutions, here {n}"),
+        },
+    ))
 }
 
 /// A Coil's optional expression `k`: left out, null or blank text is none; any other value that is
@@ -315,6 +372,10 @@ fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
         None => true,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`whole_curves` must be true or false"))?,
     };
+    let copies_keep_side = match p.get("copies_keep_side").filter(|v| !v.is_null()) {
+        None => true,
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`copies_keep_side` must be true or false"))?,
+    };
     let new_body = match p.get("operation") {
         None => false,
         Some(Value::String(op)) if op.eq_ignore_ascii_case("join") => false,
@@ -339,6 +400,7 @@ fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
             extend,
             whole_curves,
             symmetric,
+            copies_keep_side,
         },
     )
 }
@@ -445,7 +507,44 @@ fn emboss(s: &mut Session, p: &Value) -> Result<Value> {
             angle,
         },
     );
-    built.map_err(|e| with_round_refusal(e, round_refusal))
+    let checked = built.and_then(|reply| {
+        if let Some(made) = reply.get("feature").and_then(Value::as_u64) {
+            // An edit runs this command beside the Emboss it edits.
+            let old = s.redefining.and_then(|id| s.doc.feature(id)).cloned();
+            refuse_emboss_apart(s, made, old)?;
+        }
+        Ok(reply)
+    });
+    checked.map_err(|e| with_round_refusal(e, round_refusal))
+}
+
+/// Refuses the Emboss `id`, just made or edited and built, whose raised profile stands apart from the
+/// bodies it joins (#34357). `old` is the Emboss before the edit: one that already stood apart, as a
+/// design saved by an older version may hold, can still have its depth or its text changed.
+pub(super) fn refuse_emboss_apart(s: &Session, id: u64, old: Option<solidcraft_doc::Feature>) -> Result<()> {
+    let apart = |s: &Session, id: u64| {
+        s.doc.feature(id).filter(|f| matches!(f.kind, FeatureKind::Emboss { deboss: false, .. }))?;
+        let built = s.model.result(id).filter(|r| r.error.is_none() && !r.skipped)?;
+        solidcraft_doc::emboss_apart(&s.model.state_before(id), &built.state)
+    };
+    let Some(why) = apart(s, id) else { return Ok(()) };
+    if let Some(mut old) = old {
+        // Built again as it was, at its place: the model shown may not hold the steps before it.
+        let old_id = old.id;
+        old.suppressed = false;
+        let mut before = s.scratch();
+        let doc = before.doc_mut();
+        doc.features.retain(|f| f.id != id || id == old_id);
+        if let Some(slot) = doc.feature_mut(old_id) {
+            *slot = old;
+        }
+        doc.marker = doc.feature_index(old_id).map(|at| at.saturating_add(1));
+        before.refresh();
+        if apart(&before, old_id).is_some() {
+            return Ok(());
+        }
+    }
+    Err(EngineError::Other(why))
 }
 
 /// The body and face an Emboss `face` point picks (#23361): the face of a target body nearest the
@@ -763,8 +862,15 @@ fn replace_face(s: &mut Session, p: &Value) -> Result<Value> {
     let refs = p.get("faces").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     // The body first: a face flush with another body's is looked up on that body alone.
     let picked = super::face::faces_body(s, p, refs, &faces);
-    for f in &faces {
+    for (i, f) in faces.iter().enumerate() {
         if super::face::face_normal_in(s, *f, picked.lookup()).is_none() {
+            if super::face::no_face_at(s, *f, picked.lookup()) {
+                let on = picked.lookup().map_or_else(|| "a body".to_string(), |b| format!("`{b}`"));
+                // The point as the caller gave it: a pick on a placed part was mapped into its frame.
+                let nth = faces[..i].iter().filter(|q| **q == *f).count();
+                let at = crate::frames::picked_world(*f, nth).unwrap_or(*f);
+                return Err(bad(cmd, format!("no face of {on} at {at}")));
+            }
             return Err(bad(cmd, "not supported yet: replacing a face that is not planar"));
         }
     }
@@ -913,6 +1019,7 @@ fn align_as_given(s: &mut Session, p: &Value) -> Result<Value> {
     let (from_plane, to_plane) = (plane(s, "from_plane")?, plane(s, "to_plane")?);
     // Or a frame (#6257), found again when the feature is evaluated.
     let (from_frame, to_frame) = (align_frame(s, p, "from", &resolved)?, align_frame(s, p, "to", &resolved)?);
+    let match_axes = frame_axes_match(p, cmd)?;
     // A target on the bodies that move would move away with them: it must be found the same
     // without them.
     if let Some(fr @ AlignFrame::Origin { .. }) = &to_frame {
@@ -920,7 +1027,12 @@ fn align_as_given(s: &mut Session, p: &Value) -> Result<Value> {
         let mut rest = (*st).clone();
         rest.bodies.retain(|b| !resolved.contains(&b.name));
         let same = |(a, n): (Vec3, Vec3), (b, m): (Vec3, Vec3)| a.dist(b) <= 1e-9 * (1.0 + a.len()) && n.dot(m) > 1.0 - 1e-12;
-        if !matches!((fr.resolve(&s.doc, &st), fr.resolve(&s.doc, &rest)), (Ok(a), Ok(b)) if same(a, b)) {
+        let independent = if match_axes.is_some() {
+            matches!((fr.placement(&s.doc,&st),fr.placement(&s.doc,&rest)),(Ok(a),Ok(b)) if a==b)
+        } else {
+            matches!((fr.resolve(&s.doc, &st), fr.resolve(&s.doc, &rest)), (Ok(a), Ok(b)) if same(a, b))
+        };
+        if !independent {
             return Err(bad(cmd, on_moving("to_frame")));
         }
     }
@@ -1068,7 +1180,7 @@ fn align_as_given(s: &mut Session, p: &Value) -> Result<Value> {
             coaxial,
             from_plane,
             to_plane,
-            axes,
+            axes: match_axes.map(|match_axes| solidcraft_doc::AlignAxes::Frame { match_axes }).or_else(|| axes.map(solidcraft_doc::AlignAxes::World)),
             from_frame,
             to_frame,
             angle,
@@ -1221,6 +1333,22 @@ pub(crate) fn sketch_frame_id(v: &Value) -> Option<SketchFrameId> {
     }
 }
 
+/// An explicit local filter also requests matching the two frames' X directions.
+pub(crate) fn frame_axes_match(p: &Value, cmd: &str) -> Result<Option<[bool; 6]>> {
+    let Some(value) = p.get("match_axes") else { return Ok(None) };
+    let axes: [bool; 6] = serde_json::from_value(value.clone()).map_err(|_| bad(cmd, "`match_axes` needs six booleans for movement and rotation"))?;
+    if !axes.contains(&true) {
+        return Err(bad(cmd, "enable at least one local move or turn"));
+    }
+    if ["from_frame", "to_frame"].iter().any(|key| p.get(key).is_none_or(Value::is_null))
+        || ["from", "to", "from_face", "to_face", "from_plane", "to_plane", "axes"].iter().any(|key| p.get(key).is_some())
+        || bool_(p, "coaxial").unwrap_or(false)
+    {
+        return Err(bad(cmd, "`match_axes` needs only `from_frame` and `to_frame`, without point, plane or coaxial restrictions"));
+    }
+    Ok(Some(axes))
+}
+
 /// An Align side's frame (#6257), `<key>_frame`: a joint origin as `joint.create` takes one, or a
 /// sketch point or the centre of a sketch circle, arc or ellipse (`{sketch, point|curve}`), on the
 /// moved bodies' component (all of them on one, placed once). It takes the place of `<key>`,
@@ -1260,7 +1388,11 @@ fn align_frame(s: &Session, p: &Value, key: &str, bodies: &[String]) -> Result<O
     if on != 0 && s.doc.occurrences.iter().filter(|o| o.component == on).count() != 1 {
         return Err(bad(cmd, format!("not supported yet: `{fk}` on a component placed more than once")));
     }
-    frame.resolve(&s.doc, &st).map_err(|e| bad(cmd, format!("`{fk}`: {e}")))?;
+    if p.get("match_axes").is_some() {
+        frame.placement(&s.doc, &st).map_err(|e| bad(cmd, format!("`{fk}`: {e}")))?;
+    } else {
+        frame.resolve(&s.doc, &st).map_err(|e| bad(cmd, format!("`{fk}`: {e}")))?;
+    }
     Ok(Some(frame))
 }
 
@@ -1617,6 +1749,43 @@ fn overall_height(s: &Session, p: &Value, cmd: &str, profile_mode: bool, height:
     let [h, size, pitch, diameter] = length_operands(s, [(&h, &unit), (&size, &unit), (pitch, &unit), (&diameter, &unit)]);
     // The section's centre runs round a circle of diameter `diameter + position * depth`.
     Ok(Some(format!("({h}) - ({size}) / sqrt(1 + (({pitch}) / (pi * (({diameter}) + {position} * ({size}){depth})))^2)").into()))
+}
+
+/// Whether a Coil's sizing record (#31021) still describes the coil: the centre-line height its
+/// height and measure give equals the coil's turns times its pitch, as now evaluated. A diameter
+/// taken from the picked axis is read from the model as it is now. A record that cannot be checked
+/// does not hold. A coil without a record has nothing to hold.
+pub fn coil_sizing_holds(s: &Session, kind: &FeatureKind) -> bool {
+    use solidcraft_doc::{CoilEndCut, CoilSection};
+    let FeatureKind::Coil { sizing: Some(sizing), sketch, axis_ref, diameter, pitch, turns, section_size, section, position, end_cut, .. } = kind
+    else {
+        return true;
+    };
+    let Some(height) = &sizing.height else { return false };
+    let mut p = serde_json::json!({
+        "height_measure": sizing.height_measure,
+        "section_size": section_size,
+        "diameter": diameter,
+        "end_cut": if *end_cut == CoilEndCut::Square { "square" } else { "axial" },
+        "section": if *section == CoilSection::Triangle { "triangle" } else { "circular" },
+        "section_position": match position { -1 => "inside", 1 => "outside", _ => "center" },
+    });
+    if sketch.is_none()
+        && diameter.is_none()
+        && let Some(solidcraft_doc::AxisRef::Model { geo }) = axis_ref
+        && let Ok(Some(d)) = coil_picked_diameter(s, geo, "solid.coil")
+    {
+        p["diameter"] = serde_json::json!(format!("{d} mm"));
+    }
+    if let Some(object) = p.as_object_mut() {
+        object.retain(|_, v| !v.is_null());
+    }
+    let Ok(centre) = overall_height(s, &p, "solid.coil", sketch.is_some(), Some(height.clone()), Some(pitch)) else { return false };
+    let centre = centre.unwrap_or_else(|| height.clone());
+    let (Ok(h), Ok(pt), Ok(n)) = (built_length(s, &centre), built_length(s, pitch), s.doc.eval(turns, Kind::Unitless)) else {
+        return false;
+    };
+    (n * pt - h).abs() <= 1e-6 * h.abs().max(1.0)
 }
 
 /// The diameter a Coil's picked axis gives it now (a circular edge, a cylinder face, a flat end

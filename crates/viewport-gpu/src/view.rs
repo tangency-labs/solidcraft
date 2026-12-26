@@ -3831,6 +3831,8 @@ pub struct Renderer {
     /// Group 0 with a one-entry palette: draws that do not read colours (images, AO, depth).
     bind: wgpu::BindGroup,
     linear_out: bool,
+    /// [`slope_gain`] of the device's backend, which the shaders' own slope pushes take as well.
+    slope_gain: f32,
     moving_uniform: wgpu::Buffer,
     moving_bind: wgpu::BindGroup,
     product: Batches,
@@ -4337,6 +4339,23 @@ pub fn depth_bias(reversed: bool, b: wgpu::DepthBiasState) -> wgpu::DepthBiasSta
     if reversed { wgpu::DepthBiasState { constant: -b.constant, slope_scale: -b.slope_scale, clamp: -b.clamp } } else { b }
 }
 
+/// How much more slope a pipeline on `backend` pushes faces back by: the GPU's slope scale and the
+/// slope the section cap's shader pushes its own depth by (`pushed` in viewport.wgsl). On an Apple
+/// GPU (Metal) the same values pushed less than on D3D12 and Vulkan: an edge lying on a face
+/// turned 60° kept 1 pixel row of its 2, the hidden copy of a visible edge showed through the face
+/// beside it, and an edge on a section's cut face lost a tenth of its pixels to the cap
+/// (`crates/gpu/tests/depth.rs`). Twice the slope draws what the other backends draw, with the
+/// washers and edges that lie behind a face still hidden.
+pub fn slope_gain(backend: wgpu::Backend) -> f32 {
+    if backend == wgpu::Backend::Metal { 2.0 } else { 1.0 }
+}
+
+/// `b` with its slope scale multiplied by `gain` ([`slope_gain`]); the constant steps and the clamp
+/// stay as they are.
+pub fn with_slope_gain(b: wgpu::DepthBiasState, gain: f32) -> wgpu::DepthBiasState {
+    wgpu::DepthBiasState { slope_scale: b.slope_scale * gain, ..b }
+}
+
 /// `ds` with its constant depth bias taken off for the vertex shader to apply (`FACE_PUSH` in
 /// viewport.wgsl), and those steps (positive: away from the eye), where depth is reversed. A
 /// float buffer's constant bias counts steps at the triangle's largest depth, so a triangle
@@ -4502,6 +4521,7 @@ impl Renderer {
             ],
         });
         let reversed = t.reversed_depth();
+        let gain = slope_gain(device.adapter_info().backend);
         let depth = |compare: wgpu::CompareFunction, write: bool| -> Option<wgpu::DepthStencilState> {
             t.depth.map(|format| wgpu::DepthStencilState {
                 format,
@@ -4523,7 +4543,7 @@ impl Renderer {
         };
         // Opaque faces pushed back by their own slope (FACE_BIAS); ghosts twice as far.
         let pushed = |compare: wgpu::CompareFunction, write: bool, bias: wgpu::DepthBiasState| -> Option<wgpu::DepthStencilState> {
-            depth(compare, write).map(|d| wgpu::DepthStencilState { bias: depth_bias(reversed, bias), ..d })
+            depth(compare, write).map(|d| wgpu::DepthStencilState { bias: depth_bias(reversed, with_slope_gain(bias, gain)), ..d })
         };
         let pipeline = |label: &str,
                         vs: &str,
@@ -5198,6 +5218,7 @@ impl Renderer {
                 motions,
                 bind,
                 linear_out: t.format.is_srgb(),
+                slope_gain: gain,
                 moving_uniform,
                 moving_bind,
                 product: Batches::default(),
@@ -5893,7 +5914,11 @@ impl Renderer {
         match &cb.moving {
             Some(mv) => {
                 res.pic.moving.sort_glass(queue, local_direction(&mv.transform, cb.back));
-                queue.write_buffer(&res.moving_uniform, 0, &uniform_bytes_moved(cb, res.linear_out, res.target.reversed_depth(), mv.transform));
+                queue.write_buffer(
+                    &res.moving_uniform,
+                    0,
+                    &uniform_bytes_moved(cb, res.linear_out, res.target.reversed_depth(), res.slope_gain, mv.transform),
+                );
                 res.pic.moving_on = true;
             }
             // The drag is over: its buffers go.
@@ -5990,7 +6015,11 @@ impl Renderer {
             res.pic.ground_ao_for = cb.ground;
         }
         res.prepare_shadow(device, queue, encoder, cb);
-        queue.write_buffer(&res.uniform, 0, &uniform_bytes(cb, cb.size_px[0], cb.size_px[1], res.linear_out, res.target.reversed_depth()));
+        queue.write_buffer(
+            &res.uniform,
+            0,
+            &uniform_bytes(cb, cb.size_px[0], cb.size_px[1], res.linear_out, res.target.reversed_depth(), res.slope_gain),
+        );
         if let Some(a) = &cb.access
             && a.version != res.access_version
         {
@@ -7129,13 +7158,13 @@ pub fn clip_hatches(hatch: &[usize]) -> [usize; MAX_SECTION_PLANES] {
 }
 
 /// Uniform bytes for a frame.
-pub fn uniform_bytes(cb: &Frame, w: f32, h: f32, linear: bool, reversed: bool) -> Vec<u8> {
-    uniform_bytes_placing(cb, w, h, linear, reversed, IDENTITY)
+pub fn uniform_bytes(cb: &Frame, w: f32, h: f32, linear: bool, reversed: bool, slope_gain: f32) -> Vec<u8> {
+    uniform_bytes_placing(cb, w, h, linear, reversed, slope_gain, IDENTITY)
 }
 
 /// Uniform bytes for the frame's moving layer: its scene drawn moved by `model`.
-fn uniform_bytes_moved(cb: &Frame, linear: bool, reversed: bool, model: [[f32; 4]; 4]) -> Vec<u8> {
-    uniform_bytes_placing(cb, cb.size_px[0], cb.size_px[1], linear, reversed, model)
+fn uniform_bytes_moved(cb: &Frame, linear: bool, reversed: bool, slope_gain: f32, model: [[f32; 4]; 4]) -> Vec<u8> {
+    uniform_bytes_placing(cb, cb.size_px[0], cb.size_px[1], linear, reversed, slope_gain, model)
 }
 
 /// The world direction `d` in the frame a rigid `model` moves from (its rotation turned back).
@@ -7144,7 +7173,7 @@ fn local_direction(model: &[[f32; 4]; 4], d: [f32; 3]) -> [f32; 3] {
     [column(0), column(1), column(2)]
 }
 
-fn uniform_bytes_placing(cb: &Frame, w: f32, h: f32, linear: bool, reversed: bool, model: [[f32; 4]; 4]) -> Vec<u8> {
+fn uniform_bytes_placing(cb: &Frame, w: f32, h: f32, linear: bool, reversed: bool, slope_gain: f32, model: [[f32; 4]; 4]) -> Vec<u8> {
     let gpu_vp = gpu_view_proj_turned(cb.view_proj, cb.turned_depth, reversed);
     let mut v: Vec<f32> = gpu_vp.iter().flatten().copied().collect();
     v.extend([cb.back[0], cb.back[1], cb.back[2], if linear { 1.0 } else { 0.0 }]);
@@ -7165,7 +7194,7 @@ fn uniform_bytes_placing(cb: &Frame, w: f32, h: f32, linear: bool, reversed: boo
     v.extend(cb.eye);
     v.extend([cb.ao_radius, cb.ao_samples.clamp(1, AO_SAMPLES) as f32, 0.0, 0.0]);
     v.extend(cb.analysis_colors);
-    v.extend([if reversed { 1.0 } else { 0.0 }, FACE_STEPS as f32, FACE_SLOPE, first_moved]);
+    v.extend([if reversed { 1.0 } else { 0.0 }, FACE_STEPS as f32, FACE_SLOPE * slope_gain, first_moved]);
     v.extend(model.iter().flatten());
     v.extend([cb.hover_tint[0], cb.hover_tint[1], cb.hover_tint[2], 0.0]);
     // The fourth: 1 when every shown body is selected, so the solid shaders take the selection
@@ -8059,7 +8088,7 @@ mod tests {
             let mut f = cached_frame();
             f.ao_radius = 123.5;
             f.ao_samples = samples;
-            let bytes = super::uniform_bytes(&f, 64.0, 64.0, false, false);
+            let bytes = super::uniform_bytes(&f, 64.0, 64.0, false, false, 1.0);
             let v: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
             let radius = v.iter().position(|&x| x == 123.5).unwrap();
             v[radius + 1]
@@ -8077,7 +8106,7 @@ mod tests {
         let last = |sky: [f32; 4]| {
             let mut f = cached_frame();
             f.sky = sky;
-            let bytes = super::uniform_bytes(&f, 64.0, 64.0, false, false);
+            let bytes = super::uniform_bytes(&f, 64.0, 64.0, false, false, 1.0);
             assert_eq!(bytes.len() as u64, super::UNIFORM_SIZE);
             let v: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
             v[v.len() - 4..].to_vec()
@@ -8104,7 +8133,7 @@ mod tests {
         let previous = super::frame_key(&frame);
         frame.product_lights = Some(vec![[0.0; 16]]);
         assert_ne!(super::frame_key(&frame), previous);
-        assert_eq!(super::uniform_bytes(&frame, 800.0, 600.0, false, false).len() as u64, super::UNIFORM_SIZE);
+        assert_eq!(super::uniform_bytes(&frame, 800.0, 600.0, false, false, 1.0).len() as u64, super::UNIFORM_SIZE);
         let previous = super::frame_key(&frame);
         frame.product_lights = Some(Vec::new());
         assert_ne!(super::frame_key(&frame), previous);
@@ -8117,7 +8146,7 @@ mod tests {
         let mut f = cached_frame();
         f.view_proj = solidcraft_viewport::Camera::default().view_proj(1.5, 40.0).to_f32();
         for reversed in [false, true] {
-            let bytes = super::uniform_bytes(&f, 64.0, 64.0, false, reversed);
+            let bytes = super::uniform_bytes(&f, 64.0, 64.0, false, reversed, 1.0);
             let v: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
             let at = v.len() - 4 - 4 * super::MAX_SECTION_PLANES - 16;
             let vp: [[f32; 4]; 4] = std::array::from_fn(|c| std::array::from_fn(|r| v[4 * c + r]));
@@ -8143,7 +8172,7 @@ mod tests {
         f.clip[super::MAX_SECTION_PLANES - 1] = [0.0, 0.0, 1.0, 7.25];
         f.clip_hatch = super::clip_hatches(&[0, 1, 2, 3, 4, 5]);
         f.view_proj = solidcraft_viewport::Camera::default().view_proj(1.0, 40.0).to_f32();
-        let bytes = super::uniform_bytes(&f, 64.0, 64.0, false, false);
+        let bytes = super::uniform_bytes(&f, 64.0, 64.0, false, false, 1.0);
         assert_eq!(bytes.len() as u64, super::UNIFORM_SIZE);
         let v: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
         assert_eq!(v[24..28], [1.0, 0.0, 0.0, 1.0], "the first plane follows the screen");
@@ -8161,7 +8190,7 @@ mod tests {
         assert_ne!(hatch[..2], hatch[4..6], "the first two planes, alike but for their hatch, hatch differently");
         // The hatch goes with the plane, not its slot: the second plane alone keeps its own.
         f.clip_hatch = super::clip_hatches(&[1]);
-        let bytes = super::uniform_bytes(&f, 64.0, 64.0, false, false);
+        let bytes = super::uniform_bytes(&f, 64.0, 64.0, false, false, 1.0);
         let v: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
         let [x, y] = solidcraft_viewport::section_hatch(&vp, super::Vec3::X, 1, 64.0, 64.0);
         assert_eq!(hatches(&v)[..2], [x as f32, y as f32]);
@@ -8263,7 +8292,7 @@ mod tests {
         let range = |motions: super::Motions| {
             let mut f = cached_frame();
             f.motions = motions;
-            let bytes = super::uniform_bytes(&f, 64.0, 64.0, false, false);
+            let bytes = super::uniform_bytes(&f, 64.0, 64.0, false, false, 1.0);
             let at = |i: usize| bytes.get(i..i + 4).and_then(|b| b.try_into().ok()).map(f32::from_le_bytes);
             // `depth` is the uniform's floats 120 to 123, `screen` its floats 20 to 23.
             (at(4 * 123), at(4 * 22))

@@ -577,7 +577,7 @@ fn cross(a: I3, b: I3) -> I3 {
 /// ([`within_rounding`]). How far off the lines are is carried into the plane as a certified
 /// bound ([`Radical::allowance`]), so this only keeps that bound far below any modelling
 /// tolerance; it proves nothing itself.
-fn near_one_line(oa: Vec3, a: Vec3, ob: Vec3, b: Vec3, radius: f64) -> Option<Vec3> {
+pub(super) fn near_one_line(oa: Vec3, a: Vec3, ob: Vec3, b: Vec3, radius: f64) -> Option<Vec3> {
     const NEAR: f64 = 1e-9;
     let i = Ivl::from;
     let of = |x: Vec3| [i(x.x), i(x.y), i(x.z)];
@@ -834,6 +834,94 @@ pub(super) fn plane_cylinder_apart_in_ball(
         .add_ulp(along.mul_ulp(z))
         .add_ulp(Ivl::new(-swing, swing));
     height.lo > 0.0 || height.hi < 0.0
+}
+
+/// How the curve in which a plane meets a cylinder lies over a second plane
+/// ([`plane_cylinder_rise`]).
+pub(super) struct Rise {
+    /// The least height of the curve over the second plane.
+    pub least: Ivl,
+    /// Half the range of its heights: it reaches `least` plus twice this.
+    pub swing: Ivl,
+    /// An upper bound of `|u|`, how far a height moves for each unit the cylinder's wall
+    /// (or the plane, across the cylinder) moves: the rounding of the walls' points counts
+    /// that many times in `least`.
+    pub gain: f64,
+    /// A lower bound of the sine of the angle between the first plane and the cylinder's axis.
+    pub steep: f64,
+}
+
+/// (solidcraft#32232) The heights, over the plane through `point` along `out` (any length:
+/// the height of `x` is `out·(x − point) / |out|`), of the curve in which the plane through
+/// `wall` with normal `normal` meets the cylinder `q`.
+///
+/// For `v = x − origin` write `v = t a + w` with `w` square to the axis `a`. The wall holds
+/// `x` where `n·(origin − wall) + t n·a + n·w = 0`, so with `n·a` not zero `t` is a function
+/// of `w`, and the height is affine in `w`:
+/// `out·(x − point) = A + u·w`, `λ = out·a / n·a`, `u = out − λ n`,
+/// `A = out·(origin − point) − λ n·(origin − wall)`.
+/// On the cylinder `|w| = ρ`, so the heights are `A ± ρ |u|`: the curve (an ellipse) has one
+/// lowest and one highest point, `2 ρ |u|` apart in height. `ρ` is the radius, for a stored
+/// axis `a·a = 1 − δ` off unit length `ρ² = r² − t² (1 − δ) δ` ([`evaluate`]'s equation),
+/// taken over every `t` the wall reaches within twice the radius of the axis.
+///
+/// `None` for a cone, a wall along the axis (the two then meet in lines, or not at all) or
+/// where the arithmetic, rounded outward throughout, does not enclose a radius within twice
+/// the stored one.
+pub(super) fn plane_cylinder_rise(
+    (point, out): (Vec3, Vec3),
+    (wall, normal): (Vec3, Vec3),
+    q: &Implicit,
+) -> Option<Rise> {
+    let Implicit::Cone {
+        origin,
+        axis,
+        radius,
+        tan_angle,
+    } = *q
+    else {
+        return None;
+    };
+    if tan_angle != 0.0 {
+        return None;
+    }
+    let i = Ivl::from;
+    let of = |x: Vec3| [i(x.x), i(x.y), i(x.z)];
+    let dot = |v: I3, w: I3| v[0] * w[0] + v[1] * w[1] + v[2] * w[2];
+    let less = |v: I3, w: I3| [v[0] - w[0], v[1] - w[1], v[2] - w[2]];
+    let (m, n, a, o) = (of(out), of(normal), of(axis), of(origin));
+    let along = dot(n, a);
+    let (out_length, normal_length) = (dot(m, m).sqrt(), dot(n, n).sqrt());
+    if !(along.mig() > 0.0 && out_length.lo > 0.0 && normal_length.is_finite()) {
+        return None;
+    }
+    let lambda = dot(m, a) / along;
+    let u = [
+        m[0] - lambda * n[0],
+        m[1] - lambda * n[1],
+        m[2] - lambda * n[2],
+    ];
+    let wall_height = dot(n, less(o, of(wall)));
+    let base = dot(m, less(o, of(point))) - lambda * wall_height;
+    // every `t` at which the wall holds a point within twice the radius of the axis
+    let r = i(radius);
+    let across = (i(2.0) * r * normal_length).mag();
+    let t = (wall_height + Ivl::new(-across, across)) / along;
+    let defect = norm_defect(axis)?;
+    let rho_sq = r * r - t.square() * (i(1.0) - defect) * defect;
+    if !(rho_sq.lo > 0.0 && rho_sq.hi <= (i(4.0) * r * r).lo) {
+        return None;
+    }
+    let slope = dot(u, u).sqrt() / out_length;
+    let swing = rho_sq.sqrt() * slope;
+    let least = base / out_length - swing;
+    let steep = (i(along.mig()) / (normal_length * dot(a, a).sqrt())).lo;
+    (least.is_finite() && swing.is_finite() && steep.is_finite()).then_some(Rise {
+        least,
+        swing,
+        gain: slope.hi,
+        steep,
+    })
 }
 
 /// The gradient of `q`'s implicit function at `p`, enclosed (`None` for a surface

@@ -1,1 +1,0 @@
-make: a union of several bodies whose result fails the check only on an intersection curve's cusp within its tolerance is given the certified cusp heal (a refit within half the edge tolerance, none raised) and kept when it then passes, not refused (#34109: a creased bar turned 280 degrees)

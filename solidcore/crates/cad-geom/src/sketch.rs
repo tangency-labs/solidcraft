@@ -706,6 +706,46 @@ pub fn line_meets_circle(origin: Vec2, d: Vec2, centre: Vec2, radius: f64) -> Op
     Some([foot - half, foot + half])
 }
 
+/// Where the line through `a` and `b` only touches the circle at `centre` of radius `radius`:
+/// the foot of the centre on the line, when the centre lies within `tol` of `radius` from it.
+/// `None` where the line misses the circle or cuts it more deeply than that, or where `a` and
+/// `b` coincide. A hole tangent to the straight edge of its face meets it here
+/// (tangency-labs/solidcraft#34281).
+pub fn line_touches_circle(a: Vec2, b: Vec2, centre: Vec2, radius: f64, tol: f64) -> Option<Vec2> {
+    let d = line_direction(a, b)?;
+    let to = centre - a;
+    let across = (d.x * to.y - d.y * to.x).abs();
+    if !matches!(
+        (across - radius).abs().partial_cmp(&tol),
+        Some(core::cmp::Ordering::Less | core::cmp::Ordering::Equal)
+    ) {
+        return None;
+    }
+    Some(a + d * (d.x * to.x + d.y * to.y))
+}
+
+/// Where the circle at `a` of radius `ra` and the circle at `b` of radius `rb` only touch: each
+/// outside the other with their centres `ra + rb` apart, or one inside the other with their
+/// centres `|ra - rb|` apart, within `tol`. The point lies on the line through both centres.
+/// `None` for circles that miss or cross each other, and for centres within `tol` of each other
+/// (concentric circles touch nowhere at one point: equal ones overlap).
+pub fn circles_touch(a: Vec2, ra: f64, b: Vec2, rb: f64, tol: f64) -> Option<Vec2> {
+    let delta = b - a;
+    let apart = crate::det::hypot(delta.x, delta.y);
+    if !(apart > tol && apart.is_finite()) {
+        return None;
+    }
+    let d = delta * (1.0 / apart);
+    if (apart - (ra + rb)).abs() <= tol {
+        Some(a + d * ra)
+    } else if (apart - (ra - rb).abs()).abs() <= tol {
+        // One inside the other: they touch on the side the inner one lies towards.
+        Some(if ra >= rb { a + d * ra } else { a - d * ra })
+    } else {
+        None
+    }
+}
+
 /// `segs`, a closed loop, with each end that the sketch solver left a hair past the line through
 /// `origin` along the unit `d` moved onto it (tangency-labs/solidcore#3598): a revolve's profile
 /// whose ellipse or arc ends just to the wrong side of its axis. Only a junction beside a curve
@@ -1175,9 +1215,80 @@ pub fn runs_along(start: Vec2, end: Vec2, a: Vec2, b: Vec2, tol: f64) -> bool {
     })
 }
 
+/// The middles of a box's cells, `along` of them its longer way and `across` its shorter.
+pub fn points_over(lo: Vec2, hi: Vec2, (along, across): (u32, u32)) -> Vec<Vec2> {
+    let d = hi - lo;
+    let (nx, ny) = if d.x >= d.y {
+        (along, across)
+    } else {
+        (across, along)
+    };
+    let at = |i: u32, n: u32| (f64::from(i) + 0.5) / f64::from(n);
+    (0..nx)
+        .flat_map(|i| (0..ny).map(move |j| Vec2::new(at(i, nx), at(j, ny))))
+        .map(|p| Vec2::new(lo.x + p.x * d.x, lo.y + p.y * d.y))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A line 5 from a circle's centre touches a circle of radius 5 at the centre's foot, also
+    /// with the radius a rounding error off, and misses or cuts one of radius 4.9 or 5.1.
+    #[test]
+    fn a_line_touches_a_circle_only_at_one_point() {
+        let (a, b) = (Vec2::new(20.0, 0.0), Vec2::new(20.0, 30.0));
+        let c = Vec2::new(15.0, 15.0);
+        assert_eq!(
+            line_touches_circle(a, b, c, 5.0, 1e-7),
+            Some(Vec2::new(20.0, 15.0))
+        );
+        assert_eq!(
+            line_touches_circle(b, a, c, 5.0 + 1e-9, 1e-7),
+            Some(Vec2::new(20.0, 15.0))
+        );
+        assert_eq!(line_touches_circle(a, b, c, 4.9, 1e-7), None);
+        assert_eq!(line_touches_circle(a, b, c, 5.1, 1e-7), None);
+        assert_eq!(line_touches_circle(a, a, c, 5.0, 1e-7), None);
+        assert_eq!(line_touches_circle(a, b, c, f64::NAN, 1e-7), None);
+    }
+
+    /// Circles touch outside each other where their centres are the radii's sum apart, and
+    /// inside where they are the difference apart, from either side; crossing, missing and
+    /// concentric circles do not touch.
+    #[test]
+    fn two_circles_touch_only_at_one_point() {
+        let o = Vec2::new(0.0, 0.0);
+        assert_eq!(
+            circles_touch(o, 10.0, Vec2::new(11.0, 0.0), 1.0, 1e-7),
+            Some(Vec2::new(10.0, 0.0))
+        );
+        assert_eq!(
+            circles_touch(o, 10.0, Vec2::new(9.0, 0.0), 1.0, 1e-7),
+            Some(Vec2::new(10.0, 0.0))
+        );
+        assert_eq!(
+            circles_touch(Vec2::new(9.0, 0.0), 1.0, o, 10.0, 1e-7),
+            Some(Vec2::new(10.0, 0.0))
+        );
+        assert_eq!(
+            circles_touch(Vec2::new(0.0, 11.0), 1.0, o, 10.0, 1e-7),
+            Some(Vec2::new(0.0, 10.0))
+        );
+        for x in [9.5, 10.5, 12.0, 0.0] {
+            assert_eq!(
+                circles_touch(o, 10.0, Vec2::new(x, 0.0), 1.0, 1e-7),
+                None,
+                "{x}"
+            );
+        }
+        assert_eq!(circles_touch(o, 1.0, o, 1.0, 1e-7), None);
+        assert_eq!(
+            circles_touch(o, 1.0, Vec2::new(f64::NAN, 0.0), 1.0, 1e-7),
+            None
+        );
+    }
 
     /// An L of two 1 x 1 legs with a quarter round of radius 0.25 on the corner at the origin:
     /// five square corners, four of them out and the one inside in, and the round's quarter turn,
@@ -1859,6 +1970,16 @@ mod tests {
             plane_to_world(&t, Vec2::new(0.0, 1.0)),
             Vec3::new(0.0, -1.0, 0.0)
         );
+    }
+
+    /// A box 4 by 1 cut into 4 by 1 cells, and one standing the other way.
+    #[test]
+    fn points_over_a_box_are_its_cells_middles() {
+        let v = Vec2::new;
+        let lying = points_over(v(1.0, 2.0), v(5.0, 3.0), (4, 1));
+        assert_eq!(lying, [v(1.5, 2.5), v(2.5, 2.5), v(3.5, 2.5), v(4.5, 2.5)]);
+        let standing = points_over(v(0.0, 0.0), v(1.0, 4.0), (2, 1));
+        assert_eq!(standing, [v(0.5, 1.0), v(0.5, 3.0)]);
     }
 
     /// A typed width of 5 on an edge along the x axis lifts the cursor's foot at x = 4 to

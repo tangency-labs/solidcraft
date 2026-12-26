@@ -86,7 +86,12 @@ fn move_cursor_towards(
         return false;
     }
     let problem = sk.clone();
-    let lay = layout(&problem, &Hold::default());
+    let mut lay = layout(&problem, &Hold::default());
+    // The ends of a mirror axis are damped heavily so that an edit leaves the axis where it is.
+    // Here each step is chosen in the sketch's own freedom, which may move the axis, and only the
+    // small correction after it is solved: damped so, that uses up its iterations and the step is
+    // cut down to nothing (#38367).
+    lay.heavy.fill(false);
     let active: Vec<_> =
         points.iter().filter(|(_, w)| w.x != 0.0 || w.y != 0.0).filter_map(|(p, w)| Some((lay.pvar.get(*p).copied().flatten()?, *w))).collect();
     let Some(&(px, _)) = active.first() else { return false };

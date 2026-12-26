@@ -1,0 +1,2 @@
+| crates/kernel-solidcore/tests/fixtures/edges-off-their-faces.step | SolidCraft contributors | the script-made prism of #38238, its straight edges replaced by curves bowed about 0.008 mm off their faces; no user part; Combine regression fixture | MIT OR Apache-2.0 |
+| crates/kernel-solidcore/tests/fixtures/four-sided-prism-edges-off-their-faces.step | SolidCraft contributors | written by a script (a random four-sided prism made the same way as the one of #38238); no user part; Combine regression fixture | MIT OR Apache-2.0 |

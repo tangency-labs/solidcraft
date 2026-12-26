@@ -29,6 +29,10 @@ const KEEPOUT_CLIPS: [Option<&str>; 4] = [None, Some("whole"), Some("snap"), Som
 /// What the feature does with its cells; the first is the default.
 const MODES: [&str; 2] = ["cut", "raised"];
 const DIRECTIONS: [&str; 3] = ["positive", "negative", "symmetric"];
+/// How far [`sync_direction`] looks for material on each side of the sketch.
+const PROBE: &str = "0.02 mm";
+/// The most profiles [`sync_direction`] looks at: a sketch of many regions would hold the window up.
+const PROBED_PROFILES: usize = 64;
 /// The inputs, in order: the profiles (their sketch and keep-outs), the bodies, the anchor, the
 /// cell's profile (a sketched cell only: its sketch is the cell sketch).
 const PROFILES_INPUT: usize = 0;
@@ -76,6 +80,11 @@ pub struct CellGrid {
     pub depth: String,
     /// An index into [`DIRECTIONS`].
     pub direction: usize,
+    /// The user set the direction, or the feature stores it: [`sync_direction`] leaves it alone.
+    pub manual_dir: bool,
+    /// On which sides of the sketch there is material (along its normal, against it), kept until
+    /// what it depends on changes.
+    material: Option<(u64, [bool; 2])>,
     /// An index into [`CLIPS`].
     pub clip: usize,
     /// An index into [`KEEPOUT_CLIPS`]: what a keep-out's edge does to the cells it crosses.
@@ -111,6 +120,8 @@ impl Default for CellGrid {
             through_all: false,
             depth: "2 mm".into(),
             direction: 0,
+            manual_dir: false,
+            material: None,
             clip: 1,
             keepout_clip: 0,
             snap_inset: "0".into(),
@@ -263,15 +274,19 @@ pub fn rows(app: &SolveApp, host: &mut impl ToolBody, c: &mut CellGrid, _: &[Sel
     if c.raised() || !c.through_all {
         enter |= render(host, [Field::expr("c_depth", tr!(app, "ui.depth"), &mut c.depth, "")]);
     }
+    // Picking the direction already shown sets it too.
+    let mut set = false;
     render(
         host,
-        [Field::choice(
+        [Field::pick_choice(
             "cell_grid_direction",
             tr!(app, "ui.direction"),
             &mut c.direction,
             &[tr!(app, "ui.cell_grid.positive"), tr!(app, "ui.cell_grid.negative"), tr!(app, "ui.symmetric")],
+            &mut set,
         )],
     );
+    c.manual_dir |= set;
     if c.sketched() {
         // Snap is not offered: whole is 0 and free is 2 in [`CLIPS`], same, whole and free 0, 1
         // and 3 in [`KEEPOUT_CLIPS`].
@@ -334,6 +349,52 @@ pub fn rows(app: &SolveApp, host: &mut impl ToolBody, c: &mut CellGrid, _: &[Sel
     }
     enter |= render(host, [Field::expr("c_angle", tr!(app, "ui.angle"), &mut c.angle, "")]);
     enter
+}
+
+/// Until the user sets a direction, Cut goes into the part the sketch is on and Raised stands away
+/// from it (#37557). With material on both sides, or on neither, it is along the sketch's normal.
+pub(crate) fn sync_direction(app: &SolveApp, d: &mut crate::dialogs::Dialog) {
+    let Kind::CellGrid(c) = &d.kind else { return };
+    if c.manual_dir {
+        return;
+    }
+    let picked = crate::selection::items(&d.inputs, PROFILES_INPUT).profiles();
+    let Some(sketch) = picked.first().map(|(sketch, _)| *sketch) else { return };
+    let mut profiles: Vec<usize> = picked.iter().filter(|(s, _)| *s == sketch).map(|(_, index)| *index).collect();
+    // The order they were picked in never matters, also where only some are looked at.
+    profiles.sort_unstable();
+    let mut probe = json!({"sketch": sketch, "profiles": profiles, "distance": PROBE});
+    let picked_bodies = crate::selection::items(&d.inputs, BODIES_INPUT);
+    // The picked bodies, or those on screen: a hidden body doesn't choose the side.
+    let bodies = crate::dialogs::resolve_sel_body_names(&app.session.doc, &crate::open_meshing::session_world(&app.session), picked_bodies);
+    let bodies = if picked_bodies.is_empty() { solidcraft_engine::shown_scope(&app.session) } else { Some(bodies) };
+    let none_shown = bodies.as_ref().is_some_and(Vec::is_empty);
+    if let (Some(bodies), Value::Object(args)) = (bodies, &mut probe) {
+        args.insert("participants".into(), json!(bodies));
+    }
+    // It classifies points against the bodies: asked again only when something changed.
+    let key = crate::dialogs::auto_operation_key(app, &probe);
+    let material = match c.material {
+        Some((k, material)) if k == key => material,
+        _ if none_shown => [false; 2],
+        _ => ["positive", "negative"].map(|direction| {
+            if let Value::Object(args) = &mut probe {
+                args.insert("direction".into(), json!(direction));
+            }
+            // One profile at a time: the engine looks at the first one it is given.
+            profiles.iter().take(PROBED_PROFILES).any(|profile| {
+                if let Value::Object(args) = &mut probe {
+                    args.insert("profiles".into(), json!([profile]));
+                }
+                solidcraft_engine::auto_operation(&app.session, &probe).ok().flatten() == Some("cut")
+            })
+        }),
+    };
+    let Kind::CellGrid(c) = &mut d.kind else { return };
+    c.material = Some((key, material));
+    // The material that makes it Reversed: behind the sketch for a cut, in front of it for raised cells.
+    let reversed_by = if c.raised() { [true, false] } else { [false, true] };
+    c.direction = usize::from(material == reversed_by);
 }
 
 pub fn commands(app: &SolveApp, c: &CellGrid, inputs: &[SelInput], extra: &Map<String, Value>) -> Result<Vec<(String, Value)>, String> {
@@ -507,6 +568,8 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
             Direction::Negative => 1,
             Direction::Symmetric => 2,
         },
+        manual_dir: true,
+        material: None,
         clip: match clip {
             Clip::Whole => 0,
             Clip::Snap => 1,

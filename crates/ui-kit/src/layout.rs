@@ -15,12 +15,22 @@ pub(super) const FIXED_LABEL: &str = "sc_fixed_label_width";
 pub(super) const GROW_LABEL: &str = "sc_grow_label_column";
 const LABEL_TOOLTIP: &str = "sc_row_label_tooltip";
 
+/// State inherited by rows inside [`scope_grow`]: where to publish label growth, and the row
+/// width before growth so widening a card never changes its own narrow-vs-wide label baseline.
+#[derive(Clone, Copy)]
+pub(super) struct GrowLabel {
+    pub(super) key: egui::Id,
+    pub(super) base_row_width: f32,
+}
+
 /// A form whose card widens so its widest label fits (#10620). Each pass the form publishes,
 /// under `key`, the width its label column needs beyond the design's 1.6x cap; the card's
 /// owner reads that before opening the card, so the card settles one frame later.
+/// `base_row_width` is the row width before any growth so narrow and wide cards each keep their
+/// own baseline as they widen.
 /// Tokens: `form_label_width, font_label, dialog_label, space_4`.
-pub fn scope_grow<R>(ui: &mut Ui, key: egui::Id, add: impl FnOnce(&mut Ui) -> R) -> R {
-    scope_inner(ui, Some(key), add)
+pub fn scope_grow<R>(ui: &mut Ui, key: egui::Id, base_row_width: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    scope_inner(ui, Some(GrowLabel { key, base_row_width: dimension(base_row_width) }), add)
 }
 
 /// A deliberate label grid for multi-column settings, inherited by the existing shared rows.
@@ -35,10 +45,10 @@ pub fn scope<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     scope_inner(ui, None, add)
 }
 
-fn scope_inner<R>(ui: &mut Ui, grow: Option<egui::Id>, add: impl FnOnce(&mut Ui) -> R) -> R {
+fn scope_inner<R>(ui: &mut Ui, grow: Option<GrowLabel>, add: impl FnOnce(&mut Ui) -> R) -> R {
     let mut info = egui::UiStackInfo::default().with_tag(FORM);
-    if let Some(key) = grow {
-        info = info.with_tag_value(GROW_LABEL, key);
+    if let Some(grow) = grow {
+        info = info.with_tag_value(GROW_LABEL, grow);
     }
     ui.scope_builder(egui::UiBuilder::new().ui_stack_info(info), |ui| {
         let t = Tokens::get();
@@ -609,8 +619,11 @@ pub fn figure_rows(ui: &mut Ui, id: &str, fields: &mut [(&str, &mut String)], pa
 /// Persisted disclosure with a rule and uppercase title. Tokens: `control_height, space_2, radius_sm, hover, dialog_rule, form_section_icon_size, form_gap_y, font_caption, font_section_tracking, text_dim`.
 /// Static section caption for a group that stays expanded.
 pub fn section_heading(ui: &mut Ui, title: &str) {
-    let (rect, _) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), Tokens::get().space_16), egui::Sense::hover());
-    paint_section_heading(ui, title, rect);
+    let (rect, response) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), Tokens::get().space_16), egui::Sense::hover());
+    // A heading cut to the dialog's width shows all of it on hover, as a caption does (#30209).
+    if paint_section_heading(ui, title, rect) {
+        response.backing_on_hover_text(solidcraft_ui_text::tr_label(title));
+    }
 }
 
 /// A static section caption with a trailing delete action on the same line.
@@ -628,7 +641,7 @@ pub fn removable_heading(ui: &mut Ui, title: &str, action_name: &str, tooltip: &
         action.min.x = action.right() - size;
         caption.max.x = (action.left() - t.space_4).max(rect.left());
     }
-    paint_section_heading(ui, title, caption);
+    let _ = paint_section_heading(ui, title, caption);
     ui.scope_builder(egui::UiBuilder::new().max_rect(action).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
         ui.set_clip_rect(ui.clip_rect().intersect(action));
         named_control(ui, action_name, |ui| super::bin_button(ui, tooltip))
@@ -636,10 +649,19 @@ pub fn removable_heading(ui: &mut Ui, title: &str, action_name: &str, tooltip: &
     .inner
 }
 
-fn paint_section_heading(ui: &Ui, title: &str, rect: egui::Rect) {
+/// Paints a section heading in `rect`; whether it was cut to fit.
+fn paint_section_heading(ui: &Ui, title: &str, rect: egui::Rect) -> bool {
     let t = Tokens::get();
-    paint_text(ui, rect, &solidcraft_ui_text::tr_label(title).to_uppercase(), crate::type_face::semibold(t.font_caption), t.form_dim, true);
+    let elided = paint_text_elided(
+        ui,
+        rect,
+        &solidcraft_ui_text::tr_label(title).to_uppercase(),
+        crate::type_face::semibold(t.font_caption),
+        t.form_dim,
+        true,
+    );
     solidcraft_ui_registry::publish_rect(&format!("dialog:heading:{title}"), rect);
+    elided
 }
 
 /// A titled group that folds open and shut, as in the built-in dialogs.
@@ -1300,7 +1322,8 @@ fn text_impl(ui: &mut Ui, text: &str, style: Text<'_>, hover_tooltip: CellToolti
     let ink = match style {
         Text::Hint(_) | Text::Note(_) | Text::MonoNote(_) => t.form_dim,
         Text::Inline | Text::MonoInline if in_catalog(ui) => t.form_dim,
-        Text::Report(_, true) | Text::Value(_, true) | Text::Error(_) => t.form_error,
+        Text::Report(_, true) | Text::Value(_, true) => t.error_report_ink(),
+        Text::Error(_) => t.error_ink(),
         Text::SuccessReport(_) => t.form_success,
         Text::SelectedNameCell => t.selected_ink,
         _ => t.form_ink,
