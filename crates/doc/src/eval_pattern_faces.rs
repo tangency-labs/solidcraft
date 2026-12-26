@@ -58,8 +58,8 @@ pub(super) fn evaluate(
     })?;
     match set.added.len() {
         0 => {}
-        1 => append_warning(warning, "also copied 1 more face of the same pocket or boss, which the picked faces need to close".into()),
-        n => append_warning(warning, format!("also copied {n} more faces of the same pocket or boss, which the picked faces need to close")),
+        1 => append_warning(warning, "also copied 1 more face, which the picked faces need to close".into()),
+        n => append_warning(warning, format!("also copied {n} more faces, which the picked faces need to close")),
     }
     // The tool is in the body's frame, which is not the pattern's for a body placed differently.
     let (frame, world) = (doc.component_transform(f.component), body_world(doc, &mb));

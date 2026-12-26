@@ -15,7 +15,8 @@ pub enum Growth {
     /// a notch.
     Emptied,
     /// Faces the pick leaves standing with at most one other face to meet: the last side of a
-    /// wall whose top, ends and other side are picked.
+    /// wall whose top, ends and other side are picked, or the strips of a chamfer beside the
+    /// picked one that bend or turn away from the gap.
     Stranded,
     /// The rest of a boss or pocket that what is left of it cannot close round: a box boss
     /// short of a side or its top.
