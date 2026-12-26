@@ -573,6 +573,15 @@ it off.
 Both tools work on an unrefined Form without Match or Form Surface, and Apply is
 one Undo step.
 
+With symmetry on, **Weld** of another Form keeps it when the joined cage still
+has it, as when the other Form continues both sides alike. **Unweld** keeps it
+when the seam leaves two separate Forms that each have it, as a ring around a
+fuselage does that crosses the mirror plane. Any other Weld or Unweld turns
+symmetry off: a cut along the mirror plane, or one that leaves both parts in one
+Form, where the seam points lie in the same places twice. The tool says so
+before and after Apply, the command replies `symmetry_off: true`, and one Undo
+brings the symmetry back.
+
 A saved circular symmetry has to be the cage's own: every point's partner one
 sector further around, with the faces and creases to match. A design in which
 it is not, which no command writes, opens with that Form's symmetry turned off
@@ -807,12 +816,13 @@ an active Form for export does not finish or mutate the live editor.
 
 ## Known gaps and review boundaries
 
-- With symmetry on, Insert Point, Bridge, Weld, Unweld, refined Erase and Fill,
-  Collapse, New cap, derived caps, trim walls and Form Surface stay unavailable.
-  Circular symmetry also refuses Match and refined Insert Loop, and does not
-  keep a mirror inside each sector. With as many sectors as faces around the
-  axis, a side face touches its own copies, so it extrudes along the axis only.
-  Make symmetric and Make circular do not add or remove points.
+- With symmetry on, Insert Point, Bridge, refined Unweld, the `unweld` tool of
+  `form.prototype.topology` (it detaches faces, for scripts), refined Erase and
+  Fill, Collapse, New cap, derived caps, trim walls and Form Surface stay
+  unavailable. Circular symmetry also refuses Match and refined Insert Loop, and
+  does not keep a mirror inside each sector. With as many sectors as faces
+  around the axis, a side face touches its own copies, so it extrudes along the
+  axis only. Make symmetric and Make circular do not add or remove points.
 - Pull is a one-off edit: the Form keeps no reference to the target, so it
   does not follow when the body changes; pull again. Whether the Form keeps the
   offset between the points is told only for a Form evaluated straight from its
