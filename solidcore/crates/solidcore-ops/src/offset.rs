@@ -511,6 +511,7 @@ fn unsound(
     Some(match what {
         K::Check { failures, first } => Unsoundness::Check { failures, first },
         K::GeometryUnchecked => Unsoundness::GeometryUnchecked,
+        K::LoopCrossesItself => Unsoundness::LoopCrossesItself,
         K::LoopOrientationUndecided => Unsoundness::LoopOrientationUndecided,
         K::LoopGapNotClosable => Unsoundness::LoopGapNotClosable,
         K::NotManifoldSolid => Unsoundness::NotManifoldSolid,

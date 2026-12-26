@@ -282,3 +282,152 @@ fn tapered_keyhole_plates_saved_wrong_open_as_saved_and_say_so() {
         assert!(near(rebuilt, right), "{file}: rebuilt: {rebuilt}");
     }
 }
+
+fn check_step_draft(s: &Session, name: &str, origin: [f64; 3], normal: [i32; 3], faces: serde_json::Value, want: f64) {
+    let mut t = s.scratch();
+    run(&mut t, "solid.draft", json!({"angle": "2 deg", "neutral": {"origin": origin, "normal": normal}, "faces": faces}));
+    let state = t.model.state();
+    let [part] = state.bodies.as_slice() else { panic!("{name} should give one body") };
+    assert!(part.body.is_manifold_solid().unwrap(), "{name}");
+    let checks = solidcraft_kernel::validity(&part.body);
+    assert!(checks.record.is_ok() && matches!(checks.smlib, Some(solidcraft_kernel::SmlibCheck::Valid)), "{name} {checks:?}");
+    let got = volume(&t);
+    assert!((got - want).abs() < 1e-6, "{name} got {got}, want {want}");
+}
+
+/// At depth h below the neutral rib top the walls move out by d = h tan 2°. The extra area is
+/// 61d through the plate, 12d + 2d(0.25 + d) through the skirt, and 6d + (6 + 2d)(1.6 + 2d) − 9.6
+/// above it. Both ribs share the window wall. Integrate over the three height ranges bounded by 0, 8.7, 11.7 and 14.1.
+#[test]
+fn draft_rib_past_the_skirt() {
+    let t = cad_geom::det::tan(2.0_f64.to_radians());
+    let plate = (76.8 * 89.3 - 9.0 * (4.0 - std::f64::consts::PI) - 68.0 * 61.0 - 44.0 * 10.0) * 2.4;
+    let skirt = (71.5 * 84.0 - 68.5 * 81.0 - 22.0 * 1.5) * 3.0;
+    let want = plate + skirt + 4.0 * 88.02 + 3073.374 * t + 1506.744 * t * t;
+    let mut script = crate::session();
+    script.run_script(&serde_json::from_str(include_str!("../../../examples/regressions/lid_ribs_flush_with_window.json")).unwrap()).unwrap();
+    let mut saved = crate::session();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/solidcraft-cli/tests/corpus/issue-616-lid-ribs.solidcraft");
+    run(&mut saved, "doc.open", json!({"path": path}));
+    for s in [&script, &saved] {
+        for (rib, y) in [("F10", 14), ("F11", 48)] {
+            let faces = json!([[172.4, 40, 1], [174, y + 3, 9], [173, y, 11], [173, y + 6, 11]]);
+            check_step_draft(s, rib, [173.0, f64::from(y + 3), 14.1], [0, 0, 1], faces, want);
+        }
+    }
+}
+
+/// The two L prisms less the three through cuts. Slice parallel to the neutral face at signed
+/// depth h. Each selected wall of length L adds L h tan 2° and each pair meeting at a convex
+/// (concave) corner adds (subtracts) h² tan² 2°. The coefficients are sums over the steps of
+/// L Δ(h²)/2 and signed Δ(h³), respectively. Integrate the latter with the factor 1/3.
+#[test]
+fn draft_stepped_walls_past_the_cross_cuts() {
+    let mut s = crate::session();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/action_matrix/designs/crazy-geom-cuts.sc");
+    run(&mut s, "doc.open", json!({"path": path}));
+    let t = cad_geom::det::tan(2.0_f64.to_radians());
+    let want = |linear: f64, cubic: f64| 4363.736 + linear * t + cubic * t * t / 3.0;
+    let l1 = json!([[6.6, -2, 6], [-4, -9, 2.6], [-8, -9, 10], [10, -9, -6], [7.4, -9, -1], [9, 2, 0]]);
+    check_step_draft(&s, "F2:side:l1", [9.0, 0.0, 6.0], [0, 1, 0], l1, want(1066.812, 2021.296));
+    let l4 = json!([[-1, 3.4, 6], [-8, 10, -6], [-4, -9, 2.6], [-8, -9, 10]]);
+    check_step_draft(&s, "F2:side:l4", [0.0, 6.0, 6.0], [1, 0, 0], l4, want(1238.628, 1289.792));
+    let l9 = json!([
+        [-10, -9, 1],
+        [-6.4, -9, 1],
+        [-8, -9, 0],
+        [-8, -9, 10],
+        [-4, -9, 2.6],
+        [10, -9, -6],
+        [7.4, -9, -1],
+        [3, -9, -2.6],
+        [-8, 2, -10],
+        [0, -9, -6]
+    ]);
+    check_step_draft(&s, "F2:side:l9", [5.0, -10.0, 6.0], [0, -1, 0], l9, want(13_543.816, 15_495.848));
+    let l8 = json!([[6.6, -2, -6], [3, -5, -3.2], [3, 6, -2.6], [10, -9, -6], [7.4, -9, -1], [9, -5, 2.4]]);
+    check_step_draft(&s, "F5:side:l8", [9.0, -1.8, 1.0], [0, -1, 0], l8, want(540.388, -854.36));
+    let l10 = json!([[0, -9, -6], [3, -5, -3.2], [3, -9, -2.6], [10, -9, -6], [7.4, -9, -1], [9, -5, 2.4]]);
+    check_step_draft(&s, "F5:side:l10", [9.0, -7.8, 1.0], [0, 1, 0], l10, want(-2409.896, 823.616));
+}
+
+/// With the rib's +Y side (F10:+y) fixed, the window edge at y = 66.4 cuts
+/// through the skirt edge at x = 104.15. Neither edge ends at the crossing.
+#[test]
+fn draft_refuses_a_rib_whose_window_loop_crosses_itself() {
+    let mut s = crate::session();
+    s.run_script(&serde_json::from_str(include_str!("../../../examples/regressions/lid_ribs_flush_with_window.json")).unwrap()).unwrap();
+    let draft = json!({
+        "angle": "2 deg",
+        "body": "Lid",
+        "faces": [
+            [104.4, 39.93333333333334, 0.8],
+            [103.33333333333333, 16.0, 14.1],
+            [102.8, 16.0, 8.3],
+            [104.31666666666668, 38.666666666666664, 2.4],
+            [104.15, 38.66666666666666, 3.4],
+            [149.81666666666666, 3.15, 5.4]
+        ],
+        "neutral": {"normal": [0, 1, 0], "origin": [103.78333333333333, 20.0, 11.2]}
+    });
+    let error = s.execute("solid.draft", &draft).unwrap_err();
+    assert!(error.to_string().contains("crosses itself"), "{error}");
+}
+
+fn check_touching_draft(s: &Session, want: f64) {
+    let state = s.model.state();
+    let [part] = state.bodies.as_slice() else { panic!("expected one drafted solid") };
+    assert!(part.body.is_manifold_solid().unwrap());
+    let checks = solidcraft_kernel::validity(&part.body);
+    assert!(checks.record.is_ok() && matches!(checks.smlib, Some(solidcraft_kernel::SmlibCheck::Valid)), "{checks:?}");
+    let got = volume(s);
+    assert!((got - want).abs() < 1e-6, "got {got}, want {want} mm³");
+}
+
+/// At (-1, 17, 10) the corner reaches the edge and turns back on the same side.
+/// At signed height h from the neutral plane, integrate (32 + 2h)(14 + 2h) from -6 to 0,
+/// (5 + 2h)(15 + h) from 0 to 10, and the projecting strip 3(5 + 2h) from 0 to 4.
+#[test]
+fn draft_builds_when_a_wedge_corner_touches_an_edge() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 32, "width": 14, "height": 6, "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"corner": [3, 2, 6], "length": 5, "width": 15, "height": 10, "operation": "join", "targets": ["A"]}));
+    run(&mut s, "solid.box", json!({"corner": [0, 8, 6], "length": 5, "width": 5, "height": 4, "operation": "join", "targets": ["A"]}));
+    let faces = json!([
+        [13.3333333333, 14, 2],
+        [0, 7.3333333333, 2],
+        [10.6666666667, 0, 2],
+        [32, 4.6666666667, 2],
+        [8, 11, 12.6666666667],
+        [4.6666666667, 2, 12.6666666667],
+        [3, 9, 14],
+        [2, 8, 8.6666666667],
+        [2, 13, 7.3333333333]
+    ]);
+    let neutral = json!({"origin": [24, 5.3333333333, 6], "normal": [0, 0, 1]});
+    run(&mut s, "solid.draft", json!({"body": "A", "angle": -45, "faces": faces, "neutral": neutral}));
+    check_touching_draft(&s, 1320.0 + 9500.0 / 3.0 + 108.0);
+}
+
+/// The end wall passes (2, 24) where the circular boss is tangent to the side wall.
+/// With d(x) = (15.757272 - x) tan(4.5746782°), the plate, block and boss contribute
+/// 14·34(4 + d(7)), 13·15·14 + 15d(14.5) and 16π(17 + d(6)). Subtract 14 times the
+/// overlapping circular segment 16 acos(1/4) - √15. Only the short end wall left of the
+/// boss moves. Its added area is the integral from y = 23 to 24 + d(2) of the smaller
+/// of 4 - √(16 - (y - 24)²) and (23 + d(2) - y)/tan(4.5746782°), or 0.042108855318 mm².
+#[test]
+fn draft_builds_when_a_boss_touches_the_side_wall() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 14, "width": 34, "height": 4, "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"corner": [2, 8, 4], "length": 13, "width": 15, "height": 14, "operation": "join", "targets": ["A"]}));
+    run(&mut s, "solid.cylinder", json!({"axis": "Z", "base": [6, 24, 4], "radius": 4, "height": 17, "operation": "join", "targets": ["A"]}));
+    let faces = json!([
+        [4.666666666666666, 11.333333333333332, 0.0],
+        [14.333333333333332, 18.0, 4.0],
+        [2.0423388845975277, 23.0, 11.0],
+        [6.635516523279638, 21.582489713262767, 21.0]
+    ]);
+    let neutral = json!({"origin": [15.757272, 13.0, 8.666666666666666], "normal": [1, 0, 0]});
+    run(&mut s, "solid.draft", json!({"body": "A", "angle": 4.5746782, "faces": faces, "neutral": neutral}));
+    check_touching_draft(&s, 5621.7611256063265 + 14.0 * 0.042108855318);
+}

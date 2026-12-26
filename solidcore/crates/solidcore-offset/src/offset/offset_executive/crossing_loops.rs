@@ -71,9 +71,9 @@
 //! offsets of the faces either side of a face cross over each other (a wall thicker than
 //! half a rib between them), the face's offset turns inside out, wholly (the rib's top) or
 //! in part (the end face across the rib, whose loop then crosses itself). The loop is cut
-//! where it crosses itself and closed into simple loops (`classify_one_loop`); those whose
-//! signed area is negative are regions turned inside out, kept reversed where they are the
-//! cavity's floor and dropped otherwise, by the same rule as fork 1b016ca's.
+//! where it crosses itself and closed into simple loops (`classify_one_loop`). A loop of
+//! negative signed area bounds a region turned inside out. It is kept reversed where it
+//! forms the cavity's floor or closes an overhang in a local operation.
 //! Source correspondence follows the face builder's input-curve owners, so a
 //! shortened stretch retains its source without a nearest-midpoint selection.
 //!
@@ -2471,9 +2471,9 @@ impl OffsetExecutive {
         // offset has the rib's foot as a hole, whose side along the open face stays while
         // the outer loop's side along the wall moves past it; between them, under the
         // opening, lies the cavity's floor). Dropped, the cavity was left open there.
-        // Such a region is kept, as a reversed face, exactly when the cavity lies on its
-        // other side (`floor_is_cavity`); otherwise it bounds nothing and is dropped as
-        // before. Chain the floor stretches into loops.
+        // Chain the floor stretches into loops. A shell keeps a reversed face where
+        // the cavity lies on its other side (`floor_is_cavity`). A local operation
+        // can also need the reversed face to close an overhang.
         let mut next_floor: Vec<Option<usize>> = vec![None; stretches.len()];
         for ss in 0..stretches.len() {
             if !at(&stretches, ss)?.floor {
@@ -2847,7 +2847,13 @@ impl OffsetExecutive {
                 }
                 continue;
             }
-            if !self.floor_is_cavity(kernel, original, b, f, &stretches, chain)? {
+            // In a local operation where the walls part at every crossing, each wall
+            // still ends on this face. Every stretch therefore needs its other use,
+            // including those around an overhang, where the face turns over. The new
+            // underside can lie wholly outside the input body (a rib drafted past a
+            // ledge), so the shell's point-in-cavity test cannot decide it.
+            let overhang = !self.merge_results() && touches.is_empty();
+            if !overhang && !self.floor_is_cavity(kernel, original, b, f, &stretches, chain)? {
                 continue;
             }
             input.curves_3d = Some(curves_3d);

@@ -1938,6 +1938,8 @@ pub enum Unsoundness {
     },
     /// The body's pointer check failed, so its geometry was not checked.
     GeometryUnchecked,
+    /// A boundary loop of a face crosses itself.
+    LoopCrossesItself,
     /// A loop's certified area leaves its orientation undecided.
     LoopOrientationUndecided,
     /// A gap in a loop cannot be closed within the tolerances its certificates allow.
@@ -1978,6 +1980,7 @@ impl std::fmt::Display for Unsoundness {
         let kernel = match *self {
             Unsoundness::Check { failures, first } => K::Check { failures, first },
             Unsoundness::GeometryUnchecked => K::GeometryUnchecked,
+            Unsoundness::LoopCrossesItself => K::LoopCrossesItself,
             Unsoundness::LoopOrientationUndecided => K::LoopOrientationUndecided,
             Unsoundness::LoopGapNotClosable => K::LoopGapNotClosable,
             Unsoundness::NotManifoldSolid => K::NotManifoldSolid,

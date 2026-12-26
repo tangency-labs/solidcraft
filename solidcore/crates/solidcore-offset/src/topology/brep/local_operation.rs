@@ -1854,8 +1854,9 @@ fn broken(why: &'static str) -> SolidError {
 /// its own surface offset onto it instead, which keeps its parameters:
 /// `coaxial_cone_on_own_parameters`, #13721); [`OffsetFailure::Unsound`] (not upstream)
 /// when the body built fails what `b` did not (`refuse_unsound`: a check failure class
-/// `b`'s check has fewer lines of, a geometry the check could not reach, a manifold solid lost, a volume not
-/// positive); those of the callees ([`crate::offset::offset_executive::p2`], the surfaces'
+/// `b`'s check has fewer lines of, unchecked geometry, a manifold solid lost, a loop
+/// crossing itself or a volume not proved positive); those of the callees
+/// ([`crate::offset::offset_executive::p2`], the surfaces'
 /// normals, reversal and analytic copy, the bounding box). On every error `b` is as it
 /// came in, the caches its surfaces had included (the operation edits a copy of it), and
 /// so are `notifications.records` and `notifications.attributes`; a panic puts them all
@@ -2560,6 +2561,7 @@ fn local_operation_on(
 /// - the body's pointer check failed, so its geometry was not checked (`AssertValid` is
 ///   skipped then), even where the input's pointer check failed alike;
 /// - the input was a manifold solid and the body is not;
+/// - more boundary loops cross themselves than on the input;
 /// - the body is a manifold solid whose volume is not proved positive: its certified
 ///   enclosure lies below 0, or still holds 0 after its budget
 ///   ([`validation::volume_sign`]; the input's volume is not measured). A face whose net
@@ -2615,6 +2617,8 @@ fn refuse_unsound(k: &mut Kernel, b: &mut Brep, input: &mut InputStanding) -> Re
         validation::lost_manifold(found.manifold, || Ok(input.standing(k)?.manifold))?
     {
         lost
+    } else if adds_self_crossing_loop(k, &mut copy, input)? {
+        Unsoundness::LoopCrossesItself
     } else if found.manifold {
         match validation::volume_sign(k, &mut copy)? {
             VolumeSign::Positive(_) => return Ok(()),
@@ -2625,6 +2629,21 @@ fn refuse_unsound(k: &mut Kernel, b: &mut Brep, input: &mut InputStanding) -> Re
         return Ok(());
     };
     Err(Failure::new(OP, OffsetFailure::Unsound { what }).into_error())
+}
+
+/// The face check compares different loops. Count loops that cross themselves as
+/// one more failure class, checking the input only if the result has one.
+fn adds_self_crossing_loop(k: &Kernel, b: &mut Brep, input: &mut InputStanding) -> Result<bool> {
+    use crate::topology::face::assert_tests::self_crossing_loop_count;
+    let count = |body: &mut Brep| -> Result<usize> {
+        let mut total = 0_usize;
+        for face in bp1::faces(body, None)? {
+            total = total.saturating_add(self_crossing_loop_count(k, body, face)?);
+        }
+        Ok(total)
+    };
+    let found = count(b)?;
+    Ok(found > 0 && found > count(input.body()?)?)
 }
 
 /// (not upstream) What [`measure_result`] finds: the private copy checked, its standing, and the
@@ -2657,7 +2676,7 @@ fn measure_result(k: &mut Kernel, b: &Brep, input: &mut InputStanding) -> Result
 /// fails the check or is no manifold solid, so a sound result never pays for the input's
 /// check: that was a second whole-body check on every face edit.
 pub(crate) struct InputStanding {
-    /// The private copy, until it is measured.
+    /// The private copy, also needed to compare loop crossings after the check.
     copy: Option<Brep>,
     /// Its standing, once measured.
     measured: Option<validation::Standing>,
@@ -2676,6 +2695,12 @@ impl InputStanding {
         })
     }
 
+    fn body(&mut self) -> Result<&mut Brep> {
+        self.copy
+            .as_mut()
+            .ok_or_else(|| SolidError::invalid_input(OP, "the input's copy was not kept"))
+    }
+
     /// The input's standing, measured on its copy the first time.
     ///
     /// # Errors
@@ -2683,10 +2708,7 @@ impl InputStanding {
     /// Those of [`validation::standing`].
     fn standing(&mut self, k: &mut Kernel) -> Result<&validation::Standing> {
         if self.measured.is_none() {
-            let mut copy = self.copy.take().ok_or_else(|| {
-                SolidError::invalid_input(OP, "the input's copy was taken without its standing")
-            })?;
-            self.measured = Some(validation::standing(k, &mut copy)?);
+            self.measured = Some(validation::standing(k, self.body()?)?);
         }
         self.measured
             .as_ref()
@@ -7593,6 +7615,36 @@ mod tests {
         let mut input = InputStanding::of(&b).unwrap();
         refuse_unsound(&mut k, &mut b, &mut input).unwrap();
         assert!(input.measured.is_none() && input.copy.is_some());
+    }
+
+    /// The loop visits (3, 0) inside its first edge, then at a corner.
+    /// Only the corner whose next edge goes below the axis crosses it.
+    #[test]
+    fn a_crossing_through_a_vertex_counts_only_when_added() {
+        use crate::curve::curve::Curve;
+        use crate::primitive::api_curves::create_line_segment;
+        use crate::primitive::api_trim_ops::create_planar_faces;
+
+        let mut k = Kernel::default();
+        let mut face = |y| {
+            let points = [(0., 0.), (6., 0.), (6., 5.), (3., 0.), (0., y), (0., 0.)];
+            let curves: Vec<_> = points
+                .windows(2)
+                .map(|pair| {
+                    let point = |(x, y)| Point3::new(x, y, 0.);
+                    Curve::from(create_line_segment(point(pair[0]), point(pair[1])).unwrap())
+                })
+                .collect();
+            create_planar_faces(&mut k, &curves).unwrap()
+        };
+        let mut touch = face(2.);
+        let mut cross = face(-2.);
+        let mut clean = InputStanding::of(&touch).unwrap();
+        let mut faulty = InputStanding::of(&cross).unwrap();
+        assert!(!adds_self_crossing_loop(&k, &mut touch, &mut clean).unwrap());
+        assert!(adds_self_crossing_loop(&k, &mut cross, &mut clean).unwrap());
+        faulty.standing(&mut k).unwrap();
+        assert!(!adds_self_crossing_loop(&k, &mut cross, &mut faulty).unwrap());
     }
 
     /// A body whose volume's sign is not proved is refused as such: the quarter shell R 10,

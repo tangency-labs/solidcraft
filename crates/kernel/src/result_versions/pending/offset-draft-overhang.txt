@@ -1,0 +1,1 @@
+offset: Draft keeps the underside of a rib that leans past a ledge, and face edits refuse a new crossing in a face boundary (#40875)

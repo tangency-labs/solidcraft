@@ -45,11 +45,11 @@ use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent3d::Extent3d;
-use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
+use crate::geom::solution_array::{ObjectKind, SolutionArray, SolutionObject, SolutionType};
 use crate::geom::tol::xsect_tol_3d_from_zones;
 use crate::intersect::curve_class::p3::curve_runs_along;
 use crate::kernel::Kernel;
-use crate::math::{EFF_ZERO, EFF_ZERO_SQ};
+use crate::math::{Vec3, EFF_ZERO, EFF_ZERO_SQ};
 use crate::nurbs::b_spline_curve::BoundingBoxRequest;
 use crate::topology::brep::validation::spatial::SpatialIndex;
 use crate::topology::edgeuse::p1 as eu1;
@@ -505,19 +505,23 @@ fn trims_near(t1: &UvTrim, t2: &UvTrim, margin: Option<f64>) -> bool {
 /// `GlobalCurveIntersect` of two UV trims at `uv_tol`: whether it gives a solution
 /// (`false` when it fails: status ignored).
 fn trims_intersect(k: &Kernel, t1: &UvTrim, t2: &UvTrim, uv_tol: f64) -> Result<bool> {
-    let Some(solutions) = ignored_assert_result(t1.curve.global_curve_intersect::<CurveHandle>(
+    Ok(trim_contacts(k, t1, t2, uv_tol)?.is_some_and(|hits| !hits.is_empty()))
+}
+
+fn trim_contacts(
+    k: &Kernel,
+    t1: &UvTrim,
+    t2: &UvTrim,
+    uv_tol: f64,
+) -> Result<Option<SolutionArray<CurveHandle>>> {
+    ignored_assert_result(t1.curve.global_curve_intersect::<CurveHandle>(
         k,
         &t1.interval,
         &t2.curve,
         &t2.interval,
         uv_tol,
         &crate::curve::curve::p8::CurveIntersectOptions::default(),
-    ))?
-    else {
-        return Ok(false); // inconclusive - the intersector gave up on this pair
-    };
-    // any solution at all places the two Loops on one another
-    Ok(!solutions.is_empty())
+    ))
 }
 
 /// The work test 38 did: loop pairs, trim pairs whose boxes were compared, and trim
@@ -841,6 +845,26 @@ pub fn assert_test_face38_counted(
 /// [`SolidError::InvalidInput`] for a face without surface; those of the loop, trim curve,
 /// tolerance and intersection computations ([`SolidError::Unported`] included).
 pub fn loop_crosses_itself(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<bool> {
+    Ok(loop_contacts(k, b, f, Contact::Any)? != 0)
+}
+
+/// Number of boundary loops of `f` that pass through themselves. Isolated
+/// touches and coincident stretches do not establish a crossing.
+///
+/// # Errors
+///
+/// Those of [`loop_crosses_itself`] and of evaluating the trims at a contact.
+pub fn self_crossing_loop_count(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<usize> {
+    loop_contacts(k, b, f, Contact::Crossing)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Contact {
+    Any,
+    Crossing,
+}
+
+fn loop_contacts(k: &Kernel, b: &mut Brep, f: FaceId, kind: Contact) -> Result<usize> {
     let loops = crate::topology::face::p2::loops(b, f, false, None)?;
     let (surface, zone_tol_3d) = {
         let s = crate::topology::face::p2::surface(b, f)?
@@ -853,7 +877,8 @@ pub fn loop_crosses_itself(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<bool> 
         (copy, zt)
     };
     let mut uv_tol = None;
-    for l in loops {
+    let mut count = 0_usize;
+    'loops: for l in loops {
         let mut trims = LoopTrims::new(b, l)?;
         let n = trims.edgeuses.len();
         if n < 4 {
@@ -891,7 +916,7 @@ pub fn loop_crosses_itself(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<bool> 
                 if ei.is_some() && ei == ej {
                     continue; // one edge used twice: a seam
                 }
-                if vi.iter().flatten().any(|v| vj.contains(&Some(*v))) {
+                if kind == Contact::Any && vi.iter().flatten().any(|v| vj.contains(&Some(*v))) {
                     continue; // a vertex in common: the loop passes it twice
                 }
                 let (Some(Some(t1)), Some(Some(t2))) = (trims.trims.get(i), trims.trims.get(j))
@@ -901,13 +926,101 @@ pub fn loop_crosses_itself(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<bool> 
                 if !trims_near(t1, t2, margin) {
                     continue;
                 }
-                if trims_intersect(k, t1, t2, tol)? {
-                    return Ok(true);
+                let Some(hits) = trim_contacts(k, t1, t2, tol)? else {
+                    continue;
+                };
+                if kind == Contact::Any && !hits.is_empty() {
+                    return Ok(1);
+                }
+                for hit in hits.as_slice() {
+                    if hit.solution_type != SolutionType::SingleValue {
+                        continue;
+                    }
+                    let (Some(&eu_i), Some(&eu_j)) = (trims.edgeuses.get(i), trims.edgeuses.get(j))
+                    else {
+                        continue;
+                    };
+                    let (Some(first), Some(second)) = (
+                        departure_rays(k, b, eu_i, t1, hit.start.param(0)?, tol)?,
+                        departure_rays(k, b, eu_j, t2, hit.start.param(1)?, tol)?,
+                    ) else {
+                        continue;
+                    };
+                    if rays_alternate(first, second) {
+                        count = count.saturating_add(1);
+                        continue 'loops;
+                    }
                 }
             }
         }
     }
-    Ok(false)
+    Ok(count)
+}
+
+/// The two directions away from this visit to a contact in UV. Inside a trim
+/// these are opposite tangents. At a vertex follow the adjacent use in the
+/// loop, so a second visit to the same vertex has its own pair of directions.
+fn departure_rays(
+    k: &Kernel,
+    b: &Brep,
+    eu: crate::topology::EdgeuseId,
+    trim: &UvTrim,
+    t: f64,
+    tol: f64,
+) -> Result<Option<[Vec3; 2]>> {
+    use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+    let tangent = |curve: &Curve, at: f64, from_left: bool| -> Result<Option<Vec3>> {
+        let eval = curve.evaluate(k, at, 1, from_left, false)?;
+        Ok(eval.get(1).and_then(|v| v.unitize().ok()))
+    };
+    let point = trim.curve.evaluate_point(k, t)?;
+    let (lo, hi) = (trim.interval.min(), trim.interval.max());
+    let at_lo = point.distance(trim.curve.evaluate_point(k, lo)?) <= tol;
+    let at_hi = point.distance(trim.curve.evaluate_point(k, hi)?) <= tol;
+    if !at_lo && !at_hi {
+        if !(lo < t && t < hi) {
+            return Ok(None);
+        }
+        return Ok(tangent(&trim.curve, t, false)?.map(|d| [d, -d]));
+    }
+    let at_start = at_lo == (eu1::orientation(b, eu)? == OrientType::Same);
+    let neighbor = if at_start {
+        eu1::cw_edgeuse(b, eu)?
+    } else {
+        eu1::ccw_edgeuse(b, eu)?
+    };
+    let Some(other) = neighbor else {
+        return Ok(None);
+    };
+    let Some(curve) = eu1::uv_trim_curve(b, other)?.0 else {
+        return Ok(None);
+    };
+    let other_lo = at_start != (eu1::orientation(b, other)? == OrientType::Same);
+    let away = |c: &Curve, low: bool| -> Result<Option<Vec3>> {
+        let span = c.natural_interval();
+        let end = if low { span.min() } else { span.max() };
+        Ok(tangent(c, end, !low)?.map(|v| if low { v } else { -v }))
+    };
+    Ok(away(&trim.curve, at_lo)?
+        .zip(away(curve, other_lo)?)
+        .map(|(a, b)| [a, b]))
+}
+
+/// A crossing has alternating rays in cyclic order. The smaller sector between
+/// the first pair contains exactly one of the other pair. A shared ray is a
+/// tangency. For a straight first branch this is the opposite-side test.
+fn rays_alternate([a, b]: [Vec3; 2], [c, d]: [Vec3; 2]) -> bool {
+    let side = |u: Vec3, v: Vec3| u.cross(v).z;
+    for u in [a, b] {
+        for v in [c, d] {
+            if side(u, v).abs() <= crate::math::EFF_ZERO_SQRT && u.dot(v) > 0.0 {
+                return false;
+            }
+        }
+    }
+    let (left, right) = if side(a, b) < 0.0 { (b, a) } else { (a, b) };
+    let inside = |v| side(left, v) > 0.0 && side(v, right) > 0.0;
+    inside(c) != inside(d)
 }
 
 #[cfg(test)]

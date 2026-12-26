@@ -11128,6 +11128,7 @@ fn an_unsound_body_names_its_entity_by_record_index() {
             },
         ),
         (K::GeometryUnchecked, Unsoundness::GeometryUnchecked),
+        (K::LoopCrossesItself, Unsoundness::LoopCrossesItself),
         (
             K::LoopOrientationUndecided,
             Unsoundness::LoopOrientationUndecided,
