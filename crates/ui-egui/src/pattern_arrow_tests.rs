@@ -528,6 +528,35 @@ fn the_total_angles_grip_follows_the_alignment() {
     }
 }
 
+/// Of a whole turn with copies on both sides the grip stands on the first copy, further on than the
+/// last one: a pull inward opens the turn at once, the way the grip was taken to, and back out it
+/// closes again.
+#[test]
+fn a_full_turn_about_the_original_opens_as_its_grip_is_pulled_inward() {
+    for (count, reversed) in [(6, false), (6, true), (3, false), (3, true), (12, false)] {
+        let way = if reversed { -1.0 } else { 1.0 };
+        let mut h = ring(true, json!({"alignment": "center", "count": count, "reversed": reversed}));
+        let end = 360.0 - 360.0 * f64::from((count - 1) / 2) / f64::from(count);
+        let (grip, at) = (handle_at("pattern_angle").expect("the grip"), round_the_ring(&mut h, way * end));
+        assert!(grip.distance(at) < 1.0, "{count}, reversed {reversed}: {grip:?} {at:?}");
+        let inward = [end - 10.0, end - 40.0, end * 0.5, end - 10.0, end, end + 30.0, end * 0.5].map(|to| way * to);
+        let read = turn(&mut h, way * end, &inward);
+        let total = |text: &String| h.app.session.doc.eval(text, solidcraft_engine::doc::expr::Kind::Angle).unwrap().to_degrees();
+        let totals: Vec<i64> = read.iter().map(|text| total(text).round() as i64).collect();
+        let [first, further, half, again, closed, past, last] = totals[..] else { panic!("{totals:?}") };
+        assert!((335..360).contains(&first) && further < first - 30, "{count}, reversed {reversed}: {totals:?}");
+        assert_eq!((half, again, closed, past, last), (180, first, 360, 360, 180), "{count}, reversed {reversed}: {totals:?}");
+        // A pointer that rests leaves the angle alone.
+        h.frames(3);
+        assert_eq!(field(&h), "180 deg", "{count}, reversed {reversed}");
+        release(&mut h);
+        ok(&mut h);
+        let stand = round_z(&h);
+        assert_eq!(stand.len(), count as usize, "{stand:?}");
+        assert_eq!(stand[stand.len() - 1] - stand[0], 180, "{count}, reversed {reversed}: a copy at both ends: {stand:?}");
+    }
+}
+
 /// An angle that is a parameter's name changes the parameter, and the field keeps the name; a
 /// formula has no grip, and its value box stays.
 #[test]
@@ -557,6 +586,42 @@ fn turning_an_angle_that_names_a_parameter_changes_the_parameter() {
         assert!(h.ctx.read_response(egui::Id::unique("sc_canvas_value")).is_some(), "{formula}: the box stays");
         assert_eq!(field(&h), formula);
     }
+}
+
+/// The parameter an angle names may set the quantity too: the arc and its grip then stand where the
+/// preview's copies do, and a pull goes on evenly while their number changes.
+#[test]
+fn a_pulled_parameter_that_sets_the_quantity_too_moves_the_grip_with_the_copies() {
+    let mut h = ring(true, json!({"alignment": "center", "count": "round(sweep / (30 deg))", "angle": "sweep"}));
+    let grip = handle_at("pattern_angle").expect("the grip of 3 copies");
+    assert!(grip.distance(round_the_ring(&mut h, 45.0)) < 1.0, "{grip:?}");
+    // The first pull's end is at half the angle all the way, and the pointer rests in between.
+    let mut read = turn(&mut h, 45.0, &[60.0]);
+    h.frames(4);
+    read.push(field(&h));
+    assert_eq!(read, ["sweep = 120 deg", "sweep = 120 deg"]);
+    // Four copies 40° apart, one of them behind the original.
+    let grip = handle_at("pattern_angle").expect("the grip of 4 copies");
+    assert!(grip.distance(round_the_ring(&mut h, 80.0)) < 1.0, "{grip:?}");
+    let to = round_the_ring(&mut h, 75.0);
+    pointer(&mut h, to, None);
+    h.frames(4);
+    assert_eq!(field(&h), "sweep = 150 deg");
+    // One copy would have no arc: the pull stops short of it and goes on from there.
+    for (degrees, reads) in [(40.0, 80..=80), (10.0, 45..=50), (60.0, 120..=120)] {
+        let (from, to) = (h.ctx.input(|i| i.pointer.latest_pos()).unwrap(), round_the_ring(&mut h, degrees));
+        for k in 1..=8 {
+            pointer(&mut h, from.lerp(to, k as f32 / 8.0), None);
+        }
+        h.frames(2);
+        let read = field(&h);
+        let value: i32 = read.strip_prefix("sweep = ").and_then(|text| text.strip_suffix(" deg")).and_then(|n| n.parse().ok()).expect("whole degrees");
+        assert!(reads.contains(&value), "{read}, not {reads:?}");
+        assert!(handle_at("pattern_angle").is_some(), "{read}");
+    }
+    release(&mut h);
+    ok(&mut h);
+    assert_eq!(round_z(&h), [-40, 0, 40, 80]);
 }
 
 #[test]
@@ -789,6 +854,43 @@ fn sliding_a_spacing_that_names_a_parameter_changes_the_parameter() {
     let pitch = h.app.session.doc.eval("pitch", solidcraft_engine::doc::expr::Kind::Length).unwrap();
     assert!((pitch - 20.0).abs() < 1e-9, "{pitch}");
     assert_eq!(along_x(&h), [0, 20, 40, 60, 80]);
+}
+
+/// The markers of the copies to leave out are those of the pulled value as well.
+#[test]
+fn a_pulled_parameter_that_sets_the_quantity_too_gives_every_copy_its_marker() {
+    let mut h = ring(true, json!({"alignment": "center", "count": "round(sweep / (30 deg))", "angle": "sweep"}));
+    turn(&mut h, 45.0, &[60.0]);
+    release(&mut h);
+    assert_eq!(field(&h), "sweep = 120 deg");
+    h.step(&json!({"widget": "Instances to skip"})).unwrap();
+    h.settle();
+    let marked: Vec<usize> = (2..=6).filter(|slot| handle_at(&format!("pattern:instance:{slot}")).is_some()).collect();
+    assert_eq!(marked, [2, 3, 4]);
+}
+
+/// The parameter a spacing names may set the start point too: the mark then moves on with the copies,
+/// and the pull reads the pointer where it began, so the spacing doesn't jump to and fro.
+#[test]
+fn a_pulled_parameter_that_sets_the_start_too_moves_the_mark_with_the_copies() {
+    let mut h = track(true, false, json!({"spacing": "pitch", "start": "pitch", "count": 2}));
+    let (mark, second) = (handle_at("pattern_path").expect("the mark"), on_screen(&mut h, [20.0, 0.0, 0.0]));
+    assert!(mark.distance(second) < 1.0, "{mark:?} {second:?}");
+    slide(&mut h, &[[30.0, 0.0, 0.0]]);
+    h.frames(4);
+    assert!((length(&h) - 20.0).abs() < 1e-9, "{}", field(&h));
+    let (mark, second) = (handle_at("pattern_path").expect("the mark"), on_screen(&mut h, [40.0, 0.0, 0.0]));
+    assert!(mark.distance(second) < 1.0, "20 mm on from a start 20 mm along: {mark:?} {second:?}");
+    // Past half the path the second copy would leave it.
+    slide_on(&mut h, &[[45.0, 0.0, 0.0], [60.0, 0.0, 0.0], [95.0, 0.0, 0.0]]);
+    h.frames(4);
+    let most = length(&h);
+    assert!(most > 35.0 && most < 50.0 + 1e-6, "{most}");
+    assert!(handle_at("pattern_path").is_some());
+    release(&mut h);
+    ok(&mut h);
+    let pitch = h.app.session.doc.eval("pitch", solidcraft_engine::doc::expr::Kind::Length).unwrap();
+    assert!((pitch - most).abs() < 1e-9, "{pitch}");
 }
 
 /// No mark where no single copy shows the value: spread evenly, a formula, or a distance measured
