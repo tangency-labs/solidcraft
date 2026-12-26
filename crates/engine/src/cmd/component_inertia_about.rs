@@ -273,7 +273,7 @@ impl Place<'_> {
             // A 3D line kept in the design's coordinates, as older designs have them, is in no
             // placement: it stays where it is whichever one is measured.
             let in_world = |w: &solidcraft_doc::sketch::Wire| w.id == curve && w.space == solidcraft_doc::sketch::WireSpace::World;
-            if self.s.doc.sketch(sketch).is_ok_and(|sk| sk.wires.iter().any(in_world)) {
+            if super::super::sketch_store::read(&self.s.doc, sketch).is_ok_and(|sk| sk.wires.iter().any(in_world)) {
                 return Ok((origin, direction));
             }
             let component = self.component_of(sketch);
