@@ -1108,3 +1108,167 @@ fn a_design_with_both_shapes_of_a_part_keeps_them() {
     assert_eq!(weighed(&mut linked).0, 1, "{updated}");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// `text` with its part `cast` as another state of its part `machined` (by their places among the
+/// file's product definitions): a second view of that part number and revision, marked as an
+/// alternative and made before it.
+fn as_states(text: &str, machined: usize, cast: usize) -> String {
+    let ids = |line: &str| -> Vec<u64> {
+        line.split('#').skip(1).map(|t| t.split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap()).collect()
+    };
+    let all = |start: &str| -> Vec<(&str, Vec<u64>)> { text.lines().filter(|l| l.contains(start)).map(|l| (l, ids(l))).collect() };
+    let views = all("=PRODUCT_DEFINITION(");
+    let ((_, machined), (line, cast)) = (&views[machined], &views[cast]);
+    let shape = all("=PRODUCT_DEFINITION_SHAPE(").into_iter().find(|(_, shape)| shape[1] == cast[0]).unwrap().1[0];
+    let given = all("=SHAPE_DEFINITION_REPRESENTATION(").into_iter().find(|(_, given)| given[1] == shape).unwrap().1[0];
+    let marks = format!(
+        "#9000=NAME_ATTRIBUTE('alternative shape representation',#{given});\n\
+         #9001=PRODUCT_DEFINITION_RELATIONSHIP('','process state relationship','',#{},#{});\n",
+        cast[0], machined[0]
+    );
+    let text = text.replace(line, &line.replace(&format!("#{},", cast[1]), &format!("#{},", machined[1])));
+    let end = text.rfind("ENDSEC;").unwrap();
+    format!("{}{marks}{}", &text[..end], &text[end..])
+}
+
+/// A file of the part 'Block' machined, a cube of side 10 mm, and cast, one of side 12 mm, as two
+/// products of the same number and revision (`cast_first`: in the other order). `placed`: an
+/// assembly that places so many of each comes before them.
+fn two_blocks(cast_first: bool, placed: Option<[usize; 2]>) -> String {
+    let cube = |side: f64| box_solid(Vec3::ZERO, Vec3::new(side, side, side)).unwrap();
+    let (machined, cast) = (cube(10.0), cube(12.0));
+    let block = |label: &str, body| ExportProduct {
+        part_number: "S1".into(),
+        revision: "A".into(),
+        name: "Block".into(),
+        bodies: vec![ExportBody { name: label.into(), body, color: None }],
+        children: Vec::new(),
+    };
+    let mut products = vec![block("Machined", &machined), block("Cast", &cast)];
+    if cast_first {
+        products.reverse();
+    }
+    if let Some(count) = placed {
+        let at = |x: f64| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, 0.0, 0.0, 1.0]];
+        let children = [1, 2].into_iter().zip(count).flat_map(|(part, n)| std::iter::repeat_n(part, n)).enumerate();
+        let children = children.map(|(i, part)| (part, at(50.0 * i as f64), format!("Block-{i}"))).collect();
+        let whole = ExportProduct { part_number: String::new(), revision: String::new(), name: "Pair".into(), bodies: Vec::new(), children };
+        products.insert(0, whole);
+    }
+    step_export_products(&products, 0, &StepHeader::default()).unwrap()
+}
+
+/// The bill of materials' rows, as (part number, count).
+fn bom_rows(s: &mut Session) -> Vec<(String, u64)> {
+    let bom = run(s, "assembly.bom", json!({}));
+    let row = |r: &Value| (r["part_number"].as_str().unwrap_or_default().to_string(), r["count"].as_u64().unwrap());
+    bom["rows"].as_array().unwrap().iter().map(row).collect()
+}
+
+/// #40823: a part the file gives machined and cast, as two views of one part number and revision,
+/// comes in machined, weighs once and is one row in the bill of materials. The reply names the
+/// casting and says that it comes first. Two parts the file does not tie together stay two.
+#[test]
+fn a_part_in_two_states_weighs_once() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-step-states-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("block.step").to_string_lossy().to_string();
+    let state = |name: &str, order: u64, status: &str| json!({"part": "Block", "name": "Block", "kind": "exact", "status": status, "state": {"name": name, "order": order}});
+    let states = json!([state("Machined", 2, "used"), state("Cast", 1, "left_out")]);
+    let note = "part 'Block' came in as its state 'Machined'; 'Cast' was left out";
+    let cases = [
+        (as_states(&two_blocks(false, None), 0, 1), 1, 1000.0, &states),
+        (as_states(&two_blocks(true, None), 1, 0), 1, 1000.0, &states),
+        (two_blocks(false, None), 2, 2728.0, &Value::Null),
+    ];
+    for (text, parts, volume, representations) in cases {
+        std::fs::write(&path, text).unwrap();
+        let schemas = [
+            ("file.insert_step", output_schema_for::<crate::schema::insert_step::StepInserted>()),
+            ("doc.open", output_schema_for::<crate::schema::file::OpenResult>()),
+        ];
+        for (command, schema) in &schemas {
+            let mut s = Session::default();
+            let reply = run(&mut s, command, json!({"path": path}));
+            assert_eq!(&reply["representations"], representations, "{command}: {reply}");
+            assert!(crate::schema::tests::conforms(schema.as_value(), schema.as_value(), &reply), "{command}: {reply}");
+            assert_eq!(reply["warnings"].to_string().contains(note), parts == 1, "{command}: {reply}");
+            let (count, got, mass) = weighed(&mut s);
+            assert_eq!(count, parts, "{command}: {reply}");
+            assert!((got - volume).abs() < 1e-6 && (mass - volume * 0.00129).abs() < 1e-9, "{command}: {got} mm3, {mass} g");
+            let rows = bom_rows(&mut s);
+            assert_eq!((rows.len(), rows.iter().map(|(_, n)| *n).sum::<u64>()), (parts, parts as u64), "{command}: {rows:?}");
+        }
+        let split = json!({"path": path, "split_to_files": true, "split_folder": dir.to_string_lossy(), "overwrite": true});
+        let mut s = Session::default();
+        let reply = run(&mut s, "file.insert_step", split);
+        assert_eq!((&reply["representations"], weighed(&mut s).0), (representations, parts), "{reply}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// An assembly that places a part in both states loses neither, and one that places the casting
+/// only gets the casting. The cubes hold 1000 mm³ and 1728 mm³.
+#[test]
+fn an_assembly_keeps_every_state_it_places() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-step-placed-states-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("pair.step").to_string_lossy().to_string();
+    for (placed, volume, used) in [([2, 1], 3728.0, ["used", "used"]), ([2, 0], 2000.0, ["used", "left_out"]), ([0, 2], 3456.0, ["used", "left_out"])]
+    {
+        std::fs::write(&path, as_states(&two_blocks(false, Some(placed)), 1, 2)).unwrap();
+        let mut s = Session::default();
+        let reply = run(&mut s, "file.insert_step", json!({"path": path}));
+        let status: Vec<_> = reply["representations"].as_array().unwrap().iter().map(|r| r["status"].as_str().unwrap()).collect();
+        assert_eq!(status, used, "{placed:?}: {reply}");
+        let got = total_volume(&mut s);
+        assert!((got - volume).abs() < 1e-6, "{placed:?}: {got} mm3 instead of {volume}");
+        assert_eq!(bom_rows(&mut s).iter().map(|(_, n)| *n).sum::<u64>(), placed.iter().sum::<usize>() as u64, "{placed:?}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A design made of such a file when each state came in as a part keeps both when it is opened and
+/// rebuilt. The file inserted again gives one, and so does Update Links once the file marks them.
+#[test]
+fn a_design_with_both_states_of_a_part_keeps_them() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-step-both-states-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // The file without the marks is read as every file was before the reader knew states.
+    let (unmarked, marked) = (two_blocks(false, None), as_states(&two_blocks(false, None), 0, 1));
+    let path = dir.join("block.step");
+    std::fs::write(&path, &unmarked).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+    let feature = s.doc.features[0].id;
+    let Some(solidcraft_doc::FeatureKind::Import { step, .. }) = s.doc_mut().feature_mut(feature).map(|f| &mut f.kind) else { panic!("an import") };
+    *step = marked.as_str().into();
+    let design = dir.join("older.sc").to_string_lossy().to_string();
+    run(&mut s, "file.save_as", json!({"path": design, "cache": false}));
+
+    let mut opened = Session::default();
+    std::fs::write(&path, &marked).unwrap();
+    run(&mut opened, "doc.open", json!({"path": design}));
+    opened.settle_recheck(true);
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    let before = weighed(&mut opened);
+    assert!(before.0 == 2 && (before.1 - 2728.0).abs() < 1e-6, "{before:?}");
+    run(&mut opened, "solid.box", json!({"length": 5, "width": 5, "height": 5, "center": [50, 0, 0]}));
+    run(&mut opened, "edit.undo", json!({}));
+    assert_eq!(weighed(&mut opened), before);
+    let reply = run(&mut opened, "file.insert_step", json!({"path": path.to_string_lossy()}));
+    assert_eq!(reply["bodies"].as_array().map(Vec::len), Some(1), "{reply}");
+    let after = weighed(&mut opened);
+    assert!(after.0 == 3 && (after.1 - 3728.0).abs() < 1e-6, "{after:?}");
+
+    std::fs::write(&path, &unmarked).unwrap();
+    let mut linked = Session::default();
+    run(&mut linked, "file.insert_step", json!({"path": path.to_string_lossy()}));
+    assert_eq!(weighed(&mut linked).0, 2);
+    std::fs::write(&path, &marked).unwrap();
+    let updated = run(&mut linked, "component.update_links", json!({}));
+    assert_eq!(updated["failed"], json!([]), "{updated}");
+    let one = weighed(&mut linked);
+    assert!(one.0 == 1 && (one.1 - 1000.0).abs() < 1e-6, "{one:?}: {updated}");
+    std::fs::remove_dir_all(dir).unwrap();
+}

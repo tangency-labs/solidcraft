@@ -254,8 +254,8 @@ pub struct StepImport<B, C> {
     pub warnings: Vec<String>,
     /// The same, by kind and part, with what came in of the file's parts: for a summary in words.
     pub report: ImportReport<C>,
-    /// The shapes of each part the file gives several of, with those it names as alternatives
-    /// left out; empty for a file that names none.
+    /// The shapes of each part the file gives several of, with those it names as alternatives or
+    /// as other states of the part left out; empty for a file that names none.
     pub representations: Vec<PartShape>,
     /// FILE_SCHEMA (e.g. `AUTOMOTIVE_DESIGN`, `CONFIG_CONTROL_DESIGN`, `AP242_…`).
     pub schema: String,
@@ -288,36 +288,69 @@ impl<B, C> StepImport<B, C> {
     /// [`StepNode::items`] tells only by its number of bodies, and a design that kept no tree is
     /// older still.
     pub fn leaves_out_a_shape_of(&self, saved: &[StepNode]) -> bool {
-        fn nodes(tree: &[StepNode]) -> Vec<&StepNode> {
-            let mut out: Vec<&StepNode> = tree.iter().collect();
-            let mut at = 0;
-            while let Some(node) = out.get(at) {
-                out.extend(&node.children);
-                at += 1;
-            }
-            out
-        }
         if self.representations.iter().all(|s| s.used) {
             return false;
         }
         let saved = nodes(saved);
-        if saved.iter().any(|n| n.items.len() != n.bodies.len()) {
-            let count = |nodes: &[&StepNode]| nodes.iter().map(|n| n.bodies.len()).sum::<usize>();
-            return count(&saved) > count(&nodes(&self.tree));
+        if saved.is_empty() || saved.iter().any(|n| n.items.len() != n.bodies.len()) {
+            return self.leaves_out_a_body_of(&saved);
         }
         let held: BTreeSet<u64> = saved.iter().flat_map(|n| n.items.iter().copied()).collect();
         let parts = |used: bool| -> BTreeSet<u64> {
             let shapes = self.representations.iter().filter(|s| s.used == used);
             shapes.filter(|s| s.items.iter().any(|item| held.contains(item))).map(|s| s.definition).collect()
         };
-        saved.is_empty() || !parts(true).is_disjoint(&parts(false))
+        !parts(true).is_disjoint(&parts(false))
+    }
+
+    /// Whether `saved`, the product tree a design kept of an earlier import of this file, holds a
+    /// state of a part this import leaves out: a design made before states were read has a body for
+    /// each state, and keeps them. A body that another part has too counts at every place. A tree
+    /// that lists no items tells as in [`Self::leaves_out_a_shape_of`].
+    pub fn leaves_out_a_state_of(&self, saved: &[StepNode]) -> bool {
+        let left_out: BTreeSet<u64> =
+            self.representations.iter().filter(|s| s.state.is_some() && !s.used).flat_map(|s| s.items.iter().copied()).collect();
+        if left_out.is_empty() {
+            return false;
+        }
+        let saved = nodes(saved);
+        if saved.is_empty() || saved.iter().any(|n| n.items.len() != n.bodies.len()) {
+            return self.leaves_out_a_body_of(&saved);
+        }
+        let held = |nodes: &[&StepNode]| {
+            let mut held: BTreeMap<u64, usize> = BTreeMap::new();
+            for item in nodes.iter().flat_map(|n| &n.items).filter(|item| left_out.contains(item)) {
+                *held.entry(*item).or_default() += 1;
+            }
+            held
+        };
+        let now = held(&nodes(&self.tree));
+        held(&saved).iter().any(|(item, n)| *n > now.get(item).copied().unwrap_or_default())
+    }
+
+    /// Whether the tree a design kept has more bodies than this import, or is older than trees.
+    fn leaves_out_a_body_of(&self, saved: &[&StepNode]) -> bool {
+        let count = |nodes: &[&StepNode]| nodes.iter().map(|n| n.bodies.len()).sum::<usize>();
+        saved.is_empty() || count(saved) > count(&nodes(&self.tree))
     }
 }
 
-/// One shape of a part the file gives several shapes of, such as its exact solid and a mesh of it.
+/// `tree`'s nodes at every level.
+fn nodes(tree: &[StepNode]) -> Vec<&StepNode> {
+    let mut out: Vec<&StepNode> = tree.iter().collect();
+    let mut at = 0;
+    while let Some(node) = out.get(at) {
+        out.extend(&node.children);
+        at += 1;
+    }
+    out
+}
+
+/// One shape of a part the file gives several shapes of, such as its exact solid and a mesh of it,
+/// or the part folded and flat.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartShape {
-    /// The part's `PRODUCT_DEFINITION` (entity id): the same for each of its shapes.
+    /// The part's `PRODUCT_DEFINITION` (entity id): the same for each of its shapes in one state.
     pub definition: u64,
     /// The part's name in the file.
     pub part: String,
@@ -329,6 +362,17 @@ pub struct PartShape {
     pub used: bool,
     /// The STEP items its bodies are read from.
     pub items: Vec<u64>,
+    /// The state of the part it shows; `None` for a part the file gives in one state.
+    pub state: Option<PartState>,
+}
+
+/// A state the file gives a part in, such as folded or flat.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartState {
+    /// What the file calls it; empty when it has no name that tells it from the others.
+    pub name: String,
+    /// Its place among the steps of making the part, from 1; `None` when the file gives it none.
+    pub order: Option<usize>,
 }
 
 /// A body read from a STEP file. `B` is the kernel's body.

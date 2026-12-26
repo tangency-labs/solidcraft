@@ -63,7 +63,7 @@ pub fn with_import_store<R>(store: Arc<dyn ImportStore>, f: impl FnOnce() -> R) 
 
 /// The installed store, with the key of `text` read selecting `body_index`, healing or not
 /// (`heal`), and reading closed-shell surface models as surfaces or solids and each part's best
-/// shape or every one (`mode`), under this thread's rigor.
+/// shape and main state or every one (`mode`), under this thread's rigor.
 pub(super) fn find(text: &str, body_index: Option<usize>, heal: bool, mode: ReadMode) -> Option<(Arc<dyn ImportStore>, String)> {
     let store = ON_THREAD.with(|s| s.borrow().clone()).or_else(|| STORE.read().unwrap_or_else(PoisonError::into_inner).clone())?;
     let key = key(store.identity(), text, body_index, heal, mode, &format!("{:?}", crate::rigor::rigor()));
@@ -74,12 +74,13 @@ pub(super) fn find(text: &str, body_index: Option<usize>, heal: bool, mode: Read
 /// 3: bodies keep their exact mass properties and tight bounding box.
 /// 4: bodies keep the material the file states, so an import kept before that is read again.
 /// 5: the import keeps the shapes of the parts the file gives alternatives of.
-const MAGIC: &[u8; 8] = b"SCSTEPI5";
+/// 6: it keeps the states of the parts the file gives several of, and leaves out all but one.
+const MAGIC: &[u8; 8] = b"SCSTEPI6";
 
 fn key(identity: &str, text: &str, body_index: Option<usize>, heal: bool, mode: ReadMode, rigor: &str) -> String {
     let text = Sha256::digest(text.as_bytes());
-    let what =
-        serde_json::json!([MAGIC.as_slice(), identity, format!("{text:x}"), body_index, heal, rigor, mode.closed_surface_models, mode.every_shape]);
+    let modes = [mode.closed_surface_models, mode.every_shape, mode.every_state];
+    let what = serde_json::json!([MAGIC.as_slice(), identity, format!("{text:x}"), body_index, heal, rigor, modes]);
     format!("{:x}", Sha256::digest(what.to_string().as_bytes()))
 }
 

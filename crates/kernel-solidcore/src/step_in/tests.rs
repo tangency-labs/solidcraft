@@ -4594,6 +4594,175 @@ fn a_design_saved_with_every_shape_as_a_body_keeps_them() {
     assert_eq!(super::with_import_store(store.clone(), || read(&then.tree, None)).bodies.len(), 2);
 }
 
+/// The mark of the state given by `#61` (machined) or by `#96` (cast) as another one than the main.
+const MACHINED_IS_ALTERNATIVE: &str = "#62=NAME_ATTRIBUTE('alternative shape representation',#61);\n";
+const CAST_IS_ALTERNATIVE: &str = "#97=NAME_ATTRIBUTE('alternative shape representation',#96);\n";
+/// The casting comes before the machined part.
+const CAST_FIRST: &str = "#98=PRODUCT_DEFINITION_RELATIONSHIP('','process state relationship','',#90,#50);\n";
+/// The part 'Block' machined (`#50`, the cube #101 of side 1 in cm) and cast (`#90`, the cube #102 of
+/// side 1 in `unit`): two definitions of one part number and revision.
+fn cast_state(unit: &str) -> String {
+    let cast = "#90=PRODUCT_DEFINITION('design','',#53,#8);\n#94=PRODUCT_DEFINITION_SHAPE('','',#90);\n#102=MANIFOLD_SOLID_BREP('Raw',#100);\n\
+         #95=ADVANCED_BREP_SHAPE_REPRESENTATION('cast',(#102,#65),#40);\n#96=SHAPE_DEFINITION_REPRESENTATION(#94,#95);\n";
+    context(40, unit) + cast
+}
+
+/// The two states of [`cast_state`], with `more` of the file.
+fn block_in_two_states(more: &[&str]) -> String {
+    let mut t = String::from(HEAD);
+    t += "#8=PRODUCT_DEFINITION_CONTEXT('part definition',#9,'design');\n#9=APPLICATION_CONTEXT('');\n";
+    t += &cube_entities();
+    t += &context(20, CENTIMETRES);
+    t += &product(50, "Block");
+    t += "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('machined',(#101,#65),#20);\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n";
+    t += "#65=AXIS2_PLACEMENT_3D('',#66,$,$);\n#66=CARTESIAN_POINT('',(0.,0.,0.));\n";
+    t + &cast_state(INCHES) + &more.concat() + TAIL
+}
+
+/// The STEP items of the bodies.
+fn read_from(imp: &StepImport) -> Vec<u64> {
+    imp.bodies.iter().map(|b| b.source_item).collect()
+}
+
+/// Each state the import lists: its name, its order and whether it came in.
+fn listed_states(imp: &StepImport) -> Vec<(&str, Option<usize>, bool)> {
+    assert!(imp.representations.iter().all(|s| s.part == "Block"), "{:?}", imp.representations);
+    let states = imp.representations.iter().map(|s| (s.state.as_ref().unwrap(), s.used));
+    states.map(|(state, used)| (state.name.as_str(), state.order, used)).collect()
+}
+
+const MACHINED_USED: [(&str, Option<usize>, bool); 2] = [("machined", Some(2), true), ("cast", Some(1), false)];
+const CAST_LEFT_OUT: &str = "part 'Block' came in as its state 'machined'; 'cast' was left out";
+
+/// #40823: a part the file gives machined and cast, two views of one part number and revision, comes
+/// in once, as its main state. The other is listed, with its place among the steps.
+#[test]
+fn a_part_in_two_states_comes_in_as_its_main_one() {
+    let text = block_in_two_states(&[CAST_IS_ALTERNATIVE, CAST_FIRST]);
+    // The casting before the machined part in the file, and with the lower number.
+    let swapped = text.replace("#90", "#49").replace("#94", "#48");
+    for (text, workers) in [(&text, 1), (&text, 8), (&swapped, 1)] {
+        let imp = step_import_with_workers(text, workers).unwrap();
+        assert_eq!(read_from(&imp), [101], "{:?}", imp.warnings);
+        assert!(rel(measure(&imp.bodies[0].body).unwrap().volume, 1000.0) < 1e-9);
+        assert_eq!(listed_states(&imp), MACHINED_USED);
+        assert_eq!(imp.warnings, [CAST_LEFT_OUT]);
+        // One part in the tree, with nothing missing from it.
+        assert_eq!((imp.tree.len(), imp.tree[0].items.as_slice(), imp.tree[0].left_out.len()), (1, &[101][..], 0));
+        assert!(imp.report.single_root && (imp.report.parts, imp.report.solids) == (1, 1), "{:?}", imp.report);
+        assert_eq!(imp.report.issues[0].kind, IssueKind::File);
+    }
+    // Without the mark and the step nothing says that they are states: two parts, as before.
+    let imp = step_import(&block_in_two_states(&[])).unwrap();
+    assert_eq!((read_from(&imp), imp.tree.len(), imp.representations.len(), imp.warnings.len()), (vec![101, 102], 2, 0, 0));
+    // A plain link between their shapes makes neither the other's.
+    let linked = block_in_two_states(&[CAST_IS_ALTERNATIVE, CAST_FIRST, "#99=SHAPE_REPRESENTATION_RELATIONSHIP('','',#60,#95);\n"]);
+    assert_eq!(read_from(&step_import(&linked).unwrap()), [101]);
+}
+
+/// With no main state in the file the first comes in, and the import says so.
+#[test]
+fn the_first_state_comes_in_where_the_file_names_no_main_one() {
+    for marks in [&[MACHINED_IS_ALTERNATIVE, CAST_IS_ALTERNATIVE][..], &[CAST_FIRST]] {
+        let imp = step_import(&block_in_two_states(marks)).unwrap();
+        assert_eq!(read_from(&imp), [101]);
+        let note = "part 'Block' came in as its state 'machined', the first one: the file does not say which is the main one; 'cast' was left out";
+        assert_eq!(imp.warnings, [note]);
+    }
+}
+
+/// An assembly keeps each part it places: both states where it places both, and the one it places
+/// where that is not the main one.
+#[test]
+fn every_state_an_assembly_places_comes_in() {
+    let marks = format!("{}{CAST_IS_ALTERNATIVE}{CAST_FIRST}{TAIL}", cast_state(CENTIMETRES));
+    let text = two_instance_assembly().replace("REPRESENTATION('',(#101,#65)", "REPRESENTATION('machined',(#101,#65)").replace(TAIL, &marks);
+    let cast_at = |text: &str, place: u64| {
+        let n = 600 + place * 10;
+        let usage = format!("#{n}=NEXT_ASSEMBLY_USAGE_OCCURRENCE('{place}','Block:{place}','',#70,");
+        let relation = format!("#{}=(REPRESENTATION_RELATIONSHIP('','',", n + 3);
+        text.replace(&format!("{usage}#50"), &format!("{usage}#90")).replace(&format!("{relation}#60"), &format!("{relation}#95"))
+    };
+    let one = cast_at(&text, 1);
+    let both = cast_at(&one, 0);
+    let placed = "part 'Block' came in as its state 'cast', the one its assembly places; 'machined' was left out";
+    let cases: [(&str, [u64; 2], [(&str, Option<usize>, bool); 2], &[&str]); 3] = [
+        (&text, [101, 101], MACHINED_USED, &[CAST_LEFT_OUT]),
+        (&one, [101, 102], [("machined", Some(2), true), ("cast", Some(1), true)], &[]),
+        (&both, [102, 102], [("cast", Some(1), true), ("machined", Some(2), false)], &[placed]),
+    ];
+    for (text, items, states, warnings) in cases {
+        let imp = step_import(text).unwrap();
+        assert_eq!((read_from(&imp).as_slice(), listed_states(&imp).as_slice()), (&items[..], &states[..]));
+        assert_eq!(imp.warnings, warnings);
+        assert_eq!((imp.tree.len(), imp.tree[0].children.len()), (1, 2));
+        let second = measure(&imp.bodies[1].body).unwrap();
+        assert!(second.bbox.min.dist(Vec3::new(90.0, 0.0, 0.0)) < 1e-9, "{:?}", second.bbox);
+    }
+    // An assembly made of mapped items places a state too.
+    let mapped = "#70=PRODUCT_DEFINITION('design','',#73,#8);\n#71=PRODUCT('A','Assembly','',());\n#73=PRODUCT_DEFINITION_FORMATION('','',#71);\n\
+         #74=PRODUCT_DEFINITION_SHAPE('','',#70);\n#75=SHAPE_REPRESENTATION('',(#77),#20);\n#76=SHAPE_DEFINITION_REPRESENTATION(#74,#75);\n\
+         #77=MAPPED_ITEM('',#78,#65);\n#78=REPRESENTATION_MAP(#65,#95);\n";
+    let imp = step_import(&block_in_two_states(&[CAST_IS_ALTERNATIVE, CAST_FIRST, mapped])).unwrap();
+    assert_eq!((read_from(&imp), imp.warnings.as_slice()), (vec![102], &[placed.to_string()][..]));
+}
+
+/// A state that gives no body does not take the part with it, and a body chosen by its number in
+/// the file is read whichever state it is of.
+#[test]
+fn another_state_stands_in_for_one_that_cannot_be_read() {
+    let mesh = "#770=TESSELLATED_SOLID('',(#781,#782,#783),$);\n#91=TESSELLATED_SHAPE_REPRESENTATION('LOD_1',(#770),#40);\n\
+         #92=SHAPE_DEFINITION_REPRESENTATION(#94,#91);\n#93=NAME_ATTRIBUTE('alternative shape representation',#92);\n";
+    let text = block_in_two_states(&[CAST_IS_ALTERNATIVE, CAST_FIRST, BOX_FACES, mesh]);
+    let states = |imp: &StepImport| listed_states(imp).iter().filter(|s| s.2).map(|s| s.0.to_string()).collect::<Vec<_>>();
+    let empty = "#103=CLOSED_SHELL('',());\n";
+    let no_machined = text.replace("#101=MANIFOLD_SOLID_BREP('Cube',#100)", &format!("{empty}#101=MANIFOLD_SOLID_BREP('Cube',#103)"));
+    let only_mesh = no_machined.replace("'Raw',#100", "'Raw',#103");
+    assert!(no_machined != text && only_mesh != no_machined);
+    for workers in [1, 8] {
+        for (text, item) in [(&text, 101), (&no_machined, 102), (&only_mesh, 770)] {
+            let imp = step_import_with_workers(text, workers).unwrap();
+            assert_eq!(read_from(&imp), [item], "{:?}", imp.warnings);
+            let used = if item == 101 { "machined" } else { "cast" };
+            assert_eq!(states(&imp), [used]);
+            assert_eq!(listed(&imp), [("machined", false, item == 101), ("cast", false, item == 102), ("LOD_1", true, item == 770)]);
+            let instead = "part 'Block' came in as its state 'cast', because 'machined' could not be read".to_string();
+            assert_eq!(imp.warnings.contains(&instead), item != 101, "{:?}", imp.warnings);
+        }
+    }
+    let one = |index| step_import_selection_shared(&text, Some(index)).unwrap();
+    let mut read: Vec<u64> = (0..3).map(|index| read_from(&one(index))[0]).collect();
+    assert_eq!((states(&one(0)), one(0).warnings.len()), (vec!["machined".to_string()], 0));
+    read.sort();
+    assert_eq!(read, [101, 102, 770]);
+}
+
+/// A design made when each state came in as a part of its own is read again with both, and one made
+/// now with one.
+#[test]
+fn a_design_saved_with_every_state_as_a_part_keeps_them() {
+    let mesh = "#770=TESSELLATED_SOLID('',(#781,#782,#783),$);\n#91=TESSELLATED_SHAPE_REPRESENTATION('LOD_1',(#770),#40);\n\
+         #92=SHAPE_DEFINITION_REPRESENTATION(#94,#91);\n";
+    let lod = "#93=NAME_ATTRIBUTE('alternative shape representation',#92);\n";
+    let text = block_in_two_states(&[CAST_IS_ALTERNATIVE, CAST_FIRST, BOX_FACES, mesh, lod]);
+    let now = step_import_shared(&text).unwrap();
+    // As an older reader read the file: every shape and every state, or the states' best shapes.
+    let every_shape = step_import(&block_in_two_states(&[BOX_FACES, mesh])).unwrap();
+    let every_state = step_import(&block_in_two_states(&[BOX_FACES, mesh, lod])).unwrap();
+    assert_eq!([&now.bodies, &every_state.bodies, &every_shape.bodies].map(Vec::len), [1, 2, 3]);
+    let read = |saved: &[StepNode]| step_import_of_design(&text, None, None, true, saved).unwrap().tree.clone();
+    let without_items = |tree: &[StepNode]| tree.iter().cloned().map(|n| StepNode { items: Vec::new(), ..n }).collect::<Vec<_>>();
+    for old in [&every_shape.tree, &without_items(&every_shape.tree), &Vec::new()] {
+        assert_eq!(read(old), every_shape.tree);
+    }
+    assert_eq!(read(&every_state.tree), every_state.tree);
+    for new in [&now.tree, &without_items(&now.tree)] {
+        assert_eq!(read(new), now.tree);
+    }
+    // The casting came in alone, since no reader of its time could read the machined part.
+    assert_eq!(read(&every_state.tree[1..]), every_state.tree);
+}
+
 #[test]
 fn hand_written_assembly() {
     let t = two_instance_assembly();

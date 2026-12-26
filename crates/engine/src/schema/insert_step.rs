@@ -467,8 +467,8 @@ pub struct StepInserted {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub surface_bodies: Vec<SurfaceBody>,
     /// For each part the file gives several shapes of, naming all but one as alternatives (a mesh
-    /// `LOD_1` beside the exact solid): every shape, and which one the part's bodies come from.
-    /// Only for a STEP file that names alternatives.
+    /// `LOD_1` beside the exact solid) or as other states of the part (folded and flat): every shape,
+    /// and which ones the design's bodies come from. Only for a STEP file that names some.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub representations: Vec<StepRepresentation>,
     /// The STEP header the file gives, for `split_to_files` to write into the top-level `.sc` as
@@ -531,6 +531,21 @@ pub struct StepRepresentation {
     pub kind: RepresentationKind,
     /// Whether it came in.
     pub status: RepresentationStatus,
+    /// The state of the part it shows, such as folded or flat; left out when the file gives the part
+    /// in one state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<StepState>,
+}
+
+/// A state a STEP file gives a part in: folded or flat, cast or machined.
+#[derive(Debug, Serialize, serde::Deserialize, JsonSchema)]
+pub struct StepState {
+    /// What the file calls the state; left out when no name in the file tells it from the others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Its place among the steps of making the part, from 1; left out when the file gives it none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<usize>,
 }
 
 /// What a shape of a STEP file is made of.
@@ -549,7 +564,7 @@ pub enum RepresentationKind {
 pub enum RepresentationStatus {
     /// The part's bodies were made of it.
     Used,
-    /// It shows the same part once more, and is not in the design.
+    /// It shows the same part once more, or in another state, and is not in the design.
     LeftOut,
 }
 
@@ -560,6 +575,7 @@ impl From<&solidcraft_kernel::PartShape> for StepRepresentation {
             name: Some(shape.name.clone()).filter(|name| !name.is_empty()),
             kind: if shape.tessellated { RepresentationKind::Tessellated } else { RepresentationKind::Exact },
             status: if shape.used { RepresentationStatus::Used } else { RepresentationStatus::LeftOut },
+            state: shape.state.as_ref().map(|state| StepState { name: Some(state.name.clone()).filter(|name| !name.is_empty()), order: state.order }),
         }
     }
 }

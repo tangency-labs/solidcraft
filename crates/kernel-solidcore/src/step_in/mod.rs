@@ -15,11 +15,11 @@ mod pmi;
 pub mod records;
 mod store;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use solidcore_step::read::R;
-use solidcore_step::{alternative, tessellated};
+use solidcore_step::{alternative, state, tessellated};
 
 use crate::body::Body;
 use crate::{KernelError, Result};
@@ -31,7 +31,7 @@ pub use pmi::{ReadPmi, step_read_pmi};
 /// What an import brought in and its warnings, as values: kernel-api's, so a build without
 /// solidcore names them too.
 pub use solidcraft_kernel_api::import::{
-    ImportCheckProgress, ImportCheckStage, ImportCheckWait, ImportIssue, IssueKind, LeftOut, PartShape, StepMetadata, StepNode,
+    ImportCheckProgress, ImportCheckStage, ImportCheckWait, ImportIssue, IssueKind, LeftOut, PartShape, PartState, StepMetadata, StepNode,
 };
 pub use store::{ImportStore, finish_kept_imports, set_import_store, wait_for_kept_imports, with_import_store};
 
@@ -70,6 +70,8 @@ pub use solidcraft_kernel_api::import_records::{MAX_ASSEMBLY_DEPTH, MAX_BODIES, 
 const MAX_WINDOW: usize = 64;
 /// Representations and items looked at, in all, for parts that came in as exact and mesh bodies.
 const MAX_NOTE_WORK: usize = 1 << 22;
+/// Most states of a part a note names.
+const MAX_STATES_NAMED: usize = 4;
 /// Work limit for the extra representation walks used to find template products and
 /// items that are converted exactly once. On reaching it, use the ordinary import walk.
 const MAX_CLOSURE_WORK: usize = 1 << 16;
@@ -413,6 +415,13 @@ struct Reader {
     /// The parts the file gives alternative shapes of. The items of the shapes left out are in
     /// `shown_exactly`, each with its part's definition, which stands for the part's other shapes.
     alternatives: Vec<alternative::Part>,
+    /// The parts the file gives in several states, such as folded and flat
+    /// ([`Reader::read_states`]).
+    states: Vec<state::States>,
+    /// The planned solids of the states left out, each with its state's definition: they keep
+    /// their place in the plan, so a body's number in the file stays the same, and are not
+    /// converted, unless no other state of the part gives a body ([`Reader::plan_states`]).
+    set_aside: HashMap<usize, u64>,
     /// The planned solid each one planned again stands for: its body goes in that one's place.
     again: HashMap<usize, usize>,
     /// Items the file converts exactly once (see `index`): keeping their parts would hold a
@@ -484,6 +493,8 @@ struct Reader {
     /// Read every shape of a part as bodies, those the file names as alternatives too
     /// ([`step_import_of_design`]).
     every_shape: bool,
+    /// Read every state of a part as a part of its own ([`step_import_of_design`]).
+    every_state: bool,
 }
 
 impl Reader {
@@ -514,6 +525,8 @@ impl Reader {
             unreadable: HashMap::new(),
             shown_exactly: HashMap::new(),
             alternatives: Vec::new(),
+            states: Vec::new(),
+            set_aside: HashMap::new(),
             again: HashMap::new(),
             once: HashSet::new(),
             shown: HashMap::new(),
@@ -545,6 +558,7 @@ impl Reader {
             bodies_cut: false,
             closed_surface_models: true,
             every_shape: false,
+            every_state: false,
         }
     }
 
@@ -1352,46 +1366,163 @@ impl Reader {
                     lost.remove(item);
                 }
             }
+            if !self.set_aside.is_empty() {
+                // A state left out is not read, so nothing of it is missing.
+                let converted: HashSet<u64> =
+                    self.plan.iter().enumerate().filter(|(i, _)| !self.set_aside.contains_key(i)).map(|(_, p)| p.item).collect();
+                lost.retain(|item| converted.contains(item));
+            }
             if lost.is_empty() {
-                return false;
+                return self.plan_states();
             }
             self.shown_exactly.retain(|item, _| !lost.contains(item));
             self.unreadable.retain(|item, _| !lost.contains(item));
-            let again: Vec<(usize, Planned)> = self
-                .plan
-                .iter()
-                .enumerate()
-                .filter(|(_, p)| lost.contains(&p.item))
-                .map(|(i, p)| (i, Planned { item: p.item, units: p.units, batch: p.batch }))
-                .collect();
-            let any = !again.is_empty();
-            for (i, planned) in again {
-                self.again.insert(self.plan.len(), i);
-                self.plan.push(planned);
-            }
-            if any {
+            let again = self.plan.iter().enumerate().filter(|(i, p)| lost.contains(&p.item) && !self.set_aside.contains_key(i));
+            let again = again.map(|(i, _)| i).collect();
+            if self.plan_again(again) {
                 return true;
             }
         }
     }
 
-    /// The shapes of each part the file gives alternatives of, and which came in. `selected`: only
-    /// one body occurrence was read, so only the part it is of is told.
+    /// Read the parts the file gives in several states. `roots`: the products no assembly has as a
+    /// component, of which `templates` are placed by mapped items; `components`: the others.
+    /// Returns the definitions of the states to leave out.
+    fn read_states(&mut self, roots: &[u64], templates: &HashSet<u64>, components: &HashSet<u64>) -> HashSet<u64> {
+        if self.every_state {
+            return HashSet::new();
+        }
+        let roots = roots.iter().map(|pd| (*pd, templates.contains(pd)));
+        let parts = roots.chain(components.iter().map(|pd| (*pd, true))).filter(|(pd, _)| !self.children.contains_key(pd)).collect();
+        self.states = state::read(&self.ex, &parts);
+        for states in &self.states {
+            // A link between the shapes of two states does not make them the shape of one.
+            let of = |s: &state::State| s.shapes.iter().filter_map(|x| x.representations.first().copied()).collect::<Vec<u64>>();
+            let given: HashMap<u64, u64> = states.iter().flat_map(|s| of(s).into_iter().map(|rep| (rep, s.definition))).collect();
+            for (rep, definition) in &given {
+                if let Some(links) = self.rep_links.get_mut(rep) {
+                    links.retain(|other| given.get(other).is_none_or(|d| d == definition));
+                }
+            }
+        }
+        self.states.iter().flatten().filter(|s| !s.used).map(|s| s.definition).collect()
+    }
+
+    /// The definitions of the states of [`Self::states`] that are in the design: not left out, and
+    /// something of them was read.
+    fn states_in(&self) -> HashSet<u64> {
+        let read = self.read_items();
+        let aside: HashSet<u64> = self.set_aside.values().copied().collect();
+        let came = |s: &&state::State| !aside.contains(&s.definition) && s.shapes.iter().any(|shape| came_in(shape, &read));
+        self.states.iter().flatten().filter(came).map(|s| s.definition).collect()
+    }
+
+    /// Plan the next best state of each part none of whose states gave a body: one left out until
+    /// now. Whether there is any.
+    fn plan_states(&mut self) -> bool {
+        if self.set_aside.is_empty() {
+            return false;
+        }
+        let came = self.states_in();
+        let aside: HashSet<u64> = self.set_aside.values().copied().collect();
+        let lost = self.states.iter().filter(|states| !states.iter().any(|s| came.contains(&s.definition)));
+        let next: HashSet<u64> = lost.filter_map(|states| states.iter().map(|s| s.definition).find(|d| aside.contains(d))).collect();
+        let again = self.set_aside.iter().filter(|(_, definition)| next.contains(definition)).map(|(i, _)| *i).collect();
+        self.set_aside.retain(|_, definition| !next.contains(definition));
+        self.plan_again(again)
+    }
+
+    /// Plan the solids at `slots` of the plan once more, each for the place it has there. Whether
+    /// there is any.
+    fn plan_again(&mut self, slots: BTreeSet<usize>) -> bool {
+        // One planned a third time still stands for its first place.
+        let places: BTreeSet<usize> = slots.into_iter().map(|i| self.again.get(&i).copied().unwrap_or(i)).collect();
+        let first = self.plan.len();
+        for i in places {
+            if let Some(p) = self.plan.get(i) {
+                let planned = Planned { item: p.item, units: p.units, batch: p.batch };
+                self.again.insert(self.plan.len(), i);
+                self.plan.push(planned);
+            }
+        }
+        self.plan.len() > first
+    }
+
+    /// The shapes of each part the file gives alternatives or several states of, and which came in.
+    /// `selected`: only one body occurrence was read, so only the part it is of is told.
     fn representations(&self, selected: bool) -> Vec<PartShape> {
         let read = self.read_items();
         let mut out = Vec::new();
-        for p in self.alternatives.iter().filter(|p| !selected || p.shapes.iter().any(|s| came_in(s, &read))) {
-            let part = self.product_name(p.definition);
-            out.extend(p.shapes.iter().map(|s| PartShape {
-                definition: p.definition,
-                part: part.clone(),
-                name: s.name.clone(),
-                tessellated: s.tessellated,
-                used: came_in(s, &read),
-                items: s.items.clone(),
-            }));
+        let shape = |definition: u64, part: &str, s: &alternative::Shape, used: bool, state: Option<PartState>| PartShape {
+            definition,
+            part: part.to_string(),
+            name: s.name.clone(),
+            tessellated: s.tessellated,
+            used,
+            items: s.items.clone(),
+            state,
+        };
+        let in_states: HashSet<u64> = self.states.iter().flatten().map(|s| s.definition).collect();
+        for p in self.alternatives.iter().filter(|p| !in_states.contains(&p.definition)) {
+            if !selected || p.shapes.iter().any(|s| came_in(s, &read)) {
+                let part = self.product_name(p.definition);
+                out.extend(p.shapes.iter().map(|s| shape(p.definition, &part, s, came_in(s, &read), None)));
+            }
+        }
+        let came = self.states_in();
+        for states in self.states.iter().filter(|states| !selected || states.iter().any(|s| came.contains(&s.definition))) {
+            for state in states {
+                let (part, used) = (self.product_name(state.definition), came.contains(&state.definition));
+                let told = PartState { name: state.name.clone(), order: state.order };
+                out.extend(state.shapes.iter().map(|s| shape(state.definition, &part, s, used && came_in(s, &read), Some(told.clone()))));
+            }
         }
         out
+    }
+
+    /// Say which state of a part came in and which were left out. Their shapes differ, so a design
+    /// may need another one.
+    fn note_states(&mut self) {
+        let came_in = self.states_in();
+        let aside: HashSet<u64> = self.set_aside.values().copied().collect();
+        let names = |states: &[&state::State]| {
+            let name = |s: &&state::State| if s.name.is_empty() { format!("#{}", s.definition) } else { format!("'{}'", s.name) };
+            let mut names: Vec<String> = states.iter().take(MAX_STATES_NAMED).map(name).collect();
+            if states.len() > names.len() {
+                names.push(format!("{} more", states.len() - names.len()));
+            }
+            names.join(", ")
+        };
+        let mut notes = Vec::new();
+        for states in &self.states {
+            let came: Vec<&state::State> = states.iter().filter(|s| came_in.contains(&s.definition)).collect();
+            let left: Vec<&state::State> = states.iter().filter(|s| aside.contains(&s.definition)).collect();
+            let Some(first) = came.first() else { continue };
+            let instead = came.iter().all(|s| !s.used);
+            if left.is_empty() && !instead {
+                continue;
+            }
+            let (part, plural) = (self.product_name(first.definition), if came.len() == 1 { "" } else { "s" });
+            let mut note = format!("part '{part}' came in as its state{plural} {}", names(&came));
+            if instead {
+                let unread: Vec<&state::State> = states.iter().filter(|s| s.used).collect();
+                note.push_str(&format!(", because {} could not be read", names(&unread)));
+            } else if first.alternative || left.iter().any(|s| !s.alternative) {
+                // Not the one state the file calls the main one.
+                note.push_str(if first.placed {
+                    ", the one its assembly places"
+                } else {
+                    ", the first one: the file does not say which is the main one"
+                });
+            }
+            if !left.is_empty() {
+                note.push_str(&format!("; {} {} left out", names(&left), if left.len() == 1 { "was" } else { "were" }));
+            }
+            notes.push(note);
+        }
+        for note in notes {
+            self.warn(note);
+        }
     }
 
     /// Say where a part's exact shape came in though the file calls a mesh its main one, and where
@@ -1459,7 +1590,7 @@ impl Reader {
         let mut reading = HashSet::new();
         for i in first..last {
             self.made.push(None);
-            let Some(p) = self.plan.get(i) else { continue };
+            let Some(p) = self.plan.get(i).filter(|_| !self.set_aside.contains_key(&i)) else { continue };
             let (item, units) = (p.item, p.units);
             let placement = self.batches.get(p.batch).map_or(IDENTITY, |b| b.m);
             if reading.contains(&item) {
@@ -1658,7 +1789,8 @@ impl Reader {
     /// The warnings (worded as `warnings`, in their order) by kind and part, and how many of the
     /// file's parts came in as closed solids.
     fn report(&self, warnings: &[String], single_root: bool) -> ImportReport {
-        let parts = self.plan.iter().map(|p| p.item).filter(|i| !self.shown_exactly.contains_key(i)).collect::<HashSet<_>>().len();
+        let converted = self.plan.iter().enumerate().filter(|(i, _)| !self.set_aside.contains_key(i)).map(|(_, p)| p.item);
+        let parts = converted.filter(|i| !self.shown_exactly.contains_key(i)).collect::<HashSet<_>>().len();
         let solids = self.bodies.iter().filter(|b| b.closed && b.refused.is_none()).map(|b| b.source_item).collect::<HashSet<_>>().len();
         // The products holding each part, at every place the file puts it (each once, in order).
         let mut paths: HashMap<u64, Vec<&[String]>> = HashMap::new();
@@ -1702,6 +1834,8 @@ impl Reader {
                     bodies.push(b);
                     items.push(self.bodies.get(b).map_or(p.item, |b| b.source_item));
                 }
+                // A state left out is not missing from the part: the tree does not hold it.
+                None if self.set_aside.contains_key(i) => {}
                 None => left_out.push(LeftOut { at, item: p.item }),
             }
         }
@@ -1917,6 +2051,7 @@ impl Reader {
         let parts: Vec<Part> = self
             .read_parts
             .iter()
+            .filter(|(.., planned)| !planned.iter().any(|i| self.set_aside.contains_key(i)))
             .map(|(pd, assembly, world, planned)| {
                 worlds.entry(*pd).or_insert(*world);
                 let (bodies, items, left_out) = self.remap(planned);
@@ -2387,9 +2522,9 @@ pub fn step_import_selection_shared_mode(text: &str, body_index: Option<usize>, 
 
 /// The STEP text a design keeps, read as the design was made from it: `saved` is the product tree
 /// it kept of its import. A design made before the reader knew alternative shapes has a body for
-/// each shape of a part, and gets them all again; any other read is
-/// [`step_import_selection_shared_mode`]'s. `workers`: at most so many threads (`None`: as many as
-/// there are).
+/// each shape of a part, and one made before it knew the states of a part has each state; both get
+/// them all again. Any other read is [`step_import_selection_shared_mode`]'s. `workers`: at most
+/// so many threads (`None`: as many as there are).
 pub fn step_import_of_design(
     text: &str,
     workers: Option<usize>,
@@ -2398,13 +2533,18 @@ pub fn step_import_of_design(
     saved: &[StepNode],
 ) -> Result<std::sync::Arc<StepImport>> {
     let workers = workers.unwrap_or_else(parallel::workers);
-    let mode = ReadMode { closed_surface_models, every_shape: false };
-    let imp = step_import_selection_with_workers(text, workers, body_index, mode)?;
-    // A body the design selected is read whichever shape it is of.
-    if body_index.is_some() || !imp.leaves_out_a_shape_of(saved) {
-        return Ok(imp);
+    let mut mode = ReadMode { closed_surface_models, ..ReadMode::default() };
+    // At most three reads: each one more reads every shape, every state, or both.
+    loop {
+        let imp = step_import_selection_with_workers(text, workers, body_index, mode)?;
+        let every_shape = mode.every_shape || imp.leaves_out_a_shape_of(saved);
+        let every_state = mode.every_state || imp.leaves_out_a_state_of(saved);
+        // A body the design selected is read whichever shape or state it is of.
+        if body_index.is_some() || (every_shape, every_state) == (mode.every_shape, mode.every_state) {
+            return Ok(imp);
+        }
+        mode = ReadMode { every_shape, every_state, ..mode };
     }
-    step_import_selection_with_workers(text, workers, None, ReadMode { every_shape: true, ..mode })
 }
 
 /// What a read takes for bodies, where designs hold what an earlier reader took.
@@ -2414,11 +2554,13 @@ struct ReadMode {
     closed_surface_models: bool,
     /// [`Reader::every_shape`].
     every_shape: bool,
+    /// [`Reader::every_state`].
+    every_state: bool,
 }
 
 impl Default for ReadMode {
     fn default() -> Self {
-        Self { closed_surface_models: true, every_shape: false }
+        Self { closed_surface_models: true, every_shape: false, every_state: false }
     }
 }
 
@@ -2506,7 +2648,7 @@ fn text_key(text: &str, body_index: Option<usize>) -> ImportKey {
 }
 
 /// The cache key of a STEP text, selection, and mode: a whole read, a selected one, a legacy
-/// solid read, and one of every shape are kept apart.
+/// solid read, and one of every shape or every state are kept apart.
 fn text_key_mode(text: &str, body_index: Option<usize>, mode: ReadMode) -> ImportKey {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -2516,6 +2658,9 @@ fn text_key_mode(text: &str, body_index: Option<usize>, mode: ReadMode) -> Impor
     }
     if mode.every_shape {
         "every-shape".hash(&mut h);
+    }
+    if mode.every_state {
+        "every-state".hash(&mut h);
     }
     (h.finish(), text.len(), body_index)
 }
@@ -2782,7 +2927,7 @@ impl LiveReading {
             Err(e) => return Err(KernelError::Invalid(e)),
         };
         let mut rd = Reader::new(ex.clone(), workers);
-        (rd.closed_surface_models, rd.every_shape) = (mode.closed_surface_models, mode.every_shape);
+        (rd.closed_surface_models, rd.every_shape, rd.every_state) = (mode.closed_surface_models, mode.every_shape, mode.every_state);
         rd.watch = watch.clone();
         solidcraft_profile::scope("import", "step.index", || rd.index());
         // The figures the file states for its parts are about whole parts: a read of one body
@@ -2808,11 +2953,21 @@ impl LiveReading {
                 rd.product_name(first)
             ));
         }
-        let templates = rd.mapped_template_products(&roots);
+        let mut templates = rd.mapped_template_products(&roots);
+        let left_out = rd.read_states(&roots, &templates, &child_pds);
+        if !left_out.is_empty() {
+            // Only what comes in places a template.
+            let kept: Vec<u64> = roots.iter().copied().filter(|pd| !left_out.contains(pd)).collect();
+            templates = rd.mapped_template_products(&kept);
+        }
         let identity = IDENTITY;
         let mut tree = Vec::new();
         for pd in roots.into_iter().filter(|pd| !templates.contains(pd)) {
+            let first = rd.plan.len();
             tree.push(rd.node(pd, identity, identity, &[], None, 0, &mut Vec::new()));
+            if left_out.contains(&pd) {
+                rd.set_aside.extend((first..rd.plan.len()).map(|i| (i, pd)));
+            }
         }
         // The alternatives of a template left out above stay out with it.
         let unplaced: HashSet<u64> =
@@ -2884,6 +3039,8 @@ impl LiveReading {
             let Some(selected) = std::mem::take(&mut rd.plan).into_iter().nth(index) else {
                 return Err(KernelError::Invalid(format!("STEP body_index {index} is out of range: the file has {count} body slots")));
             };
+            // The body selected comes in, whichever state it is of.
+            rd.set_aside.clear();
             rd.uses.clear();
             rd.uses.insert(selected.item, 1);
             rd.plan.push(selected);
@@ -2972,6 +3129,9 @@ impl LiveReading {
         }
         rd.check_stated();
         rd.note_shapes();
+        if self.body_index.is_none() {
+            rd.note_states();
+        }
         let representations = rd.representations(self.body_index.is_some());
         // A product whose only solid failed stays, so the tree still says where that solid was.
         tree.retain(|n| !n.bodies.is_empty() || !n.left_out.is_empty() || !n.children.is_empty());

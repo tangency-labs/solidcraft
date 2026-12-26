@@ -42,8 +42,8 @@ pub(crate) struct Written {
     /// The imported bodies that fell back to open surfaces, as `file.insert_step` replies list them
     /// (`surface_bodies`); empty when none did.
     pub surface_bodies: Vec<Value>,
-    /// The shapes of the parts the file gives alternatives of, as `file.insert_step` replies list
-    /// them (`representations`); empty when it names none.
+    /// The shapes of the parts the file gives alternatives or several states of, as
+    /// `file.insert_step` replies list them (`representations`); empty when it names none.
     pub representations: Vec<Value>,
     /// False when the STEP was a single leaf (one part file). Insert of that root must not pass
     /// `structure: true`: the part file has one Import component, and keeping it would nest it.

@@ -78,7 +78,8 @@ pub fn read(ex: &Exchange, parts: &BTreeMap<u64, bool>) -> Vec<States> {
         };
         let mut states: States = ids.iter().filter_map(state).collect();
         let is_state = |id: &u64| states.iter().any(|s| s.definition == *id);
-        let steps: Vec<(u64, u64)> = steps.iter().copied().filter(|(a, b)| a != b && is_state(a) && is_state(b)).collect();
+        let next = |a: &u64| steps.get(a).into_iter().flatten().map(|b| (*a, *b)).collect::<Vec<_>>();
+        let steps: BTreeSet<(u64, u64)> = ids.iter().flat_map(next).filter(|(a, b)| a != b && is_state(a) && is_state(b)).collect();
         if !states.iter().any(|s| s.alternative) {
             // Only the steps say which views are states.
             states.retain(|s| steps.iter().any(|(a, b)| s.definition == *a || s.definition == *b));
@@ -104,14 +105,18 @@ fn fields<'a>(ex: &'a Exchange, id: u64, name: &str) -> &'a [Param] {
     ex.get(id).map(|e| e.record(name).unwrap_or(e.params())).unwrap_or_default()
 }
 
-/// Each step of making a part the file states, as (the state before, the state after).
-fn steps(ex: &Exchange) -> Vec<(u64, u64)> {
+/// Each step of making a part the file states: the states after each one.
+fn steps(ex: &Exchange) -> BTreeMap<u64, Vec<u64>> {
     let step = |e: &Entity| {
         let p = e.record("PRODUCT_DEFINITION_RELATIONSHIP")?;
         let named = p.get(1)?.as_str()?.trim().eq_ignore_ascii_case(STEP);
         named.then_some((p.get(3)?.as_ref_id()?, p.get(4)?.as_ref_id()?))
     };
-    ex.entities.values().filter_map(step).collect()
+    let mut steps: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for (before, after) in ex.entities.values().filter_map(step) {
+        steps.entry(before).or_default().push(after);
+    }
+    steps
 }
 
 /// Mark the states that stand for the part.
@@ -136,19 +141,17 @@ fn choose(states: &mut [State], steps: &BTreeSet<(usize, usize)>) {
 /// state that no step names, and for those whose steps lead round in a loop.
 fn order(states: usize, steps: &BTreeSet<(usize, usize)>) -> Vec<Option<usize>> {
     let named: HashSet<usize> = steps.iter().flat_map(|(a, b)| [*a, *b]).collect();
-    let mut order: Vec<Option<usize>> = vec![None; states];
+    let mut order: Vec<Option<usize>> = (0..states).map(|i| named.contains(&i).then_some(1)).collect();
     for _ in 0..states {
-        let place = |i: usize| -> Option<usize> {
-            let before = steps.iter().filter(|(_, b)| *b == i).map(|(a, _)| order.get(*a).copied().flatten());
-            before.collect::<Option<Vec<usize>>>().map(|before| before.into_iter().max().map_or(1, |last| last + 1))
-        };
-        let next: Vec<Option<usize>> = (0..states).map(|i| if named.contains(&i) { place(i) } else { None }).collect();
-        if next == order {
-            break;
+        for (before, after) in steps {
+            let next = order.get(*before).copied().flatten().map(|last| last + 1);
+            if let Some(after) = order.get_mut(*after) {
+                *after = (*after).max(next);
+            }
         }
-        order = next;
     }
-    order
+    // Every round moves a loop on by one, past the number of states.
+    order.into_iter().map(|place| place.filter(|place| *place <= states)).collect()
 }
 
 /// Name each state from the first field of the file that tells the states apart: the name of its
