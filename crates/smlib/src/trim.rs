@@ -140,7 +140,38 @@ impl Brep {
         how: Continuation,
         measure: Measure,
     ) -> Result<(Brep, Option<ExtendNote>)> {
-        let (r, note) = match core::trim::extend_sheet_measured(self.core(), point, tolerance, distance, how, measure) {
+        self.extend_sheet_impl(point, tolerance, distance, how, measure, false)
+    }
+
+    /// [`Brep::extend_sheet_measured`] preserving interior split vertices along ungrown sides of a
+    /// whole-box face, for a caller growing one face taken from a multi-face sheet whose edge
+    /// count or neighbour sewing relies on those splits.
+    pub fn extend_sheet_keeping_splits(
+        &self,
+        point: [f64; 3],
+        tolerance: f64,
+        distance: f64,
+        how: Continuation,
+        measure: Measure,
+    ) -> Result<(Brep, Option<ExtendNote>)> {
+        self.extend_sheet_impl(point, tolerance, distance, how, measure, true)
+    }
+
+    fn extend_sheet_impl(
+        &self,
+        point: [f64; 3],
+        tolerance: f64,
+        distance: f64,
+        how: Continuation,
+        measure: Measure,
+        keep_side_splits: bool,
+    ) -> Result<(Brep, Option<ExtendNote>)> {
+        let res = if keep_side_splits {
+            core::trim::extend_sheet_keeping_splits(self.core(), point, tolerance, distance, how, measure)
+        } else {
+            core::trim::extend_sheet_measured(self.core(), point, tolerance, distance, how, measure)
+        };
+        let (r, note) = match res {
             Ok((b, note)) => (Ok(Brep::made_core(b)), note),
             Err(e) => (Err(e), None),
         };
