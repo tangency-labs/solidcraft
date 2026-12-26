@@ -357,7 +357,7 @@ fn hull_from_segment(hull: &[(Point3, f64)], segment: [(Point3, f64); 2]) -> Opt
     let e_seg = e0.max(e1);
     let v = s1 - s0;
     let vv = v.dot(v);
-    if vv.is_nan() || vv <= 0.0 {
+    if vv.is_nan() || vv <= 0.0 || hull.is_empty() {
         return None;
     }
     let mut d1 = 0.0_f64;
@@ -377,7 +377,8 @@ fn hull_from_segment(hull: &[(Point3, f64)], segment: [(Point3, f64); 2]) -> Opt
 }
 
 /// A bound on how far `a` over `ia` parts from `b` over `ib`, every rounding included: every point
-/// of the one that is not a line lies within it of the other. `None` for a pair with no bound
+/// of the one that is not a line lies within it of the other. That bounds the line's points too
+/// only where the two stretches' ends lie by each other. `None` for a pair with no bound
 /// ([`certified_line_gap`] for a line, [`coincidence_bound`] for two curves).
 ///
 /// [`coincidence_bound`]: crate::boolean::api_brep::coincidence_bound

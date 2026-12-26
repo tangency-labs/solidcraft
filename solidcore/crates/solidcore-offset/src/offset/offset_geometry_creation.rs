@@ -3927,21 +3927,32 @@ fn touch_between(
                 && height.abs() <= tol;
             if touch {
                 let whole = curve.natural_interval();
-                // the height at which the curve leaves the tolerance; `None` where it ends
-                // first, or the surface does
+                // the height at which the curve is seen to leave the tolerance; `None` where it
+                // ends first, or the surface does. The way is doubled, and measured at eight
+                // places in each doubling: a longer way out than back in between is not seen
                 let leaves = |towards: f64| -> Result<Option<f64>> {
-                    let mut step = 0.5 * towards;
-                    while whole.min() <= t + step && t + step <= whole.max() {
-                        k.check_cancelled(OP)?;
-                        match measure(t + step, uv)? {
-                            Some((_, h, _)) if h.abs() <= tol => step *= 2.0,
-                            left => return Ok(left.map(|(_, h, _)| h)),
+                    let stop = if towards < 0.0 {
+                        whole.min()
+                    } else {
+                        whole.max()
+                    };
+                    let (mut gone, mut way) = (0.0, 0.5 * towards);
+                    loop {
+                        for i in 1..=8 {
+                            k.check_cancelled(OP)?;
+                            let at = t + gone + way * (f64::from(i) / 8.0);
+                            let goes_on = (stop - at) * towards > 0.0;
+                            match measure(if goes_on { at } else { stop }, uv)? {
+                                Some((_, h, _)) if h.abs() <= tol => {}
+                                left => return Ok(left.map(|(_, h, _)| h)),
+                            }
+                            if !goes_on {
+                                return Ok(None);
+                            }
                         }
-                        if step == 0.0 {
-                            break;
-                        }
+                        gone += way;
+                        way = gone;
                     }
-                    Ok(None)
                 };
                 let [from, to] = ends;
                 if let (Some(a), Some(b)) = (leaves(from.0 - to.0)?, leaves(to.0 - from.0)?) {
@@ -3970,9 +3981,10 @@ fn touch_between(
 /// Not upstream (#40621): where `curve` touches `surface` beside its point at `t`, which drops
 /// onto the surface at `uv`: one crossing of a dip, or a place the curve comes near and turns
 /// back. The stretch about the point is doubled, from `tol` on, until it holds a touch
-/// ([`touch_between`]). `None` once the curve stands off by more at its ends than it does as
-/// far past the crossing of a dip `tol` deep as twice the way to its bottom, eight times `tol`:
-/// there it crosses the surface and goes on.
+/// ([`touch_between`]). A side stops growing once the curve stands off by eight times `tol`
+/// there: past the crossing of a dip `tol` deep, a bend that is even stands off by that much as
+/// far on as twice the way to its bottom. `None` once both sides have stopped: the curve crosses
+/// the surface there and goes on.
 ///
 /// # Errors
 ///
@@ -3989,26 +4001,28 @@ fn touch_beside(
     let pv = curve.evaluate(k, t, 1, true, true)?;
     let speed = pv.get(1).map_or(0.0, |d| d.length());
     let whole = curve.natural_interval();
+    // (none for a curve that stops, or a step too small to be one: the doubling ends)
     let mut half = tol / speed;
-    // (a curve that stops has no stretch: `half` is not finite)
-    while half.is_finite() && half < whole.length() {
+    let (mut ends, mut grows) = ([t, t], [true, true]);
+    while half > 0.0 && half < whole.length() && grows.contains(&true) {
         k.check_cancelled(OP)?;
-        let ends = [(t - half).max(whole.min()), (t + half).min(whole.max())];
+        for (end, (grows, half)) in ends.iter_mut().zip(grows.iter().zip([-half, half])) {
+            if *grows {
+                *end = (t + half).max(whole.min()).min(whole.max());
+            }
+        }
         let touch = touch_between(k, curve, ends.map(|t| (t, uv)), surface, domain, tol)?;
         if touch.is_some() {
             return Ok(touch);
         }
-        for end in ends {
-            let point = curve.evaluate_point(k, end)?;
+        for (end, grows) in ends.iter().zip(&mut grows) {
+            let point = curve.evaluate_point(k, *end)?;
             let options = DropPointOptions {
                 guess_uv: Some(uv),
                 ..DropPointOptions::default()
             };
             let dropped = surface.drop_point::<NoObject>(k, point, domain, &options)?;
-            let near = dropped.success && dropped.gap <= 8.0 * tol;
-            if !near {
-                return Ok(None);
-            }
+            *grows = *grows && dropped.success && dropped.gap <= 8.0 * tol;
         }
         half *= 2.0;
     }
@@ -7640,10 +7654,15 @@ impl OffsetGeometryCreation {
                     let curve = curve_of(brep, curve_3d)?;
                     let surface = surface_of(brep, surface)?;
                     let [from, to] = ends;
-                    touches.extend(if from.0 == to.0 {
-                        touch_beside(k, curve, from, surface, &domain, tol)?
+                    let found = if from.0 == to.0 {
+                        touch_beside(k, curve, from, surface, &domain, tol)
                     } else {
-                        touch_between(k, curve, ends, surface, &domain, tol)?
+                        touch_between(k, curve, ends, surface, &domain, tol)
+                    };
+                    // (a search that fails finds none: the end is found as without it)
+                    touches.extend(match found {
+                        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                        found => found.ok().flatten(),
                     });
                 }
                 if !touches.is_empty() {
@@ -8603,8 +8622,9 @@ impl OffsetGeometryCreation {
     /// neighbour's offset, that is the old vertex `point`'s: the nearest to its drop onto the
     /// curve. An edge that touches a neighbour at its vertex has an offset that touches the
     /// neighbour's offset beside it: at the drop where the edge's two faces stand square, and by
-    /// the distance times the sine of their slant along the curve where they do not. `None` where
-    /// that is farther than the offset distance ([`Self::grazing_end`]'s bound).
+    /// the distance times the tangent of their slant along the curve where they do not. `None`
+    /// where that is farther than the offset distance ([`Self::grazing_end`]'s bound), at a slant
+    /// of more than 45 degrees: the end is then found as without a touch.
     ///
     /// # Errors
     ///
@@ -14665,6 +14685,20 @@ mod tests {
         assert!((at.x - 0.2).abs() < 1e-12 && (at.z - weaves(0.2)).abs() < 1e-12);
         for x in [-0.02, 0.0, 0.02] {
             assert!(beside(&weave, x).is_none(), "{x}");
+        }
+        // the same cubic cut off right where it has left the tolerance on its other side
+        let cut_off = weave.natural_interval().evaluate(0.514);
+        assert!((weave.evaluate_point(&k, cut_off).unwrap().x - 0.028).abs() < 1e-12);
+        let mut ending = weave.clone();
+        ending
+            .trim(
+                &k,
+                &mut Extent1d::from_min_max(0.48, cut_off),
+                TrimMode::Silent,
+            )
+            .unwrap();
+        for x in [-0.02, 0.0, 0.02] {
+            assert!(beside(&ending, x).is_none(), "{x}");
         }
         let short = over_the_plane(-3e-6, 1.0 / 3.0, true);
         assert!(beside(&short, 1e-4).unwrap().x.abs() < 1e-12);

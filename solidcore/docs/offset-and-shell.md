@@ -612,11 +612,14 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   nearest the old vertex's drop onto it and within the offset distance of the drop
   (`touch_at_vertex`). The solve may give the stretch as one range, or only the two crossings of
   a dip, or the one place a curve comes near; the touch is then looked for beside that point
-  (`touch_beside`). The two crossings are no corner, nor is the place where the extension of another
+  (`touch_beside`). A curve seen to leave the tolerance over the offset on one side and under it
+  on the other passes through and has no touch, however often it turns between; it is measured at
+  eight places in each doubling of the way out, which is no proof for what lies between them. The
+  two crossings are no corner, nor is the place where the extension of another
   neighbour stops, one on the plane of one of the edge's faces
   (`a_post_barely_proud_of_a_blocks_side_shells`, `solidcore-ops/src/offset/tests.rs`). Under a
-  sloping top the touch lies the distance times the sine of the slope along the curve from the
-  drop (`a_post_barely_proud_of_a_side_under_a_sloping_top_shells`).
+  sloping top the touch lies the distance times the tangent of the slope along the curve from the
+  drop; past 45 degrees the end is found as without a touch (`a_post_barely_proud_of_a_side_under_a_sloping_top_shells`).
   Faces tangent only within the tangency angle θ (a Form's patches beside a star point) have
   offsets whose own edges agree where the normals do and lie up to 2 d sin(θ/2) apart between.
   Both faces then take the one curve lifted on the first face's offset: a face keeps its own
