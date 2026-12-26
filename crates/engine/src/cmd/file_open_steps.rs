@@ -237,9 +237,9 @@ impl OpenSteps {
         if !evaluated && !self.model.stamps_hold(&self.doc) {
             self.model.evaluate_shared(&self.doc);
         }
-        let opened = Session { linked_bodies: self.linked_bodies, ..Session::with_model(self.doc, self.visibility, self.model) }
-            .located_with(Some(&self.path), self.checked.chain.clone());
+        let opened = Session { linked_bodies: self.linked_bodies, ..Session::with_model(self.doc, self.visibility, self.model) };
         let keep = self.kept.filter(|_| evaluated).and_then(|kept| kept.prepare(&opened));
+        let opened = opened.located_with(Some(&self.path), self.checked.chain.clone());
         // The pieces a join of an older design split a body into, named as that design has them, as
         // `doc.open` does it. One taken as saved is looked at when its rebuild ends.
         let mut opened = opened;
@@ -252,8 +252,8 @@ impl OpenSteps {
         // design was evaluated here, and is compared with it as an open that rebuilt first is.
         // Never one saved while its checks ran ([`solidcraft_doc::SavedModel::is_unchecked`]).
         let compare = self.stale.as_ref().or(self.taken.as_ref().filter(|m| evaluated && !m.is_unchecked()));
-        let reply = opened_design(s, opened, &self.path, self.read_only, self.disk, self.checked, self.linked, compare)?;
-        if let Some(keep) = keep {
+        let (reply, as_saved) = opened_design(s, opened, &self.path, self.read_only, self.disk, self.checked, self.linked, compare)?;
+        if let Some(keep) = keep.filter(|_| as_saved) {
             keep.write(s);
         }
         if rebuild {

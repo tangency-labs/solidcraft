@@ -961,8 +961,8 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
                         position: position.clone(),
                         flip: own_flip.unwrap_or(flip),
                         body: body.clone().map(BodyName),
-                        corner_relief_shape: None,
-                        corner_relief: None,
+                        corner_relief_shape: corner_relief_shape.clone(),
+                        corner_relief: corner_relief.clone(),
                         height_from: height_from.clone(),
                         profile: None,
                         bend_relief_shape: bend_relief_shape.clone(),
@@ -2122,6 +2122,7 @@ fn pocket_json(p: &solidcraft_doc::sheet::SheetPocket, t: f64, summary: bool) ->
         out["outline_shape"] = json!(summary_outline_shape(&p.region.outer)?);
     } else {
         out["outline"] = json!(p.region.outer.polyline(1e-3).iter().map(pt).collect::<Vec<_>>());
+        out["outline_shape"] = json!(loop_shape(&p.region.outer));
         out["cutouts"] = json!(p.region.holes.iter().map(|h| h.polyline(1e-3).iter().map(pt).collect::<Vec<_>>()).collect::<Vec<_>>());
     }
     Ok(out)

@@ -1,0 +1,1 @@
+boolean: a ring that meets a vertex of the other body stays a closed edge there, and a scrap of the intersection at the same vertex is an edge apart from it: Booleans and Shells that were refused build, and one that took the ring for the scrap's edge moves by less than a millionth of its volume (#39719)

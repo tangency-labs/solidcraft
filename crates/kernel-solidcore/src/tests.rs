@@ -6042,6 +6042,31 @@ fn the_faces_a_ray_reads_share_the_bodys_record() {
     assert!(std::sync::Arc::ptr_eq(&kept, &solid.clone().ray_faces().unwrap()));
 }
 
+/// #28834: `nearest_edge` is `nearest_edge_on_lines` on the polylines it samples, to the bit, on a
+/// plate with four holes at random points (fixed seed) and at the limits (a vertex several edges
+/// meet at, NaN, infinite, 1e300), at several chords; polylines with no segment give none.
+#[test]
+fn nearest_edge_is_the_scan_of_its_own_polylines() {
+    let holes = (0..4u8).map(|k| Loop2::circle(Vec2::new(10.0 + 13.0 * f64::from(k), 20.0), 3.0).reversed()).collect();
+    let plate = extrude(&Plane::XY, &[Region2 { outer: rect(60.0, 40.0).outer, holes }], 0.0, 10.0).unwrap().pop().unwrap();
+    let mut seed = 28834u64;
+    let mut next = move || {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 40) as f64 / f64::from(1u32 << 24)
+    };
+    let mut points: Vec<Vec3> = (0..30).map(|_| Vec3::new(next() * 80.0 - 10.0, next() * 60.0 - 10.0, next() * 20.0 - 5.0)).collect();
+    points.extend([Vec3::ZERO, Vec3::new(f64::NAN, 0.0, 0.0), Vec3::new(f64::INFINITY, 1.0, 0.0), Vec3::new(1e300, 1e300, 1e300)]);
+    let bits = |a: Option<(usize, f64)>| a.map(|(e, d)| (e, d.to_bits()));
+    for tol in [0.05, 1e-3, 2.0, f64::NAN] {
+        let lines = plate.edge_polylines(tol).unwrap();
+        for &p in &points {
+            assert_eq!(bits(plate.nearest_edge(p, tol).unwrap()), bits(Body::nearest_edge_on_lines(&lines, p)), "{p:?} at {tol}");
+        }
+    }
+    assert_eq!(Body::nearest_edge_on_lines(&[], Vec3::ZERO), None);
+    assert_eq!(Body::nearest_edge_on_lines(&[vec![], vec![Vec3::X]], Vec3::ZERO), None);
+}
+
 /// #24499: a grid of rays through boxes that overlap along the rays, two of them sharing a top
 /// face: every hit and every error of firing each ray at each body alone is what `fire_rays_at`
 /// lists without `nearest`, in the bodies' order. With `nearest`, its nearest hit (the lowest
@@ -6314,6 +6339,12 @@ fn offset_face_refusal_names_known_limits_and_smaller_distance_advice() {
     assert!(!shell.to_string().contains("a smaller distance may work"), "{shell}");
     let draft = crate::offset_backend::refused("draft", None, refusal(OffsetRefusal::DraftConeCloses));
     assert!(draft.to_string().contains("a drafted cone would close within the face"), "{draft}");
+    // A drafted plane that would tip past square to the pull names the largest angle that fits (#29743).
+    let tipped = crate::offset_backend::refused("draft", None, refusal(OffsetRefusal::DraftLeansPastSquare { largest: 0.5 }));
+    assert!(tipped.to_string().contains("a draft angle of at most 28.6478° keeps it below"), "{tipped}");
+    // Rounded toward zero, so a limit just under 85° is not shown as 85°, which is past it.
+    let just_under = crate::offset_backend::refused("draft", None, refusal(OffsetRefusal::DraftBeyondHinge { largest: 85f64.to_radians() - 1e-12 }));
+    assert!(just_under.to_string().contains("the face can turn by at most 84.9999°"), "{just_under}");
     let no_room = crate::offset_backend::refused("offset faces", None, SmError::NoRoom);
     assert!(no_room.to_string().contains("the face may move in too far"), "{no_room}");
 }
