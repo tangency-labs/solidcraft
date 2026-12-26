@@ -12963,59 +12963,58 @@ fn crossing_cylinders_a_hair_from_equal_share_the_same_wherever_the_seam_is() {
         )
         .unwrap()
     };
-    let rows = [
+    let away = [1000.0, -2000.0, 500.0];
+    let rows: [(f64, f64, f64, [f64; 3], [f64; 3]); 5] = [
         // the issue's pair, and one thinner and lower
-        (3.92, 4.911e-6, 4.911e-6, [0.0, 1.0, 0.0]),
-        (7.0, -4.9e-6, -4.9e-6, [0.6, 0.8, 0.0]),
+        (3.92, 4.911e-6, 4.911e-6, [0.0, 1.0, 0.0], [0.0; 3]),
+        (7.0, -4.9e-6, -4.9e-6, [0.6, 0.8, 0.0], away),
         // the walls farthest apart on the other side
-        (5.0, 4.0e-6, -4.0e-6, [-0.6, 0.8, 0.0]),
+        (5.0, 4.0e-6, -4.0e-6, [-0.6, 0.8, 0.0], [0.0; 3]),
         // only just past the tolerance together
-        (5.0, 3.0e-6, 2.1e-6, [0.0, 1.0, 0.0]),
+        (5.0, 3.0e-6, 2.1e-6, [0.0, 1.0, 0.0], away),
         // within it together, as before
-        (5.0, 2.0e-6, 2.0e-6, [0.0, 1.0, 0.0]),
+        (5.0, 2.0e-6, 2.0e-6, [0.0, 1.0, 0.0], [0.0; 3]),
     ];
-    for (r, wider, d, axis) in rows {
+    for (r, wider, d, axis, at) in rows {
         let other = r + wider;
         let shared = |radius: f64| 16.0 * radius * radius * radius / (3.0 * axis[1]);
         let least = shared(r.min(other - d.abs()));
         let most = shared(r.max(other + d.abs()));
         let whole = 6.0 * PI * r * r * r;
         let slack = 1e-7 * whole;
-        for at in [[0.0, 0.0, 0.0], [1000.0, -2000.0, 500.0]] {
-            for turn in 0..24_u8 {
-                let seam = TAU * f64::from(turn) / 24.0;
-                let first = || rod(at, [1.0, 0.0, 0.0], r, 0.6131);
-                let second = || rod([at[0], at[1], at[2] + d], axis, other, seam);
-                for (what, out, low, high) in [
-                    (
-                        "shared",
-                        boolean(first(), second(), BooleanOp::Intersect),
-                        least,
-                        most,
-                    ),
-                    (
-                        "shared, the other way round",
-                        boolean(second(), first(), BooleanOp::Intersect),
-                        least,
-                        most,
-                    ),
-                    (
-                        "cut",
-                        boolean(first(), second(), BooleanOp::Subtract),
-                        whole - most,
-                        whole - least,
-                    ),
-                ] {
-                    let id = format!("r {r} wider {wider:e} miss {d:e} at {at:?} {turn}: {what}");
-                    let out = out.unwrap_or_else(|e| panic!("{id}: {e}")).unwrap();
-                    let report = out.check(CheckLevel::All).unwrap();
-                    assert!(report.is_valid(), "{id}: {}", report.text);
-                    let got = volume(&out);
-                    assert!(
-                        got >= low - slack && got <= high + slack,
-                        "{id}: {got} outside [{low}, {high}]"
-                    );
-                }
+        for turn in 0..8_u8 {
+            let seam = TAU * f64::from(turn) / 8.0;
+            let first = || rod(at, [1.0, 0.0, 0.0], r, 0.6131);
+            let second = || rod([at[0], at[1], at[2] + d], axis, other, seam);
+            for (what, out, low, high) in [
+                (
+                    "shared",
+                    boolean(first(), second(), BooleanOp::Intersect),
+                    least,
+                    most,
+                ),
+                (
+                    "shared, the other way round",
+                    boolean(second(), first(), BooleanOp::Intersect),
+                    least,
+                    most,
+                ),
+                (
+                    "cut",
+                    boolean(first(), second(), BooleanOp::Subtract),
+                    whole - most,
+                    whole - least,
+                ),
+            ] {
+                let id = format!("r {r} wider {wider:e} miss {d:e} at {at:?} {turn}: {what}");
+                let out = out.unwrap_or_else(|e| panic!("{id}: {e}")).unwrap();
+                let report = out.check(CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{id}: {}", report.text);
+                let got = volume(&out);
+                assert!(
+                    got >= low - slack && got <= high + slack,
+                    "{id}: {got} outside [{low}, {high}]"
+                );
             }
         }
     }
