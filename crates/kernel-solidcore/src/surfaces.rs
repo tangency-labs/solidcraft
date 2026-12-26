@@ -2430,7 +2430,7 @@ fn divided_along_feet(bodies: &[&Body], tol: f64) -> Result<(Vec<Option<Divided>
         let left = feet.unproved.iter().filter(|(face, _)| !of(*face).is_some_and(|(k, face)| was_cut(k, face)));
         for at in left.filter_map(|(_, e)| middle(*e)) {
             // An edge may stand on more than one face, or piece of one.
-            if said.left.iter().all(|p| (*p - at).len() > tol) {
+            if !said.left.contains(&at) {
                 said.left.push(at);
             }
         }
