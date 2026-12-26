@@ -173,7 +173,23 @@ pub fn heal_curve_cusps(
 ) -> Result<CurveCuspHealed> {
     let mut out = CurveCuspHealed::default();
     heal_3d_edge_cusps(k, b, env, &mut out)?;
-    heal_2d_uv_trim_cusps(k, b, env, false, &mut out)?;
+    heal_2d_uv_trim_cusps(k, b, env, &[13], false, &mut out)?;
+    Ok(out)
+}
+
+/// [`heal_curve_cusps`], and a UV trim that kinks at a knot (`SmBSplineCurve::Test #7`) rebuilt
+/// the same way, within its edge's tolerance: for a body just made, whose trims are all fitted.
+///
+/// # Errors
+/// Those of [`heal_curve_cusps`].
+pub fn heal_fitted_curves(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+) -> Result<CurveCuspHealed> {
+    let mut out = CurveCuspHealed::default();
+    heal_3d_edge_cusps(k, b, env, &mut out)?;
+    heal_2d_uv_trim_cusps(k, b, env, &[13, 7], false, &mut out)?;
     Ok(out)
 }
 
@@ -2006,7 +2022,7 @@ pub fn heal_short_ended_trims(
     env: &mut NotifyEnv<'_>,
 ) -> Result<CurveCuspHealed> {
     let mut out = CurveCuspHealed::default();
-    heal_2d_uv_trim_cusps(k, b, env, true, &mut out)?;
+    heal_2d_uv_trim_cusps(k, b, env, &[13], true, &mut out)?;
     Ok(out)
 }
 
@@ -2154,11 +2170,14 @@ fn carry_start_on(
     *points = moved;
     true
 }
-/// Phase 2: repairs 2D UV trim curves failing `SmBSplineCurve::Test #13`.
+
+/// Phase 2: rebuilds the UV trims of `b` that fail one of `tests` (numbers of
+/// `SmBSplineCurve`'s); with `short_only`, only those with a short end span ([`short_ends`]).
 fn heal_2d_uv_trim_cusps(
     k: &mut Kernel,
     b: &mut Brep,
     env: &mut NotifyEnv<'_>,
+    tests: &[u64],
     short_only: bool,
     out: &mut CurveCuspHealed,
 ) -> Result<()> {
@@ -2217,7 +2236,10 @@ fn heal_2d_uv_trim_cusps(
                 Some(&surface),
                 Some(&ends),
             )?;
-            let t_fails = failing_params_for_test(&list, 13);
+            let t_fails: Vec<f64> = tests
+                .iter()
+                .flat_map(|test| failing_params_for_test(&list, *test))
+                .collect();
             if ok || t_fails.is_empty() {
                 continue;
             }
