@@ -1,1 +1,0 @@
-exchange: Repair Part removes a face loop of no area that is a slit of its face alone, and puts a face's one outer loop first, so a part SMLib's check failed at Test #3 and #4 is now repaired instead of refused (#34348)
