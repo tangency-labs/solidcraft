@@ -142,15 +142,16 @@ pub(crate) fn instead(op: &str, body: &Body, faces: &[usize], along: f64) -> Res
     })
 }
 
-/// Refuses `made`, `body` with its one picked face moved by `along`, where a second face lies on the
-/// picked one at the picked point (#39345): two solids that touch, in one body. The point does not
-/// tell which of the two is meant. They move to opposite sides of the plane they lie on, so what
-/// comes of the one is what comes of the other only where neither changes the body: each goes
-/// into the solid beside it. A click in the window lands where one face can be seen, and only one lies there.
+/// Refuses `made`, `body` with its one picked face moved, where a second face lies on the picked one
+/// at the picked point (#39345): two solids that touch, in one body. The point does not tell which
+/// of the two is meant. `along` is how far each would move along its outward normal, the picked one
+/// first. What the one changes is never what the other does, so the two come to the same body only
+/// where neither changes it: each goes into the solid beside it. A click in the window lands where a
+/// face can be seen, and only one lies there.
 ///
 /// # Errors
 /// The two give different bodies, or the other's is not known, or a stop.
-pub(crate) fn one_meant(op: &str, body: &Body, faces: &[usize], at: &[Vec3], along: f64, made: &Body) -> Result<()> {
+pub(crate) fn one_meant(op: &str, body: &Body, faces: &[usize], at: &[Vec3], along: [f64; 2], made: &Body) -> Result<()> {
     let (&[face], &[at]) = (faces, at) else { return Ok(()) };
     if body.material_region_count() < 2 {
         return Ok(());
@@ -164,11 +165,11 @@ pub(crate) fn one_meant(op: &str, body: &Body, faces: &[usize], at: &[Vec3], alo
         let (Some(before), Some(after)) = (unless_stopped(body.measured_volume())?, unless_stopped(to.measured_volume())?) else {
             return Ok(false);
         };
-        let swept = unless_stopped(body.face_area(face))?.flatten().unwrap_or(0.0) * along.abs();
+        let swept = unless_stopped(body.face_area(face))?.flatten().unwrap_or(0.0) * along[0].abs();
         Ok((after - before).abs() <= SWEPT_SHARE * swept + BODY_SHARE * before)
     };
     if unchanged(made)?
-        && let Some(Swept::Trimmed(others)) = unless_stopped(trimmed(op, body, &[other], along, None))?
+        && let Some(Swept::Trimmed(others)) = unless_stopped(trimmed(op, body, &[other], along[1], None))?
         && unchanged(&others)?
     {
         return Ok(());

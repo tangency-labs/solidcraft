@@ -635,6 +635,12 @@ fn a_face_picked_where_two_solids_touch_moves_only_where_it_does_not_matter_whic
     assert!((grew(&steps, &one) - 0.25 * y * (11.507 - 4.927)).abs() < 1e-6, "{}", grew(&steps, &one));
     let two = moved(&steps, 1.0).unwrap_err().to_string();
     assert!(two.contains("two faces of the body lie on each other at the picked point"), "{two}");
+    // Transform Face, with the lower box listed first: its face would go into the taller box, and the taller box's
+    // face into its own
+    let turned = beside(&low, &block([x, 0.0, 0.0], [17.508, y, 11.507]));
+    let by = Vec3::new(0.25, 0.0, 0.0);
+    let two = crate::transform_face(&turned, Vec3::new(x, 2.0, 1.0), by, Vec3::ZERO, Vec3::Z, 0.0).unwrap_err().to_string();
+    assert!(two.contains("two faces of the body lie on each other at the picked point"), "{two}");
     let either = moved(&same, 1.0).unwrap();
     assert!(grew(&same, &either).abs() < 1e-6, "{}", grew(&same, &either));
 }
