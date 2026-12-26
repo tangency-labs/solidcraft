@@ -318,8 +318,8 @@ fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Sym
 }
 /// The beads a weld about to be saved was built with.
 enum BuiltToPlace {
-    /// Built, or previewed, on this model, with the builder's notices.
-    Placed(std::sync::Arc<solidcraft_doc::ModelState>, Vec<solidcraft_doc::kernel::Body>, std::sync::Arc<[solidcraft_doc::weld_build::WeldNotice]>),
+    /// Built, or previewed, on this model, with what the builder told.
+    Placed(std::sync::Arc<solidcraft_doc::ModelState>, Vec<solidcraft_doc::kernel::Body>, crate::weld_beads::WeldTold),
     /// Still being worked out by the weld tool.
     Early(Vec<solidcraft_doc::kernel::Body>),
     /// None built: the weld edited keeps the beads it has, as its look alone changed.
@@ -329,7 +329,7 @@ impl BuiltToPlace {
     /// Kept for weld `id`, now saved, so they are not built a second time.
     fn keep(self, s: &mut Session, id: u64) {
         match self {
-            Self::Placed(world, beads, notices) => s.keep_weld_beads(id, &world, beads, notices),
+            Self::Placed(world, beads, told) => s.keep_weld_beads(id, &world, beads, told),
             Self::Early(beads) => s.keep_early_weld(id, beads),
             Self::Stands => s.restyle_weld(id),
         }
@@ -367,11 +367,11 @@ fn built_to_place(s: &mut Session, cmd: &str, settings: &mut WeldSettings, repla
     // the bead the weld tool previewed for exactly this weld on this model is placed as it
     // is: building it again here would hold the window for as long as the preview took
     // (either way the weld keeps the start its From/To or intermittent lengths chose, T345)
-    let built = if let Some((beads, start, notices)) = s.previewed_weld_beads(settings, &state) {
+    let built = if let Some((beads, start, told)) = s.previewed_weld_beads(settings, &state) {
         if let Some(start) = start {
             settings.picks.entry("start".into()).or_insert(start);
         }
-        BuiltToPlace::Placed(state.clone(), beads, notices)
+        BuiltToPlace::Placed(state.clone(), beads, told)
     } else if let Some(beads) = s.drafted_weld_beads(settings, &state) {
         BuiltToPlace::Early(beads)
     } else if let Some(why) = s.refused_weld(settings, &state) {
@@ -380,9 +380,9 @@ fn built_to_place(s: &mut Session, cmd: &str, settings: &mut WeldSettings, repla
         return Err(bad(cmd, s.weld_text(&why)));
     } else {
         // the builder's words in the design's unit (item 18)
-        let (beads, told, notices) = crate::weld_beads::build_saving_start(settings, &state).map_err(|why| bad(cmd, s.weld_text(&why)))?;
-        notes = told.iter().map(|n| s.weld_text(n)).collect();
-        BuiltToPlace::Placed(state.clone(), beads, notices)
+        let (beads, words, told) = crate::weld_beads::build_saving_start(settings, &state).map_err(|why| bad(cmd, s.weld_text(&why)))?;
+        notes = words.iter().map(|n| s.weld_text(n)).collect();
+        BuiltToPlace::Placed(state.clone(), beads, told)
     };
     // saved with their names, so a later move or edit of the parts finds them (SY20: a moved
     // web left its unnamed edge pick "not where it was picked", lost)
@@ -481,53 +481,65 @@ fn status(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(WeldStatuses { welds, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
 }
 
-/// Where each weld of `doc` (the session's design, or a copy holding some of its welds) stands
-/// with its parts as they are now, in `doc`'s order: weld.status's entries, read by `weld.export`
-/// too. Built on `doc`, which is dropped.
-pub(crate) fn statuses_of(s: &Session, doc: solidcraft_doc::Document, cmd: &str) -> Result<Vec<WeldStatusEntry>> {
-    use solidcraft_doc::weld_follow::{WeldStatus, follow_document};
-    let state = s.world_state().map_err(|e| bad(cmd, e.to_string()))?;
-    let numbers: Vec<(u32, bool)> = doc.welds.iter().map(|w| (w.number, w.suppressed)).collect();
-    // the welds converted to bodies (weld.to_bodies): told as such, not built again over their
-    // own body (SY17, WW8: "failed" or "built")
-    let converted = s.converted_welds();
-    // a weld whose beads this session holds, built from its settings on this world, is read from
-    // them; only the others are followed and built (item 20: 156 welds, 44 s every status)
-    let held: Vec<Option<std::sync::Arc<[solidcraft_doc::weld_build::WeldNotice]>>> =
-        doc.welds.iter().map(|w| s.weld_built_on(w.id, &state)).collect();
+/// Each weld of `doc` (the session's design, or a copy holding some of its welds) followed onto
+/// `state`, with its settings as followed, in `doc`'s order. A weld whose beads this session holds,
+/// built from its settings on this world, is read from them, with no bodies; only the others are
+/// followed and built, and kept (item 20: 156 welds, 44 s every status).
+fn follow_held(
+    s: &Session,
+    doc: &solidcraft_doc::Document,
+    state: &std::sync::Arc<solidcraft_doc::ModelState>,
+    cmd: &str,
+) -> Result<Vec<(solidcraft_doc::weld_follow::DocumentWeld, solidcraft_doc::weld::WeldSettings)>> {
+    use solidcraft_doc::weld_follow::{DocumentWeld, WeldStatus, follow_document};
+    let held: Vec<Option<crate::weld_beads::WeldTold>> = doc.welds.iter().map(|w| s.weld_built_on(w.id, state)).collect();
     let saved: Vec<(u64, solidcraft_doc::weld::WeldSettings)> =
         doc.welds.iter().zip(&held).filter(|(_, h)| h.is_none()).map(|(w, _)| (w.id, w.settings.clone())).collect();
     let mut rest = doc.clone();
     rest.welds.retain(|w| saved.iter().any(|(id, _)| *id == w.id));
-    let mut followed = follow_document(&mut rest, &state).into_iter();
+    let followed = follow_document(&mut rest, state);
+    let mut followed = followed.into_iter().zip(rest.welds.iter().map(|w| w.settings.clone()));
     let mut all = Vec::with_capacity(doc.welds.len());
     for (w, held) in doc.welds.iter().zip(held) {
         all.push(match held {
-            Some(notices) => solidcraft_doc::weld_follow::DocumentWeld {
-                id: w.id,
-                status: WeldStatus::Built,
-                built: Some(solidcraft_doc::weld_build::BuiltWeld { bodies: Vec::new(), notices: notices.to_vec() }),
-                saved: false,
-            },
+            Some(told) => {
+                let built = solidcraft_doc::weld_build::BuiltWeld { bodies: Vec::new(), notices: told.notices.to_vec(), joins: told.joins.to_vec() };
+                (DocumentWeld { id: w.id, status: WeldStatus::Built, built: Some(built), saved: false }, w.settings.clone())
+            }
             None => followed.next().ok_or_else(|| bad(cmd, "a weld was not followed"))?,
         });
     }
     // what was built here is kept for the next status and for the view, where it is the session's
     // own weld as it stands (also where following named or moved its picks: on this copy only,
     // which is dropped, so a weld saved with unnamed picks is followed afresh every time)
-    for f in &all {
+    for (f, _) in &all {
         let unchanged =
             saved.iter().any(|(id, settings)| *id == f.id && s.doc.welds.iter().any(|w| w.id == f.id && !w.suppressed && w.settings == *settings));
         if let (WeldStatus::Built, Some(built), true) = (&f.status, &f.built, unchanged)
             && !built.bodies.is_empty()
         {
-            s.keep_weld_beads(f.id, &state, built.bodies.clone(), built.notices.clone().into());
+            let told = crate::weld_beads::WeldTold { notices: built.notices.clone().into(), joins: built.joins.clone().into() };
+            s.keep_weld_beads(f.id, state, built.bodies.clone(), told);
         }
     }
+    Ok(all)
+}
+
+/// Where each weld of `doc` (the session's design, or a copy holding some of its welds) stands
+/// with its parts as they are now, in `doc`'s order: weld.status's entries, read by `weld.export`
+/// too. Built on `doc`, which is dropped.
+pub(crate) fn statuses_of(s: &Session, doc: solidcraft_doc::Document, cmd: &str) -> Result<Vec<WeldStatusEntry>> {
+    use solidcraft_doc::weld_follow::WeldStatus;
+    let state = s.world_state().map_err(|e| bad(cmd, e.to_string()))?;
+    let numbers: Vec<(u32, bool)> = doc.welds.iter().map(|w| (w.number, w.suppressed)).collect();
+    // the welds converted to bodies (weld.to_bodies): told as such, not built again over their
+    // own body (SY17, WW8: "failed" or "built")
+    let converted = s.converted_welds();
+    let all = follow_held(s, &doc, &state, cmd)?;
     let welds = all
         .into_iter()
         .zip(numbers)
-        .map(|(w, (number, suppressed))| {
+        .map(|((w, _), (number, suppressed))| {
             let mut entry = WeldStatusEntry {
                 id: w.id,
                 number: format!("W{number}"),
@@ -1226,15 +1238,15 @@ fn unwelded(s: &mut Session, p: &Value) -> Result<Value> {
     if !reach.is_finite() || reach < 0. {
         return Err(bad(CMD, "reach must be a finite length in mm"));
     }
-    // The welds the document's own follower suppresses (a sketch in a left-out feature, a part
-    // unfolded flat): found as they would build, but not built, like weld.suppress's own (W87).
-    let mut copy = (*s.doc).clone();
-    let suppressed: std::collections::BTreeSet<u64> = solidcraft_doc::weld_follow::follow_document(&mut copy, &state)
-        .into_iter()
-        .filter(|w| matches!(w.status, solidcraft_doc::weld_follow::WeldStatus::Suppressed(_)))
-        .map(|w| w.id)
-        .collect();
-    let report = solidcraft_doc::weld_unwelded::unwelded(&parts, &s.doc.welds, reach, &excluded, selected.as_ref(), &suppressed, params.sealed)
+    // Where the document's own follower puts the welds, as weld.status reads them: a weld along a
+    // sketch is built there, one whose sketch or part is left out is suppressed.
+    let mut welds = s.doc.welds.clone();
+    let mut followed = Vec::with_capacity(welds.len());
+    for (weld, (now, settings)) in welds.iter_mut().zip(follow_held(s, &s.doc, &state, CMD)?) {
+        weld.settings = settings;
+        followed.push(now);
+    }
+    let report = solidcraft_doc::weld_unwelded::unwelded(&parts, &welds, reach, &excluded, selected.as_ref(), &followed, params.sealed)
         .map_err(|e| bad(CMD, e))?;
     let pair_of = |pair: &[String; 2]| [pair[0].clone(), pair[1].clone()];
     let out = WeldUnwelded {

@@ -633,7 +633,7 @@ fn weld_with_a_tangent_chain_is_placed_as_previewed() {
     // the post has a loop to go round: All around stays offered (W116)
     assert!(!solidcraft_engine::weld_beads::weld_no_way_around(&open, &world));
     // (kept with no bead at all: one built again would be drawn)
-    app.session.keep_weld_preview(settings, &world, Vec::new(), Arc::from([]));
+    app.session.keep_weld_preview(settings, &world, Vec::new(), Default::default());
     app.run("weld.create", p).unwrap();
     assert!(app.session.weld_beads().is_empty(), "the previewed beads are placed, not built again");
 }
@@ -654,7 +654,7 @@ fn weld_round_a_foot_with_a_flush_side_is_not_all_around_by_itself() {
     assert!(solidcraft_engine::weld_beads::weld_runs_closed(&settings, &world, &[]), "the edges themselves close a loop");
     let built = solidcraft_engine::weld_beads::build_weld_preview_saving(&mut settings, &world).unwrap();
     assert!(!built.beads.is_empty());
-    assert!(!solidcraft_engine::weld_beads::weld_runs_closed(&settings, &world, &built.notices), "{:?}", built.notices);
+    assert!(!solidcraft_engine::weld_beads::weld_runs_closed(&settings, &world, &built.told.notices), "{:?}", built.told.notices);
 }
 
 /// W127, the curved bead builder: every edge picked round the foot of an elliptical bar with one flat
@@ -683,8 +683,8 @@ fn weld_round_a_curved_foot_with_roots_left_out_is_not_all_around_by_itself() {
     assert!(solidcraft_engine::weld_beads::weld_runs_closed(&settings, &world, &[]), "the edges themselves close a loop");
     let built = solidcraft_engine::weld_beads::build_weld_preview_saving(&mut settings, &world).unwrap();
     assert!(!built.beads.is_empty());
-    assert!(built.notices.iter().filter_map(|n| n.text()).any(|told| told.starts_with("No bead on")), "{:?}", built.notices);
-    assert!(!solidcraft_engine::weld_beads::weld_runs_closed(&settings, &world, &built.notices), "{:?}", built.notices);
+    assert!(built.told.notices.iter().filter_map(|n| n.text()).any(|told| told.starts_with("No bead on")), "{:?}", built.told.notices);
+    assert!(!solidcraft_engine::weld_beads::weld_runs_closed(&settings, &world, &built.told.notices), "{:?}", built.told.notices);
 }
 
 /// W122: Done on an edit does not wait for a preview no longer asked for.
@@ -874,7 +874,7 @@ fn weld_done_on_the_previewed_weld_places_its_preview_or_says_its_refusal() {
     let p = request(&d).unwrap();
     let (settings, world) = app.session.weld_preview_plan(&p).unwrap().unwrap();
     // (kept with no bead at all: one built again would be drawn)
-    app.session.keep_weld_preview(settings, &world, Vec::new(), Arc::from([]));
+    app.session.keep_weld_preview(settings, &world, Vec::new(), Default::default());
     app.run("weld.create", p).unwrap();
     assert_eq!(app.session.doc.welds.len(), 1);
     assert!(app.session.weld_beads().is_empty(), "the previewed beads are placed, not built again");
@@ -899,7 +899,7 @@ fn weld_done_places_the_preview_made_on_a_world_with_the_same_parts() {
     let copy = Arc::new((*world).clone());
     assert!(!Arc::ptr_eq(&copy, &app.session.world_state().unwrap()));
     // (kept with no bead at all: one built again would be drawn)
-    app.session.keep_weld_preview(settings, &copy, Vec::new(), Arc::from([]));
+    app.session.keep_weld_preview(settings, &copy, Vec::new(), Default::default());
     app.run("weld.create", p).unwrap();
     assert_eq!(app.session.doc.welds.len(), 1);
     assert!(app.session.weld_beads().is_empty(), "the previewed beads are placed, not built again");

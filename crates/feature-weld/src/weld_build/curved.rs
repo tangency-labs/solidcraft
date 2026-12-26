@@ -14,7 +14,9 @@ use solidcraft_kernel::{Body, EdgeCurveKind, KernelError, map_on_threads};
 use solidcraft_weld_curved::{Cover, Ends, Finish, HOLLOW_LEFT, Joint, Refusal, Sewn, Size, fillet_sewn_ended};
 
 use super::contact::{JointRun, ModelSnapshot, WeldTask, contact_edges, joint_runs, snapshot};
-use super::{BuiltWeld, Picked, Result, TOUCH, WeldNotice, fillet_face, fillet_in_passes, fillet_runs_closed, fillet_size, picked, wants_passes};
+use super::{
+    BuiltWeld, Picked, Result, TOUCH, WeldJoin, WeldNotice, fillet_face, fillet_in_passes, fillet_runs_closed, fillet_size, picked, wants_passes,
+};
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_contact::{ContactEdge, Root, fillet_legs};
 use crate::weld_fillet::FilletFace;
@@ -365,10 +367,19 @@ pub(super) fn build(s: &WeldSettings, parts: &[(&str, &Body)], joint: &Arc<Joint
 
     let (mut bodies, mut uncut): (Vec<Body>, Vec<String>) = (Vec::new(), Vec::new());
     let mut left_in_hollow = false;
+    // the two members of each root that carries a bead (a part the bead is cut off at is not joined)
+    let mut joins: Vec<WeldJoin> = Vec::new();
+    let mut join = |r: &Root| {
+        let joined = WeldJoin::of(parts, [r.rest, r.below], &[(r.rest, r.wall), (r.below, r.support_face)]);
+        if !joins.contains(&joined) {
+            joins.push(joined);
+        }
+    };
     for ((_, r, sewn), cut) in beads {
         let Some(bead) = cut.flatten() else {
             // the cut stopped: the bead as it was shown
             uncut.push(r.name.clone());
+            join(&r.root);
             bodies.extend(sewn.bead.bodies.iter().cloned());
             continue;
         };
@@ -376,6 +387,9 @@ pub(super) fn build(s: &WeldSettings, parts: &[(&str, &Body)], joint: &Arc<Joint
             uncut.push(format!("{} ({why})", r.name));
         }
         left_in_hollow |= bead.notices.iter().any(|n| n.starts_with(HOLLOW_LEFT));
+        if !bead.bodies.is_empty() {
+            join(&r.root);
+        }
         bodies.extend(bead.bodies);
     }
     let joining = web_time::Instant::now();
@@ -409,7 +423,7 @@ pub(super) fn build(s: &WeldSettings, parts: &[(&str, &Body)], joint: &Arc<Joint
         notices.extend(hollow_notice(&open));
     }
     let left_out = left_out.into_iter().map(WeldNotice::CurvedRootsLeftOut);
-    Ok(BuiltWeld { bodies, notices: left_out.chain(notices.into_iter().map(WeldNotice::Curved)).collect() })
+    Ok(BuiltWeld { bodies, notices: left_out.chain(notices.into_iter().map(WeldNotice::Curved)).collect(), joins })
 }
 
 /// The one line told where beads run into the hollow of parts (`open`, by name) that could not be

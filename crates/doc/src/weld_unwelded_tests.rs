@@ -118,7 +118,7 @@ fn record(settings: WeldSettings) -> WeldRecord {
 fn a_tee_with_no_welds_lists_its_joints_and_two_groups() {
     let model = tee();
     let st = model.state();
-    let report = unwelded(&parts(&st), &[], DEFAULT_REACH_MM, &BTreeSet::new(), None, &BTreeSet::new(), false).unwrap();
+    let report = unwelded(&parts(&st), &[], DEFAULT_REACH_MM, &BTreeSet::new(), None, &[], false).unwrap();
     assert_eq!(report.unwelded.len(), 1, "{:?}", report.unwelded);
     let pair = &report.unwelded[0];
     assert_eq!(pair.parts, names(&st));
@@ -137,7 +137,7 @@ fn a_built_fillet_joins_the_pair_into_one_group() {
     let model = tee();
     let st = model.state();
     let welds = [record(on_joint(&st, "fillet", &[("z", 5.0)], None))];
-    let report = unwelded(&parts(&st), &welds, DEFAULT_REACH_MM, &BTreeSet::new(), None, &BTreeSet::new(), false).unwrap();
+    let report = unwelded(&parts(&st), &welds, DEFAULT_REACH_MM, &BTreeSet::new(), None, &[], false).unwrap();
     assert!(report.unwelded.is_empty(), "{:?}", report.unwelded);
     assert_eq!(groups_sorted(&report), vec![names(&st).to_vec()]);
 }
@@ -147,7 +147,7 @@ fn a_pair_held_only_by_tacks_is_listed_and_marked() {
     let model = tee();
     let st = model.state();
     let welds = [record(on_joint(&st, "tack", &[("l", 10.0), ("n", 3.0)], Some("count")))];
-    let report = unwelded(&parts(&st), &welds, DEFAULT_REACH_MM, &BTreeSet::new(), None, &BTreeSet::new(), false).unwrap();
+    let report = unwelded(&parts(&st), &welds, DEFAULT_REACH_MM, &BTreeSet::new(), None, &[], false).unwrap();
     assert_eq!(report.unwelded.len(), 1, "{:?}", report.unwelded);
     assert!(report.unwelded[0].tacks_only, "{:?}", report.unwelded[0]);
     // but the tacks still hold the parts together as one group
@@ -161,7 +161,7 @@ fn an_excluded_pair_is_not_listed_in_either_order() {
     let [a, b] = names(&st);
     // stored the other way round
     let excluded: BTreeSet<[String; 2]> = [[b, a]].into_iter().collect();
-    let report = unwelded(&parts(&st), &[], DEFAULT_REACH_MM, &excluded, None, &BTreeSet::new(), false).unwrap();
+    let report = unwelded(&parts(&st), &[], DEFAULT_REACH_MM, &excluded, None, &[], false).unwrap();
     assert!(report.unwelded.is_empty(), "{:?}", report.unwelded);
 }
 
@@ -173,7 +173,7 @@ fn a_selection_reports_only_the_named_parts_but_follows_every_weld() {
     let selected: BTreeSet<String> = [part(&st, 1).name.clone()].into_iter().collect();
     // the fillet builds on the wall too, so the base is in one group with it; the wall itself is
     // not reported
-    let report = unwelded(&parts(&st), &welds, DEFAULT_REACH_MM, &BTreeSet::new(), Some(&selected), &BTreeSet::new(), false).unwrap();
+    let report = unwelded(&parts(&st), &welds, DEFAULT_REACH_MM, &BTreeSet::new(), Some(&selected), &[], false).unwrap();
     assert!(report.unwelded.is_empty(), "{:?}", report.unwelded);
     assert_eq!(report.groups, vec![vec![part(&st, 1).name.clone()]]);
     assert!(report.unchecked.is_empty(), "{:?}", report.unchecked);
@@ -184,7 +184,7 @@ fn a_pair_whose_weld_does_not_build_is_listed_with_its_weld() {
     let model = tee();
     let st = model.state();
     let welds = [record(off_joint(&st))];
-    let report = unwelded(&parts(&st), &welds, DEFAULT_REACH_MM, &BTreeSet::new(), None, &BTreeSet::new(), false).unwrap();
+    let report = unwelded(&parts(&st), &welds, DEFAULT_REACH_MM, &BTreeSet::new(), None, &[], false).unwrap();
     assert_eq!(report.unwelded.len(), 1, "{:?}", report.unwelded);
     let pair = &report.unwelded[0];
     assert_eq!(pair.welds.len(), 1, "{:?}", pair.welds);
@@ -201,11 +201,11 @@ fn sealed_reports_the_joint_lines_no_continuous_weld_covers() {
     // joint's whole length, so it seals the far corner too, which shares the base's top face,
     // and the flush lines at the wall's front and back, which join the two closed corners
     let welds = [record(on_joint(&st, "fillet", &[("z", 5.0)], None))];
-    let report = unwelded(&parts(&st), &welds, DEFAULT_REACH_MM, &BTreeSet::new(), None, &BTreeSet::new(), true).unwrap();
+    let report = unwelded(&parts(&st), &welds, DEFAULT_REACH_MM, &BTreeSet::new(), None, &[], true).unwrap();
     assert!(report.unsealed.is_empty(), "{:?}", report.unsealed);
     // a pair with no weld that joins it is in `unwelded`, never in `unsealed`
     let welds = [record(off_joint(&st))];
-    let report = unwelded(&parts(&st), &welds, DEFAULT_REACH_MM, &BTreeSet::new(), None, &BTreeSet::new(), true).unwrap();
+    let report = unwelded(&parts(&st), &welds, DEFAULT_REACH_MM, &BTreeSet::new(), None, &[], true).unwrap();
     assert_eq!(report.unwelded.len(), 1, "{:?}", report.unwelded);
     assert!(report.unsealed.is_empty(), "{:?}", report.unsealed);
 }
@@ -236,7 +236,7 @@ fn a_weld_on_part_of_a_joint_does_not_seal_the_rest_of_it() {
     let mut settings = on_joint(&st, "fillet", &[("z", 5.0)], None);
     settings.stretch = low.stretch;
     let welds = [record(settings)];
-    let report = unwelded(&parts(&st), &welds, DEFAULT_REACH_MM, &BTreeSet::new(), None, &BTreeSet::new(), true).unwrap();
+    let report = unwelded(&parts(&st), &welds, DEFAULT_REACH_MM, &BTreeSet::new(), None, &[], true).unwrap();
     // the piece the fillet runs along is sealed; the piece past the gusset and the wall's far
     // corner, which the fillet does not run the whole length of, are not
     assert!(report.unsealed.iter().filter(|s| along_x(s, -8.0)).all(|s| !s.ends.iter().any(|p| (p[1] + 20.0).abs() < 1e-9)), "{:?}", report.unsealed);
@@ -283,7 +283,7 @@ fn a_tube_with_one_side_welded_leaves_its_other_sides_unsealed() {
         ..WeldSettings::default()
     };
     let welds = [record(settings)];
-    let report = unwelded(&parts(&st), &welds, DEFAULT_REACH_MM, &BTreeSet::new(), None, &BTreeSet::new(), true).unwrap();
+    let report = unwelded(&parts(&st), &welds, DEFAULT_REACH_MM, &BTreeSet::new(), None, &[], true).unwrap();
     // the front line the weld runs along is closed, the other three sides of the tube are not
     assert!(!has_line(&report, [-30.0, -30.0, 10.0], [30.0, -30.0, 10.0]), "{:?}", report.unsealed);
     assert!(has_line(&report, [-30.0, 30.0, 10.0], [30.0, 30.0, 10.0]), "{:?}", report.unsealed);
@@ -315,7 +315,7 @@ fn a_bracket_with_one_foot_welded_leaves_the_other_foot_unsealed() {
         ..WeldSettings::default()
     };
     let welds = [record(settings)];
-    let report = unwelded(&parts(&st), &welds, DEFAULT_REACH_MM, &BTreeSet::new(), None, &BTreeSet::new(), true).unwrap();
+    let report = unwelded(&parts(&st), &welds, DEFAULT_REACH_MM, &BTreeSet::new(), None, &[], true).unwrap();
     // the welded foot's two side lines are closed; the other foot's are not
     assert!(!has_line(&report, [-44.0, -20.0, 10.0], [-44.0, 20.0, 10.0]), "{:?}", report.unsealed);
     assert!(!has_line(&report, [-36.0, -20.0, 10.0], [-36.0, 20.0, 10.0]), "{:?}", report.unsealed);
@@ -334,7 +334,7 @@ fn a_weld_seals_its_line_when_another_part_comes_first() {
     ]);
     let st = model.state();
     let welds = [record(on_joint(&st, "fillet", &[("z", 5.0)], None))];
-    let report = unwelded(&parts(&st), &welds, DEFAULT_REACH_MM, &BTreeSet::new(), None, &BTreeSet::new(), true).unwrap();
+    let report = unwelded(&parts(&st), &welds, DEFAULT_REACH_MM, &BTreeSet::new(), None, &[], true).unwrap();
     // the line the fillet runs along, the far corner and the wall's front and back are closed;
     // the loose box touches nothing, so no joint of its own is read to list
     assert!(report.unsealed.is_empty(), "{:?}", report.unsealed);
@@ -365,7 +365,7 @@ fn a_butt_weld_picked_by_its_end_faces_seals_the_flush_lines() {
         ..WeldSettings::default()
     };
     let welds = [record(settings)];
-    let report = unwelded(&parts(&st), &welds, DEFAULT_REACH_MM, &BTreeSet::new(), None, &BTreeSet::new(), true).unwrap();
+    let report = unwelded(&parts(&st), &welds, DEFAULT_REACH_MM, &BTreeSet::new(), None, &[], true).unwrap();
     // the weld builds and joins the pair, and every line of the joint seals with it
     assert!(report.unwelded.is_empty(), "{:?}", report.unwelded);
     assert!(report.unsealed.is_empty(), "{:?}", report.unsealed);
@@ -378,7 +378,7 @@ fn a_part_the_finder_reads_no_joints_on_is_unchecked() {
         json!({"id": 3, "name": "Tube1", "type": "cylinder", "base": [0.0, 0.0, 8.0], "axis": [0.0, 0.0, 1.0], "radius": "10", "height": "20"});
     let model = evaluated(vec![boxed(1, [-40.0, -20.0, 0.0], [80.0, 40.0, 8.0]), tube]);
     let st = model.state();
-    let report = unwelded(&parts(&st), &[], DEFAULT_REACH_MM, &BTreeSet::new(), None, &BTreeSet::new(), false).unwrap();
+    let report = unwelded(&parts(&st), &[], DEFAULT_REACH_MM, &BTreeSet::new(), None, &[], false).unwrap();
     assert!(report.unchecked.iter().any(|u| u.name == part(&st, 3).name && u.reason.contains("curved faces")), "{:?}", report.unchecked);
 }
 
@@ -388,7 +388,7 @@ fn a_suppressed_weld_does_not_join_its_pair() {
     let st = model.state();
     let mut weld = record(on_joint(&st, "fillet", &[("z", 5.0)], None));
     weld.suppressed = true;
-    let report = unwelded(&parts(&st), &[weld], DEFAULT_REACH_MM, &BTreeSet::new(), None, &BTreeSet::new(), false).unwrap();
+    let report = unwelded(&parts(&st), &[weld], DEFAULT_REACH_MM, &BTreeSet::new(), None, &[], false).unwrap();
     assert_eq!(report.unwelded.len(), 1, "{:?}", report.unwelded);
     assert_eq!(report.unwelded[0].welds[0].status, "suppressed", "{:?}", report.unwelded);
     assert_eq!(groups_sorted(&report), vec![vec![part(&st, 1).name.clone()], vec![part(&st, 2).name.clone()]]);
@@ -399,7 +399,12 @@ fn a_weld_the_document_suppresses_does_not_join_its_pair() {
     let model = tee();
     let st = model.state();
     let welds = [record(on_joint(&st, "fillet", &[("z", 5.0)], None))];
-    let suppressed: BTreeSet<u64> = [1].into_iter().collect();
+    let suppressed = [crate::weld_follow::DocumentWeld {
+        id: 1,
+        status: crate::weld_follow::WeldStatus::Suppressed("its sketch is left out".into()),
+        built: None,
+        saved: false,
+    }];
     let report = unwelded(&parts(&st), &welds, DEFAULT_REACH_MM, &BTreeSet::new(), None, &suppressed, false).unwrap();
     assert_eq!(report.unwelded.len(), 1, "{:?}", report.unwelded);
     assert_eq!(report.unwelded[0].welds[0].status, "suppressed", "{:?}", report.unwelded);
@@ -428,7 +433,7 @@ fn a_spot_ties_only_the_sheets_its_beads_touch() {
     ]);
     let st = model.state();
     let welds = [record(spot_on_top(&st, 2, [0.0, 0.0, 2.5]))];
-    let report = unwelded(&parts(&st), &welds, DEFAULT_REACH_MM, &BTreeSet::new(), None, &BTreeSet::new(), false).unwrap();
+    let report = unwelded(&parts(&st), &welds, DEFAULT_REACH_MM, &BTreeSet::new(), None, &[], false).unwrap();
     let [b, a, c] = names3(&st);
     assert_eq!(groups_sorted(&report), vec![vec![b.clone(), a.clone()], vec![c.clone()]], "{:?}", report.groups);
     assert!(report.unwelded.iter().all(|p| p.parts != [a.clone(), b.clone()]), "{:?}", report.unwelded);
@@ -443,7 +448,7 @@ fn a_spot_on_a_stack_that_builds_ties_every_sheet() {
     ]);
     let st = model.state();
     let welds = [record(spot_on_top(&st, 3, [0.0, 0.0, 3.0]))];
-    let report = unwelded(&parts(&st), &welds, DEFAULT_REACH_MM, &BTreeSet::new(), None, &BTreeSet::new(), false).unwrap();
+    let report = unwelded(&parts(&st), &welds, DEFAULT_REACH_MM, &BTreeSet::new(), None, &[], false).unwrap();
     let mut all: Vec<String> = parts(&st).iter().map(|p| p.name.clone()).collect();
     all.sort();
     assert_eq!(groups_sorted(&report), vec![all], "{:?}", report.groups);
@@ -452,4 +457,94 @@ fn a_spot_on_a_stack_that_builds_ties_every_sheet() {
 /// The three parts' names, features 1, 2 and 3.
 fn names3(st: &ModelState) -> [String; 3] {
     [part(st, 1).name.clone(), part(st, 2).name.clone(), part(st, 3).name.clone()]
+}
+
+/// An edge pick: the edge of `part` through `p`, not named.
+fn edge(part: &ModelBody, p: [f64; 3]) -> solidcraft_feature_weld::weld::WeldPick {
+    let index = part.body.nearest_edge(p.into(), 1e-6).unwrap().unwrap_or_else(|| panic!("no edge through {p:?}")).0;
+    solidcraft_feature_weld::weld::WeldPick { edge: Some(p), face: None, ..face(part, index, p) }
+}
+
+/// A z5 fillet along the edges picked.
+fn fillet_on(line: Vec<solidcraft_feature_weld::weld::WeldPick>) -> WeldSettings {
+    WeldSettings {
+        weld_type: "fillet".into(),
+        size: [("z".to_owned(), 5.0)].into_iter().collect(),
+        picks: [("line".to_owned(), line)].into_iter().collect(),
+        ..WeldSettings::default()
+    }
+}
+
+/// The pairs listed as unwelded, by the features that made them, each pair in order.
+fn listed(st: &ModelState, report: &WeldUnwelded) -> Vec<[u64; 2]> {
+    let feature = |name: &String| st.body(name).unwrap().feature;
+    let mut pairs: Vec<[u64; 2]> = report
+        .unwelded
+        .iter()
+        .map(|p| {
+            let mut pair = [feature(&p.parts[0]), feature(&p.parts[1])];
+            pair.sort_unstable();
+            pair
+        })
+        .collect();
+    pairs.sort_unstable();
+    pairs
+}
+
+#[test]
+fn a_fillet_picked_by_one_edge_joins_and_seals_its_joint() {
+    // the wall's foot edge names the wall alone; the plate under it is the builder's to find
+    let model = tee();
+    let st = model.state();
+    let welds = [record(fillet_on(vec![edge(part(&st, 2), [-8.0, 0.0, 8.0])]))];
+    let report = unwelded(&parts(&st), &welds, DEFAULT_REACH_MM, &BTreeSet::new(), None, &[], true).unwrap();
+    assert_eq!(report.unwelded, Vec::new());
+    assert_eq!(report.groups.len(), 1, "{:?}", report.groups);
+    assert!(report.unsealed.is_empty(), "{:?}", report.unsealed);
+}
+
+#[test]
+fn two_walls_welded_to_a_plate_by_one_weld_are_not_welded_to_each_other() {
+    // walls 2 and 3 stand on plate 1 and meet in a corner; one fillet runs along both their feet
+    // on the outside, and the upright seam between them is forgotten
+    let model = evaluated(vec![
+        boxed(1, [-60.0, -60.0, 0.0], [120.0, 120.0, 8.0]),
+        boxed(2, [-30.0, -30.0, 8.0], [60.0, 6.0, 40.0]),
+        boxed(3, [-30.0, -24.0, 8.0], [6.0, 54.0, 40.0]),
+    ]);
+    let st = model.state();
+    let line = vec![edge(part(&st, 2), [0.0, -30.0, 8.0]), edge(part(&st, 3), [-24.0, 10.0, 8.0])];
+    let welds = [record(fillet_on(line))];
+    let report = unwelded(&parts(&st), &welds, DEFAULT_REACH_MM, &BTreeSet::new(), None, &[], false).unwrap();
+    assert_eq!(listed(&st, &report), [[2, 3]], "{:?}", report.unwelded);
+    assert_eq!(report.groups.len(), 1, "{:?}", report.groups);
+}
+
+#[test]
+fn a_part_the_bead_only_runs_up_to_is_not_joined() {
+    // a gusset (3) across the left corner of the tee: the fillet along the wall's foot stops at it
+    // on both sides and joins it to nothing
+    let model = gusseted_tee();
+    let st = model.state();
+    let welds = [record(fillet_on(vec![edge(part(&st, 2), [-8.0, -10.0, 8.0])]))];
+    let report = unwelded(&parts(&st), &welds, DEFAULT_REACH_MM, &BTreeSet::new(), None, &[], false).unwrap();
+    assert_eq!(listed(&st, &report), [[1, 3], [2, 3]], "{:?}", report.unwelded);
+}
+
+#[test]
+fn a_pick_that_makes_no_bead_joins_nothing() {
+    // the wall's foot, and the top edge of a loose block (3) that stands on the plate: the fillet
+    // builds along the foot and leaves the other pick out
+    let model = evaluated(vec![
+        boxed(1, [-40.0, -20.0, 0.0], [120.0, 40.0, 8.0]),
+        boxed(2, [-8.0, -20.0, 8.0], [16.0, 40.0, 32.0]),
+        boxed(3, [50.0, -10.0, 8.0], [20.0, 20.0, 20.0]),
+    ]);
+    let st = model.state();
+    let line = vec![edge(part(&st, 2), [-8.0, 0.0, 8.0]), edge(part(&st, 3), [50.0, 0.0, 28.0])];
+    let settings = fillet_on(line);
+    let now = crate::weld_follow::follow_weld(&settings, &parts(&st));
+    assert_eq!(now.status, crate::weld_follow::WeldStatus::Built);
+    let report = unwelded(&parts(&st), &[record(settings)], DEFAULT_REACH_MM, &BTreeSet::new(), None, &[], false).unwrap();
+    assert_eq!(listed(&st, &report), [[1, 3]], "{:?}", report.unwelded);
 }
