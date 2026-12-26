@@ -3794,7 +3794,7 @@ fn a_plate_s_corner_past_its_thickness_or_with_a_facet_is_not_cut_as_a_mitre() {
 
 /// The two extrusions in #19967 case 3. Their outlines change slope at slightly different
 /// y coordinates, leaving a short side edge at the foot of each of the four sloped ridges.
-fn sloped_edges_with_narrow_ends() -> (Body, [usize; 4]) {
+fn sloped_edges_with_narrow_ends() -> (Body, [[f64; 3]; 4]) {
     let end_y = 0.4681645887845223;
     let end_z = 1.675561720794196;
     let side_x = 4.121267812518166;
@@ -3844,14 +3844,13 @@ fn sloped_edges_with_narrow_ends() -> (Body, [usize; 4]) {
     let x = (side_x + 5.0) / 2.0;
     let y = (side_y + 4.0) / 2.0;
     let z = end_z + (3.0 - end_z) * (y - end_y) / (4.0 - end_y);
-    let picked = [
+    let picks = [
         [x, y, z],
         [x, 10.0 - y, z],
         [5.0 - x, y, z],
         [5.0 - x, 10.0 - y, z],
-    ]
-    .map(|p| edge_at(&body, p));
-    (body, picked)
+    ];
+    (body, picks)
 }
 
 /// At fixed `y`, the original section has width `2 x_right(y) - 5` and height `h(y)`.
@@ -3867,7 +3866,8 @@ fn separate_chamfers_run_past_narrow_end_faces_together() {
         (0.5, 102.150_394_673, 100.557_846_496),
     ] {
         for (count, volume, counts) in [(1, one, [19, 48, 31]), (4, four, [22, 60, 40])] {
-            let (body, picked) = sloped_edges_with_narrow_ends();
+            let (body, picks) = sloped_edges_with_narrow_ends();
+            let picked = picks.map(|p| edge_at(&body, p));
             let made = blend(
                 &body,
                 Blend::Chamfer,
@@ -3893,12 +3893,34 @@ fn separate_chamfers_run_past_narrow_end_faces_together() {
     }
 }
 
+/// A 45-degree rotation makes the front and back cuts' axis-aligned boxes overlap. Their
+/// actual pieces remain separate, and the same four chamfer planes remove the same volume.
+#[test]
+fn separate_chamfers_past_narrow_end_faces_build_after_rotation() {
+    all_fixes();
+    let (body, picks) = sloped_edges_with_narrow_ends();
+    let turn =
+        solidcore_ops::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], std::f64::consts::FRAC_PI_4)
+            .unwrap();
+    body.transform(&turn).unwrap();
+    let picked = picks.map(|p| edge_at(&body, solidcore_ops::affine::apply_point(&turn, p)));
+    let made = blend(&body, Blend::Chamfer, &picked, &[0.5], &[], Corners::Filled).unwrap();
+    assert_eq!(made.made.len(), 4);
+    assert_eq!(body.counts().unwrap(), [22, 60, 40]);
+    assert_eq!(body.to_record().unwrap().0.shells.len(), 1);
+    let report = body.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+    let measured = body.volume(1e-12).unwrap();
+    assert!((measured - 100.557_846_496).abs() < 1e-8, "{measured}");
+}
+
 /// The front and rear cuts touch beyond a setback of about 0.596 mm, when their planes
 /// reach the same point on the top at y = 5. The separate-cut construction must refuse.
 #[test]
 fn chamfers_that_meet_past_narrow_end_faces_leave_the_body_unchanged() {
     all_fixes();
-    let (body, picked) = sloped_edges_with_narrow_ends();
+    let (body, picks) = sloped_edges_with_narrow_ends();
+    let picked = picks.map(|p| edge_at(&body, p));
     let (before, _) = body.to_record().unwrap();
     let made = blend(&body, Blend::Chamfer, &picked, &[0.6], &[], Corners::Filled);
     assert!(made.is_err(), "{made:?}");

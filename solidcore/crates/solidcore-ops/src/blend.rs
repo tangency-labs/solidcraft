@@ -12226,8 +12226,8 @@ fn blend_pieces(within: &Body, p: &solidcore::blend::run_out::RunOut) -> Result<
     Ok(pieces)
 }
 
-/// Prove each pair separate on the original body. A gap on one axis between the enclosing
-/// boxes proves the clipped pieces cannot touch. Cache each box for the other pairs.
+/// Prove each pair separate on the original body. Cache the clipped pieces for contact checks
+/// with the body's tolerance, including pieces whose world-axis boxes overlap.
 fn chamfer_cuts_are_apart(
     body: &Body,
     plans: &[solidcore::blend::run_out::RunOut],
@@ -12235,10 +12235,11 @@ fn chamfer_cuts_are_apart(
 ) -> Result<bool> {
     use std::collections::hash_map::Entry;
 
-    let mut boxes = HashMap::new();
+    let tolerance = body.tolerance()?;
+    let mut cuts = HashMap::new();
     for [a, b] in pairs {
         for index in [a, b] {
-            if let Entry::Vacant(slot) = boxes.entry(index) {
+            if let Entry::Vacant(slot) = cuts.entry(index) {
                 let Some(plan) = plans.get(index) else {
                     return Ok(false);
                 };
@@ -12250,18 +12251,17 @@ fn chamfer_cuts_are_apart(
                 else {
                     return Ok(false);
                 };
-                let pieces = blend_pieces(&within, plan)?;
-                let [piece] = pieces.as_slice() else {
+                let Ok([piece]) = <[Body; 1]>::try_from(blend_pieces(&within, plan)?) else {
                     return Ok(false);
                 };
-                slot.insert(piece.ray_bounds()?);
+                let tolerance = tolerance.max(plan.tolerance).max(piece.tolerance()?);
+                slot.insert((piece, tolerance));
             }
         }
-        let Some((a, b)) = boxes.get(&a).zip(boxes.get(&b)) else {
+        let Some(((a, tol_a), (b, tol_b))) = cuts.get(&a).zip(cuts.get(&b)) else {
             return Ok(false);
         };
-        let gap = solidcore::query::contact::boxes_apart(*a, *b);
-        if gap <= 0.0 || !gap.is_finite() {
+        if a.meets(b, tol_a.max(*tol_b))? {
             return Ok(false);
         }
     }
