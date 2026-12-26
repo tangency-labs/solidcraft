@@ -5411,6 +5411,9 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // the next panel's too and left a slit in the bend (#37412): they rebuild once, with the
         // features after them.
         "sheet-unfolded-cut-on-own-panel-37412".hash(&mut h);
+        // Those cut by a flared hole in a bend were cut by a plain one as wide as its wide end,
+        // which is refused now (#37943): they rebuild once too.
+        "sheet-unfolded-flare-in-bend-37943".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::SurfaceExtend { up_to: Some(crate::ExtendTo::Body(_) | crate::ExtendTo::Face(_)), .. })
         && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty())
@@ -5616,6 +5619,21 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved fills (Patch, Repair's patched holes, Form Surface) predating the fill solved
         // about a point of its own (#30233) rebuild once.
         "fill-solved-about-own-point-30233".hash(&mut h);
+    }
+    if matches!(
+        f.kind,
+        FeatureKind::SheetBase { .. }
+            | FeatureKind::SheetContour { .. }
+            | FeatureKind::SheetConvert { .. }
+            | FeatureKind::SheetFlange { .. }
+            | FeatureKind::SheetRecognize { .. }
+            | FeatureKind::SheetSurfaceConvert { .. }
+    ) {
+        // The kinds a sheet starts with. The pieces of a flat that lie apart are put side by side
+        // without a boolean, so an outline can start at another of its corners than a saved one
+        // did: the same part with its corners listed in another order. Saved sheets rebuild once,
+        // with the features after them (the chain includes `prev`), so none mixes the two.
+        "sheet-pieces-apart".hash(&mut h);
     }
     if matches!(
         f.kind,
@@ -9512,7 +9530,7 @@ fn names_alone(b: &ModelBody, f: &Feature) -> bool {
         l.history.faces.iter().all(|face| !face.origins.is_empty())
             && l.operands.iter().all(|operand| match operand.as_ref() {
                 Operand::Made(roles) | Operand::CopiedTool { roles, .. } | Operand::Rebuilt { roles, .. } => roles.iter().all(|r| !r.is_empty()),
-                Operand::Grown { faces, .. } => faces.iter().all(Option::is_some),
+                Operand::Grown { faces, unnamed_before, .. } => unnamed_before.is_empty() && faces.iter().all(Option::is_some),
                 Operand::Stage(stage) => exact(&stage.lineage),
                 Operand::Body(_) | Operand::Historical(_) | Operand::Copy { .. } | Operand::Inner(_) => true,
             })
@@ -14086,7 +14104,7 @@ impl Model {
                 // `absorb_sheet_cuts`); a cached result already holds them.
                 if cached.is_none() {
                     r = r.and_then(|()| {
-                        absorb_sheet_cuts(eval_doc, &state, &mut next, f, validation, &mut warning)
+                        absorb_sheet_cuts(eval_doc, vals, &state, &mut next, f, validation, &mut warning)
                             .map_err(|e| kernel::KernelError::Failed(e.to_string()))
                     });
                     // Only once the cut is kept: a refused sheet cut leaves the bodies in the model.
@@ -16189,6 +16207,7 @@ fn copy_body_name(state: &ModelState, f: &Feature, k: usize, source: &str) -> St
 /// step, the body built again is weighed against the body cut.
 fn absorb_sheet_cuts(
     doc: &Document,
+    vals: &BTreeMap<String, Value>,
     before: &ModelState,
     after: &mut ModelState,
     f: &Feature,
@@ -16197,7 +16216,7 @@ fn absorb_sheet_cuts(
 ) -> Result<()> {
     let weigh = validation == kernel::Validation::EachStep;
     // Only a sheet that takes the cut reads its letters: without one they would be worked out and dropped.
-    let letters = if after.surface_sheets.is_empty() { None } else { more::cut_letters(after, f) };
+    let letters = if after.surface_sheets.is_empty() { None } else { more::cut_letters(vals, after, f) };
     // What takes material away that the sheet can't hold (a cut, a hole, a chamfer or fillet on
     // a face's edge) is refused; any other change (a join, a mirror into it, a modelled thread)
     // stays on the body, and marks the sheet (see `SurfaceSheet::altered_by`).
@@ -16205,7 +16224,9 @@ fn absorb_sheet_cuts(
     // What isn't a cut is always weighed: material the sheet doesn't show (a join into a bend)
     // is caught there.
     let drawn = after.cut_extents.get(&f.id).copied();
-    for (i, absorbed) in crate::sheet_surface_cuts::absorb(before, after, f, weigh || !cuts, drawn.as_ref())? {
+    // The cut's sketch, whose curves name the walls a cut across a bend leaves.
+    let named = if after.surface_sheets.is_empty() { None } else { more::cut_sketch(vals, after, f) };
+    for (i, absorbed) in crate::sheet_surface_cuts::absorb(doc, before, after, f, weigh || !cuts, drawn.as_ref(), named.as_ref())? {
         let (mut sk, built) = match absorbed {
             crate::sheet_surface_cuts::Absorbed::Read(read) => *read,
             // An intersect keeps what lies in its tool and takes the rest: refused, it says what
@@ -17198,7 +17219,8 @@ fn join_adds_nothing_note(st: &ModelState, check: &str) -> String {
 
 thread_local! {
     /// What the feature being evaluated says about targets it found joined into another body
-    /// ([`joined_into`]); [`eval_feature`] adds them to its warning.
+    /// ([`joined_into`]), or that an intersect only touched; [`eval_feature`] adds them to its
+    /// warning.
     static JOINED_TARGETS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The heals of the import being evaluated, as its fingerprint has them
     /// ([`ImportDigests::heals`]); set by [`Model::evaluate`] for that one feature.
@@ -17803,6 +17825,8 @@ fn apply_traced_with(
             enum CutOutcome {
                 Replace(Box<Traced>, Option<Traced>),
                 Remove(Option<Traced>),
+                /// An intersect whose tools touch the target and share no material with it.
+                OnlyTouched,
             }
             // Capture before dispatch: the document's validation guard is thread-local.
             let cut_validation = EVAL_VALIDATION.get();
@@ -17854,20 +17878,30 @@ fn apply_traced_with(
                     (result, _) => result?,
                 };
                 if op == Operation::Intersect && acc.as_ref().is_none_or(|b| b.body.face_count() == 0) {
-                    // A tool that meets the body yet leaves nothing is a failed boolean, not an empty result.
-                    let mut met = false;
+                    // A tool that meets the body yet leaves nothing is a failed boolean, not an
+                    // empty result, unless the two are proved to touch only: one side of a block
+                    // parted along the tip of its notch lies against a tool over the other (#38620).
+                    let (mut met, mut touched) = (false, false);
                     if !named && !target.body.is_mesh() {
                         for t in local_tools {
-                            if meets_for_modelling(&target.body, &t.body)? {
+                            if !meets_for_modelling(&target.body, &t.body)? {
+                                continue;
+                            }
+                            if kernel::interiors_disjoint(&target.body, &t.body) != Some(true) {
+                                // The proof gives no answer when it is cancelled.
+                                if kernel::watch::cancelled() || kernel::stop_token().is_some_and(|token| token.is_cancelled()) {
+                                    return Err(DocError::Kernel(kernel::KernelError::Stopped("intersect: cancelled".into())));
+                                }
                                 met = true;
                                 break;
                             }
+                            touched = true;
                         }
                     }
                     if named || met {
                         return Err(empty_intersection(f, &[target.name.as_str()]));
                     }
-                    return Ok(CutOutcome::Remove(None));
+                    return Ok(if touched { CutOutcome::OnlyTouched } else { CutOutcome::Remove(None) });
                 }
                 match acc {
                     Some(b) => Ok(CutOutcome::Replace(Box::new(b), removed)),
@@ -17890,6 +17924,7 @@ fn apply_traced_with(
             // for a target the cut took whole, after every other body.
             let mut kept: std::collections::BTreeMap<String, Traced> = std::collections::BTreeMap::new();
             let mut kept_whole: Vec<(ModelBody, Traced)> = Vec::new();
+            let mut only_touched: Vec<String> = Vec::new();
             for ((ti, _), outcome) in jobs.into_iter().zip(outcomes) {
                 #[cfg(test)]
                 cost_tests::count(|c| c.cut += 1);
@@ -17910,11 +17945,19 @@ fn apply_traced_with(
                         }
                         remove.push(ti);
                     }
+                    CutOutcome::OnlyTouched => {
+                        only_touched.extend(state.bodies.get(ti).map(|b| format!("`{}`", b.name)));
+                        remove.push(ti);
+                    }
                 }
             }
             if op == Operation::Intersect && target_idx.iter().all(|i| remove.contains(i)) {
                 let names: Vec<&str> = target_idx.iter().filter_map(|i| state.bodies.get(*i)).map(|b| b.name.as_str()).collect();
                 return Err(empty_intersection(f, &names));
+            }
+            if !only_touched.is_empty() {
+                let note = format!("the intersect removes all of {}, which it only touches", only_touched.join(", "));
+                JOINED_TARGETS.with(|n| n.borrow_mut().push(note));
             }
             let mut i = 0;
             state.bodies.retain(|_| {
@@ -22927,12 +22970,23 @@ fn hole_reach(
         && !floor_under(st, at(bottom), dir, |b| !b.body.is_mesh() || in_hole_scope(mesh_scope, b));
     // Its bore runs on past the exit face as it does above the entry, never to the material
     // beyond: a floor ending on that face, which is rarely square to the axis to the last 1e-5 rad,
-    // crossed it and the cut left half of it across the exit (#17873).
+    // crossed it and the cut left half of it across the exit (#17873). As at the entry, it runs on
+    // past all of a slanted or curved exit face, or a wedge of it is left across the exit; where
+    // material beyond is in that longer way, past the face's level at the axis only. So too where
+    // material comes back nearer than the face rises (a flange just past it), which a run sized
+    // for the rise would take for the face's own.
     let bore_end = match (exits && from_position.is_none()).then(|| Plane::from_normal(at(bottom), dir)).flatten() {
-        Some(exit) => match hole_run_on(st, &exit, r, (size * 0.01).max(0.1), cut) {
-            (run, near) if near.is_empty() => bottom - run,
-            _ => bottom,
-        },
+        Some(exit) => {
+            let past = (size * 0.01).max(0.1);
+            let clear = |(run, near): (f64, Vec<(Body, f64)>)| near.is_empty().then_some(bottom - run);
+            let rise = entry_face_rise(st, &at(bottom), &exit, r);
+            let comes_back = rise > 0.0 && !hole_run_on(st, &exit, r, rise, cut).1.is_empty();
+            (!comes_back)
+                .then(|| hole_run_on_clearing(st, &exit, r, past + rise, rise, cut))
+                .and_then(clear)
+                .or_else(|| clear(hole_run_on(st, &exit, r, past, cut)))
+                .unwrap_or(bottom)
+        }
         None => bottom,
     };
     let exit = match far {
@@ -26549,7 +26603,7 @@ pub fn map_wire(wire: &mut solidcraft_sketch::Wire, matrix: &Mat) {
 /// A feature's sketch as its component sees it: a sketch of another component that is placed
 /// differently is moved through both placements (as `state_in_frame` does for sketches on faces),
 /// so the tool is built where the sketch is shown. The sketch itself when they share a frame.
-fn sketch_in_feature_frame(doc: &Document, sketch: &SolvedSketch, consumer: u64) -> Result<SolvedSketch> {
+pub(crate) fn sketch_in_feature_frame(doc: &Document, sketch: &SolvedSketch, consumer: u64) -> Result<SolvedSketch> {
     let owner = doc.feature(sketch.feature).map(|feature| feature.component).unwrap_or(0);
     if owner == consumer || doc.occurrences.is_empty() {
         return Ok(sketch.clone());
@@ -37700,7 +37754,18 @@ fn chamfer_with(
             }
             // A refusal as too large that names no fit: as for an equal chamfer, it names the
             // largest scale of its sizes that builds, or says that none tried builds (#19691).
-            Err(kernel::KernelError::TooLarge(why)) if !kernel::names_largest_fit(&why) && EVAL_VALIDATION.get() != kernel::Validation::Off => {
+            // So too where it names a distance by an angle that does not build: the kernel names its
+            // estimate there, not a size it built.
+            Err(kernel::KernelError::TooLarge(why))
+                if EVAL_VALIDATION.get() != kernel::Validation::Off
+                    && (!kernel::names_largest_fit(&why) || matches!(s, kernel::ChamferSide::Angle(_))) =>
+            {
+                if let (Some(fits), kernel::ChamferSide::Angle(a)) = (kernel::named_fit(&why), s)
+                    && kernel::chamfer_angle_builds(b, edges, fits, a, first)
+                {
+                    return Err(kernel::KernelError::TooLarge(why).into());
+                }
+                let why = if kernel::names_largest_fit(&why) { kernel::without_fit_note(&why).to_string() } else { why };
                 let why = match kernel::chamfer_sides_max_why(b, edges, d, s, first) {
                     Ok(kernel::FitSearch { found: Some((scale, _)), .. }) => match s {
                         kernel::ChamferSide::Distance(_) => format!("{why}; {}", kernel::scale_fit_note(scale)),
@@ -38490,7 +38555,7 @@ fn revolve_retry_succeeds(doc: &Document, vals: &BTreeMap<String, Value>, f: &Fe
         }
         // The normal evaluator runs these checks outside its feature validation scope.
         let (passed, _) = kernel::validating(kernel::Validation::EachStep, || {
-            (!deferred || check_kept(st, &trial).is_ok()) && absorb_sheet_cuts(doc, st, &mut trial, f, validation, &mut None).is_ok()
+            (!deferred || check_kept(st, &trial).is_ok()) && absorb_sheet_cuts(doc, vals, st, &mut trial, f, validation, &mut None).is_ok()
         });
         Ok(passed)
     });
@@ -38895,7 +38960,7 @@ fn eval_feature_kind(
             // A cut square through flat panels of sheets made from surfaces goes into their outlines.
             if *operation == Operation::Cut && matches!(f.kind, FeatureKind::Extrude { .. }) && !st.surface_sheets.is_empty() {
                 let bodies: Vec<Body> = tools.iter().map(|t| t.body.clone()).collect();
-                let handled = more::surface_prism_cut(f, st, &bodies, targets, constructor.as_ref())?;
+                let handled = more::surface_prism_cut(f, vals, st, &bodies, targets, constructor.as_ref())?;
                 if !handled.is_empty() {
                     apply_beside_sheet_cut(doc, st, f, tools, *operation, targets, &handled)?;
                     unchanged(st, warning);
@@ -41254,15 +41319,23 @@ fn eval_feature_kind(
                             made.surface_faces, made.facet_faces, made.tolerance
                         ));
                     }
-                    if made.also_round > 0 {
-                        let note = format!(
-                            "bands read as cylinders or cones in {} place(s) could also be one round face of a ball or ring, as the mesh's corners fit both",
-                            made.also_round
-                        );
+                    let mut also = |note: String| {
                         *warning = Some(match warning.take() {
                             Some(other) => format!("{other}; {note}"),
                             None => note,
                         });
+                    };
+                    if made.also_round > 0 {
+                        also(format!(
+                            "bands read as cylinders or cones in {} place(s) could also be one round face of a ball or ring, as the mesh's corners fit both",
+                            made.also_round
+                        ));
+                    }
+                    if made.also_bands > 0 {
+                        also(format!(
+                            "{} round face(s) of a ring could also be two bands of cylinders or cones, as the mesh's corners fit both; the middles of the sides of the mesh's facets are up to {:.3} mm from the round face",
+                            made.also_bands, made.also_bands_off
+                        ));
                     }
                     let converted = made.body.with_color(source.body.color());
                     crate::lineage::reconstructed_primitives_tool(converted, positions, triangles, tolerance)
