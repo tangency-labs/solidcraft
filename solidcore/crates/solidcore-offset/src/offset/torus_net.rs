@@ -444,7 +444,7 @@ mod tests {
     #[test]
     fn a_tube_turned_over_and_a_net_over_the_axis_are_not_made() {
         let k = Kernel::default();
-        let one = |major, minor, tube, d| {
+        let one = |major, minor, tube, d: f64| {
             let from = net(&k, major, minor, tube, TorusOptions::default());
             [d, -d]
                 .iter()
