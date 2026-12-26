@@ -424,7 +424,9 @@ fn parts_away(
 /// that lies on the body, a face of `out` leading away across it from the nearest point of the
 /// edges the extension left ([`left_edges`]). A far side of a block the extension went round is
 /// such an edge, and so is a slit where it runs on past a sheet that ends inside it. A side of the
-/// body the extension runs along is not: the way into the face there is square to the way out.
+/// body the extension runs along is not: the way into the face there is square to the way out. The
+/// surface's own edges and the extension's sides are not asked, though they may lie on the body (a
+/// sheet that stands on the floor it is extended along): no far side reaches the edges left.
 ///
 /// [`stop_extension`] asks the same of the whole surface's nearest point. Where the surface comes
 /// round beside its own extension that point can lie past the body, and the far side then passes for
@@ -446,10 +448,13 @@ pub fn runs_behind(out: &Body, original: &Body, body: &Body, body_order: &Order)
         box_max_distance_to_point(lo, hi, lo)?,
     );
     let mut feet: Vec<Feet> = Vec::new();
-    for i in 0..record.edges.len() {
+    for (i, edge) in record.edges.iter().enumerate() {
+        if edge.uses.len() == 1 && left.is_side(&record, i)? {
+            continue;
+        }
         let points = out.edge_points(&order, i, SIDE_SAMPLES.len())?;
         let near = body.face_distances_within(body_order, &points, reach)?;
-        let mut at = Vec::with_capacity(SIDE_SAMPLES.len());
+        let mut at = Vec::new();
         for (j, p) in points.into_iter().enumerate() {
             let on = near
                 .iter()
@@ -534,7 +539,11 @@ pub fn met_in_front(
 struct Left<'a> {
     original: &'a Body,
     border: Order,
+    /// The edges left, and their ends.
     edges: Vec<usize>,
+    ends: Vec<[f64; 3]>,
+    /// The boundary edges of the extension that go on along one of the surface's own.
+    along: BTreeSet<usize>,
     /// How near a point must be to lie on the surface.
     accept: f64,
 }
@@ -548,34 +557,75 @@ impl<'a> Left<'a> {
             largest_tolerance(&before),
             box_max_distance_to_point(lo, hi, lo)?,
         );
-        let edges = left_edges(long, original, &before, &border, accept)?;
+        let (edges, along) = left_edges(long, original, &before, &border, accept)?;
+        let ends = edges
+            .iter()
+            .filter_map(|&e| before.edges.get(e))
+            .flat_map(|e| e.vertices)
+            .filter_map(|v| before.vertices.get(v as usize).map(|v| v.point))
+            .collect();
         Ok(Left {
             original,
             border,
             edges,
+            ends,
+            along,
             accept,
         })
     }
 
-    /// The point of the edges nearest `p`; `None` where there is none, or `p` lies on them.
+    /// Whether boundary edge `i` of the extension (record `record`) goes on along one of the
+    /// surface's own, or runs out from an end of an edge left: its sides.
+    fn is_side(&self, record: &Record, i: usize) -> Result<bool> {
+        if self.along.contains(&i) {
+            return Ok(true);
+        }
+        let Some(edge) = record.edges.get(i) else {
+            return Ok(false);
+        };
+        for v in edge.vertices {
+            let Some(v) = record.vertices.get(v as usize) else {
+                continue;
+            };
+            for end in &self.ends {
+                if points_meet(v.point, *end, self.accept)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// The point of the edges nearest `p`; `None` where no edge was left, or `p` lies on the surface.
     fn foot(&self, p: [f64; 3]) -> Result<Option<[f64; 3]>> {
+        if self.edges.is_empty() {
+            return Ok(None);
+        }
+        let faces: Vec<usize> = (0..self.border.faces.len()).collect();
+        let surface = self
+            .original
+            .closest_to_point(&self.border, &faces, &[], p)?;
+        if surface.is_some_and(|n| n.distance <= self.accept) {
+            return Ok(None);
+        }
         let near = self
             .original
             .closest_to_point(&self.border, &[], &self.edges, p)?;
-        Ok(near.filter(|n| n.distance > self.accept).map(|n| n.to))
+        Ok(near.map(|n| n.to))
     }
 }
 
 /// The boundary edges of `original` (record `before`, order `border`) that its extension `long` runs
 /// on from: those whose middle lies on no boundary edge of `long` (within `accept`). An edge kept,
-/// lengthened or not, holds that middle, as [`far_edges`] reads it from the other end.
+/// lengthened or not, holds that middle, as [`far_edges`] reads it from the other end. With the
+/// boundary edges of `long` that hold one.
 fn left_edges(
     long: &Body,
     original: &Body,
     before: &Record,
     border: &Order,
     accept: f64,
-) -> Result<Vec<usize>> {
+) -> Result<(Vec<usize>, BTreeSet<usize>)> {
     let (record, order) = long.to_record()?;
     let open = |r: &Record| -> Vec<usize> {
         let once = r
@@ -586,22 +636,25 @@ fn left_edges(
         once.map(|(i, _)| i).collect()
     };
     let now = open(&record);
-    let mut left = Vec::new();
+    let (mut left, mut along) = (Vec::new(), BTreeSet::new());
     for i in open(before) {
         let middle = original.edge_middle(border, i)?;
-        let mut kept = false;
+        let mut kept = None;
         for &j in &now {
             let nearest = long.edge_closest_point(&order, j, middle)?;
             if nearest.is_some_and(|n| n.distance <= accept) {
-                kept = true;
+                kept = Some(j);
                 break;
             }
         }
-        if !kept {
-            left.push(i);
+        match kept {
+            Some(j) => {
+                along.insert(j);
+            }
+            None => left.push(i),
         }
     }
-    Ok(left)
+    Ok((left, along))
 }
 
 /// The largest tolerance in `record`: its own or an edge's.
@@ -1899,6 +1952,28 @@ mod tests {
                 behind
             );
         }
+    }
+
+    /// A sheet standing on the floor it is extended along, up to a wall on that floor, one solid: its
+    /// lower side lies on the floor all along and is no far side of it, nor is the wall. The sheet is
+    /// 2 long and 10 high, and 8 more reach the wall.
+    #[test]
+    fn a_side_that_lies_on_the_body_is_not_behind_it() {
+        all_fixes();
+        let short = upright(&[[0.0, 0.0], [2.0, 0.0]], 0.0, 10.0);
+        let long = upright(&[[0.0, 0.0], [50.0, 0.0]], 0.0, 10.0);
+        let (_, order) = long.to_record().unwrap();
+        let floor = make_box([-5.0, -5.0, -3.0], [60.0, 10.0, 3.0]).unwrap();
+        let wall = make_box([10.0, -5.0, -3.0], [2.0, 10.0, 20.0]).unwrap();
+        let body = union_all(vec![floor, wall]).unwrap();
+        let s = stop_extension(&long, &order, &short, &[[1.0, 0.0, 5.0]], &body)
+            .unwrap()
+            .unwrap();
+        let (out, _) = Body::from_record(&s.record, true).unwrap();
+        let area = out.area(1e-9).unwrap();
+        assert!((area - 100.0).abs() < 1e-6, "{area}");
+        let (_, body_order) = body.to_record().unwrap();
+        assert!(!runs_behind(&out, &short, &body, &body_order).unwrap());
     }
 
     /// Where the hook's extension first meets a block x 12..14, z 2..15, beside its other end: on
