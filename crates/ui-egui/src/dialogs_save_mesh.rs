@@ -1071,7 +1071,9 @@ pub(crate) fn report(app: &mut SolveApp, result: &Value) {
                 let warned = |of: &str| -> Vec<&str> { warnings.iter().filter_map(Value::as_str).filter(|w| w.contains(of)).collect() };
                 let left = warned("not laid out");
                 // The rows also turn each part onto its print face: one that kept its way up is named too.
-                let lying = if result.get("side_by_side").is_some() { warned("was exported as it lies") } else { Vec::new() };
+                // Also when the rows were refused as a whole, and the reply has no size of them.
+                let asked = !left.is_empty() || result.get("side_by_side").is_some();
+                let lying = if asked { warned("was exported as it lies") } else { Vec::new() };
                 if !left.is_empty() {
                     line = format!("{line}{skipped_suffix}\n{}", [left, lying].concat().join("\n"));
                     app.set_localized_status_sticky(line);
@@ -2446,6 +2448,11 @@ mod tests {
         report(&mut h.app, &result);
         let (said, sticky) = h.app.status.as_ref().map(|s| (s.0.clone(), s.2)).unwrap_or_default();
         assert!(said.contains(lying) && said.contains(warning) && !said.contains(&size) && sticky, "{said}");
+        // No rows at all: the reply has no size of them, and both warnings are still shown.
+        let refused = "the parts were not laid out side by side: one of them has no measurable size";
+        report(&mut h.app, &json!({"path": "/tmp/out.stl", "warnings": [refused, lying]}));
+        let (said, sticky) = h.app.status.as_ref().map(|s| (s.0.clone(), s.2)).unwrap_or_default();
+        assert!(said.contains(refused) && said.contains(lying) && sticky, "{said}");
     }
 
     /// #22558: a send to a slicer whose own one-window setting is off names that setting in the

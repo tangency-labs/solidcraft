@@ -1535,6 +1535,17 @@ pub(crate) fn has_surviving_facets(positions: &[Vec3], triangles: &[[u32; 3]], a
     triangles.iter().any(|t| matches!((bits(t[0]), bits(t[1]), bits(t[2])), (Some(a), Some(b), Some(c)) if a != b && b != c && c != a))
 }
 
+/// What an export says of the welded mesh of body `name`: the defect `note` tells of, if any. A body
+/// with no facet left in the file is told as skipped, as one that could not be meshed is, so that
+/// the replies count it among the bodies left out.
+fn welded_note(name: &str, note: Option<String>, positions: &[Vec3], triangles: &[[u32; 3]], as_f32: bool) -> Option<String> {
+    if has_surviving_facets(positions, triangles, as_f32) {
+        return note.map(|note| format!("{name}: {note}"));
+    }
+    let why = note.unwrap_or_else(|| "its mesh has no triangle to write".into());
+    Some(format!("{name}: skipped: {why}"))
+}
+
 /// Triangle count stored in the 4-byte binary STL header field (0 if shorter than 84 bytes).
 pub(crate) fn stl_binary_facet_count(bytes: &[u8]) -> u32 {
     bytes.get(80..84).and_then(|s| s.try_into().ok()).map_or(0, u32::from_le_bytes)
@@ -2960,9 +2971,7 @@ fn weld_for_3mf(b: &solidcraft_doc::ModelBody, m: &Mesh, tagged: bool, notes: &m
     let source: Vec<u32> = (0..n).collect();
     let (positions, triangles, origin, _, _, note) =
         weld_closed_lines(&m.positions, &m.triangles, &source, &[], weld_eps(&b.body), topology_check(&b.body), !tagged);
-    if let Some(note) = note {
-        notes.push(format!("{}: {note}", b.name));
-    }
+    notes.extend(welded_note(&b.name, note, &positions, &triangles, !tagged));
     Ok((positions, triangles, origin))
 }
 

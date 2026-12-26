@@ -77,11 +77,7 @@ impl FormatWriter for Stl {
         let (items, notes) = crate::per_placed_body(&sel, MeshFailures::KeepSuccessfulBodies, |b, body| {
             let (m, mut n) = crate::body_mesh(b, body, what.quality)?;
             let (positions, triangles, note) = crate::weld_body_mesh(&b.body, &m.positions, &m.triangles, self.binary);
-            if let Some(note) = note {
-                n.push(format!("{}: {note}", b.name));
-            } else if self.binary && !crate::has_surviving_facets(&positions, &triangles, true) {
-                n.push(format!("{}: every triangle collapsed at 32-bit float precision; no facets written", b.name));
-            }
+            n.extend(crate::welded_note(&b.name, note, &positions, &triangles, self.binary));
             Ok((Mesh { positions, triangles, ..Mesh::default() }, n))
         })?;
         let meshes: Vec<Mesh> = items.into_iter().map(|(_, m)| m).collect();

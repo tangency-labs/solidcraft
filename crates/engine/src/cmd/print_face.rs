@@ -1132,6 +1132,32 @@ mod tests {
         assert!(Laid::default().side_by_side(&[]).is_none());
     }
 
+    /// A body too small for the numbers the file holds leaves no triangle in it: the reply names it as
+    /// skipped, and neither counts it as a part nor measures it. Ten metres from the middle of the
+    /// rows, all corners of a cube of 0.0001 mm are written at one place in X and Y.
+    #[test]
+    fn a_body_that_leaves_no_triangle_in_the_file_is_not_a_part_of_the_layout() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20000, "width": 100, "height": 10, "corner": [0, 0, 0], "body_name": "Frame"}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 100, "width": 20000, "height": 10, "corner": [0, 0, 0], "operation": "join", "targets": ["Frame"]}),
+        );
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 1e-4, "width": 1e-4, "height": 1e-4, "corner": [500, 500, 0], "operation": "new", "body_name": "Speck"}),
+        );
+        for (id, file) in [("file.export_stl", "speck.stl"), ("file.export_3mf", "speck.3mf"), ("file.save_mesh", "saved.stl")] {
+            let r = run(&mut s, id, json!({"path": temp_path("speck", file), "side_by_side": true}));
+            assert_eq!(r["skipped"], json!(["Speck"]), "{id}: {r}");
+            let rows = &r["side_by_side"];
+            assert_eq!(rows["parts"], 1, "{id}: {r}");
+            assert!(near_f32(rows["width"].as_f64().unwrap(), 20000.) && near_f32(rows["depth"].as_f64().unwrap(), 20000.), "{id}: {r}");
+        }
+    }
+
     /// `lay_on_print_faces: false` keeps each part turned as it lies in the design; only the parts named are laid
     /// out; and `side_by_side: false` writes the file that is written without it.
     #[test]
