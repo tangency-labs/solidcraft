@@ -29,7 +29,7 @@ mod gl_shader;
 mod gpu_cull;
 mod hiz;
 mod indirect;
-pub use clouds::{CELL_SIZE, Cell, CloudFilter, CloudStyle, ColorMode, DOT_SIZE, Dot, FILTERS, GpuCloud, cloud_cell, cloud_dot};
+pub use clouds::{CELL_SIZE, Cell, CloudFilter, CloudStyle, ColorMode, DOT_SIZE, Dot, FILTERED_DOT_SIZE, FILTERS, GpuCloud, cloud_cell, cloud_dot};
 pub mod ground_shadow;
 mod motions;
 use motions::MotionTable;
@@ -10067,7 +10067,7 @@ mod glass_tests {
         // A dot (labelled 2, red in the palette) and a bead across the view, filtered by 5 (a
         // range) and the label 2 (a set).
         let mut dots = Vec::new();
-        cloud_dot(&mut dots, &Dot { at: [5.0, 5.0, 0.0], rgb: [0, 0, 255], value: 2.0, has: 16, ..Default::default() });
+        cloud_dot(&mut dots, &Dot { at: [5.0, 5.0, 0.0], rgb: [0, 0, 255], value: 2.0, has: 16, ..Default::default() }, false);
         let mut segments = Vec::new();
         let ends = [[-3.0, -3.0, 0.0], [3.0, -3.0, 0.0], [3.0, -3.0, 0.0]];
         let bead = Cell {
@@ -10082,7 +10082,15 @@ mod glass_tests {
         cloud_cell(&mut segments, &bead);
         let style = CloudStyle { mode: ColorMode::Own, range: [0.0, 1.0], filters: Default::default(), point_size: 20.0 };
         let empty = Arc::new(Vec::new());
-        frame.clouds.push(GpuCloud { id: 1, version: 1, dots: Arc::new(dots), segments: Arc::new(segments), triangles: empty, style });
+        frame.clouds.push(GpuCloud {
+            id: 1,
+            version: 1,
+            dots: Arc::new(dots),
+            filtered_dots: false,
+            segments: Arc::new(segments),
+            triangles: empty,
+            style,
+        });
         let has = |img: &[u8], f: &dyn Fn(&[u8; 4]) -> bool| img.as_chunks::<4>().0.iter().any(f);
         let green = |p: &[u8; 4]| p[1] > 120 && p[0] < 30 && p[2] < 30;
         let own = render_frame(&mut renderer, &device, &queue, &frame, true);
@@ -10099,6 +10107,15 @@ mod glass_tests {
         let filtered = render_frame(&mut renderer, &device, &queue, &frame, true);
         assert!(!has(&filtered, &green), "the bead's 5 lies outside the range");
         assert!(has(&filtered, &|p| p[0] > 200 && p[1] < 90 && p[2] < 90), "the dot, without that value, in the palette's red");
+        // A dot with its filtered values, the first of them 5: outside the range, then inside.
+        let mut dots = Vec::new();
+        let dot = Dot { at: [5.0, 5.0, 0.0], value: 2.0, filtered: [5.0, 0.0, 0.0, 0.0], has: 0b10001, ..Default::default() };
+        cloud_dot(&mut dots, &dot, true);
+        (frame.clouds[0].version, frame.clouds[0].dots, frame.clouds[0].filtered_dots) = (2, Arc::new(dots), true);
+        let red = |p: &[u8; 4]| p[0] > 200 && p[1] < 90 && p[2] < 90;
+        assert!(!has(&render_frame(&mut renderer, &device, &queue, &frame, true), &red), "the dot's 5 lies outside the range");
+        frame.clouds[0].style.filters[0] = CloudFilter::Range([4.0, 6.0]);
+        assert!(has(&render_frame(&mut renderer, &device, &queue, &frame, true), &red), "the dot's 5 lies in the range");
         frame.clouds.clear();
         let hidden = render_frame(&mut renderer, &device, &queue, &frame, true);
         assert!(!has(&hidden, &|p| p[0] > 200 && p[1] < 90 && p[2] < 90), "hiding the cloud removes it");
@@ -10132,7 +10149,15 @@ mod glass_tests {
             filters[0] = CloudFilter::Values { offset: 0, mask };
             let style = CloudStyle { mode: ColorMode::Own, range: [0.0, 1.0], filters, point_size: 1.0 };
             let empty = Arc::new(Vec::new());
-            frame.clouds.push(GpuCloud { id: 1, version, dots: empty.clone(), segments: Arc::new(segments), triangles: empty, style });
+            frame.clouds.push(GpuCloud {
+                id: 1,
+                version,
+                dots: empty.clone(),
+                filtered_dots: false,
+                segments: Arc::new(segments),
+                triangles: empty,
+                style,
+            });
             let img = render_frame(&mut renderer, &device, &queue, &frame, true);
             // The 64 by 64 picture, split down the middle.
             let side =
@@ -10165,7 +10190,15 @@ mod glass_tests {
             frame.view_proj = view_proj;
             let style = CloudStyle { mode: ColorMode::Own, range: [0.0, 1.0], filters: Default::default(), point_size: 1.0 };
             let dots = Arc::new(Vec::new());
-            frame.clouds.push(GpuCloud { id: 1, version, dots, segments: Arc::new(segments), triangles: Arc::new(triangles), style });
+            frame.clouds.push(GpuCloud {
+                id: 1,
+                version,
+                dots,
+                filtered_dots: false,
+                segments: Arc::new(segments),
+                triangles: Arc::new(triangles),
+                style,
+            });
             render_frame(&mut renderer, &device, &queue, &frame, true)
         };
         // Green at pixel `x` of row `y`, counted from the top of the 64 by 64 picture.

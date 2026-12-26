@@ -19,6 +19,7 @@ use crate::viewport::Proj;
 
 // What a large cloud is said to take is what its records take.
 const _: () = assert!(solidcraft_engine::doc::point_cloud::DOT_BYTES == solidcraft_viewport_gpu::view::DOT_SIZE);
+const _: () = assert!(solidcraft_engine::doc::point_cloud::FILTERED_DOT_BYTES == solidcraft_viewport_gpu::view::FILTERED_DOT_SIZE);
 const _: () = assert!(solidcraft_engine::doc::point_cloud::CELL_BYTES == solidcraft_viewport_gpu::view::CELL_SIZE);
 
 /// Most points the CPU viewport draws of all clouds together.
@@ -173,7 +174,7 @@ fn records(c: &PointCloud) -> Records {
             })
         });
         fill(&mut dot.has, &mut dot.value, &mut dot.filtered, values);
-        cloud_dot(&mut out[0], &dot);
+        cloud_dot(&mut out[0], &dot, !c.filters.is_empty());
     }
     out.map(Arc::new)
 }
@@ -278,7 +279,7 @@ pub fn gpu_clouds(app: &SolveApp, ctx: &egui::Context) -> Vec<GpuCloud> {
                     }
                 };
                 let playing = |k: usize| app.tree.cloud_panel.as_ref().and_then(|p| p.playing(c.id, k));
-                GpuCloud { id: c.id.bits(), version, dots, segments, triangles, style: style(ctx, &c, playing) }
+                GpuCloud { id: c.id.bits(), version, dots, filtered_dots: !c.filters.is_empty(), segments, triangles, style: style(ctx, &c, playing) }
             })
             .collect()
     })

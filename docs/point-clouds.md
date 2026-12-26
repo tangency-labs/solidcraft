@@ -125,9 +125,10 @@ to the cloud's first point (kept double precision), so a scan far from the origi
 detail; they travel inside the design file as a binary part (12 bytes a point, 3 more with
 colours).
 
-While a cloud is shown, each of its points takes 36 bytes of graphics memory (180 MB at the
-default limit, 720 MB at the largest), and each segment or triangle 132 bytes. A cloud with more to draw than the
-default limit still goes in, with a warning that says about how much it takes.
+While a cloud is shown, each of its points takes 20 bytes of graphics memory (100 MB at the
+default limit, 400 MB at the largest), or 36 bytes when the cloud has filters, and each segment or
+triangle 132 bytes. A cloud with more to draw than the default limit still goes in, with a warning
+that says about how much it takes.
 
 ### Thinning to a spacing
 

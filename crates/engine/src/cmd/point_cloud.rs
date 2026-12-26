@@ -5,8 +5,8 @@ use serde_json::Value;
 use solidcraft_doc::Mat;
 use solidcraft_doc::ids::ObjectId;
 use solidcraft_doc::point_cloud::{
-    CELL_BYTES, ColorBy, Colors, Complex, DOT_BYTES, Filter, Keep, MAX_COORD, MAX_FILTERS, MAX_NAMES, MAX_POINTS, POINT_SIZE, PointCloud, Points,
-    SPACING_ASKED, UNITS, Up, unit_scale,
+    CELL_BYTES, ColorBy, Colors, Complex, DOT_BYTES, FILTERED_DOT_BYTES, Filter, Keep, MAX_COORD, MAX_FILTERS, MAX_NAMES, MAX_POINTS, POINT_SIZE,
+    PointCloud, Points, SPACING_ASKED, UNITS, Up, unit_scale,
 };
 
 use super::CommandSpec;
@@ -403,10 +403,11 @@ fn memory_note(c: &PointCloud) -> Option<String> {
     let dots = c.isolated_points();
     let cells = c.complex.segment_count().saturating_add(c.complex.triangle_count());
     let drawn = dots.saturating_add(cells);
+    let dot_bytes = if c.filters.is_empty() { DOT_BYTES } else { FILTERED_DOT_BYTES };
     (drawn > solidcraft_io::DEFAULT_MAX_POINTS).then(|| {
         format!(
             "a large cloud: showing its {drawn} points, segments and triangles takes about {} MB of graphics memory; a `spacing` or a smaller `max_points` makes it lighter",
-            dots.saturating_mul(DOT_BYTES).saturating_add(cells.saturating_mul(CELL_BYTES)) / 1_000_000
+            dots.saturating_mul(dot_bytes).saturating_add(cells.saturating_mul(CELL_BYTES)) / 1_000_000
         )
     })
 }
@@ -910,7 +911,7 @@ mod tests {
         assert_eq!(super::memory_note(&c), None, "the default limit is no large cloud");
         c.points = line(10_000_000);
         let note = super::memory_note(&c).unwrap();
-        assert!(note.contains("about 360 MB"), "{note}");
+        assert!(note.contains("about 200 MB"), "{note}");
         let _ = std::fs::remove_dir_all(d);
     }
 

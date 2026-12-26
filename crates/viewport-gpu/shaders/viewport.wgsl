@@ -1714,7 +1714,6 @@ struct Cloud {
 struct DotIn {
     @location(0) at: vec3<f32>,
     @location(3) v: f32,
-    @location(4) f: vec4<f32>,
     @location(7) rgb: vec4<f32>,
 };
 
@@ -1761,8 +1760,19 @@ fn behind(c: vec4<f32>) -> bool {
     return near_z(c) < 0.0;
 }
 
+/// A dot of a cloud without filters.
 @vertex
 fn vs_cloud_dot(@builtin(vertex_index) vi: u32, i: DotIn) -> COut {
+    return dot_out(vi, i, vec4<f32>(0.0));
+}
+
+/// A dot with its filtered values `f`.
+@vertex
+fn vs_cloud_dot_filtered(@builtin(vertex_index) vi: u32, i: DotIn, @location(4) f: vec4<f32>) -> COut {
+    return dot_out(vi, i, f);
+}
+
+fn dot_out(vi: u32, i: DotIn, f: vec4<f32>) -> COut {
     var xs = array<f32, 6>(-1.0, 1.0, 1.0, -1.0, 1.0, -1.0);
     var ys = array<f32, 6>(-1.0, -1.0, 1.0, -1.0, 1.0, 1.0);
     let at = vec2<f32>(xs[vi], ys[vi]);
@@ -1775,7 +1785,7 @@ fn vs_cloud_dot(@builtin(vertex_index) vi: u32, i: DotIn) -> COut {
     o.wp = i.at;
     o.n = vec3<f32>(0.0);
     o.v = i.v;
-    o.f = i.f;
+    o.f = f;
     o.rgb = i.rgb.rgb;
     o.has = u32(round(i.rgb.a * 255.0));
     // Dots under two pixels are squares: a disc that small loses its centre pixel.
