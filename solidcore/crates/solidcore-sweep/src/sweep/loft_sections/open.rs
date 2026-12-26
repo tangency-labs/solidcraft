@@ -218,14 +218,26 @@ fn reversed_joins(joined: &[bool]) -> Vec<bool> {
         .collect()
 }
 
+/// Whether a piece is a loop: it ends where it starts, and is not just that short.
+fn is_loop<S: OpenSeg>(seg: &S) -> bool {
+    S::apart(seg.start(), seg.end()) <= MIN_EDGE && seg.length() > MIN_EDGE
+}
+
+/// Whether the fraction `fraction` of a piece is at the end of a loop, which is also its start.
+fn at_loop_end<S: OpenSeg>(seg: &S, fraction: f64) -> bool {
+    fraction > 0.5 && is_loop(seg) && S::apart(seg.point_at(fraction), seg.end()) <= MIN_EDGE
+}
+
 /// Section `k`'s pieces cut at its connectors' points, which join nothing (a point within
 /// [`MIN_EDGE`] of a piece's end is that end; two points within it of each other one cut), and
-/// where each connector is.
+/// where each connector is. A loop's two ends are one point: with `loop_ends` the connector's
+/// fraction says which it is at, without it is at the start.
 fn cut_at<C: OpenSection>(
     s: &C,
     flags: Option<&Vec<bool>>,
     connectors: &[Vec<SectionPoint>],
     k: usize,
+    loop_ends: bool,
 ) -> Result<Open<C::Seg>> {
     enum Place {
         Start(usize),
@@ -240,7 +252,9 @@ fn cut_at<C: OpenSection>(
         let p = points.get(k).ok_or_else(|| off(c, k))?;
         let seg = s.segs().get(p.piece).ok_or_else(|| off(c, k))?;
         let q = seg.point_at(p.fraction);
-        places.push(if apart(q, seg.start()) <= MIN_EDGE {
+        places.push(if loop_ends && at_loop_end(seg, p.fraction) {
+            Place::End(p.piece)
+        } else if apart(q, seg.start()) <= MIN_EDGE {
             Place::Start(p.piece)
         } else if apart(q, seg.end()) <= MIN_EDGE {
             Place::End(p.piece)
@@ -411,11 +425,25 @@ fn halve_runs<S: OpenSeg>(runs: &mut Vec<Vec<Piece<S>>>, most: usize, by_roundin
 }
 
 /// The end of the last piece of `run` (or its start, with `start`) as a point of section `s` as
-/// given: on the given piece it comes from, at that piece's nearest parameter.
+/// given: on the given piece it comes from, at that piece's nearest parameter. Where that piece is
+/// a loop and the point its two ends, it is the end the piece leaves the point by.
 fn given_point<C: OpenSection>(s: &C, piece: &Piece<C::Seg>, start: bool) -> Option<SectionPoint> {
     let (seg, n) = piece;
     let at = if start { seg.start() } else { seg.end() };
-    let (fraction, _) = s.segs().get(*n)?.nearest(at);
+    let given = s.segs().get(*n)?;
+    let (mut fraction, _) = given.nearest(at);
+    if is_loop(given) && <C::Seg as OpenSeg>::apart(at, given.start()) <= MIN_EDGE {
+        let leaving = |g: &C::Seg, start: bool| {
+            if start {
+                g.direction(false)
+            } else {
+                g.direction(true) * -1.0
+            }
+        };
+        let way = leaving(seg, start);
+        let to_end = way.distance(leaving(given, false)) < way.distance(leaving(given, true));
+        fraction = if to_end { 1.0 } else { 0.0 };
+    }
     Some(SectionPoint {
         piece: *n,
         fraction,
@@ -461,13 +489,37 @@ pub fn match_open_loft_sections(
 }
 
 /// [`match_open_loft_sections`] for open sections of any pieces ([`OpenSection`]): the matched
-/// sections and the connectors shown.
+/// sections and the connectors shown. A connector at the end of a loop is there; where the
+/// sections do not match so, it is at the loop's start, the same point.
 fn matched_open<C: OpenSection>(
     sections: &[C],
     joins: &[Vec<bool>],
     connectors: &[Vec<SectionPoint>],
     max_segments: usize,
     by_rounding: bool,
+) -> Result<OpenMatch<C::Seg>> {
+    let matched =
+        |loop_ends: bool| matched_with(sections, joins, connectors, max_segments, loop_ends);
+    let named = matched(true);
+    let at_a_loop_end = |points: &Vec<SectionPoint>| {
+        sections.iter().zip(points).any(|(s, p)| {
+            let seg = s.segs().get(p.piece);
+            seg.is_some_and(|g| at_loop_end(g, p.fraction))
+        })
+    };
+    if named.is_err() && connectors.iter().any(at_a_loop_end) {
+        return matched(false).or(named);
+    }
+    named
+}
+
+/// [`matched_open`] with a loop's ends told apart or not, as [`cut_at`] takes `loop_ends`.
+fn matched_with<C: OpenSection>(
+    sections: &[C],
+    joins: &[Vec<bool>],
+    connectors: &[Vec<SectionPoint>],
+    max_segments: usize,
+    loop_ends: bool,
 ) -> Result<OpenMatch<C::Seg>> {
     let invalid = |reason: &'static str| SolidError::InvalidInput {
         operation: OP,
@@ -515,7 +567,7 @@ fn matched_open<C: OpenSection>(
                 at: Vec::new(),
             }
         } else {
-            cut_at(s, flags, connectors, k)?
+            cut_at(s, flags, connectors, k, loop_ends)?
         };
         if runs_against(before, ends(s, &o.pieces)) {
             let n = o.pieces.len();

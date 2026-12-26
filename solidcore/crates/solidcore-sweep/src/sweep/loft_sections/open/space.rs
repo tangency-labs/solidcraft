@@ -33,9 +33,9 @@ use cad_geom::path::PathSpan;
 use cad_geom::space_section::span_beziers;
 use cad_values::Seg2 as SketchSeg;
 
-use super::super::points::{eval_at, nearest_on_curve, run_curve, same_pass, spans_curve};
+use super::super::points::{eval_at, nearest_on_curve, passes, run_curve, spans_curve};
 use super::super::{runs, SectionPoint, ShownConnector, MIN_EDGE, OP};
-use super::{matched_open, OpenSection, OpenSeg};
+use super::{matched_open, Matched, OpenSection, OpenSeg};
 use crate::error::{Result, SolidError};
 use crate::math::Vec3;
 use crate::nurbs::crv_basic::Curve as NCurve;
@@ -343,41 +343,79 @@ fn piece_curve(span: &PathSpan) -> Option<runs::SectionCurve> {
     spans_curve(&spans)
 }
 
-/// The unit direction `span` goes in at the fraction `t` of its parameter, `None` where it has
-/// none.
-fn direction_at(span: &PathSpan, t: f64) -> Option<Vec3> {
-    let d = if t <= 0.0 {
-        span.direction(false)
-    } else if t >= 1.0 {
-        span.direction(true)
+/// How far along `spans`, end to end, the point `at` of them is.
+fn length_to(spans: &[PathSpan], at: SectionPoint) -> Option<f64> {
+    let before: f64 = spans.get(..at.piece)?.iter().map(OpenSeg::length).sum();
+    let span = spans.get(at.piece)?;
+    let part = if at.fraction <= 0.0 {
+        0.0
+    } else if at.fraction >= 1.0 {
+        OpenSeg::length(span)
     } else {
-        span.halves(t)?.0.direction(true)
+        OpenSeg::length(&span.halves(at.fraction)?.0)
     };
-    d.unitize().ok()
+    Some(before + part)
 }
 
-/// The domain of a run's curve.
-fn domain(c: &NCurve) -> Option<(f64, f64)> {
-    c.knots().first().copied().zip(c.knots().last().copied())
+/// Whether the match runs a section, given as `given`, the other way round: told by the order of
+/// its pieces, or where all are part of one by the end the first of them leaves.
+fn turned(given: &[PathSpan], (spans, from, _): &Matched<PathSpan>) -> bool {
+    let first = from.first().and_then(|f| f.first());
+    let last = from.last().and_then(|f| f.last());
+    if let Some((a, b)) = first.zip(last).filter(|(a, b)| a != b) {
+        return a > b;
+    }
+    let (Some(m), Some(g)) = (spans.first(), given.first()) else {
+        return false;
+    };
+    let off = |p: cad_values::Vec3, d: Vec3| {
+        v3(PathSpan::start(m)).distance(v3(p)) + m.direction(false).distance(d)
+    };
+    off(PathSpan::end(g), g.direction(true) * -1.0) < off(PathSpan::start(g), g.direction(false))
 }
 
-/// The unit direction of a run's curve at `t`, by the points a little either side of it.
-fn run_direction(c: &NCurve, t: f64) -> Option<Vec3> {
-    let (from, to) = domain(c)?;
-    let h = (to - from) * 1e-6;
-    (eval_at(c, (t + h).min(to))? - eval_at(c, (t - h).max(from))?)
-        .unitize()
-        .ok()
+/// How far along a section, in the way the match runs it, the point `at` of it as given is.
+fn along_match(given: &[PathSpan], turned: bool, at: SectionPoint) -> Option<f64> {
+    let along = length_to(given, at)?;
+    if turned {
+        Some(given.iter().map(OpenSeg::length).sum::<f64>() - along)
+    } else {
+        Some(along)
+    }
 }
 
-/// The place `found` of `p` on a run's curve, on the pass that goes along `along`
-/// ([`same_pass`]).
-fn on_pass(c: &NCurve, found: (f64, f64), p: Vec3, along: Option<Vec3>, within: f64) -> (f64, f64) {
-    let Some(ends) = domain(c) else { return found };
+/// Of the places a section passes a point at, the one looked for: that `want` along the section.
+/// The first of places as good.
+struct Sought<T> {
+    want: f64,
+    best: Option<(T, f64)>,
+}
+
+impl<T> Sought<T> {
+    fn new(want: f64) -> Self {
+        Self { want, best: None }
+    }
+
+    /// The place `place`, `along` the section.
+    fn offer(&mut self, place: T, along: f64) {
+        let off = (along - self.want).abs();
+        let same = 1e-9 * self.want.abs().max(1.0);
+        if self.best.as_ref().is_none_or(|b| off < b.1 - same) {
+            self.best = Some((place, off));
+        }
+    }
+}
+
+/// The places of `p` on a run's curve (parameter and gap), the nearest first ([`passes`]).
+fn run_passes(c: &NCurve, p: Vec3, within: f64) -> Vec<(f64, f64)> {
+    let ends = c.knots().first().copied().zip(c.knots().last().copied());
+    let (Some(found), Some(ends)) = (nearest_on_curve(c, p), ends) else {
+        return Vec::new();
+    };
     let mut breaks = c.knots().to_vec();
     breaks.dedup();
     let spans = breaks.len().saturating_sub(1);
-    same_pass(found, ends, spans, p, along, within, |t| eval_at(c, t))
+    passes(found, ends, spans, p, within, |t| eval_at(c, t))
 }
 
 /// The points a loft through open sections in space pairs with `point` on section `section`: one
@@ -387,9 +425,10 @@ fn on_pass(c: &NCurve, found: (f64, f64), p: Vec3, along: Option<Vec3>, within: 
 /// made into runs as the skin takes them ([`runs::loft_runs`]): a spline is one run of several
 /// pieces, so the sections need not have as many pieces. The point is found on the run it lies on,
 /// and each other section's is its run of the same column at the same parameter, on a given piece
-/// that run is made of. Where a section crosses itself, the point's own pass is taken, told by its
-/// direction there, and so is the other section's ([`same_pass`]). `None` for a section or a piece that is not there, or runs refused (that
-/// cannot be brought to one count).
+/// that run is made of. Where a section is at one point twice (it crosses itself, or a loop of it
+/// ends where it starts), the place meant is told by how far along the section it is, on the
+/// point's own section and on every other. `None` for a section or a piece that is not there, or
+/// runs refused (that cannot be brought to one count).
 ///
 /// # Errors
 /// Those of the match, and `InvalidInput` for a fraction not in [0, 1].
@@ -414,7 +453,6 @@ pub fn space_paired_points(
     };
     let at = v3(own.point_at(point.fraction));
     let within = MIN_EDGE * at.length().max(1.0);
-    let along = direction_at(own, point.fraction);
     let (matched, _) = matched_open(&given, joins, connectors, max_segments, by_rounding)?;
     let run_sections: Option<Vec<runs::RunSection>> = matched
         .iter()
@@ -435,65 +473,77 @@ pub fn space_paired_points(
         let pieces = run.pieces.iter().filter_map(|i| from.get(*i));
         pieces.flatten().copied().collect()
     };
+    let back: Vec<bool> = given
+        .iter()
+        .zip(&matched)
+        .map(|(sec, m)| turned(&sec.spans, m))
+        .collect();
+    let along_section =
+        |k: usize, at: SectionPoint| along_match(&given.get(k)?.spans, back.get(k).copied()?, at);
     // The run the point is on, of those made of its own piece, and its place there.
-    let mut best: Option<(usize, f64, f64, f64)> = None;
+    let Some(want) = along_section(section, point) else {
+        return Ok(None);
+    };
+    let mut place: Sought<(usize, f64)> = Sought::new(want);
+    let mut before = 0.0;
     for (r, run) in columns.get(section).into_iter().flatten().enumerate() {
-        if !pieces_of(section, run).contains(&point.piece) {
-            continue;
-        }
-        let Some(c) = run_curve(&run.curve) else {
-            continue;
+        let measured = runs::Measured::new(&run.curve);
+        let Some((c, measured)) = run_curve(&run.curve).zip(measured) else {
+            return Ok(None);
         };
-        let near = nearest_on_curve(&c, at).map(|found| on_pass(&c, found, at, along, within));
-        // (of two runs that cross at the point, the one that goes its way)
-        let turned = |t: f64| {
-            run_direction(&c, t)
-                .zip(along)
-                .map_or(0.0, |(d, a)| d.dot(a).abs())
-        };
-        let Some((t, gap)) = near else { continue };
-        let way = turned(t);
-        if best.is_none_or(|b| {
-            if gap <= within && b.2 <= within && (way - b.3).abs() > 1e-6 {
-                way > b.3
-            } else {
-                gap < b.2
+        if pieces_of(section, run).contains(&point.piece) {
+            for (t, gap) in run_passes(&c, at, within) {
+                if gap <= within {
+                    place.offer((r, t), before + measured.to(t));
+                }
             }
-        }) {
-            best = Some((r, t, gap, way));
         }
+        before += measured.total();
     }
-    let Some((r, t, _, _)) = best.filter(|b| b.2 <= within) else {
+    let Some(((r, t), _)) = place.best else {
         return Ok(None);
     };
     Ok(given
         .iter()
         .zip(&columns)
         .enumerate()
-        .map(|(k, (sec, runs))| {
+        .map(|(k, (sec, column))| {
             if k == section {
                 return Some(point);
             }
-            let run = runs.get(r)?;
+            let run = column.get(r)?;
             let c = run_curve(&run.curve)?;
             let there = eval_at(&c, t)?;
-            let along = run_direction(&c, t);
             let q = cad_values::Vec3::new(there.x, there.y, there.z);
-            let mut near: Option<(SectionPoint, f64)> = None;
+            let within = MIN_EDGE * there.length().max(1.0);
+            // How far along its section that is.
+            let mut want = runs::Measured::new(&run.curve)?.to(t);
+            for earlier in column.iter().take(r) {
+                want += runs::Measured::new(&earlier.curve)?.total();
+            }
+            let mut places: Vec<(SectionPoint, f64)> = Vec::new();
             for piece in pieces_of(k, run) {
                 let span = sec.spans.get(piece)?;
-                let mut found = span.nearest(q);
-                if !matches!(span, PathSpan::Line { .. }) {
-                    let within = MIN_EDGE * there.length().max(1.0);
+                let found = span.nearest(q);
+                let on_piece = if matches!(span, PathSpan::Line { .. }) {
+                    vec![found]
+                } else {
                     let on = |t: f64| Some(v3(span.point_at(t)));
-                    found = same_pass(found, (0.0, 1.0), 2, there, along, within, on);
-                }
-                let (fraction, gap) = found;
-                if near.is_none_or(|n| gap < n.1) {
-                    near = Some((SectionPoint { piece, fraction }, gap));
-                }
+                    passes(found, (0.0, 1.0), 2, there, within, on)
+                };
+                places.extend(
+                    on_piece
+                        .into_iter()
+                        .map(|(fraction, gap)| (SectionPoint { piece, fraction }, gap)),
+                );
             }
-            near.map(|n| n.0)
+            // Only where the section is at the point: a place beside it is not the point.
+            let nearest = places.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+            let mut place: Sought<SectionPoint> = Sought::new(want);
+            for (at, _) in places.iter().filter(|p| p.1 <= nearest.max(within)) {
+                place.offer(*at, along_section(k, *at)?);
+            }
+            place.best.map(|(at, _)| at)
         })
         .collect())
 }
@@ -1019,6 +1069,153 @@ mod tests {
                 assert!((quarter(0.25) - quarter(0.75)).abs() > 0.49);
             }
         }
+    }
+
+    /// A smooth loop of two cubics from (10,0,0) round (-10,0,0) and back, with a line after it that
+    /// goes on the way the loop ends, beside two lines. The loop's start pairs with the first
+    /// line's start, its far side with that line's middle (its halves are alike), and its end with
+    /// the line's end; places just inside its ends pair beside those. Both ways, and with the loop
+    /// drawn from its other end.
+    #[test]
+    fn a_loops_start_and_its_end_are_told_apart() {
+        let cubic = |p: [V; 4]| PathSpan::Bezier(SpaceBezier::cubic(p).unwrap());
+        let forth = vec![
+            cubic([
+                v(10., 0., 0.),
+                v(10., 8., 0.),
+                v(-10., 8., 0.),
+                v(-10., 0., 0.),
+            ]),
+            cubic([
+                v(-10., 0., 0.),
+                v(-10., -8., 0.),
+                v(10., -8., 0.),
+                v(10., 0., 0.),
+            ]),
+            line(v(10., 0., 0.), v(10., 30., 0.)),
+        ];
+        let back: Vec<PathSpan> = forth.iter().rev().map(PathSpan::reversed).collect();
+        let beside = polyline(&[v(0., -40., 50.), v(10., 0., 50.), v(10., 30., 50.)]);
+        for (spans, joined, drawn_back) in [
+            (forth, vec![false, true, false], false),
+            (back, vec![false, false, true], true),
+        ] {
+            let both = [beside.clone(), SpaceSection { spans }];
+            let joins = [vec![], joined];
+            // a place along the loop and its line: 0 the start, 1 the far side, 2 the end
+            let on_loop = |piece: usize, t: f64| {
+                if drawn_back {
+                    point(2 - piece, 1.0 - t)
+                } else {
+                    point(piece, t)
+                }
+            };
+            let place = |p: SectionPoint| {
+                if drawn_back {
+                    3.0 - (p.piece as f64 + p.fraction)
+                } else {
+                    p.piece as f64 + p.fraction
+                }
+            };
+            let pair = |k: usize, p: SectionPoint| {
+                space_paired_points(&both, &joins, &[], k, p, 100, false)
+                    .unwrap()
+                    .unwrap()
+            };
+            for (piece, t, want, within) in [
+                (0, 0.0, 0.0, 1e-6),
+                (0, 0.001, 0.0, 0.01),
+                (0, 1.0, 0.5, 1e-6),
+                (1, 0.0, 0.5, 1e-6),
+                (1, 0.999, 1.0, 0.01),
+                (1, 1.0, 1.0, 1e-6),
+            ] {
+                let p = pair(1, on_loop(piece, t));
+                let got = p[0].piece as f64 + p[0].fraction;
+                assert!((got - want).abs() < within, "{piece} {t}: {p:?}");
+            }
+            for (t, want) in [(0.0, 0.0), (0.5, 1.0), (1.0, 2.0)] {
+                let p = pair(0, point(0, t));
+                assert!((place(p[1]) - want).abs() < 1e-6, "{t}: {p:?}");
+            }
+        }
+    }
+
+    /// A line, a loop drawn as one cubic, and a line, beside three lines.
+    fn loop_between_lines() -> [SpaceSection; 2] {
+        let ring = [
+            v(11., 0., 0.),
+            v(0., 12., 0.),
+            v(0., -12., 0.),
+            v(11., 0., 0.),
+        ];
+        [
+            polyline(&[
+                v(0., 0., 50.),
+                v(9., -3., 50.),
+                v(19., 0., 50.),
+                v(30., -3., 50.),
+            ]),
+            SpaceSection {
+                spans: vec![
+                    line(v(0., 0., 0.), ring[0]),
+                    PathSpan::Bezier(SpaceBezier::cubic(ring).unwrap()),
+                    line(ring[3], v(30., -3., 0.)),
+                ],
+            },
+        ]
+    }
+
+    /// A connector at the end of a loop cuts there, as one at the start of the line after it does.
+    /// So does one at the end of a section that ends in a loop, which is where the sections end
+    /// anyway. Where the loop's end cannot pair (the other point is the joint before the loop), it
+    /// is the loop's start, as before.
+    #[test]
+    fn a_connector_at_a_loops_end_is_at_its_end() {
+        let matched = |both: &[SpaceSection], connectors: &[Vec<SectionPoint>]| {
+            match_open_space_loft_sections(both, &[], connectors, 100, false)
+                .unwrap()
+                .sections
+        };
+        let both = loop_between_lines();
+        assert_eq!(
+            matched(&both, &[vec![point(1, 1.0), point(1, 1.0)]]),
+            matched(&both, &[vec![point(2, 0.0), point(2, 0.0)]])
+        );
+        let two = both.map(|s| SpaceSection {
+            spans: s.spans[..2].to_vec(),
+        });
+        assert_eq!(
+            matched(&two, &[vec![point(1, 1.0), point(1, 1.0)]]),
+            matched(&two, &[])
+        );
+        assert_eq!(
+            matched(&two, &[vec![point(0, 1.0), point(1, 1.0)]]),
+            matched(&two, &[vec![point(0, 1.0), point(1, 0.0)]])
+        );
+    }
+
+    /// On a section that runs against the one before it, the joint the loft comes to first is the
+    /// loop's end, and is shown as that; the next, the loop's start, is the end of the line drawn
+    /// before it.
+    #[test]
+    fn a_turned_loops_joints_are_shown_at_their_own_ends() {
+        let [beside, ring] = loop_between_lines();
+        // drawn from (30,-3,0): the line, the loop as it was, the line
+        let [first, ring, last] = ring.spans[..] else {
+            panic!()
+        };
+        let drawn = SpaceSection {
+            spans: vec![last.reversed(), ring, first.reversed()],
+        };
+        let shown = match_open_space_loft_sections(&[beside, drawn], &[], &[], 100, false)
+            .unwrap()
+            .shown;
+        let on_drawn: Vec<SectionPoint> = shown.iter().map(|c| c.points[1]).collect();
+        assert_eq!(
+            on_drawn,
+            [point(2, 1.0), point(1, 1.0), point(0, 1.0), point(0, 0.0)]
+        );
     }
 
     /// Two connectors in one order on A and the other on B are refused as crossing, as on

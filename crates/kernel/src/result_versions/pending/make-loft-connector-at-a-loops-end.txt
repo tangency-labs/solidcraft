@@ -1,0 +1,1 @@
+make: a connector at the end of a loop drawn as one curve, in a surface loft through 3D sketch curves, stands at that end, not at the start of the loop (#38791)

@@ -488,6 +488,58 @@ fn length(c: &Chain) -> f64 {
     total
 }
 
+/// The length of a Bézier span from its start to `t` (on its own width 1), by [`GAUSS_8`] on each
+/// of 16 pieces, as [`cad_geom::path::PathSpan::length`] measures a given piece: one rule over the
+/// whole of a span that turns sharply is off by up to a hundredth of its length.
+fn length_to(s: &[H], t: f64) -> f64 {
+    const PIECES: u8 = 16;
+    let step = t / f64::from(PIECES);
+    let mut total = 0.0;
+    for i in 0..PIECES {
+        for (x, wt) in GAUSS_8 {
+            total += wt * 0.5 * step * speed(s, step * (f64::from(i) + 0.5 * (x + 1.0)));
+        }
+    }
+    total
+}
+
+/// A run's curve, to measure along.
+pub(super) struct Measured {
+    chain: Chain,
+    /// Its first knot.
+    from: f64,
+}
+
+impl Measured {
+    /// `None` for a curve that is not a valid run's.
+    pub(super) fn new(c: &SectionCurve) -> Option<Self> {
+        Some(Self {
+            chain: chain_of(c).ok()?,
+            from: *c.knots.first()?,
+        })
+    }
+
+    /// Its whole length.
+    pub(super) fn total(&self) -> f64 {
+        self.chain.spans.iter().map(|s| length_to(s, 1.0)).sum()
+    }
+
+    /// Its length from its start to its parameter `t`.
+    pub(super) fn to(&self, t: f64) -> f64 {
+        let mut total = 0.0;
+        let mut at = self.from;
+        for (s, w) in self.chain.spans.iter().zip(&self.chain.widths) {
+            let share = (t - at) / w;
+            if share <= 0.0 {
+                break;
+            }
+            total += length_to(s, share.min(1.0));
+            at += w;
+        }
+        total
+    }
+}
+
 /// A Bézier span's speed at `t` (on its own width 1), from the legs of de Casteljau's
 /// construction on the homogeneous points: the sub-span after `t` leaves its start with
 /// `p (w1 / w0) (P1 - P0) / (1 - t)`, the one before arrives with `p (w[p-1] / w[p]) (P[p] -
@@ -1968,6 +2020,29 @@ mod tests {
             degree: 3,
             knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
             points: p.iter().map(|q| [q[0], q[1], q[2], 1.0]).collect(),
+        }
+    }
+
+    /// The loop with control points (11,0), (0,12), (0,-12), (11,0) is 23.215299830298 long (its
+    /// speed integrated apart from the kernel, on 200 pieces), and half that at half its parameter,
+    /// as it is its own mirror image. One Gauss rule over the whole of it is 0.0029 short.
+    #[test]
+    fn a_run_is_measured_along_its_curve() {
+        let ring = cubic([
+            [11.0, 0.0, 0.0],
+            [0.0, 12.0, 0.0],
+            [0.0, -12.0, 0.0],
+            [11.0, 0.0, 0.0],
+        ]);
+        let along = Measured::new(&ring).unwrap();
+        let whole = 23.215_299_830_298_324;
+        for (got, want) in [
+            (along.total(), whole),
+            (along.to(1.0), whole),
+            (along.to(0.5), 0.5 * whole),
+            (along.to(0.0), 0.0),
+        ] {
+            assert!((got - want).abs() < 1e-9, "{got} for {want}");
         }
     }
 
