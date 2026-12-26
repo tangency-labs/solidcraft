@@ -20,7 +20,7 @@ use crate::format::MAX_REAL;
 use crate::json_budget::{
     BorrowedKey, MAX_SMALL_VALUE_BYTES, MAX_VALUE_MEMORY_BYTES, NumberDepthSeed, check_numbers_str, from_str_bounded, from_str_bounded_typed,
 };
-use crate::profile_refs::{MAX_SIDED_CURVES, MAX_SIDED_LOOP_CURVES, MAX_SIDED_PROFILES};
+use crate::profile_refs::{MAX_MODEL_WHOLE_HOLES, MAX_SIDED_CURVES, MAX_SIDED_LOOP_CURVES, MAX_SIDED_PROFILES};
 use crate::{DocError, Result};
 
 /// Upper bound on arrays and objects visited looking for face anchors.
@@ -997,6 +997,7 @@ fn validate_profile_slice(s: &str) -> Result<()> {
         && !s.contains("linked_faces")
         && !s.contains("sided_curves")
         && !s.contains("sides")
+        && !s.contains("holes")
         && !s.contains("mixed")
         && !s.contains("drawn_material")
         && !s.contains("\\u")
@@ -2881,6 +2882,7 @@ fn validate_selection(s: &str, in_mixed: bool) -> Result<()> {
             let mut links: Option<&'de RawValue> = None;
             let mut loops: Option<&'de RawValue> = None;
             let mut sides: Option<&'de RawValue> = None;
+            let mut holes: Option<&'de RawValue> = None;
             let mut picks: Option<&'de RawValue> = None;
             let mut other_key = false;
             while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
@@ -2891,6 +2893,7 @@ fn validate_selection(s: &str, in_mixed: bool) -> Result<()> {
                     "links" => links = Some(map.next_value::<&'de RawValue>()?),
                     "loops" => loops = Some(map.next_value::<&'de RawValue>()?),
                     "sides" => sides = Some(map.next_value::<&'de RawValue>()?),
+                    "holes" => holes = Some(map.next_value::<&'de RawValue>()?),
                     "picks" => picks = Some(map.next_value::<&'de RawValue>()?),
                     _ => {
                         other_key = true;
@@ -2898,8 +2901,9 @@ fn validate_selection(s: &str, in_mixed: bool) -> Result<()> {
                     }
                 }
             }
-            // `picks` belongs to a mixed list alone.
-            let other_key = other_key || (picks.is_some() && kind.as_deref() != Some("mixed"));
+            // `picks` belongs to a mixed list alone, `holes` to a curve pick.
+            let other_key =
+                other_key || (picks.is_some() && kind.as_deref() != Some("mixed")) || (holes.is_some() && kind.as_deref() != Some("curves"));
             match kind.as_deref() {
                 Some("mixed") => {
                     if self.1 || other_key || profiles.is_some() || associations.is_some() || links.is_some() || loops.is_some() || sides.is_some() {
@@ -2946,6 +2950,14 @@ fn validate_selection(s: &str, in_mixed: bool) -> Result<()> {
                     }
                 }
                 Some("curves") => {
+                    if let Some(holes_raw) = holes {
+                        let Some(loops_raw) = loops else {
+                            return Err(fail(self.0, invalid_offset_ref()));
+                        };
+                        if let Err(err) = validate_curve_holes_str(loops_raw.get(), holes_raw.get()) {
+                            return Err(fail(self.0, err));
+                        }
+                    }
                     if let Some(sides_raw) = sides {
                         let Some(loops_raw) = loops else {
                             return Err(fail(self.0, invalid_offset_ref()));
@@ -3113,28 +3125,54 @@ fn validate_sided_loops_str(s: &str) -> Result<()> {
     de.deserialize_seq(LoopsVisitor).and_then(|()| de.end()).map_err(|_| invalid_offset_ref())
 }
 
-fn validate_curve_sides_str(loops_s: &str, sides_s: &str) -> Result<()> {
-    fn parse_raw_list(s: &str, max: usize) -> Result<Vec<&RawValue>> {
-        struct RawListVisitor(usize);
-        impl<'de> Visitor<'de> for RawListVisitor {
-            type Value = Vec<&'de RawValue>;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("bounded JSON array")
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Vec<&'de RawValue>, A::Error> {
-                let mut out = Vec::new();
-                while let Some(raw) = seq.next_element::<&'de RawValue>()? {
-                    if out.len() >= self.0 {
-                        return Err(de::Error::custom("too many entries"));
-                    }
-                    out.push(raw);
+/// A JSON array of at most `max` entries, each left as text.
+fn parse_raw_list(s: &str, max: usize) -> Result<Vec<&RawValue>> {
+    struct RawListVisitor(usize);
+    impl<'de> Visitor<'de> for RawListVisitor {
+        type Value = Vec<&'de RawValue>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("bounded JSON array")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Vec<&'de RawValue>, A::Error> {
+            let mut out = Vec::new();
+            while let Some(raw) = seq.next_element::<&'de RawValue>()? {
+                if out.len() >= self.0 {
+                    return Err(de::Error::custom("too many entries"));
                 }
-                Ok(out)
+                out.push(raw);
+            }
+            Ok(out)
+        }
+    }
+    let mut de = serde_json::Deserializer::from_str(s);
+    de.deserialize_seq(RawListVisitor(max)).and_then(|v| de.end().map(|()| v)).map_err(|_| invalid_offset_ref())
+}
+
+/// A curve pick's `holes`: one list per loop, of the curves of each hole.
+fn validate_curve_holes_str(loops_s: &str, holes_s: &str) -> Result<()> {
+    let loops = parse_raw_list(loops_s, MAX_SIDED_PROFILES)?;
+    let holes = parse_raw_list(holes_s, MAX_SIDED_PROFILES)?;
+    if holes.len() != loops.len() {
+        return Err(invalid_offset_ref());
+    }
+    let mut remaining = MAX_SIDED_CURVES;
+    for of_loop in holes {
+        for hole in parse_raw_list(of_loop.get(), MAX_MODEL_WHOLE_HOLES)? {
+            let curves = parse_raw_list(hole.get(), MAX_SIDED_LOOP_CURVES)?;
+            remaining = remaining.checked_sub(curves.len()).ok_or_else(invalid_offset_ref)?;
+            if curves.is_empty() {
+                return Err(invalid_offset_ref());
+            }
+            for curve in curves {
+                let mut de = serde_json::Deserializer::from_str(curve.get());
+                BoundedIdSeed.deserialize(&mut de).map_err(|_| invalid_offset_ref())?;
             }
         }
-        let mut de = serde_json::Deserializer::from_str(s);
-        de.deserialize_seq(RawListVisitor(max)).and_then(|v| de.end().map(|()| v)).map_err(|_| invalid_offset_ref())
     }
+    Ok(())
+}
+
+fn validate_curve_sides_str(loops_s: &str, sides_s: &str) -> Result<()> {
     fn is_empty_array(s: &str) -> bool {
         struct EmptyVisitor;
         impl<'de> Visitor<'de> for EmptyVisitor {
