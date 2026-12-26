@@ -2881,12 +2881,16 @@ jobs:
   # failed nor fully passed (cancelled) leaves the issue as it is. The only job that may write issues.
   nightly-alert:
     name: Nightly alert
-    needs: [dependency-advisories, changes, checks-queue, ci, build-tests, gpu-path-tests, action-matrix, action-matrix-determinism, property-tests]
+    needs: [dependency-advisories, changes, checks-queue, ci, build-tests, gpu-path-tests, windows-fxc, action-matrix, action-matrix-determinism, property-tests]
     if: always() && github.event_name == 'schedule'
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
     timeout-minutes: ${{ vars.CI_RUNNER && 15 || 5 }}
     permissions:
       issues: write
+      # To name the pull requests merged since the last nightly that finished.
+      contents: read
+      pull-requests: read
+      actions: read
     steps:
       - name: Open, update or close the nightly issue
         env:
@@ -2905,6 +2909,25 @@ jobs:
             body="The nightly run on ${SHA:0:9} failed: $RUN_URL
 
           Failed jobs: $(paste -sd , - <<<"$failed" | sed 's/,/, /g')."
+            # Some of the Windows shader tests run in the nightly only, after the merge: name the pull
+            # requests that changed the graphics crates or Cargo.lock since the last nightly that finished
+            # (two days ago if that can't be read).
+            if grep -qx windows-fxc <<<"$failed"; then
+              since=$(gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?event=schedule&per_page=20" \
+                --jq "[.workflow_runs[] | select(.id != $GITHUB_RUN_ID and (.conclusion == \"success\" or .conclusion == \"failure\"))] | first | .created_at // empty") || since=
+              since=${since:-$(date -u -d '2 days ago' +%Y-%m-%dT%H:%M:%SZ)}
+              prs=$(
+                set -e
+                for path in crates/gpu crates/viewport-gpu crates/viewport crates/render crates/color crates/doc/src/gpu_plan.rs Cargo.lock; do
+                  gh api --paginate "repos/$GH_REPO/commits?sha=$SHA&since=$since&path=$path&per_page=100" --jq '.[].sha'
+                done | sort -u | while read -r commit; do
+                  gh api "repos/$GH_REPO/commits/$commit/pulls" --jq '.[] | select(.merged_at != null and .base.ref == "main") | "#\(.number)"'
+                done | sort -u | paste -sd , - | sed 's/,/, /g'
+              ) || prs="the list could not be read"
+              body="$body
+
+          The Windows shader tests failed. Pull requests merged since $since that changed the graphics crates or Cargo.lock: ${prs:-none}."
+            fi
             if [ -n "$issue" ]; then
               gh issue comment "$issue" --body "$body"
             else
