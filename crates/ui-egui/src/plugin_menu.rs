@@ -80,6 +80,10 @@ pub(crate) struct State {
     folder_consents: std::collections::BTreeMap<u64, solidcraft_engine::plugin::folders::DialogFolders>,
     panel_pick: Option<PanelPick>,
     panel_runs: Vec<PanelRun>,
+    /// Monotonic counter incremented whenever a panel run finishes (succeeded, failed or
+    /// disconnected), so `commit_only` form drafts can settle even if the command failed or left
+    /// the field's value unchanged.
+    pub(crate) panel_runs_settled: u64,
     /// The dialog the viewport previews this pass, found before the dialogs are taken out of
     /// `dialogs` to be drawn (`preview_commands` cannot find a dialog that is out of the list).
     previewed: Option<u64>,
@@ -3260,6 +3264,11 @@ pub(crate) fn run_panel(app: &mut SolveApp, command: String, params: Value) -> R
     Ok(())
 }
 
+/// Whether any panel action for the active design is still running in the control queue.
+pub(crate) fn has_panel_runs_in_flight(app: &SolveApp) -> bool {
+    app.plugin_menu.panel_runs.iter().any(|run| run.session == app.session.uid)
+}
+
 /// Whether this queued request came from a panel in the active design.
 pub(crate) fn is_panel_run(app: &SolveApp, serial: u64) -> bool {
     app.plugin_menu.panel_runs.iter().any(|run| run.serial == serial && run.session == app.session.uid)
@@ -3331,11 +3340,13 @@ pub(crate) fn poll(app: &mut SolveApp) {
                     continue;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    app.plugin_menu.panel_runs_settled = app.plugin_menu.panel_runs_settled.wrapping_add(1);
                     app.set_status(tr!(app, "ui.plugin_no_result").to_owned(), true);
                     continue;
                 }
             },
         };
+        app.plugin_menu.panel_runs_settled = app.plugin_menu.panel_runs_settled.wrapping_add(1);
         if value.get("ok") != Some(&Value::Bool(true)) {
             if let Some(reason) = panel_refusal_reason(&value) {
                 app.set_localized_status(reason, false);

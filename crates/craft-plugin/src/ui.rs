@@ -148,6 +148,10 @@ pub struct Field {
     pub kind: FieldKind,
     pub choices: Vec<String>,
     pub on_change: Option<String>,
+    /// When `true`, `on_change` runs on Enter, focus loss, or drag release instead of every edit.
+    /// Applies to `text`, `number`, `length`, and `angle` fields; `false` by default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub commit_only: bool,
 }
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -670,6 +674,9 @@ impl Layout {
                         || field.choices.iter().any(|choice| !plain(choice, 240))
                     {
                         return Err(invalid("runtime.ui.form", "distinct field keys and printable labels required"));
+                    }
+                    if field.commit_only && !matches!(field.kind, FieldKind::Text | FieldKind::Number | FieldKind::Length | FieldKind::Angle) {
+                        return Err(invalid("runtime.ui.form", "commit_only applies only to text, number, length and angle fields"));
                     }
                     optional(&field.on_change)?;
                 }

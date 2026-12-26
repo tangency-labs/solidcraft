@@ -111,6 +111,7 @@ fn widget(value: wit::Widget) -> model::Widget {
                     kind: enum_from!(field.kind, FieldKind, FieldKind, Number, Length, Angle, Text, Toggle, Choice, Selection),
                     choices: field.choices,
                     on_change: field.on_change,
+                    commit_only: false,
                 })
                 .collect(),
         }),
@@ -220,12 +221,19 @@ fn event(value: &model::UiEvent) -> wit::UiEvent {
     }
 }
 fn validate(mut value: model::Declarations, runtime: &craft_plugin::RuntimeManifest) -> Result<model::Declarations> {
-    // Whether a panel starts hidden, and its opening height, are manifest hints the WIT declarations do not carry.
+    // Manifest-only panel and form hints that the `ui@0.1` WIT declarations do not carry.
     if let Some(approved) = runtime.ui.as_ref() {
         for panel in &mut value.panels {
             if let Some(declared) = approved.panel(&panel.id) {
                 panel.initially_visible = declared.initially_visible;
                 panel.default_height = declared.default_height;
+                for (node, declared_node) in panel.layout.nodes.iter_mut().zip(&declared.layout.nodes) {
+                    if let (model::Widget::Form(form), model::Widget::Form(declared_form)) = (&mut node.widget, &declared_node.widget) {
+                        for (field, declared_field) in form.fields.iter_mut().zip(&declared_form.fields) {
+                            field.commit_only = declared_field.commit_only;
+                        }
+                    }
+                }
             }
         }
     }
@@ -389,4 +397,64 @@ pub(crate) fn describe<H: PluginHost + 'static>(
     let expired = store.data().deadline.expired(store.data().now());
     host = store.into_data().host;
     (host, outcome.map_err(|error| with_limits(deadline_instead_of_late_fuel(error, expired), limits.deadline_ms)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn validate_preserves_manifest_commit_only_hint() {
+        let manifest = craft_plugin::parse_manifest(
+            &serde_json::to_vec(&json!({
+                "id": "cam",
+                "name": "CAM",
+                "version": "1.0.0",
+                "capabilities": ["commands@0.2", "ui@0.1"],
+                "runtime": {
+                    "module": "cam.wasm",
+                    "commands": [],
+                    "entries": [{"name": "filter", "effect": "read"}],
+                    "ui": {
+                        "ui_version": 1,
+                        "panels": [{
+                            "id": "tools",
+                            "title": "Tools",
+                            "zones": ["right"],
+                            "layout": {
+                                "root": 0,
+                                "nodes": [{
+                                    "widget": {
+                                        "form": {
+                                            "bind": "/filter",
+                                            "fields": [{
+                                                "key": "query",
+                                                "label": "Filter",
+                                                "kind": "text",
+                                                "choices": [],
+                                                "on_change": "filter",
+                                                "commit_only": true
+                                            }]
+                                        }
+                                    }
+                                }]
+                            }
+                        }],
+                        "workspaces": []
+                    }
+                }
+            }))
+            .unwrap(),
+            "cam",
+        )
+        .unwrap();
+        let runtime = manifest.runtime.unwrap();
+        let mut described = runtime.ui.clone().unwrap();
+        let model::Widget::Form(form) = &mut described.panels[0].layout.nodes[0].widget else { panic!("expected form") };
+        form.fields[0].commit_only = false;
+        let validated = validate(described, &runtime).unwrap();
+        let model::Widget::Form(form) = &validated.panels[0].layout.nodes[0].widget else { panic!("expected form") };
+        assert!(form.fields[0].commit_only, "manifest commit_only hint is preserved");
+    }
 }

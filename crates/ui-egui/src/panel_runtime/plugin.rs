@@ -32,6 +32,10 @@ struct Snapshot {
     /// The failure banners the user closed since the last frame's sync: plugin and the `seq` of
     /// the failure the banner showed, so a later failure stays shown.
     dismissed: BTreeSet<(String, u64)>,
+    /// Monotonic count of finished panel runs (`plugin_menu::State::panel_runs_settled`).
+    panel_runs_settled: u64,
+    /// Whether any panel run for the active design is still waiting or executing.
+    panel_runs_in_flight: bool,
 }
 struct QueuedAction {
     document: String,
@@ -216,6 +220,7 @@ pub(super) fn sync(app: &mut crate::SolveApp) -> PanelResult<()> {
         let panel =
             current.panels.values().find(|panel| panel.plugin == plugin && panel.panel.id == event.panel && panel.approval == approval).cloned();
         drop(current);
+        let mut had_run_error = false;
         if let Some(panel) = panel {
             if event.event == model::EventKind::Change && event.value.is_none() {
                 crate::plugin_menu::start_panel_picking(app, plugin, approval, entry, event);
@@ -224,8 +229,16 @@ pub(super) fn sync(app: &mut crate::SolveApp) -> PanelResult<()> {
             let params = json!({"approval":panel.approval,"params":event,"ui_event":event});
             if let Err(reason) = crate::plugin_menu::run_panel(app, format!("{plugin}.{entry}"), params) {
                 app.set_status(reason, true);
+                had_run_error = true;
             }
         }
+        if had_run_error {
+            app.plugin_menu.panel_runs_settled = app.plugin_menu.panel_runs_settled.wrapping_add(1);
+        }
+    }
+    if let Ok(mut snapshot) = state.0.try_borrow_mut() {
+        snapshot.panel_runs_settled = app.plugin_menu.panel_runs_settled;
+        snapshot.panel_runs_in_flight = crate::plugin_menu::has_panel_runs_in_flight(app);
     }
     let panels = state.0.try_borrow().map_err(|_| error(Rule::Lifecycle, "plugin panel data borrowed"))?.panels.clone();
     let mut failure = None;
@@ -448,7 +461,18 @@ impl PanelController for PluginController {
         let units = panel.units.as_str();
         let images = self.state.0.try_borrow().ok().and_then(|snapshot| snapshot.images.get(&panel.plugin).cloned());
         let folder = self.state.0.try_borrow().ok().and_then(|snapshot| snapshot.folders.get(&panel.plugin).cloned());
-        ui.ctx().data_mut(|data| data.insert_temp(folder_id(&panel.plugin), folder));
+        let settle = self
+            .state
+            .0
+            .try_borrow()
+            .ok()
+            .map(|snapshot| PanelSettle { settled: snapshot.panel_runs_settled, in_flight: snapshot.panel_runs_in_flight });
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(folder_id(&panel.plugin), folder);
+            if let Some(settle) = settle {
+                data.insert_temp(panel_settle_id(), settle);
+            }
+        });
         let mut events = Vec::new();
         ui.push_id((&context.workspace.0, &self.id), |ui| {
             draw_with_images(ui, &panel, images.as_ref(), panel.panel.layout.root, &mut events, units, 0);
@@ -483,6 +507,110 @@ pub(super) type Actions = Vec<(String, model::UiEvent)>;
 /// The edits of a field a [`Draft`] waits for.
 const MAX_PENDING_EDITS: usize = 64;
 
+/// The panel-run settlement state shared from `sync` to `commit_only` form drafts.
+#[derive(Clone, Copy, Default)]
+pub(super) struct PanelSettle {
+    pub(super) settled: u64,
+    pub(super) in_flight: bool,
+}
+
+fn panel_settle_id() -> egui::Id {
+    egui::Id::unique("plugin-panel-runs-settle")
+}
+
+fn current_settle(ui: &egui::Ui) -> PanelSettle {
+    ui.ctx().data(|data| data.get_temp::<PanelSettle>(panel_settle_id())).unwrap_or_default()
+}
+
+#[cfg(test)]
+pub(super) fn set_panel_settle_for_test(ctx: &egui::Context, settled: u64, in_flight: bool) {
+    ctx.data_mut(|data| data.insert_temp(panel_settle_id(), PanelSettle { settled, in_flight }));
+}
+
+#[derive(Clone)]
+enum PendingDraftValue {
+    Text(String),
+    Number(f64),
+}
+
+#[derive(Clone)]
+struct PendingCommit {
+    path: String,
+    entry: String,
+    value: model::UiValue,
+    draft: PendingDraftValue,
+    rendered_pass: u64,
+}
+
+fn panel_pending_commits_id(panel: &PanelSnapshot) -> egui::Id {
+    egui::Id::unique((&panel.plugin, &panel.panel.id, "pending-commit-drafts"))
+}
+
+fn record_pending_commit(ui: &egui::Ui, panel: &PanelSnapshot, field_id: egui::Id, pending: Option<PendingCommit>) {
+    let key = panel_pending_commits_id(panel);
+    ui.ctx().data_mut(|data| {
+        let mut entries = data.get_temp::<Vec<(egui::Id, PendingCommit)>>(key).unwrap_or_default();
+        match pending {
+            Some(entry) => {
+                if let Some((_, existing)) = entries.iter_mut().find(|(id, _)| *id == field_id) {
+                    *existing = entry;
+                } else {
+                    entries.push((field_id, entry));
+                }
+            }
+            None => {
+                entries.retain(|(id, _)| *id != field_id);
+            }
+        }
+        data.insert_temp(key, entries);
+    });
+}
+
+fn flush_hidden_commit_drafts(ui: &egui::Ui, panel: &PanelSnapshot, actions: &mut Actions) {
+    let key = panel_pending_commits_id(panel);
+    let pass = ui.ctx().cumulative_pass_nr();
+    let settle = current_settle(ui);
+    let flushed: Vec<(egui::Id, PendingCommit)> = ui.ctx().data_mut(|data| {
+        let Some(mut entries) = data.get_temp::<Vec<(egui::Id, PendingCommit)>>(key) else {
+            return Vec::new();
+        };
+        let mut due = Vec::new();
+        entries.retain(|(id, entry)| {
+            if entry.rendered_pass != pass {
+                due.push((*id, entry.clone()));
+                false
+            } else {
+                true
+            }
+        });
+        data.insert_temp(key, entries);
+        due
+    });
+    for (field_id, pending) in flushed {
+        actions.push((pending.entry, event(panel, model::EventKind::Change, &pending.path, None, Some(pending.value))));
+        ui.ctx().data_mut(|data| match pending.draft {
+            PendingDraftValue::Text(submitted) => {
+                if let Some(mut draft) = data.get_temp::<Draft<String>>(field_id) {
+                    draft.dirty = false;
+                    draft.submitted.clear();
+                    draft.submitted.push(submitted);
+                    draft.submitted_at_settled = Some(settle.settled);
+                    data.insert_temp(field_id, draft);
+                }
+            }
+            PendingDraftValue::Number(submitted) => {
+                if let Some(mut draft) = data.get_temp::<Draft<f64>>(field_id) {
+                    draft.dirty = false;
+                    draft.submitted.clear();
+                    draft.submitted.push(submitted);
+                    draft.submitted_at_settled = Some(settle.settled);
+                    data.insert_temp(field_id, draft);
+                }
+            }
+        });
+    }
+}
+
 /// What a form field shows while the plugin has yet to answer its newest edit. The next edit goes on
 /// from this, not from the older value still in the panel's data.
 #[derive(Clone)]
@@ -491,13 +619,32 @@ struct Draft<T> {
     value: T,
     /// The source values that will acknowledge the edits not answered yet, oldest first.
     submitted: Vec<T>,
+    /// True while a `commit_only` field has unsent user edits, so an unrelated host update does
+    /// not overwrite what the user is typing or dragging (while a clean focused field still adopts
+    /// host updates).
+    dirty: bool,
+    /// True when the host updated a clean (`!dirty`) `commit_only` field while its widget may
+    /// still hold an older internal text buffer (such as `egui::DragValue`'s edit string), so
+    /// blurring without typing does not send the stale buffer back.
+    clean_host_updated: bool,
+    /// The `panel_runs_settled` count when the last `commit_only` value was submitted; once a
+    /// subsequent panel run finishes with no runs left in flight, an unchanged source settles the
+    /// draft back to the host value.
+    submitted_at_settled: Option<u64>,
 }
 
 impl<T: Clone + PartialEq + Send + Sync + 'static> Draft<T> {
     /// The field's draft, brought up to date with the panel's `source` value.
     fn load(ui: &egui::Ui, id: egui::Id, source: T) -> Self {
         let Some(mut draft) = ui.ctx().data_mut(|data| data.get_temp::<Self>(id)) else {
-            return Self { observed_source: source.clone(), value: source, submitted: Vec::new() };
+            return Self {
+                observed_source: source.clone(),
+                value: source,
+                submitted: Vec::new(),
+                dirty: false,
+                clean_host_updated: false,
+                submitted_at_settled: None,
+            };
         };
         if draft.observed_source != source {
             // Only an observed acknowledgement of the latest edit ends its pending state: one of an
@@ -505,10 +652,44 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> Draft<T> {
             // the value as it was typed: one converted between units may differ in its last bit.
             if let Some(at) = draft.submitted.iter().position(|submitted| *submitted == source) {
                 draft.submitted.drain(..=at);
-            } else if draft.submitted.is_empty() {
+            } else if draft.submitted.is_empty() && !draft.dirty {
                 draft.value.clone_from(&source);
             }
             draft.observed_source = source;
+        }
+        draft
+    }
+
+    /// `commit_only` counterpart of [`Self::load`]: a `commit_only` field submits discrete edits,
+    /// so any host update (exact ack or clamped/normalized result) or completed panel run settles
+    /// pending submissions, while an actively edited (`dirty`) draft keeps the user's newer input.
+    fn load_commit_only(ui: &egui::Ui, id: egui::Id, source: T) -> Self {
+        let settle = current_settle(ui);
+        let Some(mut draft) = ui.ctx().data_mut(|data| data.get_temp::<Self>(id)) else {
+            return Self {
+                observed_source: source.clone(),
+                value: source,
+                submitted: Vec::new(),
+                dirty: false,
+                clean_host_updated: false,
+                submitted_at_settled: None,
+            };
+        };
+        let settled_by_run = !settle.in_flight && draft.submitted_at_settled.is_some_and(|at| at != settle.settled);
+        if draft.observed_source != source {
+            draft.submitted.clear();
+            draft.submitted_at_settled = None;
+            if !draft.dirty {
+                draft.value.clone_from(&source);
+                draft.clean_host_updated = true;
+            }
+            draft.observed_source = source;
+        } else if settled_by_run {
+            draft.submitted.clear();
+            draft.submitted_at_settled = None;
+            if !draft.dirty {
+                draft.value.clone_from(&source);
+            }
         }
         draft
     }
@@ -520,9 +701,31 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> Draft<T> {
         // The plugin may answer only some of the edits: the oldest are forgotten.
         let forgotten = self.submitted.len().saturating_sub(MAX_PENDING_EDITS);
         self.submitted.drain(..forgotten);
+        self.dirty = false;
+        self.clean_host_updated = false;
+        self.submitted_at_settled = None;
         if finished {
             self.submitted.clear();
             self.value.clone_from(&self.observed_source);
+        }
+        ui.ctx().data_mut(|data| data.insert_temp(id, self));
+    }
+
+    fn store_commit_only(mut self, ui: &egui::Ui, id: egui::Id, submitted: Option<T>, finished: bool, dirty: bool) {
+        if let Some(sent) = submitted {
+            self.submitted.clear();
+            self.submitted.push(sent);
+            self.submitted_at_settled = Some(current_settle(ui).settled);
+        }
+        self.dirty = dirty;
+        if dirty || finished {
+            self.clean_host_updated = false;
+        }
+        if finished {
+            self.submitted.clear();
+            self.submitted_at_settled = None;
+            self.value.clone_from(&self.observed_source);
+            self.dirty = false;
         }
         ui.ctx().data_mut(|data| data.insert_temp(id, self));
     }
@@ -585,6 +788,9 @@ pub(crate) fn draw_with_images(
     depth: usize,
 ) {
     draw_above(ui, panel, images, index, actions, units, depth, 0.0);
+    if depth == 0 {
+        flush_hidden_commit_drafts(ui, panel, actions);
+    }
 }
 
 /// Draws a node with `below` points kept free under it for the controls laid out after it, so a
@@ -941,13 +1147,53 @@ fn form(ui: &mut egui::Ui, panel: &PanelSnapshot, spec: &model::FormSpec, action
                     ui.ctx().data_mut(|data| data.remove::<Draft<f64>>(id));
                 }
                 ui.ctx().data_mut(|data| data.insert_temp(unit, suffix.clone()));
-                let mut draft = Draft::load(ui, id, source * scale);
+                let mut draft = if field.commit_only { Draft::load_commit_only(ui, id, source * scale) } else { Draft::load(ui, id, source * scale) };
                 let response = crate::ui_kit::row(ui, &field.label, |ui| {
                     crate::ui_kit::number_field(ui, &mut draft.value, f64::NEG_INFINITY..=f64::INFINITY, 0.1, &suffix)
                 });
-                let sent = response.changed().then(|| draft.value / scale);
-                changed = sent.map(model::UiValue::Number);
-                draft.store(ui, id, sent.map(|sent| sent * scale), !response.has_focus() && !response.dragged());
+                if field.commit_only {
+                    let escaped = (response.lost_focus() || response.drag_stopped()) && ui.input(|input| input.key_pressed(egui::Key::Escape));
+                    if escaped {
+                        ui.ctx().request_repaint();
+                    }
+                    let active = response.has_focus() || response.dragged();
+                    let was_dirty = draft.dirty;
+                    // When the host updated a clean focused DragValue, blurring re-parses egui's
+                    // stale text buffer and sets `response.changed()` even though the user never
+                    // edited the field. Ignore that blur-only change and restore the host value.
+                    let stale_blur = !was_dirty && draft.clean_host_updated && response.lost_focus();
+                    let edited = was_dirty || (response.changed() && !stale_blur);
+                    let baseline = draft.submitted.last().copied().unwrap_or(draft.observed_source);
+                    let ended = (response.lost_focus() && !escaped) || (response.drag_stopped() && !escaped) || (response.changed() && !active);
+                    let commit = ended && edited && draft.value != baseline;
+                    if stale_blur {
+                        ui.ctx().request_repaint();
+                    }
+                    let sent = commit.then(|| draft.value / scale);
+                    changed = sent.map(model::UiValue::Number);
+                    let still_dirty = active && edited && !escaped && !commit;
+                    let pending = still_dirty
+                        .then(|| {
+                            field.on_change.as_ref().filter(|_| draft.value != baseline).map(|entry| PendingCommit {
+                                path: path.clone(),
+                                entry: entry.clone(),
+                                value: model::UiValue::Number(draft.value / scale),
+                                draft: PendingDraftValue::Number(draft.value),
+                                rendered_pass: ui.ctx().cumulative_pass_nr(),
+                            })
+                        })
+                        .flatten();
+                    record_pending_commit(ui, panel, id, pending);
+                    let finished = !active
+                        && (escaped
+                            || ((response.lost_focus() || response.drag_stopped()) && !commit)
+                            || (sent.is_none() && draft.submitted.is_empty()));
+                    draft.store_commit_only(ui, id, sent.map(|sent| sent * scale), finished, still_dirty);
+                } else {
+                    let sent = response.changed().then(|| draft.value / scale);
+                    changed = sent.map(model::UiValue::Number);
+                    draft.store(ui, id, sent.map(|sent| sent * scale), !response.has_focus() && !response.dragged());
+                }
             }
             model::FieldKind::Selection => {
                 let text = value_text(current, None, units);
@@ -963,11 +1209,39 @@ fn form(ui: &mut egui::Ui, panel: &PanelSnapshot, spec: &model::FormSpec, action
             model::FieldKind::Text => {
                 let id = ui.scope_id().with(&path);
                 let source = value_text(current, None, units);
-                let mut draft = Draft::load(ui, id, source);
+                let mut draft = if field.commit_only { Draft::load_commit_only(ui, id, source) } else { Draft::load(ui, id, source) };
                 let (_, response) = crate::ui_kit::row(ui, &field.label, |ui| crate::ui_kit::text_field_reserving(ui, &mut draft.value, "", 0.0));
-                let sent = response.changed().then(|| draft.value.clone());
-                changed = sent.clone().map(model::UiValue::Text);
-                draft.store(ui, id, sent, response.lost_focus());
+                if field.commit_only {
+                    let escaped = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Escape));
+                    if escaped {
+                        ui.ctx().request_repaint();
+                    }
+                    let was_dirty = draft.dirty;
+                    let edited = was_dirty || response.changed();
+                    let baseline = draft.submitted.last().unwrap_or(&draft.observed_source);
+                    let commit = response.lost_focus() && !escaped && edited && &draft.value != baseline;
+                    let sent = commit.then(|| draft.value.clone());
+                    changed = sent.clone().map(model::UiValue::Text);
+                    let still_dirty = response.has_focus() && edited && !escaped && !commit;
+                    let pending = still_dirty
+                        .then(|| {
+                            field.on_change.as_ref().filter(|_| &draft.value != baseline).map(|entry| PendingCommit {
+                                path: path.clone(),
+                                entry: entry.clone(),
+                                value: model::UiValue::Text(draft.value.clone()),
+                                draft: PendingDraftValue::Text(draft.value.clone()),
+                                rendered_pass: ui.ctx().cumulative_pass_nr(),
+                            })
+                        })
+                        .flatten();
+                    record_pending_commit(ui, panel, id, pending);
+                    let finished = response.lost_focus() && (escaped || !commit);
+                    draft.store_commit_only(ui, id, sent, finished, still_dirty);
+                } else {
+                    let sent = response.changed().then(|| draft.value.clone());
+                    changed = sent.clone().map(model::UiValue::Text);
+                    draft.store(ui, id, sent, response.lost_focus());
+                }
             }
         });
         if let (Some(value), Some(entry)) = (changed, &field.on_change) {

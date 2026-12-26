@@ -1760,6 +1760,14 @@ queued after it, a newer `change` of the same field replaces it, so quick change
 values in between and the plugin runs for the latest one. A run that has started is not stopped,
 and `press`, `select` and `edit` events are never replaced.
 
+By default a form's `text`, `number`, `length` and `angle` fields send `on_change` on every edit.
+Set `"commit_only": true` on a field in the manifest (or panel layout file) to send `on_change`
+only when the user presses Enter, moves focus away from the field, or finishes dragging a number
+field; pressing Escape cancels the draft without calling `on_change`. This suits search filters
+and numeric parameters whose `on_change` entry is expensive or creates an undo step. Setting
+`"commit_only": true` on a `toggle`, `choice` or `selection` field is refused. `commit_only` is a
+manifest hint, so compiled `ui@0.1` components do not need to change their `describe` reply.
+
 When a run of the plugin fails, or the host stops it (a fuel, memory or time limit, a refused
 permission, a trap), each of the plugin's panels shows the reason in a banner at the top, with
 **Copy** and a close (×). The banner goes when the user closes it or when a run of the plugin
