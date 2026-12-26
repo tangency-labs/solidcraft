@@ -2306,8 +2306,9 @@ pub struct RecoveryDiscardResult {
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(untagged)]
 pub enum FileExportResult {
+    // Boxed: it is far larger than the others (clippy::large_enum_variant).
     /// STL, OBJ, STEP, 3MF, GLB or design JSON.
-    File(ExportResult),
+    File(Box<ExportResult>),
     /// URDF.
     Urdf(UrdfExportResult),
     /// A format an exporter plugin writes.
