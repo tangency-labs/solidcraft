@@ -3584,6 +3584,164 @@ fn path_pattern_of_a_feature_follows_a_bend_from_where_the_feature_sits() {
     assert!(b.is_some_and(|b| (b[1][2] - 10.0).abs() < 1e-6), "the copy does not stand on plate B: {boxes:?}");
 }
 
+/// A hexagon plate (sides 30, 5 thick) with a round cut of diameter `d` 3 mm inside the middle of one
+/// side, repeated along the outline of its top face; the pattern's reply.
+fn cuts_inside_a_hexagon(d: f64, count: usize, spacing: f64, skip: Value) -> Value {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run(&mut s, "sketch.polygon.inscribed", json!({"center": [0, 0], "radius": 30, "sides": 6, "angle": 0}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": 5, "body_name": "Plate"}));
+    let apothem = 30.0 * (PI / 6.0).det_cos();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Spot"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, apothem - 3.0], "radius": d / 2.0}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Spot", "distance": -3, "operation": "cut", "name": "Cut"}));
+    let sides: Vec<Value> =
+        (0..6).map(|k| (PI / 6.0) + f64::from(k) * (PI / 3.0)).map(|a| json!([apothem * a.det_cos(), apothem * a.det_sin(), 5])).collect();
+    run(
+        &mut s,
+        "solid.pattern.path",
+        json!({"features": ["Cut"], "path_body": "Plate", "path_edges": sides, "count": count, "spacing": spacing,
+               "orientation": "path", "skip": skip}),
+    )
+}
+
+/// #31019: copies set in from an outline come closer together than the spacing at its corners. The
+/// cut starts 15 mm before a corner of 60 degrees, so with 3 mm spacing the sixth instance is at the
+/// corner and the seventh 3 mm past it. 3 mm inside, their centres are 1.553 mm apart: they overlap
+/// at 2 mm diameter, and so do the pairs at the next three corners, ten instances on each time.
+#[test]
+fn path_pattern_names_the_cut_copies_that_overlap_at_the_corners() {
+    let reply = cuts_inside_a_hexagon(2.0, 40, 3.0, json!([]));
+    let warning = reply["warning"].as_str().unwrap_or_default();
+    assert!(warning.contains("instances 6 and 7, 16 and 17, 26 and 27, 36 and 37 overlap (1 is the original)"), "{reply}");
+    // Skipping one of each pair, by the numbers the warning gives, leaves none overlapping.
+    let reply = cuts_inside_a_hexagon(2.0, 40, 3.0, json!([6, 16, 26, 36]));
+    assert_eq!(reply["warning"], Value::Null, "{reply}");
+    // Numbers one lower are other holes.
+    let reply = cuts_inside_a_hexagon(2.0, 40, 3.0, json!([5, 15, 25, 35]));
+    assert!(reply["warning"].as_str().is_some_and(|w| w.contains("instances 6 and 7,")), "{reply}");
+}
+
+/// Nothing is said of copies that come closer at a corner without touching (diameter 1.5, 1.553 mm
+/// apart), nor of a row whose spacing alone makes neighbours overlap (a groove of round cuts).
+#[test]
+fn path_pattern_says_nothing_of_copies_apart_or_meant_to_overlap() {
+    for (d, spacing) in [(1.5, 3.0), (2.0, 1.5)] {
+        let reply = cuts_inside_a_hexagon(d, 14, spacing, json!([]));
+        assert_eq!(reply["warning"], Value::Null, "diameter {d}, spacing {spacing}: {reply}");
+    }
+}
+
+/// Skipping copies of such a row doesn't make it a crowd: with 2 and 4 of five left out, the others
+/// are twice the spacing apart and overlap still, on a straight edge and round a disc alike.
+#[test]
+fn path_pattern_says_nothing_of_a_groove_with_copies_skipped() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 5, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [20, 10, 5], "direction": [0, 0, -1], "diameter": 5, "depth": 3, "name": "Hole"}));
+    let straight = json!({"features": ["Hole"], "path_body": "Plate", "path_edges": [[30, 0, 5]], "count": 5, "spacing": 2,
+                          "orientation": "path", "skip": [2, 4]});
+    let reply = run(&mut s, "solid.pattern.path", straight);
+    assert_eq!(reply["warning"], Value::Null, "straight: {reply}");
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 5, "base": [0, 0, 0], "body_name": "Disc"}));
+    run(&mut s, "solid.hole", json!({"position": [17, 0, 5], "direction": [0, 0, -1], "diameter": 3, "depth": 3, "name": "Hole"}));
+    let round = json!({"features": ["Hole"], "path_body": "Disc", "path_edges": [[20, 0, 5]], "count": 5, "spacing": 1.5,
+                       "orientation": "path", "skip": [2, 4]});
+    let reply = run(&mut s, "solid.pattern.path", round);
+    assert_eq!(reply["warning"], Value::Null, "round: {reply}");
+}
+
+/// A cut 1.4 mm along X and 3 mm along Y, copied without turning every 1.98 mm: the spacing alone
+/// makes copies overlap along Y, not along X. Those are never named, whichever stretch comes first.
+/// With 10 mm before the corner, instance 6 is 9.9 mm on and 7 is 1.88 mm past the corner: from Y to X
+/// they are 1.88 mm apart along X and clear; from X to Y 0.1 and 1.88 mm, so they overlap.
+#[test]
+fn path_pattern_names_no_pair_on_a_straight_stretch() {
+    for (edges, named) in [([[40, 20, 5], [20, 40, 5]], None), ([[20, 0, 5], [40, 20, 5]], Some("instances 6 and 7 overlap (1 is"))] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 1.4, "width": 3, "height": 3, "corner": [20, 8, 3], "operation": "cut", "targets": ["Plate"], "name": "Cut"}),
+        );
+        let pattern = json!({"features": ["Cut"], "path_body": "Plate", "path_edges": edges, "count": 15, "spacing": 1.98, "start": 30,
+                             "orientation": "identical"});
+        let reply = run(&mut s, "solid.pattern.path", pattern);
+        match named {
+            Some(text) => assert!(reply["warning"].as_str().is_some_and(|w| w.contains(text)), "{reply}"),
+            None => assert_eq!(reply["warning"], Value::Null, "{reply}"),
+        }
+    }
+}
+
+/// A plate that was moved after the cut has no material left where the original was cut from it. The
+/// holes at (38, 3) and (37, 2) share only what lies left of X = 38.1: that is in the moved plate, not
+/// in the block below, which starts at X = 38.2.
+#[test]
+fn path_pattern_names_no_overlap_in_a_plate_moved_away() {
+    for (moved, warns) in [(false, true), (true, false)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 40, "height": 5, "corner": [38.2, 0, -5], "operation": "new", "body_name": "Block"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Spot"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [38, 3], "radius": 1}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Guide"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 40]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Spot", "distance": -10, "operation": "cut", "targets": ["Plate", "Block"], "name": "Cut"}));
+        if moved {
+            run(&mut s, "solid.move", json!({"bodies": ["Plate"], "translate": [0, 0, 50]}));
+        }
+        let pattern = json!({"features": ["Cut"], "path_sketch": "Guide", "path": ["l1", "l2"], "count": 2, "spacing": 4, "start": 38,
+                             "orientation": "path"});
+        let reply = run(&mut s, "solid.pattern.path", pattern);
+        assert_eq!(reply["warning"].as_str().is_some_and(|w| w.contains("instances 1 and 2 overlap")), warns, "moved {moved}: {reply}");
+    }
+}
+
+/// The original counts too. On a 40 mm square plate a hole at (38, 3) is copied 4 mm on round the
+/// corner (40, 0): 2 mm up the next side and 3 mm in from it, at (37, 2), 1.41 mm from the original.
+#[test]
+fn path_pattern_names_the_original_when_its_first_copy_overlaps_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [38, 3, 5], "direction": [0, 0, -1], "diameter": 2, "depth": 3, "name": "Hole"}));
+    let reply = run(
+        &mut s,
+        "solid.pattern.path",
+        json!({"features": ["Hole"], "path_body": "Plate", "path_edges": [[20, 0, 5], [40, 20, 5]], "count": 2, "spacing": 4,
+               "start": 38, "orientation": "path"}),
+    );
+    assert!(reply["warning"].as_str().is_some_and(|w| w.contains("instances 1 and 2 overlap")), "{reply}");
+}
+
+/// Cuts that cross only where there is no material don't overlap: eight radial cuts through a ring's
+/// wall, each 25 mm long, all run past the middle of its empty bore.
+#[test]
+fn path_pattern_says_nothing_of_cuts_that_cross_in_an_empty_bore() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 10, "base": [0, 0, 0], "body_name": "Ring"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 15, "height": 10, "base": [0, 0, 0], "operation": "cut", "targets": ["Ring"]}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [22, 0, 5], "x_dir": [0, -1, 0], "y_dir": [0, 0, 1]}, "name": "Spot"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Spot", "distance": 25, "operation": "cut", "name": "Cut"}));
+    let before = volume(&mut s);
+    let reply = run(
+        &mut s,
+        "solid.pattern.path",
+        json!({"features": ["Cut"], "path_body": "Ring", "path_edges": [[20, 0, 10]], "count": 8, "spacing": 5.0 * PI, "orientation": "path"}),
+    );
+    assert_eq!(reply["warning"], Value::Null, "{reply}");
+    let one = PI * (400.0 - 225.0) * 10.0 - before;
+    assert!(rel(before - volume(&mut s), 7.0 * one) < 1e-6, "seven more cuts through the wall");
+}
+
 /// #6054: with Path orientation each copy keeps the original's place relative to the path.
 /// A ball 5 mm outward of the half circle at 45° stays 5 mm outward at 90° and 135°; with
 /// Identical orientation it keeps its offset (5 mm along 45°) instead.
