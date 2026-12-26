@@ -61,9 +61,7 @@ fn weld_dialog_done_creates_one_graphic_and_undo_removes_it() {
 
     assert!(matches!(d.kind, Kind::Weld(_)));
     d.inputs[0].items = picks;
-    d.confirm = true;
-    h.frames(2);
-    assert!(h.app.dialog.is_none());
+    press_ok(&mut h);
     assert_eq!(h.app.session.doc.welds.len(), 1);
     h.app.run("edit.undo", json!({})).unwrap();
     assert!(h.app.session.doc.welds.is_empty());
@@ -1274,6 +1272,20 @@ fn spot_row_weld(h: &mut crate::scenario::Harness, rule: &Value) -> u64 {
     h.app.run("weld.create", weld).unwrap()["id"].as_u64().unwrap()
 }
 
+/// Presses OK in the open Weld panel and runs frames until it has closed. Beads with many edges (six
+/// spots, not four) are measured on a thread of their own before they are placed, and OK waits for
+/// it: how many frames that takes depends on how busy the machine is (#40903).
+fn press_ok(h: &mut crate::scenario::Harness) {
+    h.app.dialog.as_mut().expect("the Weld panel is open").confirm = true;
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    h.frame();
+    while h.app.dialog.as_ref().is_some_and(|d| d.op_auto.ok_waiting.is_some()) && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        h.frame();
+    }
+    assert!(h.app.dialog.is_none(), "OK closes the panel: {:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+}
+
 /// #36001: a row of spots along an edge (made by command, by count or by pitch) opens in the panel
 /// with its edge, its inset and its count or pitch, and OK keeps the whole weld; a count typed in
 /// its box lays that many. The sheet picked under it stays the sheet under it, no second spot.
@@ -1299,9 +1311,7 @@ fn a_row_of_spots_opened_in_the_panel_stays_a_row() {
         let Kind::Weld(state) = &d.kind else { panic!() };
         assert_eq!((state.panel.spot_row, state.panel.size.o.as_str()), (Some(row), "10"));
         assert_eq!(state.panel.spot_points.len(), 1, "one click beside the edge");
-        d.confirm = true;
-        h.frames(4);
-        assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+        press_ok(&mut h);
         assert_eq!(saved(&h), before, "OK with nothing changed keeps the row");
         edit(&mut h.app, id);
         h.frames(2);
@@ -1318,8 +1328,7 @@ fn a_row_of_spots_opened_in_the_panel_stays_a_row() {
         let Kind::Weld(state) = &mut d.kind else { panic!() };
         state.panel.size.o = "10".into();
         state.panel.size.n = "6".into();
-        d.confirm = true;
-        h.frames(4);
+        press_ok(&mut h);
         let mut six = before;
         six.settings.size.insert("n".into(), 6.0);
         assert_eq!(saved(&h).settings, six.settings, "six spots, the rest as it was");
@@ -1466,9 +1475,7 @@ fn a_fillet_saved_with_only_a_leg_or_a_throat_keeps_its_size() {
         let id = h.app.run("weld.create", weld).unwrap()["id"].as_u64().unwrap();
         let saved = h.app.session.doc.welds[0].settings.size.clone();
         edit(&mut h.app, id);
-        h.app.dialog.as_mut().expect("the Weld panel is open").confirm = true;
-        h.frames(2);
-        assert!(h.app.dialog.is_none(), "{size} {by_leg}: OK closes the panel");
+        press_ok(&mut h);
         assert_eq!(h.app.session.doc.welds.len(), 1);
         let kept = &h.app.session.doc.welds[0].settings;
         assert_eq!(kept.size.get(key), saved.get(key), "{size} {by_leg}: {:?}", kept.size);
