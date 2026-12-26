@@ -89,7 +89,7 @@ files.
 - **Command search**: press **S** anywhere and type part of a command's name, such as "fillet",
   then press Enter. It is often quicker than finding the button.
 - **To pick something hidden behind something else**, hold the left button still for half a
-  second, or right-click and choose **Select Other…**.
+  second, or right-click and choose **Select Other…** (with a face selected, it is under **Select**).
 - **Messages** from commands show for a few seconds at the bottom left of the view. Click there,
   or choose **Help › Messages…**, to read them all again.
 - **File › Preferences** holds the theme, the units of new designs, the mouse preset and autosave.

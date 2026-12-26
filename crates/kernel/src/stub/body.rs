@@ -2018,6 +2018,14 @@ pub fn tangent_face_chain_of_faces(_body: &Body, _faces: &[usize], _angle: f64) 
     refused("a face chain")
 }
 
+/// The faces that run on tangentially from `faces` within `angle`, and the edges left undecided.
+///
+/// # Errors
+/// Always, in the stub build: it reads no face.
+pub fn tangent_face_chain_and_undecided(_body: &Body, _faces: &[usize], _angle: f64) -> Result<(Vec<usize>, Vec<usize>)> {
+    refused("a face chain")
+}
+
 /// Whether two prisms are proved the same shape: undecided (`None`), as for a body the comparison
 /// can't take.
 ///

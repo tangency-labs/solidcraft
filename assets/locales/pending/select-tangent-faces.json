@@ -1,0 +1,34 @@
+{
+  "en": {
+    "cmd.select.region": "Select Region",
+    "cmd.select.tangent_faces": "Select Tangent Faces"
+  },
+  "ar": {
+    "cmd.select.region": "تحديد المنطقة",
+    "cmd.select.tangent_faces": "تحديد الوجوه المماسية"
+  },
+  "he": {
+    "cmd.select.region": "בחירת אזור",
+    "cmd.select.tangent_faces": "בחירת פאות משיקות"
+  },
+  "ja": {
+    "cmd.select.region": "領域を選択",
+    "cmd.select.tangent_faces": "接する面を選択"
+  },
+  "vi": {
+    "cmd.select.region": "Chọn vùng",
+    "cmd.select.tangent_faces": "Chọn các bề mặt tiếp tuyến"
+  },
+  "zh": {
+    "cmd.select.region": "选择区域",
+    "cmd.select.tangent_faces": "选择相切面"
+  },
+  "de": {
+    "cmd.select.region": "Bereich auswählen",
+    "cmd.select.tangent_faces": "Tangentiale Flächen auswählen"
+  },
+  "ko": {
+    "cmd.select.region": "영역 선택",
+    "cmd.select.tangent_faces": "접하는 면 선택"
+  }
+}

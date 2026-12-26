@@ -1,6 +1,6 @@
 //! Contracts and result types for the selection commands in `cmd/edit.rs`: `select.set`,
-//! `select.filter`, `select.clear`, `select.same_look`, `select.edge_loop`, `select.sharp_edges` and
-//! `select.parallel_edges`.
+//! `select.filter`, `select.clear`, `select.same_look`, `select.edge_loop`, `select.sharp_edges`,
+//! `select.parallel_edges`, `select.tangent_faces` and `select.region`.
 //!
 //! `select.set` reads `items` and `add` from the raw JSON. Each item reads as the handler reads
 //! it ([`read_item`] is the handler's own first step, so a call the handler takes is a call the
@@ -408,6 +408,64 @@ pub struct BoundaryResult {
     pub loops: usize,
     /// How many loops were left out as holes (0 with `holes: true`).
     pub holes_left: usize,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Select the faces that run on smoothly from a set of faces (#18097): the set itself, every face
+/// joined to one of them across an edge where the two meet tangentially all along it, every face
+/// joined so to those, and on until sharp edges stop it. One wall of a pocket with rounded corners
+/// gives all its walls, and its floor too when the floor's edge is filleted. Tangency is judged on
+/// the faces' exact surfaces, never on the mesh. `body` and `faces` name the set together; without
+/// them, the selected faces, which must be of one body. A face already selected stays as it was
+/// picked. A mesh body is refused. Not an undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct TangentFacesParams {
+    /// The name of a body in the design. Given with `faces`; default: the body of the selected faces.
+    pub body: Option<String>,
+    /// Face indices of that body. Given with `body`; default: the selected faces.
+    pub faces: Option<Vec<usize>>,
+    /// Add the faces to the current selection instead of replacing it. Default: false.
+    pub add: Option<bool>,
+}
+
+/// Select the region of the surface a set of faces lies in (#18097): the set itself and every face
+/// reached from it across edges where the surface turns by less than 40 degrees all along the edge,
+/// until harsher edges stop it. As `select.tangent_faces`, but shallow creases do not end it: one
+/// inside wall of a shell with a square rim gives its whole inside where walls and floor meet
+/// gently or through fillets, and an outside wall its outside. A rim rounded over leads from one
+/// into the other, and a square corner ends the region. The turn is judged on the faces' exact
+/// surfaces, never on the mesh. `body` and `faces` name the set together; without them, the
+/// selected faces, which must be of one body. A face already selected stays as it was picked. A
+/// mesh body is refused. Not an undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct RegionParams {
+    /// The name of a body in the design. Given with `faces`; default: the body of the selected faces.
+    pub body: Option<String>,
+    /// Face indices of that body. Given with `body`; default: the selected faces.
+    pub faces: Option<Vec<usize>>,
+    /// Add the faces to the current selection instead of replacing it. Default: false.
+    pub add: Option<bool>,
+}
+
+/// What `select.tangent_faces` and `select.region` return.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct TangentFacesResult {
+    /// How many items are selected now.
+    pub selected: usize,
+    /// The body whose faces were selected.
+    pub body: String,
+    /// The faces: the ones it started from first, then the ones that run on from them.
+    pub faces: Vec<usize>,
+    /// Edges of the body it stopped at because the kernel could not tell whether the two faces meet
+    /// closely enough there: the run may go on past them. Left out when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub undecided_edges: Vec<usize>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

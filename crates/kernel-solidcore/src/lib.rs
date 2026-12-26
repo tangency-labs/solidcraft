@@ -402,6 +402,7 @@ pub use bridge::frames;
 pub use bridge::frames_across;
 pub use bridge::open_loop_of_edge;
 pub use bridge::sample_grid;
+pub use bridge::tangent_face_chain_and_undecided;
 pub use bridge::tangent_face_chain_of_faces;
 pub use build::BUILD_PARAMETER_LIMIT;
 pub use build::PathSeg;

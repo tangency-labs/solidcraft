@@ -195,6 +195,13 @@ pub fn curve_chain_of_edges(body: &Body, edges: &[usize], angle: f64) -> Result<
 /// all along it), and so on (`solidcore_ops::tangent::tangent_face_chain_ordered`): a part's side
 /// of flats and rounds tangent to each other, from any one of them.
 pub fn tangent_face_chain_of_faces(body: &Body, faces: &[usize], angle: f64) -> Result<Vec<usize>> {
+    tangent_face_chain_and_undecided(body, faces, angle).map(|(members, _)| members)
+}
+
+/// [`tangent_face_chain_of_faces`] with the edges it stopped at undecided: the edges (the record's
+/// indices, which are the display's) where the kernel could not tell whether the two faces meet
+/// within `angle`. They joined nothing, so the chain may be short of the faces across them.
+pub fn tangent_face_chain_and_undecided(body: &Body, faces: &[usize], angle: f64) -> Result<(Vec<usize>, Vec<usize>)> {
     body.require_brep("a face chain")?;
     let count = body.record().faces.len();
     if faces.is_empty() || faces.len() > 10_000 || faces.iter().any(|&f| f >= count) {
@@ -203,7 +210,7 @@ pub fn tangent_face_chain_of_faces(body: &Body, faces: &[usize], angle: f64) -> 
     let form = body.ops_body().ok_or_else(|| KernelError::Failed("a face chain: the body is no SMLib body".into()))?;
     let (ops, order) = &*form;
     solidcore_ops::tangent::tangent_face_chain_ordered(ops, order, faces, angle)
-        .map(|chain| chain.members)
+        .map(|chain| (chain.members, chain.undecided))
         .map_err(|e| KernelError::Failed(format!("a face chain: {e}")))
 }
 

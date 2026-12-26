@@ -1493,6 +1493,17 @@ fn profile_menu_sketch(app: &SolveApp, sel: &[Sel]) -> Option<u64> {
     Some(under.unwrap_or(first))
 }
 
+/// Select ▸ what can be selected from the selected faces, and Select Other (`other`) when the menu
+/// opened over something.
+fn face_select_menu(app: &SolveApp, other: Option<Item>) -> Item {
+    let mut menu = act("ui.selectMenu", tr!(app, "ui.select"), "select");
+    menu.children.push(cmd(app, "select.boundary", "Select Boundary"));
+    menu.children.extend(other);
+    menu.children.push(cmd(app, "select.tangent_faces", "Select Tangent Faces"));
+    menu.children.push(cmd(app, "select.region", "Select Region"));
+    menu
+}
+
 fn viewport_items(app: &SolveApp) -> Vec<Item> {
     if crate::drawing_workspace::active(app) {
         return drawing_items(app);
@@ -1512,9 +1523,16 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(act("ui.repeat", &format!("Repeat {label}"), "redo").key(&key).on(app.repeat_refusal().is_none()));
         v.push(Item::sep());
     }
-    // Everything under the cursor, for what lies beneath something else.
-    if app.menu.over_geometry {
-        v.push(act("ui.selectOther", "Select Other…", "select").key("Hold click"));
+    // Everything under the cursor, for what lies beneath something else. On faces it is one of the
+    // ways to select in the Select flyout.
+    let other = app.menu.over_geometry.then(|| act("ui.selectOther", "Select Other…", "select").key("Hold click"));
+    let on_faces = app.session.active_sketch.is_none() && has(|s| matches!(s, Sel::Face { .. }));
+    if on_faces || other.is_some() {
+        if on_faces {
+            v.push(face_select_menu(app, other));
+        } else {
+            v.extend(other);
+        }
         // A note anchored at the exact point under the right-click (#1631).
         if let Some(at) = app.menu.note_at.filter(|_| app.session.active_sketch.is_none()) {
             v.push(act("ui.addNoteHere", "Add Note Here", "drawing_note").with(json!({ "anchor": at })));
@@ -1699,7 +1717,6 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         if one_flat {
             v.push(cmd(app, "solid.press_pull", "Press Pull"));
         }
-        v.push(cmd(app, "select.boundary", "Select Boundary"));
         v.push(cmd(app, "inspect.measure", "Measure"));
         // What cannot act on these faces is left out; Repeat stays, greyed (#28162).
         v.retain(|i| i.enabled || i.is_sep() || i.id == "ui.repeat");
@@ -5106,6 +5123,32 @@ mod tests {
         let faces: Vec<usize> =
             h.app.session.selection.iter().filter_map(|s| if let Sel::Face { index, .. } = s { Some(*index) } else { None }).collect();
         assert_eq!(faces, [1, 2, 3, 4, 5]);
+    }
+
+    /// #18097: a face's menu has a Select flyout with the ways to select from it, and no row for them
+    /// beside it. Tangent Faces on one wall of a block with a rounded upright edge selects that wall,
+    /// the round and the next wall.
+    #[test]
+    fn the_face_menu_selects_tangent_faces() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"A"})).unwrap();
+        h.app.run("solid.fillet", json!({"edges":[[0,0,5]],"radius":2})).unwrap();
+        h.app.run("select.set", json!({"items":[{"type":"face","body":"A","point":[6,0,5]}]})).unwrap();
+        let menu = items(&h.app, &Target::Viewport);
+        assert!(!menu.iter().any(|i| i.id.starts_with("select.") && i.id != "select.invert" || i.id == "ui.selectOther"), "only in the flyout");
+        let select = menu.iter().find(|i| i.id == "ui.selectMenu").expect("a face offers Select");
+        assert_eq!(select.label, "Select");
+        let rows = |select: &Item| select.children.iter().map(|i| (i.label.to_string(), i.enabled)).collect::<Vec<_>>();
+        let row = |label: &str| (label.to_string(), true);
+        assert_eq!(rows(select), [row("Select Boundary"), row("Select Tangent Faces"), row("Select Region")]);
+        h.app.menu.over_geometry = true;
+        let over = items(&h.app, &Target::Viewport);
+        let over = over.iter().find(|i| i.id == "ui.selectMenu").expect("a face offers Select");
+        assert_eq!(rows(over), [row("Select Boundary"), row("Select Other…"), row("Select Tangent Faces"), row("Select Region")]);
+        let item = select.children.iter().find(|i| i.id == "select.tangent_faces").expect("Select Tangent Faces");
+        run_item(&mut h.app, item, egui::pos2(0.0, 0.0));
+        let faces = h.app.session.selection.iter().filter(|s| matches!(s, Sel::Face { body, .. } if body == "A")).count();
+        assert_eq!((faces, h.app.session.selection.len()), (3, 3));
     }
 
     /// #20660: a point's distance from a construction line offers Toggle Radius / Diameter; the

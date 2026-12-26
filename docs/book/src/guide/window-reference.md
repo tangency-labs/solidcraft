@@ -190,8 +190,8 @@ midpoint; the pointer also snaps to where two curves cross.
 
 To reach something under something else (two lines drawn on top of each other, coincident points,
 an edge in front of a face, overlapping bodies), hold the left button still for half a second
-(long-press on a touch screen) or right-click › **Select Other…**: a list of everything under
-the cursor opens there, including hidden bodies and sketches near the pointer.
+(long-press on a touch screen) or right-click › **Select Other…** (with a face
+selected, right-click › **Select** › **Select Other…**): a list of everything under the cursor opens there, including hidden bodies and sketches near the pointer.
 The popup grows to fit the available window space, opening above the pointer when it needs
 the extra room, and scrolls only when the rows do not fit. Turn off **Select hidden geometry
 with Select Other** in Preferences › Sketch & selection to restore the original visible-only
