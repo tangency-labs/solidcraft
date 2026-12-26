@@ -96,6 +96,32 @@ fn a_field_naming_a_parameter_evaluates_only_what_it_reads() {
     assert!(n <= 4, "{n} definitions evaluated for a field reading 3 parameters");
 }
 
+/// Adding a number to a large design evaluates none of its other parameters, and leaves the
+/// parameter, or the refusal, as before.
+#[test]
+fn adding_a_number_parameter_evaluates_no_other_parameter() {
+    let mut doc = Document::new("Large");
+    doc.params = (0..2000).map(|i| param(&format!("p{i}"), &format!("{i} mm"), "mm")).collect();
+    let ((), n) = definitions(|| {
+        doc.add_user_param("extra_bare", " 3 ", None, None).unwrap();
+        doc.add_user_param("extra_inches", "2 in", None, Some("two")).unwrap();
+        doc.add_user_param("extra_turn", "30 deg", None, None).unwrap();
+    });
+    assert_eq!(n, 0, "definitions evaluated by three adds");
+    let (values, n) = definitions(|| doc.param_values_for("extra_inches", None));
+    assert_eq!(n, 1, "definitions evaluated to read one parameter");
+    // 2 in is 2 × 25.4 = 50.8 mm.
+    assert_eq!(doc.param_display_value(&values, "extra_inches"), Some(50.8));
+    let units: Vec<&str> = ["extra_bare", "extra_inches", "extra_turn"].iter().filter_map(|name| doc.param(name)).map(|p| p.unit.as_str()).collect();
+    assert_eq!(units, ["mm", "mm", "deg"]);
+    assert_eq!(doc.param("extra_bare").map(|p| p.expr.as_str()), Some("3"));
+    assert_eq!(whole(&doc, "extra_bare + extra_inches", Kind::Length).unwrap(), 3.0 + 50.8);
+    let before = doc.clone();
+    assert!(doc.add_user_param("wrong", "30 deg", Some("mm"), None).is_err());
+    assert!(doc.add_user_param("broken", "3 +", None, None).is_err());
+    assert!(doc == before);
+}
+
 /// A feature input that reads a later sketch's driven dimension is refused, through a chain of
 /// parameters too, and so is a sketch dimension that reads one; the parameters of the chain keep
 /// their values, as they do when every parameter is evaluated.
