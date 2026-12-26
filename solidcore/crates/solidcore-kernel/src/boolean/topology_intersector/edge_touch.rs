@@ -25,10 +25,20 @@
 //! curve leaves the tolerance band of a face the other edge bounds: the edge lies on the face, so
 //! the curve leaves both bands together. That point is no contact of its own and is dropped.
 //!
+//! **A touch with a dip** (solidcraft#40621). The two ends need only lie within the tolerance of
+//! each other, and one edge may start on the far side of the other: a post that stands 5e-6
+//! proud of a wall has a foot of radius `r` that starts `d` = 5e-6 past the wall's line and
+//! crosses it at `sqrt(2 r d)`, 6 um on. The solve reports that crossing as a point of its own.
+//! Split there, the two edges keep a surplus vertex, but only on the faces the merge has by
+//! then, so a wall and the face over it no longer share one edge. The point is dropped when the
+//! edges are proved within the tolerance of each other from the common end to it
+//! ([`certified_parting`]): they do not part before they cross, so they meet there once.
+//!
 //! | Rust | Upstream |
 //! |------|----------|
 //! | [`touches_not_stretches`] (super) | none (own design) |
 
+use crate::boolean::merge::coincident_edges::certified_parting;
 use crate::curve::curve::p2::Curve;
 use crate::error::Result;
 use crate::geom::extent1d::Extent1d;
@@ -38,7 +48,7 @@ use crate::intersect::point_class::ClassObject;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, EFF_ZERO};
 use crate::topology::face::p4::edges as face_edges;
-use crate::{Brep, EntityRef, FaceId};
+use crate::{Brep, EdgeId, EntityRef, FaceId};
 
 use super::p1::IntersectorBrep;
 
@@ -90,9 +100,18 @@ pub(super) fn touches_not_stretches<O: ClassObject + SolutionObject>(
                     solution.solution_type = SolutionType::SingleValue;
                 }
             }
+            (SolutionType::SingleValue, Some((b, EntityRef::Edge(e)))) => {
+                if crosses_within_a_touch(k, b, &[e], side, solution.start.param(0)?, tolerance)? {
+                    index -= 1;
+                    solutions.remove_at(index, 1);
+                }
+            }
             (SolutionType::SingleValue, Some((b, EntityRef::Face(f)))) => {
                 let (at, gap) = (solution.start.param(0)?, solution.start.solution_value);
-                if leaves_beside_a_touch(k, b, f, side, at, gap, tolerance)? {
+                let edges = face_edges(b, f, None, false, None)?;
+                if leaves_beside_a_touch(k, b, f, side, at, gap, tolerance)?
+                    || crosses_within_a_touch(k, b, &edges, side, at, tolerance)?
+                {
                     index -= 1;
                     solutions.remove_at(index, 1);
                 }
@@ -158,6 +177,62 @@ fn leaves_beside_a_touch(
     Ok(false)
 }
 
+/// Whether the point of `side`'s curve at `at` is where the curve crosses one of `edges` once more
+/// within their touch at a common end (module docs): the two are proved within `tolerance` of
+/// each other from that end to the point ([`certified_parting`]).
+fn crosses_within_a_touch(
+    k: &Kernel,
+    b: &Brep,
+    edges: &[EdgeId],
+    side: (&Curve, &Extent1d),
+    at: f64,
+    tolerance: f64,
+) -> Result<bool> {
+    let (curve, interval) = side;
+    let point = curve.evaluate_point(k, at)?;
+    let ends = [
+        (interval.min(), curve.evaluate_point(k, interval.min())?),
+        (interval.max(), curve.evaluate_point(k, interval.max())?),
+    ];
+    if ends.iter().any(|(_, end)| end.distance(point) <= tolerance) {
+        return Ok(false); // the end itself
+    }
+    for &e in edges {
+        let edge = b.edge(e)?;
+        let Some(other) = edge.curve.as_ref() else {
+            continue;
+        };
+        for u in [edge.interval.min(), edge.interval.max()] {
+            let far = other.evaluate_point(k, u)?;
+            if far.distance(point) <= tolerance {
+                break; // a vertex of the other edge
+            }
+            for &(t, end) in &ends {
+                if end.distance(far) > tolerance {
+                    continue;
+                }
+                let dropped = other.drop_point(
+                    k,
+                    &edge.interval,
+                    point,
+                    None,
+                    tolerance,
+                    None,
+                    SolverOperation::Minimize,
+                )?;
+                let stretch = |p: f64, q: f64| Extent1d::from_min_max(p.min(q), p.max(q));
+                let (mine, theirs) = (stretch(t, at), stretch(u, dropped.parameter));
+                let within = certified_parting(curve, &mine, other, &theirs)
+                    .is_some_and(|parting| parting <= tolerance);
+                if dropped.success && within {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Whether two trimmed curves touch at the parameters `touch`, an end of both, and have parted
 /// at `parted` as their tangents and curvatures at `touch` predict (module docs).
 fn only_touch(
@@ -205,7 +280,58 @@ fn only_touch(
     let apart = q1.distance(q2);
     let bent = (c1 - c2) * (0.5 * length * length);
     let predicted = ((p1 - p2) + (t1 - t2) * length + bent).length();
-    Ok(p1.distance(p2) < PREDICTION_SLACK * apart
+    Ok(p1.distance(p2) <= tolerance
         && 2.0 * bent.length() >= apart
         && (predicted - apart).abs() <= PREDICTION_SLACK * apart)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    use crate::primitive::api_curves::{create_arc, create_line_segment};
+    use crate::primitive::api_primitives::create_wire;
+
+    /// solidcraft#40621: the foot of a post of radius 3.5 whose wall stands `out` past the line
+    /// x = 0, tangent to it where both start: they cross once more at sqrt(7 out - out^2).
+    /// Within the tolerance that crossing is the touch's, from the arc's side and from the
+    /// line's. Past it, it is a crossing of its own, as is one the curves part before.
+    #[test]
+    fn a_crossing_within_a_touch_is_the_touch() {
+        let mut k = Kernel::default();
+        let line = Curve::from(create_line_segment(Point3::ZERO, Point3::Y * 20.0).unwrap());
+        let mut crosses = |out: f64, from_line: bool| {
+            let centre = Point3::new(3.5 - out, 0.0, 0.0);
+            let arc = Curve::from(create_arc(centre, 3.5, 90.0, 180.0).unwrap());
+            let height = (7.0 * out - out * out).sqrt();
+            let (source, target) = if from_line {
+                (&line, &arc)
+            } else {
+                (&arc, &line)
+            };
+            let interval = source.natural_interval();
+            let met = source
+                .drop_point(
+                    &k,
+                    &interval,
+                    Point3::Y * height,
+                    None,
+                    1e-5,
+                    None,
+                    SolverOperation::Minimize,
+                )
+                .unwrap();
+            assert!(met.distance < 1e-9, "{}", met.distance);
+            let b = create_wire(&mut k, std::slice::from_ref(target)).unwrap();
+            let edges = b.edge_list().to_vec();
+            let side = (source, &interval);
+            crosses_within_a_touch(&k, &b, &edges, side, met.parameter, 1e-5).unwrap()
+        };
+        for out in [2e-6, 5e-6, 9e-6] {
+            assert!(crosses(out, false) && crosses(out, true), "{out:e}");
+        }
+        for out in [2e-5, 1e-3, 0.5] {
+            assert!(!crosses(out, false) && !crosses(out, true), "{out:e}");
+        }
+    }
 }
