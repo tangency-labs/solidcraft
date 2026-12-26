@@ -760,16 +760,21 @@ pub(crate) fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<(Body
     let (sb, order) = smlib_operand_ordered(b)?;
     let picked = picked_faces(NAME, b, &sb, order.as_ref(), at, true)?;
     let tagged = sb.tagged(0).map_err(|e| failed(NAME, "tag", e))?;
-    let named = |faces: &Vec<usize>| -> Vec<usize> {
-        match order.as_ref() {
-            Some(order) if order.faces.is_empty() => faces.iter().copied().filter(|&f| f < b.face_count()).collect(),
-            Some(order) => faces.iter().filter_map(|face| order.faces.iter().position(|f| f == face)).collect(),
-            // An import whose topology was shared again has no numbering to name them by: the rounds
-            // roll past, and count as drawn. So does a face without a number.
-            None => Vec::new(),
+    let [mut kept, mut fillets] = KEPT_ROUNDS.with(|r| r.borrow().clone());
+    for faces in [&mut kept, &mut fillets] {
+        faces.retain(|&f| f < b.face_count());
+    }
+    let (kept, fillets) = match order.as_ref() {
+        Some(order) => {
+            // A fillet's face without a number counts as drawn. The move is refused for a round that
+            // keeps edges and has none: it would roll past them without a word.
+            fillets.retain(|f| order.faces.is_empty() || order.faces.contains(f));
+            (in_smlib_order(NAME, &kept, order)?, in_smlib_order(NAME, &fillets, order)?)
         }
+        // An import whose topology was shared again has no numbering to name them by: the rounds roll
+        // past, and count as drawn.
+        None => (Vec::new(), Vec::new()),
     };
-    let [kept, fillets] = KEPT_ROUNDS.with(|r| r.borrow().each_ref().map(named));
     let (r, extended) = match tagged.offset_faces_keeping_rounds(&picked.smlib, &kept, &fillets, distance).map_err(|e| refused(NAME, None, e)) {
         Ok(r) => r,
         Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => return Err(e),
