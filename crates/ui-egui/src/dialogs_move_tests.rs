@@ -1980,6 +1980,339 @@ fn the_browser_shows_what_moves_as_selected_and_a_click_takes_it_out() {
 }
 
 #[test]
+fn move_coordinates_world_local_and_mass_keep_one_preview_and_undo() {
+    use coordinates::*;
+    let (mut h, part) = part_harness();
+    h.app.run("occurrence.move", json!({"occurrence":part,"space":"world","to":{"position":[3,-1,8],"axis":[0,0,1],"angle":"90 deg"}})).unwrap();
+    let start = h.app.session.occurrence_placement(&[part]).unwrap().world;
+    open_on_occurrence(&mut h.app, vec![part], false);
+    let mut d = h.app.dialog.take().unwrap();
+    set(&mut h.app, &mut d, WORLD, ORIGIN_PIVOT);
+    let t = super::triad(&h.app, &d).unwrap();
+    assert!((t.center - Vec3::new(3., -1., 8.)).len() < 1e-8);
+    assert!((t.frame[0] - Vec3::X).len() < 1e-8);
+    assert!((angles(&h.app, &d).unwrap()[2].to_degrees() - 90.).abs() < 1e-8);
+    set(&mut h.app, &mut d, LOCAL, ORIGIN_PIVOT);
+    assert_eq!(d.primary().unwrap().0, "U");
+    let t = super::triad(&h.app, &d).unwrap();
+    assert!((t.frame[0] - Vec3::Y).len() < 1e-8);
+    *d.primary().unwrap().2 = "10 mm".into();
+    let moved = made(&h.app, &d).unwrap();
+    assert!((apply_point(&moved, Vec3::ZERO) - Vec3::Y * 10.).len() < 1e-8);
+    set(&mut h.app, &mut d, WORLD, MASS);
+    assert!(!waiting(&d));
+    let now = made(&h.app, &d).unwrap();
+    assert!(!joints::placement_moved(&now, &moved));
+    assert!((super::triad(&h.app, &d).unwrap().center - Vec3::new(-7., 19., 18.)).len() < 1e-6);
+    h.app.dialog = Some(d);
+    press_ok(&mut h);
+    let placed = h.app.session.occurrence_placement(&[part]).unwrap().world;
+    assert!(!joints::placement_moved(&placed, &mat_mul(&moved, &start)));
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(!joints::placement_moved(&start, &h.app.session.occurrence_placement(&[part]).unwrap().world));
+}
+
+#[test]
+fn move_coordinates_reference_tracks_the_picked_occurrence_and_rejects_stale_values() {
+    use coordinates::*;
+    let (mut h, part, other) = two_parts_and_a_root_body();
+    h.app.run("occurrence.move", json!({"occurrence":other,"space":"world","to":{"position":[4,8,2],"axis":[0,0,1],"angle":"90 deg"}})).unwrap();
+    open_on_occurrence(&mut h.app, vec![part], false);
+    let mut d = h.app.dialog.take().unwrap();
+    set(&mut h.app, &mut d, REFERENCE, ORIGIN_PIVOT);
+    assert!(waiting(&d) && !can_edit_values(&h.app, &d));
+    assert!(commands(&h.app, &d).is_err());
+    d.pick(&h.app.session, occurrence(&[other]));
+    set(&mut h.app, &mut d, REFERENCE, ORIGIN_PIVOT);
+    assert!(!waiting(&d));
+    assert_eq!(items(&d, 0), &[occurrence(&[part])]);
+    assert_eq!(d.primary().unwrap().0, "X′");
+    assert!((len(&h.app, d.primary().unwrap().2).unwrap() + 8.).abs() < 1e-8);
+    *d.primary().unwrap().2 = "0 mm".into();
+    assert!((super::triad(&h.app, &d).unwrap().center - Vec3::Y * 8.).len() < 1e-8);
+    let before = crate::dialogs::preview_commands(&h.app, &d).unwrap();
+    assert!((commands(&h.app, &d).unwrap()[0].1["to_matrix"][7].as_f64().unwrap() - 8.).abs() < 1e-8);
+    d.inputs[2].items.clear();
+    assert!(commands(&h.app, &d).is_err());
+    set(&mut h.app, &mut d, REFERENCE, ORIGIN_PIVOT);
+    assert!(commands(&h.app, &d).is_err());
+    assert_eq!(crate::dialogs::preview_commands(&h.app, &d).unwrap(), before);
+    set(&mut h.app, &mut d, WORLD, ORIGIN_PIVOT);
+    assert!((super::triad(&h.app, &d).unwrap().center - Vec3::Y * 8.).len() < 1e-8);
+    d.inputs[0].items = vec![occurrence(&[other])];
+    assert!(commands(&h.app, &d).is_err());
+}
+
+#[test]
+fn move_coordinates_browser_origins_preserve_orientation_and_prior_steps() {
+    use coordinates::*;
+    let (mut h, part, other) = two_parts_and_a_root_body();
+    h.app.run("joint.origin", json!({"name":"Seat","occurrence":0,"frame":{"origin":[30,10,5],"x":[0,1,0],"z":[0,0,1]}})).unwrap();
+    h.app
+        .run("occurrence.move", json!({"occurrence":other,"space":"world","to":{"position":[4,8,2],"axis":[0,0,1],"angle":"90 deg"},"capture":false}))
+        .unwrap();
+    open_on_occurrence(&mut h.app, vec![part], false);
+    let mut d = h.app.dialog.take().unwrap();
+    let origin = |id| Sel::ConstructionPoint { name: solidcraft_engine::origins::key(&[id], "O"), feature: None };
+    let placement = h.app.session.occurrence_placement(&[other]).unwrap().world;
+    assert!(!joints::placement_moved(&picked_frame(&h.app, &d, &origin(other)).unwrap(), &placement));
+    *d.primary().unwrap().2 = "12 mm".into();
+    // Translate keeps the editable offsets. Switching to Rotate completes the translation.
+    switch_type(&h.app, &mut d, ROTATE);
+    switch_type(&h.app, &mut d, FREE);
+    assert!(chain(&d).is_some());
+    for pick in [origin(part), occurrence(&[part]), body("Peg")] {
+        let m = picked_frame(&h.app, &d, &pick).unwrap();
+        assert!((apply_point(&m, Vec3::ZERO) - Vec3::X * 12.).len() < 1e-8);
+    }
+    set(&mut h.app, &mut d, REFERENCE, ORIGIN_PIVOT);
+    d.pick(&h.app.session, Sel::JointOrigin { name: "Seat".into() });
+    set(&mut h.app, &mut d, REFERENCE, ORIGIN_PIVOT);
+    assert!(!waiting(&d));
+    assert_eq!(items(&d, 0), &[occurrence(&[part])]);
+    assert!((len(&h.app, d.primary().unwrap().2).unwrap() + 10.).abs() < 1e-8);
+    *d.primary().unwrap().2 = "0 mm".into();
+    let target = commands(&h.app, &d).unwrap()[0].1["to_matrix"].clone();
+    assert!((target[3].as_f64().unwrap() - 12.).abs() < 1e-8);
+    assert!((target[7].as_f64().unwrap() - 10.).abs() < 1e-8);
+}
+
+#[test]
+fn move_coordinates_independent_handles_focus_only_a_parallel_field() {
+    use coordinates::*;
+    use gizmo::Handle;
+    for angle in [90, 30] {
+        let (mut h, part) = part_harness();
+        h.app
+            .run(
+                "occurrence.move",
+                json!({"occurrence":part,"space":"world","to":{"position":[0,0,0],"axis":[0,0,1],"angle":format!("{angle} deg")}}),
+            )
+            .unwrap();
+        open_on_occurrence(&mut h.app, vec![part], false);
+        let mut d = h.app.dialog.take().unwrap();
+        set(&mut h.app, &mut d, LOCAL, ORIGIN_PIVOT);
+        d.extra.insert("move_handles".into(), json!(2));
+        assert_eq!(handle_value_field(&h.app, &d, Handle::Axis(0)), (angle == 90).then_some(1));
+        assert_eq!(handle_value_field(&h.app, &d, Handle::Ring(1)), (angle == 90).then_some(3));
+        assert_eq!(handle_value_field(&h.app, &d, Handle::Ring(2)), Some(5));
+        coordinates::drag(&h.app, &mut d, Drag { handle: Handle::Axis(0), change: Change::Translate(Vec3::X * 6.), started: true, done: true });
+        let m = motion(&h.app, &d).unwrap();
+        assert!((apply_point(&m, Vec3::ZERO) - Vec3::X * 6.).len() < 1e-8);
+    }
+}
+
+#[test]
+fn move_coordinates_follow_part_arrow_moves_along_y_in_the_original_fields() {
+    use coordinates::*;
+    use gizmo::Handle;
+    let (mut h, part) = part_harness();
+    open_on_occurrence(&mut h.app, vec![part], false);
+    let mut d = h.app.dialog.take().unwrap();
+    set(&mut h.app, &mut d, LOCAL, ORIGIN_PIVOT);
+    let Kind::Move { rz, .. } = &mut d.kind else { panic!() };
+    *rz = "90 deg".into();
+    assert!((super::triad(&h.app, &d).unwrap().frame[0] - Vec3::X).len() < 1e-8);
+    d.extra.insert("move_handles".into(), json!(3));
+    let u = super::triad(&h.app, &d).unwrap().frame[0];
+    assert!((u - Vec3::Y).len() < 1e-8);
+    assert_eq!(handle_value_field(&h.app, &d, Handle::Axis(0)), Some(1));
+    coordinates::drag(&h.app, &mut d, Drag { handle: Handle::Axis(0), change: Change::Translate(u * 10.), started: true, done: true });
+    let Kind::Move { x, y, z, .. } = &d.kind else { panic!() };
+    let uvw = [x, y, z].map(|v| len(&h.app, v).unwrap());
+    assert!((Vec3::from(uvw) - Vec3::Y * 10.).len() < 1e-8);
+    assert!((apply_point(&motion(&h.app, &d).unwrap(), Vec3::ZERO) - Vec3::Y * 10.).len() < 1e-8);
+}
+
+#[test]
+fn move_coordinates_follow_part_ring_turns_about_the_rotated_u_axis() {
+    use coordinates::*;
+    use gizmo::Handle;
+    let (mut h, part) = part_harness();
+    open_on_occurrence(&mut h.app, vec![part], false);
+    let mut d = h.app.dialog.take().unwrap();
+    set(&mut h.app, &mut d, LOCAL, ORIGIN_PIVOT);
+    d.extra.insert("move_handles".into(), json!(3));
+    let turn = |axis, degrees: f64, started, done| Drag {
+        handle: Handle::Ring(axis),
+        change: Change::Rotate { axis, angle: degrees.to_radians() },
+        started,
+        done,
+    };
+    coordinates::drag(&h.app, &mut d, turn(2, 90., true, true));
+    assert_eq!(handle_value_field(&h.app, &d, Handle::Ring(0)), Some(4));
+    coordinates::drag(&h.app, &mut d, turn(0, 30., true, false));
+    coordinates::drag(&h.app, &mut d, turn(0, 90., false, true));
+    // W sent U to +Y. Turning about that axis sends W to +X and leaves U on +Y.
+    let m = motion(&h.app, &d).unwrap();
+    assert!((apply_vector(&m, Vec3::Z) - Vec3::X).len() < 1e-8);
+    assert!((apply_vector(&m, Vec3::X) - Vec3::Y).len() < 1e-8);
+    assert!((super::triad(&h.app, &d).unwrap().frame[2] - Vec3::X).len() < 1e-8);
+}
+
+#[test]
+fn move_coordinates_repeated_ring_drags_start_at_the_unrounded_pose() {
+    use coordinates::*;
+    let (mut h, part) = part_harness();
+    open_on_occurrence(&mut h.app, vec![part], false);
+    let mut d = h.app.dialog.take().unwrap();
+    set(&mut h.app, &mut d, LOCAL, ORIGIN_PIVOT);
+    let step = 0.000123456789012345_f64.to_radians();
+    for _ in 0..10 {
+        coordinates::drag(
+            &h.app,
+            &mut d,
+            Drag { handle: gizmo::Handle::Ring(2), change: Change::Rotate { axis: 2, angle: step }, started: true, done: true },
+        );
+    }
+    set(&mut h.app, &mut d, WORLD, ORIGIN_PIVOT);
+    let m = motion(&h.app, &d).unwrap();
+    assert!((m[0][1] - (10. * step).det_sin()).abs() < 1e-15);
+    if let Kind::Move { rz, .. } = &mut d.kind {
+        *rz = "0 deg".into();
+    }
+    assert!(is_identity(&motion(&h.app, &d).unwrap()));
+}
+
+#[test]
+fn move_coordinates_picked_edge_pivot_keeps_the_exact_end_fixed_through_a_ring_drag() {
+    use coordinates::*;
+    let (mut h, part) = part_harness();
+    open_on_occurrence(&mut h.app, vec![part], false);
+    let mut d = h.app.dialog.take().unwrap();
+    let mut edge = crate::dialogs::edge_sel(&h.app.session, Vec3::new(10., 0., 0.)).unwrap();
+    let middle = picked_frame(&h.app, &d, &edge).unwrap();
+    assert!((apply_point(&middle, Vec3::ZERO) - Vec3::X * 10.).len() < 1e-7);
+    if let Sel::Edge { point, .. } = &mut edge {
+        *point = Vec3::new(19., 0., 0.);
+    }
+    set(&mut h.app, &mut d, WORLD, CUSTOM);
+    d.pick(&h.app.session, edge);
+    set(&mut h.app, &mut d, WORLD, CUSTOM);
+    let pivot = Vec3::X * 20.;
+    assert!((super::triad(&h.app, &d).unwrap().center - pivot).len() < 1e-7);
+    for angle in [30_f64, 90.] {
+        coordinates::drag(
+            &h.app,
+            &mut d,
+            Drag {
+                handle: gizmo::Handle::Ring(2),
+                change: Change::Rotate { axis: 2, angle: angle.to_radians() },
+                started: angle == 30.,
+                done: angle == 90.,
+            },
+        );
+    }
+    let turn = made(&h.app, &d).unwrap();
+    assert!((apply_point(&turn, pivot) - pivot).len() < 1e-7);
+    assert!((apply_vector(&turn, Vec3::X) - Vec3::Y).len() < 1e-7);
+    switch_type(&h.app, &mut d, TRANSLATE);
+    assert!(!active(&d));
+    assert!(!joints::placement_moved(&turn, &chain(&d).unwrap()));
+}
+
+#[test]
+fn move_coordinates_pending_body_and_history_use_the_shown_placement() {
+    let (mut h, part) = part_harness();
+    h.app.run("occurrence.move", json!({"occurrence":part,"translate":[15,0,0],"capture":false})).unwrap();
+    open_on_occurrence(&mut h.app, vec![part], false);
+    let mut d = h.app.dialog.take().unwrap();
+    let frame = coordinates::picked_frame(&h.app, &d, &body("Peg")).unwrap();
+    assert!((frame[3][0] - 15.).abs() < 1e-8);
+    coordinates::set(&mut h.app, &mut d, coordinates::WORLD, coordinates::ORIGIN_PIVOT);
+    *d.primary().unwrap().2 = "22 mm".into();
+    assert!((commands(&h.app, &d).unwrap()[0].1["to_matrix"][3].as_f64().unwrap() - 22.).abs() < 1e-8);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(commands(&h.app, &d).is_err());
+    h.app.dialog = Some(d);
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(!coordinates::active(d));
+    assert!(commands(&h.app, d).unwrap().is_empty());
+}
+
+#[test]
+fn move_coordinates_repeat_and_abandoned_picks_cannot_replay_absolute_values() {
+    let (mut h, part, other) = two_parts_and_a_root_body();
+    open_on_occurrence(&mut h.app, vec![part], false);
+    let mut d = h.app.dialog.take().unwrap();
+    coordinates::set(&mut h.app, &mut d, coordinates::WORLD, coordinates::ORIGIN_PIVOT);
+    *d.primary().unwrap().2 = "30 mm".into();
+    let mut abandoned = d.clone();
+    coordinates::set(&mut h.app, &mut abandoned, coordinates::REFERENCE, coordinates::ORIGIN_PIVOT);
+    assert!(coordinates::waiting(&abandoned));
+    switch_type(&h.app, &mut abandoned, TRANSLATE);
+    assert!(commands(&h.app, &abandoned).unwrap().is_empty());
+    h.app.dialog = Some(d);
+    h.frames(3);
+    h.step(&json!({"click":{"handle":"dialog:apply"}})).unwrap();
+    h.settle();
+    assert!((placement_x(&h, part) - 30.).abs() < 1e-8);
+    pick(&mut h, occurrence(&[other]));
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(items(d, 0), &[occurrence(&[other])]);
+    assert!(commands(&h.app, d).unwrap().is_empty());
+}
+
+#[test]
+fn move_coordinates_edge_endpoint_is_resolved_after_earlier_and_current_travel() {
+    let (mut h, part) = part_harness();
+    open_on_occurrence(&mut h.app, vec![part], false);
+    let mut d = h.app.dialog.take().unwrap();
+    d.extra.insert("chain".into(), json!(rigid(Vec3::X * 100., Vec3::ZERO, Vec3::Z, 0.)));
+    coordinates::set(&mut h.app, &mut d, coordinates::WORLD, coordinates::ORIGIN_PIVOT);
+    *d.primary().unwrap().2 = "107 mm".into();
+    h.app.dialog = Some(d);
+    let mut edge = crate::dialogs::edge_sel(&h.app.session, Vec3::new(10., 0., 0.)).unwrap();
+    if let Sel::Edge { point, .. } = &mut edge {
+        *point = Vec3::X * 126.;
+    }
+    let stored = from_shown(&h.app, edge);
+    let mut d = h.app.dialog.take().unwrap();
+    let frame = coordinates::picked_frame(&h.app, &d, &stored).unwrap();
+    assert!((apply_point(&frame, Vec3::ZERO) - Vec3::X * 120.).len() < 1e-8);
+    coordinates::set(&mut h.app, &mut d, coordinates::WORLD, coordinates::CUSTOM);
+    d.pick(&h.app.session, stored);
+    coordinates::set(&mut h.app, &mut d, coordinates::WORLD, coordinates::CUSTOM);
+    assert!((triad(&h.app, &d).unwrap().center - Vec3::X * 127.).len() < 1e-8);
+}
+
+#[test]
+fn move_coordinates_world_keeps_xyz_rotation_order_and_translation() {
+    let (mut h, part) = part_harness();
+    open_on_occurrence(&mut h.app, vec![part], false);
+    let mut d = h.app.dialog.take().unwrap();
+    coordinates::set(&mut h.app, &mut d, coordinates::WORLD, coordinates::ORIGIN_PIVOT);
+    if let Kind::Move { x, y, z, rx, ry, rz, .. } = &mut d.kind {
+        [*x, *y, *z] = ["4 mm", "5 mm", "6 mm"].map(str::to_owned);
+        [*rx, *ry, *rz] = ["17 deg", "-35 deg", "51 deg"].map(str::to_owned);
+    }
+    let expected = gizmo::turn_of([17.0f64, -35., 51.].map(f64::to_radians), gizmo::ANGLE_ORDER);
+    let m = made(&h.app, &d).unwrap();
+    assert_turn(&m, &expected);
+    assert!((apply_point(&m, Vec3::ZERO) - Vec3::new(4., 5., 6.)).len() < 1e-8);
+}
+
+#[test]
+fn move_coordinates_parent_compensates_a_turned_container() {
+    use coordinates::*;
+    let mut h = crate::scenario::Harness::new();
+    let outer = h.app.run("component.create", json!({"name":"Frame","grounded":false})).unwrap()["occurrence"].as_u64().unwrap();
+    let inner = h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":20,"body_name":"Peg"})).unwrap();
+    h.app.run("component.activate", json!({"component":"root"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence":outer,"axis":[0,0,1],"angle":"90 deg"})).unwrap();
+    open_on_occurrence(&mut h.app, vec![outer, inner], false);
+    let mut d = h.app.dialog.take().unwrap();
+    set(&mut h.app, &mut d, PARENT, ORIGIN_PIVOT);
+    *d.primary().unwrap().2 = "10 mm".into();
+    h.app.dialog = Some(d);
+    press_ok(&mut h);
+    let world = h.app.session.occurrence_placement(&[outer, inner]).unwrap().world;
+    assert!((apply_point(&world, Vec3::ZERO) - Vec3::Y * 10.).len() < 1e-7);
+}
+
+#[test]
 fn a_child_in_a_turned_component_moves_along_the_worlds_axes() {
     let mut h = crate::scenario::Harness::new();
     let outer = h.app.run("component.create", json!({"name": "Frame", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();

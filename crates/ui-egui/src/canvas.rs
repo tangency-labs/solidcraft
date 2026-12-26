@@ -820,12 +820,12 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         let triad_id = egui::Id::unique("sc_move_triad");
         if let Some(t) = crate::dialogs_move::triad(app, &d) {
             if let Some(g) = crate::gizmo::show(ui, painter, proj, triad_id, &t, snap_step(app.cam.half_height(), grid_ctx)) {
-                dragged = crate::dialogs_move::handle_value_field(&d, g.handle).is_some();
+                dragged = crate::dialogs_move::handle_value_field(app, &d, g.handle).is_some();
                 released = dragged && g.done;
                 crate::dialogs_move::drag(app, &mut d, g, grid_ctx);
             } else if let Some(handle) = crate::gizmo::take_click(ui, triad_id) {
                 // A click on a handle, with no drag, still shows the value it drives.
-                released = crate::dialogs_move::show_handle_value(&mut d, handle);
+                released = crate::dialogs_move::show_handle_value(app, &mut d, handle);
             }
         }
         // Read the triad again after the drag, so the box follows it in the same frame. Move
@@ -912,7 +912,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
                     crate::gizmo::show(ui, painter, proj, sketch_move_id, &t, snap_step(app.cam.half_height(), grid_ctx))
                 };
                 if let Some(g) = drag {
-                    dragged = !anchor_mode && crate::dialogs_move::show_handle_value(&mut d, g.handle);
+                    dragged = !anchor_mode && crate::dialogs_move::show_handle_value(app, &mut d, g.handle);
                     released = dragged && g.done;
                     if spatial {
                         let pos = ui.input(|input| {
@@ -931,7 +931,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
                         sketch_move_drag(app, &mut d, &t, g, grid_ctx);
                     }
                 } else if !anchor_mode && let Some(handle) = crate::gizmo::take_click(ui, sketch_move_id) {
-                    released = crate::dialogs_move::show_handle_value(&mut d, handle);
+                    released = crate::dialogs_move::show_handle_value(app, &mut d, handle);
                 }
             }
             crate::gizmo::give_way(false);
@@ -1164,7 +1164,7 @@ fn sketch_move_drag(
     g: crate::gizmo::Drag,
     grid_ctx: solidcraft_engine::view::GridDrawContext,
 ) {
-    crate::dialogs_move::show_handle_value(d, g.handle);
+    crate::dialogs_move::show_handle_value(app, d, g.handle);
     let Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { x, y, z, angle, .. }) = &d.kind else { return };
     if g.started || !d.extra.contains_key("drag0") {
         let len = |v: &String| sketch_move_len(app, v);

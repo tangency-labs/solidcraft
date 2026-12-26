@@ -10438,6 +10438,9 @@ pub(crate) fn dialog_pick(app: &mut SolveApp, hit: &Hit, sel: Sel) {
             _ => {}
         }
     }
+    if crate::dialogs_move::coordinates::pick_active(&d) {
+        from_face = crate::dialogs_assembly::face_point_source(app, true, &sel);
+    }
     let target = d.active;
     // With several holes on a face (Preferences), a Single hole's pick adds a hole or takes one
     // out; with holes moving by clicking, a Single hole picked again on its face moves there.

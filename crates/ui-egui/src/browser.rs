@@ -3829,6 +3829,13 @@ pub(crate) fn joint_origin_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: 
                 ..Default::default()
             },
         );
+        if r.clicked
+            && !r.eye
+            && let Some(d) = app.dialog.as_mut().filter(|d| crate::dialogs_move::coordinates::pick_active(d))
+        {
+            d.pick(&app.session, sel);
+            continue;
+        }
         if r.eye {
             let _ = app.run("browser.visibility", json!({"joints":[{"origin":name}], "visible":!visible}));
         } else if r.clicked

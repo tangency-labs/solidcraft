@@ -10,6 +10,8 @@
 //! Where no sum of angles can make a turn, the turns so far go into the move made so far and the
 //! angle starts over (`bake_turn`).
 
+pub(crate) mod coordinates;
+
 use crate::dialogs::tool_body::{ToolBody, render};
 use crate::selection::SelectionExt as _;
 use crate::tool_form::Field;
@@ -157,6 +159,7 @@ fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
     // they keep what was typed instead of going to zero (owner, 2026-12-17). A turn made after
     // goes about the bodies as they stood, then the offset, as in Free Move from the start.
     let carried = match (m, &d.kind) {
+        _ if coordinates::active(d) => None,
         (TRANSLATE, _) => unturned_free_translation(app, d),
         (FREE, Kind::Move { mode: TRANSLATE, x, y, z, .. }) => Some([x.clone(), y.clone(), z.clone()]),
         _ => None,
@@ -179,6 +182,7 @@ fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
         d.extra.insert("chain".into(), json!(total));
     }
     let bodies = d.inputs.first().map(|i| i.items.clone()).unwrap_or_default();
+    coordinates::clear(d);
     d.kind = kind(m, &app.session.doc);
     if let (Some([cx, cy, cz]), Kind::Move { x, y, z, .. }) = (carried, &mut d.kind) {
         (*x, *y, *z) = (cx, cy, cz);
@@ -387,11 +391,14 @@ pub(crate) fn drawn_as_layer(app: &SolveApp) -> bool {
 
 /// Whether the triad is being dragged in a Move dialog (`drag` keeps the values it began from).
 pub(crate) fn dragging(app: &SolveApp) -> bool {
-    app.dialog.as_ref().is_some_and(|d| matches!(d.kind, Kind::Move { .. }) && d.extra.contains_key("drag0"))
+    app.dialog.as_ref().is_some_and(|d| matches!(d.kind, Kind::Move { .. }) && (d.extra.contains_key("drag0") || coordinates::dragging(d)))
 }
 
 /// The current type's own move, when its picks and values make one.
 fn made(app: &SolveApp, d: &Dialog) -> Option<Mat> {
+    if coordinates::active(d) {
+        return coordinates::motion(app, d).ok();
+    }
     match step(app, d) {
         Ok(Step::Made(p)) => transform(app, &p).ok(),
         _ => None,
@@ -486,7 +493,7 @@ pub(crate) fn moved_bodies(app: &SolveApp) -> Vec<String> {
 /// that is already a feature (its picks stay bodies). Without Create Copy the components still
 /// move their bodies (`targets`).
 pub(crate) fn picks_components(app: &SolveApp) -> bool {
-    app.dialog.as_ref().is_some_and(|d| matches!(d.kind, Kind::Move { .. }) && d.active == 0 && d.editing.is_none())
+    app.dialog.as_ref().is_some_and(|d| matches!(d.kind, Kind::Move { .. }) && (d.active == 0 || coordinates::pick_active(d)) && d.editing.is_none())
 }
 
 /// What a click picks in a Move dialog: with Object on Components, the component a body
@@ -864,7 +871,7 @@ fn single_joint_constraint(
 
 /// Whether the open Move/Copy dialog allows editing values (used by the canvas value box).
 pub(crate) fn can_edit_values(app: &SolveApp, d: &Dialog) -> bool {
-    constraint(app, d).allows_values()
+    !coordinates::waiting(d) && constraint(app, d).allows_values()
 }
 
 /// Delta translation (mm, in joint frame) and rotation (rad, about joint axes) for a `SingleJoint`,
@@ -962,14 +969,19 @@ pub fn commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, Stri
     let p = params(app, d)?;
     let mut out = Vec::new();
     if !places.is_empty() {
-        let m = transform(app, &p)?;
+        let m = if coordinates::active(d) { coordinates::total(app, d)? } else { transform(app, &p)? };
         let capture = captures(d);
         let chained = chain(d).is_some();
         let has_expr = !chained && ["translate", "origin", "angle"].into_iter().filter_map(|k| p.get(k)).any(has_param_ref);
         let mut moved = Vec::new();
         if !is_identity(&m) || has_expr {
             let matrix = chained.then(|| matrix_rows(&m));
-            let expanded = expanded_placements(app, &places);
+            let mut expanded = expanded_placements(app, &places);
+            if coordinates::active(d) {
+                // A joint may add a child before its selected ancestor. Set the
+                // parent first so the child receives its final world target once.
+                expanded.sort_by_key(Vec::len);
+            }
             for path in &expanded {
                 let Some(&occurrence) = path.last() else { continue };
                 moved.push(occurrence);
@@ -982,7 +994,11 @@ pub fn commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, Stri
                 if is_grounded(app, occurrence) {
                     cmd_params["move_grounded"] = json!(true);
                 }
-                if let Some(ref matrix) = matrix {
+                if coordinates::active(d) {
+                    // Absolute placements include the parent frame and any pending drag.
+                    let start = app.session.occurrence_placement(path).map_err(|e| e.to_string())?.world;
+                    cmd_params["to_matrix"] = json!(matrix_rows(&cad_geom::affine::concat(&start, &m)));
+                } else if let Some(ref matrix) = matrix {
                     cmd_params["matrix"] = json!(matrix);
                     cmd_params["tolerance"] = json!(1e-6);
                 } else if let Some(obj) = cmd_params.as_object_mut() {
@@ -1062,7 +1078,9 @@ pub(crate) fn preview(app: &SolveApp, d: &Dialog, cmds: &mut Vec<(String, Value)
                 *cmds = vec![("solid.move".to_string(), with_transform(json!({ "bodies": bodies_of(app, d) }), &m))];
             }
             MoveConstraint::Free => {
-                let Some(m) = params(app, d).ok().and_then(|p| transform(app, &p).ok()) else { return };
+                let m =
+                    if coordinates::active(d) { coordinates::total(app, d).ok() } else { params(app, d).ok().and_then(|p| transform(app, &p).ok()) };
+                let Some(m) = m else { return };
                 let mut bodies = bodies_of(app, d);
                 for path in expanded_placements(app, &places) {
                     for name in app.session.occurrence_bodies(&path, true).unwrap_or_default() {
@@ -1071,7 +1089,9 @@ pub(crate) fn preview(app: &SolveApp, d: &Dialog, cmds: &mut Vec<(String, Value)
                         }
                     }
                 }
-                *cmds = vec![("solid.move".to_string(), with_transform(json!({ "bodies": bodies }), &m))];
+                let p = json!({"bodies":bodies});
+                let p = if coordinates::active(d) { coordinates::with_motion(p, &m) } else { with_transform(p, &m) };
+                *cmds = vec![("solid.move".to_string(), p)];
             }
         }
     }
@@ -1258,8 +1278,10 @@ fn carried(d: &Dialog, moved: bool, p: Vec3) -> Vec3 {
 /// Constrained dimensions are shown disabled with a notice explaining why. With `handles`, the
 /// Joint Handles button sits right under that notice, where it is seen without scrolling; it is
 /// set when the button was pressed.
-pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Kind, move_constraint: &MoveConstraint, handles: Option<&mut bool>) -> bool {
-    let Kind::Move { mode, x, y, z, rx, ry, rz, angle } = k else { return false };
+pub(crate) fn rows(host: &mut impl ToolBody, d: &mut Dialog, move_constraint: &MoveConstraint, handles: Option<&mut bool>) -> bool {
+    let labels = coordinates::labels(d).unwrap_or(["X Distance", "Y Distance", "Z Distance", "X Angle", "Y Angle", "Z Angle"]);
+    let ready = !coordinates::waiting(d);
+    let Kind::Move { mode, x, y, z, rx, ry, rz, angle } = &mut d.kind else { return false };
     // One joint holds the part: say which, plainly. The rows below show what it lets move.
     if let MoveConstraint::SingleJoint(j) = move_constraint {
         let heading = solidcraft_ui_text::tr_by_id("move.constrained_by_joint");
@@ -1284,19 +1306,19 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Kind, move_constraint: &Mov
     };
     let mut enter = false;
     let mut gated_row = |enabled: bool, id: &str, label: &str, value: &mut String| {
-        if render(host, [Field::expr(id, label, value, "").enabled(enabled)]) && enabled {
+        if render(host, [Field::expr(id, label, value, "").enabled(ready && enabled)]) && enabled {
             enter = true;
         }
     };
     match *mode {
         FREE | TRANSLATE => {
-            gated_row(t_on[0], "x_distance", "X Distance", x);
-            gated_row(t_on[1], "y_distance", "Y Distance", y);
-            gated_row(t_on[2], "z_distance", "Z Distance", z);
+            gated_row(t_on[0], "x_distance", labels[0], x);
+            gated_row(t_on[1], "y_distance", labels[1], y);
+            gated_row(t_on[2], "z_distance", labels[2], z);
             if *mode == FREE {
-                gated_row(r_on[0], "x_angle", "X Angle", rx);
-                gated_row(r_on[1], "y_angle", "Y Angle", ry);
-                gated_row(r_on[2], "z_angle", "Z Angle", rz);
+                gated_row(r_on[0], "x_angle", labels[3], rx);
+                gated_row(r_on[1], "y_angle", labels[4], ry);
+                gated_row(r_on[2], "z_angle", labels[5], rz);
             }
         }
         ROTATE => gated_row(all_on && r_on.iter().any(|&b| b), "angle", "Angle", angle),
@@ -1744,6 +1766,7 @@ pub fn params(app: &SolveApp, d: &Dialog) -> Result<Value, String> {
     let mut p = match (step(app, d)?, chain(d)) {
         (Step::Made(p), None) => p,
         (Step::Needs(e), None) => return Err(e),
+        (Step::Made(_), Some(_)) if coordinates::active(d) => coordinates::with_motion(targets_json(app, d), &coordinates::total(app, d)?),
         (Step::Made(p), Some(c)) => {
             let made = transform(app, &p)?;
             with_transform(p, &mat_mul(&made, &c))
@@ -1889,6 +1912,9 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
     let (bodies, components) = targets(app, d);
     if bodies.is_empty() && components.is_empty() && placements(d).is_empty() && crate::dialogs::sel_feature_ids(items(d, 0)).is_empty() {
         return Err("select bodies first".into());
+    }
+    if coordinates::active(d) {
+        return coordinates::params(app, d).map(Step::Made);
     }
     let need_point = |i: usize, what: &str| sel_point(app, d, items(d, i).first()).ok_or(format!("select {what} first"));
     let num = |t: Vec3| json!([mm(t.x), mm(t.y), mm(t.z)]);
@@ -2250,6 +2276,7 @@ pub fn triad(app: &SolveApp, d: &Dialog) -> Option<gizmo::Triad> {
             };
             Some(gizmo::Triad { center: base + world_t, translate, rotate, frame: j.frame, axes, rings })
         }
+        MoveConstraint::Free if coordinates::active(d) => coordinates::triad(app, d),
         MoveConstraint::Free => {
             let t = Vec3::new(len(app, x).unwrap_or(0.0), len(app, y).unwrap_or(0.0), len(app, z).unwrap_or(0.0));
             let on_body = if kept_turn(d) { moved_centre(app, d) } else { None };
@@ -2311,18 +2338,18 @@ pub fn step_value_field(d: &mut Dialog, step: i64) {
 /// Show the value `handle` drives in the box: the distance along an arrow, the angle of a ring
 /// (#4776). A plane square or the ball moves along two or three axes and leaves it as it is.
 /// Whether the box now shows the handle's value.
-pub fn show_handle_value(d: &mut Dialog, handle: crate::gizmo::Handle) -> bool {
-    let Some(field) = handle_value_field(d, handle) else { return false };
+pub fn show_handle_value(app: &SolveApp, d: &mut Dialog, handle: crate::gizmo::Handle) -> bool {
+    let Some(field) = handle_value_field(app, d, handle) else { return false };
     d.extra.insert("value_field".into(), json!(field));
     true
 }
 
 /// The value `handle` drives on its own, as [`value_field`] numbers them, if the type has it: the
 /// distance along an arrow, the angle of a ring. A plane square or the ball drives none.
-pub fn handle_value_field(d: &Dialog, handle: crate::gizmo::Handle) -> Option<usize> {
+pub fn handle_value_field(app: &SolveApp, d: &Dialog, handle: crate::gizmo::Handle) -> Option<usize> {
     let field = match handle {
-        crate::gizmo::Handle::Axis(i) => i.min(2),
-        crate::gizmo::Handle::Ring(i) => 3 + i.min(2),
+        crate::gizmo::Handle::Axis(i) => coordinates::handle_axis(app, d, i.min(2))?,
+        crate::gizmo::Handle::Ring(i) => 3 + coordinates::handle_axis(app, d, i.min(2))?,
         _ => return None,
     };
     fields(d).contains(&field).then_some(field)
@@ -2333,7 +2360,11 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag, grid_ctx: solidcraft_engine
     if !move_constraint.allows_values() {
         return;
     }
-    show_handle_value(d, g.handle);
+    show_handle_value(app, d, g.handle);
+    if coordinates::active(d) {
+        coordinates::drag(app, d, g);
+        return;
+    }
     let snapshot = |d: &mut Dialog| {
         let Kind::Move { x, y, z, rx, ry, rz, .. } = &d.kind else { return };
         let v = [len(app, x), len(app, y), len(app, z), ang(app, rx), ang(app, ry), ang(app, rz)].map(|r| r.unwrap_or(0.0));
@@ -2447,7 +2478,10 @@ fn settle_ring(app: &SolveApp, d: &mut Dialog, ring: usize) {
 /// so an edited move shows angles that re-make the turn the feature stored.
 pub(crate) fn euler_from_axis_angle(axis: Vec3, angle: f64) -> (f64, f64, f64) {
     let axis = axis.normalized().unwrap_or(Vec3::Z);
-    let m = gizmo::rotation(axis, angle);
+    euler_from_rows(gizmo::rotation(axis, angle))
+}
+
+fn euler_from_rows(m: [[f64; 3]; 3]) -> (f64, f64, f64) {
     // R = Rz(rz) * Ry(ry) * Rx(rx): row 2 is (-sin ry, cos ry sin rx, cos ry cos rx).
     let ry = (-m[2][0]).clamp(-1.0, 1.0).det_asin();
     if m[2][1].abs() + m[2][2].abs() < 1e-9 {

@@ -981,8 +981,10 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         // Object (above), Selection, then the Move Type and its own picks.
         picks_range(host, d, &app.session, 0..1, PickLayout::Inline);
         crate::dialogs_move::type_row(app, d, host);
+        crate::dialogs_move::coordinates::options(app, d, host);
         let n = d.inputs.len();
-        picks_range(host, d, &app.session, 1..n, PickLayout::Inline);
+        let start = if crate::dialogs_move::coordinates::pivot_input(d) { 1 } else { 2 };
+        picks_range(host, d, &app.session, start..n, PickLayout::Inline);
     } else if matches!(d.kind, Kind::TransformFace { .. }) {
         picks_range(host, d, &app.session, 0..1, PickLayout::Inline);
         let mode = if transform_face::pivot_input(d).is_some() {
@@ -2540,8 +2542,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 enter |= crate::dialogs_sweep::advanced_rows(host, opts, "sw");
             }
         }
-        k @ Kind::Move { .. } => {
-            enter |= crate::dialogs_move::rows(host, k, &move_constraint, offers_handles.then_some(&mut handles));
+        Kind::Move { .. } => {
+            enter |= crate::dialogs_move::rows(host, d, &move_constraint, offers_handles.then_some(&mut handles));
             if handles {
                 crate::dialogs_move::ask_handles(d);
             }
