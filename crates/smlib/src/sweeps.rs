@@ -44,7 +44,7 @@ pub enum DraftCorner {
 pub enum CornerRefusal {
     /// The continued curves do not meet (two parallel lines, two circles that part).
     Apart,
-    /// A wall closes before the far end: its neighbours meet across it, or its arc shrinks to its
+    /// A wall closes before or at the far end: its neighbours meet across it, or its arc shrinks to its
     /// centre.
     WallCloses,
     /// A curve there is neither a line nor an arc: its wall has no exact continuation.
