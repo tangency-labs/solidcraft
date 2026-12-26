@@ -217,3 +217,18 @@ restarts. Nothing is drawn halfway.
 
 `shaders@0.2` is a superset of `shaders@0.1`: backgrounds work the same under it, and 0.1
 plugins keep working unchanged. While it is 0.x, a later minor version may change it, and SolidCraft then asks you to update the plugin rather than drawing it wrongly.
+
+### Initial panel data
+
+A manifest panel may declare `"on_show": "refresh"` with the required
+`panel-on-show@0.1` capability (shown during installation). The entry must exist
+and be a read-only command. Hosts without this capability refuse the package
+before running code.
+
+The host invokes the entry once when the panel first opens, and again after it
+has been closed and reopened. No button press is needed. The input is
+`{"panel":"<panel id>"}`. The entry follows panel listener restrictions: it may
+run permitted read commands and call `ui.set-data` for that panel only. It cannot
+edit the design, clear data, or change panel visibility. Each invocation has its
+own bounded listener budget. An error appears in the panel and leaves it open.
+Existing panels without `on_show` retain their behaviour.

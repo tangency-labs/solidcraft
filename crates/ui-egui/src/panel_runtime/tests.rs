@@ -14502,6 +14502,7 @@ fn plugin_table_snapshot() -> solidcraft_engine::plugin::PanelSnapshot {
             zones: vec![DockZone::Bottom],
             initially_visible: true,
             default_height: None,
+            on_show: None,
             layout: solidcraft_engine::plugin::ui::Layout {
                 root: 0,
                 nodes: vec![Node {

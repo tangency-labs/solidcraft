@@ -74,6 +74,23 @@ pub fn design_notifications(session: &mut Session, design: Option<DesignToken>, 
         }
         let manifest = with_installed(session, &folder, || import::read_manifest(&folder));
         let Ok(manifest) = manifest else { continue };
+        if let Some(failures) = session.plugin_state.listener_entry_failures.get_mut(&id) {
+            failures.retain(|entry, _| {
+                let runtime = manifest.runtime.as_ref();
+                if let Some(panel) = entry.strip_prefix("on_show:") {
+                    runtime.and_then(|runtime| runtime.ui.as_ref()).and_then(|ui| ui.panel(panel)).is_some_and(|panel| panel.on_show.is_some())
+                } else {
+                    true
+                }
+            });
+            if failures.is_empty() {
+                session.plugin_state.listener_entry_failures.remove(&id);
+                session.plugin_state.listener_failures.remove(&id);
+            } else {
+                let diagnostic = failures.iter().map(|(entry, error)| format!("{entry}: {error}")).collect::<Vec<_>>().join("\n");
+                retain_failure(session, id.clone(), diagnostic);
+            }
+        }
         if !manifest.runtime.as_ref().is_some_and(|runtime| !runtime.listeners.is_empty()) {
             continue;
         }
@@ -109,7 +126,7 @@ pub fn design_notifications(session: &mut Session, design: Option<DesignToken>, 
         let listeners = runtime.listeners.clone();
         approved_listeners.extend(listeners.iter().map(|listener| format!("{id}.{}", listener.entry)));
         if let Some(failures) = session.plugin_state.listener_entry_failures.get_mut(&id) {
-            failures.retain(|entry, _| listeners.iter().any(|listener| listener.entry == *entry));
+            failures.retain(|entry, _| entry.starts_with("on_show:") || listeners.iter().any(|listener| listener.entry == *entry));
         }
         let mut invoked = false;
         for listener in listeners {
@@ -229,4 +246,56 @@ fn publish_listener(session: &mut Session, scratch: &Session, plugin: &str, entr
         current.data.clone_from(&after.data);
     }
     Ok(())
+}
+
+/// Initialise a newly opened panel. Failure is diagnostic data, never an opening failure.
+pub fn panel_shown(session: &mut Session, plugin: &str, panel: &str) {
+    let result = (|| -> Result<()> {
+        session.plugin_state.refresh_stored();
+        if session.disabled_plugins.contains(plugin) {
+            return Err(error("plugin is disabled"));
+        }
+        let folder = import::package_folders(session)
+            .into_iter()
+            .find(|(id, _)| id == plugin)
+            .map(|(_, folder)| folder)
+            .ok_or_else(|| error("unknown installed plugin"))?;
+        let mut package = with_installed(session, &folder, || read_package(&folder))?;
+        let Some(runtime) = package.manifest.runtime.as_mut() else { return Ok(()) };
+        let Some(entry) = runtime.ui.as_ref().and_then(|ui| ui.panel(panel)).and_then(|panel| panel.on_show.clone()) else {
+            return Ok(());
+        };
+        runtime.limits.fuel = runtime.limits.fuel.min(FIXED_ENTRY_FUEL);
+        runtime.limits.memory_mib = runtime.limits.memory_mib.min(16);
+        runtime.limits.deadline_ms = runtime.limits.deadline_ms.min(100);
+        runtime.limits.stack_kib = Some(runtime.limits.stack_kib.unwrap_or(512).min(512));
+        runtime.permissions.files.clear();
+        runtime.permissions.command_groups.clear();
+        if let Some(entry) = runtime.entries.iter_mut().find(|item| item.name == entry) {
+            entry.input_schema = json!({"type":"object"});
+            entry.dialog_hook = false;
+        }
+        let mut scratch = session.scratch();
+        scratch.plugin_state.listener_design = Some(Some(session.design_token()));
+        scratch.plugin_state.on_show_panel = Some(panel.to_owned());
+        let name = package.manifest.name.clone();
+        let named = messages::named_fixed_budget(&name, package.requested_limits.clone());
+        let reply = run_package(&mut scratch, package, &entry, &json!({"panel":panel}), None, false).map_err(named)?;
+        publish_listener(session, &scratch, plugin, &entry, reply.result)?;
+        Ok(())
+    })();
+    let key = format!("on_show:{panel}");
+    let failures = session.plugin_state.listener_entry_failures.entry(plugin.into()).or_default();
+    if let Err(error) = result {
+        failures.insert(key, error.to_string().chars().take(4096).collect());
+    } else {
+        failures.remove(&key);
+    }
+    if failures.is_empty() {
+        session.plugin_state.listener_entry_failures.remove(plugin);
+        session.plugin_state.listener_failures.remove(plugin);
+    } else {
+        let diagnostic = failures.iter().map(|(entry, error)| format!("{entry}: {error}")).collect::<Vec<_>>().join("\n");
+        retain_failure(session, plugin.into(), diagnostic);
+    }
 }
