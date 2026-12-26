@@ -918,7 +918,7 @@ pub(crate) fn faces_leaving_by_formula(
         return Ok(None);
     }
     let along = along.unitize_or_z();
-    let mut leaving = Vec::with_capacity(record.edgeuses.len());
+    let mut leaving = Vec::new();
     let mut last: Option<(FaceId, Vec3)> = None;
     for &edgeuse in &record.edgeuses {
         let (Some(face), Some(faceuse)) = (eu1::face(b, edgeuse)?, eu1::faceuse(b, edgeuse)?)
