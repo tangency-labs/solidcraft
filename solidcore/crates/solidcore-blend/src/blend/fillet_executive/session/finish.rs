@@ -1335,7 +1335,7 @@ impl FilletSession<'_> {
             };
             let own = own.max(least);
             let now = self.objects.target.face(face)?.tolerance;
-            if now < own || now > own {
+            if now.total_cmp(&own).is_ne() {
                 crate::topology::face::p3::set_tolerance(
                     self.objects.target,
                     face,
