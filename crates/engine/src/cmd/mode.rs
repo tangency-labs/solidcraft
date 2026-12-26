@@ -155,6 +155,7 @@ pub(crate) struct Entry {
 pub(crate) struct Pending {
     moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
     exploded: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
+    exploded_view: Option<u64>,
     records: Vec<crate::PendingMoveRecord>,
     joint_bases: std::collections::BTreeMap<u64, (Vec<f64>, Vec<Option<String>>)>,
 }
@@ -164,6 +165,7 @@ impl Pending {
         Pending {
             moves: s.pending_moves.clone(),
             exploded: s.exploded.clone(),
+            exploded_view: s.exploded_view,
             records: s.pending_move_records.clone(),
             joint_bases: s.pending_joint_bases.clone(),
         }
@@ -274,7 +276,9 @@ pub(crate) fn cancel(s: &mut Session, label: &str) -> Option<usize> {
     let start = steps_start(s, &entry)?;
     let steps = s.undo.len().saturating_sub(start);
     s.mode = None;
-    let moved = Pending::of(s) != entry.pending;
+    // Which view is shown is not a change of the design or its placements: showing another view
+    // that places alike leaves nothing to undo, nor any Redo to drop.
+    let moved = Pending { exploded_view: entry.pending.exploded_view, ..Pending::of(s) } != entry.pending;
     if steps > 0 || moved {
         // One step that Undo brings back: the design as the mode left it.
         let left = Snapshot::of(s, label);
@@ -289,6 +293,8 @@ pub(crate) fn cancel(s: &mut Session, label: &str) -> Option<usize> {
         s.pending_joint_bases = entry.pending.joint_bases;
         s.selection.clear();
     }
+    // The view shown goes back whatever else changed.
+    s.exploded_view = entry.pending.exploded_view;
     s.revision += 1;
     Some(steps)
 }

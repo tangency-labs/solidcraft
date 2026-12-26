@@ -2301,6 +2301,8 @@ pub(crate) struct Checkpoint {
     pub open_drawing: Option<u64>,
     pub pending_moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
     exploded: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
+    /// The view shown last then ([`Session::exploded_view`]): with `exploded` it says which view is shown.
+    exploded_view: Option<u64>,
     pub(crate) pending_move_records: Vec<PendingMoveRecord>,
     pub(crate) pending_joint_bases: std::collections::BTreeMap<u64, (Vec<f64>, Vec<Option<String>>)>,
     pub(crate) last_capture_state:
@@ -6564,6 +6566,7 @@ impl Session {
         }
         let open_drawing = self.open_drawing;
         let redo_watch_before = self.redo_watch.clone();
+        let exploded_view_before = self.exploded_view;
         self.note_pattern_pieces();
         let mut before = Snapshot {
             part: open_drawing.filter(|_| match spec.part {
@@ -7019,6 +7022,9 @@ impl Session {
                 self.design_revision = design_before;
                 self.document_id = identity_before;
                 self.redo_watch = redo_watch_before;
+                // Which view is shown goes back with the command, also when two views place alike and
+                // the placements below need no rolling back.
+                self.exploded_view = exploded_view_before;
                 self.open_drawing = open_drawing;
                 self.active_sheet_sketch = before.active_sheet_sketch.clone();
                 self.active_sketch = before.active_sketch;
@@ -7232,6 +7238,7 @@ impl Session {
             undo: self.undo.iter().map(Snapshot::clone_without_evaluated).collect(),
             pending_moves: self.pending_moves.clone(),
             exploded: self.exploded.clone(),
+            exploded_view: self.exploded_view,
             pending_move_records: self.pending_move_records.clone(),
             pending_joint_bases: self.pending_joint_bases.clone(),
             last_capture_state: self.last_capture_state.clone(),
@@ -7327,6 +7334,7 @@ impl Session {
         self.open_drawing = c.open_drawing;
         self.pending_moves = c.pending_moves;
         self.exploded = c.exploded;
+        self.exploded_view = c.exploded_view;
         self.pending_move_records = c.pending_move_records;
         self.pending_joint_bases = c.pending_joint_bases;
         self.last_capture_state = c.last_capture_state;
