@@ -55,6 +55,7 @@ pub(crate) mod contact_sweep;
 mod route_check;
 #[path = "routes.rs"]
 mod routes;
+pub(crate) use routes::route_id;
 #[path = "motion_sweep.rs"]
 mod sweep;
 
@@ -172,7 +173,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          (ui.camera's reply; fields left out keep the default view: view.apply's camera, or the home view framing the model, for a \
          view both assembled and exploded); fps? (1…50, default 20); grid?, axes? (default true: the ground grid and the origin's \
          axes) - draws the study as it plays, the joint as it is driven or the view as it explodes, with the headless renderer → \
-         path, format, frames, width, height, fps (GIF), bytes, renderer, stopped_at, stopped_by_loop, stopped_by_contact (the \
+         path, format, frames, width, height, fps (GIF), bytes, renderer, unmoved?: [{joint, name, reason}] (driven joints that can move nothing, so the frames stand still), stopped_at, stopped_by_loop, stopped_by_contact (the \
          design is not changed, nor its placements)",
         ),
     CommandSpec::new("motion.trace", "Motion Trace", crate::checked!("motion.trace", trace))
@@ -873,8 +874,12 @@ fn drive_with_contact_within(
     let mut ran: Option<&'static str> = None;
     let mut budget_lo: Option<f64> = None;
     if let Some(cache) = cache.filter(|cache| cache.has_pairs()) {
-        let mut end = s.scratch();
-        set(&mut end, 1.0);
+        // Where the joints are driven to: placed on the drive's own design and kept, then the design put
+        // back where it starts. Placed on a copy of the session, the copy and its design were made and
+        // dropped for that one placement.
+        set(s, 1.0);
+        let end = s.doc.clone();
+        set(s, 0.0);
         // The positions checked are spaced by how far the pairs move against each other between two
         // ([`contact_sweep::ContactGeometry::stretch_share`]), never closer than the even spacing of
         // `samples_within`, so a drive checks no more of them than that count. Past what the budgets
@@ -913,7 +918,7 @@ fn drive_with_contact_within(
             // out: a pair creeping by less than the tolerance between positions would never be decided.
             let clear = at.clone();
             // How far on the next position goes: guessed from the whole move, then from the last stretch.
-            let whole = stretch(&cache, &[&at, &cache.frames(&end)?], &[&was, &joint_values(&end)], 1.0 / finest);
+            let whole = stretch(&cache, &[&at, &cache.frames_in(&end)?], &[&was, &values_of(&end)], 1.0 / finest);
             let mut ahead = if whole > 0.0 { (0.9 / whole).min(1.0) } else { 1.0 };
             let mut checked = 0;
             // The last stretch was cut where a joint turns back: the next is not let grow across it.
@@ -1156,9 +1161,14 @@ fn put_back(doc: &mut solidcraft_doc::Document, baseline: &solidcraft_doc::Docum
 /// take ([`joints::joint_values`], as the even spacing reads them): a follower of a motion link in an open
 /// chain takes its value from its link, and does not store it.
 fn joint_values(s: &Session) -> Vec<(bool, f64)> {
-    let values = joints::joint_values(&s.doc.assembly);
+    values_of(&s.doc)
+}
+
+/// [`joint_values`] of the design `doc`.
+fn values_of(doc: &solidcraft_doc::Document) -> Vec<(bool, f64)> {
+    let values = joints::joint_values(&doc.assembly);
     let mut out = Vec::new();
-    for joint in s.doc.assembly.joints.iter().filter(|j| !j.suppressed) {
+    for joint in doc.assembly.joints.iter().filter(|j| !j.suppressed) {
         let q = values.get(&joint.id);
         for index in 0..joint.kind.dofs().len() {
             out.push((joint.kind.is_angle(index), q.and_then(|q| q.get(index)).copied().unwrap_or(0.0)));

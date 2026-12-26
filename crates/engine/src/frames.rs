@@ -354,6 +354,8 @@ pub(crate) fn picks_stay_world(id: &str) -> bool {
             | "surface.inset"
             | "surface.blend"
             | "surface.patch"
+            | "surface.loft"
+            | "surface.boundary"
             | "surface.unstitch"
             | "surface.reverse_normal"
             | "solid.pipe"
@@ -1622,6 +1624,13 @@ fn grouped_thread_faces<'a>(id: &str, params: &'a Value) -> Option<&'a [Value]> 
     (params.get("face").is_none() && (1..=1024).contains(&faces.len())).then_some(faces.as_slice())
 }
 
+/// The model the feature `id` is made on, which an edit's picks are read on. Where the history marker
+/// is further back, it is built up to the feature: in the model as the marker leaves it, a body made
+/// after the marker has no place, and a pick on it would stay in world coordinates (#29622).
+fn edit_input(s: &Session, id: u64) -> std::sync::Arc<solidcraft_doc::ModelState> {
+    crate::cmd::built_to(s, id).map_or_else(|| s.model.state_before(id), |built| built.model.state_before(id))
+}
+
 /// Normalize a grouped Thread's explicit body identities before the existing frame mapper.
 /// The records come from the command's input prefix, never from geometry or the final model.
 fn thread_body_picks(s: &Session, input: &solidcraft_doc::ModelState, faces: &[Value]) -> crate::Result<Vec<Value>> {
@@ -1885,7 +1894,7 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
         // The existing transform or a later feature can have moved or removed this face.
         let (Some(feature), Some(inner)) = (edit_target(), params.get("params")) else { return Ok(None) };
         let mut out = params.clone();
-        out["params"] = transform_face_local(s, inner, Some(s.model.state_before(feature.id)))?;
+        out["params"] = transform_face_local(s, inner, Some(edit_input(s, feature.id)))?;
         if placed(s) {
             let read = read_vectors(s, TRANSFORM_FACE, &feature.kind, params, &s.active_component_frame());
             keep_vectors(&mut out["params"], read);
@@ -1929,7 +1938,7 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
     // An edit chooses its references before the feature it replaces. That feature's own result
     // (a shell's opened face, a hole's mouth) and later cuts and removals must not hide an owner,
     // or force its points into the active component's frame.
-    let pick_input = if id == "timeline.redefine" { edit_target().map(|feature| s.model.state_before(feature.id)) } else { None };
+    let pick_input = if id == "timeline.redefine" { edit_target().map(|feature| edit_input(s, feature.id)) } else { None };
     let world = match (placed && !active_only, &pick_input) {
         (true, Some(input)) => std::sync::Arc::new(solidcraft_doc::world_state(&s.placed_document(), input)?),
         (true, None) => s.world_state()?,
@@ -2186,6 +2195,7 @@ fn map_local_with_input(
         // component is active. Body-relative picks still use the picked body's frame.
         let mut context = s.scratch();
         context.active_component = feature.component;
+        context.redefining = Some(feature.id);
         if let solidcraft_doc::FeatureKind::Emboss { face: Some(face), .. } = &feature.kind {
             context.active_occurrence_path = (!face.author_path.is_empty()).then(|| face.author_path.clone());
         }
@@ -2318,12 +2328,24 @@ fn map_local_with_input(
     {
         return None;
     }
+    // What an edit's construction picks are named in: the design as it is shown. Where the history
+    // marker is further back than the edited feature, that lacks the bodies made in between, and the
+    // pick would lose its name or take another face's: then the model the feature is made on (#29622).
+    let construction = (PICKED_PLANES.contains(&id) || PICKED_AXES.contains(&id) || PICKED_POINTS.contains(&id)) && placed(s);
+    let behind = input.is_some() && s.redefining.and_then(|id| s.doc.feature_index(id)).zip(s.doc.marker).is_some_and(|(at, marker)| marker < at);
+    let shown;
+    let named_in = if construction && !behind {
+        shown = s.world_state().ok()?;
+        &*shown
+    } else {
+        world
+    };
     if PICKED_PLANES.contains(&id) && placed(s) {
         // An Edit Feature (`timeline.redefine`) of such a plane: its references include tagged
         // saved forms as well as pick wrappers, so the parsed definition is mapped once here.
         // Its new world picks are named in the world, where they lie, and keep those names.
         // (Run directly, the plane goes into the active frame as a whole: `to_active_frame`.)
-        let plane = crate::cmd::picked_plane_in(s, id, params, &*s.world_state().ok()?).ok()??;
+        let plane = crate::cmd::picked_plane_in(s, id, params, named_in).ok()??;
         let mut kind = solidcraft_doc::FeatureKind::ConstructionPlane { plane };
         kind.transform_geometry(&mat_inverse(&s.active_component_frame())?);
         let solidcraft_doc::FeatureKind::ConstructionPlane { plane } = &kind else { return None };
@@ -2338,7 +2360,7 @@ fn map_local_with_input(
         // include tagged saved forms as well as pick wrappers, so the parsed definition is mapped
         // once here. `timeline.redefine` runs with its picks already mapped, so nothing else would
         // put them into the feature's own frame.
-        let def = crate::cmd::picked_axis_in(s, id, params, &*s.world_state().ok()?).ok()??;
+        let def = crate::cmd::picked_axis_in(s, id, params, named_in).ok()??;
         let mut kind = solidcraft_doc::FeatureKind::ConstructionAxis { def, reverse: false };
         kind.transform_geometry(&mat_inverse(&s.active_component_frame())?);
         let solidcraft_doc::FeatureKind::ConstructionAxis { def, .. } = &kind else { return None };
@@ -2351,7 +2373,7 @@ fn map_local_with_input(
     if PICKED_POINTS.contains(&id) && placed(s) {
         // An Edit Feature (`timeline.redefine`) of a point, as of an axis. Its new world picks are
         // named in the world, where they lie, and keep those names in the component's frame.
-        let def = crate::cmd::picked_point_in(s, id, params, &*s.world_state().ok()?).ok()??;
+        let def = crate::cmd::picked_point_in(s, id, params, named_in).ok()??;
         let mut kind = solidcraft_doc::FeatureKind::ConstructionPoint { def };
         kind.transform_geometry(&mat_inverse(&s.active_component_frame())?);
         let solidcraft_doc::FeatureKind::ConstructionPoint { def } = &kind else { return None };

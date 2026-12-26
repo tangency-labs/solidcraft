@@ -58,6 +58,7 @@ fn schemas_and_the_key_check_agree() {
             "new_component",
             "operation",
             "participants",
+            "target_features",
             "targets",
             "touching",
             "width",
@@ -165,6 +166,7 @@ fn schemas_and_the_key_check_agree() {
             "participants",
             "radius",
             "references",
+            "target_features",
             "targets",
         ],
     );
@@ -183,6 +185,7 @@ fn schemas_and_the_key_check_agree() {
             "operation",
             "participants",
             "radius",
+            "target_features",
             "targets",
         ],
     );
@@ -201,6 +204,7 @@ fn schemas_and_the_key_check_agree() {
             "new_component",
             "operation",
             "participants",
+            "target_features",
             "targets",
         ],
     );
@@ -222,6 +226,7 @@ fn schemas_and_the_key_check_agree() {
             "participants",
             "radius",
             "references",
+            "target_features",
             "targets",
             "top_diameter",
             "top_radius",
@@ -1820,6 +1825,7 @@ fn pattern_schemas_and_the_key_check_agree() {
             "components",
             "count",
             "distance",
+            "even_spacing",
             "features",
             "flip",
             "name",

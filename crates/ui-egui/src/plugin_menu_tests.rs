@@ -3751,6 +3751,86 @@ fn a_docked_plugin_dialog_widens_for_its_longest_choice_beside_a_long_label() {
     }
 }
 
+/// Long field labels that cross the wide-card label threshold and dropdowns at fractional display
+/// scales must settle at one stable position and width without oscillating sideways.
+#[test]
+fn a_docked_plugin_dialog_stays_still_with_long_labels_and_at_fractional_scales() {
+    let long_label = "Radial support spacing along outer rim";
+    let very_long_label = "Radial support spacing measured along the outer rim perimeter";
+    for &scale in &[1.0_f32, 1.25, 1.5] {
+        for &(name, label, choices) in &[
+            ("long_label_short_choice", long_label, Some(["In", "Out"])),
+            ("long_label_no_choice", long_label, None),
+            ("short_label_medium_choice", "Radial supports", Some(["Concentric Circles", "Hexagonal"])),
+            ("very_long_label_medium_choice", very_long_label, Some(["Concentric Circles", "Hexagonal"])),
+        ] {
+            let mut properties = json!({
+                "spacing": {"type": "number", "title": label, "default": 6.0, "unit": "mm"},
+            });
+            if let Some(choices) = choices {
+                properties["shape"] = json!({"type": "string", "title": "Cell shape", "enum": choices, "default": choices[0]});
+            }
+            let mut form = entry("pattern_grid", "edit", json!([]));
+            form.input_schema = json!({"type": "object", "properties": properties});
+            let mut h = crate::scenario::Harness::new();
+            h.screen_scale = Some(scale);
+            h.ctx.options_mut(|o| o.max_passes = 2.try_into().unwrap());
+            h.app.plugin_menu.listed = vec![listed("grid", vec![form])];
+            h.app.plugin_menu.loaded = true;
+            open_entry(&mut h.app, 0, 0);
+            h.app.plugin_menu.dialogs[0].preview = false;
+            h.frames(4);
+            let window = dialog_window_id(&h.app.plugin_menu.dialogs[0], false);
+            let settled = h.ctx.memory(|m| m.area_rect(window)).expect("the dialog is drawn");
+            for step in 0..12 {
+                h.frame();
+                let now = h.ctx.memory(|m| m.area_rect(window)).expect("the dialog is drawn");
+                assert!(
+                    (now.left() - settled.left()).abs() < 0.01 && (now.width() - settled.width()).abs() < 0.01,
+                    "{name} at scale {scale} frame {step}: shifted sideways from {settled:?} to {now:?}"
+                );
+            }
+            let rest = h.frames_at_rest(1.0, 0.016);
+            assert!(rest <= 2, "{name} at scale {scale}: kept redrawing at rest ({rest} frames)");
+        }
+    }
+    // When a conditional dropdown with long options hides, the card narrows back and settles.
+    let mut form = entry("conditional_width", "edit", json!([]));
+    form.input_schema = json!({
+        "type": "object",
+        "properties": {
+            "show": {"type": "boolean", "title": "Advanced", "default": true},
+            "shape": {
+                "type": "string",
+                "title": "Cell shape",
+                "enum": ["Concentric Circles With Radial Ribs", "Hex"],
+                "default": "Concentric Circles With Radial Ribs",
+                "x-solidcraft-visible-when": {"field": "show", "eq": true}
+            }
+        }
+    });
+    let mut h = crate::scenario::Harness::new();
+    h.screen_scale = Some(1.25);
+    h.app.plugin_menu.listed = vec![listed("grid", vec![form])];
+    h.app.plugin_menu.loaded = true;
+    open_entry(&mut h.app, 0, 0);
+    h.app.plugin_menu.dialogs[0].preview = false;
+    h.frames(4);
+    let window = dialog_window_id(&h.app.plugin_menu.dialogs[0], false);
+    let wide = h.ctx.memory(|m| m.area_rect(window)).unwrap();
+    if let Some(fields) = &mut h.app.plugin_menu.dialogs[0].fields {
+        for (field, input) in fields {
+            if field.key == "show" {
+                *input = Input::Boolean(false);
+            }
+        }
+    }
+    h.frames(4);
+    let narrow = h.ctx.memory(|m| m.area_rect(window)).unwrap();
+    assert!(narrow.width() < wide.width() - 20.0, "hiding long dropdown narrows card: {wide:?} -> {narrow:?}");
+    assert!(h.frames_at_rest(1.0, 0.016) <= 2, "narrowed card settles at rest");
+}
+
 /// While Redefine Sketch Plane's card holds the docked place, a plugin dialog floats beside it
 /// rather than over it.
 #[test]
@@ -4933,6 +5013,70 @@ mod native {
         assert!(opened(&h).is_some(), "opens when its design is back in front");
         assert!(h.app.plugin_menu.panel_runs.is_empty());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_panel_press_waits_for_the_finishing_feature_and_applies_once() {
+        panel_press_after_feature_in_view(false, false);
+    }
+
+    #[test]
+    fn a_panel_press_waits_for_the_finishing_feature_on_home_and_applies_once() {
+        panel_press_after_feature_in_view(true, false);
+    }
+
+    #[test]
+    fn a_panel_press_waits_for_the_finishing_feature_in_clean_view_and_applies_once() {
+        panel_press_after_feature_in_view(false, true);
+    }
+
+    fn panel_press_after_feature_in_view(home: bool, clean: bool) {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let root = package("panel-after-feature");
+        h.app.session.plugin_state.plugins_dir = Some(root.clone());
+        let inspected = h.app.run("plugin.inspect", json!({"path":root.join("boxes")})).unwrap();
+        h.app.start("solid.box");
+        h.frames(2);
+        let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let prepared = h.app.session.scratch().compute_commands(&commands, None).unwrap();
+        let (finish, done) = std::sync::mpsc::channel();
+        h.app.applying = Some(crate::dialogs::Applying {
+            done,
+            ready: None,
+            seen: true,
+            started: crate::now_ms(),
+            cmds: commands,
+            progress: Default::default(),
+            quality: Default::default(),
+        });
+        run_panel(&mut h.app, "boxes.make".into(), json!({"approval":inspected["approval"],"params":{"length":2,"width":3,"height":4}})).unwrap();
+        h.frames(1);
+        assert_eq!(h.app.control_held.len(), 1, "the press waits before taking its source snapshot");
+        assert!(h.app.plugin_menu.panel_runs[0].source_guard.is_none());
+        h.app.home.open = home;
+        if clean {
+            h.app.run("tab.window.clean", json!({"on":true})).unwrap();
+            assert!(crate::view_windows::is_clean(&h.app));
+        }
+        // A hidden dialog still holds the press until the feature commits.
+        h.frames(1);
+        assert_eq!(h.app.control_held.len(), 1);
+        assert!(h.app.plugin_menu.panel_runs[0].source_guard.is_none());
+        finish.send(Ok(prepared)).unwrap();
+        h.frames(1);
+        assert!(h.app.applying.is_none(), "the hidden apply is adopted before the next control drain");
+        assert_eq!(h.app.session.doc.features.len(), 1, "only the committed feature exists before the panel starts");
+        assert!(h.app.plugin_menu.panel_runs[0].source_guard.is_none());
+        assert_eq!(h.app.home.open, home, "adopting the feature preserves Home");
+        assert_eq!(crate::view_windows::is_clean(&h.app), clean, "adopting the feature preserves the clean view");
+        settle(&mut h);
+        h.frames(3);
+        assert!(h.app.applying.is_none() && h.app.dialog.is_none());
+        assert!(h.app.control_held.is_empty());
+        assert_eq!(h.app.home.open, home);
+        assert_eq!(crate::view_windows::is_clean(&h.app), clean);
+        assert_eq!(h.app.session.doc.features.len(), 2, "both the finishing feature and exactly one panel edit apply");
     }
 
     /// What a docked panel's event sends to [`run_panel`].

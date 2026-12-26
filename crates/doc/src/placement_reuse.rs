@@ -195,6 +195,13 @@ fn no_attachments(f: &Feature) -> bool {
     no_face_attachments(f) && no_edge_attachments(f)
 }
 
+/// [`no_attachments`] for a Sweep or Pipe along a body's edges: it keeps the name of each edge in
+/// `edge_names` (#35212), looked up on that body alone, which its caller has found in the feature's
+/// own part and so turns with it: the names tie the feature to nothing outside it.
+fn no_attachments_but_path_names(f: &Feature) -> bool {
+    no_face_attachments(f) && f.edge_refs.is_empty()
+}
+
 /// What a feature did to the bodies, by position in the body lists of the state before it and
 /// the state after it: bodies it changed (before, after), removed (before) and created (after).
 #[derive(Debug, Default)]
@@ -507,6 +514,7 @@ fn local_pattern_kind(doc: &Document, before: &ModelState, components: &Owners, 
             follow_frame: _,
             // Bodies: where they sit, which the caller requires to be local. Features: their
             // tools, which `local_replayed_features` requires to be local (#18476).
+            even_spacing: _,
             from_seed: _,
             skip: _,
             skip_members: _,
@@ -717,7 +725,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                         && path.iter().all(|entry| own_sketch(doc, components, entry.split(*path_sketch).0.0, f.component))
                 }
             };
-            no_attachments(f)
+            no_attachments_but_path_names(f)
                 && target_features.is_empty()
                 && own_sketch(doc, components, sketch.0, f.component)
                 && path_ok
@@ -780,7 +788,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                     None => modified_or_created_bodies_owned_by(doc, components, before, after, f.component, true),
                 }
         }
-        FeatureKind::PartingDraft { plane, angle: _, method: _, split: _, normal: _, body, exclude: _ } => {
+        FeatureKind::PartingDraft { plane, angle: _, angle2: _, method: _, split: _, normal: _, body, exclude: _ } => {
             no_edge_attachments(f)
                 && local_plane(plane, 0)
                 && face_names_owned_by(doc, components, before, f, f.component)
@@ -1188,7 +1196,10 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                 Some(body) => body_owned_by(doc, components, before, &body.0, f.component),
                 None => own_sketch(doc, components, path_sketch.0, f.component),
             };
-            no_attachments(f) && target_features.is_empty() && path_ok && boolean_body_targets_local(doc, components, before, f, *operation, targets)
+            no_attachments_but_path_names(f)
+                && target_features.is_empty()
+                && path_ok
+                && boolean_body_targets_local(doc, components, before, f, *operation, targets)
         }
         // A coil reads its axis, its section's sketch when it has one, and the bodies it cuts or
         // joins. An axis on the coil's sketch (no sketch named) needs that sketch to be its own. A
@@ -1374,6 +1385,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         massless_bodies: _,
         user_materials,
         appearances,
+        identification,
         body_components,
         body_offsets,
         browser_groups,
@@ -1447,6 +1459,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         && *print_faces == b.print_faces
         && *user_materials == b.user_materials
         && *appearances == b.appearances
+        && *identification == b.identification
         && *body_components == b.body_components
         && *body_offsets == b.body_offsets
         && *browser_groups == b.browser_groups
@@ -1497,6 +1510,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         piece_face_names,
         old_cap_names,
         participants,
+        participant_features,
         touching,
         keep_removed,
         kept_names,
@@ -1508,6 +1522,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         name_kept_by,
         section_face_order,
         plate_face_history,
+        sheet_walls,
         closed_surface_models,
         pattern_names_in_order,
         pattern_names_by_place,
@@ -1532,6 +1547,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *piece_face_names == b.piece_face_names
         && *old_cap_names == b.old_cap_names
         && *participants == b.participants
+        && *participant_features == b.participant_features
         && *touching == b.touching
         && *keep_removed == b.keep_removed
         && *kept_names == b.kept_names
@@ -1543,6 +1559,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *name_kept_by == b.name_kept_by
         && *section_face_order == b.section_face_order
         && *plate_face_history == b.plate_face_history
+        && *sheet_walls == b.sheet_walls
         && *closed_surface_models == b.closed_surface_models
         && *pattern_names_in_order == b.pattern_names_in_order
         && *pattern_names_by_place == b.pattern_names_by_place

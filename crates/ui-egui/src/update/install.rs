@@ -15,7 +15,9 @@
 //!   install adds `ALLUSERS=2 MSIINSTALLPERUSER=1`, so the update stays in the user's own context.
 //! - Windows portable `.zip` / standalone `.exe`: the running `solidcraft.exe` is renamed to
 //!   `solidcraft.exe.old` (Windows allows renaming a running executable), the new one takes its
-//!   name, and SolidCraft offers a restart; the `.old` file is deleted at the next start. A
+//!   name, and SolidCraft offers a restart; the `.old` file is deleted at the next start. A small
+//!   record beside the program says which files were moved aside, so a `.old` file the user made
+//!   is kept (the update then uses the next free name, `.old1`). A
 //!   standalone `.exe` takes the new `solidcraft.exe` out of the portable zip (a smaller
 //!   download), or the release's raw `.exe` when it has no zip; its CLI is not added beside it.
 //! - macOS: the `.dmg` is verified and held until the user chooses Quit and update. The
@@ -229,8 +231,9 @@ fn get_unless_cancelled(net: &Net, progress: &Progress, url: &str) -> Result<Vec
 }
 
 /// Refresh the feed, then download, verify and apply the newest release for `method`, falling
-/// back to `release` when the check fails. Runs on a background thread. `staging` holds downloads
-/// that are not written next to their target (the `.msi`, the `.dmg`).
+/// back to `release` when the check fails. Runs on a background thread. Downloads that are not
+/// written next to their target (the `.msi`, the `.dmg`, the portable zip) each get a new folder
+/// in `staging`.
 pub fn run(
     release: &Release,
     kind: &InstallKind,
@@ -293,17 +296,17 @@ pub fn run(
     let expected = expected_sha256(&sums, &asset.name).ok_or_else(|| format!("{SUMS} doesn't list {}", asset.name))?;
 
     // Where the download goes: beside its target when it replaces a file (one file system, so
-    // the final rename is atomic), else in the staging folder.
+    // the final rename is atomic), else in a new folder of its own in the staging folder.
     let part = match method {
         Method::AppImage(target) => sibling(target, ".update")?,
         Method::Exe(exe) => sibling(exe, ".update")?,
         Method::Msi { .. } | Method::Dmg | Method::PortableZip(_) => {
-            std::fs::create_dir_all(staging).map_err(|e| format!("{}: {e}", staging.display()))?;
-            staging.join(&asset.name)
+            new_download_dir(staging).map_err(|e| format!("{}: {e}", staging.display()))?.join(&asset.name)
         }
     };
     let cleanup = |e: String| {
         let _ = std::fs::remove_file(&part);
+        remove_empty_download_dir(&part, staging);
         e
     };
     progress.total.store(asset.size, Ordering::Relaxed);
@@ -323,6 +326,8 @@ pub fn run(
         return Err(cleanup(format!("{} doesn't match {SUMS} (got {actual}, expected {expected}); it was deleted", asset.name)));
     }
     let outcome = apply(method, &part).map_err(cleanup)?;
+    // Goes with the portable zip; an installer or a disk image still waits in its folder.
+    remove_empty_download_dir(&part, staging);
     Ok(match (method, outcome) {
         // Zsync-based tools (Gearlever, AppImageUpdate) find the update data by the release's file name.
         (Method::AppImage(_), Outcome::Restart(placed)) => {
@@ -332,6 +337,39 @@ pub fn run(
         }
         (_, outcome) => outcome,
     })
+}
+
+/// Where updates are downloaded when they do not go beside the program: SolidCraft's own folder in
+/// the user's cache, or the system's temporary folder when there is none.
+pub fn staging_dir() -> PathBuf {
+    solidcraft_engine::recovery::cache_dir().map_or_else(std::env::temp_dir, |dir| dir.join("update"))
+}
+
+/// How the name of one update's download folder starts.
+const DOWNLOAD_DIR: &str = "solidcraft-update-";
+/// A download folder this old is no longer in use: its installer has long run.
+const DOWNLOAD_KEPT: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// A new folder in `staging` for one update's package, which only this user can read (on Unix).
+/// Folders earlier updates left there (an installer has to outlive the program that starts it) go
+/// first, once they are a day old.
+fn new_download_dir(staging: &Path) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(staging)?;
+    for entry in std::fs::read_dir(staging)?.filter_map(Result::ok) {
+        let old = entry.metadata().ok().filter(std::fs::Metadata::is_dir).and_then(|m| m.modified().ok()?.elapsed().ok());
+        if entry.file_name().to_string_lossy().starts_with(DOWNLOAD_DIR) && old.is_some_and(|age| age > DOWNLOAD_KEPT) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+    crate::workshop::fresh_dir(staging, DOWNLOAD_DIR)
+}
+
+/// Remove the folder [`new_download_dir`] made for `package` once nothing is in it. A package
+/// downloaded beside the program has no such folder.
+fn remove_empty_download_dir(package: &Path, staging: &Path) {
+    if let Some(dir) = package.parent().filter(|dir| dir.parent() == Some(staging)) {
+        let _ = std::fs::remove_dir(dir);
+    }
 }
 
 /// Where an AppImage called `path` goes once it holds `version`: if its name is a release name
@@ -390,9 +428,7 @@ pub fn apply(method: &Method, package: &Path) -> Result<Outcome, String> {
                 }
             }
             let _ = std::fs::remove_file(package);
-            for (target, new) in &extracted {
-                swap(target, new)?;
-            }
+            swap_all(&extracted)?;
             Ok(Outcome::Restart(exe.clone()))
         }
         // /passive is non-interactive. Without REBOOT=ReallySuppress, Windows Installer may
@@ -417,23 +453,147 @@ fn sibling(path: &Path, suffix: &str) -> Result<PathBuf, String> {
 }
 
 /// Replace `target` (possibly the running executable) with `new`: `target` becomes
-/// `target.old`, `new` takes its name; on failure the old file is put back.
+/// `target.old` (or the next free name, [`free_old_name`]), `new` takes its name; on failure the
+/// old file is put back.
 pub fn swap(target: &Path, new: &Path) -> Result<(), String> {
-    let old = sibling(target, ".old")?;
-    let _ = std::fs::remove_file(&old);
+    place(target, new)?;
+    // Not running: no need to keep the old one (the running exe's `.old` goes at next start).
+    remove_moved_aside(target);
+    Ok(())
+}
+
+/// [`swap`] for the files of one update (target, new): all of them or none. When one can't be
+/// replaced, those before it are put back and the new files are deleted.
+fn swap_all(files: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+    let mut placed = Vec::new();
+    for (target, new) in files {
+        match place(target, new) {
+            Ok(old) => placed.push((target, old)),
+            Err(e) => {
+                for (target, old) in placed.into_iter().rev() {
+                    // The old file takes its name back from the new one, which nothing runs yet.
+                    let _ = match old {
+                        Some(old) => std::fs::rename(old, target),
+                        None => std::fs::remove_file(target),
+                    };
+                    remove_moved_aside(target);
+                }
+                for (_, new) in files {
+                    let _ = std::fs::remove_file(new);
+                }
+                return Err(e);
+            }
+        }
+    }
+    for (target, _) in files {
+        remove_moved_aside(target);
+    }
+    Ok(())
+}
+
+/// Move `target` aside and give `new` its name. Where the old file is now; `None`: there was none.
+fn place(target: &Path, new: &Path) -> Result<Option<PathBuf>, String> {
+    remove_moved_aside(target);
+    let old = free_old_name(target)?;
     let had = target.exists();
     if had {
+        record_moved_aside(target, &old)?;
         std::fs::rename(target, &old).map_err(|e| format!("moving {} aside: {e}", target.display()))?;
     }
     if let Err(e) = std::fs::rename(new, target) {
         if had {
             let _ = std::fs::rename(&old, target);
+            remove_moved_aside(target);
         }
         return Err(format!("putting the new {} in place: {e}", target.display()));
     }
-    // Not running: no need to keep the old one (the running exe's `.old` goes at next start).
-    let _ = std::fs::remove_file(&old);
-    Ok(())
+    Ok(had.then_some(old))
+}
+
+/// The first of `target.old`, `target.old1`, ... that no file has: one that is there was made by
+/// someone else, or is still running.
+fn free_old_name(target: &Path) -> Result<PathBuf, String> {
+    for n in 0..100 {
+        let old = sibling(target, &if n == 0 { ".old".into() } else { format!(".old{n}") })?;
+        if std::fs::symlink_metadata(&old).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            return Ok(old);
+        }
+    }
+    Err(format!("moving {} aside: every name for it is taken", target.display()))
+}
+
+/// The first line of the record of moved-aside files, which tells it from a file of the user's.
+const MOVED_ASIDE: &str = "Files the SolidCraft update moved aside, deleted at the next start (size, time, name):";
+
+/// The record beside `target` of the files [`swap`] moved aside, and its lines. `Ok(None)`: there
+/// is no record. An error: it can't be read, or is not ours.
+fn moved_aside(target: &Path) -> Result<(PathBuf, Option<Vec<String>>), String> {
+    let record = sibling(target, ".update-old")?;
+    let failed = |e: String| format!("{}: {e}", record.display());
+    let file = match std::fs::File::open(&record) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((record, None)),
+        Err(e) => return Err(failed(e.to_string())),
+    };
+    let mut text = String::new();
+    file.take(1 << 16).read_to_string(&mut text).map_err(|e| failed(e.to_string()))?;
+    let mut lines = text.lines().map(str::to_string);
+    if lines.next().as_deref() != Some(MOVED_ASIDE) {
+        return Err(failed("not a record of an update".into()));
+    }
+    let lines = lines.collect();
+    Ok((record, Some(lines)))
+}
+
+/// What the record says of `file` under the name `name`: a rename changes neither its size nor its
+/// time. `None`: not a plain file.
+fn moved_aside_line(file: &Path, name: &str) -> Option<String> {
+    let found = std::fs::symlink_metadata(file).ok().filter(|m| m.file_type().is_file())?;
+    Some(format!("{} {} {name}", found.len(), file_ticks(file)?))
+}
+
+/// Record that `target` is about to be moved aside to `old`. A target that is no plain file (a
+/// link) is not recorded: it stays under the old name.
+fn record_moved_aside(target: &Path, old: &Path) -> Result<(), String> {
+    let (record, lines) = moved_aside(target)?;
+    let name = old.file_name().unwrap_or_default().to_string_lossy();
+    let Some(line) = moved_aside_line(target, &name) else { return Ok(()) };
+    let mut lines = lines.unwrap_or_default();
+    lines.push(line);
+    write_moved_aside(&record, &lines).map_err(|e| format!("{}: {e}", record.display()))
+}
+
+/// Replace the record in one step, so a full disk never leaves a part of one: that would not be
+/// taken for a record any more, and would stop every later update.
+fn write_moved_aside(record: &Path, lines: &[String]) -> std::io::Result<()> {
+    let mut new = record.as_os_str().to_owned();
+    new.push(".new");
+    std::fs::write(&new, format!("{MOVED_ASIDE}\n{}\n", lines.join("\n"))).and_then(|()| std::fs::rename(&new, record)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&new);
+    })
+}
+
+/// Delete the files updates of `target` moved aside, as far as the record knows them and they have
+/// not changed since. One that still runs stays recorded for the next start. While there is no
+/// program at `target` (an update was cut off, or could not be undone) they are its last copy:
+/// they stay until an update has put one there.
+fn remove_moved_aside(target: &Path) {
+    if !target.is_file() {
+        return;
+    }
+    let Ok((record, Some(lines))) = moved_aside(target) else { return };
+    let Some(prefix) = target.file_name().map(|n| format!("{}.old", n.to_string_lossy())) else { return };
+    let mut kept = lines.clone();
+    kept.retain(|line| {
+        let Some(name) = line.splitn(3, ' ').nth(2).filter(|n| n.starts_with(&prefix) && !n.contains(['/', '\\'])) else { return false };
+        let old = target.with_file_name(name);
+        moved_aside_line(&old, name).as_ref() == Some(line) && std::fs::remove_file(&old).is_err()
+    });
+    if kept.is_empty() {
+        let _ = std::fs::remove_file(&record);
+    } else if kept != lines {
+        let _ = write_moved_aside(&record, &kept);
+    }
 }
 
 /// Whether `path` starts like a zip archive (an `.exe` starts with `MZ`).
@@ -539,13 +699,10 @@ pub(super) fn file_ticks(path: &Path) -> Option<u64> {
     u64::try_from(since.as_nanos() / 100).ok()?.checked_add(UNIX_EPOCH_TICKS)
 }
 
-/// At start: delete the executable a previous update moved aside (`solidcraft.exe.old`).
+/// At start: delete the executables a previous update moved aside (`solidcraft.exe.old`), and no
+/// other file of such a name.
 pub fn clean_up_after_update(exe: Option<&Path>) {
     for file in [exe.map(Path::to_path_buf), exe.and_then(|e| e.parent()).map(|d| d.join("solidcraft-cli.exe"))].into_iter().flatten() {
-        if let Ok(old) = sibling(&file, ".old")
-            && old.exists()
-        {
-            let _ = std::fs::remove_file(old);
-        }
+        remove_moved_aside(&file);
     }
 }

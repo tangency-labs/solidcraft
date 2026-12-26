@@ -80,6 +80,8 @@ pub enum Target {
     InsertDesign,
     /// Model › Edit Sketch: choose an existing sketch when none is uniquely selected.
     EditSketch,
+    /// Assemble › Joint Limits: choose the joint when none, or more than one, is picked (#39151).
+    JointLimits,
     /// Replace Sketch from a design file (#11125): the file's sketches, one of which takes the
     /// place of sketch `sketch`'s contents.
     ReplaceSketchFile {
@@ -335,6 +337,9 @@ pub struct MenuState {
     pub(crate) radial_editor: bool,
     pub(crate) radial_editor_sketch: bool,
     pub target: Target,
+    /// The design the menu opened on ([`solidcraft_engine::Session::uid`]): its target's ids and
+    /// names mean other things in another one (see [`close_if_another_design`]).
+    session: u64,
     /// The radial ring is shown (viewport menus).
     pub radial: bool,
     /// The viewport menu shows as the pen wheel (a pen's right-click).
@@ -393,6 +398,10 @@ pub struct MenuState {
     ink_sketch: Option<u64>,
     /// The exact point of the model under the right-click: Add Note Here anchors a note there.
     pub(crate) note_at: Option<[f64; 3]>,
+    /// The body that point is on, when the right-click was on one (Move/Copy starts its pivot there).
+    pub(crate) note_body: Option<String>,
+    /// [`Self::note_at`] snapped to the model's points in reach, for Move/Copy's pivot.
+    pub(crate) move_point: Option<[f64; 3]>,
     /// Where the viewport menu opened and the keys held at that click (Select Other adds with
     /// them).
     pub(crate) opened: Option<(Pos2, crate::tool_modifiers::Held)>,
@@ -975,6 +984,10 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
                 .collect();
             if items.is_empty() { vec![act("ui.editSketch", tr!(app, "ui.edit_sketch_empty"), "sketch").on(false)] } else { items }
         }
+        Target::JointLimits => crate::dialogs_assembly::limit_choices(app)
+            .into_iter()
+            .map(|(id, name)| act(&format!("ui.editJointLimits:{id}"), &name, "joint"))
+            .collect(),
         Target::RestoreView => crate::browser::STANDARD_VIEWS
             .iter()
             .map(|(label, _)| act("ui.restoreView", label, "home").with(json!({"view": label})))
@@ -1232,6 +1245,7 @@ fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
         if values { one(dimensions) } else { dimensions },
         one(act("ui.rename", "Rename", "rename").key("F2").with(json!({"feature":id})).on(exists)),
     ];
+    items.extend(feature.and_then(|f| feature_color_item(app, f, &rule)));
     if is_construction {
         items.push(act("ui.originPart", "Show/Hide", "eye").key("V").with(json!({ "keys": [id], "show": !visible })));
     }
@@ -1537,6 +1551,11 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
                 if diameter { tr!(app, "ui.dimension_placement.switch_to_radius") } else { tr!(app, "ui.dimension_placement.switch_to_diameter") };
             v.insert(0, act("ui.togglePlacementDiameter", label, "dimension"));
             v.insert(1, Item::sep());
+            // The shape being drawn can be dropped here too, as Esc drops it (#38400).
+            if let Some(arc) = app.tool.as_ref().and_then(crate::sketch_dims::radial_shape_is_arc) {
+                let label = if arc { tr!(app, "ui.sketch_menu.cancel_arc") } else { tr!(app, "ui.sketch_menu.cancel_circle") };
+                v.insert(1, act("ui.cancelShape", label, "close").key("Esc"));
+            }
         }
         v.extend(sketch_entity_items(app));
         v.push(Item::sep());
@@ -1583,6 +1602,10 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         } else {
             v.push(cmd(app, "solid.press_pull", "Press Pull"));
         }
+        // A locked body's face is not moved from here, as the body's own Move/Copy is off.
+        let locked = sel.iter().any(|s| matches!(s, Sel::Face { body, .. } if app.session.visibility.locked_bodies.contains(body)));
+        // The row moves the face itself; the ring's Move/Copy moves its body.
+        v.push(cmd(app, "solid.move", "Move/Copy").with(json!({ "face": true })).on(!locked));
         if matches!(sel, [Sel::Face { .. }]) {
             v.push(cmd(app, "solid.transform_face", "Transform Face"));
         }
@@ -1755,6 +1778,12 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
             v.push(act("ui.paste", "Paste", "paste").key(&crate::ui_kit::chord_label("Ctrl+V")));
         }
         v.push(Item::sep());
+        // On empty space only: a plane under the pointer, or a picked plane, axis or point, keeps
+        // its own list.
+        if app.menu.plane.is_none() && app.menu.axis.is_none() && picked.is_none() {
+            v.push(cmd(app, "solid.move", "Move/Copy"));
+            v.push(Item::sep());
+        }
         v.push(act("ui.nav", "Pan", "pan").with(json!({ "mode": "pan" })));
         v.push(act("ui.nav", "Zoom", "zoom").with(json!({ "mode": "zoom" })));
         v.push(act("ui.nav", "Orbit", "orbit").with(json!({ "mode": "orbit" })));
@@ -1763,13 +1792,14 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(Item::sep());
         let can_unisolate = !app.session.visibility.hidden_bodies.is_empty() || !app.session.visibility.hidden_occurrences.is_empty();
         let vis = &app.session.visibility;
-        // Swap Shown and Hidden can leave only Origin items or joints hidden; Show All shows them.
+        // Swap Shown and Hidden can leave only Origin items, joints or cable routes hidden; Show All shows them.
         let anything_hidden = can_unisolate
             || !vis.hidden_sketches.is_empty()
             || !vis.hidden_sketch_copies.is_empty()
             || !vis.hidden_folders.is_empty()
             || !vis.hidden_origin.is_empty()
-            || !vis.hidden_joints.is_empty();
+            || !vis.hidden_joints.is_empty()
+            || !vis.hidden_routes.is_empty();
         let show_all_key = crate::keymap::display_for(app, "browser.show_all").unwrap_or_default();
         v.push(act("ui.showAll", "Show All", "eye").key(&show_all_key).on(anything_hidden));
         // Flips what shows and what is hidden, for working on the hidden parts and back.
@@ -1892,8 +1922,17 @@ fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
     ];
     // A row of several selected bodies sets them all, as its Appearance does.
     let selected = sel_bodies(app);
-    let faded = if browser && bodies.iter().all(|b| selected.contains(b)) { selected } else { bodies.to_vec() };
-    crate::opacity_menu::add(app, &mut v, &crate::opacity_menu::Targets::bodies(faded));
+    let targets = if browser && bodies.iter().all(|b| selected.contains(b)) { selected } else { bodies.to_vec() };
+    if let [name] = targets.as_slice()
+        && !crate::render_workspace::active(app)
+        && (browser || app.session.selection.len() == 1)
+        && let Some(body) = crate::open_meshing::session_world(&app.session).body(name)
+        && let Some(at) = v.iter().position(|i| i.id == "ui.appearance")
+    {
+        let tint = app.session.doc.identification_body(body.definition_name());
+        v.insert(at + 1, identification_color_item(app, json!({"body": name}), tint));
+    }
+    crate::opacity_menu::add(app, &mut v, &crate::opacity_menu::Targets::bodies(targets));
     if browser {
         let at = v.len() - 1;
         v.insert(at + 1, zoom_item(bodies.iter().map(|name| Sel::Body { name: name.clone() }).collect(), true));
@@ -2060,6 +2099,58 @@ fn used_by_item(app: &SolveApp, sketch: u64) -> Item {
     }
     let none = item.children.is_empty().then(|| tr!(app, "browser.sketch_used_by_none").to_string());
     item.off_because(none)
+}
+
+/// The Browser and both History layouts offer the same choices for a feature that can make faces.
+pub(crate) fn feature_color_item(app: &SolveApp, feature: &solidcraft_engine::doc::Feature, rule: &crate::timeline::MenuRule) -> Option<Item> {
+    if !feature.kind.can_supply_bodies() || crate::render_workspace::active(app) {
+        return None;
+    }
+    let mut menu = rule.one(identification_color_item(app, json!({"feature": feature.id}), app.session.doc.identification_feature(feature.id)));
+    if !menu.enabled {
+        menu.children.iter_mut().for_each(|item| item.enabled = false);
+    }
+    Some(menu)
+}
+
+/// A short set of swatches for Component Colors. Keep a custom value or a previous theme's
+/// body color in the list too, so the selected color always has a check mark.
+fn identification_color_item(app: &SolveApp, target: Value, tint: Option<solidcraft_engine::doc::component_color::Tint>) -> Item {
+    use solidcraft_engine::doc::component_color::PALETTE;
+    let id = "appearance.identification_color";
+    let mut menu = cmd(app, id, tr!(app, "cmd.appearance.identification_color"));
+    let uniform = tint.is_some_and(|t| t.uniform);
+    let own = tint.map(|t| t.color);
+    menu.swatch = own;
+    menu.tip = Some(tr!(app, "ui.identification_color.hint").to_string());
+    let [r, g, b, _] = solidcraft_theme::Tokens::view().body.to_array();
+    // Stock gray, then red, green, blue, cyan, magenta, yellow and orange.
+    let mut colors = vec![[r, g, b], PALETTE[11], PALETTE[7], PALETTE[9], PALETTE[8], PALETTE[10], PALETTE[6], PALETTE[0]];
+    if let Some(color) = own.filter(|c| !colors.contains(c)) {
+        colors.push(color);
+    }
+    for color @ [r, g, b] in colors {
+        let mut params = target.clone();
+        params["color"] = json!(color);
+        if uniform {
+            params["uniform"] = json!(true);
+        }
+        let mut item = cmd(app, id, &format!("#{r:02X}{g:02X}{b:02X}")).key("").with(params).checked(own == Some(color));
+        item.swatch = Some(color);
+        item.radio = true;
+        menu.children.push(item);
+    }
+    menu.children.push(Item::sep());
+    if target.get("feature").is_none() {
+        let mut params = target.clone();
+        params["color"] = json!(own);
+        params["uniform"] = json!(!uniform);
+        let mut toggle = cmd(app, id, tr!(app, "ui.identification_color.uniform")).key("").with(params).checked(uniform).on(own.is_some());
+        toggle.tip = Some(tr!(app, "ui.identification_color.uniform_hint").to_string());
+        menu.children.push(toggle);
+    }
+    menu.children.push(cmd(app, id, tr!(app, "ui.sketch_clear_color")).key("").with(target).on(own.is_some()));
+    menu
 }
 
 /// Sketch Color ▸ (#18115): the components' identification palette, with the sketch's own
@@ -2268,6 +2359,7 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
             item.enabled = app.session.active_occurrence_path.as_deref() != Some(path);
         }
         "ui.editInPlace" => item.params = Some(json!({"component": placement.component, "path": path})),
+        "appearance.identification_color" if selected_paths.len() > 1 => item.enabled = false,
         "ui.changeConfiguration" => item.enabled = !shared_child,
         "ui.zoomTo" => {
             item.params = Some(json!({ "items": [Sel::Occurrence { path: path.to_vec() }] }));
@@ -2582,6 +2674,9 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
             .on(id != 0 || !bodies.is_empty()),
     );
     own.push(act("ui.material", "Physical Material", "material").with(json!({ "bodies": selected_names })).on(has_selected_bodies));
+    if !several && !crate::render_workspace::active(app) {
+        own.push(identification_color_item(app, json!({"component": id}), doc.identification_component(id)));
+    }
     if id != 0 {
         own.push(cmd(app, "component.cycle_color", "Cycle Component Color").with(json!({"component": id})));
         // The way back from a colour of its own, which the Browser marks the component with
@@ -3438,6 +3533,17 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 app.set_status(error, true);
             }
         }
+        "solid.move" => {
+            // Starting takes the selection, so what the menu was about is read first: a selected
+            // body moves as a body, wherever on it the click was.
+            let on_face = p.get("face").and_then(Value::as_bool) == Some(true)
+                && !app.session.selection.is_empty()
+                && app.session.selection.iter().all(|s| matches!(s, Sel::Face { .. }));
+            app.start("solid.move");
+            if !(on_face && crate::dialogs_move::start_on_face(app)) {
+                crate::dialogs_move::start_at_menu_point(app);
+            }
+        }
         "solid.convert_blend" => {
             let _ = app.run_heavy("solid.convert_blend", p);
         }
@@ -3878,6 +3984,15 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
             ) if app.session.active_sketch.is_none() && point.is_finite() => Some([point.x, point.y, point.z]),
             _ => None,
         };
+    app.menu.move_point = None;
+    app.menu.note_body = match &app.viewport.hover {
+        Some(crate::viewport::Hit::Face { body, .. } | crate::viewport::Hit::Edge { body, .. } | crate::viewport::Hit::Vertex { body, .. })
+            if app.session.active_sketch.is_none() && !body.is_empty() =>
+        {
+            Some(body.clone())
+        }
+        _ => None,
+    };
     app.menu.section_plane = crate::view_pick::section_plane_at(app, at).map(|c| c.id);
     let (hit, under) = app.viewport.hover.as_ref().and_then(|hit| crate::viewport::candidate(app, std::slice::from_ref(hit))).unzip();
     app.menu.face = under.as_ref().filter(|s| matches!(s, Sel::Face { .. })).cloned();
@@ -4014,10 +4129,19 @@ fn open_target(app: &mut SolveApp, at: Pos2, target: Target) {
     app.menu.radial = target == Target::Viewport && app.preferences.radial_context_menu && !crate::mouse_gesture::active(app);
     app.menu.wheel = None;
     app.menu.target = target;
+    app.menu.session = app.session.uid;
     app.menu.opener = None;
     app.menu.shown = false;
     app.menu.window = None;
     app.viewport.context_menu = Some(at);
+}
+
+/// Close a menu opened on another design than the one shown: a program or a second launch changed
+/// designs under it, and its rows would act on the same ids there.
+fn close_if_another_design(app: &mut SolveApp) {
+    if app.viewport.context_menu.is_some() && app.menu.session != app.session.uid {
+        close(app);
+    }
 }
 
 /// Open a menu a row of a popped-out panel asked for, in that panel's own OS window (#19364).
@@ -4031,6 +4155,7 @@ pub(crate) fn open_in_window(app: &mut SolveApp, window: egui::ViewportId, at: P
 /// Draw the open menu in a popped-out panel's OS window when one of its rows opened it (#19364).
 /// True when it is that window's menu.
 pub(crate) fn show_in_window(app: &mut SolveApp, ctx: &egui::Context) -> bool {
+    close_if_another_design(app);
     if app.viewport.context_menu.is_none() {
         return false;
     }
@@ -4117,6 +4242,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         | Target::Units
         | Target::InsertDesign
         | Target::EditSketch
+        | Target::JointLimits
         | Target::VisualStyle
         | Target::DragScope
         | Target::RestoreView
@@ -4224,7 +4350,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
 
 /// The open menu as JSON (for `ui.menu`).
 pub fn describe(app: &SolveApp) -> Value {
-    let Some(at) = app.viewport.context_menu else {
+    let Some(at) = app.viewport.context_menu.filter(|_| app.menu.session == app.session.uid) else {
         return json!({ "open": false, "pending": app.menu.pending.is_some() });
     };
     let mut radial = if radial_active(app) { radial_items(app) } else { Vec::new() };
@@ -4347,6 +4473,7 @@ pub fn entries(app: &SolveApp, target: &Target) -> Vec<Item> {
 
 /// Pick an item of the open menu by id or label (for `ui.menuPick`).
 pub fn pick(app: &mut SolveApp, key: &str) -> Result<Value, String> {
+    close_if_another_design(app);
     let Some(at) = app.viewport.context_menu else { return Err("no menu is open".into()) };
     let target = app.menu.target.clone();
     let mut all = if radial_active(app) { radial_items(app) } else { Vec::new() };
@@ -4408,6 +4535,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     show_rename(app, ctx);
     crate::design_properties::show_object(app, ctx);
     crate::quick_menu::watch(app, ctx);
+    close_if_another_design(app);
     if app.viewport.context_menu.is_none() {
         return;
     }
@@ -4998,6 +5126,38 @@ mod tests {
         h.app.session.selection = vec![Sel::SketchConstraint { id: dim(&h, &p2).id }];
         let menu = items(&h.app, &Target::Viewport);
         assert!(!menu.iter().any(|i| i.id == "sketch.toggle_diameter"), "two ordinary lines have no diameter");
+    }
+
+    /// A menu's rows act by ids and names that every design reuses. One still open when a program
+    /// shows another design closes, so its Delete cannot take that design's feature.
+    #[test]
+    fn a_menu_closes_when_another_design_is_shown() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        crate::documents::new_design(&mut h.app);
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        h.frames(2);
+        let id = h.app.session.doc.features[0].id;
+        let at = egui::pos2(400.0, 300.0);
+        open_for(&mut h.app, at, Target::Feature { id });
+        h.frames(2);
+        assert_eq!(describe(&h.app)["open"], true);
+
+        assert_eq!(h.call("engine.execute", json!({"command": "view.next_tab"}))["ok"], true);
+        // A pick before the next frame is refused too.
+        let picked = h.call("ui.menuPick", json!({"item": "ui.delete"}));
+        h.frames(2);
+        assert_eq!(h.app.session.doc.features.len(), 1, "the other design keeps its box: {picked}");
+        assert!(h.app.viewport.context_menu.is_none());
+
+        // The same when the design is replaced in its tab.
+        let id = h.app.session.doc.features[0].id;
+        open_for(&mut h.app, at, Target::Feature { id });
+        h.frames(2);
+        assert_eq!(h.call("engine.execute", json!({"command": "file.new"}))["ok"], true);
+        h.frames(2);
+        assert!(h.app.viewport.context_menu.is_none());
     }
 
     #[test]
@@ -6450,6 +6610,55 @@ mod tests {
         run_item(&mut h.app, &legacy, Pos2::ZERO);
         assert!(!h.app.session.occurrence_hidden(&[occ_a]));
         assert!(h.app.session.occurrence_hidden(&[occ_b]) && h.app.session.occurrence_hidden(&[occ_c]));
+    }
+
+    #[test]
+    fn identification_color_menus_keep_the_feature_color_when_a_body_or_design_uses_one_color() {
+        let mut h = three_root_boxes();
+        let id = h.app.session.doc.features[0].id;
+        let feature = Target::Feature { id };
+        let timeline = Target::Timeline { feature: id };
+        let body = Target::Body { name: "BoxA".into() };
+        let design = Target::Component { id: 0 };
+        let menu = |h: &Harness, target| entries(&h.app, target).into_iter().find(|i| i.id == "appearance.identification_color");
+        let red = solidcraft_engine::doc::component_color::PALETTE[11];
+        let colors = menu(&h, &timeline).unwrap();
+        assert!(!colors.children.iter().any(|i| i.checked.is_some() && !i.radio));
+        let swatch = colors.children.iter().find(|i| i.swatch == Some(red)).unwrap();
+        run_item(&mut h.app, swatch, Pos2::ZERO);
+        assert!(h.app.session.colored_components.is_some());
+        assert!(menu(&h, &feature).unwrap().children.iter().any(|i| i.swatch == Some(red) && i.checked == Some(true)));
+
+        for target in [&body, &design] {
+            let colors = menu(&h, target).unwrap();
+            let stock = colors.children.iter().find(|i| i.swatch.is_some() && i.swatch != Some(red)).unwrap();
+            run_item(&mut h.app, stock, Pos2::ZERO);
+            for uniform in [false, true] {
+                let colors = menu(&h, target).unwrap();
+                let toggle = colors.children.iter().find(|i| i.checked.is_some() && !i.radio).unwrap();
+                assert_eq!(toggle.checked, Some(uniform));
+                run_item(&mut h.app, toggle, Pos2::ZERO);
+                assert_eq!(h.app.session.doc.identification_feature(id).unwrap().color, red);
+            }
+            let colors = menu(&h, target).unwrap();
+            let clear = colors.children.iter().find(|i| i.label == "Clear Color").unwrap();
+            run_item(&mut h.app, clear, Pos2::ZERO);
+            assert!(menu(&h, target).unwrap().children.iter().all(|i| i.checked != Some(true)));
+        }
+
+        select_bodies(&mut h, &["BoxA", "BoxB"]);
+        assert!(menu(&h, &body).is_none());
+        let other = h.app.session.doc.features[1].id;
+        h.app.session.selection = vec![Sel::Feature { id }, Sel::Feature { id: other }];
+        for target in [&timeline, &feature] {
+            let colors = menu(&h, target).unwrap();
+            assert!(!colors.enabled && colors.children.iter().all(|i| !i.enabled));
+        }
+        h.app.session.selection.clear();
+        h.app.ui.tab = "RENDER".into();
+        for target in [&body, &design, &timeline, &feature] {
+            assert!(menu(&h, target).is_none());
+        }
     }
 
     #[test]
