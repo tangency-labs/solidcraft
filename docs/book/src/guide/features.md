@@ -473,6 +473,19 @@ Fillets and chamfers handle straight edges between planar faces, whole smooth lo
 neighbouring edges with mitred or spherical corners, and closed chains of curved edges (a rolling
 ball). See the roadmap's [known limitations](https://github.com/tangency-labs/solidcraft/blob/main/docs/roadmap-detail.md#known-limitations) for the rest.
 
+In **Fillet**, a click at a box corner still picks one edge. To round all three edges,
+press and hold at the corner and choose the vertex in **Select Other**. You can also
+select the vertex before opening Fillet. Pick any of those edges again to leave it sharp.
+**Tangent Chain** applies as it does to individual edge picks.
+
+For example, on a box with a corner at the origin, the following command rounds
+the three edges there with a 4 mm radius. The feature saves the edges for editing
+and replay. Give `body` when two bodies meet at that vertex.
+
+```json
+{"command": "solid.fillet", "params": {"vertices": [[0, 0, 0]], "radius": 4}}
+```
+
 **Corners** in the Chamfer dialog shows when three or more of the picked edges meet at a corner
 and every edge that meets there is picked, such as all three edges of a box corner. It sets how the chamfers close that corner. **Mitre**, the
 default, runs the chamfers on until they meet in a point. **Chamfer** cuts the corner itself off

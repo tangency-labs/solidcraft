@@ -10225,7 +10225,10 @@ fn candidate_with_profile_behind(app: &SolveApp, hits: &[Hit], asked: For) -> (O
             d.candidate_on(&app.session, h, snap.as_ref())
                 .map(|s| (h.clone(), crate::dialogs_assembly::woken_pick(app, snaps, crate::dialogs_move::component_pick(app, h, s))))
         };
-        let first = hits.iter().filter(|h| snap_allowed(app, snaps, h)).find_map(take);
+        // Fillet keeps the usual edge hit at a corner. A vertex is an explicit choice
+        // through Select Other (all candidates below) or preselection.
+        let fillet = matches!(d.kind, crate::dialogs::Kind::Fillet { chamfer: false, .. }) && d.active == 0;
+        let first = hits.iter().filter(|h| !(fillet && matches!(h, Hit::Vertex { .. })) && snap_allowed(app, snaps, h)).find_map(take);
         // The origin axes have a wider hit area than their strokes. A first
         // section click can already define a cut on a plane under that area.
         // Select Other keeps all candidates, including the axis.

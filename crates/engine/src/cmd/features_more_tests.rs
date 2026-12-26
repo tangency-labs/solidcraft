@@ -8697,6 +8697,27 @@ fn record_edge_near(body: &solidcraft_kernel::Body, p: cad_values::Vec3) -> usiz
     i
 }
 
+/// At the end of the slot, a vertex pick must select the same whole arc as
+/// an edge click, even with Tangent Chain off. The seam splits only the +X arc.
+#[cfg(feature = "solidcore")]
+#[test]
+fn fillet_vertex_picks_keep_a_seam_split_edge_whole() {
+    let s = slotted_ball();
+    let state = s.model.state();
+    let ball = state.body("Ball").unwrap();
+    // At z = 15 and x = ±5, y² = 12.5² - 2.5² - 5².
+    let picks = |x| {
+        let corner = Vec3::new(x, -125.0_f64.sqrt(), 15.0);
+        let vertex = solidcraft_doc::naming::vertex_index_at(ball, corner).unwrap();
+        crate::fillet_vertex_edges(ball, vertex)
+    };
+    let split = picks(5.0);
+    let far_half = record_edge_near(&ball.body, Vec3::new(5.0, 7.16004021723299, 21.435908825062725));
+    assert!(split.contains(&far_half));
+    assert_eq!(split.len(), 4);
+    assert_eq!(picks(-5.0).len(), 3);
+}
+
 #[cfg(feature = "solidcore")]
 /// The reporter's two picks on the slotted ball: one half of the seam-split x = +5 arc and the
 /// middle of the whole x = -5 arc. The half is one edge with its other half, the mirror arc

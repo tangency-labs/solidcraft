@@ -50,6 +50,19 @@ fn faces(s: &Session) -> Option<Value> {
     Some(json!({"body": body, "faces": faces}))
 }
 
+/// Pick all edges at a corner in Fillet. Chamfer still takes individual edges.
+pub(super) fn fillet(s: &Session) -> Option<Value> {
+    if let Some(p) = edges(s) {
+        return Some(p);
+    }
+    let picks = every(s, |sel| match sel {
+        Sel::Vertex { body, point } => Some((body.clone(), xyz(point))),
+        _ => None,
+    })?;
+    let (body, vertices) = one_body(picks)?;
+    Some(json!({"body": body, "vertices": vertices}))
+}
+
 /// Edges of one body: Fillet and Chamfer.
 pub(super) fn blend_edges(s: &Session) -> Option<Value> {
     edges(s)

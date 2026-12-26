@@ -215,7 +215,15 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "solid.coil" => &[("base", Make), ("center", Make), ("axis", Axis)],
         // A fillet by faces picks faces; a variable or spline fillet's `start` lies near an end of
         // its edges, in their frame; a corner setback's `vertex` is a corner of the body.
-        "solid.fillet" => &[("edges", Picks), ("faces", Picks), ("between_faces", Picks), ("start", Plane), ("setbacks", Picks), ("body", Body)],
+        "solid.fillet" => &[
+            ("vertices", Picks),
+            ("edges", Picks),
+            ("faces", Picks),
+            ("between_faces", Picks),
+            ("start", Plane),
+            ("setbacks", Picks),
+            ("body", Body),
+        ],
         "solid.chamfer" => &[("edges", Picks), ("body", Body)],
         "solid.vertex_chamfer" => &[("vertices", Picks), ("body", Body)],
         // Press-in hardware drills its mounting hole as a hole does (`features::hole_with`).
@@ -2406,7 +2414,7 @@ fn map_local_with_input(
     let body = obj.get("body").or_else(|| obj.get("face_body")).and_then(Value::as_str).map(str::to_string);
     // Parting Draft with no `body` drafts the only body there is, so its plane goes into that
     // body's frame too.
-    let body = body.or_else(|| {
+    let mut body = body.or_else(|| {
         let only = |state: &solidcraft_doc::ModelState| match state.bodies.as_slice() {
             [b] => Some(b.name.clone()),
             _ => None,
@@ -2443,11 +2451,12 @@ fn map_local_with_input(
             return None;
         }
     }
-    if id == "solid.vertex_chamfer"
+    if matches!(id, "solid.vertex_chamfer" | "solid.fillet")
         && obj.get("body").is_none_or(Value::is_null)
         && let Some(verts) = obj.get("vertices").and_then(Value::as_array)
         && (1..=1000).contains(&verts.len())
     {
+        let verb = if id == "solid.fillet" { "round" } else { "chamfer" };
         let mut owners: Vec<String> = Vec::new();
         for item in verts {
             let pick_body = item.get("body").and_then(Value::as_str);
@@ -2455,12 +2464,18 @@ fn map_local_with_input(
             else {
                 continue;
             };
-            let Some((_, names)) = frame_at(s, world, &m.f, p, pick_body, None) else {
+            let names = if id == "solid.fillet" {
+                // A corner can rest on another solid's face. Only actual vertices
+                // own the pick, and the placement is needed to map it back.
+                world.bodies.iter().filter(|b| solidcraft_doc::naming::vertex_index_at(b, p).is_some()).map(|b| b.name.clone()).collect()
+            } else if let Some((_, names)) = frame_at(s, world, &m.f, p, pick_body, None) {
+                names
+            } else {
                 continue;
             };
             if names.len() > 1 {
                 let list = crate::cmd::and_list(&names, 4);
-                refuse(format!("[{}, {}, {}] lies on {} bodies, {list}: name the one to chamfer with `body`", p.x, p.y, p.z, names.len()));
+                refuse(format!("[{}, {}, {}] lies on {} bodies, {list}: name the one to {verb} with `body`", p.x, p.y, p.z, names.len()));
                 return None;
             }
             if let [owner] = names.as_slice()
@@ -2471,13 +2486,19 @@ fn map_local_with_input(
         }
         if owners.len() > 1 {
             let list = crate::cmd::and_list(&owners, 4);
-            refuse(format!("the picks lie on {} bodies, {list}: chamfer each body in a command of its own, naming it with `body`", owners.len()));
+            refuse(format!("the picks lie on {} bodies, {list}: {verb} each body in a command of its own, naming it with `body`", owners.len()));
             return None;
         }
         if let [owner] = owners.as_slice()
             && m.f.bodies(s).len() > 1
         {
-            out.insert("body".into(), Value::String(owner.clone()));
+            let name = if id == "solid.fillet" {
+                body = Some(owner.clone());
+                m.own_name(owner).unwrap_or_else(|| owner.clone())
+            } else {
+                owner.clone()
+            };
+            out.insert("body".into(), Value::String(name));
             m.changed = true;
         }
     }

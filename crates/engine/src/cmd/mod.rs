@@ -215,6 +215,7 @@ pub(crate) use features::explicit_plane;
 pub use features::extrude_reach;
 pub(crate) use features::feature_sketch;
 pub use features::feature_to_object_target;
+pub use features::fillet_vertex_edges;
 pub(crate) use features::find_sketch;
 pub use features::head_counterbore;
 pub use features::head_countersink;

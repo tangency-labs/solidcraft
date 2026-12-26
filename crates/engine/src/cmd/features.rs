@@ -231,14 +231,16 @@ pub static COMMANDS: &[CommandSpec] = &[
         .at("SOLID", "MODIFY")
         .icon("fillet")
         .key("F")
-        .from_selection(super::model_selection::blend_edges)
+        .from_selection(super::model_selection::fillet)
         .contract(&FILLET_CONTRACT)
         .output(output_schema_for::<FilletResult>)
         .params(concat!(
             "edges?: [[x,y,z] point on edge | {body, index}], faces?: [point or face name] (round each face's boundary edges); ",
-            "between_faces?: [point or face name, point or face name] (pick two faces of one solid without faces, edges, edge_radii or tangent_chain: true. Saves shared edges, or replaces one straight chamfer between flat faces with a constant exact round and saves the supports and chamfer); ",
+            "vertices?: [[x,y,z], …] to select the edges meeting at each corner on one body (1 to 1000 vertices, at most 1000 distinct edges). ",
+            "A vertex pick saves the incident edges, so a box corner rounds three whole edges. Use explicit edges for edge_radii. ",
+            "between_faces?: [point or face name, point or face name] (pick two faces of one solid without faces, edges, vertices, edge_radii or tangent_chain: true. Saves shared edges, or replaces one straight chamfer between flat faces with a constant exact round and saves the supports and chamfer); ",
             "radius: expr (required except with type: two_distance or full_round); ",
-            "type: full_round takes three flat faces on one solid in order: side, end to round, parallel side. The sides set the radius. Omit edges, between_faces and all size and edge options; ",
+            "type: full_round takes three flat faces on one solid in order: side, end to round, parallel side. The sides set the radius. Omit edges, vertices, between_faces and all size and edge options; ",
             "tangent_chain?: bool (omit for full_round, default false with between_faces, true otherwise: each picked edge's tangent chain is rounded with it; false: exactly the picked edges); ",
             "body?: the body the edges are on (without it, each point is looked up on every placed body, shown or hidden, and a point on edges of 2 bodies is refused, naming them); ",
             "type?: constant|curvature (alias g2: matches the curvature of both faces, including along a closed spline edge or between lofted spline faces, with the same section area as a circular round between planes. The radius sets the equivalent circular setback. Exact fit only)|chord (radius is the width across)|two_distance (a tangent conic between two face setbacks)|variable (radius at the end nearest start, radius2 at the other; one end may be 0, where the round closes to the corner)|spline (the radius along the edge is a clamped B-spline from the end nearest start: radius is its first control radius, radii the rest, knots its knot vector from 0 to 1; one end may be 0); a variable or spline radius runs along each picked edge's whole tangent chain when tangent_chain is on and the chain has two ends (a chain that closes on itself takes the picked edge alone); ",
@@ -4524,6 +4526,75 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
+/// Edges a Fillet vertex pick adds, in topology order. Keep the same whole
+/// edge as an edge click when a surface seam splits it, even with Tangent Chain off.
+pub fn fillet_vertex_edges(body: &solidcraft_doc::ModelBody, vertex: usize) -> Vec<usize> {
+    let topology = body.body.topology();
+    let running_on = body.running_on();
+    let mut edges = std::collections::BTreeSet::new();
+    for edge in 0..topology.edge_count() {
+        if topology.edge_vertices(edge).is_some_and(|[a, b]| a as usize == vertex || b as usize == vertex)
+            && topology.edge_face_pair(edge).is_some_and(|[a, b]| a != b)
+        {
+            edges.extend(running_on.whole_edge(edge));
+        }
+    }
+    edges.into_iter().collect()
+}
+
+/// Lower a corner selection to ordinary edge picks, so naming, editing and replay
+/// follow the same edges as if they had been selected individually.
+fn fillet_vertices(s: &Session, p: &Value) -> Result<EdgePicks> {
+    use crate::schema::vertex_chamfer::VERTICES_MESSAGE;
+    let cmd = "solid.fillet";
+    if p.get("edges").is_some() || p.get("faces").is_some() || p.get("between_faces").is_some() || p.get("edge_radii").is_some() {
+        return Err(bad(cmd, "give `vertices` separately from `edges`, `faces`, `between_faces` and `edge_radii`"));
+    }
+    let vertices = p.get("vertices").and_then(Value::as_array).filter(|v| (1..=1000).contains(&v.len())).ok_or_else(|| bad(cmd, VERTICES_MESSAGE))?;
+    let state = s.model.state();
+    let given = str_(p, "body");
+    if let Some(name) = given
+        && state.body(name).is_none()
+    {
+        return Err(bad(cmd, format!("no body `{name}`")));
+    }
+    let mut owner = None;
+    let mut edges = std::collections::BTreeSet::new();
+    for pick in vertices {
+        let point = vec3(pick).ok_or_else(|| bad(cmd, VERTICES_MESSAGE))?;
+        let mut matches = state
+            .bodies
+            .iter()
+            .filter(|b| given.is_none_or(|name| name == b.name))
+            .filter_map(|b| solidcraft_doc::naming::vertex_index_at(b, point).map(|vertex| (b, vertex)));
+        let Some((b, vertex)) = matches.next() else {
+            return Err(bad(cmd, format!("no vertex at {pick} on the selected body")));
+        };
+        if let Some((other, _)) = matches.next() {
+            return Err(bad(cmd, format!("a vertex at {pick} belongs to both `{}` and `{}`: specify `body`", b.name, other.name)));
+        }
+        if owner.replace(b).is_some_and(|prev| prev.name != b.name) {
+            return Err(bad(cmd, "pick vertices of one body per fillet"));
+        }
+        let incident = fillet_vertex_edges(b, vertex);
+        if incident.is_empty() {
+            return Err(bad(cmd, format!("no edges between distinct faces meet at {pick}")));
+        }
+        edges.extend(incident);
+        if edges.len() > 1000 {
+            return Err(bad(cmd, "select at most 1000 edges"));
+        }
+    }
+    let body = owner.ok_or_else(|| bad(cmd, VERTICES_MESSAGE))?;
+    let points = edges
+        .into_iter()
+        .map(|edge| {
+            solidcraft_kernel::edge_middle(&body.body, edge)?.ok_or_else(|| bad(cmd, format!("cannot locate edge {edge} of `{}`", body.name)))
+        })
+        .collect::<Result<_>>()?;
+    Ok(EdgePicks { points, body: Some(body.name.clone()), moved: Vec::new() })
+}
+
 /// Adjacent faces save their common edges. Across a chamfer, the restored
 /// edge does not yet exist, so save its supports and the bevel to heal.
 fn between_face_picks(s: &Session, p: &Value, cmd: &str) -> Result<(EdgePicks, Vec<Vec3>)> {
@@ -4610,7 +4681,9 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     let between = p.get("between_faces").is_some();
     let mut faces = if !between && p.get("faces").is_some() { face_points(s, p, cmd)? } else { Vec::new() };
     let face_picked = (p.get("edges").is_none() && !faces.is_empty()).then(|| faces_body(s, p, &faces));
-    let picks = if between {
+    let picks = if p.get("vertices").is_some() {
+        fillet_vertices(s, p)?
+    } else if between {
         let (picks, supports) = between_face_picks(s, p, cmd)?;
         faces = supports;
         picks
@@ -11308,6 +11381,54 @@ mod corner_tests {
         }
         let reply = run(&mut s, "solid.fillet", &p);
         (s, reply)
+    }
+
+    #[test]
+    fn fillet_vertex_picks_round_the_incident_edges_once() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", &json!({"length": 30, "width": 30, "height": 30, "body_name": "Box"}));
+        s.selection = vec![crate::Sel::Vertex { body: "Box".into(), point: cad_values::Vec3::ZERO }];
+        let selected = crate::find_command("solid.fillet").unwrap().for_selection(&s).unwrap();
+        assert_eq!(selected, json!({"body":"Box","vertices":[[0.0,0.0,0.0]]}));
+        assert!(crate::find_command("solid.chamfer").unwrap().for_selection(&s).is_none());
+        let reply = run(&mut s, "solid.fillet", &json!({"vertices": [[0, 0, 0], [0, 0, 0]], "radius": 4}));
+        assert_eq!(reply["picks"].as_array().unwrap().len(), 3);
+        let state = s.model.state();
+        let body = &state.body("Box").unwrap().body;
+        assert!(body.validity().is_empty());
+        let m = solidcraft_kernel::measure(body).unwrap();
+        // Three square strips lose the area outside a quarter circle. The corner cube
+        // keeps an octant of the ball. Six planes, three cylinders and the octant remain.
+        let pi = std::f64::consts::PI;
+        let expected = 27000.0 - 3.0 * 26.0 * 16.0 * (1.0 - pi / 4.0) - 64.0 * (1.0 - pi / 6.0);
+        assert_eq!(m.faces, 10);
+        assert!((m.volume - expected).abs() < 1e-6, "{} vs {expected}", m.volume);
+    }
+
+    #[test]
+    fn fillet_vertex_picks_require_one_unambiguous_body_and_real_vertices() {
+        let mut s = Session::default();
+        for name in ["A", "B"] {
+            run(&mut s, "solid.box", &json!({"length": 30, "width": 30, "height": 30, "body_name": name, "operation": "new"}));
+        }
+        for p in [
+            json!({"vertices": [[0, 0, 0]], "radius": 4}),
+            json!({"vertices": [[15, 0, 0]], "radius": 4, "body": "A"}),
+            json!({"vertices": [], "radius": 4, "body": "A"}),
+            json!({"vertices": [[0, 0, 0]], "radius": 4, "body": "A", "edges": [[15, 0, 0]]}),
+            json!({"vertices": [[0, 0, 0]], "radius": 4, "body": "A", "faces": [[15, 15, 0]]}),
+            json!({"vertices": [[0, 0, 0]], "radius": 4, "body": "A", "edge_radii": [1, 2, 3]}),
+            json!({"vertices": [[0, 0, 0]], "radius": 4, "body": "A", "between_faces": [[15, 15, 0], [15, 0, 15]]}),
+            json!({"vertices": [[0, 0, 0]], "type": "full_round", "body": "A", "faces": [[15, 0, 15], [30, 15, 15], [15, 30, 15]]}),
+            json!({"vertices": [[0, 0, 0]], "radius": 4, "body": "missing"}),
+        ] {
+            assert!(s.execute("solid.fillet", &p).is_err(), "{p}");
+        }
+        let p = json!({"vertices": [[0, 0, 0]], "body": "A", "radius": 4, "corner": "g2",
+            "setbacks": [{"vertex": [0, 0, 0], "distance": 8}]});
+        run(&mut s, "solid.fillet", &p);
+        assert_eq!(s.model.state().body("A").unwrap().body.topology().face_count(), 10);
+        assert_eq!(s.model.state().body("B").unwrap().body.topology().face_count(), 6);
     }
 
     #[test]
