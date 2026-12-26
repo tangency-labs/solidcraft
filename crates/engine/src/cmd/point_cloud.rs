@@ -346,7 +346,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         let f = k / from;
         if f != 1.0 {
             c.origin = c.origin * f;
-            c.points = Points::new(c.points.values().iter().map(|v| (f64::from(*v) * f) as f32).collect());
+            c.points = c.points.moved(c.points.values().iter().map(|v| (f64::from(*v) * f) as f32).collect());
         }
         c.units = unit.into();
     }

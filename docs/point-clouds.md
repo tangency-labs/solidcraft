@@ -221,6 +221,44 @@ preview moves the point cloud, click the points where the preview shows them to 
 origin picks. Align Scan uses their positions in the original cloud to calculate the alignment.
 Scripted `view.pick` calls use the stored point cloud placement, even while the preview is open.
 
+## Selecting samples
+
+The Edit Point Cloud card can select some of its cloud's samples with a brush (#14351), for tools
+that work on part of a scan. Under **Select Samples**, turn on **Brush**: a drag over the view
+then paints. **Brush Size** is the brush's radius on screen, and **Mode** says whether a stroke
+adds the samples under it (**Add**) or takes them out (**Subtract**). **Selected** counts the
+selected samples, and **Clear** empties the selection.
+
+While the brush is on, it owns the left button: a drag paints instead of selecting or drawing a
+selection box, and the view still orbits, pans and zooms as usual. The brush shows as a circle
+around the pointer, with a ring on each sample a stroke there would take. The ring also marks the
+ends of a PLY file's segments and triangles, which are not drawn as dots. The selected samples are
+highlighted.
+
+- **What a stroke takes.** Only samples the view shows under the brush: a sample a filter hides or
+  a section cuts away is not taken, nor one a body or a section's cut face hides. Of the scan
+  under each few pixels of the brush, the front surface is taken and a back wall behind it is not.
+  A drag paints dabs half a radius apart, so a quick stroke leaves no gaps; a drag that leaves the
+  view paints only the part of its path in it. While a large cloud or body is still being indexed,
+  a stroke waits, every place it went kept in order, and is painted as soon as the index is ready.
+  After minutes of dragging while it waits, the stroke stops where it got to: the pointer shows
+  the brush takes no new stroke until the waiting ones are painted.
+- **What is highlighted.** Only the selected samples the view shows, by the brush's own rules: a
+  filter, a section, a body or the front of the scan that hides a selected sample (after the view
+  turns, or a body is shown, say) hides its highlight too, and the sample stays selected. Hiding
+  that body again shows it.
+- **One cloud.** The selection holds samples of one cloud. Painting another cloud starts a new
+  selection.
+- **Not saved.** The selection is the session's alone. The design, undo and the cloud's file don't
+  record it. It belongs to the samples it was made on: moving the cloud, or changing its colours,
+  filters, units or up axis, keeps it. Reloading the cloud or deleting it drops it. Undo back to
+  the same samples finds it again.
+
+Scripts and agents use `ui.cloudSelection` in the running app (see
+[the control protocol](control-protocol.md)). It reads the selection's cloud and count, and paints
+a stroke at window points as `ui.worldToScreen` gives them. It also clears the selection and lists
+the selected sample numbers a page at a time, so no answer carries millions of samples.
+
 ## Commands
 
 - `pointcloud.insert` — `path`; `name?`, `units?`, `up?` (`z` or `y`), `max_points?`, `center?` (move the middle of
