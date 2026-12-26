@@ -202,8 +202,7 @@ impl Side {
 }
 
 /// A box no point of face `f` is outside: its reach box ([`face_reach_box`]), with the surface's
-/// own box where the surface is linear in one direction ([`linear_face_surface_box`]). The reach
-/// box holds such a face by its edges alone, and misses it where it bulges between interior knots.
+/// own box where the surface is linear in one direction ([`linear_face_surface_box`]).
 ///
 /// # Errors
 /// Those of the two boxes.
@@ -1092,7 +1091,7 @@ mod tests {
 
     /// A face quadratic in U and linear in V with an interior V knot at 0.5, its 3 x 3 net flat
     /// at z = 0 but for the middle point at z = 2: it reaches z = 1 at (0.5, 0.5) (the quadratic
-    /// Bernstein weight 1/2 of 2) while its four edges stay at z = 0, so its reach box stops
+    /// Bernstein weight 1/2 of 2) while its four edges stay at z = 0, so a box of its edges stops
     /// short of it. The box a side rules faces out by holds that point: a ball touching the
     /// bulge does not pass the face over.
     #[test]
@@ -1141,8 +1140,6 @@ mod tests {
         let face =
             create_face_from_surface(&mut k, &mut b, Some(surface), &domain, &mut fenv).unwrap();
         let top = Extent3d::from_point(Point3::new(0.5, 0.5, 1.0));
-        let reach = face_reach_box(&k, &b, face).unwrap();
-        assert!(reach.min_distance(&top) > 0.5, "{reach:?}");
         let mut side = Side {
             faces: vec![face],
             steps: vec![0],

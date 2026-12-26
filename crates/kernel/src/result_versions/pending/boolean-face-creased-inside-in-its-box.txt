@@ -1,0 +1,1 @@
+boolean: a cut, join or intersect reaches a face that bulges at a crease inside it, where the body's box ended at the face's edges and the bodies were taken to be apart (#40376)

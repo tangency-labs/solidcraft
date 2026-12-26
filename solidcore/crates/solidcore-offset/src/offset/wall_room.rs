@@ -127,9 +127,9 @@ impl Margin {
     }
 }
 
-/// The box of face `f`'s surface where its loose box, made of its edges, need not hold it: a face
-/// linear in one direction can bulge between its edges at a knot inside that direction
-/// ([`linear_face_surface_box`]). `None` where the loose box holds the face: one linear in neither
+/// The box of face `f`'s surface where its edges need not hold it: a face linear in one direction
+/// can bulge between its edges at a knot inside that direction ([`linear_face_surface_box`]; its
+/// loose box takes that in too since #40382). `None` where the loose box holds the face: one linear in neither
 /// direction, whose loose box is its surface's, and a plane, a cone or cylinder and an extruded
 /// surface, each straight from edge to edge.
 ///
@@ -2131,7 +2131,10 @@ mod tests {
             assert!(set.add(&mut k, &b, f).unwrap());
         }
         let loose = face_bounding_box(&k, &b, set.faces[1], false).unwrap();
-        assert!(loose.max().z < 0.5, "its edges' box: {loose:?}");
+        assert!(
+            loose.max().z >= 1.0,
+            "it holds the bulge (#40382): {loose:?}"
+        );
         let query = BrepQuery::of_brep(&b);
         let identity = query.effective_identity();
         let live = LiveBrepObjects::new(&mut b, &identity, None).unwrap();

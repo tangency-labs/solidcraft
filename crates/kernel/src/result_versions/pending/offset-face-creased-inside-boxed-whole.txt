@@ -1,0 +1,1 @@
+offset: a face that bulges out of its edges at creases inside it is boxed whole, so a wall or a face beside its bulge is found (#40382)

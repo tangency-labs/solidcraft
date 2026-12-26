@@ -148,10 +148,10 @@ fn edge_facts(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<EdgeFacts>> {
 }
 
 /// A box holding every point of face `f`, or `None` (no bound, every edge is near it) when none
-/// can be made. [`crate::query::face::p1::calculate_bounding_box`]'s loose box holds a face
-/// linear in one direction only by its edges and vertices, so where such a face bulges between
-/// interior knots it takes the surface's own box too
-/// ([`crate::query::face::p1::linear_face_surface_box`]): an edge through the bulge is near.
+/// can be made: [`crate::query::face::p1::calculate_bounding_box`]'s loose box, and for a face
+/// linear in one direction the surface's own box too
+/// ([`crate::query::face::p1::linear_face_surface_box`]), as such a face can bulge between interior
+/// knots: an edge through the bulge is near.
 ///
 /// # Errors
 ///
@@ -433,9 +433,9 @@ mod tests {
     /// A face quadratic in U and linear in V with an interior V knot at 0.5, its 3 x 3 net flat
     /// at z = 0 but for the middle point at z = 2, reaches z = 1 at (0.5, 0.5) (the quadratic
     /// Bernstein weights 1/4, 1/2, 1/4 times the middle V column) while its four boundary curves
-    /// stay at z = 0. The loose box, of its edges and vertices, stops below z = 0.5, so an edge
-    /// crossing the bulge at z = 0.75..1 would be ruled out before any solve; the crossing
-    /// test's box holds the bulge.
+    /// stay at z = 0. In a box of its edges and vertices, as its loose box was before #40382, an
+    /// edge crossing the bulge at z = 0.75..1 would be ruled out before any solve; both the loose
+    /// box and the crossing test's hold the bulge.
     #[test]
     fn the_face_box_holds_a_linear_face_that_bulges_between_interior_knots() {
         use crate::geom::extent2d::Extent2d;
@@ -484,8 +484,8 @@ mod tests {
             create_face_from_surface(&mut k, &mut b, Some(surface), &domain, &mut fenv).unwrap();
         let loose = calculate_bounding_box(&k, &b, face, false).unwrap();
         assert!(
-            loose.max_at(2) < 0.5,
-            "the loose box stops at its edges: {loose:?}"
+            loose.max_at(2) >= 1.0,
+            "the loose box holds the bulge: {loose:?}"
         );
         let held = super::face_box(&k, &b, face).unwrap().expect("a box");
         for (i, c) in [0.5, 0.5, 1.0].into_iter().enumerate() {
