@@ -2437,9 +2437,29 @@ fn emboss_on_a_face_refuses_a_profile_off_it_and_leaves_the_design() {
     let saved = s.doc.to_json();
     let v = volume(&mut s);
     let e = s.execute("solid.emboss", &json!({"sketch": "Marks", "profiles": "all", "depth": 1, "face": [20, 20, 20]})).unwrap_err().to_string();
-    assert!(e.contains("not fitting the selected target face") && e.contains("profile 2 of 2 lies off it"), "{e}");
+    assert!(e.contains("not fitting the selected target face") && e.contains("(profile 2 of 2 lies off it: a profile at (52.5, 12.5))"), "{e}");
     assert_eq!(s.doc.to_json(), saved);
     assert_eq!(volume(&mut s), v);
+}
+
+/// #38825: a refused emboss names the text whose letters lie off the face, once, and where it
+/// stands in its sketch, also when the emboss moves the profiles.
+#[test]
+fn emboss_names_the_text_that_lies_off_the_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 2, "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"base": [30, 10, 0], "diameter": 6, "height": 2, "operation": "cut"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 2], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "T"}));
+    run(&mut s, "sketch.text", json!({"text": "AB", "at": [3, 8], "height": 3}));
+    run(&mut s, "sketch.text", json!({"text": "CD", "at": [27, 8], "height": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    let ask = json!({"sketch": "T", "depth": 0.3, "mode": "deboss", "face": [1, 1, 2]});
+    let e = s.execute("solid.emboss", &ask).unwrap_err().to_string();
+    assert!(e.contains(r#"(profiles 3 and 4 of 4 lie off it: text "CD" at (27, 8))"#), "{e}");
+    let mut moved = ask;
+    moved["offset_y"] = json!(1);
+    let e = s.execute("solid.emboss", &moved).unwrap_err().to_string();
+    assert!(e.contains(r#"off it: text "CD" at (27, 8))"#), "{e}");
 }
 
 /// The point an Emboss feature saved for its face.
