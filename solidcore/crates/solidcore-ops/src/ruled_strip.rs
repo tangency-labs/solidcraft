@@ -50,6 +50,15 @@ pub fn cut_away(step: [f64; 3], direction: [f64; 3], eps: f64) -> bool {
     kernel::cut_away(vec(step), vec(direction), eps)
 }
 
+/// The corners of a flat wall that cuts two overlapping strips of one plane apart at the corner
+/// `vertex`, `meet` where their far edges cross and `along` a direction in the plane across the line
+/// between ([`kernel::corner_wall`]). `None` where they give no plane.
+#[must_use]
+pub fn corner_wall(vertex: [f64; 3], meet: [f64; 3], along: [f64; 3]) -> Option<[[f64; 3]; 4]> {
+    let wall = kernel::corner_wall(vec(vertex), vec(meet), vec(along))?;
+    Some(wall.map(|p| [p.x, p.y, p.z]))
+}
+
 /// How many times a strip up to a target is halved while it folds ([`up_to_target`]).
 pub const FOLD_HALVINGS: usize = 60;
 /// How many times the length between the last strip that folded and the first that did not is

@@ -180,6 +180,59 @@ fn a_ruled_strip_that_would_cross_itself_keeps_a_smoother_far_edge() {
     assert!((area - 489.780).abs() < 1e-2, "{area} mm²");
 }
 
+/// #40960, the issue's script: strips 0.2436 wide leaning 54.3 degrees round the top rim of a wall
+/// of four curves, with round corners. The wall turns inwards by 4.5 degrees at one of its corners.
+/// Integrated from the curves apart from the kernel, the four strips are 30.21681 mm², 0.00137 of it
+/// overlaps at that corner, and the cones at the other three (they turn 61.671 degrees together) are
+/// 0.2436² / 2 · cos 54.3° · 1.07636 = 0.01863: 30.2341 in all. It came out 397.355.
+#[test]
+fn round_cornered_strips_round_a_rim_with_an_inside_corner_are_as_wide_as_asked() {
+    let mut s = Session::default();
+    let curves = [
+        [
+            [19.891628562941715, -1.8636607209348341],
+            [16.935718249547175, 8.31535941951591],
+            [9.212232882891438, 18.070676030237543],
+            [-2.0438784047009877, 19.87391957404455],
+        ],
+        [
+            [-2.0438784047009877, 19.87391957404455],
+            [-14.105494237240624, 19.506004031703306],
+            [-20.769175768382695, 10.824266256867928],
+            [-19.965302343100113, -0.7326803650946614],
+        ],
+        [
+            [-19.965302343100113, -0.7326803650946614],
+            [-20.10209878287007, -14.573776660597982],
+            [-10.840322089897436, -21.89703692780146],
+            [2.529843474906762, -19.817921438971993],
+        ],
+        [
+            [2.529843474906762, -19.817921438971993],
+            [9.973851006172616, -16.593346516619665],
+            [17.080301258040574, -9.568041285795758],
+            [19.891628562941715, -1.8636607209348341],
+        ],
+    ];
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    for points in curves {
+        run(&mut s, "sketch.spline.control_point", json!({"points": points}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let height = 15.11547854510477;
+    run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["s1", "s2", "s3", "s4"], "distance": height, "body_name": "W"}));
+    // The middle of a cubic: (p0 + 3 p1 + 3 p2 + p3) / 8.
+    let middle = |c: &[[f64; 2]; 4]| [0, 1].map(|i| (c[0][i] + 3.0 * c[1][i] + 3.0 * c[2][i] + c[3][i]) / 8.0);
+    let edges: Vec<Value> = curves.iter().map(middle).map(|[x, y]| json!([x, y, height])).collect();
+    let strip = json!({"body": "W", "edges": edges, "distance": 0.24358202251029265, "mode": "angle", "angle": "54.3 deg", "corners": "round", "body_name": "St"});
+    run(&mut s, "surface.ruled", strip);
+    let st = s.world_state().unwrap();
+    let st = st.body("St").unwrap();
+    let area = st.measure().unwrap().area;
+    assert!((area - 30.2341).abs() < 0.01, "{area} mm²");
+    assert_eq!(st.body.face_count(), 7, "four strips and three cones");
+}
+
 /// An inner point moved: the edited net is the old one with that point displaced and every other
 /// point (each side's row with it) where it was, one face as before, and undo takes it back.
 #[test]

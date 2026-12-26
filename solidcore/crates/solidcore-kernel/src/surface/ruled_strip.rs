@@ -14,6 +14,8 @@
 //!   ([`strays`]; sampled only, no whole-span bound: see its notes). The edge's spans are then
 //!   halved ([`crate::nurbs::knots::span_midpoints`]), at most [`MAX_HALVINGS`] times.
 //! - A straight strip whose corners leave no length along its edge ([`cut_away`]).
+//! - Two flat strips of one plane that overlap at a corner are cut along the line from the corner to
+//!   where their far edges cross, by a wall standing on it ([`corner_wall`]).
 //!
 //! Not upstream: no counterpart in SMLib. Deviations: none. No recursion.
 
@@ -118,6 +120,26 @@ pub fn strays(tol: f64, mut at: impl FnMut(f64) -> Option<(Vec3, Vec3)>) -> Opti
         }
     }
     Some(false)
+}
+
+/// How far past both of its ends the wall of [`corner_wall`] runs, in parts of the line it stands
+/// on: past the strips' boundary, so that it cuts them through, and no farther than it must.
+pub const WALL_MARGIN: f64 = 0.01;
+
+/// The corners, in order round it, of a flat wall that cuts two overlapping strips of one plane
+/// apart at the corner `vertex`: square to their plane, on the line from `vertex` to `meet` (where
+/// their far edges cross) and [`WALL_MARGIN`] past both, as high on either side of the plane as
+/// that line is long. `along` is any direction in the plane across the line (a far edge's).
+/// `None` where the three give no plane, or a wall that is not finite.
+#[must_use]
+pub fn corner_wall(vertex: Vec3, meet: Vec3, along: Vec3) -> Option<[Vec3; 4]> {
+    let line = meet - vertex;
+    let up = line.cross(along).unitize().ok()? * line.length();
+    let (from, to) = (vertex - line * WALL_MARGIN, meet + line * WALL_MARGIN);
+    let wall = [from - up, to - up, to + up, from + up];
+    wall.iter()
+        .all(|p| p.length_squared().is_finite())
+        .then_some(wall)
 }
 
 /// The next, longer length tried for an extension up to a target that it missed, short of any
@@ -243,6 +265,23 @@ mod tests {
         assert_eq!(halved_length(2000.0), 1000.0);
         assert_eq!(length_between(7.8125, 15.625), 11.71875);
         assert!((length_between(1e308, 1.6e308) / 1.3e308 - 1.0).abs() < 1e-15);
+    }
+
+    /// On the line from (1, 2, 5) to (4, 6, 5), 5 long, in the plane z = 5: a wall from 0.05 before
+    /// the first to 0.05 past the second, 5 up and 5 down. Along the line itself, or with no line,
+    /// there is no plane.
+    #[test]
+    fn a_corner_wall_stands_on_its_line() {
+        let (v, m) = (Vec3::new(1.0, 2.0, 5.0), Vec3::new(4.0, 6.0, 5.0));
+        let wall = corner_wall(v, m, Vec3::new(2.0, 0.0, 0.0)).unwrap();
+        let (from, to) = ((0.97, 1.96), (4.03, 6.04));
+        let low = if wall[0].z < 5.0 { 0.0 } else { 10.0 };
+        let want = [(from, low), (to, low), (to, 10.0 - low), (from, 10.0 - low)];
+        for (p, ((x, y), z)) in wall.iter().zip(want) {
+            assert!((*p - Vec3::new(x, y, z)).length() < 1e-12, "{wall:?}");
+        }
+        assert_eq!(corner_wall(v, m, (m - v) * 2.0), None);
+        assert_eq!(corner_wall(v, v, Vec3::new(1.0, 0.0, 0.0)), None);
     }
 
     #[test]
