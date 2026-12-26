@@ -306,6 +306,15 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             }
             crate::undo_merge::merge_undo(&mut app.session.undo, &doc, &mark, "Edit Canvas");
         }
+        key if key.starts_with("ui.editJointLimits:") => {
+            if let Some(id) = key.strip_prefix("ui.editJointLimits:").and_then(|id| id.parse().ok())
+                && let Some(dialog) = crate::dialogs_assembly::edit_joint_limits(app, id)
+            {
+                app.view_windows.start_tool_panel(app.docs.current_tab());
+                app.tool = None;
+                app.dialog = Some(dialog);
+            }
+        }
         "ui.editJoint" | "ui.editJointLimits" | "ui.driveJoint" | "ui.animateJoint" => {
             if let Some(id) = id_of(p, "joint") {
                 let d = match item.id.as_str() {
