@@ -1018,3 +1018,104 @@ fn points_held_by_typed_points_are_not_joined_to_where_they_start() {
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
+
+/// #35713: an Overall Slot drawn with plain coordinates keeps points at its outer ends and spans
+/// its construction centre line between them through both arc centres, while Center to Center
+/// Slot keeps its centre line between the arc centres with no outer end points.
+#[test]
+fn overall_slot_keeps_outer_end_points_and_overall_centre_line() {
+    use solidcraft_kernel::api::record::Vec2;
+    use solidcraft_sketch::CurveKind;
+
+    let near = |a: Vec2, b: Vec2| (a.x - b.x).abs() < 1e-6 && (a.y - b.y).abs() < 1e-6;
+    let span_sq = |a: Vec2, b: Vec2| {
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        dx * dx + dy * dy
+    };
+
+    let mut s = session();
+    let out = run(&mut s, "sketch.slot.overall", json!({"p0":[10,20],"p1":[50,50],"width":10,"connect":false}));
+    assert_eq!(clean_solve(&s).dof, 5, "overall slot free dof: {out}");
+    let sk = sketch(&s);
+    let axis = sk.curve_index(out["centre_line"].as_str().unwrap()).unwrap();
+    assert!(sk.curves[axis].construction);
+    let CurveKind::Line { a: ax0, b: ax1 } = sk.curves[axis].kind else { panic!("expected centre line") };
+    // Exact 3-4-5 triangle: (10, 20) to (50, 50) has delta (40, 30), length 50, radius 5 ->
+    // cap centres sit 5 * (0.8, 0.6) = (4, 3) inside the ends: (14, 23) and (46, 47).
+    assert!(near(sk.point(ax0).unwrap(), Vec2::new(10.0, 20.0)));
+    assert!(near(sk.point(ax1).unwrap(), Vec2::new(50.0, 50.0)));
+    assert!(near(point_at(&s, &out["middle"]), Vec2::new(30.0, 35.0)));
+    let curves = out["curves"].as_array().unwrap();
+    let a1 = sk.curve_index(curves[1].as_str().unwrap()).unwrap();
+    let a0 = sk.curve_index(curves[3].as_str().unwrap()).unwrap();
+    let (CurveKind::Arc { c: k1, .. }, CurveKind::Arc { c: k0, .. }) = (&sk.curves[a1].kind, &sk.curves[a0].kind) else {
+        panic!("expected slot cap arcs");
+    };
+    let (k1, k0) = (*k1, *k0);
+    assert!(near(sk.point(k0).unwrap(), Vec2::new(14.0, 23.0)));
+    assert!(near(sk.point(k1).unwrap(), Vec2::new(46.0, 47.0)));
+    for (end, cap) in [(ax0, a0), (ax1, a1)] {
+        assert!(sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Midpoint { p, l } if p == end && l == cap)));
+    }
+
+    // Dimensioning the width and centre line sets the overall length while keeping the straight sides at 80 - 10 = 70.
+    let centre_line = out["centre_line"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.dimension", json!({"entities":[curves[1]],"type":"diameter","value":10}));
+    run(&mut s, "sketch.dimension", json!({"entities":[centre_line],"value":80}));
+    assert_eq!(clean_solve(&s).dof, 3);
+    let sk = sketch(&s);
+    assert!((span_sq(sk.point(ax0).unwrap(), sk.point(ax1).unwrap()) - 80.0 * 80.0).abs() < 1e-4);
+    let l1 = sk.curve_index(curves[0].as_str().unwrap()).unwrap();
+    let CurveKind::Line { a: s0, b: s1 } = sk.curves[l1].kind else { panic!("expected side line") };
+    assert!((span_sq(sk.point(s0).unwrap(), sk.point(s1).unwrap()) - 70.0 * 70.0).abs() < 1e-4);
+
+    // Undo and redo preserve the outer end points and overall centre line.
+    let accepted = sketch(&s).clone();
+    for _ in 0..3 {
+        run(&mut s, "edit.undo", json!({}));
+    }
+    assert!(sketch(&s).curves.is_empty());
+    for _ in 0..3 {
+        run(&mut s, "edit.redo", json!({}));
+    }
+    assert_eq!(sketch(&s), accepted);
+
+    // Fixing the slot outline pins both outer ends at their cap arc midpoints, so dragging an
+    // outer end toward the inner intersection (10, 0) cannot flip it off (0, 0).
+    let mut s = session();
+    let out = run(&mut s, "sketch.slot.overall", json!({"p0":[0,0],"p1":[40,0],"width":10,"connect":false}));
+    let curves = out["curves"].clone();
+    run(&mut s, "sketch.constraint.fix", json!({"entities": curves}));
+    let end_id = {
+        let sk = sketch(&s);
+        let axis = sk.curve_index(out["centre_line"].as_str().unwrap()).unwrap();
+        let CurveKind::Line { a: ax0, .. } = sk.curves[axis].kind else { panic!("expected centre line") };
+        sk.points[ax0].id.clone()
+    };
+    let _ = s.execute("sketch.drag", &json!({"entity": end_id, "from": [0, 0], "to": [10, 0]}));
+    let sk = sketch(&s);
+    let ax0 = sk.resolve_point(&end_id).unwrap();
+    assert!(near(sk.point(ax0).unwrap(), Vec2::new(0.0, 0.0)));
+
+    // Starting at the origin with `connect: true` makes the outer end coincident with the origin
+    // (the origin is protected from merges).
+    let mut s = session();
+    let out = run(&mut s, "sketch.slot.overall", json!({"p0":[0,0],"p1":[40,0],"width":10}));
+    let sk = sketch(&s);
+    let axis = sk.curve_index(out["centre_line"].as_str().unwrap()).unwrap();
+    let CurveKind::Line { a: ax0, b: ax1 } = sk.curves[axis].kind else { panic!("expected centre line") };
+    assert!(near(sk.point(ax0).unwrap(), Vec2::ZERO));
+    assert!(sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Coincident { p, q } if (p == 0 && q == ax0) || (p == ax0 && q == 0))));
+    assert!(near(sk.point(ax1).unwrap(), Vec2::new(40.0, 0.0)));
+    assert_eq!(clean_solve(&s).dof, 3);
+
+    // Center to Center Slot keeps its construction line between the arc centres without extra end points.
+    let mut s = session();
+    let out = run(&mut s, "sketch.slot.center_to_center", json!({"p0":[10,0],"p1":[50,0],"width":10,"connect":false}));
+    let sk = sketch(&s);
+    let axis = sk.curve_index(out["centre_line"].as_str().unwrap()).unwrap();
+    let CurveKind::Line { a: ax0, b: ax1 } = sk.curves[axis].kind else { panic!("expected centre line") };
+    assert!(near(sk.point(ax0).unwrap(), Vec2::new(10.0, 0.0)));
+    assert!(near(sk.point(ax1).unwrap(), Vec2::new(50.0, 0.0)));
+    assert_eq!(out["created"]["points"].as_array().unwrap().len(), 7);
+}
