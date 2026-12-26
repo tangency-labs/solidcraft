@@ -133,6 +133,66 @@ fn a_block_0_69_0_lost_to_its_hollow_is_back_when_the_step_runs_again() {
     assert!(matches!(refused[..], [e] if e.contains("the face can't be moved by this amount")), "{refused:?}");
 }
 
+/// `transform-face-leaves-round-0.70.0.sc`, saved by SolidCraft 0.70.0: a 30 x 30 x 10 block, a
+/// boss of radius 3 up to 6 above its top, a fillet of 0.8 round the boss's foot, and a Transform
+/// Face that moves the top 3 up. 0.70.0 left the fillet behind, in a pit 3 deep between the boss
+/// and the circle where the fillet ended, radius 3.8 (#37981). Opened, it is shown as saved; the
+/// rebuild says the block came out differently and keeps the saved one, and Undo shows the fillet
+/// on the moved top: 900 x 13 and the boss's 9 pi x 3 above it, and the fillet, `(1 - pi/4) 0.8^2`
+/// turned about the axis at its centroid, `0.8 (10 - 3 pi) / (12 - 3 pi)` outside the boss.
+#[test]
+fn a_fillet_0_70_0_left_behind_a_moved_top_follows_it_after_undo() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/transform-face-leaves-round-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let out = 3.0 + 0.8 * (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI);
+    let follows = 11700.0 + 27.0 * PI + (1.0 - PI / 4.0) * 0.64 * 2.0 * PI * out;
+    let pit = 3.0 * PI * (3.8 * 3.8 - 9.0);
+    assert!(rel(volume(&mut s), follows - pit) < 1e-9, "shown as 0.70.0 saved it: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Block came out differently") && said.contains("Undo"), "{said}");
+    assert!(rel(volume(&mut s), follows - pit) < 1e-9, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(rel(volume(&mut s), follows) < 1e-9, "the rebuild: {} not {follows}", volume(&mut s));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}
+
+/// #37981: only a fillet in an inside corner of a flat face moved straight out follows it. What else
+/// a move beside a round gives is as in 0.70.0, for the designs that hold it. A boss's top moved in
+/// leaves the round on its rim standing, a wall as thick as the round and as high as the move; and
+/// a block's top moved up with a fillet round its boss's foot and a round on an outside edge takes
+/// the fillet along and leaves the round, below a step as wide as the round.
+#[test]
+fn a_round_on_an_outside_edge_stays_where_a_face_moves_beside_it() {
+    let part = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-15, -15, -10], "length": 30, "width": 30, "height": 10, "body_name": "A"}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [0, 0, -2], "axis": [0, 0, 1], "radius": 3, "height": 8, "operation": "join", "targets": ["A"]}),
+        );
+        s
+    };
+    let corner = |r: f64| (1.0 - PI / 4.0) * r * r;
+    let centroid = |r: f64| r * (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI);
+    for (r, d) in [(0.8, 0.3), (0.8, 2.0), (1.5, 2.0)] {
+        let mut s = part();
+        run(&mut s, "solid.fillet", json!({"edges": [[0, 3, 6]], "radius": r}));
+        run(&mut s, "solid.transform_face", json!({"face": [0, 0, 6], "translate": [0, 0, -d]}));
+        let wall = PI * (9.0 - (3.0 - r) * (3.0 - r)) * d;
+        let want = 9000.0 + 9.0 * PI * (6.0 - d) - corner(r) * 2.0 * PI * (3.0 - centroid(r)) + wall;
+        assert!(rel(volume(&mut s), want) < 1e-9, "round {r}, top moved in {d}: {} not {want}", volume(&mut s));
+    }
+    let (r, d) = (0.8, 3.0);
+    let mut s = part();
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 3, 0]], "radius": r}));
+    run(&mut s, "solid.fillet", json!({"edges": [[15, 0, 0]], "radius": r}));
+    run(&mut s, "solid.transform_face", json!({"face": [-10, 0, 0], "translate": [0, 0, d]}));
+    let want = 900.0 * (10.0 + d) + 9.0 * PI * (6.0 - d) + corner(r) * (2.0 * PI * (3.0 + centroid(r)) - 30.0) - 30.0 * r * d;
+    assert!(rel(volume(&mut s), want) < 1e-9, "the fillet follows and the round stays: {} not {want}", volume(&mut s));
+}
+
 /// A 20 x 10 x 8 box whose top is given a freeform net with one corner `raised`.
 fn box_with_freeform_top(raised: f64) -> Session {
     let mut s = Session::default();

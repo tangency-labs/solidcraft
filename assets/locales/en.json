@@ -4317,7 +4317,7 @@
   "prefs.browser_hover_shows_origin": "Show the Origin item under the pointer in the Browser",
   "prefs.browser_hover_shows_origin_help": "Hovering an Origin plane, axis or point in the Browser shows it in the view, also when it is hidden. Off: only an origin plane that is already shown lights up.",
   "prefs.browser_reveal_on_hover": "Reveal on hover",
-  "prefs.browser_scroll_wheel": "Scroll wheel in the browser",
+  "prefs.browser_scroll_wheel": "Scroll wheel",
   "prefs.browser_scroll_wheel.always_pan": "Always pan",
   "prefs.browser_scroll_wheel.always_zoom": "Always zoom",
   "prefs.browser_scroll_wheel.automatic": "Automatic",
