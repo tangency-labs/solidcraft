@@ -50,6 +50,10 @@
 //! pinched the face where the footprint touches the face's outer edge (a boss whose side is
 //! tangent to that edge, or within the contact tolerance of it, solidcraft#22785), and the
 //! offset, which moves that touching vertex along both loops, refused the edge as vanishing.
+//!
+//! Bosses that overlap in a row are a feature too where the wall parts their insets
+//! ([`parted_row`], solidcraft#18284), though each may hold a hollow: they come off and go back
+//! on the same way, and each boss's own column is then cut out ([`shell_with_parted_columns`]).
 
 use std::collections::BTreeSet;
 
@@ -57,18 +61,21 @@ use crate::blend::feature_executive::{defeature_and_rebuild, remove_patch_rims, 
 use crate::boolean::api_brep::{boolean_difference, boolean_union};
 use crate::error::offset::OffsetFailure;
 use crate::error::{Reason, Result, SolidError};
+use crate::geom::axis2_placement::Axis2Placement;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
-use crate::offset::offset_executive::consumed::{beyond_shoulder, plane, within_width};
+use crate::offset::offset_executive::consumed::{beyond_shoulder, plane, within_width, Plane};
 use crate::offset::offset_executive::p2::{
     inset_face_collapses, inset_face_folds, shell_brep_simple, ShellOptions,
 };
 use crate::offset::wall_room::{feature_wall_room, thicker_under_a_cap, WallRoom};
-use crate::primitive::api_primitives::create_sphere;
+use crate::primitive::api_primitives::{create_cylinder_on, create_sphere};
 use crate::query::distance_bound::face_distance_lower_bound;
 use crate::surface::surface::SurfaceKind;
+use crate::topology::brep::p1::regions;
 use crate::topology::brep::p2::is_manifold_solid;
 use crate::topology::edgeuse::{p1 as eu1, p2 as eu2};
+use crate::topology::face::p3::set_tolerance as face_set_tolerance;
 use crate::topology::topology_traverser::face_edges;
 use crate::topology::{edge, loopuse, vertex, Brep, EdgeId, FaceId};
 
@@ -277,8 +284,9 @@ const AXIS_PARALLEL: f64 = 1e-12;
 /// (`wall < (r_a + r_b - d - tolerance) / 2`) are left to the offset; so is a pair with an
 /// inset of no radius, which is the inset's collapse.
 ///
-/// Read only after a closed shell has been refused ([`shell_brep`]): it names the cause of a
-/// refusal, it never refuses a shell that builds. A query that fails counts as no such pair.
+/// Read only after a closed shell has been refused ([`shell_brep`]), the bosses' own hollows too
+/// ([`shell_with_parted_columns`]): it names the cause of a refusal, it never refuses a shell
+/// that builds. A query that fails counts as no such pair.
 fn crossing_bosses(k: &Kernel, b: &Brep, wall: f64) -> Result<Option<(FaceId, f64)>> {
     match crossing_bosses_of(k, b, wall) {
         Err(e) if e.is_unported_or_cancelled() => Err(e),
@@ -666,6 +674,32 @@ fn take_off(
     wall: f64,
     void: bool,
 ) -> Result<Option<(Brep, Brep, Option<ThickWall>)>> {
+    let Some((base, mut feature, capped)) = separate(k, b, faces)? else {
+        return Ok(None);
+    };
+    // a feature shown narrower than two walls holds no cavity, so none is looked for: over a
+    // modelled thread's winding faces the search took a minute and a half (solidcraft#29710)
+    if proved_thin(k, b, faces, wall)? {
+        return Ok(Some((base, feature, None)));
+    }
+    // a feature with room for a cavity is not one the wall fills
+    Ok(match feature_wall_room(k, &mut feature, &[], wall)? {
+        WallRoom::NotShown { .. } => {
+            let thick = if void {
+                None
+            } else {
+                thicker_under_a_cap(k, b, faces, &capped, &caps(b, &capped, faces), wall)?
+            };
+            Some((base, feature, thick))
+        }
+        _ => None,
+    })
+}
+
+/// `b` with `faces` taken off: the base with the rims of its caps taken out
+/// ([`remove_cap_rims`]), the feature, and the base as it was capped. `None` when they do not
+/// come off, or not as a closed solid.
+fn separate(k: &mut Kernel, b: &Brep, faces: &[FaceId]) -> Result<Option<(Brep, Brep, Brep)>> {
     // the footprint capped with its plane (the module's claim holds over a planar one only):
     // where it is a hole in one planar face, that face's own plane, since a plane fitted to the
     // hole's edges can lie too far off the face for the cap's rim to come out; over any other
@@ -695,26 +729,7 @@ fn take_off(
     remove_cap_rims(k, b, &mut base, faces)?;
     // a feature that does not come off as a closed solid has no wall room to show (the room
     // test needs one), so it is not one taken off; the search goes on to the next candidate
-    if !is_manifold_solid(&feature)? {
-        return Ok(None);
-    }
-    // a feature shown narrower than two walls holds no cavity, so none is looked for: over a
-    // modelled thread's winding faces the search took a minute and a half (solidcraft#29710)
-    if proved_thin(k, b, faces, wall)? {
-        return Ok(Some((base, feature, None)));
-    }
-    // a feature with room for a cavity is not one the wall fills
-    Ok(match feature_wall_room(k, &mut feature, &[], wall)? {
-        WallRoom::NotShown { .. } => {
-            let thick = if void {
-                None
-            } else {
-                thicker_under_a_cap(k, b, faces, &capped, &caps(b, &capped, faces), wall)?
-            };
-            Some((base, feature, thick))
-        }
-        _ => None,
-    })
+    Ok(is_manifold_solid(&feature)?.then_some((base, feature, capped)))
 }
 
 /// The caps of `base` (`b` with the feature `faces` taken off): its faces that `b` did not
@@ -894,6 +909,400 @@ fn taking_off(
     Ok(None)
 }
 
+/// Round bosses that overlap in a row, standing on one plane
+/// ([`parted_row`]), each by a wall at which it holds a hollow of its own.
+struct PartedRow {
+    /// Their faces: the tops and the sides.
+    faces: Vec<FaceId>,
+    /// The hollow of each boss wider than two walls: a cylinder on this frame, whose origin lies
+    /// in the hollow under the boss, of this radius and height.
+    columns: Vec<(Axis2Placement, f64, f64)>,
+}
+
+/// The pieces a boss's column is cut into under its foot, each held clear of the other faces
+/// by a ball about it ([`clear_under`]).
+const CLEAR_PIECES: u32 = 4;
+
+/// Whether the cylinder of `radius` about `n` that runs `depth` down from `foot` provably meets
+/// no face of `others`: a plane is measured exactly, any other face by a certified lower bound
+/// of its distance from the middle of each of [`CLEAR_PIECES`] pieces of the axis.
+fn clear_under(
+    k: &Kernel,
+    b: &Brep,
+    others: &[FaceId],
+    (foot, n): (Point3, Vec3),
+    radius: f64,
+    depth: f64,
+) -> Result<bool> {
+    let half = depth / (2.0 * f64::from(CLEAR_PIECES));
+    let reach = crate::math::det::hypot(radius, half);
+    for &g in others {
+        if let Some(p) = plane(b, g)? {
+            let lean = p.normal.dot(n);
+            // (the sine by the cross product: from the cosine it is lost under 1e-8)
+            let wide = radius * p.normal.cross(n).length();
+            let from = p.normal.dot(foot - p.origin);
+            let to = from - depth * lean;
+            if from.max(to) <= -wide || from.min(to) >= wide {
+                continue;
+            }
+        }
+        for i in 0..CLEAR_PIECES {
+            let at = foot - n * (half * f64::from(2 * i + 1));
+            if face_distance_lower_bound(k, b, g, at, reach)? < reach {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// A round boss of a row ([`parted_row`]): the point of its axis at the height of the row's first
+/// top, its radius, and its own top's height over that point.
+#[derive(Clone, Copy)]
+struct RoundBoss {
+    axis: Point3,
+    radius: f64,
+    top: f64,
+}
+
+/// A level edge between a boss's side and a plane: the boss's circle, the edge's middle and ends,
+/// all at the height of the row's first top, and its own height over that.
+struct LevelArc {
+    centre: Point3,
+    radius: f64,
+    middle: Point3,
+    ends: [Point3; 2],
+    height: f64,
+}
+
+/// The faces reached from the plane `first` of upright round bosses that run into each other
+/// ([`reach_bosses`]).
+struct BossRow {
+    faces: Vec<FaceId>,
+    bosses: Vec<RoundBoss>,
+    arcs: Vec<LevelArc>,
+}
+
+/// The tops and sides of the bosses reached from the top `first` (on the plane `lid`): from a top
+/// each side beside it, from a side ([`boss_cylinder`], its axis square to `lid`) the sides
+/// beside it and the plane it ends at, the highest level one. `None` for a top beside another
+/// kind of face, or for more than [`MAX_FEATURES`] bosses.
+fn reach_bosses(k: &Kernel, b: &Brep, first: FaceId, lid: Plane) -> Result<Option<BossRow>> {
+    let n = lid.normal;
+    let tol = b.tolerance();
+    let up = |p: Point3| n.dot(p - lid.origin);
+    let level = |p: Plane| p.normal.cross(n).length() <= AXIS_PARALLEL && p.normal.dot(n) > 0.0;
+    let mut found = BossRow {
+        faces: vec![first],
+        bosses: Vec::new(),
+        arcs: Vec::new(),
+    };
+    let mut todo = vec![first];
+    while let Some(f) = todo.pop() {
+        let mut beside = Vec::new();
+        for e in face_edges(b, f)? {
+            for g in edge::faces(b, e, None)? {
+                if g != f {
+                    beside.push((e, g));
+                }
+            }
+        }
+        if plane(b, f)?.is_some() {
+            for (_, g) in beside {
+                if boss_cylinder(k, b, g)?.is_none() {
+                    return Ok(None);
+                }
+                if !found.faces.contains(&g) {
+                    found.faces.push(g);
+                    todo.push(g);
+                }
+            }
+            continue;
+        }
+        let Some((origin, axis, radius)) = boss_cylinder(k, b, f)? else {
+            return Ok(None);
+        };
+        if axis.cross(n).length() > AXIS_PARALLEL {
+            return Ok(None);
+        }
+        let centre = origin - n * up(origin);
+        let mut tops: Vec<(FaceId, f64)> = Vec::new();
+        for (e, g) in beside {
+            if boss_cylinder(k, b, g)?.is_some() {
+                if !found.faces.contains(&g) {
+                    found.faces.push(g);
+                    todo.push(g);
+                }
+                continue;
+            }
+            let Some(p) = plane(b, g)?.filter(|&p| level(p)) else {
+                return Ok(None);
+            };
+            let height = up(p.origin);
+            tops.push((g, height));
+            let rec = b.edge(e)?;
+            let (Some(curve), (Some(v0), Some(v1))) =
+                (rec.curve.as_ref(), edge::start_end_vertices(b, e)?)
+            else {
+                return Ok(None);
+            };
+            let laid = |p: Point3| p - n * up(p);
+            found.arcs.push(LevelArc {
+                centre,
+                radius,
+                middle: laid(curve.evaluate_point(k, rec.interval.evaluate(0.5))?),
+                ends: [laid(vertex::point(b, v0)?), laid(vertex::point(b, v1)?)],
+                height,
+            });
+        }
+        let top = tops.iter().map(|t| t.1).fold(f64::NEG_INFINITY, f64::max);
+        for (g, height) in tops {
+            if height >= top - tol && !found.faces.contains(&g) {
+                found.faces.push(g);
+                todo.push(g);
+            }
+        }
+        // (a boss cut by two others has more sides than one)
+        match found
+            .bosses
+            .iter_mut()
+            .find(|o| (o.axis - centre).length() <= tol && (o.radius - radius).abs() <= tol)
+        {
+            Some(same) => same.top = same.top.max(top),
+            None => found.bosses.push(RoundBoss {
+                axis: centre,
+                radius,
+                top,
+            }),
+        }
+        if found.bosses.len() > MAX_FEATURES {
+            return Ok(None);
+        }
+    }
+    Ok(Some(found))
+}
+
+impl LevelArc {
+    /// How near this arc comes to `axis` at its height: at the circle's point towards the axis,
+    /// where that is on the arc (on the middle's side of the chord; any point of a whole
+    /// circle), or at an end.
+    fn nearest(&self, axis: Point3, n: Vec3) -> f64 {
+        let [one, two] = self.ends;
+        let ends = (one - axis).length().min((two - axis).length());
+        let Some((_, towards)) = (axis - self.centre).length_and_unit() else {
+            return ends.min(self.radius);
+        };
+        let point = self.centre + towards * self.radius;
+        let across = n.cross(two - one);
+        if across.dot(point - one) * across.dot(self.middle - one) >= 0.0 {
+            ends.min((point - axis).length())
+        } else {
+            ends
+        }
+    }
+}
+
+/// Not upstream (solidcraft#18284): the row of round bosses with the top `top`, where the wall
+/// `wall` parts their insets. The hollow of the body is then that of the body without them and,
+/// in each boss of radius `r` above the wall, a column of radius `r - wall` on its axis, up to
+/// the wall under its top: the insets of the bosses' cylinders, which a thinner wall leaves
+/// crossing, just no longer meet. Decided from the definitions, `None` unless all of this holds:
+///
+/// - the bosses' faces are planes square to the axes, facing up, and sides with the material
+///   inside them ([`reach_bosses`]), and they stand on a hole of one such plane ([`foot`]);
+/// - each boss's whole cylinder is material: no arc of a side below its top comes nearer to its
+///   axis than its radius ([`LevelArc::nearest`]). A side's section at any height lies over its
+///   level edges at or below it, and no face looks down, so what is material just under a boss's
+///   top is material all the way to the foot;
+/// - there are at most [`MAX_FEATURES`] bosses, and they form a row or a tree: one crossing pair
+///   fewer than bosses. In a ring, the middle between them can be deeper than the wall in no
+///   boss's column;
+/// - the insets of every crossing pair miss each other by more than the body's tolerance
+///   (touching along a line, they would make no solid);
+/// - under each foot, down to where its column starts and a wall further, no other face of the
+///   body comes within the boss's radius of its axis ([`clear_under`]), and the body has no
+///   void. So every point of a column is at least the wall from every face: above the plane it
+///   has the boss's own wall round it, and beside the hole the plane is a radius away.
+fn parted_row(k: &Kernel, b: &Brep, top: FaceId, wall: f64) -> Result<Option<PartedRow>> {
+    let Some(lid) = plane(b, top)? else {
+        return Ok(None);
+    };
+    let n = lid.normal;
+    let tol = b.tolerance();
+    let Some(BossRow {
+        faces,
+        bosses,
+        arcs,
+    }) = reach_bosses(k, b, top, lid)?
+    else {
+        return Ok(None);
+    };
+    // (a solid without a void has two regions, itself and the space around it)
+    let ([one, two, ..], 2) = (bosses.as_slice(), regions(b, None)?.len()) else {
+        return Ok(None);
+    };
+    let along = (two.axis - one.axis).unitize()?;
+    let Some((on, _)) = foot(b, &faces)? else {
+        return Ok(None);
+    };
+    let Some(floor) = plane(b, on)? else {
+        return Ok(None);
+    };
+    let ground = n.dot(floor.origin - lid.origin);
+    if bosses.iter().any(|o| o.top - ground <= tol)
+        || bosses.iter().any(|o| {
+            arcs.iter()
+                .any(|a| a.height < o.top - tol && a.nearest(o.axis, n) < o.radius - tol)
+        })
+    {
+        return Ok(None);
+    }
+    let mut crossings = 0;
+    for (i, one) in bosses.iter().enumerate() {
+        for other in bosses.iter().skip(i + 1) {
+            let (ra, rb, d) = (one.radius, other.radius, (other.axis - one.axis).length());
+            if d <= (ra - rb).abs() + tol {
+                return Ok(None);
+            }
+            if d >= ra + rb {
+                continue;
+            }
+            crossings += 1;
+            if (ra - wall).max(0.0) + (rb - wall).max(0.0) >= d - tol {
+                return Ok(None);
+            }
+        }
+    }
+    if crossings + 1 != bosses.len() {
+        return Ok(None);
+    }
+    let others: Vec<FaceId> = b
+        .faces()
+        .ids()
+        .filter(|f| *f != on && !faces.contains(f))
+        .collect();
+    // the column starts this far inside the hollow of the body without the bosses
+    let below = wall / 4.0;
+    let mut columns = Vec::new();
+    for o in &bosses {
+        if o.radius - wall <= tol {
+            continue;
+        }
+        let base = o.axis + n * ground;
+        if !clear_under(k, b, &others, (base, n), o.radius, 2.0 * wall + below)? {
+            return Ok(None);
+        }
+        let frame = Axis2Placement::new(base - n * (wall + below), along, n.cross(along));
+        columns.push((frame, o.radius - wall, o.top - ground + below));
+    }
+    Ok((!columns.is_empty()).then_some(PartedRow { faces, columns }))
+}
+
+/// Not upstream (solidcraft#18284): the shell of `b` (`options`, inward) with its faces `open`
+/// left open, where the wall parts the insets of bosses that overlap in a row
+/// ([`parted_row`]): each such row clear of the opening taken off, what is left shelled, the
+/// rows joined back on, solid, and each boss's own column cut out of them. The offset keeps each
+/// face's loops, so it cannot make one: a shared top would become a disc for each boss. `None`
+/// where `b` is no manifold solid (two bosses that touch along a line outside the others make it
+/// none), there is no such row, a step does not build, or a column's cut leaves more than its
+/// side and its end (it then started outside the hollow): the caller's refusal stands.
+///
+/// # Errors
+///
+/// A cancellation, or an unported step, of any call made.
+fn shell_with_parted_columns(
+    k: &mut Kernel,
+    b: &Brep,
+    options: ShellOptions,
+    open: &[FaceId],
+) -> Result<Option<(Brep, Vec<ThickWall>)>> {
+    let wall = -options.offset.distance;
+    if !(wall.is_finite() && wall > 0.0 && options.create_offset_solid) {
+        return Ok(None);
+    }
+    if !is_manifold_solid(b)? {
+        return Ok(None);
+    }
+    let mut rows: Vec<PartedRow> = Vec::new();
+    for top in b.faces().ids().collect::<Vec<_>>() {
+        k.check_cancelled("offset::thin_features::shell_with_parted_columns")?;
+        if rows.iter().any(|row| row.faces.contains(&top)) {
+            continue;
+        }
+        let Some(row) = parted_row(k, b, top, wall).or_else(not_built)? else {
+            continue;
+        };
+        if clear_of(b, &row.faces, open)? {
+            rows.push(row);
+        }
+    }
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    hollow_rows(k, b, &rows, options, open).or_else(not_built)
+}
+
+/// A failure read as nothing built, but for a cancellation or an unported step.
+fn not_built<T>(e: SolidError) -> Result<Option<T>> {
+    if e.is_unported_or_cancelled() {
+        Err(e)
+    } else {
+        Ok(None)
+    }
+}
+
+/// [`shell_with_parted_columns`] of the rows found, each proved in `b` as it came, any failure
+/// of a step its own.
+fn hollow_rows(
+    k: &mut Kernel,
+    b: &Brep,
+    rows: &[PartedRow],
+    options: ShellOptions,
+    open: &[FaceId],
+) -> Result<Option<(Brep, Vec<ThickWall>)>> {
+    let mut base = b.clone_standing_for_self_keeping_definitions()?;
+    let mut taken = Vec::new();
+    for row in rows {
+        let Some((left, bosses, _)) = separate(k, &base, &row.faces)? else {
+            return Ok(None);
+        };
+        base = left;
+        taken.push(bosses);
+    }
+    let (mut result, thick) = shell_but_for_parted_rows(k, &base, options, open)?;
+    for bosses in taken {
+        result = boolean_union(k, result, bosses)?;
+    }
+    for (frame, radius, height) in rows.iter().flat_map(|row| &row.columns) {
+        let had = result.faces().ids().count();
+        let mut column = create_cylinder_on(k, frame, *radius, *height)?;
+        at_tolerance(&mut column, b.tolerance())?;
+        result = boolean_difference(k, result, column)?;
+        if result.faces().ids().count() != had + 2 {
+            return Ok(None);
+        }
+    }
+    result.refresh_cached_topology();
+    Ok(is_manifold_solid(&result)?.then_some((result, thick)))
+}
+
+/// The cylinder `column` just made at the default tolerance, at the tolerance `tol` of the body
+/// it is cut out of. Its edges lie on its faces to rounding, so a finer one covers them too.
+fn at_tolerance(column: &mut Brep, tol: f64) -> Result<()> {
+    column.set_tolerance(tol);
+    for f in column.faces().ids().collect::<Vec<_>>() {
+        face_set_tolerance(column, f, tol, false, false)?;
+    }
+    for e in column.edges().ids().collect::<Vec<_>>() {
+        edge::set_tolerance(column, e, tol, false, false)?;
+    }
+    for v in column.vertices().ids().collect::<Vec<_>>() {
+        vertex::set_tolerance(column, v, tol, false, false)?;
+    }
+    Ok(())
+}
+
 /// `SmApiShellBrepFull` ([`shell_brep_simple`]) and, for an inward shell refused for a feature narrower than twice the wall ([`refused_for_a_thin_feature`]),
 /// [`shell_taking_off_thin_features`]: the shell every caller makes, so that each gets the
 /// same hollow. The first refusal stands where the second way builds nothing.
@@ -913,10 +1322,63 @@ pub fn shell_brep(
 /// [`shell_brep`], with each place where a feature it left solid leaves the wall thicker than
 /// asked ([`ThickWall`], solidcraft#36479): one for each such feature, none for most shells.
 ///
+/// Only a feature whose faces were not moved in is told. Where every face is moved in by the
+/// wall, the body is deeper than the wall from the outside behind an edge at which two faces
+/// meet inwards, as in the notch between two overlapping bosses, whether their hollows still meet
+/// or the wall parts them ([`parted_row`]): that is the shell asked for.
+///
 /// # Errors
 ///
 /// Those of [`shell_brep`].
 pub fn shell_brep_with_walls(
+    k: &mut Kernel,
+    b: &Brep,
+    options: ShellOptions,
+    open: &[FaceId],
+) -> Result<(Brep, Vec<ThickWall>)> {
+    let wall = -options.offset.distance;
+    let inward = options.offset.distance < 0.0;
+    let refused = match shell_but_for_parted_rows(k, b, options, open) {
+        Ok(made) => return Ok(made),
+        Err(e) => e,
+    };
+    let voids_touch = matches!(
+        refused.failure().map(|f| &f.reason),
+        Some(Reason::Offset(OffsetFailure::ShellVoidsTouch { .. }))
+    );
+    if voids_touch {
+        return Err(refused);
+    }
+    // (solidcraft#18284) bosses that overlap in a row, whose insets the wall parts, each get a
+    // hollow of their own
+    if inward && !refused.is_unported_or_cancelled() {
+        if let Some(made) = shell_with_parted_columns(k, b, options, open)? {
+            return Ok(made);
+        }
+    }
+    // (solidcraft#18284) a refusal where two crossing bosses' insets miss each other names
+    // that cause and the wall the shell must stay under, in place of what the unmated edge
+    // left (a body that is not a manifold solid, or an unbridged gap); the shell is refused
+    // either way
+    if inward && open.is_empty() && !refused.is_unported_or_cancelled() {
+        if let Some((face, below)) = crossing_bosses(k, b, wall)? {
+            return Err(crate::error::Failure::new(
+                "offset::thin_features::shell_brep",
+                OffsetFailure::BossInsetsPart {
+                    face,
+                    distance: wall,
+                    below,
+                },
+            )
+            .into_error());
+        }
+    }
+    Err(refused)
+}
+
+/// [`shell_brep_with_walls`] without the rows of [`shell_with_parted_columns`]. A failure that
+/// refuses is the first one met.
+fn shell_but_for_parted_rows(
     k: &mut Kernel,
     b: &Brep,
     options: ShellOptions,
@@ -947,32 +1409,13 @@ pub fn shell_brep_with_walls(
             }
         }
     }
-    let inward = options.offset.distance < 0.0;
     let refused = match shell_brep_simple(k, b, options, open) {
-        Err(e) if inward && refused_for_a_thin_feature(&e) => {
-            match shell_taking_off_thin_features(k, b, options, open, Some(&e))? {
-                Some(made) => return Ok(made),
-                None => e,
-            }
-        }
-        Err(e) => e,
         Ok(made) => return Ok((made, Vec::new())),
+        Err(e) => e,
     };
-    // (solidcraft#18284) a refusal where two crossing bosses' insets miss each other names
-    // that cause and the wall the shell must stay under, in place of what the unmated edge
-    // left (a body that is not a manifold solid, or an unbridged gap); the shell is refused
-    // either way
-    if inward && open.is_empty() && !refused.is_unported_or_cancelled() {
-        if let Some((face, below)) = crossing_bosses(k, b, wall)? {
-            return Err(crate::error::Failure::new(
-                "offset::thin_features::shell_brep",
-                OffsetFailure::BossInsetsPart {
-                    face,
-                    distance: wall,
-                    below,
-                },
-            )
-            .into_error());
+    if options.offset.distance < 0.0 && refused_for_a_thin_feature(&refused) {
+        if let Some(made) = shell_taking_off_thin_features(k, b, options, open, Some(&refused))? {
+            return Ok(made);
         }
     }
     Err(refused)
@@ -982,6 +1425,9 @@ pub fn shell_brep_with_walls(
 mod tests {
     use super::*;
     use crate::error::Failure;
+    use crate::kernel::UpstreamFixes;
+    use crate::offset::offset_executive::OffsetOptions;
+    use crate::primitive::api_primitives::{create_box, create_cylinder};
 
     /// An offset not certified either way sends the shell on to the feature taken off, as one
     /// that folds does (solidcraft#35632 answers the first where it answered the second); an
@@ -1006,5 +1452,102 @@ mod tests {
             face,
             at: [0.0; 3]
         }));
+    }
+
+    /// A plane leaning 1e-9 from square to a cylinder of radius 1e6 comes 1e-3 nearer at its
+    /// rim than on its axis, so 5e-4 of room on the axis is none. The cosine of that angle
+    /// rounds to 1: the lean is read from the cross product.
+    #[test]
+    fn a_plane_a_hair_from_square_to_a_wide_column_is_not_clear_of_it() {
+        let mut k = Kernel::default();
+        let side = 4e6;
+        let low = Point3::new(-side / 2.0, -side / 2.0, -side);
+        let b = create_box(&mut k, low, side, side, side).unwrap();
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let top: Vec<FaceId> = b
+            .faces()
+            .ids()
+            .filter(|&f| plane(&b, f).unwrap().unwrap().normal.dot(up) > 0.5)
+            .collect();
+        assert_eq!(top.len(), 1);
+        let clear = |n: Vec3, room: f64| {
+            let foot = Point3::new(0.0, 0.0, -room);
+            clear_under(&k, &b, &top, (foot, n), 1e6, 10.0).unwrap()
+        };
+        assert!(clear(up, 5e-4));
+        let leaning = Vec3::new(1e-9, 0.0, 1.0).unitize().unwrap();
+        assert!(!clear(leaning, 5e-4));
+        assert!(clear(leaning, 2e-3));
+    }
+
+    /// Two bosses that cross, r 8 and 15 apart, get their hollows at a wall of 3 (insets r 5). With
+    /// a third that only touches one of them along a line (5 + 8 = 13 apart), the body has four
+    /// faces at that line and is no manifold solid: no hollow is cut.
+    #[test]
+    fn a_boss_that_only_touches_the_row_leaves_it_without_hollows() {
+        let mut k = Kernel {
+            fixes: UpstreamFixes::all(),
+            ..Kernel::default()
+        };
+        let mut b = create_box(&mut k, Point3::new(-50.0, -50.0, 0.0), 100.0, 100.0, 50.0).unwrap();
+        let options = ShellOptions {
+            offset: OffsetOptions {
+                distance: -3.0,
+                extend_convex_edges: true,
+                merge_results: true,
+            },
+            create_offset_solid: true,
+            merge_sheet_side_walls: true,
+        };
+        for (x, r, hollows) in [
+            (10.0, 8.0, None),
+            (-5.0, 8.0, Some(true)),
+            (-18.0, 5.0, Some(false)),
+        ] {
+            let boss = create_cylinder(&mut k, Point3::new(x, 0.0, 50.0), r, 20.0).unwrap();
+            b = boolean_union(&mut k, b, boss).unwrap();
+            if let Some(hollows) = hollows {
+                assert_eq!(is_manifold_solid(&b).unwrap(), hollows);
+                let made = shell_with_parted_columns(&mut k, &b, options, &[]).unwrap();
+                assert_eq!(made.is_some(), hollows, "{x}");
+            }
+        }
+    }
+
+    /// The hollows cut into a parted row take the body's tolerance: with the body at 1e-6, no
+    /// face, edge or vertex of the shell is left at the 1e-5 a new cylinder has.
+    #[test]
+    fn the_columns_of_a_parted_row_are_cut_at_the_bodys_tolerance() {
+        let mut k = Kernel {
+            fixes: UpstreamFixes::all(),
+            ..Kernel::default()
+        };
+        let mut b = create_box(&mut k, Point3::new(-50.0, -50.0, 0.0), 100.0, 100.0, 50.0).unwrap();
+        for y in [-9.0, 9.0] {
+            let boss = create_cylinder(&mut k, Point3::new(20.0, y, 50.0), 10.0, 20.0).unwrap();
+            b = boolean_union(&mut k, b, boss).unwrap();
+        }
+        let options = ShellOptions {
+            offset: OffsetOptions {
+                distance: -2.0,
+                extend_convex_edges: true,
+                merge_results: true,
+            },
+            create_offset_solid: true,
+            merge_sheet_side_walls: true,
+        };
+        at_tolerance(&mut b, 1e-6).unwrap();
+        let made = shell_brep(&mut k, &b, options, &[]).unwrap();
+        let faces = made.faces().ids().map(|f| made.face(f).unwrap().tolerance);
+        let edges = made.edges().ids().map(|e| made.edge(e).unwrap().tolerance);
+        let vertices = made
+            .vertices()
+            .ids()
+            .map(|v| made.vertex(v).unwrap().tolerance);
+        let widest = faces
+            .chain(edges)
+            .chain(vertices)
+            .fold(made.tolerance(), f64::max);
+        assert!(widest < 2e-6, "{widest}");
     }
 }

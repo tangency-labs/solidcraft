@@ -1265,6 +1265,15 @@ With faces left open, only a feature clear of the opening comes off (`clear_of`)
 is open and it stands on no open face, so it is still filled by the wall of its own sides and the
 face it stands on is kept. A feature on an open face leaves the refusal as it was.
 
+Round bosses that overlap keep their hollows joined only while the wall leaves their insets
+crossing. Past that each boss holds a column of its own, and a shared top would need a disc for
+each, which the offset cannot make: it keeps every face's loops. For bosses in a row or a tree,
+`shell_with_parted_columns` takes them off, shells the rest, joins them back on solid and cuts the
+columns out. `parted_row` first proves that every point of a column is at least the wall from every
+face. It leaves alone a ring of bosses, insets that just touch, and a body that is no manifold
+solid because two bosses only touch along a line (`bosses_whose_insets_part_get_a_hollow_each`,
+`solidcore-ops/src/offset/tests.rs`).
+
 **The rules for a touching wall** (`Kernel::with_touching_wall_rules`, solidcore#3776). Three of
 the rules of §5.2 are for a curved wall that touches its neighbours at a corner of four faces: an
 edge run straight on through its faces' contact, the corner opened by its convex and concave

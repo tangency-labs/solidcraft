@@ -662,18 +662,19 @@ fn a_block_shells_to_its_closed_forms() {
 /// of radius p 18 apart (the lens between them counted once; U(9) = 2 pi 81, the discs
 /// touching). U(10) = 616.5733493424383, so the body is 512331.4669868487. At t = 0.5:
 /// U(9.5) = 562.9804629672441 and 99^2 * 49 = 480249, so 20822.85772750386; at t = 0.999:
-/// U(9.001) = 509.05075571547144 and 98.002^2 * 48.002, so 41120.426896531324. From t = 1 (the
-/// insets touch along a line) the edge where the sides cross has no offset and the shell is
-/// refused, saying the wall must be thinner than 1, at 1 and at every wall past it (it said
-/// the result was no manifold solid, or that a gap could not be bridged). The issue's hollow
-/// at 5, two separate columns under the bosses, 185189.874333259, needs the void split under
-/// the bosses' shared top, which the offset does not make.
+/// U(9.001) = 509.05075571547144 and 98.002^2 * 48.002, so 41120.426896531324. At t = 1 the
+/// insets touch along a line, which bounds no solid: the shell is refused, saying the wall must
+/// be thinner than 1 (it said the result was no manifold solid, or that a gap could not be
+/// bridged). Past it the insets are two discs apart, U(10 - t) = 2 pi (10 - t)^2, so each boss
+/// holds a column of its own: at the issue's 5, 185189.874333259. The offset, which keeps the
+/// one loop of the bosses' shared top, does not make them; they are cut
+/// ([`solidcore::offset::thin_features`]).
 ///
 /// A refusal for another cause under that wall keeps its own words: the same bosses on a
 /// block 1.5 thick, shelled by 0.75, whose top and bottom insets meet on one plane (#18239's
 /// refusal, the largest wall 0.75), while the bosses' insets of 9.25 still cross.
 #[test]
-fn crossing_bosses_shell_below_where_their_insets_part_and_name_that_wall_past_it() {
+fn crossing_bosses_shell_but_at_the_wall_where_their_insets_touch() {
     all_fixes();
     let on = |height: f64| {
         let block = make_box([-50.0, -50.0, 0.0], [100.0, 100.0, height]).unwrap();
@@ -709,7 +710,14 @@ fn crossing_bosses_shell_below_where_their_insets_part_and_name_that_wall_past_i
             volume(&b)
         );
     }
-    for t in [1.0, 2.0, 4.0, 5.0, 9.0] {
+    for t in [1.001, 1.1, 2.0, 4.0, 5.0, 9.0] {
+        let hollow = (100.0 - 2.0 * t) * (100.0 - 2.0 * t) * (50.0 - 2.0 * t);
+        let columns = 40.0 * PI * (10.0 - t) * (10.0 - t);
+        let want = 512_331.466_986_848_7 - hollow - columns;
+        shells_to(&body(), &[], t, want, "bosses whose insets part");
+    }
+    // (1.000004 parts them by 8e-6, less than the tolerance)
+    for t in [1.0, 1.000_004] {
         let b = body();
         let e = shell(&b, &order(&b), &[], -t).unwrap_err();
         assert!(
@@ -749,6 +757,122 @@ fn crossing_bosses_shell_below_where_their_insets_part_and_name_that_wall_past_i
     if let Err(e) = shell(&b, &order(&b), &[], -0.999994) {
         assert!(!parted(&e), "{e:?}");
     }
+}
+
+/// solidcraft#18284: overlapping bosses on a round body D 100, h 50, whose insets the wall
+/// parts. The hollow is the body's own without them, pi (50 - t)^2 (50 - 2t) (open at the
+/// bottom 50 - t high), and in each boss of radius r above t a column pi (r - t)^2, as long as
+/// the boss is high. (S0407's bosses overlap by as little as 0.0001; three stand in a row; some
+/// are not equally high; a thin one beside a wide one holds none.) What the columns can't be shown to be right for stays refused: a ring
+/// of three, whose middle no column reaches, and a boss with a bore from below ending in the
+/// wall its column starts in.
+#[test]
+#[allow(clippy::disallowed_methods)] // the turn places the test bodies, not ops geometry
+fn bosses_whose_insets_part_get_a_hollow_each() {
+    all_fixes();
+    let on = |bosses: &[(f64, f64, f64, f64)]| {
+        let mut b = make_cylinder([0.0; 3], 50.0, 50.0).unwrap();
+        for &(x, y, r, h) in bosses {
+            let boss = make_cylinder([x, y, 50.0], r, h).unwrap();
+            b = crate::boolean::boolean(b, boss, crate::BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+        }
+        b
+    };
+    let bottom = |b: &Body| face(b, &order(b), |x| x.max.z.abs() < 1e-6);
+    let (s, c) = det::sin_cos(0.7_f64);
+    let row = |at: &[(f64, f64, f64)]| -> Vec<(f64, f64, f64, f64)> {
+        at.iter().map(|&(u, r, h)| (u * c, u * s, r, h)).collect()
+    };
+    for (what, bosses, walls) in [
+        (
+            "2 over",
+            vec![(20.0, -9.0, 10.0, 20.0), (20.0, 9.0, 10.0, 20.0)],
+            &[2.0, 5.0][..],
+        ),
+        (
+            "10 over",
+            vec![(20.0, -5.0, 10.0, 20.0), (20.0, 5.0, 10.0, 20.0)],
+            &[6.0, 8.0][..],
+        ),
+        (
+            "0.0001 over",
+            row(&[(-9.99995, 10.0, 20.0), (9.99995, 10.0, 20.0)]),
+            &[1.0, 5.0][..],
+        ),
+        (
+            "three",
+            row(&[(-18.0, 10.0, 20.0), (0.0, 10.0, 20.0), (18.0, 10.0, 20.0)]),
+            &[2.0, 5.0][..],
+        ),
+        (
+            "two heights",
+            row(&[(-9.0, 10.0, 20.0), (9.0, 10.0, 4.0)]),
+            &[2.0, 5.0][..],
+        ),
+        (
+            "three heights",
+            row(&[(-17.0, 10.0, 12.0), (0.0, 9.0, 25.0), (18.0, 11.0, 7.0)]),
+            &[2.0, 8.0][..],
+        ),
+        (
+            "a thin one",
+            row(&[(0.0, 10.0, 20.0), (14.0, 6.0, 20.0)]),
+            &[5.0, 7.0][..],
+        ),
+        (
+            "the first and the third touch inside the second",
+            row(&[
+                (-7.5, 5.0, 21.0),
+                (-2.5, 5.0, 21.0),
+                (2.5, 5.0, 21.0),
+                (7.5, 5.0, 21.0),
+            ]),
+            &[3.0][..],
+        ),
+        (
+            "three rows",
+            vec![
+                (-25.0, -5.5, 6.0, 20.0),
+                (-25.0, 5.5, 6.0, 12.0),
+                (0.0, -5.5, 6.0, 20.0),
+                (0.0, 5.5, 6.0, 20.0),
+                (25.0, -5.5, 6.0, 8.0),
+                (25.0, 5.5, 6.0, 20.0),
+            ],
+            &[1.0, 3.0][..],
+        ),
+    ] {
+        for &t in walls {
+            let columns: f64 = bosses
+                .iter()
+                .filter(|(_, _, r, _)| *r > t)
+                .map(|(_, _, r, h)| h * PI * (r - t) * (r - t))
+                .sum();
+            let floor = PI * (50.0 - t) * (50.0 - t);
+            let b = on(&bosses);
+            let want = volume(&b) - floor * (50.0 - 2.0 * t) - columns;
+            shells_to(&b, &[], t, want, what);
+            let b = on(&bosses);
+            let want = volume(&b) - floor * (50.0 - t) - columns;
+            shells_to(&b, &[bottom(&b)], t, want, &format!("{what}, open"));
+        }
+    }
+    // 9 from one point each, so 15.59 apart: the insets part from 2.2 on
+    let ring = [0.0, 2.0 * PI / 3.0, 4.0 * PI / 3.0].map(|a| {
+        let (s, c) = det::sin_cos(a);
+        (9.0 * c, 9.0 * s, 10.0, 20.0)
+    });
+    let b = on(&ring);
+    assert!(shell(&b, &order(&b), &[], -3.0).is_err());
+    // the bore ends 4.2 under the bosses' foot, so the hollow there is 0.2 high at a wall of 2
+    let b = on(&[(20.0, -9.0, 10.0, 20.0), (20.0, 9.0, 10.0, 20.0)]);
+    let bore = make_cylinder([20.0, 9.0, -1.0], 3.0, 46.8).unwrap();
+    let b = crate::boolean::boolean(b, bore, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    assert!(shell(&b, &order(&b), &[], -2.0).is_err());
 }
 
 /// A shell keeps its rounds by their definitions. The shell's working copy is the body
