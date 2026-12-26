@@ -17105,22 +17105,16 @@ fn clear_group_as_one(tools: Vec<Traced>) -> Result<Vec<Traced>> {
     })
 }
 
-/// The tools `bodies` as indices: those that meet no other tool, and those that meet or touch at
-/// least one. Found from the pairs whose boxes meet: each such pair's exact union says whether
-/// the two meet ([`apart_by_union`], two small tools, far cheaper than one union of all of them).
-/// `None` when that cannot be shown (a mesh, no exact box), when fewer than two tools meet none
-/// (nothing to gain), or when so many pairs have close boxes that the union of all of them is
-/// the cheaper test.
-fn split_apart(bodies: &[Body]) -> Option<(Vec<usize>, Vec<usize>)> {
+/// Candidate pairs in the exact-box sweep, or none if the sweep exceeds its budget.
+/// Finish the cheap count before spending any exact unions on a list we would discard.
+fn close_tool_pairs(bodies: &[Body], limit: usize) -> Option<Vec<(usize, usize)>> {
     if bodies.len() < 2 || bodies.len() > 10_000 || bodies.iter().any(Body::is_mesh) {
         return None;
     }
     let boxes = bodies.iter().map(more::exact_box).collect::<Option<Vec<_>>>()?;
     let mut order: Vec<usize> = (0..boxes.len()).collect();
     order.sort_by(|&i, &j| boxes.get(i).map_or(0.0, |b| b.min.x).total_cmp(&boxes.get(j).map_or(0.0, |b| b.min.x)));
-    let limit = bodies.len() * MAX_CLOSE_PAIRS_PER_TOOL;
-    let mut meets = vec![false; bodies.len()];
-    let mut close = 0usize;
+    let mut close = Vec::new();
     for (k, &i) in order.iter().enumerate() {
         let a = boxes.get(i)?;
         for &j in order.iter().skip(k + 1) {
@@ -17131,18 +17125,52 @@ fn split_apart(bodies: &[Body]) -> Option<(Vec<usize>, Vec<usize>)> {
             if more::boxes_apart(&Some(*a), &Some(*b)) {
                 continue;
             }
-            close += 1;
-            if close > limit {
+            if close.len() == limit {
                 return None;
             }
-            if !apart_by_union(bodies.get(i)?, bodies.get(j)?) {
-                *meets.get_mut(i)? = true;
-                *meets.get_mut(j)? = true;
+            close.push((i, j));
+        }
+    }
+    Some(close)
+}
+
+/// The tools `bodies` as indices: those that meet no other tool, and those that meet or touch at
+/// least one. Found from the pairs whose boxes meet: each such pair's exact union says whether
+/// the two meet ([`apart_by_union`], two small tools, far cheaper than one union of all of them).
+/// `None` when that cannot be shown (a mesh, no exact box), when fewer than two tools meet none
+/// (nothing to gain), or when so many pairs have close boxes that the union of all of them is
+/// the cheaper test.
+fn split_apart(bodies: &[Body]) -> Option<(Vec<usize>, Vec<usize>)> {
+    let close = close_tool_pairs(bodies, bodies.len().saturating_mul(MAX_CLOSE_PAIRS_PER_TOOL))?;
+    let mut meets = vec![false; bodies.len()];
+    // Prefer pairs where one union can rule out both tools. Revisit a pair with just one
+    // unknown tool only if that tool has not found a neighbour in the meantime.
+    let mut deferred = Vec::new();
+    let mut remaining = bodies.len();
+    for (i, j) in close {
+        if meets[i] != meets[j] {
+            deferred.push((i, j));
+        } else if !meets[i] && !apart_by_union(bodies.get(i)?, bodies.get(j)?) {
+            meets[i] = true;
+            meets[j] = true;
+            remaining -= 2;
+            if remaining < 2 {
+                return None;
+            }
+        }
+    }
+    for (i, j) in deferred {
+        if meets[i] != meets[j] && !apart_by_union(bodies.get(i)?, bodies.get(j)?) {
+            meets[i] = true;
+            meets[j] = true;
+            remaining -= 1;
+            if remaining < 2 {
+                return None;
             }
         }
     }
     let (meeting, apart): (Vec<usize>, Vec<usize>) = (0..bodies.len()).partition(|&i| meets.get(i).copied().unwrap_or(true));
-    (apart.len() >= 2).then_some((apart, meeting))
+    Some((apart, meeting))
 }
 
 /// Close box pairs for each tool [`split_apart`] tests exactly, at most.
@@ -17185,29 +17213,7 @@ const MAX_CLOSE_TOOL_PAIRS: usize = 4096;
 /// `false` whenever that cannot be shown: a mesh body, a body without an exact box, too many
 /// pairs to test, a union that fails.
 fn tools_clearly_apart(bodies: &[Body]) -> bool {
-    if bodies.len() < 2 || bodies.len() > 10_000 || bodies.iter().any(Body::is_mesh) {
-        return false;
-    }
-    let Some(boxes) = bodies.iter().map(more::exact_box).collect::<Option<Vec<_>>>() else { return false };
-    let mut order: Vec<usize> = (0..boxes.len()).collect();
-    order.sort_by(|&i, &j| boxes.get(i).map_or(0.0, |b| b.min.x).total_cmp(&boxes.get(j).map_or(0.0, |b| b.min.x)));
-    let mut close = Vec::new();
-    for (k, &i) in order.iter().enumerate() {
-        let Some(a) = boxes.get(i) else { return false };
-        for &j in order.iter().skip(k + 1) {
-            let Some(b) = boxes.get(j) else { return false };
-            if b.min.x > a.max.x {
-                break;
-            }
-            if more::boxes_apart(&Some(*a), &Some(*b)) {
-                continue;
-            }
-            if close.len() == MAX_CLOSE_TOOL_PAIRS {
-                return false;
-            }
-            close.push((i, j));
-        }
-    }
+    let Some(close) = close_tool_pairs(bodies, MAX_CLOSE_TOOL_PAIRS) else { return false };
     if close.is_empty() {
         // No two of them meet: they are apart.
         return true;
