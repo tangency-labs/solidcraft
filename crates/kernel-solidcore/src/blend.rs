@@ -1587,6 +1587,18 @@ pub fn chamfer_sides_max_why(body: &Body, edges: &[Vec3], d1: f64, side: Chamfer
     out
 }
 
+/// [`chamfer_sides_max_why`] for a chamfer with per-edge flip flags.
+pub fn chamfer_sides_flips_max_why(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flips: &[bool]) -> Result<FitSearch> {
+    let _span = solidcraft_profile::span("kernel", "chamfer_sides_max");
+    largest_that_fits(1.0, None, |scale| {
+        let side = match side {
+            ChamferSide::Distance(d2) => ChamferSide::Distance(d2 * scale),
+            angle => angle,
+        };
+        chamfer_sides_flips_carrying_face(body, edges, d1 * scale, side, flips)
+    })
+}
+
 /// What [`largest_that_fits`] found (kernel-api's copy of [`solidcore_ops::FitSearch`]): the
 /// largest size it built, with its result, or (none built) the smallest size it tried and that
 /// candidate's own refusal.
@@ -1804,19 +1816,7 @@ pub fn fillet_two_distances(body: &Body, edges: &[Vec3], distances: [f64; 2], fl
 pub use solidcraft_kernel_api::ChamferSide;
 use solidcraft_kernel_api::FirstFace;
 
-/// A chamfer with different setbacks on the two faces of each edge: `d1` along the first face
-/// (the one facing up most, the other with `flip`; facing most along `first`'s own direction
-/// where it gives one), the second side by distance or angle.
-///
-/// Where an edge's two faces face up alike, its first face is the one SMLib gives it on `body`
-/// itself with the other edges, the other with `flip`, decided once on `body` and kept through
-/// every turn the edges are built in, each turn on the body the one before it made, whose faces
-/// may be listed in another order ([`first_directions`]). Along a direction `first` gives, every
-/// edge's face is decided so.
-pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: impl Into<FirstFace>) -> Result<Body> {
-    let first = first.into();
-    let _span = solidcraft_profile::span("kernel", "chamfer_sides");
-    body.require_brep("chamfer")?;
+fn check_chamfer_sides(edges: &[Vec3], d1: f64, side: ChamferSide) -> Result<()> {
     // Each refusal names the size that is wrong: a second distance of 0 is not an angle.
     if !crate::checks::blend_size_ok(d1) {
         return Err(crate::checks::blend_size_refusal(d1, "chamfer size", "chamfer size must be positive"));
@@ -1833,6 +1833,23 @@ pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, fi
     if edges.is_empty() || edges.len() > MAX_BLEND_EDGES {
         return Err(KernelError::Invalid(format!("select 1…{MAX_BLEND_EDGES} edges")));
     }
+    Ok(())
+}
+
+/// A chamfer with different setbacks on the two faces of each edge: `d1` along the first face
+/// (the one facing up most, the other with `flip`; facing most along `first`'s own direction
+/// where it gives one), the second side by distance or angle.
+///
+/// Where an edge's two faces face up alike, its first face is the one SMLib gives it on `body`
+/// itself with the other edges, the other with `flip`, decided once on `body` and kept through
+/// every turn the edges are built in, each turn on the body the one before it made, whose faces
+/// may be listed in another order ([`first_directions`]). Along a direction `first` gives, every
+/// edge's face is decided so.
+pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: impl Into<FirstFace>) -> Result<Body> {
+    let first = first.into();
+    let _span = solidcraft_profile::span("kernel", "chamfer_sides");
+    body.require_brep("chamfer")?;
+    check_chamfer_sides(edges, d1, side)?;
     match (first_directions(body, edges, first, first.along.is_some()), first.along) {
         (Some(firsts), _) => crate::blend_smlib::chamfer_sides_each_along(body, edges, d1, side, &firsts),
         (None, None) => crate::blend_smlib::chamfer_sides(body, edges, d1, side, first.flip),
@@ -2068,6 +2085,18 @@ pub fn chamfer_end(body: &Body, end: &solidcraft_kernel_api::EndChamfer) -> Resu
     crate::blend_smlib::chamfer_end(body, end)
 }
 
+/// [`chamfer_sides`] with a per-edge flip flag (`flips.len() == edges.len()`): `true` swaps that
+/// edge's first distance to its other adjacent face.
+pub fn chamfer_sides_flips(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flips: &[bool]) -> Result<Body> {
+    let _span = solidcraft_profile::span("kernel", "chamfer_sides_flips");
+    body.require_brep("chamfer")?;
+    check_chamfer_sides(edges, d1, side)?;
+    if flips.len() != edges.len() {
+        return Err(KernelError::Invalid("one flip per edge".into()));
+    }
+    crate::blend_smlib::chamfer_sides_flips(body, edges, d1, side, flips)
+}
+
 /// [`chamfer`], and where SMLib refuses the equal chamfer of a single edge as too large or fails
 /// it as an operation, the concave chamfer whose contact line runs off the flat face it rolls on,
 /// built by carrying that face on ([`concave_overflow_round`]) as [`fillet_removing`] builds such
@@ -2174,6 +2203,66 @@ fn chamfer_sides_carrying_face_tried(body: &Body, edges: &[Vec3], d1: f64, side:
         }
         plain => plain,
     }
+}
+
+/// [`chamfer_sides_flips`], carrying a flat face on as [`chamfer_sides_carrying_face`].
+pub fn chamfer_sides_flips_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flips: &[bool]) -> Result<Body> {
+    match chamfer_sides_flips(body, edges, d1, side, flips) {
+        Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) => {
+            let reach = match side {
+                ChamferSide::Distance(d2) => d1.max(d2),
+                ChamferSide::Angle(_) => d1,
+            };
+            or_refused(e, || {
+                if let ([pick], [flip]) = (edges, flips) {
+                    let Some(first) = first_face_normal(body, *pick, *flip) else { return Ok(None) };
+                    if let Some(b) = concave_overflow_round(body, *pick, reach, |carried| {
+                        crate::blend_smlib::chamfer_sides_along(carried, &[*pick], d1, side, first)
+                    })? {
+                        return Ok(Some(b));
+                    }
+                }
+                let Some(firsts) = first_directions_flips(body, edges, flips) else { return Ok(None) };
+                filled_past_rim(body, edges, reach, |carried| crate::blend_smlib::chamfer_sides_each_along(carried, edges, d1, side, &firsts))
+            })
+        }
+        plain => plain,
+    }
+}
+
+/// Whole-selection counterpart of [`first_directions`] for per-edge flip flags: resolves each
+/// edge's first face in the context of the full `edges` selection via
+/// [`solidcore_ops::chamfer_first_faces_flips_ordered`] so tied edges and tangent chains match
+/// [`chamfer_sides_flips`]. `None` when faces cannot be singled out by their normals or when
+/// duplicate picks on one edge disagree.
+fn first_directions_flips(body: &Body, edges: &[Vec3], flips: &[bool]) -> Option<Vec<Vec3>> {
+    if edges.len() != flips.len() {
+        return None;
+    }
+    let (picked, _) = crate::blend_smlib::picked_edges(body, edges).ok()?;
+    if picked.len() != edges.len() {
+        return None;
+    }
+    let mut once: Vec<usize> = Vec::with_capacity(picked.len());
+    let mut once_flips: Vec<bool> = Vec::with_capacity(picked.len());
+    for (&e, &flip) in picked.iter().zip(flips) {
+        if let Some(pos) = once.iter().position(|&g| g == e) {
+            if once_flips.get(pos).copied() != Some(flip) {
+                return None;
+            }
+        } else {
+            once.push(e);
+            once_flips.push(flip);
+        }
+    }
+    let form = body.ops_body()?;
+    let (ops, order) = &*form;
+    let resolved = solidcore_ops::chamfer_first_faces_flips_ordered(ops, order, &once, [0.0, 0.0, 1.0], &once_flips).ok()?;
+    let mut firsts = Vec::with_capacity(once.len());
+    for (&e, &(face, _)) in once.iter().zip(&resolved) {
+        firsts.push(face_singled_out(ops, order, e, face)?);
+    }
+    picked.iter().map(|e| once.iter().position(|g| g == e).and_then(|i| firsts.get(i).copied())).collect()
 }
 
 /// How far apart two leans (each a unit normal's component along a unit direction) must be for
@@ -2341,6 +2430,31 @@ pub fn blend_edge_middles(body: &Body, picks: &[Vec3]) -> Result<Vec<Vec3>> {
 /// For a caller that shows the chain: it needs no point looked up on a tessellated edge.
 pub fn tangent_chain_edges(body: &Body, picks: &[Vec3]) -> Result<Vec<usize>> {
     picked_chain(body, picks).map(|(chain, _)| chain)
+}
+
+/// The subset of `picked` (display/record edge indices, always including `seed`) that forms one
+/// connected tangent-chain component with `seed` (at `at`), using solidcore's own chain-splitting
+/// rule ([`solidcore_ops::chamfer_tangent_chains_ordered`]). Unpicked gaps split a tangent chain
+/// into separate components.
+pub fn connected_tangent_chain_edges(body: &Body, seed: usize, at: Vec3, picked: &[usize]) -> Result<Vec<usize>> {
+    let (chain, _) = picked_chain(body, &[at])?;
+    let mut in_chain: Vec<usize> = Vec::new();
+    for e in chain {
+        if (e == seed || picked.contains(&e)) && !in_chain.contains(&e) {
+            in_chain.push(e);
+        }
+    }
+    if !in_chain.contains(&seed) {
+        return Ok(vec![seed]);
+    }
+    let Some(form) = body.ops_body() else {
+        return Ok(vec![seed]);
+    };
+    let (ops, order) = &*form;
+    let Ok(chains) = solidcore_ops::chamfer_tangent_chains_ordered(ops, order, &in_chain) else {
+        return Ok(vec![seed]);
+    };
+    Ok(chains.into_iter().find(|c| c.contains(&seed)).unwrap_or_else(|| vec![seed]))
 }
 
 /// Whether the tangent chain of the edge at `pick` ([`tangent_chain`]) closes on itself: each
@@ -4009,6 +4123,25 @@ mod tests {
         for wedge in [90.0, 60.0] {
             wall_blends_run_on_past_the_tops_end(wedge);
         }
+    }
+
+    /// Repeated picks reach the same edge. They count towards the input limit before the
+    /// kernel combines them, with or without a flip on each pick.
+    #[test]
+    fn per_edge_chamfer_flips_take_the_full_pick_limit() {
+        let body = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let edge = Vec3::new(5.0, 0.0, 10.0);
+        let side = ChamferSide::Distance(2.0);
+        let picks = vec![edge; MAX_BLEND_EDGES + 1];
+        let flips = vec![true; picks.len()];
+        let build = |n| chamfer_sides_flips(&body, &picks[..n], 1.0, side, &flips[..n]);
+        let full = build(MAX_BLEND_EDGES).unwrap();
+        // The saved history records every pick. Compare the same picks with a global flip.
+        let global = chamfer_sides(&body, &picks[..MAX_BLEND_EDGES], 1.0, side, true).unwrap();
+        assert_eq!(crate::encode_native_body(&full).unwrap(), crate::encode_native_body(&global).unwrap());
+        // One triangular prism comes off the cube, 1 × 2 / 2 along the 10 mm edge.
+        assert!((crate::measure(&full).unwrap().volume - 990.0).abs() < 1e-8);
+        assert!(matches!(build(MAX_BLEND_EDGES + 1), Err(KernelError::Invalid(why)) if why == format!("select 1…{MAX_BLEND_EDGES} edges")));
     }
 
     /// The boss's base edge is vertical, so its two faces lean alike along up and along down:

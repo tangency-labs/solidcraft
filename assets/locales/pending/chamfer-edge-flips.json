@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.chamfer_flip_edge_tip": "Flip this edge's first face"
+  },
+  "ar": {
+    "ui.chamfer_flip_edge_tip": "اقلب الوجه الأول لهذه الحافة"
+  },
+  "de": {
+    "ui.chamfer_flip_edge_tip": "Erste Fläche dieser Kante umkehren"
+  },
+  "he": {
+    "ui.chamfer_flip_edge_tip": "הפוך את הפאה הראשונה של צלע זו"
+  },
+  "ja": {
+    "ui.chamfer_flip_edge_tip": "このエッジの基準面を反転"
+  },
+  "ko": {
+    "ui.chamfer_flip_edge_tip": "이 모서리의 첫 번째 면 뒤집기"
+  },
+  "vi": {
+    "ui.chamfer_flip_edge_tip": "Đảo mặt thứ nhất của cạnh này"
+  },
+  "zh": {
+    "ui.chamfer_flip_edge_tip": "翻转此边的第一面"
+  }
+}

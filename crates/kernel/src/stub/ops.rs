@@ -141,6 +141,22 @@ pub fn chamfer_sides_carrying_face(_body: &Body, _edges: &[Vec3], _d1: f64, _sid
     refused("chamfer sides carrying face")
 }
 
+/// `chamfer_sides` with a separate first-face choice for each picked edge.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn chamfer_sides_flips(_body: &Body, _edges: &[Vec3], _d1: f64, _side: ChamferSide, _flips: &[bool]) -> Result<Body> {
+    refused("chamfer sides flips")
+}
+
+/// `chamfer_sides_flips`, carrying a flat face on as `chamfer_carrying_face`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn chamfer_sides_flips_carrying_face(_body: &Body, _edges: &[Vec3], _d1: f64, _side: ChamferSide, _flips: &[bool]) -> Result<Body> {
+    refused("chamfer sides flips carrying face")
+}
+
 /// Tilt the faces near `faces` by `angle` about their line on the neutral plane, so that they
 /// lean in (positive angle) going along `pull`.
 ///
@@ -818,6 +834,14 @@ pub fn boundary_join(_target: &Body, _made: &Body) -> Result<Body> {
 /// Always, in the stub build.
 pub fn curve_chain_of_edges(_body: &Body, _edges: &[usize], _angle: f64) -> Result<Vec<usize>> {
     refused("curve chain of edges")
+}
+
+/// The picked edges connected to the seed through a tangent chain of picked edges.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn connected_tangent_chain_edges(_body: &Body, _seed: usize, _at: Vec3, _picked: &[usize]) -> Result<Vec<usize>> {
+    refused("connected tangent chain edges")
 }
 
 /// The open loop edge `edge` of `body` lies on: every edge of one face running on from it round to
@@ -2372,6 +2396,14 @@ pub fn chamfer_max_why(_body: &Body, _edges: &[Vec3], _distance: f64, _hint: Opt
 /// Always, in the stub build.
 pub fn chamfer_sides_max_why(_body: &Body, _edges: &[Vec3], _d1: f64, _side: ChamferSide, _first: impl Into<FirstFace>) -> Result<FitSearch> {
     refused("chamfer sides max why")
+}
+
+/// `chamfer_sides_max_why` with a separate first-face choice for each picked edge.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn chamfer_sides_flips_max_why(_body: &Body, _edges: &[Vec3], _d1: f64, _side: ChamferSide, _flips: &[bool]) -> Result<FitSearch> {
+    refused("chamfer sides flips max why")
 }
 
 /// The stretches of a run that `others` leave open together.

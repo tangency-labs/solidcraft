@@ -15,7 +15,7 @@ Cut a flat bevel along edges of a solid: the "break all edges" or "0.03 × 45°"
 | Distance (Equal Distance) | The leg length on both faces. | 0.03 in for a typical edge break. |
 | Distance 1 and Distance 2 (Two Distances) | The leg on each face. | 0.06 in by 0.03 in. |
 | Distance 1 and Angle (Distance and Angle) | The leg on the first face, and the angle off that face. | 0.06 in at 45°. |
-| Flip | Swaps which face the first distance is measured on. Shown for Two Distances and Distance and Angle. | Turn it on if the long leg ends up on the wrong face. |
+| Flip | Swaps which face the first distance is measured on for every picked edge. Shown for Two Distances and Distance and Angle. To flip one edge without flipping unrelated edges, expand Edges and click the swap button on that edge's row (or pass `flip_edges` when calling the command); flipping a row on an edge that continues tangentially into other picked edges flips the whole tangent chain together. | Turn it on if the long leg ends up on the wrong face, or flip an individual edge when two edges in the same feature need opposite orientations. |
 | Tangent chain | Follows the edge around smooth (tangent) bends, such as a fillet, so one pick chamfers the whole run. | Leave it on for edges that flow into a fillet. |
 | Preview | Shows the chamfer on the part while you set it up. | Leave it on. |
 

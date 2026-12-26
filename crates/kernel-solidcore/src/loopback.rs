@@ -279,6 +279,17 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Self::held(crate::chamfer_sides(Self::own(body)?, edges, d1, side, flip))
     }
 
+    fn chamfer_sides_flips(
+        &self,
+        body: &dyn HeldBody,
+        edges: &[solidcore_record::Vec3],
+        d1: f64,
+        side: solidcraft_kernel_api::ChamferSide,
+        flips: &[bool],
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::chamfer_sides_flips(Self::own(body)?, edges, d1, side, flips))
+    }
+
     fn chamfer_end(&self, body: &dyn HeldBody, end: &solidcraft_kernel_api::EndChamfer) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         Self::held(crate::chamfer_end(Self::own(body)?, end))
     }
@@ -311,6 +322,17 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         first: solidcraft_kernel_api::FirstFace,
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         Self::held(crate::chamfer_sides_carrying_face(Self::own(body)?, edges, d1, side, first))
+    }
+
+    fn chamfer_sides_flips_carrying_face(
+        &self,
+        body: &dyn HeldBody,
+        edges: &[solidcore_record::Vec3],
+        d1: f64,
+        side: solidcraft_kernel_api::ChamferSide,
+        flips: &[bool],
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::chamfer_sides_flips_carrying_face(Self::own(body)?, edges, d1, side, flips))
     }
 
     fn fillet_variable(

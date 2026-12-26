@@ -1024,7 +1024,7 @@ fn edge_points_before(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks> {
         out.push(hit.q);
     }
     if given.is_some() {
-        return Ok(EdgePicks { points: out, body: given.map(str::to_string), moved: Vec::new() });
+        return Ok(EdgePicks { points: out, resolved: Vec::new(), body: given.map(str::to_string), moved: Vec::new() });
     }
     let mut bodies: Vec<(usize, String)> = Vec::new();
     for (i, name, ..) in &found {
@@ -1076,7 +1076,7 @@ fn edge_points_before(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks> {
             None
         }
     };
-    Ok(EdgePicks { points: out, body, moved: Vec::new() })
+    Ok(EdgePicks { points: out, resolved: Vec::new(), body, moved: Vec::new() })
 }
 
 /// A block with one upright edge rounded, and a cylinder apart from it.

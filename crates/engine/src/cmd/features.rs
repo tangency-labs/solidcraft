@@ -267,6 +267,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "tangent_chain?: bool (default true: each picked edge's tangent chain is cut with it; false: exactly the picked edges); ",
             "distance2?: expr (along the second face) | angle?: expr (from the first face); ",
             "flip?: bool (which face is first: by default the one facing up most); ",
+            "flip_edges?: [[x,y,z] | {body, index}] (subset of edges whose first face is swapped individually; not with flip: true); ",
             "body?: the body the edges are on (without it, each point is looked up on every placed body, shown or hidden, and a point on edges of 2 bodies is refused, naming them)",
             feature_common_doc!(),
         )),
@@ -3802,10 +3803,12 @@ fn standing_references(
     Ok((point_expr(referenced_centre(s, cmd, &references, at, -axis)?), references))
 }
 
-/// What [`edge_points`] found: a point on each edge, in its body's frame, and the body the
-/// feature keeps (`None`: each edge is looked up on its own).
+/// What [`edge_points`] found: a point on each edge, in its body's frame, the resolved
+/// `(body_index, edge_index)` when matched to a solid body, and the body the feature keeps
+/// (`None`: each edge is looked up on its own).
 pub(super) struct EdgePicks {
     pub(super) points: Vec<Vec3>,
+    pub(super) resolved: Vec<Option<(usize, Option<usize>)>>,
     pub(super) body: Option<String>,
     /// The picks stored on their edge rather than where they were given ([`MovedPick`]).
     pub(super) moved: Vec<MovedPick>,
@@ -3870,7 +3873,8 @@ pub(crate) fn edge_reach(size: f64) -> f64 {
 /// with an edge there make it ambiguous. The polylines short-list the edges; which body a pick
 /// means is decided on the exact curves.
 pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks> {
-    let a = p.get("edges").and_then(Value::as_array).ok_or_else(|| bad(cmd, "`edges` must be a list"))?;
+    let key = if cmd == "solid.chamfer" && p.get("edges").is_none() && p.get("flip_edges").is_some() { "flip_edges" } else { "edges" };
+    let a = p.get(key).and_then(Value::as_array).ok_or_else(|| bad(cmd, format!("`{key}` must be a list")))?;
     if a.is_empty() || a.len() > crate::schema::MAX_EDGE_PICKS {
         return Err(bad(cmd, crate::schema::edge_count_message(a.len())));
     }
@@ -3956,6 +3960,7 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
         }
     };
     let mut out = Vec::new();
+    let mut resolved = Vec::new();
     let mut moved = Vec::new();
     // Per pick: the body it was found on, where it was picked, and how far from that body's edge.
     let mut found: Vec<(usize, String, Vec3, Vec3, f64)> = Vec::new();
@@ -3984,17 +3989,21 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
                     }
                 };
                 let mid = *listed.get(idx).ok_or_else(|| bad(cmd, format!("{body} has no edge {idx}")))?;
+                let mut body_idx = None;
                 if let Some(i) = st.bodies.iter().position(|m| m.name == b.name) {
-                    found.push((agrees(i)?, b.name.clone(), mid, mid, 0.0));
+                    let i = agrees(i)?;
+                    found.push((i, b.name.clone(), mid, mid, 0.0));
+                    body_idx = Some(i);
                 }
                 out.push(mid);
+                resolved.push(body_idx.map(|i| (i, Some(idx))));
                 continue;
             }
         };
-        // The nth pick seen at this point is the nth remembered there.
+        // The nth pick seen at this point is the nth remembered there for this parameter key.
         let nth = seen.iter().filter(|q| **q == pt).count();
         seen.push(pt);
-        let picked = crate::frames::picked_world(pt, nth).filter(|_| placed);
+        let picked = crate::frames::picked_world_for(key, pt, nth).filter(|_| placed);
         let shown = picked.unwrap_or(pt);
         let own = match e.get("body").and_then(Value::as_str) {
             Some(n) => Some(agrees(st.bodies.iter().position(|b| b.name == n).ok_or_else(|| bad(cmd, format!("no body `{n}`")))?)?),
@@ -4078,6 +4087,7 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
         if hits.is_empty() {
             if rows.is_empty() {
                 out.push(pt);
+                resolved.push(None);
                 continue;
             }
             // How far the nearest edge is, on every body the pick was looked up on.
@@ -4193,9 +4203,10 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
             moved.push(MovedPick { at: out.len(), pick: shown, distance: hit.d, size });
         }
         out.push(point);
+        resolved.push(Some((row.body, hit.edge)));
     }
     if given.is_some() {
-        return Ok(EdgePicks { points: out, body: given.map(str::to_string), moved });
+        return Ok(EdgePicks { points: out, resolved, body: given.map(str::to_string), moved });
     }
     let mut bodies: Vec<(usize, String)> = Vec::new();
     for (i, name, ..) in &found {
@@ -4247,7 +4258,7 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
             None
         }
     };
-    Ok(EdgePicks { points: out, body, moved })
+    Ok(EdgePicks { points: out, resolved, body, moved })
 }
 
 /// Put back into a new fillet's or chamfer's reply what the stored points no longer say of the
@@ -4568,7 +4579,7 @@ fn between_face_edges(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks> {
     if points.is_empty() {
         return Err(bad(cmd, "the two faces must share an edge"));
     }
-    Ok(EdgePicks { points, body: Some(b.name.clone()), moved: Vec::new() })
+    Ok(EdgePicks { points, resolved: Vec::new(), body: Some(b.name.clone()), moved: Vec::new() })
 }
 
 fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
@@ -4591,7 +4602,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     let picks = if between {
         between_face_edges(s, p, cmd)?
     } else if let Some(picked) = &face_picked {
-        EdgePicks { points: Vec::new(), body: picked.body.clone(), moved: Vec::new() }
+        EdgePicks { points: Vec::new(), resolved: Vec::new(), body: picked.body.clone(), moved: Vec::new() }
     } else {
         edge_points(s, p, cmd)?
     };
@@ -4792,6 +4803,9 @@ fn overflow_param(p: &Value, cmd: &str) -> Result<Option<solidcraft_doc::FilletO
 
 fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.chamfer";
+    if p.get("edges").is_none() {
+        return Err(bad(cmd, "`edges` must be a list"));
+    }
     let picks = edge_points(s, p, cmd)?;
     let distance = req_expr(cmd, p, "distance")?;
     check_expr(s, &distance, Kind::Length, cmd, "distance")?;
@@ -4806,6 +4820,69 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "give `distance2` or `angle`, not both"));
     }
     let flip = bool_(p, "flip").unwrap_or(false);
+    let edge_flips = match p.get("flip_edges").filter(|v| !v.is_null()) {
+        Some(Value::Array(arr)) if arr.is_empty() => Vec::new(),
+        Some(Value::Array(entries)) => {
+            if flip {
+                return Err(bad(cmd, "give either `flip: true` or `flip_edges`, not both"));
+            }
+            let mut sub = serde_json::Map::new();
+            sub.insert("flip_edges".into(), Value::Array(entries.clone()));
+            if let Some(body) = p.get("body") {
+                sub.insert("body".into(), body.clone());
+            }
+            if let Some(tc) = p.get("tangent_chain") {
+                sub.insert("tangent_chain".into(), tc.clone());
+            }
+            let flipped = edge_points(s, &Value::Object(sub), cmd)?;
+            let st = s.model.state();
+            let pick_whole_edges: Vec<Vec<usize>> = picks
+                .resolved
+                .iter()
+                .map(|r| match r {
+                    Some((pb, Some(pe))) => st.bodies.get(*pb).map_or_else(Vec::new, |b| b.whole_edge(*pe)),
+                    _ => Vec::new(),
+                })
+                .collect();
+            let mut flags = vec![false; picks.points.len()];
+            for (fi, (f_pt, f_res)) in flipped.points.iter().zip(&flipped.resolved).enumerate() {
+                let mut matched = false;
+                for (pi, (p_pt, p_res)) in picks.points.iter().zip(&picks.resolved).enumerate() {
+                    let same = match (f_res, p_res) {
+                        (Some((fb, Some(fe))), Some((pb, Some(pe)))) if fb == pb => {
+                            *fe == *pe || pick_whole_edges.get(pi).is_some_and(|w| w.contains(fe))
+                        }
+                        (Some((fb, _)), Some((pb, _))) if fb == pb => st.bodies.get(*pb).is_some_and(|b| {
+                            solidcraft_kernel::blend_edges(&b.body, &[*f_pt, *p_pt]).is_ok_and(|ids| ids.len() == 2 && ids[0] == ids[1])
+                        }),
+                        (None, None) => *f_pt == *p_pt,
+                        _ => false,
+                    };
+                    if same {
+                        if let Some(slot) = flags.get_mut(pi) {
+                            *slot = true;
+                        }
+                        matched = true;
+                    }
+                }
+                if !matched {
+                    let which =
+                        if flipped.points.len() > 1 { format!("flip_edges entry {} of {}: ", fi + 1, flipped.points.len()) } else { String::new() };
+                    // Recover the pick before projection, counting coincident local points just as `edge_points` does.
+                    let shown = if let Some(EdgeRefForm::Point(pt)) = entries.get(fi).and_then(|e| edge_ref_form(e).ok()) {
+                        let nth = entries.iter().take(fi).filter(|e| matches!(edge_ref_form(e), Ok(EdgeRefForm::Point(q)) if q == pt)).count();
+                        crate::frames::picked_world_for("flip_edges", pt, nth).filter(|_| crate::frames::placed(s)).unwrap_or(pt)
+                    } else {
+                        *f_pt
+                    };
+                    return Err(bad(cmd, format!("{which}[{}, {}, {}] is not one of `edges`", shown.x, shown.y, shown.z)));
+                }
+            }
+            flags
+        }
+        Some(_) => return Err(bad(cmd, "`flip_edges` must be a list")),
+        None => Vec::new(),
+    };
     // How the chamfers close a corner where every edge is chamfered (#14244): a new chamfer is
     // mitred unless asked, as every chamfer was before the option.
     let corner = match str_(p, "corner").map(str::to_ascii_lowercase).as_deref() {
@@ -4828,6 +4905,7 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
             distance2,
             angle,
             flip,
+            edge_flips,
             body: picks.body.map(BodyName::from),
             tangent_chain: bool_(p, "tangent_chain").unwrap_or(true),
             measure: solidcraft_doc::ChamferMeasure::NEW,

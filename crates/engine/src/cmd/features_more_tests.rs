@@ -7997,6 +7997,283 @@ fn chamfer_picked_at_a_box_corner_is_still_refused() {
     assert!(err.contains("edges meet"), "{err}");
 }
 
+#[test]
+fn chamfer_flip_edges_flips_picked_edges_individually() {
+    let top_y_bounds = |s: &Session, body_name: &str| {
+        let st = s.model.state();
+        let mesh = st.body(body_name).expect("body").mesh();
+        let mut ymin = f64::INFINITY;
+        let mut ymax = f64::NEG_INFINITY;
+        for tri in &mesh.triangles {
+            let Some(pts) = mesh.tri(tri) else { continue };
+            if pts.iter().all(|p| (p.z - 10.0).abs() < 1e-5) {
+                for p in pts {
+                    ymin = ymin.min(p.y);
+                    ymax = ymax.max(p.y);
+                }
+            }
+        }
+        (ymin, ymax)
+    };
+
+    // 1. Two-distance chamfer flipping only the back edge by point coordinates.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "B"}));
+    run(
+        &mut s,
+        "solid.chamfer",
+        json!({
+            "edges": [[15.0, 0.0, 10.0], [15.0, 20.0, 10.0]],
+            "distance": 1.0,
+            "distance2": 3.0,
+            "flip_edges": [[15.0, 20.0, 10.0]],
+            "tangent_chain": false
+        }),
+    );
+    let (ymin, ymax) = top_y_bounds(&s, "B");
+    assert!((ymin - 1.0).abs() < 1e-4 && (ymax - 17.0).abs() < 1e-4, "point flip_edges: ({ymin}, {ymax})");
+
+    // 2. Two-distance chamfer using {body, index} references in both edges and flip_edges.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "B"}));
+    let (front_idx, back_idx) = {
+        let st = s.model.state();
+        let body = st.body("B").unwrap();
+        let edges = body.body.edges(0.05).unwrap();
+        let find = |target: Vec3| edges.iter().position(|e| e.mid.dist(target) < 1e-3).unwrap();
+        (find(Vec3::new(15.0, 0.0, 10.0)), find(Vec3::new(15.0, 20.0, 10.0)))
+    };
+    run(
+        &mut s,
+        "solid.chamfer",
+        json!({
+            "edges": [{"body": "B", "index": front_idx}, {"body": "B", "index": back_idx}],
+            "distance": 1.0,
+            "distance2": 3.0,
+            "flip_edges": [{"body": "B", "index": front_idx}],
+            "tangent_chain": false
+        }),
+    );
+    let (ymin, ymax) = top_y_bounds(&s, "B");
+    assert!((ymin - 3.0).abs() < 1e-4 && (ymax - 19.0).abs() < 1e-4, "index flip_edges: ({ymin}, {ymax})");
+
+    // 3. Distance-and-angle chamfer flipping only the back edge.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "B"}));
+    run(
+        &mut s,
+        "solid.chamfer",
+        json!({
+            "edges": [[15.0, 0.0, 10.0], [15.0, 20.0, 10.0]],
+            "distance": 2.0,
+            "angle": "30 deg",
+            "flip_edges": [[15.0, 20.0, 10.0]],
+            "tangent_chain": false
+        }),
+    );
+    let d2 = 2.0 * cad_geom::det::tan(std::f64::consts::FRAC_PI_6);
+    let (ymin, ymax) = top_y_bounds(&s, "B");
+    assert!((ymin - 2.0).abs() < 1e-4 && (ymax - (20.0 - d2)).abs() < 1e-4, "angle flip_edges: ({ymin}, {ymax})");
+
+    // 4. Combining flip: true with non-empty flip_edges is refused; empty flip_edges is allowed.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "B"}));
+    let err = s
+        .execute(
+            "solid.chamfer",
+            &json!({
+                "edges": [[15.0, 0.0, 10.0], [15.0, 20.0, 10.0]],
+                "distance": 1.0,
+                "distance2": 3.0,
+                "flip": true,
+                "flip_edges": [[15.0, 20.0, 10.0]]
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not both"), "{err}");
+
+    // 5. flip_edges referencing an edge not in edges is refused.
+    let err = s
+        .execute(
+            "solid.chamfer",
+            &json!({
+                "edges": [[15.0, 0.0, 10.0]],
+                "distance": 1.0,
+                "distance2": 3.0,
+                "flip_edges": [[15.0, 20.0, 10.0]]
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not one of `edges`"), "{err}");
+
+    // Empty flip_edges with flip: true behaves like plain flip: true.
+    run(
+        &mut s,
+        "solid.chamfer",
+        json!({
+            "edges": [[15.0, 0.0, 10.0], [15.0, 20.0, 10.0]],
+            "distance": 1.0,
+            "distance2": 3.0,
+            "flip": true,
+            "flip_edges": [],
+            "tangent_chain": false
+        }),
+    );
+    let (ymin, ymax) = top_y_bounds(&s, "B");
+    assert!((ymin - 3.0).abs() < 1e-4 && (ymax - 17.0).abs() < 1e-4, "empty flip_edges + flip: true: ({ymin}, {ymax})");
+
+    // 6. flip_edges maps into a moved component's frame alongside edges.
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "B"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100.0, 50.0, 0.0]}));
+    run(&mut s, "component.activate", json!({"component": "Part"}));
+    // The refusal names the second pick as given, before mapping it to [15, 20, 10].
+    let err = s
+        .execute(
+            "solid.chamfer",
+            &json!({
+                "edges": [[115.0, 50.0, 10.0]],
+                "distance": 1.0,
+                "distance2": 3.0,
+                "flip_edges": [[115.0, 50.0, 10.0], [115.0, 70.0, 10.0]]
+            }),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("flip_edges entry 2 of 2: [115, 70, 10] is not one of `edges`"), "{err}");
+    run(
+        &mut s,
+        "solid.chamfer",
+        json!({
+            "edges": [[115.0, 50.0, 10.0], [115.0, 70.0, 10.0]],
+            "distance": 1.0,
+            "distance2": 3.0,
+            "flip_edges": [[115.0, 70.0, 10.0]],
+            "tangent_chain": false
+        }),
+    );
+    let (ymin, ymax) = top_y_bounds(&s, "B");
+    assert!((ymin - 1.0).abs() < 1e-4 && (ymax - 17.0).abs() < 1e-4, "moved component flip_edges: ({ymin}, {ymax})");
+
+    // 7. Pick provenance stays separate for `edges` and `flip_edges` across components with
+    // identical local boxes: picking B in `edges` and A's coincident local point in `flip_edges`
+    // without `body` must be refused instead of flipping B.
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "CompA", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "A"}));
+    run(&mut s, "component.activate", json!({"component": "Root"}));
+    run(&mut s, "component.create", json!({"name": "CompB", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "B"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "CompB:1", "translate": [100.0, 0.0, 0.0]}));
+    run(&mut s, "component.activate", json!({"component": "Root"}));
+    let err = s
+        .execute(
+            "solid.chamfer",
+            &json!({
+                "edges": [[115.0, 0.0, 10.0]],
+                "distance": 1.0,
+                "distance2": 3.0,
+                "flip_edges": [[15.0, 0.0, 10.0]],
+                "tangent_chain": false
+            }),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("not one of `edges`"), "unexpected error: {err}");
+
+    // A full selection must leave room to remember B's flip pick. Without its world point
+    // the front edge at local [15, 0, 10] is ambiguous between A and B.
+    let front = [115.0, 0.0, 10.0];
+    let full = json!({"edges": vec![front; crate::schema::MAX_EDGE_PICKS], "distance": 1, "distance2": 3, "flip_edges": [front]});
+    s.execute("solid.chamfer", &full).unwrap();
+    let (ymin, ymax) = top_y_bounds(&s, "B");
+    assert!((ymin - 3.0).abs() < 1e-4 && (ymax - 20.0).abs() < 1e-4, "full selection on B: ({ymin}, {ymax})");
+
+    // 8. timeline.edit refuses changing `flip` on a chamfer with per-edge flips, and remaps
+    // `edge_flips` when `edges` is reordered or trimmed without replacement flags.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "B"}));
+    run(
+        &mut s,
+        "solid.chamfer",
+        json!({
+            "edges": [[15.0, 0.0, 10.0], [15.0, 20.0, 10.0]],
+            "distance": 1.0,
+            "distance2": 3.0,
+            "flip_edges": [[15.0, 20.0, 10.0]],
+            "tangent_chain": false
+        }),
+    );
+    let cid = s.doc.features.last().unwrap().id;
+    let err = s.execute("timeline.edit", &json!({"feature": cid, "set": {"flip": true}})).unwrap_err();
+    assert!(err.to_string().contains("per-edge flips"), "unexpected edit flip error: {err}");
+
+    // Reordering edges [front, back] -> [back, front] keeps back flipped and front unflipped.
+    run(&mut s, "timeline.edit", json!({"feature": cid, "set": {"edges": [[15.0, 20.0, 10.0], [15.0, 0.0, 10.0]]}}));
+    let solidcraft_doc::FeatureKind::Chamfer { edge_flips, .. } = &s.doc.feature(cid).unwrap().kind else {
+        panic!("expected Chamfer");
+    };
+    assert_eq!(edge_flips, &[true, false], "reordered edges remap edge_flips");
+    let (ymin, ymax) = top_y_bounds(&s, "B");
+    assert!((ymin - 1.0).abs() < 1e-4 && (ymax - 17.0).abs() < 1e-4, "reordered top y: ({ymin}, {ymax})");
+
+    // Removing back edge leaves only front edge (unflipped).
+    run(&mut s, "timeline.edit", json!({"feature": cid, "set": {"edges": [[15.0, 0.0, 10.0]]}}));
+    let solidcraft_doc::FeatureKind::Chamfer { edge_flips, .. } = &s.doc.feature(cid).unwrap().kind else {
+        panic!("expected Chamfer");
+    };
+    assert_eq!(edge_flips, &[false], "trimmed edges remap edge_flips");
+    let (ymin, ymax) = top_y_bounds(&s, "B");
+    assert!((ymin - 1.0).abs() < 1e-4 && (ymax - 20.0).abs() < 1e-4, "trimmed top y: ({ymin}, {ymax})");
+
+    // Omitting `edges` while passing `flip_edges` is still refused, and an atomic timeline.edit
+    // from `flip: true` to `flip: false` + `edge_flips` succeeds.
+    let err = s.execute("solid.chamfer", &json!({"distance": 1.0, "flip_edges": [[15.0, 0.0, 10.0]]})).unwrap_err();
+    assert!(err.to_string().contains("`edges`"), "missing edges must fail: {err}");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "B"}));
+    run(
+        &mut s,
+        "solid.chamfer",
+        json!({
+            "edges": [[15.0, 0.0, 10.0], [15.0, 20.0, 10.0]],
+            "distance": 1.0,
+            "distance2": 3.0,
+            "flip": true,
+            "tangent_chain": false
+        }),
+    );
+    let cid = s.doc.features.last().unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": cid, "set": {"flip": false, "edge_flips": [false, true]}}));
+    let (ymin, ymax) = top_y_bounds(&s, "B");
+    assert!((ymin - 1.0).abs() < 1e-4 && (ymax - 17.0).abs() < 1e-4, "atomic flip -> edge_flips: ({ymin}, {ymax})");
+
+    // 9. Mixed flip_edges on a single rounded-corner tangent chain are refused with the typed
+    // kernel reason naming both disagreeing edges.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "B"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0.0, 0.0, 5.0]], "radius": 3.0, "tangent_chain": false}));
+    let arc_mid = [3.0 - 3.0 * std::f64::consts::FRAC_1_SQRT_2, 3.0 - 3.0 * std::f64::consts::FRAC_1_SQRT_2, 10.0];
+    let err = s
+        .execute(
+            "solid.chamfer",
+            &json!({
+                "edges": [[15.0, 0.0, 10.0], arc_mid, [0.0, 10.0, 10.0]],
+                "distance": 1.0,
+                "distance2": 3.0,
+                "flip_edges": [arc_mid],
+                "tangent_chain": false
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("one tangent chain") && err.contains("(16.500, 0.000, 10.000)") && err.contains("(0.879, 0.879, 10.000)"),
+        "expected tangent-chain refusal naming both edges, got: {err}"
+    );
+}
+
 /// A two-sided chamfer refused for a bad size names that size: a second distance of 0, or a first
 /// distance of 0 beside a good angle, is not "the angle within 0°…180°". An angle out of range
 /// says the range. The 10 mm cube is left as it was.

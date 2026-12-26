@@ -2713,6 +2713,27 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     resolve_feature_names(&mut v, &s.doc, f.component, cmd)?;
     let mut nf: Feature = serde_json::from_value(v.clone()).map_err(|e| bad(cmd, format!("invalid feature: {e}")))?;
     nf.id = f.id;
+    // A Chamfer with per-edge flips ignores the feature-wide `flip` at evaluation, so changing
+    // `flip` while keeping inherited `edge_flips` (or ending with both `flip: true` and non-empty
+    // `edge_flips`) is refused, while allowing an atomic switch from `flip: true` to `flip: false`
+    // with an explicit `edge_flips` list.
+    if let (FeatureKind::Chamfer { flip: old_flip, .. }, FeatureKind::Chamfer { flip: new_flip, edge_flips, edges, .. }) = (&f.kind, &nf.kind) {
+        if new_flip != old_flip && !edge_flips.is_empty() && !sets_path(set, "edge_flips") {
+            return Err(bad(
+                cmd,
+                "`flip` does not apply to a chamfer with per-edge flips: set `edge_flips` or use `timeline.redefine` with `flip_edges` instead",
+            ));
+        }
+        if *new_flip && !edge_flips.is_empty() {
+            return Err(bad(cmd, "give either `flip: true` or `edge_flips`, not both"));
+        }
+        if !edge_flips.is_empty() && edge_flips.len() != edges.len() && sets_path(set, "edge_flips") {
+            return Err(bad(
+                cmd,
+                format!("`edge_flips` gives {} flips for {} picked edges: one per edge, in the order of `edges`", edge_flips.len(), edges.len()),
+            ));
+        }
+    }
     // A Coil's sizing record (#31021) says how the dialog sized it. It stays only while it still
     // gives the coil this edit leaves: the record's centre-line height equal to turns times pitch.
     // An edit of either given input (or of the section or diameter an overall height reads)
@@ -2946,6 +2967,45 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         let before = s.model.state_before(id);
         nf.edge_refs = solidcraft_doc::edge_refs(&before, body, &solidcraft_doc::plain(a));
         nf.edge_names = solidcraft_doc::edge_names_for(&before, body, &solidcraft_doc::plain(a));
+        // Keep per-edge chamfer flips aligned when `edges` is reordered, trimmed or extended
+        // without an explicit replacement `edge_flips` list, keeping inherited flips on their
+        // original body.
+        if !sets_path(set, "edge_flips")
+            && let (
+                FeatureKind::Chamfer { body: new_body, edges: new_edges, edge_flips: new_flips, .. },
+                FeatureKind::Chamfer { body: old_body, edges: old_edges, edge_flips: old_flips, flip: old_flip, .. },
+            ) = (&mut nf.kind, &f.kind)
+            && !old_flips.is_empty()
+        {
+            // Copies can share edge names, and an implicit pick can name the same body as an
+            // explicit one. Resolve both lists against the same pre-edit state.
+            let old_targets = before.blend_pick_targets(old_body, old_edges, Some(&f));
+            *new_flips = new_edges
+                .iter()
+                .zip(before.blend_pick_targets(new_body, new_edges, None))
+                .enumerate()
+                .map(|(i, (pt, target))| {
+                    let Some(target) = target else { return *old_flip };
+                    let same_body = |j: usize| old_targets.get(j).copied().flatten() == Some(target);
+                    let prev = nf
+                        .edge_names
+                        .get(i)
+                        .filter(|name| !name.is_empty())
+                        .and_then(|name| f.edge_names.iter().enumerate().position(|(j, old)| old == name && same_body(j)))
+                        .or_else(|| {
+                            old_edges.iter().enumerate().position(|(j, e)| {
+                                e == pt
+                                    && same_body(j)
+                                    && match (nf.edge_refs.get(i), f.edge_refs.get(j)) {
+                                        (Some(nr), Some(or)) => nr.min == or.min && nr.max == or.max,
+                                        _ => true,
+                                    }
+                            })
+                        });
+                    prev.and_then(|j| old_flips.get(j).copied()).unwrap_or(*old_flip)
+                })
+                .collect();
+        }
     }
     // New edges for a path along a body's edges (or edges re-sent at the same coordinates): the names
     // of the edges there now, so the path follows them when an earlier feature moves them (#35212).
@@ -3488,6 +3548,7 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
                     distance2,
                     angle: None,
                     flip,
+                    edge_flips: Vec::new(),
                     body: body.clone(),
                     tangent_chain: *tangent_chain,
                     // Made now, so measured as a new chamfer is.
@@ -3499,7 +3560,7 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
                 warnings,
             ))
         }
-        FeatureKind::Chamfer { edges, distance, distance2, angle, flip, body, tangent_chain, measure: _, corner, overflow: _ } => {
+        FeatureKind::Chamfer { edges, distance, distance2, angle, flip, edge_flips, body, tangent_chain, measure: _, corner, overflow: _ } => {
             let to = target.unwrap_or(BlendTarget::Fillet);
             if to == BlendTarget::Chamfer {
                 return Err("feature is already a chamfer".into());
@@ -3512,7 +3573,13 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
                 warnings.push("dropped chamfer corner setting (`chamfer`), which fillet does not support".into());
             }
             let style = match distance2 {
-                Some(d2) => FilletStyle::TwoDistance { distance2: d2.clone(), flip: *flip },
+                Some(d2) => {
+                    let first = edge_flips.first().copied().unwrap_or(*flip);
+                    if edge_flips.iter().any(|&side| side != first) {
+                        return Err("cannot convert a chamfer with different flips on its edges to a fillet".into());
+                    }
+                    FilletStyle::TwoDistance { distance2: d2.clone(), flip: first }
+                }
                 None => FilletStyle::Constant,
             };
             Ok((

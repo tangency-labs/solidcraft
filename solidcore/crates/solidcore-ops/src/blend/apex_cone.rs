@@ -88,7 +88,7 @@ pub(super) fn chamfer_to_apex(
                 distance,
                 second,
             } => {
-                let Some(faces) = first_faces(k, b, copied_order.as_ref(), &picked, along)? else {
+                let Ok(faces) = first_faces(k, b, copied_order.as_ref(), &picked, along)? else {
                     return Ok(Ok(None));
                 };
                 // a named first face that is not one of its edge's faces is the executive's to

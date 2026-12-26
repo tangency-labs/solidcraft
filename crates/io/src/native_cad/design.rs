@@ -1002,6 +1002,7 @@ impl Builder {
                     distance2,
                     angle,
                     flip: flag(g.get("flip")).unwrap_or(false),
+                    edge_flips: Vec::new(),
                     body: Some(body.into()),
                     tangent_chain: true,
                     measure: solidcraft_doc::ChamferMeasure::NEW,

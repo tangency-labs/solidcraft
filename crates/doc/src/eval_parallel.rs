@@ -900,6 +900,7 @@ mod tests {
                         distance2: None,
                         angle: None,
                         flip: false,
+                        edge_flips: Vec::new(),
                         body: Some(BodyName(body_name)),
                         tangent_chain: false,
                         measure: crate::ChamferMeasure::NEW,
