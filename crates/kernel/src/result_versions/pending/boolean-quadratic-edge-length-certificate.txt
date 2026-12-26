@@ -1,1 +1,0 @@
-boolean: matching edges during imprint uses tighter certified lengths on quadratic edges (tangency-labs/solidcore#3684)

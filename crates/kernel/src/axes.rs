@@ -53,6 +53,19 @@ pub fn revolved_face_section(body: &Body, face: usize, plane: &Plane) -> Result<
     }
 }
 
+/// Gives the ends of `pieces`, the [`revolved_face_section`]s of `body`'s faces by one plane,
+/// that lie within a few model tolerances of each other one shared point, in place, so two faces
+/// that find their shared vertex each from its own edge give one point. A mesh body, and the build
+/// without solidcore, move nothing.
+pub fn weld_section_ends(body: &Body, pieces: &mut [AxialPiece]) {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.weld_section_ends(body, pieces),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("weld_section_ends", ()),
+    }
+}
+
 /// The axis faces `faces` (each a body and a face of it; several bodies may take part) are all
 /// revolved about, within the zone tolerance over each body's exact box.
 ///
@@ -64,6 +77,22 @@ pub fn common_axis(faces: &[(&Body, usize)]) -> Result<CommonAxis> {
         Which::Solidcore => Solidcore.common_axis(faces),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(crate::KernelError::Failed(format!("common_axis: {NO_KERNEL}"))),
+    }
+}
+
+/// The axis `body` is a whole solid of revolution about, as a point on it and its unit direction:
+/// every face turned about it or a plane square to it, and the shell closed, so a turn about it
+/// leaves the space the body fills as it was. `Ok(None)` for any other body, such as one turned
+/// only part of the way round (a half cylinder) or a sheet.
+///
+/// # Errors
+/// A mesh body, or the kernel's failure to box the body.
+pub fn revolution_axis(body: &Body) -> Result<Option<([f64; 3], [f64; 3])>> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.revolution_axis(body),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(crate::KernelError::Failed(format!("revolution_axis: {NO_KERNEL}"))),
     }
 }
 

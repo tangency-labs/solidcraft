@@ -107,6 +107,9 @@ fn a_face_brings_every_boundary_loop_and_an_edge_only_itself() {
     assert!(profiles(&s, sketch) >= 2, "the plate ring and the hole");
     let e = s.execute("sketch.project", &json!({"refs":[{"edge":[110,0,10],"body":"Plate","path":[a2]}]})).unwrap_err().to_string();
     assert!(e.contains("already projected"), "a placed edge already shown is refused, as any other: {e}");
+    // And it names a reference holding the edge's line, the edge's own or the face's (#34593).
+    let names = |link: &str| e.contains(&format!("(in this sketch as projected reference {link} from "));
+    assert!(names(&edge) || names(&face), "the refusal names where the edge is: {e}");
     // Both follow A:2; the face keeps its hole where A:2 puts it.
     run(&mut s, "occurrence.move", json!({"occurrence":a2,"translate":[0,7,0]}));
     assert!((hole_centre(&s, sketch, &face) - Vec2::new(120.0, 27.0)).len() < 1e-6);

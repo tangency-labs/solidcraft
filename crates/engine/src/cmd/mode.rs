@@ -90,7 +90,7 @@ pub static MODES: &[Row] = &[
     Row {
         mode: Mode::Form,
         name: "Form",
-        begin: &["form.prototype.create", "form.edit", "form.pipe", "form.surface"],
+        begin: &["form.prototype.create", "form.edit", "form.extrude", "form.pipe", "form.surface"],
         finish: "form.prototype.commit",
         cancel: "form.prototype.close",
         open: |s| s.forms_prototype.is_some(),
@@ -154,13 +154,19 @@ pub(crate) struct Entry {
 #[derive(Clone, Default, PartialEq)]
 pub(crate) struct Pending {
     moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
+    exploded: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
     records: Vec<crate::PendingMoveRecord>,
     joint_bases: std::collections::BTreeMap<u64, (Vec<f64>, Vec<Option<String>>)>,
 }
 
 impl Pending {
     fn of(s: &Session) -> Pending {
-        Pending { moves: s.pending_moves.clone(), records: s.pending_move_records.clone(), joint_bases: s.pending_joint_bases.clone() }
+        Pending {
+            moves: s.pending_moves.clone(),
+            exploded: s.exploded.clone(),
+            records: s.pending_move_records.clone(),
+            joint_bases: s.pending_joint_bases.clone(),
+        }
     }
 }
 
@@ -278,6 +284,7 @@ pub(crate) fn cancel(s: &mut Session, label: &str) -> Option<usize> {
         s.redo.retain(|step| step.part.is_some());
         s.doc = entry.doc;
         s.pending_moves = entry.pending.moves;
+        s.exploded = entry.pending.exploded;
         s.pending_move_records = entry.pending.records;
         s.pending_joint_bases = entry.pending.joint_bases;
         s.selection.clear();

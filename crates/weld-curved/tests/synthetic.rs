@@ -1,0 +1,260 @@
+//! The curved-face bead builder on joints made here from the kernel's own solids (no model file):
+//! a post on a plate, a leaning brace on a plate, and a post coped over a tube with rounded
+//! corners, where a leg crosses from the flat onto the corner and on down the side. Every line
+//! of the report starts with CURVED.
+//!
+//! Run: `cargo test -p solidcraft-weld-curved --test synthetic -- --nocapture`
+
+use std::f64::consts::{PI, SQRT_2};
+
+use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::Vec3;
+use solidcraft_kernel::bead::End;
+use solidcraft_kernel::{Body, BoolOp, FaceSurface, PointClass};
+use solidcraft_weld_curved::{Bead, Cover, Ends, Finish, Joint, Refusal, Size, fillet, fillet_sewn_ended};
+
+/// Where the joints stand: as far from the origin as Test_Frame's upper joint.
+const AT: Vec3 = Vec3::new(212.0, -137.5, 418.25);
+
+fn made(body: solidcraft_kernel::Result<Option<Body>>) -> Body {
+    body.expect("a boolean").expect("a solid left")
+}
+
+/// The roots of `wall` on `seat`: each edge of `wall` round a cylinder face of `radius` whose
+/// middle lies on `seat`, with the face of `seat` under it.
+fn roots(wall: &Body, radius: f64, seat: &Body) -> Vec<(usize, usize, usize)> {
+    let mut out = Vec::new();
+    for edge in 0..wall.edge_count() {
+        let Some(curve) = wall.edge_curve(edge) else { continue };
+        let [a, b] = curve.interval();
+        let Some(middle) = curve.point(0.5 * (a + b)) else { continue };
+        let on_wall = |f: &usize| matches!(solidcraft_kernel::face_surface(wall, *f), Some(FaceSurface::Cylinder { radius: r, .. }) if (r - radius).abs() < 1e-6);
+        let Some(wall_face) = wall.topology().edge_faces(edge).into_iter().find(on_wall) else { continue };
+        let Some((_, seat_face)) = seat.face_and_dist_at(middle, 1e-3) else { continue };
+        out.push((edge, wall_face, seat_face));
+    }
+    out
+}
+
+/// Every root of `wall` on `seat` welded on its own; one CURVED line each.
+fn weld(label: &str, wall: &Body, radius: f64, seat: &Body, size: Size) -> Vec<Result<Bead, Refusal>> {
+    let found = roots(wall, radius, seat);
+    println!("CURVED {label}: {} roots", found.len());
+    found
+        .into_iter()
+        .map(|(edge, wall_face, seat_face)| {
+            let got = fillet(&Joint { wall, wall_face, edge, seat, seat_face, others: &[] }, size);
+            match &got {
+                Ok(bead) => {
+                    let s = bead.stats;
+                    println!(
+                        "CURVED   {label} edge {edge}: {} solids, {} faces, {} segments, {} pieces, {:.1} of {:.1} mm, open {:.0}..{:.0} deg, {:.1} mm3 | read {:.2} ms ({} sections), sew {:.2} ms | {:?}",
+                        bead.bodies.len(),
+                        s.faces,
+                        s.segments,
+                        s.pieces,
+                        s.covered,
+                        s.length,
+                        s.open[0],
+                        s.open[1],
+                        volume(bead),
+                        s.trace * 1e3,
+                        s.sections,
+                        s.sew * 1e3,
+                        bead.notices
+                    );
+                }
+                Err(e) => println!("CURVED   {label} edge {edge}: REFUSED: {e}"),
+            }
+            got
+        })
+        .collect()
+}
+
+fn volume(bead: &Bead) -> f64 {
+    bead.bodies.iter().map(|b| b.volume_at(1e-6).unwrap_or(f64::NAN)).sum()
+}
+
+/// Every bead built, each solid one sound lump; their volume in all.
+fn sound(label: &str, beads: &[Result<Bead, Refusal>]) -> f64 {
+    assert!(!beads.is_empty(), "{label}: no root found");
+    let mut total = 0.0;
+    for bead in beads {
+        let bead = bead.as_ref().unwrap_or_else(|e| panic!("{label}: {e}"));
+        for body in &bead.bodies {
+            solidcraft_kernel::check_kept(body).unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert_eq!(body.lumps().map(|l| l.len()).unwrap_or(0), 1, "{label}: lumps");
+        }
+        total += volume(bead);
+    }
+    println!("CURVED {label}: {total:.2} mm3 in all");
+    total
+}
+
+fn post_on_plate() -> (Body, Body) {
+    let plate = solidcraft_kernel::box_solid(AT + Vec3::new(-60.0, -60.0, -12.0), AT + Vec3::new(60.0, 60.0, 0.0)).expect("a plate");
+    let post = solidcraft_kernel::cylinder(AT, Vec3::Z, 19.0, 50.0).expect("a post");
+    (post, plate)
+}
+
+/// A flat fillet round a post on a plate is a ring of triangle section: its volume is the
+/// triangle's area times the way its centre goes round (legs z: 2 pi (r + z/3) z^2 / 2).
+#[test]
+fn a_post_on_a_plate_gets_its_ring() {
+    let (post, plate) = post_on_plate();
+    let beads = weld("post on plate, flat", &post, 19.0, &plate, Size { legs: [4.0, 4.0], finish: Finish::Flat });
+    let total = sound("post on plate, flat", &beads);
+    let want = 2.0 * PI * (19.0 + 4.0 / 3.0) * 8.0;
+    assert!((total - want).abs() < 1e-3 * want, "{total} against {want}");
+    let faces: usize = beads.iter().flatten().map(|b| b.stats.faces).sum();
+    assert!(faces <= 60, "{faces} faces");
+    assert!(beads.iter().flatten().all(|b| b.notices.is_empty()), "notices");
+    // The bead is in the corner outside the post, not in the post.
+    let inside = |p: Vec3| beads.iter().flatten().flat_map(|b| &b.bodies).any(|b| matches!(b.classify_point(p), Ok(PointClass::Inside)));
+    assert!(inside(AT + Vec3::new(20.0, 0.0, 1.0)) && inside(AT + Vec3::new(0.0, -20.5, 0.5)));
+    assert!(!inside(AT + Vec3::new(18.5, 0.0, 1.0)) && !inside(AT + Vec3::new(20.0, 0.0, -0.5)) && !inside(AT + Vec3::new(22.5, 0.0, 2.5)));
+}
+
+/// A 40 mm tube with a 3 mm wall laid across the ring cuts it off at its outer skin: the bead
+/// under its wall goes, and so does the bead in its hollow. Two stretches are left.
+#[test]
+fn a_tube_across_the_ring_cuts_it_at_its_outer_skin() {
+    let (post, plate) = post_on_plate();
+    let outer = solidcraft_kernel::cylinder(AT + Vec3::new(-60.0, 1.3, 18.0), Vec3::X, 20.0, 120.0).expect("a tube's outside");
+    let bore = solidcraft_kernel::cylinder(AT + Vec3::new(-70.0, 1.3, 18.0), Vec3::X, 17.0, 140.0).expect("a tube's bore");
+    let tube = made(solidcraft_kernel::boolean(&outer, &bore, BoolOp::Cut));
+    let cover = Cover::new(&tube);
+    let size = Size { legs: [4.0, 4.0], finish: Finish::Flat };
+    let mut bodies = Vec::new();
+    for (edge, wall_face, seat_face) in roots(&post, 19.0, &plate) {
+        let bead =
+            fillet(&Joint { wall: &post, wall_face, edge, seat: &plate, seat_face, others: &[&cover] }, size).unwrap_or_else(|e| panic!("{e}"));
+        println!("CURVED   ring under a tube, edge {edge}: {} solids, cut {:.2} ms | {:?}", bead.bodies.len(), bead.stats.trim * 1e3, bead.notices);
+        bodies.extend(bead.bodies);
+    }
+    let volume: f64 = bodies.iter().map(|b| b.volume_at(1e-6).unwrap_or(f64::NAN)).sum();
+    let whole = 2.0 * PI * (19.0 + 4.0 / 3.0) * 8.0;
+    println!("CURVED ring under a tube: {} solids, {volume:.1} of the whole ring's {whole:.1} mm3", bodies.len());
+    for body in &bodies {
+        solidcraft_kernel::check_kept(body).unwrap_or_else(|e| panic!("{e}"));
+    }
+    assert!(volume > 0.4 * whole && volume < 0.8 * whole, "{volume} of {whole}");
+    let inside = |p: Vec3| bodies.iter().any(|b| matches!(b.classify_point(p), Ok(PointClass::Inside)));
+    // Away from the tube the ring is whole; in the tube's hollow and under its wall there is none.
+    assert!(inside(AT + Vec3::new(0.0, 20.0, 1.0)) && inside(AT + Vec3::new(0.0, -20.0, 1.0)));
+    assert!(!inside(AT + Vec3::new(20.0, 1.3, 2.5)) && !inside(AT + Vec3::new(-20.0, 1.3, 2.5)), "bead left in the tube's hollow");
+    assert!(!inside(AT + Vec3::new(19.5, 1.3, 0.3)), "bead left under the tube's wall");
+}
+
+/// The same ring with a concave face (throat 3, dipped 1, as Run 27 welded the frame): about two
+/// thirds of the flat ring of the same legs, in a few strips.
+#[test]
+fn a_concave_ring_is_strips_between_its_toes() {
+    let (post, plate) = post_on_plate();
+    let leg = 4.0 * SQRT_2;
+    let beads = weld("post on plate, concave", &post, 19.0, &plate, Size { legs: [leg, leg], finish: Finish::Concave { depth: 1.0 } });
+    let total = sound("post on plate, concave", &beads);
+    let flat = 2.0 * PI * (19.0 + leg / 3.0) * 0.5 * leg * leg;
+    assert!(total > 0.62 * flat && total < 0.70 * flat, "{total} against the flat ring's {flat}");
+    // The face's middle is dipped: a point between the flat face and the concave one is outside.
+    let inside = |p: Vec3| beads.iter().flatten().flat_map(|b| &b.bodies).any(|b| matches!(b.classify_point(p), Ok(PointClass::Inside)));
+    let half = 0.5 * leg;
+    assert!(inside(AT + Vec3::new(19.0 + 0.5 * half, 0.0, 0.5 * half)));
+    assert!(!inside(AT + Vec3::new(19.0 + half - 0.2, 0.0, half - 0.2)));
+}
+
+/// A brace leaning 30 degrees on a plate: its root is an ellipse, its wall leg runs along
+/// ellipse arcs on the brace's own cylinder, and the two faces open from 60 to 120 degrees.
+#[test]
+fn a_leaning_brace_on_a_plate_gets_its_bead() {
+    let plate = solidcraft_kernel::box_solid(AT + Vec3::new(-80.0, -60.0, -12.0), AT + Vec3::new(80.0, 60.0, 0.0)).expect("a plate");
+    let axis = Vec3::new(0.5, 0.0, 0.75_f64.sqrt());
+    let rod = solidcraft_kernel::cylinder(AT - axis * 40.0, axis, 19.0, 120.0).expect("a rod");
+    let below = solidcraft_kernel::box_solid(AT + Vec3::new(-200.0, -200.0, -200.0), AT + Vec3::new(200.0, 200.0, 0.0)).expect("a block");
+    let brace = made(solidcraft_kernel::boolean(&rod, &below, BoolOp::Cut));
+    let beads = weld("leaning brace, flat", &brace, 19.0, &plate, Size { legs: [4.0, 4.0], finish: Finish::Flat });
+    let total = sound("leaning brace, flat", &beads);
+    assert!(total > 850.0 && total < 1200.0, "{total}");
+    let (least, most) = beads.iter().flatten().fold((f64::INFINITY, 0.0_f64), |(lo, hi), b| (lo.min(b.stats.open[0]), hi.max(b.stats.open[1])));
+    assert!((least - 60.0).abs() < 2.0 && (most - 120.0).abs() < 2.0, "open {least}..{most}");
+    let covered: f64 = beads.iter().flatten().map(|b| b.stats.covered / b.stats.length).fold(1.0, f64::min);
+    assert!(covered > 0.999, "covered {covered}");
+}
+
+/// A 40 mm web on a plate, legs 4: its bead with square, tapered and rounded ends. A rounded end is
+/// 1.4 legs long, a tapered one four and a half, and both are 0.3 mm high at the tip, so the volumes are known: the triangle's area (8 mm2)
+/// times the length, with the mean square of the end's share over each end.
+#[test]
+fn free_ends_are_tapered_and_rounded() {
+    let plate = solidcraft_kernel::box_solid(AT + Vec3::new(-60.0, -60.0, -12.0), AT + Vec3::new(60.0, 60.0, 0.0)).expect("a plate");
+    let web = solidcraft_kernel::box_solid(AT + Vec3::new(-20.0, -4.0, 0.0), AT + Vec3::new(20.0, 4.0, 30.0)).expect("a web");
+    let toe = AT + Vec3::new(0.0, -4.0, 0.0);
+    let edge = (0..web.edge_count())
+        .find(|&e| {
+            web.edge_curve(e).is_some_and(|c| {
+                let [a, b] = c.interval();
+                c.point(0.5 * (a + b)).is_some_and(|p| (p - toe).len() < 1e-6)
+            })
+        })
+        .expect("the web's lower edge");
+    let upright =
+        |f: &usize| matches!(solidcraft_kernel::face_surface(&web, *f), Some(FaceSurface::Plane { normal, .. }) if normal.vec().z.abs() < 0.5);
+    let wall_face = web.topology().edge_faces(edge).into_iter().find(upright).expect("the web's side");
+    let (_, seat_face) = plate.face_and_dist_at(toe, 1e-3).expect("the plate's top");
+    let floor = 0.3 / 4.0;
+    let rest = 1.0 - floor;
+    for (end, length) in [
+        (End::Square, 40.0),
+        // the mean square of floor + rest * sin, over a quarter turn
+        (End::Taper, 4.0 + 36.0 * (floor * floor + 4.0 * floor * rest / PI + 0.5 * rest * rest)),
+        (End::Round, 28.8 + 11.2 * (1.0 - (1.0 - floor * floor) / 3.0)),
+    ] {
+        let joint = Joint { wall: &web, wall_face, edge, seat: &plate, seat_face, others: &[] };
+        let sewn =
+            fillet_sewn_ended(&joint, Size { legs: [4.0, 4.0], finish: Finish::Flat }, &Ends::both(end)).unwrap_or_else(|e| panic!("{end:?}: {e}"));
+        let total = sound(&format!("web with {end:?} ends"), &[Ok(sewn.bead)]);
+        assert!((total - 8.0 * length).abs() < 1.0, "{end:?}: {total} mm3, not {}", 8.0 * length);
+    }
+}
+
+/// A 40 mm tube with 6 mm corners along x, its top at z = 0: two blocks and four rods joined.
+fn rounded_tube() -> Body {
+    let block = |lo: [f64; 3], hi: [f64; 3]| solidcraft_kernel::box_solid(AT + Vec3::from(lo), AT + Vec3::from(hi)).expect("a block");
+    let mut tube = made(solidcraft_kernel::boolean(
+        &block([-80.0, -20.0, -34.0], [80.0, 20.0, -6.0]),
+        &block([-80.0, -14.0, -40.0], [80.0, 14.0, 0.0]),
+        BoolOp::Union,
+    ));
+    for (y, z) in [(14.0, -6.0), (-14.0, -6.0), (14.0, -34.0), (-14.0, -34.0)] {
+        let rod = solidcraft_kernel::cylinder(AT + Vec3::new(-80.0, y, z), Vec3::X, 6.0, 160.0).expect("a corner");
+        tube = made(solidcraft_kernel::boolean(&tube, &rod, BoolOp::Union));
+    }
+    tube
+}
+
+/// A 38 mm post coped over that tube: its foot runs over the flat and down both rounded
+/// corners, so the legs on the tube cross from the flat onto a corner and from a corner onto the
+/// side. Each root builds on its own.
+#[test]
+fn a_post_coped_over_a_rounded_tube_gets_its_beads() {
+    let tube = rounded_tube();
+    let rod = solidcraft_kernel::cylinder(AT + Vec3::new(0.0, 0.0, -20.0), Vec3::Z, 19.0, 70.0).expect("a rod");
+    let post = made(solidcraft_kernel::boolean(&rod, &tube, BoolOp::Cut));
+    let beads = weld("post over a rounded tube, flat", &post, 19.0, &tube, Size { legs: [4.0, 4.0], finish: Finish::Flat });
+    let total = sound("post over a rounded tube, flat", &beads);
+    assert!(total > 600.0 && total < 1500.0, "{total}");
+    let covered: f64 = beads.iter().flatten().map(|b| b.stats.covered).sum();
+    let length: f64 = beads.iter().flatten().map(|b| b.stats.length).sum();
+    println!("CURVED post over a rounded tube: {covered:.1} of {length:.1} mm of root carries bead");
+    // The foot is as long as the post is round, to within its dips over the corners.
+    assert!(length > 2.0 * PI * 19.0 && length < 2.0 * PI * 19.0 + 12.0, "{length}");
+    assert!(covered > 0.98 * length, "{covered} of {length}");
+    let concave = weld(
+        "post over a rounded tube, concave",
+        &post,
+        19.0,
+        &tube,
+        Size { legs: [4.0 * SQRT_2, 4.0 * SQRT_2], finish: Finish::Concave { depth: 1.0 } },
+    );
+    sound("post over a rounded tube, concave", &concave);
+}

@@ -284,11 +284,13 @@ pub(super) fn segment_widths(ui: &Ui, shown: &[&str], icons: &[&str], counts: &[
 }
 /// One segment of [`segmented_icons`]: a stable key (also the accessible fallback text), the icon
 /// master to draw and the hover text. The icon's colours come from the palette (its roles and the
-/// accent assigned to its id in `palette.toml`), not from the caller.
+/// accent assigned to its id in `palette.toml`), not from the caller. A segment that is not
+/// `enabled` is drawn dimmed and takes no click; its hover text says why.
 pub struct IconSegment {
     pub key: &'static str,
     pub icon: &'static str,
     pub tip: String,
+    pub enabled: bool,
 }
 
 /// A row of equal icon segments in the segmented control's frame. `states` says which segments are on
@@ -309,7 +311,8 @@ pub fn segmented_icons(ui: &mut Ui, selected: &mut usize, options: &[IconSegment
     for (index, option) in options.iter().enumerate() {
         let column = if rtl { options.len() - 1 - index } else { index };
         let segment = egui::Rect::from_min_size(rect.min + vec2(column as f32 * width, 0.0), vec2(width, rect.height()));
-        let response = ui.interact(segment, ui.make_persistent_id(("icon_segment", index)), egui::Sense::click());
+        let sense = if option.enabled { egui::Sense::click() } else { egui::Sense::hover() };
+        let response = ui.interact(segment, ui.make_persistent_id(("icon_segment", index)), sense);
         let on = states.get(index).copied().unwrap_or(*selected == index);
         let rounding = egui::CornerRadius {
             nw: if column == 0 { t.control_radius } else { 0 },
@@ -340,10 +343,11 @@ pub fn segmented_icons(ui: &mut Ui, selected: &mut usize, options: &[IconSegment
             let icon_rect = egui::Rect::from_center_size(segment.center(), vec2(t.space_14, t.space_14));
             crate::icons::paint_ink(ui.painter(), icon_rect, option.icon, if on { accent.ink } else { t.form_dim });
         } else {
-            crate::icons::paint_icon(ui.painter(), icon_rect, option.icon, f32::from(t.icon.a()) / 255.0);
+            let dim = if option.enabled { 1.0 } else { 0.35 };
+            crate::icons::paint_icon(ui.painter(), icon_rect, option.icon, dim * f32::from(t.icon.a()) / 255.0);
         }
         t.button_bevel_with_radius(ui, &response, on, rounding);
-        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, option.key));
+        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled() && option.enabled, on, option.key));
         solidcraft_ui_registry::publish_handle(&format!("dialog:{}:{}", label(ui), option.key), segment.center());
         solidcraft_ui_registry::publish_target(option.key, segment);
         let response = response.backing_on_hover_text(&option.tip);
@@ -369,6 +373,11 @@ fn fitting_columns(label_widths: &[f32], lead: f32, available: f32, gap: f32, wa
 
 /// Compact checkbox options in bounded columns. Tokens: `form_checkbox_height, control_fill/border, radius_sm, accent, on_accent, font_body, text, space_2/3/6/8/14`.
 pub fn checkbox_grid(ui: &mut Ui, items: &mut [(&str, &mut bool)], columns: usize) {
+    checkbox_grid_enabled(ui, items, columns, |_| true);
+}
+
+/// [`checkbox_grid`] with the items whose label `enabled` rejects drawn disabled; gives each item's response, in order. Tokens: `checkbox_grid tokens`.
+pub fn checkbox_grid_enabled(ui: &mut Ui, items: &mut [(&str, &mut bool)], columns: usize, enabled: impl Fn(&str) -> bool) -> Vec<egui::Response> {
     let t = Tokens::get();
     let columns = columns.clamp(1, items.len().max(1));
     // Fewer columns for labels (a translation can be much longer) that would be cut in these.
@@ -383,26 +392,35 @@ pub fn checkbox_grid(ui: &mut Ui, items: &mut [(&str, &mut bool)], columns: usiz
         .collect();
     let columns = fitting_columns(&widths, t.space_14 / 2.0 + t.space_6 + t.space_14 / 2.0, dimension(ui.available_width()), t.space_8, columns);
     let width = ((dimension(ui.available_width()) - t.space_8 * columns.saturating_sub(1) as f32) / columns as f32).max(0.0);
+    let mut responses = Vec::with_capacity(items.len());
     for chunk in items.chunks_mut(columns) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = vec2(t.space_8, 0.0);
             for (label, value) in chunk {
-                let (rect, mut response) = ui.allocate_exact_size(vec2(width, t.form_checkbox_height), egui::Sense::click());
-                if response.clicked() {
-                    **value = !**value;
-                    response.mark_changed();
-                }
-                let square = super::checks::box_at(ui, egui::pos2(rect.left() + t.space_14 / 2.0, rect.center().y));
-                super::checks::paint_box(ui, square, &response, **value, false);
-                let translated = solidcraft_ui_text::tr_label(label);
-                let text = if translated == "Tangent Chain" { "Tangent chain" } else { translated };
-                let text_rect = egui::Rect::from_min_max(egui::pos2((square.right() + t.space_6).min(rect.right()), rect.top()), rect.max);
-                paint_text(ui, text_rect, text, egui::FontId::proportional(t.font_body), t.form_ink, false);
-                response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), **value, translated));
-                solidcraft_ui_registry::publish_target_as(&format!("dialog:{label}"), &format!("dialog:checkbox:{label}"), rect);
+                let on = enabled(label);
+                responses.push(ui.add_enabled_ui(on, |ui| checkbox_cell(ui, label, value, width)).inner);
             }
         });
     }
+    responses
+}
+
+fn checkbox_cell(ui: &mut Ui, label: &str, value: &mut bool, width: f32) -> egui::Response {
+    let t = Tokens::get();
+    let (rect, mut response) = ui.allocate_exact_size(vec2(width, t.form_checkbox_height), egui::Sense::click());
+    if response.clicked() {
+        *value = !*value;
+        response.mark_changed();
+    }
+    let square = super::checks::box_at(ui, egui::pos2(rect.left() + t.space_14 / 2.0, rect.center().y));
+    super::checks::paint_box(ui, square, &response, *value, false);
+    let translated = solidcraft_ui_text::tr_label(label);
+    let text = if translated == "Tangent Chain" { "Tangent chain" } else { translated };
+    let text_rect = egui::Rect::from_min_max(egui::pos2((square.right() + t.space_6).min(rect.right()), rect.top()), rect.max);
+    paint_text(ui, text_rect, text, egui::FontId::proportional(t.font_body), t.form_ink, false);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *value, translated));
+    solidcraft_ui_registry::publish_target_as(&format!("dialog:{label}"), &format!("dialog:checkbox:{label}"), rect);
+    response
 }
 
 /// Shared expanded options band for feature dialogs.
@@ -889,6 +907,30 @@ pub fn swatch_grid<T>(ui: &mut Ui, values: &[T], mut each: impl FnMut(&mut Ui, &
     });
 }
 
+/// `count` samples in rows as even as they go, each row in the middle of the width; `each` draws
+/// the sample of a place.
+pub fn centred_swatch_grid(ui: &mut Ui, count: usize, mut each: impl FnMut(&mut Ui, usize)) {
+    let t = Tokens::get();
+    let width = super::metrics::dimension(ui.available_width());
+    let (side, gap) = (t.control_height + t.space_6, t.space_2);
+    let fit = ((width + gap) / (side + gap)).floor().clamp(1.0, 64.0) as usize;
+    let columns = count.div_ceil(count.div_ceil(fit).max(1)).max(1);
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing = vec2(gap, gap);
+        for from in (0..count).step_by(columns) {
+            let row = from..(from + columns).min(count);
+            let used = row.len() as f32 * (side + gap) - gap;
+            ui.horizontal(|ui| {
+                // (the spacing after it is the gap every item has)
+                ui.add_space(((width - used) / 2.0).max(0.0));
+                for place in row {
+                    each(ui, place);
+                }
+            });
+        }
+    });
+}
+
 /// A completion/suggestion entry; text and detail are application-supplied data.
 pub struct PopupOption<'a> {
     pub text: &'a str,
@@ -918,7 +960,21 @@ pub fn popup_list(
     options: &[PopupOption<'_>],
     hint: &str,
 ) -> Option<usize> {
+    popup_list_with_icons(ctx, id, anchor, selected, options, hint, &[])
+}
+
+/// The same focus-neutral popup with optional kit icons aligned to its rows.
+pub fn popup_list_with_icons(
+    ctx: &egui::Context,
+    id: egui::Id,
+    anchor: egui::Rect,
+    selected: Option<usize>,
+    options: &[PopupOption<'_>],
+    hint: &str,
+    icons: &[&str],
+) -> Option<usize> {
     let t = solidcraft_theme::Tokens::get();
+    let inset = if icons.iter().any(|icon| !icon.is_empty()) { t.font_body + t.space_4 } else { 0.0 };
     let mut chosen = None;
     let mut rows = Vec::with_capacity(options.len());
     // Fit the longest suggestion, including its kind and any scrollbar. Use the
@@ -931,7 +987,7 @@ pub fn popup_list(
             let text_w = ctx.fonts_mut(|fonts| fonts.layout_no_wrap(option.text.to_owned(), mono.clone(), option.color)).size().x;
             let kind = solidcraft_ui_text::tr_label(option.kind);
             let kind_w = ctx.fonts_mut(|fonts| fonts.layout_no_wrap(kind.to_owned(), kind_font.clone(), t.form_dim)).size().x;
-            text_w.ceil() + kind_w.ceil() + t.space_8 * 3.0
+            inset + text_w.ceil() + kind_w.ceil() + t.space_8 * 3.0
         })
         .fold(0.0_f32, f32::max);
     let scrolls = options.len() > POPUP_LIST_ROWS;
@@ -973,7 +1029,13 @@ pub fn popup_list(
                         if picked || response.hovered() {
                             ui.painter().rect_filled(rect, t.control_radius, if picked { t.selected_bg } else { t.hover });
                         }
-                        let inner = rect.shrink2(vec2(t.space_8, 0.0));
+                        let mut inner = rect.shrink2(vec2(t.space_8, 0.0));
+                        if let Some(icon) = icons.get(index).filter(|id| !id.is_empty()) {
+                            let center = inner.left_center() + vec2(t.font_body * 0.5, 0.0);
+                            let icon_rect = egui::Rect::from_center_size(center, egui::Vec2::splat(t.font_body));
+                            crate::icons::paint_icon(ui.painter(), icon_rect, icon, f32::from(t.icon.a()) / 255.0);
+                        }
+                        inner.min.x = (inner.min.x + inset).min(inner.max.x);
                         let kind = solidcraft_ui_text::tr_label(option.kind);
                         let kind_width = ui.fonts_mut(|fonts| fonts.layout_no_wrap(kind.to_owned(), kind_font.clone(), t.form_dim)).size().x.ceil();
                         let text_rect = egui::Rect::from_min_max(

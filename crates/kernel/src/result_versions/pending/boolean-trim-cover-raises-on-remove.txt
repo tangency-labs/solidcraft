@@ -1,1 +1,0 @@
-boolean: drop removed edges and vertices from trim-cover raises so boolean results on reloaded bodies copy and save

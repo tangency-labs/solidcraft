@@ -405,3 +405,40 @@ fn a_reversed_dome_is_not_supported_yet() {
         "{err:?}"
     );
 }
+
+/// A dome on the top of a pin standing in a closed cavity rises into the cavity (#32517): its cap
+/// was made the other way, into the pin. Dome itself still refuses a face of a closed cavity when
+/// it sews the cap on; a dome it builds there is the pin's and the cap's volume.
+#[test]
+fn a_dome_on_a_pin_in_a_closed_cavity_rises_into_the_cavity() {
+    all_fixes();
+    let hollow = boolean(
+        make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 20.0]).unwrap(),
+        make_box([-15.0, -15.0, 5.0], [30.0, 30.0, 10.0]).unwrap(),
+        BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let pin = make_cylinder([0.0, 0.0, 4.0], 4.0, 6.0).unwrap();
+    let b = boolean(hollow, pin, BooleanOp::Union).unwrap().unwrap();
+    let o = order(&b);
+    let top = flat_at(&b, &o, 10.0);
+    let before = volume(&b);
+    for shape in [DomeShape::Elliptical, DomeShape::Spherical] {
+        let apex = session::with_body("dome_cap", &b, |k, brep| {
+            let cap =
+                solidcore::topology::brep::dome::dome_cap(k, brep, o.faces[top], 1.5, shape, false);
+            Ok(cap.unwrap().unwrap().apex)
+        })
+        .unwrap();
+        assert!((apex[2] - 11.5).abs() < 1e-9, "{shape:?}: {apex:?}");
+        let grown = match shape {
+            DomeShape::Elliptical => 2.0 / 3.0 * PI * 16.0 * 1.5,
+            DomeShape::Spherical => PI * 1.5 / 6.0 * (3.0 * 16.0 + 1.5 * 1.5),
+        };
+        if let Ok(domed) = dome(&b, &o, top, 1.5, shape, false) {
+            let got = volume(&domed) - before;
+            assert!((got - grown).abs() < 1e-6 * grown, "{shape:?}: {got}");
+        }
+    }
+}

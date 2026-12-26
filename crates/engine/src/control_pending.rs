@@ -28,8 +28,21 @@ const READ_METHODS: &[&str] = &[
 ];
 
 /// Commands that write a file and leave the design as it is. `file.save` and `file.save_as`
-/// count: they mark the design saved, but change nothing in it.
-const FILE_COMMANDS: &[&str] = &["assembly.propagate", "file.export", "file.save", "file.save_all", "file.save_as", "file.save_mesh"];
+/// count: they mark the design saved, but change nothing in it. The library ones write a library's
+/// files.
+const FILE_COMMANDS: &[&str] = &[
+    "assembly.propagate",
+    "file.export",
+    "file.save",
+    "file.save_all",
+    "file.save_as",
+    "file.save_mesh",
+    "library.create",
+    "library.entry.add",
+    "library.entry.copy",
+    "library.entry.edit",
+    "library.entry.remove",
+];
 
 /// Commands that write a file only when given an `output_path`.
 #[rustfmt::skip]
@@ -38,7 +51,8 @@ const OUTPUT_PATH_COMMANDS: &[&str] = &[
     "motion.simulate",
 ];
 
-/// Commands that only read the design (inspection, lists, measurements).
+/// Commands that only read the design (inspection, lists, measurements, a search of the
+/// Browser by name, the list of links).
 pub fn command_reads_only(id: &str) -> bool {
     let id = crate::find_command(id).map_or(id, |c| c.id);
     id.starts_with("inspect.")
@@ -52,6 +66,9 @@ pub fn command_reads_only(id: &str) -> bool {
             "doc.info"
                 | "document.inspect"
                 | "engine.commands"
+                | "engine.describe"
+                | "browser.find"
+                | "component.links"
                 | "render.status"
                 | "render.backends"
                 | "render.settings.get"
@@ -69,6 +86,9 @@ pub fn command_effect(id: &str, params: &Value) -> Effect {
     let id = crate::find_command(id).map_or(id, |c| c.id);
     if id == "file.locks" {
         return if params.get("prune_stale").and_then(Value::as_bool) == Some(true) { Effect::WritesFile } else { Effect::ReadsOnly };
+    }
+    if id == "inspect.compare" && params.get("color").is_some_and(|c| !matches!(c, Value::Null | Value::Bool(false))) {
+        return Effect::Changes;
     }
     let exports = id.split('.').skip(1).any(|part| part.starts_with("export"));
     let given = |key: &str| params.get(key).is_some_and(|p| !p.is_null());
@@ -144,6 +164,9 @@ mod tests {
             ("engine.execute", json!({"command": "inspect.measure"})),
             ("engine.execute", json!({"command": "model.edges", "params": {"body": "Body1"}})),
             ("engine.execute", json!({"command": "doc.info"})),
+            ("engine.execute", json!({"command": "engine.describe", "params": {"command": "solid.box"}})),
+            ("engine.execute", json!({"command": "browser.find", "params": {"text": "Plate"}})),
+            ("engine.execute", json!({"command": "component.links", "params": {}})),
             ("engine.execute", json!({"command": "parameters.export", "params": {"format": "csv"}})),
         ] {
             assert!(reads_only(m, &p), "{m} {p}");
@@ -186,6 +209,11 @@ mod tests {
             ("engine.execute", json!({"command": "file.save_as", "params": {"path": "/tmp/a.solidcraft"}})),
             ("engine.execute", json!({"command": "file.save_mesh", "params": {"path": "/tmp/a.stl"}})),
             ("engine.execute", json!({"command": "sketch.export_dxf", "params": {"path": "/tmp/a.dxf"}})),
+            ("engine.execute", json!({"command": "library.create", "params": {"place": "/tmp/shop", "name": "Shop"}})),
+            ("engine.execute", json!({"command": "library.entry.add", "params": {"library": "user.shop"}})),
+            ("engine.execute", json!({"command": "library.entry.copy", "params": {"entry": "user.shop/material-steel", "to": "user.shop"}})),
+            ("engine.execute", json!({"command": "library.entry.edit", "params": {"entry": "user.shop/material-steel"}})),
+            ("engine.execute", json!({"command": "library.entry.remove", "params": {"entry": "user.shop/material-steel"}})),
             ("engine.execute", json!({"command": "motion.simulate", "params": {"duration": 1, "output_path": "/tmp/run.json"}})),
             ("ui.render", json!({"path": "/tmp/a.png"})),
             ("ui.screenshot", json!({"path": "/tmp/a.png"})),

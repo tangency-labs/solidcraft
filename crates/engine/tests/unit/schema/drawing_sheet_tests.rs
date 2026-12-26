@@ -7,14 +7,16 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 #[test]
 fn schemas_and_the_key_check_agree() {
-    let settings = ["documents", "dpi", "excluded", "line_group", "name", "orientation", "size", "title_block", "title_block_overrides"];
-    let with = |key: &'static str| -> Vec<&'static str> {
-        let mut keys: Vec<&str> = settings.iter().copied().chain([key]).collect();
+    let settings =
+        ["documents", "dpi", "excluded", "line_group", "name", "orientation", "scale", "size", "terminator", "title_block", "title_block_overrides"];
+    let with = |extra: &[&'static str]| -> Vec<&'static str> {
+        let mut keys = settings.to_vec();
+        keys.extend_from_slice(extra);
         keys.sort_unstable();
         keys
     };
-    assert_keys(input_schema_for::<SheetAddParams>(), &with("after"));
-    assert_keys(input_schema_for::<SheetSetParams>(), &with("sheet"));
+    assert_keys(input_schema_for::<SheetAddParams>(), &with(&["after"]));
+    assert_keys(input_schema_for::<SheetSetParams>(), &with(&["sheet", "margins", "filing_margin"]));
     assert_keys(input_schema_for::<SheetReorderParams>(), &["sheets"]);
     assert_keys(input_schema_for::<SheetDeleteParams>(), &["contents", "sheet"]);
 }
@@ -29,12 +31,16 @@ fn strict_keeps_todays_errors() {
         ("drawing.sheet.add", json!({"orientation": "upright"})),
         ("drawing.sheet.add", json!({"dpi": "high"})),
         ("drawing.sheet.set", json!({"sheet": 5})),
+        ("drawing.sheet.set", json!({"sheet":"Sheet 1", "margins":{"top_mm":-1}})),
+        ("drawing.sheet.set", json!({"sheet":"Sheet 1", "margins":{"left_mm":null}})),
+        ("drawing.sheet.set", json!({"sheet":"Sheet 1", "filing_margin":"yes"})),
         ("drawing.sheet.set", json!({"sheet": "Sheet 1", "documents": {"source": 5}})),
         ("drawing.sheet.set", json!({"sheet": "Sheet 1", "documents": {"source": "0000000000001", "component": -1}})),
         ("drawing.sheet.set", json!({"sheet": "Sheet 1", "excluded": {"count": "yes"}})),
         ("drawing.sheet.set", json!({"sheet": "Sheet 1", "excluded": {"cuont": true}})),
         ("drawing.sheet.set", json!({"sheet": "Sheet 1", "excluded": []})),
         ("drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": 5})),
+        ("drawing.sheet.set", json!({"sheet": "Sheet 1", "scale": "big"})),
         ("drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": {"size_mm": [180, 54], "colour": "red"}})),
         ("drawing.sheet.reorder", json!({"sheets": "all"})),
         ("drawing.sheet.reorder", json!({"sheets": [5]})),

@@ -2,7 +2,7 @@
 //! switches come from the file's self-described record, not evaluated triangles.
 use super::*;
 
-use solidcraft_kernel::{affine, services::mesh_edit};
+use solidcraft_kernel::{affine, mesh_edit};
 
 fn point(matrix: &Matrix, point: Vec3) -> Result<Vec3> {
     let point: Vec3 = affine::apply_point(matrix, point.into()).into();
@@ -46,7 +46,7 @@ fn compact(mut cage: Cage) -> Result<Cage> {
 fn clip(cage: Cage, axis: usize, flip: bool, threshold: f64) -> Result<Cage> {
     let mut cage = cage;
     for point in &mut cage.points {
-        *point = vector(mesh_edit::snap_to_plane(components(*point), axis, threshold));
+        *point = vector(mesh_edit::snap_to_plane(components(*point), axis, threshold).ok_or_else(|| bad("invalid Mirror bisect snap"))?);
     }
     let mut out = Cage { points: cage.points.clone(), ..Default::default() };
     let mut cuts = BTreeMap::new();
@@ -121,7 +121,7 @@ fn reflect(cage: Cage, axis: usize, seam_limit: f64) -> Result<Cage> {
     let mut out = cage.clone();
     let mut ids = Vec::with_capacity(cage.points.len());
     for (i, &p) in cage.points.iter().enumerate() {
-        let (point, merge) = mesh_edit::mirror(components(p), axis, seam_limit);
+        let (point, merge) = mesh_edit::mirror(components(p), axis, seam_limit).ok_or_else(|| bad("invalid Mirror reflection"))?;
         let q = vector(point);
         if merge {
             *out.points.get_mut(i).ok_or_else(|| bad("Mirror seam index"))? = q;

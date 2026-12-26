@@ -241,7 +241,8 @@
 
 use crate::blend::fillet_section::certificate::{curve_derivs_over, NurbsCurve};
 use crate::blend::fillet_section::definition_box::{
-    definition_enclosable, definition_partials_over_box, gn_def_face_of,
+    definition_enclosable, definition_partials_over_box, definition_partials_over_box_centred,
+    gn_def_face_of, CentredPartials, GnDefFace,
 };
 use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::station::{as_b_spline, span, Nurbs};
@@ -389,6 +390,105 @@ fn basis(knots: &[f64], k: usize, p: usize, x: Ivl) -> Option<(Vec<Ivl>, Vec<Ivl
         }
     }
     Some((n, d))
+}
+
+/// Clamps `x` to the knot span `[knots[k], knots[k + 1]]` when `x` lies inside the net's
+/// domain `dom` (so adjacent spans sharing only a knot endpoint evaluate at that endpoint
+/// rather than extrapolating over `x`); outside `dom` returns `x` unchanged so an unclamped
+/// surface continues its end span's polynomial.
+fn clamp_to_span(x: Ivl, knots: &[f64], k: usize, dom: Option<(f64, f64)>) -> Ivl {
+    if let Some((d_lo, d_hi)) = dom {
+        if x.lo >= d_lo && x.hi <= d_hi {
+            if let (Some(&a), Some(&b)) = (knots.get(k), knots.get(k + 1)) {
+                let lo = x.lo.max(a);
+                let hi = x.hi.min(b);
+                if lo <= hi {
+                    return Ivl::new(lo, hi);
+                }
+            }
+        }
+    }
+    x
+}
+
+/// All derivatives `0..=p` of the non-zero B-spline basis functions `N_{k-p..=k, p}` at `x`
+/// in span `k`, enclosed: `out[m][j]` encloses `d^m/dx^m N_{k - p + j, p}(x)` for `m = 0..=p`,
+/// `j = 0..=p`. Evaluated at a scalar midpoint, every derivative has rounding-only width.
+fn basis_all_derivs(knots: &[f64], k: usize, p: usize, x: Ivl) -> Option<Vec<Vec<Ivl>>> {
+    let u = |i: usize| knots.get(i).copied().map(Ivl::from);
+    let mut ndu: Vec<Vec<Ivl>> = Vec::new();
+    ndu.push(vec![Ivl::from(1.0)]);
+    for d in 1..=p {
+        let prev = ndu.last()?;
+        let mut next = vec![Ivl::from(0.0); d + 1];
+        let mut saved = Ivl::from(0.0);
+        for r in 0..d {
+            let denom = u(k + 1 + r)? - u((k + 1 + r).checked_sub(d)?)?;
+            if !denom.is_positive() {
+                return None;
+            }
+            let temp = *prev.get(r)? / denom;
+            let right = u(k + 1 + r)? - x;
+            let left = x - u((k + 1 + r).checked_sub(d)?)?;
+            *next.get_mut(r)? = saved + right * temp;
+            saved = left * temp;
+        }
+        *next.get_mut(d)? = saved;
+        ndu.push(next);
+    }
+    let mut out: Vec<Vec<Ivl>> = Vec::new();
+    for m in 0..=p {
+        let base_deg = p - m;
+        let mut cur = ndu.get(base_deg)?.clone();
+        for deg in (base_deg + 1)..=p {
+            let deg_f = Ivl::from(f64::from(u32::try_from(deg).ok()?));
+            let mut next = vec![Ivl::from(0.0); deg + 1];
+            for (j, dj) in next.iter_mut().enumerate() {
+                let i = (k + j).checked_sub(deg)?;
+                let mut v = Ivl::from(0.0);
+                if j >= 1 {
+                    let denom = u(i + deg)? - u(i)?;
+                    if !denom.is_positive() {
+                        return None;
+                    }
+                    v = v + *cur.get(j - 1)? / denom;
+                }
+                if j < deg {
+                    let denom = u(i + deg + 1)? - u(i + 1)?;
+                    if !denom.is_positive() {
+                        return None;
+                    }
+                    v = v - *cur.get(j)? / denom;
+                }
+                *dj = deg_f * v;
+            }
+            cur = next;
+        }
+        out.push(cur);
+    }
+    Some(out)
+}
+
+/// Tight interval enclosures of `dx^k / k!` for `k = 0..=deg`, using `square` on even powers
+/// so a symmetric interval `[-r, r]` produces `[0, r^(2m) / (2m)!]`.
+fn taylor_powers(dx: Ivl, deg: usize) -> Vec<Ivl> {
+    let one = Ivl::from(1.0);
+    let mut raw: Vec<Ivl> = Vec::new();
+    raw.push(one);
+    let mut out: Vec<Ivl> = Vec::new();
+    out.push(one);
+    let mut fact = 1.0_f64;
+    for k in 1..=deg {
+        let pow = if k % 2 == 0 {
+            square(raw.get(k / 2).copied().unwrap_or(one))
+        } else {
+            dx * raw.get(k - 1).copied().unwrap_or(one)
+        };
+        raw.push(pow);
+        fact *= k as f64;
+        out.push(pow / Ivl::from(fact));
+    }
+    out
 }
 
 /// One use of the edge: its face's net, its pcurve, the degrees of its normal along a piece,
@@ -708,6 +808,7 @@ impl Use {
                 v,
                 w,
                 straddles: false,
+                clamped: false,
             }));
         }
         // the face's evaluator clamps a point past the net's domain to it (SMLib's practice),
@@ -731,6 +832,7 @@ impl Use {
             v: cv,
             w,
             straddles: su || sv,
+            clamped: moved,
         }))
     }
 
@@ -771,71 +873,101 @@ impl Use {
 
     /// The net's `N_w` over the box `u x v` (the hull over the knot cells it meets), enclosed.
     ///
-    /// Each cell is evaluated on its control points moved by `-c w` (`c` its first control
-    /// point's place): `N_w` is the same for the net moved by any constant `c`, since
-    /// `(A - c w)_u w - (A - c w) w_u = A_u w - A w_u`, while the enclosure of a sum of basis
-    /// intervals times points grows with the points' size, which a net far from the origin
-    /// makes large against the cell's own extent. The moved points are enclosed in interval
-    /// arithmetic, so the identity holds for the points as given.
-    fn n_w_direct(&self, u: Ivl, v: Ivl) -> Result<I3> {
+    /// When `use_taylor` is `true` (box enclosures in `decide`), each cell is clamped to its own
+    /// knot span (when `u x v` lies inside the net's domain) and evaluated via exact single-cell
+    /// Taylor expansion about the cell box's midpoint on control points shifted by `-centre * w`,
+    /// avoiding Cox-de Boor interval dependency blowup over wide boxes while staying sound.
+    /// When `use_taylor` is `false` (point and legacy callers such as `crease_turns` and
+    /// `face_use_normal`), the direct basis evaluation is preserved bit-for-bit.
+    fn n_w_direct_mode(&self, u: Ivl, v: Ivl, use_taylor: bool) -> Result<I3> {
         let n = &self.net;
         let refuse = || invalid("a net's degenerate knots");
+        let u_dom = use_taylor.then(|| domain(&n.u, n.p)).flatten();
+        let v_dom = use_taylor.then(|| domain(&n.v, n.q)).flatten();
         let mut out: Option<I3> = None;
         for ku in spans_meeting(&n.u, n.p, n.nu, u.lo, u.hi) {
+            let u_cell = if use_taylor {
+                clamp_to_span(u, &n.u, ku, u_dom)
+            } else {
+                u
+            };
             for kv in spans_meeting(&n.v, n.q, n.nv, v.lo, v.hi) {
-                let (bu, du) = basis(&n.u, ku, n.p, u).ok_or_else(refuse)?;
-                let (bv, dv) = basis(&n.v, kv, n.q, v).ok_or_else(refuse)?;
-                // the cell's centre for the move: its first control point, projected
-                let (i0, j0) = (
-                    ku.checked_sub(n.p).ok_or_else(refuse)?,
-                    kv.checked_sub(n.q).ok_or_else(refuse)?,
-                );
-                let first =
-                    n.pw.get(4 * (i0 * n.nv + j0)..4 * (i0 * n.nv + j0) + 4)
-                        .ok_or_else(|| invalid("a net's control point"))?;
-                let centre = match *first {
-                    [x, y, z, w] if w > 0.0 => [x / w, y / w, z / w],
-                    _ => [0.0; 3],
+                let v_cell = if use_taylor {
+                    clamp_to_span(v, &n.v, kv, v_dom)
+                } else {
+                    v
                 };
-                let zero = Ivl::from(0.0);
-                let (mut h, mut hu, mut hv) = ([zero; 4], [zero; 4], [zero; 4]);
-                for (a, (fu, fdu)) in bu.iter().zip(&du).enumerate() {
-                    for (c, (fv, fdv)) in bv.iter().zip(&dv).enumerate() {
-                        let i = (ku + a).checked_sub(n.p).ok_or_else(refuse)?;
-                        let j = (kv + c).checked_sub(n.q).ok_or_else(refuse)?;
-                        let at = 4 * (i * n.nv + j);
-                        let cp =
-                            n.pw.get(at..at + 4)
-                                .ok_or_else(|| invalid("a net's control point"))?;
-                        let (f, f_u, f_v) = (*fu * *fv, *fdu * *fv, *fu * *fdv);
-                        let wt = Ivl::from(cp.get(3).copied().unwrap_or(1.0));
-                        for (l, x) in cp.iter().enumerate() {
-                            // x - c w for the three coordinates, w itself kept
-                            let x = match centre.get(l) {
-                                Some(&c) => Ivl::from(*x) - Ivl::from(c) * wt,
-                                None => Ivl::from(*x),
-                            };
-                            if let (Some(hl), Some(hul), Some(hvl)) =
-                                (h.get_mut(l), hu.get_mut(l), hv.get_mut(l))
-                            {
-                                *hl = *hl + f * x;
-                                *hul = *hul + f_u * x;
-                                *hvl = *hvl + f_v * x;
+                let n_w = if use_taylor
+                    && n.p <= 12
+                    && n.q <= 12
+                    && (u_cell.lo < u_cell.hi || v_cell.lo < v_cell.hi)
+                {
+                    let [h, hu, hv, _, _, _] = self.second_taylor(u_cell, v_cell, (ku, kv))?;
+                    let [ax, ay, az, w] = h;
+                    let [aux, auy, auz, wu] = hu;
+                    let [avx, avy, avz, wv] = hv;
+                    if self.rational {
+                        let tu = [aux * w - ax * wu, auy * w - ay * wu, auz * w - az * wu];
+                        let tv = [avx * w - ax * wv, avy * w - ay * wv, avz * w - az * wv];
+                        cross(tu, tv)
+                    } else {
+                        cross([aux, auy, auz], [avx, avy, avz])
+                    }
+                } else {
+                    let (bu, du) = basis(&n.u, ku, n.p, u_cell).ok_or_else(refuse)?;
+                    let (bv, dv) = basis(&n.v, kv, n.q, v_cell).ok_or_else(refuse)?;
+                    // the cell's centre for the move: its first control point, projected
+                    let (i0, j0) = (
+                        ku.checked_sub(n.p).ok_or_else(refuse)?,
+                        kv.checked_sub(n.q).ok_or_else(refuse)?,
+                    );
+                    let first =
+                        n.pw.get(4 * (i0 * n.nv + j0)..4 * (i0 * n.nv + j0) + 4)
+                            .ok_or_else(|| invalid("a net's control point"))?;
+                    let centre = match *first {
+                        [x, y, z, w] if w > 0.0 => [x / w, y / w, z / w],
+                        _ => [0.0; 3],
+                    };
+                    let zero = Ivl::from(0.0);
+                    let (mut h, mut hu, mut hv) = ([zero; 4], [zero; 4], [zero; 4]);
+                    for (a, (fu, fdu)) in bu.iter().zip(&du).enumerate() {
+                        for (c, (fv, fdv)) in bv.iter().zip(&dv).enumerate() {
+                            let i = (ku + a).checked_sub(n.p).ok_or_else(refuse)?;
+                            let j = (kv + c).checked_sub(n.q).ok_or_else(refuse)?;
+                            let at = 4 * (i * n.nv + j);
+                            let cp =
+                                n.pw.get(at..at + 4)
+                                    .ok_or_else(|| invalid("a net's control point"))?;
+                            let (f, f_u, f_v) = (*fu * *fv, *fdu * *fv, *fu * *fdv);
+                            let wt = Ivl::from(cp.get(3).copied().unwrap_or(1.0));
+                            for (l, x) in cp.iter().enumerate() {
+                                // x - c w for the three coordinates, w itself kept
+                                let x = match centre.get(l) {
+                                    Some(&c) => Ivl::from(*x) - Ivl::from(c) * wt,
+                                    None => Ivl::from(*x),
+                                };
+                                if let (Some(hl), Some(hul), Some(hvl)) =
+                                    (h.get_mut(l), hu.get_mut(l), hv.get_mut(l))
+                                {
+                                    *hl = *hl + f * x;
+                                    *hul = *hul + f_u * x;
+                                    *hvl = *hvl + f_v * x;
+                                }
                             }
                         }
                     }
-                }
-                let [ax, ay, az, w] = h;
-                let [aux, auy, auz, wu] = hu;
-                let [avx, avy, avz, wv] = hv;
-                let n_w = if self.rational {
-                    let tu = [aux * w - ax * wu, auy * w - ay * wu, auz * w - az * wu];
-                    let tv = [avx * w - ax * wv, avy * w - ay * wv, avz * w - az * wv];
-                    cross(tu, tv)
-                } else {
-                    // the weights one constant c: A_u x A_v is c^2 S_u x S_v, a positive
-                    // multiple of N_w, and of degree 2p + 2q - 2
-                    cross([aux, auy, auz], [avx, avy, avz])
+                    let [ax, ay, az, w] = h;
+                    let [aux, auy, auz, wu] = hu;
+                    let [avx, avy, avz, wv] = hv;
+                    if self.rational {
+                        let tu = [aux * w - ax * wu, auy * w - ay * wu, auz * w - az * wu];
+                        let tv = [avx * w - ax * wv, avy * w - ay * wv, avz * w - az * wv];
+                        cross(tu, tv)
+                    } else {
+                        // the weights one constant c: A_u x A_v is c^2 S_u x S_v, a positive
+                        // multiple of N_w, and of degree 2p + 2q - 2
+                        cross([aux, auy, auz], [avx, avy, avz])
+                    }
                 };
                 out = Some(match out {
                     None => n_w,
@@ -846,19 +978,49 @@ impl Use {
         out.ok_or_else(|| invalid("a net without a cell"))
     }
 
-    /// The net's `N_w` over the box `u x v`, enclosed: [`Use::n_w_direct`], and, over a box of
-    /// one knot cell, also the centred form (the mean value theorem on the cell's polynomial),
-    /// `N_w(m) + N_w,u(box) (u - m_u) + N_w,v(box) (v - m_v)`, the two intersected. The direct
-    /// enclosure's width grows with the box as fast as the interval basis' does (each basis
-    /// interval times a point, the dependency between them lost); the centred form's grows as
-    /// the partials' true size times the box, its own looseness only multiplied by the box's
-    /// half widths. With `T_u = A_u w - A w_u` and `T_v = A_v w - A w_v`, `N_w = T_u x T_v`,
-    /// `N_w,u = T_u,u x T_v + T_u x T_v,u` and `N_w,v` alike, where
-    /// `T_u,u = A_uu w - A w_uu`, `T_u,v = A_uv w + A_u w_v - A_v w_u - A w_uv`,
-    /// `T_v,u = A_uv w + A_v w_u - A_u w_v - A w_uv` and `T_v,v = A_vv w - A w_vv`; for
-    /// constant weights `N_w = A_u x A_v`, `N_w,u = A_uu x A_v + A_u x A_uv` and `N_w,v` alike.
+    /// The net's `N_w` over the box `u x v`, enclosed: direct basis evaluation, and, over a box
+    /// of one knot cell, also the centred form (the mean value theorem on the cell's polynomial),
+    /// `N_w(m) + N_w,u(box) (u - m_u) + N_w,v(box) (v - m_v)`, the two intersected.
     pub fn n_w(&self, u: Ivl, v: Ivl) -> Result<I3> {
-        let direct = self.n_w_direct(u, v)?;
+        Ok(self.n_w_with_partials_mode(u, v, false)?.0)
+    }
+
+    /// Single-cell weight `w(u, v)` evaluated over `(u, v)` on knot cell `(ku, kv)`.
+    fn weight_on_cell(&self, u: Ivl, v: Ivl, ku: usize, kv: usize) -> Result<Ivl> {
+        let n = &self.net;
+        let refuse = || invalid("a net's degenerate knots");
+        let (bu, _) = basis(&n.u, ku, n.p, u).ok_or_else(refuse)?;
+        let (bv, _) = basis(&n.v, kv, n.q, v).ok_or_else(refuse)?;
+        let mut w = Ivl::from(0.0);
+        for (a, fu) in bu.iter().enumerate() {
+            for (c, fv) in bv.iter().enumerate() {
+                let i = (ku + a).checked_sub(n.p).ok_or_else(refuse)?;
+                let j = (kv + c).checked_sub(n.q).ok_or_else(refuse)?;
+                let at = 4 * (i * n.nv + j) + 3;
+                let wt =
+                    n.pw.get(at)
+                        .copied()
+                        .ok_or_else(|| invalid("a net's control point"))?;
+                w = w + *fu * *fv * Ivl::from(wt);
+            }
+        }
+        Ok(w)
+    }
+
+    /// [`Use::n_w`] together with its single-cell normal and weight partials `(du, dv, w, wu, wv, cell)`
+    /// when `u x v` stays inside one knot cell and has non-zero width, using single-cell Taylor
+    /// enclosures over wide boxes in `decide`.
+    fn n_w_with_partials(&self, u: Ivl, v: Ivl) -> Result<(I3, Option<NwPartials>)> {
+        self.n_w_with_partials_mode(u, v, true)
+    }
+
+    fn n_w_with_partials_mode(
+        &self,
+        u: Ivl,
+        v: Ivl,
+        use_taylor: bool,
+    ) -> Result<(I3, Option<NwPartials>)> {
+        let direct = self.n_w_direct_mode(u, v, use_taylor)?;
         let n = &self.net;
         let (us, vs) = (
             spans_meeting(&n.u, n.p, n.nu, u.lo, u.hi),
@@ -866,17 +1028,22 @@ impl Use {
         );
         let point = u.lo == u.hi && v.lo == v.hi;
         let ([ku], [kv]) = (us.as_slice(), vs.as_slice()) else {
-            return Ok(direct);
+            return Ok((direct, None));
         };
         if point {
-            return Ok(direct);
+            return Ok((direct, None));
         }
         let (mu, mv) = (u.mid(), v.mid());
-        let at_m = self.n_w_direct(Ivl::from(mu), Ivl::from(mv))?;
-        let [a, au, av, auu, auv, avv] = self.second(u, v, Some((*ku, *kv)))?;
+        let at_m = self.n_w_direct_mode(Ivl::from(mu), Ivl::from(mv), false)?;
+        let [a, au, av, auu, auv, avv] = if use_taylor && n.p <= 12 && n.q <= 12 {
+            self.second_taylor(u, v, (*ku, *kv))?
+        } else {
+            self.second(u, v, Some((*ku, *kv)))?
+        };
         let xyz = |h: [Ivl; 4]| [h[0], h[1], h[2]];
+        let (w, wu, wv) = (a[3], au[3], av[3]);
         let (du, dv) = if self.rational {
-            let (w, wu, wv, wuu, wuv, wvv) = (a[3], au[3], av[3], auu[3], auv[3], avv[3]);
+            let (wuu, wuv, wvv) = (auu[3], auv[3], avv[3]);
             let lin = |p: [Ivl; 4], s: Ivl, q: [Ivl; 4], t: Ivl| {
                 let (p, q) = (xyz(p), xyz(q));
                 [
@@ -917,11 +1084,22 @@ impl Use {
                 a
             }
         };
-        Ok([
+        let enclosed = [
             meet(direct[0], centred[0]),
             meet(direct[1], centred[1]),
             meet(direct[2], centred[2]),
-        ])
+        ];
+        Ok((
+            enclosed,
+            Some(NwPartials {
+                n_u: du,
+                n_v: dv,
+                w,
+                wu,
+                wv,
+                cell: (*ku, *kv),
+            }),
+        ))
     }
 
     /// `W^m N_w` at `t` (unsigned), enclosed; `None` where the pcurve's weight is not proved
@@ -950,6 +1128,137 @@ impl Use {
             .sign
             .ok_or_else(|| invalid("a use whose sense is not read"))?;
         Ok(self.raw_box(t)?.map(|r| scale(r, Ivl::from(s))))
+    }
+
+    /// `F = s W^m N_w` and its derivative `dF/dt` over `t`, enclosed, when `t` stays inside a
+    /// single pcurve span, does not clamp at the net's domain boundary, and stays inside one
+    /// knot cell of the net. Returns `Ok(None)` when any precondition is not met.
+    fn f_box_and_deriv(&self, t: Ivl) -> Result<Option<(I3, I3)>> {
+        let s = self
+            .sign
+            .ok_or_else(|| invalid("a use whose sense is not read"))?;
+        let Some(UvBox {
+            u,
+            v,
+            w: uv_w,
+            straddles,
+            clamped,
+        }) = self.uv_box(t)?
+        else {
+            return Ok(None);
+        };
+        if straddles || clamped {
+            return Ok(None);
+        }
+        let (r, n_pc) = (self.pc_degree, self.pc_points.len());
+        let kt = span(&self.pc_knots, r, n_pc, t.mid());
+        let (Some(&ka), Some(&kb)) = (self.pc_knots.get(kt), self.pc_knots.get(kt + 1)) else {
+            return Ok(None);
+        };
+        if !(ka <= t.lo && t.hi <= kb) {
+            return Ok(None);
+        }
+        let zero = Ivl::from(0.0);
+        let (h, hd) = if r <= 12 && t.lo < t.hi {
+            let tm = t.mid();
+            let Some(bd) = basis_all_derivs(&self.pc_knots, kt, r, Ivl::from(tm)) else {
+                return Ok(None);
+            };
+            let mut ders = vec![[zero; 3]; r + 1];
+            for (ord, d_slot) in ders.iter_mut().enumerate() {
+                let Some(row) = bd.get(ord) else {
+                    return Ok(None);
+                };
+                for (i, bi) in row.iter().enumerate() {
+                    let Some(c) = (kt + i).checked_sub(r).and_then(|j| self.pc_points.get(j))
+                    else {
+                        return Ok(None);
+                    };
+                    for (dx, cx) in d_slot.iter_mut().zip(c) {
+                        *dx = *dx + *bi * Ivl::from(*cx);
+                    }
+                }
+            }
+            let pows = taylor_powers(t - Ivl::from(tm), r);
+            let (mut h0, mut h1) = ([zero; 3], [zero; 3]);
+            for (k_t, (&pk, dk)) in pows.iter().zip(&ders).enumerate() {
+                for (hx, &dx) in h0.iter_mut().zip(dk) {
+                    *hx = *hx + pk * dx;
+                }
+                if k_t < r {
+                    if let Some(dk1) = ders.get(k_t + 1) {
+                        for (hdx, &dx1) in h1.iter_mut().zip(dk1) {
+                            *hdx = *hdx + pk * dx1;
+                        }
+                    }
+                }
+            }
+            (h0, h1)
+        } else {
+            let Some((nb, db)) = basis(&self.pc_knots, kt, r, t) else {
+                return Ok(None);
+            };
+            let (mut h0, mut h1) = ([zero; 3], [zero; 3]);
+            for (i, (bi, di)) in nb.iter().zip(&db).enumerate() {
+                let Some(c) = (kt + i).checked_sub(r).and_then(|j| self.pc_points.get(j)) else {
+                    return Ok(None);
+                };
+                for ((hx, hdx), cx) in h0.iter_mut().zip(h1.iter_mut()).zip(c) {
+                    *hx = *hx + *bi * Ivl::from(*cx);
+                    *hdx = *hdx + *di * Ivl::from(*cx);
+                }
+            }
+            (h0, h1)
+        };
+        let [x, y, w] = h;
+        let [xd, yd, wd] = hd;
+        if !w.is_positive() {
+            return Ok(None);
+        }
+        let (n_w, nw_parts) = self.n_w_with_partials(u, v)?;
+        let (n_u, n_v) = match nw_parts {
+            Some(NwPartials { n_u, n_v, .. }) => (n_u, n_v),
+            None if u.lo == u.hi && v.lo == v.hi => ([zero; 3], [zero; 3]),
+            None => return Ok(None),
+        };
+        // Intersect W with uv_box's W (both enclose W over t).
+        let w_lo = w.lo.max(uv_w.lo);
+        let w_hi = w.hi.min(uv_w.hi);
+        let w_use = if w_lo <= w_hi {
+            Ivl::new(w_lo, w_hi)
+        } else {
+            w
+        };
+        if !w_use.is_positive() {
+            return Ok(None);
+        }
+        let inv_w2 = Ivl::from(1.0) / square(w_use);
+        let du = if u.lo == u.hi {
+            zero
+        } else {
+            (xd * w_use - x * wd) * inv_w2
+        };
+        let dv = if v.lo == v.hi {
+            zero
+        } else {
+            (yd * w_use - y * wd) * inv_w2
+        };
+        let n_w_t = add3(scale(n_u, du), scale(n_v, dv));
+        let si = Ivl::from(s);
+        let (f, f_t) = if self.uv_degree == 0 {
+            (scale(n_w, si), scale(n_w_t, si))
+        } else {
+            let mut wm1 = Ivl::from(1.0);
+            for _ in 1..self.uv_degree {
+                wm1 = wm1 * w_use;
+            }
+            let wm = wm1 * w_use;
+            let deg_f = Ivl::from(self.uv_degree as f64);
+            let f = scale(n_w, wm * si);
+            let f_t = scale(add3(scale(n_w, deg_f * wm1 * wd), scale(n_w_t, wm)), si);
+            (f, f_t)
+        };
+        Ok(Some((f, f_t)))
     }
 
     /// `F = s W^m N_w` at `t`, enclosed.
@@ -994,6 +1303,25 @@ impl Use {
         let Some(def) = &self.definition else {
             return Ok(Margin::Bounded(0.0));
         };
+        let mut d = match gn_def_face_of(k, def) {
+            Ok(d) => d,
+            Err(e) => {
+                return if e.is_unported_or_cancelled() {
+                    Err(e)
+                } else {
+                    Ok(Margin::NotEnclosed)
+                };
+            }
+        };
+        self.margin_with(k, s0, s1, &mut d)
+    }
+
+    /// [`Use::margin`] reusing a caller-owned [`GnDefFace`] so solved stations are cached
+    /// across pieces and subdivisions. When both the definition and the net stay on a single
+    /// smooth piece over the box, also evaluates the centred mean-value bound on
+    /// `g = scale_w * (S_def,u x S_def,v) - N_w_net` to cancel the surface's own curvature
+    /// rotation to first order.
+    fn margin_with(&self, k: &Kernel, s0: f64, s1: f64, d: &mut GnDefFace<'_>) -> Result<Margin> {
         let Some(UvBox { u, v, .. }) = self.uv_box(Ivl::new(s0, s1))? else {
             // not bounded over the whole piece: a smaller piece may be
             return Ok(Margin::Loose);
@@ -1008,19 +1336,74 @@ impl Use {
                 Ok(Margin::NotEnclosed)
             }
         };
-        let mut d = match gn_def_face_of(k, def) {
-            Ok(d) => d,
+        let (parts, centred) = match definition_partials_over_box_centred(
+            k, d, n, ku, kv, u.lo, u.hi, v.lo, v.hi, 1,
+        ) {
+            Ok(p) => p,
             Err(e) => return not_enclosed(e),
         };
-        let parts =
-            match definition_partials_over_box(k, &mut d, n, ku, kv, u.lo, u.hi, v.lo, v.hi, 1) {
-                Ok(p) => p,
-                Err(e) => return not_enclosed(e),
-            };
         let (su, sv) = (parts.at(1, 0), parts.at(0, 1));
-        let def_n = cross([su.x, su.y, su.z], [sv.x, sv.y, sv.z]);
-        let net_n = self.n_w(u, v)?;
-        Ok(angle_between(def_n, net_n).map_or(Margin::Loose, Margin::Bounded))
+        let su3 = [su.x, su.y, su.z];
+        let sv3 = [sv.x, sv.y, sv.z];
+        let def_n = cross(su3, sv3);
+        let (net_n, nw_parts) = self.n_w_with_partials(u, v)?;
+        let mut best = angle_between(def_n, net_n);
+
+        if let (
+            Some(CentredPartials {
+                mid,
+                wide,
+                u_mid,
+                v_mid,
+            }),
+            Some(NwPartials {
+                n_u,
+                n_v,
+                w,
+                wu,
+                wv,
+                cell: (cku, ckv),
+            }),
+        ) = (centred, nw_parts)
+        {
+            if w.is_positive() {
+                let (su_m, sv_m) = (mid.at(1, 0), mid.at(0, 1));
+                let d_mid = cross([su_m.x, su_m.y, su_m.z], [sv_m.x, sv_m.y, sv_m.z]);
+                let (suu, suv, svv) = (wide.at(2, 0), wide.at(1, 1), wide.at(0, 2));
+                let suu3 = [suu.x, suu.y, suu.z];
+                let suv3 = [suv.x, suv.y, suv.z];
+                let svv3 = [svv.x, svv.y, svv.z];
+                let d_u = add3(cross(suu3, sv3), cross(su3, suv3));
+                let d_v = add3(cross(suv3, sv3), cross(su3, svv3));
+                let (um, vm) = (Ivl::from(u_mid), Ivl::from(v_mid));
+                let n_mid = self.n_w_direct_mode(um, vm, false)?;
+                let w_mid = self.weight_on_cell(um, vm, cku, ckv)?;
+                let (scale_w_mid, scale_w, scale_w_u, scale_w_v) = if self.rational {
+                    let wm2 = w_mid * w_mid;
+                    let w2 = w * w;
+                    let w3 = w2 * w;
+                    let four_w3 = Ivl::from(4.0) * w3;
+                    (wm2 * wm2, w2 * w2, four_w3 * wu, four_w3 * wv)
+                } else {
+                    (w_mid * w_mid, w * w, Ivl::from(0.0), Ivl::from(0.0))
+                };
+                let g_mid = sub3(scale(d_mid, scale_w_mid), n_mid);
+                let g_u = sub3(add3(scale(def_n, scale_w_u), scale(d_u, scale_w)), n_u);
+                let g_v = sub3(add3(scale(def_n, scale_w_v), scale(d_v, scale_w)), n_v);
+                let (du, dv) = (u - um, v - vm);
+                let g_box = add3(g_mid, add3(scale(g_u, du), scale(g_v, dv)));
+                let g_hi = norm(g_box).hi;
+                let denom = norm(net_n).lo.max(norm(scale(def_n, scale_w)).lo);
+                // Since g = a - b with a = scale_w * d and b = net_n, |g| < max(|a|, |b|)
+                // guarantees a . b > 0 (acute) and sin(angle(a, b)) <= |g| / max(|a|, |b|).
+                if denom > 0.0 && g_hi.is_finite() && g_hi < denom {
+                    let sin = (Ivl::from(g_hi) / Ivl::from(denom)).hi.min(1.0);
+                    let by_diff = det::asin(sin) * (1.0 + 8.0 * UNIT);
+                    best = Some(best.map_or(by_diff, |prev| prev.min(by_diff)));
+                }
+            }
+        }
+        Ok(best.map_or(Margin::Loose, Margin::Bounded))
     }
 
     /// Where in `(s0, s1)` the pcurve meets a knot line of the net its box over the part
@@ -1182,6 +1565,18 @@ fn split(pts: &[[Ivl; 3]], l: Ivl, left: bool) -> Vec<[Ivl; 3]> {
     }
 }
 
+/// Single-cell partials of `N_w` and the surface weight `w` over a box, returned by
+/// [`Use::n_w_with_partials`] so [`Use::margin_with`] can form the centred normal-difference
+/// bound without evaluating [`Use::second`] a second time.
+struct NwPartials {
+    n_u: I3,
+    n_v: I3,
+    w: Ivl,
+    wu: Ivl,
+    wv: Ivl,
+    cell: (usize, usize),
+}
+
 /// The pcurve's box over a piece or at a point, as [`Use::uv_box`] gives it.
 #[derive(Clone, Copy)]
 pub struct UvBox {
@@ -1192,6 +1587,8 @@ pub struct UvBox {
     w: Ivl,
     /// The box straddles an end of the domain.
     pub straddles: bool,
+    /// Whether clamping moved `(u, v)` onto the net's domain boundary.
+    clamped: bool,
 }
 
 /// The enclosure `x` clamped to the domain `d` as the face's evaluator clamps a parameter,
@@ -1251,11 +1648,13 @@ fn bernstein_halves(c: &[f64]) -> (Vec<f64>, Vec<f64>) {
 }
 
 /// The roots in `[lo, hi]` of the polynomial with Bernstein coefficients `c` there, as places
-/// in `[0, 1]`: none where the coefficients keep one sign, exactly one where they change sign
-/// once (found by bisection to rounding), otherwise those of each half. Out of depth or work,
-/// the piece's two ends stand for the roots it holds, and the result is `false`: the roots were
-/// not all isolated (a root of even multiplicity, or roots closer than the depth resolves).
-/// Crate-visible for `sweep::stations`' rail crossings.
+/// in `[0, 1]`, each once and in rising order: none where the coefficients keep one sign,
+/// exactly one where they change sign once (found by bisection to rounding), otherwise those of
+/// each half. A root on an end of the range, or on a point a piece is split at, is that point
+/// itself, given once (it used to come back from each piece that ends there, #33570). Out of
+/// depth or work, the piece's two ends stand for the roots it holds, and the result is `false`:
+/// the roots were not all isolated (a root of even multiplicity, or roots closer than the depth
+/// resolves). Crate-visible for `sweep::stations`' rail crossings.
 pub fn bernstein_roots(
     c: &[f64],
     lo: f64,
@@ -1270,9 +1669,27 @@ pub fn bernstein_roots(
     if first == 0.0 {
         out.push(lo);
     }
+    let isolated = bernstein_roots_between(c, lo, hi, depth, work, out);
     if last == 0.0 {
         out.push(hi);
     }
+    isolated
+}
+
+/// [`bernstein_roots`] without the two ends of the range: the roots strictly between `lo` and
+/// `hi`. A root on the point the piece is split at is the end of both halves, so it is given
+/// here, between theirs.
+fn bernstein_roots_between(
+    c: &[f64],
+    lo: f64,
+    hi: f64,
+    depth: u32,
+    work: &mut usize,
+    out: &mut Vec<f64>,
+) -> bool {
+    let (Some(&first), Some(&last)) = (c.first(), c.last()) else {
+        return true;
+    };
     let signs: Vec<bool> = c.iter().filter(|x| **x != 0.0).map(|x| *x > 0.0).collect();
     let changes = signs
         .windows(2)
@@ -1307,8 +1724,11 @@ pub fn bernstein_roots(
     *work -= 1;
     let mid = 0.5 * (lo + hi);
     let (l, r) = bernstein_halves(c);
-    let left = bernstein_roots(&l, lo, mid, depth - 1, work, out);
-    let right = bernstein_roots(&r, mid, hi, depth - 1, work, out);
+    let left = bernstein_roots_between(&l, lo, mid, depth - 1, work, out);
+    if l.last().is_some_and(|x| *x == 0.0) {
+        out.push(mid);
+    }
+    let right = bernstein_roots_between(&r, mid, hi, depth - 1, work, out);
     left && right
 }
 
@@ -1772,6 +2192,49 @@ pub fn tangent_all_along(
     decide(k, b, e, max_angle, &mut Counts::default())
 }
 
+/// Points [`sampled_tangency`] reads on each piece between the pcurves' knots, its ends
+/// included.
+const SAMPLED_POINTS: usize = 9;
+
+/// "Certify geometry" off: [`decide`] from samples. At [`SAMPLED_POINTS`] even points of each
+/// piece between the pcurves' knots, the face use normals' angle: a point whose enclosed angle
+/// is past `max_angle` is a witness ([`Tangency::NotTangent`], as the proof finds one). Where
+/// both faces are `analytic` (a plane, cylinder, cone, sphere or torus: a normal that turns
+/// smoothly along the edge) and the angle seen at every point (the enclosures' middles) is within
+/// half of `max_angle`, the faces are taken as [`Tangency::Tangent`] (seen, not proved). A spline
+/// face's normal can turn at its own knot lines between the samples, so there a Tangent is
+/// always proved. `None` otherwise (an angle seen past half, a normal not seen, or a face not
+/// analytic): the caller proves it.
+///
+/// # Errors
+///
+/// Those of the evaluations; the kernel's cancelled status.
+fn sampled_tangency(
+    k: &Kernel,
+    pair: &mut Pair,
+    max_angle: f64,
+    analytic: bool,
+) -> Result<Option<Tangency>> {
+    let mut within = analytic;
+    for (r0, r1) in pieces(&pair.breaks) {
+        k.check_cancelled(OP)?;
+        for i in 0..SAMPLED_POINTS {
+            let f = i as f64 / (SAMPLED_POINTS - 1) as f64;
+            let pt = pair.node(r0 + (r1 - r0) * f)?;
+            let Some(lo) = pt.angle_lo else {
+                return Ok(None);
+            };
+            if lo > max_angle {
+                return Ok(Some(Tangency::NotTangent));
+            }
+            let p = Vec3::new(pt.p[0].mid(), pt.p[1].mid(), pt.p[2].mid());
+            let seen = det::atan2(p.length(), pt.q.mid());
+            within &= seen.is_finite() && seen <= 0.5 * max_angle;
+        }
+    }
+    Ok(within.then_some(Tangency::Tangent))
+}
+
 /// What [`decide`] counts as it goes (for tests that pin where an edge stays undecided).
 #[derive(Debug, Default)]
 pub struct Counts {
@@ -1780,6 +2243,14 @@ pub struct Counts {
     pub not_enclosed: usize,
     /// Points evaluated on the pieces between the pcurves' knots that hold no witness.
     points: usize,
+}
+
+impl Counts {
+    /// Points evaluated across the edge's pieces.
+    #[must_use]
+    pub const fn points(&self) -> usize {
+        self.points
+    }
 }
 
 /// Counts one point against [`POLL_POINTS`], polling the kernel's cancel token (bounded work
@@ -1791,6 +2262,24 @@ fn poll(k: &Kernel, since: &mut usize) -> Result<()> {
     }
     *since += 1;
     Ok(())
+}
+
+/// Cached blend-definition evaluator reused across pieces and subdivisions of [`decide`].
+enum CachedDef<'a> {
+    None,
+    NotEnclosed,
+    Ready(Box<GnDefFace<'a>>),
+}
+
+fn build_def<'a>(k: &Kernel, def: Option<&'a Surface>) -> Result<CachedDef<'a>> {
+    let Some(def) = def else {
+        return Ok(CachedDef::None);
+    };
+    match gn_def_face_of(k, def) {
+        Ok(d) => Ok(CachedDef::Ready(Box::new(d))),
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Err(_) => Ok(CachedDef::NotEnclosed),
+    }
 }
 
 /// [`tangent_all_along`], counting into `counts`.
@@ -1807,6 +2296,35 @@ pub fn decide(
     let Some(mut pair) = Pair::of(k, b, e)? else {
         return Ok(None);
     };
+    let def_a_surf = pair.a.definition.take();
+    let def_c_surf = pair.c.definition.take();
+    let mut def_a = build_def(k, def_a_surf.as_ref())?;
+    let mut def_c = build_def(k, def_c_surf.as_ref())?;
+    // "Certify geometry" off (`Kernel::uncertified`), faces with no blend definition: sampled
+    // first ([`sampled_tangency`]); where the samples do not decide it, proved as with it on.
+    if k.uncertified() && matches!((&def_a, &def_c), (CachedDef::None, CachedDef::None)) {
+        // (a sampled Tangent only between analytic faces: a spline face's normal can turn
+        // sharply between the pcurves' knots, at its own knot lines, which the samples step past)
+        let analytic = [pair.a.eu, pair.c.eu].into_iter().all(|eu| {
+            eu1::face(b, eu)
+                .ok()
+                .flatten()
+                .and_then(|f| b.face(f).ok())
+                .and_then(|f| f.surface.as_ref())
+                .is_some_and(|s| {
+                    matches!(
+                        s.kind(),
+                        SurfaceKind::Plane(_)
+                            | SurfaceKind::Cone(_)
+                            | SurfaceKind::Sphere(_)
+                            | SurfaceKind::Torus(_)
+                    )
+                })
+        });
+        if let Some(t) = sampled_tangency(k, &mut pair, max_angle, analytic)? {
+            return Ok(Some(t));
+        }
+    }
     let mut undecided: Option<Tangency> = None;
     // points since the cancel token was last polled; full, so the first point polls
     let mut since_poll = POLL_POINTS;
@@ -1836,39 +2354,160 @@ pub fn decide(
                 break;
             }
             let Part { s0, s1, .. } = part;
-            let kind = pair.margin(k, s0, s1)?;
+            let ma = match &mut def_a {
+                CachedDef::None => Margin::Bounded(0.0),
+                CachedDef::NotEnclosed => Margin::NotEnclosed,
+                CachedDef::Ready(d) => pair.a.margin_with(k, s0, s1, d)?,
+            };
+            let mc = match &mut def_c {
+                CachedDef::None => Margin::Bounded(0.0),
+                CachedDef::NotEnclosed => Margin::NotEnclosed,
+                CachedDef::Ready(d) => pair.c.margin_with(k, s0, s1, d)?,
+            };
+            let kind = match (ma, mc) {
+                (Margin::Bounded(a), Margin::Bounded(c)) => {
+                    Margin::Bounded((a + c) * (1.0 + gamma(1)))
+                }
+                (Margin::NotEnclosed, _) | (_, Margin::NotEnclosed) => Margin::NotEnclosed,
+                _ => Margin::Loose,
+            };
             let margin = kind.angle();
+            let mid = 0.5 * (s0 + s1);
+            // When the definition is not enclosed on this box, `margin == pi` makes both a
+            // tangent proof and a witness impossible: halve immediately within the budget
+            // without spending Chebyshev evaluations on an internal split.
+            if kind == Margin::NotEnclosed {
+                poll(k, &mut since_poll)?;
+                if part.unenclosed < MAX_UNENCLOSED_SPLITS && mid > s0 && mid < s1 {
+                    let unenclosed = part.unenclosed + 1;
+                    let (depth, splits) = (part.depth, part.splits);
+                    stack.push(Part {
+                        s0: mid,
+                        s1,
+                        depth,
+                        splits,
+                        unenclosed,
+                    });
+                    stack.push(Part {
+                        s0,
+                        s1: mid,
+                        depth,
+                        splits,
+                        unenclosed,
+                    });
+                    continue;
+                }
+            }
             let t = Ivl::new(s0, s1);
             let one_cell = pair.a.one_cell(t)? && pair.c.one_cell(t)?;
-            let decided = if one_cell {
-                let mut nodes = Vec::new();
-                for t in chebyshev(s0, s1, pair.nodes) {
+            let can_split = if one_cell {
+                part.splits < MAX_SPLITS
+            } else {
+                part.depth < MAX_CELL_DEPTH
+            };
+            // When `margin > max_angle` and this part can still split, `angle + margin <= max_angle`
+            // is impossible (angle >= 0). Avoid evaluating all `D + 1` Chebyshev nodes: if a
+            // witness is still mathematically possible (`pi - margin > max_angle`), test the
+            // midpoint for an early crease witness and then split directly.
+            let decided = if margin > max_angle
+                && kind != Margin::NotEnclosed
+                && can_split
+                && mid > s0
+                && mid < s1
+            {
+                poll(k, &mut since_poll)?;
+                if std::f64::consts::PI - margin > max_angle {
+                    let pt = pair.node(mid)?;
+                    if pt.angle_lo.is_some_and(|angle| angle - margin > max_angle) {
+                        counts.points = counts.points.saturating_add(pair.points);
+                        return Ok(Some(Tangency::NotTangent));
+                    }
+                }
+                None
+            } else if one_cell {
+                // On a single cell with a usable margin, try a cheap box certificate before
+                // spending `D + 1` Chebyshev point evaluations: first direct `F_a x F_c`, then
+                // the centred mean-value bound `P(m) + (F_a' x F_c + F_a x F_c')(t) * (t - m)`
+                // which cancels shared rotation of tangent normals to O(dt^2).
+                let fast_ok = if margin <= max_angle && pair.nodes > 2 {
                     poll(k, &mut since_poll)?;
-                    nodes.push(pair.node(t)?);
+                    pair.points += 1;
+                    match (pair.a.f_box_and_deriv(t)?, pair.c.f_box_and_deriv(t)?) {
+                        (Some((fa, fat)), Some((fc, fct))) => {
+                            let p_direct = cross(fa, fc);
+                            let q_box = dot(fa, fc);
+                            if let Some(angle) = box_bound(p_direct, q_box)
+                                .filter(|&angle| angle + margin <= max_angle)
+                            {
+                                Some(angle)
+                            } else {
+                                let pt = pair.node(mid)?;
+                                if pt.angle_lo.is_some_and(|angle| angle - margin > max_angle) {
+                                    counts.points = counts.points.saturating_add(pair.points);
+                                    return Ok(Some(Tangency::NotTangent));
+                                }
+                                let p_deriv = add3(cross(fat, fc), cross(fa, fct));
+                                let p_centred = add3(pt.p, scale(p_deriv, t - Ivl::from(mid)));
+                                let meet = |a: Ivl, b: Ivl| {
+                                    let (lo, hi) = (a.lo.max(b.lo), a.hi.min(b.hi));
+                                    if lo <= hi {
+                                        Ivl::new(lo, hi)
+                                    } else {
+                                        a
+                                    }
+                                };
+                                let p_tight = [
+                                    meet(p_direct[0], p_centred[0]),
+                                    meet(p_direct[1], p_centred[1]),
+                                    meet(p_direct[2], p_centred[2]),
+                                ];
+                                box_bound(p_tight, q_box)
+                                    .filter(|&angle| angle + margin <= max_angle)
+                            }
+                        }
+                        _ => match (pair.a.f_box(t)?, pair.c.f_box(t)?) {
+                            (Some(fa), Some(fc)) => box_bound(cross(fa, fc), dot(fa, fc))
+                                .filter(|&angle| angle + margin <= max_angle),
+                            _ => None,
+                        },
+                    }
+                } else {
+                    None
+                };
+                if fast_ok.is_some() {
+                    fast_ok
+                } else {
+                    let mut nodes = Vec::new();
+                    for t in chebyshev(s0, s1, pair.nodes) {
+                        poll(k, &mut since_poll)?;
+                        nodes.push(pair.node(t)?);
+                    }
+                    // a witness
+                    if nodes
+                        .iter()
+                        .filter_map(|n| n.angle_lo)
+                        .any(|angle| angle - margin > max_angle)
+                    {
+                        // the witness piece's points count too, its nodes with them
+                        let points = pair.points.saturating_add(nodes.len());
+                        counts.points = counts.points.saturating_add(points);
+                        return Ok(Some(Tangency::NotTangent));
+                    }
+                    let degree = (pair.nodes - 1) as f64;
+                    // D^2 exact (D <= MAX_DEGREE), the product one rounding: gamma_2 covers it
+                    let eta = node_error(s0, s1) * degree * degree * (1.0 + gamma(2));
+                    part_bound(&nodes, pair.lebesgue, eta)
                 }
-                // a witness
-                if nodes
-                    .iter()
-                    .filter_map(|n| n.angle_lo)
-                    .any(|angle| angle - margin > max_angle)
-                {
-                    // the witness piece's points count too, its nodes with them
-                    let points = pair.points.saturating_add(nodes.len());
-                    counts.points = counts.points.saturating_add(points);
-                    return Ok(Some(Tangency::NotTangent));
-                }
-                let degree = (pair.nodes - 1) as f64;
-                // D^2 exact (D <= MAX_DEGREE), the product one rounding: gamma_2 covers it
-                let eta = node_error(s0, s1) * degree * degree * (1.0 + gamma(2));
-                part_bound(&nodes, pair.lebesgue, eta)
             } else {
                 // the piece meets a knot line: F is not one polynomial on it. Its enclosure
                 // over the whole piece (the hull over the cells it meets) bounds it directly
                 poll(k, &mut since_poll)?;
-                let mid = pair.node(0.5 * (s0 + s1))?;
-                if mid.angle_lo.is_some_and(|angle| angle - margin > max_angle) {
-                    // the witness piece's points count too, its midpoint with them
-                    counts.points = counts.points.saturating_add(pair.points.saturating_add(1));
+                let mid_node = pair.node(mid)?;
+                if mid_node
+                    .angle_lo
+                    .is_some_and(|angle| angle - margin > max_angle)
+                {
+                    counts.points = counts.points.saturating_add(pair.points);
                     return Ok(Some(Tangency::NotTangent));
                 }
                 pair.points += 1;
@@ -1883,7 +2522,6 @@ pub fn decide(
                 // within its own budget, as an enclosure over a box can fail and hold on its
                 // halves; past it, undecided (exit: never Tangent)
                 bound if kind == Margin::NotEnclosed => {
-                    let mid = 0.5 * (s0 + s1);
                     if part.unenclosed < MAX_UNENCLOSED_SPLITS && mid > s0 && mid < s1 {
                         let unenclosed = part.unenclosed + 1;
                         let (depth, splits) = (part.depth, part.splits);
@@ -1903,16 +2541,10 @@ pub fn decide(
                         });
                     } else {
                         counts.not_enclosed += 1;
-                        note(bound, margin, 0.5 * (s0 + s1));
+                        note(bound, margin, mid);
                     }
                 }
                 bound => {
-                    let mid = 0.5 * (s0 + s1);
-                    let can_split = if one_cell {
-                        part.splits < MAX_SPLITS
-                    } else {
-                        part.depth < MAX_CELL_DEPTH
-                    };
                     // a part whose box meets a knot line only in its rounding at an end (a line
                     // through the pcurve's knot): a sixteenth cut off that end, so the rest is one
                     // cell at once and the end part shrinks four halvings' worth per cut; any
@@ -2157,6 +2789,105 @@ impl Use {
             }
         }
         out.ok_or_else(|| invalid("a net without a cell"))
+    }
+
+    /// Exact single-cell Taylor enclosure of `H` and its partials up to order 2 on `u x v`,
+    /// with control points translated by `-centre * w` (as in [`Use::n_w_direct_mode`]). Because a
+    /// B-spline cell of degree `(p, q)` is a polynomial of degree `(p, q)`, expanding all
+    /// derivatives up to `(p, q)` at the scalar midpoint `(u.mid(), v.mid())` and summing
+    /// against exact powers of `(u - u_mid, v - v_mid)` is algebraically exact with zero
+    /// Cox-de Boor dependency blowup over wide boxes.
+    fn second_taylor(&self, u: Ivl, v: Ivl, (ku, kv): (usize, usize)) -> Result<Second> {
+        let n = &self.net;
+        let refuse = || invalid("a net's degenerate knots");
+        let (mu, mv) = (u.mid(), v.mid());
+        let bu_d = basis_all_derivs(&n.u, ku, n.p, Ivl::from(mu)).ok_or_else(refuse)?;
+        let bv_d = basis_all_derivs(&n.v, kv, n.q, Ivl::from(mv)).ok_or_else(refuse)?;
+        let (i0, j0) = (
+            ku.checked_sub(n.p).ok_or_else(refuse)?,
+            kv.checked_sub(n.q).ok_or_else(refuse)?,
+        );
+        let first =
+            n.pw.get(4 * (i0 * n.nv + j0)..4 * (i0 * n.nv + j0) + 4)
+                .ok_or_else(|| invalid("a net's control point"))?;
+        let centre = match *first {
+            [x, y, z, w] if w > 0.0 => [x / w, y / w, z / w],
+            _ => [0.0; 3],
+        };
+        let np = n.p + 1;
+        let nq = n.q + 1;
+        let zero4 = [Ivl::from(0.0); 4];
+        // Contract along v first: tmp[a_idx * nq + b_ord] = sum_{c} bv_d[b_ord][c] * shifted_cp[a_idx][c].
+        let mut tmp = vec![zero4; np * nq];
+        for a_idx in 0..np {
+            let i = (ku + a_idx).checked_sub(n.p).ok_or_else(refuse)?;
+            for c_idx in 0..nq {
+                let j = (kv + c_idx).checked_sub(n.q).ok_or_else(refuse)?;
+                let at = 4 * (i * n.nv + j);
+                let cp =
+                    n.pw.get(at..at + 4)
+                        .ok_or_else(|| invalid("a net's control point"))?;
+                let wt = Ivl::from(cp.get(3).copied().unwrap_or(1.0));
+                let shifted = [
+                    Ivl::from(cp.first().copied().unwrap_or(0.0)) - Ivl::from(centre[0]) * wt,
+                    Ivl::from(cp.get(1).copied().unwrap_or(0.0)) - Ivl::from(centre[1]) * wt,
+                    Ivl::from(cp.get(2).copied().unwrap_or(0.0)) - Ivl::from(centre[2]) * wt,
+                    wt,
+                ];
+                for b_ord in 0..nq {
+                    let fv = *bv_d
+                        .get(b_ord)
+                        .and_then(|r| r.get(c_idx))
+                        .ok_or_else(refuse)?;
+                    if let Some(slot) = tmp.get_mut(a_idx * nq + b_ord) {
+                        for (sl, &x) in slot.iter_mut().zip(&shifted) {
+                            *sl = *sl + fv * x;
+                        }
+                    }
+                }
+            }
+        }
+        // Contract along u: ders[a_ord * nq + b_ord] = d^{a_ord+b_ord} H / (du^a_ord dv^b_ord) at (mu, mv).
+        let mut ders = vec![zero4; np * nq];
+        for a_ord in 0..np {
+            for a_idx in 0..np {
+                let fu = *bu_d
+                    .get(a_ord)
+                    .and_then(|r| r.get(a_idx))
+                    .ok_or_else(refuse)?;
+                for b_ord in 0..nq {
+                    let src = *tmp.get(a_idx * nq + b_ord).ok_or_else(refuse)?;
+                    if let Some(dst) = ders.get_mut(a_ord * nq + b_ord) {
+                        for (dl, &sl) in dst.iter_mut().zip(&src) {
+                            *dl = *dl + fu * sl;
+                        }
+                    }
+                }
+            }
+        }
+        let du_pows = taylor_powers(u - Ivl::from(mu), n.p);
+        let dv_pows = taylor_powers(v - Ivl::from(mv), n.q);
+        let orders = [(0, 0), (1, 0), (0, 1), (2, 0), (1, 1), (0, 2)];
+        let mut out = [zero4; 6];
+        for (slot, (mu_ord, mv_ord)) in out.iter_mut().zip(orders) {
+            if mu_ord > n.p || mv_ord > n.q {
+                continue;
+            }
+            for ku_t in 0..=(n.p - mu_ord) {
+                let pu = *du_pows.get(ku_t).ok_or_else(refuse)?;
+                for kv_t in 0..=(n.q - mv_ord) {
+                    let pv = *dv_pows.get(kv_t).ok_or_else(refuse)?;
+                    let factor = pu * pv;
+                    let d_val = *ders
+                        .get((mu_ord + ku_t) * nq + (mv_ord + kv_t))
+                        .ok_or_else(refuse)?;
+                    for (sl, &dv_c) in slot.iter_mut().zip(&d_val) {
+                        *sl = *sl + factor * dv_c;
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// The starred partials of the net over the box `u x v` (module docs, G2), on `cell` as
@@ -3025,6 +3756,23 @@ pub fn tube_regularity(
     breaks.sort_by(f64::total_cmp);
     breaks.dedup();
     let sigma = Ivl::from(if outward { side } else { -side });
+    // a circle between two surfaces turned about its axis: `max u . k` is one value all along
+    // it, enclosed at points of the edge (`circle_tube_bounds`); the tube is regular where
+    // `(d + tol) max u . k < 1`, kept a tolerance clear of the pinch, and folds where
+    // `d max u . k >= 1`, both decided in rounded interval arithmetic
+    if let Some(pair) = pair.as_ref() {
+        if let Some((lo, hi)) = circle_tube_bounds(k, b, pair, &cn, sigma, &ivl)? {
+            let tol = Ivl::from(b.tolerance());
+            if ((Ivl::from(d) + tol) * Ivl::from(hi)).hi < 1.0 {
+                return Ok(TubeRegularity::Regular);
+            }
+            if (Ivl::from(d) * Ivl::from(lo)).lo >= 1.0 {
+                return Ok(TubeRegularity::Folds {
+                    largest: largest_clear(hi, b.tolerance()),
+                });
+            }
+        }
+    }
     let least = match tube_run(k, &cn, pair.as_ref(), sigma, d, false, &breaks)? {
         TubeRun::Regular => return Ok(TubeRegularity::Regular),
         TubeRun::Undecided => return Ok(TubeRegularity::NotCertified),
@@ -3050,6 +3798,199 @@ pub fn tube_regularity(
         }
     }
     Ok(TubeRegularity::Folds { largest })
+}
+
+/// The axis of the surface of `f` where it is turned about a line (a plane square to it, a
+/// cylinder, a cone, a sphere, a torus or any surface of revolution): a point of it and its unit direction. A plane gives
+/// its normal through its origin (any parallel line is an axis of it); `None` for any other surface.
+fn revolution_axis(b: &Brep, f: crate::topology::FaceId) -> Result<Option<(Vec3, Vec3, bool)>> {
+    let Some(surface) = crate::topology::face::p2::surface(b, f)? else {
+        return Ok(None);
+    };
+    let (o, a, plane) = match surface.kind() {
+        SurfaceKind::Plane(p) => (p.position().origin(), p.evaluate_normal(), true),
+        SurfaceKind::Cone(c) => (c.rev.position.origin(), c.rev.position.z_axis(), false),
+        SurfaceKind::Torus(t) => (t.base.position.origin(), t.base.position.z_axis(), false),
+        SurfaceKind::Sphere(s) => (s.base.position.origin(), s.base.position.z_axis(), false),
+        SurfaceKind::SurfOfRevolution(r) => (r.position.origin(), r.position.z_axis(), false),
+        _ => return Ok(None),
+    };
+    let len = a.length();
+    if !(len.is_finite() && len > 0.0) {
+        return Ok(None);
+    }
+    Ok(Some((o, a * (1.0 / len), plane)))
+}
+
+/// Not upstream (#13685's closed form): where the edge of `pair` is an arc of a circle on two
+/// surfaces turned about the circle's axis (a plane square to it, a coaxial cylinder, cone,
+/// sphere, torus or other surface of revolution; not two planes), the enclosure `(lo, hi)` of
+/// `max over the arc of u . k`, which is then one value all along the edge; `None` otherwise.
+/// Every point of such an edge is every other turned about the axis, the face normals and the
+/// curvature vector with it, so the value is the same everywhere: `cos(theta) / rho`, `rho` the
+/// edge's distance from the axis and `theta` the least angle between the arc and the direction
+/// to the axis (#13685: the tube folds past `rho / max cos(theta)`). It is enclosed at the
+/// edge's ends, quarters and middle by [`tube_bounds`] over each single point, and the
+/// enclosures are joined (the lowest lower end, the highest upper end), so a decision from it
+/// holds at every one of them. The certificate's bound over pieces of the edge's NURBS form
+/// is wider by the pieces' width (2.818 proved of 3 on a radius-3 rim).
+fn circle_tube_bounds(
+    k: &Kernel,
+    b: &Brep,
+    pair: &Pair,
+    cn: &NurbsCurve,
+    sigma: Ivl,
+    ivl: &crate::geom::extent1d::Extent1d,
+) -> Result<Option<(f64, f64)>> {
+    if pair.a.definition.is_some() || pair.c.definition.is_some() {
+        return Ok(None);
+    }
+    let (Some(fa), Some(fc)) = (eu1::face(b, pair.a.eu)?, eu1::face(b, pair.c.eu)?) else {
+        return Ok(None);
+    };
+    let (Some(sa), Some(sc)) = (revolution_axis(b, fa)?, revolution_axis(b, fc)?) else {
+        return Ok(None);
+    };
+    // the axis: of the surface that is not a plane (two planes make a line, not a circle)
+    let ((o, a, _), other) = match (sa.2, sc.2) {
+        (true, true) => return Ok(None),
+        (true, false) => (sc, sa),
+        _ => (sa, sc),
+    };
+    let tol = b.tolerance().max(1e-12);
+    let parallel = a.cross(other.1).length() <= 1e-12;
+    let off = other.0 - o;
+    let on_axis = (off - a * off.dot(a)).length() <= tol;
+    // a plane's normal only needs to be along the axis; another surface's axis is the same line
+    if !parallel || (!other.2 && !on_axis) {
+        return Ok(None);
+    }
+    // the symmetry holds of the edge's curve only where it is an exact circle about the axis
+    // (a conic's rational quadratic form); a B-spline fitted to a circle (an imported part's)
+    // has its curvature move between the points read: decided by the certificate instead
+    if !exact_circle_about(cn, o, a) {
+        return Ok(None);
+    }
+    k.check_cancelled(OP)?;
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for j in 0..=4u32 {
+        let s = ivl.evaluate(f64::from(j) / 4.0);
+        let Some((l, h)) = tube_bounds(cn, Some(pair), sigma, Ivl::from(s), Some(0.0)) else {
+            return Ok(None);
+        };
+        lo = lo.min(l);
+        hi = hi.max(h);
+    }
+    // (a lower end of minus infinity: the normals not read, no fold proved)
+    Ok(hi.is_finite().then_some((lo, hi)))
+}
+
+/// Whether `cn` is an exact circle about the line through `o` along the unit `a`, piece by
+/// piece: degree 2, in Bezier form (each inner knot of multiplicity 2), and each span a circular
+/// arc in its rational quadratic form, its ends at one distance `rho` from the axis in one plane
+/// square to it, its middle control point where the ends' tangents meet, and its middle weight
+/// `cos(theta / 2)` of the ends' (`theta` the arc's turn), each to `1e-10` of the circle's radius
+/// (plus the rounding of its coordinates); its end knots tripled (clamped).
+/// Such a curve is the circle exactly (up to the rounding of its data), its curvature
+/// `1 / rho` everywhere; anything else (a fit, a raised degree) is not taken.
+fn exact_circle_about(cn: &NurbsCurve, o: Vec3, a: Vec3) -> bool {
+    if cn.p != 2 || cn.n < 3 || cn.n % 2 == 0 {
+        return false;
+    }
+    // the ends' knots tripled (clamped: the curve starts and ends at its end control points)
+    // and the inner ones doubled: each span its own Bezier arc
+    let knot = |i: usize| cn.u.get(i).copied();
+    let (n, m) = (cn.n, cn.u.len());
+    if m != n + 3
+        || knot(0) != knot(1)
+        || knot(1) != knot(2)
+        || knot(n) != knot(n + 1)
+        || knot(n + 1) != knot(n + 2)
+    {
+        return false;
+    }
+    let spans = (cn.n - 1) / 2;
+    for i in 1..spans {
+        match (cn.u.get(1 + 2 * i), cn.u.get(2 + 2 * i)) {
+            (Some(x), Some(y)) if x == y => {}
+            _ => return false,
+        }
+    }
+    let point = |j: usize| -> Option<(Vec3, f64)> {
+        let w = *cn.pw.get(4 * j + 3)?;
+        if !(w.is_finite() && w > 0.0) {
+            return None;
+        }
+        Some((
+            Vec3::new(
+                *cn.pw.get(4 * j)? / w,
+                *cn.pw.get(4 * j + 1)? / w,
+                *cn.pw.get(4 * j + 2)? / w,
+            ),
+            w,
+        ))
+    };
+    let Some((first, _)) = point(0) else {
+        return false;
+    };
+    let off = first - o;
+    let height = off.dot(a);
+    let rho = (off - a * height).length();
+    if !(rho.is_finite() && rho > 0.0) {
+        return false;
+    }
+    // the circle's own scale, with the rounding of its coordinates (not its distance along the
+    // axis from `o`, which any point of the axis may be)
+    let eps = 1e-10 * rho + 8.0 * f64::EPSILON * first.length();
+    for i in 0..spans {
+        let (Some((p0, w0)), Some((p1, w1)), Some((p2, w2))) =
+            (point(2 * i), point(2 * i + 1), point(2 * i + 2))
+        else {
+            return false;
+        };
+        let centre = o + a * height;
+        let (r0, r2) = (p0 - centre, p2 - centre);
+        // the ends on the circle, in its plane
+        let on = |r: Vec3| (r.length() - rho).abs() <= eps && r.dot(a).abs() <= eps;
+        if !on(r0) || !on(r2) || (p1 - o).dot(a) - height > eps || height - (p1 - o).dot(a) > eps {
+            return false;
+        }
+        // the middle point where the ends' tangents meet
+        if (p1 - p0).dot(r0).abs() > eps * rho || (p1 - p2).dot(r2).abs() > eps * rho {
+            return false;
+        }
+        // its weight cos(theta / 2) of the ends' (theta < pi for a Bezier arc)
+        let cos_theta = r0.dot(r2) / (rho * rho);
+        if cos_theta.partial_cmp(&-1.0) != Some(core::cmp::Ordering::Greater) {
+            return false;
+        }
+        let half = ((1.0 + cos_theta) / 2.0).max(0.0).sqrt();
+        let ratio = w1 / (w0 * w2).sqrt();
+        if (ratio - half).abs() > 1e-10 {
+            return false;
+        }
+    }
+    true
+}
+
+/// The largest radius `r` proved to keep a tube a tolerance `tol` clear of its fold where
+/// `max u . k <= hi`: `(r + tol) hi < 1` in rounded interval arithmetic; `None` for none.
+fn largest_clear(hi: f64, tol: f64) -> Option<f64> {
+    if !(hi.is_finite() && hi > 0.0) {
+        return None;
+    }
+    let mut r = (Ivl::from(1.0) / Ivl::from(hi)).lo - tol;
+    for _ in 0..64 {
+        if r.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
+            return None;
+        }
+        if ((Ivl::from(r) + Ivl::from(tol)) * Ivl::from(hi)).hi < 1.0 {
+            return Some(r);
+        }
+        // a few units in the last place down
+        r -= r * 4.0 * f64::EPSILON;
+    }
+    None
 }
 
 /// Edge `e`'s curve as NURBS data (a line, a conic or a B-spline curve); `None` for a curve with
@@ -3392,6 +4333,32 @@ pub fn crease_turns(
     e: EdgeId,
     smooth: f64,
 ) -> Result<Vec<(f64, crate::math::Point3)>> {
+    crease_turns_with(k, b, e, smooth, true)
+}
+
+/// [`crease_turns`] by the interval sampler alone, the f64 pre-scan
+/// ([`crease_keeps_its_side`]) skipped: what the pre-scan must agree with (tests).
+///
+/// # Errors
+///
+/// As [`crease_turns`].
+#[doc(hidden)]
+pub fn crease_turns_sampled(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    smooth: f64,
+) -> Result<Vec<(f64, crate::math::Point3)>> {
+    crease_turns_with(k, b, e, smooth, false)
+}
+
+fn crease_turns_with(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    smooth: f64,
+    prescan: bool,
+) -> Result<Vec<(f64, crate::math::Point3)>> {
     if !(smooth > 0.0 && smooth < std::f64::consts::FRAC_PI_2) {
         return Err(invalid("a smooth angle in (0, pi / 2)"));
     }
@@ -3424,7 +4391,7 @@ pub fn crease_turns(
         ));
     }
     let open = det::sin(smooth);
-    if crease_keeps_its_side(k, b, e, &pair, &breaks, open)? {
+    if prescan && crease_keeps_its_side(k, b, e, &pair, &breaks, open)? {
         return Ok(Vec::new());
     }
     let mut since_poll = POLL_POINTS;
@@ -3529,6 +4496,83 @@ fn surface_normal_at(k: &Kernel, b: &Brep, eu: EdgeuseId, t: f64) -> Result<Opti
     )
 }
 
+/// The normal `S_u x S_v` of use `u`'s net (the surface the interval sampler reads) at the
+/// point of its pcurve at `t`, in f64, times the net's weight to the fourth (a positive
+/// factor): `(A_u w - A w_u) x (A_v w - A w_v)`. The pcurve's point is clamped to the net's
+/// domain where the face's evaluator clamps (`Use::uv_box`). `None` where the use has no
+/// pcurve or the net's knots do not reach the point.
+///
+/// # Errors
+///
+/// The pcurve's evaluator's.
+fn net_normal_at(k: &Kernel, b: &Brep, u: &Use, t: f64) -> Result<Option<Vec3>> {
+    let Some(pcurve) = eu1::uv_trim_curve(b, u.eu)?.0 else {
+        return Ok(None);
+    };
+    let Some(at) = pcurve.evaluate(k, t, 0, true, false)?.first().copied() else {
+        return Ok(None);
+    };
+    let n = &u.net;
+    let (mut x, mut y) = (at.x, at.y);
+    if u.clamps && !u.plane {
+        let (Some((u0, u1)), Some((v0, v1))) = (domain(&n.u, n.p), domain(&n.v, n.q)) else {
+            return Ok(None);
+        };
+        // (a domain that is not an ordered pair of numbers is no net to read: the sampler
+        // decides; `max`/`min`, not `clamp`, which panics on one)
+        if !(u0 <= u1 && v0 <= v1) {
+            return Ok(None);
+        }
+        x = x.max(u0).min(u1);
+        y = y.max(v0).min(v1);
+    }
+    let (su, sv) = (
+        crate::eval::plan::span_of(&n.u, n.p, n.nu, x),
+        crate::eval::plan::span_of(&n.v, n.q, n.nv, y),
+    );
+    let (Some([bu, dbu]), Some([bv, dbv])) = (
+        crate::eval::plan::basis_ders(&n.u, su, n.p, x),
+        crate::eval::plan::basis_ders(&n.v, sv, n.q, y),
+    ) else {
+        return Ok(None);
+    };
+    // the homogeneous point and its two partials
+    let (mut a, mut au, mut av) = ([0.0_f64; 4], [0.0_f64; 4], [0.0_f64; 4]);
+    for i in 0..=n.p {
+        let Some(ri) = (su + i).checked_sub(n.p) else {
+            return Ok(None);
+        };
+        let (Some(&nb), Some(&nd)) = (bu.get(i), dbu.get(i)) else {
+            return Ok(None);
+        };
+        for j in 0..=n.q {
+            let Some(cj) = (sv + j).checked_sub(n.q) else {
+                return Ok(None);
+            };
+            let (Some(&mb), Some(&md)) = (bv.get(j), dbv.get(j)) else {
+                return Ok(None);
+            };
+            let Some(c) = n.pw.get(4 * (ri * n.nv + cj)..4 * (ri * n.nv + cj) + 4) else {
+                return Ok(None);
+            };
+            for (l, &cl) in c.iter().enumerate() {
+                if let (Some(a), Some(au), Some(av)) = (a.get_mut(l), au.get_mut(l), av.get_mut(l))
+                {
+                    *a += nb * mb * cl;
+                    *au += nd * mb * cl;
+                    *av += nb * md * cl;
+                }
+            }
+        }
+    }
+    let [ax, ay, az, w] = a;
+    let [ux, uy, uz, wu] = au;
+    let [vx, vy, vz, wv] = av;
+    let su_w = Vec3::new(ux * w - ax * wu, uy * w - ay * wu, uz * w - az * wu);
+    let sv_w = Vec3::new(vx * w - ax * wv, vy * w - ay * wv, vz * w - az * wv);
+    Ok(Some(su_w.cross(sv_w)))
+}
+
 /// How far past its rounding an f64 reading of a sample must lie before
 /// [`crease_keeps_its_side`] trusts it, relative to the vectors' lengths. The interval
 /// sampler's values are the middles of enclosures a few units in the last place wide, and the
@@ -3568,28 +4612,32 @@ fn crease_keeps_its_side(
     breaks: &[f64],
     open: f64,
 ) -> Result<bool> {
-    // A blend's or a ball patch's net approximates its surface, which the evaluator reads
-    // instead; every other kind with a net is the B-spline surface the net is made of
-    // ([`as_b_spline`]), so the evaluator reads the same surface as the sampler.
-    if pair.a.definition.is_some() || pair.c.definition.is_some() {
-        return Ok(false);
+    // A blend's or a ball patch's net approximates its surface, which the face's evaluator
+    // reads instead: there the net itself is read in f64 ([`net_normal_at`]), the surface the
+    // sampler reads. Every other kind with a net is the B-spline surface the net is made of
+    // ([`as_b_spline`]), so its evaluator reads the same surface as the sampler.
+    let mut on_net = [false; 2];
+    for (net, u) in on_net.iter_mut().zip([&pair.a, &pair.c]) {
+        *net = u.definition.is_some()
+            || eu1::face(b, u.eu)
+                .ok()
+                .flatten()
+                .and_then(|f| b.face(f).ok())
+                .and_then(|f| f.surface.as_ref())
+                .is_none_or(|s| {
+                    matches!(
+                        s.kind(),
+                        SurfaceKind::ProceduralBlend(_) | SurfaceKind::BallPatch(_)
+                    )
+                });
     }
-    for eu in [pair.a.eu, pair.c.eu] {
-        let approximate = eu1::face(b, eu)
-            .ok()
-            .flatten()
-            .and_then(|f| b.face(f).ok())
-            .and_then(|f| f.surface.as_ref())
-            .is_none_or(|s| {
-                matches!(
-                    s.kind(),
-                    SurfaceKind::ProceduralBlend(_) | SurfaceKind::BallPatch(_)
-                )
-            });
-        if approximate {
-            return Ok(false);
+    let normal_at = |b: &Brep, u: &Use, net: bool, t: f64| -> Result<Option<Vec3>> {
+        if net {
+            net_normal_at(k, b, u, t)
+        } else {
+            surface_normal_at(k, b, u.eu, t)
         }
-    }
+    };
     let options = BinormalOptions::default();
     let mut since_poll = POLL_POINTS;
     let mut seen: Option<bool> = None;
@@ -3601,13 +4649,13 @@ fn crease_keeps_its_side(
     };
     let mid = 0.5 * (ivl.min() + ivl.max());
     let mut ways = [0.0_f64; 2];
-    for (way, eu) in ways.iter_mut().zip([pair.a.eu, pair.c.eu]) {
-        let given = match evaluate_binormal(k, b, eu, mid, false, &options) {
+    for ((way, u), net) in ways.iter_mut().zip([&pair.a, &pair.c]).zip(on_net) {
+        let given = match evaluate_binormal(k, b, u.eu, mid, false, &options) {
             Ok(at) => at.face_normal,
             Err(err) if err.is_cancelled() => return Err(err),
             Err(_) => return Ok(false),
         };
-        let own = match surface_normal_at(k, b, eu, mid) {
+        let own = match normal_at(b, u, net, mid) {
             Ok(Some(n)) => n,
             Err(err) if err.is_cancelled() => return Err(err),
             Ok(None) | Err(_) => return Ok(false),
@@ -3639,8 +4687,8 @@ fn crease_keeps_its_side(
             )]
             let t = s0 + (s1 - s0) * (j as f64 / TURN_SAMPLES as f64);
             let (Some(fa), Some(fc)) = (
-                read!(surface_normal_at(k, b, pair.a.eu, t)),
-                read!(surface_normal_at(k, b, pair.c.eu, t)),
+                read!(normal_at(b, &pair.a, on_net[0], t)),
+                read!(normal_at(b, &pair.c, on_net[1], t)),
             ) else {
                 return Ok(false);
             };
@@ -3689,6 +4737,159 @@ fn crease_keeps_its_side(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The circle gate of the tube check: a circle made as a conic (rational quadratic arcs) is
+    /// an exact circle about its axis; a polynomial curve near it (as an imported part's fitted
+    /// edge may be) is not, nor is the circle about another axis.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_fitted_circle_is_not_taken_as_an_exact_one() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::nurbs::b_spline_curve::{BSplineCurve, NurbCircleParam};
+        let mut frame = Axis2Placement::IDENTITY;
+        frame
+            .set_canonical(
+                Vec3::new(0.0, 0.0, 4.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+            )
+            .unwrap();
+        let (o, a) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        for (from, to) in [(0.0, 360.0), (0.0, 90.0), (30.0, 250.0)] {
+            let c = BSplineCurve::create_circle_segment(
+                3,
+                &frame,
+                2.0,
+                from,
+                to,
+                NurbCircleParam::Quadratic,
+            )
+            .unwrap();
+            let cn = NurbsCurve::of(&c).unwrap();
+            assert!(exact_circle_about(&cn, o, a), "{from}..{to}");
+            // the same circle about another axis is not this one
+            assert!(
+                !exact_circle_about(&cn, Vec3::new(0.1, 0.0, 0.0), a),
+                "{from}..{to}"
+            );
+        }
+        // the same axis line through another of its points, and the circle far along it: the
+        // gate is the circle's, wherever the axis is read from
+        let c = BSplineCurve::create_circle_segment(
+            3,
+            &frame,
+            2.0,
+            0.0,
+            90.0,
+            NurbCircleParam::Quadratic,
+        )
+        .unwrap();
+        let cn = NurbsCurve::of(&c).unwrap();
+        assert!(exact_circle_about(&cn, Vec3::new(0.0, 0.0, 10000.0), a));
+        let mut far = Axis2Placement::IDENTITY;
+        far.set_canonical(
+            Vec3::new(0.0, 0.0, 10000.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        )
+        .unwrap();
+        let c_far = BSplineCurve::create_circle_segment(
+            3,
+            &far,
+            1.0,
+            0.0,
+            90.0,
+            NurbCircleParam::Quadratic,
+        )
+        .unwrap();
+        let mut cn_far = NurbsCurve::of(&c_far).unwrap();
+        assert!(exact_circle_about(&cn_far, o, a));
+        // its middle control point moved off the tangents by 1e-7 of the radius: not a circle
+        let w1 = cn_far.pw[7];
+        cn_far.pw[5] += 1e-7 * w1;
+        assert!(!exact_circle_about(&cn_far, o, a));
+        // a quarter circle's data on unclamped knots is another curve (not on the circle)
+        let mut loose = NurbsCurve::of(&c).unwrap();
+        assert_eq!(loose.n, 3, "one Bezier span");
+        loose.u = vec![-2.0, -1.0, 0.0, 1.0, 2.0, 3.0];
+        assert!(!exact_circle_about(&loose, o, a));
+        // a polynomial (non-rational) curve on the same control points, as a fit of the circle
+        // without its weights: within a few percent of the circle, its curvature moving along it
+        let c = BSplineCurve::create_circle_segment(
+            3,
+            &frame,
+            2.0,
+            0.0,
+            360.0,
+            NurbCircleParam::Quadratic,
+        )
+        .unwrap();
+        let mut cn = NurbsCurve::of(&c).unwrap();
+        for q in cn.pw.chunks_exact_mut(4) {
+            let w = q[3];
+            for x in q.iter_mut().take(3) {
+                *x /= w;
+            }
+            q[3] = 1.0;
+        }
+        assert!(!exact_circle_about(&cn, o, a));
+    }
+
+    /// Why a fitted circle must not take the five-point closed form: a cubic B-spline through
+    /// nine points of a circle of radius 2 (the kind of edge an imported part carries) has a
+    /// curvature that moves between the points the closed form reads (the edge's ends, quarters
+    /// and middle). Somewhere between them it is larger than the largest of the five
+    /// enclosures, so there are distances `d` with `d |k| < 1` at all five points (the closed
+    /// form would call the tube regular there, where the arc of normals holds the direction to
+    /// the axis) while `d |k| > 1` elsewhere on the edge (the tube folds).
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::disallowed_methods)]
+    fn a_fitted_circles_curvature_peaks_between_the_points_the_closed_form_reads() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_fit::p1::ParamMethod;
+        let pts: Vec<Vec3> = (0..=8)
+            .map(|i| {
+                let t = f64::from(i) * core::f64::consts::PI / 4.0;
+                Vec3::new(2.0 * det::cos(t), 2.0 * det::sin(t), 4.0)
+            })
+            .collect();
+        let fit = BSplineCurve::create_interpolating_curve(
+            ParamMethod::ChordLength,
+            3,
+            3,
+            &pts,
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
+        let cn = NurbsCurve::of(&fit).unwrap();
+        let (t0, t1) = (cn.u[cn.p], cn.u[cn.n]);
+        // |k| enclosed at one parameter, as tube_bounds reads it
+        let kmag = |t: f64| -> Ivl {
+            let ders = curve_derivs_over(&cn, Ivl::from(t), 2, None).unwrap();
+            let (d1, d2) = (ders[1], ders[2]);
+            let (c1, c2) = ([d1.x, d1.y, d1.z], [d2.x, d2.y, d2.z]);
+            let speed2 = dot(c1, c1);
+            let along = dot(c2, c1) / speed2;
+            norm(scale(sub3(c2, scale(c1, along)), Ivl::from(1.0) / speed2))
+        };
+        let five = (0..=4u32)
+            .map(|j| kmag(t0 + (t1 - t0) * f64::from(j) / 4.0).hi)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let peak = (0..=400u32)
+            .map(|j| kmag(t0 + (t1 - t0) * f64::from(j) / 400.0).lo)
+            .fold(f64::NEG_INFINITY, f64::max);
+        // the closed form's limit 1 / five is past the fold at 1 / peak
+        assert!(peak > five * (1.0 + 1e-3), "peak {peak} five {five}");
+        assert!(1.0 / peak < 1.0 / five);
+        // and the gate turns the fit away, to the certificate
+        assert!(!exact_circle_about(
+            &cn,
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0)
+        ));
+    }
 
     thread_local! {
         /// How many samples [`crease_turns`]'s interval sampler has read on this thread.
@@ -4016,6 +5217,32 @@ mod tests {
             &mut touch,
         );
         assert!(touch.iter().all(|&x| x == 0.5), "{touch:?}");
+    }
+
+    /// #33570: a root on a point a piece is split at came back from each piece that ends there:
+    /// (s - 1/2)(s - 3/4) gave 0.5 three times and 0.75 twice. Each root is given once, in rising
+    /// order; so are roots on the ends of the range.
+    #[test]
+    fn a_bernstein_root_on_a_split_point_is_given_once() {
+        let find = |c: &[f64]| {
+            let (mut roots, mut work) = (Vec::new(), MAX_SUBDIVISIONS);
+            let isolated = bernstein_roots(c, 0.0, 1.0, MAX_DEPTH, &mut work, &mut roots);
+            (isolated, roots)
+        };
+        // s^2 - (5/4) s + 3/8: 3/8, 3/8 - 5/8, 3/8 - 5/4 + 1
+        assert_eq!(find(&[0.375, -0.25, 0.125]), (true, vec![0.5, 0.75]));
+        // s (s - 1/2)(s - 1), roots on both ends and on the first split: 0, 1/6, -1/6, 0
+        assert_eq!(
+            find(&[0.0, 1.0 / 6.0, -1.0 / 6.0, 0.0]),
+            (true, vec![0.0, 0.5, 1.0])
+        );
+        // (s - 1/4)(s - 3/4), as before: neither root on the first split
+        assert_eq!(
+            find(&[0.1875, 0.1875 - 0.5, 0.1875]),
+            (true, vec![0.25, 0.75])
+        );
+        // the double root at 1/2: once
+        assert_eq!(find(&[0.25, -0.25, 0.25]).1, vec![0.5]);
     }
 
     /// `P(t) = -1 + (8/3) t^2` along one direction, `Q = 1`: at the 3 Chebyshev points of
@@ -4680,6 +5907,93 @@ mod tests {
         );
         assert!(knot_lines(&[0.0, 0.0, 1.0, 1.0], 1).is_empty());
     }
+
+    /// `basis_all_derivs` agrees with `basis2` on orders 0..=2 and its midpoint Taylor
+    /// expansion over a narrow cubic Bezier span (like a procedural blend's u-knots) strictly
+    /// encloses every sampled value and first derivative while staying orders of magnitude
+    /// tighter than unshifted interval Cox-de Boor.
+    #[test]
+    fn basis_all_derivs_matches_basis2_and_tightens_span_enclosure() {
+        let a = 1.317_931_311_342_172_2;
+        let b = 1.363_377_218_629_833_2;
+        let knots = [a - 0.05, a, a, a, b, b, b, b + 0.05];
+        let k = 3;
+        let p = 3;
+        let box_u = Ivl::new(a, b);
+        let mid = box_u.mid();
+        let all = basis_all_derivs(&knots, k, p, Ivl::from(mid)).unwrap();
+        let b2 = basis2(&knots, k, p, Ivl::from(mid)).unwrap();
+        for (m, b2_row) in b2.iter().enumerate() {
+            for (j, (&a_val, &b_val)) in all[m].iter().zip(b2_row).enumerate() {
+                assert!(
+                    (a_val.mid() - b_val.mid()).abs() < 1e-10 * (1.0 + b_val.mag()),
+                    "order {m} j={j}: {a_val:?} vs {b_val:?}"
+                );
+            }
+        }
+        // Cubic polynomial with control values [1.0, 1.2, 1.35, 1.4] on [a, b].
+        let cps = [1.0_f64, 1.2, 1.35, 1.4];
+        let mut d_mid = [Ivl::from(0.0); 4];
+        for (ord, slot) in d_mid.iter_mut().enumerate() {
+            for (&bi, &c) in all[ord].iter().zip(&cps) {
+                *slot = *slot + bi * Ivl::from(c);
+            }
+        }
+        let pows = taylor_powers(box_u - Ivl::from(mid), p);
+        let mut val_taylor = Ivl::from(0.0);
+        let mut der_taylor = Ivl::from(0.0);
+        for kt in 0..=p {
+            val_taylor = val_taylor + pows[kt] * d_mid[kt];
+            if kt < p {
+                der_taylor = der_taylor + pows[kt] * d_mid[kt + 1];
+            }
+        }
+        // Every sampled point in [a, b] lies inside both Taylor enclosures.
+        for s in 0..=32 {
+            let t = a + (b - a) * (f64::from(s) / 32.0);
+            let (nb, db) = basis(&knots, k, p, Ivl::from(t)).unwrap();
+            let mut v = Ivl::from(0.0);
+            let mut dv = Ivl::from(0.0);
+            for ((&bi, &di), &c) in nb.iter().zip(&db).zip(&cps) {
+                v = v + bi * Ivl::from(c);
+                dv = dv + di * Ivl::from(c);
+            }
+            assert!(
+                val_taylor.lo <= v.mid() && v.mid() <= val_taylor.hi,
+                "s={s}: {v:?} outside {val_taylor:?}"
+            );
+            assert!(
+                der_taylor.lo <= dv.mid() && dv.mid() <= der_taylor.hi,
+                "s={s}: {dv:?} outside {der_taylor:?}"
+            );
+        }
+        // Direct Cox-de Boor over [a, b] blows up compared to exact Taylor.
+        let (_, db_direct) = basis(&knots, k, p, box_u).unwrap();
+        let mut der_direct = Ivl::from(0.0);
+        for (&di, &c) in db_direct.iter().zip(&cps) {
+            der_direct = der_direct + di * Ivl::from(c);
+        }
+        let w_taylor = der_taylor.hi - der_taylor.lo;
+        let w_direct = der_direct.hi - der_direct.lo;
+        assert!(
+            w_taylor * 10.0 < w_direct,
+            "expected Taylor ({w_taylor:.3e}) much tighter than direct ({w_direct:.3e})"
+        );
+    }
+
+    #[test]
+    fn clamp_to_span_restricts_interior_box_and_keeps_exterior() {
+        let knots = [0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0];
+        let dom = domain(&knots, 2);
+        // Box [1.0, 2.0] meets span 2 ([0.0, 1.0]) only at 1.0, and span 4 ([1.0, 2.0]) on [1.0, 2.0].
+        let c_left = clamp_to_span(Ivl::new(1.0, 2.0), &knots, 2, dom);
+        assert_eq!((c_left.lo, c_left.hi), (1.0, 1.0));
+        let c_right = clamp_to_span(Ivl::new(1.0, 2.0), &knots, 4, dom);
+        assert_eq!((c_right.lo, c_right.hi), (1.0, 2.0));
+        // Box extending outside domain is left unclamped (for continued-net evaluation).
+        let c_out = clamp_to_span(Ivl::new(-0.5, 0.5), &knots, 2, dom);
+        assert_eq!((c_out.lo, c_out.hi), (-0.5, 0.5));
+    }
 }
 
 #[cfg(test)]
@@ -4742,6 +6056,48 @@ mod g2_tests {
             .expect("the tangent line's edge")
             .0;
         (k, b, e)
+    }
+
+    /// "Certify geometry" off ([`sampled_tangency`]): at the smooth-edge test's angle (0.5
+    /// degrees) every edge of a cylinder, a frustum and a wall running tangentially into a
+    /// cylinder gets the verdict it gets proved: the seams and the wall's tangent line
+    /// [`Tangency::Tangent`], the rims [`Tangency::NotTangent`].
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::field_reassign_with_default)]
+    fn sampled_tangency_agrees_with_the_proof_on_smooth_and_sharp_edges() {
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::{create_cone, create_cylinder};
+        use crate::query::api_queries::get_edges;
+        let half = 0.5_f64.to_radians();
+        let mut k = Kernel::default();
+        let o = Point3::new(0.0, 0.0, 0.0);
+        let cylinder = create_cylinder(&mut k, o, 3.0, 7.0).unwrap();
+        let frustum = create_cone(&mut k, o, 5.0, 2.0, 4.0).unwrap();
+        let (_, wall, _) = wall_into_cylinder();
+        let (mut tangent, mut sharp) = (0, 0);
+        for mut b in [cylinder, frustum, wall] {
+            for e in get_edges(&b).unwrap() {
+                let mut fast = Kernel::default();
+                fast.certify_geometry = false;
+                // (an edge use with no pcurve is refused either way)
+                let (Ok(proved), sampled) = (
+                    tangent_all_along(&k, &mut b, e, half),
+                    tangent_all_along(&fast, &mut b, e, half),
+                ) else {
+                    continue;
+                };
+                assert_eq!(sampled.unwrap(), proved, "{e:?}");
+                match proved {
+                    Some(Tangency::Tangent) => tangent += 1,
+                    Some(Tangency::NotTangent) => sharp += 1,
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            tangent >= 3 && sharp >= 3,
+            "{tangent} tangent, {sharp} sharp"
+        );
     }
 
     /// A 20 x 10 x 4 box from (0, -5, 0) united with a cylinder of radius 5, 4 high, about the

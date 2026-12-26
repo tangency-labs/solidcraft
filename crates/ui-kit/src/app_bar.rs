@@ -1459,6 +1459,11 @@ fn agent_ink(t: &Tokens, status: TabAgentStatus) -> egui::Color32 {
     }
 }
 
+/// How often a working Assistant's dot asks for a frame. Its pulse takes about two seconds and
+/// the dot is a few pixels wide: ten steps a second look smooth, and faster only repaints the
+/// whole window, for minutes, for steps nobody sees.
+const AGENT_PULSE_FRAME: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// The Assistant's dot centred at `c`. A working one pulses gently while animation is on.
 fn paint_agent_dot(ui: &egui::Ui, c: Pos2, status: TabAgentStatus) {
     let t = Tokens::get();
@@ -1466,7 +1471,7 @@ fn paint_agent_dot(ui: &egui::Ui, c: Pos2, status: TabAgentStatus) {
     if status == TabAgentStatus::Working && ui.ctx().global_style().animation_time > 0.0 {
         let time = ui.input(|i| i.time) as f32;
         ink = ink.gamma_multiply(0.65 + 0.35 * (0.5 + 0.5 * (time * 3.0).sin()));
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+        ui.ctx().request_repaint_after(AGENT_PULSE_FRAME);
     }
     ui.painter().circle_filled(c, AGENT_DOT_RADIUS, ink);
 }

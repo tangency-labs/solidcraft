@@ -54,6 +54,8 @@ pub const TABLE: &[(&str, Class)] = &[
     // `msg!`: message ids checked against the English catalog at compile time (proc-macro, no
     // workspace dependencies)
     ("ui-text-macros", Class::Standalone),
+    // `#[plugin]`: UI kit functions a plugin panel may call (proc-macro, no workspace dependencies)
+    ("ui-kit-macros", Class::Shared),
     // the 3Dconnexion driver's client API on macOS (no workspace dependencies)
     ("3dx-client", Class::Standalone),
     // security-scoped bookmarks for the Mac App Store build (no workspace dependencies; #26091)
@@ -84,6 +86,9 @@ pub const TABLE: &[(&str, Class)] = &[
     ("feature-plastic", Class::Layer(1)),
     // weld symbols and their drawing, on geom's shapes; spot, seam and projection weld bodies through the kernel adapter
     ("feature-weld", Class::Layer(1)),
+    // the curved-face weld bead builder feature-weld calls, through the kernel adapter (welds #35311: its maths
+    // moves to solidcore in a later pass)
+    ("weld-curved", Class::Layer(1)),
     // the older wrapper over solidcore, which the adapter still calls for the families not yet on solidcore-ops
     ("smlib", Class::Layer(1)),
     // STEP (ISO 10303) exchange structure and geometry, no modelling backend
@@ -169,7 +174,7 @@ pub const TABLE: &[(&str, Class)] = &[
 /// Explicit orderings *within* a layer (earlier may be used by later).
 /// geom uses math, the kernel services and the kernel interface's eval traits; the kernel services use math and those traits and re-export kernel-api's forms. The GPU crate is used by the UI and the MCP server. The
 /// kernel adapter uses `step` and is used by sketch and by every feature crate. io is used by the
-/// exchange snapshot and uses cadmpeg. holes is used by fabrication, and sheet metal by plastic.
+/// exchange snapshot and uses cadmpeg. holes is used by fabrication, and sheet metal by plastic and welds.
 pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["math", "geom"],
     &["kernel-services", "geom"],
@@ -191,15 +196,21 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["kernel", "feature-cell-grid"],
     &["kernel", "feature-contact"],
     &["kernel", "feature-fabrication"],
+    // feature-forms takes solidcore's Forms maths through the router (`form_services`)
+    &["kernel", "feature-forms"],
     &["kernel", "feature-frames"],
     &["kernel", "feature-holes"],
     &["kernel", "feature-mesh-fit"],
     &["kernel", "feature-plastic"],
+    &["kernel", "weld-curved"],
+    &["weld-curved", "feature-weld"],
     &["kernel", "feature-shaft-spline"],
     &["kernel", "feature-sheet-metal"],
     &["kernel", "feature-weld"],
     &["feature-holes", "feature-fabrication"],
     &["feature-sheet-metal", "feature-plastic"],
+    // a stake weld crosses its path's corners the way sheet metal routes them
+    &["feature-sheet-metal", "feature-weld"],
     // a command family builds on the engine; engine-app installs every family
     &["engine", "engine-cam", "engine-app"],
     // the engine's integration tests install every family first (dev only: cargo refuses a normal cycle)
@@ -335,10 +346,11 @@ pub const ADAPTER_PACKAGES: &[&str] = &["solidcraft-kernel-solidcore"];
 /// adapter needs that the interface does not export fails their build.
 pub const PROBE_CRATES: &[&str] = &["solidcraft-kernel-probe"];
 
-/// The one crate that may use Rhai (docs/design/scripting.md, section 1).
+/// The one crate that may embed a script engine (docs/design/scripting.md, section 1): Rhai, and
+/// TypeScript on QuickJS-NG (RFC #32260).
 pub const SCRIPT_CRATE: &str = "craft-script";
 /// Embedded script engines: only [`SCRIPT_CRATE`] may depend on one.
-pub const SCRIPT_ENGINES: &[&str] = &["rhai"];
+pub const SCRIPT_ENGINES: &[&str] = &["rhai", "rquickjs"];
 
 impl std::fmt::Display for Violation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -399,8 +411,47 @@ pub fn check(crates: &[Crate]) -> Vec<String> {
         Ok(found) => violations.extend(found),
         Err(error) => violations.push(error),
     }
+    match std::fs::read_to_string(crate::root().join(CAD_VALUES_MANIFEST)) {
+        Ok(text) => violations.extend(cad_values_deps(&text)),
+        Err(error) => violations.push(format!("{CAD_VALUES_MANIFEST}: {error}")),
+    }
     violations.sort();
     violations
+}
+
+/// The neutral values crate's manifest (docs/design/kernel-layer.md §3, "The neutral crate").
+const CAD_VALUES_MANIFEST: &str = "solidcore/crates/cad-values/Cargo.toml";
+
+/// `cad-values` names no solidcore crate in any dependency table (normal, build, dev, or a
+/// target's), the neutral maths crates included (its manifest: serde only): the record's schema moves into it, and kernel-api will depend on it alone, so it must
+/// never pull a kernel back in (§3, steps 4 and 5). It is not in the app workspace, so the
+/// metadata rules above never see its dependencies.
+fn cad_values_deps(manifest: &str) -> Vec<String> {
+    let doc: toml::Table = match manifest.parse() {
+        Ok(doc) => doc,
+        Err(error) => return vec![format!("{CAD_VALUES_MANIFEST}: {error}")],
+    };
+    let kinds = ["dependencies", "build-dependencies", "dev-dependencies"];
+    let mut tables: Vec<&toml::Table> = kinds.iter().filter_map(|k| doc.get(*k).and_then(toml::Value::as_table)).collect();
+    if let Some(targets) = doc.get("target").and_then(toml::Value::as_table) {
+        for target in targets.values().filter_map(toml::Value::as_table) {
+            tables.extend(kinds.iter().filter_map(|k| target.get(*k).and_then(toml::Value::as_table)));
+        }
+    }
+    let mut out: Vec<String> = tables
+        .iter()
+        .flat_map(|t| t.iter())
+        .filter(|(name, spec)| {
+            let package = spec.get("package").and_then(toml::Value::as_str).unwrap_or(name);
+            [package, name.as_str()].iter().any(|n| *n == "solidcore" || n.starts_with("solidcore-") || n.starts_with("step-"))
+        })
+        .map(|(name, _)| {
+            format!("cad-values depends on `{name}`; the neutral values crate names no solidcore crate (docs/design/kernel-layer.md §3)")
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// The workspace-only metadata used for layer ordering stops at external packages. Ask Cargo
@@ -654,10 +705,22 @@ pub fn from_metadata(meta: &Value, root: Option<&std::path::Path>) -> Result<Vec
 /// their own (`solidcore-numerics` and `solidcore-nurbs`, and `solidcore-geom` once it is cut out of
 /// the kernel; `cad-geom` until it folds into it), and `solidcore-failure`, the plain data of a
 /// failure (its kinds, codes and classes) that a kernel interface names and `cad-refusals` folds
-/// into (RFC 0024 §14.2). They hold no body, topology, record or kernel error, so they are not
-/// solidcore dependencies for the seam, adapter or coupling rules.
-pub const NEUTRAL_CRATES: &[&str] =
-    &["cad-values", "cad-mesh", "cad-geom", "cad-refusals", "solidcore-failure", "solidcore-numerics", "solidcore-geom", "solidcore-nurbs"];
+/// into (RFC 0024 §14.2), `solidcore-weld-values`, a weld bead operation's plain values, and
+/// `solidcore-par`, the one way threads that a call waits for are started (a browser build can
+/// install its worker pool there). They hold no body, topology, record or kernel error, so they are
+/// not solidcore dependencies for the seam, adapter or coupling rules.
+pub const NEUTRAL_CRATES: &[&str] = &[
+    "cad-values",
+    "cad-mesh",
+    "cad-geom",
+    "cad-refusals",
+    "solidcore-failure",
+    "solidcore-geom",
+    "solidcore-numerics",
+    "solidcore-nurbs",
+    "solidcore-par",
+    "solidcore-weld-values",
+];
 
 /// The allowlist of today's direct uses of solidcore's inner crates.
 pub const SEAM_LIST: &str = "xtask/solidcore-seam.txt";
@@ -1029,6 +1092,53 @@ pub fn cadmpeg_check(manifests: &[(String, String)], allow: &str) -> Vec<String>
     errors
 }
 
+/// The window's crate, which the workspace takes without its default features.
+const UI_CRATE: &str = "solidcraft-ui-egui";
+
+/// The window-features rule: an app (a manifest under `apps/`) that depends on `solidcraft-ui-egui` has every
+/// default feature of that crate on in its own default build. The workspace takes the crate without its defaults,
+/// while its own tests run with them, so what sits behind a feature an app forgets is missing from the shipped
+/// window and every test stays green. `manifests` are (repo-relative path, text). Returns the messages, sorted.
+pub fn window_features_check(manifests: &[(String, String)]) -> Vec<String> {
+    let strings = |v: Option<&toml::Value>| -> Vec<String> {
+        v.and_then(toml::Value::as_array).into_iter().flatten().filter_map(toml::Value::as_str).map(str::to_owned).collect()
+    };
+    let docs: Vec<(&str, toml::Table)> = manifests.iter().filter_map(|(f, t)| Some((f.as_str(), t.parse().ok()?))).collect();
+    let is_ui = |d: &toml::Table| d.get("package").and_then(|p| p.get("name")).and_then(toml::Value::as_str) == Some(UI_CRATE);
+    let Some((_, ui)) = docs.iter().find(|(_, d)| is_ui(d)) else {
+        return vec![format!("no manifest of `{UI_CRATE}` found: the window-features rule has nothing to read")];
+    };
+    let wanted = strings(ui.get("features").and_then(|f| f.get("default")));
+    let mut errors = Vec::new();
+    for (file, doc) in docs.iter().filter(|(f, _)| f.starts_with("apps/")) {
+        let Some(dep) = doc.get("dependencies").and_then(|d| d.get(UI_CRATE)) else { continue };
+        let mut on = strings(dep.get("features"));
+        // What the app's own defaults turn on, one feature of its own leading to the next.
+        let features = doc.get("features");
+        let (mut open, mut seen) = (vec!["default".to_owned()], Vec::new());
+        while let Some(name) = open.pop() {
+            if seen.contains(&name) {
+                continue;
+            }
+            for entry in strings(features.and_then(|f| f.get(&name))) {
+                match entry.split_once('/') {
+                    Some((krate, feature)) if krate.trim_end_matches('?') == UI_CRATE => on.push(feature.to_owned()),
+                    Some(_) => {}
+                    None => open.push(entry),
+                }
+            }
+            seen.push(name);
+        }
+        for feature in wanted.iter().filter(|f| !on.contains(f)) {
+            errors.push(format!(
+                "{file}: its default build leaves out `{UI_CRATE}/{feature}`, so what the window has behind `{feature}` is missing from the app while {UI_CRATE}'s own tests have it; add it to the app's `{feature}` feature"
+            ));
+        }
+    }
+    errors.sort();
+    errors
+}
+
 pub fn describe(class: Option<Class>) -> String {
     match class {
         Some(Class::Layer(l)) => format!("L{l}"),
@@ -1311,6 +1421,26 @@ mod tests {
                 assert!(v.iter().any(|v| matches!(v, Violation::ProbeBeyondKernelApi { dep: d, .. } if d == dep)), "{dep} [{kind:?}]");
             }
         }
+    }
+
+    #[test]
+    fn cad_values_names_no_solidcore_crate() {
+        let today = std::fs::read_to_string(crate::root().join(CAD_VALUES_MANIFEST)).unwrap_or_default();
+        assert!(today.contains("[dependencies]"), "read {CAD_VALUES_MANIFEST}");
+        assert_eq!(cad_values_deps(&today), Vec::<String>::new());
+        let plain = "[dependencies]\nserde = \"1\"\n[dev-dependencies]\nserde_json = \"1\"\n";
+        assert!(cad_values_deps(plain).is_empty());
+        for bad in [
+            "[dependencies]\nsolidcore-record = { path = \"../solidcore-record\" }\n",
+            "[dev-dependencies]\nsolidcore-ops = \"0.1\"\n",
+            "[build-dependencies]\nsolidcore = \"1\"\n",
+            "[target.'cfg(unix)'.dependencies]\nsolidcore-kernel = \"1\"\n",
+            "[dependencies]\nrecord = { package = \"solidcore-record\", version = \"1\" }\n",
+        ] {
+            assert_eq!(cad_values_deps(bad).len(), 1, "{bad}");
+        }
+        // not even the open maths crates: cad-values computes nothing
+        assert_eq!(cad_values_deps("[dependencies]\nsolidcore-numerics = \"1\"\n").len(), 1);
     }
 
     #[test]
@@ -1632,5 +1762,40 @@ mod tests {
         assert!(e[0].contains("no longer used"));
         assert_eq!(cadmpeg_check(&[], "crates/kernel/Cargo.toml -> cadmpeg-ir\n").len(), 1);
         assert_eq!(cadmpeg_check(&[], "crates/kernel/Cargo.toml cadmpeg-ir  #24808\n").len(), 1);
+    }
+
+    #[test]
+    fn an_app_turns_on_every_default_feature_of_the_window_crate() {
+        const DEP: &str = "[dependencies]\nsolidcraft-ui-egui = { workspace = true }\n";
+        let m = |app: &str| {
+            let ui = "[package]\nname = \"solidcraft-ui-egui\"\n[features]\ndefault = [\"usage-stats\", \"solidcore\"]\n";
+            vec![("crates/ui-egui/Cargo.toml".to_owned(), ui.to_owned()), ("apps/a/Cargo.toml".to_owned(), app.to_owned())]
+        };
+        // Named for the engine only, as both apps were.
+        let forgot = "[features]\ndefault = [\"solidcore\", \"usage-stats\"]\nsolidcore = [\"solidcraft-engine/solidcore\"]\nusage-stats = [\"solidcraft-ui-egui/usage-stats\"]\n";
+        let e = window_features_check(&m(&format!("{forgot}{DEP}")));
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert!(e[0].starts_with("apps/a/Cargo.toml:") && e[0].contains("`solidcraft-ui-egui/solidcore`"), "{e:?}");
+        // Through a feature of its own that another one turns on, or on the dependency itself.
+        let through = "[features]\ndefault = [\"all\"]\nall = [\"solidcore\", \"solidcraft-ui-egui/usage-stats\"]\nsolidcore = [\"solidcraft-ui-egui/solidcore\"]\n";
+        assert!(window_features_check(&m(&format!("{through}{DEP}"))).is_empty());
+        let on_dep = "[dependencies]\nsolidcraft-ui-egui = { workspace = true, features = [\"solidcore\", \"usage-stats\"] }\n";
+        assert!(window_features_check(&m(on_dep)).is_empty());
+        // A feature the app has but doesn't turn on by default is still left out.
+        let off = "[features]\ndefault = [\"solidcraft-ui-egui/usage-stats\"]\nsolidcore = [\"solidcraft-ui-egui/solidcore\"]\n";
+        assert_eq!(window_features_check(&m(&format!("{off}{DEP}"))).len(), 1);
+        // An app without the window has nothing to turn on; a missing window crate is said.
+        assert!(window_features_check(&m("[dependencies]\nsolidcraft-engine = { workspace = true }\n")).is_empty());
+        assert_eq!(window_features_check(&[]).len(), 1);
+    }
+
+    /// The apps as they are in the repository.
+    #[test]
+    fn the_apps_in_the_repository_have_the_whole_window() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let manifests = read_all_manifests(root).unwrap();
+        let apps = manifests.iter().filter(|(f, t)| f.starts_with("apps/") && t.contains("solidcraft-ui-egui = ")).count();
+        assert!(apps >= 2, "the desktop and the web app are read: {apps}");
+        assert_eq!(window_features_check(&manifests), Vec::<String>::new());
     }
 }

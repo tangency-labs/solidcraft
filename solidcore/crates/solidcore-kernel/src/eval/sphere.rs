@@ -493,6 +493,17 @@ fn curve_coefficients(
     Ok(())
 }
 
+/// Whether a centre-relative point lies on a circle within an absolute tolerance.
+/// `axes` must be the circle's orthonormal frame, with the normal last. Both the
+/// radial error in its plane and the distance out of that plane must meet `tol`.
+#[must_use]
+pub fn point_on_circle(q: [f64; 3], axes: [[f64; 3]; 3], radius: f64, tol: f64) -> bool {
+    use cad_geom::det::DetMath;
+
+    let dot = |a: [f64; 3]| q[0] * a[0] + q[1] * a[1] + q[2] * a[2];
+    (dot(axes[0]).det_hypot(dot(axes[1])) - radius).abs() <= tol && dot(axes[2]).abs() <= tol
+}
+
 /// A circle's centre, radius and unit plane normal.
 type Circle = ([f64; 3], f64, [f64; 3]);
 
@@ -634,6 +645,16 @@ fn circle_gap_bound(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn circle_membership_checks_radius_and_plane() {
+        // A radius-five circle in the yz plane: 3² + 4² = 5².
+        let axes = [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]];
+        assert!(point_on_circle([0.0, 3.0, 4.0], axes, 5.0, 1e-9));
+        assert!(!point_on_circle([0.0, 3.0, 4.01], axes, 5.0, 1e-9));
+        assert!(!point_on_circle([0.01, 3.0, 4.0], axes, 5.0, 1e-9));
+        assert!(!point_on_circle([f64::NAN, 3.0, 4.0], axes, 5.0, 1e-9));
+    }
 
     /// A quarter of the unit circle about `o` in the plane z = o.z, rational quadratic.
     fn quarter(o: [f64; 3]) -> Curve {

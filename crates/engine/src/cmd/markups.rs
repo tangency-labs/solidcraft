@@ -17,7 +17,7 @@
 
 use serde_json::{Value, json};
 
-use solidcraft_doc::{ModelBody, ModelState, persistent_name};
+use solidcraft_doc::{Document, FeatureKind, ModelBody, ModelState, persistent_name};
 use solidcraft_geom::prelude::*;
 use solidcraft_io::markups::{self as set, Anchor, Image, Markup, Message, Outcome, Set, Status, View};
 use solidcraft_kernel::api::record::Vec3;
@@ -182,15 +182,97 @@ fn reach(b: &ModelBody) -> f64 {
     (b.body.size() * 2e-3).max(1e-3)
 }
 
-/// The body called `name`, else the one body the feature `maker` made (a body renamed since).
-fn find_body<'a>(st: &'a ModelState, name: &str, maker: u64) -> Option<&'a ModelBody> {
-    st.body(name).filter(|b| !b.body.is_mesh()).or_else(|| {
-        let mut made = st.bodies.iter().filter(|b| b.feature == maker && maker != 0 && !b.body.is_mesh());
+/// The body called `name` that the feature `maker` made (a later body can be given a gone one's
+/// name) or that Convert to Sheet Metal has remade under it, else the one body `maker` made (a body
+/// renamed since).
+fn find_body<'a>(doc: &Document, st: &'a ModelState, name: &str, maker: u64) -> Option<&'a ModelBody> {
+    st.body(name).filter(|b| maker == 0 || b.feature == maker || converted(doc, b, maker)).or_else(|| {
+        let mut made = st.bodies.iter().filter(|b| b.feature == maker && maker != 0);
         match (made.next(), made.next()) {
             (Some(b), None) => Some(b),
             _ => None,
         }
     })
+}
+
+/// Whether `b` is the sheet converted from the body of its own name, with `maker` still in the design.
+fn converted(doc: &Document, b: &ModelBody, maker: u64) -> bool {
+    doc.feature(maker).is_some()
+        && doc.feature(b.feature).is_some_and(
+            |f| matches!(&f.kind, FeatureKind::SheetConvert { body, .. } | FeatureKind::SheetSurfaceConvert { body, .. } if *body == b.name),
+        )
+}
+
+/// The body a markup is on now, as `markup.list` finds it; `face` or `edge` is the saved name of
+/// what was marked on it and `at` the point marked. The window selects through this too.
+pub fn marked_body<'a>(
+    doc: &Document,
+    st: &'a ModelState,
+    body: &str,
+    maker: u64,
+    face: Option<&str>,
+    edge: Option<&str>,
+    at: Option<[f64; 3]>,
+) -> Option<&'a ModelBody> {
+    let at = at.map(vec);
+    match (face, edge, at) {
+        (Some(face), _, Some(at)) => find_face(doc, st, body, maker, face, at).map(|(b, _)| b),
+        (_, Some(edge), Some(at)) => find_edge(doc, st, body, maker, edge, at).map(|(b, _)| b),
+        _ => find_body(doc, st, body, maker),
+    }
+}
+
+/// The body with the face named `face` marked at `at`, and its faces of that name.
+fn find_face<'a>(doc: &Document, st: &'a ModelState, body: &str, maker: u64, face: &str, at: Vec3) -> Option<(&'a ModelBody, Vec<usize>)> {
+    find_marked(doc, st, body, maker, |b| faces_named(b, face), |b, f| nearest_on_face(b, f, at).map(|(_, d)| d))
+}
+
+/// The body with the edge named `edge` marked at `at`, and its edges of that name.
+fn find_edge<'a>(doc: &Document, st: &'a ModelState, body: &str, maker: u64, edge: &str, at: Vec3) -> Option<(&'a ModelBody, Vec<usize>)> {
+    let of =
+        |b: &ModelBody| edge_face_names(b).iter().enumerate().filter(|(_, n)| !n.is_empty() && same_edge_faces(n, edge)).map(|(i, _)| i).collect();
+    find_marked(doc, st, body, maker, of, |b, i| solidcraft_kernel::edge_distance(&b.body, i, at).ok().flatten())
+}
+
+/// The body a marked face or edge is on now, and which of its faces or edges carry the saved name
+/// (`of`; `off` is how far one lies from the point marked). The body called `name` comes first,
+/// unless the point is no longer on it and is on another body of `maker` (the bodies of one feature
+/// share face names, and renames can swap theirs). Without it, a body that has it where it was
+/// marked, `maker`'s first (renamed, or joined into another), else `maker`'s one body (renamed and
+/// moved). Each body's reach goes by its size, so it is tested before distances are compared.
+fn find_marked<'a>(
+    doc: &Document,
+    st: &'a ModelState,
+    name: &str,
+    maker: u64,
+    of: impl Fn(&ModelBody) -> Vec<usize>,
+    off: impl Fn(&ModelBody, usize) -> Option<f64>,
+) -> Option<(&'a ModelBody, Vec<usize>)> {
+    let away = |b: &ModelBody, found: &[usize]| found.iter().filter_map(|i| off(b, *i)).min_by(f64::total_cmp);
+    let named = find_body(doc, st, name, maker).filter(|b| !b.body.is_mesh()).map(|b| (b, of(b))).filter(|(_, found)| !found.is_empty());
+    let by_name = named.as_ref().is_some_and(|(b, _)| b.name == name);
+    if let Some((b, found)) = &named
+        && by_name
+        && away(b, found).is_some_and(|d| d <= reach(b))
+    {
+        return named;
+    }
+    let mut sibling: Option<(f64, &ModelBody, Vec<usize>)> = None;
+    let mut other: Option<(f64, &ModelBody, Vec<usize>)> = None;
+    for b in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
+        let found = of(b);
+        let Some(d) = away(b, &found).filter(|d| *d <= reach(b)) else { continue };
+        let best = if maker != 0 && b.feature == maker { &mut sibling } else { &mut other };
+        if best.as_ref().is_none_or(|(bd, ..)| d < *bd) {
+            *best = Some((d, b, found));
+        }
+    }
+    let held = |c: Option<(f64, &'a ModelBody, Vec<usize>)>| c.map(|(_, b, found)| (b, found));
+    match held(sibling) {
+        Some(there) => Some(there),
+        None if by_name => named,
+        None => held(other).or(named),
+    }
 }
 
 /// The faces of `b` with the lasting name `name`, by B-rep face index.
@@ -207,12 +289,10 @@ fn faces_named(b: &ModelBody, name: &str) -> Vec<usize> {
 /// `model.edges` lists them, without the number that tells repeated ones apart).
 fn edge_face_names(b: &ModelBody) -> Vec<String> {
     let faces = solidcraft_doc::naming::face_names(b);
-    b.body
-        .record()
-        .edges
-        .iter()
+    let topology = b.body.topology();
+    (0..topology.edge_count())
         .map(|e| {
-            let mut n: Vec<&str> = e.uses.iter().filter_map(|u| faces.get(u.face as usize).map(String::as_str)).collect();
+            let mut n: Vec<&str> = topology.edge_faces(e).iter().filter_map(|&f| faces.get(f).map(String::as_str)).collect();
             n.sort_unstable();
             n.dedup();
             n.join("|")
@@ -248,7 +328,7 @@ fn nearest_on_face(b: &ModelBody, face: usize, p: Vec3) -> Option<(Vec3, f64)> {
 /// A point on edge `edge` of `b` near `p`, exactly: `p` taken onto the edge's two faces in turn
 /// until it lies on both (an edge is where they meet).
 fn near_edge(b: &ModelBody, edge: usize, p: Vec3) -> Option<Vec3> {
-    let faces: Vec<usize> = b.body.record().edges.get(edge)?.uses.iter().map(|u| u.face as usize).collect();
+    let faces: Vec<usize> = b.body.topology().edge_uses(edge)?.map(|u| u.face as usize).collect();
     let (first, second) = (*faces.first()?, *faces.get(1).or(faces.first())?);
     let mut q = p;
     for _ in 0..8 {
@@ -579,12 +659,13 @@ pub(crate) fn found(s: &Session, st: &ModelState, anchor: &Anchor) -> Found {
                     None => Found::Gone { why: format!("{what} was deleted or replaced"), was },
                 }
             };
-            let Some(b) = find_body(st, body, *maker) else { return gone_or_hidden(&format!("the body `{body}` this face was on")) };
-            let faces = faces_named(b, face);
-            if faces.is_empty() {
-                return gone_or_hidden(&format!("the face of `{}` it was on", b.name));
-            }
             let p = vec(*at);
+            let Some((b, faces)) = find_face(&s.doc, st, body, *maker, face, p) else {
+                return gone_or_hidden(&match find_body(&s.doc, st, body, *maker) {
+                    Some(b) => format!("the face of `{}` it was on", b.name),
+                    None => format!("the body `{body}` this face was on"),
+                });
+            };
             let r = reach(b);
             let mut best: Option<(Vec3, f64)> = None;
             for f in &faces {
@@ -610,13 +691,13 @@ pub(crate) fn found(s: &Session, st: &ModelState, anchor: &Anchor) -> Found {
                     None => Found::Gone { why: format!("{what} was deleted or replaced"), was },
                 }
             };
-            let Some(b) = find_body(st, body, *maker) else { return gone_or_hidden(&format!("the body `{body}` this edge was on")) };
             let p = vec(*at);
-            let edges: Vec<usize> =
-                edge_face_names(b).iter().enumerate().filter(|(_, n)| !n.is_empty() && same_edge_faces(n, edge)).map(|(i, _)| i).collect();
-            if edges.is_empty() {
-                return gone_or_hidden(&format!("the edge of `{}` it was on", b.name));
-            }
+            let Some((b, edges)) = find_edge(&s.doc, st, body, *maker, edge, p) else {
+                return gone_or_hidden(&match find_body(&s.doc, st, body, *maker) {
+                    Some(b) => format!("the edge of `{}` it was on", b.name),
+                    None => format!("the body `{body}` this edge was on"),
+                });
+            };
             let nearest = edges
                 .iter()
                 .filter_map(|i| solidcraft_kernel::edge_distance(&b.body, *i, p).ok().flatten().map(|d| (d, *i)))
@@ -630,7 +711,7 @@ pub(crate) fn found(s: &Session, st: &ModelState, anchor: &Anchor) -> Found {
                 None => Found::Unchecked { why: format!("the edge of `{}` could not be measured", b.name) },
             }
         }
-        Anchor::Body { body, maker, at, config } => match find_body(st, body, *maker) {
+        Anchor::Body { body, maker, at, config } => match find_body(&s.doc, st, body, *maker) {
             Some(_) => Found::Anchored { at: *at },
             None => {
                 let what = format!("the body `{body}`");
@@ -642,7 +723,10 @@ pub(crate) fn found(s: &Session, st: &ModelState, anchor: &Anchor) -> Found {
         },
         Anchor::Feature { feature, name, at } => match s.doc.features.iter().find(|f| f.id == *feature) {
             Some(_) => Found::Anchored { at: *at },
-            None => Found::Gone { why: format!("the feature `{name}` was deleted"), was: *at },
+            None => {
+                let name = s.doc.deleted_feature_names.get(feature).unwrap_or(name);
+                Found::Gone { why: format!("the feature `{name}` was deleted"), was: *at }
+            }
         },
         Anchor::Occurrence { path, name, at } => match occurrence_name(s, path) {
             Some(_) => Found::Anchored { at: *at },
@@ -652,6 +736,27 @@ pub(crate) fn found(s: &Session, st: &ModelState, anchor: &Anchor) -> Found {
         Anchor::View {} => Found::Anchored { at: None },
         Anchor::Unanchored { why, .. } => Found::Gone { why: why.clone(), was: None },
     }
+}
+
+/// `anchor` under the name its feature or component has now (a deleted feature: its last one),
+/// not the one it had when it was marked.
+fn named_now(s: &Session, anchor: &Anchor) -> Anchor {
+    let mut now = anchor.clone();
+    match &mut now {
+        Anchor::Feature { feature, name, .. } => {
+            let live = s.doc.feature(*feature).map(|f| &f.name);
+            if let Some(last) = live.or_else(|| s.doc.deleted_feature_names.get(feature)) {
+                name.clone_from(last);
+            }
+        }
+        Anchor::Occurrence { path, name, .. } => {
+            if let Some(current) = occurrence_name(s, path) {
+                *name = current;
+            }
+        }
+        _ => {}
+    }
+    now
 }
 
 /// One markup as `markup.list` gives it.
@@ -668,7 +773,7 @@ fn row(s: &Session, st: &ModelState, m: &Markup) -> Value {
         "status": m.status.word(),
         "note": m.note(),
         "thread": thread,
-        "anchor": serde_json::to_value(&m.anchor).unwrap_or(Value::Null),
+        "anchor": serde_json::to_value(named_now(s, &m.anchor)).unwrap_or(Value::Null),
         "found": found(s, st, &m.anchor).to_value(),
         "images": images,
         "by": m.by,

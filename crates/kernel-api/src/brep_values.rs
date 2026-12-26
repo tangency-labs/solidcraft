@@ -1,6 +1,7 @@
 //! Plain reads and builds of record values that need no kernel: the record curve a sketch
 //! segment is on its plane, the edges a face uses, and the analytic surface a face lies on with
-//! its outward side ([`Surf`]). Every kernel's adapter and the features
+//! its outward side ([`Surf`]), and the heap bytes a record curve holds
+//! ([`record_curve_heap_bytes`]). Every kernel's adapter and the features
 //! that build faces themselves share them.
 
 use solidcore_record::brep::{self, Brep, Frame, Loop, Shell, Surface};
@@ -103,6 +104,22 @@ pub fn natural_out(b: &Brep, face: usize) -> Option<bool> {
         Shell::Faces { faces, .. } => faces.iter().find(|f| f.face as usize == face).map(|f| f.forward),
         _ => None,
     })
+}
+
+/// Heap bytes allocated inside a [`solidcore_record::brep::Curve`] (points/knots/homogeneous buffers).
+pub fn record_curve_heap_bytes(curve: &solidcore_record::brep::Curve) -> usize {
+    match curve {
+        solidcore_record::brep::Curve::Polyline { points } => points.capacity().saturating_mul(std::mem::size_of::<[f64; 3]>()),
+        solidcore_record::brep::Curve::Spline { knots, points } => knots
+            .capacity()
+            .saturating_mul(std::mem::size_of::<f64>())
+            .saturating_add(points.capacity().saturating_mul(std::mem::size_of::<[f64; 3]>())),
+        solidcore_record::brep::Curve::RationalSpline { knots, homogeneous } => knots
+            .capacity()
+            .saturating_mul(std::mem::size_of::<f64>())
+            .saturating_add(homogeneous.capacity().saturating_mul(std::mem::size_of::<[f64; 4]>())),
+        _ => 0,
+    }
 }
 
 #[cfg(test)]

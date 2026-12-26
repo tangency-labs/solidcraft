@@ -1,8 +1,9 @@
 //! Contracts for Split Body and Split Face in `cmd/features.rs` (#13127). Both reply with the plain
 //! feature reply, [`super::features::FeatureResult`].
 //!
-//! Each takes one cutting tool, and the handler reads the first it finds in this order: a face of
-//! a body (`tool`), a sketch, then a plane. A key that is `null` counts as not given. The
+//! Each takes a cutting tool. A plane trim supplies its own ordered list. Among the original
+//! splitting tools, the handler reads the first it finds in this order: a face of a body (`tool`),
+//! a sketch, then a plane. A key that is `null` counts as not given. The
 //! contracts check the form of every tool key a call gives, so in strict a call that gives a good
 //! `tool` and a malformed `plane` is refused, where today the plane is ignored. A call that gives
 //! no tool is the handler's to refuse, with its message for a missing `plane`; whether a body,
@@ -16,7 +17,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use super::check::whole;
-use super::types::{Direction3, FaceRefs, FeatureCommon, PlaneParam, Point3, SketchRef, StringList, ToolFace, feature_common};
+use super::types::{Direction3, FaceRefs, FeatureCommon, FeatureRefList, PlaneParam, Point3, SketchRef, StringList, ToolFace, feature_common};
 
 /// Cut a body into pieces along a plane, a face of another body (its surface extended), or sketch
 /// curves (along the sketch's normal). Each piece becomes a body. A surface body split with
@@ -28,11 +29,13 @@ pub struct SplitBodyParams {
     #[serde(deserialize_with = "body")]
     pub body: String,
     /// The world point on or inside exactly one piece. That piece keeps the original body's name.
-    /// Omit this point to use the usual piece order.
+    /// Omit this point to use the usual piece order. Use it when keeping all pieces.
     #[serde(default)]
     pub keep_name_at: Option<Point3>,
-    /// A face of a body to split along, its surface extended. Read when none of `sketch`, `line`
-    /// and `curves` is given.
+    /// A face of a body to split along, its surface extended (a plane, a cylinder or a cone runs
+    /// on by itself; a bounded surface, such as a spline's, is continued straight past the edges
+    /// where its cut would end inside the body). Read when none of `sketch`, `line` and `curves`
+    /// is given.
     #[serde(default)]
     pub tool: Option<ToolFace>,
     /// With `tool`: use only the face's infinite plane, which follows the face. The face must
@@ -41,17 +44,22 @@ pub struct SplitBodyParams {
     pub tool_plane: Option<bool>,
     /// With `tool`: what of the tool body cuts. `extended` (the default): the face's surface
     /// extended. `faces`: the `tool` face and the faces at `tool_faces`, exactly as they are, not
-    /// extended. `body`: every face of the tool's surface body, exactly as it is; it also splits
+    /// extended. `body`: the whole tool body, exactly as it is: every face of a surface body, or a
+    /// solid's boundary, which leaves the part inside the solid and the rest; it also splits
     /// a surface body, into the regions the tool bodies cut it into.
     #[serde(default)]
     pub tool_sheet: Option<ToolSheet>,
     /// With `tool_sheet` `faces`: a point on each other face of the tool body that cuts.
     #[serde(default)]
     pub tool_faces: Option<Vec<Point3>>,
-    /// With `tool_sheet` `body`: more surface bodies, by name, that cut with the tool's body,
+    /// With `tool_sheet` `body`: more bodies, by name, that cut with the tool's body,
     /// each whole and exactly as it is. Each cuts the pieces it crosses through and must cut one.
     #[serde(default)]
     pub tool_bodies: Option<Vec<String>>,
+    /// With `tool_sheet` `body`: upstream features (by id or name) whose live bodies cut
+    /// alongside `tool` / `tool_bodies`, each whole and exactly as it is.
+    #[serde(default)]
+    pub tool_body_features: Option<FeatureRefList>,
     /// With `line` or `curves`: the sketch, by feature id (not its name), whose curves split the
     /// body.
     #[serde(default)]
@@ -80,6 +88,13 @@ pub struct SplitBodyParams {
     /// then it is required.
     #[serde(default)]
     pub plane: Option<PlaneParam>,
+    /// Ordered cutting planes for a plane trim. This is separate from the single
+    /// `plane` input and the face and sketch tools.
+    #[serde(default)]
+    pub trim_planes: Option<Vec<TrimPlaneParam>>,
+    /// The piece to keep. Omit it to split into all pieces for a preview.
+    #[serde(default)]
+    pub trim_piece: Option<TrimPieceParams>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -96,7 +111,13 @@ pub struct SplitFaceParams {
     /// face it is. Default: the body each point or name finds.
     #[serde(default)]
     pub body: Option<String>,
-    /// A face of a body to split along, its surface extended.
+    /// One body name per face pick, for a split across several bodies. Omit `body` when using this.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 1000))]
+    pub face_bodies: Option<Vec<String>>,
+    /// A face of a body to split along, its surface extended (a plane, a cylinder or a cone runs
+    /// on by itself; a bounded surface, such as a spline's, is continued straight past the edges
+    /// where its cut would end inside the faces).
     #[serde(default)]
     pub tool: Option<ToolFace>,
     /// A sketch, by id or name, whose curves split the faces along its normal. Read when no
@@ -116,7 +137,9 @@ pub struct SplitFaceParams {
     pub wires: Option<StringList>,
     /// With `sketch`: a non-zero direction `[x, y, z]` to sweep the curves along. Default: a
     /// planar curve along the sketch's normal, a 3D curve along the mean normal of the faces at
-    /// it. A direction lying along the face all the way along a 3D curve is refused.
+    /// it, a closed one that lies on the faces cutting them along itself only. A direction given
+    /// sweeps it through all of `faces`: a loop on the front of a cylinder cuts the back too. A
+    /// direction lying along the face all the way along a 3D curve is refused.
     #[serde(default)]
     pub direction: Option<Direction3>,
     /// The plane to split along. Read when neither `tool` nor `sketch` is given; then it is
@@ -135,8 +158,30 @@ pub enum ToolSheet {
     Extended,
     /// The picked faces, exactly as they are.
     Faces,
-    /// Every face of the tool's surface body, exactly as it is.
+    /// The whole tool body, a surface body or a solid, exactly as it is.
     Body,
+}
+
+/// A new plane or the exact definition of a plane from the split being edited.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum TrimPlaneParam {
+    /// Only in `timeline.redefine`: zero-based index in the original ordered list.
+    Saved {
+        saved_plane: usize,
+    },
+    Plane(PlaneParam),
+}
+
+/// One result of splitting a solid by the trim planes.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TrimPieceParams {
+    /// One side per plane in selection order, true for the positive side.
+    pub sides: Vec<bool>,
+    /// A point in the body's frame to distinguish disconnected pieces on the same sides.
+    #[serde(default)]
+    pub at: Option<Point3>,
 }
 
 /// Split Body's `body`, with the handler's message for anything that isn't text.

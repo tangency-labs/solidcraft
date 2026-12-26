@@ -3,9 +3,13 @@
 //! The kernel keeps [`surface_jet`], which reads a surface through its evaluator, and
 //! [`from_partials`] in its vectors.
 
-use crate::eval::plan::partials::{Partials, MAX_PARTIAL_ORDER};
 use crate::eval::SurfaceEval;
+use solidcore_nurbs::plan::partials::MAX_PARTIAL_ORDER;
+
 use crate::Vec3;
+
+/// A surface's partial derivatives on the kernel's vector, as [`SurfaceEval::partials`] gives them.
+type Partials = [[Vec3; MAX_PARTIAL_ORDER + 1]; MAX_PARTIAL_ORDER + 1];
 
 pub use solidcore_nurbs::form_fill::linkage::{Jet, Target, MAX_CONTINUITY};
 
@@ -237,8 +241,8 @@ mod tests {
     /// verbatim as the oracle the moved one is pinned to (the jet's forms only: the jet's
     /// methods moved unchanged and read no vectors).
     mod oracle {
+        use super::super::Partials;
         use super::super::{Jet, MAX_CONTINUITY};
-        use crate::eval::plan::partials::Partials;
         use crate::eval::vec::VecExt;
         use crate::Vec3;
         /// `k!` as a float (small k).

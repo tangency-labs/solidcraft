@@ -1,1 +1,0 @@
-blend: a round ending on an earlier round can close where its tangent end needs the end face extended along the seam (tangency-labs/solidcore#3649)

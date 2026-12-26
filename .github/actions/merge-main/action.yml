@@ -9,19 +9,34 @@
 # its build job compiled) passes that job's main commit as base-sha instead of today's tip.
 name: Merge today's main
 description: On a pull request, test the PR merged onto the current tip of its base branch.
+# The Clippy job passes the main commit its build directory was written from as try-base-sha, so that it
+# compiles only what the PR changes; what landed since is tested with it in the merge batch.
 inputs:
+  try-base-sha:
+    description: >-
+      Merge onto this commit of the base branch if it can be: a commit of the branch, at most 40 landings
+      and 6 hours behind its tip, with the same CI scripts, toolchain and lint settings as the tip, that the
+      PR merges onto cleanly. Else, or when empty, onto the tip.
+    required: false
+    default: ""
   base-sha:
     description: Merge onto this commit of the base branch instead of its current tip.
     required: false
     default: ""
+outputs:
+  base:
+    description: The commit of the base branch the PR was merged onto (empty when it is not a pull request).
+    value: ${{ steps.merge.outputs.base }}
 runs:
   using: composite
   steps:
     - name: Merge today's main
+      id: merge
       if: github.event_name == 'pull_request'
       shell: bash
       env:
         BASE_REF: ${{ github.event.pull_request.base.ref }}
         HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         BASE_SHA: ${{ inputs.base-sha }}
+        TRY_BASE_SHA: ${{ inputs.try-base-sha }}
       run: bash "$GITHUB_ACTION_PATH/merge-main.sh"

@@ -209,10 +209,10 @@ fn call(url: &str, timeout: std::time::Duration) -> Result<ureq::http::Response<
     // the system configuration that the preferences panel shows.
     #[cfg(target_os = "macos")]
     {
-        if ureq::Proxy::try_from_env().is_none() {
-            if let Some(proxy) = mac_proxy().and_then(|proxy| proxy.to_ureq()) {
-                builder = builder.proxy(Some(proxy));
-            }
+        if ureq::Proxy::try_from_env().is_none()
+            && let Some(proxy) = mac_proxy().and_then(|proxy| proxy.to_ureq())
+        {
+            builder = builder.proxy(Some(proxy));
         }
     }
     let agent: ureq::Agent = builder.build().into();

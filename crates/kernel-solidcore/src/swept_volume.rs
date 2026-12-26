@@ -14,6 +14,31 @@ use crate::{KernelError, Result};
 /// [`KernelError::Invalid`] for a motion or a face solidcore refuses by name (its reason kept);
 /// [`KernelError::Failed`] when the kernel cannot take the body or the build fails.
 pub fn swept_volume(b: &Body, motion: &SolidMotion) -> Result<Body> {
+    swept(b, motion, solidcore_ops::swept_volume::swept_volume).and_then(|s| held(&s))
+}
+
+/// [`swept_volume`] where the kernel joins it directly (`solidcore_ops`' `swept_volume_direct`):
+/// refused where only a slower way round would join it.
+///
+/// # Errors
+/// As [`swept_volume`].
+pub fn swept_volume_direct(b: &Body, motion: &SolidMotion) -> Result<Body> {
+    swept(b, motion, solidcore_ops::swept_volume::swept_volume_direct).and_then(|s| held(&s))
+}
+
+/// The parts of [`swept_volume`], apart (`solidcore_ops`' `swept_parts`): `b` where it starts and
+/// what each of its leading faces sweeps, whether or not they join into one solid.
+///
+/// # Errors
+/// As [`swept_volume`], but for joining the parts.
+pub fn swept_parts(b: &Body, motion: &SolidMotion) -> Result<Vec<Body>> {
+    swept(b, motion, solidcore_ops::swept_volume::swept_parts)?.iter().map(held).collect()
+}
+
+/// `sweep` of `b` under `motion`, its refusals made the kernel's own error. Refused with a crossing
+/// the kernel added, it is done once more without ([`solidcore_ops::session::settling_crossings`]):
+/// these calls do not go through `solidcraft_smlib`, which does so for the others (#39214).
+fn swept<T>(b: &Body, motion: &SolidMotion, sweep: fn(&solidcore_ops::Body, &Motion) -> solidcore_ops::Result<T>) -> Result<T> {
     b.require_brep("swept volume")?;
     let form = b.ops_body().ok_or_else(|| KernelError::Failed("swept volume: the kernel could not take the body".into()))?;
     let (ops, _) = &*form;
@@ -23,8 +48,37 @@ pub fn swept_volume(b: &Body, motion: &SolidMotion) -> Result<Body> {
         SolidMotion::Turn { point, axis, angle } => Motion::Turn { point: xyz(point), axis: xyz(axis), angle },
         SolidMotion::Screw { point, axis, angle, rise } => Motion::Screw { point: xyz(point), axis: xyz(axis), angle, rise },
     };
-    let swept = solidcore_ops::swept_volume::swept_volume(ops, &motion).map_err(|e| match e {
+    solidcore_ops::session::settling_crossings(|| sweep(ops, &motion)).map_err(|e| match e {
         solidcore_ops::Error::Unsupported(why) => KernelError::Invalid(why.into()),
+        e => KernelError::Failed(format!("swept volume: {e}")),
+    })
+}
+
+/// A swept body as the app holds it.
+fn held(swept: &solidcore_ops::Body) -> Result<Body> {
+    let (record, _) = swept.to_record().map_err(|e| KernelError::Failed(format!("swept volume: {e}")))?;
+    Body::from_record(record)
+}
+
+/// The swept volume of `b` carried along `path` without turning (`solidcore_ops`'
+/// `swept_volume_along_curve`: a ball's canal, a solid of revolution upright along a planar
+/// path), each span handed over as solidcore's exact curve. solidcore certifies the path first:
+/// one that bends tighter than the body or comes back within its size of itself is refused.
+///
+/// # Errors
+/// [`KernelError::Invalid`] for a body, a path or a span solidcore refuses by name (its reason
+/// kept); [`KernelError::Failed`] when the kernel cannot take the body or the build fails.
+pub fn swept_volume_along(b: &Body, path: &[crate::PathSeg]) -> Result<Body> {
+    b.require_brep("swept volume")?;
+    let form = b.ops_body().ok_or_else(|| KernelError::Failed("swept volume: the kernel could not take the body".into()))?;
+    let (ops, _) = &*form;
+    let curves = path.iter().map(crate::smlib_sweeps::path_curve).collect::<Result<Vec<_>>>()?;
+    let along = || solidcore_ops::swept_volume::swept_volume_along_curve(ops, &curves);
+    let swept = solidcore_ops::session::settling_crossings(along).map_err(|e| match e {
+        solidcore_ops::Error::Unsupported(why) => KernelError::Invalid(why.into()),
+        solidcore_ops::Error::Argument => {
+            KernelError::Invalid("swept volume along a path: an empty path, or one whose start gives no direction".into())
+        }
         e => KernelError::Failed(format!("swept volume: {e}")),
     })?;
     let (record, _) = swept.to_record().map_err(|e| KernelError::Failed(format!("swept volume: {e}")))?;
@@ -46,12 +100,59 @@ mod tests {
         assert!((volume - 812.0).abs() < 1e-6, "{volume}");
     }
 
-    /// A whole turn is refused by name, the reason kept.
+    /// A box from 5 to 6 off the axis and 1 wide, turned more than a whole turn: the ring of radii
+    /// 5 and `√37`, 1 high. One 6 by 1 by 1 with an edge on the axis covers each radius up to `√37`
+    /// over one arc, longer by the turn: `6 + 37 t / 2` for a turn of `t`, and the disc of that
+    /// radius for a whole one. Turned about a line that meets it at a corner alone it is refused by
+    /// name, the reason kept.
     #[test]
-    fn a_whole_turn_is_refused_by_name() {
+    fn a_whole_turn_and_a_corner_on_the_axis() {
         let v = solidcore_record::Vec3::new;
+        let turn = |angle: f64| SolidMotion::Turn { point: v(0.0, 0.0, 0.0), axis: v(0.0, 0.0, 1.0), angle };
         let b = crate::box_solid(v(5.0, 0.0, 0.0), v(6.0, 1.0, 1.0)).unwrap();
-        let r = crate::swept_volume(&b, &SolidMotion::Turn { point: v(0.0, 0.0, 0.0), axis: v(0.0, 0.0, 1.0), angle: 7.0 });
-        assert!(matches!(&r, Err(KernelError::Invalid(why)) if why.contains("whole")), "{r:?}");
+        let volume = crate::measure(&crate::swept_volume(&b, &turn(7.0)).unwrap()).unwrap().volume;
+        let ring = 12.0 * std::f64::consts::PI;
+        assert!((volume - ring).abs() < 1e-6 * ring, "{volume}, closed form {ring}");
+        let b = crate::box_solid(v(0.0, 0.0, 0.0), v(6.0, 1.0, 1.0)).unwrap();
+        for (angle, closed) in [(1.0, 24.5), (7.0, 37.0 * std::f64::consts::PI)] {
+            let volume = crate::measure(&crate::swept_volume(&b, &turn(angle)).unwrap()).unwrap().volume;
+            assert!((volume - closed).abs() < 1e-6 * closed, "{angle}: {volume}, closed form {closed}");
+        }
+        let across = SolidMotion::Turn { point: v(0.0, 0.0, 0.0), axis: v(1.0, -1.0, 0.0), angle: 1.0 };
+        let r = crate::swept_volume(&b, &across);
+        assert!(matches!(&r, Err(KernelError::Invalid(why)) if why.contains("corner on the axis")), "{r:?}");
+    }
+
+    /// Two boxes turned half a turn about an axis a degree or so off their edges (#39214). The union
+    /// of the parts is refused with a crossing the kernel adds and builds without it, so the sweep
+    /// is tried again as every other operation is. The volumes are what 0.71.0 gave before crossings
+    /// were added, and agree with the integral of `r` times the angle covered over the axis' half
+    /// plane.
+    #[test]
+    fn a_turn_refused_with_an_added_crossing_is_done_again_without() {
+        let v = solidcore_record::Vec3::new;
+        for (corner, size, axis, volume) in [
+            (
+                [-3.9968972089833947, 4.818733728233173, -6.101767896302659],
+                [6.8381372904703, 3.068035653100324, 2.152381982814795],
+                [-0.01157475597978666, 0.015178152500809838, -1.0330954467435935],
+                236.836260,
+            ),
+            (
+                [-8.669097966315691, -9.433309645108567, -12.449232802499376],
+                [3.048371226847851, 1.9411685213141487, 3.177592141713339],
+                [-0.03447443668315295, -0.0500340996767574, -0.8834519223562178],
+                375.975095,
+            ),
+        ] {
+            let [x, y, z] = corner;
+            let [l, w, h] = size;
+            let [i, j, k] = axis;
+            let b = crate::box_solid(v(x, y, z), v(x + l, y + w, z + h)).unwrap();
+            let motion = SolidMotion::Turn { point: v(0.0, 0.0, 0.0), axis: v(i, j, k), angle: std::f64::consts::PI };
+            let swept = crate::swept_volume(&b, &motion).unwrap();
+            let measured = crate::measure(&swept).unwrap().volume;
+            assert!((measured - volume).abs() < 1e-5 * volume, "{measured}, before {volume}");
+        }
     }
 }

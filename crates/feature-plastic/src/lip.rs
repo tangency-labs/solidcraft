@@ -65,27 +65,24 @@ impl Piece {
 /// The planar face of `body` at `at`: its index and outward normal, from the body's surface of
 /// the face ([`crate::emboss::face_surf`]), not its record.
 fn face_at(body: &Body, at: Vec3) -> Result<(usize, Vec3)> {
-    let size = body.size();
-    let mesh = body.mesh(&solidcraft_kernel::MeshTolerance::chord((size * 1e-3).max(1e-3)))?;
-    let near = mesh
-        .triangles
-        .iter()
-        .zip(&mesh.tri_face)
-        .filter_map(|(t, f)| {
-            let [a, b, c] = mesh.tri(t)?;
-            let n = (b - a).cross(c - a).normalized()?;
-            let q = at - n * (at - a).dot(n);
-            let inside = [(a, b), (b, c), (c, a)].iter().all(|(u, v)| (*v - *u).cross(q - *u).dot(n) >= -1e-9);
-            inside.then_some(((at - a).dot(n).abs(), *f as usize))
-        })
-        .min_by(|x, y| x.0.total_cmp(&y.0));
-    let (d, f) = near.ok_or_else(|| fail("no face there"))?;
-    if d > size * 1e-3 {
-        return Err(fail("no face there"));
-    }
+    let f = body.face_within(at, (body.size() * 1e-3).max(1e-3))?.ok_or_else(|| fail("no face there"))?;
     match crate::emboss::face_surf(body, f) {
         Some(Surf::Plane { n, .. }) => Ok((f, n)),
-        _ => Err(fail("the face must be planar")),
+        _ => {
+            // Beside a hole, the rim and wall share the closest boundary. Round-off in
+            // their distance queries must not turn that planar pick into a wall pick.
+            let faces = body.faces_within(at, (body.size() * 1e-3).max(1e-3))?;
+            if let Some((_, nearest)) = faces.iter().find(|(face, _)| *face == f) {
+                for (face, distance) in &faces {
+                    if *distance <= *nearest + body.tolerance()
+                        && let Some(Surf::Plane { n, .. }) = crate::emboss::face_surf(body, *face)
+                    {
+                        return Ok((*face, n));
+                    }
+                }
+            }
+            Err(fail("the face must be planar"))
+        }
     }
 }
 
@@ -445,8 +442,19 @@ fn wall(p: &Piece, n: Vec3, bottom: &AUse, top: &AUse, up_a: u32, up_b: u32, rig
 /// Raise the band of the planar face at `at` that runs `width` wide along its outer loop
 /// (`outside`) or its inner loop, by `height` along the face's normal.
 pub fn raise_band(body: &Body, at: Vec3, width: f64, height: f64, outside: bool) -> Result<Body> {
+    let sized = width > 1e-6 && height > 1e-6 && width.is_finite() && height.is_finite();
+    // A kernel holding the body that raises bands itself: its band, the body never taken apart.
+    // Checked as solidcore's band is, before it becomes the lip.
+    if sized && let Some(made) = solidcraft_kernel::assemble::held_raise_band(body, at, width, height, outside) {
+        let made = made?;
+        let problems = made.validity();
+        if !problems.is_empty() {
+            return Err(fail(&problems.join("; ")));
+        }
+        return Ok(made);
+    }
     body.require_brep("a lip")?;
-    if !(width > 1e-6 && height > 1e-6 && width.is_finite() && height.is_finite()) {
+    if !sized {
         return Err(KernelError::Invalid("the band's width and height must be positive".into()));
     }
     // Solidcore's operation, on its own form of the body.

@@ -519,14 +519,14 @@ pub fn wire_edges(kernel: &mut Kernel, brep: &Brep, id: ShellId) -> Result<Vec<E
     }
     // GetBrep is required even when the edge list happens to be empty.
     let owner = shell_brep(brep, id)?.ok_or(invalid_members())?;
-    // SmBrep::GetEdges (unit topology.brep_p1, which replaced the co-port)
-    for edge in crate::topology::brep::p1::edges(owner, None)? {
-        if crate::topology::edge::is_wire(owner, edge)? {
-            let primary = crate::topology::edgeuse::p1::primary_edgeuse(owner, edge)?
-                .ok_or(invalid_members())?;
-            if owner.edgeuse(primary)?.owner == crate::topology::EdgeuseOwner::Shell(Some(id)) {
-                output.push(edge);
-            }
+    // Iterate the B-rep's edge list directly without cloning all edge ids; an edge is a
+    // wire edge of `id` iff its primary edge use is owned by `EdgeuseOwner::Shell(Some(id))`.
+    for &edge in owner.edge_list() {
+        let Some(&primary) = owner.edge(edge)?.edgeuses.first() else {
+            continue;
+        };
+        if owner.edgeuse(primary)?.owner == crate::topology::EdgeuseOwner::Shell(Some(id)) {
+            output.push(edge);
         }
     }
     Ok(output)
@@ -1103,7 +1103,12 @@ fn refresh_faceuse_sibling_links(brep: &mut Brep, owner: ShellId) -> Result<()> 
     let members = brep.shell(owner)?.get_faceuses()?;
     let mut previous = members.last().copied();
     for (&member, &next) in members.iter().zip(members.iter().cycle().skip(1)) {
-        brep.faceuse_mut(member)?.sibling_links = Some((Some(next), previous));
+        // (a link that stays is not written, so an edit's undo log keeps no copy of its face
+        // use: removing one face would else write every face use of the shell)
+        let links = Some((Some(next), previous));
+        if brep.faceuse(member)?.sibling_links != links {
+            brep.faceuse_mut(member)?.sibling_links = links;
+        }
         previous = Some(member);
     }
     Ok(())
@@ -1659,8 +1664,15 @@ where
                 .classification
                 .set_class_object(PointClassType::Unknown, None);
         }
-        if parameter < EFF_ZERO * (1.0 + input.start.max_dimension()) {
-            return Err(SolidError::topology(OP, TopologyFailure::RayHitsAtStart));
+        let tolerance = EFF_ZERO * (1.0 + input.start.max_dimension());
+        if parameter < tolerance {
+            return Err(SolidError::topology(
+                OP,
+                TopologyFailure::HitAtRayStart {
+                    distance: parameter,
+                    tolerance,
+                },
+            ));
         }
         let object = chosen.objects.first().copied().flatten().ok_or_else(|| {
             Failure::new(
@@ -1785,6 +1797,7 @@ pub use crate::error::SM_UNSURE;
 struct RayGeometry<'a> {
     b: &'a Brep,
     line: &'a crate::curve::curve::Curve,
+    face_tol_caps: Vec<(crate::FaceId, f64)>,
 }
 
 impl crate::intersect::point_class::ClassGeometry<crate::topology::brep_cache::CacheObject>
@@ -1839,7 +1852,15 @@ impl crate::intersect::point_class::ClassGeometry<crate::topology::brep_cache::C
         match object {
             CacheObject::Vertex(v) => Some(self.b.vertex(v).ok()?.tolerance),
             CacheObject::Edge(e) => Some(self.b.edge(e).ok()?.tolerance),
-            CacheObject::Face(f) => Some(self.b.face(f).ok()?.tolerance),
+            CacheObject::Face(f) => {
+                let t = self.b.face(f).ok()?.tolerance;
+                Some(
+                    self.face_tol_caps
+                        .iter()
+                        .find(|&&(id, _)| id == f)
+                        .map_or(t, |&(_, cap)| t.min(cap)),
+                )
+            }
             _ => None,
         }
     }
@@ -1946,6 +1967,129 @@ fn limit_crossing<O>(
         .any(|s| s.limit_root)
 }
 
+/// (Not upstream, SolidCraft#39525) Whether `start`, a point of face `f`, stands on a sliver:
+/// another face crosses the line through it along `direction` within
+/// [`NEAR_START`](crate::topology::topology_traverser::NEAR_START) tolerances of `f`, on either
+/// side. Two such faces may stand on the wrong side of each other, and a ray from between them
+/// then counts one shell too many or too few. A line that cannot be solved is on none.
+fn starts_on_sliver(
+    k: &Kernel,
+    b: &mut Brep,
+    f: crate::FaceId,
+    start: crate::math::Vec3,
+    direction: crate::math::Vec3,
+    tol: f64,
+) -> Result<bool> {
+    use crate::curve::curve::Curve;
+    use crate::curve::line::{BoundedLineOptions, Line};
+    use crate::topology::brep_cache::CacheObject;
+    let reach = crate::topology::topology_traverser::NEAR_START * b.face(f)?.tolerance;
+    let line = Curve::from(Line::bounded(
+        start,
+        direction,
+        &crate::geom::extent1d::Extent1d::from_min_max(-reach, reach),
+        &BoundedLineOptions {
+            scale: 1.0,
+            dim: 3,
+            ..BoundedLineOptions::default()
+        },
+    ));
+    let Checked::Value(crossings) = checked(ray_brep_solve(k, b, &line, tol))? else {
+        return Ok(false);
+    };
+    Ok(crossings
+        .as_slice()
+        .iter()
+        .filter_map(|s| s.objects.get(1).copied().flatten())
+        .any(|o| matches!(o, CacheObject::Face(other) | CacheObject::Surface(other) if other != f)))
+}
+
+/// When a ray crosses two faces of disjoint shells whose separation along the ray exceeds
+/// both faces' individual tolerances (`gap > max(tol_a, tol_b)` and `> 4 * tol`, so neither
+/// face's tolerance band reaches the other face) yet lies within the sum of their tolerances
+/// (`gap <= (tol_a + tol_b) * (1 + 1e-6)`), returns per-face caps (`0.25 * gap`) for only
+/// those qualifying faces so `CurveClassification` keeps both shell crossings distinct rather
+/// than merging them into one and losing the outer crossing.
+///
+/// Gaps where either face's band reaches the other face (`<= max(tol_a, tol_b)`), same-shell
+/// pairs, normal separations above the combined tolerances, and unrelated faces elsewhere on
+/// the same ray keep their stored face tolerances unchanged.
+fn thin_shell_face_tol_caps(
+    b: &Brep,
+    solutions: &[crate::geom::solution_array::Solution<crate::topology::brep_cache::CacheObject>],
+    tol: f64,
+) -> Result<Vec<(crate::FaceId, f64)>> {
+    use crate::topology::brep_cache::CacheObject;
+    struct RayFaceHit {
+        t: f64,
+        face: crate::FaceId,
+        up_shell: Option<ShellId>,
+        down_shell: Option<ShellId>,
+        tolerance: f64,
+    }
+    let mut hits: Vec<RayFaceHit> = Vec::new();
+    for sol in solutions {
+        let Some(CacheObject::Face(face) | CacheObject::Surface(face)) =
+            sol.objects.get(1).copied().flatten()
+        else {
+            continue;
+        };
+        let face_rec = b.face(face)?;
+        let Some(up) = face_rec.faceuse else {
+            continue;
+        };
+        let up_rec = b.faceuse(up)?;
+        let Some(down) = up_rec.mate else {
+            continue;
+        };
+        let up_shell = up_rec.shell;
+        let down_shell = b.faceuse(down)?.shell;
+        if up_shell == down_shell {
+            continue;
+        }
+        let t = sol.start.param(0)?;
+        hits.push(RayFaceHit {
+            t,
+            face,
+            up_shell,
+            down_shell,
+            tolerance: face_rec.tolerance,
+        });
+    }
+    let disjoint = |a: &RayFaceHit, b: &RayFaceHit| {
+        let shares = |x: Option<ShellId>, y: Option<ShellId>| x.is_some() && x == y;
+        !(shares(a.up_shell, b.up_shell)
+            || shares(a.up_shell, b.down_shell)
+            || shares(a.down_shell, b.up_shell)
+            || shares(a.down_shell, b.down_shell))
+    };
+    let min_resolved = 4.0 * tol;
+    let mut caps: Vec<(crate::FaceId, f64)> = Vec::new();
+    let mut record = |face: crate::FaceId, cap: f64| {
+        if let Some((_, existing)) = caps.iter_mut().find(|&&mut (id, _)| id == face) {
+            *existing = existing.min(cap);
+        } else {
+            caps.push((face, cap));
+        }
+    };
+    for (i, a) in hits.iter().enumerate() {
+        for b in hits.get(i + 1..).unwrap_or(&[]) {
+            if a.face == b.face || !disjoint(a, b) {
+                continue;
+            }
+            let gap = (b.t - a.t).abs();
+            let lower = a.tolerance.max(b.tolerance).max(min_resolved);
+            let upper = (a.tolerance + b.tolerance) * (1.0 + 1e-6);
+            if gap > lower && gap <= upper {
+                let cap = 0.25 * gap;
+                record(a.face, cap);
+                record(b.face, cap);
+            }
+        }
+    }
+    Ok(caps)
+}
+
 /// The outcome of a call whose status upstream ignores (see [`checked`]).
 enum Checked<T> {
     /// It succeeded.
@@ -1987,7 +2131,9 @@ pub fn is_inner_shell_of_tri(
 /// (ND-1), against the whole B-rep; the first ray whose crossings are
 /// all simple face crossings decides, by the stack of shells it exits and enters. (Not
 /// upstream) A ray with a crossing past its start that is a limit root decides nothing, and
-/// the next sample is tried.
+/// the next sample is tried. (Not upstream, SolidCraft#39525) A face use's ray that starts close
+/// to another face ([`starts_on_sliver`]) answers only where no other ray does, as in
+/// [`crate::topology::topology_traverser::is_inner_shell`].
 /// Returns [`SM_TRUE`], [`SM_FALSE`] or [`SM_UNSURE`] (no ray decided).
 ///
 /// The random directions and the face samples' dithers come from one generator the call
@@ -2001,20 +2147,42 @@ pub fn is_inner_shell_of_tri(
 /// sample points, the ray solve, the classification insert and the crossing face's
 /// evaluations. Here (fork 4038552, WR-497) it returns [`SM_UNSURE`] when the closure,
 /// the box, the sample points or a crossing face's point or normal cannot be computed,
-/// and goes on to the next ray when the ray cannot be solved or classified.
+/// and goes on to the next ray when the ray cannot be solved or classified. A face
+/// with no usable sampling iso line contributes no rays. The other faces may still decide.
 ///
 /// # Errors
 ///
 /// [`SolidError::NotFound`] for a dangling id; [`SolidError::InvalidInput`] where
 /// upstream dereferences null (a wire shell without edge or edge curve, a vertex shell
 /// without vertex, a crossing face without surface or face uses); the errors upstream
-/// does not ignore; an [`SolidError::Unported`] or cancelled call always propagates.
-#[allow(clippy::too_many_lines)] // one upstream routine
+/// does not ignore; an [`SolidError::Unported`] or cancelled call propagates. None but a
+/// cancelled call does once a ray that starts on a sliver has answered: that answer stands.
 pub fn is_inner_shell_of(
     k: &mut Kernel,
     b: &mut Brep,
     id: ShellId,
     outer: Option<ShellId>,
+) -> Result<i32> {
+    // the first answer of a ray that starts on a sliver
+    let mut doubtful = None;
+    let asked = is_inner_shell_of_holding(k, b, id, outer, &mut doubtful);
+    // a held answer stands where a later face's sample, ray or crossing fails: without the
+    // sliver's rays put last it was the answer, and no later face was asked
+    match (asked, doubtful) {
+        (Ok(SM_UNSURE), Some(held)) => Ok(held),
+        (Err(e), Some(held)) if !e.is_cancelled() => Ok(held),
+        (asked, _) => asked,
+    }
+}
+
+/// [`is_inner_shell_of`], with the answer of a ray that starts on a sliver left in `doubtful`.
+#[allow(clippy::too_many_lines)] // one upstream routine
+fn is_inner_shell_of_holding(
+    k: &mut Kernel,
+    b: &mut Brep,
+    id: ShellId,
+    outer: Option<ShellId>,
+    doubtful: &mut Option<i32>,
 ) -> Result<i32> {
     use crate::curve::curve::Curve;
     use crate::curve::line::{BoundedLineOptions, Line};
@@ -2099,9 +2267,13 @@ pub fn is_inner_shell_of(
     let cnt = if is_fu_shell { inner_faceuses.len() } else { 1 };
     let mut smp_pv: Vec<Vec3> = Vec::new();
     let mut ii = 0;
-    while ii < cnt && !found_solution {
+    // (a held answer of a sliver's ray stops nothing: a later face's ray may decide)
+    while ii < cnt && (!found_solution || doubtful.is_some()) {
+        k.check_cancelled(OP_ISO)?;
         // sPV[0,2,4,...] = point to start ray for each SmpPoint,
         // sPV[1,3,5,...] = direction to run ray for each SmpPoint
+        // the face the rays start on
+        let mut source = None;
         if is_fu_shell {
             let fu = *inner_faceuses
                 .get(ii)
@@ -2111,9 +2283,20 @@ pub fn is_inner_shell_of(
                 fu_rec.face.ok_or_else(|| null("face use without face"))?,
                 fu_rec.orientation,
             );
+            source = Some(f);
             // SmFaceuse::GetPointsInFace (which resets its outputs first; a failure
             // here leaves them empty)
             let r = crate::topology::face::p2::points_in_face_drawing(k, b, f, smp_cnt, &mut rng);
+            if matches!(
+                &r,
+                Err(error) if error.failure().is_some_and(|failure| matches!(
+                    failure.reason,
+                    crate::error::Reason::Topology(TopologyFailure::NoIsoLineCrossesFace)
+                ))
+            ) {
+                ii += 1;
+                continue;
+            }
             match checked(r)? {
                 Checked::Value(points) => {
                     let mut pv = points.pv;
@@ -2274,7 +2457,12 @@ pub fn is_inner_shell_of(
                 },
             )?;
             {
-                let geometry = RayGeometry { b, line: &line };
+                let face_tol_caps = thin_shell_face_tol_caps(b, solutions.as_slice(), tol)?;
+                let geometry = RayGeometry {
+                    b,
+                    line: &line,
+                    face_tol_caps,
+                };
                 let r = curve_class.insert_topology_intersections(
                     k,
                     &geometry,
@@ -2286,14 +2474,9 @@ pub fn is_inner_shell_of(
                 }
             }
 
-            // when the CurveClassification has only one interval then the ray moved into
-            // the infinite region and sailed on out into space - we're done
-            if curve_class.size() == 1 {
-                // shell is an inner shell of the infinite region
-                return Ok(if outer.is_none() { SM_TRUE } else { SM_FALSE });
-            }
-
-            // classify by the unbalanced ray/shell crossings
+            // classify by the unbalanced ray/shell crossings: none when the CurveClassification
+            // has only one interval, as the ray then moved into the infinite region and sailed
+            // on out into space
             let mut shell_stack: Vec<Option<ShellId>> = Vec::new();
 
             // for every classification but the first - it starts on the current faceuse
@@ -2362,30 +2545,29 @@ pub fn is_inner_shell_of(
                 }
             }
 
-            // check the stack to pick the return value
-            if shell_stack.is_empty() {
-                // this is an inner shell of the infinite region
-                return Ok(if outer.is_none() { SM_TRUE } else { SM_FALSE });
-            }
-
-            // when pOptOuterShell == NULL we were testing for an infinite region inner
-            // shell
-            let Some(outer) = outer else {
-                return Ok(SM_FALSE);
-            };
-
-            // when pOptOuterShell == sShellStack[0] then this was an inner shell of the
+            // the stack picks the return value: empty, this is an inner shell of the infinite
+            // region; when pOptOuterShell == sShellStack[0] then this was an inner shell of the
             // given outer shell
-            return Ok(if shell_stack.first().copied().flatten() == Some(outer) {
-                SM_TRUE
-            } else {
-                SM_FALSE
-            });
+            let inside = match (shell_stack.first(), outer) {
+                (None, outer) => outer.is_none(),
+                (Some(first), Some(outer)) => *first == Some(outer),
+                (Some(_), None) => false,
+            };
+            let answer = if inside { SM_TRUE } else { SM_FALSE };
+            if let Some(f) = source {
+                if starts_on_sliver(k, b, f, line_pnt, line_vec, tol)? {
+                    *doubtful = doubtful.or(Some(answer));
+                    found_solution = false;
+                    continue;
+                }
+            }
+            return Ok(answer);
         }
         ii += 1;
     }
 
-    // arrive here when no candidate ray produced a simple set of intersections
+    // arrive here when no candidate ray produced a simple set of intersections, but for those
+    // that start on a sliver
     Ok(SM_UNSURE)
 }
 
@@ -2444,6 +2626,135 @@ mod tests {
             &sols(&[(plain, Contact::Crossing), (plain, Contact::Undecided)]),
             !kept
         ));
+    }
+
+    #[test]
+    fn thin_shell_face_tol_cap_separates_disjoint_shells_only() {
+        use crate::geom::solution_array::{Solution, SolutionEnd};
+        use crate::intersect::point_class::ClassGeometry;
+        use crate::topology::brep_cache::CacheObject;
+        use crate::topology::Face;
+
+        let mut brep = Brep::new();
+        let make_shell = |b: &mut Brep| {
+            b.add_shell_record(Shell {
+                shell_type: ShellType::Faceuse,
+                ..Shell::default()
+            })
+            .unwrap()
+        };
+        let (s_in, s_void, s_out, s_inf, s_far, s_far_mate) = (
+            make_shell(&mut brep),
+            make_shell(&mut brep),
+            make_shell(&mut brep),
+            make_shell(&mut brep),
+            make_shell(&mut brep),
+            make_shell(&mut brep),
+        );
+        let make_face = |b: &mut Brep, s1: ShellId, s2: ShellId, tolerance: f64| {
+            let mut face_rec = Face::new(s1);
+            face_rec.tolerance = tolerance;
+            let f = b.add_face_record(face_rec).unwrap();
+            let fu1 = b
+                .add_faceuse_record(Faceuse {
+                    face: Some(f),
+                    shell: Some(s1),
+                    ..Faceuse::default()
+                })
+                .unwrap();
+            let fu2 = b
+                .add_faceuse_record(Faceuse {
+                    face: Some(f),
+                    shell: Some(s2),
+                    mate: Some(fu1),
+                    ..Faceuse::default()
+                })
+                .unwrap();
+            b.faceuse_mut(fu1).unwrap().mate = Some(fu2);
+            b.face_mut(f).unwrap().faceuse = Some(fu1);
+            f
+        };
+        let f_in = make_face(&mut brep, s_in, s_void, 1e-5);
+        let f_in2 = make_face(&mut brep, s_in, s_void, 1e-5);
+        let f_out = make_face(&mut brep, s_out, s_inf, 1e-5);
+        let f_far = make_face(&mut brep, s_far, s_far_mate, 1e-3);
+        let sol = |t: f64, f: crate::FaceId| {
+            let mut s = Solution::<CacheObject>::default();
+            s.objects[1] = Some(CacheObject::Face(f));
+            let mut pt = SolutionEnd::default();
+            pt.parameters[0] = t;
+            s.start = pt;
+            s
+        };
+        let cap_for = |caps: &[(crate::FaceId, f64)], f: crate::FaceId| {
+            caps.iter().find(|&&(id, _)| id == f).map(|&(_, c)| c)
+        };
+        let ray_tol = 1.4e-7;
+        // Distinct shells separated by 2e-5 (above max(tol_a, tol_b) = 1e-5 and at most
+        // tol_a + tol_b = 2e-5): only the two qualifying faces are capped at 5e-6; an
+        // unrelated tolerant face elsewhere on the same ray keeps its stored tolerance.
+        let caps = thin_shell_face_tol_caps(
+            &brep,
+            &[sol(0.0, f_in), sol(2e-5, f_out), sol(10.0, f_far)],
+            ray_tol,
+        )
+        .unwrap();
+        assert_eq!(cap_for(&caps, f_in), Some(5e-6));
+        assert_eq!(cap_for(&caps, f_out), Some(5e-6));
+        assert_eq!(cap_for(&caps, f_far), None);
+        let line = crate::curve::curve::Curve::from(crate::curve::line::Line::infinite(
+            Point3::ZERO,
+            Vec3::X,
+            3,
+            false,
+        ));
+        let geom = RayGeometry {
+            b: &brep,
+            line: &line,
+            face_tol_caps: caps,
+        };
+        assert_eq!(
+            geom.topology_zone_tol_3d(CacheObject::Face(f_in)),
+            Some(5e-6)
+        );
+        assert_eq!(
+            geom.topology_zone_tol_3d(CacheObject::Face(f_out)),
+            Some(5e-6)
+        );
+        assert_eq!(
+            geom.topology_zone_tol_3d(CacheObject::Face(f_far)),
+            Some(1e-3)
+        );
+        // Gap below one face tolerance (5e-6 <= max(1e-5, 1e-5)): untouched.
+        assert!(
+            thin_shell_face_tol_caps(&brep, &[sol(0.0, f_in), sol(5e-6, f_out)], ray_tol)
+                .unwrap()
+                .is_empty()
+        );
+        // Gap equal to one face tolerance (1e-5 <= max(1e-5, 1e-5)): untouched.
+        assert!(
+            thin_shell_face_tol_caps(&brep, &[sol(0.0, f_in), sol(1e-5, f_out)], ray_tol)
+                .unwrap()
+                .is_empty()
+        );
+        // Same shell (two faces sharing s_in/s_void): untouched.
+        assert!(
+            thin_shell_face_tol_caps(&brep, &[sol(0.0, f_in), sol(2e-5, f_in2)], ray_tol)
+                .unwrap()
+                .is_empty()
+        );
+        // Coincident shells (<= 4 * ray_tol): untouched.
+        assert!(
+            thin_shell_face_tol_caps(&brep, &[sol(0.0, f_in), sol(2e-7, f_out)], ray_tol)
+                .unwrap()
+                .is_empty()
+        );
+        // Well-separated shells (> sum of face tolerances): untouched.
+        assert!(
+            thin_shell_face_tol_caps(&brep, &[sol(0.0, f_in), sol(1e-3, f_out)], ray_tol)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -2744,6 +3055,58 @@ mod tests {
                 (21.0, "face")
             ]
         );
+    }
+
+    #[test]
+    fn shell_ray_at_start_reports_distance_and_tolerance() {
+        use crate::intersect::point_class::PointClassification;
+        use crate::math::{Point3, Vec3, EFF_ZERO};
+        use crate::primitive::api_primitives::create_box;
+        use crate::query::brep::BrepQuery;
+        use crate::topology::brep_cache::CacheObject;
+        use crate::topology::BrepId;
+
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let region = b
+            .regions
+            .iter()
+            .find(|&(id, r)| !r.is_infinite_region(&b, id))
+            .map(|(id, _)| id)
+            .unwrap();
+        let shell = b.region(region).unwrap().shells[0];
+        let query = BrepQuery::of_brep(&b);
+        let tol = b.tolerance();
+        // The x = 0 face is met at t = 0; the opposite face is at t = 10.
+        // max_dimension((0, 5, 5)) = 5, hence the refusal tolerance is 6 * EFF_ZERO.
+        let attempt = ray_fire(
+            &mut k,
+            &mut b,
+            BrepId::from_index(0),
+            shell,
+            &query,
+            ShellRayInput {
+                start: Point3::new(0.0, 5.0, 5.0),
+                direction: Vec3::new(1.0, 0.0, 0.0),
+                zone_tolerance: tol,
+                sphere_bound: Some(20.0),
+                state: ShellRayState {
+                    region: None,
+                    classification: PointClassification::<CacheObject>::new(tol),
+                },
+            },
+        );
+        let error = attempt.status.unwrap_err();
+        match error.topology_failure() {
+            Some(TopologyFailure::HitAtRayStart {
+                distance,
+                tolerance,
+            }) => {
+                assert!(distance.abs() < EFF_ZERO, "{error}");
+                assert_eq!(*tolerance, 6.0 * EFF_ZERO);
+            }
+            other => panic!("expected HitAtRayStart with its measurements, got {other:?}"),
+        }
     }
 
     #[test]

@@ -40,6 +40,7 @@ use crate::blend::fillet_solver::p1::test_manifold_tangent_rollover;
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::error::{Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
+use crate::geom::extent2d::Extent2d;
 use crate::kernel::Kernel;
 use crate::math::{det, Point2, Point3, Vec3, EFF_ZERO};
 use crate::nurbs::knots::Side as KnotSide;
@@ -47,6 +48,7 @@ use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
+use crate::topology::face::p1::calculate_uv_domain_from_uv_trim_curves;
 use crate::topology::face::p4 as face_p4;
 use crate::topology::{edge, Brep, EdgeId, FaceId};
 
@@ -391,7 +393,9 @@ fn decide(lines: [Line2; 2], c2: P2, radius: f64, rims: [&[P2]; 2], tol: f64) ->
 /// edge of the face where the body's outline turns away from the material at an angle (a
 /// convex edge, not concave and not tangent within `tangency_tol_rad`) and that runs the
 /// filleted edge's whole length: for a straight filleted edge, a straight edge parallel to
-/// it whose span along it covers the filleted edge's; for a circular one, a whole circle
+/// it whose span along it covers the filleted edge's, alone or with the others on its line (a
+/// line drawn across the faces cuts the rim in pieces, tangency-labs/solidcraft#39728); for a
+/// circular one, a whole circle
 /// about the same axis. Each is given as a [`QuadricKind::Line`] (a point of it and its unit
 /// direction) or a [`QuadricKind::Circle`] (its centre, unit axis and radius). Empty for a
 /// filleted edge that is neither straight nor circular.
@@ -426,6 +430,7 @@ pub fn rims_of_face(
         return Ok(rims);
     }
     let tol = target.tolerance();
+    let mut runs: Vec<StraightRim> = Vec::new();
     for e in face_p4::edges(target, face, None, false, None)? {
         if e == filleted {
             continue;
@@ -447,26 +452,34 @@ pub fn rims_of_face(
             if !parallel(d, rd) {
                 continue;
             }
-            // its span along the filleted edge covers the filleted edge's
+            // its span along the filleted edge, where that runs beside the filleted edge's
             let along = |p: Point3| (p - point).dot(d);
             let rim_ends = [
                 along(rim_curve.evaluate_point(k, rim_ivl.min())?),
                 along(rim_curve.evaluate_point(k, rim_ivl.max())?),
             ];
-            let [a0, a1] = ends.map(along);
-            let lo = a0.min(a1);
-            let hi = a0.max(a1);
             let [r0, r1] = rim_ends;
-            let covers = r0.min(r1) <= lo + tol && r0.max(r1) >= hi - tol;
-            if !covers {
+            let span = [r0.min(r1), r0.max(r1)];
+            let [a0, a1] = ends.map(along);
+            if span[1] <= a0.min(a1) + tol || span[0] >= a0.max(a1) - tol {
                 continue;
             }
-            BlendQuadric {
-                kind: QuadricKind::Line,
-                point,
-                dir: d,
-                ..BlendQuadric::default()
+            let same = |r: &&mut StraightRim| across(point - r.line.point, d).length() <= tol;
+            if let Some(run) = runs.iter_mut().find(same) {
+                let by = (point - run.line.point).dot(d);
+                run.pieces.push((e, span.map(|s| s + by)));
+            } else {
+                runs.push(StraightRim {
+                    line: BlendQuadric {
+                        kind: QuadricKind::Line,
+                        point,
+                        dir: d,
+                        ..BlendQuadric::default()
+                    },
+                    pieces: vec![(e, span)],
+                });
             }
+            continue;
         } else if let Some((frame, _, _, _)) = circular {
             let axis = frame.z_axis();
             let Ok(axis) = axis.unitize() else {
@@ -496,17 +509,58 @@ pub fn rims_of_face(
         } else {
             continue;
         };
-        // where the outline turns away at an angle: convex and not tangent
-        if is_concave_edge(k, target, e)? {
+        if turns_away(k, target, e, tangency_tol_rad)? {
+            rims.push(quadric);
+        }
+    }
+    for run in runs {
+        let span = ends.map(|p| (p - run.line.point).dot(run.line.dir));
+        if !run.covers([span[0].min(span[1]), span[0].max(span[1])], tol) {
             continue;
         }
-        let (tangent, _) = test_manifold_tangent_rollover(k, target, e, tangency_tol_rad)?;
-        if tangent {
-            continue;
+        let mut away = true;
+        for &(e, _) in &run.pieces {
+            away = away && turns_away(k, target, e, tangency_tol_rad)?;
         }
-        rims.push(quadric);
+        if away {
+            rims.push(run.line);
+        }
     }
     Ok(rims)
+}
+
+/// The edges of a face on one straight line, each with its span along that line from `line`'s
+/// point.
+struct StraightRim {
+    line: BlendQuadric,
+    pieces: Vec<(EdgeId, [f64; 2])>,
+}
+
+impl StraightRim {
+    /// Whether the pieces run from one end of `span` to the other with no gap over `tol`.
+    fn covers(&self, span: [f64; 2], tol: f64) -> bool {
+        let mut spans: Vec<[f64; 2]> = self.pieces.iter().map(|&(_, s)| s).collect();
+        spans.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        let mut reached = span[0];
+        for [from, to] in spans {
+            if from > reached + tol {
+                return false;
+            }
+            reached = reached.max(to);
+        }
+        reached >= span[1] - tol
+    }
+}
+
+/// Whether the body's outline turns away at an angle at `e`: convex and not tangent.
+///
+/// # Errors
+/// Those of the convexity and tangency tests.
+fn turns_away(k: &Kernel, target: &mut Brep, e: EdgeId, tangency_tol_rad: f64) -> Result<bool> {
+    if is_concave_edge(k, target, e)? {
+        return Ok(false);
+    }
+    Ok(!test_manifold_tangent_rollover(k, target, e, tangency_tol_rad)?.0)
 }
 
 /// The surfaces a lone constant round's ball rolls on so that it ends on the body's outline
@@ -696,19 +750,21 @@ pub fn outline_supports(
         return Ok(None);
     }
     let mut supports = [None, None];
-    for ((((support, touch), surface), normal), d) in supports
+    for (((((support, touch), surface), normal), d), face) in supports
         .iter_mut()
         .zip(outline.touches)
         .zip([s0, s1])
         .zip([n0, n1])
         .zip(offsets)
+        .zip(faces)
     {
         let Some(rim) = touch else {
             continue;
         };
         // the support's normal at the rim: the same offset reaches the centre
         let to = outline.centre.sub(rim).scale(1.0 / d);
-        let Some(tangent) = tangent_along_rim(k, &section, surface, normal, rim, to)? else {
+        let wall = (&mut *target, face);
+        let Some(tangent) = tangent_along_rim(k, &section, wall, surface, normal, rim, to)? else {
             return Ok(None);
         };
         // the support turns the face's normal by less than a right angle, and its own normal
@@ -724,13 +780,15 @@ pub fn outline_supports(
 }
 
 /// The surface tangent to the ball along a rim at `rim` (in the section), whose normal there
-/// is `to` (a unit vector in the section): `surface` (the face's, normal `normal` at the
+/// is `to` (a unit vector in the section): `surface` (the face `wall`'s, normal `normal` at the
 /// section) turned about the rim line, for a straight section; the wall's cylinder leaned
 /// into the cone through the rim along the line square to `to`, for a turned one (`None`
-/// for a face that is not a cylinder, or a line square to the axis).
+/// for a face that is not a cylinder, a line square to the axis, or a cone that reaches the
+/// axis at the wall's own heights).
 fn tangent_along_rim(
     k: &Kernel,
     section: &Section,
+    (target, wall): (&mut Brep, FaceId),
     mut surface: Surface,
     normal: Vec3,
     rim: P2,
@@ -753,6 +811,7 @@ fn tangent_along_rim(
                 return Ok(None);
             };
             let frame = &cylinder.canonical().origin;
+            let (foot, radius) = (frame.origin(), cylinder.canonical().radius);
             let cone_axis = frame.x_axis().cross(frame.y_axis()).unitize()?;
             let along = to.perp();
             if !cylinder.is_cylinder() || along.y.is_nan() || along.y.abs() <= EFF_ZERO {
@@ -761,18 +820,39 @@ fn tangent_along_rim(
             // the radius's change per unit of height along the cone's own axis
             let slope = along.x / along.y * cone_axis.dot(axis);
             let rim_point = origin + axis * rim.y;
-            let height = |p: Point3| (p - frame.origin()).dot(cone_axis);
+            let height = |p: Point3| (p - foot).dot(cone_axis);
             let neutral = height(rim_point);
+            let reaches_axis = |surface: &Surface, domain: &Extent2d| -> Result<bool> {
+                for v in [domain.min.y, domain.max.y] {
+                    let p = surface.evaluate_point(k, Point2::new(domain.min.x, v))?;
+                    let leaned = radius + slope * (height(p) - neutral);
+                    if leaned.is_nan() || leaned <= EFF_ZERO {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            };
             // the cone keeps a radius over the whole wall (its rows run from one end of the
-            // wall's height to the other): one that reaches the axis is not this support
-            let domain = surface.natural_uv_domain_with_nurb(k)?;
-            for v in [domain.min.y, domain.max.y] {
-                let p = surface.evaluate_point(k, Point2::new(domain.min.x, v))?;
-                let leaned = cylinder.canonical().radius + slope * (height(p) - neutral);
-                if leaned.is_nan() || leaned <= EFF_ZERO {
+            // wall's height to the other): one that reaches the axis is not this support. The
+            // surface can run on far past the wall (a hole's, as far as the cylinder it was cut
+            // with): where the cone reaches the axis only out there, it ends with the wall
+            let mut domain = surface.natural_uv_domain_with_nurb(k)?;
+            if reaches_axis(&surface, &domain)? {
+                let own =
+                    calculate_uv_domain_from_uv_trim_curves(k, target, wall, true, false, false)?
+                        .domain;
+                (domain.min.y, domain.max.y) = (own.min.y, own.max.y);
+                if own.min.y >= own.max.y
+                    || reaches_axis(&surface, &domain)?
+                    || !surface.trim_keeps_parameterization(k, &domain)?
+                {
                     return Ok(None);
                 }
+                surface.trim_with_domain(k, &mut domain)?;
             }
+            let SurfaceKind::Cone(cylinder) = surface.kind() else {
+                return Ok(None);
+            };
             Ok(Some(Surface::from(
                 cylinder.lean_cylinder(k, slope, neutral)?,
             )))

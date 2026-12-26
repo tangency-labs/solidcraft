@@ -1,4 +1,7 @@
 'use strict';
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const pc = require('./pr-checks.js');
@@ -184,12 +187,26 @@ test('findDuplicates: lower number, other author, same issue', () => {
   assert.ok(d[1].draft);
 });
 
-function fakes(pull, { pulls = [], files = [] } = {}) {
+// `pulls` are the PRs that mention the issue asked for, as GitHub's cross-references give them.
+function fakes(pull, { pulls = [], files = [], pageSize = 100 } = {}) {
   const calls = [];
+  const asked = [];
   const github = {
-    paginate: async (fn) => (fn === 'list' ? pulls : files),
+    paginate: async (fn) => { asked.push(fn); assert.equal(fn, 'files'); return files; },
+    graphql: async (query, { number, after }) => {
+      asked.push(number);
+      const all = pulls.filter((p) => new RegExp(`#${number}\\b`).test(p.body)).map((p) => ({ source: {
+        number: p.number, title: p.title, url: p.html_url, state: (p.state || 'open').toUpperCase(), isDraft: !!p.draft, body: p.body,
+        author: p.user, labels: { nodes: p.labels }, repository: { nameWithOwner: p.repo || REPO },
+      } }));
+      const from = Number(after || 0);
+      const nodes = [{ source: {} }, ...all.slice(from, from + pageSize)]; // `{}`: another issue mentions it
+      return { repository: { issueOrPullRequest: { timelineItems: {
+        pageInfo: { hasNextPage: from + pageSize < all.length, endCursor: String(from + pageSize) }, nodes,
+      } } } };
+    },
     rest: {
-      pulls: { list: 'list', listFiles: 'files' },
+      pulls: { listFiles: 'files' },
       issues: {
         addLabels: async (a) => calls.push(['add', a.labels]),
         removeLabel: async (a) => calls.push(['remove', a.name]),
@@ -197,9 +214,10 @@ function fakes(pull, { pulls = [], files = [] } = {}) {
     },
   };
   const failures = [];
-  const core = { setFailed: (m) => failures.push(m), info() {}, notice() {} };
+  const outputs = {};
+  const core = { setFailed: (m) => failures.push(m), info() {}, notice() {}, setOutput: (k, v) => { outputs[k] = v; } };
   const context = { repo: { owner: 'tangency-labs', repo: 'solidcraft' }, payload: { pull_request: pull } };
-  return { github, core, context, calls, failures };
+  return { github, core, context, calls, failures, outputs, asked };
 }
 
 test('checkDuplicate fails with links, skips on label and bots', async () => {
@@ -216,6 +234,84 @@ test('checkDuplicate fails with links, skips on label and bots', async () => {
   f = fakes({ ...me, user: { login: 'dependabot[bot]', type: 'Bot' } }, { pulls: [mk(10, 'bob', 'Fixes #5')] });
   await pc.checkDuplicate(f);
   assert.equal(f.failures.length, 0);
+});
+
+test('checkDuplicate asks only for the issues the PR closes and judges the mentions itself', async () => {
+  const me = mk(50, 'alice', 'Fixes #5, #6');
+  const pulls = [
+    mk(10, 'bob', 'Refs #5'), // mentions it only
+    mk(11, 'bob', 'Fixes #1 and #6', { draft: true }), // second in a list, a draft
+    mk(12, 'bob', 'Fixes #5', { state: 'closed' }),
+    mk(13, 'alice', 'Fixes #5'), // the author's own
+    mk(14, 'bob', 'Fixes #5', { labels: [{ name: 'not-a-duplicate' }] }),
+    mk(15, 'bob', 'Fixes #5', { repo: 'bob/other' }),
+    mk(16, null, 'x', { user: null, body: `Closes ${REPO}#5` }), // a deleted account
+    mk(60, 'bob', 'Fixes #5'), // opened later
+  ];
+  for (const pageSize of [100, 2]) {
+    const f = fakes(me, { pulls, pageSize });
+    const { dups, mentions } = await pc.checkDuplicate(f);
+    assert.equal(mentions, 6);
+    assert.deepEqual(dups.map((d) => [d.number, d.issues, d.draft]), [[11, [6], true], [16, [5], false]]);
+    assert.deepEqual([...new Set(f.asked)], [5, 6]);
+    assert.equal(f.failures.length, 1);
+  }
+});
+
+test('checkDuplicate: an issue number that does not exist has no duplicate, another error is not swallowed', async () => {
+  const f = fakes(mk(50, 'alice', 'Fixes #5'));
+  const failing = (type) => async () => { throw Object.assign(new Error(type), { errors: [{ type }] }); };
+  f.github.graphql = failing('NOT_FOUND');
+  assert.deepEqual((await pc.checkDuplicate(f)).dups, []);
+  f.github.graphql = failing('FORBIDDEN');
+  await assert.rejects(pc.checkDuplicate(f), /FORBIDDEN/);
+});
+
+test('changedFiles reads the list once for all checks of a commit', async (t) => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-checks-'));
+  t.after(() => fs.rmSync(temp, { recursive: true }));
+  const files = [{ filename: 'crates/a.rs', status: 'modified', patch: '-a\n+b' }];
+  const f = fakes(mk(1, 'a', '', { head: { sha: 'abc' } }), { files });
+  assert.deepEqual(await pc.changedFiles({ ...f, temp }), files);
+  assert.deepEqual(await pc.changedFiles({ ...f, temp }), files);
+  assert.deepEqual(f.asked, ['files']);
+  f.context.payload.pull_request.head.sha = 'def';
+  await pc.changedFiles({ ...f, temp });
+  assert.equal(f.asked.length, 2);
+});
+
+const limited = (headers = {}, status = 403) =>
+  Object.assign(new Error('API rate limit exceeded for installation ID 1.'), { status, response: { headers } });
+
+test('rateLimitWait tells a used-up limit from other errors', () => {
+  const now = Date.parse('2026-12-24T03:48:00Z');
+  assert.equal(pc.rateLimitWait(limited({ 'x-ratelimit-reset': String(now / 1000 + 600) }), now), 601);
+  assert.equal(pc.rateLimitWait(limited({ 'retry-after': '30' }, 429), now), 30);
+  assert.equal(pc.rateLimitWait(Object.assign(new Error('x'), { errors: [{ type: 'RATE_LIMITED' }] }), now), 3600);
+  assert.equal(pc.rateLimitWait(Object.assign(new Error('Resource not accessible by integration'), { status: 403 }), now), null);
+  assert.equal(pc.rateLimitWait(Object.assign(new Error('Not Found'), { status: 404 }), now), null);
+  assert.equal(pc.rateLimitWait(new TypeError('x'), now), null);
+});
+
+test('withRateLimit waits once for a short limit, and never passes a check that did not run', async () => {
+  const run = async (errors) => {
+    const f = fakes(mk(1, 'a', ''));
+    const slept = [];
+    const r = await pc.withRateLimit(async () => {
+      if (errors.length) throw errors.shift();
+      return { ok: true };
+    }, { ...f, sleep: async (s) => slept.push(s) });
+    return { r, slept, ...f };
+  };
+  let x = await run([limited({ 'retry-after': '30' })]);
+  assert.deepEqual([x.r, x.slept, x.failures, x.outputs], [{ ok: true }, [30], [], {}]);
+  for (const errors of [[limited({ 'retry-after': '1800' })], [limited({ 'retry-after': '30' }), limited({ 'retry-after': '30' })]]) {
+    x = await run(errors);
+    assert.equal(x.failures.length, 1);
+    assert.match(x.failures[0], /did not run.*hourly limit.*Nothing is wrong with your pull request/);
+    assert.equal(x.outputs.rate_limited, 'true');
+  }
+  await assert.rejects(run([new TypeError('a fault of the script')]), TypeError);
 });
 
 test('checkDefaults fails when missing, passes docs-only and bots', async () => {

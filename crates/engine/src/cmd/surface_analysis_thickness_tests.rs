@@ -14,10 +14,11 @@ fn thickness_map_before(s: &Session, b: &ModelBody) -> Option<Arc<ThicknessMap>>
     if crate::on_window_thread() {
         return s.thickness_kept(b);
     }
+    let (method, edge_margin) = s.thickness_settings();
     let budget = s.world_state().ok().and_then(|st| {
         let shown = s.thickness_bodies(&st);
         let k = shown.iter().position(|m| m.name == b.name)?;
-        thickness_shares(&shown).get(k).copied()
+        thickness_shares(&shown, method, edge_margin).get(k).copied()
     });
     let budget = budget.unwrap_or_else(|| ThicknessBudget::share(1));
     Some(s.thickness_map_within(b, budget))
@@ -90,10 +91,16 @@ fn stopped(b: &ModelBody, request: u64) -> Arc<ThicknessMap> {
     let n = mesh.positions.len();
     Arc::new(ThicknessMap {
         body: b.name.clone(),
+        source_mesh: Arc::downgrade(&mesh),
         thickness: vec![f64::NAN; n],
         face: vec![u32::MAX; n],
         values: Arc::new(vec![f32::NAN; n]),
         mesh,
+        method: crate::ThicknessMethod::Ray,
+        edge_margin: 0.0,
+        centers: vec![None; n],
+        near_edge: 0,
+        unsettled: 0,
         skipped: None,
         over_budget: 0,
         spent: [0; 3],
