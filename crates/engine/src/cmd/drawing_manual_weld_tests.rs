@@ -502,6 +502,46 @@ fn the_check_names_weld_symbols_that_differ_from_the_designs_standard() {
     assert!(mismatches(&mut s).is_empty());
 }
 
+/// #40775: a view a deferred drawing holds keeps its last weld symbol when the profile changes, so
+/// `drawing.check` names the standard the sheet shows, across a close and reopen too, until Update.
+#[test]
+fn the_check_names_the_weld_standard_a_held_view_shows() {
+    let (mut s, view, top, _) = fixture();
+    let weld = run(&mut s, MANUAL_WELD_ADD, json!({"view": view, "controls": edge(top), "at": [10, 25], "weld": fillet(5.0)}))["weld"].clone();
+    let weld = weld.as_str().unwrap();
+    let mismatches = |s: &mut Session| -> Vec<String> {
+        let reply = run(s, "drawing.check", json!({}));
+        let findings = reply["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == "weld_standard_mismatch");
+        findings.map(|f| f["why"].as_str().unwrap().to_owned()).collect()
+    };
+    run(&mut s, "weld.standard", json!({"standard": "iso2553_2019_a"}));
+    run(&mut s, "drawing.set", json!({"updates": "deferred"}));
+    run(&mut s, "drawing.update", json!({}));
+    let iso = symbol_items(&mut s, weld);
+    assert!(mismatches(&mut s).is_empty());
+
+    // The model moves on, and then the profile: the sheet still shows the ISO symbol, as designed.
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "origin": [100, 0, 0], "operation": "new", "body_name": "Later"}));
+    run(&mut s, "drawing.set", json!({"profile": "asme_y14_5"}));
+    assert_eq!(symbol_items(&mut s, weld), iso);
+    assert!(mismatches(&mut s).is_empty());
+
+    // An AWS design: the profile draws AWS already, but the symbol on the sheet is still ISO's.
+    run(&mut s, "weld.standard", json!({"standard": "aws_a2_4_2020"}));
+    let held = ["it is drawn to ISO 2553 system A, as its view was last drawn, but the design's weld standard is AWS A2.4"];
+    assert_eq!(mismatches(&mut s), held);
+    let drawing = ids::encode(s.open_drawing.unwrap());
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    assert_eq!(symbol_items(&mut s, weld), iso);
+    assert_eq!(mismatches(&mut s), held);
+
+    // Updated, the sheet shows the profile's AWS symbol.
+    run(&mut s, "drawing.update", json!({}));
+    assert_ne!(symbol_items(&mut s, weld), iso);
+    assert!(mismatches(&mut s).is_empty());
+}
+
 #[test]
 fn move_delete_cascade_and_svg_dxf_export() {
     let (mut s, view, top, _) = fixture();

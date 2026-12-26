@@ -20,6 +20,7 @@ use solidcraft_doc::drawing::dimension::Status;
 use solidcraft_doc::drawing::fields::Values;
 use solidcraft_doc::drawing::weld::{WeldAnnotation, drawn_convention};
 use solidcraft_doc::{ModelState, ids};
+use solidcraft_feature_weld::symbol_drawing::Convention;
 use solidcraft_geom::paper::text::Font;
 use solidcraft_geom::paper::{Group, Item, MAX_RECORDS, ObjectKind, Scene};
 use solidcraft_geom::{Aabb2, EPS};
@@ -57,21 +58,24 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
         Some(named) => vec![crate::drawing_scene::sheet_id(&d, named, CHECK)?],
         None => d.sheets.iter().map(|sheet| sheet.id).collect(),
     };
-    // Each sheet read once, as it shows the model: for its findings, for what its views draw, and for
-    // what a held sheet shows as it last was, which is out of date and nothing more until Update.
+    // Each sheet read once, as it shows the model: for its findings, for what its views draw, for the
+    // conventions of its weld symbols, and for what a held sheet shows as it last was, which is out of
+    // date and nothing more until Update.
     let (mut findings, mut records) = (Vec::new(), Vec::new());
     let (mut drawn, mut seen, mut held) = (coverage::Drawn::default(), Vec::new(), HashSet::new());
+    let mut symbols = BTreeMap::new();
     for &sheet in &sheets {
         let shown = crate::drawing_scene::as_shown(s, &d, sheet)?;
         add_drawn(&mut drawn, &mut seen, &shown);
         held.extend(shown.out_of_date.iter().copied());
+        symbols.extend(shown.weld_conventions.iter().map(|(&id, &convention)| (id, convention)));
         records.push(sheet_records(sheet, &shown));
         findings.extend(on_sheet(&d, sheet, shown)?);
     }
     findings.extend(references(s, &d, &sheets, &held)?);
     findings.extend(fields_and_rows(s, &d, &sheets));
     findings.extend(gdt(s, &d, &sheets));
-    findings.extend(weld(s, &d, &sheets));
+    findings.extend(weld(s, &d, &sheets, &symbols));
     // In sheet order, then by the record each names: ids decode, as every finding's came from one.
     let at = |id: &str| ids::decode(id).and_then(|id| d.sheets.iter().position(|sheet| sheet.id == id));
     let key = |f: &Finding| (at(&f.sheet), ids::decode(&f.object.id), f.kind, f.cell.clone(), f.field.clone(), f.item.clone());
@@ -462,29 +466,28 @@ fn gdt(s: &Session, d: &Drawing, sheets: &[u64]) -> Vec<Finding> {
 }
 
 /// The weld annotations in views on `sheets` whose model reference is lost, ambiguous or
-/// suppressed, and those drawn to another standard than the design's own.
-fn weld(s: &Session, d: &Drawing, sheets: &[u64]) -> Vec<Finding> {
+/// suppressed, and those drawn to another standard than the design's own. `symbols` says which
+/// convention each one on the sheets is drawn in.
+fn weld(s: &Session, d: &Drawing, sheets: &[u64], symbols: &BTreeMap<u64, Convention>) -> Vec<Finding> {
     let on = |view: u64| d.view(view).map(|v| v.sheet).filter(|sheet| sheets.contains(sheet));
     let mut out = Vec::new();
     for w in d.weld_annotations.iter() {
         let Some(sheet) = on(w.view) else { continue };
         let named = object(CheckedKind::WeldAnnotation, w.id);
         out.extend(status_finding(sheet, named.clone(), s.doc.resolve_weld(&s.model, d, w).0));
-        out.extend(weld_mismatch(s, d, w).map(|why| finding(FindingKind::WeldStandardMismatch, sheet, named, why)));
+        let why = symbols.get(&w.id).and_then(|&shown| weld_mismatch(s, d, w, shown));
+        out.extend(why.map(|why| finding(FindingKind::WeldStandardMismatch, sheet, named, why)));
     }
     out
 }
 
-/// Why weld annotation `w` differs from the design's weld standard (RFC 0025 4.6), or none: where
-/// the design has no standard, or the view draws another design, on which no symbol is drawn. The
-/// profile's choice, or the symbol's own system, stands; this only says so.
-fn weld_mismatch(s: &Session, d: &Drawing, w: &WeldAnnotation) -> Option<String> {
+/// Why weld annotation `w`, which the sheet shows in the convention `shown`, differs from the
+/// design's weld standard (RFC 0025 4.6), or none, as where the design has no standard. The profile's
+/// choice, or the symbol's own system, stands; this only says so. A view a deferred drawing holds
+/// shows its symbol as it last was, so there `shown` need not be what the profile says now.
+fn weld_mismatch(s: &Session, d: &Drawing, w: &WeldAnnotation, shown: Convention) -> Option<String> {
     let design = s.doc.weld_standard.as_deref()?;
-    if crate::drawing_view::centre_on_another_design(d, w.view) {
-        return None;
-    }
-    let profile = d.drafting_profile();
-    let drawn = super::drawing_manual_weld::standard_word(drawn_convention(profile, w.system_b));
+    let drawn = super::drawing_manual_weld::standard_word(shown);
     if drawn == design {
         return None;
     }
@@ -494,7 +497,13 @@ fn weld_mismatch(s: &Session, d: &Drawing, w: &WeldAnnotation) -> Option<String>
         _ => "ISO 2553 system A",
     };
     // Between ISO 2553's two systems the symbol chooses, not the profile.
-    let by = if drawn == AWS || design == AWS { "as the drawing's profile says (weld_symbols)" } else { "as the symbol says (system_b)" };
+    let by = if shown != drawn_convention(d.drafting_profile(), w.system_b) {
+        "as its view was last drawn"
+    } else if drawn == AWS || design == AWS {
+        "as the drawing's profile says (weld_symbols)"
+    } else {
+        "as the symbol says (system_b)"
+    };
     Some(format!("it is drawn to {}, {by}, but the design's weld standard is {}", name(drawn), name(design)))
 }
 

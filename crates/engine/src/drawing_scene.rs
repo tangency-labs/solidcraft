@@ -94,6 +94,7 @@ use solidcraft_doc::drawing::{Drawing, FillRegionStatus, ResolvedSketchFill, She
 use solidcraft_doc::drawing_view::TangentEdges;
 use solidcraft_doc::{DocError, Document, ModelState, ThreadInfo, expr::ParamDef, ids};
 use solidcraft_feature_drawing::{detail_window, polyline_thin};
+use solidcraft_feature_weld::symbol_drawing::Convention;
 use solidcraft_geom::cell::{Part, Projection};
 use solidcraft_geom::drawing_detail::{Boundary, Shape};
 use solidcraft_geom::drawing_sheet::{PaperSize, SheetSize};
@@ -487,6 +488,9 @@ pub struct SheetScene {
     /// were ([`as_shown`]), each with its kind as the scene knew it, so no reader works the kind out again
     /// from the id.
     pub out_of_date: Vec<(u64, ObjectKind)>,
+    /// The convention each weld annotation in the scene is drawn in, by id: a view a deferred drawing
+    /// holds shows its symbols as they last were, whatever the drafting profile says now.
+    pub weld_conventions: BTreeMap<u64, Convention>,
     /// What each view whose lines are in the scene drew them from: its world state and its bodies.
     drawn: Vec<(Arc<ModelState>, Arc<Owners>)>,
 }
@@ -497,6 +501,12 @@ impl SheetScene {
     pub fn bodies_drawn(&self) -> impl Iterator<Item = (&Arc<ModelState>, &Shown)> {
         self.drawn.iter().flat_map(|(state, owners)| owners.bodies.iter().map(move |shown| (state, shown)))
     }
+}
+
+/// The convention each weld annotation of `marks` that `scene` shows is drawn in, by id.
+fn weld_conventions<'a>(scene: &Scene, marks: impl IntoIterator<Item = &'a Mark>) -> BTreeMap<u64, Convention> {
+    let drawn: BTreeSet<u64> = scene.groups.iter().filter(|group| group.kind == ObjectKind::WeldAnnotation).map(|group| group.object).collect();
+    marks.into_iter().filter(|mark| drawn.contains(&mark.object)).filter_map(|mark| Some((mark.object, mark.convention?))).collect()
 }
 
 /// Whether view `id` is one of `views` whose lines are in the scene.
@@ -1284,6 +1294,7 @@ fn built_sheet(
     let auto_marks = std::mem::take(&mut assembly.auto_marks);
     let centres = std::mem::take(&mut assembly.centres);
     let (scene, views, objects, dimensions, notes, balloons) = assembly.finish()?;
+    let weld_conventions = weld_conventions(&scene, &local_marks);
     // Drawn at once, so nothing is as it last was.
     let out_of_date = Vec::new();
     // Each drawn view's bodies with the world state of the session it drew from: a view that draws its
@@ -1319,6 +1330,7 @@ fn built_sheet(
         auto_marks,
         centres,
         out_of_date,
+        weld_conventions,
         drawn: owned,
         sketches,
         fills,
@@ -1429,6 +1441,9 @@ pub fn as_shown(s: &mut Session, d: &Drawing, sheet: u64) -> Result<SheetScene> 
     let entries = &s.drawing_scenes.views;
     let drawn_from = |view: &ViewState| entries.get(&view.view).and_then(|entry| Some((entry.state.clone(), entry.drawn.owners.clone()?)));
     let drawn = shown.views.iter().filter(|view| view.status == Status::Drawn).filter_map(drawn_from).collect();
+    // A held view's marks are kept as it last drew them, each with the convention its strokes are in.
+    let marks = shown.views.iter().filter_map(|view| entries.get(&view.view)).flat_map(|entry| &entry.marks);
+    let weld_conventions = weld_conventions(&scene, marks);
     let (dimensions, notes, balloons, tables) = (shown.dimensions, shown.notes, shown.balloons, shown.tables);
     Ok(SheetScene {
         scene,
@@ -1443,6 +1458,7 @@ pub fn as_shown(s: &mut Session, d: &Drawing, sheet: u64) -> Result<SheetScene> 
         auto_marks: shown.auto_marks.to_vec(),
         centres: shown.centres,
         out_of_date,
+        weld_conventions,
         drawn,
         sketches: shown.sketches,
         fills: shown.fills,

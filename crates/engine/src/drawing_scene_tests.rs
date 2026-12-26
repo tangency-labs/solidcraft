@@ -6808,6 +6808,7 @@ fn centre_annotations_respect_the_cumulative_paper_budget() {
         fonts: Vec::new(),
         pending: false,
         rim: None,
+        convention: None,
     };
     assembly.add_centre_annotations([mark(1, ObjectKind::CentreMark, 2), mark(2, ObjectKind::CentreLine, 1)]);
     assert_eq!(assembly.annotation_failures.len(), 1);
@@ -9668,6 +9669,7 @@ fn centre_marks_draw_on_a_sheet_with_six_hundred_holes() {
                     fonts: Vec::new(),
                     pending: false,
                     rim: None,
+                    convention: None,
                 });
                 let crossing = centre + Vec2::X;
                 assembly.gap_obstacles.lines.push((crossing - Vec2::Y * 0.5, crossing + Vec2::Y * 0.5));
