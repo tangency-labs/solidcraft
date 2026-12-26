@@ -821,7 +821,8 @@ fn common_area(a: f64, b: f64, d: f64) -> f64 {
 /// upright one is (#31695) and trims the blend. What the blend adds is the integral over the
 /// height `u` of the circle about the boss's axis that its section reaches to, as far as it
 /// lies over the part, less the boss's own; by midpoints over `s`, `u = size s^2`. Before, a
-/// wall that leans was refused.
+/// wall that leans was refused; then still one that leans in over the top, by a blend that passes
+/// its rim by little.
 #[test]
 fn a_boss_foot_blend_past_a_leaning_walls_rim_is_trimmed_by_that_wall() {
     use solidcore_ops::boolean::{boolean, BooleanOp};
@@ -832,9 +833,7 @@ fn a_boss_foot_blend_past_a_leaning_walls_rim_is_trimmed_by_that_wall() {
     let cut = |a, b| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
     let plate = || make_cylinder([0.0; 3], 40.0, 15.0).unwrap();
     // the part, its wall's radius at the top and what that gains per height, whether the part
-    // lies inside the wall, the boss's radius and its axis's distance from the wall's, and the
-    // least chamfer and round taken (a wall leaning in over the top face still refuses some that
-    // pass its rim by less)
+    // lies inside the wall, the boss's radius and its axis's distance from the wall's
     let parts = [
         (
             "narrowing",
@@ -844,28 +843,9 @@ fn a_boss_foot_blend_past_a_leaning_walls_rim_is_trimmed_by_that_wall() {
             true,
             17.5,
             6.5,
-            [1.5, 3.0],
         ),
-        (
-            "widening",
-            cone(22.0, 25.0),
-            25.0,
-            0.2,
-            true,
-            17.5,
-            6.5,
-            [1.2, 1.2],
-        ),
-        (
-            "near a point",
-            cone(1.0, 25.0),
-            25.0,
-            1.6,
-            true,
-            17.5,
-            6.5,
-            [1.2, 1.2],
-        ),
+        ("widening", cone(22.0, 25.0), 25.0, 0.2, true, 17.5, 6.5),
+        ("near a point", cone(1.0, 25.0), 25.0, 1.6, true, 17.5, 6.5),
         (
             "hole widening",
             cut(plate(), cone(7.0, 10.0)),
@@ -874,7 +854,6 @@ fn a_boss_foot_blend_past_a_leaning_walls_rim_is_trimmed_by_that_wall() {
             false,
             8.0,
             19.0,
-            [1.2, 3.0],
         ),
         (
             "hole narrowing",
@@ -884,11 +863,10 @@ fn a_boss_foot_blend_past_a_leaning_walls_rim_is_trimmed_by_that_wall() {
             false,
             8.0,
             19.0,
-            [1.2, 1.2],
         ),
     ];
     let mut wrong = Vec::new();
-    for (name, part, rim, lean, inside, radius, off, least) in parts {
+    for (name, part, rim, lean, inside, radius, off) in parts {
         let over = |rho: f64, u: f64| {
             let common = common_area(rho, rim + lean * u, off);
             if inside {
@@ -905,11 +883,8 @@ fn a_boss_foot_blend_past_a_leaning_walls_rim_is_trimmed_by_that_wall() {
                 .unwrap();
             let base = volume(&part) + pi * radius * radius * 25.0;
             let foot = edge_at(&body, [at[0], at[1] - radius, 15.0]);
-            for size in [1.2, 1.5, 2.0, 3.0] {
-                for (kind, least) in [Blend::Chamfer, Blend::Round].into_iter().zip(least) {
-                    if size < least {
-                        continue;
-                    }
+            for size in [1.1, 1.2, 1.5, 1.9, 2.0, 3.0] {
+                for kind in [Blend::Chamfer, Blend::Round] {
                     let b = body.copy().unwrap();
                     let case = format!("{name} {at:?} {kind:?} {size}");
                     if let Err(e) = blend(&b, kind, &[foot], &[size], &[], Corners::Filled) {
