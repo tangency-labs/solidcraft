@@ -1253,6 +1253,57 @@ fn an_operation_refused_with_an_added_crossing_is_done_again_without() {
     ));
 }
 
+/// #38047, review: with a crossing added to where a wall and a plane meet, the answer without it is
+/// taken where it is not wrong at a dip deeper than 30 tolerances, and else the one with it. Where
+/// both are wrong the refusal is as before, and where nothing tells whether an answer is wrong the
+/// one with it is taken.
+#[test]
+fn an_answer_without_a_walls_added_crossing_comes_first() {
+    use solidcore::kernel::Dip;
+    let note = |ran: u8, tolerances: f64| {
+        CONTACTS.with(|c| {
+            let c = c.borrow();
+            if ran == 1 {
+                c.crossings().note_wall();
+                c.crossings().note_dips(&[Dip {
+                    at: [0.0; 3],
+                    middle: [0.0; 3],
+                    tolerances,
+                }]);
+            }
+        });
+    };
+    let run = |tolerances: f64, wrong: &[u8], refused: &[u8]| {
+        let mut ran = 0_u8;
+        settling_contacts_held(
+            || {
+                ran += 1;
+                note(ran, tolerances);
+                ran
+            },
+            |r| !refused.contains(r),
+            |r, dips| (!dips.is_empty() && wrong.contains(r)).then_some(100 + r),
+        )
+    };
+    assert_eq!(run(5000.0, &[], &[]), 2);
+    assert_eq!(run(5000.0, &[2], &[]), 1);
+    assert_eq!(run(50.0, &[2], &[]), 1);
+    assert_eq!(run(20.0, &[2], &[]), 2);
+    assert_eq!(run(5000.0, &[], &[2]), 1);
+    assert_eq!(run(5000.0, &[], &[1]), 2);
+    assert_eq!(run(5000.0, &[1, 2], &[]), 102);
+    let mut ran = 0_u8;
+    let plain = settling_contacts(
+        || {
+            ran += 1;
+            note(ran, 5000.0);
+            ran
+        },
+        |_| true,
+    );
+    assert_eq!(plain, 1);
+}
+
 /// #36862: an answer that stands but is wrong at a dip beside an added crossing is made again
 /// without, and refused where that one is wrong at a dip far from thin. A dip within 100 tolerances
 /// is held against neither.
@@ -1270,6 +1321,7 @@ fn an_answer_wrong_at_a_dip_is_made_again_without_the_crossing() {
                         c.crossings().note();
                         c.crossings().note_dips(&[Dip {
                             at: [0.0; 3],
+                            middle: [0.0; 3],
                             tolerances,
                         }]);
                     }
@@ -1285,6 +1337,61 @@ fn an_answer_wrong_at_a_dip_is_made_again_without_the_crossing() {
     assert_eq!(run(5000.0, &[1, 2]), 102);
     assert_eq!(run(500.0, &[1, 2]), 2);
     assert_eq!(run(50.0, &[1, 2]), 1);
+    // a second try holds the answer without the crossing as strictly as the one with it
+    let own = set_thread_second_try(true);
+    assert_eq!(run(5000.0, &[1, 2]), 102);
+    assert_eq!(run(500.0, &[1, 2]), 102);
+    assert_eq!(run(500.0, &[1]), 2);
+    assert_eq!(run(50.0, &[1, 2]), 1);
+    // and against the dips of a curve that no crossing was added to
+    let answer = settling_contacts_held(
+        || {
+            CONTACTS.with(|c| {
+                c.borrow().crossings().note_dips(&[Dip {
+                    at: [0.0; 3],
+                    middle: [0.0; 3],
+                    tolerances: 500.0,
+                }]);
+            });
+            1_u8
+        },
+        |_| true,
+        |r, dips| (!dips.is_empty()).then_some(100 + r),
+    );
+    assert_eq!(answer, 101);
+    set_thread_second_try(own);
+}
+
+/// #35484: work tried again because the body check refused it does not settle for the answer
+/// without the added crossings, which nothing holds against the dips here: its refusal stands.
+#[test]
+fn a_second_try_does_not_leave_the_crossings_out() {
+    let mut ran = 0;
+    let mut attempt = || {
+        ran += 1;
+        if ran % 2 == 1 {
+            CONTACTS.with(|c| c.borrow().crossings().note());
+            return Err(Error::Empty);
+        }
+        Ok(ran)
+    };
+    assert!(matches!(
+        settling_contacts(&mut attempt, Result::is_ok),
+        Ok(2)
+    ));
+    assert!(matches!(settling_crossings(&mut attempt), Ok(4)));
+    let own = set_thread_second_try(true);
+    let contacts = settling_contacts(&mut attempt, Result::is_ok);
+    ran = 0;
+    let crossings = settling_crossings(|| -> Result<u8> {
+        ran += 1;
+        CONTACTS.with(|c| c.borrow().crossings().note());
+        Err(Error::Empty)
+    });
+    set_thread_second_try(own);
+    assert!(matches!(contacts, Err(Error::Empty)));
+    assert!(matches!(crossings, Err(Error::Empty)));
+    assert_eq!(ran, 1);
 }
 
 /// #27209 with #36862: a cut whose edge is split at a vertex the tolerance off it, in an operation
@@ -1336,6 +1443,7 @@ fn a_cut_wrong_at_a_dip_with_and_without_the_crossing_is_made_without_the_split(
                 c.crossings().note();
                 c.crossings().note_dips(&[Dip {
                     at: [0.0; 3],
+                    middle: [0.0; 3],
                     tolerances: 5000.0,
                 }]);
             }
@@ -1369,30 +1477,258 @@ fn a_cut_wrong_at_a_dip_with_and_without_the_crossing_is_made_without_the_split(
     assert_eq!(runs.take(), [false]);
 }
 
-/// An operation in which a late step told is done once more without the steps where its answer does
-/// not stand, and only then; with no second answer that stands, the first is given.
+/// An operation is done first as before there was a choice, and where its answer does not stand and a
+/// choice came into it, again with every choice made and then with each that did made otherwise, one at
+/// a time. Where none stands, the answer is the first, with its own failure's words.
 #[test]
-fn an_operation_a_late_step_told_in_is_done_again_without_them() {
-    let run = |told: bool, right: &[u8]| {
-        let mut tries = Vec::new();
-        let answer = settling_late_steps(
+fn an_operation_a_choice_came_into_is_done_again_with_it_made_otherwise() {
+    use solidcore::kernel::DoubtfulCurves;
+    // How each try chose: the late steps and the lenses in (`s`, `l`) or out, and the curves.
+    let run = |late: bool, lens: bool, curve: bool, right: &[&str]| {
+        let mut tries: Vec<String> = Vec::new();
+        let answer = settling_choices(
             || {
-                let try_ = u8::try_from(tries.len()).unwrap() + 1;
-                let steps = CONTACTS.with(|c| c.borrow().late_steps().clone());
-                // (a step that gives 1 where there was 0 without it)
-                let gave = if told { steps.settle(1, 0) } else { 1 };
-                tries.push(gave);
-                try_
+                let by = CONTACTS.with(|c| c.borrow().clone());
+                let steps = if by.late_steps().are_left_out() {
+                    ""
+                } else {
+                    "s"
+                };
+                let lenses = if by.lenses().are_left_out() { "" } else { "l" };
+                if late {
+                    let taken = u8::from(!by.late_steps().are_left_out());
+                    assert_eq!(by.late_steps().settle(1, 0), taken);
+                }
+                if lens && !by.lenses().are_left_out() {
+                    by.lenses().note();
+                }
+                if curve {
+                    by.note_shared_run_kept();
+                }
+                let curves = match by.doubtful_curves() {
+                    DoubtfulCurves::Measured => "",
+                    DoubtfulCurves::SharedRuns => " before",
+                    DoubtfulCurves::All => " all",
+                };
+                let way = format!("{steps}{lenses}{curves}");
+                DETAIL.with(|d| d.replace(Some(way.clone())));
+                tries.push(way.clone());
+                way
             },
-            |r| right.contains(r),
+            |r| right.contains(&r.as_str()),
         );
-        (answer, tries)
+        assert_eq!(take_failure_detail().as_ref(), Some(&answer));
+        (answer, tries.join(","))
     };
-    assert_eq!(run(true, &[1]), (1, vec![1]));
-    assert_eq!(run(true, &[2]), (2, vec![1, 0]));
-    assert_eq!(run(true, &[]), (1, vec![1, 0]));
-    assert_eq!(run(false, &[2]), (1, vec![1]));
-    assert!(!CONTACTS.with(|c| c.borrow().late_steps().told()));
+    let gives = |answer: &str, tries: &str| (answer.to_owned(), tries.to_owned());
+    let before = "l before";
+    assert_eq!(run(false, false, false, &[]), gives(before, before));
+    assert_eq!(run(true, true, true, &[before]), gives(before, before));
+    // one choice came into it
+    assert_eq!(run(true, false, false, &["sl"]), gives("sl", "l before,sl"));
+    assert_eq!(run(true, false, false, &[]), gives(before, "l before,sl"));
+    assert_eq!(run(false, false, true, &[]), gives(before, "l before,sl"));
+    assert_eq!(run(false, true, false, &["s"]), gives("s", "l before,s"));
+    // more did
+    assert_eq!(run(true, false, true, &["l"]), gives("l", "l before,sl,l"));
+    assert_eq!(run(true, true, false, &[]), gives(before, "l before,sl,s"));
+    assert_eq!(
+        run(true, true, true, &[]),
+        gives(before, "l before,sl,l,sl before,s")
+    );
+}
+
+/// An operation that settles how it reads its contacts reads them by the choice it is done with, and
+/// what came into it there is known to the choice.
+#[test]
+fn a_choice_holds_for_every_reading_of_the_contacts() {
+    let mut tries = Vec::new();
+    let answer = settling_choices(
+        || {
+            settling_contacts(
+                || {
+                    let by = CONTACTS.with(|c| c.borrow().clone());
+                    let taken = u8::from(!by.late_steps().are_left_out());
+                    assert_eq!(by.late_steps().settle(1, 0), taken);
+                    tries.push(by.late_steps().are_left_out());
+                    tries.len()
+                },
+                |_| false,
+            )
+        },
+        |_| false,
+    );
+    assert_eq!((answer, tries), (1, vec![true, false]));
+}
+
+/// A further try of a choice reads the points near poles one way only, and does not start the try for
+/// a pole inside itself; outside a choice, and after one, an operation reads them as it did.
+#[test]
+fn a_further_try_of_a_choice_starts_no_try_for_a_pole() {
+    use PoleReading::{ByDerivatives, ByDistance};
+    let reading = || CONTACTS.with(|c| c.borrow().poles().reading());
+    let mut tries = Vec::new();
+    let answer = settling_choices(
+        || {
+            CONTACTS.with(|c| c.borrow().late_steps().settle(1, 0));
+            settling_poles(
+                || {
+                    tries.push((further_try(), reading()));
+                    tries.len()
+                },
+                |_| false,
+            )
+        },
+        |_| false,
+    );
+    assert_eq!(answer, 1);
+    assert_eq!(tries, [(false, ByDistance), (true, ByDerivatives)]);
+    assert!(!further_try());
+    assert_eq!(settling_poles(reading, |_| false), ByDistance);
+}
+
+/// A further try of a choice does the operation once, with its spheres read the usual way, also where
+/// a face was kept short of a pole and the first try reads them every way there is.
+#[test]
+fn a_further_try_of_a_choice_does_the_operation_once() {
+    let mut tries = Vec::new();
+    let answer = settling_choices(
+        || {
+            CONTACTS.with(|c| c.borrow().late_steps().settle(1, 0));
+            settling_latitudes(
+                || {
+                    CONTACTS.with(|c| c.borrow().kept_short().note());
+                    tries.push((further_try(), ball_reading() == BallReading::USUAL));
+                    tries.len()
+                },
+                |_| false,
+            )
+        },
+        |_| false,
+    );
+    assert_eq!(answer, 1);
+    let first = [
+        (false, true),
+        (false, false),
+        (false, false),
+        (false, false),
+    ];
+    assert_eq!(tries.split_last(), Some((&(true, true), first.as_slice())));
+}
+
+/// Where no answer stands, a ball is read three more ways, each once: a point beside a pole is
+/// taken as on it there from the start, and is not first tried as off it again.
+#[test]
+fn the_other_readings_of_a_ball_do_not_try_its_poles_twice() {
+    let tried = std::cell::RefCell::new(Vec::new());
+    let refused = settling_latitudes(
+        || {
+            settling_poles(
+                || {
+                    let poles = CONTACTS.with(|c| c.borrow().poles().reading());
+                    tried.borrow_mut().push((ball_reading(), poles));
+                    // (so that every reading runs)
+                    CONTACTS.with(|c| c.borrow().kept_short().note());
+                    false
+                },
+                |&built| built,
+            )
+        },
+        |&built| built,
+    );
+    assert!(!refused);
+    let later = BallReading::OTHERS.map(|b| (b, PoleReading::ByDerivatives));
+    let first = (BallReading::USUAL, PoleReading::ByDistance);
+    assert_eq!(tried.take(), [&[first], &later[..]].concat());
+    assert!(!TRYING_AGAIN.with(Cell::get));
+}
+
+/// tangency-labs/solidcraft#40550: a refused operation on balls is done again with faces that may
+/// reach a pole only by a latitude with which some face was kept short of one: by the other it
+/// would do the same again. An answer that stands ends it, and one inside another tells it.
+#[test]
+fn balls_are_not_read_again_where_that_changes_nothing() {
+    let usual = BallReading::USUAL;
+    let [axis, poles, both] = BallReading::OTHERS;
+    // which latitudes keep a face short, and what runs then
+    for (short, stands_by, ran) in [
+        (vec![], None, vec![usual, axis]),
+        (vec![usual], None, vec![usual, axis, poles]),
+        (vec![axis], None, vec![usual, axis, both]),
+        (vec![usual, axis], None, vec![usual, axis, poles, both]),
+        (vec![usual, axis], Some(poles), vec![usual, axis, poles]),
+        (vec![usual], Some(usual), vec![usual]),
+    ] {
+        let runs = std::cell::RefCell::new(Vec::new());
+        let attempt = || {
+            let reading = ball_reading();
+            runs.borrow_mut().push(reading);
+            if short.contains(&reading) {
+                CONTACTS.with(|c| c.borrow().kept_short().note());
+            }
+            Some(reading) == stands_by
+        };
+        let own = KeptShort::default();
+        let readings = ContactReadings::default().with_kept_short(own.clone());
+        let stood = with_readings(readings, || settling_latitudes(attempt, |r| *r));
+        assert_eq!(runs.take(), ran, "{short:?}");
+        assert_eq!(stood, stands_by.is_some());
+        assert_eq!(own.any(), !short.is_empty());
+    }
+}
+
+/// Inside an operation done as before there was a choice, a combine runs once, choosing so; inside
+/// a combine that settles its choices, such an operation runs as the combine reads. Refused where a
+/// choice made a difference, the operation may ask to be done once more with every choice made, and
+/// its first refusal stands where that is refused too.
+#[test]
+fn an_operation_that_is_no_combine_chooses_as_before() {
+    let otherwise = || CONTACTS.with(|c| c.borrow().choose_otherwise());
+    let settle = || CONTACTS.with(|c| c.borrow().late_steps().settle(1, 0));
+    let tries = std::cell::RefCell::new(Vec::new());
+    let combine = || {
+        settling_choices(
+            || {
+                settle();
+                tries.borrow_mut().push(otherwise());
+            },
+            |()| false,
+        );
+    };
+    choosing_as_before(combine);
+    assert_eq!(tries.take(), [false]);
+
+    combine();
+    let alone = tries.take();
+    assert!(alone.len() > 1 && !alone[0] && alone[1], "{alone:?}");
+    settling_choices(
+        || {
+            settle();
+            choosing_as_before(|| tries.borrow_mut().push(otherwise()));
+        },
+        |()| false,
+    );
+    assert_eq!(tries.take(), alone);
+
+    let refused = |all: bool| {
+        choosing_as_before(|| {
+            choosing_all_where_refused(|| {
+                settle();
+                tries.borrow_mut().push(otherwise());
+                if !otherwise() {
+                    Err(Error::Argument)
+                } else if all {
+                    Ok(())
+                } else {
+                    Err(Error::Empty)
+                }
+            })
+        })
+    };
+    assert!(refused(true).is_ok());
+    assert_eq!(tries.take(), [false, true]);
+    assert!(matches!(refused(false), Err(Error::Argument)));
+    assert_eq!(tries.take(), [false, true]);
 }
 
 /// An operation with a kink in a result is done once more with the kinks smoothed where its answer

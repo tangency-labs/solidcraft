@@ -642,6 +642,65 @@ fn an_open_note_editor_preserves_external_wrap_width_changes_and_saves_an_explic
     );
 }
 
+/// An existing sheet sketch crosses the front view. Shift takes both ends, Esc drops
+/// the uncommitted line, and the next click chooses the side in one undoable step.
+#[test]
+fn shift_click_a_sheet_sketch_for_a_section_then_cancel_or_choose_the_side() {
+    use solidcraft_engine::doc::drawing::view::ViewKind;
+    let (mut h, front) = plate_sheet();
+    let front = solidcraft_engine::doc::ids::decode(&front).unwrap();
+    let sheet = active_sheet(&h.app).unwrap();
+    h.app.run("drawing.sketch.create", json!({"owner": solidcraft_engine::doc::ids::encode(sheet)})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[100,180],[180,180]], "infer": false})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    settle(&mut h);
+    let (before, undo) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+    for cancel in [true, false] {
+        assert!(crate::drawing_workspace::start_section(&mut h.app, front));
+        h.frames(3);
+        h.step(&json!({"click": on_screen(140.0, 180.0), "shift": true})).unwrap();
+        assert_eq!(h.app.session.undo.len(), undo);
+        if cancel {
+            h.step(&json!({"key": "Escape"})).unwrap();
+            assert!(!crate::drawing_workspace::placing_section(&h.app));
+            assert_eq!(h.app.session.doc.to_json(), before);
+        }
+    }
+    click_paper(&mut h, 140.0, 230.0);
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+    let view = drawing.views.iter().find(|v| matches!(v.kind, ViewKind::Section { parent, .. } if parent == front)).unwrap();
+    assert!(drawing.view_centre(view.id).unwrap().y > 180.0);
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    assert!(!crate::drawing_workspace::placing_section(&h.app));
+    let after = h.app.session.doc.to_json();
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.to_json(), before);
+    h.app.run("edit.redo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.to_json(), after);
+}
+
+/// Shift held from the first click, away from any straight line: the click starts the cut where it
+/// was, as without Shift, and the second one is held level with it.
+#[test]
+fn a_shift_click_away_from_a_line_starts_the_section_there() {
+    use solidcraft_engine::doc::drawing::view::ViewKind;
+    let (mut h, front) = plate_sheet();
+    let front = solidcraft_engine::doc::ids::decode(&front).unwrap();
+    let undo = h.app.session.undo.len();
+    assert!(crate::drawing_workspace::start_section(&mut h.app, front));
+    h.frames(3);
+    // The front view is 50 mm wide about x = 140, so both clicks are beside it.
+    h.step(&json!({"click": on_screen(105.0, 182.0), "shift": true})).unwrap();
+    h.step(&json!({"click": on_screen(175.0, 184.0), "shift": true})).unwrap();
+    assert_eq!(h.app.session.undo.len(), undo, "nothing is made before the side is chosen");
+    click_paper(&mut h, 140.0, 230.0);
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+    let made: Vec<_> = drawing.views.iter().filter(|v| matches!(v.kind, ViewKind::Section { parent, .. } if parent == front)).collect();
+    assert_eq!(made.len(), 1, "the three clicks make one section view");
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    assert!(!crate::drawing_workspace::placing_section(&h.app));
+}
+
 /// The click that makes a section or a detail view is the tool's own: it never also selects the view
 /// under it, nor opens that view's options. Both tools put themselves away on that click, so the page
 /// asks whether they are in hand before they run, as it asks every other tool. A new detail opens its
@@ -1087,7 +1146,7 @@ fn a_revision_tables_page_adds_edits_and_removes_rows_one_undo_step_each() {
 }
 
 /// A row added in the revision table's window is dated today. A row's Date opens a calendar: a day
-/// picked there, or a date typed above it and entered, is the row's date, one undo step each.
+/// picked there, a date typed above it and entered, or Today, is the row's date, one undo step each.
 #[test]
 fn a_revision_rows_date_is_picked_from_its_calendar_or_typed() {
     let (mut h, table) = sheet_with_revision_table(1);
@@ -1116,6 +1175,14 @@ fn a_revision_rows_date_is_picked_from_its_calendar_or_typed() {
     h.frames(3);
     assert_eq!(dates(&h)[0], "01/02/2027", "the date typed");
     assert_eq!(h.app.session.undo.len(), undo + 2);
+
+    h.step(&json!({"click": {"handle": format!("calendar:revision_date:{key}:cell")}})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click": {"handle": format!("calendar:revision_date:{key}:today")}})).unwrap();
+    h.frames(3);
+    assert_eq!(dates(&h)[0], crate::revision_dialog::today_text(), "Today picks today from another month");
+    assert_eq!(h.app.session.undo.len(), undo + 3);
+    assert!(crate::scenario::handle_at(&format!("calendar:revision_date:{key}:today")).is_none(), "and closes the calendar");
 }
 
 /// A double-click on a parts list on the sheet opens its tool card, as on main: the table window is
@@ -2265,8 +2332,8 @@ fn fillets_meeting_at_a_corner() -> (Harness, String) {
 /// lines. Seen along the left fillet's axis, as the front view sees it, those lines lie on that
 /// fillet's circle, centre (2, 8) in the model and (127, 183) on paper. The tool picks the curve
 /// as round, and places the radius the engine measures for it. In the model the curve is no
-/// circle, so it has no centre to measure from: the box's bottom edge, on paper at y = 175, is
-/// refused as a second pick, with the reason, and the first pick stays.
+/// circle, but the view reads one, so it has that circle's centre to measure from (#35510): with
+/// the box's bottom edge, at z = 0 and on paper at y = 175, it makes the distance across, 8.
 #[test]
 fn dimension_tool_dimensions_the_radius_where_two_fillets_meet() {
     let (mut h, sheet) = fillets_meeting_at_a_corner();
@@ -2280,9 +2347,15 @@ fn dimension_tool_dimensions_the_radius_where_two_fillets_meet() {
     let picked = picked_shapes(&h.app);
     assert!(matches!(picked[..], [Shape::Round(c)] if c.dist(Vec2::new(127.0, 183.0)) < 1e-3), "{picked:?}");
     click_paper(&mut h, 140.0, 175.0);
-    assert_eq!(picked_shapes(&h.app), picked, "the bottom edge is not taken");
-    let status = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
-    assert!(status.contains("make no dimension together"), "{status}");
+    assert!(matches!(picked_shapes(&h.app)[..], [Shape::Round(_), Shape::Straight(_)]), "{:?}", picked_shapes(&h.app));
+    click_paper(&mut h, 115.0, 179.0);
+    let read = added_dimension(&mut h, &before);
+    assert!(read["record"]["kind"]["linear"].is_object(), "{read}");
+    assert!((number(&read["value"]) - 8.0).abs() < 1e-3, "{read}");
+
+    let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+    click_paper(&mut h, 125.586, 184.414);
+    assert_eq!(picked_shapes(&h.app), picked);
     click_paper(&mut h, 115.0, 195.0);
     let read = added_dimension(&mut h, &before);
     assert!(read["record"]["kind"]["radial"].is_object(), "{read}");
@@ -3101,6 +3174,47 @@ fn the_centre_mark_tool_passes_over_a_curve_with_no_model_centre() {
     assert!(h.app.session.drawing("drawing.inspect").unwrap().centre_marks.is_empty());
     assert_eq!(status(&h), Some(tr!("ui.drawing_centre_mark_tool.not_round")));
     assert_eq!(h.app.session.undo.len(), undo);
+}
+
+/// A round disc, 20 across and 6 high, with its top edge filleted 2 mm, seen from above in a 1:1 top
+/// view centred at (140, 180); the Center Mark tool is on. The disc's rim is a circle of radius 10
+/// about (140, 180) on paper, which the fillet's torus face also outlines: two strokes at the same
+/// place, the outline painted later.
+fn filleted_disc_centre_marking() -> Harness {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    h.app.run("solid.cylinder", json!({"radius": 10, "height": 6, "base": [0, 0, 0], "axis": "Z", "body_name": "Disc"})).unwrap();
+    h.app.run("solid.fillet", json!({"edges": [[10, 0, 6]], "radius": 2, "tangent_chain": false})).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": [140, 180]})).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.centre_mark"));
+    h.frames(4);
+    h
+}
+
+/// #33115: a filleted edge draws strokes almost on top of each other, and the Center Mark tool took
+/// the nearest one and gave up when that was the fillet's outline. Anywhere on the disc's rim, a
+/// click marks that circle's centre: where the rim is drawn as an edge as well as the torus's
+/// outline, the edge is taken though the outline is nearer; where only the outline is drawn, the
+/// rim the outline traces is. A click beside the rim, on neither, marks nothing.
+#[test]
+fn center_mark_tool_marks_a_circle_beside_a_fillets_outline() {
+    // The rim at 90, 135, 180 and 270 degrees about the disc's centre, in paper millimetres.
+    for (deg, (x, y)) in [(90, (140.0, 190.0)), (135, (132.93, 187.07)), (180, (130.0, 180.0)), (270, (140.0, 170.0))] {
+        let mut h = filleted_disc_centre_marking();
+        let line = h.app.run("drawing.scene.line", json!({"sheet": "Sheet 1", "point_mm": [x, y], "band_mm": 0.3})).unwrap();
+        let undo = h.app.session.undo.len();
+        click_paper(&mut h, x, y);
+        let marks = h.app.session.drawing("drawing.inspect").unwrap().centre_marks.len();
+        assert_eq!((marks, status(&h)), (1, None), "a click at {deg} degrees marks the rim; the nearest line there is {line}");
+        assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
+    }
+    let mut h = filleted_disc_centre_marking();
+    click_paper(&mut h, 150.0, 195.0);
+    assert!(h.app.session.drawing("drawing.inspect").unwrap().centre_marks.is_empty(), "paper beside the disc has no circle");
 }
 
 /// A plate 100 × 80 × 20 mm lying flat, as plates are usually drawn, with five Ø6 through holes
@@ -9903,7 +10017,7 @@ fn edit_view_lists_the_bodies_and_a_tick_chooses_what_it_draws() {
     h.frames(4);
     assert!(h.widget("Untick a body or a component to leave it out of this view.").is_some(), "the list shows");
     assert!(h.widget("Carcass").is_some(), "with every body of the source, the drawn ones too");
-    assert!(h.widget("ⓘ From the parent view").is_some(), "and says the list is the parent's");
+    assert!(h.widget("From the parent view").is_some(), "and says the list is the parent's");
     let tick = h.widget("Door").expect("the door has a row");
     h.step(&json!({"click": tick})).unwrap();
     h.frames(2);
@@ -9914,7 +10028,7 @@ fn edit_view_lists_the_bodies_and_a_tick_chooses_what_it_draws() {
     assert_eq!(hidden_bodies(&h, top), Some(Vec::new()), "the projected view's own list hides none");
     assert_eq!(hidden_bodies(&h, view), Some(vec![door]), "its parent still leaves the door out");
     assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
-    assert!(h.widget("ⓘ From the parent view").is_none(), "the list is the view's own now");
+    assert!(h.widget("From the parent view").is_none(), "the list is the view's own now");
 
     // Unticking the carcass in the base view leaves it out on its own, the door already being out.
     crate::drawing_workspace::edit_object(&mut h.app, "view", view);
@@ -11034,6 +11148,53 @@ fn balloon_tool_points_at_the_edge_drawn_on_a_section() {
     let balloons = h.app.session.drawing("drawing.inspect").unwrap().balloons.clone();
     assert_eq!(balloons.len(), 1, "{:?}", status(&h));
     assert_eq!(balloons[0].edge, bush_round_edge(&h, part, [0.0, 0.0, 8.0], 30.0), "it points at the flange's rim");
+}
+
+/// #38838: with a slot's round end among its two picks, the Dimension tool's panel offers the slot's
+/// centre. The slot's ends are at x = 20 and 40: from the plate's left edge its near end reads 20, and
+/// with the option on, the slot's centre reads 30. Two edges without a slot don't offer it.
+#[test]
+fn dimension_tool_measures_from_a_slots_centre_when_asked() {
+    use crate::drawing_workspace::dimension::{picked_shapes, set_slot_centres};
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    h.app.run("solid.box", json!({"length": 100, "width": 60, "height": 5, "body_name": "Plate"})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.slot.center_to_center", json!({"p0": [20, 30], "p1": [40, 30], "width": 8})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"distance": 5, "operation": "cut"})).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": [200, 180]})).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    let values = |h: &mut Harness| -> Vec<f64> {
+        let ids: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+        let read = |id| h.app.run("drawing.dimension.inspect", json!({"dimension": solidcraft_engine::doc::ids::encode(id)})).unwrap();
+        let mut values: Vec<f64> = ids.into_iter().map(read).map(|r| r["value"].as_f64().unwrap()).collect();
+        values.sort_by(f64::total_cmp);
+        values
+    };
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+    h.frames(4);
+    // The view's middle, (50, 30) of the plate, is at (200, 180) on paper.
+    let (left_edge, near_end, bottom_edge, top_edge) = ((150.0, 165.0), (166.0, 180.0), (200.0, 150.0), (200.0, 210.0));
+    for on in [false, true] {
+        for (x, y) in [left_edge, near_end] {
+            click_paper(&mut h, x, y);
+        }
+        assert_eq!(picked_shapes(&h.app).len(), 2, "two picks: {:?}", status(&h));
+        assert!(set_slot_centres(&mut h.app, on), "a slot's end offers its slot's centre");
+        h.frames(2);
+        click_paper(&mut h, 160.0, 120.0);
+        let want: &[f64] = if on { &[20.0, 30.0] } else { &[20.0] };
+        let got = values(&mut h);
+        assert!(got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6), "{got:?}: {:?}", status(&h));
+    }
+    for (x, y) in [bottom_edge, top_edge] {
+        click_paper(&mut h, x, y);
+    }
+    assert!(!set_slot_centres(&mut h.app, true), "no slot is picked");
 }
 
 /// A circle or an arc picked with a straight edge is measured from its centre, or from the far side

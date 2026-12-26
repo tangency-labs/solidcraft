@@ -156,3 +156,73 @@ fn a_face_pushed_in_beside_a_round_saved_by_0_71_0_rebuilds_as_saved() {
     let (deeper, _) = measured(&mut s, "pushed in further");
     assert!(rel(saved - deeper, 0.017 * bottom()) < 1e-4, "{} against {}", saved - deeper, 0.017 * bottom());
 }
+
+/// A block of `size` whose upright edges are rounded from the bottom's radius to the top's, in turn
+/// from the origin round the bottom.
+fn rounded_block([a, b, h]: [f64; 3], radii: &[[f64; 2]]) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": a, "width": b, "height": h, "body_name": "P"}));
+    for ([x, y], [r0, r1]) in [[0.0, 0.0], [a, 0.0], [a, b], [0.0, b]].into_iter().zip(radii) {
+        let round = json!({"edges": [[x, y, h / 2.0]], "type": "variable", "start": [x, y, 0], "radius": r0, "radius2": r1, "tangent_chain": false});
+        run(&mut s, "solid.fillet", round);
+    }
+    s
+}
+
+/// `f` with every face's bound proved, as these tests run otherwise, and then as the app works on a
+/// design whose Certify Geometry is off, which only samples them.
+fn proved_and_sampled(f: impl Fn(&str)) {
+    f("proved");
+    solidcraft_kernel::rigor::following_designs(|| f("sampled"));
+}
+
+/// A push whose combine is refused where the faces' bounds are only sampled, and built in the run
+/// with proofs that follows. The body then has pieces of the rounds' faces, sampled when the rounds
+/// were made: named so, it is taken, and measures. A further try gave one the design's check refuses.
+/// The volume is the one there was before such tries; the slice taken off is the way times the
+/// bottom's area.
+#[test]
+fn a_push_built_only_in_the_run_with_proofs_is_kept() {
+    let (size, radii) = ([36.731, 37.815, 38.306], [[2.384, 4.807], [1.607, 1.981], [1.247, 1.098], [3.622, 1.275]]);
+    let (d, volume) = (0.0121, 52988.6181);
+    proved_and_sampled(|how| {
+        let mut s = rounded_block(size, &radii);
+        let (whole, _) = measured(&mut s, "rounded");
+        let [a, b, _] = size;
+        run(&mut s, "solid.press_pull", json!({"face": [a / 2.0, b / 2.0, 0], "distance": -d}));
+        let (got, _) = measured(&mut s, how);
+        assert!(rel(got, volume) < 1e-8, "{size:?}, {how}: {got} against {volume}");
+        let bottom = a * b - (1.0 - std::f64::consts::FRAC_PI_4) * radii.iter().map(|[r, _]| r * r).sum::<f64>();
+        assert!(rel(whole - got, d * bottom) < 1e-3, "{size:?}, {how}: {} against {}", whole - got, d * bottom);
+    });
+}
+
+/// Pushes whose round leaves the slice's side by so little that a further try of the combine kept a
+/// chip between them, 0.000001 mm³, as a second body: refused, or made in one piece. The first has
+/// its round on an outside edge, the second in an inner corner.
+#[test]
+fn a_push_never_leaves_a_leaf_beside_the_round_by_a_further_try() {
+    let fillet = std::f64::consts::FRAC_PI_4 - 1.0;
+    proved_and_sampled(|how| {
+        let outside = rounded_block([45.797, 34.318, 40.636], &[[5.041, 5.061]]);
+        let mut inside = Session::default();
+        run(&mut inside, "solid.box", json!({"corner": [0, 0, 0], "length": 45.502, "width": 23.561, "height": 50.982, "body_name": "P"}));
+        let quarter =
+            json!({"corner": [22.751, 11.7805, -1], "length": 45.502, "width": 23.561, "height": 52.982, "operation": "cut", "targets": ["P"]});
+        run(&mut inside, "solid.box", quarter);
+        let round = json!({"edges": [[22.751, 11.7805, 25.491]], "type": "variable", "start": [22.751, 11.7805, 0], "radius": 2.741, "radius2": 2.378, "tangent_chain": false});
+        run(&mut inside, "solid.fillet", round);
+        let parts = [
+            (outside, [13.7391, 12.0113, 40.636], 0.0358, 45.797 * 34.318 + fillet * 5.061 * 5.061),
+            (inside, [13.6506, 8.24635, 50.982], 0.0143, 45.502 * 23.561 - 22.751 * 11.7805 - fillet * 2.378 * 2.378),
+        ];
+        for (mut s, face, d, top) in parts {
+            let (whole, _) = measured(&mut s, "rounded");
+            if s.execute("solid.press_pull", &json!({"face": face, "distance": -d})).is_err() {
+                continue;
+            }
+            let (got, _) = measured(&mut s, how);
+            assert!(rel(whole - got, d * top) < 1e-3, "{how}: {} against {}", whole - got, d * top);
+        }
+    });
+}

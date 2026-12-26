@@ -182,7 +182,20 @@ pub fn heal_curve_cusps(
     b: &mut Brep,
     env: &mut NotifyEnv<'_>,
 ) -> Result<CurveCuspHealed> {
-    heal_cusps(k, b, Refit::NearTheCurve, env)
+    heal_cusps(k, b, Refit::NearTheCurve, &[13], env)
+}
+
+/// [`heal_curve_cusps`], and a UV trim that kinks at a knot (`SmBSplineCurve::Test #7`) rebuilt
+/// the same way, within its edge's tolerance: for a body just made, whose trims are all fitted.
+///
+/// # Errors
+/// Those of [`heal_curve_cusps`].
+pub fn heal_fitted_curves(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+) -> Result<CurveCuspHealed> {
+    heal_cusps(k, b, Refit::NearTheCurve, &[13, 7], env)
 }
 
 /// [`heal_curve_cusps`] for the result of a boolean: a curve between two faces that all but run
@@ -195,7 +208,7 @@ pub fn heal_crossing_cusps(
     b: &mut Brep,
     env: &mut NotifyEnv<'_>,
 ) -> Result<CurveCuspHealed> {
-    heal_cusps(k, b, Refit::AlongTheFaces, env)
+    heal_cusps(k, b, Refit::AlongTheFaces, &[13], env)
 }
 
 /// How far a refitted 3D curve may lie from the curve it replaces.
@@ -207,15 +220,18 @@ enum Refit {
     AlongTheFaces,
 }
 
+/// Heals the 3D edge curves of `b`, refitted as `refit` says, and its UV trims that fail one of
+/// the `SmBSplineCurve` tests `trims`.
 fn heal_cusps(
     k: &mut Kernel,
     b: &mut Brep,
     refit: Refit,
+    trims: &[u64],
     env: &mut NotifyEnv<'_>,
 ) -> Result<CurveCuspHealed> {
     let mut out = CurveCuspHealed::default();
     heal_3d_edge_cusps(k, b, refit, env, &mut out)?;
-    heal_2d_uv_trim_cusps(k, b, env, &mut out)?;
+    heal_2d_uv_trim_cusps(k, b, env, trims, &mut out)?;
     Ok(out)
 }
 
@@ -2150,11 +2166,13 @@ fn try_refit_3d_cusp_edge(
     Ok(None)
 }
 
-/// Phase 2: repairs 2D UV trim curves failing `SmBSplineCurve::Test #13`.
+/// Phase 2: rebuilds the UV trims of `b` that fail one of `tests` (numbers of
+/// `SmBSplineCurve`'s).
 fn heal_2d_uv_trim_cusps(
     k: &mut Kernel,
     b: &mut Brep,
     env: &mut NotifyEnv<'_>,
+    tests: &[u64],
     out: &mut CurveCuspHealed,
 ) -> Result<()> {
     let faces = p1::faces(b, None)?;
@@ -2204,7 +2222,10 @@ fn heal_2d_uv_trim_cusps(
                 Some(&surface),
                 Some(&ends),
             )?;
-            let t_fails = failing_params_for_test(&list, 13);
+            let t_fails: Vec<f64> = tests
+                .iter()
+                .flat_map(|test| failing_params_for_test(&list, *test))
+                .collect();
             if ok || t_fails.is_empty() {
                 continue;
             }

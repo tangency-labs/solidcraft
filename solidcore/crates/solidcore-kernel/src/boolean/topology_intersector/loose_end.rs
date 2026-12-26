@@ -28,8 +28,9 @@
 //!
 //! Where the faces do cross at an angle, a loose end is a curve the tracer lost, and it stays.
 //! `a` is read at samples, not bounded: a fitted face that turns between two of them is not
-//! seen. So an operation whose result does not stand is done again with every loose end kept,
-//! and with every one dropped ([`DoubtfulCurves`]).
+//! seen. So a combine keeps every loose end at first, as before there was the rule, and is done
+//! again by the rule, and with every one dropped, where the result does not stand
+//! ([`DoubtfulCurves`]).
 
 use crate::error::Result;
 use crate::intersect::curve_class::p1::CurveInterval;
@@ -164,7 +165,7 @@ fn faces_run_together<O: ClassObject>(
 }
 
 /// Drops the curves with a loose end along which their two faces stay within `tol` of each
-/// other (module docs). Returns how many.
+/// other (module docs), or every one, or none, as [`DoubtfulCurves`] says. Returns how many.
 ///
 /// # Errors
 ///
@@ -177,9 +178,39 @@ pub(super) fn drop_curves_with_a_loose_end<O: ClassObject>(
 ) -> Result<usize> {
     crate::profile::profile_scope!(k, "boolean::drop_curves_with_a_loose_end");
     let curves = k.contact_readings().doubtful_curves();
+    let found = curves_with_a_loose_end(k, g, intersections, tol, curves);
     if curves == DoubtfulCurves::SharedRuns {
+        if found.is_err() {
+            // (none is dropped; what cannot be read is in doubt)
+            k.check_cancelled(OP)?;
+            k.contact_readings().note_loose_end(true);
+        }
         return Ok(0);
     }
+    let loose = found?;
+    for &(pi, ci) in &loose {
+        let Some((_, _, _, fi, _)) = intersections.get_mut(pi) else {
+            continue;
+        };
+        for cc in [fi.cc1.get_mut(ci), fi.cc2.get_mut(ci)]
+            .into_iter()
+            .flatten()
+        {
+            cc.remove_at(0)?;
+        }
+    }
+    Ok(loose.len())
+}
+
+/// The curves with a loose end that `curves` drops, by pair and place, each loose end noted
+/// ([`DoubtfulCurves::SharedRuns`] is told those [`DoubtfulCurves::Measured`] drops).
+fn curves_with_a_loose_end<O: ClassObject>(
+    k: &Kernel,
+    g: &impl ClassGeometry<O>,
+    intersections: &[FacePairIntersection<O>],
+    tol: f64,
+    curves: DoubtfulCurves,
+) -> Result<Vec<(usize, usize)>> {
     let mut loose: Vec<(usize, usize)> = Vec::new();
     for (pi, pair) in intersections.iter().enumerate() {
         let (_, _, are_coincident, fi, _) = pair;
@@ -207,16 +238,5 @@ pub(super) fn drop_curves_with_a_loose_end<O: ClassObject>(
             }
         }
     }
-    for &(pi, ci) in &loose {
-        let Some((_, _, _, fi, _)) = intersections.get_mut(pi) else {
-            continue;
-        };
-        for cc in [fi.cc1.get_mut(ci), fi.cc2.get_mut(ci)]
-            .into_iter()
-            .flatten()
-        {
-            cc.remove_at(0)?;
-        }
-    }
-    Ok(loose.len())
+    Ok(loose)
 }
