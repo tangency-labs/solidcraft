@@ -1838,3 +1838,23 @@ fn a_linked_design_with_two_equal_bodies_keeps_both() {
     s.execute("component.insert_design", &json!({"path": part})).unwrap();
     assert_eq!(volumes(&s).len(), 2);
 }
+
+/// #41275: a design 0.73.0 saved with a Combine it refused. The Combine cuts a ball out of a block
+/// inserted from a STEP file, and this build makes it. The linked block opens cut, and the ball is used up.
+#[test]
+fn a_combine_0_73_0_refused_on_a_linked_block_opens_cut_without_its_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("design.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/linked-block-combine-refused-0.73.0.sc")).unwrap();
+    let mut s = Session::default();
+    let said = s.execute("doc.open", &json!({"path": path})).unwrap().to_string();
+    assert!(!s.doc.links.is_empty(), "the block is linked");
+    let now = volumes(&s);
+    // The block (83963.502 mm³) less what the ball (28220.438 mm³) shares with it, 12746.247 mm³.
+    assert!(now.len() == 1 && now[0].0 == "A" && (now[0].1 - (83963.502 - 12746.247)).abs() < 0.01, "{now:?}: {said}");
+    assert!(
+        said.contains("Combine1 failed when this design was saved and builds in this version") && said.contains("not kept as saved: B"),
+        "{said}"
+    );
+    crate::wait_for_kept_designs();
+}

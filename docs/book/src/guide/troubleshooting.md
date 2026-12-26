@@ -98,6 +98,9 @@ a design with hundreds of bodies.
   **Use Rebuilt Body** in the message,
   or right-click the feature named after the body (**Body1 Saved Model**) in the History.
   If it can't keep a body's saved shape, it shows that body as rebuilt and warns you.
+  A body of a linked component is shown as rebuilt, so it still follows its file. If it shows a
+  step that failed when the design was saved and works now, such as a Combine, the other bodies
+  that step changes or uses up are shown as rebuilt too, and SolidCraft says so.
   When it can't work from the saved model, it shows it view only until the rebuild is done.
   If there is no saved model it can read, you have to wait for the rebuild.
 - **`solidcraft-cli` and scripts wait for the rebuild.** Save the design with the new version
