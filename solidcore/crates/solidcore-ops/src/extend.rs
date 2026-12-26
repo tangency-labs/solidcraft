@@ -101,7 +101,10 @@ pub enum Continuation {
 
 /// [`Error::Unsupported`]'s reason for a [`Continuation::Ruled`] extension of an edge trimmed
 /// within a curved surface: its trim grows along the surface itself, which bends, so a flat
-/// run-off is not that; the caller builds the flat strip from the edge instead.
+/// run-off is not that; the caller builds the flat strip from the edge instead. Also the reason
+/// for a side of a whole face, asked [`Measure::AllAlong`], past which the trim's route would
+/// carry the surface on as itself ([`Surface::bends_on_past`]: a sphere, round the axis of a
+/// cone or torus); [`Measure::AtMiddle`] runs that side off flat.
 pub const FLAT_RUN_OFF_OF_A_TRIMMED_EDGE: &str =
     "a flat run-off of an edge trimmed within a curved surface is not grown on the surface";
 
@@ -445,7 +448,9 @@ pub fn extend_sheet(
 ///
 /// # Errors
 /// Those of [`extend_sheet`]. [`Measure::AllAlong`] refuses nothing [`Measure::AtMiddle`]
-/// builds: where a curved face's offset route cannot be built, the face grows as
+/// builds, but for a [`Continuation::Ruled`] run-off past a side the surface goes on past as
+/// itself ([`FLAT_RUN_OFF_OF_A_TRIMMED_EDGE`]): where a curved face's offset route cannot be
+/// built, the face grows as
 /// [`Measure::AtMiddle`] has it (with [`ExtendNote::MiddleOnly`]), or is refused as that is.
 pub fn extend_sheet_measured(
     sheet: &Body,
@@ -573,6 +578,10 @@ fn one_face(
                 keep_side_splits,
             )?
             .map(plain));
+        }
+        // nor is it the trim grown where the surface goes on as itself whatever is asked
+        if how == Continuity::Ruled && surf.bends_on_past(grow) {
+            return Ok(Err(Error::Unsupported(FLAT_RUN_OFF_OF_A_TRIMMED_EDGE)));
         }
         return all_along(
             k,

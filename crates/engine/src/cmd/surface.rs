@@ -10158,6 +10158,180 @@ mod tests {
         }
     }
 
+    /// A quarter turn about Z of the sketch arc from `start` through `through` to `end` on XZ (a
+    /// line where `through` is none), one face `W`; the sketch's y runs down −Z.
+    fn quarter_turn(s: &mut Session, start: [f64; 2], through: Option<[f64; 2]>, end: [f64; 2]) {
+        run(s, "sketch.create", json!({"plane": "XZ", "name": "P"}));
+        let made = match through {
+            Some(through) => run(s, "sketch.arc.three_point", json!({"start": start, "through": through, "end": end})),
+            None => run(s, "sketch.line", json!({"points": [start, end]})),
+        };
+        let curve = made["created"]["curves"][0].as_str().unwrap().to_string();
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.revolve", json!({"sketch": "P", "curves": [curve], "axis": "y", "angle": 90, "body_name": "W"}));
+        assert_eq!(s.world_state().unwrap().body("W").unwrap().body.face_count(), 1);
+    }
+
+    /// The point of the circle of radius `r` about (`cx`, 0) at `t` radians.
+    fn on_circle(cx: f64, r: f64, t: f64) -> [f64; 2] {
+        [cx + r * t.det_cos(), r.abs() * t.det_sin()]
+    }
+
+    /// Tangent runs off flat from a sphere, and round the axis of a torus and a cone, 3 mm all
+    /// along the edge, as it does from the same sheet read from a STEP file. It followed the
+    /// surface there, as Natural does. Each sheet is a quarter turn about Z:
+    /// - the ball r 30 from latitude 0 to 0.6, area 900 · π/2 · sin 0.6. Off its rim (radius
+    ///   30 cos 0.6, the tangent leaning in by sin 0.6 a mm) a cone's strip,
+    ///   π/2 · (3 · 30 cos 0.6 − 3²/2 · sin 0.6), down to z = −(30 sin 0.6 + 3 cos 0.6). Off its
+    ///   side at y = 0, an arc 18 long, a cylinder's strip 18 · 3, out to y = −3;
+    /// - the ring of tube 10 about radius 40, its inner side from 0 to 1 radian, area
+    ///   π/2 · (400 − 100 sin 1). Off its side at y = 0, an arc 10 long, 10 · 3, out to y = −3;
+    /// - the cone from radius 20 to 30 in 25, slant √725, area π/2 · 25 · √725. Off its side at
+    ///   y = 0, a plane's strip √725 · 3, out to y = −3 (on the cone it reached −2.9957).
+    #[test]
+    fn a_tangent_extension_off_a_sphere_torus_or_cone_runs_off_flat() {
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let (sin, cos) = (0.6_f64.det_sin(), 0.6_f64.det_cos());
+        let slant = 725.0_f64.sqrt();
+        let ball = (on_circle(0.0, 30.0, 0.0), Some(on_circle(0.0, 30.0, 0.3)), on_circle(0.0, 30.0, 0.6));
+        let ring = (on_circle(40.0, -10.0, 0.0), Some(on_circle(40.0, -10.0, 0.5)), on_circle(40.0, -10.0, 1.0));
+        let cone = ([20.0, 0.0], None, [30.0, 25.0]);
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        let rim = [30.0 * cos * half, 30.0 * cos * half, -30.0 * sin];
+        let side = |p: [f64; 2]| [p[0], 0.0, -p[1]];
+        let ball_area = 900.0 * quarter * sin;
+        let cases = [
+            ("ball rim", ball, rim, ball_area + quarter * (90.0 * cos - 4.5 * sin), None),
+            ("ball side", ball, side(on_circle(0.0, 30.0, 0.3)), ball_area + 54.0, Some(-3.0)),
+            ("ring side", ring, side(on_circle(40.0, -10.0, 0.5)), quarter * (400.0 - 100.0 * 1.0_f64.det_sin()) + 30.0, Some(-3.0)),
+            ("cone side", cone, side([25.0, 12.5]), quarter * 25.0 * slant + 3.0 * slant, Some(-3.0)),
+        ];
+        for (name, (start, through, end), pick, want, reach) in cases {
+            let mut s = Session::default();
+            quarter_turn(&mut s, start, through, end);
+            let got = run(&mut s, "surface.extend", json!({"body": "W", "edges": [pick], "distance": 3, "mode": "tangent"}));
+            assert!(got.get("warning").is_none_or(|w| w.is_null()), "{name}: {got}");
+            let a = area(&s, "W");
+            assert!((a - want).abs() < want * 1e-6, "{name}: {a} vs {want}");
+            let bb = bbox(&s, "W");
+            match reach {
+                Some(y) => assert!((bb.min.y - y).abs() < 1e-6, "{name}: {bb:?}"),
+                None => assert!((bb.min.z + 30.0 * sin + 3.0 * cos).abs() < 1e-6, "{name}: {bb:?}"),
+            }
+            assert_eq!(s.world_state().unwrap().body("W").unwrap().body.face_count(), 2, "{name}: the face and its flat strip");
+            let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            assert!((area(&cold, "W") - a).abs() < 1e-9, "{name}");
+        }
+    }
+
+    /// #40002, donmahallem's sheet: a band of the ball r 50 turned all the way round, from the
+    /// equator to height 40 (area 2π · 50 · 40), its opening of radius 30 extended in Tangent mode.
+    /// It switched with the distance: on the ball at 10, 14, 16 and 21 mm, flat with a warning at
+    /// 15, 17 and 30, so 21 mm added less than 20. It is flat at every one: the tangent leans in by
+    /// 4/5 and up by 3/5 a mm, so the strip is a cone's, π · (30 + 30 − 0.8 d) · d, up to height
+    /// 40 + 0.6 d.
+    #[test]
+    fn a_tangent_extension_of_a_balls_opening_is_flat_at_every_distance() {
+        let mut before = 0.0;
+        for d in [10.0, 14.0, 15.0, 16.0, 17.0, 21.0, 30.0] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "P"}));
+            run(&mut s, "sketch.arc.three_point", json!({"start": [30, -40], "end": [50, 0], "through": [44.72135955, -22.360679775]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.revolve", json!({"sketch": "P", "curves": ["a1"], "axis": "Z", "body_name": "S"}));
+            let got = run(&mut s, "surface.extend", json!({"body": "S", "edges": [[-30, 0, 40]], "distance": d, "mode": "tangent"}));
+            assert!(got.get("warning").is_none_or(|w| w.is_null()), "{d} mm: {got}");
+            let want = std::f64::consts::PI * (4000.0 + (60.0 - 0.8 * d) * d);
+            let a = area(&s, "S");
+            assert!((a - want).abs() < 1e-5, "{d} mm: {a} vs {want}");
+            assert!(a > before, "{d} mm: {a} after {before}");
+            before = a;
+            let top = bbox(&s, "S").max.z;
+            assert!((top - 40.0 - 0.6 * d).abs() < 1e-6, "{d} mm: up to {top}");
+            assert_eq!(s.world_state().unwrap().body("S").unwrap().body.face_count(), 2, "{d} mm: the band and its flat strip");
+        }
+    }
+
+    /// Where no strip can be built off a whole side, Tangent still runs off flat, 3 mm at the
+    /// side's middle, and says so, as it did: the ball r 30 from latitude 0.2 to its pole, a
+    /// quarter turn, area 900 · π/2 · (1 − sin 0.2), its side ending at the pole. Each row across
+    /// the side is a straight line as long as its radius asks, 3 · cos φ / cos m at latitude φ (m,
+    /// halfway from 0.2 to π/2), so the run-off is 90 · (1 − sin 0.2) / cos m.
+    #[test]
+    fn a_tangent_extension_off_a_side_that_ends_at_a_pole_stays_flat() {
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let mut s = Session::default();
+        let middle = (0.2 + quarter) / 2.0;
+        quarter_turn(&mut s, on_circle(0.0, 30.0, 0.2), Some(on_circle(0.0, 30.0, middle)), [0.0, 30.0]);
+        let p = on_circle(0.0, 30.0, 0.9);
+        let got = run(&mut s, "surface.extend", json!({"body": "W", "edges": [[p[0], 0.0, -p[1]]], "distance": 3, "mode": "tangent"}));
+        assert!(got["warning"].as_str().is_some_and(|w| w.contains("at its middle only")), "{got}");
+        let zone = 1.0 - 0.2_f64.det_sin();
+        let want = 900.0 * quarter * zone + 90.0 * zone / middle.det_cos();
+        assert!((area(&s, "W") - want).abs() < want * 1e-6, "{} vs {want}", area(&s, "W"));
+        assert_eq!(s.world_state().unwrap().body("W").unwrap().body.face_count(), 1);
+    }
+
+    /// A flat strip that runs back through its own face is refused: the inner side of the ring of
+    /// tube 10 about radius 40, 1.8 radians either way, turned 340°, area
+    /// 340° · (1440 − 200 sin 1.8). Off its side at y = 0 the strip, 36 wide, goes along −y; at
+    /// tube angle φ from the inside it meets the ring again (its outer half, at π − φ) where
+    /// y² = (40 + 10 cos φ)² − (40 − 10 cos φ)² = 1600 cos φ. That is in the sheet for φ from
+    /// π − 1.8 to π/2, so at up to 40 · √(−cos 1.8) = 19.07, and past the sheet's end 20° short of
+    /// closing from about 14: 3 mm clears it, 20 mm runs through.
+    #[test]
+    fn a_tangent_extension_that_runs_back_through_its_ring_is_refused() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "P"}));
+        let (start, end) = (on_circle(40.0, -10.0, -1.8), on_circle(40.0, -10.0, 1.8));
+        run(&mut s, "sketch.arc.three_point", json!({"start": start, "through": [30, 0], "end": end}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.revolve", json!({"sketch": "P", "curves": ["a1"], "axis": "y", "angle": 340, "body_name": "W"}));
+        let extend = |d: f64| json!({"body": "W", "edges": [[30, 0, 0]], "distance": d, "mode": "tangent"});
+        let e = s.execute("surface.extend", &extend(20.0)).unwrap_err().to_string();
+        assert!(e.contains("run back through the face it extends"), "{e}");
+        let got = run(&mut s, "surface.extend", extend(3.0));
+        assert!(got.get("warning").is_none_or(|w| w.is_null()), "{got}");
+        let want = 340.0_f64.to_radians() * (1440.0 - 200.0 * 1.8_f64.det_sin()) + 36.0 * 3.0;
+        assert!((area(&s, "W") - want).abs() < want * 1e-6, "{} vs {want}", area(&s, "W"));
+    }
+
+    /// Round the axis of a surface turned from a free curve Tangent runs off flat all along too:
+    /// it came out one face, flat, 3 mm at the side's middle only (reaching y = −3.348), with a
+    /// warning. The strip is as wide as the curve, 3 long all along.
+    #[test]
+    fn a_tangent_extension_round_a_turned_spline_is_as_long_all_along() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "P"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"sketch": "P", "points": [[20, 0], [26, 8], [22, 16], [27, 24]], "ids": ["s1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.revolve", json!({"sketch": "P", "curves": ["s1"], "axis": "y", "angle": 90, "body_name": "W"}));
+        let got = run(&mut s, "surface.extend", json!({"body": "W", "edges": [[26, 0, -8]], "distance": 3, "mode": "tangent"}));
+        assert!(got.get("warning").is_none_or(|w| w.is_null()), "{got}");
+        assert!((bbox(&s, "W").min.y + 3.0).abs() < 1e-6, "{:?}", bbox(&s, "W"));
+        assert_eq!(s.world_state().unwrap().body("W").unwrap().body.face_count(), 2);
+    }
+
+    /// The ball of [`a_tangent_extension_off_a_sphere_torus_or_cone_runs_off_flat`], its rim
+    /// extended 3 mm in Tangent mode, saved by the 0.72.0 release CLI (`solidcraft-cli run
+    /// --save`), which kept it on the sphere: 900 · π/2 · sin 0.7 = 910.741299. It opens shown as
+    /// saved and rebuilds once beside the window: the saved body is kept and said, and Undo shows
+    /// the flat run-off.
+    #[test]
+    fn a_tangent_extension_saved_on_its_sphere_by_0_72_0_rebuilds_flat_when_opened() {
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let saved = 900.0 * quarter * 0.7_f64.det_sin();
+        let flat = 900.0 * quarter * 0.6_f64.det_sin() + quarter * (90.0 * 0.6_f64.det_cos() - 4.5 * 0.6_f64.det_sin());
+        let mut s = opened_0_62_0("surface-extend-tangent-sphere-0.72.0.sc");
+        assert!((area(&s, "W") - saved).abs() < saved * 1e-6, "shown as saved: {}", area(&s, "W"));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(s.model.recomputed > 0, "the rebuild evaluates the design again");
+        assert!(said.contains("W came out differently") && said.contains("The body as it was saved is kept"), "{said}");
+        assert!((area(&s, "W") - saved).abs() < saved * 1e-6, "kept as saved: {}", area(&s, "W"));
+        run(&mut s, "edit.undo", json!({}));
+        assert!((area(&s, "W") - flat).abs() < flat * 1e-6, "rebuilt flat: {} vs {flat}", area(&s, "W"));
+    }
+
     /// #34464, the issue's script: the quarter cylinder r 10 about Z (0° to 90°, 20 high, an
     /// extruded arc) extended in Tangent mode past its straight edge at (0, 10), at the issue's
     /// four distances. The continuation used to curl back round the axis (#34307) and, from 26 mm

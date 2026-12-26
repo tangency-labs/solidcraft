@@ -105,6 +105,27 @@ pub fn round_the_axis(s: &Surface, side: BoxSide) -> Option<bool> {
     Some(side.is_u() != swap)
 }
 
+impl Surface {
+    /// Whether a face on this surface whose trim grows past side `side` of its box
+    /// ([`crate::topology::brep::trim_extend::curved`]) does not run off flat there when asked
+    /// for [`Continuity::Ruled`]: [`Surface::extended_sides`] turns a cone, sphere, ball patch,
+    /// torus or revolved circle on round its axis as itself whatever the continuity asked, a
+    /// sphere along its meridians too, and leaves any other revolution's sides round its axis
+    /// alone. An offset surface is as its base is. Along a cone's lines and a torus's or
+    /// revolution's generator the run-off is as asked, and so it is on every other kind.
+    #[must_use]
+    pub fn bends_on_past(&self, side: BoxSide) -> bool {
+        let mut own = self;
+        while let SurfaceKind::OffsetSurface(o) = own.kind() {
+            own = o.base_surface();
+        }
+        matches!(
+            own.kind(),
+            SurfaceKind::Sphere(_) | SurfaceKind::BallPatch(_)
+        ) || round_the_axis(own, side) == Some(true)
+    }
+}
+
 /// A run round a surface's axis that an extension is asked to hold
 /// ([`Surface::extended_sides_to_hold`]): the turn from a point over the surface's box to another
 /// point, the short way round.
