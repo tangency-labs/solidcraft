@@ -2114,7 +2114,9 @@ fn an_inserted_freecad_file_says_how_many_hidden_shapes_it_left_out() {
         let mut w = Win::new();
         w.app.preferences.language = language.into();
         w.app.insert_path_with(&path, solids.as_object().unwrap(), false).unwrap();
-        assert_eq!(w.app.status.as_ref().map(|s| (s.0.as_str(), s.2)), Some((note, false)));
+        // First, with the import's other warnings after it.
+        let status = w.app.status.clone().expect("the insert is said");
+        assert!(status.0.starts_with(note) && !status.2, "{language}: {}", status.0);
 
         let import = |f: &&solidcraft_engine::doc::Feature| matches!(f.kind, solidcraft_engine::doc::FeatureKind::Import { .. });
         let id = w.app.session.doc.features.iter().find(import).expect("the import").id;
