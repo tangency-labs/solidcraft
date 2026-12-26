@@ -5,7 +5,10 @@
 //! fields through one `document.metadata.set` (one undo step);
 //! Cancel and the close button change nothing. File → Design Properties…, the Browser's
 //! Document Settings, the root component's menu and `ui.start` of `document.metadata` or
-//! `document.metadata.set` open it. [`show_object`] draws the Properties card (mass, volume, area,
+//! `document.metadata.set` open it. The same window edits a component's part properties
+//! (#39114), with the fields its Bill of Materials row edits, through one
+//! `component.metadata.set`: the component's Browser menu opens it. [`show_object`] draws the
+//! Properties card (mass, volume, area,
 //! centre of mass, bounding box, counts, and for a component its first moments and moment of
 //! inertia: #8095) of the body or component a menu or Inspect → Measure → Properties asked
 //! about; both are `ui_kit::Window` cards. While the card is open, [`overlay`] marks the centre
@@ -33,8 +36,11 @@ const OTHERS_ROWS: f32 = 6.0;
 
 /// What is being typed; the properties themselves live in the document.
 pub struct DesignProperties {
-    /// Each of SolidCraft's design properties' text when the window opened, in
-    /// `keys(Owner::Design)` order.
+    /// Whose properties the window edits.
+    pub target: Target,
+    /// Each edited field's text when the window opened: the design properties in
+    /// `keys(Owner::Design)` order, or a component's part properties in
+    /// [`crate::bom_panel::edit_keys`] order.
     pub opened: Vec<String>,
     /// The fields as edited.
     pub fields: Vec<String>,
@@ -48,11 +54,18 @@ pub struct DesignProperties {
     pub opened_also: [bool; 3],
     /// Those as ticked.
     pub also: [bool; 3],
-    /// The last refusal from `document.metadata.set`.
+    /// The last refusal from `document.metadata.set` or `component.metadata.set`.
     pub error: Option<String>,
     /// What the fields, the level and the formats were when OK was refused: `error` stays only
     /// while they still are.
     refused: Option<(Vec<String>, Option<u8>, [bool; 3])>,
+}
+
+/// Whose properties the window edits: the design's, or one component's part properties.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    Design,
+    Component { id: u64, name: String },
 }
 
 impl DesignProperties {
@@ -63,6 +76,7 @@ impl DesignProperties {
         let saved = m.also_export();
         let opened_also = ALSO_EXPORT_FORMATS.map(|f| saved.contains(&f));
         DesignProperties {
+            target: Target::Design,
             fields: opened.clone(),
             opened,
             opened_level,
@@ -74,15 +88,27 @@ impl DesignProperties {
         }
     }
 
+    /// Whether the window edits a component's part properties instead of the design's.
+    pub fn edits_component(&self) -> bool {
+        matches!(&self.target, Target::Component { .. })
+    }
+
     /// Show why OK was refused, for as long as the fields stay as they are.
     fn refuse(&mut self, error: String) {
         self.refused = Some((self.fields.clone(), self.level, self.also));
         self.error = Some(error);
     }
 
-    /// The fields that differ from what the window opened with, as `document.metadata.set`
-    /// takes them (empty text removes the key, and so does no level).
+    /// The fields that differ from what the window opened with, as `document.metadata.set` or
+    /// `component.metadata.set` takes them (empty text removes the key, and so does no level).
     pub fn changes(&self) -> Map<String, Value> {
+        if self.edits_component() {
+            return crate::bom_panel::edit_keys()
+                .zip(self.opened.iter().zip(&self.fields))
+                .filter(|(_, (was, now))| was != now)
+                .map(|(key, (_, now))| (key.to_string(), Value::String(now.clone())))
+                .collect();
+        }
         let mut values: Map<String, Value> = keys(Owner::Design)
             .zip(self.opened.iter().zip(&self.fields))
             .filter(|(_, (was, now))| was != now)
@@ -105,13 +131,39 @@ pub fn open(app: &mut SolveApp) {
     app.design_properties = Some(DesignProperties::new(app));
 }
 
+/// Open a component's own part properties: its part number, description, revision, material and
+/// finish, the fields its Bill of Materials row edits (#39114).
+pub fn open_component(app: &mut SolveApp, id: u64) {
+    let Some(component) = app.session.doc.components.iter().find(|c| c.id == id) else { return };
+    let name = component.name.clone();
+    let opened: Vec<String> = crate::bom_panel::edit_keys().map(|key| component.metadata.text(key).unwrap_or_default().to_string()).collect();
+    app.design_properties = Some(DesignProperties {
+        target: Target::Component { id, name },
+        fields: opened.clone(),
+        opened,
+        opened_level: None,
+        level: None,
+        opened_also: [false; 3],
+        also: [false; 3],
+        error: None,
+        refused: None,
+    });
+}
+
 /// Apply the edits; the window stays open with the reason when they are refused.
 fn apply(app: &mut SolveApp, d: &mut DesignProperties) -> bool {
     let values = d.changes();
     if values.is_empty() {
         return true;
     }
-    match app.run("document.metadata.set", serde_json::json!({ "values": values })) {
+    let result = if let Target::Component { id, .. } = &d.target {
+        let mut params = values;
+        params.insert("component".into(), Value::from(*id));
+        app.run("component.metadata.set", Value::Object(params))
+    } else {
+        app.run("document.metadata.set", serde_json::json!({ "values": values }))
+    };
+    match result {
         Ok(_) => true,
         Err(e) => {
             d.refuse(e);
@@ -184,41 +236,74 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         d.error = None;
         d.refused = None;
     }
+    // A component deleted while its window is open closes it.
+    if let Target::Component { id, .. } = &d.target
+        && !app.session.doc.components.iter().any(|c| c.id == *id)
+    {
+        return;
+    }
     let metadata = app.session.doc.metadata.clone();
-    let title = solidcraft_ui_text::tr_label("Design Properties");
-    let window = ui_kit::Window::new(egui::Id::unique("sc_design_properties"), "settings", title).fields();
+    let component = d.edits_component();
+    let title = match &d.target {
+        Target::Design => solidcraft_ui_text::tr_label("Design Properties").to_string(),
+        Target::Component { name, .. } => tr!(app, "ui.part_properties.title", name = name).to_string(),
+    };
+    let window_id = match &d.target {
+        Target::Design => egui::Id::unique("sc_design_properties"),
+        Target::Component { id, .. } => egui::Id::unique(("sc_part_properties", *id)),
+    };
+    let window = ui_kit::Window::new(window_id, "settings", &title).fields();
     let (pivot, at) = crate::shell::floating_editor_anchor(app, ctx);
     let window = window.placed(pivot, at);
     let (closed, action) = window.show(ctx, true, |ui| {
-        for (i, k) in keys(Owner::Design).enumerate() {
-            let (key, label) = (k.name, solidcraft_ui_text::tr_by_id(k.label));
-            let Some(field) = d.fields.get_mut(i) else { continue };
-            if key == DESCRIPTION {
-                ui_kit::multiline_text_field(ui, label, egui::Id::unique(("sc_design_properties", key)), field);
-            } else if key == FINISH {
-                ui_kit::row(ui, label, |ui| crate::finish_field::editor(ui, "design_properties", field, ui_kit::scrollable_text_field));
-            } else {
-                ui_kit::row(ui, label, |ui| ui_kit::scrollable_text_field(ui, field, ""));
+        if component {
+            for (i, key) in crate::bom_panel::edit_keys().enumerate() {
+                let label = crate::bom_panel::field_label(key);
+                let Some(field) = d.fields.get_mut(i) else { continue };
+                if key == FINISH {
+                    ui_kit::row(ui, label, |ui| crate::finish_field::editor(ui, "part_properties", field, ui_kit::scrollable_text_field));
+                } else {
+                    ui_kit::row(ui, label, |ui| ui_kit::scrollable_text_field(ui, field, ""));
+                }
             }
-            // Saved by another tool as something other than text: kept unless typed over.
-            if metadata.get(key).is_some() && metadata.text(key).is_none() && d.opened.get(i).is_some_and(String::is_empty) {
-                ui_kit::caption(ui, label, tr!("ui.design_properties.not_text"));
+        } else {
+            ui_kit::text(ui, tr!(app, "ui.design_properties.whole_design"), ui_kit::Text::Note("design-properties-whole-design"));
+            if app.session.active_component != 0
+                && let Some(active) = app.session.doc.components.iter().find(|c| c.id == app.session.active_component)
+            {
+                let hint = tr!(app, "ui.design_properties.active_component", name = &active.name);
+                ui_kit::text(ui, &hint, ui_kit::Text::Note("design-properties-active-component"));
             }
-        }
-        ui_kit::text(ui, tr!("ui.design_properties.exports"), ui_kit::Text::Note("exports"));
-        compression_row(app, ui, &mut d);
-        also_save_rows(app, ui, &mut d);
-        let others: Vec<(&String, &Value)> = metadata.others().collect();
-        if !others.is_empty() {
-            let heading = format!("{} ({})", tr!("ui.design_properties.others"), others.len());
-            ui_kit::section(ui, "sc_design_properties_others", &heading, false, |ui| {
-                ui_kit::text(ui, tr!("ui.design_properties.others_note"), ui_kit::Text::Note("others"));
-                egui::ScrollArea::vertical().max_height(ui_kit::row_height() * OTHERS_ROWS).show(ui, |ui| {
-                    for (key, value) in others {
-                        ui_kit::row(ui, key, |ui| ui_kit::text(ui, &preview(value), ui_kit::Text::Cell));
-                    }
+            for (i, k) in keys(Owner::Design).enumerate() {
+                let (key, label) = (k.name, solidcraft_ui_text::tr_by_id(k.label));
+                let Some(field) = d.fields.get_mut(i) else { continue };
+                if key == DESCRIPTION {
+                    ui_kit::multiline_text_field(ui, label, egui::Id::unique(("sc_design_properties", key)), field);
+                } else if key == FINISH {
+                    ui_kit::row(ui, label, |ui| crate::finish_field::editor(ui, "design_properties", field, ui_kit::scrollable_text_field));
+                } else {
+                    ui_kit::row(ui, label, |ui| ui_kit::scrollable_text_field(ui, field, ""));
+                }
+                // Saved by another tool as something other than text: kept unless typed over.
+                if metadata.get(key).is_some() && metadata.text(key).is_none() && d.opened.get(i).is_some_and(String::is_empty) {
+                    ui_kit::caption(ui, label, tr!("ui.design_properties.not_text"));
+                }
+            }
+            ui_kit::text(ui, tr!("ui.design_properties.exports"), ui_kit::Text::Note("exports"));
+            compression_row(app, ui, &mut d);
+            also_save_rows(app, ui, &mut d);
+            let others: Vec<(&String, &Value)> = metadata.others().collect();
+            if !others.is_empty() {
+                let heading = format!("{} ({})", tr!("ui.design_properties.others"), others.len());
+                ui_kit::section(ui, "sc_design_properties_others", &heading, false, |ui| {
+                    ui_kit::text(ui, tr!("ui.design_properties.others_note"), ui_kit::Text::Note("others"));
+                    egui::ScrollArea::vertical().max_height(ui_kit::row_height() * OTHERS_ROWS).show(ui, |ui| {
+                        for (key, value) in others {
+                            ui_kit::row(ui, key, |ui| ui_kit::text(ui, &preview(value), ui_kit::Text::Cell));
+                        }
+                    });
                 });
-            });
+            }
         }
         if let Some(error) = &d.error {
             ui_kit::text(ui, error, ui_kit::Text::Report("error", true));
@@ -1495,6 +1580,7 @@ mod tests {
     fn the_file_menu_browser_and_root_component_open_the_window() {
         let mut h = Harness::new();
         let items = crate::context_menu::entries(&h.app, &crate::context_menu::Target::Component { id: 0 });
+        assert!(find_item(&items, "ui.partProperties").is_none(), "the design's row keeps Design Properties");
         let item = items.iter().find(|i| i.id == "ui.designProperties").expect("root component menu item");
         assert_eq!(item.label, "Design Properties");
         crate::context_menu::run_item(&mut h.app, item, egui::pos2(0.0, 0.0));
@@ -1509,6 +1595,57 @@ mod tests {
         h.step(&json!({"click": {"chevron": "Document Settings"}})).unwrap();
         h.step(&json!({"click": {"browser": "Design Properties"}})).unwrap();
         assert!(h.app.design_properties.is_some());
+    }
+
+    fn find_item<'a>(items: &'a [crate::ui_kit::Item], id: &str) -> Option<&'a crate::ui_kit::Item> {
+        items.iter().find_map(|item| if item.id == id { Some(item) } else { find_item(&item.children, id) })
+    }
+
+    /// #39114: a component's Browser menu opens its own part properties, the fields its Bill of
+    /// Materials row edits, and Design Properties says that it edits the whole design and names
+    /// the active component's own window.
+    #[test]
+    fn a_components_menu_opens_its_own_part_properties() {
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({"name": "Plate"})).unwrap();
+        h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 3})).unwrap();
+        let id = h.app.session.doc.find_component("Plate").unwrap();
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        h.app
+            .run(
+                "component.metadata.set",
+                json!({"component": "Plate", "part_number": "PL-100", "description": "Plate, 3 mm", "revision": "B", "material": "304, 2 mm", "finish": "Brushed"}),
+            )
+            .unwrap();
+
+        let items = crate::context_menu::items(&h.app, &crate::context_menu::Target::Component { id });
+        let item = find_item(&items, "ui.partProperties").expect("the component menu offers its part properties");
+        assert_eq!(item.label, "ui.part_properties", "the row names its message rather than English text");
+        crate::context_menu::run_item(&mut h.app, item, egui::Pos2::ZERO);
+        let d = h.app.design_properties.as_ref().expect("the menu opens the window");
+        assert!(d.edits_component());
+        assert_eq!(d.target, super::Target::Component { id, name: "Plate".into() });
+        assert_eq!(d.opened, ["PL-100", "Plate, 3 mm", "B", "304, 2 mm", "Brushed"], "the fields of its Bill of Materials row, in its order");
+
+        h.frames(2);
+        for label in ["Part number", "Description", "Revision", "Material", "Finish"] {
+            assert!(h.widget(label).is_some(), "{label} is a field of the window");
+        }
+        let undo = h.app.session.undo.len();
+        h.app.design_properties.as_mut().unwrap().fields[4] = "Powder coat".into();
+        h.frames(2);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        let plate = h.app.session.doc.components.iter().find(|c| c.id == id).unwrap();
+        assert_eq!((plate.metadata.part_number(), plate.metadata.text("finish")), (Some("PL-100"), Some("Powder coat")));
+        assert_eq!(h.app.session.undo.len(), undo + 1, "one component.metadata.set, one undo step");
+        assert_eq!(h.app.session.doc.metadata.part_number(), None, "the design's own properties stay untouched");
+
+        h.app.run("component.activate", json!({"component": id})).unwrap();
+        super::open(&mut h.app);
+        h.frames(2);
+        assert!(h.widget(tr!("ui.design_properties.whole_design")).is_some());
+        let hint = tr!("ui.design_properties.active_component", name = "Plate");
+        assert!(h.widget(&hint).is_some(), "the design window names the active component's own properties: {hint}");
     }
 
     /// The window lists a material and a finish, so a single-part design can carry them; OK sets them

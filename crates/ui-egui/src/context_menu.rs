@@ -2709,7 +2709,9 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
     own.push(Item::sep());
     own.push(act("ui.rename", "Rename", "rename").key("F2").with(json!({ "component": id })));
     own.push(act("ui.properties", "Properties", "measure").with(json!({ "component": id })));
-    if id == 0 {
+    if id != 0 {
+        own.push(act("ui.partProperties", "ui.part_properties", "settings").with(json!({ "component": id })));
+    } else {
         own.push(act("ui.designProperties", "Design Properties", "settings"));
     }
     v.push(group(if id == 0 { "Design" } else { "Component" }, "component", own));

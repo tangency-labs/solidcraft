@@ -917,7 +917,7 @@ fn component_menu_activates_grounds_and_pastes() {
     assert_eq!(ids.get(movement + 1), Some(&"ui.group.placement"), "Placement follows Move/Copy");
     assert!(find(&rows, "Placement").children.iter().any(|i| i.id == "occurrence.ground"), "Ground sits in the Placement flyout");
     let own: Vec<_> = find(&rows, "Component").children.iter().map(|i| i.id.clone()).collect();
-    for id in ["ui.rename", "ui.appearance", "ui.material", "component.cycle_color", "component.create", "ui.properties"] {
+    for id in ["ui.rename", "ui.appearance", "ui.material", "component.cycle_color", "component.create", "ui.properties", "ui.partProperties"] {
         assert!(own.iter().any(|o| o == id) && !ids.contains(&id), "{id} sits in the Component flyout only");
     }
     assert!(find(&rows, "Organize").children.iter().any(|i| i.id == "ui.newGroup"), "New Group sits with the browser tree's entries");
@@ -3980,8 +3980,8 @@ fn a_flyout_opened_after_a_shorter_one_shows_all_its_entries() {
     h.frames(2);
     h.step(&json!({"move":{"handle":"menu:ui.group.component"}})).unwrap();
     h.frames(3);
-    h.step(&json!({"click":{"handle":"menu:ui.properties:Properties"}})).unwrap();
-    assert!(h.app.menu.props.is_some(), "the last entry of the Component flyout is reachable");
+    h.step(&json!({"click":{"handle":"menu:ui.partProperties:ui.part_properties"}})).unwrap();
+    assert!(h.app.design_properties.as_ref().is_some_and(|d| d.edits_component()), "the last entry of the Component flyout is reachable");
 }
 
 /// A flyout taller than egui's default area size (the quick choices) is measured whole, so it

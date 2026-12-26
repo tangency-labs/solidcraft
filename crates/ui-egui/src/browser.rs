@@ -3631,7 +3631,7 @@ fn doc_settings(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize) {
     )
     .clicked
     {
-        if app.design_properties.is_some() {
+        if app.design_properties.as_ref().is_some_and(|d| !d.edits_component()) {
             app.design_properties = None;
         } else {
             app.start("document.metadata");

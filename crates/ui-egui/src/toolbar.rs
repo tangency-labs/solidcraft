@@ -109,7 +109,7 @@ const OPEN_WINDOWS: &[OpenWindow] = &[
     OpenWindow { commands: &["parameters.change"], open: crate::params_dialog::is_open, close: crate::params_dialog::close },
     OpenWindow {
         commands: &["document.metadata", "document.metadata.set"],
-        open: |app| app.design_properties.is_some(),
+        open: |app| app.design_properties.as_ref().is_some_and(|d| !d.edits_component()),
         close: |app| app.design_properties = None,
     },
     OpenWindow { commands: &["sketch.inspect"], open: |app| app.sketch_report.is_some(), close: |app| app.sketch_report = None },

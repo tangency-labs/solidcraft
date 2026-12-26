@@ -227,7 +227,8 @@ fn open_windows(app: &SolveApp) -> Vec<&'static str> {
     let configuration_options = app.insert_design_options.as_ref();
     [
         (app.params.is_some(), "parameters.change"),
-        (app.design_properties.is_some(), "document.metadata"),
+        (app.design_properties.as_ref().is_some_and(|d| !d.edits_component()), "document.metadata"),
+        (app.design_properties.as_ref().is_some_and(|d| d.edits_component()), "component.metadata"),
         (app.sketch_report.is_some(), "sketch.inspect"),
         (app.design_report.is_some(), "document.inspect"),
         (app.bom.is_some(), "assembly.bom"),

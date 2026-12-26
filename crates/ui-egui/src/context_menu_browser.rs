@@ -184,6 +184,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             let fallback = if bodies.len() == 1 { bodies.join("") } else { format!("{} bodies", bodies.len()) };
             crate::design_properties::open_object(app, command, &params, fallback);
         }
+        "ui.partProperties" => {
+            if let Some(component) = id_of(p, "component") {
+                crate::design_properties::open_component(app, component);
+            }
+        }
         "ui.designProperties" => app.start("document.metadata"),
         "ui.export" => {
             let body = bodies.first().map(String::as_str);
