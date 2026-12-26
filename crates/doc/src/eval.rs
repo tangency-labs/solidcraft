@@ -19712,6 +19712,7 @@ fn suppressed_body_maker<'a>(doc: &'a Document, f: &Feature, body_name: &str) ->
 /// while suppressed), the key changes so cached suppressed warnings are invalidated.
 /// A Mirror of bodies that leaves out a body whose maker is suppressed is keyed by those makers
 /// too: deleting one fails the Mirror with an unknown body, and must not serve the partial result.
+/// So is a Remove, for the same reason.
 fn blend_suppressed_makers_digest(doc: &Document, f: &Feature) -> Option<u64> {
     if !doc.features.iter().take_while(|g| g.id != f.id).any(|g| g.suppressed) {
         return None;
@@ -19727,6 +19728,13 @@ fn blend_suppressed_makers_digest(doc: &Document, f: &Feature) -> Option<u64> {
             }
         }
         return any.then(|| h.finish());
+    }
+    if let FeatureKind::Remove { bodies, .. } = &f.kind {
+        let makers: Vec<(usize, &str)> =
+            bodies.iter().enumerate().filter_map(|(k, n)| Some((k, suppressed_maker_of_removed(doc, f, &n.0)?))).collect();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        ("remove-suppressed-makers", &makers).hash(&mut h);
+        return (!makers.is_empty()).then(|| h.finish());
     }
     let (FeatureKind::Fillet { body, .. } | FeatureKind::Chamfer { body, .. }) = &f.kind else {
         return None;
@@ -27723,6 +27731,47 @@ fn body_made_by_suppressed_feature(doc: &Document, f: &Feature, name: &str) -> b
     doc.features.iter().take_while(|g| g.id != f.id).any(|g| g.suppressed && g.body_names.iter().any(|n| n.trim() == name))
 }
 
+/// The name of the feature that made body `name` for Remove `f`, where that feature is suppressed.
+/// Of several features before `f` that make a body of that name, the last one counts: while that one
+/// is not suppressed, the body is missing for another reason (it failed, or the body was used up).
+fn suppressed_maker_of_removed<'a>(doc: &'a Document, f: &Feature, name: &str) -> Option<&'a str> {
+    let makes = |g: &&Feature| g.body_names.iter().any(|n| n.trim() == name.trim());
+    let last = doc.features.iter().take_while(|g| g.id != f.id).filter(makes).last()?;
+    last.suppressed.then_some(last.name.as_str())
+}
+
+/// The bodies that Remove `f` (`bodies`, and those the features `body_features` make) takes out of
+/// `st`. One whose feature is suppressed is left out, and `warning` says so, as a Combine leaves out
+/// a tool (#13474): there is nothing to remove, so where that goes for all of them none are left.
+/// Any other name that `st` has no body for is still listed, for the caller to refuse.
+fn removed_bodies(
+    doc: &Document,
+    st: &ModelState,
+    f: &Feature,
+    bodies: &[crate::BodyName],
+    body_features: &[FeatureId],
+    warning: &mut Option<String>,
+) -> Result<Vec<crate::BodyName>> {
+    let mut named = Vec::with_capacity(bodies.len());
+    for n in bodies {
+        if st.body(n).is_none() && suppressed_maker_of_removed(doc, f, n).is_some() {
+            append_warning(warning, format!("`{n}` is left out: the feature that makes it is suppressed"));
+        } else {
+            named.push(n.clone());
+        }
+    }
+    let suppressed: Vec<&Feature> =
+        doc.features.iter().take_while(|g| g.id != f.id).filter(|g| g.suppressed && body_features.iter().any(|id| id.0 == g.id)).collect();
+    let any = !bodies.is_empty() || !body_features.is_empty();
+    if any && named.is_empty() && body_features.iter().all(|id| suppressed.iter().any(|g| g.id == id.0)) {
+        for g in suppressed {
+            append_warning(warning, format!("`{}` is left out: the feature is suppressed", g.name));
+        }
+        return Ok(named);
+    }
+    resolve_body_inputs(doc, st, f, &named, body_features, warning)
+}
+
 /// A Combine cut's tools grown by its clearance `offset` (#3774), at the picked faces only when
 /// faces are picked. The tool bodies themselves are not changed: the grown copies cut.
 fn grown_cut_tools(
@@ -34656,7 +34705,7 @@ fn replay_planned(
             let before = inputs.before(sources, src)?;
             // The bodies it removed, named or by the features that made them (its own warnings
             // were given when it ran).
-            let bodies = resolve_body_inputs(doc, before, src, bodies, body_features, &mut None)?;
+            let bodies = removed_bodies(doc, before, src, bodies, body_features, &mut None)?;
             let mut gone: Vec<usize> = Vec::new();
             for n in &bodies {
                 let seed = before.body(n).ok_or_else(|| DocError::Unknown(format!("body `{n}`, removed by {}", src.name)))?;

@@ -176,10 +176,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             Ok(())
         }
         FeatureKind::Remove { bodies, body_features } => {
-            let resolved_bodies = resolve_body_inputs(doc, st, f, bodies, body_features, warning)?;
-            if resolved_bodies.is_empty() {
+            if bodies.is_empty() && body_features.is_empty() {
                 return Err(DocError::Invalid("no bodies to remove".into()));
             }
+            // None are left where the features that make them are all suppressed.
+            let resolved_bodies = removed_bodies(doc, st, f, bodies, body_features, warning)?;
             for n in &resolved_bodies {
                 if st.body(n).is_none() {
                     return Err(DocError::Unknown(format!("body `{n}`")));
