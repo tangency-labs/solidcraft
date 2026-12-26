@@ -477,8 +477,7 @@ pub(super) fn picked_face(
             RebuildFace::Point(at) => {
                 let picked = crate::frames::picked_world(*at, 0);
                 let seen = picked.unwrap_or(*at);
-                let visible = || world.bodies.iter().filter(|b| scoped(b) && s.body_visible(&b.name));
-                let b = super::net_edits::face_near(visible(), seen).ok_or_else(|| super::net_edits::no_face_near(cmd, visible(), seen))?;
+                let b = super::net_edits::picked_body(s, cmd, &world.bodies, body, seen)?;
                 let own = match picked {
                     Some(seen) => crate::frames::in_body_frame(s, &b.name, seen).unwrap_or(*at),
                     None => *at,

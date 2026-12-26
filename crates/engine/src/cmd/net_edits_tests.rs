@@ -533,6 +533,70 @@ fn a_hidden_body_does_not_take_a_pick() {
     assert_eq!(r["body"], json!("Shadow"), "{r}");
 }
 
+/// T15c: a rebuilt body can be hidden while its rebuild is edited. The sheet through four points
+/// holds a clamped cubic of three spans (T2): six points along it and two up. Rebuilt so, hidden,
+/// and edited with nothing changed, the feature is the same as before; edited to six spans it has
+/// 6 + 3 = 9 points, the same curve with knots put in, so the area stays. The sheet stays hidden all
+/// along. It is the same on a moved part, its face given where the part stands. An edit that names
+/// no body is still refused, as a pick on screen is.
+#[test]
+fn a_rebuild_is_edited_while_its_body_is_hidden() {
+    for by in [0.0, 100.0] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        let curve = spline(&mut s, json!("XY"), "Open", json!([[0, 0], [10, 5], [20, 0], [30, 5]]), false);
+        run(&mut s, "surface.extrude", json!({"sketch": "Open", "curves": [curve], "distance": 10, "body_name": "Sheet"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        if by != 0.0 {
+            run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [by, 0, 0]}));
+        }
+        run(&mut s, "component.activate", json!({"component": "Part"}));
+        let at = [20.0 + by, 0.0, 5.0];
+        let area_before = area(&s, "Sheet");
+        let asked =
+            |spans: u32| json!({"faces": [at], "body": "Sheet", "degree": {"u": 3, "v": 1}, "spans": {"u": spans, "v": 1}, "tolerance": 1e-6});
+        let id = run(&mut s, "surface.rebuild", asked(3))["feature"].as_u64().unwrap();
+        let kept = serde_json::to_value(s.doc.feature(id).unwrap()).unwrap();
+        run(&mut s, "browser.visibility", json!({"items": ["Sheet"], "visible": false}));
+        let edit = |params: Value| json!({"feature": id, "command": "surface.rebuild", "params": params});
+
+        run(&mut s, "timeline.redefine", edit(asked(3)));
+        assert_eq!(serde_json::to_value(s.doc.feature(id).unwrap()).unwrap(), kept, "moved by {by}: nothing was changed");
+        assert_eq!(count(&mut s, "Sheet", at), (6, 2), "moved by {by}");
+
+        run(&mut s, "timeline.redefine", edit(asked(6)));
+        assert_eq!(count(&mut s, "Sheet", at), (9, 2), "moved by {by}");
+        let area_after = area(&s, "Sheet");
+        assert!((area_after - area_before).abs() <= 1e-9 * area_before, "moved by {by}: {area_after} vs {area_before}");
+        assert!(!s.body_visible("Sheet"), "moved by {by}: still hidden");
+
+        let mut unnamed = asked(3);
+        unnamed.as_object_mut().unwrap().remove("body");
+        let e = s.execute("timeline.redefine", &edit(unnamed)).unwrap_err().to_string();
+        assert!(e.contains("no face of a shown body"), "moved by {by}: {e}");
+        assert_eq!(count(&mut s, "Sheet", at), (9, 2), "moved by {by}: the refused edit changed nothing");
+    }
+}
+
+/// T15d: a body given by name is the one rebuilt, hidden or not, also where a shown one has a face
+/// at the same point; and a point off it is refused by its name.
+#[test]
+fn a_hidden_body_given_by_name_takes_its_pick() {
+    let mut s = Session::default();
+    lens(&mut s);
+    run(&mut s, "solid.extrude", json!({"sketch": "Lens sketch", "distance": 20, "operation": "new", "body_name": "Shadow"}));
+    run(&mut s, "browser.visibility", json!({"items": ["Lens"], "visible": false}));
+    let asked = |at: [f64; 3]| json!({"faces": [at], "body": "Lens", "degree": {"u": 3, "v": 1}, "spans": {"u": 4, "v": 1}, "tolerance": 1e-6});
+    let off = refused(&mut s, asked([70.0, 8.0, 60.0]));
+    assert!(off.contains("no face of `Lens` at [70, 8, 60]"), "{off}");
+    let shadow = count(&mut s, "Shadow", LENS_WALL);
+    let r = run(&mut s, "surface.rebuild", asked(LENS_WALL));
+    assert_eq!(r["body"], json!("Lens"), "{r}");
+    // four spans of a cubic round the wall, one straight up it
+    assert_eq!(count(&mut s, "Lens", LENS_WALL), (7, 2));
+    assert_eq!(count(&mut s, "Shadow", LENS_WALL), shadow, "the shown one is left alone");
+}
+
 /// T15b: the body a point picks is decided on the exact faces, not the display meshes. A point
 /// exactly on the lens's curved wall lies off the wall's display triangles (by `sag`); a copy of
 /// the lens moved half that out along the wall's normal has its mesh nearer the point than the

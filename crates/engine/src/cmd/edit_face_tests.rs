@@ -1207,6 +1207,40 @@ fn a_move_by_an_expression_is_limited_only_where_it_goes() {
     }
 }
 
+/// A hidden body given by name has its face edited, on the model and in Form mode, as one on a
+/// moved part already did: a 10 cube's top raised by 2 makes 10 x 10 x 12 = 1200 mm^3. Without the
+/// name the pick is one on screen, and is refused.
+#[test]
+fn a_face_of_a_hidden_body_given_by_name_is_edited() {
+    for in_form in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Box"}));
+        run(&mut s, "browser.visibility", json!({"items": ["Box"], "visible": false}));
+        let top = [5, 5, 10];
+        if in_form {
+            let e = s.execute("form.edit_face", &json!({"face": top, "freeform": true})).unwrap_err().to_string();
+            assert!(e.contains("no face of a shown body"), "{e}");
+            let opened = run(&mut s, "form.edit_face", json!({"face": top, "body": "Box", "freeform": true}));
+            let points: Vec<[f64; 3]> = serde_json::from_value(opened["points"].clone()).unwrap();
+            let ids: Vec<usize> = (0..points.len()).collect();
+            let raised: Vec<[f64; 3]> = points.iter().map(|&p| moved([0.0, 0.0, 2.0], p)).collect();
+            run(&mut s, "form.prototype.set_vertices", json!({"vertices": ids, "positions": raised}));
+            run(&mut s, "form.prototype.commit", json!({}));
+        } else {
+            let points = edit_points(&mut s, "Box", [5.0, 5.0, 10.0]);
+            let moves: Vec<Value> = points.into_iter().map(|(at, _)| json!({"at": at, "by": [0, 0, 2]})).collect();
+            let mut asked = json!({"face": top, "freeform": true, "moves": moves});
+            let e = refused(&mut s, asked.clone());
+            assert!(e.contains("no face of a shown body"), "{e}");
+            asked["body"] = json!("Box");
+            run(&mut s, "surface.edit_face", asked);
+        }
+        let v = volume(&s, "Box");
+        assert!((v - 1200.0).abs() <= 1e-6 * 1200.0, "in Form mode {in_form}: {v}");
+        assert!(!s.body_visible("Box"), "in Form mode {in_form}: still hidden");
+    }
+}
+
 /// #38985: a face picked on a mesh body is refused by Edit Face, on the model and in Form mode, and
 /// by Rebuild Surface as one of a mesh, naming the body and Convert Mesh. Beside the body the pick
 /// still finds nothing.
