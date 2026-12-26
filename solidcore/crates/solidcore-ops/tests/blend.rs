@@ -42868,6 +42868,57 @@ mod round_into_wall {
         }
     }
 
+    /// The hub's own rim picked with the arm's edge, in one blend: what each takes alone. The arm's
+    /// round bares a little more of the hub's top, and a rim blended after it ran on along that. The
+    /// rim's round takes the quarter round's corner about the hub's axis, outside the arm: at `rho`
+    /// over all but `2 asin(half / rho)` of the turn.
+    #[test]
+    fn a_round_hubs_rim_picked_with_an_arms_edge_ends_at_the_arm() {
+        all_fixes();
+        for (half, step, r) in [
+            (4.0, 0.0921, 1.2),
+            (3.0, 0.0921, 2.0),
+            (5.0, 0.0921, 1.2),
+            (5.0, 0.4, 2.0),
+            (6.3, 0.0921, 0.5),
+        ] {
+            let plate = make_box([-20.0, -20.0, -2.0], [60.0, 40.0, 2.0]).unwrap();
+            let hub = make_cylinder([0.0, 0.0, 0.0], 7.0, 8.5).unwrap();
+            let arm = make_box([0.0, -half, 0.0], [20.0, 2.0 * half, 8.5 + step]).unwrap();
+            let on = boolean(plate, hub, BooleanOp::Union).unwrap().unwrap();
+            let part = boolean(on, arm, BooleanOp::Union).unwrap().unwrap();
+            let n = 400_000_u32;
+            let mut expect = 0.0;
+            for i in 0..n {
+                let theta = (f64::from(i) + 0.5) / f64::from(n) * std::f64::consts::FRAC_PI_2;
+                let deep = r * (1.0 - theta.cos());
+                let y = half - r + r * theta.sin();
+                let hub = (49.0 - y * y).sqrt();
+                let rho = 7.0 - r + r * theta.sin();
+                let turn = 2.0 * PI - 2.0 * (half / rho).asin();
+                let taken = deep * (20.0 - hub) + deep.min(step) * hub + deep * rho * turn;
+                expect += taken * r * theta.cos();
+            }
+            expect *= std::f64::consts::FRAC_PI_2 / f64::from(n);
+            let (on_arm, on_rim) = ([12.0, half, 8.5 + step], [-7.0, 0.0, 8.5]);
+            for picks in [[on_arm, on_rim], [on_rim, on_arm]] {
+                let at = format!("half {half} step {step} r {r} picks {picks:?}");
+                let b = part.copy().unwrap();
+                let before = volume(&b);
+                let edges = picks.map(|p| edge_at(&b, p));
+                blend(&b, Blend::Round, &edges, &[r; 2], &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{at}");
+                assert_eq!(b.solid_count().unwrap(), 1, "{at}");
+                let got = before - volume(&b);
+                assert!(
+                    rel(got, expect) < 1e-7,
+                    "{at}: took {got}, each alone {expect}"
+                );
+            }
+        }
+    }
+
     /// A round running in under a leaning block whose foot has a groove along it: the leaning wall
     /// alone cuts it off, as beside the block without the groove. The whole round takes
     /// `(1 - pi / 4) r^2 24.34`, 0.003 of it under the block.

@@ -642,6 +642,46 @@ pub(super) fn blend_into_walls(
             .filter_map(|&i| picked.get(i).copied())
             .collect(),
     };
+    // a round wall's own rim first, on the part as it is, then the others on what that left,
+    // planned again there: fewer edges each time
+    if let Some(order) = order.as_ref().filter(|o| !o.before.is_empty()) {
+        let rest: Vec<usize> = (0..picked.len())
+            .filter(|i| !order.before.contains(i))
+            .collect();
+        let tolerance = columns.iter().map(|c| c.tolerance).fold(0.0_f64, f64::max);
+        let steps = Steps {
+            ends: None,
+            expect,
+            kind,
+            size,
+            options: BlendOptions {
+                judge: None,
+                ..options
+            },
+            split,
+            square_only,
+            pieces,
+        };
+        let out = snapshot.copy()?;
+        let rim = through(&order.before);
+        let Through::Made =
+            blend_through(&out, &snapshot, &rim, usize::MAX, tolerance, steps, None)?
+        else {
+            return Ok(None);
+        };
+        let Some(found) = find_again(&out, &snapshot, &through(&rest), tolerance, steps, None)?
+        else {
+            return Ok(None);
+        };
+        let at: Vec<usize> = found.at.into_iter().chain(found.missed).collect();
+        let sizes = vec![size; at.len()];
+        return match blend_into_walls(
+            &out, None, kind, &at, &sizes, options, no_room, split, last, pieces,
+        )? {
+            Some(IntoWalls::Made(made)) => take(&out, made),
+            other => Ok(other),
+        };
+    }
     let every_edge = || Set {
         mids: mids.clone(),
         picked: picked.clone(),

@@ -218,6 +218,8 @@ pub struct WallColumn {
     /// along the face is carried on as its whole cylinder. Empty for a loop and for a cylinder
     /// square to the face carried on ([`Self::open_ends`]).
     pub half_spaces: Vec<HalfSpace>,
+    /// The faces of the round walls among [`Self::half_spaces`].
+    pub round_walls: Vec<FaceId>,
     /// How [`Self::half_spaces`] make the walls' material: `true` where it is their common
     /// part (the walls bound a convex piece of material, an overhang with its end), `false`
     /// where it is their union (the run wraps round a gap in the material, a window's sides).
@@ -1448,6 +1450,11 @@ fn half_space_column(
         return Ok(None);
     }
     let convex = !outside;
+    let round_walls = kept
+        .iter()
+        .filter(|&&i| walls.get(i).is_some_and(|w| w.6.is_some()))
+        .filter_map(|&i| run.get(i).map(|&(_, w)| w))
+        .collect();
     let walls: Vec<_> = kept.iter().filter_map(|&i| walls.get(i).copied()).collect();
     let mut outline = Vec::new();
     let mut feet = Vec::new();
@@ -1562,6 +1569,7 @@ fn half_space_column(
         outside: false,
         open_ends: None,
         half_spaces,
+        round_walls,
         convex,
     }))
 }
@@ -2045,6 +2053,7 @@ pub fn plan(
                     outside,
                     open_ends: None,
                     half_spaces: Vec::new(),
+                    round_walls: Vec::new(),
                     convex: true,
                 });
             }
@@ -2077,6 +2086,7 @@ pub fn plan(
                     outside: true,
                     open_ends: Some(open_ends),
                     half_spaces: Vec::new(),
+                    round_walls: Vec::new(),
                     convex: true,
                 });
             }
@@ -2089,6 +2099,10 @@ pub fn plan(
 /// the picked edges.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Turns {
+    /// The places of the picked edges blended before all others, on the part as it is, in one
+    /// blend: those of a round wall's own rim ([`WallColumn::round_walls`]). Empty where none is
+    /// picked.
+    pub before: Vec<usize>,
     /// The blends on the part without the walls, before the walls are given back: each the
     /// places of the picked edges of one blend, in order. One blend of every picked edge
     /// where no foot is left open and no wall is round along its face.
@@ -2123,7 +2137,9 @@ pub struct Turns {
 ///   Blended after, on the body with its walls, each is the blend it is alone.
 ///
 /// Beside round walls with no foot left open, the sets with an edge of a planned flat face are
-/// one blend together, and the others are blended after.
+/// one blend together, and the others are blended after. But a set with an edge of the round wall
+/// itself, its rim, is blended before ([`Turns::before`]): the blend that stops on the wall bares
+/// more of it, and a rim blended after that would run on along what no edge picked was.
 ///
 /// `None` where a set has both an edge of a planned flat face and an edge past a foot's end:
 /// no order builds both.
@@ -2139,6 +2155,7 @@ pub fn turns(b: &Brep, picked: &[EdgeId], columns: &[WallColumn]) -> Result<Opti
     }
     if steps.is_empty() && !columns.iter().any(WallColumn::round) {
         return Ok(Some(Turns {
+            before: Vec::new(),
             first: vec![(0..picked.len()).collect()],
             second: Vec::new(),
         }));
@@ -2188,6 +2205,12 @@ pub fn turns(b: &Brep, picked: &[EdgeId], columns: &[WallColumn]) -> Result<Opti
             .get(i)
             .is_some_and(|fs| columns.iter().any(|c| fs.contains(&c.face)))
     };
+    let on_a_round_wall = |i: usize| {
+        let mut walls = columns.iter().flat_map(|c| &c.round_walls);
+        faces_of
+            .get(i)
+            .is_some_and(|fs| walls.any(|w| fs.contains(w)))
+    };
     let past_an_end = |i: usize| {
         let (Some(Some(vs)), Some(fs)) = (ends_of.get(i), faces_of.get(i)) else {
             return false;
@@ -2211,6 +2234,8 @@ pub fn turns(b: &Brep, picked: &[EdgeId], columns: &[WallColumn]) -> Result<Opti
                 return Ok(None);
             }
             turns.first.push(of);
+        } else if of.iter().any(|&j| on_a_round_wall(j)) {
+            turns.before.extend(of);
         } else {
             turns.second.extend(of);
         }
@@ -2222,6 +2247,7 @@ pub fn turns(b: &Brep, picked: &[EdgeId], columns: &[WallColumn]) -> Result<Opti
         every.sort_unstable();
         turns.first = vec![every];
     }
+    turns.before.sort_unstable();
     turns.second.sort_unstable();
     Ok(Some(turns))
 }
