@@ -2694,6 +2694,7 @@ impl Dialog {
                 || (index == 2 && matches!(self.kind, Kind::TangentPlane { .. }))
                 || matches!(self.inputs[index].label, "joint.side_1_snap" | "joint.side_2_snap")
                 || crate::dialogs_move::optional_pivot(&self.kind, index)
+                || crate::dialogs_surface::trim_optional_input(&self.kind, index)
                 || crate::hole_refs::hidden_input(self, index)
                 || (circled && matches!(self.kind, Kind::Hole { .. }) && self.inputs[index].label == targets::TARGETS)
         };
@@ -6340,6 +6341,11 @@ fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> 
     if matches!(d.kind, Kind::PartingDraft { .. }) && index == 0 {
         return Some("plane");
     }
+    if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::Trim { .. }))
+        && d.inputs.get(index).is_some_and(|i| i.label == crate::dialogs_surface::TRIM_DIRECTION)
+    {
+        return Some(crate::dialogs_surface::TRIM_SAVED_DIRECTION);
+    }
     // A fixed plane Edit Feature kept, until another pick takes its place.
     if index == 1 {
         match &d.kind {
@@ -6483,7 +6489,7 @@ fn pick_text(
             inp.items.first().map(|item| selection_label(s, names, d, inp, item)).unwrap_or_else(|| tr!("ui.pattern_saved_reference").into())
         } else if custom_axis || stored_reference.is_some() {
             tr!("dialog.custom_axis").into()
-        } else if !inp.multi {
+        } else if !inp.multi || crate::dialogs_surface::trim_names_its_one_surface(&d.kind, &d.inputs, i) {
             inp.items.first().map(|item| selection_label(s, names, d, inp, item)).unwrap_or_default()
         } else {
             let count = if i == 0 { shell_count.or(frame_rows).unwrap_or(inp.items.len()) } else { inp.items.len() };
@@ -6502,6 +6508,9 @@ fn pick_text(
         } else if matches!(d.kind, Kind::Primitive { cmd: "solid.coil", .. }) && reference.is_object() {
             // A Coil's saved line or lost model edge, in the words Revolve uses (#29824).
             custom_axis_help(s, reference)
+        } else if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::Trim { .. })) && reference.is_array() {
+            // The saved direction, and that it is a fixed one.
+            format!("{reference}\n{}", input_hint())
         } else {
             reference.to_string()
         }
@@ -6633,6 +6642,7 @@ fn apply_pick_events(d: &mut Dialog, s: &Session, events: PickEvents) -> bool {
             drawn.contains(i)
                 && !crate::boundary_curves::lists_curves(&d.boundary_groups, s, &d.kind, &d.inputs, *i)
                 && !crate::dialogs_surface::split_tool_cards(s, &d.kind, &d.inputs, *i)
+                && !crate::dialogs_surface::trim_other_cards(&d.kind, &d.inputs, *i)
         })
     };
     let mut repaint = false;
@@ -6732,7 +6742,8 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
             && d.listed == Some(i)
             && (!inp.items.is_empty() || missing > 0)
             && !crate::boundary_curves::lists_curves(&d.boundary_groups, s, &d.kind, &d.inputs, i)
-            && !crate::dialogs_surface::split_tool_cards(s, &d.kind, &d.inputs, i);
+            && !crate::dialogs_surface::split_tool_cards(s, &d.kind, &d.inputs, i)
+            && !crate::dialogs_surface::trim_other_cards(&d.kind, &d.inputs, i);
         let faces = if i == 0 && show_list { shell.as_deref() } else { None };
         let listing = (show_list && faces.is_none()).then(|| pick_list::Listing::get(d, s, i, inp));
         let gone = if show_list { missing } else { 0 };
@@ -9763,11 +9774,11 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
             Kind::Surface(crate::dialogs_surface::Surf::Boundary { curves: fresh, .. }),
         ) => curves.clone_from(fresh),
         (
-            Kind::Surface(crate::dialogs_surface::Surf::Trim { direction, face_normal, .. }),
-            Kind::Surface(crate::dialogs_surface::Surf::Trim { direction: fresh, face_normal: fresh_normal, .. }),
+            Kind::Surface(crate::dialogs_surface::Surf::Trim { project, direction, .. }),
+            Kind::Surface(crate::dialogs_surface::Surf::Trim { project: fresh, direction: fresh_direction, .. }),
         ) => {
-            *direction = *fresh;
-            *face_normal = *fresh_normal;
+            *project = *fresh;
+            *direction = *fresh_direction;
         }
         (Kind::Sheet(crate::dialogs_sheet::Sm::Flange { own, .. }), Kind::Sheet(crate::dialogs_sheet::Sm::Flange { own: fresh, .. })) => {
             *own = fresh.clone();

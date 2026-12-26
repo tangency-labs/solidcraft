@@ -1022,6 +1022,12 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         let n = d.inputs.len();
         picks_range(host, d, &app.session, crate::dialogs_surface::SPLIT_TOOL + 1..n, PickLayout::Group);
         crate::command_sketch::offer_row(app, d, host);
+    } else if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::Trim { .. })) {
+        // Several other surfaces show one card each, with the points to keep of it.
+        let n = d.inputs.len();
+        picks_range(host, d, &app.session, 0..n, PickLayout::Group);
+        crate::dialogs_surface::trim_surface_cards(app, d, host);
+        crate::command_sketch::offer_row(app, d, host);
     } else if matches!(d.kind, Kind::Frame(_)) {
         // The group switcher determines which path the pick row edits.
         crate::dialogs_frame::group_rows(host, d);

@@ -4802,11 +4802,10 @@ fn trim_dialog_takes_curves_several_keep_points_and_another_surface() {
     app.session.execute(&id, &p).unwrap();
     assert!((area(&app, "Floor") - 200.0).abs() < 1e-6 && app.session.world_state().unwrap().body("Wall").is_none());
     let fid = app.session.doc.features.last().unwrap().id;
-    let back = crate::dialogs::for_feature(&app, fid, None).unwrap();
-    assert!(matches!(
-        back.kind,
-        Kind::Surface(crate::dialogs_surface::Surf::Trim { stitch: true, extend: false, direction: None, face_normal: false })
-    ));
+    // Opened as Edit Feature does, before the trim: the point kept of the wall is found on the wall.
+    app.edit_feature(fid);
+    let back = app.dialog.take().unwrap();
+    assert!(matches!(back.kind, Kind::Surface(crate::dialogs_surface::Surf::Trim { stitch: true, extend: false, project: 0, direction: None })));
     let counts: Vec<usize> = back.inputs.iter().map(|i| i.items.len()).collect();
     assert_eq!(counts, [1, 0, 1, 1, 1]);
 }
@@ -5022,19 +5021,14 @@ fn trim_dialog_keeps_a_projection_along_the_surface_normal_through_edit_feature(
     assert!((area - 70.0).abs() < 1e-6, "{area}");
     let fid = app.session.doc.features.last().unwrap().id;
     let back = crate::dialogs::for_feature(&app, fid, None).unwrap();
-    assert!(matches!(back.kind, Kind::Surface(crate::dialogs_surface::Surf::Trim { face_normal: true, direction: None, .. })));
+    assert!(matches!(back.kind, Kind::Surface(crate::dialogs_surface::Surf::Trim { project: 1, direction: None, .. })));
     let (_, p) = apply_commands(&app, &back).unwrap().remove(0);
     assert_eq!(p["params"]["curves"]["direction"], json!("face_normal"), "{p}");
 }
 
-/// The Trim dialog's "Project along the surface's normal" row shows while sketch curves are
-/// the tool, and sends `direction: "face_normal"` while ticked; unticked, the curves are swept
-/// along the sketch's normal as before (no `direction`).
-#[test]
-fn trim_dialog_chooses_a_projection_along_the_surface_normal() {
-    // A 20 × 10 sheet on XY and the sketch line x = 3 on it: kept x > 3 is 7 × 10 = 70 either
-    // way, as the sketch's normal and the sheet's are both +Z.
-    let mut h = crate::scenario::Harness::new();
+/// A 20 × 10 sheet `Floor` on XY and the sketch line `c1`, x = 3, on it: kept x > 3 is 7 × 10 = 70
+/// along the sheet's and the sketch's normals, which are both +Z.
+fn floor_and_cut_line(h: &mut crate::scenario::Harness) -> u64 {
     for (cmd, p) in [
         ("sketch.create", json!({"plane": "XY", "name": "F"})),
         ("sketch.rectangle.two_point", json!({"p0": [-10, 0], "p1": [10, 10]})),
@@ -5046,13 +5040,28 @@ fn trim_dialog_chooses_a_projection_along_the_surface_normal() {
     ] {
         h.app.run(cmd, p).unwrap();
     }
+    h.app.session.doc.features.last().unwrap().id
+}
+
+/// The `curves.direction` the open Trim window sends.
+fn trim_direction_sent(h: &crate::scenario::Harness) -> Result<Option<serde_json::Value>, String> {
+    let (cmd, p) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap())?.remove(0);
+    let p = if cmd == "surface.trim" { &p } else { &p["params"] };
+    Ok(p["curves"].get("direction").cloned())
+}
+
+/// The Trim dialog's Project along row shows while sketch curves are the tool. Sketch normal sends
+/// no `direction`, Surface normal `"face_normal"`, and Direction the axis picked in the box it
+/// shows right under itself, which asks for one until then.
+#[test]
+fn trim_dialog_chooses_what_its_curves_are_projected_along() {
+    let mut h = crate::scenario::Harness::new();
+    let sketch = floor_and_cut_line(&mut h);
     h.frames(4);
-    let label = solidcraft_ui_text::tr_by_id("ui.trim_face_normal").to_string();
-    let handle = format!("dialog:{label}");
+    let shown = |handle: &str| crate::scenario::rect_of(handle).is_some();
     h.app.start("surface.trim");
     h.frames(2);
-    assert!(crate::scenario::handle_at(&handle).is_none(), "no row before curves are picked");
-    let sketch = h.app.session.doc.features.last().unwrap().id;
+    assert!(!shown("dialog:row:ui.trim_project"), "no row before curves are picked");
     {
         let d = h.app.dialog.as_mut().unwrap();
         d.inputs[0].items = vec![Sel::Body { name: "Floor".into() }];
@@ -5060,21 +5069,148 @@ fn trim_dialog_chooses_a_projection_along_the_surface_normal() {
         d.inputs[2].items = vec![Sel::Face { body: "Floor".into(), index: 0, point: Vec3::new(5.0, 5.0, 0.0) }];
     }
     h.frames(2);
-    assert!(crate::scenario::handle_at(&handle).is_some(), "the row shows with curves picked");
-    let sent = |h: &crate::scenario::Harness| {
-        let (cmd, p) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
-        assert_eq!(cmd, "surface.trim");
-        p["curves"].get("direction").cloned()
+    assert!(shown("dialog:row:ui.trim_project"), "the row shows with curves picked");
+    assert!(!shown("dialog:field:Direction"), "no Direction box yet");
+    assert_eq!(trim_direction_sent(&h), Ok(None), "along the sketch's normal at first");
+    let choose = |h: &mut crate::scenario::Harness, option: &str| {
+        h.step(&json!({"click": {"handle": "dialog:ui.trim_project"}})).unwrap();
+        h.step(&json!({"click": {"handle": format!("dialog:ui.trim_project:{option}")}})).unwrap();
+        h.frames(3);
     };
-    assert_eq!(sent(&h), None, "unticked: along the sketch's normal");
-    h.step(&json!({"click": {"handle": handle}})).unwrap();
-    h.frames(2);
-    assert_eq!(sent(&h), Some(json!("face_normal")));
+    choose(&mut h, "ui.trim_project_surface");
+    assert_eq!(trim_direction_sent(&h), Ok(Some(json!("face_normal"))));
+    assert!(!shown("dialog:field:Direction"));
+
+    choose(&mut h, "ui.direction");
+    assert!(shown("dialog:field:Direction"));
+    assert_eq!(crate::scenario::count_of("dialog:unplaced_picks"), Some(0.0));
+    assert_eq!(trim_direction_sent(&h), Err(solidcraft_ui_text::tr_by_id("ui.split_face_direction_pick").to_string()));
+    {
+        // The box takes the next pick, and nothing is left to pick after it: the other surfaces
+        // are for a mutual trim.
+        let s = &h.app.session;
+        let d = h.app.dialog.as_mut().unwrap();
+        assert_eq!(d.inputs[d.active].label, "Direction");
+        d.pick(s, Sel::Axis { name: "Z".into(), feature: None });
+        assert!(d.inputs[3].items.is_empty() && !matches!(d.active, 3 | 4), "{}", d.active);
+    }
+    assert_eq!(trim_direction_sent(&h), Ok(Some(json!([0.0, 0.0, 1.0]))));
+    // The box goes with the choice and brings its pick back with it.
+    choose(&mut h, "ui.trim_project_sketch");
+    assert!(!shown("dialog:field:Direction"));
+    assert_eq!(trim_direction_sent(&h), Ok(None));
+    choose(&mut h, "ui.direction");
+    assert_eq!(trim_direction_sent(&h), Ok(Some(json!([0.0, 0.0, 1.0]))));
+
     let (cmd, p) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
     h.app.dialog = None;
     h.app.run(&cmd, p).unwrap();
     let area = h.app.session.world_state().unwrap().body("Floor").unwrap().mesh().measure().area;
     assert!((area - 70.0).abs() < 1e-6, "{area}");
+}
+
+/// Edit Feature of a trim along a saved direction: an origin axis shows as that axis, any other
+/// direction as a saved one that can be cleared. OK without a change saves the feature as it was;
+/// another axis replaces the direction alone; and Sketch normal stays chosen when the trim is
+/// opened again.
+#[test]
+fn trim_editor_keeps_changes_and_drops_a_saved_direction() {
+    for (direction, axis) in [([0.0, 0.0, 1.0], true), ([0.0, 0.5, 1.0], false)] {
+        let mut h = crate::scenario::Harness::new();
+        floor_and_cut_line(&mut h);
+        let trim = json!({"body": "Floor", "curves": {"sketch": "Cut", "curves": ["c1"], "direction": direction}, "keep": [5.0, 5.0, 0.0]});
+        let id = h.app.run("surface.trim", trim).unwrap()["feature"].as_u64().unwrap();
+        let saved = |h: &crate::scenario::Harness| serde_json::to_value(&h.app.session.doc.feature(id).unwrap().kind).unwrap();
+        let ok = |h: &mut crate::scenario::Harness| {
+            let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+            crate::dialogs::roll_marker(&mut h.app, None).unwrap();
+            h.app.dialog = None;
+            for (name, p) in commands {
+                h.app.run(&name, p).unwrap();
+            }
+        };
+        let before = saved(&h);
+        h.app.edit_feature(id);
+        h.frames(3);
+        {
+            let d = h.app.dialog.as_ref().unwrap();
+            let shown: Vec<&Sel> = d.inputs[5].items.iter().collect();
+            let z = Sel::Axis { name: "Z".into(), feature: None };
+            assert_eq!(shown, if axis { vec![&z] } else { vec![] }, "{direction:?}");
+            assert_eq!(crate::scenario::count_of("dialog:selection:Direction:filled"), Some(1.0), "{direction:?}: the box shows it");
+        }
+        ok(&mut h);
+        assert_eq!(saved(&h), before, "{direction:?}: OK changes nothing");
+
+        // Cleared, the box asks for a direction; the old one does not come back.
+        h.app.edit_feature(id);
+        crate::dialogs::clear_input(h.app.dialog.as_mut().unwrap(), 5);
+        assert!(trim_direction_sent(&h).is_err(), "{direction:?}: cleared");
+        // Another axis: the direction and nothing else.
+        let s = &h.app.session;
+        let d = h.app.dialog.as_mut().unwrap();
+        d.active = 5;
+        d.pick(s, Sel::Axis { name: if axis { "Y" } else { "Z" }.into(), feature: None });
+        let sent = if axis { json!([0.0, 1.0, 0.0]) } else { json!([0.0, 0.0, 1.0]) };
+        assert_eq!(trim_direction_sent(&h), Ok(Some(sent)), "{direction:?}");
+        crate::dialogs::cancel(&mut h.app);
+        assert_eq!(saved(&h), before, "{direction:?}: Cancel");
+
+        // Sketch normal: no direction, and none when the trim is opened again.
+        h.app.edit_feature(id);
+        if let Kind::Surface(crate::dialogs_surface::Surf::Trim { project, .. }) = &mut h.app.dialog.as_mut().unwrap().kind {
+            *project = 0;
+        }
+        h.frames(3);
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs.len(), 5, "{direction:?}: no Direction box");
+        ok(&mut h);
+        h.app.edit_feature(id);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert!(matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::Trim { project: 0, direction: None, .. })), "{direction:?}");
+        assert_eq!((d.inputs.len(), trim_direction_sent(&h)), (5, Ok(None)), "{direction:?}");
+    }
+}
+
+/// In a part turned 45° about X a trim's direction is saved in the part's own axes. The window
+/// gives an unchanged one back as saved, and an axis picked with the very same numbers is the
+/// design's axis, not the part's: Z picked over a saved part Z is saved turned.
+#[test]
+fn trim_editor_reads_a_picked_direction_in_the_designs_axes() {
+    use solidcraft_engine::doc::FeatureKind;
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    floor_and_cut_line(&mut h);
+    let trim = json!({"body": "Floor", "curves": {"sketch": "Cut", "curves": ["c1"], "direction": [0.0, 0.0, 1.0]}, "keep": [5.0, 5.0, 0.0]});
+    let id = h.app.run("surface.trim", trim).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": "Part:1", "axis": [1, 0, 0], "angle": "45 deg", "capture": true})).unwrap();
+    let saved = |h: &crate::scenario::Harness| match &h.app.session.doc.feature(id).unwrap().kind {
+        FeatureKind::SurfaceTrim { curves: Some(c), .. } => c.direction.unwrap().0,
+        kind => panic!("{kind:?}"),
+    };
+    assert_eq!(saved(&h), Vec3::Z);
+    for pick in [false, true] {
+        h.app.edit_feature(id);
+        if pick {
+            let s = &h.app.session;
+            let d = h.app.dialog.as_mut().unwrap();
+            assert!(d.inputs[5].items.is_empty(), "the part's Z is no axis of the design");
+            d.active = 5;
+            d.pick(s, Sel::Axis { name: "Z".into(), feature: None });
+        }
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        crate::dialogs::roll_marker(&mut h.app, None).unwrap();
+        h.app.dialog = None;
+        for (name, p) in commands {
+            h.app.run(&name, p).unwrap();
+        }
+        let d = saved(&h);
+        if pick {
+            // The design's Z in the part: 45° between its Y and Z.
+            assert!(d.x.abs() < 1e-9 && d.y > 0.5 && (d.y - d.z).abs() < 1e-9, "{d:?}");
+        } else {
+            assert_eq!(d, Vec3::Z, "OK changes nothing");
+        }
+    }
 }
 
 #[test]

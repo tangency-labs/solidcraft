@@ -4,7 +4,7 @@
 
 use crate::dialogs::put;
 use crate::dialogs::tool_body::{ToolBody, render};
-use crate::tool_form::{Field, Numeric};
+use crate::tool_form::{Accessory, Field, Numeric};
 
 pub(crate) use cad_values::Vec3;
 use serde_json::{Map, Value, json};
@@ -232,13 +232,14 @@ crate::dialog_descriptor::dialog_descriptors! {
                 flip: bool,
                 round: bool,
             },
-            /// `direction`: the stored sweep direction of trimming curves (none: the sketch's normal).
-            /// `face_normal`: the stored choice to project them along the surface's normal instead.
+            /// `project`: an index into [`TRIM_PROJECT`], what trimming curves are projected along.
+            /// `direction`: the direction Edit Feature found saved, as saved (in the feature's own
+            /// frame) and as shown in the design; the Direction box shows it until another is picked.
             Trim {
                 extend: bool,
                 stitch: bool,
-                direction: Option<Vec3>,
-                face_normal: bool,
+                project: usize,
+                direction: Option<(Vec3, Vec3)>,
             },
             /// `holes`: an index into [`UNTRIM_HOLES`].
             /// `full`: the feature's full outer boundary (`outer: "full"`), kept through an edit
@@ -786,8 +787,8 @@ fn inputs(k: &Surf) -> Vec<SelInput> {
             SelInput::new("Surface", BODIES, false),
             SelInput::new("ui.trim_tool", BODIES | PLANES | FACES | CURVES, true).tip("ui.trim_tool_tip"),
             SelInput::new("Keep (points on it)", FACES, true).places(),
-            SelInput::new("Other surface (mutual trim)", BODIES, false),
-            SelInput::new("Keep of the other surface", FACES, true).places(),
+            SelInput::new("ui.trim_others", BODIES, true).tip("ui.trim_others_tip"),
+            SelInput::new("ui.trim_others_keep", FACES, true).places().tip("ui.trim_others_keep_tip"),
         ],
         Surf::Untrim { .. } => vec![SelInput::new("Face", FACES, false), SelInput::new("Holes (edges on them)", EDGES, true)],
         Surf::SplitFace { .. } => vec![
@@ -833,7 +834,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         "surface.ruled" => {
             Surf::Ruled { distance: crate::dialogs::length_default(&app.session, "10"), mode: 0, angle: "5 deg".into(), flip: false, round: false }
         }
-        "surface.trim" => Surf::Trim { extend: false, stitch: false, direction: None, face_normal: false },
+        "surface.trim" => Surf::Trim { extend: false, stitch: false, project: 0, direction: None },
         "surface.untrim" => Surf::Untrim { holes: 0, outer: false, in_place: false, full: false },
         "solid.split_face" => Surf::SplitFace { direction: None, keep_direction: false },
         _ => Surf::simple_start(id)?.0,
@@ -1093,18 +1094,20 @@ pub(crate) fn rows(
                 enter |= fullness_row(host, "bo_fullness", "ui.fullness", crown, tr!("ui.fullness_boundary_tip"));
             }
         }
-        Surf::Trim { extend, stitch, face_normal, .. } => {
+        Surf::Trim { extend, stitch, project, .. } => {
             let mut options = vec![Field::toggle("extend", "Extend to meet", extend), Field::toggle("stitch", "Stitch the kept pieces", stitch)];
             // Only sketch curves are projected; the row shows while some are picked as the
-            // tool, or while a saved trim already projects along the normal (Edit Feature).
+            // tool, or while it is set to something else than the sketch's normal.
             let curves_picked = inputs.get(1).is_some_and(|t| t.items.iter().any(|x| matches!(x, Sel::SketchCurve { .. })));
-            if curves_picked || *face_normal {
+            if curves_picked || *project != 0 {
                 options.push(
-                    Field::toggle("face_normal", "ui.trim_face_normal", face_normal)
-                        .with_help(solidcraft_ui_text::tr_by_id("ui.trim_face_normal_tip")),
+                    Field::choice("trim_project", "ui.trim_project", project, &TRIM_PROJECT)
+                        .with_help(solidcraft_ui_text::tr_by_id("ui.trim_project_tip"))
+                        .reveals(&[TRIM_DIRECTION]),
                 );
             }
             render(host, [Field::section("trim_options", "Options", true, options)]);
+            drafts.pick_as(inputs, active, TRIM_DIRECTION, trim_direction_input, *project == TRIM_ALONG_DIRECTION);
         }
         Surf::Sweep(opts) => enter |= crate::dialogs_sweep::rows(host, opts, "ss"),
         Surf::OffsetCurve(o) => enter |= crate::dialogs_offset_curve::rows(host, o),
@@ -1307,6 +1310,188 @@ pub(crate) fn split_curve_cards(app: &SolveApp, d: &mut crate::dialogs::Dialog, 
     {
         tool.items.remove(at);
         tool.multi = split_tool_takes_several(s, &tool.items);
+        host.request_repaint();
+    }
+}
+
+/// Trim's other surfaces (a mutual trim) and the points to keep of them, all in one box: a point
+/// belongs to the surface its face is on.
+const TRIM_OTHERS: usize = 3;
+const TRIM_OTHER_KEEPS: usize = 4;
+
+/// What Trim projects sketch curves along: `curves.direction` left out, `face_normal`, or the axis
+/// or edge picked in the Direction box.
+const TRIM_PROJECT: [&str; 3] = ["ui.trim_project_sketch", "ui.trim_project_surface", "ui.direction"];
+const TRIM_ALONG_DIRECTION: usize = 2;
+/// The pick box Project along: Direction shows.
+pub(crate) const TRIM_DIRECTION: &str = "Direction";
+/// The saved direction an edited Trim's Direction box shows, in the design's axes, until another is
+/// picked or the box is cleared; never a command field itself.
+pub(crate) const TRIM_SAVED_DIRECTION: &str = "saved_direction";
+
+fn trim_direction_input() -> SelInput {
+    SelInput::new(TRIM_DIRECTION, AXES | EDGES, false).tip("ui.trim_direction_tip").follows_control()
+}
+
+/// Whether input `i` is one of Trim's boxes that need no turn after another box's one pick: the
+/// other surfaces are only for a mutual trim, never what a plane or curve trim still waits for.
+pub(crate) fn trim_optional_input(kind: &Kind, i: usize) -> bool {
+    matches!(i, TRIM_OTHERS | TRIM_OTHER_KEEPS) && matches!(kind, Kind::Surface(Surf::Trim { .. }))
+}
+
+/// Whether input `i` is Trim's Other surfaces holding one: the box then names it, as a box for one
+/// pick does, and counts them from the second.
+pub(crate) fn trim_names_its_one_surface(kind: &Kind, inputs: &[SelInput], i: usize) -> bool {
+    i == TRIM_OTHERS && matches!(kind, Kind::Surface(Surf::Trim { .. })) && items(inputs, i).len() == 1
+}
+
+/// Whether input `i` is one of the two boxes for Trim's other surfaces while several are picked:
+/// each then has a card with its own points ([`trim_surface_cards`]) instead of the boxes' lists.
+pub(crate) fn trim_other_cards(kind: &Kind, inputs: &[SelInput], i: usize) -> bool {
+    matches!(i, TRIM_OTHERS | TRIM_OTHER_KEEPS) && matches!(kind, Kind::Surface(Surf::Trim { .. })) && items(inputs, TRIM_OTHERS).len() > 1
+}
+
+/// The points to keep of the surface `name` as [`TRIM_SAVED_KEEPS`] saved them, while the box shows
+/// of them what Edit Feature filled it with.
+fn trim_saved_points<'a>(extra: &'a Map<String, Value>, inputs: &[SelInput], name: &str) -> Option<&'a Value> {
+    let [_, keep_with] = TRIM_SAVED_KEEPS;
+    let saved = extra.get(keep_with)?.get(name)?;
+    (saved.get("picks") == Some(&json!(trim_other_picks(inputs, name)))).then(|| saved.get("points")).flatten()
+}
+
+/// The points picked on the other surface `name`, as `keep_with` takes them.
+fn trim_other_picks(inputs: &[SelInput], name: &str) -> Option<Value> {
+    trim_keep_picks(items(inputs, TRIM_OTHER_KEEPS).iter().filter(|x| matches!(x, Sel::Face { body, .. } if body == name)))
+}
+
+/// Trim's other surfaces when there are several, one card each under their two boxes: named by the
+/// surface, with the points to keep that lie on it, each with a remove action, or a line asking for
+/// one. The card's own remove action takes out the surface and its points. Hovering a card lights its
+/// surface in the view and hovering a point lights the face it is on. Picking in the view still fills
+/// the boxes; the cards follow the picks. A point on a surface that is not picked is listed after
+/// the cards, so it can be taken out.
+pub(crate) fn trim_surface_cards(app: &SolveApp, d: &mut crate::dialogs::Dialog, host: &mut impl ToolBody) {
+    struct Point {
+        pick: Sel,
+        key: String,
+        label: String,
+        removed: bool,
+    }
+    fn row(p: &mut Point) -> Field<'_> {
+        let Point { key, label, removed, .. } = p;
+        Field::accessory(key, Accessory::Removable { label: "", summary: label, tip: "Remove", remove: removed })
+    }
+    struct Card {
+        name: String,
+        key: String,
+        target: String,
+        note: Option<(String, String)>,
+        points: Vec<Point>,
+        removed: bool,
+        hovered: bool,
+    }
+    if !trim_other_cards(&d.kind, &d.inputs, TRIM_OTHERS) {
+        return;
+    }
+    let names = items(&d.inputs, TRIM_OTHERS).body_names();
+    let keeps = items(&d.inputs, TRIM_OTHER_KEEPS);
+    let mut cards: Vec<Card> = names
+        .iter()
+        .map(|name| {
+            let points: Vec<Point> = keeps
+                .iter()
+                .filter_map(|x| match x {
+                    Sel::Face { body, point, .. } if body == name => Some((x, *point)),
+                    _ => None,
+                })
+                .enumerate()
+                .map(|(n, (x, at))| Point {
+                    pick: x.clone(),
+                    key: format!("trim_keep:{name}:{n}"),
+                    label: crate::snap_wake::label(at),
+                    removed: false,
+                })
+                .collect();
+            // Points a script gave off the surface have no row, but still count.
+            let off = trim_saved_points(&d.extra, &d.inputs, name).map_or(0, |saved| point_count(saved).saturating_sub(points.len()));
+            let note = if off > 0 {
+                Some(tr!(app, "ui.trim_card_saved_points", count = &off.to_string()))
+            } else {
+                points.is_empty().then(|| tr!(app, "ui.trim_card_no_point").to_string())
+            };
+            Card {
+                key: format!("trim_other:{name}"),
+                target: format!("dialog:list:ui.trim_others:{name}:remove"),
+                note: note.map(|text| (format!("trim_note:{name}"), text)),
+                points,
+                name: name.clone(),
+                removed: false,
+                hovered: false,
+            }
+        })
+        .collect();
+    let mut strays: Vec<Point> = keeps
+        .iter()
+        .filter_map(|x| match x {
+            Sel::Face { body, point, .. } if !names.contains(body) => Some((x, body, *point)),
+            _ => None,
+        })
+        .enumerate()
+        .map(|(n, (x, body, at))| Point {
+            pick: x.clone(),
+            key: format!("trim_stray:{body}:{n}"),
+            label: format!("{body} · {}", crate::snap_wake::label(at)),
+            removed: false,
+        })
+        .collect();
+    let tip = tr!(app, "ui.trim_remove_surface").to_string();
+    let mut fields: Vec<Field> = cards
+        .iter_mut()
+        .map(|c| {
+            let Card { name, key, target, note, points, removed, hovered } = c;
+            let mut children: Vec<Field> = points.iter_mut().map(row).collect();
+            children.extend(note.as_ref().map(|(id, text)| Field::hint(id, text)));
+            Field::reference_card(key, name, "surface_trim", true, children)
+                .with_card_hover(hovered)
+                .with_card_delete(solidcraft_ui_intent::form::CardDelete { tooltip: &tip, target, clicked: removed })
+        })
+        .collect();
+    fields.extend(strays.iter_mut().map(row));
+    render(host, [Field::accessory("trim_other_cards", Accessory::Scroll { visible_rows: 10, children: fields })]);
+    let all = || cards.iter().flat_map(|c| &c.points).chain(&strays);
+    let hovered = all()
+        .find(|p| solidcraft_ui_registry::count_of(&format!("dialog:list:{}:hovered", p.key)) == Some(1.0))
+        .map(|p| (TRIM_OTHER_KEEPS, p.pick.clone()))
+        .or_else(|| cards.iter().find(|c| c.hovered).map(|c| (TRIM_OTHERS, Sel::Body { name: c.name.clone() })));
+    if hovered.is_some() || d.list_hover.as_ref().is_some_and(|(j, _)| matches!(*j, TRIM_OTHERS | TRIM_OTHER_KEEPS)) {
+        if d.list_hover != hovered {
+            host.request_repaint();
+        }
+        d.list_hover = hovered;
+    }
+    let point = all().find(|p| p.removed).map(|p| p.pick.clone());
+    let surface = cards.iter().find(|c| c.removed).map(|c| c.name.clone());
+    if let Some(point) = &point
+        && let Some(keeps) = d.inputs.get_mut(TRIM_OTHER_KEEPS)
+    {
+        keeps.items.retain(|x| x != point);
+    }
+    if let Some(name) = &surface {
+        if let Some(others) = d.inputs.get_mut(TRIM_OTHERS) {
+            others.items.retain(|x| !matches!(x, Sel::Body { name: n } if n == name));
+        }
+        if let Some(keeps) = d.inputs.get_mut(TRIM_OTHER_KEEPS) {
+            keeps.items.retain(|x| !matches!(x, Sel::Face { body, .. } if body == name));
+        }
+        let [_, keep_with] = TRIM_SAVED_KEEPS;
+        if let Some(saved) = d.extra.get_mut(keep_with).and_then(Value::as_object_mut) {
+            saved.remove(name);
+        }
+    }
+    if point.is_some() || surface.is_some() {
+        drop_changed_trim_keeps(&d.kind, &d.inputs, &mut d.extra);
+        d.list_hover = None;
+        d.error = None;
         host.request_repaint();
     }
 }
@@ -2056,7 +2241,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             }
             ("surface.extend", p)
         }
-        Surf::Trim { extend, stitch, direction, face_normal } => {
+        Surf::Trim { extend, stitch, project, direction } => {
             let need_trim = |i: usize, message: solidcraft_ui_text::Msg| {
                 if items(inputs, i).is_empty() { Err(app.tr(message).to_string()) } else { Ok(()) }
             };
@@ -2064,38 +2249,44 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             let body = items(inputs, 0).body_names().into_iter().next().ok_or_else(|| tr!(app, "ui.trim_select_surface").to_string())?;
             // The points the box shows, or all the feature has while the box is as Edit Feature
             // filled it: points off every face are not shown ([`TRIM_SAVED_KEEPS`]).
-            let points = |i: usize, saved: &str| -> Option<Value> {
-                let picked = trim_keep_picks(items(inputs, i));
-                match extra.get(saved) {
-                    Some(saved) if saved.get("picks") == Some(&json!(picked)) => saved.get("points").cloned(),
-                    _ => picked,
-                }
+            let [saved_keep, _] = TRIM_SAVED_KEEPS;
+            let picked = trim_keep_picks(items(inputs, 2));
+            let keep = match extra.get(saved_keep) {
+                Some(saved) if saved.get("picks") == Some(&json!(picked)) => saved.get("points").cloned(),
+                _ => picked,
             };
-            let [saved_keep, saved_keep_with] = TRIM_SAVED_KEEPS;
-            let mut p = Map::from_iter([
-                ("body".into(), json!(body)),
-                ("keep".into(), points(2, saved_keep).ok_or_else(|| tr!(app, "ui.trim_select_keep").to_string())?),
-            ]);
-            if let Some(other) = items(inputs, 3).body_names().into_iter().next() {
-                let keep_with = points(4, saved_keep_with).ok_or_else(|| tr!(app, "ui.trim_select_other_keep").to_string())?;
-                // The further surfaces of a trim of three or more, as the feature had them (a
-                // surface now picked as the first other, or as the trimmed one, is not named twice).
-                let more: Vec<(&Value, &Value)> =
-                    match (extra.get("with_more").and_then(Value::as_array), extra.get("keep_with_more").and_then(Value::as_array)) {
-                        (Some(names), Some(keeps)) => {
-                            names.iter().zip(keeps).filter(|(n, _)| n.as_str().is_some_and(|n| n != other && n != body)).collect()
-                        }
-                        _ => Vec::new(),
-                    };
-                if more.is_empty() {
-                    p.insert("with".into(), json!(other));
-                    p.insert("keep_with".into(), keep_with);
-                } else {
-                    let names: Vec<Value> = std::iter::once(json!(other)).chain(more.iter().map(|(n, _)| (*n).clone())).collect();
-                    let keeps: Vec<Value> = std::iter::once(keep_with).chain(more.iter().map(|(_, k)| (*k).clone())).collect();
-                    p.insert("with".into(), json!(names));
-                    p.insert("keep_with".into(), json!(keeps));
-                }
+            let mut p =
+                Map::from_iter([("body".into(), json!(body)), ("keep".into(), keep.ok_or_else(|| tr!(app, "ui.trim_select_keep").to_string())?)]);
+            let others = items(inputs, TRIM_OTHERS).body_names();
+            // A point keeps a piece of the surface it was picked on, so one on any other is
+            // named instead of being sent for the wrong surface, or left out where none is picked.
+            let stray = items(inputs, TRIM_OTHER_KEEPS).iter().find_map(|x| match x {
+                Sel::Face { body, .. } if !others.contains(body) => Some(body),
+                _ => None,
+            });
+            if let Some(stray) = stray {
+                return Err(tr!(app, "ui.trim_keep_on_no_pick", surface = stray));
+            }
+            if !others.is_empty() {
+                let keeps = others
+                    .iter()
+                    .map(|name| {
+                        trim_saved_points(extra, inputs, name).cloned().or_else(|| trim_other_picks(inputs, name)).ok_or_else(|| {
+                            if others.len() == 1 {
+                                tr!(app, "ui.trim_select_other_keep").to_string()
+                            } else {
+                                tr!(app, "ui.trim_keep_missing", surface = name)
+                            }
+                        })
+                    })
+                    .collect::<Result<Vec<Value>, String>>()?;
+                // One other surface is sent by itself, several as lists in the order they were picked.
+                let (with, keep_with) = match (others.as_slice(), keeps.as_slice()) {
+                    ([one], [keep]) => (json!(one), keep.clone()),
+                    _ => (json!(others), json!(keeps)),
+                };
+                p.insert("with".into(), with);
+                p.insert("keep_with".into(), keep_with);
                 if *extend {
                     p.insert("extend".into(), json!(true));
                 }
@@ -2126,11 +2317,14 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                     }
                     let sketch = crate::dialogs::picks_sketch(app, picks, None).ok_or_else(|| tr!(app, "ui.trim_curve_sketch").to_string())?;
                     let mut c = Map::from_iter([("sketch".into(), json!(sketch)), ("curves".into(), json!(curves))]);
-                    // What the dialog does not show is kept as the feature was made (Edit Feature).
-                    if *face_normal {
-                        c.insert("direction".into(), json!("face_normal"));
-                    } else if let Some(d) = direction {
-                        c.insert("direction".into(), pt(*d));
+                    match *project {
+                        TRIM_ALONG_DIRECTION => {
+                            c.insert("direction".into(), trim_direction(app, inputs, extra, *direction)?);
+                        }
+                        1 => {
+                            c.insert("direction".into(), json!("face_normal"));
+                        }
+                        _ => {}
                     }
                     p.insert("curves".into(), Value::Object(c));
                 }
@@ -2264,6 +2458,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 && k.as_str() != crate::dialogs_new_component::NAME
                 && k.as_str() != KEPT_TOOL
                 && !TRIM_SAVED_KEEPS.contains(&k.as_str())
+                && k.as_str() != TRIM_SAVED_DIRECTION
                 && !replaced(k)
         }) {
             m.entry(k.clone()).or_insert_with(|| v.clone());
@@ -2290,30 +2485,59 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
     Ok(vec![(cmd.to_string(), p)])
 }
 
-/// What Edit Feature keeps of a Trim whose points to keep are not all on a face, for the trimmed
-/// sheet and for the first other one: `picks`, what its box shows of them, and `points`, all of
-/// them. Sent back until the box changes ([`drop_changed_trim_keeps`]); never command fields
-/// themselves.
+/// Trim's Direction as `curves.direction` takes it: the axis or edge picked, else the saved
+/// direction (`direction`: as saved, as shown) while its box still shows it.
+fn trim_direction(app: &SolveApp, inputs: &[SelInput], extra: &Map<String, Value>, direction: Option<(Vec3, Vec3)>) -> Result<Value, String> {
+    let missing = || tr!(app, "ui.split_face_direction_pick").to_string();
+    let Some(pick) = inputs.iter().find(|i| i.label == TRIM_DIRECTION).and_then(|i| i.items.first()) else {
+        return direction.filter(|_| extra.contains_key(TRIM_SAVED_DIRECTION)).map(|(saved, _)| pt(saved)).ok_or_else(missing);
+    };
+    let picked = crate::dialogs::picked_axis(app, pick).ok_or_else(missing)?.1;
+    Ok(match direction {
+        // Picked along the saved direction: the feature keeps it as it is.
+        Some((saved, shown)) if picked == shown => pt(saved),
+        // The command takes a direction with the saved one's own numbers as the saved one, in the
+        // feature's frame. In a turned part this one points elsewhere: twice as long, it is read in
+        // the design's axes like any other pick, and a direction's length counts for nothing.
+        Some((saved, _)) if picked == saved => pt(picked * 2.0),
+        _ => pt(picked),
+    })
+}
+
+/// What Edit Feature keeps of a Trim whose points to keep are not all on a face: `picks`, what its
+/// box shows of them, and `points`, all of them. The first is for the trimmed sheet, the second
+/// holds one entry for each other surface with such points, by its name. Sent back until the box
+/// changes ([`drop_changed_trim_keeps`]); never command fields themselves.
 const TRIM_SAVED_KEEPS: [&str; 2] = ["saved_keep_points", "saved_keep_with_points"];
 
-/// Called after a change to a dialog's picks: a Trim box to keep that no longer shows what Edit
-/// Feature filled it with loses its saved points for good, so taking the new pick out again does
-/// not bring them back. The other box keeps its own.
+/// Called after a change to a dialog's picks: a Trim surface whose points to keep are no longer
+/// what Edit Feature filled its box with loses its saved points for good, so taking the new pick
+/// out again does not bring them back. The other surfaces keep their own.
 pub(crate) fn drop_changed_trim_keeps(kind: &Kind, inputs: &[SelInput], extra: &mut Map<String, Value>) {
     if !matches!(kind, Kind::Surface(Surf::Trim { .. })) {
         return;
     }
-    for (i, key) in [2, 4].into_iter().zip(TRIM_SAVED_KEEPS) {
-        if extra.get(key).is_some_and(|saved| saved.get("picks") != Some(&json!(trim_keep_picks(items(inputs, i))))) {
-            extra.remove(key);
+    let [keep, keep_with] = TRIM_SAVED_KEEPS;
+    if extra.get(keep).is_some_and(|saved| saved.get("picks") != Some(&json!(trim_keep_picks(items(inputs, 2))))) {
+        extra.remove(keep);
+    }
+    if let Some(saved) = extra.get_mut(keep_with).and_then(Value::as_object_mut) {
+        saved.retain(|name, saved| saved.get("picks") == Some(&json!(trim_other_picks(inputs, name))));
+        if saved.is_empty() {
+            extra.remove(keep_with);
         }
     }
 }
 
 /// The points of the faces picked for Trim to keep, as `keep` takes them: one point keeps its side,
 /// several the regions they pick.
-fn trim_keep_picks(picks: &[Sel]) -> Option<Value> {
-    one_or_list(picks.iter().filter_map(|x| if let Sel::Face { point, .. } = x { Some(pt(*point)) } else { None }).collect())
+fn trim_keep_picks<'a>(picks: impl IntoIterator<Item = &'a Sel>) -> Option<Value> {
+    one_or_list(picks.into_iter().filter_map(|x| if let Sel::Face { point, .. } = x { Some(pt(*point)) } else { None }).collect())
+}
+
+/// How many points `points` holds, as [`one_or_list`] writes them.
+fn point_count(points: &Value) -> usize {
+    points.as_array().map_or(0, |list| if list.iter().any(Value::is_array) { list.len() } else { 1 })
 }
 
 /// `points` as a command takes them: one by itself, several as a list.
@@ -2885,38 +3109,53 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             // on a sheet a pending move took off its own plane would miss it.
             // A point on no face (one a script gave off the sheet) can't be shown: the points are
             // then kept whole, and sent back while the box is left as it is.
-            let mut shown_faces = |key: &str, pts: &mut dyn Iterator<Item = &Position>| -> Vec<Sel> {
+            let shown_faces = |on: Option<&str>, pts: &mut dyn Iterator<Item = &Position>| -> (Vec<Sel>, Option<Value>) {
                 let placed = sheet_frame();
                 let at: Vec<Vec3> = pts.map(|p| solidcraft_engine::doc::apply_point(&placed, p.0)).collect();
-                let found: Vec<Sel> = at.iter().filter_map(|p| crate::dialogs::face_sel_shown(s, *p)).collect();
-                if found.len() < at.len() {
-                    let points = one_or_list(at.into_iter().map(pt).collect());
-                    kept.insert(key.into(), json!({"picks": trim_keep_picks(&found), "points": points}));
-                }
-                found
-            };
-            let [saved_keep, saved_keep_with] = TRIM_SAVED_KEEPS;
-            let keep_picks = shown_faces(saved_keep, &mut std::iter::once(keep).chain(keep_more));
-            let keep_with_picks = shown_faces(saved_keep_with, &mut keep_with.iter());
-            // A trim of three or more surfaces (#34049): the dialog shows the first other surface;
-            // the rest, with what to keep of each, are kept and sent back with it, where they are
-            // shown, as the first other surface's points are.
-            if with.is_some() && !with_more.is_empty() {
-                kept.insert("with_more".into(), json!(with_more.iter().map(ToString::to_string).collect::<Vec<_>>()));
-                let placed = sheet_frame();
-                let shown = |p: &Position| {
-                    let q = solidcraft_engine::doc::apply_point(&placed, p.0);
-                    json!([q.x, q.y, q.z])
-                };
-                let keeps: Vec<Value> = keep_with_more
+                let found: Vec<Sel> = at
                     .iter()
-                    .map(|k| match k.as_slice() {
-                        [one] => shown(one),
-                        many => json!(many.iter().map(shown).collect::<Vec<_>>()),
+                    .filter_map(|p| match on {
+                        Some(body) => crate::dialogs::face_sel_shown_on(s, body, *p),
+                        None => crate::dialogs::face_sel_shown(s, *p),
                     })
                     .collect();
-                kept.insert("keep_with_more".into(), json!(keeps));
+                let all_shown = found.len() == at.len();
+                let saved = (!all_shown).then(|| json!({"picks": trim_keep_picks(&found), "points": one_or_list(at.into_iter().map(pt).collect())}));
+                (found, saved)
+            };
+            let [saved_keep, saved_keep_with] = TRIM_SAVED_KEEPS;
+            let (keep_picks, saved) = shown_faces(None, &mut std::iter::once(keep).chain(keep_more));
+            if let Some(saved) = saved {
+                kept.insert(saved_keep.into(), saved);
             }
+            // The other surfaces, all of them (#34049), and the points to keep of each. A point is
+            // looked up on its own surface only: where two surfaces touch, it belongs to the one it
+            // was saved for.
+            let others: Vec<&str> = with.iter().chain(with.iter().flat_map(|_| with_more)).map(|n| n.as_ref()).collect();
+            let mut keep_with_picks = Vec::new();
+            let mut saved_others = Map::new();
+            for (name, points) in others.iter().zip(std::iter::once(keep_with).chain(keep_with_more)) {
+                let (found, saved) = shown_faces(Some(*name), &mut points.iter());
+                keep_with_picks.extend(found);
+                if let Some(saved) = saved {
+                    saved_others.insert((*name).to_string(), saved);
+                }
+            }
+            if !saved_others.is_empty() {
+                kept.insert(saved_keep_with.into(), Value::Object(saved_others));
+            }
+            // The direction the curves are projected along, in the design's axes as a picked one is.
+            // Along an origin axis it is that axis picked; any other stays in its box as saved.
+            let direction = curves.as_ref().and_then(|c| c.direction).map(|d| (d.0, solidcraft_engine::doc::apply_vector(frame, d.0)));
+            let axis = direction.and_then(|(_, shown)| [("X", Vec3::X), ("Y", Vec3::Y), ("Z", Vec3::Z)].into_iter().find(|(_, a)| *a == shown));
+            if let Some((_, shown)) = direction.filter(|_| axis.is_none()) {
+                kept.insert(TRIM_SAVED_DIRECTION.into(), pt(shown));
+            }
+            let project = match (direction, curves) {
+                (Some(_), _) => TRIM_ALONG_DIRECTION,
+                (None, Some(c)) if c.face_normal => 1,
+                _ => 0,
+            };
             let tools: Vec<Sel> = match (with, curves) {
                 (Some(_), _) => Vec::new(),
                 (None, Some(c)) if c.curves.is_empty() => {
@@ -2950,18 +3189,14 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             };
             keep_tool_face(&mut kept, tool.as_ref(), &tools);
             (
-                Surf::Trim {
-                    extend: *extend,
-                    stitch: *stitch,
-                    direction: curves.as_ref().and_then(|c| c.direction.map(|d| d.0)),
-                    face_normal: curves.as_ref().is_some_and(|c| c.face_normal),
-                },
+                Surf::Trim { extend: *extend, stitch: *stitch, project, direction },
                 vec![
                     vec![Sel::Body { name: body.to_string() }],
                     tools,
                     keep_picks,
-                    with.iter().map(|n| Sel::Body { name: n.to_string() }).collect(),
+                    others.iter().map(|n| Sel::Body { name: (*n).to_string() }).collect(),
                     keep_with_picks,
+                    axis.map(|(name, _)| Sel::Axis { name: name.into(), feature: None }).into_iter().collect(),
                 ],
             )
         }
@@ -3065,6 +3300,9 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
         _ => return None,
     };
     let mut ins = inputs(&k);
+    if matches!(k, Surf::Trim { project: TRIM_ALONG_DIRECTION, .. }) {
+        ins.push(trim_direction_input());
+    }
     if matches!(k, Surf::Loft { .. }) {
         // The rail rows grow to one per stored rail (#12185).
         let mut fill = fill.into_iter();

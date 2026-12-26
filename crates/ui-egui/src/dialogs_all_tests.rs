@@ -996,7 +996,7 @@ fn pick_boxes_open_under_the_control_that_shows_them() {
         d.op_auto.manual = true;
         super::targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, 1);
     };
-    let cases: [(&str, &str, &str, Set); 16] = [
+    let cases: [(&str, &str, &str, Set); 17] = [
         ("solid.extrude", "dialog:row:Extent Type", TO_OBJECT, to_object),
         ("solid.extrude", "dialog:row:ui.extrude_extent_type_2", TO_OBJECT2, |d| {
             if let Kind::Extrude { direction, .. } = &mut d.kind {
@@ -1017,6 +1017,11 @@ fn pick_boxes_open_under_the_control_that_shows_them() {
         ("surface.extend", "dialog:row:Extent Type", TO_OBJECT, |d| {
             if let Kind::Surface(Surf::Extend { to_object, .. }) = &mut d.kind {
                 *to_object = true;
+            }
+        }),
+        ("surface.trim", "dialog:row:ui.trim_project", "Direction", |d| {
+            if let Kind::Surface(Surf::Trim { project, .. }) = &mut d.kind {
+                *project = 2;
             }
         }),
         ("surface.extrude", "dialog:row:Extent Type", TO_OBJECT, |d| {
@@ -1236,6 +1241,7 @@ fn control_role(command: &str, label: &str) -> Option<egui::accesskit::Role> {
         "Ratio" if command.starts_with("joint.") && command != "joint.motion_link" => return None,
         "Method" if command == "mesh.convert" => Role::ComboBox,
         "Chamfer Type" | "ui.trim" | "ui.surface_chamfer_reference" if matches!(command, "surface.fillet" | "surface.chamfer") => Role::ComboBox,
+        "ui.trim_project" => Role::ComboBox,
         _ => Role::TextInput,
     })
 }
@@ -2538,6 +2544,17 @@ fn surface_chamfer_asks_for_its_reference_surface_with_two_sizes_only() {
 form_case!(thicken, "surface.thicken", ["Thickness", "Direction", "Operation"]);
 form_case!(surface_extend, "surface.extend", ["Extent Type", "Distance", "Continuity"]);
 form_case!(surface_trim, "surface.trim", []);
+/// Trim's Project along row is for sketch curves: a plane or a surface as the tool leaves it out,
+/// a choice made for curves (an edited feature's) keeps it, and only Direction adds its box.
+#[test]
+fn trim_form_shows_project_along_for_curves_only() {
+    check_form_with("surface.trim", &[], &["ui.trim_project", "Direction"], |_| {});
+    check_form_with("surface.trim", &["ui.trim_project"], &["Direction"], |d| {
+        if let Kind::Surface(crate::dialogs_surface::Surf::Trim { project, .. }) = &mut d.kind {
+            *project = 1;
+        }
+    });
+}
 form_case!(surface_untrim, "surface.untrim", ["Holes"]);
 form_case!(split_face, "solid.split_face", []);
 form_case!(flange, "sheet.flange", ["Type", "Rule"]);
@@ -3210,6 +3227,250 @@ fn trim_editor_keeps_the_further_sheets_points_in_a_moved_part() {
         assert!(h.app.session.model.results.iter().all(|r| r.error.is_none()), "turned {turned}, nudged {nudged}: a feature failed");
         let after = areas(&mut h);
         assert!(quarters(after), "turned {turned}, nudged {nudged}: {after:?} after OK");
+    }
+}
+
+/// Three 40 x 40 sheets that cross at the origin, each named by the axis it is square to.
+fn crossing_sheets(h: &mut Harness) {
+    for (plane, name) in [("XY", "Z0"), ("YZ", "X0"), ("XZ", "Y0")] {
+        let sketch = format!("{name} sketch");
+        h.app.run("sketch.create", json!({"plane": plane, "name": sketch})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [-20, -20], "p1": [20, 20]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("surface.patch", json!({"sketch": sketch, "body_name": name})).unwrap();
+    }
+}
+
+/// The areas of the bodies `names`, NaN for one that is gone.
+fn areas_of<const N: usize>(h: &mut Harness, names: [&str; N]) -> [f64; N] {
+    let measured = h.app.run("inspect.measure", json!({})).unwrap();
+    names.map(|name| {
+        let body = measured["bodies"].as_array().unwrap().iter().find(|b| b["name"] == name);
+        body.and_then(|b| b["area_mm2"].as_f64()).unwrap_or(f64::NAN)
+    })
+}
+
+/// What the open Trim window sends, or why it can't.
+fn trim_sent(h: &Harness) -> Result<Value, String> {
+    let (command, sent) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap())?.remove(0);
+    // Edit Feature wraps the command's own parameters.
+    Ok(if command == "surface.trim" { sent } else { sent["params"].clone() })
+}
+
+/// OK in the window of an edited feature.
+fn ok_edit(h: &mut Harness) {
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    crate::dialogs::roll_marker(&mut h.app, None).unwrap();
+    h.app.dialog = None;
+    for (name, sent) in commands {
+        h.app.run(&name, sent.clone()).unwrap_or_else(|e| panic!("{name} {sent}: {e:?}"));
+    }
+}
+
+/// The feature `id` as the design saves it.
+fn saved_kind(h: &Harness, id: u64) -> Value {
+    serde_json::to_value(&h.app.session.doc.feature(id).unwrap().kind).unwrap()
+}
+
+fn trim_card(name: &str) -> bool {
+    scenario::rect_of(&format!("dialog:card_header:{name}")).is_some()
+}
+
+/// Trim with several other surfaces: one more surface keeps the window as it is for two, and from
+/// the second on each has a card with the points picked on it, whatever order they were picked in.
+/// A surface without a point, and a point on a surface that is not picked, are named instead of
+/// being sent. A point's row takes out that point alone, a card its surface with its points.
+#[test]
+fn trim_gives_each_of_several_other_surfaces_its_own_points() {
+    let mut h = Harness::new();
+    crossing_sheets(&mut h);
+    let face = |h: &Harness, name: &str, p: [f64; 3]| crate::dialogs::face_sel_on(&h.app.session, Some(name), Vec3::new(p[0], p[1], p[2])).unwrap();
+    let body = |name: &str| Sel::Body { name: name.into() };
+    let (on_z, on_x, on_y) = (face(&h, "Z0", [5.0, 5.0, 0.0]), face(&h, "X0", [0.0, 5.0, 5.0]), face(&h, "Y0", [5.0, 0.0, 5.0]));
+    h.app.start("surface.trim");
+    {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items = vec![body("Z0")];
+        d.inputs[2].items = vec![on_z];
+        d.inputs[3].items = vec![body("X0")];
+        d.inputs[4].items = vec![on_x.clone()];
+    }
+    h.frames(3);
+    assert!(!trim_card("X0"), "two surfaces need no cards");
+    let two = trim_sent(&h).unwrap();
+    assert_eq!((&two["with"], &two["keep_with"]), (&json!("X0"), &json!([0.0, 5.0, 5.0])), "{two}");
+
+    // A third surface, picked like the second: its card asks for a point.
+    {
+        let s = &h.app.session;
+        let d = h.app.dialog.as_mut().unwrap();
+        d.active = 3;
+        d.pick(s, body("Y0"));
+        assert_eq!(d.inputs[3].items, [body("X0"), body("Y0")], "a further surface is added, not swapped");
+    }
+    h.frames(3);
+    assert!(trim_card("X0") && trim_card("Y0") && !trim_card("Z0"), "a card for each other surface");
+    assert_eq!(scenario::count_of("dialog:unplaced_picks"), Some(0.0));
+    assert!(scenario::rect_of("dialog:list:trim_keep:X0:0").is_some() && scenario::rect_of("dialog:list:trim_keep:Y0:0").is_none());
+    assert_eq!(trim_sent(&h), Err(tr!("ui.trim_keep_missing", surface = "Y0")));
+
+    // Points in any order go to the surface they are on.
+    h.app.dialog.as_mut().unwrap().inputs[4].items = vec![on_y.clone(), on_x.clone()];
+    h.frames(3);
+    let three = trim_sent(&h).unwrap();
+    assert_eq!((&three["with"], &three["keep_with"]), (&json!(["X0", "Y0"]), &json!([[0.0, 5.0, 5.0], [5.0, 0.0, 5.0]])), "{three}");
+
+    // A row's remove button takes out its point, a card's its surface and the point on it.
+    h.step(&json!({"click": {"handle": "dialog:list:trim_keep:Y0:0:remove"}})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_mut().unwrap();
+    assert_eq!((d.inputs[3].items.len(), &d.inputs[4].items), (2, &vec![on_x.clone()]), "the point alone");
+    d.inputs[4].items.push(on_y.clone());
+    h.frames(3);
+    h.step(&json!({"click": {"handle": "dialog:list:ui.trim_others:Y0:remove"}})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!((&d.inputs[3].items, &d.inputs[4].items), (&vec![body("X0")], &vec![on_x.clone()]), "the surface with its point");
+    assert!(!trim_card("X0") && !trim_card("Y0"), "back to two surfaces");
+    assert_eq!(trim_sent(&h).unwrap(), two);
+
+    // A point on a surface that is not picked is named, never sent for another one.
+    h.app.dialog.as_mut().unwrap().inputs[4].items.push(on_y);
+    assert_eq!(trim_sent(&h), Err(tr!("ui.trim_keep_on_no_pick", surface = "Y0")));
+
+    h.app.dialog.as_mut().unwrap().inputs[3].items.push(body("Y0"));
+    let sent = trim_sent(&h).unwrap();
+    assert_eq!(sent, three);
+    h.app.dialog = None;
+    h.app.run("surface.trim", sent).unwrap();
+    for area in areas_of(&mut h, ["Z0", "X0", "Y0"]) {
+        assert!((area - 400.0).abs() < 1e-6, "{area}");
+    }
+}
+
+/// A surface clicked again in the view leaves the box, but the point picked on it stays: OK stays
+/// off and names the surface until that point is taken out, then trims the two that are left. A
+/// point on the surface being trimmed is named the same way, and has a row under the cards.
+#[test]
+fn trim_names_the_points_left_by_a_surface_clicked_again() {
+    let mut h = Harness::new();
+    crossing_sheets(&mut h);
+    h.call("ui.view", json!({"view": "iso"}));
+    h.frames(10);
+    let face = |h: &Harness, name: &str, p: [f64; 3]| crate::dialogs::face_sel_on(&h.app.session, Some(name), Vec3::new(p[0], p[1], p[2])).unwrap();
+    let body = |name: &str| Sel::Body { name: name.into() };
+    let (on_z, on_x, on_y) = (face(&h, "Z0", [5.0, 5.0, 0.0]), face(&h, "X0", [0.0, 5.0, 5.0]), face(&h, "Y0", [5.0, 0.0, 5.0]));
+    h.app.start("surface.trim");
+    {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items = vec![body("Z0")];
+        d.inputs[2].items = vec![on_z.clone()];
+        d.inputs[3].items = vec![body("X0"), body("Y0")];
+        d.inputs[4].items = vec![on_x.clone(), on_y.clone(), on_z];
+        d.active = 3;
+    }
+    h.frames(3);
+    assert_eq!(trim_sent(&h), Err(tr!("ui.trim_keep_on_no_pick", surface = "Z0")));
+    h.step(&json!({"click": {"handle": "dialog:list:trim_stray:Z0:0:remove"}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[4].items, [on_x.clone(), on_y.clone()], "the row's point alone");
+    assert_eq!(trim_sent(&h).unwrap()["with"], json!(["X0", "Y0"]));
+
+    h.step(&json!({"click": {"world": [10, 0, 10]}})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!((&d.inputs[3].items, &d.inputs[4].items), (&vec![body("X0")], &vec![on_x.clone(), on_y]), "Y0 is out, its point is not");
+    assert_eq!(trim_sent(&h), Err(tr!("ui.trim_keep_on_no_pick", surface = "Y0")));
+    assert!(scenario::rect_of("dialog:trim_missing_input").is_some(), "the window says why");
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    h.frames(3);
+    assert!(h.app.dialog.is_some(), "OK is refused");
+
+    // With one other surface left the points are listed in their own box.
+    h.step(&json!({"click": {"handle": "dialog:list_toggle:ui.trim_others_keep"}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dialog:list:ui.trim_others_keep:1:remove"}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[4].items, [on_x]);
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    h.step(&json!({"until": {"dialog": null}})).unwrap();
+    for (area, kept) in areas_of(&mut h, ["Z0", "X0", "Y0"]).into_iter().zip([800.0, 800.0, 1600.0]) {
+        assert!((area - kept).abs() < 1e-6, "{area}, not {kept}");
+    }
+}
+
+/// The last other surface clicked again leaves its point too, beside a plane that could trim by
+/// itself: the window names that surface until the point is taken out, and never trims by the plane
+/// with the point silently left out.
+#[test]
+fn trim_names_the_point_left_by_the_only_other_surface() {
+    let mut h = Harness::new();
+    crossing_sheets(&mut h);
+    let face = |h: &Harness, name: &str, p: [f64; 3]| crate::dialogs::face_sel_on(&h.app.session, Some(name), Vec3::new(p[0], p[1], p[2])).unwrap();
+    let (on_z, on_x) = (face(&h, "Z0", [5.0, 5.0, 0.0]), face(&h, "X0", [0.0, 5.0, 5.0]));
+    h.app.start("surface.trim");
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![Sel::Body { name: "Z0".into() }];
+    d.inputs[1].items = vec![Sel::Plane { name: "YZ".into(), feature: None }];
+    d.inputs[2].items = vec![on_z];
+    d.inputs[4].items = vec![on_x];
+    h.frames(3);
+    assert_eq!(trim_sent(&h), Err(tr!("ui.trim_keep_on_no_pick", surface = "X0")));
+    assert!(scenario::rect_of("dialog:trim_missing_input").is_some(), "the window says why");
+    h.app.dialog.as_mut().unwrap().inputs[4].items.clear();
+    h.frames(3);
+    let sent = trim_sent(&h).unwrap();
+    assert!(sent.get("plane").is_some() && sent.get("with").is_none(), "{sent}");
+}
+
+/// Edit Feature of a trim of three surfaces shows all of them with their points. OK without a
+/// change saves the feature as it was, also with a point that lies off its surface; a new point on
+/// one surface leaves the others' alone; and a surface taken out stays out.
+#[test]
+fn trim_editor_changes_one_of_several_other_surfaces_alone() {
+    for off in [false, true] {
+        let mut h = Harness::new();
+        crossing_sheets(&mut h);
+        // A point 3 off X0 is on no face: its card counts it.
+        let on_x = if off { json!([3.0, 5.0, 5.0]) } else { json!([0.0, 5.0, 5.0]) };
+        let trim = json!({"body": "Z0", "keep": [5.0, 5.0, 0.0], "with": ["X0", "Y0"], "keep_with": [on_x, [5.0, 0.0, 5.0]]});
+        let id = h.app.run("surface.trim", trim).unwrap()["feature"].as_u64().unwrap();
+        let before = saved_kind(&h, id);
+
+        h.app.edit_feature(id);
+        h.frames(3);
+        assert!(trim_card("X0") && trim_card("Y0"), "off {off}: both surfaces are shown");
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!((d.inputs[3].items.len(), d.inputs[4].items.len()), (2, if off { 1 } else { 2 }), "off {off}");
+        ok_edit(&mut h);
+        assert_eq!(saved_kind(&h, id), before, "off {off}: OK changes nothing");
+
+        // Another quarter of Y0: X0's point stays, off its surface or not.
+        h.app.edit_feature(id);
+        let other = crate::dialogs::face_sel_on(&h.app.session, Some("Y0"), Vec3::new(5.0, 0.0, -5.0)).unwrap();
+        let s = &h.app.session;
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[4].items.retain(|x| !matches!(x, Sel::Face { body, .. } if body == "Y0"));
+        d.active = 4;
+        d.pick(s, other);
+        assert_eq!(d.extra.contains_key("saved_keep_with_points"), off);
+        let sent = trim_sent(&h).unwrap();
+        assert_eq!(sent["keep_with"], json!([on_x, [5.0, 0.0, -5.0]]), "off {off}: {sent}");
+        assert!(sent.get("saved_keep_with_points").is_none(), "{sent}");
+        ok_edit(&mut h);
+
+        // Y0 taken out: a trim of two, and still one when it is opened again.
+        h.app.edit_feature(id);
+        h.frames(3);
+        h.step(&json!({"click": {"handle": "dialog:list:ui.trim_others:Y0:remove"}})).unwrap();
+        h.frames(2);
+        ok_edit(&mut h);
+        let [_, _, y0] = areas_of(&mut h, ["Z0", "X0", "Y0"]);
+        assert!((y0 - 1600.0).abs() < 1e-6, "off {off}: Y0 is whole again: {y0}");
+        h.app.edit_feature(id);
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[3].items, [Sel::Body { name: "X0".into() }], "off {off}");
+        let sent = trim_sent(&h).unwrap();
+        assert_eq!((&sent["with"], &sent["keep_with"]), (&json!("X0"), &on_x), "off {off}: {sent}");
     }
 }
 
