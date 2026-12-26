@@ -36970,6 +36970,59 @@ fn a_hole_in_a_boss_under_a_concave_round_goes_on_up_through_it() {
     }
 }
 
+/// #40807: a round of 6 at the foot of a wall over a floor 4 long rolls on over the floor's far edge,
+/// its rail there and not on the floor. Its circle touches the wall `sqrt(32)` up and passes through
+/// the edge, so it is `sqrt(32) - sqrt(36 - (6 - x)^2)` high at `x` from the wall, and adds the
+/// triangle of 4 by `sqrt(32)` less the circle's segment, whose chord is `sqrt(48)`. A hole of 0.5 in
+/// the middle of the floor goes on up through it, and a boss 9 high stands out of it. Both were
+/// refused, the boss for being lost, unless asked to be kept: then the holes were not found, for they
+/// were looked for only on the faces a rail lies on.
+#[test]
+fn a_round_over_the_end_of_a_short_floor_keeps_its_hole_or_boss_when_asked() {
+    use solidcore_ops::BooleanOp::{Subtract, Union};
+    all_fixes();
+    let steps = 20_000_u32;
+    let column: f64 = (0..steps)
+        .map(|i| {
+            let a = PI * (f64::from(i) + 0.5) / f64::from(steps);
+            let u = 4.0 - 0.5 * det::cos(a);
+            let across = 0.5 * det::sin(a);
+            (32.0_f64.sqrt() - (36.0 - u * u).sqrt()) * 2.0 * across * across * PI
+                / f64::from(steps)
+        })
+        .sum();
+    let turn = 2.0 * det::asin(48.0_f64.sqrt() / 12.0);
+    let fill = 40.0 * (2.0 * 32.0_f64.sqrt() - 18.0 * (turn - det::sin(turn)));
+    for (what, from, height, op, faces) in [
+        ("hole", -8.0, 40.0, Subtract, 9),
+        ("blind hole", -2.0, 40.0, Subtract, 10),
+        ("boss", 0.0, 9.0, Union, 10),
+    ] {
+        let block = solidcore_ops::boolean::boolean(
+            make_box([-5.0, -20.0, -5.0], [9.0, 40.0, 5.0]).unwrap(),
+            make_box([-5.0, -20.0, 0.0], [5.0, 40.0, 20.0]).unwrap(),
+            Union,
+        )
+        .unwrap()
+        .unwrap();
+        let pin = make_cylinder([2.0, 0.0, from], 0.5, height).unwrap();
+        let b = solidcore_ops::boolean::boolean(block, pin, op)
+            .unwrap()
+            .unwrap();
+        let before = volume(&b);
+        let foot = edge_at(&b, [0.0, 15.0, 0.0]);
+        let round = || blend(&b, Blend::Round, &[foot], &[6.0], &[], Corners::Filled);
+        assert!(round().is_err(), "{what}");
+        assert_eq!(volume(&b).to_bits(), before.to_bits(), "{what}");
+        solidcore_ops::with_features_kept(round).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+        let added = volume(&b) - before;
+        let want = fill - column;
+        assert!((added - want).abs() < 1e-4, "{what}: {added} for {want}");
+        assert_eq!(b.counts().unwrap()[0], faces, "{what}");
+    }
+}
+
 /// #36692: chord-length and curvature-continuous rounds of the step's foot of [`stepped_block`]
 /// over a boss, or over a blind hole, inside their band are refused as the constant round of the
 /// same width is (the two tests above), naming what would be lost, and leave the body as it was.

@@ -87,6 +87,12 @@
 //!   feature is then judged against the concave rounds in those roles (`Feature::fills`) and
 //!   against the others as before. A boss that ends within the round is cut by its top too, so
 //!   every face of it is a wall.
+//! - **A concave round over the end of a short face (#40807).** Its rail is on the face past that
+//!   end, so the features on the short one were on no face a rail lies on and were missed: the round
+//!   ran over a boss and a hole's walls went on into it. Where the caller asks for every feature,
+//!   both faces of a concave edge count as faces its round rolls on.
+//! - **The caps of a concave round.** Where the round's end cap lies in the plane of the end face
+//!   beside it, the two are one face again (`beside_a_cap`), as the merge leaves them.
 //! - **A tube in a concave round.** A boss whose bore goes on through the floor is kept whether
 //!   the caller asks or not, for it is no island a caller can watch (`unwatched`). Its outside
 //!   cuts the round; where the round stands over its top, its bore goes on up from its mouth
@@ -1123,6 +1129,29 @@ fn sweep_walls(
     Ok(made)
 }
 
+/// Not the fork's: whether edge `e` parts a face of the sewn-in sheet (`sheet`) from a face of the
+/// body's own in the same plane: the flat cap of a round's end and the end face it carries on.
+fn beside_a_cap(k: &Kernel, b: &Brep, e: EdgeId, sheet: &[FaceId]) -> Result<bool> {
+    let faces = edge::faces(b, e, None)?;
+    let &[one, other] = faces.as_slice() else {
+        return Ok(false);
+    };
+    if sheet.contains(&one) == sheet.contains(&other) {
+        return Ok(false);
+    }
+    let mut normals = Vec::new();
+    for f in [one, other] {
+        let surface =
+            face::p2::surface(b, f)?.ok_or_else(|| input_missing(OverflowInput::FaceSurface))?;
+        let Some(frame) = plane_of(k, &surface)? else {
+            return Ok(false);
+        };
+        normals.push(frame.z);
+    }
+    // (they share the edge, so parallel planes are one plane)
+    Ok(normals[0].cross(normals[1]).length() <= EFF_ZERO_SQRT)
+}
+
 /// `DeleteFace(face, TRUE)`.
 fn delete(k: &mut Kernel, b: &mut Brep, f: FaceId) -> Result<()> {
     with_kernel_callbacks(k, b, |k, b, env| {
@@ -1368,6 +1397,23 @@ impl FilletSession<'_> {
                 }
                 Err(_) => false,
             };
+        }
+        // Not the fork's (#40807): a round that adds material rolls on both faces of its
+        // edge, also where it rolls on over the end of one that is too short for it: its rail is
+        // then on the face past that end, while the holes and bosses it covers stand on the short
+        // one.
+        for (((_, rolls_on), &e), &adds) in rounds.iter_mut().zip(&blended_edges).zip(&concave) {
+            if !adds || !self.executive.options.keep_in_fills {
+                continue;
+            }
+            for f in edge::faces(self.objects.target, e, None)? {
+                if !supports.contains(&f) {
+                    supports.push(f);
+                }
+                if !rolls_on.contains(&f) {
+                    rolls_on.push(f);
+                }
+            }
         }
         let on_tol = 10.0 * tol;
         // A crease off a planar wall is exact; any other is fitted, within a tenth of the
@@ -2185,7 +2231,7 @@ impl FilletSession<'_> {
 
         // the sheet and the bosses' continued walls sewn in, and the body oriented
         let kept_faces = crate::topology::brep::p1::faces(sheet, None)?;
-        crate::blend::feature_executive::copy_faces_carrying(
+        let (sheet_faces, _) = crate::blend::feature_executive::copy_faces_carrying(
             k,
             sheet,
             &kept_faces,
@@ -2235,6 +2281,11 @@ impl FilletSession<'_> {
                 {
                     rim = true;
                 }
+            }
+            // not the fork's: nor does the edge a filling round's end was closed along, where its
+            // cap lies in the plane of the end face beside it
+            if !rim && kept.iter().any(|f| f.fills) {
+                rim = beside_a_cap(k, self.objects.target, e, &sheet_faces)?;
             }
             if rim {
                 any_rim = true;
