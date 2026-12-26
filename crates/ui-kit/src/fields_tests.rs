@@ -188,7 +188,7 @@ fn cell_editor_error_text_reads_over_the_background_its_fill_is_painted_on() {
                 scope(ui, |ui| {
                     ui.set_width(100.0);
                     if wide {
-                        wide_cell_editor(ui, id, &mut value, "", true, 460.0, ("", false));
+                        wide_cell_editor(ui, id, &mut value, "", true, 460.0, ("", false), false);
                     } else {
                         cell_editor(ui, id, &mut value, "", true);
                     }
@@ -233,7 +233,7 @@ fn error_values_and_the_larger_editors_error_note_read_without_a_box() {
         last = raw_frame(&ctx, egui::RawInput::default(), |ui| {
             scope(ui, |ui| {
                 ui.set_width(100.0);
-                wide_cell_editor(ui, id, &mut value, "", true, 460.0, ("Error note", true));
+                wide_cell_editor(ui, id, &mut value, "", true, 460.0, ("Error note", true), false);
                 text(ui, "Error value", Text::Value("error_value", true));
             });
         });
