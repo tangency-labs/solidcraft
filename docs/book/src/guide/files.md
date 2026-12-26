@@ -133,6 +133,12 @@ A STEP export by SolidCraft's own writer warns about each body with edges shorte
 holds the exact shape, but a slicer that meshes it may leave gaps beside edges that short. For 3D
 printing, export the body as 3MF.
 
+A STEP file can also say what each hole is, so the receiver need not work it out from the faces: with
+`"holes": true`, `file.export_step` writes every hole of the design's **Hole** features as a simple,
+counterbored or countersunk hole with its diameter, depth or through, place and faces, and the tolerance
+or fit of a ⌀ dimension on it. This needs `"ap242_edition": 3` or `4`. The reply lists each hole that was
+not written, such as a tapped one, with the reason.
+
 When you insert a STEP assembly with `file.insert_step`, the file becomes a component in the
 design. Exporting the whole design adds a level above that component. To keep the same assembly
 depth across repeated imports and exports, call `file.export_step` with

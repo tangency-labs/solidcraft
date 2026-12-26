@@ -517,6 +517,25 @@ pub fn layout(b: &Brep) -> R<Layout> {
     Ok(out)
 }
 
+/// Which of the items a record became ([`Written`]) each of its faces is in, by entity id in the
+/// record's face order (0 for a face no shell lists).
+pub(super) fn items_of_faces(b: &Brep, written: &Written) -> R<Vec<u64>> {
+    let layout = layout(b)?;
+    let solids = layout.solids.iter().zip(&written.solids).flat_map(|(solid, id)| solid.voids.iter().chain([&solid.outer]).map(move |s| (*s, *id)));
+    let sheets = layout.sheets.iter().filter_map(|s| Some((*s, written.sheets?)));
+    let closed = layout.closed_sheets.iter().filter_map(|s| Some((*s, written.closed_sheets?)));
+    let mut out = vec![0; b.faces.len()];
+    for (shell, item) in solids.chain(sheets).chain(closed) {
+        let Some(Shell::Faces { faces, .. }) = b.shells.get(shell as usize) else { continue };
+        for face in faces {
+            if let Some(slot) = out.get_mut(face.face as usize) {
+                *slot = item;
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// `b` with each face that is a rational NURBS, or a round of an exact class held as a blend by
 /// its definition, labelled as the cylinder, cone, sphere or torus its NURBS form proves, holding
 /// that form: a cylinder's rim rounded is a torus, and STEP has the surface where the record has

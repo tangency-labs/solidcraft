@@ -158,6 +158,32 @@ pub fn apply_point(m: &Matrix, p: [f64; 3]) -> [f64; 3] {
     ]
 }
 
+/// The point `on` and the unit direction of `axis` where `m` takes them: `None` for a direction
+/// `m` leaves no length, or a number that is not finite.
+#[must_use]
+pub fn carried_axis(m: &Matrix, on: [f64; 3], axis: [f64; 3]) -> Option<([f64; 3], [f64; 3])> {
+    let turn = [m[0], m[1], m[2], IDENTITY[3]];
+    let (on, axis) = (apply_point(m, on), directed_unit(apply_point(&turn, axis))?);
+    finite3(on).then_some((on, axis))
+}
+
+/// Whether the line through `on` along `axis` and the one through `other_on` along `other_axis`
+/// are one: they run parallel within `angle` radians, either way along, and the first passes
+/// `other_on` within `tol`.
+#[must_use]
+pub fn is_one_line(
+    (on, axis): ([f64; 3], [f64; 3]),
+    (other_on, other_axis): ([f64; 3], [f64; 3]),
+    tol: f64,
+    angle: f64,
+) -> bool {
+    let Some(unit) = directed_unit(axis) else {
+        return false;
+    };
+    let off = vector::length(vector::cross(vector::sub(other_on, on), unit));
+    off <= tol && directions_parallel(axis, other_axis, angle)
+}
+
 /// How far `point` lies along `direction` from `origin` ([`vector::distance_along`]).
 #[must_use]
 #[inline]
@@ -616,6 +642,39 @@ pub fn similarity_preimage(c: f64, s: f64, shift: Vec2, p: Vec2) -> Vec2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A quarter turn about Z and a move by (100, 0, 0), then twice as large: (1, 2, 3) turns to
+    /// (-2, 1, 3), moves to (98, 1, 3) and doubles, and X turns to Y, a unit direction still.
+    #[test]
+    fn an_axis_is_carried_to_a_point_and_a_unit_direction() {
+        let turn = rotation([0.0; 3], [0.0, 0.0, 1.0], std::f64::consts::FRAC_PI_2).unwrap();
+        let m = concat(&turn, &translation([100.0, 0.0, 0.0]).unwrap());
+        let m = concat(&m, &scaling([0.0; 3], [2.0; 3], None));
+        let (on, axis) = carried_axis(&m, [1.0, 2.0, 3.0], [5.0, 0.0, 0.0]).unwrap();
+        let near = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).all(|(p, q)| (p - q).abs() < 1e-12);
+        assert!(near(on, [196.0, 2.0, 6.0]) && near(axis, [0.0, 1.0, 0.0]));
+        assert_eq!(
+            carried_axis(&IDENTITY, [f64::NAN, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            None
+        );
+        assert_eq!(carried_axis(&IDENTITY, [0.0; 3], [0.0; 3]), None);
+        let flat = scaling([0.0; 3], [1.0, 1.0, 0.0], None);
+        assert_eq!(carried_axis(&flat, [0.0; 3], [0.0, 0.0, 1.0]), None);
+    }
+
+    /// The Z axis through (1, 0, 0) is one line with itself from any of its points, either way
+    /// along. One 0.01 beside it is not within 0.001, nor is one leaning by 0.01 rad within 0.001.
+    #[test]
+    fn a_line_is_one_with_itself_from_any_point_and_way_along() {
+        let line = ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let one = |other| is_one_line(line, other, 1e-3, 1e-3);
+        assert!(one(([1.0, 0.0, 50.0], [0.0, 0.0, -3.0])));
+        assert!(!one(([1.01, 0.0, 0.0], [0.0, 0.0, 1.0])));
+        assert!(!one(([1.0, 0.0, 0.0], [0.01, 0.0, 1.0])));
+        assert!(!one(([1.0, 0.0, 0.0], [0.0; 3])));
+        assert!(!is_one_line((line.0, [0.0; 3]), line, 1e-3, 1e-3));
+        assert!(!one(([f64::NAN, 0.0, 0.0], [0.0, 0.0, 1.0])));
+    }
 
     /// (1, 0, 0) and (cos 30°, sin 30°, 0) are 30° apart, also with either turned round or longer. A
     /// line along the one is 60° from the plane whose normal is the other. A millionth of a degree

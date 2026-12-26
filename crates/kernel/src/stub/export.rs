@@ -4,7 +4,7 @@
 // The refusals answer without reading their arguments.
 #![allow(unused_variables)]
 
-use solidcraft_kernel_api::step_export::{RoundFeature, StepExport, StepHeader, StepPmi};
+use solidcraft_kernel_api::step_export::{ExportHole, RoundFeature, StepExport, StepHeader, StepPmi};
 
 use super::NO_KERNEL;
 use crate::{Body, KernelError, Result};
@@ -39,11 +39,33 @@ pub fn step_export_bodies_with_pmi(
     refused("STEP export")
 }
 
+/// Bodies as STEP text with semantic PMI on their faces and edges and holes written as holes.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn step_export_part(
+    bodies: &[ExportBody],
+    header: &StepHeader,
+    face_name: impl Fn(usize, usize) -> String,
+    pmi: &StepPmi,
+    holes: &[ExportHole],
+) -> Result<StepExport> {
+    refused("STEP export")
+}
+
 /// Products and their placements as STEP text.
 ///
 /// # Errors
 /// Always, in the stub build.
 pub fn step_export_products(products: &[ExportProduct], root: usize, header: &StepHeader) -> Result<String> {
+    refused("STEP export")
+}
+
+/// Products and their placements as STEP text, each product's holes written as holes.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn step_export_products_with_holes(products: &[ExportProduct], root: usize, header: &StepHeader, holes: &[Vec<ExportHole>]) -> Result<String> {
     refused("STEP export")
 }
 
@@ -97,6 +119,8 @@ mod tests {
         let header = StepHeader::default();
         assert!(step_export_bodies(&[], &header).is_err_and(|e| e.to_string().contains(NO_KERNEL)));
         assert!(step_export_products(&[], 0, &header).is_err());
+        assert!(step_export_products_with_holes(&[], 0, &header, &[]).is_err());
+        assert!(step_export_part(&[], &header, |_, _| String::new(), &StepPmi::default(), &[]).is_err());
         assert!(step_export_bodies_with_pmi(&[], &header, |_, _| String::new(), &StepPmi::default()).is_err());
         assert!(iges_export_bodies(&[], &header).is_err());
         assert!(iges_to_step_bytes(b"", &|_| String::new()).is_err_and(|e| e.contains(NO_KERNEL)));

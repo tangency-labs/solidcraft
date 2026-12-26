@@ -114,7 +114,7 @@ fn edge_of(bodies: &[&ModelBody], edge: &ModelEdge) -> Result<PmiEdge, String> {
 /// The faces of the feature of size a Ø or R dimension on `plane` measures: the faces of the
 /// linked body that are not planes, found by the persistent names the projected circle keeps (an
 /// edge's name is its faces' names), else through the model point it was projected from.
-fn size_faces(bodies: &[&ModelBody], plane: &AnnotationPlane, constraint: &str) -> Result<Vec<PmiFace>, String> {
+pub(crate) fn size_faces(bodies: &[&ModelBody], plane: &AnnotationPlane, constraint: &str) -> Result<Vec<PmiFace>, String> {
     let sketch = &plane.sketch;
     let c = sketch.constraints.iter().find(|c| c.id == constraint).ok_or_else(|| format!("its dimension `{constraint}` is gone"))?;
     let (ConstraintKind::Diameter { c: curve, .. } | ConstraintKind::Radius { c: curve, .. }) = c.kind else {
@@ -163,7 +163,7 @@ fn circle_faces(bodies: &[&ModelBody], sketch: &Sketch, curve: usize) -> Result<
 /// The like features of the feature whose faces a `n×` Ø or R measures, each by its faces: the
 /// kernel finds them (`solidcraft_kernel::like_features`, whole round holes or bosses of one
 /// radius and length); the count names how many there are.
-fn like_features(bodies: &[&ModelBody], faces: &[PmiFace], n: u32) -> Result<Vec<Vec<PmiItem>>, String> {
+pub(crate) fn like_features(bodies: &[&ModelBody], faces: &[PmiFace], n: u32) -> Result<Vec<Vec<PmiItem>>, String> {
     let Some(first) = faces.first() else { return Err("its feature has no faces".into()) };
     let b = bodies.get(first.body).ok_or_else(|| "its body is not in the export".to_owned())?;
     let groups = solidcraft_kernel::like_features(&b.body).map_err(|e| format!("its like features are not found: {e}"))?;
@@ -309,7 +309,7 @@ fn dimension(bodies: &[&ModelBody], plane: &AnnotationPlane, c: &Constraint) -> 
 }
 
 /// An ISO 286 class (`H7`, `js6`) split into its deviation letters and its grade.
-fn fit_class(fit: &str) -> Result<PmiFit, String> {
+pub(crate) fn fit_class(fit: &str) -> Result<PmiFit, String> {
     if !solidcraft_sketch::tolerance::valid_fit(fit) {
         return Err(format!("its fit {fit} is not one ISO 286 tolerance class; a fit between two classes is not written yet"));
     }

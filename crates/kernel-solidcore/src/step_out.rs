@@ -19,7 +19,7 @@ pub use pmi::{
 pub type ExportBody<'a> = solidcraft_kernel_api::step_export::ExportBody<'a, Body>;
 /// A part or assembly: its own bodies and placed child products.
 pub type ExportProduct<'a> = solidcraft_kernel_api::step_export::ExportProduct<'a, Body>;
-pub use solidcraft_kernel_api::step_export::{Ap242Edition, StepExport, StepHeader};
+pub use solidcraft_kernel_api::step_export::{Ap242Edition, ExportHole, StepExport, StepHeader};
 
 /// The header solidcore-step writes: SolidCraft as the program and system that wrote the file.
 fn product_header(h: &StepHeader) -> product::Header {
@@ -63,6 +63,7 @@ fn kernel_error(e: ExportError) -> KernelError {
         | ExportError::Colour { .. }
         | ExportError::Face { .. }
         | ExportError::Material { .. }
+        | ExportError::Hole { .. }
         | ExportError::NotFinite { .. } => KernelError::Invalid(e.to_string()),
     }
 }
@@ -70,6 +71,13 @@ fn kernel_error(e: ExportError) -> KernelError {
 /// STEP text (AP242) for products with bodies and assembly placements; `root` is the top product.
 /// A mesh body is refused before anything is written.
 pub fn step_export_products(products: &[ExportProduct], root: usize, header: &StepHeader) -> Result<String> {
+    step_export_products_with_holes(products, root, header, &[])
+}
+
+/// [`step_export_products`] with `holes[i]` written as the holes of product `i`, addressed by body
+/// and source record index, once however often the product is placed. A product past the end of
+/// `holes` has none. Refused, with nothing written, when a hole cannot be stated as it is given.
+pub fn step_export_products_with_holes(products: &[ExportProduct], root: usize, header: &StepHeader, holes: &[Vec<ExportHole>]) -> Result<String> {
     let _span = solidcraft_profile::span("kernel", "step_export_products");
     for b in products.iter().flat_map(|p| &p.bodies) {
         b.body.require_brep("STEP export")?;
@@ -84,7 +92,7 @@ pub fn step_export_products(products: &[ExportProduct], root: usize, header: &St
             children: p.children.clone(),
         })
         .collect();
-    product::products(&list, root, &product_header(header)).map_err(kernel_error)
+    product::products_with_holes(&list, root, &product_header(header), holes).map_err(kernel_error)
 }
 
 /// STEP text for bodies of one part, named after the file.
@@ -103,23 +111,25 @@ pub fn step_export_bodies_with_face_names(
     header: &StepHeader,
     face_name: impl Fn(usize, usize) -> String,
 ) -> Result<StepExport> {
-    export_bodies_keeping(bodies, header, face_name, |_, _| false)
+    export_bodies_keeping(bodies, header, face_name, |_, _| false, &[])
 }
 
 /// [`step_export_bodies_with_face_names`], each edge `keep_edge` picks (by body and record edge
-/// index) written even where it is a whole sphere's seam ([`product::bodies_keeping_edges`]).
+/// index) written even where it is a whole sphere's seam ([`product::bodies_with_holes`]), and
+/// `holes` as holes.
 fn export_bodies_keeping(
     bodies: &[ExportBody],
     header: &StepHeader,
     face_name: impl Fn(usize, usize) -> String,
     keep_edge: impl Fn(usize, usize) -> bool,
+    holes: &[ExportHole],
 ) -> Result<StepExport> {
     let _span = solidcraft_profile::span("kernel", "step_export_bodies");
     for b in bodies {
         b.body.require_brep("STEP export")?;
     }
-    let written = product::bodies_keeping_edges(bodies.iter().map(export_body).collect(), &product_header(header), face_name, keep_edge)
-        .map_err(kernel_error)?;
+    let list = bodies.iter().map(export_body).collect();
+    let written = product::bodies_with_holes(list, &product_header(header), face_name, keep_edge, holes.to_vec()).map_err(kernel_error)?;
     let face_ids = written.face_ids.into_iter().next().ok_or_else(|| KernelError::Failed("STEP export omitted its product face map".into()))?;
     let edge_ids = written.edge_ids.into_iter().next().ok_or_else(|| KernelError::Failed("STEP export omitted its product edge map".into()))?;
     let vertex_ids = written.vertex_ids.into_iter().next().ok_or_else(|| KernelError::Failed("STEP export omitted its product vertex map".into()))?;
@@ -136,9 +146,21 @@ pub fn step_export_bodies_with_pmi(
     face_name: impl Fn(usize, usize) -> String,
     pmi: &StepPmi,
 ) -> Result<StepExport> {
+    step_export_part(bodies, header, face_name, pmi, &[])
+}
+
+/// [`step_export_bodies_with_pmi`] with `holes` written as holes of the part, addressed as the PMI
+/// is. Refused, with nothing written, when a hole cannot be stated as it is given.
+pub fn step_export_part(
+    bodies: &[ExportBody],
+    header: &StepHeader,
+    face_name: impl Fn(usize, usize) -> String,
+    pmi: &StepPmi,
+    holes: &[ExportHole],
+) -> Result<StepExport> {
     let records: Vec<&Brep> = bodies.iter().map(|b| b.body.record()).collect();
     let kept = pmi::edges_named(&records, pmi);
-    let written = export_bodies_keeping(bodies, header, face_name, |body, edge| kept.contains(&(body, edge)))?;
+    let written = export_bodies_keeping(bodies, header, face_name, |body, edge| kept.contains(&(body, edge)), holes)?;
     let _span = solidcraft_profile::span("kernel", "step_export_pmi");
     let text = pmi::write_pmi(&written.text, &records, &written.face_ids, &written.edge_ids, &written.vertex_ids, pmi)?;
     Ok(StepExport { text, ..written })
@@ -270,7 +292,7 @@ mod tests {
         ];
         for (case, body, same) in cases {
             let bodies = [ExportBody { name: "Ball".into(), body: &body, color: None }];
-            let written = |keep: bool| export_bodies_keeping(&bodies, &StepHeader::default(), |_, _| String::new(), |_, _| keep).unwrap().text;
+            let written = |keep: bool| export_bodies_keeping(&bodies, &StepHeader::default(), |_, _| String::new(), |_, _| keep, &[]).unwrap().text;
             let (now, before) = (written(false), written(true));
             assert_eq!(now == before, same, "{case}: {now}");
             assert_eq!(before.matches("VERTEX_LOOP(").count(), 0, "{case}");

@@ -104,7 +104,8 @@ pub fn operator_axes(axis1: Option<P3>, axis2: Option<P3>, axis3: Option<P3>, wh
     Ok([x, y, z])
 }
 
-fn any_perpendicular(z: P3) -> P3 {
+/// A unit direction across the unit direction `z`.
+pub(crate) fn any_perpendicular(z: P3) -> P3 {
     let a = if z[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
     let x = sub(a, scale(z, dot(a, z)));
     scale(x, 1.0 / norm(x))
