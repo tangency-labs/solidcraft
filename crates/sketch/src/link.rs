@@ -3610,6 +3610,7 @@ fn text_copy_points<'a>(sk: &'a Sketch, texts: &[&str]) -> std::collections::Has
 /// Copy-group curves whose seed originates from one of `texts` (transitively across chained
 /// group patterns).
 fn text_copy_curves<'a>(sk: &'a Sketch, texts: &[&str]) -> std::collections::HashSet<&'a str> {
+    let curve_ids: std::collections::HashSet<&str> = sk.curves.iter().map(|c| c.id.as_str()).collect();
     let mut from_text: std::collections::HashSet<&str> =
         sk.curves.iter().filter(|c| c.link.as_deref().is_some_and(|l| texts.contains(&l))).map(|c| c.id.as_str()).collect();
     let mut out: std::collections::HashSet<&str> = std::collections::HashSet::new();
@@ -3617,7 +3618,10 @@ fn text_copy_curves<'a>(sk: &'a Sketch, texts: &[&str]) -> std::collections::Has
     while changed {
         changed = false;
         for pat in &sk.patterns {
-            let seed_curves: Vec<&str> = pat.entities.iter().filter(|e| sk.curve_index(e).is_some()).map(String::as_str).collect();
+            if !pat.patterns_groups() {
+                continue;
+            }
+            let seed_curves: Vec<&str> = pat.entities.iter().filter(|e| curve_ids.contains(e.as_str())).map(String::as_str).collect();
             for inst in &pat.instances {
                 if inst.groups.is_empty() {
                     continue;

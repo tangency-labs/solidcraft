@@ -1711,7 +1711,7 @@ fn patterning_a_closed_group_supports_mixed_entities_retirement_and_refusals() {
     let mpat_id = mpat["pattern"].as_str().unwrap().to_string();
     let mcopy_before = ids(&mpat["groups"]);
     assert_eq!(sketch(&mixed).patterns[0].entities, ["l1", "l2", "l3"]);
-    run(&mut mixed, "sketch.group.edit", json!({"group": &mg, "name": "Renamed"}));
+    run(&mut mixed, "sketch.group.properties", json!({"group": &mg, "name": "Renamed"}));
     assert_eq!(sketch(&mixed).patterns[0].entities, ["l1", "l2", "l3"]);
     let mpat_after = run(&mut mixed, "sketch.pattern.rectangular", json!({"pattern": &mpat_id, "count": 3}));
     let mcopy_after = ids(&mpat_after["groups"]);
@@ -1728,7 +1728,7 @@ fn patterning_a_closed_group_supports_mixed_entities_retirement_and_refusals() {
     let sg = run(&mut shared, "sketch.group.make", json!({"curves": ["s1", "s2"], "scale": "fixed"}))["group"].as_str().unwrap().to_string();
     let spat = run(&mut shared, "sketch.pattern.rectangular", json!({"entities": [&sg, "s3"], "count": 2, "spacing": 30}));
     let copy_s3_id = ids(&spat["curves"]).last().unwrap().clone();
-    run(&mut shared, "sketch.group.edit", json!({"group": &sg, "remove": ["s2"]}));
+    run(&mut shared, "sketch.group.properties", json!({"group": &sg, "remove": ["s2"]}));
     check_relations(&shared);
     let shared_sk = sketch(&shared);
     let seed_s3_a = shared_sk.curves[shared_sk.curve_index("s3").unwrap()].kind.ends().unwrap().0;

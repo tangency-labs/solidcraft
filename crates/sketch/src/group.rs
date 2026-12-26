@@ -108,6 +108,18 @@ pub struct GroupPattern {
     pub spacing_list2: Vec<String>,
 }
 
+impl GroupPattern {
+    /// Captured length expressions (`extent`, `extent2`, `spacing_list`, `spacing_list2`).
+    pub fn expressions(&self) -> impl Iterator<Item = &String> {
+        self.extent.iter().chain(&self.extent2).chain(&self.spacing_list).chain(&self.spacing_list2)
+    }
+
+    /// [`GroupPattern::expressions`], to rewrite (for example when a parameter is renamed).
+    pub fn expressions_mut(&mut self) -> impl Iterator<Item = &mut String> {
+        self.extent.iter_mut().chain(&mut self.extent2).chain(&mut self.spacing_list).chain(&mut self.spacing_list2)
+    }
+}
+
 /// A set of sketch curves that keeps its shape (see the module documentation).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SketchGroup {
@@ -350,10 +362,16 @@ fn scale_length_expr(expr: &str, factor: f64) -> Option<String> {
         {
             let unit_ok = rest.is_none_or(|u| matches!(u, "mm" | "cm" | "m" | "in" | "ft" | "um" | "µm"));
             if unit_ok {
-                let scaled = val * factor;
-                if !(scaled.is_finite() && scaled.abs() <= crate::MAX_COORD) {
+                let raw = val * factor;
+                if !(raw.is_finite() && raw.abs() <= crate::MAX_COORD) {
                     return None;
                 }
+                let scaled = if raw.abs() < 1e6 {
+                    let r = (raw * 1e9).round() / 1e9;
+                    if r == 0.0 { 0.0 } else { r }
+                } else {
+                    raw
+                };
                 return Some(match rest {
                     Some(u) => format!("{scaled} {u}"),
                     None => format!("{scaled}"),
@@ -834,6 +852,11 @@ impl Sketch {
                         match row.distance {
                             crate::pattern::PatternDistance::CountSpacing | crate::pattern::PatternDistance::CountTotal => true,
                             crate::pattern::PatternDistance::CountExtent => {
+                                if let Some(orig) = captured_extent {
+                                    let Some(scaled) = scale_length_expr(orig, ratio) else { return false };
+                                    row.extent = Some(scaled);
+                                    return true;
+                                }
                                 let ext = (count.saturating_sub(1) as f64) * sp.abs();
                                 if !(ext.is_finite() && ext <= crate::MAX_COORD) {
                                     return false;
@@ -1756,6 +1779,8 @@ impl Sketch {
                 let rel_set: HashSet<&str> = rels.iter().map(String::as_str).collect();
                 self.constraints.retain(|c| !rel_set.contains(c.id.as_str()));
                 out.dropped.extend(rels);
+            } else {
+                out.restored.extend(rels);
             }
             let spacings: Vec<(String, bool, f64, bool)> = self
                 .constraints
