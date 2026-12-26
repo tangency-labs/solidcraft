@@ -513,3 +513,55 @@ test('PRs from bots, references to PRs, closed and missing issues are ignored', 
   assert.deepEqual(await claim.handlePull({ github: w.github, context: bot }), []);
   assert.equal(w.calls.length, 0);
 });
+
+// `claim:pinned`: a maintainer holds the claim for its assignee; the bot never frees it.
+test('a pinned claim is not released by the sweep, an unpinned one still is', async () => {
+  const pinned = { ...issue(7, ['alexander']), labels: [{ name: 'in progress' }, { name: 'claim:pinned' }] };
+  let w = fake({ issues: [pinned], timeline: [labeled(ago(900 * H))] });
+  assert.deepEqual(await claim.sweep({ github: w.github, context: { repo }, now: NOW }), []);
+  assert.equal(w.calls.length, 0);
+  w = fake({ issues: [issue(7, ['alexander'])], timeline: [labeled(ago(900 * H))] });
+  assert.deepEqual(await claim.sweep({ github: w.github, context: { repo }, now: NOW }), [7]);
+});
+
+test('a /claim on a pinned, assigned issue after 72 h is refused, unpinned is taken over', async () => {
+  let w = fake({ timeline: [labeled(ago(100 * H))] });
+  await claim.handleComment({
+    github: w.github,
+    context: ctx('/claim', { assignees: ['bob'], labels: ['in progress', 'claim:pinned'] }),
+    now: NOW,
+  });
+  assert.equal(find(w.calls, 'react')[1].content, 'eyes');
+  assert.equal(find(w.calls, 'comment')[1].body, '@bob has claimed this already (pinned by a maintainer).');
+  assert.equal(find(w.calls, 'addAssignees'), undefined);
+  assert.equal(find(w.calls, 'removeAssignees'), undefined);
+  w = fake({ timeline: [labeled(ago(100 * H))] });
+  await claim.handleComment({ github: w.github, context: ctx('/claim', { assignees: ['bob'], labels: ['in progress'] }), now: NOW });
+  assert.deepEqual(find(w.calls, 'addAssignees')[1].assignees, ['alice']);
+});
+
+test('a PR on a pinned issue does not claim it', async () => {
+  const { github, calls } = fake({ byNumber: { 7: openIssue(7, [], ['claim:pinned']) } });
+  assert.deepEqual(await claim.handlePull({ github, context: pullCtx(50, 'Thing (#7)') }), []);
+  assert.equal(find(calls, 'addAssignees'), undefined);
+  assert.equal(find(calls, 'addLabels'), undefined);
+  assert.equal(find(calls, 'comment')[1].issue_number, 50);
+});
+
+test('unclaim of a pinned issue by the claimant or a maintainer also removes the pin, by a stranger does not', async () => {
+  const labels = ['in progress', 'claim:pinned'];
+  const removed = (calls) => calls.filter((c) => c[0] === 'removeLabel').map((c) => c[1].name);
+  let w = fake();
+  await claim.handleComment({ github: w.github, context: ctx('/unclaim', { assignees: ['alice'], labels }), now: NOW });
+  assert.deepEqual(find(w.calls, 'removeAssignees')[1].assignees, ['alice']);
+  assert.deepEqual(removed(w.calls), ['in progress', 'claim:pinned']);
+  w = fake({ perms: { carol: 'admin' } });
+  await claim.handleComment({ github: w.github, context: ctx('/unclaim', { user: 'carol', assignees: ['bob'], labels }), now: NOW });
+  assert.deepEqual(removed(w.calls), ['in progress', 'claim:pinned']);
+  w = fake();
+  await claim.handleComment({ github: w.github, context: ctx('/unclaim', { user: 'mallory', assignees: ['bob'], labels }), now: NOW });
+  assert.deepEqual(removed(w.calls), []);
+  w = fake();
+  await claim.handleComment({ github: w.github, context: ctx('/unclaim', { assignees: ['alice'], labels: ['in progress'] }), now: NOW });
+  assert.deepEqual(removed(w.calls), ['in progress']);
+});

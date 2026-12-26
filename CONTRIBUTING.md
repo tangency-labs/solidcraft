@@ -526,7 +526,8 @@ deadline. It frees a claim with no linked PR after 72 hours, or a claim with a P
 without pushes. These automatic cleanup deadlines are separate from the daily progress and
 72-hour takeover policy above. A draft PR that references the issue claims it the same way.
 `/unclaim` releases the bot claim early (only you or a maintainer can). Issues a maintainer has
-taken are never freed automatically.
+taken are never freed automatically. A maintainer can add the `claim:pinned` label to hold a claim
+for good (for an area owner, say): the bot then never frees it or hands it to anyone else.
 
 **A PR has to explain itself.** Start the description with what it is, in plain words someone new
 to the project would understand: what it does and who it's for. Don't assume anyone knows the name
