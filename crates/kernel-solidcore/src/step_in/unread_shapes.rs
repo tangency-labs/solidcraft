@@ -107,12 +107,15 @@ const SHAPES: &[(Shape, &[&str])] = &[
 /// The record that makes a solid of a Boolean tree or of a basic shape.
 const CSG_SOLID: &str = "CSG_SOLID";
 
-/// Stands between a composite surface and the surfaces it is put together from.
-const PATCH: &str = "SURFACE_PATCH";
+/// Records that stand between a shape and what it is made of: a patch of a composite surface, and
+/// a surface that is another one trimmed, offset or copied.
+const BETWEEN: &[&str] = &["OFFSET_SURFACE", "RECTANGULAR_TRIMMED_SURFACE", "SURFACE_PATCH", "SURFACE_REPLICA"];
 
-/// Records whose shapes are said elsewhere: a face on a surface that can't be read has a warning
-/// of its own, and the steps of a construction history made a result that the file has too.
-const ACCOUNTED: &[&str] = &["ADVANCED_FACE", "FACE_SURFACE", "PROCEDURAL_SHAPE_REPRESENTATION_SEQUENCE", "PROCEDURAL_SOLID_REPRESENTATION_SEQUENCE"];
+/// Faces: one on a surface that can't be read has a warning of its own.
+const FACES: &[&str] = &["ADVANCED_FACE", "FACE_SURFACE"];
+
+/// Construction histories: their steps made a result that the file has too.
+const HISTORIES: &[&str] = &["PROCEDURAL_SHAPE_REPRESENTATION_SEQUENCE", "PROCEDURAL_SOLID_REPRESENTATION_SEQUENCE"];
 
 impl Shape {
     /// The kind of information it is listed as.
@@ -163,11 +166,16 @@ fn refers_to(e: &Entity, mut found: impl FnMut(u64)) {
     }
 }
 
+/// Whether `e` is one of `names`.
+fn is_one_of(e: &Entity, names: &[&str]) -> bool {
+    e.records.iter().any(|r| names.contains(&r.name.as_str()))
+}
+
 /// Follows `left` through the shapes they are made of, and adds each to `seen`.
 fn follow(ex: &Exchange, mut left: Vec<u64>, seen: &mut HashSet<u64>) {
     while let Some(e) = left.pop().and_then(|id| ex.get(id)) {
         refers_to(e, |id| {
-            if ex.get(id).is_some_and(|made_of| made_of.has(PATCH) || given(made_of).is_some()) && seen.insert(id) {
+            if ex.get(id).is_some_and(|made_of| given(made_of).is_some() || is_one_of(made_of, BETWEEN)) && seen.insert(id) {
                 left.push(id);
             }
         });
@@ -178,37 +186,42 @@ fn follow(ex: &Exchange, mut left: Vec<u64>, seen: &mut HashSet<u64>) {
 /// solid or a surface is made of is part of it and not listed again.
 pub(super) fn find(ex: &Exchange) -> Vec<(Shape, &str)> {
     let mut shapes: BTreeMap<u64, (Shape, &str)> = BTreeMap::new();
-    // What other shapes are made of, what is said elsewhere, and what a representation lists.
-    let (mut inner, mut accounted, mut listed) = (HashSet::new(), HashSet::new(), HashSet::new());
-    let mut elsewhere: Vec<u64> = Vec::new();
+    let (mut faces, mut histories, mut listed) = (Vec::new(), Vec::new(), HashSet::new());
     for (&id, e) in &ex.entities {
         if let Some(shape) = given(e) {
             shapes.insert(id, shape);
-            refers_to(e, |id| _ = inner.insert(id));
-        } else if e.has(PATCH) {
-            refers_to(e, |id| _ = inner.insert(id));
-        } else if e.records.iter().any(|r| ACCOUNTED.contains(&r.name.as_str())) {
-            elsewhere.push(id);
-            refers_to(e, |id| _ = accounted.insert(id));
+        } else if is_one_of(e, FACES) {
+            faces.push(id);
+        } else if is_one_of(e, HISTORIES) {
+            histories.push(id);
         } else if e.name().ends_with("REPRESENTATION") {
             let items = e.record("REPRESENTATION").unwrap_or(e.params()).get(1);
             listed.extend(items.and_then(Param::as_list).into_iter().flatten().filter_map(Param::as_ref_id));
         }
     }
-    // A solid that a copy is made of is one more solid when a representation lists it. A basic
-    // shape and a Boolean result are solids only by the solid made of them.
-    let on_its_own =
-        |id: &u64, shape: Shape, name: &str| listed.contains(id) && !matches!(shape, Shape::Basic | Shape::HalfSpace) && name != "BOOLEAN_RESULT";
+    let mut seen = HashSet::new();
+    follow(ex, faces, &mut seen);
+    // One that a representation lists counts, also when a copy or a later step is made of it. A
+    // basic shape and a Boolean result are solids only by the solid made of them.
     let mut found: Vec<u64> = shapes
         .iter()
-        .filter(|(id, (shape, name))| !(inner.contains(id) || accounted.contains(id)) || on_its_own(id, *shape, name))
+        .filter(|(id, (shape, name))| listed.contains(id) && !matches!(shape, Shape::Basic | Shape::HalfSpace) && *name != "BOOLEAN_RESULT")
         .map(|(id, _)| *id)
+        .filter(|id| !seen.contains(id))
         .collect();
-    let mut seen: HashSet<u64> = found.iter().copied().collect();
-    follow(ex, found.iter().copied().chain(elsewhere).collect(), &mut seen);
-    // The rest is made of itself, so nothing stands for it: one of each ring does, the last one,
-    // as files are mostly written from the inside out.
-    for &id in shapes.keys().rev() {
+    seen.extend(&found);
+    follow(ex, found.iter().copied().chain(histories).collect(), &mut seen);
+    // Of the rest, each that no other one is made of, and one of each ring. Walking from every shape
+    // not reached yet starts at all of these, and also at shapes met before what they are part of.
+    // Those starts come first, so from the last one back they are reached and not counted.
+    let (mut starts, mut walked) = (Vec::new(), HashSet::new());
+    for &id in shapes.keys() {
+        if walked.insert(id) {
+            starts.push(id);
+            follow(ex, vec![id], &mut walked);
+        }
+    }
+    for id in starts.into_iter().rev() {
         if seen.insert(id) {
             found.push(id);
             follow(ex, vec![id], &mut seen);

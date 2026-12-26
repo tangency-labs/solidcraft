@@ -291,6 +291,11 @@ fn a_solid_is_counted_without_what_it_is_made_of() {
     assert_eq!(solids(&format!("{ring}#4=CSG_SOLID('',#3);")), 1);
     assert_eq!(solids("#1=BOOLEAN_RESULT('',.UNION.,#1,#1);"), 1);
     assert_eq!(solids("#1=CSG_SOLID('',#1);"), 1);
+    // A ring and a block both of its trees are made of, whatever the numbers.
+    for [a, b, block] in [[1, 2, 3], [1, 3, 2], [2, 3, 1]] {
+        let ring = format!("#{a}=BOOLEAN_RESULT('',.UNION.,#{b},#{block});\n#{b}=BOOLEAN_RESULT('',.UNION.,#{a},#{block});\n");
+        assert_eq!(solids(&format!("{ring}#{block}=BLOCK('',$,1.,1.,1.);")), 1, "{a} {b} {block}");
+    }
     // A tree of 100,000 steps, each joined to the one before.
     let mut deep = String::from("#1=BLOCK('',$,1.,1.,1.);\n");
     deep.extend((2..=100_001).map(|i| format!("#{i}=BOOLEAN_RESULT('',.UNION.,#{},#1);\n", i - 1)));
@@ -299,6 +304,9 @@ fn a_solid_is_counted_without_what_it_is_made_of() {
     // The steps of a construction history made what the file has as a body.
     let history = format!("{TREE}#1=PROCEDURAL_SHAPE_REPRESENTATION_SEQUENCE('',(#9104),(),'');");
     assert_eq!(counts(&history), [(NotUsedKind::Other, 1)]);
+    // A step that the shape itself lists is a solid that did not come in.
+    let listed = format!("{history}\n#2=SHAPE_REPRESENTATION('',(#9104),$);");
+    assert_eq!(counts(&listed), [(NotUsedKind::ConstructedSolid, 1), (NotUsedKind::Other, 1)]);
 }
 
 /// A surface of a kind that can't be read is named where nothing else says so: a face on it has a
@@ -308,6 +316,16 @@ fn a_surface_that_cannot_be_read_is_named_unless_a_face_lies_on_it() {
     let surface = "#1=CURVE_BOUNDED_SURFACE('',$,(),.F.);\n";
     assert_eq!(counts(&format!("{surface}#2=GEOMETRIC_SET('',(#1));")), [(NotUsedKind::UnsupportedSurface, 1)]);
     assert_eq!(counts(&format!("{surface}#2=ADVANCED_FACE('',(),#1,.T.);")), []);
+    assert_eq!(counts(&format!("{surface}#2=ADVANCED_FACE('',(),#1,.T.);\n#3=SHAPE_REPRESENTATION('',(#1),$);")), [], "listed too");
+    // The same through a surface that is another one trimmed, offset or copied, which is not one
+    // more: on a face, in a composite surface and in a set.
+    for between in ["RECTANGULAR_TRIMMED_SURFACE('',#1,0.,1.,0.,1.,.T.,.T.)", "OFFSET_SURFACE('',#1,1.,.F.)", "SURFACE_REPLICA('',#1,$)"] {
+        let made = format!("{surface}#2={between};\n");
+        assert_eq!(counts(&format!("{made}#3=ADVANCED_FACE('',(),#2,.T.);")), [], "{between}");
+        let patch = "#3=SURFACE_PATCH(#2,.CONTINUOUS.,.CONTINUOUS.,.T.,.T.);\n#4=RECTANGULAR_COMPOSITE_SURFACE('',((#3)));";
+        assert_eq!(counts(&format!("{made}{patch}")), [(NotUsedKind::UnsupportedSurface, 1)], "{between}");
+        assert_eq!(counts(&format!("{made}#3=GEOMETRIC_SET('',(#2));")), [(NotUsedKind::UnsupportedSurface, 1)], "{between}");
+    }
     // A composite surface and its patches are one, also when it contains itself.
     let patches = "#2=SURFACE_PATCH(#1,.CONTINUOUS.,.CONTINUOUS.,.T.,.T.);\n#3=RECTANGULAR_COMPOSITE_SURFACE('',((#2)));\n";
     let found = find(&file(&format!("{surface}{patches}")));
