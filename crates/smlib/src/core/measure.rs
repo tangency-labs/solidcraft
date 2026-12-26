@@ -239,12 +239,18 @@ pub(crate) fn check_scoped(body: &Body, level: CheckLevel, scope: ValidityScope)
 /// by the token over this thread's work: checked as it stands rather than on a copy of it
 /// ([`Body::check_scoped_taken`]). The body goes with the call, so a failure dumps no input.
 pub(crate) fn check_owned(body: Body, level: CheckLevel) -> Result<CheckReport> {
+    check_owned_scoped(body, level, ValidityScope::Body)
+}
+
+/// [`check_owned`] holding the tolerance pass to `scope` ([`ValidityScope::Stitched`] for a
+/// pending stitch check that can still be cancelled by the work's stop token).
+pub(crate) fn check_owned_scoped(body: Body, level: CheckLevel, scope: ValidityScope) -> Result<CheckReport> {
     let lv = match level {
         CheckLevel::Basic => solidcore_ops::check::CheckLevel::Basic,
         CheckLevel::Geometry => solidcore_ops::check::CheckLevel::Geometry,
         CheckLevel::All => solidcore_ops::check::CheckLevel::All,
     };
-    let c = ops_once("check", &[], refused, || body.check_scoped_taken(lv, ValidityScope::Body))?;
+    let c = ops_once("check", &[], refused, || body.check_scoped_taken(lv, scope))?;
     Ok(CheckReport { failures: c.failures, text: c.text })
 }
 
