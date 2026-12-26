@@ -1690,6 +1690,78 @@ fn pieces_of_a_split_body_keep_its_material_and_appearance() {
     assert!(!s.doc.materials.contains_key("blk (1)") && !s.doc.appearances.bodies.contains_key("blk (1)"));
 }
 
+/// #41593: the pieces of a body left out of the mass stay out of it, and take its edge lines, triangle
+/// edges and collision shape too: those of Split Body, of a cut, and of a join that leaves blocks
+/// touching along an edge as bodies of their own. A piece split again passes on its own settings,
+/// not those of the first body.
+#[test]
+fn pieces_of_a_body_keep_whether_it_adds_mass_its_edges_and_its_collision_shape() {
+    use solidcraft_doc::CollisionShape;
+    let plane = |x: i32| json!({"origin": [x, 0, 0], "normal": [1, 0, 0]});
+    let slot = json!({"corner": [4, -1, -1], "length": 2, "width": 12, "height": 12, "operation": "cut", "targets": "Cable"});
+    let corner_block = json!({"corner": [10, 10, 0], "length": 10, "width": 10, "height": 10, "operation": "join", "targets": "Cable"});
+    for (command, params, volume) in [
+        ("solid.split_body", json!({"body": "Cable", "plane": plane(5)}), 500.0),
+        ("solid.box", slot, 400.0),
+        ("solid.box", corner_block, 1000.0),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cable"}));
+        run(&mut s, "material.assign", json!({"bodies": ["Cable"], "material": "Steel"}));
+        run(&mut s, "body.mass", json!({"body": "Cable", "include": false}));
+        run(&mut s, "body.edge_lines", json!({"body": "Cable", "show": false}));
+        run(&mut s, "body.collision", json!({"body": "Cable", "shape": "box"}));
+        // The command takes mesh bodies only.
+        s.doc_mut().triangle_edge_bodies.insert("Cable".into());
+        // Which bodies have each setting, and each body's volume and mass.
+        let settings = |s: &Session| {
+            let has = |set: &std::collections::BTreeSet<String>| set.iter().cloned().collect::<Vec<_>>();
+            let boxes: Vec<String> =
+                s.doc.collision_shapes.iter().filter(|(_, shape)| **shape == CollisionShape::Box).map(|(name, _)| name.clone()).collect();
+            [has(&s.doc.massless_bodies), has(&s.doc.edgeless_bodies), has(&s.doc.triangle_edge_bodies), boxes]
+        };
+        let masses = |s: &mut Session| -> Vec<(String, f64, f64)> {
+            let measured = run(s, "inspect.measure", json!({}));
+            let number = |body: &Value, key: &str| body[key].as_f64().unwrap_or_else(|| panic!("{key}: {body}"));
+            let bodies = measured["bodies"].as_array().unwrap();
+            bodies.iter().map(|b| (b["name"].as_str().unwrap().to_string(), number(b, "volume_mm3"), number(b, "mass_g"))).collect()
+        };
+        let steps = s.undo.len();
+        let reply = run(&mut s, command, params.clone());
+        assert_eq!(s.undo.len(), steps + 1, "{params}: one step");
+        let check = |s: &mut Session, when: &str| {
+            let found = masses(s);
+            assert_eq!(found.iter().map(|(name, ..)| name.as_str()).collect::<Vec<_>>(), ["Cable", "Cable (1)"], "{when} {params}: {reply}");
+            assert!(found.iter().all(|(_, v, mass)| (v - volume).abs() < 1e-6 && *mass == 0.0), "{when} {params}: {found:?}");
+            for names in settings(s) {
+                assert_eq!(names, ["Cable", "Cable (1)"], "{when} {params}");
+            }
+        };
+        check(&mut s, "made");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(settings(&s).iter().all(|names| *names == ["Cable"]), "undone {params}: {:?}", settings(&s));
+        run(&mut s, "edit.redo", json!({}));
+        check(&mut s, "redone");
+        let mut reopened = Session::default();
+        reopened.set_doc(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+        reopened.refresh();
+        check(&mut reopened, "saved and read again");
+    }
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cable"}));
+    run(&mut s, "body.mass", json!({"body": "Cable", "include": false}));
+    run(&mut s, "solid.split_body", json!({"body": "Cable", "plane": plane(5)}));
+    run(&mut s, "body.mass", json!({"body": "Cable (1)", "include": true}));
+    run(&mut s, "body.collision", json!({"body": "Cable (1)", "shape": "sphere"}));
+    // `Cable (1)` is the half from x = 0 to 5.
+    run(&mut s, "solid.split_body", json!({"body": "Cable (1)", "plane": plane(2)}));
+    let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(names, ["Cable", "Cable (1)", "Cable (1) (1)"]);
+    assert_eq!(s.doc.massless_bodies.iter().collect::<Vec<_>>(), ["Cable"]);
+    assert_eq!(s.doc.collision_shapes.keys().collect::<Vec<_>>(), ["Cable (1)", "Cable (1) (1)"]);
+}
+
 /// #29302: a cut that splits a body says so in its result, naming each piece with its volume, the
 /// one that keeps the body's name first: the largest, at either end (the issue's bar and slot, here
 /// notched: the 95 × 20 × 10 − 80 = 18,920 mm³ part and a 3 × 20 × 10 = 600 mm³ offcut). A cut that
