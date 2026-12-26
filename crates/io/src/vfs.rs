@@ -16,6 +16,11 @@ pub struct FileStat {
     pub stamp: Option<(std::time::SystemTime, u64)>,
 }
 
+/// Preserve the measured length for callers that know which limit applies.
+#[derive(Debug, thiserror::Error)]
+#[error("file too large")]
+pub(crate) struct FileTooLarge(pub u64);
+
 /// A file opened for reading at any position: what [`with_reader`] lends.
 pub trait ReadSeek: std::io::Read + std::io::Seek {}
 impl<T: std::io::Read + std::io::Seek> ReadSeek for T {}
@@ -37,17 +42,19 @@ mod imp {
             return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
         }
         if meta.len() > max as u64 {
-            return Err(Error::new(ErrorKind::InvalidData, "file too large"));
+            return Err(Error::new(ErrorKind::InvalidData, FileTooLarge(meta.len())));
         }
-        let f = std::fs::File::open(path)?;
+        let mut f = std::fs::File::open(path)?;
         // The path may have been swapped between the two calls; the handle decides.
         if !f.metadata()?.is_file() {
             return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
         }
         let mut out = Vec::with_capacity(meta.len().min(16 << 20) as usize);
-        std::io::Read::read_to_end(&mut std::io::Read::take(f, max as u64 + 1), &mut out)?;
+        std::io::Read::read_to_end(&mut std::io::Read::take(&mut f, max as u64 + 1), &mut out)?;
         if out.len() > max {
-            return Err(Error::new(ErrorKind::InvalidData, "file too large"));
+            // The file grew or was replaced. The buffer only holds max + 1 bytes.
+            let size = f.metadata()?.len().max(out.len() as u64);
+            return Err(Error::new(ErrorKind::InvalidData, FileTooLarge(size)));
         }
         Ok(out)
     }
@@ -261,7 +268,7 @@ mod imp {
     pub fn read(path: &str, max: usize) -> Result<Vec<u8>> {
         let bytes = FILES.with(|f| f.borrow().get(path).cloned()).ok_or_else(|| missing(path))?;
         if bytes.len() > max {
-            return Err(Error::new(ErrorKind::InvalidData, "file too large"));
+            return Err(Error::new(ErrorKind::InvalidData, FileTooLarge(bytes.len() as u64)));
         }
         Ok(bytes.as_ref().clone())
     }
@@ -1625,6 +1632,24 @@ pub fn check_new_read(path: &str) -> Result<()> {
     SCOPE.with(|s| s.borrow().as_ref().map_or(Ok(()), |scope| scope.check_new_read(path)))
 }
 
+/// What went wrong with `path`, as the error `e` of a file access says it, without the path in front. A refusal
+/// of the agent's folders ([`check`] and the reads and writes that call it) already starts with the path; an I/O
+/// error such as "No such file or directory" does not.
+pub fn reason(path: &str, e: &impl std::fmt::Display) -> String {
+    let text = e.to_string();
+    match text.strip_prefix(path).and_then(|rest| rest.strip_prefix(": ")) {
+        Some(rest) => rest.to_string(),
+        None => text,
+    }
+}
+
+/// `path`, then why its access failed, with the path said once: a caller that names the path in front of an
+/// error that names it too would print it twice (`out/a.stl: out/a.stl: outside the folders ...`).
+pub fn named(path: impl AsRef<str>, e: &impl std::fmt::Display) -> String {
+    let path = path.as_ref();
+    format!("{path}: {}", reason(path, e))
+}
+
 /// [`check`] for writing to, replacing or removing an existing path: a read-only folder of the
 /// scope refuses it ([`PathScope::check_write`]).
 pub fn check_write(path: &str) -> Result<()> {
@@ -1911,7 +1936,8 @@ mod tests {
         assert_eq!(super::len(&p).unwrap(), 5);
         assert_eq!(super::read_to_string(&p, 16).unwrap(), "hello");
         // The cap is the caller's, not the file's.
-        assert!(super::read(&p, 4).is_err());
+        let error = super::read_design_path(&p, None, 4).unwrap_err();
+        assert_eq!(error.get_ref().unwrap().downcast_ref::<super::FileTooLarge>().unwrap().0, 5);
         assert_eq!(super::read(&p, 5).unwrap(), b"hello");
         super::remove(&p).unwrap();
         assert!(!super::exists(&p));
@@ -1943,6 +1969,23 @@ mod tests {
             assert_eq!(refused, Ok(true), "reading a FIFO must be refused, not block");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A refusal of the scope starts with the path, an I/O error does not: a caller that names the
+    /// path in front of either prints it once.
+    #[test]
+    fn a_path_is_named_once_in_front_of_why_its_access_failed() {
+        let path = "/work/out/a.stl";
+        let refusal = super::scoped(Some(super::PathScope::new([])), || super::check(path).unwrap_err());
+        assert!(refusal.to_string().starts_with("/work/out/a.stl: outside the folders"), "{refusal}");
+        assert_eq!(super::named(path, &refusal), refusal.to_string());
+        assert!(super::reason(path, &refusal).starts_with("outside the folders"), "{refusal}");
+        let missing = std::io::Error::new(std::io::ErrorKind::NotFound, "No such file or directory (os error 2)");
+        assert_eq!(super::named(path, &missing), "/work/out/a.stl: No such file or directory (os error 2)");
+        assert_eq!(super::reason(path, &missing), "No such file or directory (os error 2)");
+        // Another file's name in front is kept: only this path's own prefix is dropped.
+        let other = std::io::Error::other("/work/out/b.stl: refused");
+        assert_eq!(super::named(path, &other), "/work/out/a.stl: /work/out/b.stl: refused");
     }
 
     /// An agent's scope (#205): inside its folders files work as before; outside, through `..`

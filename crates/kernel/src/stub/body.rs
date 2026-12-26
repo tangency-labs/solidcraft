@@ -472,6 +472,22 @@ impl Body {
         refused("the face at a point")
     }
 
+    /// The face each of `pts` lies on.
+    ///
+    /// # Errors
+    /// The stub's refusal: no kernel places a point on a face.
+    pub fn faces_at_points(&self, _pts: &[Vec3]) -> Result<Vec<Option<usize>>> {
+        refused("the faces at points")
+    }
+
+    /// The face within `tol` of each of `pts`, with its distance.
+    ///
+    /// # Errors
+    /// The stub's refusal: no kernel places a point on a face.
+    pub fn faces_and_dists_at(&self, _pts: &[Vec3], _tol: f64) -> Result<Vec<Option<(f64, usize)>>> {
+        refused("the faces within reach of points")
+    }
+
     /// Each edge as a polyline.
     ///
     /// # Errors
