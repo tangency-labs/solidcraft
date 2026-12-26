@@ -173,7 +173,7 @@ fn with(c: &CurveN<4>, pts: &[Vec3]) -> CurveN<4> {
 }
 
 /// The point `f` (0…1) of the way along a curve's parameter range.
-fn point_at(c: &CurveN<4>, f: f64) -> Option<Vec3> {
+pub(crate) fn point_at(c: &CurveN<4>, f: f64) -> Option<Vec3> {
     let (t0, t1) = (*c.knots.get(c.degree)?, *c.knots.get(c.ctrl.len())?);
     let ([x, y, z, w], _) = c.eval(t0 + (t1 - t0) * f.clamp(0.0, 1.0))?;
     (w.abs() > 1e-300).then(|| Vec3::new(x / w, y / w, z / w))
