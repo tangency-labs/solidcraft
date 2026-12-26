@@ -727,6 +727,36 @@ fn a_pick_that_heals_alone_adds_no_faces() {
     assert!(s.model.result(id).is_some_and(|r| r.state.grown_faces(id).is_none()));
 }
 
+/// #39883: two upright rounds of a rounded box deleted one after the other, each picked alone. The
+/// second left the ball at its top over a new flat step, with no message. A box 50 x 36 x 24, its
+/// uprights and its top's edges rounded 5: what is off the sharp box in the end is
+/// (1 - pi / 4) r^2 along the rounds left (2 of 19, 2 of 40 and 2 of 26), (1 - pi / 6) r^3 at the
+/// 2 balls left, and r^3 / 3 at the 2 corners where only the top's rounds meet. Both of the
+/// first one's neighbours read as cylinders of 5 after it.
+#[test]
+fn the_second_upright_round_of_a_rounded_box_takes_its_ball_along() {
+    use std::f64::consts::PI;
+    let d = 5.0 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+    let want = 43_200.0 - 25.0 * (1.0 - PI / 4.0) * 170.0 - 250.0 * (1.0 - PI / 6.0) - 250.0 / 3.0;
+    for order in [[d, 36.0 - d], [36.0 - d, d]] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 50, "width": 36, "height": 24, "body_name": "P"}));
+        let edges = [[0, 0, 12], [0, 36, 12], [50, 0, 12], [50, 36, 12], [25, 0, 24], [25, 36, 24], [0, 18, 24], [50, 18, 24]];
+        run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 5, "body": "P"}));
+        assert_eq!(rounds_of_5(&mut s), 8);
+        for (y, left) in order.into_iter().zip([7, 6]) {
+            let r = run(&mut s, "face.delete", json!({"faces": [[d, y, 9.5]], "body": "P"}));
+            assert!(r.get("warning").is_none_or(Value::is_null), "{r}");
+            // (a piece of a round at one of its ends can be a face of its own)
+            assert!(rounds_of_5(&mut s) >= left, "y {y} of {order:?}: the rounds left are cylinders");
+        }
+        let v = volume(&mut s, "P");
+        assert!((v - want).abs() < 1e-8 * want, "{order:?}: {v}, want {want}");
+        let measured = run(&mut s, "inspect.measure", json!({"bodies": ["P"]}));
+        assert_eq!(measured["bodies"][0]["closed"], json!(true), "{measured}");
+    }
+}
+
 /// A hex bolt head: a hexagon of circumradius 10 extruded 8, cut to a cone that is as wide as
 /// the hexagon's inner circle (radius 10 · √3 / 2) at the top, which leaves six cone faces at the
 /// corners and a round top touching all six sides. With the six faces' pick points.

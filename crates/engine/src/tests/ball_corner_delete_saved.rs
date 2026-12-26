@@ -105,3 +105,27 @@ fn a_round_deleted_beside_a_round_by_0_70_0_rebuilds_closed() {
     assert!((volume(&mut s) - rib_volume()).abs() < 1e-3, "{} vs {}", volume(&mut s), rib_volume());
     drill_the_rib(&mut s);
 }
+
+/// #39883: `delete-face-flat-step-under-ball-0.72.0.sc`, saved by SolidCraft 0.72.0
+/// (`solidcraft-cli run --save`): a box 50 x 36 x 24, its uprights and its top's edges rounded 5,
+/// and a Delete Face on each of the two uprights at x = 0. The second left the ball at its top over
+/// a flat step, (2/3 - pi / 6) 5^3 short of the sharp corner. The box with both corners sharp is
+/// 43200 less (1 - pi / 4) 5^2 along the 170 of rounds left, (1 - pi / 6) 5^3 at each of the two
+/// balls left and 5^3 / 3 at each of the two corners. Opened, the rebuild says the body came out
+/// differently and keeps the saved one, and Undo shows the one with both corners sharp.
+#[test]
+fn an_upright_round_deleted_by_0_72_0_takes_its_ball_along_when_rebuilt() {
+    use std::f64::consts::PI;
+    let sharp = 43_200.0 - 25.0 * (1.0 - PI / 4.0) * 170.0 - 250.0 * (1.0 - PI / 6.0) - 250.0 / 3.0;
+    let stepped = sharp - 125.0 * (2.0 / 3.0 - PI / 6.0);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/delete-face-flat-step-under-ball-0.72.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(rel(volume(&mut s), stepped) < 1e-8, "shown as 0.72.0 saved it: {} vs {stepped}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo"), "{said}");
+    assert!(rel(volume(&mut s), stepped) < 1e-8, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(rel(volume(&mut s), sharp) < 1e-8, "the rebuild: {} vs {sharp}", volume(&mut s));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}

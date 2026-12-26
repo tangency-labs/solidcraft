@@ -1,0 +1,1 @@
+offset: Delete Face keeps a round it stretches a cylinder, so the next upright round picked takes its ball along instead of ending in a flat step (#39883)

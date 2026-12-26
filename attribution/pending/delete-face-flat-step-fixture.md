@@ -1,0 +1,1 @@
+| crates/engine/src/tests/fixtures/delete-face-flat-step-under-ball-0.72.0.sc | SolidCraft contributors | original test design (a box with rounded edges, two of its upright rounds deleted) saved by SolidCraft 0.72.0 from a command script; no third-party geometry | MIT OR Apache-2.0 |

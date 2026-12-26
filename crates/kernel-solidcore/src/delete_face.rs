@@ -101,9 +101,24 @@ fn heal_from_extensions(body: &Body, selected: &BTreeSet<usize>, neighbours: &BT
             KernelError::Failed(format!("Delete Face: {reason}"))
         }
     })?;
-    let Some((record, history)) = result else { return Ok(None) };
+    let Some((mut record, history)) = result else { return Ok(None) };
+    name_cylinders(&mut record);
     let history = crate::record::from_ops_edit(&record, history, neighbours);
     Ok(Some(Body::from_record(record)?.with_history_counts(history, &crate::record::counts(&[body]))?))
+}
+
+/// A cylinder that was extended comes back as a cone of no angle, as solidcore's recogniser reads
+/// its net. Name it the cylinder it is, in the same (u, v): a later Delete Face finds the balls at
+/// the ends of a stretched round by the cylinders beside them ([`ball_end`], #39883).
+fn name_cylinders(rec: &mut Brep) {
+    for face in &mut rec.faces {
+        if let Surface::Cone { frame, radius_at_origin, half_angle } = &face.surface
+            && *half_angle == 0.0
+            && *radius_at_origin > 0.0
+        {
+            face.surface = Surface::Cylinder { frame: frame.clone(), radius: *radius_at_origin };
+        }
+    }
 }
 
 /// A ball between three round strips is tangent along each whole boundary when
@@ -3626,6 +3641,48 @@ mod tests {
         assert!(why.contains(&format!("face {cap} (a plane), borders face {wall}, a cylinder")), "{why}");
         assert!(why.contains("healing this selection requires planar neighbours"), "{why}");
         assert!(!why.contains("tangent chain"), "{why}");
+    }
+
+    /// #39883: a 50 x 36 x 24 block, its uprights and its top's edges rounded by r, loses its
+    /// upright rounds one after another, each picked without the ball at its top. Each takes its
+    /// ball along: a round the first one stretched is still a cylinder, so the next one's ball is
+    /// still found. Where it was not, the upright was capped flat under its ball. A sharp upright
+    /// adds (1 - pi / 4) r^2 along the 24 - r under the ball; above, the two top rounds meet in a
+    /// mitre, the integral of r^2 - z^2 over z from 0 to r, 2 r^3 / 3, for the ball's pi r^3 / 6.
+    #[test]
+    fn deleting_upright_rounds_one_after_another_takes_each_ball_along() {
+        use std::f64::consts::{FRAC_1_SQRT_2, PI};
+
+        let size = Vec3::new(50.0, 36.0, 24.0);
+        let block = box_solid(Vec3::ZERO, size).unwrap();
+        let corners = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)];
+        let mut edges: Vec<Vec3> = corners.iter().map(|(x, y)| Vec3::new(x * size.x, y * size.y, 12.0)).collect();
+        edges.extend([Vec3::new(25.0, 0.0, 24.0), Vec3::new(25.0, 36.0, 24.0), Vec3::new(0.0, 18.0, 24.0), Vec3::new(50.0, 18.0, 24.0)]);
+        for r in [3.0_f64, 5.0] {
+            let input = fillet(&block, &edges, r).unwrap();
+            let before = input.volume_at(1e-8).unwrap();
+            let gained = r * r * (1.0 - PI / 4.0) * (size.z - r) + r * r * r * (2.0 / 3.0 - PI / 6.0);
+            let d = r * (1.0 - FRAC_1_SQRT_2);
+            // each pair of neighbours in both orders, opposite corners, and all four
+            for order in [vec![0, 1], vec![1, 0], vec![0, 2], vec![2, 0], vec![0, 3], vec![0, 1, 2, 3], vec![0, 2, 1, 3]] {
+                let mut body = input.clone();
+                for (done, &k) in order.iter().enumerate() {
+                    let (x, y) = corners[k];
+                    let at = Vec3::new(d + x * (size.x - 2.0 * d), d + y * (size.y - 2.0 * d), 10.0);
+                    let upright = picked_faces(&body, &[at]);
+                    body = delete_faces(&body, &upright).unwrap_or_else(|e| panic!("r {r}, {order:?}, {done} done: {e}"));
+                    let got = body.volume_at(1e-8).unwrap() - before;
+                    let want = (done as f64 + 1.0) * gained;
+                    assert!((got - want).abs() < 1e-4, "r {r}, {order:?}, {done} done: {got} vs {want}");
+                    let record = crate::brep_record(&body).unwrap();
+                    let kind = |f: usize| crate::offset::surf_of(&record, f);
+                    let flat = (0..record.faces.len()).filter(|&f| matches!(kind(f), Some(crate::offset::Surf::Plane { .. }))).count();
+                    assert_eq!(flat, 6, "r {r}, {order:?}, {done} done: no flat step");
+                    assert!(cone_faces(&body, true).is_empty(), "r {r}, {order:?}, {done} done: a stretched round is a cylinder");
+                    sound(&body);
+                }
+            }
+        }
     }
 
     #[test]
