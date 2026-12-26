@@ -47,7 +47,7 @@ fn a_pick_of_an_offset_loop_and_a_drawn_loop_saves_sides_for_the_drawn_loop() {
     let extrusion =
         run(&mut session, "solid.extrude", json!({"sketch":sketch,"profiles":[0, 1],"distance":2,"name":"Both"}))["feature"].as_u64().unwrap();
     healthy(&session);
-    let Some(FeatureKind::Extrude { profiles: ProfileSel::Curves { loops, sides }, .. }) = session.doc.feature(extrusion).map(|f| &f.kind) else {
+    let Some(FeatureKind::Extrude { profiles: ProfileSel::Curves { loops, sides, .. }, .. }) = session.doc.feature(extrusion).map(|f| &f.kind) else {
         panic!("saved as {:?}", session.doc.feature(extrusion).map(|f| &f.kind));
     };
     assert_eq!((loops.len(), sides.len()), (2, 2), "one list of sides per loop: {sides:?}");
@@ -84,8 +84,11 @@ fn legacy_offset_capture_persists_reserved_curves_without_a_transient_associatio
     let state = session.model.state();
     let solved = state.sketch(sketch).unwrap();
     assert!(solved.sketch.offsets[0].topology.is_some(), "legacy upgrade belongs only to the evaluated copy");
-    let index =
-        solidcraft_doc::profile_selection_indices(solved, &ProfileSel::Curves { loops: vec![reserved.clone()], sides: Vec::new() }).unwrap()[0];
+    let index = solidcraft_doc::profile_selection_indices(
+        solved,
+        &ProfileSel::Curves { loops: vec![reserved.clone()], sides: Vec::new(), holes: Vec::new() },
+    )
+    .unwrap()[0];
     let extrusion = run(&mut session, "solid.extrude", json!({"sketch":sketch,"profiles":[index],"distance":2,"name":"Legacy inner"}))["feature"]
         .as_u64()
         .unwrap();
