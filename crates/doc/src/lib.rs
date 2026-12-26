@@ -287,6 +287,7 @@ pub use eval::PendingChecks;
 pub use eval::PlacedBodies;
 pub use eval::PreparedMeshImport;
 pub use eval::RevolveExtent;
+pub use eval::SQUARE_ROUND_NOT_BUILT;
 pub use eval::SavedModel;
 pub use eval::SketchCopy;
 pub use eval::SolvedSketch;

@@ -7845,6 +7845,9 @@ pub(crate) fn fillet_plain_error(error: &str, setback_in_field: bool) -> Option<
             Some(size_mm) => Some(FilletRefusal::FitSize { size_mm }),
             None => Some(FilletRefusal::Plain(tr!("ui.fillet_error_too_large").to_string())),
         }
+    } else if error.contains(solidcraft_engine::doc::SQUARE_ROUND_NOT_BUILT) {
+        // Another way to measure the radius may build where another radius does not.
+        Some(FilletRefusal::Plain(tr!("ui.fillet_error_square_to_edge").to_string()))
     } else if corner && kernel {
         Some(FilletRefusal::Plain(tr!("ui.fillet_error_corner").to_string()))
     } else if kernel {

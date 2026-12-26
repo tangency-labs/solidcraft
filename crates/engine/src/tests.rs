@@ -9901,6 +9901,10 @@ fn variable_fillet_square_to_edge_reopens_and_rebuilds() {
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
     let bad = json!({"edges": [[10, 10, 5]], "radius": 1, "type": "variable", "radius2": 2, "start": [10, 10, 0], "section": "disc"});
     assert!(s.execute("solid.fillet", &bad).is_err());
+    // A radius that does not vary has no section to choose: refused, not ignored.
+    let constant = json!({"edges": [[10, 10, 5]], "radius": 1, "section": "square_to_edge"});
+    let why = s.execute("solid.fillet", &constant).unwrap_err().to_string();
+    assert!(why.contains("variable or spline"), "{why}");
 }
 
 /// A variable fillet saved by the 0.67.1 release (`variable-fillet-0.67.1.sc`, the release CLI:

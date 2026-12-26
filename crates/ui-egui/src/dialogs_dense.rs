@@ -4936,6 +4936,18 @@ mod tests {
             crate::dialogs::fillet_plain_error("the fillet is larger than the faces beside its edges allow", true),
             Some(crate::dialogs::FilletRefusal::Plain(solidcraft_ui_text::tr_by_id("ui.fillet_error_too_large").to_string()))
         );
+        // A round square to its edge the kernel failed on is told the other way to measure its
+        // radius; one too large for its faces is still told of the radius.
+        let square = solidcraft_engine::doc::SQUARE_ROUND_NOT_BUILT;
+        for (refused, id) in [
+            ("the operation failed: SMLib variable fillet: operation: the blend failed (status 1001): x", "ui.fillet_error_square_to_edge"),
+            ("the fillet is larger than the faces beside its edges allow", "ui.fillet_error_too_large"),
+        ] {
+            assert_eq!(
+                crate::dialogs::fillet_plain_error(&format!("{refused}{square}"), true),
+                Some(crate::dialogs::FilletRefusal::Plain(solidcraft_ui_text::tr_by_id(id).to_string()))
+            );
+        }
         // One that no smaller radius builds either is not told to try a smaller radius: the kernel
         // tried them down to its least.
         let none = "the fillet is larger than the faces beside its edges allow; no smaller radius builds either \

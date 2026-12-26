@@ -4662,6 +4662,9 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         Some("square_to_edge") => solidcraft_kernel::RoundSection::SquareToEdge,
         Some(o) => return Err(bad(cmd, format!("unknown section `{o}` (rolling_ball or square_to_edge)"))),
     };
+    if !section.is_rolling_ball() && !matches!(kind.as_deref(), Some("variable" | "spline")) {
+        return Err(bad(cmd, "`section`: square_to_edge is for a radius that varies along the edge (`type`: variable or spline)"));
+    }
     let radius = if full_round {
         Expr::default()
     } else {
