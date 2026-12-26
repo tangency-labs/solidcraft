@@ -6592,6 +6592,13 @@ fn run_shell_offset_closing(
         {
             return Ok(cavity);
         }
+        // (not upstream, solidcraft#41079) a thread whose teeth the wall thins: the plain body's
+        // cavity less the grooves' dilation
+        if let Some(cavity) =
+            super::thin_thread::cavity(kernel, &attributed, faces, options, notifications)?
+        {
+            return Ok(cavity);
+        }
         let clipped = super::consumed::regularize(kernel, &attributed, faces, t)?;
         let mut was_clipped = clipped.is_some();
         let (mut source, mut open) = clipped.unwrap_or_else(|| (attributed, faces.to_vec()));

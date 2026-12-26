@@ -44,6 +44,7 @@ mod short_wall;
 mod spline_seams;
 mod spurs;
 mod step_gaps;
+mod thin_thread;
 pub mod tube_pinch;
 mod vertex;
 

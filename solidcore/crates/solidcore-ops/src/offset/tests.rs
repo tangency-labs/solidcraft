@@ -25709,3 +25709,83 @@ fn a_tapped_blocks_closed_shell_fills_the_consumed_teeth() {
         );
     }
 }
+
+/// The 80 x 60 x 30 block of [`tapped_block`], bored from z = 10 out of the top, with its groove
+/// from z = `from` up out of the top instead: the same groove moved along its screw.
+fn tapped_block_from(pitch: f64, flush: bool, from: f64) -> Body {
+    use crate::sweep::{screw_sweep_with, Curve, ScrewSweepOptions, ScrewWalls};
+
+    let cut = |b: Body, tool: Body| {
+        crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let inner = 4.917 / 2.0 - if flush { 0.0 } else { 0.3 };
+    let low = 1.0 / 16.0;
+    let high = low + (3.0 - inner) / det::sqrt(3.0);
+    let section = [(inner, -high), (3.0, -low), (3.0, low), (inner, high)];
+    let at = |(r, z): (f64, f64)| [40.0, 30.0 + r, from + z];
+    let profile: Vec<Curve> = (0..4)
+        .map(|i| Curve::Line {
+            start: at(section[i]),
+            end: at(section[(i + 1) % 4]),
+        })
+        .collect();
+    let options = ScrewSweepOptions {
+        law: None,
+        tolerance: 1e-4,
+        walls: ScrewWalls::Joined,
+    };
+    let groove = screw_sweep_with(
+        &profile,
+        [40.0, 30.0, from],
+        [0.0, 0.0, pitch.signum()],
+        pitch,
+        31.0 - from,
+        &options,
+    )
+    .unwrap();
+    let block = make_box([0.0; 3], [80.0, 60.0, 30.0]).unwrap();
+    let bored = cut(
+        block,
+        make_cylinder([40.0, 30.0, 10.0], 4.917 / 2.0, 21.0).unwrap(),
+    );
+    cut(bored, groove)
+}
+
+/// solidcraft#41079: a closed shell of the tapped block with a wall of 0.3 or 0.5, below the
+/// 0.758 from which the M6 x 1 teeth are consumed. The cavity is the block's with its grooves
+/// filled, less the grooves' dilation, which takes I(t) per unit of height off along the thread
+/// (evaluated apart from the kernel: `thin_thread`'s tests): 7.9204300 at 0.3 and 10.1697696 at
+/// 0.5 for the bore's radius 2.4585. Started a millimetre lower, the groove is the same groove
+/// moved along its screw, the end cap with it, and a millimetre longer: the cavity loses I(t)
+/// more. The left-hand block is the right-hand one mirrored across y = 30, and so is its shell;
+/// so is the block with its flanks flush with the bore, as the Thread feature makes them. On
+/// 0.71.0 SolidCraft refused the block's shell at 0.3 after 214 s and at 0.5 after 318 s ("an
+/// edge of the wall closes to nothing" and "an offset edge could not be split").
+#[test]
+fn a_tapped_blocks_thin_closed_shell_takes_the_grooves_dilation_off_the_filled_cavity() {
+    all_fixes();
+    for (wall, per_height) in [(0.3, 7.920_430_048_826_49), (0.5, 10.169_769_560_924_6)] {
+        let cavity = |pitch: f64, flush: bool, from: f64| {
+            let case = format!("wall {wall}, pitch {pitch}, flush {flush}, from {from}");
+            let b = tapped_block_from(pitch, flush, from);
+            let before = volume(&b);
+            shell(&b, &order(&b), &[], -wall).unwrap_or_else(|e| panic!("{case}: {e}"));
+            let failures = b.check(crate::CheckLevel::All).unwrap().failures;
+            assert_eq!(failures, 0, "{case}");
+            before - volume(&b)
+        };
+        let at_15 = cavity(1.0, false, 15.0);
+        let at_14 = cavity(1.0, false, 14.0);
+        let (got, want) = (at_15 - at_14, per_height);
+        assert!((got - want).abs() < 1e-5, "wall {wall}: {got}, want {want}");
+        if wall < 0.4 {
+            let left = cavity(-1.0, false, 15.0);
+            assert!(rel(left, at_15) < 1e-9, "wall {wall}: {left} {at_15}");
+        } else {
+            let flush = cavity(1.0, true, 15.0);
+            assert!(rel(flush, at_15) < 1e-9, "wall {wall}: {flush} {at_15}");
+        }
+    }
+}

@@ -75,20 +75,20 @@ const HOLE_FROM: f64 = 1.2;
 const LOW_HEIGHT: f64 = 1.3;
 /// How far the filling runs on past the thread's open ends, in pitches: clear of the faces the
 /// teeth end on there.
-const PAST: f64 = 0.1;
+pub(super) const PAST: f64 = 0.1;
 /// Where the look for material past an open end starts, in pitches: clear of the faces the
 /// teeth end on, which the probe would only touch.
-const GAP: f64 = 0.01;
+pub(super) const GAP: f64 = 0.01;
 
 /// A point in the screw's axial frame: its height along the axis and its radial vector.
-fn axial(motion: &ScrewMotion, p: Point3) -> (f64, Vec3) {
+pub(super) fn axial(motion: &ScrewMotion, p: Point3) -> (f64, Vec3) {
     let k = motion.axis();
     let d = p - motion.origin();
     let z = k.dot(d);
     (z, d - k * z)
 }
 
-fn screw_of(b: &Brep, f: FaceId) -> Result<Option<&ProceduralSweep>> {
+pub(super) fn screw_of(b: &Brep, f: FaceId) -> Result<Option<&ProceduralSweep>> {
     Ok(b.face(f)?
         .surface
         .as_ref()
@@ -97,7 +97,7 @@ fn screw_of(b: &Brep, f: FaceId) -> Result<Option<&ProceduralSweep>> {
 }
 
 /// A cylinder face coaxial with `motion`, as (radius, whether its material is outside it).
-fn coaxial_cylinder(
+pub(super) fn coaxial_cylinder(
     k: &Kernel,
     b: &Brep,
     f: FaceId,
@@ -136,7 +136,7 @@ fn coaxial_cylinder(
     Ok(Some((c.base_radius(), normal.dot(radial) < 0.0)))
 }
 
-fn neighbours(b: &Brep, f: FaceId) -> Result<Vec<FaceId>> {
+pub(super) fn neighbours(b: &Brep, f: FaceId) -> Result<Vec<FaceId>> {
     let mut out = Vec::new();
     for e in face_edges(b, f)? {
         for g in edge::faces(b, e, None)? {
@@ -148,40 +148,40 @@ fn neighbours(b: &Brep, f: FaceId) -> Result<Vec<FaceId>> {
     Ok(out)
 }
 
-fn line(a: Point3, b: Point3) -> Result<Curve> {
+pub(super) fn line(a: Point3, b: Point3) -> Result<Curve> {
     Ok(Curve::from(create_line_segment(a, b)?))
 }
 
 /// One flank of the thread, read in the half-plane of the thread's `radial`.
 #[derive(Clone, Copy, Debug)]
-struct FlankLine {
+pub(super) struct FlankLine {
     /// Its line in that half-plane as (radius, height), root corner first.
-    line: [(f64, f64); 2],
+    pub(super) line: [(f64, f64); 2],
     /// A copy of its source line in the body.
-    source: [Point3; 2],
+    pub(super) source: [Point3; 2],
     /// The height `source` lies above `line` (whole turns).
-    above: f64,
+    pub(super) above: f64,
 }
 
 impl FlankLine {
     /// The height of its root corner.
-    const fn corner(&self) -> f64 {
+    pub(super) const fn corner(&self) -> f64 {
         let [(_, height), _] = self.line;
         height
     }
 }
 
 /// The thread's parts read from a body.
-struct Thread {
-    motion: ScrewMotion,
+pub(super) struct Thread {
+    pub(super) motion: ScrewMotion,
     /// The unit radial direction of the half-plane the flanks are read in.
-    radial: Vec3,
+    pub(super) radial: Vec3,
     /// The root's radius.
-    root: f64,
+    pub(super) root: f64,
     /// The flanks' inner end, inside the bore.
-    inner: f64,
+    pub(super) inner: f64,
     /// The two flanks that bound one groove's root.
-    flanks: [FlankLine; 2],
+    pub(super) flanks: [FlankLine; 2],
 }
 
 impl Thread {
@@ -240,13 +240,13 @@ fn turns_apart(
 }
 
 /// The radial direction of the source line `s`'s outer end.
-fn outer_radial(motion: &ScrewMotion, s: &[Point3; 2]) -> Option<Vec3> {
+pub(super) fn outer_radial(motion: &ScrewMotion, s: &[Point3; 2]) -> Option<Vec3> {
     let [(_, ra), (_, rb)] = s.map(|p| axial(motion, p));
     let outer = if ra.length() >= rb.length() { ra } else { rb };
     outer.unitize().ok()
 }
 
-fn read_thread(b: &Brep, tol: f64) -> Result<Option<(Thread, Vec<FaceId>)>> {
+pub(super) fn read_thread(b: &Brep, tol: f64) -> Result<Option<(Thread, Vec<FaceId>)>> {
     let mut motion: Option<ScrewMotion> = None;
     let mut radial: Option<Vec3> = None;
     let mut families: Vec<FlankLine> = Vec::new();
@@ -390,7 +390,7 @@ fn corner(th: &Thread, flank: &FlankLine, other: &FlankLine, t: f64) -> Result<O
 
 /// Whether the insets of neighbouring roots meet on the cylinder R + t (module comment): the
 /// upper flank's corner on it lies more than a pitch above the lower flank's, proved.
-fn teeth_consumed(th: &Thread, t: f64) -> Result<bool> {
+pub(super) fn teeth_consumed(th: &Thread, t: f64) -> Result<bool> {
     let [f0, f1] = &th.flanks;
     let (Some(a), Some(b)) = (corner(th, f0, f1, t)?, corner(th, f1, f0, t)?) else {
         return Ok(false);
@@ -405,7 +405,7 @@ fn teeth_consumed(th: &Thread, t: f64) -> Result<bool> {
 }
 
 /// Where the thread's groove starts in the body.
-enum EndCap {
+pub(super) enum EndCap {
     /// No end cap: the thread runs out of the body at both ends.
     Open,
     /// A plane face beside a flank that holds the axis.
@@ -420,7 +420,12 @@ enum EndCap {
 }
 
 /// The thread's end cap; `None` for more than one, or a cap not read.
-fn end_cap(b: &Brep, th: &Thread, screws: &[FaceId], tol: f64) -> Result<Option<EndCap>> {
+pub(super) fn end_cap(
+    b: &Brep,
+    th: &Thread,
+    screws: &[FaceId],
+    tol: f64,
+) -> Result<Option<EndCap>> {
     let mut caps = Vec::new();
     for &f in screws {
         for g in neighbours(b, f)? {
@@ -492,7 +497,7 @@ fn span(b: &Brep, motion: &ScrewMotion, faces: &[FaceId]) -> Result<(f64, f64)> 
 
 /// The thread's stretches along the axis, lowest first: the heights its faces cover, apart
 /// where no face of it lies (a slot across the thread).
-fn stretches(
+pub(super) fn stretches(
     b: &Brep,
     motion: &ScrewMotion,
     faces: &[FaceId],
@@ -520,7 +525,7 @@ fn stretches(
 /// reverse), into a space at least as wide as the root: no material within the root's radius of
 /// the axis from `GAP` to `PAST` pitches past it, so the filling's hole, run on to `PAST`, takes
 /// off nothing beyond the thread. `false` where the probe is not made.
-fn opens(k: &mut Kernel, b: &Brep, th: &Thread, end: f64, out: Vec3) -> Result<bool> {
+pub(super) fn opens(k: &mut Kernel, b: &Brep, th: &Thread, end: f64, out: Vec3) -> Result<bool> {
     let rise = th.motion.pitch().abs();
     let from = th.motion.origin() + th.motion.axis() * end + out * (GAP * rise);
     let Some(beyond) = made(k, |k| {
@@ -539,7 +544,13 @@ fn square_to(d: Vec3) -> Result<Vec3> {
 }
 
 /// The cylinder of `radius` from `from` along the unit `along` for `height`.
-fn hole(k: &mut Kernel, from: Point3, along: Vec3, radius: f64, height: f64) -> Result<Brep> {
+pub(super) fn hole(
+    k: &mut Kernel,
+    from: Point3,
+    along: Vec3,
+    radius: f64,
+    height: f64,
+) -> Result<Brep> {
     let x = square_to(along)?;
     let frame = Axis2Placement::new(from, x, along.cross(x));
     create_cylinder_on(k, &frame, radius, height)
@@ -599,7 +610,7 @@ fn seam_clear_of(
 /// a slot beside the thread, a pin or a key, is no tooth: the filling would take it off, and the
 /// teeth are consumed only where the grooves beside them are empty. `false` where the sweep is
 /// not made.
-fn groove_empty(
+pub(super) fn groove_empty(
     k: &mut Kernel,
     b: &Brep,
     th: &Thread,

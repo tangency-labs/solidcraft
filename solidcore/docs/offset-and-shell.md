@@ -1324,6 +1324,39 @@ floor, `a_closed_shell_of_a_blind_m10_tap_ending_near_its_floor_builds`; with th
 `a_closed_shell_of_a_tapped_block_with_a_notch_at_a_corner_builds`, SolidCraft's
 `crates/engine/tests/shell_regressions.rs`).
 
+**A thread whose teeth the wall thins** (`offset_executive/thin_thread.rs`, solidcraft#41079). Below
+the wall that consumes them, each tooth keeps cavity of its own, and from P/4 cos 30° = 0.2165
+pitches its crest's inset closes on every turn: the general offset refused that, and below it built
+slowly. A sharp inset's cavity is the body less the sharp dilation of its air, and the air of a
+tapped body is the air of the body with its grooves filled (a plain bore of the crest's radius r)
+and the grooves; so the cavity is the plain body's cavity less the grooves' dilation. That dilation
+is screw-invariant: a screw sweep with the thread's motion of one section, bounded by the two
+flanks' exact insets into their teeth (`ScrewOffsetSection`, read in an axial half-plane and fitted
+by cubics within a tenth of the tolerance), the root's inset R + t, which meets each at the root
+corner's mitre, and an inner side half a wall inside r + t, which the plain cavity leaves out
+already (there the bore's dilation and the grooves' join, as the faces meet at the crest, with no
+mitre). Past 0.2165 pitches the section is higher than a pitch and the screw sweep unites its
+overlapping turns. At an end that opens into a space as wide as the root (`opens`) the sweep is cut
+a hundredth of a pitch past the end's plane. At the end cap the first half turn is a sweep of its
+own, started a little before the cap and cut by the cap's plane moved the wall into the material
+beyond it (the cap's inset, mitred with the flanks' and the root's); the rest is a sweep from the
+half-plane opposite the cap, and the two meet on that plane, so the three orders of the Booleans
+that give the same body are tried in turn (`less_both`). The plain body is the body united with the
+ring between r and R along the thread. That holds only where the ring's air is the grooves: the
+thread is one stretch (`stretches`), its grooves are empty (`groove_empty`), the ring less a sweep
+of the groove drawn out by a hundredth of a pitch lies in the material (no keyway or chamfer in the
+teeth), the bore is one cylinder, every tooth's crest, and each open end opens out; elsewhere, or
+where a step is refused, the general offset runs. The construction runs where the teeth are not
+consumed (`teeth_consumed`); past that, `consumed_thread.rs` does. An 80 × 60 × 30 block tapped M6 ×
+1 shells with walls of 0.3 and 0.5 in about 10 s (refused after minutes before); the cavity's loss
+per unit of thread equals the integral over r + t to R + t of 2πρ min(w, P) / P, w the height
+between the flanks' insets, evaluated apart from the kernel, to 1e-6
+(`a_tapped_blocks_thin_closed_shell_takes_the_grooves_dilation_off_the_filled_cavity`,
+`solidcore-ops/src/offset/tests.rs`; a through thread's whole cavity to 1e-7,
+`a_through_threads_thin_cavity_is_the_plain_one_less_the_grooves_dilation`, and the cases left to
+the general offset, `a_thin_threads_cavity_is_made_only_where_the_grooves_fill_to_the_plain_bore`,
+`thin_thread.rs`). At 0.05, where the general offset builds, the two cavities agree to 1e-4 mm³.
+
 **The rules for a touching wall** (`Kernel::with_touching_wall_rules`, solidcore#3776). Three of
 the rules of §5.2 are for a curved wall that touches its neighbours at a corner of four faces: an
 edge run straight on through its faces' contact, the corner opened by its convex and concave
