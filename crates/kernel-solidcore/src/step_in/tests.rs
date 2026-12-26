@@ -9194,6 +9194,17 @@ fn a_hole_of_a_part_that_maps_its_solid_is_where_the_part_has_it() {
     assert_eq!(placed_holes(&imp), vec![(0, vec![(201, Some(([0.0, 0.0, 6.0], [0.0, 0.0, -1.0])), vec![])])]);
 }
 
+/// A hole that states no face is on one body of each place of its part, however many solids the
+/// part maps.
+#[test]
+fn a_hole_without_a_face_is_on_a_part_that_maps_two_solids_once() {
+    let imp = step_import(&part_mapping_its_cube(&["30.", "60."])).unwrap();
+    assert_eq!(middles(&imp), vec![305.0, 605.0, 95.0, 95.0], "{:?}", imp.warnings);
+    let on: Vec<(usize, Vec<u64>)> =
+        placed_holes(&imp).into_iter().map(|(body, holes)| (body, holes.into_iter().map(|(id, ..)| id).collect())).collect();
+    assert_eq!(on, vec![(0, vec![901, 921]), (1, vec![901]), (2, vec![901, 921]), (3, vec![901])]);
+}
+
 /// A part the file places scaled keeps the sizes the file states, and says that they are not the
 /// body's.
 #[test]

@@ -99,18 +99,14 @@ impl Reader {
             }
         }
         let mut placed = 0;
-        let mut places: HashSet<(u64, usize, [u64; 16])> = HashSet::new();
+        let mut places: HashSet<(u64, usize)> = HashSet::new();
         for Found { index, part: id, place, mut holes } in found {
             let (Some(body), Some((_, m)), Some(at), Some(part)) =
                 (self.bodies.get(index), self.instances.get(index), self.places.get(place), parts.get(&id))
             else {
                 continue;
             };
-            let mut key = [0u64; 16];
-            for (k, x) in key.iter_mut().zip(m.iter().flatten()) {
-                *k = x.to_bits();
-            }
-            if places.insert((id, place, key)) {
+            if places.insert((id, place)) {
                 holes.extend(faceless.get(&id).into_iter().flatten().take(MAX_PLACED_HOLES));
                 holes.sort_unstable();
             }

@@ -129,9 +129,11 @@ records as they are (`solidcore-step`'s `holes` module). Nothing is recognised f
 nothing the file leaves out is filled in, and no feature or thread is made of them.
 
 The replies of `file.insert_step` and `doc.open` list them in `file_holes`, by body and with
-`source: "file"`, each body's once and in the file's coordinates. `inspect.holes` lists them too,
-beside the holes it reads from the faces and never merged with those, at every place the body has
-in the design. Lengths are in millimetres and angles in degrees, whatever the file's units.
+`source: "file"`, each body's once and in the file's coordinates. A position is the part's, also
+where the part's shape maps a solid from somewhere else, and a hole the file ties to no face is on
+the first body the part has at each of its places. `inspect.holes` lists them too, beside the holes
+it reads from the faces and never merged with those, at every place the body has in the design.
+Lengths are in millimetres and angles in degrees, whatever the file's units.
 
 The standard has two valid ways to say most of this, and both are read; `record` names the one a
 hole uses:
