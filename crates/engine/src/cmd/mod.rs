@@ -119,6 +119,7 @@ mod drawing_ui;
 mod drawing_view;
 mod edit;
 pub use edit::convert_blend_refusal;
+pub use mesh::SECTION_STACK_END;
 mod edit_face;
 mod envelopes;
 mod export_stamp;
@@ -984,10 +985,7 @@ fn family(key: &str) -> &'static [CommandSpec] {
     match FAMILIES.get() {
         Some(families) => families.iter().find(|(k, _)| *k == key).map(|(_, c)| *c).unwrap_or(&[]),
         None if cfg!(test) => &[],
-        None => panic!(
-            "solidcraft_engine_app::install() was not called before the first command lookup \
-             (a test binary gets it by listing solidcraft-engine-app under [dev-dependencies] with the `test-support` feature)"
-        ),
+        None => panic!("no command families installed: add `solidcraft_engine_app::install();` as the first line of `main`, or of the test"),
     }
 }
 
