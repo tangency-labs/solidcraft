@@ -869,6 +869,8 @@ timeline.roll_to_start            a marker move; tested in crates/engine/src/cmd
 timeline.step_back                a marker move; tested in crates/engine/src/cmd/edit_tests.rs
 timeline.step_forward             a marker move; tested in crates/engine/src/cmd/edit_tests.rs
 timeline.use_rebuilt              shows the body the history builds: no new geometry; tested in crates/engine/src/cmd/open_kept_tests.rs
+tolerance.study.evaluate          read-only sums and limits of given dimensions, no geometry: tested in crates/engine/tests/unit/cmd/tolerance_study_tests.rs
+tolerance.study.solve             read-only sums and limits of given dimensions, no geometry: tested in crates/engine/tests/unit/cmd/tolerance_solve_tests.rs
 ui.appBarCustomize                the view: opens the app bar tray (validation only when called programmatically); tested in crates/engine/src/cmd/edit_tests.rs
 ui.appBarReset                    the view: restores the app bar's default layout; tested in crates/engine/src/cmd/edit_tests.rs
 ui.assistant                      the view: camera, layout, display

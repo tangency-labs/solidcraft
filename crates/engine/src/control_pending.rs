@@ -68,12 +68,14 @@ pub fn command_reads_only(id: &str) -> bool {
                 | "engine.commands"
                 | "engine.describe"
                 | "browser.find"
+                | "tolerance.study.solve"
                 | "component.links"
                 | "render.status"
                 | "render.backends"
                 | "render.settings.get"
                 | "file.slicers"
                 | "file.apps"
+                | "tolerance.study.evaluate"
         )
 }
 
@@ -168,12 +170,15 @@ mod tests {
             ("engine.execute", json!({"command": "browser.find", "params": {"text": "Plate"}})),
             ("engine.execute", json!({"command": "component.links", "params": {}})),
             ("engine.execute", json!({"command": "parameters.export", "params": {"format": "csv"}})),
+            ("engine.execute", json!({"command": "tolerance.study.evaluate"})),
         ] {
             assert!(reads_only(m, &p), "{m} {p}");
             assert_eq!(effect(m, &p), Effect::ReadsOnly, "{m} {p}");
         }
         for (m, p) in [
             ("engine.execute", json!({"command": "solid.fillet"})),
+            // Evaluating a study reads; a command that saves one would not.
+            ("engine.execute", json!({"command": "tolerance.study.create"})),
             ("engine.execute", json!({})),
             ("engine.batch", json!({"commands": []})),
             ("ui.click", json!({"x": 1, "y": 2})),

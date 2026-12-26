@@ -198,6 +198,8 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.sweep_clearance",
     // Every face against every other, on each body.
     "inspect.machinability",
+    // Up to 1000 sizes, each tried on a chain of up to 256 rows.
+    "tolerance.study.solve",
     // The collisions of a motion study: the study plays on a copy, and the check of a slow pair
     // took the window thread minutes, so the window stopped answering and the app was closed
     // as not responding (#15333).
@@ -205,6 +207,8 @@ const READ_ON_A_COPY: &[&str] = &[
     // Physical properties of a component or placement: every body of every placement (#8706).
     "component.properties",
     "occurrence.properties",
+    // Reads the design's parameters; a study may hold 64 measures over 256 variables.
+    "tolerance.study.evaluate",
     // The mass, centre and inertia of every placement, and the centre of mass of every body:
     // up to a minute on an assembly of about a thousand bodies.
     "assembly.mass_properties",
