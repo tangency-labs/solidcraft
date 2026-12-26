@@ -398,6 +398,12 @@ fn pinned() -> BTreeMap<String, BTreeSet<String>> {
                 "surfaces/cov-patch-open-box-rim-and-stitch-closes-it.json:b3",
             ],
         ),
+        // four side faces whose u axis is a rounding error (up to 5e-15) off the vertical: the
+        // plane makes its v axis from the normal and u, so v's like component comes back changed
+        (
+            set(&[".faces[*].surface.v_axis[*]"]),
+            &["shell/38858-offset-face-top-past-a-rounded-edge-of-a-boss-on-the-side.json:b22"],
+        ),
         // a plane through three points: the kernel's plane holds no record of which kind it
         // came from, and the flat export never writes this kind
         (
