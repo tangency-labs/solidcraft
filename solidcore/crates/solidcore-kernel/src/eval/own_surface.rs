@@ -521,6 +521,59 @@ pub fn own_surface(surface: &Surface, uses: &[LoopUse<'_>]) -> Result<Option<Own
     }))
 }
 
+/// `surface` with u and v exchanged: the same points, each at `(v, u)`, the net transposed value
+/// for value. A sheet's face that its shell uses backward comes back from the kernel turned over
+/// so (`SmFace::SwapUV`). `None` for one that is no spline, or whose rows are not of one length.
+#[must_use]
+pub fn exchanged(surface: &Surface) -> Option<Surface> {
+    match surface {
+        Surface::Spline {
+            u_knots,
+            v_knots,
+            points,
+        } => Some(Surface::Spline {
+            u_knots: v_knots.clone(),
+            v_knots: u_knots.clone(),
+            points: transposed(points)?,
+        }),
+        Surface::RationalSpline {
+            u_knots,
+            v_knots,
+            homogeneous,
+        } => Some(Surface::RationalSpline {
+            u_knots: v_knots.clone(),
+            v_knots: u_knots.clone(),
+            homogeneous: transposed(homogeneous)?,
+        }),
+        _ => None,
+    }
+}
+
+/// `pcurve` on the surface [`exchanged`] makes: the same points of it, at the same parameters.
+#[must_use]
+pub fn exchanged_pcurve(pcurve: &Curve2) -> Curve2 {
+    match pcurve {
+        Curve2::Spline { knots, points } => Curve2::Spline {
+            knots: knots.clone(),
+            points: points.iter().map(|&[u, v]| [v, u]).collect(),
+        },
+        Curve2::RationalSpline { knots, homogeneous } => Curve2::RationalSpline {
+            knots: knots.clone(),
+            homogeneous: homogeneous.iter().map(|&[u, v, w]| [v, u, w]).collect(),
+        },
+    }
+}
+
+fn transposed<T: Copy>(rows: &[Vec<T>]) -> Option<Vec<Vec<T>>> {
+    let count = rows.first()?.len();
+    if rows.iter().any(|row| row.len() != count) {
+        return None;
+    }
+    (0..count)
+        .map(|j| rows.iter().map(|row| row.get(j).copied()).collect())
+        .collect()
+}
+
 /// Whether a face with the loops `now` on `surface` is the face with the loops `then` on it, not
 /// cut since: as many loops, each lying on one of the others, within `SIDE_BAND`.
 ///

@@ -31,7 +31,7 @@ use solidcore_ops::{
     blend_ordered, make_box, make_cone, make_cylinder, Blend, BlendOptions, Body, CheckLevel,
     Corners, Error,
 };
-use solidcore_record::brep::{Brep, Curve, Curve2, Edge, Loop, Surface};
+use solidcore_record::brep::{Brep, Curve, Curve2, Edge, Loop, Shell, Surface};
 
 /// The record of `body`.
 fn record(body: &Body) -> Brep {
@@ -2530,7 +2530,12 @@ fn an_edit_face_on_a_changed_net_that_moves_a_shared_edge_is_refused() {
 /// body, and its two spline faces.
 fn split_wall(z: [f64; 4]) -> (Brep, Vec<usize>) {
     let whole = wavy_wall();
-    let (body, order) = Body::from_record(&whole, true).unwrap();
+    split_along(&whole, wall_face(&whole), z)
+}
+
+/// `whole` with its face `face`, the wave's wall, split as [`split_wall`] says.
+fn split_along(whole: &Brep, face: usize, z: [f64; 4]) -> (Brep, Vec<usize>) {
+    let (body, order) = Body::from_record(whole, true).unwrap();
     let wave = [[0.0, 0.0], [1.0, 2.0], [3.0, 2.0], [4.0, 0.0]];
     let cut = Curve3::Nurbs {
         degree: 3,
@@ -2541,7 +2546,7 @@ fn split_wall(z: [f64; 4]) -> (Brep, Vec<usize>) {
             .collect(),
         knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
     };
-    let (split, regions) = split_face_by_curves(&body, &order, wall_face(&whole), &[cut], 1e-6)
+    let (split, regions) = split_face_by_curves(&body, &order, face, &[cut], 1e-6)
         .expect("the curve cuts the wall in two");
     assert_eq!(regions.len(), 2);
     (record(&split), regions.iter().map(|r| r.face).collect())
@@ -2624,6 +2629,56 @@ fn a_cut_piece_that_reaches_as_far_as_the_wall_is_said() {
     }
 }
 
+/// `r` with every face of its open shells used backward, as Reverse Normal leaves a sheet.
+fn used_backward(r: &Brep) -> Brep {
+    let mut loose = r.clone();
+    for shell in &mut loose.shells {
+        if let Shell::Faces { faces, .. } = shell {
+            for f in faces {
+                f.forward = false;
+            }
+        }
+    }
+    for e in &mut loose.edges {
+        e.uses.clear();
+    }
+    loose.canonical().unwrap().brep
+}
+
+/// A sheet its body uses backward comes back from the kernel with every face turned over, u and v
+/// exchanged. Two trims of a wall, neither cut: turned over they are still the faces they were, and
+/// stay as they are, whether they are boxes of the wall or not. With no body before, each counts.
+#[test]
+fn a_trim_that_comes_back_turned_over_is_left_alone() {
+    let wave = Curve3::Nurbs {
+        degree: 3,
+        points: vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0, 2.0, 0.0, 1.0],
+            [3.0, 2.0, 0.0, 1.0],
+            [4.0, 0.0, 0.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    };
+    let up = [0.0, 0.0, 1.0];
+    let sheet = extrude(&[wave], up, 2.0, 0.0, DraftCorner::Curvature, false).unwrap();
+    let sheet = record(&sheet);
+    for (z, boxes) in [([0.5; 4], 2), ([0.5, 0.8, 1.1, 1.4], 0)] {
+        let (split, pieces) = split_along(&sheet, 0, z);
+        assert_eq!(pieces.len(), 2);
+        let before = used_backward(&split);
+        let after = record(&Body::from_record(&before, true).unwrap().0);
+        for (was, is) in before.faces.iter().zip(&after.faces) {
+            assert_eq!(is.domain, [was.domain[1], was.domain[0]], "turned over");
+        }
+        let (own, done) = own_surfaces(&after, &[&before]).unwrap();
+        assert_eq!(done, OwnSurfaces::default());
+        assert_eq!(own, after);
+        let (_, done) = own_surfaces(&after, &[]).unwrap();
+        assert_eq!((done.made.len(), done.left.len()), (boxes, 2 - boxes));
+    }
+}
+
 /// A face that was a trim before the step is not cut by it: it keeps its whole surface.
 #[test]
 fn a_face_that_was_a_trim_before_is_left_alone() {
@@ -2662,7 +2717,7 @@ fn a_wall_is_split_along_a_line_of_its_own_net() {
     let (split, regions) = split_face_along_line(&body, &order, wall, &line, 1e-6).unwrap();
     let split = record(&split);
     let pieces: Vec<usize> = regions.iter().map(|r| r.face).collect();
-    let past = past_parameter_line(&split, &pieces, along, value).unwrap();
+    let past = past_parameter_line(&whole, wall, &split, &pieces, along, value).unwrap();
     for (region, past) in regions.iter().zip(past) {
         assert_eq!(past, Some((region.inside[2] > 0.5) == rising));
     }
@@ -2673,6 +2728,62 @@ fn a_wall_is_split_along_a_line_of_its_own_net() {
     }
     let volume = |r: &Brep| Body::from_record(r, true).unwrap().0.volume(1e-8).unwrap();
     assert!((volume(&own) - volume(&whole)).abs() < 1e-6);
+}
+
+/// A panel on a square net, cubic both ways over [0, 1] by [0, 1], in a sheet its body uses backward:
+/// the pieces come back turned over, u and v exchanged, which the nets' degrees, counts and knots
+/// do not show. Split at 0.37 along u and along v, one piece is past the line and one is not, the one
+/// past it that with the whole net's last row there.
+#[test]
+fn the_pieces_of_a_sheet_used_backward_are_told_apart() {
+    let panel = loft(
+        &[
+            vec![cubic(0.0, [0.0, 0.4, -0.2, 0.1])],
+            vec![cubic(1.0, [0.3, -0.1, 0.5, 0.0])],
+            vec![cubic(2.0, [-0.2, 0.6, 0.0, 0.4])],
+            vec![cubic(3.0, [0.1, 0.0, -0.3, 0.2])],
+        ],
+        3,
+        false,
+    )
+    .unwrap();
+    let front = record(&panel);
+    for (whole, turned) in [(front.clone(), false), (used_backward(&front), true)] {
+        let net = face_net(&whole, 0).unwrap();
+        assert_eq!((net.degree, net.points.len()), ([3, 3], 16));
+        let last = net.points.len() - 1;
+        let (body, order) = Body::from_record(&whole, true).unwrap();
+        for (axis, along) in [Direction::U, Direction::V].into_iter().enumerate() {
+            let line = parameter_line(&whole, 0, along, 0.37).unwrap().unwrap();
+            let (split, regions) = split_face_along_line(&body, &order, 0, &line, 1e-6).unwrap();
+            let split = record(&split);
+            let pieces: Vec<usize> = regions.iter().map(|r| r.face).collect();
+            assert_eq!(pieces.len(), 2);
+            // turned over or not as the body used it
+            for &f in &pieces {
+                let same = split.faces[f].surface == whole.faces[0].surface;
+                assert_eq!(same, !turned);
+            }
+            let past = past_parameter_line(&whole, 0, &split, &pieces, along, 0.37).unwrap();
+            let (own, done) = own_surfaces(&split, &[&whole]).unwrap();
+            assert_eq!(done.made, pieces);
+            // the whole net's corners along the line's far side, and along its near side
+            let far = [net.points[last], net.points[[12, 3][axis]]];
+            let near = [net.points[0], net.points[[3, 12][axis]]];
+            for (&f, past) in pieces.iter().zip(past) {
+                let points = face_net(&own, f).unwrap().points;
+                let has = |corners: [[f64; 3]; 2]| {
+                    corners.iter().all(|c| {
+                        points
+                            .iter()
+                            .any(|p| (0..3).all(|k| (p[k] - c[k]).abs() < 1e-9))
+                    })
+                };
+                assert_eq!(past, Some(has(far)), "{along:?}");
+                assert_eq!(past, Some(!has(near)), "{along:?}");
+            }
+        }
+    }
 }
 
 /// The four sides of a net, each as its row or column of points.

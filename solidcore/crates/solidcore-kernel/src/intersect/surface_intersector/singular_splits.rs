@@ -59,7 +59,7 @@ use crate::error::{ignored, Result, SolidError};
 use crate::geom::extent2d::Extent2d;
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{sqrt, Point3, Vec3};
-use crate::kernel::Kernel;
+use crate::kernel::{HookTurns, Kernel, NodeEnds};
 use crate::math::EFF_ZERO;
 use crate::nurbs::b_spline_curve_n_lib::piece_moves_at_most;
 use crate::nurbs::knots::Side;
@@ -688,6 +688,11 @@ fn piece_branch(
 /// circle-to-rectangle loft's shell, which went on along the other branch for 1.2e-4 before
 /// it turned onto its own, would have moved its control point by 9e-5 and its offset loop
 /// no longer closed within the tolerance.
+///
+/// Under [`HookTurns::ByControlPoint`] the limit holds for the control point, and every UV curve
+/// moves by the drop of its move, as before #30928. A shell asks for that first (#40041).
+/// Under [`HookTurns::ByCurve`] with [`NodeEnds::Paired`] an end whose control point would move
+/// past it is left as traced, but a UV curve with another end span still follows its 3D curve.
 #[allow(clippy::too_many_arguments)] // the piece's three curves and where they end
 fn leave_along_branch(
     k: &Kernel,
@@ -719,19 +724,28 @@ fn leave_along_branch(
     if curve_move(t3, start, moved) > tol {
         return Ok(0.0);
     }
-    // a turn of the control point past the tolerance may part two pieces that run on into each
-    // other at the node: left as traced where the caller asks for that, noted where not
+    // where the control point moves past the tolerance, or a UV curve's end span is not the 3D
+    // curve's, the two ways to turn an end differ: noted, so a refused operation can be done
+    // again the other way
+    let readings = k.contact_readings();
+    let by_control_point = readings.hook_turns() == HookTurns::ByControlPoint;
+    let span = end_span(t3, start);
+    let spans = [end_span(tuv1, start), end_span(tuv2, start)];
+    let other_spans = spans.iter().any(|own| *own != span);
     let past = moved > tol;
-    if past && k.contact_readings().node_ends() == crate::kernel::NodeEnds::Paired {
+    if past || other_spans {
+        readings.note_hook_in_doubt();
+    }
+    // (a turn past the tolerance may also part two pieces that run on into each other at the
+    // node: left as traced where the caller asks for that, noted where not)
+    if past && (by_control_point || readings.node_ends() == NodeEnds::Paired) {
         return Ok(0.0);
     }
     let Some([du1, dv1, du2, dv2]) = tracer.drop_dir(k, &node.x, shift)? else {
         return Ok(0.0);
     };
     let mut moves = [(du1, dv1), (du2, dv2)];
-    let span = end_span(t3, start);
-    let spans = [end_span(tuv1, start), end_span(tuv2, start)];
-    if spans.iter().any(|own| *own != span) {
+    if other_spans && !by_control_point {
         // a UV curve whose end span is not the 3D curve's: its leg is not the drop of the
         // 3D one, and goes where its end derivative is the drop of the turned 3D one
         let (Some(span), Some((_, _, n, e))) = (span, end_leg(t3, start)) else {
@@ -763,7 +777,7 @@ fn leave_along_branch(
         return Ok(0.0);
     }
     if past {
-        k.contact_readings().note_pair_turned();
+        readings.note_pair_turned();
     }
     let [t3, tuv1, tuv2] = turned;
     *c3 = t3;
@@ -1560,6 +1574,7 @@ pub(crate) fn end_curves_at_singular_points(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernel::ContactReadings;
     use crate::nurbs::b_spline_curve::BSplineCurve;
     use crate::nurbs::crv_basic::Curve as Nurb;
     use crate::nurbs::math::{CPoint, NOW, NOZ};
@@ -2638,6 +2653,17 @@ mod tests {
     /// point by `2 * 0.03 * sin 10°`, 0.0104). Returns the 3D move `leave_along_branch`
     /// reports and the three curves.
     fn turned_hook(domain: Extent2d, tol: f64) -> (f64, [Curve; 3]) {
+        let by = ContactReadings::default();
+        let (moved, curves, _) = turned_hook_by(by, domain, tol);
+        (moved, curves)
+    }
+
+    /// [`turned_hook`] by `readings`, and what they noted.
+    fn turned_hook_by(
+        readings: ContactReadings,
+        domain: Extent2d,
+        tol: f64,
+    ) -> (f64, [Curve; 3], ContactReadings) {
         let (s, c) = crate::math::det::sin_cos(20.0_f64.to_radians());
         let pts = [
             (1.0, 0.0),
@@ -2657,7 +2683,7 @@ mod tests {
         let c3 = spline(3, 3, &xyz, &[], u.clone());
         let uv1 = spline(2, 3, &uvs, &[], u.clone());
         let uv2 = spline(2, 3, &uvs, &[], u);
-        turn_at_branch_point([c3, uv1, uv2], domain, tol)
+        turn_at_branch_point_by(readings, [c3, uv1, uv2], domain, tol)
     }
 
     /// Turns the start of a piece (its 3D curve and its UV curves on the plane and on the
@@ -2665,7 +2691,20 @@ mod tests {
     /// branch, the plane's parameter domain `domain`, at the trace's tolerance `tol`. Returns
     /// the 3D move `leave_along_branch` reports and the three curves.
     fn turn_at_branch_point(curves: [Curve; 3], domain: Extent2d, tol: f64) -> (f64, [Curve; 3]) {
-        let k = Kernel::default();
+        let by = ContactReadings::default();
+        let (moved, curves, _) = turn_at_branch_point_by(by, curves, domain, tol);
+        (moved, curves)
+    }
+
+    /// [`turn_at_branch_point`] by `readings`, and what they noted.
+    fn turn_at_branch_point_by(
+        readings: ContactReadings,
+        curves: [Curve; 3],
+        domain: Extent2d,
+        tol: f64,
+    ) -> (f64, [Curve; 3], ContactReadings) {
+        let mut k = Kernel::default();
+        k.set_contact_readings(readings);
         let (plane, saddles) = plane_and_two_saddles();
         let [mut c3, mut uv1, mut uv2] = curves;
         let full = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
@@ -2693,7 +2732,7 @@ mod tests {
             [domain, full],
         )
         .unwrap();
-        (moved, [c3, uv1, uv2])
+        (moved, [c3, uv1, uv2], k.contact_readings().clone())
     }
 
     /// A turned piece's UV curves follow its 3D curve. The hook of `turned_hook` turned onto
@@ -2772,6 +2811,47 @@ mod tests {
         assert!(moved > 0.0104 && moved < 0.0105, "{moved}");
         let [start, _] = end_legs(&c3);
         assert!(start.y.abs() < 1e-15 && start.z.abs() < 1e-15, "{start:?}");
+    }
+
+    /// Turned by the control point, as a shell asks first (#40041), the hook of `turned_hook` is
+    /// left as it was at the tolerance 0.0047, which its control point's move of 0.010419 is
+    /// past, and noted as in doubt. Turned by the curve it is left too where such ends are to
+    /// stay as traced, and turned where not, with both doubts noted. At the tolerance 0.02 every
+    /// way turns it alike and nothing is noted.
+    #[test]
+    fn a_turn_by_the_control_point_is_held_to_its_move() {
+        let full = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let by = |turns, ends, tol| {
+            let readings = ContactReadings::drawing(ends).turning(turns);
+            turned_hook_by(readings, full, tol)
+        };
+        let (s, c) = crate::math::det::sin_cos(20.0_f64.to_radians());
+        let ways = [
+            (HookTurns::ByControlPoint, NodeEnds::Straight, false),
+            (HookTurns::ByControlPoint, NodeEnds::Paired, false),
+            (HookTurns::ByCurve, NodeEnds::Paired, false),
+            (HookTurns::ByCurve, NodeEnds::Straight, true),
+        ];
+        for (turns, ends, turned) in ways {
+            let (moved, [c3, ..], noted) = by(turns, ends, 0.0047);
+            assert_eq!(moved > 0.0104, turned, "{turns:?}, {ends:?}: {moved}");
+            let at = cpts_of(&c3)[1];
+            assert_eq!(
+                at.x == 1.0 + 0.03 * c && at.y == 0.03 * s,
+                !turned,
+                "{turns:?}, {ends:?}"
+            );
+            assert!(noted.hook_in_doubt(), "{turns:?}, {ends:?}");
+            assert_eq!(noted.turned_a_pair(), turned, "{turns:?}, {ends:?}");
+
+            let (moved, [c3, ..], noted) = by(turns, ends, 0.02);
+            assert!(moved > 0.0104, "{turns:?}, {ends:?}: {moved}");
+            assert!(
+                (cpts_of(&c3)[1].x - 1.03).abs() < 1e-12,
+                "{turns:?}, {ends:?}"
+            );
+            assert!(!noted.hook_in_doubt() && !noted.turned_a_pair());
+        }
     }
 
     /// A UV curve whose end span is not its 3D curve's still leaves the branch point as the

@@ -1145,3 +1145,72 @@ fn bores_that_differ_only_in_a_middle_step_are_grouped_apart() {
     let r = run(&mut s, "inspect.holes", json!({}));
     assert!(at(&r, 30.0, 20.0).get("stages").is_none() && r["groups"][0].get("stages").is_none(), "{r}");
 }
+
+/// Tapped holes alike in all but how far they are threaded are different holes in a hole table.
+/// The thread starts below a counterbore, so the depth it covers is the feature's `thread_depth`.
+#[test]
+fn tapped_holes_threaded_to_different_depths_are_grouped_apart() {
+    let mut s = crate::session();
+    plate(&mut s);
+    for hole in [
+        json!({"position": [10, 10, 10], "thread": "M6", "thread_depth": 4}),
+        json!({"position": [25, 10, 10], "thread": "M6", "thread_depth": 7}),
+        // Drilled from the other face: the same specification as the first.
+        json!({"position": [40, 10, 0], "direction": [0, 0, 1], "thread": "M6", "thread_depth": 4}),
+        json!({"position": [25, 30, 10], "thread": "M6", "thread_depth": 4, "type": "counterbore", "cb_diameter": 11, "cb_depth": 3}),
+    ] {
+        run(&mut s, "solid.hole", hole);
+    }
+    let r = run(&mut s, "inspect.holes", json!({}));
+    let groups = r["groups"].as_array().cloned().unwrap_or_default();
+    assert_eq!(groups.len(), 3, "{r}");
+    let plain = |depth: f64| groups.iter().find(|g| g.get("counterbore").is_none() && close(&g["thread_depth"], depth));
+    assert!(plain(4.0).is_some_and(|g| g["quantity"] == 2), "{r}");
+    assert!(plain(7.0).is_some_and(|g| g["quantity"] == 1), "{r}");
+    for (x, y, depth) in [(10.0, 10.0, 4.0), (25.0, 10.0, 7.0), (40.0, 10.0, 4.0), (25.0, 30.0, 4.0)] {
+        let h = at(&r, x, y);
+        assert!(close(&h["thread_depth"], depth) && close(&h["depth"], 10.0), "{h}");
+    }
+}
+
+/// The thread depth reported is what the hole is threaded to: a `thread_depth` past the material
+/// covers the whole wall, as no `thread_depth` does, so the two are one specification.
+#[test]
+fn a_thread_depth_past_the_wall_is_reported_as_the_wall() {
+    let mut s = crate::session();
+    plate(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [10, 20, 10], "thread": "M6"}));
+    run(&mut s, "solid.hole", json!({"position": [25, 20, 10], "thread": "M6", "thread_depth": 20}));
+    run(&mut s, "solid.hole", json!({"position": [40, 20, 10], "thread": "M6", "thread_depth": 4, "modeled": true}));
+    run(&mut s, "solid.hole", json!({"position": [50, 20, 10], "diameter": 6}));
+    run(&mut s, "solid.mirror", json!({"bodies": ["Plate"], "plane": "YZ"}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    for (x, depth) in [(10.0, 10.0), (25.0, 10.0), (40.0, 4.0), (-10.0, 10.0), (-25.0, 10.0), (-40.0, 4.0)] {
+        let h = at(&r, x, 20.0);
+        assert!(close(&h["thread_depth"], depth), "{h}");
+    }
+    assert!(at(&r, 50.0, 20.0).get("thread_depth").is_none(), "{r}");
+    let right: Vec<usize> =
+        (0..holes(&r).len()).filter(|&i| close(&r["holes"][i]["thread_depth"], 10.0) && r["holes"][i]["thread"]["hand"] == "right").collect();
+    let groups = r["groups"].as_array().cloned().unwrap_or_default();
+    assert!(groups.iter().any(|g| g["holes"] == json!(right) && g["quantity"] == 2), "{r}");
+}
+
+/// A thread's record stays as it was when a later cut takes some of its wall away: the depth
+/// reported is what is left, whether the cut opens the hole's mouth or a groove inside it.
+#[test]
+fn a_thread_depth_leaves_out_wall_a_later_cut_removed() {
+    let mut s = crate::session();
+    plate(&mut s);
+    for x in [15, 45] {
+        run(&mut s, "solid.hole", json!({"position": [x, 20, 10], "thread": "M6"}));
+    }
+    for (x, z, height) in [(15, 7, 3), (45, 4, 2)] {
+        run(&mut s, "solid.cylinder", json!({"diameter": 11, "height": height, "base": [x, 20, z], "operation": "cut", "targets": ["Plate"]}));
+    }
+    let r = run(&mut s, "inspect.holes", json!({}));
+    for (x, depth) in [(15.0, 7.0), (45.0, 8.0)] {
+        let h = at(&r, x, 20.0);
+        assert!(close(&h["depth"], 10.0) && close(&h["thread_depth"], depth), "{h}");
+    }
+}

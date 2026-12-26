@@ -8,7 +8,8 @@
 //! and puts the kernel's answer in the record.
 
 use solidcore::eval::own_surface::{
-    own_surface, parameter_line as line_of, past_line, the_same_loops, Held, LoopUse, NoLine,
+    exchanged, exchanged_pcurve, own_surface, parameter_line as line_of, past_line, the_same_loops,
+    Held, LoopUse, NoLine,
 };
 use solidcore::eval::Curve2 as KernelCurve2;
 use solidcore_convert::{curve2, record_curve2, record_surface, surface};
@@ -138,19 +139,31 @@ pub fn own_surfaces(body: &Brep, before: &[&Brep]) -> Result<(Brep, OwnSurfaces)
 
 /// Whether a body of `before` has `face`, whose loops for the kernel are `loops`: a face on the same
 /// surface with the same loops ([`the_same_loops`]; the record's own where one is no run of edges).
+/// A sheet's face that its body uses backward comes back from any operation turned over, its
+/// surface's u and v exchanged ([`crate::Body::turn_over_listed`]): that face is the same one too.
 fn had(
     before: &[&Brep],
     face: &Face,
     on: &solidcore::eval::Surface,
     loops: Option<&[Vec<Use>]>,
 ) -> Result<bool> {
+    let turned = exchanged(on).and_then(|s| record_surface(s).ok());
     for body in before {
-        for old in body.faces.iter().filter(|f| f.surface == face.surface) {
+        for old in &body.faces {
+            let as_it_was = old.surface == face.surface;
+            if !as_it_was && turned.as_ref() != Some(&old.surface) {
+                continue;
+            }
             let same = match (loops, loops_of(body, old)?) {
-                (Some(now), Some(then)) => {
+                (Some(now), Some(mut then)) => {
+                    if !as_it_was {
+                        for (pcurve, ..) in then.iter_mut().flatten() {
+                            *pcurve = exchanged_pcurve(pcurve);
+                        }
+                    }
                     the_same_loops(on, &all_uses(now), &all_uses(&then)).map_err(unmade)?
                 }
-                (None, None) => old.loops == face.loops,
+                (None, None) => as_it_was && old.loops == face.loops,
                 _ => false,
             };
             if same {
@@ -228,24 +241,42 @@ pub fn parameter_line(
     )
 }
 
-/// Which of `faces` of `body`, the pieces of a face split along [`parameter_line`], lie past the
-/// line (the larger parameter), by place; `None` where a piece's loops do not tell.
+/// Which of the faces `pieces` of `split`, the pieces of face `face` of `whole` split along
+/// [`parameter_line`], lie past the line (the larger parameter), by place. The parameter is the one
+/// `whole`'s surface has: a sheet's face used backward comes back turned over, its pieces' surface
+/// with u and v exchanged, and is read so. `None` where a piece's loops do not tell, or its surface
+/// is the face's neither way.
 ///
 /// # Errors
-/// [`Error::Argument`] for a face the body has not, loops that name no edge of it or both ways at
-/// once.
+/// [`Error::Argument`] for a face the bodies have not, loops that name no edge of them or both ways
+/// at once.
 pub fn past_parameter_line(
-    body: &Brep,
-    faces: &[usize],
+    whole: &Brep,
+    face: usize,
+    split: &Brep,
+    pieces: &[usize],
     along: Direction,
     value: f64,
 ) -> Result<Vec<Option<bool>>> {
     let held = held(along)?;
-    faces
+    let was = &whole.faces.get(face).ok_or(Error::Argument)?.surface;
+    let turned =
+        exchanged(&surface(was).map_err(|_| Error::Argument)?).and_then(|s| record_surface(s).ok());
+    pieces
         .iter()
         .map(|&f| {
-            let face = body.faces.get(f).ok_or(Error::Argument)?;
-            let uses = uses_of(body, face)?;
+            let piece = split.faces.get(f).ok_or(Error::Argument)?;
+            let held = if piece.surface == *was {
+                held
+            } else if turned.as_ref() == Some(&piece.surface) {
+                match held {
+                    Held::U => Held::V,
+                    Held::V => Held::U,
+                }
+            } else {
+                return Ok(None);
+            };
+            let uses = uses_of(split, piece)?;
             Ok(past_line(&loop_uses(&uses), held, value))
         })
         .collect()

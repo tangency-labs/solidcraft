@@ -293,7 +293,7 @@ fn split_at_parameter(body: &Body, face: usize, along: NetDirection, value: f64)
     let made = crate::guard(NAME, || crate::splitface::split_face_along(NAME, body, face, &line, LINE_TOLERANCE)).map_err(failed)?;
     let Some((split, from)) = made else { return Err(ParameterSplitRefused::NoCut) };
     let pieces: Vec<usize> = from.iter().enumerate().filter(|(_, f)| **f == face).map(|(i, _)| i).collect();
-    let sides = past_parameter_line(split.record(), &pieces, along, value).map_err(ops_failed)?;
+    let sides = past_parameter_line(body.record(), face, split.record(), &pieces, along, value).map_err(ops_failed)?;
     let mut past = vec![None; from.len()];
     for (piece, side) in pieces.into_iter().zip(sides) {
         if let Some(slot) = past.get_mut(piece) {
