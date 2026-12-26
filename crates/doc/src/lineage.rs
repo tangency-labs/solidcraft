@@ -577,15 +577,21 @@ impl<'a> ProfileRoles<'a> {
     /// `side:<curve>` of the sketch curve each lies on exactly; a cap is its cap's role. Unknown
     /// (empty) where a segment lies on no single sketch curve, or the history is not a builder's.
     pub fn of(&self, history: &History) -> Option<Vec<Vec<String>>> {
+        let curves = self.sketch.map(crate::config::ExactSketchCurves::new);
+        self.of_with_curves(history, curves.as_ref())
+    }
+
+    /// Same as [`Self::of`], reusing pre-extracted sketch curves across multiple regions of the
+    /// same sketch.
+    pub(crate) fn of_with_curves(&self, history: &History, curves: Option<&crate::config::ExactSketchCurves<'_>>) -> Option<Vec<Vec<String>>> {
         if history.operands != 0 {
             return None;
         }
         let segments: Vec<&cad_values::Seg2> =
             self.region.map(|r| std::iter::once(&r.outer).chain(&r.holes).flat_map(|l| &l.segs).collect()).unwrap_or_default();
-        let curves = self.sketch.map(crate::config::ExactSketchCurves::new);
         // Every curve the segment is drawn on (one, or several coincident or collinear ones).
         let curve = |segment: usize| -> Vec<String> {
-            let (Some(curves), Some(segment)) = (curves.as_ref(), segments.get(segment)) else { return Vec::new() };
+            let (Some(curves), Some(segment)) = (curves, segments.get(segment)) else { return Vec::new() };
             let mut drawn: Vec<String> = curves.find_all_along(segment).into_iter().map(|id| format!("side:{id}")).collect();
             if drawn.is_empty() {
                 drawn.extend(curves.find_free_form(segment).map(|id| format!("side:{id}")));
@@ -651,6 +657,15 @@ impl<'a> ProfileRoles<'a> {
             None => body.history().cloned(),
         };
         Traced::made(body, history.and_then(|h| self.of(&h)))
+    }
+
+    /// Same as [`Self::tool`], reusing pre-extracted sketch curves across multiple regions.
+    pub(crate) fn tool_with_curves(&self, body: Body, built: Option<&Body>, curves: Option<&crate::config::ExactSketchCurves<'_>>) -> Traced {
+        let history = match built {
+            Some(built) => built_history(&body, built),
+            None => body.history().cloned(),
+        };
+        Traced::made(body, history.and_then(|h| self.of_with_curves(&h, curves)))
     }
 }
 

@@ -284,40 +284,107 @@ fn max_clearance(loops: &[Ring<Vec2>]) -> f64 {
 /// Most boundary segment pairs [`regions_apart`] compares before it gives up (and says no).
 const APART_BUDGET: usize = 50_000_000;
 
-/// One region's outline for [`regions_apart`]: its loops as polylines, their box and a point inside.
-struct Outline {
-    loops: Vec<Ring<Vec2>>,
-    bounds: Aabb2,
-    inside: Vec2,
-}
-
 /// Whether no two of the regions meet or come within `gap` of each other (their boundaries
 /// are farther apart than `gap` and none lies inside another; one inside another's hole is
 /// apart). Tools made from them alike (extruded over one interval) are then apart too, and
 /// can be cut as one. False when unsure (a degenerate region, too much to compare).
 pub fn regions_apart(regions: &[Region2], gap: f64) -> bool {
+    enum ExactSeg {
+        Analytic(Seg2, Aabb2),
+        Poly(Vec<Vec2>, Aabb2),
+    }
+    impl ExactSeg {
+        fn bounds(&self) -> Aabb2 {
+            match self {
+                Self::Analytic(_, b) | Self::Poly(_, b) => *b,
+            }
+        }
+    }
+    struct ExactOutline {
+        segs: Vec<ExactSeg>,
+        bounds: Aabb2,
+        inside: Vec2,
+    }
     if !(gap.is_finite() && gap > 0.0) || regions.len() > 10_000 {
         return false;
     }
-    // The polylines lie within `tol` of the curves: boundaries this much farther than the gap
-    // apart are apart.
+    // The polylines for curved non-arc segments lie within `tol` of the curves: boundaries
+    // this much farther than the gap apart are apart. Lines and arcs use exact analytic
+    // segment distances directly without dense polyline tessellation.
     let tol = gap / 4.0;
     let reach = gap + 2.0 * tol;
+    let box_finite = |b: Aabb2| b.min.is_finite() && b.max.is_finite();
     let mut outlines = Vec::with_capacity(regions.len());
     for r in regions {
-        let loops: Vec<Ring<Vec2>> = r.loops().map(|l| l.polyline(tol)).collect();
-        let Some(outer) = loops.first().filter(|l| l.len() >= 2) else {
-            return false;
-        };
-        if outer.iter().any(|p| !p.is_finite()) {
+        if r.outer.segs.is_empty() {
             return false;
         }
-        let bounds = outer.bounds();
-        let Some(inside) = outer.first().copied() else {
+        let Some(inside) = r.outer.segs.first().map(Seg2Geom::start) else {
             return false;
         };
-        outlines.push(Outline {
-            loops,
+        if !inside.is_finite() {
+            return false;
+        }
+        let mut bounds = Aabb2::EMPTY;
+        let mut segs = Vec::new();
+        for l in r.loops() {
+            for s in &l.segs {
+                match *s {
+                    Seg2::Line { a, b } => {
+                        if !(a.is_finite() && b.is_finite()) {
+                            return false;
+                        }
+                        let sb = s.bounds();
+                        if !box_finite(sb) {
+                            return false;
+                        }
+                        bounds = bounds.union(&sb);
+                        segs.push(ExactSeg::Analytic(*s, sb));
+                    }
+                    Seg2::Arc {
+                        center,
+                        radius,
+                        start,
+                        sweep,
+                    } => {
+                        if !(center.is_finite()
+                            && radius.is_finite()
+                            && radius > 0.0
+                            && start.is_finite()
+                            && sweep.is_finite())
+                        {
+                            return false;
+                        }
+                        let sb = s.bounds();
+                        if !box_finite(sb) {
+                            return false;
+                        }
+                        bounds = bounds.union(&sb);
+                        segs.push(ExactSeg::Analytic(*s, sb));
+                    }
+                    _ => {
+                        let pts = seg_polyline(s, tol);
+                        if pts.len() < 2 || pts.iter().any(|p| !p.is_finite()) {
+                            return false;
+                        }
+                        let mut sb = Aabb2::EMPTY;
+                        for &p in &pts {
+                            sb.add(p);
+                        }
+                        if !box_finite(sb) {
+                            return false;
+                        }
+                        bounds = bounds.union(&sb);
+                        segs.push(ExactSeg::Poly(pts, sb));
+                    }
+                }
+            }
+        }
+        if segs.is_empty() || !box_finite(bounds) {
+            return false;
+        }
+        outlines.push(ExactOutline {
+            segs,
             bounds,
             inside,
         });
@@ -327,6 +394,12 @@ pub fn regions_apart(regions: &[Region2], gap: f64) -> bool {
         let x = |k: usize| outlines.get(k).map_or(0.0, |o| o.bounds.min.x);
         x(i).total_cmp(&x(j))
     });
+    let boxes_apart = |a: Aabb2, b: Aabb2, pad: f64| {
+        a.min.x > b.max.x + pad
+            || b.min.x > a.max.x + pad
+            || a.min.y > b.max.y + pad
+            || b.min.y > a.max.y + pad
+    };
     let mut work = 0usize;
     for (k, &i) in order.iter().enumerate() {
         let Some(a) = outlines.get(i) else {
@@ -351,17 +424,61 @@ pub fn regions_apart(regions: &[Region2], gap: f64) -> bool {
             if ra.contains(b.inside) || rb.contains(a.inside) {
                 return false;
             }
-            for la in &a.loops {
-                for lb in &b.loops {
-                    work = work.saturating_add(la.len().saturating_mul(lb.len()));
-                    if work > APART_BUDGET {
-                        return false;
-                    }
-                    // (Each loop closed: its last point back to its first.)
-                    for (p, q) in la.iter().zip(la.iter().skip(1).chain(la.first())) {
-                        for (r, s) in lb.iter().zip(lb.iter().skip(1).chain(lb.first())) {
-                            if segment_distance(*p, *q, *r, *s) <= reach {
-                                return false;
+            // Count every segment pair against `APART_BUDGET` before box-skipping so a hostile
+            // input with many segments cannot bypass the budget with billions of box checks.
+            work = work.saturating_add(a.segs.len().saturating_mul(b.segs.len()));
+            if work > APART_BUDGET {
+                return false;
+            }
+            for sa in &a.segs {
+                let ba = sa.bounds();
+                for sb in &b.segs {
+                    let bb = sb.bounds();
+                    if let (ExactSeg::Analytic(s1, _), ExactSeg::Analytic(s2, _)) = (sa, sb) {
+                        if boxes_apart(ba, bb, gap) {
+                            continue;
+                        }
+                        let d = exact_line_arc_distance(*s1, *s2);
+                        if !d.is_finite() || d <= gap {
+                            return false;
+                        }
+                    } else {
+                        if boxes_apart(ba, bb, reach) {
+                            continue;
+                        }
+                        let pa_owned;
+                        let pa: &[Vec2] = match sa {
+                            ExactSeg::Poly(pts, _) => pts,
+                            ExactSeg::Analytic(s, _) => {
+                                pa_owned = seg_polyline(s, tol);
+                                &pa_owned
+                            }
+                        };
+                        let pb_owned;
+                        let pb: &[Vec2] = match sb {
+                            ExactSeg::Poly(pts, _) => pts,
+                            ExactSeg::Analytic(s, _) => {
+                                pb_owned = seg_polyline(s, tol);
+                                &pb_owned
+                            }
+                        };
+                        let na = pa.len().saturating_sub(1);
+                        let nb = pb.len().saturating_sub(1);
+                        work = work.saturating_add(na.saturating_mul(nb).saturating_sub(1));
+                        if work > APART_BUDGET {
+                            return false;
+                        }
+                        for w1 in pa.windows(2) {
+                            let [p, q] = w1 else {
+                                continue;
+                            };
+                            for w2 in pb.windows(2) {
+                                let [r, s] = w2 else {
+                                    continue;
+                                };
+                                if segment_distance(*p, *q, *r, *s) <= reach {
+                                    return false;
+                                }
                             }
                         }
                     }
@@ -370,6 +487,164 @@ pub fn regions_apart(regions: &[Region2], gap: f64) -> bool {
         }
     }
     true
+}
+
+fn seg_polyline(seg: &Seg2, tol: f64) -> Vec<Vec2> {
+    let steps = (seg.chords(tol).ceil() as usize).clamp(1, 4096);
+    let mut pts = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        pts.push(seg.point_at(i as f64 / steps as f64));
+    }
+    pts
+}
+
+fn arc_contains_angle(start: f64, sweep: f64, angle: f64) -> bool {
+    if sweep.abs() >= TAU - 1e-12 {
+        return true;
+    }
+    let delta = if sweep >= 0.0 {
+        (angle - start).rem_euclid(TAU)
+    } else {
+        (start - angle).rem_euclid(TAU)
+    };
+    delta <= sweep.abs() + 1e-12 || delta >= TAU - 1e-12
+}
+
+fn point_to_line_segment(p: Vec2, a: Vec2, b: Vec2) -> f64 {
+    let v = b - a;
+    let len2 = v.dot(v);
+    let t = if len2 > 0.0 {
+        ((p - a).dot(v) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    p.dist(a + v * t)
+}
+
+fn line_arc_distance(a: Vec2, b: Vec2, arc: Seg2) -> f64 {
+    let Seg2::Arc {
+        center,
+        radius,
+        start,
+        sweep,
+    } = arc
+    else {
+        return 0.0;
+    };
+    let mut best = point_to_line_segment(arc.start(), a, b)
+        .min(point_to_line_segment(arc.end(), a, b))
+        .min(arc.distance_to(a))
+        .min(arc.distance_to(b));
+    let v = b - a;
+    let len2 = v.dot(v);
+    if len2 <= 0.0 {
+        return best;
+    }
+    let len = len2.sqrt();
+    let dir = v * (1.0 / len);
+    let t_foot = (center - a).dot(dir);
+    let foot = a + dir * t_foot;
+    let perp = foot - center;
+    let d_perp = perp.len();
+    if d_perp <= radius + 1e-12 {
+        let half = ((radius * radius - d_perp * d_perp).max(0.0)).sqrt();
+        for sign in [-1.0, 1.0] {
+            let t = t_foot + sign * half;
+            if t >= -1e-12 && t <= len + 1e-12 {
+                let q = a + dir * t.clamp(0.0, len);
+                let ang = det::atan2(q.y - center.y, q.x - center.x);
+                if arc_contains_angle(start, sweep, ang) {
+                    return 0.0;
+                }
+            }
+        }
+    }
+    if t_foot >= 0.0 && t_foot <= len && d_perp > 1e-15 {
+        let ang = det::atan2(perp.y, perp.x);
+        if arc_contains_angle(start, sweep, ang) {
+            best = best.min((d_perp - radius).abs());
+        }
+    }
+    best
+}
+
+fn arc_arc_distance(s1: Seg2, s2: Seg2) -> f64 {
+    let (
+        Seg2::Arc {
+            center: c1,
+            radius: r1,
+            start: st1,
+            sweep: sw1,
+        },
+        Seg2::Arc {
+            center: c2,
+            radius: r2,
+            start: st2,
+            sweep: sw2,
+        },
+    ) = (s1, s2)
+    else {
+        return 0.0;
+    };
+    let mut best = s2
+        .distance_to(s1.start())
+        .min(s2.distance_to(s1.end()))
+        .min(s1.distance_to(s2.start()))
+        .min(s1.distance_to(s2.end()));
+    let delta = c2 - c1;
+    let d = delta.len();
+    if d <= 1e-12 {
+        // Concentric arcs: check whether angular intervals overlap.
+        let overlap = arc_contains_angle(st1, sw1, st2)
+            || arc_contains_angle(st1, sw1, st2 + sw2)
+            || arc_contains_angle(st2, sw2, st1)
+            || arc_contains_angle(st2, sw2, st1 + sw1);
+        if overlap {
+            best = best.min((r1 - r2).abs());
+        }
+        return best;
+    }
+    let u = delta * (1.0 / d);
+    let perp = Vec2::new(-u.y, u.x);
+    if d <= r1 + r2 + 1e-12 && d + 1e-12 >= (r1 - r2).abs() {
+        let x = (d * d + r1 * r1 - r2 * r2) / (2.0 * d);
+        let h = ((r1 * r1 - x * x).max(0.0)).sqrt();
+        for sign in [-1.0, 1.0] {
+            let q = c1 + u * x + perp * (sign * h);
+            let a1 = det::atan2(q.y - c1.y, q.x - c1.x);
+            let a2 = det::atan2(q.y - c2.y, q.x - c2.x);
+            if arc_contains_angle(st1, sw1, a1) && arc_contains_angle(st2, sw2, a2) {
+                return 0.0;
+            }
+        }
+    }
+    // Line of centers candidates (covers external separation and nested separation).
+    let ang_pos = det::atan2(u.y, u.x);
+    let ang_neg = det::atan2(-u.y, -u.x);
+    for (s_a, ang1) in [(1.0, ang_pos), (-1.0, ang_neg)] {
+        if !arc_contains_angle(st1, sw1, ang1) {
+            continue;
+        }
+        let p1 = c1 + u * (s_a * r1);
+        for (s_b, ang2) in [(1.0, ang_pos), (-1.0, ang_neg)] {
+            if !arc_contains_angle(st2, sw2, ang2) {
+                continue;
+            }
+            let p2 = c2 + u * (s_b * r2);
+            best = best.min(p1.dist(p2));
+        }
+    }
+    best
+}
+
+fn exact_line_arc_distance(s1: Seg2, s2: Seg2) -> f64 {
+    match (s1, s2) {
+        (Seg2::Line { a, b }, Seg2::Line { a: c, b: d }) => segment_distance(a, b, c, d),
+        (Seg2::Line { a, b }, arc @ Seg2::Arc { .. })
+        | (arc @ Seg2::Arc { .. }, Seg2::Line { a, b }) => line_arc_distance(a, b, arc),
+        (arc1 @ Seg2::Arc { .. }, arc2 @ Seg2::Arc { .. }) => arc_arc_distance(arc1, arc2),
+        _ => 0.0,
+    }
 }
 
 /// The distance between segments `ab` and `cd` (0 where they cross).
@@ -3651,5 +3926,73 @@ mod tests {
                 "{far}: plate centre off by {centre:?}"
             );
         }
+    }
+
+    #[test]
+    fn regions_apart_exact_arcs_and_lines() {
+        let arc_band = |c: Vec2, r_in: f64, r_out: f64, a0: f64, sweep: f64| {
+            let p_in0 = c + Vec2::from_angle(a0) * r_in;
+            let p_out0 = c + Vec2::from_angle(a0) * r_out;
+            let p_in1 = c + Vec2::from_angle(a0 + sweep) * r_in;
+            let p_out1 = c + Vec2::from_angle(a0 + sweep) * r_out;
+            Region2 {
+                outer: Loop2 {
+                    segs: vec![
+                        Seg2::Line {
+                            a: p_in0,
+                            b: p_out0,
+                        },
+                        Seg2::Arc {
+                            center: c,
+                            radius: r_out,
+                            start: a0,
+                            sweep,
+                        },
+                        Seg2::Line {
+                            a: p_out1,
+                            b: p_in1,
+                        },
+                        Seg2::Arc {
+                            center: c,
+                            radius: r_in,
+                            start: a0 + sweep,
+                            sweep: -sweep,
+                        },
+                    ],
+                },
+                holes: Vec::new(),
+            }
+        };
+        // Concentric arc bands whose AABBs overlap: true gap is 6.0 - 5.0 = 1.0.
+        let inner = arc_band(Vec2::ZERO, 3.0, 5.0, 0.2, 2.0);
+        let outer = arc_band(Vec2::ZERO, 6.0, 8.0, 0.2, 2.0);
+        assert!(regions_apart(&[inner.clone(), outer.clone()], 0.99));
+        assert!(!regions_apart(&[inner.clone(), outer.clone()], 1.01));
+
+        // Crossing arcs have zero distance.
+        let c1 = Region2 {
+            outer: Loop2::circle(Vec2::ZERO, 5.0),
+            holes: Vec::new(),
+        };
+        let c2 = Region2 {
+            outer: Loop2::circle(Vec2::new(8.0, 0.0), 5.0),
+            holes: Vec::new(),
+        };
+        assert!(!regions_apart(&[c1.clone(), c2], 1e-4));
+
+        // A small circle strictly inside a large circle is not apart even when boundaries are far.
+        let small = Region2 {
+            outer: Loop2::circle(Vec2::ZERO, 1.0),
+            holes: Vec::new(),
+        };
+        assert!(!regions_apart(&[c1.clone(), small], 0.5));
+
+        // A square beside a circle: true gap is 6.0 - 5.0 = 1.0.
+        let box_near = Region2 {
+            outer: square(6.0, -2.0, 4.0),
+            holes: Vec::new(),
+        };
+        assert!(regions_apart(&[c1.clone(), box_near.clone()], 0.99));
+        assert!(!regions_apart(&[c1, box_near], 1.01));
     }
 }
