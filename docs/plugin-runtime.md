@@ -78,6 +78,27 @@ or the plugin`. Nothing crashes and no code runs. A manifest from the earlier pr
 `runtime.api: "solidcraft:plugin@1.0.0"`, is told what it was built for. A component importing
 another version of the `craft:plugin` interfaces is refused the same way before it is instantiated.
 
+| Manifest field | Meaning |
+|---|---|
+| `capabilities` | Required host capabilities; unknown or incompatible requests refuse the package |
+| `optional_capabilities` | Up to 16 capabilities the plugin can do without; the host grants supported versions only |
+
+Both lists use the same name and version rules, and no name may occur in both lists.
+Unknown names are allowed only in `optional_capabilities`. The installation review identifies
+supported optional grants and explains which requests are unavailable. A missing optional
+interface's functions return the typed `unsupported` error, so the guest can fall back.
+These imports must return a result whose error variant includes `unsupported(string)`;
+imports with other signatures are refused, including frozen 0.1 signatures without
+an unsupported error. Reserved network imports remain forbidden. Interface membership
+comes from the capability table in `craft-plugin`, rather than matching names:
+`ui@0.1` grants `ui` and `ui-provider`, and `host@0.1` grants
+`capabilities` and `limits`. Capability versions are independent of WIT package versions.
+Unknown optional names grant no interfaces until the host has a table row for them.
+
+JSON-panel entries use the same command path: calling an interface-qualified command
+of a missing optional capability returns the plain unsupported message
+`<capability> is not supported by this app`.
+
 `runtime` is optional for metadata-only packages. Executable packages declare:
 
 | Field | Meaning |

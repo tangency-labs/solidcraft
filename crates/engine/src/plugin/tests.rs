@@ -467,6 +467,30 @@ fn optional_storage_is_a_capability_without_permission_grants() {
 }
 
 #[test]
+fn unavailable_optional_commands_are_inert_manifest_declarations() {
+    let mut m = manifest();
+    m["optional_capabilities"] = json!(["storage@0.2"]);
+    // Both a current command and a future command must reach the runtime's unsupported reply.
+    m["runtime"]["commands"] = json!(["storage.get", "storage.future"]);
+    let parsed = parse_manifest(&serde_json::to_vec(&m).unwrap(), "sample").unwrap();
+    assert_eq!(parsed.granted_capabilities(), ["commands@0.1"]);
+    assert_eq!(parsed.runtime.unwrap().commands.into_iter().collect::<Vec<_>>(), ["storage.future", "storage.get"]);
+
+    // An unrelated optional capability never excuses a missing storage grant.
+    m["optional_capabilities"] = json!(["future@0.1"]);
+    assert!(parse_manifest(&serde_json::to_vec(&m).unwrap(), "sample").is_err());
+    // Nor does an unavailable optional interface excuse an unrelated missing command.
+    m["optional_capabilities"] = json!(["storage@0.2"]);
+    m["runtime"]["commands"] = json!(["solid.future"]);
+    assert!(parse_manifest(&serde_json::to_vec(&m).unwrap(), "sample").is_err());
+    // Supported optional capabilities retain normal catalog and permission validation.
+    m["optional_capabilities"] = json!(["storage@0.1"]);
+    m["runtime"]["data_format"] = json!(1);
+    m["runtime"]["commands"] = json!(["storage.future"]);
+    assert!(parse_manifest(&serde_json::to_vec(&m).unwrap(), "sample").is_err());
+}
+
+#[test]
 fn plugin_entries_cannot_shadow_host_commands() {
     let mut m = manifest();
     m["id"] = json!("solid");

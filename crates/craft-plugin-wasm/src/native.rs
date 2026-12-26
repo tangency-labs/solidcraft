@@ -63,7 +63,7 @@ struct ExecutionLimits {
 }
 
 fn link_host_query<H: PluginHost + 'static>(linker: &mut Linker<State<H>>, granted: &[String]) -> wasmtime::Result<()> {
-    if granted.iter().any(|capability| capability.starts_with("host@")) {
+    if granted.iter().any(|capability| craft_plugin::capability_interfaces(capability).contains(&"capabilities")) {
         host_bindings::HostQuery::add_to_linker::<_, wasmtime::component::HasSelf<_>>(linker, |s| s)?;
         linker.instance("craft:host/limits@0.1.0")?.func_wrap("get", |mut context: wasmtime::StoreContextMut<'_, State<H>>, (): ()| {
             context.data_mut().check().map_err(|_| wasmtime::Error::msg("plugin limits query refused"))?;
@@ -86,6 +86,71 @@ include!(concat!(env!("OUT_DIR"), "/exporter.rs"));
 /// An exporter reads the design through commands and reports progress as it goes. An import the
 /// user started has no call count: see [`open_file_limits`].
 const MAX_EXPORT_CALLS: u64 = 1 << 20;
+
+/// Missing optional interfaces have no authority. Only the published typed error shape
+/// can be stubbed; arbitrary imports and signatures still fail component validation.
+fn link_optional<H: PluginHost + 'static>(
+    linker: &mut Linker<State<H>>,
+    engine: &Engine,
+    component: &Component,
+    optional: &[String],
+) -> wasmtime::Result<()> {
+    use wasmtime::component::{
+        Val,
+        types::{ComponentItem, Type},
+    };
+    for capability in optional {
+        if craft_plugin::check_capabilities(std::slice::from_ref(capability), "the host").is_ok() {
+            continue;
+        }
+        let interfaces = craft_plugin::capability_interfaces(capability);
+        for (interface, item) in component.component_type().imports(engine) {
+            let Some((path, _version)) = interface.rsplit_once('@') else { continue };
+            if !path.strip_prefix("craft:plugin/").or_else(|| path.strip_prefix("craft:host/")).is_some_and(|name| interfaces.contains(&name)) {
+                continue;
+            }
+            // The importer world already supplies source without an optional grant.
+            if path == "craft:plugin/source" && component.component_type().exports(engine).any(|(name, _)| name.starts_with("craft:plugin/importer@"))
+            {
+                continue;
+            }
+            let ComponentItem::ComponentInstance(instance) = item.ty else { continue };
+            // Replace only this unavailable interface, including permission-denying world
+            // bindings. Restore duplicate detection before linking anything else.
+            linker.allow_shadowing(true);
+            let linked = (|| -> wasmtime::Result<()> {
+                let mut target = linker.instance(interface)?;
+                for (function, item) in instance.exports(engine) {
+                    let ComponentItem::ComponentFunc(function_type) = item.ty else { continue };
+                    let results: Vec<_> = function_type.results().collect();
+                    let [Type::Result(result)] = results.as_slice() else {
+                        return Err(wasmtime::Error::msg("optional host calls must return a typed result"));
+                    };
+                    let Some(Type::Variant(error)) = result.err() else {
+                        return Err(wasmtime::Error::msg("optional host calls must return plugin-error"));
+                    };
+                    if !error.cases().any(|case| case.name == "unsupported" && matches!(case.ty, Some(Type::String))) {
+                        return Err(wasmtime::Error::msg("optional host calls must support the unsupported error"));
+                    }
+                    let reason = format!("{capability} is not supported by this app");
+                    target.func_new(function, move |mut context, _, _, results| {
+                        context.data_mut().check().map_err(|error| wasmtime::Error::msg(host_error(error).to_string()))?;
+                        let Some(output) = results.first_mut() else {
+                            return Err(wasmtime::Error::msg("optional host call has no result"));
+                        };
+                        *output = Val::Result(Err(Some(Box::new(Val::Variant("unsupported".into(), Some(Box::new(Val::String(reason.clone()))))))));
+                        Ok(())
+                    })?;
+                }
+                Ok(())
+            })();
+            linker.allow_shadowing(false);
+            linked?;
+        }
+    }
+    Ok(())
+}
+
 /// Files an importer may look at beside the one it imports, and names a folder listing reads.
 const MAX_IMPORT_FILES: usize = 4096;
 /// `O_NONBLOCK` for the platforms the runtime targets (the flag is not in `std`).
@@ -289,6 +354,7 @@ struct State<H> {
     /// Sensitive command groups both the manifest requests and the app grants.
     groups: BTreeSet<String>,
     granted_capabilities: Vec<String>,
+    optional_capabilities: Vec<String>,
     effect: Effect,
     user_storage: bool,
     design_tokens: bool,
@@ -432,6 +498,14 @@ impl<H: PluginHost> commands::Host for State<H> {
         if args.len() > MAX_JSON_BYTES {
             let limit = format!("command JSON size ({MAX_JSON_BYTES} bytes): {command} sent {} bytes", args.len());
             return Err(self.fail(HostError::LimitExceeded { limit }));
+        }
+        if let Some((interface, _)) = command.split_once('.')
+            && let Some(capability) = self.optional_capabilities.iter().find(|capability| {
+                craft_plugin::capability_interfaces(capability).contains(&interface)
+                    && craft_plugin::check_capabilities(std::slice::from_ref(*capability), "the host").is_err()
+            })
+        {
+            return Err(PluginError::Unsupported(format!("{capability} is not supported by this app")));
         }
         let Some(schema) = self.commands.get(&command) else {
             return Err(self.fail(HostError::PermissionDenied { permission: format!("command {command} is not granted") }));
@@ -1253,10 +1327,8 @@ fn run_mode<H: PluginHost + 'static>(
         Err(error) => return (host, Err(error)),
     };
     let granted_capabilities = manifest.granted_capabilities();
-    let forms = granted_capabilities
-        .iter()
-        .any(|c| c.split_once('@').is_some_and(|(name, version)| name == "forms" && craft_plugin::capability_version(version) == Some((0, 1))));
-    let user_storage = granted_capabilities.iter().any(|c| c.starts_with("user-storage@"));
+    let forms = granted_capabilities.iter().any(|c| craft_plugin::capability_interfaces(c).contains(&"forms"));
+    let user_storage = granted_capabilities.iter().any(|c| craft_plugin::capability_interfaces(c).contains(&"user-storage"));
     let (mut state, outcome) = execute(
         host,
         runtime,
@@ -1268,6 +1340,7 @@ fn run_mode<H: PluginHost + 'static>(
         (folders, input_folders),
         options,
         granted_capabilities,
+        manifest.optional_capabilities.clone(),
         forms,
         user_storage,
         dialog,
@@ -1311,6 +1384,7 @@ fn execute<H: PluginHost + 'static>(
     (folders, input_folders): (BTreeMap<String, Folder>, BTreeMap<String, Folder>),
     options: RuntimeOptions,
     granted_capabilities: Vec<String>,
+    optional_capabilities: Vec<String>,
     forms: bool,
     user_storage: bool,
     dialog: bool,
@@ -1332,6 +1406,7 @@ fn execute<H: PluginHost + 'static>(
         commands,
         groups,
         granted_capabilities,
+        optional_capabilities,
         effect: if dialog { Effect::Read } else { entry.effect },
         user_storage,
         design_tokens,
@@ -1358,7 +1433,7 @@ fn execute<H: PluginHost + 'static>(
     let outcome = (|| {
         prepare_store(&mut store, limits)?;
         let wit = check_imports(&engine, &component)?;
-        ui::check_imports(&engine, &component, runtime)?;
+        ui::check_imports(&engine, &component, runtime, &store.data().optional_capabilities)?;
         if wit == Wit::V0_1 && ui::enabled(runtime) {
             return Err(component_error("ui requires the current WIT version"));
         }
@@ -1383,6 +1458,7 @@ fn execute<H: PluginHost + 'static>(
                     // Command hooks may also import design-state or forms; the hook-only WIT world stays unchanged.
                     bindings::CommandPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
                 }
+                link_optional(&mut linker, &engine, &component, &store.data().optional_capabilities)?;
                 let guest = dialog_bindings::DialogPlugin::instantiate(&mut store, &component, &linker)?;
                 Ok(guest.craft_plugin_dialog_provider().call_update_fields(&mut store, &entry.name, &params)?.map_err(host_error))
             }
@@ -1398,6 +1474,7 @@ fn execute<H: PluginHost + 'static>(
                 link_host_query(&mut linker, &store.data().granted_capabilities)?;
                 folders::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
                 bindings::CommandPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
+                link_optional(&mut linker, &engine, &component, &store.data().optional_capabilities)?;
                 let guest = bindings::CommandPlugin::instantiate(&mut store, &component, &linker)?;
                 Ok(call_entry!(guest, &mut store, &entry.name, &params)?.map_err(host_error))
             }
@@ -1657,7 +1734,7 @@ pub(super) fn check_component(manifest: &Manifest, bytes: &[u8], options: Runtim
     let importer = runtime.is_importer();
     let (engine, component, _) = compile_fresh(bytes, stack_bytes(&runtime.limits, options, importer || runtime.is_exporter())?, cache().disk())?;
     let wit = check_imports(&engine, &component)?;
-    ui::check_imports(&engine, &component, runtime)?;
+    ui::check_imports(&engine, &component, runtime, &manifest.optional_capabilities)?;
     let link = |e: wasmtime::Error| component_error(format!("{e:#}"));
     let hook = check_dialog_export(manifest, &engine, &component)?;
     if wit == Wit::V0_1 {
@@ -1667,7 +1744,8 @@ pub(super) fn check_component(manifest: &Manifest, bytes: &[u8], options: Runtim
         if runtime.is_exporter() {
             return Err(component_error("an exporter needs the exporter-plugin world from WIT 0.2"));
         }
-        return v0_1::check_link::<Inert>(&engine, &component, importer, hook, &manifest.granted_capabilities()).map_err(link);
+        return v0_1::check_link::<Inert>(&engine, &component, importer, hook, &manifest.granted_capabilities(), &manifest.optional_capabilities)
+            .map_err(link);
     }
     if hook {
         let mut linker = Linker::<State<Inert>>::new(&engine);
@@ -1689,6 +1767,7 @@ pub(super) fn check_component(manifest: &Manifest, bytes: &[u8], options: Runtim
         } else {
             bindings::CommandPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
         }
+        link_optional(&mut linker, &engine, &component, &manifest.optional_capabilities).map_err(link)?;
         dialog_bindings::DialogPluginPre::new(linker.instantiate_pre(&component).map_err(link)?).map_err(link)?;
     }
     let mut linker = Linker::<State<Inert>>::new(&engine);
@@ -1697,13 +1776,16 @@ pub(super) fn check_component(manifest: &Manifest, bytes: &[u8], options: Runtim
     if importer && !hook && component.component_type().exports(&engine).any(|(name, _)| name.starts_with("craft:plugin/dialog-provider@")) {
         user_storage::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
         importer_dialog_bindings::ImporterDialogPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
+        link_optional(&mut linker, &engine, &component, &manifest.optional_capabilities).map_err(link)?;
         importer_dialog_bindings::ImporterDialogPluginPre::new(linker.instantiate_pre(&component).map_err(link)?).map_err(link)?;
     } else if importer {
         importer_storage_bindings::ImporterPluginWithStorage::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)
             .map_err(link)?;
+        link_optional(&mut linker, &engine, &component, &manifest.optional_capabilities).map_err(link)?;
         importer_storage_bindings::ImporterPluginWithStoragePre::new(linker.instantiate_pre(&component).map_err(link)?).map_err(link)?;
     } else if runtime.is_exporter() {
         exporter_bindings::ExporterPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
+        link_optional(&mut linker, &engine, &component, &manifest.optional_capabilities).map_err(link)?;
         exporter_bindings::ExporterPluginPre::new(linker.instantiate_pre(&component).map_err(link)?).map_err(link)?;
     } else if ui::enabled(runtime) || manifest.capabilities.iter().any(|capability| capability.split_once('@').is_some_and(|(name, _)| name == "ui"))
     {
@@ -1713,12 +1795,15 @@ pub(super) fn check_component(manifest: &Manifest, bytes: &[u8], options: Runtim
             panel_bindings::PanelPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
         }
         if panel_v2(&engine, &component) {
+            link_optional(&mut linker, &engine, &component, &manifest.optional_capabilities).map_err(link)?;
             panel_v2_bindings::PanelPluginV2Pre::new(linker.instantiate_pre(&component).map_err(link)?).map_err(link)?;
         } else {
+            link_optional(&mut linker, &engine, &component, &manifest.optional_capabilities).map_err(link)?;
             panel_bindings::PanelPluginPre::new(linker.instantiate_pre(&component).map_err(link)?).map_err(link)?;
         }
     } else {
         bindings::CommandPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
+        link_optional(&mut linker, &engine, &component, &manifest.optional_capabilities).map_err(link)?;
         bindings::CommandPluginPre::new(linker.instantiate_pre(&component).map_err(link)?).map_err(link)?;
     }
     Ok(())
@@ -2293,7 +2378,7 @@ fn run_import_or_dialog<H: PluginHost + 'static>(
     if host.is_cancelled() {
         return (host, Err(HostError::Cancelled));
     }
-    let user_storage = manifest.granted_capabilities().iter().any(|c| c.starts_with("user-storage@"));
+    let user_storage = manifest.granted_capabilities().iter().any(|c| craft_plugin::capability_interfaces(c).contains(&"user-storage"));
     if user_storage && let Err(error) = host.begin_transaction() {
         return (host, Err(error));
     }
@@ -2305,6 +2390,7 @@ fn run_import_or_dialog<H: PluginHost + 'static>(
         commands: BTreeMap::new(),
         groups: BTreeSet::new(),
         granted_capabilities: manifest.granted_capabilities(),
+        optional_capabilities: manifest.optional_capabilities.clone(),
         effect: if dialog { Effect::Read } else { Effect::Open },
         user_storage,
         design_tokens: false,
@@ -2335,7 +2421,7 @@ fn run_import_or_dialog<H: PluginHost + 'static>(
         if dialog && wit != Wit::Current {
             return Err(component_error("dialog@0.1 needs the current WIT package"));
         }
-        ui::check_imports(&engine, &component, runtime)?;
+        ui::check_imports(&engine, &component, runtime, &manifest.optional_capabilities)?;
         let response = with_interrupts(&engine, || match wit {
             Wit::V0_1 => v0_1::call_import(&engine, &mut store, &component, &entry.name, &file, &options),
             Wit::Current if dialog => {
@@ -2344,6 +2430,7 @@ fn run_import_or_dialog<H: PluginHost + 'static>(
                 folders::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
                 user_storage::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
                 importer_dialog_bindings::ImporterDialogPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
+                link_optional(&mut linker, &engine, &component, &store.data().optional_capabilities)?;
                 let guest = importer_dialog_bindings::ImporterDialogPlugin::instantiate(&mut store, &component, &linker)?;
                 Ok(call_dialog!(guest, &mut store, &entry.name, &options)?.map_err(host_error))
             }
@@ -2352,6 +2439,7 @@ fn run_import_or_dialog<H: PluginHost + 'static>(
                 link_host_query(&mut linker, &store.data().granted_capabilities)?;
                 folders::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
                 importer_storage_bindings::ImporterPluginWithStorage::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
+                link_optional(&mut linker, &engine, &component, &store.data().optional_capabilities)?;
                 let guest = importer_storage_bindings::ImporterPluginWithStorage::instantiate(&mut store, &component, &linker)?;
                 Ok(call_import!(guest, &mut store, &entry.name, &file, &options)?.map_err(host_error))
             }
@@ -2469,6 +2557,7 @@ pub(super) fn run_export<H: PluginHost + 'static>(
         commands,
         groups: BTreeSet::new(),
         granted_capabilities: manifest.granted_capabilities(),
+        optional_capabilities: manifest.optional_capabilities.clone(),
         effect: Effect::Read,
         user_storage: false,
         design_tokens: false,
@@ -2499,6 +2588,7 @@ pub(super) fn run_export<H: PluginHost + 'static>(
         exporter_bindings::ExporterPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)
             .map_err(|e| trap(e.to_string()))?;
         let response = with_interrupts(&engine, || {
+            link_optional(&mut linker, &engine, &component, &store.data().optional_capabilities)?;
             let guest = exporter_bindings::ExporterPlugin::instantiate(&mut store, &component, &linker)?;
             call_export!(guest, &mut store, &entry.name, &options)
         })?;

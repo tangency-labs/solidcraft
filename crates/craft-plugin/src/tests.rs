@@ -1340,7 +1340,7 @@ fn capabilities_are_checked_at_load_with_plain_refusals() {
     assert_eq!(WIT_VERSIONS.first().copied(), API.split_once('@').map(|(_, v)| v));
     // The commands capability is the WIT package's version.
     let (_, version) = API.split_once('@').unwrap();
-    let (major, minor) = CAPABILITIES.iter().find(|(name, _)| *name == "commands").unwrap().1;
+    let (major, minor) = CAPABILITIES.iter().find(|(name, _, _)| *name == "commands").unwrap().1;
     assert!(version.starts_with(&format!("{major}.{minor}.")));
     let caps = |list: &[&str]| list.iter().map(|c| c.to_string()).collect::<Vec<_>>();
     assert!(check_capabilities(&caps(&["commands@0.1"]), "Craft").is_ok());
