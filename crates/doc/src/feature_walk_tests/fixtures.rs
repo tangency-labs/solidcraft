@@ -491,6 +491,7 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
             "surface_trim_mutual",
             json!({"type": "surface_trim", "body": "B", "plane": plane("trim"), "keep": o, "with": "B", "keep_with": [o, o], "stitch": true, "extend": true}),
         ),
+        ("surface_inset", json!({"type": "surface_inset", "body": "B", "distance": "inset.distance", "keep": [o]})),
         ("move", json!({"type": "move", "bodies": ["B"], "translate": ["move.x", "move.y", "move.z"], "angle": "move.angle"})),
         (
             "capture_position",
@@ -605,7 +606,8 @@ pub(super) fn with_points(name: &str, mut v: Value) -> Value {
         "transform_face" => json!({"origin": p(8.0)}),
         "move" => json!({"rotate_axis": [0.0, 1.0, 0.0]}),
         "split_face" => json!({"wires": ["w1"], "direction": [0.0, 0.6, 0.8]}),
-        "unstitch" | "reverse_normal" => json!({"faces": [p(10.0)]}),
+        "unstitch" => json!({"faces": [p(10.0)], "edges": [p(11.0)]}),
+        "reverse_normal" => json!({"faces": [p(10.0)]}),
         _ => json!({}),
     };
     if let (Some(o), Some(e)) = (v.as_object_mut(), extra.as_object()) {

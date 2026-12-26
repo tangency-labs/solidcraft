@@ -28,7 +28,6 @@
     "ui.drawing_section.step_turn": "Haz clic donde gira la línea de corte. Mayús la mantiene horizontal o vertical.",
     "ui.drawing_section.title": "Vista de sección",
     "ui.split_body.tool_body_itself": "El cuerpo que se divide no puede ser su propia herramienta de división.",
-    "ui.split_body.tool_body_no_face": "No se ha encontrado ninguna cara de {body}. Selecciona una de sus caras como herramienta de división.",
-    "ui.split_body.tool_body_solid": "{body} es un sólido. Selecciona un cuerpo de superficie, o una cara de un sólido, como herramienta de división."
+    "ui.split_body.tool_body_no_face": "No se ha encontrado ninguna cara de {body}. Selecciona una de sus caras como herramienta de división."
   }
 }

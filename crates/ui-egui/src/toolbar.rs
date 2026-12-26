@@ -714,7 +714,13 @@ impl FileAction {
             Self::Command(command) => app.start(command),
             Self::OpenRecent(path) => crate::home::open_recent(app, path),
             Self::ClearRecent => {
-                app.home.recent.clear();
+                // Remembered as removed, as "Remove from list" does, so the web build, which lists
+                // its stored designs again after each reload, does not list them. Not through
+                // `HomeState::forget`: that also drops each design's security-scoped bookmark, and
+                // Clear Recent has never touched those (a design open now, or a linked file, keeps
+                // its access).
+                let cleared = std::mem::take(&mut app.home.recent);
+                app.home.forgotten.extend(cleared);
                 app.home.opened_at.clear();
             }
             Self::Settings => crate::prefs::open_at(app, 0),
@@ -1036,7 +1042,7 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
                 crate::dialogs::cancel(app);
             }
             app.dialog = Some(crate::dialogs::Dialog::new(
-                crate::dialogs::Kind::StepExport { named_selections: false, pmi: step_pmi_default(app) },
+                crate::dialogs::Kind::StepExport { named_selections: false, pmi: step_pmi_default(app), edition: 0 },
                 Vec::new(),
             ));
         }
@@ -1335,16 +1341,23 @@ fn step_pmi_default(app: &SolveApp) -> bool {
     STEP_PMI_BY_DEFAULT && app.session.doc.annotations.has_pmi()
 }
 
-/// Only SolidCraft's STEP writer supports named faces and GD&T, both in a flat file. Leave the
-/// user's usual writer and assembly structure alone when the boxes are clear.
-pub(crate) fn export_step(app: &mut SolveApp, named_selections: bool, pmi: bool) {
-    if !named_selections && !pmi {
+/// The AP242 editions STEP options offers, in its order: the first is what every other export writes.
+const STEP_EDITIONS: [u8; 3] = [1, 3, 4];
+
+/// Only SolidCraft's STEP writer supports named faces and GD&T, both in a flat file, and a later
+/// AP242 `edition` (an index into [`STEP_EDITIONS`]). Leave the user's usual writer and assembly
+/// structure alone when the options are as they start.
+pub(crate) fn export_step(app: &mut SolveApp, named_selections: bool, pmi: bool, edition: usize) {
+    if !named_selections && !pmi && edition == 0 {
         return export_as(app, "step", None);
     }
     let name = export_filename(app, "step");
     app.pick_save(&name, &["step"], move |app, path| {
         if let Some(path) = path {
-            let mut params = json!({});
+            let mut params = json!({"instance_suffix": app.preferences.step_export_instance_suffix});
+            if let Some(edition) = STEP_EDITIONS.get(edition).filter(|_| edition > 0) {
+                params["ap242_edition"] = json!(edition);
+            }
             if named_selections {
                 params["named_selections"] = json!(true);
             }
@@ -3501,6 +3514,25 @@ pub(crate) fn unfinished(app: &SolveApp) -> bool {
         || app.tree.canvas_panel.as_ref().is_some_and(|p| p.edit_drag.is_some())
 }
 
+/// Close Review, or else Bill of Materials, for an Escape with nothing left to cancel or deselect
+/// (#39156). One window a press, Review first: it is drawn over the report. A pin being written or
+/// placed is Review's own to cancel.
+fn close_report_window(app: &mut SolveApp) -> bool {
+    if app.review.open {
+        // Its own Escape: the report under it stays for the next press.
+        if app.review.draft.is_some() || app.review.placing {
+            return false;
+        }
+        crate::review_pins::set_open(app, Some(false));
+        return true;
+    }
+    if crate::bom_panel::available(app) {
+        app.bom = None;
+        return true;
+    }
+    false
+}
+
 /// Cancels what one Esc cancels before it reaches the dialog, the selection or the sketch:
 /// a drag, the Select Other list, or the active tool's points and then the tool. The view's
 /// corner Cancel (#6709) takes this step first too. Returns whether anything was cancelled.
@@ -3519,6 +3551,8 @@ pub(crate) fn cancel_unfinished(app: &mut SolveApp) -> bool {
     }
     if crate::select_other::is_open(app) {
         crate::select_other::close(app);
+    } else if crate::snap_cycle::release(app) {
+        // The tool goes on, with the snap it finds itself.
     } else if !app.preferences.escape_closes_analyses && app.tool.as_ref().is_some_and(|t| t.cmd == "inspect.curvature_comb") {
         // Escape puts the comb tool down and keeps its combs on; a right click or the button
         // still turns them off. `escape_closes_analyses` brings back Escape turning them off.
@@ -3534,6 +3568,7 @@ pub(crate) fn cancel_unfinished(app: &mut SolveApp) -> bool {
 /// The Sketch Palette's Done button: what Esc does, repeated until the tool is down, so one press keeps what
 /// was drawn (a Line chain, a spline) and leaves the tool, where Esc takes two in the Line tool.
 pub(crate) fn finish_tool(app: &mut SolveApp) {
+    crate::snap_cycle::release(app);
     // Bounded: a tool that keeps itself after Esc must not hang the frame.
     for _ in 0..4 {
         if app.tool.is_none() || !cancel_unfinished(app) {
@@ -3748,6 +3783,24 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 handled.push((press.key, press.raw));
             }
         }
+        // `]` and `[` step the drawing snap while the box shows the cursor's value. In a box with a
+        // typed value they are typing, as a key that can start a value (a letter, a digit, a
+        // decimal point) always is, whatever it is bound to.
+        if crate::sketch_dims::unlocked_box_focused(app, ctx) {
+            let keys: Vec<_> = ctx.input(|i| crate::keymap::chord_keys(i).into_iter().filter(|c| c.pressed).collect());
+            let mut ran = Vec::new();
+            for (index, press) in keys.iter().enumerate() {
+                let key = crate::keymap::key_name(press.key, press.modifiers);
+                let plain = key.trim_start_matches("Shift+");
+                let types = plain.len() == 1 || matches!(plain, "Period" | "Comma" | "Minus");
+                let commands = crate::keymap::commands_for(app, &key);
+                if let Some(id) = ["sketch.snap.next", "sketch.snap.previous"].into_iter().find(|id| !types && commands.contains(id)) {
+                    drop(app.run(id, json!({})));
+                    ran.push(index);
+                }
+            }
+            drop_shortcut_events(ctx, &ran, &ran);
+        }
         if !handled.is_empty() {
             let keep = |event: &egui::Event| !matches!(event, egui::Event::Key {key, modifiers, ..} if handled.contains(&(*key, *modifiers)));
             ctx.input_mut(|input| {
@@ -3811,7 +3864,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
             next_reset += 1;
         }
         use egui::Key;
-        if crate::forms_prototype::undo_insert_point_key(app, k, mods) {
+        if crate::forms_prototype::take_back_pick_key(app, k, mods) {
             ran.push(index);
             consumed.push(index);
             continue;
@@ -4101,11 +4154,18 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     // A Thickness analysis measuring beside the window stops (T-4815), once
                     // nothing in front takes the press; the bodies it measured stay coloured.
                     app.last_escape = None;
-                } else if crate::viewport_status::enabled(app) && crate::viewport_status::escape(app, repeat) {
+                } else if (crate::viewport_status::enabled(app) && crate::viewport_status::escape(app, repeat))
+                    || (!app.session.has_selection() && app.session.active_sketch.is_none() && !repeat && close_report_window(app))
+                {
                     app.last_escape = None;
-                } else if app.session.has_selection() || app.tree.selected_weld.is_some() || app.session.active_sketch.is_none() {
+                } else if app.session.has_selection()
+                    || app.tree.selected_weld.is_some()
+                    || !app.tree.picked_canvases.is_empty()
+                    || !app.tree.picked_joints.is_empty()
+                    || app.session.active_sketch.is_none()
+                {
                     crate::edit_clipboard::drop_cut(app);
-                    app.tree.picked_joints.clear();
+                    crate::browser::let_go_of_picks(app);
                     // A weld selected by its bead or its row in the Welds folder lets go too.
                     app.tree.selected_weld = None;
                     app.viewport.edit_dimensions = None;
@@ -4676,6 +4736,43 @@ mod header_report_tests {
         assert_eq!((text.matches("DATUM_FEATURE(").count(), text.matches("PARALLELISM_TOLERANCE(").count()), (1, 1), "a flat file: {text}");
     }
 
+    /// #36562: STEP options › AP242 edition: as it starts the file is the one the plain STEP… row
+    /// writes; Edition 3 or 4 is what the file then declares, with or without the other options.
+    #[test]
+    fn step_options_choose_the_edition_the_file_declares() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let target = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        let chosen = target.clone();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.borrow().clone())))));
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Block"})).unwrap();
+        let export = |h: &mut crate::scenario::Harness, row: &str, edition: Option<&str>| {
+            let path = h.dir.join("block.step");
+            *target.borrow_mut() = path.to_string_lossy().into_owned();
+            run_file_row(&mut h.app, row);
+            h.frames(3);
+            if let Some(edition) = edition {
+                h.step(&json!({"click":{"handle":"dialog:step:edition"}})).unwrap();
+                h.frames(2);
+                h.step(&json!({"click":{"handle":format!("dialog:AP242 edition:{edition}")}})).unwrap();
+                h.frames(2);
+            }
+            if row == "export_step_options" {
+                h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+                h.frames(3);
+            }
+            h.settle();
+            std::fs::read_to_string(path).unwrap()
+        };
+        let plain = export(&mut h, "file.export_step", None);
+        assert!(plain.contains("{ 1 0 10303 442 1 1 4 }"));
+        assert_eq!(export(&mut h, "export_step_options", None), plain);
+        for (edition, declared) in [("step_export.edition_3", "{ 1 0 10303 442 4 1 4 }"), ("step_export.edition_4", "{ 1 0 10303 442 7 1 4 }")] {
+            let text = export(&mut h, "export_step_options", Some(edition));
+            assert!(text.contains(declared) && text.contains("MANIFOLD_SOLID_BREP("), "{edition}: {text}");
+        }
+    }
+
     /// The GD&T counts join the status about the file: its text, its error and its Undo stay. A
     /// status about something else is replaced.
     #[test]
@@ -4931,9 +5028,10 @@ mod header_report_tests {
     }
 
     /// File › Export SDF Model… first asks whether gravity pulls on the links (on unless unticked),
-    /// then offers the model's name with no `.sdf` ending and no file type: the name given is the
-    /// model's folder, with `model.sdf` and `model.config` in it and the meshes in its `meshes/`
-    /// folder.
+    /// how `model.sdf` names its meshes (relative to it unless chosen otherwise) and whether the
+    /// bodies collide as simple shapes (off unless ticked), then offers the model's name with no
+    /// `.sdf` ending and no file type: the name given is the model's folder, with `model.sdf` and
+    /// `model.config` in it and the meshes in its `meshes/` folder.
     #[test]
     fn file_menu_exports_sdf_as_a_model_folder_of_the_name_given() {
         let mut h = crate::scenario::Harness::new();
@@ -4945,15 +5043,19 @@ mod header_report_tests {
         }));
         h.app.run("solid.box", json!({"length":2,"width":3,"height":4})).unwrap();
         h.app.session.doc_mut().name = "Bracket".into();
-        // The menu item opens the dialog, gravity on; its Export button asks for the folder.
-        let export = |h: &mut crate::scenario::Harness, gravity: bool| {
+        // The menu item opens the dialog, gravity on, files named relative to model.sdf and meshes
+        // as collisions; its Export button asks for the folder.
+        let export_with = |h: &mut crate::scenario::Harness, form: crate::dialogs_sdf::SdfExport| {
             run_file_row(&mut h.app, "file.export_sdf");
-            let Some(crate::dialogs::Kind::SdfExport(form)) = h.app.dialog.as_ref().map(|d| d.kind.clone()) else { panic!("no SDF dialog") };
-            assert!(form.gravity, "gravity is on unless unticked");
+            let Some(crate::dialogs::Kind::SdfExport(shown)) = h.app.dialog.as_ref().map(|d| d.kind.clone()) else { panic!("no SDF dialog") };
+            assert!(shown.gravity && shown.mesh_paths == 0 && !shown.simple_collisions, "{shown:?}");
             h.app.dialog = None;
-            crate::dialogs_sdf::run(&mut h.app, &crate::dialogs_sdf::SdfExport { gravity }).unwrap();
+            crate::dialogs_sdf::run(&mut h.app, &form).unwrap();
             h.frames(3);
             h.settle();
+        };
+        let export = |h: &mut crate::scenario::Harness, gravity: bool| {
+            export_with(h, crate::dialogs_sdf::SdfExport { gravity, ..crate::dialogs_sdf::SdfExport::default() });
         };
         export(&mut h, false);
         assert_eq!(offered.borrow().last().cloned(), Some(("Bracket".to_string(), Vec::new())));
@@ -4972,6 +5074,19 @@ mod header_report_tests {
         export(&mut h, true);
         let sdf = std::fs::read_to_string(folder.join("model.sdf")).unwrap();
         assert!(!sdf.contains("<gravity>"), "{sdf}");
+
+        // Mesh paths "model:// and file://" and Simple collision shapes ticked: model.sdf names
+        // the meshes model://Bracket/…, model_file_uris.sdf beside it file:// and the folder's
+        // full path, and the box collides as a box, not as its mesh.
+        let both = crate::dialogs_sdf::SdfExport { mesh_paths: 3, simple_collisions: true, ..crate::dialogs_sdf::SdfExport::default() };
+        export_with(&mut h, both);
+        let sdf = std::fs::read_to_string(folder.join("model.sdf")).unwrap();
+        assert!(sdf.contains("<uri>model://Bracket/meshes/"), "{sdf}");
+        let collision = sdf.split("<collision ").nth(1).unwrap_or_default();
+        assert!(collision.contains("<box><size>") && !collision.contains("<mesh>"), "{sdf}");
+        let file_uris = std::fs::read_to_string(folder.join("model_file_uris.sdf")).unwrap();
+        assert!(file_uris.contains("<uri>file://") && file_uris.contains("/Bracket/meshes/"), "{file_uris}");
+        assert!(std::fs::read_dir(folder.join("meshes")).unwrap().count() == 1, "the box's STL, and no collision mesh");
 
         // A refused export says why on the status line: a regular file where the folder goes.
         std::fs::remove_dir_all(&folder).unwrap();
@@ -5199,6 +5314,20 @@ mod header_report_tests {
         h.app.issue_report.draft = None;
         assert!(FileAction::Undo.enabled(&h.app) && FileAction::Settings.enabled(&h.app) && FileAction::Quit.enabled(&h.app));
         assert!(crate::help::available(&h.app, "shortcuts"));
+    }
+
+    /// A host that lists its stored designs again after a reload (the web build) must not list the
+    /// ones the user cleared: each is remembered as removed, as "Remove from list" does, but its
+    /// bookmark is kept (a no-op outside the Mac App Store build, so not asserted here).
+    #[test]
+    fn clearing_the_recent_designs_removes_each_for_good_like_remove_from_list() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.recent = vec!["/opfs/a.sc".into(), "/opfs/b.sc".into()];
+        FileAction::ClearRecent.run(&mut h.app);
+        assert!(h.app.home.recent.is_empty());
+        assert!(h.app.home.forgotten.contains("/opfs/a.sc") && h.app.home.forgotten.contains("/opfs/b.sc"), "{:?}", h.app.home.forgotten);
+        h.app.home.add_recent("/opfs/a.sc");
+        assert!(!h.app.home.forgotten.contains("/opfs/a.sc") && h.app.home.forgotten.contains("/opfs/b.sc"));
     }
 
     #[test]
@@ -6141,6 +6270,123 @@ mod header_report_tests {
         export_on_the_window(&mut h, &refused.to_string_lossy());
         assert_eq!(told(&h), ours);
         assert!(!refused.exists());
+    }
+
+    /// Quitting while File › Export is still being written waits for the file, and for one queued
+    /// behind it: the app ending would leave neither. Cancelling lets the app close at once.
+    #[test]
+    fn quitting_waits_for_an_export_still_being_written() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 2, "width": 3, "height": 4})).unwrap();
+        h.app.run("file.save_as", json!({"path": h.dir.join("part.sc").to_string_lossy()})).unwrap();
+        let (first, second, third) = (h.dir.join("first.step"), h.dir.join("second.step"), h.dir.join("third.step"));
+        answers(&mut h, &[first.as_path(), second.as_path(), third.as_path()]);
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        h.app.file_load.worker_gate = Some((started_tx, release_rx));
+        export(&mut h.app, "step");
+        held_export(&mut h, &started);
+        export(&mut h.app, "step");
+        for _ in 0..20 {
+            if !h.app.file_load.queued_requests().is_empty() {
+                break;
+            }
+            h.frame();
+        }
+        assert_eq!(h.app.file_load.queued_requests().len(), 1, "the second waits for the first");
+        crate::documents::request_quit(&mut h.app);
+        h.frames(3);
+        crate::view_memory::wait_for_pending().unwrap();
+        assert!(h.app.quit_requested, "a saved design has nothing to ask about");
+        assert!(!h.app.ready_to_quit(), "the export is still to be written");
+        release.send(()).unwrap();
+        quits_in_time(&mut h);
+        assert!(first.exists() && second.exists(), "both are on disk before the app may close");
+
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        h.app.file_load.worker_gate = Some((started_tx, release_rx));
+        export(&mut h.app, "step");
+        held_export(&mut h, &started);
+        assert!(!h.app.ready_to_quit(), "the export is still to be written");
+        h.app.file_load.cancel();
+        quits_in_time(&mut h);
+        drop(release);
+    }
+
+    /// The window stays up while quitting waits for an export. It takes no edit then, also with
+    /// "Wait for files to open" off: the app closes without asking again, so the edit would be lost.
+    #[test]
+    fn a_window_waiting_to_quit_for_an_export_takes_no_edit() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.file_operations_wait = false;
+        h.app.run("solid.box", json!({"length": 2, "width": 3, "height": 4})).unwrap();
+        h.app.run("file.save_as", json!({"path": h.dir.join("part.sc").to_string_lossy()})).unwrap();
+        let out = h.dir.join("out.step");
+        answers(&mut h, &[out.as_path()]);
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        h.app.file_load.worker_gate = Some((started_tx, release_rx));
+        export(&mut h.app, "step");
+        held_export(&mut h, &started);
+        crate::documents::request_quit(&mut h.app);
+        h.frames(3);
+        crate::view_memory::wait_for_pending().unwrap();
+        assert!(h.app.run("solid.box", json!({"length": 1, "width": 1, "height": 1})).is_err(), "the edit would be lost");
+        assert!(!h.app.session.is_dirty(), "nothing changed");
+        release.send(()).unwrap();
+        quits_in_time(&mut h);
+        assert!(out.exists());
+    }
+
+    /// A held File › Export of a saved design: the app, the file it is to write and the worker's
+    /// release.
+    fn held_step_export() -> (crate::scenario::Harness, std::path::PathBuf, std::sync::mpsc::Sender<()>) {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 2, "width": 3, "height": 4})).unwrap();
+        h.app.run("file.save_as", json!({"path": h.dir.join("part.sc").to_string_lossy()})).unwrap();
+        let out = h.dir.join("out.step");
+        answers(&mut h, &[out.as_path()]);
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        h.app.file_load.worker_gate = Some((started_tx, release_rx));
+        export(&mut h.app, "step");
+        held_export(&mut h, &started);
+        (h, out, release)
+    }
+
+    /// A close the host forces, such as a system shutdown or a lost graphics device, does not wait
+    /// for an export: unsaved changes are kept on the way out, while there is still time.
+    #[test]
+    fn a_close_nobody_chose_does_not_wait_for_an_export() {
+        let (mut h, _out, release) = held_step_export();
+        h.app.quit_requested = true;
+        crate::view_memory::wait_for_pending().unwrap();
+        assert!(h.app.ready_to_quit(), "a forced close goes at once");
+        drop(release);
+    }
+
+    /// The same when it comes while a quit the person chose is waiting.
+    #[test]
+    fn a_forced_close_ends_a_quit_that_waits_for_an_export() {
+        let (mut h, _out, release) = held_step_export();
+        crate::documents::request_quit(&mut h.app);
+        h.frames(3);
+        crate::view_memory::wait_for_pending().unwrap();
+        assert!(!h.app.ready_to_quit(), "the chosen quit waits");
+        h.app.force_close();
+        assert!(h.app.ready_to_quit(), "the forced close does not");
+        drop(release);
+    }
+
+    /// Frames until the app may close.
+    fn quits_in_time(h: &mut crate::scenario::Harness) {
+        let began = std::time::Instant::now();
+        while !h.app.ready_to_quit() {
+            assert!(began.elapsed() < std::time::Duration::from_secs(60), "the app never became ready to quit");
+            h.frame();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
     }
 
     /// The bench of #29139 (`--include-ignored`, `profiling` build): how long File › Export STEP of

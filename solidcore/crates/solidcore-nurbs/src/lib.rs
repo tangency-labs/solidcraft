@@ -29,6 +29,7 @@
 // Moved from the plan evaluator unchanged; rustfmt skips them there (`eval::plan`) and here.
 #[rustfmt::skip]
 pub mod basis;
+pub mod carry;
 #[rustfmt::skip]
 mod span;
 
@@ -64,6 +65,7 @@ pub mod fill;
 pub mod spline_space;
 pub mod tensor;
 pub mod tspline;
+pub mod variational_fit;
 
 /// The highest spline degree the evaluator takes.
 pub const MAX_SPLINE_DEGREE: usize = 16;

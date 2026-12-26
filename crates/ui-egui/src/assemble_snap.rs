@@ -20,7 +20,7 @@
 use cad_geom::plane_geom::{FlatOutline, FlushTarget};
 use cad_values::Vec3;
 use solidcraft_engine::Sel;
-use solidcraft_engine::doc::{Mat, apply_point, mat_inverse};
+use solidcraft_engine::doc::{Mat, ModelBody, apply_point, mat_inverse};
 use solidcraft_engine::snap::{SnapKind, snap_points_from};
 use solidcraft_viewport::point_snap::{SnapPoint, snap_faces, snap_points};
 
@@ -31,8 +31,8 @@ use crate::viewport::Proj;
 pub const REACH: f32 = 10.0;
 
 /// Most faces of the other parts read for points when a drag starts: a large assembly snaps to
-/// the parts read first rather than stall the press.
-const MAX_FACES: usize = 1500;
+/// the parts read first rather than stall the press. Forms' Snap to points reads as many.
+pub(crate) const MAX_FACES: usize = 1500;
 
 /// Most faces of the dragged part read for points (after the grabbed one).
 const MAX_OWN_FACES: usize = 300;
@@ -142,6 +142,27 @@ fn face_points(app: &SolveApp, body: &str, index: usize, on: Vec3) -> (Vec<Point
     (points, flat)
 }
 
+/// Each face of `bodies`, body by body, while the budget the body draws on lasts: `budget` names
+/// the entry of `left` a body draws on, or `None` to pass it by, and `visit` gets the body, that
+/// entry and the face's index. The points of a face come from its exact shape (by
+/// `solidcraft_engine::snap`), so a budget keeps a large model from stalling the press.
+pub(crate) fn for_each_face(
+    bodies: &[ModelBody],
+    left: &mut [usize],
+    budget: impl Fn(&ModelBody) -> Option<usize>,
+    mut visit: impl FnMut(&ModelBody, usize, usize),
+) {
+    for b in bodies {
+        let Some(drew) = budget(b) else { continue };
+        let Some(left) = left.get_mut(drew) else { continue };
+        let faces = b.body.try_record().map_or(0, |r| r.faces.len()).min(*left);
+        *left -= faces;
+        for f in 0..faces {
+            visit(b, drew, f);
+        }
+    }
+}
+
 /// The points a drag of the placement `path` snaps with: those of every face of its bodies, the
 /// grabbed one (`body`'s face `face`, grabbed at `at`) first. The parts that move with it
 /// (`group`, by placement path) offer none.
@@ -156,38 +177,37 @@ pub fn gather(app: &SolveApp, path: &[u64], group: &[Vec<u64>], body: &str, face
     let (mut own, grabbed) = face_points(app, body, face, at);
     let mut own_faces: Vec<(String, usize, FlatOutline)> = grabbed.into_iter().map(|f| (body.to_string(), face, f)).collect();
     let (mut targets, mut target_faces, mut target_names) = (Vec::new(), Vec::new(), Vec::new());
-    let (mut own_left, mut left) = (MAX_OWN_FACES, MAX_FACES);
-    for b in &world.bodies {
+    // The dragged part's own bodies draw on the first budget, shown or not; the other shown
+    // parts on the second.
+    const OWN: usize = 0;
+    let budget = |b: &ModelBody| {
         let place = placed(&b.name);
-        let mine = place.is_some_and(|p| p.starts_with(path));
-        let budget = if mine {
-            &mut own_left
+        if place.is_some_and(|p| p.starts_with(path)) {
+            Some(OWN)
         } else if place.is_some_and(|p| group.iter().any(|g| p.starts_with(g))) || !crate::viewport::body_shown(app, &b.name) {
-            continue;
+            None
         } else {
-            &mut left
-        };
-        let faces = b.body.try_record().map_or(0, |r| r.faces.len()).min(*budget);
-        *budget -= faces;
-        // The face's point only says where it was picked; its points come from its exact shape.
-        for f in 0..faces {
-            if mine && b.name == body && f == face {
-                continue;
-            }
-            let (points, flat) = face_points(app, &b.name, f, Vec3::ZERO);
-            if mine {
-                own.extend(points);
-                own_faces.extend(flat.map(|flat| (b.name.clone(), f, flat)));
-            } else {
-                targets.extend(points);
-                // A target's plane and extent are worked out here, once, not on every frame.
-                if let Some(target) = flat.as_ref().and_then(FlatOutline::flush_target) {
-                    target_faces.push(target);
-                    target_names.push((b.name.clone(), f));
-                }
+            Some(1)
+        }
+    };
+    for_each_face(&world.bodies, &mut [MAX_OWN_FACES, MAX_FACES], budget, |b, drew, f| {
+        let mine = drew == OWN;
+        if mine && b.name == body && f == face {
+            return;
+        }
+        let (points, flat) = face_points(app, &b.name, f, Vec3::ZERO);
+        if mine {
+            own.extend(points);
+            own_faces.extend(flat.map(|flat| (b.name.clone(), f, flat)));
+        } else {
+            targets.extend(points);
+            // A target's plane and extent are worked out here, once, not on every frame.
+            if let Some(target) = flat.as_ref().and_then(FlatOutline::flush_target) {
+                target_faces.push(target);
+                target_names.push((b.name.clone(), f));
             }
         }
-    }
+    });
     let local = |p: Vec3| apply_point(&inv, p);
     let own = own.into_iter().map(|p| Point { at: local(p.at), kind: p.kind, axis: p.axis.map(|a| local(a) - local(Vec3::ZERO)) }).collect();
     let own_names = own_faces.iter().map(|(name, f, _)| (name.clone(), *f)).collect();

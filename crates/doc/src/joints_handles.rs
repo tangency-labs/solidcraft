@@ -14,6 +14,10 @@ pub struct MotionAxis {
     pub joint: u64,
     pub index: usize,
     pub origin: Vec3,
+    /// A planar Move ring can turn about the moving joint frame, including when that
+    /// frame is on side A. This requires a point-and-axis reach, allowing the planar
+    /// translations to follow; a scalar drive still turns about `origin`.
+    pub planar_pivot: Option<Vec3>,
     /// Increasing the value moves/turns the selected occurrence along/about this unit axis.
     pub axis: Vec3,
     pub angular: bool,
@@ -128,7 +132,20 @@ pub fn motion_axes(doc: &Document, st: &ModelState, occurrence: u64, path: &[u64
             };
             let Some(next) = next else { continue };
             let delta = mat_mul(&next, &inverse);
-            if let Some(axis) = axis_of(delta, step, reference, id, index) {
+            if let Some(mut axis) = axis_of(delta, step, reference, id, index) {
+                if axis.angular
+                    && joint.kind == super::JointKind::Planar
+                    && (0..2).all(|i| {
+                        !linked.contains(&(id, i))
+                            && joint.exprs.value(i).is_none()
+                            && joint.limits.get(i).copied().flatten().is_none_or(|(lo, hi)| (hi - lo).abs() > 1e-10)
+                    })
+                    && let Some((_, from_a)) = tree.path(occurrence).1.iter().find(|(j, _)| *j == id)
+                    && let Some(frames) = tree.frames.get(&id)
+                {
+                    let (owner, frame) = if *from_a { (joint.b.occurrence, &frames.b) } else { (joint.a.occurrence, &frames.a) };
+                    axis.planar_pivot = tree.world(owner, &values).map(|world| apply_point(&mat_mul(&world, frame), Vec3::ZERO));
+                }
                 // Coincident values describe the same visible motion; retain the nearest joint.
                 if !out.iter().any(|a| {
                     a.angular == axis.angular
@@ -157,5 +174,13 @@ fn axis_of(delta: Mat, step: f64, reference: Vec3, joint: u64, index: usize) -> 
     } else {
         (reference, (translation / step).normalized()?, false, translation.len() / step.abs())
     };
-    (origin.is_finite() && axis.is_finite() && scale.is_finite() && scale > 1e-8).then_some(MotionAxis { joint, index, origin, axis, angular, scale })
+    (origin.is_finite() && axis.is_finite() && scale.is_finite() && scale > 1e-8).then_some(MotionAxis {
+        joint,
+        index,
+        origin,
+        axis,
+        angular,
+        scale,
+        planar_pivot: None,
+    })
 }

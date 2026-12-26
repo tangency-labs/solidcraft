@@ -1,0 +1,211 @@
+//! Not upstream (solidcraft#31615): two open edges that touch at a shared end and curve away
+//! from each other are one point there, not a shared stretch ([`touches_not_stretches`]).
+//!
+//! Where a round runs out tangentially into a floor, the wall beside them is bounded by the
+//! round's end curve and by the floor's end line. The two are tangent at their common end and
+//! part as `|c1 - c2| s^2 / 2`, with `c1` and `c2` their curvatures and `s` the distance from
+//! that end. Within the edges' tolerance the curve/B-rep solve may report them as one stretch
+//! of length `sqrt(2 tol / |c1 - c2|)`: 5 um for a 0.5 mm round and 2e-5 mm of deviation.
+//! Taken as shared, that stretch gives both edges a surplus vertex where they part. The face
+//! between the two then has the stretch twice in its boundary, only one copy of which is
+//! joined to a neighbour, and the merged shell has edges with one face each. Whether the solve
+//! reports the stretch or the end alone depends on rounding, so walls of 2.499 and 2.5 mm
+//! failed where 2.501 mm built.
+//!
+//! A reported stretch is replaced by its touching end when, on the curves themselves
+//! ([`only_touch`]):
+//!
+//! - it starts at an end of both edges and stops inside both;
+//! - the distance between the curves where it stops is the one their tangents and curvatures
+//!   at the touch predict, and at least half of it comes from the curvatures.
+//!
+//! Edges that share a true stretch have one curvature along it, so they never qualify.
+//!
+//! The solve can also report, with that stretch or alone, the point where the
+//! curve leaves the tolerance band of a face the other edge bounds: the edge lies on the face, so
+//! the curve leaves both bands together. That point is no contact of its own and is dropped.
+//!
+//! | Rust | Upstream |
+//! |------|----------|
+//! | [`touches_not_stretches`] (super) | none (own design) |
+
+use crate::curve::curve::p2::Curve;
+use crate::error::Result;
+use crate::geom::extent1d::Extent1d;
+use crate::geom::global_solver::SolverOperation;
+use crate::geom::solution_array::{SolutionArray, SolutionObject, SolutionType};
+use crate::intersect::point_class::ClassObject;
+use crate::kernel::Kernel;
+use crate::math::{Point3, Vec3, EFF_ZERO};
+use crate::topology::face::p4::edges as face_edges;
+use crate::{Brep, EntityRef, FaceId};
+
+use super::p1::IntersectorBrep;
+
+/// How far the predicted distance may be from the measured one, as a part of it. The third
+/// derivatives the prediction leaves out are smaller than this over such a short stretch.
+const PREDICTION_SLACK: f64 = 0.25;
+
+/// Replaces every stretch `solutions` reports between the edge curve `curve` (over `interval`)
+/// and an edge of the other B-rep by its touching end, when the two edges only touch there, and
+/// drops the points where the curve only leaves a face beside such a touch (module docs).
+/// `tolerance` is the one the solve ran at.
+///
+/// # Errors
+///
+/// Those of the curve evaluations and drops and of the face's edge walk.
+pub(super) fn touches_not_stretches<O: ClassObject + SolutionObject>(
+    k: &Kernel,
+    geometry: &impl IntersectorBrep<O>,
+    curve: O,
+    interval: &Extent1d,
+    tolerance: f64,
+    solutions: &mut SolutionArray<O>,
+) -> Result<()> {
+    let Some(curve) = geometry.curve(curve) else {
+        return Ok(());
+    };
+    let side = (curve, interval);
+    let mut index = 0;
+    while let Some(solution) = solutions.get_mut(index) {
+        index += 1;
+        let entity = solution.objects.get(1).copied().flatten();
+        match (
+            solution.solution_type,
+            entity.and_then(|o| geometry.topology_entity(o)),
+        ) {
+            (SolutionType::RangeOfValues, Some((b, EntityRef::Edge(e)))) => {
+                let edge = b.edge(e)?;
+                let Some(other) = edge.curve.as_ref() else {
+                    continue;
+                };
+                let sides = [side, (other, &edge.interval)];
+                let start = [solution.start.param(0)?, solution.start.param(1)?];
+                let end = [solution.end.param(0)?, solution.end.param(1)?];
+                if only_touch(k, sides, start, end, tolerance)? {
+                    solution.end = solution.start;
+                    solution.solution_type = SolutionType::SingleValue;
+                } else if only_touch(k, sides, end, start, tolerance)? {
+                    solution.start = solution.end;
+                    solution.solution_type = SolutionType::SingleValue;
+                }
+            }
+            (SolutionType::SingleValue, Some((b, EntityRef::Face(f)))) => {
+                let (at, gap) = (solution.start.param(0)?, solution.start.solution_value);
+                if leaves_beside_a_touch(k, b, f, side, at, gap, tolerance)? {
+                    index -= 1;
+                    solutions.remove_at(index, 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Whether the point of `side`'s curve at `at`, `gap` from the face `f`, is where the curve
+/// leaves the face's tolerance band beside a touch with one of the face's edges (module docs):
+/// the curve touches that edge at an end of both, and stands as far from the face as from the
+/// edge (at least half as far: the face may bend toward the curve).
+fn leaves_beside_a_touch(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    side: (&Curve, &Extent1d),
+    at: f64,
+    gap: f64,
+    tolerance: f64,
+) -> Result<bool> {
+    let (curve, interval) = side;
+    let point = curve.evaluate_point(k, at)?;
+    let mut ends = Vec::new();
+    for t in [interval.min(), interval.max()] {
+        let end = curve.evaluate_point(k, t)?;
+        if end.distance(point) <= tolerance {
+            return Ok(false); // the end itself
+        }
+        ends.push((t, end));
+    }
+    for e in face_edges(b, f, None, false, None)? {
+        let edge = b.edge(e)?;
+        let Some(other) = edge.curve.as_ref() else {
+            continue;
+        };
+        for u in [edge.interval.min(), edge.interval.max()] {
+            let far = other.evaluate_point(k, u)?;
+            for &(t, end) in &ends {
+                if end.distance(far) > tolerance {
+                    continue;
+                }
+                let dropped = other.drop_point(
+                    k,
+                    &edge.interval,
+                    point,
+                    None,
+                    tolerance,
+                    None,
+                    SolverOperation::Minimize,
+                )?;
+                let sides = [side, (other, &edge.interval)];
+                if 2.0 * gap >= dropped.distance
+                    && only_touch(k, sides, [t, u], [at, dropped.parameter], tolerance)?
+                {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether two trimmed curves touch at the parameters `touch`, an end of both, and have parted
+/// at `parted` as their tangents and curvatures at `touch` predict (module docs).
+fn only_touch(
+    k: &Kernel,
+    sides: [(&Curve, &Extent1d); 2],
+    touch: [f64; 2],
+    parted: [f64; 2],
+    tolerance: f64,
+) -> Result<bool> {
+    let mut leaving = [(Point3::ZERO, Vec3::ZERO, Vec3::ZERO); 2];
+    let mut stops = [Point3::ZERO; 2];
+    for ((((curve, interval), (at, to)), leave), stop) in sides
+        .into_iter()
+        .zip(touch.into_iter().zip(parted))
+        .zip(&mut leaving)
+        .zip(&mut stops)
+    {
+        let ends = [
+            curve.evaluate_point(k, interval.min())?,
+            curve.evaluate_point(k, interval.max())?,
+        ];
+        let point = curve.evaluate_point(k, at)?;
+        *stop = curve.evaluate_point(k, to)?;
+        if ends.iter().all(|end| end.distance(point) > tolerance)
+            || ends.iter().any(|end| end.distance(*stop) <= tolerance)
+        {
+            return Ok(false);
+        }
+        let derivatives = curve.evaluate(k, at, 2, to < at, false)?;
+        let [_, first, second] = derivatives.as_slice() else {
+            return Ok(false);
+        };
+        let speed = first.length();
+        if speed <= EFF_ZERO {
+            return Ok(false);
+        }
+        let along = *first / speed;
+        let curvature = (*second - along * second.dot(along)) / (speed * speed);
+        let away = if to < at { -along } else { along };
+        *leave = (point, away, curvature);
+    }
+    let [(p1, t1, c1), (p2, t2, c2)] = leaving;
+    let [q1, q2] = stops;
+    let length = p1.distance(q1);
+    let apart = q1.distance(q2);
+    let bent = (c1 - c2) * (0.5 * length * length);
+    let predicted = ((p1 - p2) + (t1 - t2) * length + bent).length();
+    Ok(p1.distance(p2) < PREDICTION_SLACK * apart
+        && 2.0 * bent.length() >= apart
+        && (predicted - apart).abs() <= PREDICTION_SLACK * apart)
+}

@@ -791,7 +791,41 @@ pub fn map_dir_expr(m: &Mat, d: &mut crate::DirExpr) {
     map_exprs(&rotation, d, "");
 }
 
+/// The "up" of a Surface Chamfer (`None`: +Z) turned by `m`, as it is saved: `None` where none was
+/// and it comes out as +Z to rounding, so a part that is only moved or turned about Z saves nothing.
+/// One that was saved stays, also as +Z: only along a saved one are faces that lean alike but for
+/// rounding taken as alike, so without it rounding would choose the chamfer's sides again.
+pub(crate) fn turned_up(up: Option<[f64; 3]>, m: &Mat) -> Option<[f64; 3]> {
+    let [x, y, z] = up.unwrap_or([0.0, 0.0, 1.0]);
+    let v = apply_vector(m, Vec3::new(x, y, z));
+    let level = v.x.abs().max(v.y.abs()) < 1e-9 && v.z > 0.0;
+    (up.is_some() || !level).then_some([v.x, v.y, v.z])
+}
+
+/// Whether `v`, read from a design, is a direction: finite, with a length.
+pub fn is_direction(v: [f64; 3]) -> bool {
+    v.iter().all(|x| x.is_finite()) && v.iter().any(|x| *x != 0.0)
+}
+
 impl FeatureKind {
+    /// Whether this is a Surface Chamfer by two sizes that chooses their surfaces by its "up".
+    pub fn chamfers_by_up(&self) -> bool {
+        matches!(self, FeatureKind::SurfaceChamfer { distance2, angle, reference: crate::ChamferReference::Upward, .. }
+            if distance2.is_some() || angle.is_some())
+    }
+
+    /// Turns the "up" of a Surface Chamfer that chooses by it ([`Self::chamfers_by_up`]), +Z where
+    /// none is saved, by `m`, as the surface whose frame it is in
+    /// ([`crate::ModelState::seam_frame_body`]) goes into another: its distances stay on their
+    /// surfaces. Any other feature is left as it is.
+    pub fn turn_chamfer_up(&mut self, m: &Mat) {
+        if self.chamfers_by_up()
+            && let FeatureKind::SurfaceChamfer { up, .. } = self
+        {
+            *up = turned_up(*up, m);
+        }
+    }
+
     /// The feature moved into another component by `m`, as [`Self::transform_geometry`] moves it,
     /// except where its points are kept on the bodies they lie on (a Surface Extend saved since
     /// #32918): each of those moves only with its body, by `moved(body)` for a body that moves
@@ -983,10 +1017,13 @@ impl FeatureKind {
         }
         // So does a Move of bodies: its `translate` is how far the bodies go, in the frame it is
         // in, not a point.
-        if let FeatureKind::Move { translate, rotate_axis, .. } = self
+        if let FeatureKind::Move { translate, rotate_axis, follows_bodies, .. } = self
             && m[..3] != IDENTITY[..3]
         {
             map_vector_expr(m, translate);
+            if let Some(off) = follows_bodies {
+                *off = apply_vector(m, Vec3::from(*off)).into();
+            }
             if linear_determinant(m) < 0.0
                 && let Some(axis) = rotate_axis
             {
@@ -1128,6 +1165,19 @@ impl Document {
                 inactive.insert(*id);
             }
         }
+        self.with_unreached(inactive)
+    }
+
+    /// [`Self::inactive_pattern_occurrences`] with what only those placements hold, also while no
+    /// configuration suppresses one. The two differ only once the placement a pattern copies is
+    /// deleted: the parts inside are then placed by its copies alone, and by nothing while the
+    /// pattern is suppressed or rolled back, or once it is deleted too (#38976).
+    pub fn unplaced_occurrences(&self) -> std::collections::BTreeSet<u64> {
+        self.with_unreached(self.inactive_pattern_occurrences())
+    }
+
+    /// `inactive` and the occurrences that no other placement reaches from the design.
+    fn with_unreached(&self, mut inactive: std::collections::BTreeSet<u64>) -> std::collections::BTreeSet<u64> {
         // What a suppressed placement holds is placed only if another placement still reaches
         // it. Each component is walked once, however often it is placed.
         if self.occurrences.iter().any(|o| o.parent != 0) {

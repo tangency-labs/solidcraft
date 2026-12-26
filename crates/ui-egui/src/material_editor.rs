@@ -312,7 +312,7 @@ impl PropertyDraft {
             PropertyData::ThermalConductivity { w_m_k, axes } => (w_m_k.to_vec(), false, *axes),
             PropertyData::ThermalExpansion { per_k, axes } => (per_k.to_vec(), false, *axes),
             PropertyData::SpecificHeat { j_kg_k } => (vec![*j_kg_k], false, MaterialAxes::Material123),
-            // Schema 2 and 3 kinds: a card with one is kept whole (`CardDraft::kept`), never drafted.
+            // Kinds from schema 2 on: a card with one is kept whole (`CardDraft::kept`), never drafted.
             PropertyData::ProofStress { pa }
             | PropertyData::FlexuralStrength { pa }
             | PropertyData::FlexuralModulus { pa }
@@ -321,10 +321,14 @@ impl PropertyDraft {
             | PropertyData::BearingUltimateStrength { pa, .. }
             | PropertyData::BearingYieldStrength { pa, .. }
             | PropertyData::CompressionModulus { pa }
-            | PropertyData::ShearModulus { pa } => (vec![*pa], false, MaterialAxes::Material123),
-            PropertyData::ElongationBreak { ratio: value } | PropertyData::Hardness { value, .. } | PropertyData::HeatDeflection { k: value, .. } => {
-                (vec![*value], false, MaterialAxes::Material123)
-            }
+            | PropertyData::ShearModulus { pa }
+            | PropertyData::SecondaryModulus { pa }
+            | PropertyData::SecondaryCompressionModulus { pa } => (vec![*pa], false, MaterialAxes::Material123),
+            PropertyData::ElongationBreak { ratio: value }
+            | PropertyData::ReductionOfArea { ratio: value }
+            | PropertyData::PoissonRatio { ratio: value }
+            | PropertyData::Hardness { value, .. }
+            | PropertyData::HeatDeflection { k: value, .. } => (vec![*value], false, MaterialAxes::Material123),
         };
         let c = &property.conditions;
         Self {
@@ -377,11 +381,8 @@ impl PropertyDraft {
                 moisture_dry_basis_kg_kg: optional(1)?,
                 strain_rate_per_s: optional(2)?,
                 state: self.conditions.get(3).filter(|s| !s.is_empty()).cloned(),
-                direction: None,
-                method: None,
-                product_form: None,
-                thickness_min_m: None,
-                thickness_max_m: None,
+                // The editor drafts schema 1 cards only.
+                ..Conditions::default()
             },
             basis: None,
         })

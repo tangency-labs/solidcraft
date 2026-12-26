@@ -60,6 +60,10 @@ pub struct HistoryChip<'a> {
     /// own colours).
     pub icon_accent: Option<&'a str>,
     pub selected: bool,
+    /// Open for editing in its window (or its sketch open): drawn stronger than a selected one.
+    pub editing: bool,
+    /// The last one that was open for editing, closed now: a finer edge in the accent.
+    pub recent: bool,
     pub hovered: bool,
     pub dim: bool,
     pub suppressed: bool,
@@ -87,8 +91,11 @@ impl HistoryChip<'_> {
         if self.dim || self.suppressed {
             p.multiply_opacity(0.42);
         }
+        let lit = self.selected || self.editing;
         let fill = if self.error {
             t.form_error_fill
+        } else if self.editing {
+            self.accent.color.gamma_multiply(0.4)
         } else if self.selected {
             self.accent.soft
         } else if self.hovered {
@@ -100,19 +107,26 @@ impl HistoryChip<'_> {
         };
         let edge = if self.error {
             t.form_error
-        } else if self.selected || self.hovered {
+        } else if lit || self.hovered || self.recent {
             self.accent.color
         } else {
             t.border
         };
         let radius = if style == HistoryStyle::Icons { t.radius_lg } else { t.radius_sm };
-        if style != HistoryStyle::Names || self.error {
-            let weight = if style == HistoryStyle::Icons && (self.selected || self.error) { 1.5 } else { 1.0 };
+        // A Names row has no edge of its own, but the step open for editing and the last one edited do.
+        if style != HistoryStyle::Names || self.error || self.editing || self.recent {
+            let weight = if self.editing {
+                2.5
+            } else if self.recent || (style == HistoryStyle::Icons && (self.selected || self.error)) {
+                1.5
+            } else {
+                1.0
+            };
             p.rect(
                 rect,
                 radius,
                 fill,
-                if self.error || self.selected || self.hovered { Stroke::new(weight, edge) } else { t.tertiary_border(edge) },
+                if self.error || lit || self.hovered || self.recent { Stroke::new(weight, edge) } else { t.tertiary_border(edge) },
                 egui::StrokeKind::Inside,
             );
         } else {
@@ -133,14 +147,14 @@ impl HistoryChip<'_> {
             None => icons::paint_accented(&p, icon, self.icon, self.icon_accent, 1.0),
         }
         if names {
-            let ink = if self.selected {
+            let ink = if lit {
                 self.accent.ink
             } else if self.reference {
                 t.text_dim
             } else {
                 t.text
             };
-            let font = if self.selected { crate::type_face::semibold(t.font_body) } else { egui::FontId::proportional(t.font_body) };
+            let font = if lit { crate::type_face::semibold(t.font_body) } else { egui::FontId::proportional(t.font_body) };
             let text_rect = Rect::from_min_max(
                 pos2(Self::name_left(rect), rect.top()),
                 pos2(rect.right() - if self.error || self.warning { t.space_16 } else { t.space_8 }, rect.bottom()),
@@ -304,6 +318,8 @@ mod tests {
                             name: "Offset1",
                             icon_accent: None,
                             selected,
+                            editing: false,
+                            recent: false,
                             hovered: false,
                             dim,
                             suppressed: false,
@@ -366,6 +382,8 @@ mod tests {
                             name: "Box",
                             icon_accent: None,
                             selected: index == 0,
+                            editing: false,
+                            recent: false,
                             hovered: false,
                             dim: index == 2,
                             suppressed: false,
