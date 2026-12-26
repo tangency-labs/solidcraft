@@ -823,6 +823,9 @@ fn set_size(h: &mut Harness, key: &str, text: &str) {
 }
 
 fn size_text(h: &Harness, key: &str) -> String {
+    if key == "coil_height" {
+        return h.app.dialog.as_ref().and_then(|d| d.extra.get(key)?.as_str()).expect("a coil sized by its height").into();
+    }
     let Some(Kind::Primitive { fields, .. }) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("a primitive's window") };
     fields.iter().find(|f| f.0 == key).unwrap_or_else(|| panic!("no field {key}")).1.clone()
 }
@@ -1071,6 +1074,96 @@ fn a_wedges_seven_sizes_are_pulled_each_alone() {
     ok(&mut h);
 }
 
+/// The outside of the wire, and the end of the climb: by the pitch, or by the height where the
+/// window asks for that. The axis, the start and what the window counts by stay.
+#[test]
+fn a_coils_diameter_and_its_pitch_or_height_are_pulled() {
+    let coil = [("diameter", "40"), ("revolutions", "4"), ("pitch", "8"), ("section_size", "3")];
+    let mut h = sized("solid.coil", &coil);
+    assert_eq!(arrows(&mut h), ["diameter", "pitch"]);
+    let right = h.app.cam.basis().0;
+    let out = |r: f64, z: f64| [right.x * r, right.y * r, z];
+    pull(&mut h, "pitch", [0.0, 0.0, 32.0], [0.0, 0.0, 40.0]);
+    assert!((mm(&h, "pitch") - 10.0).abs() < 1e-9, "four turns share the way: {}", size_text(&h, "pitch"));
+    pull(&mut h, "diameter", out(21.5, 20.0), out(26.5, 20.0));
+    assert_eq!([size_text(&h, "revolutions").as_str(), size_text(&h, "section_size").as_str()], ["4", "3"]);
+    ok(&mut h);
+    let (volume, low, high) = measured(&mut h);
+    let length = 4.0 * (std::f64::consts::PI * 50.0).det_hypot(10.0);
+    let expected = std::f64::consts::PI * 1.5 * 1.5 * length;
+    assert!((volume - expected).abs() < 1e-2 * expected, "{volume} {expected}");
+    assert!((low.z + 1.5).abs() < 0.1 && (high.z - 41.5).abs() < 0.1, "{low:?} {high:?}");
+    // Edit Feature: the turns do not run into each other, and the wire does not reach the axis.
+    let (name, _) = last(&h);
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": name}})).unwrap();
+    h.settle();
+    pull(&mut h, "pitch", [0.0, 0.0, 40.0], [0.0, 0.0, -40.0]);
+    pull(&mut h, "diameter", out(26.5, 7.0), out(-20.0, 7.0));
+    assert!(mm(&h, "pitch") > 3.0 && mm(&h, "pitch") < 4.5, "{}", size_text(&h, "pitch"));
+    assert!(mm(&h, "diameter") > 3.0 && mm(&h, "diameter") < 5.5, "{}", size_text(&h, "diameter"));
+
+    // By its height, to the wire's middle or over all, with either of the other two.
+    for (by, measure, end, top) in [("height_pitch", None, 32.0, 41.5), ("height_revolutions", Some("overall"), 30.5, 38.5)] {
+        let mut h = sized("solid.coil", &coil);
+        let extra = &mut h.app.dialog.as_mut().unwrap().extra;
+        extra.insert("size_by".into(), json!(by));
+        extra.insert("coil_height".into(), json!("32"));
+        if let Some(measure) = measure {
+            extra.insert("height_measure".into(), json!(measure));
+        }
+        h.settle();
+        assert_eq!(arrows(&mut h), ["diameter", "height"], "{by}");
+        pull(&mut h, "height", [0.0, 0.0, end], [0.0, 0.0, end + 8.0]);
+        assert_eq!(mm(&h, "coil_height"), 40.0, "{by}");
+        ok(&mut h);
+        let (_, low, high) = measured(&mut h);
+        assert!((low.z + 1.5).abs() < 0.1 && (high.z - top).abs() < 0.1, "{by}: {low:?} {high:?}");
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(h.app.session.doc.features.is_empty(), "{by}: one step");
+    }
+}
+
+/// A pitch below zero climbs down, and so does a reversed coil: the arrow is where the coil ends.
+/// A sketch's section has its size and place from the sketch, so only the climb is pulled.
+#[test]
+fn a_coils_arrow_follows_the_way_it_climbs_and_a_drawn_section_has_no_diameter() {
+    for reversed in [false, true] {
+        let mut h = sized("solid.coil", &[("pitch", if reversed { "8" } else { "-8" })]);
+        if reversed {
+            h.app.dialog.as_mut().unwrap().extra.insert("reversed".into(), json!(true));
+            h.settle();
+        }
+        pull(&mut h, "pitch", [0.0, 0.0, -32.0], [0.0, 0.0, -40.0]);
+        assert_eq!(mm(&h, "pitch"), if reversed { 10.0 } else { -10.0 });
+        ok(&mut h);
+        let (_, low, high) = measured(&mut h);
+        assert!((low.z + 41.5).abs() < 0.1 && (high.z - 1.5).abs() < 0.1, "{low:?} {high:?}");
+    }
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    let sketch = h.app.run("sketch.create", json!({"plane": "XZ"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [20, 5], "radius": 2})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let made = h.app.run("solid.coil", json!({"sketch": sketch, "axis": "Z", "pitch": 8, "revolutions": 4})).unwrap();
+    let name = made["name"].as_str().unwrap().to_string();
+    let (_, low, high) = measured(&mut h);
+    h.settle();
+    look(&mut h);
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": name}})).unwrap();
+    h.settle();
+    assert_eq!(arrows(&mut h), ["pitch"]);
+    // The section's middle after the last turn.
+    let end = high.z - 2.0;
+    assert!((high.z - low.z - 36.0).abs() < 0.1, "{low:?} {high:?}");
+    let sizes = super::sizes::sizes(&h.app, h.app.dialog.as_ref().unwrap(), &|_, _| None);
+    let wall = sizes[0].base + sizes[0].dir * (8.0 * sizes[0].share);
+    assert!(near(wall, [0.0, 0.0, end], 0.1), "{wall:?} {end}");
+    pull(&mut h, "pitch", [0.0, 0.0, end], [0.0, 0.0, end + 8.0]);
+    ok(&mut h);
+    let (_, now, top) = measured(&mut h);
+    assert!((now.z - low.z).abs() < 0.1 && (top.z - high.z - 8.0).abs() < 0.1, "{now:?} {top:?}");
+}
+
 #[test]
 fn a_box_placed_by_its_centre_or_on_a_face_grows_from_there() {
     let mut h = sized("solid.box", &[("length", "20"), ("width", "20"), ("height", "20")]);
@@ -1194,13 +1287,14 @@ fn every_shapes_pull_goes_back_with_escape_and_its_window_with_one_undo() {
 /// A wall of each shape as its window opens, by the size it moves: where it is and where it is
 /// pulled, and the size (mm) before and after.
 type Pull = (&'static str, &'static str, [f64; 3], [f64; 3], f64, f64);
-const SHAPES: [Pull; 6] = [
+const SHAPES: [Pull; 7] = [
     ("solid.box", "height", [10.0, 10.0, 20.0], [10.0, 10.0, 30.0], 20.0, 30.0),
     ("solid.cylinder", "height", [0.0, 0.0, 20.0], [0.0, 0.0, 30.0], 20.0, 30.0),
     ("solid.cone", "height", [0.0, 0.0, 20.0], [0.0, 0.0, 30.0], 20.0, 30.0),
     ("solid.sphere", "diameter", [10.0, 0.0, 0.0], [15.0, 0.0, 0.0], 20.0, 30.0),
     ("solid.torus", "minor", [20.0, 0.0, 5.0], [20.0, 0.0, 8.0], 5.0, 8.0),
     ("solid.wedge", "top_z_max", [10.0, 20.0, 0.0], [10.0, 20.0, 10.0], 0.0, 10.0),
+    ("solid.coil", "pitch", [0.0, 0.0, 32.0], [0.0, 0.0, 40.0], 8.0, 10.0),
 ];
 
 /// In a component that is placed turned every shape lies turned, and so do its walls and arrows.
@@ -1230,7 +1324,7 @@ fn the_arrows_of_every_shape_in_a_turned_component_stand_on_its_walls() {
 /// A shape made with no place, so at its component's origin and along its axes, and a wall there
 /// with the way its arrow points.
 type Turned = (&'static str, &'static str, &'static str, [f64; 3], [f64; 3]);
-const TURNED: [Turned; 9] = [
+const TURNED: [Turned; 12] = [
     ("solid.box", r#"{"length": 40, "width": 30, "height": 20}"#, "height", [20.0, 15.0, 20.0], [0.0, 0.0, 1.0]),
     ("solid.cylinder", r#"{"radius": 10, "height": 30}"#, "height", [0.0, 0.0, 30.0], [0.0, 0.0, 1.0]),
     ("solid.cone", r#"{"radius": 10, "top_radius": 4, "height": 30}"#, "height", [0.0, 0.0, 30.0], [0.0, 0.0, 1.0]),
@@ -1240,7 +1334,15 @@ const TURNED: [Turned; 9] = [
     ("solid.wedge", WEDGE, "width", [25.0, 30.0, 6.0], [0.0, 1.0, 0.0]),
     ("solid.wedge", WEDGE, "top_x_min", [10.0, 30.0, 6.0], [-1.0, 0.0, 0.0]),
     ("solid.wedge", WEDGE, "top_z_max", [25.0, 30.0, 8.0], [0.0, 0.0, 1.0]),
+    ("solid.coil", COIL, "pitch", [0.0, 0.0, 32.0], [0.0, 0.0, 1.0]),
+    ("solid.coil", COIL_PLACED, "pitch", [0.0, 5.0, 32.0], [0.0, 0.0, 1.0]),
+    // The section outside the diameter: the wall is past it.
+    ("solid.coil", COIL, "diameter", [23.0, 0.0, 16.0], [1.0, 0.0, 0.0]),
 ];
+const COIL: &str = r#"{"diameter": 40, "revolutions": 4, "pitch": 8, "section_size": 3, "section_position": "outside"}"#;
+/// Placed in the world, along the component's own Z there.
+const COIL_PLACED: &str =
+    r#"{"diameter": 40, "revolutions": 4, "pitch": 8, "section_size": 3, "base": [0, 0, 15], "axis": {"x": 0, "y": -1, "z": 0}}"#;
 const WEDGE: &str = r#"{"length": 40, "width": 30, "height": 20, "top_x_min": 10, "top_x_max": 40, "top_z_min": 4, "top_z_max": 8}"#;
 
 /// Where walls lie close together no arrow covers another: each is taken at its tip and moves its
@@ -1281,9 +1383,10 @@ fn every_arrow_of_a_small_shape_can_be_taken() {
 }
 
 type Small = (&'static str, usize, &'static [(&'static str, &'static str)]);
-const SMALL: [Small; 3] = [
+const SMALL: [Small; 4] = [
     ("solid.cone", 3, &[("diameter", "4"), ("top_diameter", "2"), ("height", "2")]),
     ("solid.torus", 2, &[("major", "3"), ("minor", "1")]),
+    ("solid.coil", 2, &[("diameter", "4"), ("pitch", "0.5"), ("section_size", "0.3")]),
     (
         "solid.wedge",
         7,
@@ -1451,6 +1554,7 @@ fn size_arrows_leave_the_window_and_the_marker_alone() {
             ("solid.cone", "height"),
             ("solid.torus", "major"),
             ("solid.wedge", "length"),
+            ("solid.coil", "pitch"),
         ] {
             let mut h = sized(cmd, &[]);
             h.app.preferences.placement_handles = true;

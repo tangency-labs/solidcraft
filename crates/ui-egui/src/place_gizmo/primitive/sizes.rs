@@ -5,9 +5,11 @@
 //!
 //! What stays in place as a size changes: a box's corner (its centre, or the side on its face,
 //! when that places it), a wedge's likewise, the axis and the bottom of a cylinder or a cone, and
-//! the centre of a sphere or a torus.
+//! the centre of a sphere or a torus. A coil keeps its axis, its start and its revolutions, or its
+//! pitch where the window sizes it by height and pitch.
 
 use cad_values::Vec3;
+use serde_json::Value;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::{FeatureKind, Mat, PointExpr, apply_point, apply_vector};
 use solidcraft_engine::geom::prelude::*;
@@ -15,6 +17,7 @@ use solidcraft_engine::geom::prelude::*;
 use super::expr_point;
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
+use crate::selection::SelectionExt as _;
 
 /// One size: the wall it moves is `share` of it from `base` along `dir` (unit, the way the arrow
 /// points), so a pull moves the wall with the pointer and the size by `1 / share` of the way.
@@ -69,14 +72,29 @@ impl Range {
 /// Below this (mm) the end of a cone is a point, as it is built.
 const POINT: f64 = 1e-6;
 
+/// How far a triangular section of side 1 reaches across the diameter: half the root of 3.
+const TRIANGLE: f64 = 0.866_025_403_784_438_6;
+
+/// Where a coil sized by its height keeps that height, among the dialog's options.
+const COIL_HEIGHT: &str = "coil_height";
+
 /// The text of the size `key` of a base shape's dialog.
 fn text<'a>(d: &'a Dialog, key: &str) -> Option<&'a str> {
+    if key == COIL_HEIGHT {
+        return d.extra.get(key)?.as_str();
+    }
     let Kind::Primitive { fields, .. } = &d.kind else { return None };
     fields.iter().find(|f| f.0 == key).map(|f| f.1.as_str())
 }
 
 /// [`text`], for a pull or the value box to write.
 pub(crate) fn text_mut<'a>(d: &'a mut Dialog, key: &str) -> Option<&'a mut String> {
+    if key == COIL_HEIGHT {
+        return match d.extra.get_mut(key) {
+            Some(Value::String(text)) => Some(text),
+            _ => None,
+        };
+    }
     let Kind::Primitive { fields, .. } = &mut d.kind else { return None };
     fields.iter_mut().find(|f| f.0 == key).map(|f| &mut f.1)
 }
@@ -101,6 +119,7 @@ pub(crate) fn sizes(app: &SolveApp, d: &Dialog, side: Side<'_>) -> Vec<Size> {
     let done = match *cmd {
         "solid.box" => shape.box_(),
         "solid.cylinder" => shape.cylinder(),
+        "solid.coil" => shape.coil(),
         "solid.cone" => shape.cone(),
         "solid.sphere" => shape.sphere(),
         "solid.torus" => shape.torus(),
@@ -187,6 +206,11 @@ impl<'a> Shape<'a> {
     /// The length in the field `key`, none while it does not evaluate.
     fn value(&self, key: &str) -> Option<f64> {
         value(self.app, self.d, key)
+    }
+
+    /// The number in the field `key`, which has no unit.
+    fn number(&self, key: &str) -> Option<f64> {
+        crate::length_input::eval(&self.app.session.doc, text(self.d, key)?, ValueKind::Unitless).ok().filter(|v| v.is_finite())
     }
 
     /// [`Shape::value`] without its sign, zero while there is none.
@@ -318,6 +342,76 @@ impl<'a> Shape<'a> {
             Some((p, _)) => Some(p),
             None => self.placed_point("center", saved),
         }
+    }
+
+    /// The line a coil climbs along, in the world: its base, and its axis the way it climbs.
+    fn coil_line(&self) -> Option<(Vec3, Vec3)> {
+        let (d, s) = (self.d, &self.app.session);
+        let reference = d.extra.get("axis").is_some_and(|axis| !axis.is_array());
+        if reference || !crate::dialogs::sels(d, 1).is_empty() {
+            return super::frame(self.app, d);
+        }
+        let (base, axis) = match self.saved {
+            Some(FeatureKind::Coil { base, axis, .. }) => (Some(base), Some(axis)),
+            _ => (None, None),
+        };
+        let place = match crate::dialogs::sels(d, 0).first() {
+            Some(solidcraft_engine::Sel::Plane { name, feature }) => {
+                let plane = crate::dialogs::plane_of_pick(s, name, *feature)?;
+                Some((plane.origin, Some(plane.normal())))
+            }
+            _ => self.at,
+        };
+        let (point, normal) = place.map_or((None, None), |(p, n)| (Some(p), n));
+        let point = point.map_or_else(|| self.placed_point("base", base), Some)?;
+        let direction = normal.filter(|_| !d.extra.contains_key("axis")).map_or_else(|| self.placed_axis(axis), Some)?;
+        let reversed = d.extra.get("reversed").and_then(Value::as_bool) == Some(true);
+        Some((point, if reversed { -direction } else { direction }))
+    }
+
+    /// The outside of the wire, and the end of the climb by whichever of the pitch and the height
+    /// the window asks for. A sketch's section has no diameter of its own: only the climb.
+    fn coil(&mut self) -> Option<()> {
+        let (mut base, axis) = self.coil_line()?;
+        let turns = self.number("revolutions").filter(|n| *n > 0.0);
+        let option = |key: &str| self.d.extra.get(key).and_then(Value::as_str);
+        let (by, position) = (option("size_by"), option("section_position"));
+        let drawn = crate::dialogs::sels(self.d, 0).profiles().first().copied();
+        let section = if drawn.is_some() { 0.0 } else { self.size("section_size") };
+        if let Some((sketch, index)) = drawn {
+            // The section starts where it is drawn, along the axis.
+            let world = crate::open_meshing::session_world(&self.app.session);
+            let sketch = world.sketch(sketch)?;
+            let middle = sketch.plane.to_world(sketch.profiles.get(index)?.centroid);
+            base += axis * (middle - base).dot(axis);
+        }
+        // What the height counts past the climb of the wire's centre line, and the least climb of
+        // a turn: neighbouring turns may not touch.
+        let past = if option("height_measure") == Some("overall") { section } else { 0.0 };
+        let apart = turns.filter(|n| *n > 1.0).map_or(0.0, |_| section);
+        let (key, per, low) = match by {
+            Some("height_pitch") => (COIL_HEIGHT, 1.0, past),
+            Some(_) => (COIL_HEIGHT, 1.0, past + apart * turns.unwrap_or(0.0)),
+            None => ("pitch", turns?, apart),
+        };
+        let past = if key == COIL_HEIGHT { past } else { 0.0 };
+        let (end, way) = self.run(key);
+        self.add(key, (base - axis * (way * past * 0.5), axis * way, way * per), Range::beyond(low, way));
+        if drawn.is_none() {
+            let depth = if option("section") == Some("triangle") { section * TRIANGLE } else { section };
+            // How much of the section lies inside the diameter, and outside.
+            let (inside, outside) = match position {
+                Some("inside") => (1.0, 0.0),
+                Some("outside") => (0.0, 1.0),
+                _ => (0.5, 0.5),
+            };
+            let middle = base + axis * ((end * per - way * past) * 0.5);
+            let side = (self.side)(middle, Some(axis))?;
+            // The section stays clear of the axis.
+            let range = Range { low: 2.0 * depth * inside, ..Range::ABOVE_ZERO };
+            self.add("diameter", (middle + side * (depth * outside), side, 0.5), range);
+        }
+        Some(())
     }
 
     fn sphere(&mut self) -> Option<()> {

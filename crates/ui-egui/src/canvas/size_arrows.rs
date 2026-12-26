@@ -51,7 +51,7 @@ fn pulled_id() -> Id {
 
 /// The fields that can have an arrow, and the name it is published under for scenarios and the
 /// control channel.
-const HANDLES: [(&str, &str); 13] = [
+const HANDLES: [(&str, &str); 15] = [
     ("length", "size:length"),
     ("width", "size:width"),
     ("height", "size:height"),
@@ -65,6 +65,8 @@ const HANDLES: [(&str, &str); 13] = [
     ("top_x_max", "size:top_x_max"),
     ("top_z_min", "size:top_z_min"),
     ("top_z_max", "size:top_z_max"),
+    ("pitch", "size:pitch"),
+    ("coil_height", "size:height"),
 ];
 
 fn handle_name(key: &str) -> &'static str {
