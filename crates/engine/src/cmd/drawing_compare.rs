@@ -9,6 +9,7 @@
 //! bodies, so none of its views is compared unless the other design fails the same way: the same
 //! features, each for the same cause.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -37,8 +38,14 @@ const CONTRACT: TypedContract<CompareParams> = TypedContract::new();
 
 /// How far apart on paper two lines still are the same one, well under any line's width.
 const TOLERANCE_MM: f64 = 0.02;
-/// How long the older design may take to rebuild and to draw its sheet.
+/// How long the older design may take to rebuild, to draw its sheet and to mesh the bodies its shaded
+/// pictures show.
 const TIME_LIMIT: Duration = Duration::from_secs(120);
+#[cfg(test)]
+thread_local! {
+    /// What [`TIME_LIMIT`] leaves for the pictures on this thread, for tests (`None`: what it does).
+    pub(super) static TEST_LEFT: Cell<Option<Duration>> = const { Cell::new(None) };
+}
 /// What comparing the two sheets may cost: a few seconds.
 const MAX_WORK: u64 = 400_000_000;
 const MAX_CHANGES: usize = 1000;
@@ -65,16 +72,29 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         None => only_sheet(&d, "`sheet`")?,
     };
     let with = request.with.unwrap_or_default();
+    let started = web_time::Instant::now();
     let (older, late) = within_time(TIME_LIMIT, || Older::read(s, &d, sheet, &with));
     if late {
         // Stopped part way it may have left bodies out: no answer rather than a wrong one.
-        return Err(bad(COMPARE, format!("the older sheet took more than {} s to draw, so nothing is compared", TIME_LIMIT.as_secs())));
+        return Err(too_long());
     }
+    let left = TIME_LIMIT.saturating_sub(started.elapsed());
+    #[cfg(test)]
+    let left = TEST_LEFT.get().unwrap_or(left);
     let older = older?;
     let shown = crate::drawing_scene::as_shown(s, &d, sheet)?;
     let newer = Side { s, d: &d, sheet, shown: &shown };
-    let reply = differences(&older, &newer, tolerance)?;
+    let reply = differences(&older, &newer, tolerance, left)?;
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// The refusal of an older sheet that isn't drawn within [`TIME_LIMIT`].
+fn too_long() -> EngineError {
+    bad(COMPARE, format!("the older sheet took more than {} s to draw, so nothing is compared", TIME_LIMIT.as_secs()))
+}
+
+fn stopped() -> EngineError {
+    bad(COMPARE, "the comparison was stopped")
 }
 
 /// One of the two sheets, drawn.
@@ -119,7 +139,7 @@ impl Older {
         };
         if super::caller_cancelled() {
             // Its model may lack bodies, so there is no sheet to draw from it.
-            return Err(bad(COMPARE, "the comparison was stopped"));
+            return Err(stopped());
         }
         let id = match (&with.drawing, of_file) {
             (Some(named), _) => super::drawing::named(COMPARE, &session, &serde_json::json!({ "drawing": named }))?,
@@ -228,15 +248,16 @@ fn failed(side: &Side<'_>, other: &Side<'_>) -> Option<String> {
     Some(format!("features that don't rebuild: {}", own.iter().map(named).collect::<Vec<_>>().join(", ")))
 }
 
-/// What differs between the two sheets, as the reply says it.
-fn differences(older: &Older, newer: &Side<'_>, tolerance: f64) -> Result<CompareResult> {
+/// What differs between the two sheets, as the reply says it: within `left` of now, as far as the
+/// bodies in shaded pictures have to be meshed for it.
+fn differences(older: &Older, newer: &Side<'_>, tolerance: f64, left: Duration) -> Result<CompareResult> {
     let old = older.side();
     let known = (known(&old, newer, failed(&old, newer)), known(newer, &old, failed(newer, &old)));
     let prepared = |side: &Side<'_>, called: &str| {
         side.shown.scene.prepare().map(|p| p.groups().to_vec()).map_err(|e| bad(COMPARE, format!("the {called} sheet can't be drawn: {e}")))
     };
     let (old_groups, new_groups) = (prepared(&old, "older")?, prepared(newer, "newer")?);
-    let pictures = Shaded::of(&old, newer);
+    let pictures = Shaded::of(&old, newer, left);
     let found = compare(
         &Sheet { size_mm: old.shown.scene.size_mm, groups: &old_groups, known: known.0 },
         &Sheet { size_mm: newer.shown.scene.size_mm, groups: &new_groups, known: known.1 },
@@ -245,6 +266,12 @@ fn differences(older: &Older, newer: &Side<'_>, tolerance: f64) -> Result<Compar
         &mut Work::new(MAX_WORK),
     )
     .map_err(|_| bad(COMPARE, "the two sheets hold too many lines or texts close together to compare"))?;
+    if super::caller_cancelled() {
+        return Err(stopped());
+    }
+    if pictures.late.get() {
+        return Err(too_long());
+    }
 
     let count = |state: State| found.changes.iter().filter(|change| change.state == state).count();
     let counts =
@@ -392,6 +419,10 @@ fn known(side: &Side<'_>, other: &Side<'_>, failed: Option<String>) -> Vec<Known
 struct Shaded<'a> {
     old: Pictured<'a>,
     new: Pictured<'a>,
+    /// When their bodies must be meshed by, and whether they weren't. The clock is looked at before
+    /// each body, as meshing one doesn't stop part way.
+    until: Option<web_time::Instant>,
+    late: Cell<bool>,
 }
 
 /// The pictures on one sheet, by source.
@@ -402,13 +433,19 @@ struct Pictured<'a> {
 }
 
 impl<'a> Shaded<'a> {
-    fn of(old: &'a Side<'a>, new: &'a Side<'a>) -> Shaded<'a> {
+    fn of(old: &'a Side<'a>, new: &'a Side<'a>, left: Duration) -> Shaded<'a> {
         let side = |side: &'a Side<'a>| {
             let placed = crate::drawing_pictures::placed(side.d, side.sheet);
             let files = placed.iter().filter_map(|image| Some((image.source, side.d.images.by_id(image.file)?.data.as_bytes()))).collect();
             Pictured { files, views: ViewPictures::new(side.s, side.d, side.sheet).ok() }
         };
-        Shaded { old: side(old), new: side(new) }
+        Shaded { old: side(old), new: side(new), until: web_time::Instant::now().checked_add(left), late: Cell::new(false) }
+    }
+
+    /// Whether another body may be meshed: there is time left, and the answer is still wanted.
+    fn go_on(&self) -> bool {
+        self.late.set(self.late.get() || self.until.is_some_and(|until| web_time::Instant::now() >= until));
+        !self.late.get() && !super::caller_cancelled()
     }
 
     /// Whether `a`, on the older sheet, shows what `b` does on the newer; none when it can't be told.
@@ -418,7 +455,7 @@ impl<'a> Shaded<'a> {
         }
         let (old, new) = (self.old.views.as_ref()?, self.new.views.as_ref()?);
         // Another model can still look the same, and no pixels are compared here.
-        old.shows_the_same(a, new, b, tolerance).then_some(true)
+        old.shows_the_same(a, new, b, tolerance, &|| self.go_on()).then_some(true)
     }
 }
 

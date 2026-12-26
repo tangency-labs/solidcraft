@@ -383,6 +383,24 @@ fn a_views_picture_draws_only_what_it_shows() {
     assert_eq!((at(192.0, 142.0), at(200.0, 150.0), at(208.0, 158.0)), (255, 255, 255), "B, corner to corner");
 }
 
+/// Whether two pictures show the same is asked of the bodies they show, one after another: A and C on
+/// each side, not B, which the view hides. Told to go no further, it is not said that they do.
+#[test]
+fn two_pictures_are_compared_by_the_bodies_they_show() {
+    let (mut s, sheet, id, [b, _]) = three_parts();
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(id), "set": {"hide": [[b]]}}));
+    let d = s.drawing("test").unwrap().clone();
+    let built = crate::drawing_scene::build(&s, &d, sheet).unwrap();
+    let items = built.scene.groups.iter().filter(|group| group.object == id).flat_map(|group| &group.items);
+    let picture = items.filter_map(|item| if let Item::Picture(picture) = item { Some(picture) } else { None }).next().unwrap();
+    let (old, new) = (ViewPictures::new(&s, &d, sheet).unwrap(), ViewPictures::new(&s, &d, sheet).unwrap());
+    for (allowed, same, asked) in [(usize::MAX, true, 4), (4, true, 4), (3, false, 4), (0, false, 1)] {
+        let bodies = Cell::new(0);
+        let go_on = || bodies.replace(bodies.get() + 1) < allowed;
+        assert_eq!((old.shows_the_same(picture, &new, picture, 0.02, &go_on), bodies.get()), (same, asked), "{allowed} allowed");
+    }
+}
+
 /// A view that hides its reference parts has no picture of them: the views' pictures are the ones
 /// its scene asks for, the model's alone.
 #[test]

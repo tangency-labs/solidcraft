@@ -6064,6 +6064,24 @@ mod compare {
         assert!(reply["not_compared"][0]["why"].as_str().unwrap().starts_with("Shaded pictures are not compared."), "{reply:#}");
     }
 
+    /// The time the older sheet may take goes for meshing the bodies in its pictures too: with none
+    /// left the sheets are refused rather than compared without them. Lines alone need none.
+    #[test]
+    fn meshing_for_a_picture_counts_as_drawing_the_older_sheet() {
+        use crate::cmd::drawing_compare::TEST_LEFT;
+        use std::time::Duration;
+        let folder = Folder::new("compare-late");
+        let (mut s, view, _) = plate(&folder.path("a.sc"));
+        TEST_LEFT.set(Some(Duration::ZERO));
+        identical(&compared(&mut s, json!({})));
+        run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"visual_style": "shaded"}}));
+        run(&mut s, "file.save", json!({}));
+        let error = refused(&mut s, "drawing.compare", json!({}));
+        assert!(error.contains("took more than 120 s"), "{error}");
+        TEST_LEFT.set(None);
+        identical(&compared(&mut s, json!({})));
+    }
+
     /// A view that moved on the sheet is one move, and what is drawn for it goes along unsaid. A
     /// change of the model is then still told, once.
     #[test]
