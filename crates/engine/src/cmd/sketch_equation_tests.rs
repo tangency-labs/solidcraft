@@ -106,6 +106,39 @@ fn the_variable_hides_a_parameter_of_its_name_and_a_rename_leaves_it_alone() {
 }
 
 #[test]
+fn a_range_end_reads_a_parameter_named_as_the_variable_and_a_rename_follows_it() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "t", "expression": "2"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    let r = run(&mut s, "sketch.equation_curve", json!({"x": "t", "y": "t * t", "start": 0, "end": "t"}));
+    let id = r["curve"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let users = run(&mut s, "parameters.users", json!({"name": "t"})).to_string();
+    assert!(users.contains("Curve End") && !users.contains("Curve X") && !users.contains("Curve Y"), "{users}");
+    run(&mut s, "parameters.rename", json!({"name": "t", "new_name": "span"}));
+    let f = s.doc.find_feature("S").unwrap().id;
+    let eq = s.doc.sketch(f).unwrap().equation_of(&id).unwrap().clone();
+    assert_eq!((eq.x.as_deref(), eq.y.as_str(), eq.start.as_str(), eq.end.as_str()), (Some("t"), "t * t", "0", "span"));
+    no_trouble(&s);
+    run(&mut s, "parameters.change", json!({"name": "span", "expression": "3"}));
+    no_trouble(&s);
+    let end = *curve_points(&s, &id).last().unwrap();
+    assert!((end - Vec2::new(3.0, 9.0)).len() < 1e-9, "{end:?}");
+}
+
+#[test]
+fn a_parameter_only_the_variable_is_named_after_can_be_deleted() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "x", "expression": "1000 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.equation_curve", json!({"explicit": true, "y": "x * x", "start": 0, "end": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.delete", json!({"name": "x"}));
+    assert!(s.doc.param("x").is_none());
+    no_trouble(&s);
+}
+
+#[test]
 fn a_full_turn_closes_smoothly_and_extrudes_as_a_disc() {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
