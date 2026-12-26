@@ -366,13 +366,19 @@ pub fn align_motion(doc: &Document, vals: &BTreeMap<String, Value>, kind: &Featu
     Ok(m)
 }
 
-/// The body the Remove feature `f` takes away only for the next feature to bring it in as it was
-/// saved: opening a design adds the two for a body this version builds differently (the engine's
-/// `kept_as_saved` knows them the same way). `None` for any other Remove, `body.remove_history`'s
-/// included, whose body has no sheet metal features any more.
+/// The body the Remove feature `f` takes away only for a base feature to bring it in as it was
+/// saved, the next one or, where several such Remove features stand together, the one as far after
+/// the last of them as `f` is before it. Opening a design adds the two for a body this version
+/// builds differently (the engine's `kept_as_saved` knows them the same way). `None` for any other
+/// Remove, `body.remove_history`'s included, whose body has no sheet metal features any more.
 pub(super) fn rebuilt_of_saved_body<'a>(doc: &'a Document, f: &'a Feature) -> Option<&'a str> {
     let FeatureKind::Remove { bodies, .. } = &f.kind else { return None };
-    let base = doc.features.get(doc.feature_index(f.id)? + 1).filter(|g| !g.suppressed)?;
+    let next = doc.feature_index(f.id)? + 1;
+    let between = doc.features.iter().skip(next).take_while(|g| matches!(g.kind, FeatureKind::Remove { .. })).count();
+    if !doc.features.iter().skip(next + between).take(between).all(|g| matches!(g.kind, FeatureKind::Import { .. })) {
+        return None;
+    }
+    let base = doc.features.get(next + 2 * between).filter(|g| !g.suppressed)?;
     let FeatureKind::Import { file, step, components, records, body_index: None, .. } = &base.kind else { return None };
     let [body] = base.body_names.as_slice() else { return None };
     if !components.is_empty() || (records.is_none() && step.is_empty()) {
@@ -386,7 +392,16 @@ pub(super) fn rebuilt_of_saved_body<'a>(doc: &'a Document, f: &'a Feature) -> Op
         return None;
     }
     let names = || bodies.iter().map(|b| b.0.as_str());
-    let only = || names().next().filter(|_| called && bodies.len() == 1);
+    // Not where a Remove feature further up takes that body: `f` is then another body's, whose base
+    // feature is gone.
+    let others = || {
+        let above = doc.features.iter().take(next.saturating_sub(1)).rev();
+        above
+            .map_while(|g| if let FeatureKind::Remove { bodies, .. } = &g.kind { Some(bodies) } else { None })
+            .flatten()
+            .any(|b| b.0 == *body || b.0 == *file)
+    };
+    let only = || names().next().filter(|_| called && bodies.len() == 1 && between == 0 && !others());
     names().find(|b| b == body).or_else(|| names().find(|b| b == file)).or_else(only)
 }
 
