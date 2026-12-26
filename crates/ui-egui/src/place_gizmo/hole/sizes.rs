@@ -121,8 +121,9 @@ fn cut(s: &Session, d: &Dialog) -> Option<Vec<String>> {
 fn exit(s: &Session, d: &Dialog, centre: Vec3, out: Vec3) -> Option<f64> {
     let (from, along) = ([centre.x, centre.y, centre.z], [-out.x, -out.y, -out.z]);
     let (state, cut) = (s.world_state().ok()?, cut(s, d));
-    let cuts = |b: &&ModelBody| cut.as_ref().is_none_or(|names| names.iter().any(|n| *n == b.name || n == b.definition_name()));
-    let hits = state.bodies.iter().filter(|b| !b.body.is_mesh() && !b.envelope).filter(cuts).filter_map(|b| b.body.face_hits_by_ray(from, along).ok());
+    let named = |b: &ModelBody| cut.as_ref().is_none_or(|names| names.iter().any(|n| *n == b.name || n == b.definition_name()));
+    let cuts = state.bodies.iter().filter(|b| !b.body.is_mesh() && !b.envelope && named(b));
+    let hits = cuts.filter_map(|b| b.body.face_hits_by_ray(from, along).ok());
     hits.flatten().map(|hit| hit.distance).filter(|v| *v > 0.0).max_by(f64::total_cmp)
 }
 
