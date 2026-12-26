@@ -3833,7 +3833,7 @@ mod tests {
     #[test]
     fn both_ends_extended_up_to_a_plane_stop_at_its_two_crossings() {
         for (height, (first, second)) in
-            [20.0, 1000.0].into_iter().flat_map(|h| [(130.0, 320.0), (100.0, 350.0), (160.0, 290.0), (100.0, 320.0)].map(|c| (h, c)))
+            [20.0, 1000.0].into_iter().flat_map(|h| [(130.0_f64, 320.0_f64), (100.0, 350.0), (160.0, 290.0), (100.0, 320.0)].map(|c| (h, c)))
         {
             let strip = tall_strip(FRAC_PI_2, height);
             let (middle, half) = ((0.5 * (first + second)).to_radians(), (0.5 * (second - first)).to_radians());
