@@ -31,7 +31,8 @@ pub fn fitted_station<C>(
         }
     }
     let (p, _, _) =
-        solidcore_kernel::eval::plan::nurbs_derivs(degree, knots, count, controls, uv, components)?;
+        solidcore_kernel::eval::plan::nurbs_derivs(degree, knots, count, controls, uv, components)
+            .map(solidcore_kernel::geom::vector3d::from_plain3)?;
     let point = affine_fit::point(placement, p);
     point
         .to_array()

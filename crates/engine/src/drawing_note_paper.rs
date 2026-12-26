@@ -2,8 +2,9 @@
 //! or ending at its place by its alignment ([`HAlign`], #20122), each line standing that way too (a note
 //! with no alignment, saved before them, is centred as a block with its lines starting at its left edge),
 //! at its own cap height or a dimension's, set in the drawing's lettering by the dimension's text
-//! rule ([`Text::set`]), with its own line breaks only. A note that points at the model has a leader
-//! from where each thing it points at is now to its text, ending in a dimension's arrowhead, with a
+//! rule ([`Text::set`]), with its own line breaks, and broken between words to its wrap width when it
+//! sets one (#25829). A note that points at the model has a leader
+//! from where each thing it points at is now to its text, ending as its sheet's dimensions end, with a
 //! landing on the side of the text it comes from: drawn once on each side, where the other leaders
 //! from that side meet it. A lost reference has no leader; the text stays where it is. A note on a
 //! view is centred on the view, as the view's lines are, and the scene moves it to the view's
@@ -19,20 +20,20 @@ use solidcraft_feature_drawing::leader;
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::cell::HAlign;
 use solidcraft_geom::drawing_view::ViewFrame;
-use solidcraft_geom::paper::annotate::{LANDING_PER_LINE_WIDTH, Leader};
+use solidcraft_geom::paper::annotate::{EndStyle, LANDING_PER_LINE_WIDTH, Leader};
 use solidcraft_geom::paper::{Group, Item, ObjectKind};
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{PaperFonts, TextAlign, TextStyle};
 
-use crate::drawing_dimension_paper::{ARROW, GAP_MM, Layout, LineRole, OnPaper, TEXT_MM, Text, placed};
+use crate::drawing_dimension_paper::{GAP_MM, Layout, LineRole, OnPaper, TEXT_MM, Text, placed, terminator};
 
 /// `note`, reading `text` (its content with its fields read), at its place (from its sheet's corner,
 /// or from its view's centre as its view's lines are), in lines `line_mm` wide, a leader ending at
 /// each of `tips`, the ends it points at that are found: its group, and where its leaders, their
 /// arrowheads and its text's box sit.
-pub fn note_group(note: &Note, text: &str, tips: &[Vec2], line_mm: f64, lettering: &PaperFonts) -> OnPaper {
+pub fn note_group(note: &Note, text: &str, tips: &[Vec2], line_mm: f64, ends: EndStyle, lettering: &PaperFonts) -> OnPaper {
     let cap_mm = note.cap_mm.unwrap_or(TEXT_MM);
-    let text = Text::set(Some(text), cap_mm, lettering, &style(note));
+    let text = Text::set_within(Some(text), cap_mm, note.wrap_mm, lettering, &style(note));
     // A note is its text: one whose text can't be set draws nothing, leaders included, and says why,
     // so the scene leaves it out rather than drawing an empty note.
     if text.why.is_some() {
@@ -47,7 +48,7 @@ pub fn note_group(note: &Note, text: &str, tips: &[Vec2], line_mm: f64, letterin
     // Whether a leader has drawn the landing on the text's left and on its right.
     let mut landed = [false; 2];
     for tip in tips {
-        let Some(drawn) = leader(*tip, centre, text.half, line_mm, &mut landed) else {
+        let Some(drawn) = leader(*tip, centre, text.half, line_mm, ends, &mut landed) else {
             why = why.or_else(|| Some("its leader ends too near its text to draw".to_string()));
             continue;
         };
@@ -134,7 +135,7 @@ pub fn label_group(view: u64, text: &str, cap_mm: f64, lettering: &PaperFonts) -
 /// The box `note`'s text, reading `text`, takes at its place by its alignment (from its sheet's corner, or from
 /// its view's centre), set in `lettering` as [`note_group`] sets it; None while it isn't set.
 pub fn text_box(note: &Note, text: &str, lettering: &PaperFonts) -> Option<Aabb2> {
-    let set = Text::set(Some(text), note.cap_mm.unwrap_or(TEXT_MM), lettering, &style(note));
+    let set = Text::set_within(Some(text), note.cap_mm.unwrap_or(TEXT_MM), note.wrap_mm, lettering, &style(note));
     if set.runs.is_empty() {
         return None;
     }
@@ -146,7 +147,7 @@ pub fn text_box(note: &Note, text: &str, lettering: &PaperFonts) -> Option<Aabb2
 /// landing on the side it comes from, unless one is drawn there (`landed`, left then right): then it
 /// ends where that landing starts. From over or under it, where a landing would run back through it,
 /// straight to the nearer side. None when it is too short for its arrowhead.
-fn leader(tip: Vec2, centre: Vec2, half: Vec2, line_mm: f64, landed: &mut [bool; 2]) -> Option<Vec<Item>> {
+fn leader(tip: Vec2, centre: Vec2, half: Vec2, line_mm: f64, ends: EndStyle, landed: &mut [bool; 2]) -> Option<Vec<Item>> {
     let landing = LANDING_PER_LINE_WIDTH * line_mm;
     let beside = half.x + GAP_MM;
     let (left, right) = (centre.x - beside, centre.x + beside);
@@ -159,7 +160,8 @@ fn leader(tip: Vec2, centre: Vec2, half: Vec2, line_mm: f64, landed: &mut [bool;
     };
     let side = landed.get_mut(usize::from(tip.x > centre.x))?;
     let landing_mm = landing_mm.filter(|_| !*side);
-    let items = Leader { points: vec![tip, Vec2::new(end, centre.y)], landing_mm, terminator: ARROW, width_mm: line_mm }.items().ok()?;
+    let items =
+        Leader { points: vec![tip, Vec2::new(end, centre.y)], landing_mm, terminator: terminator(ends, line_mm), width_mm: line_mm }.items().ok()?;
     *side |= landing_mm.is_some();
     Some(items)
 }

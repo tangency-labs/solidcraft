@@ -50,9 +50,20 @@ fn items_and_groups_are_the_catalogues() {
         }
     }
     assert_eq!(items.len(), 29, "each item stands in one run of rows");
-    assert_eq!(Item::ALL.len(), 30);
-    let (database, custom) = Item::ALL.split_at(29);
-    assert_eq!(custom, [Item::Custom]);
+    assert_eq!(Item::ALL.len(), 31);
+    let (database, extra) = Item::ALL.split_at(29);
+    assert_eq!(extra, [Item::CameraFilter, Item::Custom]);
+    assert_eq!(Item::CameraFilter.name(), "Camera filter (ISO 1948)");
+    assert_eq!(Item::CameraFilter.group(), Group::Speciality);
+    assert_eq!(Item::CameraFilter.family(), Family::CameraFilter);
+    assert_eq!(
+        Item::CameraFilter.threads().len(),
+        crate::threads::camera_filter::SIZES.len()
+    );
+    assert_eq!(
+        Item::from_name("  camera filter (iso 1948)  "),
+        Some(Item::CameraFilter)
+    );
     assert_eq!(Item::Custom.group(), Group::Custom);
     assert_eq!(Group::Custom.items(), [Item::Custom]);
     assert!(Item::Custom.threads().is_empty());
@@ -82,11 +93,11 @@ fn items_and_groups_are_the_catalogues() {
     );
     assert_eq!(
         Group::ALL.iter().map(|g| g.items().len()).sum::<usize>(),
-        30
+        31
     );
     assert_eq!(
         Family::ALL.iter().map(|f| f.items().len()).sum::<usize>(),
-        30
+        31
     );
 
     // The names the families' oracles give their items and groups.
@@ -464,7 +475,7 @@ const STI_ROOT: &str = "the STI family gives the tapped hole's diameters only (s
 fn public_view_against_the_file() {
     let table = read_csv(FILE);
     let all = catalogue::all();
-    assert_eq!(all.len(), ROWS);
+    assert_eq!(all.len(), ROWS + crate::threads::camera_filter::SIZES.len());
     let mut worst: HashMap<&str, (f64, usize, String)> = HashMap::new();
     let mut by_item: HashMap<(&str, &str), f64> = HashMap::new();
     let mut not_given = 0;
@@ -693,6 +704,9 @@ fn conversions_and_find_by_numbers() {
             FamilyThread::Buttress(x) => Thread::try_from(x)
                 .ok()
                 .filter(|_| buttress::Thread::try_from(t) == Ok(x)),
+            FamilyThread::CameraFilter(x) => Thread::try_from(x)
+                .ok()
+                .filter(|_| crate::threads::camera_filter::Thread::try_from(t) == Ok(x)),
             FamilyThread::Hose(x) => Thread::try_from(x)
                 .ok()
                 .filter(|_| hose::Thread::try_from(t) == Ok(x)),
@@ -751,6 +765,7 @@ fn conversions_and_find_by_numbers() {
         vec![
             (Family::Acme, 46),
             (Family::Buttress, 411),
+            (Family::CameraFilter, 28),
             (Family::Hose, 10),
             (Family::Knuckle, 62),
             (Family::Metric, 431),
@@ -823,7 +838,7 @@ fn every_offered_class_gives_its_limits() {
             }
         }
     }
-    assert_eq!((limits, tapers), (14_662, 87));
+    assert_eq!((limits, tapers), (15_280, 87));
 }
 
 /// The rows of every limits file through the catalogue: `catalogue::find` finds the row's thread, the thread
@@ -1127,7 +1142,7 @@ fn forms_and_their_angles() {
     assert_eq!(
         p,
         vec![
-            ("V", 17),
+            ("V", 18),
             ("buttress", 2),
             ("round", 1),
             ("rounded V", 6),
@@ -1972,7 +1987,7 @@ fn every_class_makes_a_modelled_groove() {
             made += 1;
         }
     }
-    assert_eq!((made, tapers), (14_662, 87));
+    assert_eq!((made, tapers), (15_280, 87));
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -2006,13 +2021,20 @@ fn an_items_facts_are_its_threads() {
             (!inside_alone, true),
             "{item}"
         );
-        let iso_metric = matches!(item, Item::IsoMetricCoarse | Item::IsoMetricFine);
+        let iso_metric = matches!(
+            item,
+            Item::IsoMetricCoarse | Item::IsoMetricFine | Item::CameraFilter
+        );
         let tip = iso_metric.then_some(catalogue::Tip::Iso4753);
         assert_eq!(item.tip(), tip, "{item}");
     }
     assert_eq!(
         catalogue::SeriesFamily::IsoMetric.items(),
-        [Item::IsoMetricCoarse, Item::IsoMetricFine]
+        [
+            Item::IsoMetricCoarse,
+            Item::IsoMetricFine,
+            Item::CameraFilter
+        ]
     );
     assert_eq!(
         catalogue::SeriesFamily::Unified.items(),
@@ -2028,7 +2050,7 @@ fn an_items_facts_are_its_threads() {
         .into_iter()
         .filter(|i| i.series_family().is_some())
         .count();
-    assert_eq!(in_a_family, 7);
+    assert_eq!(in_a_family, 8);
     assert_eq!(
         (Item::Unc.unit(), Item::BsptR.unit(), Item::Custom.unit()),
         (Unit::Inch, Unit::Millimetre, Unit::Millimetre)

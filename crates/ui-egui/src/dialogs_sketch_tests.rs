@@ -159,6 +159,23 @@ form_case!(chamfer_two, "sketch.chamfer.two_distance", ["Chamfer Type", "Distanc
 form_case!(chamfer_angle, "sketch.chamfer.distance_angle", ["Chamfer Type", "Distance 1", "Angle"]);
 form_case!(equation_curve, "sketch.equation_curve", ["Form", "x(t)", "y(t)", "Start", "End", "Tolerance"]);
 
+/// #32977: the Equation Curve window is two cards wide, so a formula with a few parameter names
+/// in it can be read; the other sketch windows keep a card's width.
+#[test]
+fn equation_curve_window_is_wide_enough_for_a_long_formula() {
+    let card = Tokens::get().form_card_width;
+    let mut h = fixture();
+    h.app.start("sketch.equation_curve");
+    h.settle();
+    assert_eq!(card_width(h.app.dialog.as_ref().expect("the equation window")), 2.0 * card);
+    scenario::check(&mut h, &json!({"windows_fit": {"max_width": card * 2.5}})).expect("the window is drawn about two cards wide");
+    assert!(scenario::check(&mut h, &json!({"windows_fit": {"max_width": card * 1.5}})).is_err(), "and wider than a card");
+    h.app.dialog = None;
+    h.app.start("sketch.offset");
+    h.settle();
+    assert_eq!(card_width(h.app.dialog.as_ref().expect("the offset window")), card);
+}
+
 /// Equation Curve (#8352): OK draws the curve from the window's formulas; its context menu
 /// reopens the window on them, and OK then edits that curve instead of drawing another.
 #[test]
@@ -552,6 +569,26 @@ fn apply_commits_once_keeps_values_and_waits_for_new_selection_ok_closes() {
         h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
         h.settle();
         assert!(h.app.dialog.is_none(), "{command}: OK closes");
+    }
+}
+
+/// OK in the Offset dialog follows the drawing line type, as the command does (#37055): construction
+/// curves in Construction mode, normal ones in Normal mode and in Centerline mode.
+#[test]
+fn ok_in_the_offset_dialog_follows_construction_mode() {
+    for (mode, construction) in [(1, true), (0, false), (2, false)] {
+        let mut h = fixture();
+        crate::sketch_palette::set_mode(&mut h.app, mode);
+        let sketch = |h: &Harness| h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap().clone();
+        let before = sketch(&h).curves.len();
+        h.app.dialog = Some(picked(&h, "sketch.offset"));
+        h.settle();
+        h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none(), "mode {mode}: {:?}", h.app.status);
+        let made = sketch(&h).curves.split_off(before);
+        assert!(!made.is_empty() && made.iter().all(|c| c.construction == construction), "mode {mode}: {made:?}");
+        crate::sketch_palette::set_mode(&mut h.app, 0);
     }
 }
 
@@ -1512,6 +1549,30 @@ fn project_tangent_chain_projects_the_smooth_outline() {
     assert!(h.app.dialog.is_none());
     let (text, _, error) = h.app.status.clone().expect("Project says what it added");
     assert!(!error && text.contains("8 curves"), "{text}");
+}
+
+#[test]
+fn project_tangent_chain_stops_at_a_corner_in_the_source_sketch() {
+    let mut h = Harness::new();
+    let source = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[20,0]],"ids":["base"]})).unwrap();
+    h.app.run("sketch.arc.center_point", json!({"center":[20,10],"start":[20,0],"end":[30,10],"id":"bend"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[30,10],[30,30],[50,30]],"ids":["rise","corner"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let target = h.app.run("sketch.create", json!({"plane":"XY","offset":20})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.start("sketch.project");
+    h.settle();
+    let pick = Sel::ExternalSketchCurve { sketch: source, id: "bend".into() };
+    h.app.dialog.as_mut().unwrap().pick(&h.app.session, pick);
+    h.frames(2);
+    assert_eq!(external_curves(&h, source), ["bend"]);
+    h.step(&json!({"click":{"handle":"dialog:Tangent Chain"}})).unwrap();
+    h.frames(2);
+    assert_eq!(external_curves(&h, source), ["base", "bend", "rise"]);
+    h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none());
+    assert_eq!(h.app.session.doc.sketch(target).unwrap().curves.len(), 3);
 }
 
 /// When the Sketch Palette is in Construction mode, Project starts with Construction ticked.

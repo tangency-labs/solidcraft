@@ -2,7 +2,7 @@
 use super::*;
 use solidcraft_geom::{
     bspline::{HPoint, NurbsSurface},
-    tess::{EvalSurface, from_kernel3},
+    tess::EvalSurface,
 };
 use solidcraft_kernel::api::Vec2;
 
@@ -69,8 +69,7 @@ pub(super) fn display_mesh(
         .iter()
         .map(|&point| {
             let uv = support.parameters(placement.point(point), None, tolerance)?;
-            let (point, du, dv) =
-                support.surface.derivs(uv[0], uv[1]).map(from_kernel3).ok_or_else(|| invalid("Surface display lost its fitted guide endpoint"))?;
+            let (point, du, dv) = support.surface.derivs(uv[0], uv[1]).ok_or_else(|| invalid("Surface display lost its fitted guide endpoint"))?;
             let parameter_scale = [0, 1].map(|d| domain.range[d].map_or(uv[d].abs(), |(a, b)| a.abs().max(b.abs()).max(b - a)).max(uv[d].abs()));
             let roundoff = 1024.0 * f64::EPSILON * (point.len() + du.len() * parameter_scale[0] + dv.len() * parameter_scale[1]);
             Ok((point, roundoff))

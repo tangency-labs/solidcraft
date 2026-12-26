@@ -1,4 +1,5 @@
 //! Numerical constraints for one damped boundary Match iteration.
+use cad_geom::symmetry::MirrorPlane;
 use solidcore_kernel::eval::{plan::SurfaceJet, vec::VecExt};
 use solidcore_kernel::geom::regularized_fit;
 use solidcore_kernel::math::det;
@@ -92,7 +93,7 @@ pub fn closest<T, E>(
 
 /// Position, tangent-plane angle (degrees), and relative curvature residual.
 pub fn residual(jet: SurfaceJet, target: Target, order: usize, diagonal: f64) -> Result<[f64; 3]> {
-    let mut out = [jet.point.distance(target.point), 0.0, 0.0];
+    let mut out = [Vec3::from(jet.point).distance(target.point), 0.0, 0.0];
     if !out[0].is_finite() || !diagonal.is_finite() || diagonal < 0.0 || order > 2 {
         return Err(bad("invalid Match residual input"));
     }
@@ -101,6 +102,7 @@ pub fn residual(jet: SurfaceJet, target: Target, order: usize, diagonal: f64) ->
     }
     let normal = jet
         .normal()
+        .map(Vec3::from)
         .ok_or_else(|| bad("Match produced a singular boundary surface"))?;
     let target_normal = target
         .normal
@@ -128,6 +130,7 @@ pub fn residual(jet: SurfaceJet, target: Target, order: usize, diagonal: f64) ->
     let target_sign = if target
         .support
         .normal()
+        .map(Vec3::from)
         .ok_or_else(|| bad("singular Match support"))?
         .dot(target_normal)
         < 0.0
@@ -138,12 +141,12 @@ pub fn residual(jet: SurfaceJet, target: Target, order: usize, diagonal: f64) ->
     };
     for (u, v, weight) in [(a, a, 1.0), (a, b, 2.0), (b, b, 1.0)] {
         let source = jet
-            .curvature(u, v)
+            .curvature(u.into(), v.into())
             .ok_or_else(|| bad("invalid matched curvature"))?
             * source_sign;
         let target = target
             .support
-            .curvature(u, v)
+            .curvature(u.into(), v.into())
             .ok_or_else(|| bad("support curvature is unavailable"))?
             * target_sign;
         error += det::powi(source - target, 2) * weight;
@@ -159,40 +162,46 @@ pub fn residual(jet: SurfaceJet, target: Target, order: usize, diagonal: f64) ->
 /// Reflection partners in the solve's ordered control columns.
 pub struct MirrorColumns {
     partners: Vec<usize>,
-    axis: usize,
+    /// Only its normal counts: the columns are displacements.
+    plane: MirrorPlane,
 }
 
 impl MirrorColumns {
-    /// Create a checked involution with one sign-flipped axis.
-    pub fn new(partners: Vec<usize>, axis: usize) -> Result<Self> {
-        if axis >= 3
-            || partners.len() > 256
-            || partners
+    /// Create a checked involution mirrored about a plane with the given normal, made unit as
+    /// [`MirrorPlane::new`] does; a normal of no length by that measure is refused.
+    pub fn new(partners: Vec<usize>, normal: [f64; 3]) -> Result<Self> {
+        let involution = partners.len() <= 256
+            && partners
                 .iter()
                 .enumerate()
-                .any(|(index, &partner)| partners.get(partner) != Some(&index))
-        {
-            return Err(bad("invalid Match mirror columns"));
+                .all(|(index, &partner)| partners.get(partner) == Some(&index));
+        match MirrorPlane::new(normal.into(), 0.0) {
+            Some(plane) if involution => Ok(Self { partners, plane }),
+            _ => Err(bad("invalid Match mirror columns")),
         }
-        Ok(Self { partners, axis })
     }
 
+    /// The nearest columns that are mirrored; a control paired with itself keeps its in-plane part.
     fn project(&self, row: &mut [f64]) -> Result<()> {
+        let reflect =
+            |v: Vec3| Vec3::from_array(self.plane.reflect_vector(v.to_array().into()).into());
+        let column = |control: usize| 3 * control..3 * control + 3;
         for (i, &partner) in self.partners.iter().enumerate().filter(|&(i, p)| i <= *p) {
-            for axis in 0..3 {
-                let (a, b) = (3 * i + axis, 3 * partner + axis);
-                let sign = if axis == self.axis { -1.0 } else { 1.0 };
-                let va = *row
-                    .get(a)
+            let [a, b] = [i, partner].map(|control| {
+                let values = row.get(column(control))?.try_into().ok()?;
+                Some(Vec3::from_array(values))
+            });
+            let (Some(a), Some(b)) = (a, b) else {
+                return Err(bad("invalid Match mirror column"));
+            };
+            let value = (a + reflect(b)) * 0.5;
+            for (control, value) in [(i, value), (partner, reflect(value))] {
+                let slots = row
+                    .get_mut(column(control))
                     .ok_or_else(|| bad("invalid Match mirror column"))?;
-                let vb = *row
-                    .get(b)
-                    .ok_or_else(|| bad("invalid Match mirror column"))?;
-                let value = (va + sign * vb) * 0.5;
-                *row.get_mut(a)
-                    .ok_or_else(|| bad("invalid Match mirror column"))? = value;
-                *row.get_mut(b)
-                    .ok_or_else(|| bad("invalid Match mirror column"))? = sign * value;
+                for (slot, value) in slots.iter_mut().zip(value.to_array()) {
+                    *slot = value;
+                }
             }
         }
         Ok(())
@@ -315,7 +324,7 @@ pub fn step(
             .iter()
             .map(|&[position, ..]| position)
             .collect::<Vec<_>>();
-        let difference = target.point - jet.point;
+        let difference = target.point - Vec3::from(jet.point);
         if station.vertex || target.corner {
             rows.xyz(&position, difference, 10.0)?;
         } else {
@@ -352,7 +361,7 @@ pub fn step(
             .normalized()
             .ok_or_else(|| bad("Match support has no transverse tangent"))?;
         let [u, v] = station.across;
-        let before = original.du * u + original.dv * v;
+        let before = Vec3::from(original.du) * u + Vec3::from(original.dv) * v;
         let scale = before.len();
         if scale < 1e-8 {
             return Err(bad("the source opening has no transverse extent"));
@@ -363,7 +372,7 @@ pub fn step(
         } else {
             projected
         };
-        let across = jet.du * u + jet.dv * v;
+        let across = Vec3::from(jet.du) * u + Vec3::from(jet.dv) * v;
         let coefficients = response
             .iter()
             .map(|&[_, du, dv, ..]| du * u + dv * v)
@@ -383,6 +392,7 @@ pub fn step(
         let sign = if target
             .support
             .normal()
+            .map(Vec3::from)
             .ok_or_else(|| bad("singular Match support"))?
             .dot(normal)
             < 0.0
@@ -401,16 +411,23 @@ pub fn step(
             (transverse, transverse),
         ]
         .into_iter()
-        .map(|(a, b)| target.support.curvature(a, b).map_or(0.0, f64::abs))
+        .map(|(a, b)| {
+            target
+                .support
+                .curvature(a.into(), b.into())
+                .map_or(0.0, f64::abs)
+        })
         .fold(1.0 / diagonal.max(1e-6), f64::max);
         for (field, a, b, actual) in [
             (3, jet.du, jet.du, jet.duu),
             (4, jet.du, jet.dv, jet.duv),
             (5, jet.dv, jet.dv, jet.dvv),
-        ] {
+        ]
+        .map(|(field, a, b, actual)| (field, Vec3::from(a), Vec3::from(b), Vec3::from(actual)))
+        {
             let desired = target
                 .support
-                .curvature(a, b)
+                .curvature(a.into(), b.into())
                 .ok_or_else(|| bad("support curvature is unavailable"))?
                 * sign;
             let residual = desired - normal.dot(actual);
@@ -437,6 +454,23 @@ pub fn step(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mirror_columns_take_any_plane() {
+        // Controls 0 and 2 mirror each other, control 1 lies on the plane. About x + z = 0 a
+        // vector (x, y, z) becomes (-z, y, -x), so the mean of control 0 and the image of
+        // control 2 is (-2, -1.3, -0.6) and (-3.6, 2.9, -2.2) halved.
+        let mut row = [-2.0, -1.3, -0.6, 0.1, 0.8, 1.5, 2.2, 2.9, 3.6];
+        let columns = MirrorColumns::new(vec![2, 1, 0], [5.0, 0.0, 5.0]).unwrap();
+        columns.project(&mut row).unwrap();
+        let expected = [-2.8, 0.8, -1.4, -0.7, 0.8, 0.7, 1.4, 0.8, 2.8];
+        for (value, expected) in row.iter().zip(expected) {
+            assert!((value - expected).abs() < 1e-14, "{row:?}");
+        }
+        assert!(columns.project(&mut row[..8]).is_err());
+        assert!(MirrorColumns::new(vec![1, 1], [1.0, 0.0, 0.0]).is_err());
+        assert!(MirrorColumns::new(vec![0], [0.0; 3]).is_err());
+    }
 
     #[test]
     fn closest_station_wraps_and_preserves_callback_failure() {
@@ -472,12 +506,12 @@ mod tests {
     #[test]
     fn residual_measures_position_plane_angle_and_oriented_curvature() {
         let flat = SurfaceJet {
-            point: Vec3::ZERO,
-            du: Vec3::X,
-            dv: Vec3::Y,
-            duu: Vec3::ZERO,
-            duv: Vec3::ZERO,
-            dvv: Vec3::ZERO,
+            point: (Vec3::ZERO).into(),
+            du: (Vec3::X).into(),
+            dv: (Vec3::Y).into(),
+            duu: (Vec3::ZERO).into(),
+            duv: (Vec3::ZERO).into(),
+            dvv: (Vec3::ZERO).into(),
         };
         let target = Target {
             corner: false,
@@ -487,8 +521,8 @@ mod tests {
             support: flat,
         };
         let curved = SurfaceJet {
-            duu: Vec3::Z * 0.5,
-            dvv: Vec3::Z * 0.25,
+            duu: (Vec3::Z * 0.5).into(),
+            dvv: (Vec3::Z * 0.25).into(),
             ..flat
         };
         let [position, angle, curvature] = residual(curved, target, 2, 4.0).unwrap();
@@ -496,13 +530,13 @@ mod tests {
         assert_eq!(angle, 0.0);
         assert!((curvature - 0.3125_f64.sqrt() * 4.0).abs() < 1e-12);
         let tilted = SurfaceJet {
-            dv: Vec3::Y + Vec3::Z,
+            dv: (Vec3::Y + Vec3::Z).into(),
             ..flat
         };
         assert!((residual(tilted, target, 1, 4.0).unwrap()[1] - 45.0).abs() < 1e-12);
         assert!(residual(
             SurfaceJet {
-                dv: Vec3::X,
+                dv: (Vec3::X).into(),
                 ..flat
             },
             target,
@@ -515,12 +549,12 @@ mod tests {
     #[test]
     fn interior_curve_match_can_slide_along_its_tangent() {
         let jet = SurfaceJet {
-            point: Vec3::ZERO,
-            du: Vec3::X,
-            dv: Vec3::Y,
-            duu: Vec3::ZERO,
-            duv: Vec3::ZERO,
-            dvv: Vec3::ZERO,
+            point: (Vec3::ZERO).into(),
+            du: (Vec3::X).into(),
+            dv: (Vec3::Y).into(),
+            duu: (Vec3::ZERO).into(),
+            duv: (Vec3::ZERO).into(),
+            dvv: (Vec3::ZERO).into(),
         };
         let target = Target {
             corner: false,
@@ -552,7 +586,7 @@ mod tests {
             vertex: true,
             ..station
         };
-        let mirror = MirrorColumns::new(vec![0], 0).unwrap();
+        let mirror = MirrorColumns::new(vec![0], [1.0, 0.0, 0.0]).unwrap();
         let incompatible = step(
             std::iter::once((station, target, jet, jet)),
             &[vec![[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]]],

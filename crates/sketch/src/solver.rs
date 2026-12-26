@@ -20,6 +20,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_kernel::curves::{CurveAt, CurveOrder};
 
 use crate::decompose::Budget;
+use crate::dims::LinearAxis;
 use crate::linalg::{Mat, Reduced, solve as lin_solve, solve_unless};
 use crate::model::{ConstraintKind, CurveKind, Sketch, TwoCircles};
 #[cfg(feature = "solver-profiling")]
@@ -54,7 +55,7 @@ const SPARSE_MIN_VARS: usize = 64;
 /// its geometry left alone.
 pub const MAX_COMPONENT_VARS: usize = 4_000;
 /// Converged when every residual is below this (mm).
-const TOL: f64 = 1e-9;
+pub const TOL: f64 = 1e-9;
 /// A solution is accepted when every residual is below this (mm).
 const ACCEPT: f64 = 1e-6;
 /// A solve that only asks whether it succeeds ([`Analysis::StatusOnly`], the held solves of a
@@ -258,8 +259,8 @@ fn layout(sk: &Sketch, hold: &Hold) -> Layout {
         .enumerate()
         .map(|(i, c)| match c.kind {
             CurveKind::Circle { .. } | CurveKind::Ellipse { .. }
-                if c.link.is_none()
-                    && !c.fixed
+                if !c.fixed
+                    && (c.link.is_none() || sk.is_closed_group_text_curve(i))
                     && !hold.radii.contains(&i)
                     && !sk.offset_circle_follows_source(i)
                     && open.as_ref().is_none_or(|inside| inside.get(i).copied().unwrap_or(false)) =>
@@ -730,25 +731,40 @@ impl State<'_> {
         if curve.reversed { -sweep } else { sweep }
     }
     /// What a line-to-circle distance measures: the gap from line `l` to the edge of circle or
-    /// arc `c`, or (`inside`) how far the edge reaches past the line.
-    fn line_circle_gap(&self, l: usize, c: usize, inside: bool) -> f64 {
+    /// arc `c`, or (`inside`) how far the edge reaches past the line, or (`far`) the distance
+    /// to the far edge of the circle.
+    fn line_circle_gap(&self, l: usize, c: usize, inside: bool, far: bool) -> f64 {
         let (a, b) = self.line(l);
         let (cc, r) = self.round(c);
         let d = line_dist(cc, a, b).abs();
-        if inside { r - d } else { d - r }
+        if far {
+            d + r
+        } else if inside {
+            r - d
+        } else {
+            d - r
+        }
     }
     /// What a point-to-circle distance measures: the gap from point `p` to the edge of circle
-    /// or arc `c`, or (`inside`) how far within the edge the point lies.
-    fn point_circle_gap(&self, p: usize, c: usize, inside: bool) -> f64 {
+    /// or arc `c`, or (`inside`) how far within the edge the point lies, or (`far`) the distance
+    /// to the far edge, across the centre; along `axis`.
+    fn point_circle_gap(&self, p: usize, c: usize, inside: bool, far: bool, axis: LinearAxis) -> f64 {
         let (cc, r) = self.round(c);
-        let d = self.p(p).dist(cc);
-        if inside { r - d } else { d - r }
+        cad_geom::sketch::circle_edge_gap(cad_geom::sketch::apart_along(cc, self.p(p), axis.dir()).0, r, inside, far)
     }
-    /// What a distance between two circles or arcs measures, as they lie (`circles`).
-    fn circle_circle_gap(&self, a: usize, b: usize, circles: TwoCircles) -> f64 {
+    /// What a distance between two circles or arcs measures, as they lie (`circles`), along
+    /// `axis`.
+    fn circle_circle_gap(&self, a: usize, b: usize, circles: TwoCircles, axis: LinearAxis) -> f64 {
         let (ca, ra) = self.round(a);
         let (cb, rb) = self.round(b);
-        circles.gap(ca.dist(cb), ra, rb)
+        circles.gap(cad_geom::sketch::apart_along(ca, cb, axis.dir()).0, ra, rb)
+    }
+    /// What a distance between two circles or arcs reads, as they lie: the gap, kept a distance
+    /// when a far edge has since moved inside the other circle ([`TwoCircles::measured`]).
+    fn circle_circle_measured(&self, a: usize, b: usize, circles: TwoCircles, axis: LinearAxis) -> f64 {
+        let (ca, ra) = self.round(a);
+        let (cb, rb) = self.round(b);
+        circles.measured(cad_geom::sketch::apart_along(ca, cb, axis.dir()).0, ra, rb)
     }
     fn slot_length(&self, a: usize, b: usize) -> f64 {
         let (ca, ra) = self.round(a);
@@ -780,11 +796,45 @@ impl State<'_> {
             }
         }
     }
-    /// Unit tangent of any curve at its point `p` (an end point for open free-form curves).
+    /// Direction of curve `c` where it passes nearest `q` (not of unit length), read from its
+    /// exact pieces, or for a general weighted spline (no `Seg2` form) from its rational curve,
+    /// as [`State::freeform_dist`] reads it.
+    fn direction_nearest(&self, c: usize, q: Vec2) -> Option<Vec2> {
+        if let Some(CurveKind::Spline { pts, control, periodic, degree, nurbs: Some(n), .. }) = self.sk.curves.get(c).map(|c| &c.kind) {
+            let p = self.spline_points(pts, *periodic && !*control);
+            if let Some(record) = self.memoized(c, |m| &mut m.records, spline_memo::record_size, || n.rational_record(&p, *degree)) {
+                let hit = solidcraft_kernel::curves::closest_point(&record, [q.x, q.y, 0.0], 1e-9).ok().flatten()?;
+                let Some(CurveAt::Velocity { first, .. }) =
+                    solidcraft_kernel::curves::curve_at(&record, hit.parameter, CurveOrder::Velocity).ok().flatten()
+                else {
+                    return None;
+                };
+                return Some(Vec2::new(first.x, first.y));
+            }
+        }
+        let mut best: Option<(f64, Vec2)> = None;
+        for seg in self.segs(c) {
+            let t = seg.closest_param(q);
+            let d = q.dist(seg.point_at(t));
+            if best.is_none_or(|(b, _)| d < b) {
+                best = Some((d, seg.derivative(t)));
+            }
+        }
+        best.map(|(_, d)| d)
+    }
+    /// Unit tangent of any curve at point `p`: at its own end for an open free-form curve, else
+    /// where its exact pieces pass nearest `p` (a point held on it, or the end of another curve
+    /// joined to it by Coincident).
     fn tangent_at(&self, c: usize, p: usize) -> Option<Vec2> {
         match self.sk.curves.get(c).map(|c| &c.kind)? {
-            CurveKind::Line { a, b } => (self.p(*b) - self.p(*a)).normalized(),
+            CurveKind::Line { a, b } => cad_geom::sketch::line_direction(self.p(*a), self.p(*b)),
             CurveKind::Circle { .. } | CurveKind::Arc { .. } => (self.p(p) - self.round(c).0).perp().normalized(),
+            // Not at its own end: a point held on the curve, or another curve's end joined to it.
+            // An ellipse has no end.
+            kind @ (CurveKind::Spline { .. } | CurveKind::Conic { .. }) if kind.ends().is_none_or(|(s, e)| p != s && p != e) => {
+                self.direction_nearest(c, self.p(p))?.normalized()
+            }
+            CurveKind::Ellipse { .. } => self.direction_nearest(c, self.p(p))?.normalized(),
             CurveKind::Spline { pts, control, periodic, handles, .. } => {
                 let q = self.spline_points(pts, *periodic && !*control);
                 if handles.is_empty() {
@@ -797,17 +847,9 @@ impl State<'_> {
             CurveKind::Conic { a, b, apex, .. } => {
                 if p == *a {
                     (self.p(*apex) - self.p(*a)).normalized()
-                } else if p == *b {
-                    (self.p(*b) - self.p(*apex)).normalized()
                 } else {
-                    None
+                    (self.p(*b) - self.p(*apex)).normalized()
                 }
-            }
-            CurveKind::Ellipse { .. } => {
-                let poly = self.poly(c);
-                let q = self.p(p);
-                let k = (0..poly.len().saturating_sub(1)).min_by(|i, j| poly[*i].dist(q).total_cmp(&poly[*j].dist(q)))?;
-                (*poly.get(k + 1)? - *poly.get(k)?).normalized()
             }
         }
     }
@@ -895,6 +937,8 @@ fn line_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
 /// Residual rows of one constraint.
 fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
     use ConstraintKind::*;
+    #[cfg(test)]
+    crate::tests::count_constraint_check();
     match *k {
         PatternPoint { p, q, center, angle, mut offset, directions } => {
             for (l, distance) in directions.into_iter().flatten() {
@@ -986,8 +1030,7 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
                     let (p0, p1) = s.line(o);
                     poly.iter().map(|q| line_dist(*q, p0, p1)).collect()
                 } else if s.is_freeform(o) {
-                    let other = s.poly(o);
-                    poly.iter().map(|q| crate::curves::polyline_signed_dist(&other, *q)).collect()
+                    crate::curves::polyline_signed_dists(&s.poly(o), &poly)
                 } else {
                     let (cc, r) = s.round(o);
                     poly.iter().map(|q| q.dist(cc) - r).collect()
@@ -1088,9 +1131,9 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
             // At zero this is point-on-line; the signed distance retains its slope.
             out.push(if value.abs() <= TOL { d } else { d.abs() - value });
         }
-        LineCircleDistance { l, c, value, inside } => out.push(s.line_circle_gap(l, c, inside) - value),
-        PointCircleDistance { p, c, value, inside } => out.push(s.point_circle_gap(p, c, inside) - value),
-        CircleCircleDistance { a, b, value, circles } => out.push(s.circle_circle_gap(a, b, circles) - value),
+        LineCircleDistance { l, c, value, inside, far } => out.push(s.line_circle_gap(l, c, inside, far) - value),
+        PointCircleDistance { p, c, value, inside, far, axis } => out.push(s.point_circle_gap(p, c, inside, far, axis) - value),
+        CircleCircleDistance { a, b, value, circles, axis } => out.push(s.circle_circle_gap(a, b, circles, axis) - value),
         // A length within convergence tolerance of zero means the line's two ends meet:
         // the component rows keep both directions constrained even when they do, the way a
         // coincidence does (the same treatment a distance of zero gets above).
@@ -1167,9 +1210,10 @@ fn measure(s: &State, k: &ConstraintKind) -> Option<f64> {
             let (a, b) = s.line(l);
             line_dist(s.p(p), a, b).abs()
         }
-        LineCircleDistance { l, c, inside, .. } => s.line_circle_gap(l, c, inside),
-        PointCircleDistance { p, c, inside, .. } => s.point_circle_gap(p, c, inside),
-        CircleCircleDistance { a, b, circles, .. } => s.circle_circle_gap(a, b, circles),
+        LineCircleDistance { l, c, inside, far, .. } => s.line_circle_gap(l, c, inside, far),
+        // A reference dimension whose point has since crossed the edge still reads a distance.
+        PointCircleDistance { p, c, inside, far, axis, .. } => s.point_circle_gap(p, c, inside, far, axis).abs(),
+        CircleCircleDistance { a, b, circles, axis, .. } => s.circle_circle_measured(a, b, circles, axis),
         Length { l, .. } => {
             let (a, b) = s.line(l);
             a.dist(b)
@@ -1343,11 +1387,13 @@ fn block_residuals(s: &State, b: &Block, out: &mut Vec<f64>) {
     }
 }
 
-/// Every (point, curve) pair of a point-on-curve constraint, sorted (for [`touch_point`]).
+/// Every (point, curve) pair of a point-on-curve constraint, sorted (for [`touch_point`]). A
+/// driven one holds nothing, so it is left out.
 pub(crate) fn points_on_curves(sk: &Sketch) -> Vec<(usize, usize)> {
     let mut on: Vec<(usize, usize)> = sk
         .constraints
         .iter()
+        .filter(|c| !c.driven)
         .filter_map(|c| match c.kind {
             ConstraintKind::PointOnCurve { p, c } => Some((p, c)),
             _ => None,
@@ -1368,6 +1414,8 @@ pub(crate) struct TouchIndex {
     /// Non-driven `Midpoint` points with `p < sk.points.len()`, grouped by line index in exact
     /// constraint order.
     midpoints_by_line: std::collections::HashMap<usize, Vec<usize>>,
+    /// Where a `Coincident` root is held: the position of a fixed point of its class.
+    held: std::collections::HashMap<usize, Vec2>,
 }
 
 impl TouchIndex {
@@ -1398,7 +1446,13 @@ impl TouchIndex {
                 on_curve_by_curve.entry(c).or_default().push(p);
             }
         }
-        Self { roots: parent, on_curve_by_curve, midpoints_by_line }
+        let mut held = std::collections::HashMap::new();
+        for ((point, root), fixed) in sk.points.iter().zip(&parent).zip(sk.fixed_points()) {
+            if fixed {
+                held.entry(*root).or_insert(point.pos);
+            }
+        }
+        Self { roots: parent, on_curve_by_curve, midpoints_by_line, held }
     }
 
     fn root(&self, p: usize) -> usize {
@@ -1412,10 +1466,16 @@ impl TouchIndex {
     fn midpoints(&self, c: usize) -> &[usize] {
         self.midpoints_by_line.get(&c).map_or(&[], Vec::as_slice)
     }
+
+    /// Where point `p` is held: fixed, or tied by `Coincident` to a fixed point.
+    fn held_at(&self, p: usize) -> Option<Vec2> {
+        self.held.get(&self.root(p)).copied()
+    }
 }
 
-/// A point where a tangency must happen: an end point shared by the two curves, or a line end
-/// point constrained onto the round curve (`on_curve` from [`points_on_curves`]).
+/// A point where a tangency must happen: an end point shared by the two curves, a line end
+/// point constrained onto the round curve (`on_curve` from [`points_on_curves`]), one reached
+/// through `Coincident` constraints, or a point of one curve held on the other, fixed, curve.
 pub(crate) fn touch_point(sk: &Sketch, k: &ConstraintKind, on_curve: &[(usize, usize)], index: &mut Option<TouchIndex>) -> Option<usize> {
     let ConstraintKind::Tangent { a, b } = *k else { return None };
     let ends = |c: usize| sk.curves.get(c).and_then(|c| c.kind.ends()).map(|(p, q)| [p, q]);
@@ -1431,6 +1491,46 @@ pub(crate) fn touch_point(sk: &Sketch, k: &ConstraintKind, on_curve: &[(usize, u
     }
     let index = index.get_or_insert_with(|| TouchIndex::build(sk, on_curve));
     contact_through_coincident(sk, a, b, ea, eb, index)
+        .or_else(|| contact_on_fixed_curve(sk, a, ea, b, index))
+        .or_else(|| contact_on_fixed_curve(sk, b, eb, a, index))
+}
+
+/// A point of curve `a` (an end in `ends`, a point-on-curve or a line's middle) that is held
+/// where it lies on the fixed curve `b`. The two curves then meet there, so a tangency can only
+/// touch there. Without this the distance form is left, and the touch point is its double root
+/// (see [`contact_through_coincident`]). Lines, circles and arcs only.
+fn contact_on_fixed_curve(sk: &Sketch, a: usize, ends: &[usize], b: usize, index: &TouchIndex) -> Option<usize> {
+    let plain =
+        |c: usize| matches!(sk.curves.get(c).map(|c| &c.kind), Some(CurveKind::Line { .. } | CurveKind::Circle { .. } | CurveKind::Arc { .. }));
+    if !plain(a) || !plain(b) {
+        return None;
+    }
+    let held = |p: usize| index.held_at(p);
+    // A held point lies on a fixed curve by the solver's own measure, as an earlier solve may have
+    // left it there: a data test on constants, not a search for a point that is merely near.
+    let on = |gap: f64| gap.abs() <= TOL;
+    let curve = sk.curves.get(b)?;
+    let lies: Box<dyn Fn(Vec2) -> bool> = match curve.kind {
+        CurveKind::Line { a: p, b: q } => {
+            let (p, q) = (held(p)?, held(q)?);
+            if p.dist(q) <= TOL {
+                return None;
+            }
+            Box::new(move |at| on(line_dist(at, p, q)))
+        }
+        CurveKind::Circle { c, r } if curve.fixed || curve.link.is_some() => {
+            let c = held(c)?;
+            Box::new(move |at| on(at.dist(c) - r))
+        }
+        CurveKind::Arc { c, a: p, b: q } => {
+            let (c, p, _) = (held(c)?, held(p)?, held(q)?);
+            let r = c.dist(p);
+            Box::new(move |at| on(at.dist(c) - r))
+        }
+        _ => return None,
+    };
+    let n = sk.points.len();
+    ends.iter().chain(index.on_curve(a)).chain(index.midpoints(a)).copied().find(|&p| p < n && held(p).is_some_and(&lies))
 }
 
 /// Whether curve `c` is a straight line.
@@ -1632,14 +1732,23 @@ fn distance_opening_slope(s: &State, b: &Block, v: usize) -> Option<f64> {
         _ => 0.0,
     };
     match b {
-        Block::User(_, ConstraintKind::Distance { p, q, value }) if *value > TOL => {
-            let d = s.p(*q) - s.p(*p);
+        // A line's length is the distance between its two ends.
+        Block::User(_, k) if matches!(**k, ConstraintKind::Distance { value, .. } | ConstraintKind::Length { value, .. } if value > TOL) => {
+            let (p, q) = match **k {
+                ConstraintKind::Distance { p, q, .. } => (p, q),
+                ConstraintKind::Length { l, .. } => match s.sk.curves.get(l).map(|c| &c.kind) {
+                    Some(CurveKind::Line { a, b }) => (*a, *b),
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            let d = s.p(q) - s.p(p);
             if d.len() > TOL {
                 return None;
             }
             // Unequal nonzero components avoid symmetry with axes and 45-degree guides.
             let direction = d.normalized().unwrap_or(Vec2::new(0.6, 0.8));
-            Some(point(*q, direction) - point(*p, direction))
+            Some(point(q, direction) - point(p, direction))
         }
         // The same for a horizontal or vertical distance: the magnitude has no slope where the
         // two points line up, so open towards `q` being past `p` along the axis.
@@ -1650,6 +1759,47 @@ fn distance_opening_slope(s: &State, b: &Block, v: usize) -> Option<f64> {
         Block::User(_, ConstraintKind::DistanceY { p, q, value }) if *value > TOL && (s.p(*q).y - s.p(*p).y).abs() <= TOL => {
             let axis = Vec2::new(0.0, 1.0);
             Some(point(*q, axis) - point(*p, axis))
+        }
+        // Two circles measured along x or y: where their centres line up across the axis, open
+        // towards the second centre being past the first along it, as for two points. The gap
+        // between crossing or nested circles shrinks as their centres move apart, so its slope
+        // that way is negative. Only the centres need this: a radius keeps its own slope.
+        Block::User(_, ConstraintKind::CircleCircleDistance { a, b, value, circles, axis }) => {
+            let dir = axis.dir()?;
+            let centre = |c: usize| match s.sk.curves.get(c).map(|x| &x.kind) {
+                Some(CurveKind::Circle { c: centre, .. } | CurveKind::Arc { c: centre, .. }) => Some(*centre),
+                _ => None,
+            };
+            let (p, q) = (centre(*a)?, centre(*b)?);
+            let apart = circles.centres_apart(*value, s.round(*a).1, s.round(*b).1);
+            let moves = |c: usize| matches!(s.lay.pvar.get(c).copied().flatten(), Some(first) if v == first || v == first + 1);
+            if apart <= TOL || !(moves(p) || moves(q)) || cad_geom::sketch::apart_along(s.p(p), s.p(q), Some(dir)).0 > TOL {
+                return None;
+            }
+            let shrinks = matches!(circles, TwoCircles::Crossing | TwoCircles::Nested);
+            Some(if shrinks { -1.0 } else { 1.0 } * (point(q, dir) - point(p, dir)))
+        }
+        // The same from a point to the edge of a circle, where the point lies at the centre, or
+        // level with it across the axis. Along an axis a zero offset needs the slope too: there
+        // the dimension holds the point level with the centre. An arc's radius follows its centre
+        // and start.
+        Block::User(_, ConstraintKind::PointCircleDistance { p, c, value, inside, far, axis }) => {
+            let (centre, start) = match s.sk.curves.get(*c).map(|x| &x.kind) {
+                Some(CurveKind::Circle { c: centre, .. }) => (*centre, None),
+                Some(CurveKind::Arc { c: centre, a, .. }) => (*centre, Some(*a)),
+                _ => return None,
+            };
+            let moves = |q: usize| matches!(s.lay.pvar.get(q).copied().flatten(), Some(first) if v == first || v == first + 1);
+            let apart = cad_geom::sketch::apart_for_circle_edge_gap(*value, s.round(*c).1, *inside, *far);
+            if !(moves(centre) || moves(*p))
+                || (axis.is_aligned() && apart <= TOL)
+                || cad_geom::sketch::apart_along(s.p(centre), s.p(*p), axis.dir()).0 > TOL
+            {
+                return None;
+            }
+            let dir = axis.dir().unwrap_or(Vec2::new(0.6, 0.8));
+            let (of_point, of_start) = cad_geom::sketch::circle_edge_gap_opening(s.p(centre), start.map(|a| s.p(a)), dir, *inside, *far);
+            Some(point(*p, of_point) + start.map_or(0.0, |a| point(a, of_start)) - point(centre, of_point + of_start))
         }
         Block::User(_, ConstraintKind::PointLineDistance { p, l, value }) if *value > TOL => {
             let (a, b) = s.line(*l);
@@ -2169,17 +2319,17 @@ fn run_key(
 
 /// Iterations [`polish`] takes at most.
 const POLISH_ITERS: usize = 3;
-/// What [`polish`] asks of the axis: a tenth of [`TOL`] at the members it places.
-const POLISH_SHARE: f64 = 0.1;
-/// Below this share of the component's largest coordinate a residual is rounding:
-/// [`polish`] asks no less (64 units in the last place).
+/// Below this share of the largest coordinate solved a residual is rounding: what [`polish`]
+/// asks (64 units in the last place).
 const POLISH_RESOLUTION: f64 = 64.0 * f64::EPSILON;
 
-/// A few more iterations on a component LM solved that places group members left out of the
-/// solve ([`carried`]): a member placed from its group's axis is off by the axis' error times
-/// how far it reaches ([`carried::Moments::reach`]), so the axis is solved until that is a
-/// tenth of [`TOL`], or down to the rounding of the component's coordinates. Its work
-/// counts against `budget` as LM's does. Returns the largest residual left.
+/// A few more iterations on what LM solved, down to the rounding of its coordinates. LM stops
+/// once every residual is below [`TOL`], which leaves errors that grow away from where they are
+/// measured: a direction row (parallel, perpendicular, horizontal, vertical) has no length in
+/// it, so a residual left there is an angle (a line held perpendicular to an exact one stayed
+/// 1e-10 rad off), and a group member left out of the solve ([`carried`]) is off by its axis'
+/// error times how far it reaches. Its work counts against `budget` as LM's does. Returns the
+/// largest residual left.
 fn polish(
     sk: &Sketch,
     lay: &Layout,
@@ -2190,12 +2340,14 @@ fn polish(
     residual: f64,
     budget: &mut Budget,
 ) -> f64 {
-    let reach = blocks.iter().filter_map(|(b, _)| if let Block::Carried(m) = b { Some(m.reach()) } else { None }).fold(1.0_f64, f64::max);
     let size = vars.iter().filter_map(|v| x.get(*v)).fold(1.0_f64, |s, v| s.max(v.abs()));
-    let tol = (TOL * POLISH_SHARE / reach).max(size * POLISH_RESOLUTION);
+    let tol = size * POLISH_RESOLUTION;
     if !(residual >= tol) {
         return residual;
     }
+    // The variables LM was given are counted once, at the solve this one finishes.
+    #[cfg(test)]
+    let _quiet = lm_vars::Quiet::new();
     if !budget.counts_numeric() {
         return lm_compute(sk, lay, blocks, vars, x, col, POLISH_ITERS, None, false, tol).map_or(residual, |(_, r)| r);
     }
@@ -2483,11 +2635,30 @@ pub(crate) mod lm_vars {
     thread_local! {
         static VARS: Cell<usize> = const { Cell::new(0) };
         static RUNS: Cell<usize> = const { Cell::new(0) };
+        static QUIET: Cell<bool> = const { Cell::new(false) };
     }
 
     pub(super) fn add(n: usize) {
+        if QUIET.with(Cell::get) {
+            return;
+        }
         VARS.with(|c| c.set(c.get() + n));
         RUNS.with(|c| c.set(c.get() + 1));
+    }
+
+    /// While one lives, runs are not counted: [`super::polish`] finishes a counted solve.
+    pub(super) struct Quiet(bool);
+
+    impl Quiet {
+        pub(super) fn new() -> Self {
+            Quiet(QUIET.with(|c| c.replace(true)))
+        }
+    }
+
+    impl Drop for Quiet {
+        fn drop(&mut self) {
+            QUIET.with(|c| c.set(self.0));
+        }
     }
 
     /// The variables since the last call.
@@ -2509,15 +2680,22 @@ pub(crate) mod lm_work {
 
     thread_local! {
         static WORK: Cell<usize> = const { Cell::new(0) };
+        static LARGEST: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(super) fn add(n: usize) {
         WORK.with(|c| c.set(c.get() + n));
+        LARGEST.with(|c| c.set(c.get().max(n)));
     }
 
     /// The work since the last call.
     pub(crate) fn take() -> usize {
         WORK.with(|c| c.replace(0))
+    }
+
+    /// The variables of the largest system since the last call: a step costs more than its share there.
+    pub(crate) fn take_largest() -> usize {
+        LARGEST.with(|c| c.replace(0))
     }
 }
 
@@ -3261,11 +3439,22 @@ pub fn solve_after_link_move(sk: &mut Sketch, stored: &Sketch, old: &DrivingValu
     }
     let to: Vec<Vec2> = sk.points.iter().map(|p| p.pos).collect();
     let from: Vec<Vec2> = stored.points.iter().map(|p| p.pos).collect();
-    let moving: Vec<usize> =
-        sk.points.iter().enumerate().filter(|(i, p)| (p.fixed || p.link.is_some()) && from.get(*i) != to.get(*i)).map(|(i, _)| i).collect();
+    let moving: Vec<usize> = sk
+        .points
+        .iter()
+        .enumerate()
+        .filter(|(i, p)| {
+            let locked = match p.link.as_deref() {
+                Some(_) => !sk.is_closed_group_text_point(*i),
+                None => p.fixed,
+            };
+            locked && from.get(*i) != to.get(*i)
+        })
+        .map(|(i, _)| i)
+        .collect();
     // Linked circles keep their radius as a constant: it is walked with the points.
-    let radius = |c: &crate::model::Curve| match c.kind {
-        CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } if c.link.is_some() => Some(r),
+    let radius = |i: usize, c: &crate::model::Curve| match c.kind {
+        CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } if c.link.is_some() && !sk.is_closed_group_text_curve(i) => Some(r),
         _ => None,
     };
     let radii: Vec<(usize, f64, f64)> = sk
@@ -3273,7 +3462,7 @@ pub fn solve_after_link_move(sk: &mut Sketch, stored: &Sketch, old: &DrivingValu
         .iter()
         .zip(&stored.curves)
         .enumerate()
-        .filter_map(|(i, (c, s))| Some((i, radius(s)?, radius(c)?)))
+        .filter_map(|(i, (c, s))| Some((i, radius(i, s)?, radius(i, c)?)))
         .filter(|(_, a, b)| a != b)
         .collect();
     if moving.is_empty() && radii.is_empty() {
@@ -4216,10 +4405,36 @@ fn orients(s: &State, sub: &[(Block, Vec<usize>)]) -> Vec<(Orient, Vec<usize>)> 
             ConstraintKind::CircleCircleDistance { a, b, circles: TwoCircles::Nested, .. } => {
                 out.push((Orient::RadiusOrder(a, b), vec![*ci]));
             }
+            // Measured along x or y, the circles keep their sides along it, as the points of a
+            // horizontal or vertical distance do.
+            ConstraintKind::CircleCircleDistance { a, b, value, circles, axis } if !axis.is_aligned() => {
+                let centre = |c: usize| match s.sk.curves.get(c).map(|x| &x.kind) {
+                    Some(CurveKind::Circle { c: centre, .. } | CurveKind::Arc { c: centre, .. }) => Some(*centre),
+                    _ => None,
+                };
+                if let (Some(p), Some(q)) = (centre(a), centre(b))
+                    && (free(p) || free(q))
+                {
+                    let apart = circles.centres_apart(value, s.round(a).1, s.round(b).1);
+                    let side = if axis == LinearAxis::Horizontal { Orient::SideX(p, q, apart) } else { Orient::SideY(p, q, apart) };
+                    out.push((side, vec![*ci]));
+                }
+            }
+            // Measured along x or y, the point keeps its side of the circle's centre too.
+            ConstraintKind::PointCircleDistance { p, c, value, inside, far, axis } if !axis.is_aligned() => {
+                if let Some(CurveKind::Circle { c: centre, .. } | CurveKind::Arc { c: centre, .. }) = s.sk.curves.get(c).map(|x| &x.kind)
+                    && (free(p) || free(*centre))
+                {
+                    let apart = cad_geom::sketch::apart_for_circle_edge_gap(value, s.round(c).1, inside, far);
+                    let side = if axis == LinearAxis::Horizontal { Orient::SideX(*centre, p, apart) } else { Orient::SideY(*centre, p, apart) };
+                    out.push((side, vec![*ci]));
+                }
+            }
             // The circle stays on its side of the line: the distance is unsigned.
-            ConstraintKind::LineCircleDistance { l, c, value, .. } => {
+            ConstraintKind::LineCircleDistance { l, c, value, far, .. } => {
                 if let Some(CurveKind::Circle { c: centre, .. } | CurveKind::Arc { c: centre, .. }) = s.sk.curves.get(c).map(|x| &x.kind) {
-                    out.push((Orient::OfLine(*centre, l, value + s.round(c).1), vec![*ci]));
+                    let r = s.round(c).1;
+                    out.push((Orient::OfLine(*centre, l, if far { value - r } else { value + r }), vec![*ci]));
                 }
             }
             // A line tangent to a circle: the circle stays on its side (away from their ends, the
@@ -4576,6 +4791,10 @@ fn turn(before: &ArcSense, after: &ArcSense) -> Turn {
             Some((l, is != Some(was)))
         })
         .collect();
+    // With no line's sense to go by, nothing shows that the corner mirrored.
+    if lines.is_empty() {
+        return Turn::Kept;
+    }
     let (all, any) = (lines.iter().all(|(_, f)| *f), lines.iter().any(|(_, f)| *f));
     match (jump, any, all) {
         (false, false, _) if flip => Turn::Swap,
@@ -5138,6 +5357,9 @@ fn solve_inner(
                     iterations += its;
                     residual = r;
                     solved = residual < ACCEPT;
+                    if solved && !rest.is_empty() {
+                        residual = residual.min(polish(sk, &lay, &rest_blocks, &rest, &mut x, &col, residual, budget));
+                    }
                     if !solved {
                         // The rest cannot be solved with the pinned values: the whole component is.
                         for (&v, s0) in vars.iter().zip(&start) {
@@ -5176,8 +5398,10 @@ fn solve_inner(
                 iterations += its;
                 residual = r;
             }
-            // Only success matters to a status-only solve (a drag's held one): not polished.
-            if residual < ACCEPT && !give_up && sub.iter().any(|(b, _)| matches!(b, Block::Carried(_))) {
+            // A status-only solve is polished too: it places the geometry as a full one (a drag
+            // keeps what it places). A pinned solve that succeeded was polished above, with its
+            // pins.
+            if residual < ACCEPT && !solved {
                 columns(&mut col, vars, vars);
                 residual = residual.min(polish(sk, &lay, &sub, vars, &mut x, &col, residual, budget));
             }
@@ -5582,7 +5806,7 @@ fn solve_inner(
     } else {
         None
     };
-    let status = if max_residual < ACCEPT { SolveStatus::Solved } else { SolveStatus::Failed };
+    let mut status = if max_residual < ACCEPT { SolveStatus::Solved } else { SolveStatus::Failed };
     if status == SolveStatus::Failed {
         for id in named {
             if !failing.contains(&id) {
@@ -5595,24 +5819,29 @@ fn solve_inner(
             failing.push(id.clone());
         }
     }
-    let use_x = if status == SolveStatus::Solved { &x } else { &x0 };
-    // Write back.
-    for (i, p) in sk.points.iter_mut().enumerate() {
-        if let Some(v) = lay.pvar.get(i).copied().flatten() {
-            p.pos = Vec2::new(use_x.get(v).copied().unwrap_or(p.pos.x), use_x.get(v + 1).copied().unwrap_or(p.pos.y));
+    let write_back = |sk: &mut Sketch, vals: &[f64]| {
+        for (i, p) in sk.points.iter_mut().enumerate() {
+            if let Some(v) = lay.pvar.get(i).copied().flatten() {
+                p.pos = Vec2::new(vals.get(v).copied().unwrap_or(p.pos.x), vals.get(v + 1).copied().unwrap_or(p.pos.y));
+            }
         }
-    }
-    for (i, c) in sk.curves.iter_mut().enumerate() {
-        if let (CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. }, Some(v)) = (&mut c.kind, lay.rvar.get(i).copied().flatten()) {
-            *r = use_x.get(v).copied().unwrap_or(*r).abs().max(1e-9);
+        for (i, c) in sk.curves.iter_mut().enumerate() {
+            if let (CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. }, Some(v)) = (&mut c.kind, lay.rvar.get(i).copied().flatten()) {
+                *r = vals.get(v).copied().unwrap_or(*r).abs().max(1e-9);
+            }
         }
-    }
+    };
+    write_back(sk, if status == SolveStatus::Solved { &x } else { &x0 });
     if status == SolveStatus::Solved
         && let Some(positions) = periodic_positions
     {
         for (point, position) in sk.points.iter_mut().zip(positions) {
             point.pos = position;
         }
+    }
+    if status == SolveStatus::Solved && !sk.sync_group_texts() {
+        status = SolveStatus::Failed;
+        write_back(sk, &x0);
     }
     if status == SolveStatus::Failed {
         for (ci, a_before, b_before, reversed) in orientation_before.into_iter().rev() {
@@ -6020,6 +6249,16 @@ mod lift_unit_tests {
 #[cfg(test)]
 mod touch_index_tests {
     use super::*;
+
+    /// An arc whose touch point ends no line has no sense to lose: a sweep that jumps by more
+    /// than half a turn (or by exactly half) is no mirrored corner.
+    #[test]
+    fn an_arc_with_no_line_sense_is_not_swapped() {
+        let arc = |sweep: f64| ArcSense { arc: 0, sweep, lines: vec![(1, 2, 0, None)] };
+        for (before, after) in [(5.8, 1.6), (4.0, 4.0 - std::f64::consts::PI)] {
+            assert!(matches!(turn(&arc(before), &arc(after)), Turn::Kept), "{before} -> {after}");
+        }
+    }
 
     /// Exact pre-optimization `touch_point` + `contact_through_coincident` reference logic.
     fn touch_point_reference(sk: &Sketch, k: &ConstraintKind, on_curve: &[(usize, usize)]) -> Option<usize> {

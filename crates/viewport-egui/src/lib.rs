@@ -5,8 +5,10 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
+mod pictures;
 mod rounded;
 
+pub use pictures::{Painted, Picture, PictureKind, paint_callback, picture};
 pub use rounded::clip_card;
 
 use std::sync::Arc;
@@ -164,6 +166,15 @@ pub fn build(
 pub fn adopt(rs: &egui_wgpu::RenderState, built: Built) -> (GpuTarget, DrawStatsHandle, Option<TessReady>) {
     rs.renderer.write().callback_resources.insert(built.renderer);
     (built.target, built.stats, built.ready)
+}
+
+/// For a host about to end the process: wait up to `within` for the GPU plan evaluation still
+/// compiling, if any; whether it has ended. A driver's compile cut off can crash it.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn finish_tessellation(rs: &egui_wgpu::RenderState, within: std::time::Duration) -> bool {
+    // The renderer is not kept locked while this waits.
+    let later = rs.renderer.write().callback_resources.get_mut::<Renderer>().and_then(Renderer::take_tessellation);
+    later.is_none_or(|later| later.finish(within))
 }
 
 /// A GPU error no error scope caught is logged and handed to `report`, never a panic: a device's

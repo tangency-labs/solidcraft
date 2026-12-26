@@ -8,22 +8,47 @@
 //! cuts it, the groove and face diameter of a modelled thread, and a custom thread's designation.
 //! The Hole and Thread tools read their threads here.
 
+// The stub build answers without reading the arguments.
+#![cfg_attr(not(feature = "solidcore"), allow(unused_variables))]
+
 use solidcraft_kernel_api::OpKind;
+#[cfg(not(feature = "solidcore"))]
+use solidcraft_kernel_api::record::threads::ThreadSides;
 /// The thread record's values and refusals, named here so that app code reaches them through the
 /// kernel and not through solidcore (docs/design/kernel-layer.md §3).
 pub use solidcraft_kernel_api::record::threads::{
     CatalogueItem, CatalogueThread, ClassLimits, CustomProfile, DefaultDrill, DrillClass, DrillTable, FitRule, TapDrill, TapDrillFrom, ThreadClass,
     ThreadDimensions, ThreadFamily, ThreadGroove, ThreadGroup, ThreadItem, ThreadProfile, ThreadRefusal, ThreadSide, ThreadUnit, TipStandard,
 };
+#[cfg(feature = "solidcore")]
 use solidcraft_kernel_api::threads::Threads;
 
+#[cfg(not(feature = "solidcore"))]
+use crate::stub::{NO_KERNEL, unanswered};
 use crate::{Which, which};
+#[cfg(feature = "solidcore")]
 use solidcraft_kernel_solidcore::backend::Solidcore;
 
-/// The kernel that holds the thread catalogue.
-fn kernel() -> Solidcore {
-    match which(OpKind::Threads) {
-        Which::Solidcore => Solidcore,
+/// The stub build's refusal: no kernel holds the catalogue.
+#[cfg(not(feature = "solidcore"))]
+fn refused(call: &str) -> ThreadRefusal {
+    ThreadRefusal::Invalid { why: format!("{call}: {NO_KERNEL}") }
+}
+
+/// The stub build's item: `item` with no name, no group's name and no side it has threads on.
+#[cfg(not(feature = "solidcore"))]
+fn unknown_item(item: ThreadItem) -> CatalogueItem {
+    CatalogueItem {
+        item,
+        name: String::new(),
+        group: ThreadGroup::Custom,
+        group_name: String::new(),
+        family: None,
+        sides: ThreadSides { external: false, internal: false },
+        unit: ThreadUnit::Millimetre,
+        profile: ThreadProfile::V,
+        off_list_sizes: false,
+        tip: None,
     }
 }
 
@@ -33,13 +58,23 @@ fn kernel() -> Solidcore {
 /// `Custom` alone in the last group.
 #[must_use]
 pub fn items() -> Vec<CatalogueItem> {
-    kernel().items()
+    match which(OpKind::Threads) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.items(),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("threads::items", Vec::new()),
+    }
 }
 
 /// One item of the catalogue, as [`items`] lists it.
 #[must_use]
 pub fn item(item: ThreadItem) -> CatalogueItem {
-    kernel().item(item)
+    match which(OpKind::Threads) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.item(item),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("threads::item", unknown_item(item)),
+    }
 }
 
 /// The threads of `item` by their designations, in the catalogue's order: by major diameter, then
@@ -47,7 +82,12 @@ pub fn item(item: ThreadItem) -> CatalogueItem {
 /// sizes.
 #[must_use]
 pub fn designations(item: ThreadItem) -> Vec<String> {
-    kernel().designations(item)
+    match which(OpKind::Threads) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.designations(item),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("threads::designations", Vec::new()),
+    }
 }
 
 /// The threads of `item` as a side takes them, by their designations, in the catalogue's order:
@@ -55,28 +95,48 @@ pub fn designations(item: ThreadItem) -> Vec<String> {
 /// designations made on that side. None for `Custom`.
 #[must_use]
 pub fn designations_on(item: ThreadItem, side: ThreadSide) -> Vec<String> {
-    kernel().designations_on(item, side)
+    match which(OpKind::Threads) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.designations_on(item, side),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("threads::designations_on", Vec::new()),
+    }
 }
 
 /// The thread `item` lists with this basic major diameter and pitch, millimetres (each to 1e-9
 /// mm), by its designation as listed (`M8`, not `M8x1.25`).
 #[must_use]
 pub fn size_of(item: ThreadItem, major_mm: f64, pitch_mm: f64) -> Option<String> {
-    kernel().size_of(item, major_mm, pitch_mm)
+    match which(OpKind::Threads) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.size_of(item, major_mm, pitch_mm),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("threads::size_of", None),
+    }
 }
 
 /// The threads `item` lists at this basic major diameter, millimetres (to 1e-9 mm), by their
 /// designations, in the catalogue's order: from the coarsest pitch.
 #[must_use]
 pub fn sizes_at(item: ThreadItem, major_mm: f64) -> Vec<String> {
-    kernel().sizes_at(item, major_mm)
+    match which(OpKind::Threads) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.sizes_at(item, major_mm),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("threads::sizes_at", Vec::new()),
+    }
 }
 
 /// The largest basic major diameter of the threads `item` lists, millimetres (68 for ISO metric
 /// coarse); none for `Custom`.
 #[must_use]
 pub fn largest_major(item: ThreadItem) -> Option<f64> {
-    kernel().largest_major(item)
+    match which(OpKind::Threads) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.largest_major(item),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("threads::largest_major", None),
+    }
 }
 
 /// A size of `item` by its basic major diameter and pitch, millimetres: the listed one's
@@ -90,7 +150,12 @@ pub fn largest_major(item: ThreadItem) -> Option<f64> {
 /// of more than six decimals; the kernel's refusal of numbers that are no length above zero or that
 /// make no thread of the item.
 pub fn write_size(item: ThreadItem, major_mm: f64, pitch_mm: f64) -> Result<String, ThreadRefusal> {
-    kernel().write_size(item, major_mm, pitch_mm)
+    match which(OpKind::Threads) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.write_size(item, major_mm, pitch_mm),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(refused("threads::write_size")),
+    }
 }
 
 /// The size of `item` a cylinder of `diameter_mm` takes on a side, by the standards' sizes, basic
@@ -101,7 +166,12 @@ pub fn write_size(item: ThreadItem, major_mm: f64, pitch_mm: f64) -> Result<Stri
 /// metric coarse takes `M100x6`). `None` outside every size's basic span and for `Custom`.
 #[must_use]
 pub fn fit(item: ThreadItem, diameter_mm: f64, side: ThreadSide, rule: FitRule) -> Option<String> {
-    kernel().fit(item, diameter_mm, side, rule)
+    match which(OpKind::Threads) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.fit(item, diameter_mm, side, rule),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("threads::fit", None),
+    }
 }
 
 /// The thread a designation names, with what the designation says besides the size (its starts,
@@ -123,7 +193,12 @@ pub fn fit(item: ThreadItem, diameter_mm: f64, side: ThreadSide, rule: FitRule) 
 /// diameters (`M8-6g6g`); any other refusal is the kernel's, for numbers that make no thread or
 /// working out the thread's dimensions.
 pub fn find(designation: &str) -> Result<CatalogueThread, ThreadRefusal> {
-    kernel().find(designation)
+    match which(OpKind::Threads) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.find(designation),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(refused("threads::find")),
+    }
 }
 
 /// The full designation of the thread a designation names: its size as [`find`] spells it, then
@@ -134,7 +209,12 @@ pub fn find(designation: &str) -> Result<CatalogueThread, ThreadRefusal> {
 ///
 /// As [`find`].
 pub fn spell(designation: &str, class: Option<&str>, left_hand: bool) -> Result<String, ThreadRefusal> {
-    kernel().spell(designation, class, left_hand)
+    match which(OpKind::Threads) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.spell(designation, class, left_hand),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(refused("threads::spell")),
+    }
 }
 
 /// Whether a face of `diameter_mm` takes the thread a designation names on a side: within one
@@ -146,7 +226,12 @@ pub fn spell(designation: &str, class: Option<&str>, left_hand: bool) -> Result<
 ///
 /// As [`find`].
 pub fn fits(designation: &str, side: ThreadSide, diameter_mm: f64) -> Result<bool, ThreadRefusal> {
-    kernel().fits(designation, side, diameter_mm)
+    match which(OpKind::Threads) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.fits(designation, side, diameter_mm),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(refused("threads::fits")),
+    }
 }
 
 /// The radii the thread a designation names spans on a side, (inner, outer), millimetres, from its
@@ -158,7 +243,12 @@ pub fn fits(designation: &str, side: ThreadSide, diameter_mm: f64) -> Result<boo
 ///
 /// As [`find`]; the kernel's refusal working out the dimensions.
 pub fn span(designation: &str, side: ThreadSide) -> Result<(f64, f64), ThreadRefusal> {
-    kernel().span(designation, side)
+    match which(OpKind::Threads) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.span(designation, side),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(refused("threads::span")),
+    }
 }
 
 /// The limits of size of the thread a designation names, in one of its classes: in the unit of its
@@ -171,7 +261,12 @@ pub fn span(designation: &str, side: ThreadSide) -> Result<(f64, f64), ThreadRef
 /// `ThreadRefusal::Invalid` for a taper pipe thread, which is toleranced by gauging and has no
 /// limits of size.
 pub fn limits(designation: &str, class: &ThreadClass) -> Result<ClassLimits, ThreadRefusal> {
-    kernel().limits(designation, class)
+    match which(OpKind::Threads) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.limits(designation, class),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(refused("threads::limits")),
+    }
 }
 
 /// The tap drills of the thread a designation names: every drill of every table that has the
@@ -182,7 +277,12 @@ pub fn limits(designation: &str, class: &ThreadClass) -> Result<ClassLimits, Thr
 /// `ThreadRefusal::NotFound` where the kernel reads the designation as no thread; any other
 /// refusal is the kernel's, working out the drills.
 pub fn tap_drills(designation: &str) -> Result<Vec<TapDrill>, ThreadRefusal> {
-    kernel().tap_drills(designation)
+    match which(OpKind::Threads) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.tap_drills(designation),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(refused("threads::tap_drills")),
+    }
 }
 
 /// The basic groove of one side of the thread a designation names, millimetres and radians: the
@@ -195,7 +295,12 @@ pub fn tap_drills(designation: &str) -> Result<Vec<TapDrill>, ThreadRefusal> {
 /// `ThreadRefusal::NotFound` where the kernel reads the designation as no thread;
 /// `ThreadRefusal::Invalid` for the knuckle thread, whose round form is no polygon.
 pub fn groove(designation: &str, side: ThreadSide) -> Result<ThreadGroove, ThreadRefusal> {
-    kernel().groove(designation, side)
+    match which(OpKind::Threads) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.groove(designation, side),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(refused("threads::groove")),
+    }
 }
 
 /// The groove a modelled thread of one side of the thread a designation names is cut with,
@@ -212,7 +317,12 @@ pub fn groove(designation: &str, side: ThreadSide) -> Result<ThreadGroove, Threa
 /// `ThreadRefusal::Invalid` for a class of the other side, for any class of a taper thread (it is
 /// toleranced by gauging) and for the knuckle thread, whose round form is no polygon.
 pub fn modelled_groove(designation: &str, side: ThreadSide, class: Option<&ThreadClass>) -> Result<ThreadGroove, ThreadRefusal> {
-    kernel().modelled_groove(designation, side, class)
+    match which(OpKind::Threads) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.modelled_groove(designation, side, class),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(refused("threads::modelled_groove")),
+    }
 }
 
 /// The diameter the face of a modelled thread of one side of the thread a designation names is set
@@ -225,7 +335,12 @@ pub fn modelled_groove(designation: &str, side: ThreadSide, class: Option<&Threa
 ///
 /// As [`modelled_groove`].
 pub fn modelled_crest_diameter(designation: &str, side: ThreadSide, class: Option<&ThreadClass>) -> Result<f64, ThreadRefusal> {
-    kernel().modelled_crest_diameter(designation, side, class)
+    match which(OpKind::Threads) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.modelled_crest_diameter(designation, side, class),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(refused("threads::modelled_crest_diameter")),
+    }
 }
 
 /// The one drill to make a tapped hole of the thread a designation names with, millimetres: the
@@ -237,7 +352,12 @@ pub fn modelled_crest_diameter(designation: &str, side: ThreadSide, class: Optio
 /// `ThreadRefusal::NotFound` where the kernel reads the designation as no thread; any other
 /// refusal is the kernel's, working out the drill.
 pub fn default_tap_drill(designation: &str) -> Result<f64, ThreadRefusal> {
-    kernel().default_tap_drill(designation)
+    match which(OpKind::Threads) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.default_tap_drill(designation),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(refused("threads::default_tap_drill")),
+    }
 }
 
 /// The one drill to make a tapped hole of the thread a designation names with
@@ -249,7 +369,12 @@ pub fn default_tap_drill(designation: &str) -> Result<f64, ThreadRefusal> {
 ///
 /// As [`default_tap_drill`].
 pub fn default_drill(designation: &str) -> Result<DefaultDrill, ThreadRefusal> {
-    kernel().default_drill(designation)
+    match which(OpKind::Threads) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.default_drill(designation),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(refused("threads::default_drill")),
+    }
 }
 
 /// The drills a tapped hole of the thread a designation names accepts, (smallest, largest),
@@ -263,32 +388,57 @@ pub fn default_drill(designation: &str) -> Result<DefaultDrill, ThreadRefusal> {
 /// As [`find`]; `ThreadRefusal::ClassNotOffered` where the thread has no class of that name and
 /// side; `ThreadRefusal::Invalid` for a class of the external thread.
 pub fn tap_drill_range(designation: &str, class: Option<&ThreadClass>) -> Result<(f64, f64), ThreadRefusal> {
-    kernel().tap_drill_range(designation, class)
+    match which(OpKind::Threads) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.tap_drill_range(designation, class),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(refused("threads::tap_drill_range")),
+    }
 }
 
 /// A groove's axial width at radius `r`, millimetres: its pitch less the tooth there.
 #[must_use]
 pub fn groove_width(g: &ThreadGroove, r: f64) -> f64 {
-    kernel().groove_width(g, r)
+    match which(OpKind::Threads) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.groove_width(g, r),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("threads::groove_width", f64::NAN),
+    }
 }
 
 /// A groove's (-z, +z) extents at radius `r`, millimetres, its root flat centred on z = 0.
 #[must_use]
 pub fn groove_extents(g: &ThreadGroove, r: f64) -> (f64, f64) {
-    kernel().groove_extents(g, r)
+    match which(OpKind::Threads) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.groove_extents(g, r),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("threads::groove_extents", (f64::NAN, f64::NAN)),
+    }
 }
 
 /// A groove's major radius, millimetres: an external groove's crest, an internal one's root.
 #[must_use]
 pub fn groove_major_r(g: &ThreadGroove) -> f64 {
-    kernel().groove_major_r(g)
+    match which(OpKind::Threads) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.groove_major_r(g),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("threads::groove_major_r", f64::NAN),
+    }
 }
 
 /// The same groove where the thread's major diameter is `major_diameter`, millimetres: every
 /// radius moved by as much as the major radius (a taper thread's groove along its cone).
 #[must_use]
 pub fn groove_at_major(g: &ThreadGroove, major_diameter: f64) -> ThreadGroove {
-    kernel().groove_at_major(g, major_diameter)
+    match which(OpKind::Threads) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.groove_at_major(g, major_diameter),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("threads::groove_at_major", ThreadGroove { crest_r: f64::NAN, root_r: f64::NAN, ..*g }),
+    }
 }
 
 /// The major diameter where a thread of a groove starts at its free end, millimetres: a taper
@@ -296,7 +446,12 @@ pub fn groove_at_major(g: &ThreadGroove, major_diameter: f64) -> ThreadGroove {
 /// and a parallel thread's, the groove's own.
 #[must_use]
 pub fn groove_start_major(g: &ThreadGroove) -> f64 {
-    kernel().groove_start_major(g)
+    match which(OpKind::Threads) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.groove_start_major(g),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("threads::groove_start_major", f64::NAN),
+    }
 }
 
 /// How far a groove's cutting section reaches past the face or the crest into air, millimetres:
@@ -305,7 +460,12 @@ pub fn groove_start_major(g: &ThreadGroove) -> f64 {
 /// takes the whole 0.05 P or 0.1 P, a 90 degree V's narrower crest P/32).
 #[must_use]
 pub fn groove_reach(g: &ThreadGroove) -> f64 {
-    kernel().groove_reach(g)
+    match which(OpKind::Threads) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.groove_reach(g),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("threads::groove_reach", f64::NAN),
+    }
 }
 
 /// The section a screw sweep carries to cut a groove from a face of radius `face_r`: its (radius,
@@ -317,7 +477,12 @@ pub fn groove_reach(g: &ThreadGroove) -> f64 {
 /// whose diameters grow towards -z). A width that reaches a pitch makes no thread.
 #[must_use]
 pub fn groove_section(g: &ThreadGroove, face_r: f64) -> (Vec<[f64; 2]>, f64) {
-    kernel().groove_section(g, face_r)
+    match which(OpKind::Threads) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.groove_section(g, face_r),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("threads::groove_section", (Vec::new(), f64::NAN)),
+    }
 }
 
 /// The designation of a custom thread (the item `Custom`) of a profile at a major diameter and a
@@ -329,5 +494,10 @@ pub fn groove_section(g: &ThreadGroove, face_r: f64) -> (Vec<[f64; 2]>, f64) {
 /// The kernel's refusal of the numbers: a V's angle outside 20 to 90 degrees, a diameter or pitch
 /// not above zero, a pitch above the diameter or too coarse for it.
 pub fn custom_designation(profile: CustomProfile, major_mm: f64, pitch_mm: f64) -> Result<String, ThreadRefusal> {
-    kernel().custom_designation(profile, major_mm, pitch_mm)
+    match which(OpKind::Threads) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.custom_designation(profile, major_mm, pitch_mm),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(refused("threads::custom_designation")),
+    }
 }

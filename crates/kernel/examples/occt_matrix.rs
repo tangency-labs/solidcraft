@@ -515,7 +515,10 @@ fn run(case: &Case, kernel: Kernel) -> Run {
                     let check = solidcraft_kernel::failing_check(&body);
                     if ve > EXACT || ae.is_some_and(|e| e > EXACT) {
                         out.why = format!("volume {} (want {volume}), area {}", m.volume, m.area);
-                    } else if !matches!(check, Ok(None)) {
+                    } else if let Ok(solidcraft_kernel::Checked::NotChecked(why)) = &check {
+                        out.verdict = "not checked";
+                        out.why = why.to_string();
+                    } else if !matches!(check, Ok(solidcraft_kernel::Checked::Passed)) {
                         out.why = format!("the shared check fails: {check:?}");
                     } else {
                         out.verdict = "pass";

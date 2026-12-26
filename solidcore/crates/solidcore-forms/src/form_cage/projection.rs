@@ -62,7 +62,7 @@ pub fn project(
         .collect()
 }
 
-fn bounded(point: Vec3) -> bool {
+pub(super) fn bounded(point: Vec3) -> bool {
     finite(point) && point.x.abs().max(point.y.abs()).max(point.z.abs()) <= 100_000.0
 }
 

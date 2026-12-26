@@ -52,6 +52,9 @@ impl CornerInsertionContext for LiveGeometryInsertion<'_> {
     fn attribute_edges(&self) -> Result<Vec<EdgeId>> {
         IntersectionTopologyContext::attribute_edges(self)
     }
+    fn has_attribute_edge(&self, edge: EdgeId) -> Result<bool> {
+        IntersectionTopologyContext::has_attribute_edge(self, edge)
+    }
     fn managed_edge_faces(&self, edge: EdgeId) -> Result<Vec<FaceId>> {
         edge::faces(self.intermediate, edge, None)
     }

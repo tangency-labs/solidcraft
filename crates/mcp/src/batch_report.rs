@@ -58,10 +58,9 @@ use serde_json::{Map, Value, json};
 
 use crate::backend::Backend;
 
-/// Relative tolerance of every comparison (see the module docs).
-pub(crate) const REL_TOL: f64 = 1e-9;
-/// Absolute floor of every comparison: mm³, g, mm² or mm.
-pub(crate) const ABS_TOL: f64 = 1e-9;
+/// The relative tolerance of every comparison and its absolute floor (mm³, g, mm² or mm), the
+/// same as a step's `delta` uses (see the module docs).
+pub(crate) use solidcraft_engine::step_delta::{ABS_TOL, REL_TOL};
 
 /// Relative tolerance on the inertia invariants and on the tensor's own entries (a mesh body's
 /// tensor comes from its triangles; a B-rep body's is integrated on its exact surfaces).
@@ -546,11 +545,6 @@ impl Failures {
     pub(crate) fn read(b: &mut dyn Backend) -> Failures {
         let listed = b.call("document.inspect", json!({"measure": false, "timeline": "summary", "bodies": false}));
         Failures(listed.ok().filter(|d| d["timeline"].is_array()).map(|d| features_of(&d)))
-    }
-
-    /// Whether the timeline could be read.
-    pub(crate) fn is_read(&self) -> bool {
-        self.0.is_some()
     }
 
     /// The features that fail in `after` and did not fail here, or were not here (`new_feature`):

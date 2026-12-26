@@ -158,6 +158,9 @@ impl PartsList {
         let row = |(item, row): (Vec<u32>, &bom::Row)| {
             // Free properties first, so that none takes the place of a value below.
             let mut fields = row.properties.clone();
+            // These two are left out when the row has none, so a property of the name must not stay.
+            fields.remove("quantity");
+            fields.remove("mass");
             let values = [
                 ("item", bom::item_text(&item)),
                 ("part_number", row.part_number.clone()),
@@ -174,7 +177,7 @@ impl PartsList {
                 fields.insert("finish".to_string(), row.finish.clone());
             }
             // In one of the row it is listed under, as a list reads; `count` has them all.
-            let quantity = match row.quantity {
+            let quantity = match row.each_quantity.unwrap_or(row.quantity) {
                 Quantity::Count => Some(row.each.to_string()),
                 Quantity::Pieces(n) => Some(n.to_string()),
                 Quantity::Length(mm) => Some(format_length(mm, units, 2)),
@@ -240,8 +243,8 @@ impl MassFormat {
 }
 
 impl Kind {
-    /// The definition a new table of this kind starts with: headings on top, rows of 7 mm, each
-    /// column as wide as its text. A parts list's last column says how many balloons point at each
+    /// The definition a new table of this kind starts with: headings on top, rows of 7 mm; a parts
+    /// list's columns as wide as their text, a revision table's at set widths. A parts list's last column says how many balloons point at each
     /// row, for its editor alone: it isn't printed.
     pub fn default_table(&self) -> Table {
         let columns = match self {
@@ -254,12 +257,14 @@ impl Kind {
                 column("mass", "MASS", HAlign::Right),
                 Column { printed: false, ..column(BALLOONED, "BALLOONED", HAlign::Centre) },
             ],
+            // Set widths, 196 mm in all, so the table keeps its size as rows are added: room for a
+            // sentence of description, the names and dates centred under their headings.
             Kind::Revision => vec![
-                column("revision", "REV", HAlign::Centre),
-                column("description", "DESCRIPTION", HAlign::Left),
-                column("designer", "DRAWN", HAlign::Left),
-                column("checker", "CHECKED", HAlign::Left),
-                column("date", "DATE", HAlign::Left),
+                sized(column("revision", "REV", HAlign::Centre), 12.0),
+                sized(column("description", "DESCRIPTION", HAlign::Left), 100.0),
+                sized(column("designer", "DRAWN", HAlign::Centre), 28.0),
+                sized(column("checker", "CHECKED", HAlign::Centre), 28.0),
+                sized(column("date", "DATE", HAlign::Centre), 28.0),
             ],
         };
         Table {
@@ -283,6 +288,10 @@ impl Kind {
         };
         Place::Anchor { corner, offset_mm: [0.0, 0.0] }
     }
+}
+
+fn sized(column: Column, width_mm: f64) -> Column {
+    Column { width_mm: Some(width_mm), ..column }
 }
 
 fn column(key: &str, heading: &str, align: HAlign) -> Column {

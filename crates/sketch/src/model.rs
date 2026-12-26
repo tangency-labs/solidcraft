@@ -95,6 +95,11 @@ impl SketchBatch<'_> {
         Ok(i)
     }
 
+    /// [`Sketch::add_line`].
+    pub fn add_line(&mut self, p0: Vec2, p1: Vec2, a: Option<usize>, b: Option<usize>, id: Option<&str>) -> Result<usize> {
+        self.sketch.add_line_with(p0, p1, a, b, id, Some(&mut self.taken))
+    }
+
     /// [`Sketch::fresh`]: the same id, asked of the ids the batch keeps. As there, the sketch
     /// does not hold the id until the entity that takes it is added.
     pub fn fresh(&mut self, prefix: &str) -> Result<String> {
@@ -448,6 +453,13 @@ pub enum TwoCircles {
     /// One inside the other: the narrowest gap between the inner one and the outer one,
     /// `|ra − rb| − distance`.
     Nested,
+    /// From the far edge of `a` to the far edge of `b`: the overall extent of the two,
+    /// `distance + ra + rb` (#26202).
+    Overall,
+    /// From the far edge of `a` to the near edge of `b`: `distance + ra − rb` (#26202).
+    FarA,
+    /// From the near edge of `a` to the far edge of `b`: `distance − ra + rb` (#26202).
+    FarB,
 }
 
 impl TwoCircles {
@@ -472,6 +484,20 @@ impl TwoCircles {
             TwoCircles::Apart => distance - ra - rb,
             TwoCircles::Crossing => ra + rb - distance,
             TwoCircles::Nested => (ra - rb).abs() - distance,
+            TwoCircles::Overall => distance + ra + rb,
+            TwoCircles::FarA => distance + ra - rb,
+            TwoCircles::FarB => distance - ra + rb,
+        }
+    }
+    /// What a dimension with these edges reads as the circles lie: the distance between its two
+    /// edge points. As [`Self::gap`], except that a far edge and a near one stay a distance apart
+    /// when the circles have since moved one inside the other, where the signed gap turns
+    /// negative (radii 1 and 10, centres 2 apart: the far edge of the small one is 7 from the
+    /// near edge of the large one, not -7).
+    pub fn measured(self, distance: f64, ra: f64, rb: f64) -> f64 {
+        match self {
+            TwoCircles::FarA | TwoCircles::FarB => self.gap(distance, ra, rb).abs(),
+            _ => self.gap(distance, ra, rb),
         }
     }
     /// How far apart the centres are when the gap is `value` (the inverse of [`Self::gap`]).
@@ -480,7 +506,29 @@ impl TwoCircles {
             TwoCircles::Apart => ra + rb + value,
             TwoCircles::Crossing => ra + rb - value,
             TwoCircles::Nested => (ra - rb).abs() - value,
+            TwoCircles::Overall => value - ra - rb,
+            TwoCircles::FarA => value - ra + rb,
+            TwoCircles::FarB => value + ra - rb,
         }
+    }
+    /// Which edges a dimension between circles of radii `ra` and `rb` with centres `distance`
+    /// apart measures: the near edges as the circles lie ([`Self::of`]), or the far edge of
+    /// each circle `far_a` / `far_b` says, the edge that faces away from the other circle.
+    pub fn picked(distance: f64, ra: f64, rb: f64, far_a: bool, far_b: bool) -> TwoCircles {
+        match (far_a, far_b) {
+            (true, true) => TwoCircles::Overall,
+            (true, false) => TwoCircles::FarA,
+            (false, true) => TwoCircles::FarB,
+            (false, false) => TwoCircles::of(distance, ra, rb),
+        }
+    }
+    /// Whether the edge of circle `a` measured from goes to its far side.
+    pub fn far_a(self) -> bool {
+        matches!(self, TwoCircles::Overall | TwoCircles::FarA)
+    }
+    /// Whether the edge of circle `b` measured to goes to its far side.
+    pub fn far_b(self) -> bool {
+        matches!(self, TwoCircles::Overall | TwoCircles::FarB)
     }
 }
 
@@ -619,35 +667,53 @@ pub enum ConstraintKind {
     /// Distance from line `l` to the edge of circle or arc `c`, along the line's normal: the
     /// gap `|distance from the centre to the line| − radius` while the line misses the circle,
     /// or, `inside`, how far the edge reaches past the line, `radius − |distance|`, while the
-    /// line cuts it. Zero is tangency either way. An arc is measured to its whole circle.
+    /// line cuts it. Zero is tangency either way. With `far`, the distance from the line to the
+    /// far edge of the circle, the side that faces away from the line: `|distance| + radius`
+    /// (#26202). An arc is measured to its whole circle.
     LineCircleDistance {
         l: usize,
         c: usize,
         value: f64,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         inside: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        far: bool,
     },
     /// Distance from point `p` to the edge of circle or arc `c`, along the radius through the
     /// point: `|p − centre| − radius` while the point is outside the circle or, `inside`, how
     /// far within the edge it lies, `radius − |p − centre|`. Zero puts the point on the circle.
-    /// An arc is measured to its whole circle.
+    /// With `far`, the distance to the far edge, across the centre from the point:
+    /// `|p − centre| + radius`, whether the point is inside or outside. With a horizontal or
+    /// vertical `axis` the same edges are measured along x or y, the offset of the point from
+    /// the centre along it standing for `|p − centre|`: to the circle's leftmost or rightmost
+    /// point, or its lowest or highest. An arc is measured to its whole circle.
     PointCircleDistance {
         p: usize,
         c: usize,
         value: f64,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         inside: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        far: bool,
+        #[serde(default, skip_serializing_if = "crate::dims::LinearAxis::is_aligned")]
+        axis: crate::dims::LinearAxis,
     },
     /// Distance between the edges of circles or arcs `a` and `b`, along the line through their
     /// centres: the gap between them, how far they overlap, or the narrowest gap between the
     /// inner one and the outer one, as `circles` says ([`TwoCircles`]). Zero is tangency in each
-    /// case. Arcs are measured to their whole circles.
+    /// case. `circles` can also take either circle to its far edge, up to the overall extent of
+    /// the two. Arcs are measured to their whole circles. With a horizontal or vertical `axis`
+    /// the same edges are measured along x or y instead: between the circles' leftmost and
+    /// rightmost points, or their lowest and highest, as `circles` takes them at their offset
+    /// along that axis.
     CircleCircleDistance {
         a: usize,
         b: usize,
         value: f64,
         #[serde(default, skip_serializing_if = "TwoCircles::is_apart")]
         circles: TwoCircles,
+        #[serde(default, skip_serializing_if = "crate::dims::LinearAxis::is_aligned")]
+        axis: crate::dims::LinearAxis,
     },
     Length {
         l: usize,
@@ -1013,6 +1079,12 @@ pub struct SketchView {
     /// 3D sketch: drawing may leave the sketch plane.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub three_d: bool,
+    /// The sketch was started by 3D Sketch, with no plane chosen: its plane is only a frame, and a
+    /// 3D tool's click in empty space lands on the frame plane facing the view (#19426). A sketch
+    /// on a picked plane, with 3D turned on afterwards, keeps that plane for its clicks. Only the
+    /// app's tools read it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_plane_chosen: bool,
     /// The sketch's own colour, as red, green and blue (#18115). While the sketch is not being
     /// edited, its finished curves take it in the view and its icon is drawn in it; projected,
     /// lost, construction, centreline and locked curves keep their theme colours. None: the
@@ -1035,9 +1107,19 @@ impl PartialEq for SketchFrame {
 
 /// A sketch array shared by unchanged document and undo snapshots.
 /// Mutable access detaches the array, preserving independent sketch edits.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(not(test), derive(Clone))]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct SharedVec<T>(std::sync::Arc<Vec<T>>);
+
+/// Counted in this crate's tests: a copy of a sketch is two of these (its points and its curves).
+#[cfg(test)]
+impl<T: Clone> Clone for SharedVec<T> {
+    fn clone(&self) -> Self {
+        crate::tests::count_array_copy();
+        Self(self.0.clone())
+    }
+}
 
 impl<T: PartialEq> PartialEq<SharedVec<T>> for [T] {
     fn eq(&self, other: &SharedVec<T>) -> bool {
@@ -1146,6 +1228,10 @@ pub struct Sketch {
     /// joint deleted stays deleted.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wires_joined: bool,
+    /// Translation of this sketch from its construction plane, in the sketch component's
+    /// coordinates. A paste can request this independently of the plane's captured placement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plane_translation: Option<Vec3>,
     /// The plane the 2D geometry lies on, in the drawn 3D curves' component coordinates, as the
     /// document last resolved it (#10616): a 3D point on a 2D point or curve is placed through it.
     /// Not saved; set when the sketch's links are refreshed.
@@ -1181,6 +1267,7 @@ impl Sketch {
             wires,
             wire_constraints,
             wires_joined,
+            plane_translation: _, // Already included in the resolved frame.
             equations,
             counters: _,
             view: _,
@@ -1236,6 +1323,7 @@ impl Sketch {
             wires: Vec::new(),
             wire_constraints: Vec::new(),
             wires_joined: false,
+            plane_translation: None,
             frame: SketchFrame(None),
             equations: Vec::new(),
             counters: Default::default(),
@@ -1396,7 +1484,13 @@ impl Sketch {
     }
 
     pub(crate) fn check_pos(p: Vec2) -> Result<Vec2> {
-        if in_range(p) { Ok(p) } else { Err(SketchError::Invalid(format!("point {:?}", [p.x, p.y]))) }
+        if in_range(p) {
+            Ok(p)
+        } else if p.is_finite() {
+            Err(SketchError::Invalid(format!("the point {:?} is outside the range of a sketch (+-{MAX_COORD} mm)", [p.x, p.y])))
+        } else {
+            Err(SketchError::Invalid("a point of a sketch must have finite coordinates".into()))
+        }
     }
 
     /// Add a free point (or reuse an existing one within `merge_tol` of `p` when `merge_tol > 0`).
@@ -1417,9 +1511,10 @@ impl Sketch {
 
     /// The id of a curve about to be added, refused once the sketch holds the most curves it
     /// may ([`crate::limits::max_curves`]; past the ceiling a design file is not opened).
-    pub(crate) fn curve_id(&mut self, id: Option<&str>, prefix: &str) -> Result<String> {
+    /// `taken`: as [`Sketch::new_id`].
+    pub(crate) fn curve_id(&mut self, id: Option<&str>, prefix: &str, taken: Option<&HashSet<String>>) -> Result<String> {
         self.curve_room()?;
-        self.new_id(id, prefix, None)
+        self.new_id(id, prefix, taken)
     }
 
     /// Room for one more curve under the limit in force.
@@ -1441,21 +1536,32 @@ impl Sketch {
         }
     }
 
-    /// Endpoint ids of a curve's own points: `<curve>.start`, `.end`, `.center`.
-    fn own_point(&mut self, curve: &str, role: &str, p: Vec2) -> Result<usize> {
+    /// Endpoint ids of a curve's own points: `<curve>.start`, `.end`, `.center`. `taken`, when
+    /// given, holds every id the sketch has (a [`SketchBatch`]'s) and gets the new point's.
+    fn own_point(&mut self, curve: &str, role: &str, p: Vec2, taken: Option<&mut HashSet<String>>) -> Result<usize> {
         let id = format!("{curve}.{role}");
-        if self.id_taken(&id) {
-            return self.add_point(p, None);
+        let free = !taken.as_deref().map_or_else(|| self.id_taken(&id), |t| t.contains(&id));
+        let i = self.add_point_with(p, free.then_some(id.as_str()), taken.as_deref())?;
+        if let (Some(t), Some(p)) = (taken, self.points.get(i)) {
+            t.insert(p.id.clone());
         }
-        self.add_point(p, Some(&id))
+        Ok(i)
     }
 
     /// Line between existing points `a` and `b`.
     pub fn add_line_pts(&mut self, a: usize, b: usize, id: Option<&str>) -> Result<usize> {
+        self.add_line_pts_with(a, b, id, None)
+    }
+
+    /// [`Sketch::add_line_pts`]; `taken` as in [`Sketch::own_point`].
+    fn add_line_pts_with(&mut self, a: usize, b: usize, id: Option<&str>, taken: Option<&mut HashSet<String>>) -> Result<usize> {
         if a >= self.points.len() || b >= self.points.len() || a == b {
             return Err(SketchError::Invalid("line needs two distinct points".into()));
         }
-        let id = self.curve_id(id, "l")?;
+        let id = self.curve_id(id, "l", taken.as_deref())?;
+        if let Some(t) = taken {
+            t.insert(id.clone());
+        }
         self.curves.push(Curve {
             id,
             kind: CurveKind::Line { a, b },
@@ -1474,28 +1580,42 @@ impl Sketch {
 
     /// Line from `p0` to `p1`, reusing given point indices when provided.
     pub fn add_line(&mut self, p0: Vec2, p1: Vec2, a: Option<usize>, b: Option<usize>, id: Option<&str>) -> Result<usize> {
+        self.add_line_with(p0, p1, a, b, id, None)
+    }
+
+    /// [`Sketch::add_line`]; `taken` as in [`Sketch::own_point`], kept up to date with each id
+    /// made here as its entity joins the sketch.
+    fn add_line_with(
+        &mut self,
+        p0: Vec2,
+        p1: Vec2,
+        a: Option<usize>,
+        b: Option<usize>,
+        id: Option<&str>,
+        mut taken: Option<&mut HashSet<String>>,
+    ) -> Result<usize> {
         Self::check_pos(p0)?;
         Self::check_pos(p1)?;
-        let id = self.curve_id(id, "l")?;
+        let id = self.curve_id(id, "l", taken.as_deref())?;
         let a = match a {
             Some(i) if i < self.points.len() => i,
-            _ => self.own_point(&id, "start", p0)?,
+            _ => self.own_point(&id, "start", p0, taken.as_deref_mut())?,
         };
         let b = match b {
             Some(i) if i < self.points.len() && i != a => i,
-            _ => self.own_point(&id, "end", p1)?,
+            _ => self.own_point(&id, "end", p1, taken.as_deref_mut())?,
         };
-        self.add_line_pts(a, b, Some(&id))
+        self.add_line_pts_with(a, b, Some(&id), taken)
     }
 
     pub fn add_circle(&mut self, center: Vec2, r: f64, c: Option<usize>, id: Option<&str>) -> Result<usize> {
         if !radius_in_range(r) {
             return Err(SketchError::Invalid(format!("radius {r}")));
         }
-        let id = self.curve_id(id, "c")?;
+        let id = self.curve_id(id, "c", None)?;
         let c = match c {
             Some(i) if i < self.points.len() => i,
-            _ => self.own_point(&id, "center", center)?,
+            _ => self.own_point(&id, "center", center, None)?,
         };
         self.curves.push(Curve {
             id,
@@ -1521,19 +1641,19 @@ impl Sketch {
             return Err(SketchError::Invalid("degenerate arc".into()));
         }
         let p1 = center + (p1 - center).normalized().ok_or_else(|| SketchError::Invalid("degenerate arc".into()))? * r;
-        let id = self.curve_id(id, "a")?;
+        let id = self.curve_id(id, "a", None)?;
         let n = self.points.len();
         let c = match pts[0] {
             Some(i) if i < n => i,
-            _ => self.own_point(&id, "center", center)?,
+            _ => self.own_point(&id, "center", center, None)?,
         };
         let a = match pts[1] {
             Some(i) if i < n => i,
-            _ => self.own_point(&id, "start", p0)?,
+            _ => self.own_point(&id, "start", p0, None)?,
         };
         let b = match pts[2] {
             Some(i) if i < n && i != a => i,
-            _ => self.own_point(&id, "end", p1)?,
+            _ => self.own_point(&id, "end", p1, None)?,
         };
         self.curves.push(Curve {
             id,
@@ -1636,6 +1756,43 @@ impl Sketch {
             }
         }
         None
+    }
+
+    /// Curve `start` with every drawn curve that carries it on smoothly, in both directions: each
+    /// ends where the one before does, turning no more than `tolerance` radians there.
+    /// Construction curves are left out, and the chain stops where two curves both carry it on.
+    /// `start` comes first; a closed or unknown curve is a chain of its own.
+    pub fn tangent_chain(&self, start: usize, tolerance: f64) -> Vec<usize> {
+        // the way out of curve `c` past its end point `p`
+        let way_out = |c: usize, p: usize| -> Option<Vec2> {
+            let segs = self.exact_segs(c).unwrap_or_else(|| self.segs(c));
+            let (head, tail, at) = (segs.first()?, segs.last()?, self.point(p)?);
+            let way = if tail.end().dist(at) < head.start().dist(at) { tail.end_tangent() } else { -head.start_tangent() };
+            way.normalized()
+        };
+        let mut chain = vec![start];
+        let Some((a, b)) = self.curves.get(start).and_then(|c| c.kind.ends()) else { return chain };
+        for first in [a, b] {
+            let (mut on, mut end) = (start, first);
+            while let Some(out) = way_out(on, end) {
+                // each curve that leaves this end the same way: itself, and its far end
+                let carries_on = |(c, curve): (usize, &Curve)| -> Option<(usize, usize)> {
+                    let (p, q) = curve.kind.ends().filter(|_| !curve.construction && !chain.contains(&c))?;
+                    let [joint, far] = if self.same_place(p, end) { [p, q] } else { [q, p] };
+                    (self.same_place(joint, end) && out.dot(-way_out(c, joint)?) >= tolerance.det_cos()).then_some((c, far))
+                };
+                let next: Vec<(usize, usize)> = self.curves.iter().enumerate().filter_map(carries_on).collect();
+                let [(c, far)] = next[..] else { break };
+                chain.push(c);
+                (on, end) = (c, far);
+            }
+        }
+        chain
+    }
+
+    /// Whether points `p` and `q` lie on each other.
+    fn same_place(&self, p: usize, q: usize) -> bool {
+        p == q || self.point(p).zip(self.point(q)).is_some_and(|(a, b)| a.dist(b) < 1e-6)
     }
 
     /// Check indices and entity kinds of a constraint.
@@ -2129,10 +2286,13 @@ impl Sketch {
     }
 
     /// Is point `i` held in place: fixed, projected (linked), fixed by a Fix constraint or a
-    /// point of a fixed curve, or held there by a pierce.
+    /// point of a fixed curve, or held there by a pierce. Text points carried by a closed sketch
+    /// group follow the group's frame instead of being locked.
     pub fn point_locked(&self, i: usize) -> bool {
-        self.points.get(i).is_some_and(|p| p.fixed || p.link.is_some())
-            || self.constraints.iter().any(|c| c.kind == ConstraintKind::Fix { p: i })
+        self.points.get(i).is_some_and(|p| match p.link.as_deref() {
+            Some(_) => !self.is_closed_group_text_point(i),
+            None => p.fixed,
+        }) || self.constraints.iter().any(|c| c.kind == ConstraintKind::Fix { p: i })
             || self.constraints.iter().any(|c| matches!(&c.kind, ConstraintKind::Pierce { p, .. } if *p == i))
             || self.curves.iter().any(|c| c.fixed && c.kind.uses(i))
     }
@@ -2151,9 +2311,17 @@ impl Sketch {
     }
 
     /// [`Sketch::point_locked`] for every point at once: fixed, fixed by a constraint, a point of
-    /// a fixed curve, or linked.
+    /// a fixed curve, or linked (except text carried by a closed sketch group).
     pub fn fixed_points(&self) -> Vec<bool> {
-        let mut out: Vec<bool> = self.points.iter().map(|p| p.fixed || p.link.is_some()).collect();
+        let grouped_texts = self.closed_group_text_links();
+        let mut out: Vec<bool> = self
+            .points
+            .iter()
+            .map(|p| match p.link.as_deref() {
+                Some(l) => !grouped_texts.contains(l),
+                None => p.fixed,
+            })
+            .collect();
         let mut set = |i: usize| {
             if let Some(x) = out.get_mut(i) {
                 *x = true;
@@ -2449,10 +2617,11 @@ impl Sketch {
                 None => !locked.get(v).copied().unwrap_or(true),
                 Some(c) => {
                     open.as_ref().is_none_or(|inside| inside.get(c).copied().unwrap_or(false))
-                        && self
-                            .curves
-                            .get(c)
-                            .is_some_and(|x| matches!(x.kind, CurveKind::Circle { .. } | CurveKind::Ellipse { .. }) && x.link.is_none() && !x.fixed)
+                        && self.curves.get(c).is_some_and(|x| {
+                            matches!(x.kind, CurveKind::Circle { .. } | CurveKind::Ellipse { .. })
+                                && !x.fixed
+                                && (x.link.is_none() || self.is_closed_group_text_curve(c))
+                        })
                 }
             }
         };
@@ -2498,9 +2667,13 @@ impl Sketch {
         ((0..n).map(&mut coupled).collect(), (n..n + m).map(&mut coupled).collect())
     }
 
-    /// Is curve `c` held in place: fixed or projected (linked).
+    /// Is curve `c` held in place: fixed or projected (linked, except text carried by a closed
+    /// sketch group).
     pub fn curve_locked(&self, c: usize) -> bool {
-        self.curves.get(c).is_some_and(|c| c.fixed || c.link.is_some() || self.is_freeform_offset_output(&c.id))
+        self.curves.get(c).is_some_and(|cu| {
+            let locked = cu.fixed || (cu.link.is_some() && !self.is_closed_group_text_curve(c));
+            locked || self.is_freeform_offset_output(&cu.id)
+        })
     }
 
     /// Radius of a circle or arc.
@@ -2615,6 +2788,26 @@ impl Sketch {
             Some(segs) => segs,
             None => self.segs(ci),
         }
+    }
+
+    /// The unit direction from the corner point `point` into the corner that curves `sides` make
+    /// there: halfway between the ways the two leave the point, on their exact tangents. `None`
+    /// where they run straight on into each other, or where one does not end at the point.
+    pub fn corner_bisector(&self, point: usize, sides: (usize, usize)) -> Option<Vec2> {
+        let leaving = |ci: usize| {
+            let (a, b) = self.curves.get(ci)?.kind.ends()?;
+            let pieces = self.exact_pieces(ci);
+            if a == point {
+                Some(pieces.first()?.start_tangent())
+            } else if b == point {
+                Some(-pieces.last()?.end_tangent())
+            } else {
+                None
+            }
+        };
+        let way = leaving(sides.0)? + leaving(sides.1)?;
+        let [x, y, _] = (way.len() > 1e-6).then(|| cad_geom::vector::direction_between([0.0; 3], [way.x, way.y, 0.0])).flatten()?;
+        Some(Vec2::new(x, y))
     }
 
     /// Polyline of a free-form curve (ellipse, spline, conic); other curves: their segments'
@@ -2824,6 +3017,53 @@ impl Sketch {
         }
     }
 
+    /// The tangent handles a move of the points `moved` carries along, each with its offset from
+    /// its fit point: the handle at every moved fit point of a fit spline that is not in
+    /// `natural` (whose handles [`Sketch::renew_natural_handles`] places). A handle that moves
+    /// itself or is held in place is not carried. Carried, both arms of a fit point's tangent
+    /// guide keep their direction and length, so the curve keeps its shape round that point.
+    pub fn carried_spline_handles(&self, moved: impl IntoIterator<Item = usize>, natural: &[usize]) -> Vec<(usize, usize, Vec2)> {
+        let mut is_moved = vec![false; self.points.len()];
+        for q in moved {
+            if let Some(m) = is_moved.get_mut(q) {
+                *m = true;
+            }
+        }
+        let moving = |q: usize| is_moved.get(q).copied().unwrap_or(false);
+        let locked = self.locked_points();
+        let mut carried = Vec::new();
+        for (index, curve) in self.curves.iter().enumerate() {
+            let CurveKind::Spline { pts, control: false, periodic, handles, .. } = &curve.kind else { continue };
+            if handles.is_empty() || natural.contains(&index) {
+                continue;
+            }
+            for (k, &handle) in handles.iter().enumerate() {
+                // A closed spline's last fit point closes it at its first and shares its handle.
+                let closing = if *periodic && k == 0 { pts.last().copied() } else { None };
+                let Some(fit) = pts.get(k).copied().into_iter().chain(closing).find(|&q| moving(q)) else { continue };
+                if moving(handle) || locked.get(handle).copied().unwrap_or(true) {
+                    continue;
+                }
+                if let (Some(at), Some(from)) = (self.point(handle), self.point(fit)) {
+                    carried.push((handle, fit, at - from));
+                }
+            }
+        }
+        carried
+    }
+
+    /// Put each handle of `carried` (see [`Sketch::carried_spline_handles`]) at its offset from
+    /// where its fit point is now.
+    pub fn carry_spline_handles(&mut self, carried: &[(usize, usize, Vec2)]) {
+        for &(handle, fit, offset) in carried {
+            if let Some(at) = self.point(fit)
+                && let Some(point) = self.points.get_mut(handle)
+            {
+                point.pos = at + offset;
+            }
+        }
+    }
+
     /// A fit spline's handle points, and where its fit points would put them.
     fn natural_handles(&self, curve: usize) -> Option<(Vec<usize>, Vec<Vec2>)> {
         let CurveKind::Spline { pts, control: false, periodic, handles, .. } = &self.curves.get(curve)?.kind else {
@@ -2956,6 +3196,16 @@ impl Sketch {
             {
                 handles.clear();
             }
+        }
+    }
+
+    /// Refuse a point past the range a sketch takes ([`MAX_COORD`]). The design reader checks the
+    /// range of numbers written with a decimal point, but an older design's upgrade steps read a
+    /// sketch before that check, and a whole number such as `18446744073709551615` passes it.
+    pub fn validate_point_positions(&self) -> Result<()> {
+        match self.points.iter().find(|p| !in_range(p.pos)) {
+            Some(p) => Err(SketchError::Invalid(format!("point {} is outside the range of a sketch (+-{MAX_COORD} mm)", p.id))),
+            None => Ok(()),
         }
     }
 

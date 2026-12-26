@@ -9,7 +9,7 @@
 //! [`solidcore::topology::face::curve_on::curve_lies_on_face`] (#16713).
 
 use solidcore::geom::plane_height::{
-    is_face_on_plane_at, is_point_at, is_square_plane_at, three_planes_meet,
+    is_face_on_plane_at, is_point_at, is_square_plane_at, line_planes_meet, three_planes_meet,
 };
 use solidcore::geom::vector3d::Vec3;
 use solidcore::topology::face::curve_on::curve_lies_on_face;
@@ -57,6 +57,24 @@ pub fn is_point_on_plane(point: [f64; 3], normal: [f64; 3], height: f64, tol: f6
 #[must_use]
 pub fn three_planes_point(planes: [([f64; 3], f64); 3]) -> Option<[f64; 3]> {
     three_planes_meet(planes.map(|(n, d)| (vec(n), d))).map(|p| [p.x, p.y, p.z])
+}
+
+/// Where the line through `from` and `to` meets each plane `normal · x = height` of `planes`
+/// (unit normals), with each point's distance from `from` (the kernel's
+/// [`line_planes_meet`]): none for a plane the line runs along, none at all when `from` and
+/// `to` lie within `close` of each other.
+#[must_use]
+pub fn line_planes_points(
+    from: [f64; 3],
+    to: [f64; 3],
+    planes: &[([f64; 3], f64)],
+    close: f64,
+) -> Vec<(f64, [f64; 3])> {
+    let planes: Vec<(Vec3, f64)> = planes.iter().map(|&(n, d)| (vec(n), d)).collect();
+    line_planes_meet(vec(from), vec(to), &planes, close)
+        .into_iter()
+        .map(|(gap, p)| (gap, [p.x, p.y, p.z]))
+        .collect()
 }
 
 /// Whether a planar face with unit normal `face_normal` and boundary corners `corners` lies on

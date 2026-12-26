@@ -2047,7 +2047,7 @@ pub const ELEMENTS: &[Element] = &[
     }),
     element!("segmented_icons", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
         row(ui, "Gallery", |ui| {
-            segmented_icons(ui, &mut s.selected, &[IconSegment { key: "normal", icon: "normal", tip: "Normal".into() }], &[]);
+            segmented_icons(ui, &mut s.selected, &[IconSegment { key: "normal", icon: "normal", tip: "Normal".into(), enabled: true }], &[]);
         });
     }),
     element!("checkbox", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
@@ -2197,6 +2197,10 @@ pub const ELEMENTS: &[Element] = &[
     element!("icon_button_at", |ui, _| {
         let (rect, _) = ui.allocate_exact_size(vec2(row_height(), row_height()), egui::Sense::hover());
         icon_button_at(ui, rect, "close", "Close");
+    }),
+    element!("icon_toggle_at", |ui, _| {
+        let (rect, _) = ui.allocate_exact_size(vec2(row_height(), row_height()), egui::Sense::hover());
+        icon_toggle_at(ui, rect, "eye", "Show the Browser", true);
     }),
     element!("mirrored_icon_button_at", |ui, _| {
         let (rect, _) = ui.allocate_exact_size(vec2(row_height(), row_height()), egui::Sense::hover());
@@ -2707,7 +2711,8 @@ fn gallery_covers_every_inline_element() {
                 // Inherited labels, state keys and accessors, parsers and size measurements do not render elements.
                 if !matches!(
                     name.as_str(),
-                    "dimension"
+                    "cell_font"
+                        | "dimension"
                         | "eye_drag_id"
                         | "expressions"
                         | "icon_label_width"

@@ -170,6 +170,18 @@ fn overhang_report_excludes_the_plate_and_keeps_small_raised_faces_separate() {
 }
 
 #[test]
+fn overhang_report_with_nothing_overhanging_totals_plain_zero() {
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"length":12,"width":10,"height":8})).unwrap();
+    for params in [json!({}), json!({"angle":0}), json!({"angle":90})] {
+        let report = s.execute("inspect.overhang.report", &params).unwrap();
+        assert_eq!(report["face_count"], 0, "{report}");
+        // Printed as the agent reads it: `0.0`, not `-0.0`.
+        assert_eq!(report["total_area_mm2"].to_string(), "0.0", "{params}: {report}");
+    }
+}
+
+#[test]
 fn overhang_report_refuses_invalid_inputs() {
     let mut s = crate::session();
     for params in

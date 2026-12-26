@@ -32,7 +32,7 @@ use solidcraft_geom::Aabb2;
 use solidcraft_geom::paper::{Clip, FillRule, GridDashes, GridItem, GridPath, GridPoint, GridReport, Picture, Pictures, Piece, Prepared};
 
 use super::png::{PICTURE_DPI, picture_png};
-use super::{NANOMETRES, PaperColour};
+use super::{LineRole, Lines, NANOMETRES, PaperColour, line_role};
 use crate::{IoError, MAX_DRAWING_BYTES, Result};
 
 /// What writing a scene did that the scene didn't say: the grid's report.
@@ -41,16 +41,25 @@ pub type SvgReport = GridReport;
 /// A scene's SVG document, its pictures' pixels from `pictures` at `picture_dpi`, and what
 /// writing it did.
 pub fn paper_svg(scene: &Prepared, pictures: &dyn Pictures, picture_dpi: f64) -> Result<(Vec<u8>, SvgReport)> {
-    paper_svg_on(scene, None, pictures, picture_dpi)
+    paper_svg_on(scene, None, Lines::default(), pictures, picture_dpi)
 }
 
-/// [`paper_svg`] on a coloured paper, or on none: a picture keeps its own colours on either.
-pub fn paper_svg_on(scene: &Prepared, paper: Option<PaperColour>, pictures: &dyn Pictures, picture_dpi: f64) -> Result<(Vec<u8>, SvgReport)> {
+/// [`paper_svg`] on a coloured paper, or on none, its lines coloured as `lines` says on white paper: a
+/// picture keeps its own colours on either.
+pub fn paper_svg_on(
+    scene: &Prepared,
+    paper: Option<PaperColour>,
+    lines: Lines,
+    pictures: &dyn Pictures,
+    picture_dpi: f64,
+) -> Result<(Vec<u8>, SvgReport)> {
     if !PICTURE_DPI.contains(&picture_dpi) {
         return Err(IoError::Invalid(format!("an SVG's pictures are 25 to 1200 dpi, not {picture_dpi}")));
     }
     let on = scene.on_grid(NANOMETRES.grid()?).map_err(|e| IoError::Invalid(e.to_string()))?;
     let ink = paper.map_or_else(|| "#000".to_string(), |_| hex(PaperColour::INK));
+    // Each role's colour, the ink's as `None` so the root's stroke and fill stand for it.
+    let colours: Option<[String; 4]> = lines.on_white().filter(|_| paper.is_none()).map(|all| all.map(hex));
     let mut w = Writer { out: String::new(), height: on.size.y, clips: 0, ink: ink.clone() };
     let (width, height) = (number(on.size.x), number(on.size.y));
     w.out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
@@ -66,9 +75,17 @@ pub fn paper_svg_on(scene: &Prepared, paper: Option<PaperColour>, pictures: &dyn
         let kind = serde_json::to_value(group.kind).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
         let _ = writeln!(w.out, "<g data-object=\"{}\" data-kind=\"{kind}\">", group.object);
         for item in &group.items {
+            let colour = colours.as_ref().and_then(|c| match line_role(group.kind, item.into()) {
+                LineRole::Ink => None,
+                role => Some(role.colour("", c.each_ref().map(String::as_str))),
+            });
             match item {
                 GridItem::Stroke { width, path, dashes } => {
-                    w.out.push_str("<path stroke-width=\"");
+                    w.out.push_str("<path ");
+                    if let Some(colour) = colour {
+                        let _ = write!(w.out, "stroke=\"{colour}\" ");
+                    }
+                    w.out.push_str("stroke-width=\"");
                     push_number(&mut w.out, *width);
                     if let Some(dashes) = dashes {
                         w.dashes(dashes);
@@ -76,8 +93,8 @@ pub fn paper_svg_on(scene: &Prepared, paper: Option<PaperColour>, pictures: &dyn
                     w.out.push_str("\" d=\"");
                     w.path(path);
                 }
-                GridItem::Fill { loops } => w.fill(loops, FillRule::EvenOdd),
-                GridItem::Text { loops, .. } => w.fill(loops, FillRule::NonZero),
+                GridItem::Fill { loops } => w.fill(loops, FillRule::EvenOdd, colour),
+                GridItem::Text { loops, .. } => w.fill(loops, FillRule::NonZero, colour),
                 GridItem::Picture { picture, clip, visible } => {
                     if !w.picture(picture, clip.as_ref(), *visible, picture_dpi, pictures)? {
                         continue;
@@ -128,10 +145,11 @@ fn on_lines(p: Vec2) -> Result<GridPoint> {
 }
 
 impl Writer {
-    /// Closed `loops` as one `<path>` in the ink up to its `d`, filled by `rule` (nonzero is SVG's default).
-    fn fill(&mut self, loops: &[GridPath], rule: FillRule) {
+    /// Closed `loops` as one `<path>` in `colour`, else the ink, up to its `d`, filled by `rule`
+    /// (nonzero is SVG's default).
+    fn fill(&mut self, loops: &[GridPath], rule: FillRule, colour: Option<&str>) {
         let rule = if rule == FillRule::EvenOdd { " fill-rule=\"evenodd\"" } else { "" };
-        let _ = write!(self.out, "<path fill=\"{}\" stroke=\"none\"{rule} d=\"", self.ink);
+        let _ = write!(self.out, "<path fill=\"{}\" stroke=\"none\"{rule} d=\"", colour.unwrap_or(&self.ink));
         loops.iter().for_each(|l| self.path(l));
     }
 

@@ -15,6 +15,12 @@ pub(crate) fn eval_surface(
         .map_err(|error| TessError::Failed(format!("tessellation: {}", crate::eval_message(error))))
 }
 
+/// A face's surface, in its own (u, v): its parameters (a definition's net, for a blend or sweep
+/// face) as the evaluator takes them, whatever the size of their net.
+pub(super) fn eval_face(face: &brep::Face) -> Result<(EvalSurface, Params)> {
+    eval_surface(face.parameters(), face.domain)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -55,7 +61,8 @@ mod tests {
                     ];
                     let q = map.to_eval(uv);
                     let (p, n) = eval.eval(q[0], q[1]);
-                    let Some((want, su, sv)) = reference.derivs(uv[0], uv[1]) else {
+                    let (p, n) = (solidcore::Vec3::from(p), solidcore::Vec3::from(n));
+                    let Some((want, su, sv)) = reference.derivs(uv[0], uv[1]).map(crate::vec::k3) else {
                         panic!("reference at {uv:?}")
                     };
                     assert!(
@@ -78,6 +85,29 @@ mod tests {
             }
         }
         kinds
+    }
+
+    /// A rational net evaluates in its own (u, v) (`Params::Same`), through the one evaluator
+    /// every face uses, and a ragged one is refused. The net is bilinear in (u, v) per span:
+    /// `(2u, 3v, u + v)` at (0.7, 0.2) is (1.4, 0.6, 0.9).
+    #[test]
+    fn screw_net_keeps_the_original_uv_chart() {
+        let u_knots = vec![0.0, 0.0, 0.5, 1.0, 1.0];
+        let v_knots = vec![0.0, 0.0, 1.0, 1.0];
+        let row = |u: f64| vec![[2.0 * u, 0.0, u, 1.0], [2.0 * u, 3.0, u + 1.0, 1.0]];
+        let mut homogeneous = vec![row(0.0), row(0.5), row(1.0)];
+        let net = |homogeneous: Vec<Vec<[f64; 4]>>| brep::Surface::RationalSpline {
+            u_knots: u_knots.clone(),
+            v_knots: v_knots.clone(),
+            homogeneous,
+        };
+        let (surface, params) = eval_surface(&net(homogeneous.clone()), [[0.0, 1.0], [0.0, 1.0]]).unwrap();
+        assert_eq!(params, Params::Same);
+        let (point, _) = surface.eval(0.7, 0.2);
+        let expected = solidcore::eval::vec::v3([1.4, 0.6, 0.9]);
+        assert!(solidcore::Vec3::from(point).dist(expected) < 1e-12, "{point:?}");
+        homogeneous[1].pop();
+        assert!(eval_surface(&net(homogeneous), [[0.0, 1.0], [0.0, 1.0]]).is_err());
     }
 
     #[test]

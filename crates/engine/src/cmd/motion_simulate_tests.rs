@@ -648,6 +648,68 @@ fn a_motion_study_drives_the_joint() {
 }
 
 #[test]
+fn a_study_drive_follows_the_easing_of_each_segment() {
+    let mut s = Session::default();
+    arm(&mut s);
+    // 0 to 40 degrees easing in and out, on to 60 easing in, back to 40 easing out.
+    run(
+        &mut s,
+        "motion.study",
+        json!({"name": "Swing", "steps": 30, "keys": [{"joint": "Arm hinge", "points": [[0, 0], [10, 40], [20, 60], [30, 40]], "easings": ["ease_in_out", "ease_in", "ease_out"]}]}),
+    );
+    let r = run(&mut s, "motion.simulate", json!({"duration": 3.0, "output_interval": 0.25, "study": "Swing"}));
+    for smp in r["samples"].as_array().unwrap() {
+        let t = num(&smp["time"]);
+        let want = if t <= 1.0 {
+            40.0 * t * t * (3.0 - 2.0 * t)
+        } else if t <= 2.0 {
+            40.0 + 20.0 * (t - 1.0) * (t - 1.0)
+        } else {
+            60.0 - 20.0 * (1.0 - (3.0 - t) * (3.0 - t))
+        };
+        assert!((joint_value(smp, 0) - want).abs() < 1e-6, "t={t}: {} != {want}", joint_value(smp, 0));
+    }
+    // The drive's speed at the middle of the first segment is 1.5 times the straight line's.
+    let mid = &r["samples"][2];
+    assert!((num(&mid["drives"][0]["velocity"]) - 60.0).abs() < 1e-6, "{mid}");
+}
+
+#[test]
+fn a_study_segment_no_drive_can_follow_is_refused_by_name() {
+    let mut s = Session::default();
+    arm(&mut s);
+    for (segment, said) in [(json!({"curves": ["30 deg * t * t"]}), "formula"), (json!({"easings": ["step"]}), "instant jump")] {
+        let mut key = json!({"joint": "Arm hinge", "points": [[0, 0], [10, 30]]});
+        key.as_object_mut().unwrap().extend(segment.as_object().unwrap().clone());
+        run(&mut s, "motion.study", json!({"name": said, "steps": 10, "keys": [key]}));
+        let e = s.execute("motion.simulate", &json!({"duration": 1.0, "study": said})).unwrap_err().to_string();
+        assert!(e.contains("Arm hinge") && e.contains("from step 0 to 10") && e.contains(said), "{e}");
+    }
+    // A step segment that holds its value is no jump.
+    run(
+        &mut s,
+        "motion.study",
+        json!({"name": "Hold", "steps": 10, "keys": [{"joint": "Arm hinge", "points": [[0, 0], [10, 0]], "easings": ["step"]}]}),
+    );
+    let r = run(&mut s, "motion.simulate", json!({"duration": 1.0, "study": "Hold"}));
+    assert!(joint_value(r["samples"].as_array().unwrap().last().unwrap(), 0).abs() < 1e-9, "{r}");
+}
+
+#[test]
+fn a_study_drive_says_that_it_leaves_out_parameter_keys() {
+    let mut s = Session::default();
+    arm(&mut s);
+    run(&mut s, "parameters.add", json!({"name": "reach", "expression": "10 mm"}));
+    run(
+        &mut s,
+        "motion.study",
+        json!({"name": "Swing", "steps": 10, "keys": [{"joint": "Arm hinge", "points": [[0, 0], [10, 30]]}], "params": [{"step": 5, "name": "reach", "value": "20 mm"}]}),
+    );
+    let r = run(&mut s, "motion.simulate", json!({"duration": 1.0, "study": "Swing"}));
+    assert!(r["warnings"].to_string().contains("parameter keys are not applied"), "{}", r["warnings"]);
+}
+
+#[test]
 fn a_constant_motor_accelerates_the_arm_by_torque_over_inertia() {
     let mut s = Session::default();
     arm(&mut s);
@@ -981,4 +1043,34 @@ fn a_run_with_contact_sets_enabled_warns_that_it_does_not_use_them() {
     assert!(says(&run_it(&mut s)));
     run(&mut s, "contact.disable_all", json!({}));
     assert!(!says(&run_it(&mut s)));
+}
+
+/// A motion link to a suppressed joint was refused as tying to "one inside a rigid group".
+#[test]
+fn a_link_to_a_joint_that_is_not_simulated_is_refused_for_what_holds_it() {
+    let mut s = Session::default();
+    frame(&mut s);
+    bar(&mut s, "Left", 0.0);
+    bar(&mut s, "Right", 60.0);
+    run(&mut s, "joint.gear", json!({"a": "Left hinge", "b": "Right hinge", "ra": 10, "rb": 20}));
+    for name in ["Left hinge", "Right hinge"] {
+        run(&mut s, "joint.edit", json!({"joint": name, "suppressed": true}));
+        let e = s.execute("motion.simulate", &json!({"duration": 0.1})).unwrap_err().to_string();
+        assert!(e.contains(&format!("motion link 0 ties a simulated joint to the suppressed joint `{name}`")), "{e}");
+        run(&mut s, "joint.edit", json!({"joint": name, "suppressed": false}));
+    }
+    run(&mut s, "motion.simulate", json!({"duration": 0.1}));
+    // A joint between two grounded parts holds nothing that moves.
+    part(&mut s, "Stand", true, [10.0, 10.0, 10.0], [135.0, -5.0, -10.0]);
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "revolute", "name": "Stand hinge", "flip": true,
+               "a": {"occurrence": "Frame", "point": [140, 0, 0], "z": [0, 1, 0]},
+               "b": {"occurrence": "Stand", "point": [140, 0, 0], "z": [0, 1, 0]}}),
+    );
+    run(&mut s, "joint.delete", json!({"link": 0}));
+    run(&mut s, "joint.motion_link", json!({"a": "Stand hinge", "b": "Left hinge", "ratio": 1}));
+    let e = s.execute("motion.simulate", &json!({"duration": 0.1})).unwrap_err().to_string();
+    assert!(e.contains("motion link 0 ties a simulated joint to one between fixed parts"), "{e}");
 }

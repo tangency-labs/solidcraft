@@ -46,13 +46,11 @@
 //!   outputs unset, which upstream reads as uninitialised locals
 //!   (`SmVector3d() = default`); the port uses the `SM_UNDEF_DOUBLE` defaults
 //!   (`binormal_ignoring_status`).
-//!   `IsConvexRadialSector` likewise ignores its `Unitize` statuses, and by default
-//!   returns a failing `EvaluateBinormalStepOff` status through `SER` from an
-//!   `SmBoolean` function, i.e. as `TRUE` (`WR-84`,
-//!   `WR-84`
-//!   and its 2026-11-01 addendum); the port returns `Ok(true)` for such an error unless
-//!   [`crate::kernel::UpstreamFixes::edgeuse_convexity_propagates_step_off_failure`] is
-//!   enabled, in which case the `Err` propagates.
+//!   `IsConvexRadialSector` likewise ignores its `Unitize` statuses. Upstream returns a
+//!   failing `EvaluateBinormalStepOff` status through `SER` from an `SmBoolean`
+//!   function, i.e. as `TRUE`; the port propagates it as `Err` (`WR-84`): an edge use
+//!   outside a loop (a wire's, or one with no owner) has no faces and no sector, and is
+//!   refused with `EvaluateBinormal`'s status 1007.
 //! - **Unported callees.** `SmEdgeuse::EvaluateBinormal` and
 //!   `SmEdgeuse::CreateUVTrimCurve` (unit `topology.edgeuse_p3`, ported: only their
 //!   own deferred callees remain) and
@@ -92,6 +90,7 @@ use crate::math::det;
 use crate::math::{Point2, Point3, Vec2, Vec3, EFF_ZERO, EFF_ZERO_SQRT, PI};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
+use crate::query::brep::LazyBrep;
 use crate::surface::surface::p2::DropCurveFail;
 use crate::surface::surface::p7::drop_points_to_tangent_plane;
 use crate::surface::surface::Surface;
@@ -99,9 +98,11 @@ use crate::topology::edgeuse::p1::{
     brep_handle, drop_curve_fail, edge, edge_brep, edge_is_lamina, face, faceuse, mate,
     orientation, radial, set_uv_trim_curve, uv_trim_curve, FindStepOff, UvTrimCurveArg,
 };
-use crate::topology::edgeuse::p3::{create_uv_trim_curve, evaluate_binormal, BinormalOptions};
+use crate::topology::edgeuse::p3::{
+    create_uv_trim_curve, evaluate_binormal, evaluate_binormal_in, BinormalOptions,
+};
 use crate::topology::topology::{self as topo, TopologyRecords};
-use crate::topology::{Brep, EdgeuseId, ObjectHandle};
+use crate::topology::{Brep, BrepEdit, EdgeuseId, ObjectHandle};
 
 const OP: &str = "topology::edgeuse::p2";
 
@@ -154,23 +155,6 @@ fn surface_global_point_solve(
 fn edge_set_tolerance(b: &mut Brep, eu: EdgeuseId, tolerance: f64) -> Result<()> {
     let e = edge(b, eu)?.ok_or_else(|| null("SetTolerance: edge use without edge"))?;
     crate::topology::edge::set_tolerance(b, e, tolerance, true, true)
-}
-
-/// Whether `SER` of a failing status in an `SmBoolean` function returns `TRUE`
-/// (`WR-52`, `WR-84`): every upstream status does;
-/// [`SolidError::Unported`] and [`SolidError::InvalidInput`] (a null pointer
-/// upstream dereferences), [`SolidError::PortInvariant`] and [`SolidError::NotFound`]
-/// propagate.
-fn ser_as_true(e: &SolidError) -> bool {
-    !matches!(
-        e,
-        SolidError::Unported { .. }
-            | SolidError::Cancelled { .. }
-            | SolidError::OutOfFuel { .. }
-            | SolidError::InvalidInput { .. }
-            | SolidError::PortInvariant { .. }
-            | SolidError::NotFound { .. }
-    )
 }
 
 // ---- sector tests -------------------------------------------------------------------------
@@ -360,16 +344,16 @@ pub fn evaluate_binormal_step_off(
 /// # Errors
 ///
 /// As [`evaluate_binormal_step_off`].
-pub fn evaluate_binormal_step_off_into(
+pub fn evaluate_binormal_step_off_into<'a>(
     k: &Kernel,
-    b: &mut Brep,
+    b: impl Into<BrepEdit<'a>>,
     eu: EdgeuseId,
     parameter: f64,
     step_off_distance: f64,
     options: &StepOffOptions,
     out: &mut BinormalEval,
 ) -> Result<()> {
-    match step_off_into(k, b, eu, parameter, step_off_distance, options, out)? {
+    match step_off_into(k, b.into(), eu, parameter, step_off_distance, options, out)? {
         Some(left_face) => Err(left_face),
         None => Ok(()),
     }
@@ -398,7 +382,15 @@ pub(crate) fn evaluate_binormal_step_off_or_left_face(
         uv: Point2::UNDEF,
     };
     Ok(
-        match step_off_into(k, b, eu, parameter, step_off_distance, options, &mut out)? {
+        match step_off_into(
+            k,
+            b.into(),
+            eu,
+            parameter,
+            step_off_distance,
+            options,
+            &mut out,
+        )? {
             Some(left_face) => Err(left_face),
             None => Ok(out),
         },
@@ -409,7 +401,7 @@ pub(crate) fn evaluate_binormal_step_off_or_left_face(
 // domain (the error the entry returns for it); `out` then holds the values at the edge.
 fn step_off_into(
     k: &Kernel,
-    b: &mut Brep,
+    mut b: BrepEdit<'_>,
     eu: EdgeuseId,
     parameter: f64,
     step_off_distance: f64,
@@ -417,14 +409,15 @@ fn step_off_into(
     out: &mut BinormalEval,
 ) -> Result<Option<SolidError>> {
     // evaluate binormal at the edge - set outputs for stepOffDistance = 0.0
-    let at_edge = evaluate_binormal(
+    let at_edge = evaluate_binormal_in(
         k,
-        b,
+        &mut LazyBrep::Edit(b.reborrow()),
         eu,
         parameter,
         !options.ok_to_make_uv_trim_curve,
-        &BinormalOptions::default(),
-    )?;
+        BinormalOptions::default(),
+    )?
+    .eval;
     *out = at_edge;
     let uv = at_edge.uv;
     let tangent = at_edge.tangent;
@@ -437,7 +430,7 @@ fn step_off_into(
     // edgeuse locals
     // an edge use of a wire has no face to step into: the caller's edge use
     let f =
-        face(b, eu)?.ok_or_else(|| SolidError::topology(OP, TopologyFailure::EdgeUseNotOnFace))?;
+        face(&b, eu)?.ok_or_else(|| SolidError::topology(OP, TopologyFailure::EdgeUseNotOnFace))?;
     let face_rec = b.face(f)?;
     let surface = face_rec
         .surface
@@ -540,7 +533,7 @@ fn step_off_into(
     let uv_found = Point2::new(solution_vector[0], solution_vector[1]);
 
     let mut normal = surface.evaluate_normal(k, uv_found, Side::Left, Side::Left)?;
-    let fu = faceuse(b, eu)?.ok_or_else(|| null("EvaluateBinormalStepOff: no face use"))?;
+    let fu = faceuse(&b, eu)?.ok_or_else(|| null("EvaluateBinormalStepOff: no face use"))?;
     if b.faceuse(fu)?.orientation == OrientType::Opposite {
         normal = -normal;
     }
@@ -562,12 +555,11 @@ fn step_off_into(
 /// # Errors
 ///
 /// [`SolidError::NotFound`] for a dangling id; [`SolidError::InvalidInput`] where
-/// upstream dereferences null (no edge, no primary edge use, no radial partner);
-/// [`SolidError::Unported`] and the null dereferences of
-/// [`evaluate_binormal_step_off`]. By default its other errors make the result `true`,
-/// as upstream's `SER` (`WR-84`); with
-/// [`crate::kernel::UpstreamFixes::edgeuse_convexity_propagates_step_off_failure`]
-/// enabled, every [`evaluate_binormal_step_off`] error on either edge use propagates.
+/// upstream dereferences null (no edge, no primary edge use, no radial partner); every
+/// [`evaluate_binormal_step_off`] error on either edge use, where upstream's `SER`
+/// returns `TRUE` (`WR-84`). An edge use outside a loop is refused with status 1007
+/// ("only an edge use in a loop has a binormal"): it bounds no face, so it has no
+/// sector. `num_samples == 0` evaluates nothing and returns `true` for any edge use.
 pub fn is_convex_radial_sector(
     k: &Kernel,
     b: &mut Brep,
@@ -593,35 +585,19 @@ pub fn is_convex_radial_sector(
         det::cos(PI * (90.0 - tol_deg) / 180.0)
     };
 
-    let propagate_step_off_err = k.fixes.edgeuse_convexity_propagates_step_off_failure;
     let options = StepOffOptions::default();
     // for every requested sample point
     for i in 0..num_samples {
         // sample evenly skipping endPoints
         let t = (i as f64 + 1.0) / (num_samples as f64 + 1.0);
 
-        // SER in an SmBoolean function: a failing status is returned as TRUE unless
-        // `edgeuse_convexity_propagates_step_off_failure` is enabled (WR-84).
-        let r = match evaluate_binormal_step_off(k, b, eu, ivl.evaluate(t), step_off_dist, &options)
-        {
-            Ok(r) => r,
-            Err(e) if !propagate_step_off_err && ser_as_true(&e) => return Ok(true),
-            Err(e) => return Err(e),
-        };
+        // SER in an SmBoolean function returns a failing status as TRUE upstream; the
+        // port propagates it (WR-84)
+        let r = evaluate_binormal_step_off(k, b, eu, ivl.evaluate(t), step_off_dist, &options)?;
         let radial_eu =
             radial_eu.ok_or_else(|| null("IsConvexRadialSector: edge use without radial"))?;
-        let r2 = match evaluate_binormal_step_off(
-            k,
-            b,
-            radial_eu,
-            ivl.evaluate(t),
-            step_off_dist,
-            &options,
-        ) {
-            Ok(r) => r,
-            Err(e) if !propagate_step_off_err && ser_as_true(&e) => return Ok(true),
-            Err(e) => return Err(e),
-        };
+        let r2 =
+            evaluate_binormal_step_off(k, b, radial_eu, ivl.evaluate(t), step_off_dist, &options)?;
         let (mut bin, mut norm, mut bin2, mut norm2) =
             (r.binormal, r.face_normal, r2.binormal, r2.face_normal);
         if tol_deg != 0.0 {
@@ -947,18 +923,6 @@ pub fn notify<R: TopologyRecords + ?Sized>(
 
 // ---- side and pole checks (SmEdgeuse::IsEdgeuseSideInSurface, HasDogLegNearPole) ----------
 
-/// `SM_IS_CONTAINED(c, a, b)` (`SmMath.h`): `c` inside or on `[a, b]` (either order),
-/// widened by `SmTol::GetScaledZero(a, b)`.
-fn is_contained(c: f64, a: f64, b: f64) -> bool {
-    let tz = crate::geom::tol::scaled_zero2(&a, &b);
-    ((a <= c + tz) && (c - tz <= b)) || ((b <= c + tz) && (c - tz <= a))
-}
-
-/// `SM_DEG2RAD(adeg)` = `adeg * (SM_PI / 180.0)`.
-fn deg_to_rad(deg: f64) -> f64 {
-    deg * (PI / 180.0)
-}
-
 /// The result of [`is_edgeuse_side_in_surface`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EdgeuseSide {
@@ -1270,9 +1234,7 @@ pub struct DogLeg {
 /// `SmBSplineCurve`.
 pub fn has_dog_leg_near_pole(k: &Kernel, b: &Brep, eu: EdgeuseId) -> Result<DogLeg> {
     use crate::curve::curve::CurveKind;
-    use crate::geom::extent2d::{SS_NONE, SS_UMAX, SS_UMIN, SS_VMAX, SS_VMIN};
-    use crate::geom::geom_utility::p1::is_dog_leg;
-    use crate::math::rad_to_deg;
+    use crate::geom::extent2d::SS_NONE;
     use std::borrow::Cow;
 
     let mut out = DogLeg {
@@ -1303,15 +1265,6 @@ pub fn has_dog_leg_near_pole(k: &Kernel, b: &Brep, eu: EdgeuseId) -> Result<DogL
         return Ok(out);
     }
 
-    // locals
-    let uv_domain = surface.natural_uv_domain_with_nurb(k)?;
-    let tol_dist_u = uv_domain.x_length() / 50.0;
-    let tol_dist_v = uv_domain.y_length() / 50.0;
-    let u_min = uv_domain.u_min();
-    let u_max = uv_domain.u_max();
-    let v_min = uv_domain.v_min();
-    let v_max = uv_domain.v_max();
-
     // BSpline Control Points (GetPolygon makes a missing NURB)
     let base: Cow<'_, crate::nurbs::b_spline_curve::BSplineCurve> = match uv_trim_curve.kind() {
         CurveKind::BSpline(c) => Cow::Borrowed(c),
@@ -1325,147 +1278,9 @@ pub fn has_dog_leg_near_pole(k: &Kernel, b: &Brep, eu: EdgeuseId) -> Result<DogL
             ))
         }
     };
-    // without the polygon or the angles the edge use is not shown to dog-leg, as the
-    // fork (tangency-labs/smlib 666242b)
-    let control_points = match base.polygon(&base.natural_interval()) {
-        Err(e) if !e.is_unported_or_cancelled() => return Ok(out),
-        r => r?,
-    };
-    let num = control_points.len();
-    let uv = |i: usize| -> Result<Vec2> {
-        control_points
-            .get(i)
-            .map(|p| Vec2::new(p.x, p.y))
-            .ok_or_else(|| null("HasDogLegNearPole: control point index out of range"))
-    };
-    let on_sing = |p: &Point3| {
-        let on_u = ((sing & SS_UMIN) != 0 && (p.x - u_min).abs() < tol_dist_u)
-            || ((sing & SS_UMAX) != 0 && (p.x - u_max).abs() < tol_dist_u);
-        let on_v = ((sing & SS_VMIN) != 0 && (p.y - v_min).abs() < tol_dist_v)
-            || ((sing & SS_VMAX) != 0 && (p.y - v_max).abs() < tol_dist_v);
-        (on_u, on_v)
-    };
-
-    // Special case curves built by the intersectors and DropCurve (expected to be the
-    // common case for UVTrimCurves)
-    if base.is_intersector_approx()? {
-        // tunable locals
-        let perp_vec_deg = 35.0;
-        let parallel_vec_deg = 45.0;
-
-        // see if start/end is on a singularity
-        for ii in 0..2usize {
-            // iter 0=Start Seg, 1=End Seg (`lNum - 4` is unsigned upstream)
-            let indx = if ii == 0 {
-                0
-            } else {
-                num.checked_sub(4)
-                    .ok_or_else(|| null("HasDogLegNearPole: fewer than four control points"))?
-            };
-
-            // beg/end ControlPoint
-            let cpt = control_points
-                .get(indx + ii * 3)
-                .ok_or_else(|| null("HasDogLegNearPole: control point index out of range"))?;
-
-            // check for control points near constant U / V Singularity boundaries
-            let (on_sing_u, on_sing_v) = on_sing(cpt);
-
-            // when start/end UVTrimCurve segment starts/ends on Pole and has a dog-leg shape
-            if (on_sing_u || on_sing_v)
-                && is_dog_leg(
-                    uv(indx)?,
-                    uv(indx + 1)?,
-                    uv(indx + 2)?,
-                    uv(indx + 3)?,
-                    perp_vec_deg,
-                    parallel_vec_deg,
-                )
-            {
-                // set optional output
-                out.index = Some(indx + 1);
-                out.has_dog_leg = true;
-                break;
-            }
-        }
-    } else {
-        // UVTrimCurve was not created by an intersector or dropCurve
-
-        // for every control point - see if its near the singularity boundary
-        let mut ii = 0usize;
-        while ii < num && !out.has_dog_leg {
-            let cpt = *control_points
-                .get(ii)
-                .ok_or_else(|| null("HasDogLegNearPole: control point index out of range"))?;
-
-            // check for control points near constant U / V Singularity boundaries
-            let (do_u_check, do_v_check) = on_sing(&cpt);
-
-            // when control point is near singularity boundary
-            if do_u_check || do_v_check {
-                // for U and V checks
-                for jj in 0..2 {
-                    // skip check when control point is not near constant U / V poles
-                    if jj == 0 && !do_u_check {
-                        continue;
-                    }
-                    if jj == 1 && !do_v_check {
-                        continue;
-                    }
-
-                    // when control point is an interior control point
-                    if ii != 0 && ii + 1 < num {
-                        let last_cpt = *control_points.get(ii - 1).ok_or_else(|| {
-                            null("HasDogLegNearPole: control point index out of range")
-                        })?;
-                        let next_cpt = *control_points.get(ii + 1).ok_or_else(|| {
-                            null("HasDogLegNearPole: control point index out of range")
-                        })?;
-                        let last_vec = cpt - last_cpt;
-                        let next_vec = next_cpt - cpt;
-
-                        // Angle in Control Polygon at target ControlPoint (a zero vector
-                        // gives 0 upstream; the fork ends the scan with no dog-leg). A
-                        // point without its angles is no evidence either way: skip it
-                        // (the angles do not depend on jj) and go on to the next one.
-                        let Ok(ang_vec_rad) = last_vec.angle_between(next_vec) else {
-                            break;
-                        };
-
-                        // Angles between ControlPolygon Next/Last Vecs and the
-                        // singularity direction (upstream sets [1 0 0] for both checks)
-                        let sing_vec = Vec3::new(1.0, 0.0, 0.0);
-                        let Ok(ang_last_pole_rad) = last_vec.angle_between(sing_vec) else {
-                            break;
-                        };
-                        let Ok(ang_next_pole_rad) = next_vec.angle_between(sing_vec) else {
-                            break;
-                        };
-
-                        let ang_last_pole_deg = rad_to_deg(ang_last_pole_rad);
-                        let ang_next_pole_deg = rad_to_deg(ang_next_pole_rad);
-
-                        // when ControlPolygon turns and one CtrlPolygon segment runs along
-                        // the singularity and one does not
-                        if ang_vec_rad > deg_to_rad(50.0)
-                            && (((is_contained(ang_last_pole_deg, 0.0, 10.0)
-                                || is_contained(ang_last_pole_deg, 170.0, 180.0))
-                                && is_contained(ang_next_pole_deg, 35.0, 145.0))
-                                || ((is_contained(ang_next_pole_deg, 0.0, 10.0)
-                                    || is_contained(ang_next_pole_deg, 170.0, 180.0))
-                                    && is_contained(ang_last_pole_deg, 35.0, 145.0)))
-                        {
-                            // call it a turn and quit
-                            out.has_dog_leg = true;
-                            out.index = Some(ii);
-                            break;
-                        }
-                    }
-                }
-            }
-            ii += 1;
-        }
-    }
+    let uv_domain = surface.natural_uv_domain_with_nurb(k)?;
+    out.index = base.dog_leg_near_sides(sing, &uv_domain)?;
+    out.has_dog_leg = out.index.is_some();
 
     // all done
     Ok(out)
@@ -1623,12 +1438,6 @@ mod tests {
         assert!(matches!(e, SolidError::InvalidInput { .. }));
     }
 
-    fn kernel_with_wr84_fix() -> Kernel {
-        let mut k = Kernel::default();
-        k.fixes.edgeuse_convexity_propagates_step_off_failure = true;
-        k
-    }
-
     /// A `1 x 2 x 3` box and one of its edges `(brep, edge_id, convex_eu, concave_eu)`,
     /// where `convex_eu` lies in the solid shell (`IsConvexRadialSector == true`) and
     /// `concave_eu` (`mate` of `convex_eu`) lies in the infinite void shell
@@ -1651,61 +1460,113 @@ mod tests {
         (b, e, convex_eu, concave_eu)
     }
 
-    #[test]
-    fn wr84_flag_default_off_and_lookup_by_name() {
-        let mut k = Kernel::default();
-        assert!(!k.fixes.edgeuse_convexity_propagates_step_off_failure);
-        let slot = k
-            .fixes
-            .flag_mut("edgeuse_convexity_propagates_step_off_failure")
+    /// A wire: one line edge from the origin to (1, 0, 0) in a wire shell, its two edge
+    /// uses owned by the shell (no loop, no face).
+    fn wire_edgeuse() -> (Brep, EdgeuseId) {
+        use crate::curve::line::{BoundedLineOptions, Line};
+        use crate::topology::shell::{ShellMembers, ShellType};
+        use crate::topology::{Region, Shell, Vertexuse, VertexuseOwner};
+        let mut b = Brep::new();
+        let r = b
+            .add_region_record(Region {
+                in_brep: true,
+                ..Region::new()
+            })
             .unwrap();
-        assert!(!*slot);
-        *slot = true;
-        assert!(k.fixes.edgeuse_convexity_propagates_step_off_failure);
+        let s = b
+            .add_shell_record(Shell {
+                faces: Vec::new(),
+                region: Some(r),
+                shell_type: ShellType::Wire,
+                members: ShellMembers::Edgeuse(EdgeuseId::from_index(0)),
+            })
+            .unwrap();
+        b.region_mut(r).unwrap().shells.push(s);
+        let (p0, p1) = (Point3::new(0.0, 0.0, 0.0), Point3::new(1.0, 0.0, 0.0));
+        let v0 = b
+            .add_vertex_record(Vertex {
+                point: p0,
+                tolerance: 1e-6,
+                ..Vertex::default()
+            })
+            .unwrap();
+        let v1 = b
+            .add_vertex_record(Vertex {
+                point: p1,
+                tolerance: 1e-6,
+                ..Vertex::default()
+            })
+            .unwrap();
+        let (eu0, eu1) = (EdgeuseId::from_index(0), EdgeuseId::from_index(1));
+        let line = Line::bounded(
+            p0,
+            p1 - p0,
+            &Extent1d::from_min_max(0.0, 1.0),
+            &BoundedLineOptions::default(),
+        );
+        let e = b
+            .add_edge_record(Edge {
+                vertices: [v0, v1],
+                edgeuses: vec![eu0, eu1],
+                interval: Extent1d::from_min_max(0.0, 1.0),
+                tolerance: 1e-6,
+                curve: Some(Curve::from(line)),
+            })
+            .unwrap();
+        for (i, v) in [v0, v1].into_iter().enumerate() {
+            let eu = EdgeuseId::from_index(i as u32);
+            let vu = b
+                .add_vertexuse_record(Vertexuse {
+                    vertex: Some(v),
+                    owner: VertexuseOwner::Edgeuse(Some(eu)),
+                    ..Vertexuse::default()
+                })
+                .unwrap();
+            b.vertex_mut(v).unwrap().vertexuses.push(vu);
+            b.add_edgeuse_record(Edgeuse {
+                edge: Some(e),
+                owner: EdgeuseOwner::Shell(Some(s)),
+                vertexuse: Some(vu),
+                orientation: if i == 0 {
+                    OrientType::Same
+                } else {
+                    OrientType::Opposite
+                },
+                ..Edgeuse::default()
+            })
+            .unwrap();
+        }
+        (b, eu0)
     }
 
     #[test]
-    fn wr84_valid_convex_and_concave_sectors_agree_across_modes() {
+    fn wr84_valid_convex_and_concave_sectors_keep_their_answer() {
         let (b0, _, convex_eu, concave_eu) = box_convex_and_concave_edgeuses();
-        let default_k = Kernel::default();
-        let opt_in_k = kernel_with_wr84_fix();
-
+        let k = Kernel::default();
         for step_off in [false, true] {
             for tol_deg in [0.0, 2.0] {
-                let mut b_def = b0.clone_standing_for_self().unwrap();
-                let mut b_opt = b0.clone_standing_for_self().unwrap();
-                assert!(is_convex_radial_sector(
-                    &default_k, &mut b_def, convex_eu, 3, step_off, tol_deg
-                )
-                .unwrap());
-                assert!(is_convex_radial_sector(
-                    &opt_in_k, &mut b_opt, convex_eu, 3, step_off, tol_deg
-                )
-                .unwrap());
-                assert!(!is_convex_radial_sector(
-                    &default_k, &mut b_def, concave_eu, 3, step_off, tol_deg
-                )
-                .unwrap());
-                assert!(!is_convex_radial_sector(
-                    &opt_in_k, &mut b_opt, concave_eu, 3, step_off, tol_deg
-                )
-                .unwrap());
+                let mut b = b0.clone_standing_for_self().unwrap();
+                assert!(
+                    is_convex_radial_sector(&k, &mut b, convex_eu, 3, step_off, tol_deg).unwrap()
+                );
+                assert!(
+                    !is_convex_radial_sector(&k, &mut b, concave_eu, 3, step_off, tol_deg).unwrap()
+                );
             }
         }
     }
 
     #[test]
-    fn wr84_step_off_leaving_face_domain_propagates_under_opt_in() {
+    fn wr84_step_off_leaving_face_domain_propagates() {
         let (mut b0, e, _, concave_eu) = box_convex_and_concave_edgeuses();
-        let default_k = Kernel::default();
-        let opt_in_k = kernel_with_wr84_fix();
+        let k = Kernel::default();
 
         // Inflate the edge tolerance so `20 * tolerance = 20.0` steps well outside the
         // `1 x 2 x 3` box face's UV domain (`EvaluateBinormalStepOff` -> `SM_ERR` 1001).
         b0.edge_mut(e).unwrap().tolerance = 1.0;
         let mid_t = b0.edge(e).unwrap().interval.evaluate(0.5);
         let step_err = evaluate_binormal_step_off(
-            &default_k,
+            &k,
             &mut b0.clone_standing_for_self().unwrap(),
             concave_eu,
             mid_t,
@@ -1719,38 +1580,26 @@ mod tests {
             Some(&TopologyFailure::SteppedOffFace)
         );
 
-        // Default (`false`): `SER` inside `SmBoolean` falsely classifies the concave
-        // sector as convex (`Ok(true)`).
-        let mut b_def = b0.clone_standing_for_self().unwrap();
-        assert!(is_convex_radial_sector(&default_k, &mut b_def, concave_eu, 3, true, 0.0).unwrap());
-
-        // Opt-in (`true`): propagates the step-off `Err` instead of reporting convex.
-        let mut b_opt = b0;
-        let err =
-            is_convex_radial_sector(&opt_in_k, &mut b_opt, concave_eu, 3, true, 0.0).unwrap_err();
+        // Upstream's `SER` inside `SmBoolean` would call the concave sector convex; the
+        // port propagates the step-off error.
+        let mut b = b0;
+        let err = is_convex_radial_sector(&k, &mut b, concave_eu, 3, true, 0.0).unwrap_err();
         assert_eq!(err.upstream_status(), Some(1001));
         assert_eq!(
             err.topology_failure(),
             Some(&TopologyFailure::SteppedOffFace)
         );
 
-        // Without step-off (`step_off_dist == 0.0`), the concave sector still evaluates
-        // as `false` under both modes, and `num_samples == 0` stays `true`.
-        assert!(
-            !is_convex_radial_sector(&default_k, &mut b_def, concave_eu, 3, false, 0.0).unwrap()
-        );
-        assert!(
-            !is_convex_radial_sector(&opt_in_k, &mut b_opt, concave_eu, 3, false, 0.0).unwrap()
-        );
-        assert!(is_convex_radial_sector(&default_k, &mut b_def, concave_eu, 0, true, 0.0).unwrap());
-        assert!(is_convex_radial_sector(&opt_in_k, &mut b_opt, concave_eu, 0, true, 0.0).unwrap());
+        // Without step-off (`step_off_dist == 0.0`) the concave sector still evaluates
+        // as `false`, and `num_samples == 0` stays `true`.
+        assert!(!is_convex_radial_sector(&k, &mut b, concave_eu, 3, false, 0.0).unwrap());
+        assert!(is_convex_radial_sector(&k, &mut b, concave_eu, 0, true, 0.0).unwrap());
     }
 
     #[test]
-    fn wr84_radial_partner_step_off_failure_propagates_under_opt_in() {
+    fn wr84_radial_partner_step_off_failure_propagates() {
         let (mut b0, e, _, concave_eu) = box_convex_and_concave_edgeuses();
-        let default_k = Kernel::default();
-        let opt_in_k = kernel_with_wr84_fix();
+        let k = Kernel::default();
 
         let radial_eu = radial(&b0, concave_eu).unwrap().unwrap();
         let f_self = face(&b0, concave_eu).unwrap().unwrap();
@@ -1759,7 +1608,7 @@ mod tests {
 
         let mid_t = b0.edge(e).unwrap().interval.evaluate(0.5);
         let radial_at_edge = evaluate_binormal(
-            &default_k,
+            &k,
             &mut b0,
             radial_eu,
             mid_t,
@@ -1770,7 +1619,7 @@ mod tests {
 
         // Shrink only the radial partner's face UV domain around its midpoint UV so a
         // `0.2` step (`20 * 0.01`) succeeds on `concave_eu` (`1 x 2 x 3` face) and fails
-        // on `radial_eu` (`2e-4 x 2e-4` sliver domain), exercising the second `SER` site.
+        // on `radial_eu` (`2e-4 x 2e-4` sliver domain), exercising the second call.
         b0.face_mut(f_radial).unwrap().uv_domain = crate::geom::extent2d::Extent2d::from_bounds(
             radial_at_edge.uv.x - 1e-4,
             radial_at_edge.uv.y - 1e-4,
@@ -1780,7 +1629,7 @@ mod tests {
         b0.edge_mut(e).unwrap().tolerance = 0.01;
 
         assert!(evaluate_binormal_step_off(
-            &default_k,
+            &k,
             &mut b0.clone_standing_for_self().unwrap(),
             concave_eu,
             mid_t,
@@ -1789,7 +1638,7 @@ mod tests {
         )
         .is_ok());
         let radial_err = evaluate_binormal_step_off(
-            &default_k,
+            &k,
             &mut b0.clone_standing_for_self().unwrap(),
             radial_eu,
             mid_t,
@@ -1803,17 +1652,7 @@ mod tests {
             Some(&TopologyFailure::SteppedOffFace)
         );
 
-        assert!(is_convex_radial_sector(
-            &default_k,
-            &mut b0.clone_standing_for_self().unwrap(),
-            concave_eu,
-            1,
-            true,
-            2.0
-        )
-        .unwrap());
-        let err =
-            is_convex_radial_sector(&opt_in_k, &mut b0, concave_eu, 1, true, 2.0).unwrap_err();
+        let err = is_convex_radial_sector(&k, &mut b0, concave_eu, 1, true, 2.0).unwrap_err();
         assert_eq!(err.upstream_status(), Some(1001));
         assert_eq!(
             err.topology_failure(),
@@ -1822,13 +1661,12 @@ mod tests {
     }
 
     #[test]
-    fn wr84_degenerate_binormal_without_step_off_propagates_under_opt_in() {
+    fn wr84_degenerate_binormal_without_step_off_propagates() {
         use crate::nurbs::crv_basic::Curve as NlCurve;
         use crate::nurbs::math::{CPoint, NOW};
 
         let (b0, e, _, concave_eu) = box_convex_and_concave_edgeuses();
-        let default_k = Kernel::default();
-        let opt_in_k = kernel_with_wr84_fix();
+        let k = Kernel::default();
 
         let ivl = b0.edge(e).unwrap().interval;
         let mid_t = ivl.evaluate(0.5);
@@ -1838,7 +1676,7 @@ mod tests {
             .curve
             .as_ref()
             .unwrap()
-            .evaluate_point(&default_k, mid_t)
+            .evaluate_point(&k, mid_t)
             .unwrap();
 
         // Replace the edge's 3D curve with a constant B-spline at `mid_pt` whose tangent
@@ -1853,38 +1691,16 @@ mod tests {
         b_const.edge_mut(e).unwrap().curve = Some(Curve::from(
             crate::nurbs::b_spline_curve::BSplineCurve::from_nurb(nl, 3, false),
         ));
-
-        assert!(is_convex_radial_sector(
-            &default_k,
-            &mut b_const.clone_standing_for_self().unwrap(),
-            concave_eu,
-            1,
-            false,
-            0.0
-        )
-        .unwrap());
-        let err = is_convex_radial_sector(&opt_in_k, &mut b_const, concave_eu, 1, false, 0.0)
-            .unwrap_err();
+        let err = is_convex_radial_sector(&k, &mut b_const, concave_eu, 1, false, 0.0).unwrap_err();
         assert_eq!(err.upstream_status(), Some(1001));
 
-        // Uninitialised 3D B-spline curve (`nurb == None` -> `SM_ERR` 1001) also masks as
-        // `Ok(true)` by default and propagates as `Err` under opt-in.
+        // Uninitialised 3D B-spline curve (`nurb == None` -> `SM_ERR` 1001).
         let mut b_uninit = b0;
         b_uninit.edge_mut(e).unwrap().curve = Some(Curve::from(
             crate::nurbs::b_spline_curve::BSplineCurve::new(3),
         ));
-        assert!(is_convex_radial_sector(
-            &default_k,
-            &mut b_uninit.clone_standing_for_self().unwrap(),
-            concave_eu,
-            1,
-            false,
-            0.0
-        )
-        .unwrap());
         let uninit_err =
-            is_convex_radial_sector(&opt_in_k, &mut b_uninit, concave_eu, 1, false, 0.0)
-                .unwrap_err();
+            is_convex_radial_sector(&k, &mut b_uninit, concave_eu, 1, false, 0.0).unwrap_err();
         // the B-spline curve without its NURB, status 1001 kept
         assert!(
             uninit_err.upstream_status() == Some(1001)
@@ -1895,32 +1711,42 @@ mod tests {
             "{uninit_err:?}"
         );
 
-        // Loop-less edge use (`EvaluateBinormal` -> `SM_ERR_INVALID_INPUT` 1007): `Ok(true)`
-        // by default, `Err(Upstream { code: 1007 })` under opt-in.
-        let (mut lone_b, lone_eu) = lone_edgeuse();
-        assert!(is_convex_radial_sector(&default_k, &mut lone_b, lone_eu, 1, false, 0.0).unwrap());
-        let lone_err =
-            is_convex_radial_sector(&opt_in_k, &mut lone_b, lone_eu, 1, false, 0.0).unwrap_err();
-        assert_eq!(lone_err.upstream_status(), Some(1007));
-
-        // Null-dereference (`edge: None`) and dangling-id errors propagate under both modes.
+        // Null-dereference (`edge: None`) and dangling-id errors propagate.
+        let (mut lone_b, _) = lone_edgeuse();
         let edgeless = lone_b.add_edgeuse_record(Edgeuse::default()).unwrap();
         assert!(matches!(
-            is_convex_radial_sector(&default_k, &mut lone_b, edgeless, 1, false, 0.0),
-            Err(SolidError::InvalidInput { .. })
-        ));
-        assert!(matches!(
-            is_convex_radial_sector(&opt_in_k, &mut lone_b, edgeless, 1, false, 0.0),
+            is_convex_radial_sector(&k, &mut lone_b, edgeless, 1, false, 0.0),
             Err(SolidError::InvalidInput { .. })
         ));
         let dangling = EdgeuseId::from_index(999);
         assert!(matches!(
-            is_convex_radial_sector(&default_k, &mut lone_b, dangling, 1, false, 0.0),
+            is_convex_radial_sector(&k, &mut lone_b, dangling, 1, false, 0.0),
             Err(SolidError::NotFound { .. })
         ));
-        assert!(matches!(
-            is_convex_radial_sector(&opt_in_k, &mut lone_b, dangling, 1, false, 0.0),
-            Err(SolidError::NotFound { .. })
-        ));
+    }
+
+    /// An edge use outside a loop bounds no face, so it has no radial sector: a wire's
+    /// (owned by its shell) and one with no owner are refused with `EvaluateBinormal`'s
+    /// status 1007, where upstream's `SER` reads that status as `TRUE` (#18928).
+    #[test]
+    fn wr84_an_edge_use_outside_a_loop_has_no_sector() {
+        let k = Kernel::default();
+        let (mut wire_b, wire_eu) = wire_edgeuse();
+        assert!(crate::topology::edgeuse::p1::is_shell_edgeuse(&wire_b, wire_eu).unwrap());
+        let (mut lone_b, lone_eu) = lone_edgeuse();
+        let outside = TopologyFailure::EdgeUseNotInLoop;
+        for (b, eu, step_offs) in [
+            (&mut wire_b, wire_eu, &[false, true][..]),
+            (&mut lone_b, lone_eu, &[false][..]),
+        ] {
+            for &step_off in step_offs {
+                for (samples, tol_deg) in [(1, 0.0), (5, 2.0), (10, 0.0)] {
+                    let err =
+                        is_convex_radial_sector(&k, b, eu, samples, step_off, tol_deg).unwrap_err();
+                    assert_eq!(err.upstream_status(), Some(1007), "{eu:?}: {err}");
+                    assert_eq!(err.topology_failure(), Some(&outside), "{eu:?}: {err}");
+                }
+            }
+        }
     }
 }

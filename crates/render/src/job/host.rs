@@ -458,6 +458,9 @@ pub struct PreviewInfo {
 pub struct RenderPreview {
     pub info: PreviewInfo,
     png: Vec<u8>,
+    /// Live-viewport checkpoints only: raw straight-alpha sRGB RGBA8 at the frame size.
+    /// Such a checkpoint has no PNG and its frame info has no digest.
+    rgba8: Option<Vec<u8>>,
     _reservation: CheckpointLease,
 }
 
@@ -543,8 +546,13 @@ impl Drop for CheckpointLease {
 }
 
 impl RenderPreview {
+    /// The encoded checkpoint; empty for a raw live checkpoint (see [`Self::rgba8`]).
     pub fn png(&self) -> &[u8] {
         &self.png
+    }
+    /// Raw `width * height * 4` bytes of a live-viewport checkpoint. Formal jobs never set this.
+    pub fn rgba8(&self) -> Option<&[u8]> {
+        self.rgba8.as_deref()
     }
 }
 
@@ -580,6 +588,11 @@ pub struct JobStatus {
     pub preview: Option<PreviewInfo>,
     pub textures: Option<super::textures::TextureSummary>,
     pub options: JobOptions,
+    /// Whether [`JobStatus::options`] are the job's own. A job the host renders itself (a CPU
+    /// ray-traced or raster image) takes no job options, so `options` holds only the defaults
+    /// of a registered executor's options (the GPU path tracer's), which the job never uses.
+    #[serde(skip)]
+    pub options_apply: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub environment: Option<JobEnvironmentInfo>,
     pub job: JobId,
@@ -609,6 +622,8 @@ struct Record {
     presentation: Option<Arc<RetainedPresentation>>,
     textures: Option<super::textures::TextureSummary>,
     options: Option<RetainedOptions>,
+    /// [`JobStatus::options_apply`].
+    options_apply: bool,
     environment: Option<JobEnvironmentInfo>,
     id: JobId,
     scene_generation: u64,
@@ -681,6 +696,7 @@ impl JobHandle {
             preview: data.preview.as_ref().map(|preview| preview.info.clone()),
             textures: self.0.textures.clone(),
             options: self.0.options()?,
+            options_apply: self.0.options_apply,
             environment: self.0.environment.clone(),
             job: self.0.id,
             scene_generation: self.0.scene_generation,
@@ -1053,6 +1069,8 @@ struct PendingPng {
     png_digest: Option<sha2::digest::Output<Sha256>>,
     hashed: usize,
     preview_samples: Option<u32>,
+    /// `png` holds raw RGBA8 of a live checkpoint: nothing is encoded or hashed.
+    raw: bool,
     exr: Option<Vec<u8>>,
     exr_hashed: usize,
     exr_digest: Option<sha2::digest::Output<Sha256>>,
@@ -1080,6 +1098,7 @@ impl PendingPng {
             png_digest: None,
             hashed: 0,
             preview_samples: None,
+            raw: false,
             exr: None,
             exr_hashed: 0,
             exr_digest: None,
@@ -1093,8 +1112,15 @@ impl PendingPng {
         Self { preview_samples: Some(samples), ..Self::new(png) }
     }
 
+    fn raw_preview(rgba: Vec<u8>, samples: u32) -> Self {
+        Self { preview_samples: Some(samples), raw: true, ..Self::new(rgba) }
+    }
+
     fn step(&mut self, units: usize, cancel: &CancelToken) -> Result<bool> {
         cancel.check()?;
+        if self.raw {
+            return Ok(true);
+        }
         for _ in 0..units.min(PNG_HASH_CHUNKS_PER_ADVANCE) {
             self.finish_digests();
             let (bytes, hashed) = if self.hashed < self.png.len() {
@@ -1226,6 +1252,8 @@ struct Running {
     checkpoint_target: u32,
     sparse_checkpoint_passes: Option<[u32; 2]>,
     checkpoints: Option<Arc<CheckpointCredits>>,
+    /// Interactive viewport job: raw checkpoints are allowed and passes may be skipped.
+    live_preview: bool,
     // Must remain last: see WorkRelease.
     _work_release: WorkRelease,
 }
@@ -1287,7 +1315,17 @@ enum WorkTask {
 
 enum WorkPoll {
     Existing(TaskPoll),
-    Preview { png: Vec<u8>, samples_per_pixel: u32 },
+    Preview {
+        png: Vec<u8>,
+        samples_per_pixel: u32,
+    },
+    /// Raw RGBA8 checkpoint of a live job; `advance` checks it against the request.
+    RawPreview {
+        rgba: Vec<u8>,
+        width: u32,
+        height: u32,
+        samples_per_pixel: u32,
+    },
 }
 
 impl WorkTask {
@@ -1379,6 +1417,11 @@ impl WorkTask {
                         return Err(JobError::new(ErrorCode::Internal, "executor published provisional and final output together"));
                     }
                     Ok(WorkPoll::Preview { png: preview.png, samples_per_pixel: preview.samples_per_pixel })
+                } else if let Some(raw) = task.take_raw_preview() {
+                    if !matches!(poll, TaskPoll::Pending(_)) {
+                        return Err(JobError::new(ErrorCode::Internal, "executor published provisional and final output together"));
+                    }
+                    Ok(WorkPoll::RawPreview { rgba: raw.rgba, width: raw.width, height: raw.height, samples_per_pixel: raw.samples_per_pixel })
                 } else {
                     Ok(WorkPoll::Existing(poll))
                 }
@@ -1495,6 +1538,7 @@ impl Running {
                 sparse_checkpoint_passes,
                 preview_max_pixels,
                 checkpoints,
+                live_preview: options.live_preview,
                 _work_release: work._work_release,
             }),
             Err(e) => {
@@ -1582,6 +1626,19 @@ impl Running {
                 self.pending_png = Some(pending);
                 Ok(true)
             }
+            WorkPoll::RawPreview { rgba, width, height, samples_per_pixel } => {
+                // Only the interactive viewport asks for raw checkpoints: it never
+                // exports or compares them, so there is nothing to encode or hash.
+                let request = &self.handle.0.request;
+                let expected = u64::from(request.width) * u64::from(request.height) * 4;
+                if !self.live_preview || (width, height) != (request.width, request.height) || rgba.len() as u64 != expected {
+                    return Err(JobError::new(ErrorCode::Internal, "raw preview is not valid for this job"));
+                }
+                let pending = PendingPng::raw_preview(rgba, samples_per_pixel);
+                data.progress = pending.progress();
+                self.pending_png = Some(pending);
+                Ok(true)
+            }
         }
     }
 
@@ -1595,7 +1652,7 @@ impl Running {
             data.progress = progress;
             return Ok(true);
         }
-        let PendingPng { png, png_digest, preview_samples, exr, exr_digest, denoise_mask, denoise_mask_digest, .. } =
+        let PendingPng { mut png, png_digest, preview_samples, raw, exr, exr_digest, denoise_mask, denoise_mask_digest, .. } =
             self.pending_png.take().ok_or_else(|| JobError::new(ErrorCode::Internal, "missing completed PNG digest"))?;
         let final_size = [self.handle.0.request.width, self.handle.0.request.height];
         let [width, height] = match (preview_samples, self.preview_max_pixels) {
@@ -1611,8 +1668,13 @@ impl Running {
             height,
             encoding: ColourEncoding::Srgb,
             alpha: AlphaConvention::Straight,
-            png_bytes: png.len() as u64,
-            png_sha256: format!("{:x}", png_digest.ok_or_else(|| JobError::new(ErrorCode::Internal, "missing completed PNG digest"))?),
+            // A raw live checkpoint has no encoded image: no size and no digest.
+            png_bytes: if raw { 0 } else { png.len() as u64 },
+            png_sha256: if raw {
+                String::new()
+            } else {
+                format!("{:x}", png_digest.ok_or_else(|| JobError::new(ErrorCode::Internal, "missing completed PNG digest"))?)
+            },
         };
         // Include the working digest/Vec metadata, completed frame layout,
         // actual hex allocation, bounded copied IDs and Arc/header allowance.
@@ -1639,12 +1701,17 @@ impl Running {
         if let Some(samples_per_pixel) = preview_samples {
             let target_samples = self.checkpoint_target;
             let frame_sequence = self.next_preview_sequence;
-            let expected = if let Some(passes) = self.sparse_checkpoint_passes {
-                passes.get((frame_sequence - 1) as usize).copied().filter(|pass| *pass != 0)
+            let in_sequence = if let Some(passes) = self.sparse_checkpoint_passes {
+                let expected = passes.get((frame_sequence - 1) as usize).copied().filter(|pass| *pass != 0);
+                expected == Some(samples_per_pixel)
+            } else if self.live_preview {
+                // The interactive viewport publishes at a time-based cadence and skips passes;
+                // every other job publishes each complete pass exactly once, in order.
+                samples_per_pixel >= self.next_checkpoint_pass
             } else {
-                Some(self.next_checkpoint_pass)
+                samples_per_pixel == self.next_checkpoint_pass
             };
-            if expected != Some(samples_per_pixel) || samples_per_pixel >= target_samples || self.task.is_none() {
+            if !in_sequence || samples_per_pixel >= target_samples || self.task.is_none() {
                 return Err(JobError::new(ErrorCode::Internal, "invalid progressive checkpoint sequence"));
             }
             let next_sequence = frame_sequence.checked_add(1).ok_or_else(|| JobError::new(ErrorCode::Internal, "preview sequence exhausted"))?;
@@ -1673,10 +1740,8 @@ impl Running {
                 data = self.handle.0.data.lock().map_err(|_| JobError::new(ErrorCode::Internal, "render preview publication lock poisoned"))?;
                 self.handle.0.cancel.check()?;
             }
-            self.next_checkpoint_pass = self
-                .next_checkpoint_pass
-                .checked_add(1)
-                .ok_or_else(|| JobError::new(ErrorCode::LimitExceeded, "checkpoint pass ordinal exhausted"))?;
+            self.next_checkpoint_pass =
+                samples_per_pixel.checked_add(1).ok_or_else(|| JobError::new(ErrorCode::LimitExceeded, "checkpoint pass ordinal exhausted"))?;
             let Some(mut reservation) = reservation else {
                 data.preview_retention_skips = data
                     .preview_retention_skips
@@ -1705,7 +1770,8 @@ impl Running {
                     },
                     frame: info,
                 },
-                png,
+                png: if raw { Vec::new() } else { std::mem::take(&mut png) },
+                rgba8: raw.then_some(png),
                 _reservation: reservation,
             }));
             self.next_preview_sequence = next_sequence;
@@ -2721,6 +2787,9 @@ impl ImageHost {
             presentation: None,
             textures,
             options: retained_options,
+            // A registered executor runs the job with these options; the host's own CPU path
+            // refuses any but the defaults.
+            options_apply: self.0.executor.is_some(),
             environment: environment_info,
             _request_reservation: request_reservation,
             id,
@@ -2861,6 +2930,8 @@ impl ImageHost {
             presentation: Some(origin),
             textures: None,
             options: if options.is_structural_default() { None } else { Some(RetainedOptions::new(options)?) },
+            // The presentation it regrades with.
+            options_apply: true,
             environment: None,
             _request_reservation: option_reservation,
             id,

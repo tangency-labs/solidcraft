@@ -25,7 +25,10 @@
 //!    piece of the net (a box whose enclosure is refused, weights not proved positive over
 //!    it, is halved).
 //! 1. **Excluded by distance** when its enclosure proves every point of the surface over it
-//!    farther than the tolerance from the line. The tolerance is the leaf solve's own: a
+//!    farther than the tolerance from the line, or the slope form of that enclosure does
+//!    ([`ScratchLine::farther_by_slopes`]: it proves a surface that runs along the line a
+//!    little more than the tolerance away without cutting the boxes down to that distance).
+//!    The tolerance is the leaf solve's own: a
 //!    line passing within it is a hit there (`SmSurface::LocalCurveIntersect`), so a box is
 //!    never dropped for merely missing the line. **Excluded by t** when its line parameters
 //!    (the feet of its points, widened by the tolerance) lie wholly outside the line's own
@@ -122,7 +125,9 @@
 //! line's interval) and prunes a subtree by its sphere bound: slab and sphere tests of
 //! rounded boxes, no proof. The domain of each (met with the solve's) is a strip that
 //! [`enclose_strip`] runs step 1 on, halving in a work list with its own budget
-//! ([`MAX_STRIP_BOXES`] enclosures): a box is excluded by distance, excluded by t (a record),
+//! ([`MAX_STRIP_BOXES`] enclosures): a box is excluded by distance (first by the hull of the
+//! control points that reach it, [`LineNet::control_hull`], which costs what it reads, then by
+//! its enclosure, which costs a piece per pair of knot spans it crosses), excluded by t (a record),
 //! or kept undecided ([`FloorKind::Culled`], with its line parameters, the whole line where
 //! they cannot be enclosed) at the floor's size or where it cannot be enclosed; out of the
 //! budget, the boxes left to visit are kept undecided and the strip stops at its limit. A
@@ -964,6 +969,40 @@ impl LineNet {
         out.iter().all(|x| x.is_finite()).then_some(out)
     }
 
+    /// `S − about` over the box, enclosed by the hull of the control points whose basis
+    /// functions reach the box: with every weight there positive, each point of the surface
+    /// over the box is a convex combination of those points. Looser than
+    /// [`LineNet::value_over`], but it reads each point once, where that one encloses the
+    /// box piece by piece, one piece per pair of knot spans it crosses. It holds across a
+    /// break inside the box, where [`LineNet::value_over`] refuses. `None` where the box
+    /// leaves the knots' range, a weight there is not positive, the knots are not finite and
+    /// ascending in their count ([`reaching`]), or the hull is not finite.
+    fn control_hull(&self, u: Ivl, v: Ivl, about: [f64; 3]) -> Option<I3> {
+        if !self.holds(u, v) {
+            return None;
+        }
+        let net = &self.net;
+        let rows = reaching(&net.u, net.p, net.nu, u);
+        let columns = reaching(&net.v, net.q, net.nv, v);
+        let mut hull: Option<I3> = None;
+        for i in rows {
+            for j in columns.clone() {
+                let at = i.checked_mul(net.nv)?.checked_add(j)?.checked_mul(4)?;
+                let point = net.pw.get(at..at.checked_add(4)?)?;
+                let w = point.get(3).copied().filter(|&w| w > 0.0)?;
+                let mut off = [Ivl::from(0.0); 3];
+                for ((o, &x), &a) in off.iter_mut().zip(point).zip(&about) {
+                    *o = Ivl::from(x) / Ivl::from(w) - Ivl::from(a);
+                }
+                hull = Some(match hull {
+                    None => off,
+                    Some([h0, h1, h2]) => [h0.hull(off[0]), h1.hull(off[1]), h2.hull(off[2])],
+                });
+            }
+        }
+        hull.filter(|out| out.iter().all(|x| x.is_finite()))
+    }
+
     /// `S − about` at the point `(u, v)`, enclosed.
     fn at(&self, u: f64, v: f64, about: [f64; 3]) -> Option<I3> {
         let (u, v) = (Ivl::from(u), Ivl::from(v));
@@ -974,6 +1013,31 @@ impl LineNet {
         let out = i3(p.at(0, 0));
         out.iter().all(|x| x.is_finite()).then_some(out)
     }
+}
+
+/// The control points, in one direction of a net of `count` points of degree `degree` over
+/// `knots`, whose basis functions are not zero everywhere on `x`: the `k` with
+/// `t_k <= x.hi` and `t_{k+degree+1} >= x.lo` (the closed support, so a point whose function
+/// only touches `x` at an end is read too). Empty where the knots are not `count + degree + 1`
+/// finite values in ascending order.
+fn reaching(knots: &[f64], degree: usize, count: usize, x: Ivl) -> core::ops::Range<usize> {
+    let (Some(starts), Some(ends)) = (
+        knots.get(..count),
+        degree
+            .checked_add(1)
+            .and_then(|from| knots.get(from..from.checked_add(count)?)),
+    ) else {
+        return 0..0;
+    };
+    // (a point left out would leave its part of the surface out of the hull: the search
+    // below reads the knots as finite and ascending, so any other knot vector has none)
+    if knots.len() != count.saturating_add(degree).saturating_add(1)
+        || !knots.iter().all(|t| t.is_finite())
+        || knots.windows(2).any(|w| matches!(w, [a, b] if a > b))
+    {
+        return 0..0;
+    }
+    ends.partition_point(|&t| t < x.lo)..starts.partition_point(|&t| t <= x.hi)
 }
 
 /// Whether the net closes exactly in u (`in_u`, else in v): at least two rows of control
@@ -1500,6 +1564,53 @@ impl ScratchLine {
         length_squared(&cross(self.d, r)).lo > self.tol_cross2
     }
 
+    /// Whether the points `S − P` over the box `[u, v]` are all farther than the tolerance
+    /// from the line, by the slope form of `c = D × (S − P)` about the box's middle: `s_mid`
+    /// encloses `S − P` at `(u.mid(), v.mid())`, and `s_u`, `s_v` the partials over the box.
+    ///
+    /// [`ScratchLine::farther`] reads an axis-aligned enclosure of `c`, whose width falls only
+    /// as fast as the box: where the surface runs along the line a distance `δ` away (two
+    /// copies of one body a little apart, #13766), it proves nothing until the boxes are about
+    /// `δ` across, and the boxes left to cut grow with the square of `1 / δ`. Here, by the mean
+    /// value theorem on each coordinate, every `c` over the box lies in
+    /// `c_mid + (D × s_u) Δu + (D × s_v) Δv`, with `Δu`, `Δv` the box's offsets from its
+    /// middle. Projected on the fixed direction `m = mid(c_mid)`, the one from the line to the
+    /// surface's middle point, it bounds `m · c` from below by `ℓ > 0` (or from above by `−ℓ`);
+    /// Cauchy–Schwarz then gives `|c| ≥ ℓ / |m|`, and the box is excluded when
+    /// `ℓ² > (tol |D|)² |m|²`. The bound's slack is the change of the surface's direction over
+    /// the box, which falls with the square of its size, so a box is excluded once it is
+    /// about `√δ` across. Every step is rounded outward, so a box is excluded only when every
+    /// point of the surface over it is farther than the tolerance: no root is lost, and only
+    /// boxes [`ScratchLine::farther`] would have cut further are dropped. `false` wherever
+    /// the projection or `|m|` cannot be bounded away from zero.
+    ///
+    /// Pinned by `a_surface_along_the_line_just_past_the_tolerance_is_excluded`: without it,
+    /// that line's boxes are left at the floor instead of excluded.
+    fn farther_by_slopes(&self, u: Ivl, v: Ivl, s_mid: &I3, s_u: &I3, s_v: &I3) -> bool {
+        let c_mid = cross(self.d, s_mid);
+        let m = mids(&c_mid);
+        let mm = length_squared(&m.map(Ivl::from));
+        if !(mm.lo > 0.0) || !mm.is_finite() {
+            return false;
+        }
+        let (um, vm) = (Ivl::from(u.mid()), Ivl::from(v.mid()));
+        let du = (Ivl::from(u.lo) - um).hull(Ivl::from(u.hi) - um);
+        let dv = (Ivl::from(v.lo) - vm).hull(Ivl::from(v.hi) - vm);
+        let along =
+            dot(m, &c_mid) + dot(m, &cross(self.d, s_u)) * du + dot(m, &cross(self.d, s_v)) * dv;
+        if !along.is_finite() {
+            return false;
+        }
+        let least = if along.lo > 0.0 {
+            along.lo
+        } else if along.hi < 0.0 {
+            -along.hi
+        } else {
+            return false;
+        };
+        (Ivl::from(least) * Ivl::from(least)).lo > (Ivl::from(self.tol_cross2) * mm).hi
+    }
+
     /// The line parameters of the feet of the points `r + P` widened by the tolerance:
     /// as Krawczyk's steps start from them, and rounded outward (the enclosure the
     /// verdicts read).
@@ -1978,6 +2089,16 @@ fn enclose_strip_within(
                 token.check(OP)?;
             }
         }
+        // a box whose control points all lie farther from the line than the tolerance holds
+        // no point of the surface nearer: excluded without an enclosure, which costs a piece
+        // per pair of knot spans the box crosses (a strip the traversal culled is mostly such
+        // a box, and may cross most of the spans of a large face); it counts as no enclosure
+        if net
+            .control_hull(b.u, b.v, line.p)
+            .is_some_and(|r| line.farther(&r))
+        {
+            continue;
+        }
         out.boxes += 1;
         // a box that cannot be enclosed is halved across its wider side
         let wider = |t: Option<Ivl>| {
@@ -2015,6 +2136,7 @@ fn enclose_strip_within(
         // halved as step 4 halves, down to the floor of step 3 (across its wider side where
         // its partials cannot be enclosed)
         let halved = match enclosed(net, &line, b.u, b.v) {
+            Some(e) if line.farther_by_slopes(b.u, b.v, &e.s_mid, &e.s_u, &e.s_v) => continue,
             Some(e) => cuts(&line, b, &e.s_u, &e.s_v)
                 .filter(|c| c.cut_u || c.cut_v)
                 .map(|c| {
@@ -2102,7 +2224,7 @@ impl Exclude<'_> {
         let Some(e) = enclosed(net, line, b.u, b.v) else {
             return Cut::Kept(r);
         };
-        if line.farther(&e.r) {
+        if line.farther(&e.r) || line.farther_by_slopes(b.u, b.v, &e.s_mid, &e.s_u, &e.s_v) {
             return Cut::Excluded;
         }
         let (_, feet) = line.feet(&e.r);
@@ -6263,7 +6385,7 @@ fn visit(net: &LineNet, line: &ScratchLine, b: Scratch) -> Visit {
     };
 
     // 1. farther than the tolerance from the line everywhere, or off the line's own interval
-    if line.farther(&r) {
+    if line.farther(&r) || line.farther_by_slopes(b.u, b.v, &s_mid, &s_u, &s_v) {
         return Visit::ExcludedByDistance;
     }
     // (Krawczyk's steps start from `t`; the verdicts read its enclosure `feet`)
@@ -7224,6 +7346,42 @@ mod tests {
         assert_eq!(found.stop, Stop::Finished);
         assert!(found.roots.is_empty());
         assert_eq!(found.left, 0);
+    }
+
+    /// A surface that runs along the line a little more than the tolerance away is excluded
+    /// whole ([`ScratchLine::farther_by_slopes`], #13766): lines along generators of the unit
+    /// cylinder, 1.05, 1.2 and 2 tolerances outside it, on a knot line of its net and midway
+    /// between two, hold no root and leave no box at the floor. With the box test alone, the
+    /// boxes beside the nearest generator reach the floor before their enclosures clear the
+    /// tolerance, and are left there. A line half a tolerance outside passes within the
+    /// tolerance of the surface and keeps its boxes: the slope test never drops a box the
+    /// line passes within the tolerance of.
+    #[test]
+    fn a_surface_along_the_line_just_past_the_tolerance_is_excluded() {
+        let k = Kernel::default();
+        let s = cylinder(&k);
+        let tol = 1.0e-5;
+        let along = Vec3::new(0.0, 0.0, 3.0);
+        for gap in [1.05, 1.2, 2.0] {
+            let r = 1.0 + gap * tol;
+            let h = r * std::f64::consts::FRAC_1_SQRT_2;
+            for (x, y) in [(r, 0.0), (h, h)] {
+                let found = pass(&k, &s, Vec3::new(x, y, -1.0), along, [0.0, 1.0], tol);
+                let at = format!("gap {gap} tol at ({x}, {y})");
+                assert_eq!(found.stop, Stop::Finished, "{at}");
+                assert!(found.roots.is_empty(), "{at}: {:?}", found.roots);
+                assert_eq!(
+                    found.left, 0,
+                    "{at}: {} left of {} boxes",
+                    found.left, found.boxes
+                );
+                assert!(found.boxes < 10_000, "{at}: {} boxes", found.boxes);
+            }
+        }
+        // half a tolerance out: the line passes within the tolerance, its boxes are kept
+        let h = (1.0 + 0.5 * tol) * std::f64::consts::FRAC_1_SQRT_2;
+        let found = pass(&k, &s, Vec3::new(h, h, -1.0), along, [0.0, 1.0], tol);
+        assert!(found.left > 0, "{} boxes", found.boxes);
     }
 
     /// A line along a generator of the cylinder is left to the floor without being cut
@@ -8552,6 +8710,93 @@ mod tests {
             side_record(&leaves, &c, &[], false, [0.0, 1.0]),
             SideRecord::Complete
         );
+    }
+
+    /// A culled strip whose control points all lie farther from the line than the
+    /// tolerance is excluded by their hull with no enclosure (tangency-labs/solidcraft#25084:
+    /// an enclosure costs a piece per pair of knot spans its box crosses, and the strips a
+    /// ray's traversal culls on one large face cross most of them). The whole torus, 4 by 4
+    /// spans, whose control points lie within 5 of z = 0, and a line along x at z = 6: the
+    /// strip finishes with no record and no enclosure, as one excluded by its enclosure
+    /// finishes with no record.
+    #[test]
+    fn a_strip_whose_control_points_lie_far_is_excluded_with_no_enclosure() {
+        let k = Kernel::default();
+        let s = torus(&k);
+        let net = LineNet::of(&k, &s).unwrap().unwrap();
+        let whole = s.natural_uv_domain_with_nurb(&k).unwrap();
+        let line = PassLine {
+            point: Vec3::new(-40.0, 0.0, 6.0),
+            vector: Vec3::new(80.0, 0.0, 0.0),
+            span: [0.0, 1.0],
+            solve_domain: whole,
+            tol: TOL,
+        };
+        let found = enclose_strip(&net, &line, &whole, None).unwrap();
+        assert_eq!(found.stop, Stop::Finished);
+        assert!(found.floor.is_empty(), "{:?}", found.floor);
+        assert_eq!(found.boxes, 0);
+    }
+
+    /// The hull of the control points that reach a box ([`LineNet::control_hull`]) holds
+    /// the surface over the box, each box sampled on a grid of 9 by 9 points, every point
+    /// inside, about the origin and about a point off it: on the torus, boxes on its knot
+    /// lines and between them and one across all of it; and on a rational net whose corner
+    /// `(−4, 0, 0)`, the least x, has weight ½ (the surface passes through it, where the hull
+    /// of the homogeneous points, `(−2, 0, 0)` there, would leave it out) and whose middle row
+    /// has weight 2.
+    #[test]
+    fn the_control_hull_holds_the_surface_over_its_box() {
+        use crate::nurbs::math::CPoint;
+        let k = Kernel::default();
+        let rows = [
+            ([-4.0, 0.0, 0.0], 0.5),
+            ([1.0, 0.0, 3.0], 2.0),
+            ([2.0, 0.0, 0.0], 1.0),
+        ]
+        .iter()
+        .map(|&([x, y, z], w)| {
+            (0..2)
+                .map(|j| CPoint::weighted(Vec3::new(x, y + f64::from(j), z), w))
+                .collect()
+        })
+        .collect();
+        let knots = |n: usize| [vec![0.0; n], vec![1.0; n]].concat();
+        let rational = Surface::from(crate::nurbs::b_spline_surface::BSplineSurface::from_nurb(
+            crate::nurbs::srf_basic::Surface::new(rows, 2, 1, knots(3), knots(2)).unwrap(),
+            false,
+        ));
+        let at = |f: f64, a: f64, b: f64| a + f * (b - a);
+        let boxes = [
+            ([0.0, 1.0], [0.0, 1.0]),
+            ([0.25, 0.5], [0.5, 0.75]),
+            ([0.1, 0.3], [0.6, 0.95]),
+            ([0.0, 0.05], [0.97, 1.0]),
+        ];
+        for s in [torus(&k), rational] {
+            let net = LineNet::of(&k, &s).unwrap().unwrap();
+            let [[u0, u1], [v0, v1]] = net.range;
+            for about in [[0.0; 3], [12.0, -7.0, 3.0]] {
+                for ([fu0, fu1], [fv0, fv1]) in boxes {
+                    let u = Ivl::new(at(fu0, u0, u1), at(fu1, u0, u1));
+                    let v = Ivl::new(at(fv0, v0, v1), at(fv1, v0, v1));
+                    let hull = net.control_hull(u, v, about).unwrap();
+                    for i in 0..=8_u32 {
+                        for j in 0..=8_u32 {
+                            let (fi, fj) = (f64::from(i) / 8.0, f64::from(j) / 8.0);
+                            let (pu, pv) = (at(fi, u.lo, u.hi), at(fj, v.lo, v.hi));
+                            let point = net.at(pu, pv, about).unwrap();
+                            for (x, h) in point.iter().zip(&hull) {
+                                assert!(
+                                    h.lo <= x.mid() && x.mid() <= h.hi,
+                                    "({pu}, {pv}) {point:?} {hull:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// A culled strip that runs out of its budget keeps what it left undecided with its line

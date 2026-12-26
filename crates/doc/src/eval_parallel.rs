@@ -22,9 +22,9 @@ use solidcraft_kernel as kernel;
 
 use super::{
     CachedEval, Change, ComponentDigests, Document, EvalCache, EvalKey, EvalValidationGuard, Feature, FeatureKind, FeatureResult, FrameBodies,
-    IMPORT_HEALS, ImportDigests, ModelState, Primed, ReplayHistory, SourceStates, Value, absorb_sheet_cuts, append_warning, check_kept,
-    copy_instances, depth_digest, eval_feature, fingerprint, naming_feature, note_cut_cavity, note_join_apart, now, overlap, own_copies, own_inputs,
-    param_names, track_altered_sheets, with_named_face_points,
+    IMPORT_HEALS, IMPORT_LAST, ImportDigests, ModelState, Primed, ReplayHistory, SourceStates, Value, absorb_sheet_cuts, append_warning, check_kept,
+    copy_instances, depth_digest, eval_feature, fingerprint, naming_feature, note_cut_cavity, note_cut_removed, note_join_apart, now, overlap,
+    own_copies, own_inputs, param_names, track_altered_sheets, with_named_face_points,
 };
 
 #[cfg(test)]
@@ -124,15 +124,15 @@ fn import_reads_key(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature,
 }
 
 enum ImportPayload {
-    Step { step: Arc<str>, digest: u64 },
+    Step { step: Arc<str>, digest: u64, closed_surface_models: bool },
     Records { records: kernel::SharedRecords, digest: u64 },
 }
 
 impl ImportPayload {
     fn same(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Step { step: a, digest: da }, Self::Step { step: b, digest: db }) => {
-                da == db && a.len() == b.len() && (Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref())
+            (Self::Step { step: a, digest: da, closed_surface_models: ca }, Self::Step { step: b, digest: db, closed_surface_models: cb }) => {
+                da == db && ca == cb && a.len() == b.len() && (Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref())
             }
             (Self::Records { records: a, digest: da }, Self::Records { records: b, digest: db }) => da == db && a == b,
             _ => false,
@@ -230,7 +230,8 @@ pub(super) fn prefetch_imports(
             }
             None => {
                 let d = import_digests.get(f.id, step).unwrap_or(0);
-                ((0u8, d, step.len()), ImportPayload::Step { step: step.clone(), digest: d })
+                let tag = if f.closed_surface_models { 2u8 } else { 0u8 };
+                ((tag, d, step.len()), ImportPayload::Step { step: step.clone(), digest: d, closed_surface_models: f.closed_surface_models })
             }
         };
         let existing = by_digest.get(&bucket_key).and_then(|indices| indices.iter().copied().find(|&idx| jobs[idx].payload.same(&payload)));
@@ -258,8 +259,8 @@ pub(super) fn prefetch_imports(
             return None;
         }
         match &job.payload {
-            ImportPayload::Step { step, .. } => {
-                let imp = kernel::step_import_shared_with_workers(step, inner).ok()?;
+            ImportPayload::Step { step, closed_surface_models, .. } => {
+                let imp = kernel::step_import_shared_with_workers_mode(step, inner, *closed_surface_models).ok()?;
                 if kernel::watch::cancelled() {
                     return None;
                 }
@@ -271,7 +272,7 @@ pub(super) fn prefetch_imports(
                 if kernel::watch::cancelled() {
                     return None;
                 }
-                let digest = records.digest().ok()?.sha256.clone();
+                let digest = solidcraft_kernel::records_digest(records).ok()?.sha256.clone();
                 Some((imp, digest))
             }
         }
@@ -289,6 +290,11 @@ pub(super) fn prefetch_imports(
 /// Whether `kind` is one of the feature kinds that [`Feature::reads`] can isolate for relative
 /// replay (or [`FeatureKind::Import`], which can seed a component's isolated chain).
 fn relative_chain_candidate(kind: &FeatureKind) -> bool {
+    // A through-all extrude with no targets reads every body of the design, which a chain of one
+    // component's does not hold: the timeline would not take its change.
+    if matches!(kind, FeatureKind::Extrude { extent, targets, .. } if targets.is_empty() && (extent.through_all || extent.through_all2)) {
+        return false;
+    }
     matches!(
         kind,
         FeatureKind::Import { .. }
@@ -322,11 +328,11 @@ struct ComponentChain<'a> {
 /// Pre-evaluate independent per-component parametric feature chains in parallel during a cold
 /// rebuild, emitting verified [`Relative`] changes keyed by `(feature_id, relative_key)`.
 ///
-/// Only runs when at least two distinct components have eligible cold non-import features, all
-/// features stay below the naming depth limit, and no body-transfer features are present; with
-/// sheet metal, only for the features before the first sheet metal feature. Each chain runs on
-/// an isolated `ModelState` and stops at the first feature that fails, fails SMLib validation,
-/// or cannot form a [`Relative`] change.
+/// Only runs when at least two distinct components have eligible cold non-import features and no
+/// body-transfer features are present, and only for the features before the naming depth limit
+/// (`MAX_DEPTH - 1`); with sheet metal, only for the features before the first sheet metal
+/// feature. Each chain runs on an isolated `ModelState` and stops at the first feature that
+/// fails, fails SMLib validation, or cannot form a [`Relative`] change.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prefetch_components(
     doc: &Document,
@@ -352,7 +358,7 @@ pub(super) fn prefetch_components(
     limit: usize,
     cancelled: bool,
 ) -> PrefetchedComponents {
-    if no_cache || cancelled || limit == 0 || doc.components.len() <= 1 || limit >= crate::naming::MAX_DEPTH {
+    if no_cache || cancelled || limit == 0 || doc.components.len() <= 1 {
         return PrefetchedComponents::default();
     }
     let cores = available_cores();
@@ -366,6 +372,10 @@ pub(super) fn prefetch_components(
     {
         return PrefetchedComponents::default();
     }
+    // A chain starts from an empty model and each feature names one level deeper at most, so the
+    // features before `MAX_DEPTH - 1` stay below the naming depth limit (`depth_digest` 0) there;
+    // the timeline takes a change only where its key, with its own depth, is the same (#29805).
+    let limit = limit.min(crate::naming::MAX_DEPTH - 1);
     // A sheet metal feature makes the model's sheets, and with sheets in the model no feature
     // takes a relative change (`Feature::reads`): only the features before the first one can.
     let limit = doc.features.iter().take(limit).position(|f| !f.suppressed && f.kind.is_sheet()).unwrap_or(limit);
@@ -558,6 +568,7 @@ fn eval_component_chain(
         let mut next = (*state).clone();
         next.reserved_body_names.clone_from(&step.reserved);
         next.frame_bodies = Arc::downgrade(frame_bodies);
+        next.fingerprint_texts = Arc::downgrade(&import_digests.texts);
         for b in &mut next.bodies {
             b.made = crate::lineage::Made::Before;
         }
@@ -571,6 +582,7 @@ fn eval_component_chain(
                 let _val_guard = EvalValidationGuard::new(validation);
                 let (r, deferred) = kernel::validating(validation, || {
                     IMPORT_HEALS.with(|h| *h.borrow_mut() = import_digests.heals(f.id).cloned());
+                    IMPORT_LAST.with(|l| *l.borrow_mut() = import_digests.last.get(&f.id).cloned());
                     // Only relative-key features reach this path. Replays that read an
                     // object-relative seed have no relative key and use the full timeline.
                     let history = ReplayHistory { doc, results: &[], empty };
@@ -590,6 +602,7 @@ fn eval_component_chain(
                         Some(&before_states),
                     );
                     IMPORT_HEALS.with(|h| *h.borrow_mut() = None);
+                    IMPORT_LAST.with(|l| *l.borrow_mut() = None);
                     r
                 });
                 r.map_err(|e| kernel::KernelError::Failed(e.in_feature(&f.name).to_string()))?;
@@ -602,18 +615,20 @@ fn eval_component_chain(
                 let thin = matches!(&f.kind, FeatureKind::Extrude { thin: Some(_), .. });
                 for (sketch, sel) in f.kind.profile_sels() {
                     if let (false, Some(ss)) = (thin, state.sketch(sketch)) {
-                        for note in crate::profile_fallback_notes(ss, sel) {
+                        for note in crate::profile_fallback_notes(ss, sel).into_iter().chain(crate::crossing_loop_notes(ss, sel, f)) {
                             append_warning(&mut warning, note);
                         }
                     }
                 }
                 track_altered_sheets(&state, &mut next, f, &mut warning);
                 note_join_apart(doc, &state, &next, f, &mut warning);
-                note_cut_cavity(&state, &next, f, &mut warning);
+                note_cut_cavity(doc, &state, &next, f, &mut warning);
             }
             r.and_then(|()| {
-                absorb_sheet_cuts(doc, &state, &mut next, f, validation, &mut warning).map_err(|e| kernel::KernelError::Failed(e.to_string()))
+                absorb_sheet_cuts(doc, vals, &state, &mut next, f, validation, &mut warning).map_err(|e| kernel::KernelError::Failed(e.to_string()))
             })
+            // Only once the cut is kept: a refused sheet cut leaves the bodies in the model.
+            .map(|()| note_cut_removed(doc, &state, &next, f, &mut warning))
         };
         #[cfg(test)]
         let (r, counts) = cost_tests::measure(run_step);
@@ -625,7 +640,7 @@ fn eval_component_chain(
         if r.is_err() || kernel::watch::cancelled() || crate::progress::cancelled() {
             break;
         }
-        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let ms = super::ms_since(t0);
         let Some(change) = next.change_from(&state, f, read) else {
             break;
         };
@@ -654,6 +669,7 @@ fn eval_component_chain(
             import_report,
             repair,
             lost_projections: None,
+            refused_faces: None,
             ms,
             state: change,
             unchecked: None,
@@ -699,10 +715,7 @@ fn stamp_local(
     for b in &mut next.bodies {
         b.envelope = envelopes.contains(&b.feature);
         if !b.transferred {
-            b.component = match doc.body_components.get(&b.name) {
-                Some(c) => *c,
-                None => feature_component.get(&b.feature).copied().unwrap_or(0),
-            };
+            b.component = super::stamped_component(&doc.body_components, feature_component, b);
         }
     }
 }
@@ -736,7 +749,7 @@ mod tests {
     }
 
     fn records_box(origin: Vec3, size: Vec3, name: &str) -> kernel::SharedRecords {
-        let brep = kernel::box_solid(origin, origin + size).unwrap().record().clone();
+        let brep = kernel::box_solid(origin, origin + size).unwrap().try_record().unwrap().clone();
         let face_origin = (0..brep.faces.len() as u64).collect();
         kernel::SharedRecords::new(kernel::ImportRecords::new(
             vec![kernel::RecordBody {
@@ -756,6 +769,7 @@ mod tests {
             }],
             vec![kernel::StepNode {
                 name: name.into(),
+                occurrence: None,
                 transform: crate::IDENTITY,
                 metadata: Default::default(),
                 bodies: vec![0],
@@ -799,7 +813,7 @@ mod tests {
             f.component = comp;
             f.body_names = vec![if k < 2 { "SharedBlock".into() } else { format!("ImpBody{k}") }];
             if k == 2 {
-                f.link_faces = vec![vec!["F1:top".into(), "F1:bottom".into()]];
+                f.link_faces = vec![vec!["F1:top".into(), "F1:bottom".into()]].into();
                 f.link_threads = vec![vec![ThreadInfo {
                     feature: 0,
                     body: String::new(),
@@ -888,6 +902,9 @@ mod tests {
                         flip: false,
                         body: Some(BodyName(body_name)),
                         tangent_chain: false,
+                        measure: crate::ChamferMeasure::NEW,
+                        corner: crate::ChamferCorner::Mitre,
+                        overflow: crate::FilletOverflow::NEW_CHAMFER,
                     },
                     Some(&format!("Chamfer{k}")),
                 )
@@ -1057,6 +1074,57 @@ mod tests {
         without_parallel(|| sequential.evaluate(&doc));
         assert!(parallel.results.iter().all(|r| r.error.is_none()), "{:?}", parallel.results.iter().find(|r| r.error.is_some()));
         assert_eq!(parallel.state().surface_sheets.len(), 1, "the bracket is sheet metal");
+        assert_eq!(eval_snapshot(&parallel), eval_snapshot(&sequential));
+    }
+
+    /// A design of more than [`crate::naming::MAX_DEPTH`] features (#29805) still has its
+    /// components worked out ahead up to the naming depth limit: the same features as the design
+    /// cut there, taken by the timeline as there, none past it, and the model is the same bit for
+    /// bit as the sequential evaluation's.
+    #[test]
+    fn components_of_a_design_past_the_naming_depth_limit_are_prefetched_up_to_it() {
+        let mut doc = Document::new("parts and spacers");
+        for k in 0..3 {
+            let comp = doc.add_component(Some(&format!("Part{k}")), 0).unwrap();
+            drilled_block(&mut doc, comp, k as f64 * 40.0, k);
+        }
+        let spacers = doc.add_component(Some("Spacers"), 0).unwrap();
+        let spacers_up_to = |doc: &mut Document, features: usize| {
+            while doc.features.len() < features {
+                let corner = crate::point_expr(Vec3::new(3.0 * doc.features.len() as f64, -20.0, 0.0));
+                let kind = FeatureKind::Box {
+                    corner,
+                    length: "2".into(),
+                    width: "2".into(),
+                    height: "2".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                };
+                let id = doc.add_feature(kind, None).unwrap();
+                doc.feature_mut(id).unwrap().component = spacers;
+            }
+        };
+        spacers_up_to(&mut doc, crate::naming::MAX_DEPTH - 1);
+        let at_the_limit = doc.clone();
+        spacers_up_to(&mut doc, crate::naming::MAX_DEPTH + 8);
+
+        let prefetched = |doc: &Document| {
+            let mut model = Model::new();
+            let from = PREFETCHED.with(std::cell::Cell::get);
+            let work = cost_tests::counted(|| with_cores(4, || model.evaluate(doc)));
+            (PREFETCHED.with(std::cell::Cell::get) - from, work.prefetched_taken, model)
+        };
+        let (ahead, ahead_taken, _) = prefetched(&at_the_limit);
+        let (past, past_taken, parallel) = prefetched(&doc);
+        assert!(ahead >= 6 && ahead_taken >= 6, "each part's block and hole are worked out ahead: {ahead}, {ahead_taken} taken");
+        assert_eq!((past, past_taken), (ahead, ahead_taken), "the same features as the design cut at the limit, none past it");
+        let last = parallel.results.len() - 1;
+        assert!(crate::naming::past_limit(&parallel.results[last - 1].state), "the design goes past the naming depth limit");
+
+        let mut sequential = Model::new();
+        without_parallel(|| sequential.evaluate(&doc));
+        assert!(parallel.results.iter().all(|r| r.error.is_none()), "{:?}", parallel.results.iter().find(|r| r.error.is_some()));
         assert_eq!(eval_snapshot(&parallel), eval_snapshot(&sequential));
     }
 }

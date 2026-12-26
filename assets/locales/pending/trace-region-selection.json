@@ -4,7 +4,7 @@
     "browser.trace_regions_hint": "{modifier}+click adds or removes a region. {shift} follows the selection settings."
   },
   "ar": {
-    "browser.trace_empty_hint": "انقر شكلاً لتحديد المنطقة الأولى. يضيف {modifier}+النقر مناطق أو يزيلها.",
+    "browser.trace_empty_hint": "انقر شكلًا لتحديد المنطقة الأولى. يضيف {modifier}+النقر مناطق أو يزيلها.",
     "browser.trace_regions_hint": "يضيف {modifier}+النقر منطقة أو يزيلها. يتبع {shift} إعدادات التحديد."
   },
   "de": {

@@ -142,6 +142,11 @@ pub trait Affine: Backend {
     /// `direction`, reversed when it points more than a right angle away from `like`. `None`
     /// when either has no length or a number not finite.
     fn same_sense(&self, direction: [f64; 3], like: [f64; 3]) -> Option<[f64; 3]>;
+    /// The least turn taking direction `from` onto `to`: the unit axis it turns about, along
+    /// `from` × `to`, and its angle, 0 to pi. Where they are parallel or opposite the axis is one
+    /// square to `from`, so a half turn about it reverses `from`. `None` when either has no length
+    /// or a number not finite.
+    fn turn_between(&self, from: [f64; 3], to: [f64; 3]) -> Option<([f64; 3], f64)>;
     /// A planar point in units of the axis-aligned chord from `leading_x` to `trailing_x`, its
     /// nose at x = 0.
     fn chord_coordinates(&self, point: Vec2, leading_x: f64, trailing_x: f64) -> Result<Vec2, AffineRefused>;
@@ -194,6 +199,10 @@ pub trait Affine: Backend {
     /// it, each within `eps`. `None` for a `d` that is not of unit length, an `eps` that is
     /// not positive and finite, or a malformed region.
     fn region_extent_along(&self, region: &Region2, d: Vec2, eps: f64) -> Option<(f64, f64)>;
+    /// How far `region` reaches behind the point `p` against the unit `d`: `d · p` less its
+    /// least coordinate along `d` ([`Affine::region_extent_along`], within `eps`). `None` where
+    /// that is, or for a `p` that is not finite.
+    fn region_reach_behind(&self, region: &Region2, p: Vec2, d: Vec2, eps: f64) -> Option<f64>;
     /// How far `p` is from `seg`, exactly, for a line or a circular arc: the foot clamped to a
     /// line's ends; on an arc the radial distance where `p` is within its angles, else the
     /// distance to the nearer end. `None` for a free-form segment or a point that is no number.

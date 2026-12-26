@@ -3,7 +3,7 @@ use solidcore::form_subdivision as kernel;
 use solidcore_convert::{record_vec3, vec3};
 use solidcore_record::Vec3;
 
-pub use kernel::StepEdge;
+pub use kernel::{regular_net, step_faces, StepEdge};
 
 /// Evaluate the ordered Catmull–Clark coordinate masks in the kernel.
 pub fn step_points(
@@ -92,11 +92,6 @@ pub fn converged_limit(current: Vec3, previous: Vec3) -> bool {
 /// Convert a uniform 4×4 spline span to its Bézier controls.
 pub fn regular_bezier(net: [Vec3; 16]) -> [Vec3; 16] {
     kernel::regular_bezier(net.map(vec3)).map(record_vec3)
-}
-
-/// Project a finite displacement onto its reflection plane.
-pub fn mirror_tangent(delta: Vec3, axis: usize) -> Option<Vec3> {
-    kernel::mirror_tangent(vec3(delta), axis).map(record_vec3)
 }
 
 /// Portable ruled-wall coordinates, separate from preview topology and ownership.

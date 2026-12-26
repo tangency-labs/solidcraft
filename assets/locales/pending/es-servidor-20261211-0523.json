@@ -1,0 +1,27 @@
+{
+  "es": {
+    "help.occurrence.align": "Mueve las colocaciones de componentes para que un punto, una arista, una cara o un plano de ellos coincida con otro de otro sitio, sin cambiar los componentes en sí. Con dos caras planas, las caras quedan a ras y enfrentadas; Invertir las pone espalda con espalda. En la pestaña Ensamblar, elige una cara de la pieza que se va a mover y después la cara con la que debe coincidir: la pieza se deduce de la primera selección. Úsalo para alinear piezas con exactitud antes de unirlas.",
+    "sketch_panel.offset_from_new": "El desfase respecto al plano nuevo, no respecto a donde está ahora el boceto.",
+    "sketch_panel.plane_face": "Una cara de {body}",
+    "sketch_panel.plane_face_in": "Una cara de {body} en {path}",
+    "ui.align_faces_not_a_part": "Esa cara no está en ninguna pieza que pueda moverse: está fijada o no pertenece a ningún componente",
+    "ui.align_faces_same_part": "Elige la segunda cara en otra pieza: las dos caras están en la pieza que se mueve",
+    "ui.assemble_snap_faces": "Caras",
+    "ui.drawing_panel.angle_invalid": "Introduce un ángulo en grados.",
+    "ui.drawing_panel.custom_orientation": "Orientación personalizada: elige una de arriba para sustituirla.",
+    "ui.drawing_panel.iso_back_left": "Iso posterior izquierda",
+    "ui.drawing_panel.iso_back_right": "Iso posterior derecha",
+    "ui.drawing_panel.iso_front_left": "Iso frontal izquierda",
+    "ui.drawing_panel.iso_front_right": "Iso frontal derecha",
+    "ui.drawing_panel.title_reads_design": "El cajetín lee el diseño",
+    "ui.drawing_panel.title_reads_design_help": "Su número de pieza, material, masa y Propiedades del diseño rellenan el cajetín",
+    "ui.drawing_template.built_in": "Plantillas integradas",
+    "ui.drawing_template.changes": "{sheet} cambia para ajustarse a la plantilla.",
+    "ui.drawing_template.file": "Archivo de plantilla…",
+    "ui.drawing_template.lost": "El texto escrito se descarta de: {cells}",
+    "ui.drawing_template.saved": "Plantilla guardada en {path}",
+    "ui.drawing_template.stay": "Las vistas se quedan donde están.",
+    "ui.drawing_template.unchanged": "Este dibujo ya usa esta plantilla.",
+    "ui.plugin_preview_working": "Generando vista previa…"
+  }
+}

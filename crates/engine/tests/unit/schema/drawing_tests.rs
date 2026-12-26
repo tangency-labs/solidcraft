@@ -5,6 +5,24 @@ use crate::schema::tests::{assert_keys, conforms, drawing_session};
 use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 #[test]
+fn profile_settings_accept_ids_or_complete_validated_copies() {
+    let profile = solidcraft_doc::drafting_profile::DraftingProfile::library().into_iter().find(|p| p.id == "asme_y14_5").unwrap();
+    let profile = serde_json::to_value(profile).unwrap();
+    assert_eq!(profile["trailing_zeros_outside_mm"], true);
+    let union = input_schema_for::<ProfileParam>();
+    let branches = union.as_value()["oneOf"].as_array().unwrap();
+    assert_eq!(branches.len(), 2);
+    assert_eq!(branches[1]["properties"]["general_tolerance"]["oneOf"][0]["const"], "none");
+    for value in [json!({"profile":"iso_decimal_point"}), json!({"profile":profile})] {
+        assert_eq!(branches.iter().filter(|branch| conforms(union.as_value(), branch, &value["profile"])).count(), 1);
+        assert!(serde_json::from_value::<DrawingSetParams>(value).is_ok());
+    }
+    for value in [json!({"profile":null}), json!({"profile":"missing"}), json!({"profile":{}})] {
+        assert!(serde_json::from_value::<DrawingSetParams>(value).is_err());
+    }
+}
+
+#[test]
 fn schemas_and_the_key_check_agree() {
     let create = [
         "first_sheet_name",
@@ -15,13 +33,16 @@ fn schemas_and_the_key_check_agree() {
         "name",
         "omit_first_sheet_title_block",
         "projection",
+        "reply",
         "source",
         "standard_views",
         "tangent_edges",
         "template",
+        "text_height",
         "units",
     ];
     assert_keys(input_schema_for::<DrawingCreateParams>(), &create);
+    assert_keys(input_schema_for::<DrawingOpenParams>(), &["drawing", "reply"]);
     let set = [
         "font",
         "fraction_denominator",
@@ -29,9 +50,11 @@ fn schemas_and_the_key_check_agree() {
         "length_format",
         "line_group",
         "name",
+        "profile",
         "projection",
         "revision_numbering",
         "tangent_edges",
+        "text_height",
         "units",
         "updates",
         "view_letters_reuse",
@@ -40,6 +63,18 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<TemplateListParams>(), &[]);
     assert_keys(input_schema_for::<TemplateApplyParams>(), &["dry_run", "template"]);
     assert_keys(input_schema_for::<TemplateSaveParams>(), &["path"]);
+}
+
+#[test]
+fn drawing_short_reply_matches_its_schema_with_strict_parameters() {
+    let (mut s, _) = drawing_session(ParamCheck::Strict);
+    let schema = output_schema_for::<DrawingShortReply>();
+    let made = s.execute("drawing.create", &json!({"name": "Short", "reply": "short"})).unwrap();
+    assert!(conforms(schema.as_value(), schema.as_value(), &made), "{made}");
+    s.execute("drawing.close", &json!({})).unwrap();
+    let opened = s.execute("drawing.open", &json!({"drawing": made["id"], "reply": "short"})).unwrap();
+    assert_eq!(opened, made);
+    assert!(conforms(schema.as_value(), schema.as_value(), &opened), "{opened}");
 }
 
 /// A template saved as a file, then applied from it, matches the output schemas with no warnings

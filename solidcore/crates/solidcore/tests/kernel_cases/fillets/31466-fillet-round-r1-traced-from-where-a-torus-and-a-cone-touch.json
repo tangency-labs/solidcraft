@@ -1,0 +1,98 @@
+{
+  "area": "fillets",
+  "bodies": {
+    "b7": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [
+        "b7"
+      ],
+      "op": "copy",
+      "outputs": [
+        "b9"
+      ],
+      "params": {}
+    },
+    {
+      "inputs": [
+        "b9"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b10"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b10"
+      ],
+      "op": "blend_dropping",
+      "outputs": [
+        "b13"
+      ],
+      "params": {
+        "edges": {
+          "kind": "edge",
+          "picked": [
+            {
+              "at": [],
+              "index": 7
+            },
+            {
+              "at": [],
+              "index": 3
+            },
+            {
+              "at": [],
+              "index": 5
+            }
+          ]
+        },
+        "kind": "round",
+        "sizes": [
+          1.0,
+          1.0,
+          1.0
+        ],
+        "turn": "mitre_first"
+      }
+    }
+  ],
+  "case": "31466-fillet-round-r1-traced-from-where-a-torus-and-a-cone-touch",
+  "expected": {
+    "body_count": 1,
+    "method": "The concave round adds material. Bound its sweep as piece C (plane/cone) plus the two symmetric pieces A/B (torus/cone). For C, A_C=r^2*(sqrt(2)-1-pi/8), Phi_C<4.07456 rad, and rho_C<=24.14214+r*(sqrt(2)-1), so V_C<=Phi_C*rho_C*A_C. For A/B, the normal-section curvature radii are at least 10 mm: the torus tube radius is 10 mm, and the cone radius of curvature is at least 34.14 mm. The old solids contain the two radius-10 disks used by the circular construction, so the added slice lies outside both disks and within the gap bounded by their circles and the fillet circle; its area is at most that construction's area. For normal angle theta in [0,pi/4], set t=theta/2, h=(10+r)sin(t), y_C=(10+r)cos(t), y_P=sqrt(100-h^2), and A_10(theta)=h*(y_C-y_P)-100*(asin(h/10)-t)-t*r^2. Its derivative in t is 2*(10+r)*(10-(10+r)*sin(t)^2-cos(t)*sqrt(100-(10+r)^2*sin(t)^2)), which is nonnegative because [10-(10+r)*sin(t)^2]^2-cos(t)^2*(100-(10+r)^2*sin(t)^2)=r^2*sin(t)^2>=0; thus the maximum is at theta=pi/4, giving A_10. The centerline length is at most L=sqrt(2)*Delta_x+rho_max*Delta_phi, where Delta_x=(10-5sqrt(2))+r*(1-1/sqrt(2)), rho_max=20+5sqrt(2)+r/sqrt(2), rho=10+10sqrt(2)+r*(sqrt(2)-1), z=(800-rho^2)/20, and Delta_phi=acos(z/rho). On this regular convex-offset sweep q=alpha*(-n1)+beta*(-n2), alpha,beta>=0. The torus offset's principal curvatures have magnitudes at most 1/(10+r) and 1/30 on this outer patch; the cone's are 0 and at most 1/(sqrt(2)*rho)<0.03 mm^-1, with rho>=24.14. Thus 0<=-kappa dot n_i<=0.1 mm^-1. For the Jacobian, the farthest point of the circular-section gap is the near intersection of the R=10 disks, at d=y_C-y_P=(10+r)*cos(t)-sqrt(100-(10+r)^2*sin(t)^2). This d increases with r and t on the stated range (d_r=cos(t)+(10+r)*sin(t)^2/y_P>0; d_t=(10+r)*sin(t)*((10+r)*cos(t)/y_P-1)>=0), so d<=3.336 mm at r=3,t=pi/8. Hence |q|<=d and alpha+beta<=|q|/cos(t)<3.611 mm. Since the normal curvatures have magnitude at most 0.1 mm^-1, 0<=kappa dot q<0.362 and 0.638<=J=1-kappa dot q<=1 and Delta_V<=V_C+2*L*A_10. The separately grid-integrated Delta_V estimates are not expected values. At r=1.0 mm this evaluates to 3.90927 mm3; the independently rounded-up test cap is 4 mm3. The test also requires one reimport-valid solid, 10 faces, and positive volume increase over unrounded b7.",
+    "outcome": "solid",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#31466"
+    ],
+    "valid_after_reimport": true,
+    "what": "#31466: an R1 round with tangent chain on along the seam of the design bugs_1, two 360 degree revolves of one sketch about two parallel axes, the second joined onto the first. The chain is closed and runs through three edges. At (12.929, 0, 27.071) a torus meets a cone tangentially at a vertex of four edges (the two rounded edges and the two faces' seams), so the round closes to a point there (a pinch, as #31367). Both rounded edges are traced from that point. There the two offset surfaces' normals are parallel to within about 4e-10 rad, so their cross product gives no tangent: one edge's trace took the other branch of the offsets' crossing, its rail on the torus ran off its face past the smooth torus | plane edge at x = 15.858, and the round was refused as larger than the faces beside its edges allow.\n\nIndependent swept-volume derivation: The concave round adds material. Bound its sweep as piece C (plane/cone) plus the two symmetric pieces A/B (torus/cone). For C, A_C=r^2*(sqrt(2)-1-pi/8), Phi_C<4.07456 rad, and rho_C<=24.14214+r*(sqrt(2)-1), so V_C<=Phi_C*rho_C*A_C. For A/B, the normal-section curvature radii are at least 10 mm: the torus tube radius is 10 mm, and the cone radius of curvature is at least 34.14 mm. The old solids contain the two radius-10 disks used by the circular construction, so the added slice lies outside both disks and within the gap bounded by their circles and the fillet circle; its area is at most that construction's area. For normal angle theta in [0,pi/4], set t=theta/2, h=(10+r)sin(t), y_C=(10+r)cos(t), y_P=sqrt(100-h^2), and A_10(theta)=h*(y_C-y_P)-100*(asin(h/10)-t)-t*r^2. Its derivative in t is 2*(10+r)*(10-(10+r)*sin(t)^2-cos(t)*sqrt(100-(10+r)^2*sin(t)^2)), which is nonnegative because [10-(10+r)*sin(t)^2]^2-cos(t)^2*(100-(10+r)^2*sin(t)^2)=r^2*sin(t)^2>=0; thus the maximum is at theta=pi/4, giving A_10. The centerline length is at most L=sqrt(2)*Delta_x+rho_max*Delta_phi, where Delta_x=(10-5sqrt(2))+r*(1-1/sqrt(2)), rho_max=20+5sqrt(2)+r/sqrt(2), rho=10+10sqrt(2)+r*(sqrt(2)-1), z=(800-rho^2)/20, and Delta_phi=acos(z/rho). On this regular convex-offset sweep q=alpha*(-n1)+beta*(-n2), alpha,beta>=0. The torus offset's principal curvatures have magnitudes at most 1/(10+r) and 1/30 on this outer patch; the cone's are 0 and at most 1/(sqrt(2)*rho)<0.03 mm^-1, with rho>=24.14. Thus 0<=-kappa dot n_i<=0.1 mm^-1. For the Jacobian, the farthest point of the circular-section gap is the near intersection of the R=10 disks, at d=y_C-y_P=(10+r)*cos(t)-sqrt(100-(10+r)^2*sin(t)^2). This d increases with r and t on the stated range (d_r=cos(t)+(10+r)*sin(t)^2/y_P>0; d_t=(10+r)*sin(t)*((10+r)*cos(t)/y_P-1)>=0), so d<=3.336 mm at r=3,t=pi/8. Hence |q|<=d and alpha+beta<=|q|/cos(t)<3.611 mm. Since the normal curvatures have magnitude at most 0.1 mm^-1, 0<=kappa dot q<0.362 and 0.638<=J=1-kappa dot q<=1 and Delta_V<=V_C+2*L*A_10. The separately grid-integrated Delta_V estimates are not expected values. At r=1.0 mm this evaluates to 3.90927 mm3; the independently rounded-up test cap is 4 mm3. The test also requires one reimport-valid solid, 10 faces, and positive volume increase over unrounded b7.",
+    "faces": 10,
+    "volume_increase_over": "b7",
+    "volume_increase_upper_mm3": 4.0
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "records": "31466-fillet-round-r1-traced-from-where-a-torus-and-a-cone-touch.bodies.json.gz",
+  "result": [
+    {
+      "body": "part",
+      "made": "b13"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcraft#31466"
+  ],
+  "ungraded": [],
+  "what": "#31466: an R1 round with tangent chain on along the seam of the design bugs_1, two 360 degree revolves of one sketch about two parallel axes, the second joined onto the first. The chain is closed and runs through three edges. At (12.929, 0, 27.071) a torus meets a cone tangentially at a vertex of four edges (the two rounded edges and the two faces' seams), so the round closes to a point there (a pinch, as #31367). Both rounded edges are traced from that point. There the two offset surfaces' normals are parallel to within about 4e-10 rad, so their cross product gives no tangent: one edge's trace took the other branch of the offsets' crossing, its rail on the torus ran off its face past the smooth torus | plane edge at x = 15.858, and the round was refused as larger than the faces beside its edges allow.\n\nIndependent swept-volume derivation: The concave round adds material. Bound its sweep as piece C (plane/cone) plus the two symmetric pieces A/B (torus/cone). For C, A_C=r^2*(sqrt(2)-1-pi/8), Phi_C<4.07456 rad, and rho_C<=24.14214+r*(sqrt(2)-1), so V_C<=Phi_C*rho_C*A_C. For A/B, the normal-section curvature radii are at least 10 mm: the torus tube radius is 10 mm, and the cone radius of curvature is at least 34.14 mm. The old solids contain the two radius-10 disks used by the circular construction, so the added slice lies outside both disks and within the gap bounded by their circles and the fillet circle; its area is at most that construction's area. For normal angle theta in [0,pi/4], set t=theta/2, h=(10+r)sin(t), y_C=(10+r)cos(t), y_P=sqrt(100-h^2), and A_10(theta)=h*(y_C-y_P)-100*(asin(h/10)-t)-t*r^2. Its derivative in t is 2*(10+r)*(10-(10+r)*sin(t)^2-cos(t)*sqrt(100-(10+r)^2*sin(t)^2)), which is nonnegative because [10-(10+r)*sin(t)^2]^2-cos(t)^2*(100-(10+r)^2*sin(t)^2)=r^2*sin(t)^2>=0; thus the maximum is at theta=pi/4, giving A_10. The centerline length is at most L=sqrt(2)*Delta_x+rho_max*Delta_phi, where Delta_x=(10-5sqrt(2))+r*(1-1/sqrt(2)), rho_max=20+5sqrt(2)+r/sqrt(2), rho=10+10sqrt(2)+r*(sqrt(2)-1), z=(800-rho^2)/20, and Delta_phi=acos(z/rho). On this regular convex-offset sweep q=alpha*(-n1)+beta*(-n2), alpha,beta>=0. The torus offset's principal curvatures have magnitudes at most 1/(10+r) and 1/30 on this outer patch; the cone's are 0 and at most 1/(sqrt(2)*rho)<0.03 mm^-1, with rho>=24.14. Thus 0<=-kappa dot n_i<=0.1 mm^-1. For the Jacobian, the farthest point of the circular-section gap is the near intersection of the R=10 disks, at d=y_C-y_P=(10+r)*cos(t)-sqrt(100-(10+r)^2*sin(t)^2). This d increases with r and t on the stated range (d_r=cos(t)+(10+r)*sin(t)^2/y_P>0; d_t=(10+r)*sin(t)*((10+r)*cos(t)/y_P-1)>=0), so d<=3.336 mm at r=3,t=pi/8. Hence |q|<=d and alpha+beta<=|q|/cos(t)<3.611 mm. Since the normal curvatures have magnitude at most 0.1 mm^-1, 0<=kappa dot q<0.362 and 0.638<=J=1-kappa dot q<=1 and Delta_V<=V_C+2*L*A_10. The separately grid-integrated Delta_V estimates are not expected values. At r=1.0 mm this evaluates to 3.90927 mm3; the independently rounded-up test cap is 4 mm3. The test also requires one reimport-valid solid, 10 faces, and positive volume increase over unrounded b7.",
+  "why_not": []
+}

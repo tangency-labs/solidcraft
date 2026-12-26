@@ -13,8 +13,8 @@ use super::{CommandSpec, in_sketch};
 use crate::params::{bad, num, req_vec2, str_, string_list, vec2};
 use crate::schema::sketch_constraints::{
     AutoConstrainDatumParams, AutoConstrainParams, AutoConstrainResult, ConstrainerParams, ConstrainerResult, ConstraintAdded, CurvatureParams,
-    FinishAutoConstrainParams, Glyph, GlyphsParams, GlyphsResult, PolygonParams, PolygonResult, Snap, SnapParams, SnapResult, ToggleDiameterParams,
-    ToggleDiameterResult, ToggleDrivenParams, ToggleDrivenResult,
+    FinishAutoConstrainParams, Glyph, GlyphsParams, GlyphsResult, PolygonParams, PolygonResult, Snap, SnapParams, SnapResult, SnapStep,
+    SnapStepParams, ToggleDiameterParams, ToggleDiameterResult, ToggleDrivenParams, ToggleDrivenResult,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -29,6 +29,7 @@ const CONSTRAINER_CONTRACT: TypedContract<ConstrainerParams> = TypedContract::ne
 const TOGGLE_DRIVEN_CONTRACT: TypedContract<ToggleDrivenParams> = TypedContract::new();
 const GLYPHS_CONTRACT: TypedContract<GlyphsParams> = TypedContract::new();
 const SNAP_CONTRACT: TypedContract<SnapParams> = TypedContract::new();
+const SNAP_STEP_CONTRACT: TypedContract<SnapStepParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("sketch.constraint.curvature", "Curvature", crate::checked!("sketch.constraint.curvature", c_smooth))
@@ -38,7 +39,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .from_selection(super::sketch_selection::curvature)
         .contract(&CURVATURE_CONTRACT)
         .output(output_schema_for::<ConstraintAdded>)
-        .params("a, b: two curves sharing an end point (curvature continuous, G2)"),
+        .params(concat!("a, b: two curves sharing an end point (curvature continuous, G2)", sketch_target_doc!())),
     CommandSpec::new("sketch.constraint.polygon", "Polygon", crate::checked!("sketch.constraint.polygon", c_polygon))
         .at("SKETCH", "CONSTRAINTS")
         .icon("c_polygon")
@@ -46,59 +47,81 @@ pub static COMMANDS: &[CommandSpec] = &[
         .from_selection(super::sketch_selection::polygon)
         .contract(&POLYGON_CONTRACT)
         .output(output_schema_for::<PolygonResult>)
-        .params("lines: [line ids] of a closed chain: equal sides with every corner on one circle (a regular polygon)"),
+        .params(concat!("lines: [line ids] of a closed chain: equal sides with every corner on one circle (a regular polygon)", sketch_target_doc!())),
     CommandSpec::new("sketch.auto_constrain", "AutoConstrain", crate::checked!("sketch.auto_constrain", auto_constrain))
         .at("SKETCH", "CONSTRAINTS")
         .icon("auto_constrain")
         .enabled(in_sketch)
         .contract(&AUTO_CONSTRAIN_CONTRACT)
         .output(output_schema_for::<AutoConstrainResult>)
-        .params("tolerance?: mm (default 0.01), angle_tolerance?: deg (default 1), dimensions?: bool (default true): infer constraints, then dimension until fully constrained"),
+        .params(concat!("tolerance?: mm (default 0.01), angle_tolerance?: deg (default 1), dimensions?: bool (default true), datum?: point ref the position dimensions are measured from (default the sketch origin; an unknown point is refused): infer constraints, then dimension until fully constrained", sketch_target_doc!())),
     CommandSpec::new("sketch.auto_constrain_from_datum", "AutoConstrain from Datum", crate::checked!("sketch.auto_constrain_from_datum", auto_constrain_datum))
         .at("SKETCH", "CONSTRAINTS")
         .icon("auto_constrain")
         .enabled(in_sketch)
         .contract(&AUTO_CONSTRAIN_DATUM_CONTRACT)
         .output(output_schema_for::<AutoConstrainResult>)
-        .params("datum: point ref (default origin); like AutoConstrain with positions measured from the datum"),
+        .params(concat!("datum?: point ref (default the sketch origin); like AutoConstrain with positions measured from the datum", sketch_target_doc!())),
     CommandSpec::new("sketch.finish_auto_constrain", "Finish with AutoConstrain", crate::checked!("sketch.finish_auto_constrain", auto_constrain_finish))
         .at("SKETCH", "FINISH SKETCH")
         .icon("finish")
         .enabled(in_sketch)
         .contract(&FINISH_AUTO_CONSTRAIN_CONTRACT)
         .output(output_schema_for::<AutoConstrainResult>)
-        .params("like AutoConstrain, then Finish Sketch"),
+        .params(concat!("like AutoConstrain (tolerance?, angle_tolerance?, dimensions?, datum?), then Finish Sketch", sketch_target_doc!())),
     CommandSpec::new("sketch.constrainer", "Sketch Constrainer", crate::checked!("sketch.constrainer", smart_constrain))
         .at("SKETCH", "CREATE")
         .icon("constrainer")
         .enabled(in_sketch)
         .contract(&CONSTRAINER_CONTRACT)
         .output(output_schema_for::<ConstrainerResult>)
-        .params("entities: [one or two sketch entity ids]: applies the constraint the geometry nearly has (horizontal/vertical, parallel, perpendicular, collinear, coincident, concentric, equal, tangent)"),
+        .params(concat!("entities: [one or two sketch entity ids]: applies the constraint the geometry nearly has (horizontal/vertical, parallel, perpendicular, collinear, coincident, concentric, equal, tangent)", sketch_target_doc!())),
     CommandSpec::new("sketch.toggle_driven", "Toggle Driven Dimension", crate::checked!("sketch.toggle_driven", toggle_driven)).icon("dimension")
         .enabled(in_sketch)
         .contract(&TOGGLE_DRIVEN_CONTRACT)
         .output(output_schema_for::<ToggleDrivenResult>)
-        .params("constraint: dimension id, driven?: bool (default toggles); a driving dimension gets a parameter with its current value"),
+        .params(concat!("constraint: dimension id, driven?: bool (default toggles), name?: a read-only parameter that holds the value while the dimension is driven; a driving dimension gets a parameter with its current value, named as its read-only parameter was when it had one", sketch_target_doc!(), ". A blank `name` is ignored. Any other `name` is refused in a sheet sketch, and ignored when the dimension is driving after the call. Otherwise `name` is refused when it is not a valid parameter name or another parameter has it. When a dimension that stays driven already has a read-only parameter, `name` renames that parameter. Making a dimension driving (driven: false, or a toggle of a driven one) works only in the sketch being edited, because its check reads that sketch → constraint, driven, param? (the read-only parameter's name, when the call gives `name` and the dimension is driven after it), sketch")),
     CommandSpec::new("sketch.toggle_diameter", "Toggle Radius / Diameter", crate::checked!("sketch.toggle_diameter", toggle_diameter))
         .icon("dimension")
         .enabled(in_sketch)
         .contract(&TOGGLE_DIAMETER_CONTRACT)
         .output(output_schema_for::<ToggleDiameterResult>)
-        .params("constraint: a circle's or an arc's radius or diameter dimension id, or the distance from a point or line to a construction line, centreline or axis (shown as a diameter: twice the distance); diameter?: bool (default: the other one); sketch?: id|name (default: the one being edited). The circle stays the same size: its parameter is halved or doubled (a plain value is rewritten, an expression becomes `(e) / 2` or `2 * (e)`); refused when anything else uses that parameter"),
+        .params(concat!("constraint: a circle's or an arc's radius or diameter dimension id, or the distance from a point or line to a construction line, centreline or axis (shown as a diameter: twice the distance); diameter?: bool (default: the other one). The circle stays the same size: its parameter is halved or doubled (a plain value is rewritten, an expression becomes `(e) / 2` or `2 * (e)`); refused when anything else uses that parameter", sketch_target_doc!())),
     CommandSpec::new("sketch.glyphs", "Constraint Glyphs", crate::checked!("sketch.glyphs", glyphs)).icon("eye")
         .enabled(in_sketch)
         .noundo().read_only()
         .contract(&GLYPHS_CONTRACT)
         .output(output_schema_for::<GlyphsResult>)
-        .params("sketch?: id|name: every constraint with where to draw its glyph (sketch coordinates)"),
+        .params(concat!("Returns every constraint with where to draw its glyph (sketch coordinates)", sketch_target_doc!())),
     CommandSpec::new("sketch.snap", "Snap Inference", crate::checked!("sketch.snap", snap)).icon("snap")
         .enabled(in_sketch)
         .noundo().read_only()
         .contract(&SNAP_CONTRACT)
         .output(output_schema_for::<SnapResult>)
         .params("at: [x,y], from?: [x,y] (previous click), radius?: mm (snap distance, default 1): what a click there would snap to and infer"),
+    CommandSpec::new("sketch.snap.next", "Next Snap", crate::checked!("sketch.snap.next", snap_next)).in_sketch_part().icon("snap")
+        .key("CloseBracket")
+        .enabled(in_sketch)
+        .noundo().doc_only()
+        .contract(&SNAP_STEP_CONTRACT)
+        .output(output_schema_for::<SnapStep>)
+        .params("no parameters → step: 1; while a sketch tool places a point, the window holds its snap on the next curve, crossing, midpoint or point, going outwards from the cursor and round to the nearest again; the click places the point there. Never edits the design"),
+    CommandSpec::new("sketch.snap.previous", "Previous Snap", crate::checked!("sketch.snap.previous", snap_previous)).in_sketch_part().icon("snap")
+        .key("OpenBracket")
+        .enabled(in_sketch)
+        .noundo().doc_only()
+        .contract(&SNAP_STEP_CONTRACT)
+        .output(output_schema_for::<SnapStep>)
+        .params("no parameters → step: -1; as sketch.snap.next, the other way round. Never edits the design"),
 ];
+
+fn snap_next(_s: &mut Session, _p: &Value) -> Result<Value> {
+    reply("sketch.snap.next", SnapStep { step: 1, param_warnings: Vec::new() })
+}
+
+fn snap_previous(_s: &mut Session, _p: &Value) -> Result<Value> {
+    reply("sketch.snap.previous", SnapStep { step: -1, param_warnings: Vec::new() })
+}
 
 fn c_smooth(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.constraint.curvature";
@@ -371,6 +394,9 @@ fn auto_constrain_finish(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.active_sketch = None;
     s.sketching_view = None;
+    if let Some(sketch) = id {
+        super::sketch::qualify_selected_sketch_points(s, sketch);
+    }
     s.revision += 1;
     Ok(r)
 }
@@ -505,7 +531,7 @@ fn toggle_driven(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                     return Ok((true, Some(dname.clone())));
                 }
-                if let Some(why) = solidcraft_doc::Document::param_name_problem(dname) {
+                if let Some(why) = doc.flat_parameter_name_problem(dname) {
                     return Err(bad(cmd, format!("name: {why}")));
                 }
                 if doc.param(dname).is_some()
@@ -522,12 +548,16 @@ fn toggle_driven(s: &mut Session, p: &Value) -> Result<Value> {
             }
             return Ok((driven, None));
         }
+        // A point that crossed the edge of a circle while its dimension only measured stays where
+        // it is once the dimension drives.
+        let mut kind = c.kind.clone();
+        solidcraft_sketch::settle_point_side(sk, &mut kind);
         let slot = sk.constraints.iter_mut().find(|c| c.id == cid).ok_or_else(|| bad(cmd, "constraint"))?;
         if driven {
             let old_param = slot.param.take();
             slot.driven = true;
             if let Some(ref dname) = driven_name {
-                if let Some(why) = solidcraft_doc::Document::param_name_problem(dname) {
+                if let Some(why) = doc.flat_parameter_name_problem(dname) {
                     return Err(bad(cmd, format!("name: {why}")));
                 }
                 let reusing_own = old_param.as_deref() == Some(dname.as_str()) && doc.param(dname).is_some_and(|p| p.model);
@@ -552,6 +582,7 @@ fn toggle_driven(s: &mut Session, p: &Value) -> Result<Value> {
             if c.kind.is_angle() { ("deg".into(), format!("{} deg", (v.to_degrees() * 1e6).round() / 1e6)) } else { doc.design_length(v) };
         let old_driven = slot.driven_param.take();
         slot.driven = false;
+        slot.kind = kind;
         slot.param = Some(match old_driven {
             Some(old_name) => {
                 doc.params.push(solidcraft_doc::Param { name: old_name.clone(), expr: e, unit, comment: String::new(), model: true });

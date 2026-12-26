@@ -2,8 +2,9 @@
 //! plane by its outward normal and offset, a cylinder, cone or torus by its axis, a sphere by its
 //! centre, each with whether the outward side faces away from the axis or centre. Built from a
 //! surface's frame ([`Axes`]: origin, x and y axes) and sizes; [`Surf::same`] tells whether two
-//! faces lie on one surface with one outward side. The kernel interface reads the record's
-//! surfaces into these (`brep_values::surf_from`).
+//! faces lie on one surface with one outward side, and [`off_cylinder_face`] how far a point is
+//! from a cylindrical face. The kernel interface reads the record's surfaces into these
+//! (`brep_values::surf_from`).
 //!
 //! Moved from SolidCraft's kernel interface (`brep_values`, before that solidcore's adapter
 //! `offset`) operation for operation: dot, cross and length are [`crate::vector`]'s and
@@ -254,11 +255,47 @@ impl Surf {
     }
 }
 
+/// How far `p` is from a cylindrical face: its distance off the cylinder of `radius` about the
+/// axis through `axis_point` along the unit `axis`, plus how far it lies past the face's extent
+/// `[start, end]` along the axis (measured from `axis_point`).
+#[must_use]
+pub fn off_cylinder_face(
+    axis_point: Vec3,
+    axis: Vec3,
+    radius: f64,
+    [start, end]: [f64; 2],
+    p: Vec3,
+) -> f64 {
+    let v = p - axis_point;
+    let along = dot(v, axis);
+    (len(v - axis * along) - radius).abs() + (start - along).max(along - end).max(0.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const XY: Axes = [[1.0, 2.0, 3.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+
+    #[test]
+    fn a_point_is_off_a_cylinder_face_by_its_radius_gap_and_its_overrun() {
+        let (o, z) = (Vec3::from([0.0, 0.0, 1.0]), Vec3::from([0.0, 0.0, 1.0]));
+        // On the face: radius 2, within 0..3 along the axis.
+        assert_eq!(
+            off_cylinder_face(o, z, 2.0, [0.0, 3.0], Vec3::from([2.0, 0.0, 2.0])),
+            0.0
+        );
+        // 1 outside the cylinder and 1 past the far end.
+        assert_eq!(
+            off_cylinder_face(o, z, 2.0, [0.0, 3.0], Vec3::from([0.0, 3.0, 5.0])),
+            2.0
+        );
+        // On the axis: off by the radius, before the near end by 0.5.
+        assert_eq!(
+            off_cylinder_face(o, z, 2.0, [0.0, 3.0], Vec3::from([0.0, 0.0, 0.5])),
+            2.5
+        );
+    }
 
     #[test]
     fn planes_face_out_of_the_material() {

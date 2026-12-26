@@ -202,6 +202,12 @@ fn fix_for(field: &str) -> String {
     if field.starts_with("runtime.entries.") && field.ends_with(".extensions") {
         return "List 1 to 32 distinct lowercase extensions without the dot, such as [\"f3d\"], on an importer entry only.".into();
     }
+    if field.starts_with("runtime.entries.") && field.ends_with(".host_ui") {
+        return "An entry with \"host_ui\": false has no menu or ribbon item: remove its \"slots\" or set \"host_ui\" to true.".into();
+    }
+    if field.starts_with("runtime.ribbon_groups.") && field.ends_with(".entries") {
+        return "Name only entries from runtime.entries, each in at most one group, and none with \"host_ui\": false. A \"-\" between two names draws a separator.".into();
+    }
     if field.starts_with("runtime.entries.") && field.ends_with(".effect") {
         return "An importer makes a design: give its entry \"effect\": \"edit\" or leave it out.".into();
     }
@@ -297,10 +303,19 @@ fn install_problem(e: &InstallError) -> CheckProblem {
     }
 }
 
-/// Image refusals are warnings: the entry still works with the generic plugin icon. Both
-/// commands and importers name their images in the same schema and pass the same checks.
-fn image_problems(entries: &[Entry], files: &[safe_zip::File]) -> Vec<CheckProblem> {
-    let mut named: Vec<_> = entries.iter().flat_map(|entry| images::referenced(&entry.input_schema)).collect();
+/// Image refusals are warnings: the entry still works with the generic plugin icon, and a panel
+/// button falls back to its label alone. Commands, importers, ribbon groups and panel `.svg`
+/// icons all pass the same package, subset and palette checks and share the package image cap.
+fn image_problems(
+    entries: &[Entry],
+    groups: &[RibbonGroup],
+    ui: Option<&craft_plugin::ui::Declarations>,
+    files: &[safe_zip::File],
+) -> Vec<CheckProblem> {
+    let mut named: Vec<_> = groups.iter().filter_map(|group| group.icon.clone()).collect();
+    named.extend(entries.iter().flat_map(|entry| images::referenced(&entry.input_schema)));
+    let panel_icons = ui.map(craft_plugin::ui::Declarations::panel_icons).unwrap_or_default();
+    named.extend(panel_icons.iter().map(|(_, icon)| icon.clone()));
     named.sort();
     named.dedup();
     let palette = solidcraft_color::ICON_PALETTE.parse::<toml_edit::DocumentMut>();
@@ -325,6 +340,18 @@ fn image_problems(entries: &[Entry], files: &[safe_zip::File]) -> Vec<CheckProbl
         solidcraft_icon_svg::parse(src, &names, &hexes).map(|_| ())
     };
     let mut problems = Vec::new();
+    for (index, group) in groups.iter().enumerate() {
+        if let Some(icon) = &group.icon
+            && let Err(reason) = check(icon)
+        {
+            problems.push(problem(
+                Severity::Warning,
+                format!("runtime.ribbon_groups.{index}.icon"),
+                format!("image {}: {reason}", serde_json::Value::from(icon.as_str())),
+                "Name an SVG file in the package that follows the plugin guide's icon rules, or remove the icon to use the generic plugin icon.",
+            ));
+        }
+    }
     for entry in entries {
         for (field, annotation) in images::annotations(&entry.input_schema) {
             let checked = annotation.as_str().ok_or_else(|| "not a relative .svg path string".to_string()).and_then(check);
@@ -336,6 +363,16 @@ fn image_problems(entries: &[Entry], files: &[safe_zip::File]) -> Vec<CheckProbl
                     "Name an SVG file in the package that follows the plugin guide's icon rules, or remove the annotation to use the generic plugin icon.",
                 ));
             }
+        }
+    }
+    for (field, icon) in panel_icons {
+        if let Err(reason) = check(&icon) {
+            problems.push(problem(
+                Severity::Warning,
+                field,
+                format!("image {}: {reason}", serde_json::Value::from(icon.as_str())),
+                "Name an SVG file in the package that follows the plugin guide's icon rules, or use a host icon registry name (or omit the icon) to show the button label alone.",
+            ));
         }
     }
     problems
@@ -421,7 +458,7 @@ pub fn check(session: &Session, path: &str) -> CheckResult {
         .into(),
     );
     result.entries = runtime.entries.clone();
-    result.problems.extend(image_problems(&runtime.entries, &package.files));
+    result.problems.extend(image_problems(&runtime.entries, &runtime.ribbon_groups, runtime.ui.as_ref(), &package.files));
     let ceilings = session.plugin_limits;
     if runtime.limits.fuel > ceilings.max_fuel {
         result.problems.push(problem(

@@ -240,6 +240,45 @@ fn construction_lines_with_a_length_are_segments_held_by_a_dimension() {
     }
 }
 
+/// #33769: in an inch design a calculated length or offset is drawn as its dimension reads it, in
+/// inches, so the line starts at the point given and the solve has nothing to move. A length with
+/// its own unit, and any in a millimetre design, read as before.
+#[test]
+fn a_calculated_length_in_an_inch_design_starts_at_the_point_given() {
+    let ends = |units: &str, p: Value| {
+        let mut s = Session::default();
+        run(&mut s, "document.units", json!({"units": units}));
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        let out = run(&mut s, "sketch.construction_line", p);
+        let sk = sketch(&s);
+        let (a, b) = curve(&sk, out["curves"][0].as_str().unwrap()).kind.ends().unwrap();
+        [sk.points[a].pos, sk.points[b].pos].map(|q| [q.x, q.y])
+    };
+    let near = |got: [[f64; 2]; 2], want: [[f64; 2]; 2], what: &str| {
+        let off = got.iter().flatten().zip(want.iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+        assert!(off < 1e-6, "{what}: {got:?}, not {want:?}");
+    };
+    // 6 in is 152.4 mm, and 3 mm stays 3 mm.
+    for (units, length, mm) in [
+        ("in", "6", 152.4),
+        ("in", "2 * 3", 152.4),
+        ("in", "(1 + 2) * 2", 152.4),
+        ("in", "2 * 3 mm", 6.0),
+        ("in", "1 in + 1", 50.8),
+        ("mm", "2 * 3", 6.0),
+    ] {
+        let what = format!("{length} in a design in {units}");
+        near(ends(units, json!({"mode": "horizontal", "at": [4, 5], "length": length})), [[4.0, 5.0], [4.0 + mm, 5.0]], &what);
+        near(ends(units, json!({"mode": "vertical", "at": [4, 5], "length": length})), [[4.0, 5.0], [4.0, 5.0 + mm]], &what);
+        let offset = json!({"mode": "horizontal", "at": [4, 5], "offset": length, "length": 10, "near": [900, 5]});
+        let ten = if units == "in" { 254.0 } else { 10.0 };
+        near(ends(units, offset), [[4.0, mm], [4.0 + ten, mm]], &format!("offset {what}"));
+    }
+    // A named offset is drawn as the parameter it makes reads.
+    let named = json!({"mode": "horizontal", "at": [4, 5], "offset": "gap = 2 * 3", "length": 1, "near": [900, 5]});
+    near(ends("in", named), [[4.0, 152.4], [29.4, 152.4]], "a named offset");
+}
+
 #[test]
 fn a_construction_line_with_a_length_can_be_a_normal_line() {
     let mut s = new_sketch();
@@ -479,6 +518,28 @@ fn the_line_type_switches_on_and_off_and_stays_out_of_profiles() {
     // Only lines.
     run(&mut s, "sketch.circle.center", json!({"center": [60, 0], "radius": 5, "id": "c"}));
     assert!(s.execute("sketch.infinite", &json!({"curves": ["c"]})).is_err());
+}
+
+#[test]
+fn the_line_type_reply_counts_only_the_lines_it_changed() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["a"]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 10], [10, 10]], "ids": ["b"]}));
+    for cmd in ["sketch.centerline", "sketch.infinite"] {
+        let on = |sk: &Sketch, id: &str| if cmd == "sketch.centerline" { curve(sk, id).centerline } else { curve(sk, id).infinite };
+        let first = run(&mut s, cmd, json!({"curves": ["a"], "value": true}));
+        assert_eq!(first["changed"], 1, "{cmd}: {first}");
+        // `a` already is one: only `b` changes.
+        let second = run(&mut s, cmd, json!({"curves": ["a", "b"], "value": true}));
+        assert_eq!(second["changed"], 1, "{cmd}: {second}");
+        let again = run(&mut s, cmd, json!({"curves": ["a", "b"], "value": true}));
+        assert_eq!(again["changed"], 0, "{cmd}: nothing to change: {again}");
+        // A line listed twice switches once, and is counted once.
+        let twice = run(&mut s, cmd, json!({"curves": ["a", "a"]}));
+        let sk = sketch(&s);
+        assert!(!on(&sk, "a") && on(&sk, "b"), "{cmd}: `a` listed twice switches off once");
+        assert_eq!(twice["changed"], 1, "{cmd}: {twice}");
+    }
 }
 
 #[test]

@@ -11,9 +11,40 @@ pub(crate) fn unit(doc: &Document) -> &str {
     solidcraft_engine::doc::expr::length_unit_or_mm(&doc.units)
 }
 
-/// A new field follows the same numeric-default policy as the primitive and sketch dialogs.
+/// The starting distance a new Extrude dialog opens with, whose number is millimetres: a bare
+/// `10` used to become `10 in` in an imperial design, an extrude 10 in deep instead of 10 mm
+/// (#7407). Converting gives `0.394 in`, which is right but reads like a measured size, so the
+/// value snaps to a round number of the design's unit instead: `0.5 in`. A millimetre design
+/// keeps the number. Other dialogs' starting numbers are in the design's unit by design
+/// (#12418) and go through [`in_design_unit`] instead.
 pub(crate) fn default(doc: &Document, number: &str) -> String {
+    match number.trim().parse::<f64>() {
+        Ok(mm) if mm.is_finite() => {
+            let name = unit(doc);
+            let scale = unit_info(name).map(|(_, scale)| scale).unwrap_or(1.0);
+            let mm = if name == "mm" { mm } else { round_default(mm / scale) * scale };
+            shown(doc, mm)
+        }
+        _ => format!("{} {}", number.trim(), unit(doc)),
+    }
+}
+
+/// A number already meant in the design's unit, with the unit written out, its size unchanged:
+/// a stored bare diameter (kept as the design read it before #779) and the legacy Fillet radius
+/// preference, which deliberately keeps the old design-unit default. New-field defaults go
+/// through [`default`] instead.
+pub(crate) fn in_design_unit(doc: &Document, number: &str) -> String {
     format!("{} {}", number.trim(), unit(doc))
+}
+
+/// The nearest round number in a design unit: `1`, `2` or `5` times a power of ten, so `0.394`
+/// lands on `0.5` and `0.787` on `1`. Values that are not usable numbers come back unchanged.
+fn round_default(value: f64) -> f64 {
+    if !(value > 0.0) || !value.is_finite() {
+        return value;
+    }
+    let decade = 10f64.det_powf(value.det_log10().floor());
+    [1.0, 2.0, 5.0, 10.0].iter().map(|multiple| multiple * decade).min_by(|a, b| (a - value).abs().total_cmp(&(b - value).abs())).unwrap_or(value)
 }
 
 /// Apply the design unit to numeric defaults from declarative dialog descriptors.
@@ -23,7 +54,7 @@ pub(crate) fn defaults(doc: &Document, mut kind: crate::dialogs::Kind) -> crate:
         if let Some(number) = value.strip_suffix(" mm")
             && solidcraft_engine::doc::expr::is_literal(number)
         {
-            *value = default(doc, number);
+            *value = in_design_unit(doc, number);
         }
     }
     kind
@@ -114,6 +145,24 @@ pub(crate) fn model(doc: &Document, mm: f64) -> String {
     format!("{} {unit}", if text == "-0" { "0" } else { text })
 }
 
+/// Places that write `step` back as the same number. A power of ten needs its log; 0.125 and
+/// 0.254 need one more place than `ceil(-log10)`.
+fn places_that_keep(step: f64) -> u8 {
+    if !(step.is_finite() && step > 0.0) {
+        return 0;
+    }
+    let mut places = 0u8;
+    while places < 8 {
+        let scale = 10f64.det_powf(f64::from(places));
+        let rounded = (step * scale).round() / scale;
+        if (rounded - step).abs() <= step * 1e-9 {
+            break;
+        }
+        places += 1;
+    }
+    places
+}
+
 /// A snapped-drag length for an editable field: rounded to Preferences › Length decimals, but
 /// never coarser than the snap step so the written value still matches what the arrow snapped to
 /// (#9035). Alt/free drag keeps [`model`]'s full precision.
@@ -124,8 +173,7 @@ pub(crate) fn model_drag(doc: &Document, mm: f64, step_mm: f64, decimals: u8) ->
         return format!("{mm} {u}");
     }
     let step_u = if step_mm.is_finite() && step_mm > 0.0 { step_mm / scale } else { 0.0 };
-    let step_places = if step_u > 0.0 { (-step_u.det_log10()).ceil().max(0.0) as u8 } else { 0 };
-    let places = decimals.max(step_places).min(8);
+    let places = decimals.max(places_that_keep(step_u)).min(8);
     solidcraft_engine::doc::display_units::format_length(mm, u, places)
 }
 
@@ -249,16 +297,20 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
         D::MeshConvert { tolerance, .. } => vec![tolerance],
         D::MeshSectionStack { from, to, spacing, .. } => vec![spacing, from, to],
         D::Thread { length, options, .. } => {
-            // An offset not typed (or emptied) stays so: the command leaves it out.
+            // An offset or a clearance not typed (or emptied) stays so: the command leaves it out.
             let mut lengths = vec![length];
             if !options.offset.trim().is_empty() {
                 lengths.push(&mut options.offset);
+            }
+            if !options.clearance.trim().is_empty() {
+                lengths.push(&mut options.clearance);
             }
             lengths
         }
         D::Emboss { depth, offset_x, offset_y, .. } => vec![depth, offset_x, offset_y],
         D::Rib { thickness, depth, .. } => vec![thickness, depth],
         D::CellGrid(c) => vec![&mut c.size, &mut c.web, &mut c.depth, &mut c.margin],
+        D::LivingHinge(h) => vec![&mut h.slot_length, &mut h.bridge, &mut h.row_spacing, &mut h.slot_width, &mut h.margin],
         D::PathPattern { spacing, start, fraction: false, .. } => vec![spacing, start],
         D::PathPattern { spacing, .. } => vec![spacing],
         D::Pipe { diameter, wall, .. } => vec![diameter, wall],
@@ -315,7 +367,15 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
                 let mut values = vec![height, radius, distance, relief_size, offset];
                 values.extend(ends.iter_mut());
                 values.extend(own.iter_mut().map(|(_, _, height)| height));
-                values.extend(segments.iter_mut().flat_map(|(_, list)| list.iter_mut().map(|row| &mut row.height)));
+                for (_, list) in segments {
+                    for row in list {
+                        values.push(&mut row.height);
+                        if let Some((_, width, depth)) = &mut row.relief {
+                            values.push(width);
+                            values.push(depth);
+                        }
+                    }
+                }
                 values
             }
             Sm::Hem { length, gap, .. } => vec![length, gap],
@@ -403,6 +463,14 @@ pub(crate) fn extra(extra: &mut serde_json::Map<String, serde_json::Value>, mut 
             }
         }
     }
+    // The field's text an edited feature's kept values go with, reworded as the field is.
+    for (key, field) in [("kept_edge_radii", "radius"), ("kept_margins", "margin")] {
+        if let Some(value) = extra.get_mut(key).and_then(|kept| kept.get_mut(field))
+            && let Some(text) = value.as_str()
+        {
+            *value = json!(convert(text));
+        }
+    }
     if let Some(Value::Array(radii)) = extra.get_mut("radii") {
         for value in radii {
             if let Some(text) = value.as_str() {
@@ -424,6 +492,21 @@ pub(crate) fn extra(extra: &mut serde_json::Map<String, serde_json::Value>, mut 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_imperial_default_is_a_round_inch_number() {
+        let inches = Document { units: "in".into(), ..Document::default() };
+        for (mm, expected) in [("10", "0.5 in"), ("20", "1 in"), ("2", "0.1 in"), ("1", "0.05 in")] {
+            assert_eq!(default(&inches, mm), expected, "{mm} mm");
+        }
+        // A number meant in the design's unit keeps its size, label only.
+        assert_eq!(in_design_unit(&inches, "2"), "2 in");
+        // Millimetre designs keep the descriptor's own number.
+        let mm = Document::default();
+        assert_eq!(unit(&mm), "mm");
+        assert_eq!(default(&mm, "10"), "10 mm");
+        assert_eq!(default(&mm, "0"), "0 mm");
+    }
 
     #[test]
     fn a_decimal_comma_survives_the_design_unit() {

@@ -12,7 +12,7 @@ pub const MAX_PIECES: usize = 64;
 /// Maximum control count along each cap axis.
 pub const MAX_AXIS_CONTROLS: usize = 256;
 const JOIN_MM: f64 = super::CORNER_JOIN_MM;
-const MAX_DEGREE: usize = crate::eval::plan::MAX_SPLINE_DEGREE;
+const MAX_DEGREE: usize = solidcore_nurbs::plan::MAX_SPLINE_DEGREE;
 
 /// One exact source curve on its share of a directed unit rim side.
 #[derive(Clone, Copy)]
@@ -325,7 +325,7 @@ fn simple_planar_rim(tensor: &Tensor, count: [usize; 2]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::eval::plan::nurbs_derivs;
+    use solidcore_nurbs::plan::nurbs_derivs;
     type OwnedPiece = ([f64; 2], usize, Vec<f64>, Vec<[f64; 4]>);
     fn borrowed(sides: &[Vec<OwnedPiece>; 4]) -> [Vec<Piece<'_>>; 4] {
         sides.each_ref().map(|side| {
@@ -510,6 +510,7 @@ mod tests {
                     [u, v],
                     |h| *h,
                 )
+                .map(crate::geom::vector3d::from_plain3)
                 .unwrap()
                 .0;
                 assert!(actual.distance(expected) < 1e-11, "u={u},v={v}");
@@ -1088,6 +1089,7 @@ mod tests {
                 [0.5, 0.5],
                 |h| *h,
             )
+            .map(crate::geom::vector3d::from_plain3)
             .unwrap()
             .0;
             assert!(

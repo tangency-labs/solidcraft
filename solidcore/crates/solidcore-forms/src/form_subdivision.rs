@@ -2,9 +2,10 @@
 use solidcore_kernel::eval::vec::VecExt;
 use solidcore_kernel::math::det;
 use solidcore_kernel::Vec3;
+use std::collections::BTreeSet;
 
 /// Numerical edge data in the caller's stable topology order.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct StepEdge {
     /// Canonical endpoint identities.
     pub vertices: [usize; 2],
@@ -46,6 +47,16 @@ pub fn centroid(points: impl ExactSizeIterator<Item = Vec3>) -> solidcore_kernel
 /// Validate the common legacy face/edge extrusion displacement.
 pub fn extrusion_delta(delta: Vec3) -> bool {
     delta.is_finite() && delta.len() >= 1e-9
+}
+
+/// The sharpness of a crease that never decays, the most a crease has.
+pub(crate) const MAX_SHARPNESS: f64 = 10.0;
+
+/// Whether a crease can have this sharpness: a number from 0, smooth, to [`MAX_SHARPNESS`]. The
+/// one range every check of a sharpness asks ([`step_points`], the cage's links, a clearance
+/// request).
+pub(crate) fn is_sharpness(sharpness: f64) -> bool {
+    (0.0..=MAX_SHARPNESS).contains(&sharpness)
 }
 
 /// Decay one uniform semi-sharp constraint, retaining the permanent value ten.
@@ -197,9 +208,7 @@ pub fn step_points(
         || incident.len() != points.len()
         || corners.len() != points.len()
         || points.iter().any(|p| !p.is_finite())
-        || corners
-            .iter()
-            .any(|s| !s.is_finite() || !(0.0..=10.0).contains(s))
+        || corners.iter().any(|&s| !is_sharpness(s))
         || faces.iter().any(|face| !(3..=32).contains(&face.len()))
         || incident.iter().any(|row| row.is_empty() || row.len() > 65)
         || edges.iter().any(|edge| {
@@ -208,8 +217,7 @@ pub fn step_points(
                 || edge.faces.iter().flatten().any(|&id| id >= faces.len())
                 || edge.faces[0].is_none()
                 || edge.faces[0] == edge.faces[1]
-                || !edge.sharpness.is_finite()
-                || !(0.0..=10.0).contains(&edge.sharpness)
+                || !is_sharpness(edge.sharpness)
         })
     {
         return Err(bad("invalid bounded subdivision incidence"));
@@ -234,7 +242,7 @@ pub fn step_points(
     let mut output = Vec::with_capacity(size);
     for (vertex, (&p, adjacent)) in points.iter().zip(incident).enumerate() {
         let mut boundary = Vec::new();
-        let mut face_ids = std::collections::BTreeSet::new();
+        let mut face_ids = BTreeSet::new();
         let mut midpoint = Vec3::ZERO;
         let mut creases = Vec::new();
         for &id in adjacent {
@@ -349,6 +357,48 @@ pub fn step_points(
     Ok(output)
 }
 
+/// The faces of the step [`step_points`] makes of `faces`, in its output order: a quad at each
+/// corner of each face, from the old vertex. `points` and `edges` count the old ones; `edge` gives
+/// the index of the edge between two vertices.
+///
+/// # Errors
+/// `InvalidInput` for more points, edges and faces together than [`MAX_STEP_POINTS`], more faces
+/// than [`MAX_STEP_FACES`], a corner that is not one of the `points`, or a side `edge` gives no
+/// index below `edges` for.
+pub fn step_faces(
+    faces: &[Vec<usize>],
+    points: usize,
+    edges: usize,
+    edge: impl Fn(usize, usize) -> Option<usize>,
+) -> solidcore_kernel::Result<Vec<Vec<usize>>> {
+    let size = points
+        .checked_add(edges)
+        .and_then(|n| n.checked_add(faces.len()));
+    if size.is_none_or(|size| size > MAX_STEP_POINTS) || faces.len() > MAX_STEP_FACES {
+        return Err(bad("step point budget exceeded"));
+    }
+    // (within the budget no sum below overflows)
+    let middle = |a, b| {
+        edge(a, b)
+            .filter(|&id| id < edges)
+            .map(|id| points + id)
+            .ok_or_else(|| bad("a face's side is not an edge"))
+    };
+    let mut out = Vec::new();
+    for (id, face) in faces.iter().enumerate() {
+        if face.iter().any(|&v| v >= points) {
+            return Err(bad("invalid subdivision vertex"));
+        }
+        let before = face.iter().cycle().skip(face.len().max(1) - 1);
+        let after = face.iter().cycle().skip(1);
+        for ((&v, &next), &previous) in face.iter().zip(after).zip(before) {
+            let centre = points + edges + id;
+            out.push(vec![v, middle(v, next)?, centre, middle(previous, v)?]);
+        }
+    }
+    Ok(out)
+}
+
 /// Area-weighted display normals from an explicitly supplied fan triangulation.
 /// Degenerate vertices keep the existing display-only positive-Z fallback.
 pub fn vertex_normals(
@@ -422,6 +472,81 @@ pub fn converged_limit(current: Vec3, previous: Vec3) -> bool {
     current.distance(previous) < 1e-12 * current.length().max(1.0)
 }
 
+/// The net of 4 x 4 vertices around quad `face` (its first side runs along the faster index) when
+/// the surface over it is one bicubic patch, the one [`regular_bezier`] makes of them: four quads
+/// at each of its corners, no boundary and no crease. `incident` lists the edges at each vertex,
+/// `sharp` tells the creased vertices.
+pub fn regular_net(
+    faces: &[Vec<usize>],
+    edges: &[StepEdge],
+    incident: &[Vec<usize>],
+    sharp: impl Fn(usize) -> bool,
+    face: usize,
+) -> Option<[usize; 16]> {
+    let &[a, b, c, d] = faces.get(face)?.as_slice() else {
+        return None;
+    };
+    let fan = |v: usize| -> Option<BTreeSet<usize>> {
+        let mut quads = BTreeSet::new();
+        let at = incident.get(v)?;
+        for &edge in at {
+            let edge = edges.get(edge)?;
+            if edge.sharpness != 0.0 {
+                return None;
+            }
+            for side in edge.faces {
+                quads.insert(side.filter(|&f| faces.get(f).is_some_and(|f| f.len() == 4))?);
+            }
+        }
+        (at.len() == 4 && quads.len() == 4 && !sharp(v)).then_some(quads)
+    };
+    let fans = [fan(a)?, fan(b)?, fan(c)?, fan(d)?];
+    // the quad across the side from `p` to `q`, and its two far corners, next to `p` and `q`
+    let across = |p: usize, q: usize| -> Option<(usize, usize, usize)> {
+        let mut sides = incident.get(p)?.iter().filter_map(|&edge| edges.get(edge));
+        let side = sides.find(|edge| edge.vertices.contains(&q))?;
+        let other = side.faces.into_iter().flatten().find(|&f| f != face)?;
+        let quad = faces.get(other)?;
+        let at = quad.iter().position(|&v| v == q)?;
+        let mut cycle = quad.iter().copied().cycle().skip(at + 1);
+        (cycle.next()? == p).then_some((other, cycle.next()?, cycle.next()?))
+    };
+    let (f0, a0, b0) = across(a, b)?;
+    let (f1, b1, c1) = across(b, c)?;
+    let (f2, c2, d2) = across(c, d)?;
+    let (f3, d3, a3) = across(d, a)?;
+    let beside = BTreeSet::from([f0, f1, f2, f3]);
+    if beside.len() != 4 {
+        return None;
+    }
+    // the far corner of the quad that touches the face only at `v`
+    let diagonal = |v: usize, fan: &BTreeSet<usize>| -> Option<usize> {
+        let quad = fan.difference(&beside).find(|&&f| f != face)?;
+        let quad = faces.get(*quad)?;
+        let at = quad.iter().position(|&w| w == v)?;
+        quad.iter().copied().cycle().nth(at + 2)
+    };
+    let [at_a, at_b, at_c, at_d] = &fans;
+    Some([
+        diagonal(a, at_a)?,
+        a0,
+        b0,
+        diagonal(b, at_b)?,
+        a3,
+        a,
+        b,
+        b1,
+        d3,
+        d,
+        c,
+        c1,
+        diagonal(d, at_d)?,
+        d2,
+        c2,
+        diagonal(c, at_c)?,
+    ])
+}
+
 /// Uniform cubic B-spline span to Bézier in both directions, U fastest.
 pub fn regular_bezier(net: [Vec3; 16]) -> [Vec3; 16] {
     let weights = [
@@ -444,14 +569,6 @@ pub fn regular_bezier(net: [Vec3; 16]) -> [Vec3; 16] {
         }
     }
     output
-}
-
-/// Project displacement onto its reflection plane and refuse a zero or nonfinite offset.
-pub fn mirror_tangent(delta: Vec3, axis: usize) -> Option<Vec3> {
-    let mut projected = delta.to_array();
-    *projected.get_mut(axis)? = 0.0;
-    let result = Vec3::from_array(projected);
-    (delta.is_finite() && result.len() >= 1e-9).then_some(result)
 }
 
 /// Coordinate geometry of a derived ruled trim-wall preview.
@@ -782,10 +899,32 @@ mod tests {
             let expected = Vec3::new(1.0 + (i % 4) as f64 / 3.0, 1.0 + (i / 4) as f64 / 3.0, 5.0);
             assert!(p.distance(expected) < 1e-14);
         }
+    }
+
+    /// A triangle of points 0, 1, 2 with edges 0 (0-1), 1 (1-2) and 2 (0-2): its step has a quad
+    /// a corner, from the old vertex over the next side's middle (3 + edge), the face's middle
+    /// (3 + 3 + 0) and the previous side's middle. Counts that overflow, a corner past the
+    /// points and an edge past the edges are refused, none of them made into a face.
+    #[test]
+    fn a_steps_faces_are_made_of_what_is_there_only() {
+        let triangle = [vec![0, 1, 2]];
+        let edge = |a: usize, b: usize| match [a.min(b), a.max(b)] {
+            [0, 1] => Some(0),
+            [1, 2] => Some(1),
+            [0, 2] => Some(2),
+            _ => None,
+        };
         assert_eq!(
-            mirror_tangent(Vec3::new(6.0, 2.0, -5.0), 0),
-            Some(Vec3::new(0.0, 2.0, -5.0))
+            step_faces(&triangle, 3, 3, edge).unwrap(),
+            [[0, 3, 6, 5], [1, 4, 6, 3], [2, 5, 6, 4]]
         );
-        assert_eq!(mirror_tangent(Vec3::X, 0), None);
+        // an edge past the three: its middle would be the face's own
+        let past = |a: usize, b: usize| edge(a, b).map(|id| if id == 2 { 3 } else { id });
+        assert!(step_faces(&triangle, 3, 3, past).is_err());
+        // a corner past the points
+        assert!(step_faces(&[vec![0, 1, 3]], 3, 3, |_, _| Some(0)).is_err());
+        // counts whose sum is past every index
+        assert!(step_faces(&triangle, usize::MAX, 1, edge).is_err());
+        assert!(step_faces(&triangle, MAX_STEP_POINTS, 3, edge).is_err());
     }
 }

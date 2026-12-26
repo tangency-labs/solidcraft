@@ -256,14 +256,20 @@ impl NumberedLoop {
     /// joined segments wraps round the loop's end (as it is when every segment joins the next).
     #[must_use]
     pub fn starting_a_run(&self, joins: impl Fn(&Seg2, &Seg2) -> bool) -> NumberedLoop {
-        let segs = &self.lp.segs;
-        let n = segs.len();
-        let joined = |i: usize| matches!((segs.get((i + n - 1) % n), segs.get(i)), (Some(s), Some(t)) if joins(s, t));
         let mut out = self.clone();
-        if let Some(k) = (0..n).find(|&i| !joined(i)) {
+        if let Some(k) = self.run_start(joins) {
             out.rotate_left(k);
         }
         out
+    }
+
+    /// The first segment `joins` does not join to the one before it, where
+    /// [`NumberedLoop::starting_a_run`] starts the loop (none when every segment joins the next).
+    pub fn run_start(&self, joins: impl Fn(&Seg2, &Seg2) -> bool) -> Option<usize> {
+        let segs = &self.lp.segs;
+        let n = segs.len();
+        let joined = |i: usize| matches!((segs.get((i + n - 1) % n), segs.get(i)), (Some(s), Some(t)) if joins(s, t));
+        (0..n).find(|&i| !joined(i))
     }
 
     /// Split segment `k` in half, both halves over what it ran over.
@@ -441,4 +447,50 @@ pub fn continues_straight(s: &Seg2, t: &Seg2) -> bool {
         && s.end().dist(t.start()) <= 1e-9 * (lu + lv)
         && u.dot(v) > 0.0
         && u.cross(v).abs() <= 1e-9 * lu * lv
+}
+
+/// `t` carries on from `s` without a corner: it starts where `s` ends and runs the same way there,
+/// within a millionth of a radian.
+pub fn continues_smoothly(s: &Seg2, t: &Seg2) -> bool {
+    let (u, v) = (
+        crate::sketch::seg_end_tangent(s),
+        crate::sketch::seg_start_tangent(t),
+    );
+    let (lu, lv) = (u.len(), v.len());
+    lu > 0.0
+        && lv > 0.0
+        && s.end().dist(t.start()) <= 1e-9 * (1.0 + t.start().len())
+        && u.dot(v) > 0.0
+        && u.cross(v).abs() <= 1e-6 * lu * lv
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cad_values::Vec2;
+
+    /// A cubic arriving at (3, 0) along (1, 1), and three that start there: along (2, 2), the same
+    /// way; along (1, 0.9), a corner; and along (-1, -1), back the way it came. One starting 0.1
+    /// away does not carry on, whichever way it runs.
+    #[test]
+    fn a_cubic_carries_on_smoothly_only_the_way_the_last_one_ran() {
+        let v = Vec2::new;
+        let from = |a: Vec2, d: Vec2| Seg2::Cubic {
+            p0: a,
+            p1: a + d,
+            p2: a + d * 2.0,
+            p3: a + v(5.0, 0.0),
+        };
+        let s = Seg2::Cubic {
+            p0: v(0.0, 0.0),
+            p1: v(1.0, -1.0),
+            p2: v(2.0, -1.0),
+            p3: v(3.0, 0.0),
+        };
+        let end = v(3.0, 0.0);
+        assert!(continues_smoothly(&s, &from(end, v(2.0, 2.0))));
+        assert!(!continues_smoothly(&s, &from(end, v(1.0, 0.9))));
+        assert!(!continues_smoothly(&s, &from(end, v(-1.0, -1.0))));
+        assert!(!continues_smoothly(&s, &from(v(3.1, 0.0), v(1.0, 1.0))));
+    }
 }

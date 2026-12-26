@@ -359,6 +359,13 @@ fn bad_end_stops_and_dampers_are_refused_with_the_field_named() {
         (json!({"dampers": [damper(json!({})), damper(json!({}))]}), "already has a damper"),
         (json!({"dampers": [damper(json!({"stroke": 60, "bound": "min"})), damper(json!({"stroke": 60, "bound": "max"}))]}), "overlap"),
         (json!({"dampers": [damper(json!({"index": 2}))]}), "no value 2"),
+        // Past 1e12 as given, the message names that limit and not only the lower one.
+        (json!({"end_stops": {"stiffness": 1e12}}), "above 0 and below 1e12"),
+        (json!({"end_stops": {"stiffness": 5, "damping": 1e12}}), "0 or more and below 1e12"),
+        (json!({"dampers": [damper(json!({"c": 1e12}))]}), "`c` must be 0 or more and below 1e12"),
+        (json!({"dampers": [damper(json!({"return_spring": {"stiffness": 1e12}}))]}), "each be 0 or more and below 1e12"),
+        (json!({"dampers": [damper(json!({"return_spring": {"stiffness": 1, "preload": 1e12}}))]}), "each be 0 or more and below 1e12"),
+        (json!({"dampers": [damper(json!({"c": null, "model": "table", "table": [[0, 1e12], [1, 1e12]]}))]}), "and below 1e12"),
         // Past 1e12 once in the solver's units (mN·mm per rad): refused, not turned into infinity.
         (json!({"end_stops": {"stiffness": 1e7}}), "too large"),
         (json!({"dampers": [damper(json!({"c": 1e7}))]}), "too large"),
@@ -438,5 +445,33 @@ fn motion_study_warns_of_keys_beyond_their_joint_limits() {
     let mut free = Session::default();
     bar(&mut free);
     let r = run(&mut free, "motion.study", json!({"keys": [{"joint": "Bar hinge", "points": [[0, 0], [100, 500]]}]}));
+    assert!(r.get("warnings").is_none(), "{r}");
+}
+
+/// #29578: a joint that a motion link moves stops at its limit while its driver goes on; the
+/// drive's reply says so instead of answering as for any other drive.
+#[test]
+fn joint_drive_warns_when_a_linked_joint_is_held_at_its_limit() {
+    let mut s = Session::default();
+    bar(&mut s);
+    part(&mut s, "Block", false, [10.0; 3], [95.0, -5.0, -5.0]);
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "slider", "name": "Slide", "flip": true,
+               "a": {"occurrence": "Frame", "point": [100, 0, 0], "z": [1, 0, 0], "x": [0, 1, 0]},
+               "b": {"occurrence": "Block", "point": [100, 0, 0], "z": [1, 0, 0], "x": [0, 1, 0]}}),
+    );
+    run(&mut s, "joint.limits", json!({"joint": "Slide", "min": -20, "max": 20}));
+    run(&mut s, "joint.motion_link", json!({"a": "Bar hinge", "b": "Slide", "ratio": 0.5}));
+    // Within the slide's travel: nothing to say.
+    let r = run(&mut s, "joint.drive", json!({"joint": "Bar hinge", "value": 10}));
+    assert!(r.get("warnings").is_none(), "{r}");
+    // Past it: the hinge turns on, the slide stays at 20 mm, and the reply says which and why.
+    let r = run(&mut s, "joint.drive", json!({"joint": "Bar hinge", "value": 90}));
+    assert!(warned(&r, "joint `Slide`: its motion link from `Bar hinge` asks for"), "{r}");
+    assert!(warned(&r, "above its max limit of 20 mm"), "{r}");
+    // Back within it, the warning goes.
+    let r = run(&mut s, "joint.drive", json!({"joint": "Bar hinge", "value": -10}));
     assert!(r.get("warnings").is_none(), "{r}");
 }

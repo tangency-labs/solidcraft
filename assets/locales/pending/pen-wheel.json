@@ -38,5 +38,10 @@
     "prefs.pen.right_click_menu": "菜单",
     "prefs.pen.right_click_opens": "笔右键打开",
     "prefs.pen.right_click_wheel": "笔轮盘"
+  },
+  "uk": {
+    "prefs.pen.right_click_menu": "Меню",
+    "prefs.pen.right_click_opens": "Правий клац пером відкриває",
+    "prefs.pen.right_click_wheel": "Колесо пера"
   }
 }

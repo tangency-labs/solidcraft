@@ -1,0 +1,58 @@
+{
+  "en": {
+    "forms.cage.cage": "Cage",
+    "forms.cage.edit": "Edit",
+    "forms.cage.none_on_fitted_faces": "This Form has a cap, a collapsed edge or an extruded trim wall made from its fitted surface. No control point holds those, so edit it on the surface.",
+    "forms.cage.none_on_surface_grid": "The points of a Form Surface already lie on its face, so there is no cage beside it.",
+    "forms.cage.surface": "Surface"
+  },
+  "ar": {
+    "forms.cage.cage": "القفص",
+    "forms.cage.edit": "تحرير",
+    "forms.cage.none_on_fitted_faces": "يحتوي هذا الشكل الحر على رقعة إغلاق أو حافة مطوية أو جدار قص مبثوق مصنوع من سطحه الملائم. لا تتحكم أي نقطة تحكم فيها، لذلك حرّره على السطح.",
+    "forms.cage.none_on_surface_grid": "نقاط سطح الشكل الحر تقع على وجهه أصلًا، لذلك لا يوجد قفص منفصل عنه.",
+    "forms.cage.surface": "السطح"
+  },
+  "he": {
+    "forms.cage.cage": "כלוב",
+    "forms.cage.edit": "עריכה",
+    "forms.cage.none_on_fitted_faces": "בצורה החופשית הזאת יש מכסה, קצה מכווץ או דופן חיתוך משוכה שנוצרו מהמשטח המותאם. אף נקודת בקרה לא קובעת אותם, ולכן יש לערוך על המשטח.",
+    "forms.cage.none_on_surface_grid": "הנקודות של משטח בצורה חופשית כבר נמצאות על הפאה שלו, ולכן אין לצידו כלוב.",
+    "forms.cage.surface": "משטח"
+  },
+  "ja": {
+    "forms.cage.cage": "ケージ",
+    "forms.cage.edit": "編集対象",
+    "forms.cage.none_on_fitted_faces": "このフォームには、フィットした曲面から作られたキャップ、つぶしたエッジ、または押し出したトリム壁があります。これらを決める制御点はないため、サーフェス上で編集してください。",
+    "forms.cage.none_on_surface_grid": "フォーム サーフェスの点はもともと面の上にあるため、別のケージはありません。",
+    "forms.cage.surface": "サーフェス"
+  },
+  "vi": {
+    "forms.cage.cage": "Lưới",
+    "forms.cage.edit": "Chỉnh sửa",
+    "forms.cage.none_on_fitted_faces": "Khối tự do này có mặt bịt, cạnh đã thu gọn hoặc thành cắt được đùn, tạo từ bề mặt đã khớp. Không điểm điều khiển nào giữ chúng, vì vậy hãy chỉnh sửa trên bề mặt.",
+    "forms.cage.none_on_surface_grid": "Các điểm của Mặt tự do đã nằm ngay trên mặt, nên không có lưới riêng bên cạnh.",
+    "forms.cage.surface": "Bề mặt"
+  },
+  "zh": {
+    "forms.cage.cage": "控制笼",
+    "forms.cage.edit": "编辑",
+    "forms.cage.none_on_fitted_faces": "此造型包含由拟合曲面生成的封盖、塌陷边或拉伸的修剪壁。没有控制点决定它们，请在曲面上编辑。",
+    "forms.cage.none_on_surface_grid": "曲面造型的点本来就在面上，因此没有单独的控制笼。",
+    "forms.cage.surface": "曲面"
+  },
+  "de": {
+    "forms.cage.cage": "Käfig",
+    "forms.cage.edit": "Bearbeiten",
+    "forms.cage.none_on_fitted_faces": "Diese Form hat eine Abdeckung, eine zusammengezogene Kante oder eine extrudierte Trimmwand, die aus der angepassten Oberfläche entstehen. Kein Kontrollpunkt bestimmt sie, daher auf der Oberfläche bearbeiten.",
+    "forms.cage.none_on_surface_grid": "Die Punkte einer Formfläche liegen schon auf ihrer Fläche, daher gibt es keinen Käfig daneben.",
+    "forms.cage.surface": "Oberfläche"
+  },
+  "ko": {
+    "forms.cage.cage": "케이지",
+    "forms.cage.edit": "편집 대상",
+    "forms.cage.none_on_fitted_faces": "이 폼에는 맞춤 곡면에서 만들어진 캡, 접힌 모서리 또는 돌출된 트림 벽이 있습니다. 이를 정하는 제어점이 없으므로 표면에서 편집하세요.",
+    "forms.cage.none_on_surface_grid": "자유형 곡면의 점은 이미 면 위에 있으므로 별도의 케이지가 없습니다.",
+    "forms.cage.surface": "표면"
+  }
+}

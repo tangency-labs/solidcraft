@@ -25,7 +25,7 @@ fn usage(app: &mut SolveApp, ui: &mut egui::Ui) {
         Some(reason @ (Off::Policy | Off::Environment)) => {
             ui.horizontal_wrapped(|ui| {
                 ui.add_enabled_ui(false, |ui| {
-                    let check = ui_kit::checkbox(ui, &label, &mut false);
+                    let check = ui_kit::checkbox(ui, &label, &mut false).backing_on_disabled_hover_text(tr!(app, "prefs.privacy.share_tip"));
                     crate::scenario::publish_target("prefs:usage_statistics", check.rect);
                 });
                 let why = if reason == Off::Policy { "policy.set_by_organization" } else { "prefs.privacy.env_off" };
@@ -33,7 +33,8 @@ fn usage(app: &mut SolveApp, ui: &mut egui::Ui) {
             });
         }
         _ => {
-            let check = ui_kit::checkbox(ui, &label, &mut app.preferences.usage_statistics);
+            let check =
+                ui_kit::checkbox(ui, &label, &mut app.preferences.usage_statistics).backing_on_hover_text(tr!(app, "prefs.privacy.share_tip"));
             crate::scenario::publish_target("prefs:usage_statistics", check.rect);
             // Switched on here is an explicit yes, like OK on the notice; off ends the notice too.
             if check.changed() {

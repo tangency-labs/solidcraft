@@ -1,6 +1,6 @@
-use serde_json::{Value, json};
+use serde_json::json;
 
-use super::{AppsParams, AppsResult, SendToAppParams, SendToAppResult};
+use super::{AppsParams, AppsResult, SendToAppParams};
 use crate::Session;
 use crate::apps::{self, AppTarget};
 use crate::schema::tests::{assert_keys, conforms};
@@ -22,8 +22,10 @@ fn no_command_adds_a_program() {
     assert!(!text.contains("\"program\""), "a program path is not a parameter: {text}");
 }
 
-fn reply_matches(reply: &Value) {
-    let schema = output_schema_for::<SendToAppResult>();
+/// Only the tests that start a program use it, and they run where a script can be started.
+#[cfg(unix)]
+fn reply_matches(reply: &serde_json::Value) {
+    let schema = output_schema_for::<super::SendToAppResult>();
     assert!(conforms(schema.as_value(), schema.as_value(), reply), "{reply} doesn't match {schema:?}");
 }
 

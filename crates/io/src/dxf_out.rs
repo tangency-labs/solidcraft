@@ -69,6 +69,13 @@ pub struct DxfLayer {
 }
 
 impl DxfLayer {
+    /// The first character of `name` a DXF layer name cannot hold: a control character (a line
+    /// break ends the group value) or one DXF keeps for itself (`< > / \ " ' : ; ? * | = , ``), as
+    /// the export profile's layer names refuse them.
+    pub fn name_refusal(name: &str) -> Option<char> {
+        name.chars().find(|c| c.is_control() || matches!(c, '<' | '>' | '/' | '\\' | '"' | '\'' | ':' | ';' | '?' | '*' | '|' | '=' | ',' | '`'))
+    }
+
     /// A continuous layer.
     pub fn new(name: impl Into<String>, color: i16) -> DxfLayer {
         DxfLayer { name: name.into(), color, linetype: DxfLinetype::Continuous }
