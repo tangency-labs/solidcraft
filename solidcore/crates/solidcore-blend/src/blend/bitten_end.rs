@@ -129,13 +129,6 @@ enum Past {
     Round(Point3, f64),
 }
 
-/// The face beyond one piece of a face's end.
-#[derive(Clone, Copy)]
-enum Beyond {
-    Plane(Vec3),
-    Round(Point3, Vec3, f64),
-}
-
 fn length(p: Point2) -> f64 {
     crate::math::det::hypot(p.x, p.y)
 }
@@ -235,6 +228,12 @@ struct Reading<'a> {
     reach: f64,
 }
 
+/// The face across `side` from the one it is read on.
+fn wall(b: &Brep, side: &Side) -> Result<Option<FaceId>> {
+    let faces = edge::faces(b, side.edge, None)?;
+    Ok(faces.into_iter().find(|&f| f != side.face))
+}
+
 impl Reading<'_> {
     fn flat(&self, p: Point3) -> Point2 {
         let d = p - self.c.origin;
@@ -282,16 +281,10 @@ impl Reading<'_> {
         }))
     }
 
-    /// The face across `side` from the one it is read on.
-    fn wall(&self, b: &Brep, side: &Side) -> Result<Option<FaceId>> {
-        let faces = edge::faces(b, side.edge, None)?;
-        Ok(faces.into_iter().find(|&f| f != side.face))
-    }
-
     /// What the face ends in across `side`, a piece of its end along `dir`: a plane beyond a convex
     /// edge, or a round about a line under the face that is square to the plane at that edge.
-    fn beyond(&self, k: &Kernel, b: &mut Brep, side: &Side, dir: Point2) -> Result<Option<Beyond>> {
-        let Some(top) = self.wall(b, side)? else {
+    fn beyond(&self, k: &Kernel, b: &mut Brep, side: &Side, dir: Point2) -> Result<Option<Past>> {
+        let Some(top) = wall(b, side)? else {
             return Ok(None);
         };
         if let Some(normal) = plane_normal(k, b, top, self.tol)? {
@@ -305,7 +298,7 @@ impl Reading<'_> {
             } else {
                 normal
             };
-            return Ok((normal.dot(inward).abs() > self.tol).then_some(Beyond::Plane(normal)));
+            return Ok((normal.dot(inward).abs() > self.tol).then_some(Past::Plane(normal)));
         }
         let Some((at, axis, radius)) = cylinder_of(k, b, top)? else {
             return Ok(None);
@@ -316,7 +309,7 @@ impl Reading<'_> {
         let aside = from - self.vector(dir) * from.dot(self.vector(dir));
         let under = (aside + self.up * radius).length() <= self.tol;
         let along = axis.cross(self.vector(dir)).length() * self.reach <= self.tol;
-        Ok((under && along).then_some(Beyond::Round(at, axis, radius)))
+        Ok((under && along).then_some(Past::Round(at, radius)))
     }
 
     /// The prism of `region` in the face's own frame, from `depth[0]` to `depth[1]` out of it.
@@ -356,8 +349,8 @@ impl Reading<'_> {
             return Ok(None);
         };
         let past = match (one, other) {
-            (Beyond::Plane(n), Beyond::Plane(m)) if (n - m).length() <= 1e-9 => Past::Plane(n),
-            (Beyond::Round(axis, _, r), Beyond::Round(_, _, q)) if (r - q).abs() <= self.tol => {
+            (Past::Plane(n), Past::Plane(m)) if (n - m).length() <= 1e-9 => Past::Plane(n),
+            (Past::Round(axis, r), Past::Round(_, q)) if (r - q).abs() <= self.tol => {
                 Past::Round(axis, r)
             }
             _ => return Ok(None),
@@ -380,7 +373,7 @@ impl Reading<'_> {
         if dir.x.abs() < FACING {
             return Ok(None);
         }
-        let Some(Beyond::Round(axis, _, radius)) = self.beyond(k, b, side, dir)? else {
+        let Some(Past::Round(axis, radius)) = self.beyond(k, b, side, dir)? else {
             return Ok(None);
         };
         let end = End {
@@ -388,7 +381,7 @@ impl Reading<'_> {
             dir,
             past: Past::Round(axis, radius),
         };
-        Ok(self.wall(b, side)?.map(|round| (end, round)))
+        Ok(wall(b, side)?.map(|round| (end, round)))
     }
 
     /// The rim of a hole on the round beyond a face's end: the sides of the round's loop between
@@ -401,10 +394,10 @@ impl Reading<'_> {
         side: &Side,
         next: &Side,
     ) -> Result<Option<Vec<Side>>> {
-        let Some(round) = self.wall(b, side)? else {
+        let Some(round) = wall(b, side)? else {
             return Ok(None);
         };
-        if self.wall(b, next)? != Some(round) {
+        if wall(b, next)? != Some(round) {
             return Ok(None);
         }
         let loops = face_get_boundary_loops(b, round)?;
@@ -604,7 +597,7 @@ impl Reading<'_> {
         let mut walls: Vec<FaceId> = Vec::new();
         let mut out = Vec::new();
         for side in &mouth.sides {
-            let Some(wall) = self.wall(b, side)? else {
+            let Some(wall) = wall(b, side)? else {
                 return Ok(None);
             };
             if walls.contains(&wall) {
@@ -668,7 +661,7 @@ impl Reading<'_> {
         const SQUARE: f64 = 1e-6;
         let mut segs = Vec::new();
         for side in &mouth.sides {
-            let Some(wall) = self.wall(b, side)? else {
+            let Some(wall) = wall(b, side)? else {
                 return Ok(None);
             };
             let (a, end) = (side.start(), side.end());
