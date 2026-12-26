@@ -487,6 +487,17 @@ pub(super) fn reframe_wires(sketch: &mut solidcraft_sketch::Sketch, doc: &mut Do
                 None => false,
             }
         }
+        solidcraft_sketch::WireConstraintKind::Symmetric { a, b, plane } => {
+            // One of them may be a 2D point, which is no wire: the plane goes with the 3D one.
+            let wire = if component.contains(&a.wire) { &a.wire } else { &b.wire };
+            match plane.origin_plane().and_then(|o| onto_plane(matrix(wire), o)) {
+                Some((to, _, shift)) if shift.abs() <= 1e-9 => {
+                    *plane = to.into();
+                    true
+                }
+                _ => false,
+            }
+        }
         solidcraft_sketch::WireConstraintKind::TangentToPlane { curve, plane, .. } => {
             match plane.origin_plane().and_then(|o| onto_plane(matrix(curve), o)) {
                 Some((to, _, shift)) if shift.abs() <= 1e-9 => {

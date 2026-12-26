@@ -926,6 +926,7 @@ impl Sketch {
             };
             match &mut c.kind {
                 WireConstraintKind::Coincident { a, b }
+                | WireConstraintKind::Symmetric { a, b, .. }
                 | WireConstraintKind::Distance { a, b, .. }
                 | WireConstraintKind::AxisDistance { a, b, .. } => {
                     remap(a)?;
