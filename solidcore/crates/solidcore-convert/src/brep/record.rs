@@ -32,7 +32,7 @@
 //! - **Tolerances:** each edge's and vertex's own (the largest of its own, the body's and its
 //!   faces'), the body's the least of them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use solidcore::curve::from_parameters::{intersection_tolerance, record_of, record_trim};
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
@@ -361,6 +361,10 @@ pub fn to_record(k: &mut Kernel, b: &mut Brep) -> R<(r::Brep, Order)> {
     }
     let void: Vec<bool> = bd.regions.iter().map(|g| g.is_void != 0).collect();
     let material = |r: usize| r > 0 && void.get(r) == Some(&false);
+    let any_material = (0..region_shells.len()).any(material);
+    let is_outer = |shell: usize, reg: usize| {
+        reg > 0 && region_shells.get(reg).and_then(|b| b.first()) == Some(&shell)
+    };
     let mut shell_faceuses = Vec::new();
     for sd in &bd.shells {
         if sd.shell_type != 0 {
@@ -415,8 +419,19 @@ pub fn to_record(k: &mut Kernel, b: &mut Brep) -> R<(r::Brep, Order)> {
                     let here = region_of.get(s).copied().unwrap_or(0);
                     let there = region_of.get(other).copied().unwrap_or(0);
                     match (material(here), material(there)) {
-                        (false, true) => Side::Solid(other),
+                        (false, true) => Side::Closed(other),
                         (true, false) => continue,
+                        (false, false) if !any_material => {
+                            match (is_outer(s, here), is_outer(other, there)) {
+                                (false, true) => Side::Closed(other),
+                                (true, false) => continue,
+                                _ => {
+                                    return Err(Unsupported::NotYet(
+                                        "a face between two material regions or two empty ones",
+                                    ))
+                                }
+                            }
+                        }
                         _ => {
                             return Err(Unsupported::NotYet(
                                 "a face between two material regions or two empty ones",
@@ -434,6 +449,7 @@ pub fn to_record(k: &mut Kernel, b: &mut Brep) -> R<(r::Brep, Order)> {
                     side: key,
                     empty: Vec::new(),
                     faces: Vec::new(),
+                    from: Vec::new(),
                     kind: Kind::Faces,
                 });
                 groups
@@ -446,6 +462,7 @@ pub fn to_record(k: &mut Kernel, b: &mut Brep) -> R<(r::Brep, Order)> {
                 group.empty.push(s);
             }
             group.faces.push((index(f)?, same == agrees));
+            group.from.push(s);
         }
     }
     // A wire or vertex shell is a record shell of its own, in its one region; a wire shell's
@@ -471,10 +488,19 @@ pub fn to_record(k: &mut Kernel, b: &mut Brep) -> R<(r::Brep, Order)> {
             side: Side::Wire(s),
             empty: Vec::new(),
             faces: Vec::new(),
+            from: Vec::new(),
             kind,
         });
     }
-    let mut regions = record_regions(&region_shells, &region_of, &groups, material)?;
+    let mut regions = match record_regions(&region_shells, &region_of, &groups, material) {
+        Err(refused @ Unsupported::NotYet(_)) => {
+            if !part_pockets(&mut groups, &region_of, &faces)? {
+                return Err(refused);
+            }
+            record_regions(&region_shells, &region_of, &groups, material)?
+        }
+        other => other?,
+    };
     let sheet: Vec<bool> = groups
         .iter()
         .map(|g| matches!(g.side, Side::Sheet(_)))
@@ -639,8 +665,9 @@ fn tolerances(b: &Brep, edge_ids: &[EdgeId], vertex_ids: &[solidcore::VertexId])
 /// Which runtime shell a record shell is made from.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Side {
-    /// The material side of a closed boundary.
-    Solid(usize),
+    /// The enclosed side of a closed boundary (a material region, or an enclosed void region of
+    /// an all-void closed sheet).
+    Closed(usize),
     /// A sheet's one shell, both uses of each face in it.
     Sheet(usize),
     /// A wire or vertex shell.
@@ -653,6 +680,8 @@ struct Group {
     side: Side,
     empty: Vec<usize>,
     faces: Vec<(u32, bool)>,
+    /// The empty runtime shell each of `faces` is used from.
+    from: Vec<usize>,
     kind: Kind,
 }
 
@@ -669,6 +698,67 @@ fn find(root: &[usize], mut r: usize) -> usize {
         r = up;
     }
     r
+}
+
+/// Closed pockets of empty space that one boundary of material faces together (two cavities
+/// that share an edge: the material keeps one shell round both, each pocket its own), given a
+/// record shell each: every group facing bounded regions only, whose faces from each region
+/// close up by themselves (each edge used an even number of times), is parted by region.
+/// Whether any was.
+fn part_pockets(groups: &mut Vec<Group>, region_of: &[usize], faces: &[Face]) -> R<bool> {
+    let mut parted = Vec::new();
+    let mut any = false;
+    for g in groups.drain(..) {
+        let mut parts: Vec<(usize, Group)> = Vec::new();
+        for (&face, &s) in g.faces.iter().zip(&g.from) {
+            let region = *at(region_of, s)?;
+            let slot = if let Some(slot) = parts.iter().position(|p| p.0 == region) {
+                slot
+            } else {
+                let part = Group {
+                    side: g.side,
+                    empty: Vec::new(),
+                    faces: Vec::new(),
+                    from: Vec::new(),
+                    kind: Kind::Faces,
+                };
+                parts.push((region, part));
+                parts
+                    .len()
+                    .checked_sub(1)
+                    .ok_or(Unsupported::Invalid("shell"))?
+            };
+            let part = &mut parts.get_mut(slot).ok_or(Unsupported::Invalid("shell"))?.1;
+            if !part.empty.contains(&s) {
+                part.empty.push(s);
+            }
+            part.faces.push(face);
+            part.from.push(s);
+        }
+        let mut closed = parts.len() > 1 && parts.iter().all(|p| p.0 != 0);
+        for (_, part) in &parts {
+            let mut odd = HashSet::new();
+            for &(f, _) in &part.faces {
+                for l in &at(faces, f as usize)?.loops {
+                    let Loop::Edges(uses) = l else { continue };
+                    for &(e, _) in uses {
+                        if !odd.remove(&e) {
+                            odd.insert(e);
+                        }
+                    }
+                }
+            }
+            closed &= odd.is_empty();
+        }
+        if closed {
+            any = true;
+            parted.extend(parts.into_iter().map(|p| p.1));
+        } else {
+            parted.push(g);
+        }
+    }
+    *groups = parted;
+    Ok(any)
 }
 
 /// The record's regions, each listing its record shells (`groups` by index), outer first.
@@ -762,7 +852,7 @@ fn record_regions(
         let list = |s: usize, listed: &mut Vec<u32>| -> R<()> {
             for (g, group) in groups.iter().enumerate() {
                 let here = match group.side {
-                    Side::Solid(m) => m == s || group.empty.contains(&s),
+                    Side::Closed(m) => m == s || group.empty.contains(&s),
                     Side::Sheet(a) | Side::Wire(a) => a == s,
                 };
                 let id = index(g)?;

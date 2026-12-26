@@ -9,7 +9,7 @@ use crate::{CancelReason, HostError, Limit, Limits, Maths, Profile, Run, Runtime
 
 // std's functions on purpose: the tests tell them from the det versions the host passes in.
 #[allow(clippy::disallowed_methods)]
-fn std_maths() -> Maths {
+pub(crate) fn std_maths() -> Maths {
     Maths {
         sin: f64::sin,
         cos: f64::cos,

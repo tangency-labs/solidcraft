@@ -12,9 +12,12 @@ use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
 use crate::surface::cone::Cone;
 use crate::surface::procedural_blend::exact::circle_round_torus;
-use crate::surface::procedural_sweep::section_order::{parallel_cylinder_band, thread_cap_corner};
+use crate::surface::procedural_sweep::section_order::{
+    parallel_cylinder_band, slab_cylinder_band, thread_cap_corner,
+};
 use crate::surface::procedural_sweep::ScrewMotion;
 use crate::surface::surface::{Surface, SurfaceKind};
+use solidcore_kernel::blend::fillet_section::interval::box3::{boxed, dot, norm};
 use solidcore_kernel::blend::fillet_section::interval::Ivl;
 
 /// A shifted tangent circle is trimmed at the intersections with the screw
@@ -83,18 +86,37 @@ fn tangent_circle(round: &Surface, land: &Cone, tolerance: f64) -> Result<Option
     if !(major > minor && minor > tolerance) {
         return Ok(None);
     }
-    // The round's recovered axis can carry a scale in its last bits. Use the
-    // cylindrical support's axis for the radial proof after proving parallelism.
-    let axis = land.canonical().origin.z_axis();
-    if round_axis.cross(axis) != Vec3::ZERO || round_axis.dot(axis) == 0.0 {
+    let frame = land.canonical();
+    if frame.semi_angle_deg != 0.0 {
         return Ok(None);
     }
-    let Some(band) = parallel_cylinder_band(land, center, axis, tolerance / 128.0)? else {
-        return Ok(None);
+    let land_axis = frame.origin.z_axis();
+    let parallel = round_axis.cross(land_axis) == Vec3::ZERO && round_axis.dot(land_axis) != 0.0;
+    let band = if parallel {
+        parallel_cylinder_band(land, center, land_axis, tolerance / 128.0)?
+    } else {
+        None
+    };
+    let (axis, land_radius) = if let Some(band) = band {
+        (land_axis, band.radius)
+    } else {
+        // At the round's axial centre its tangent circle has this exact
+        // meridian. Enclose the land on those same rays instead of assuming
+        // its reconstructed axis is parallel to the round.
+        let Some(band) = slab_cylinder_band(
+            &frame.origin,
+            center,
+            round_axis,
+            Ivl::from(0.0),
+            Ivl::from(frame.radius),
+        ) else {
+            return Ok(None);
+        };
+        (round_axis, band.radius)
     };
     let radius = Ivl::from(major) + Ivl::from(minor);
     Ok(
-        ((band.radius - radius).mag() <= tolerance / 64.0).then_some(TangentCircle {
+        ((land_radius - radius).mag() <= tolerance / 64.0).then_some(TangentCircle {
             center,
             axis,
             radius,
@@ -106,12 +128,19 @@ impl TangentCircle {
     fn supplies_shifted_rail(&self, moved: &Self, arc: &Ellipse, tolerance: f64) -> bool {
         let arc = arc.canonical();
         let shift = moved.center - self.center;
+        // A stored trim can keep the land's frame when the round has its own
+        // slightly different frame. Bound the height of every point on the
+        // arc about its centre in the round's plane.
+        let axis = boxed(self.axis.to_array());
+        let x = dot(axis, boxed(arc.position.x_axis().to_array())).mul_f64(arc.radius_x);
+        let y = dot(axis, boxed(arc.position.y_axis().to_array())).mul_f64(arc.radius_y);
+        let plane_error = (norm([x, y, Ivl::from(0.0)]) / norm(axis)).hi;
         // The unshifted land keeps its axial parameters. After the round translates
         // along the axis, lifting the old land trim would put it on the old height.
         self.axis.cross(moved.axis) == Vec3::ZERO
             && shift.dot(self.axis).abs() > tolerance
             && shift.cross(self.axis).length() <= tolerance / 128.0
-            && arc.position.z_axis().cross(self.axis) == Vec3::ZERO
+            && plane_error <= tolerance / 128.0
             && arc.position.origin().distance(self.center) <= tolerance / 128.0
             && (self.radius - Ivl::from(arc.radius_x)).mag() <= tolerance / 64.0
             && (self.radius - Ivl::from(arc.radius_y)).mag() <= tolerance / 64.0

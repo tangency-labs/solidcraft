@@ -2,6 +2,7 @@
 
 use solidcore_record::{Plane, Vec3};
 use solidcraft_kernel_api::measure::{BodyMeasure, MassMeasure, Measures};
+use solidcraft_kernel_api::pull_side::{FaceFacts, Pull};
 
 use super::Solidcore;
 use crate::Result;
@@ -38,5 +39,17 @@ impl Measures for Solidcore {
 
     fn reach_past(&self, body: &Body, end: Vec3, toward: Vec3) -> Result<f64> {
         crate::measure::reach_past(body, end, toward)
+    }
+
+    fn pull_side_facts(&self, body: &Body, pull: &Pull) -> Result<Vec<FaceFacts>> {
+        crate::pull_side::pull_side_facts(body, pull)
+    }
+
+    fn faces_on_pull_plane(&self, body: &Body, pull: &Pull) -> Result<solidcraft_kernel_api::pull_side::PlaneFaces> {
+        crate::pull_side::faces_on_pull_plane(body, pull)
+    }
+
+    fn normals_past(&self, body: &Body, faces: &[usize], pull: &Pull, angle: f64) -> Result<Vec<solidcraft_kernel_api::pull_side::NormalsPast>> {
+        crate::pull_side::normals_past(body, faces, pull, angle)
     }
 }

@@ -19,7 +19,7 @@
     "cmd.config_rebuild_all": "Alle Konfigurationen neu erstellen",
     "config.fails_to_rebuild": "Neuerstellung fehlgeschlagen: {features}",
     "config.rebuild_all": "Alle neu erstellen",
-    "config.rebuild_all_tip": "Jede Konfiguration neu erstellen, ohne das Design zu ändern, und die markieren, in denen Features oder Skizzen fehlschlagen oder warnen",
+    "config.rebuild_all_tip": "Jede Konfiguration neu erstellen, ohne das Design zu ändern, und die markieren, in denen Merkmale oder Skizzen fehlschlagen oder warnen",
     "config.rebuilt_with_warnings": "Mit Warnungen neu erstellt: {features}",
     "config.sketches_not_solved": "Skizze nicht gelöst: {sketches}"
   },

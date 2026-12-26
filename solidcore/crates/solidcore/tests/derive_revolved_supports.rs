@@ -827,7 +827,7 @@ fn short_tube_torus(origin: Vec3, major: f64, minor: f64, mid: f64, arc: f64) ->
 
 /// A reader that works a torus back out of a face's form keeps the torus it finds where the form
 /// proves it, and takes the label's own numbers only where it does not
-/// (`Torus::from_label_unless_found_stands`). A tool's section with a short arc in it, turned
+/// (`AnalyticSupport::build_unless_found_stands`). A tool's section with a short arc in it, turned
 /// about a line, sweeps a torus of which the tube shows only that arc (the end of a tooth space
 /// cut with a round cutter). Such a form does not fix the tube's circle (a 0.1 degree arc of a
 /// circle of radius 13.7 is 0.024 long and 5e-6 high), so the torus worked back out of it is
@@ -884,15 +884,9 @@ fn a_reader_takes_a_torus_labels_own_numbers_only_where_the_form_is_off_the_toru
                         Some(found) => AnalyticSupport::proved_on(&k, found, &form).unwrap(),
                         None => false,
                     };
-                    let own = Torus::from_label_unless_found_stands(
-                        &k,
-                        placement,
-                        major,
-                        minor,
-                        &form,
-                        found.as_ref(),
-                    )
-                    .unwrap_or_else(|e| panic!("{at}: {e}"));
+                    let own = label
+                        .build_unless_found_stands(&k, &form, found.as_ref())
+                        .unwrap_or_else(|e| panic!("{at}: {e}"));
                     if arc >= 60.0 {
                         assert!(lies, "{at}: the form lies on the torus found in it");
                         // a tube of radius 1 at 26 from the axis, away from the origin, is found
@@ -942,14 +936,12 @@ fn a_reader_takes_a_torus_labels_own_numbers_only_where_the_form_is_off_the_toru
                         ),
                     }
                     // a label a thousandth off the form gives no torus, whatever was found
-                    let off_form = Torus::from_label_unless_found_stands(
-                        &k,
+                    let off_form = AnalyticSupport::Torus {
                         placement,
-                        major + 1e-3,
-                        minor,
-                        &form,
-                        None,
-                    )
+                        major_radius: major + 1e-3,
+                        minor_radius: minor,
+                    }
+                    .build_unless_found_stands(&k, &form, None)
                     .unwrap_or_else(|e| panic!("{at}: {e}"));
                     assert!(off_form.is_none(), "{at}: a torus off the form");
                 }

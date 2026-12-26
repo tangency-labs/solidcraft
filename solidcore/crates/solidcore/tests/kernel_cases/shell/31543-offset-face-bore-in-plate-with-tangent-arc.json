@@ -1,0 +1,55 @@
+{
+  "area": "shell",
+  "case": "31543-offset-face-bore-in-plate-with-tangent-arc",
+  "sources": [
+    "tangency-labs/solidcraft#31543"
+  ],
+  "what": "Move the wall of an r10 bore through a 5 mm plate in by 2 mm. The plate is a quarter ring (radii 30.5 and 35.5) continued by a straight 5 x 60 tab, extruded 40. An edge of the face holding the bore and its UV trim span the same interval only to rounding; the offset was refused for it. The bore, now r8 over the 5 mm plate: profile area pi/4*(35.5^2-30.5^2) + 5*60 = 82.5*pi + 300, extruded 40, less 320*pi: V = 2980*pi + 12000.",
+  "bodies": {
+    "b0": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "records": "31543-offset-face-bore-in-plate-with-tangent-arc.bodies.json.gz",
+  "calls": [
+    {
+      "op": "offset_faces",
+      "inputs": [
+        "b0"
+      ],
+      "params": {
+        "distance": 2.0,
+        "faces": {
+          "kind": "face",
+          "picked": [
+            {
+              "at": [],
+              "index": 8
+            }
+          ]
+        }
+      },
+      "outputs": [
+        "b1"
+      ]
+    }
+  ],
+  "result": [
+    {
+      "made": "b1"
+    }
+  ],
+  "expected": {
+    "body_count": 1,
+    "faces": 9,
+    "source": "analytic",
+    "method": "profile area pi/4*(35.5^2-30.5^2) + 5*60 = 82.5*pi + 300, extruded 40: 3300*pi + 12000; the bore, now r8 over the 5 mm plate, removes 320*pi: V = 2980*pi + 12000",
+    "volume_mm3": 21361.946107697586,
+    "tolerance": {
+      "rel": 1e-07
+    }
+  },
+  "operation_expressible": true,
+  "expressible": true
+}

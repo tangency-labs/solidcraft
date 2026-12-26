@@ -877,6 +877,8 @@ impl Surface {
     /// Whether the surface is closed over `uv_domain` in direction `param`, and the
     /// continuity across the seam when `want_continuity` (`IsClosed`, virtual: a plane
     /// is never closed, a sphere runs its override; the others run [`base_is_closed`]).
+    /// Not upstream: a B-spline, cone or torus keeps its answers in the surface's closure
+    /// memo (`ClosedMemo`), so the same question on the same value is answered once.
     ///
     /// # Errors
     ///
@@ -900,10 +902,20 @@ impl Surface {
                 Ok((closed, want_continuity.then_some(continuity)))
             }
 
-            SurfaceKind::Cone(_)
-            | SurfaceKind::Torus(_)
-            | SurfaceKind::BSpline(_)
-            | SurfaceKind::ProceduralBlend(_)
+            SurfaceKind::Cone(_) | SurfaceKind::Torus(_) | SurfaceKind::BSpline(_) => {
+                let key =
+                    super::p6::closed_memo_key(k, self, uv_domain, param, opt_tol, want_continuity);
+                let memo = self.continuity_memo().closed();
+                if let Some(answer) = key.as_ref().and_then(|key| memo.get(key)) {
+                    return Ok(answer);
+                }
+                let answer = base_is_closed(k, self, uv_domain, param, opt_tol, want_continuity)?;
+                if let Some(key) = key {
+                    memo.put(key, answer);
+                }
+                Ok(answer)
+            }
+            SurfaceKind::ProceduralBlend(_)
             | SurfaceKind::BallPatch(_)
             | SurfaceKind::CurveBounded(_)
             | SurfaceKind::SurfOfRevolution(_)
@@ -4303,6 +4315,76 @@ mod tests {
     use super::*;
     use crate::curve::hermite_curve::HermiteCurve;
     use crate::surface::plane::Plane;
+
+    /// A cylinder's and a torus's closure, asked twice with the memo on, is what a kernel
+    /// with the memo off answers, in both directions, with and without the continuity; the
+    /// second answer comes from the memo; a copy starts with none, an edit empties it, and
+    /// other tolerances miss and answer as a fresh test does.
+    #[test]
+    fn closure_memo_hit_is_the_fresh_test() {
+        use crate::primitive::api_primitives as api;
+        let on = Kernel {
+            memoize_curve_caches: true,
+            ..Kernel::default()
+        };
+        let mut off = Kernel {
+            memoize_curve_caches: false,
+            ..Kernel::default()
+        };
+        let surfaces = |k: &mut Kernel| -> Vec<Surface> {
+            let mut out = Vec::new();
+            for b in [
+                api::create_cylinder(k, Point3::ZERO, 2.0, 5.0).unwrap(),
+                api::create_torus(k, Point3::ZERO, 3.0, 1.0).unwrap(),
+            ] {
+                for f in crate::topology::brep::p1::faces(&b, None).unwrap() {
+                    if let Some(s) = crate::topology::face::p2::surface(&b, f).unwrap() {
+                        if matches!(s.kind(), SurfaceKind::Cone(_) | SurfaceKind::Torus(_)) {
+                            out.push(s.clone());
+                        }
+                    }
+                }
+            }
+            out
+        };
+        let questions = [
+            (SurfParamType::U, false),
+            (SurfParamType::V, false),
+            (SurfParamType::U, true),
+            (SurfParamType::Both, true),
+        ];
+        let fresh = surfaces(&mut off);
+        assert_eq!(fresh.len(), 2);
+        let mut kept = surfaces(&mut off);
+        for (s, m) in fresh.iter().zip(kept.iter_mut()) {
+            let dom = s.natural_uv_domain_with_nurb(&off).unwrap();
+            for (param, cont) in questions {
+                let want = s.is_closed(&off, &dom, param, None, cont).unwrap();
+                assert!(s.continuity_memo().closed().is_empty());
+                let first = m.is_closed(&on, &dom, param, None, cont).unwrap();
+                let key = super::super::p6::closed_memo_key(&on, m, &dom, param, None, cont)
+                    .expect("a cylinder and a torus are kept");
+                assert_eq!(m.continuity_memo().closed().get(&key), Some(want));
+                let second = m.is_closed(&on, &dom, param, None, cont).unwrap();
+                assert_eq!((first, second), (want, want));
+            }
+            assert!(m.clone().continuity_memo().closed().is_empty());
+            let mut loose = Kernel {
+                memoize_curve_caches: true,
+                ..Kernel::default()
+            };
+            loose.tolerances.zone_tol_3d *= 10.0;
+            let missed = m
+                .is_closed(&loose, &dom, SurfParamType::U, Some(1e-3), false)
+                .unwrap();
+            let want = s
+                .is_closed(&off, &dom, SurfParamType::U, Some(1e-3), false)
+                .unwrap();
+            assert_eq!(missed, want);
+            let _ = m.kind_mut();
+            assert!(m.continuity_memo().closed().is_empty());
+        }
+    }
 
     #[test]
     fn issue_2009_unevaluable_samples_give_no_derivative_lengths() {

@@ -126,10 +126,18 @@ CommandSpec::new("view.visual_style", "Visual Style", crate::checked!("view.visu
     .icon("style").noundo().doc_only()
     .contract(&VISUAL_STYLE_CONTRACT).output(output_schema_for::<VisualStyleResult>)
     .params("style: shaded_with_edges|shaded|wireframe|shaded_with_hidden_edges → style, index (0..3 in that order)"),
+CommandSpec::new("view.wireframe", "Toggle Wireframe", crate::checked!("view.wireframe", wireframe))
+    .icon("style_wireframe").noundo().doc_only()
+    .contract(&DISPLAY_TOGGLE_CONTRACT).output(output_schema_for::<DisplayToggleResult>)
+    .params("on?: bool (omitted: toggle) → on?; switch between wireframe and this view's last shaded style"),
 CommandSpec::new("view.grid", "Grid", crate::checked!("view.grid", grid))
     .icon("style").noundo().doc_only()
     .contract(&DISPLAY_TOGGLE_CONTRACT).output(output_schema_for::<DisplayToggleResult>)
     .params("on?: bool (omitted: toggle) → on?; show the viewport grid"),
+CommandSpec::new("view.quick_measure", "Quick Measurement", crate::checked!("view.quick_measure", quick_measure))
+    .icon("measure").noundo().doc_only()
+    .contract(&DISPLAY_TOGGLE_CONTRACT).output(output_schema_for::<DisplayToggleResult>)
+    .params("on?: bool (omitted: toggle) → on?; show measurements for the current selection in the bottom right corner of the view"),
 CommandSpec::new("view.ground_shadow", "Ground Shadow", crate::checked!("view.ground_shadow", ground_shadow))
     .icon("style").noundo().doc_only()
     .contract(&GROUND_SHADOW_CONTRACT).output(output_schema_for::<crate::schema::view_navigation::GroundShadowReply>)
@@ -195,7 +203,7 @@ CommandSpec::new("view.layout", "Workspace layout", crate::checked!("view.layout
 CommandSpec::new("view.history_layout", "History layout", crate::checked!("view.history_layout", history_layout))
     .icon("settings").noundo().doc_only().contract(&HISTORY_LAYOUT_CONTRACT).output(output_schema_for::<HistoryLayoutResult>).params("width?: 1..1000000; dock?: bottom|left|under_browser|browser (browser: the history in the browser, no timeline); collapsed?: bool → validated layout request; display only, never opens a dialog"),
 CommandSpec::new("view.graphics_preset", "Graphics Preset", crate::checked!("view.graphics_preset", graphics_preset))
-    .icon("settings").noundo().doc_only().contract(&GRAPHICS_PRESET_CONTRACT).output(output_schema_for::<GraphicsPresetResult>).params("preset: performance|quality → preset, enabled, display_quality, supersampling, supersampling_adaptive; Quality: AO, Fine, adaptive 2x SSAA; Performance: no AO, Normal, no SSAA"),
+    .icon("settings").noundo().doc_only().contract(&GRAPHICS_PRESET_CONTRACT).output(output_schema_for::<GraphicsPresetResult>).params("preset: default|performance|quality → preset, enabled, display_quality, supersampling, supersampling_adaptive; Default: AO, Normal, no SSAA; Quality: AO, Fine, adaptive 2x SSAA; Performance: no AO, Normal, no SSAA"),
 CommandSpec::new("view.ambient_occlusion", "Ambient Occlusion", crate::checked!("view.ambient_occlusion", ambient_occlusion))
     .icon("settings").noundo().doc_only().contract(&AMBIENT_OCCLUSION_CONTRACT).output(output_schema_for::<AmbientOcclusionResult>).params("enabled: bool → enabled; apply soft contact shading in the GPU viewport"),
 CommandSpec::new("view.isolate_others", "Show Isolated-Away Parts", crate::checked!("view.isolate_others", isolate_others))
@@ -218,17 +226,17 @@ CommandSpec::new("view.navigate", "Navigate View", crate::checked!("view.navigat
 CommandSpec::new("view.normal_to", "Normal to Selection", crate::checked!("view.normal_to", normal_to))
         .icon("camera")
         .noundo()
-        .enabled(|s| normal_target(s).map(|_| ()).ok_or_else(|| "select a planar face or plane".into()))
+        .enabled(|s| normal_target(s).map(|_| ()).ok_or_else(|| NORMAL_TO_NEEDS.into()))
         .contract(&NORMAL_TO_CONTRACT)
         .output(output_schema_for::<CameraReply>)
-        .params("camera?: Camera (default: current session camera or home view) → camera; Look At the first selected planar face or plane, centered on the picked point; repeat while aligned to flip the side; preserves scale and projection"),
-CommandSpec::new("view.front", "Front View", crate::checked!("view.front", front)).icon("camera").noundo().key("Ctrl+1").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
-CommandSpec::new("view.back", "Back View", crate::checked!("view.back", back)).icon("camera").noundo().key("Ctrl+2").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
-CommandSpec::new("view.left", "Left View", crate::checked!("view.left", left)).icon("camera").noundo().key("Ctrl+3").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
-CommandSpec::new("view.right", "Right View", crate::checked!("view.right", right)).icon("camera").noundo().key("Ctrl+4").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
-CommandSpec::new("view.top", "Top View", crate::checked!("view.top", top)).icon("camera").noundo().key("Ctrl+5").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
-CommandSpec::new("view.bottom", "Bottom View", crate::checked!("view.bottom", bottom)).icon("camera").noundo().key("Ctrl+6").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
-CommandSpec::new("view.isometric", "Isometric View", crate::checked!("view.isometric", isometric)).icon("camera").noundo().key("Ctrl+7").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
+        .params("camera?: Camera (default: current session camera or home view) → camera; look along a straight edge or normal to a planar edge, flat face, cut face of a section, plane, finished sketch curve or profile; use the first supported pick and aim at the circle center for rims and arcs; repeat while aligned to flip the side; preserves scale and projection"),
+CommandSpec::new("view.front", "Front View", crate::checked!("view.front", front)).icon("view_front").noundo().key("Ctrl+1").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
+CommandSpec::new("view.back", "Back View", crate::checked!("view.back", back)).icon("view_back").noundo().key("Ctrl+2").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
+CommandSpec::new("view.left", "Left View", crate::checked!("view.left", left)).icon("view_left").noundo().key("Ctrl+3").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
+CommandSpec::new("view.right", "Right View", crate::checked!("view.right", right)).icon("view_right").noundo().key("Ctrl+4").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
+CommandSpec::new("view.top", "Top View", crate::checked!("view.top", top)).icon("view_top").noundo().key("Ctrl+5").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
+CommandSpec::new("view.bottom", "Bottom View", crate::checked!("view.bottom", bottom)).icon("view_bottom").noundo().key("Ctrl+6").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
+CommandSpec::new("view.isometric", "Isometric View", crate::checked!("view.isometric", isometric)).icon("view_iso").noundo().key("Ctrl+7").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
 CommandSpec::new("view.next_tab", "Next Tab", crate::checked!("view.next_tab", next_tab))
     .icon("chevron_right").noundo().doc_only().key("Ctrl+Tab").contract(&TAB_STEP_CONTRACT).output(output_schema_for::<TabStep>)
     .params("no parameters → step: 1; the window shows the design tab to the right of the shown one (after the last, the first); never edits the design or opens a dialog"),
@@ -311,12 +319,48 @@ fn turn_to(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
     camera_reply(cmd, cam)
 }
 
+const NORMAL_TO_NEEDS: &str =
+    "select a planar face, a cut face of a section, a plane, a straight or planar edge, or a finished sketch curve or profile";
+
 fn normal_target(s: &Session) -> Option<(cad_values::Vec3, cad_values::Vec3)> {
     let state = s.world_state().ok()?;
     s.selection.iter().find_map(|selection| match selection {
         Sel::Face { body, index, point } if point.is_finite() => {
             let plane = state.body(body)?.body.planar_face(*index)?;
             Some((*point, plane.normal()))
+        }
+        // The section's own plane, its normal towards the side it hides: that is where its cut
+        // face is seen from.
+        Sel::CutFace { plane, point, .. } => Some((*point, s.cut_plane_at(*plane, *point)?.normal)),
+        Sel::Edge { body, index, point } if s.active_sketch.is_none() && point.is_finite() => {
+            let shape = &state.body(body)?.body;
+            // A line has no unique supporting plane. Sight along it instead. For an
+            // arc the centre of its underlying circle can lie well outside the trim.
+            if let Ok((_, direction)) = solidcraft_kernel::datum::edge_line(shape, *index) {
+                return Some((*point, direction));
+            }
+            if let Ok((center, axis, _)) = solidcraft_kernel::datum::edge_circle(shape, *index) {
+                return Some((center, axis));
+            }
+            let plane = solidcraft_kernel::edge_wire_plane(shape, &[*index]).ok()??;
+            Some((*point, plane.normal()))
+        }
+        // Sketch picks carry an entity id, not a hit point. Only planar entities
+        // live in curves; a spatial wire must not inherit the sketch's base plane.
+        Sel::ExternalSketchCurve { sketch, id } | Sel::SketchCurve { sketch: Some(sketch), id } if s.active_sketch.is_none() => {
+            let solved = state.sketch(*sketch)?;
+            let sk = &solved.sketch;
+            let index = sk.curve_index(id)?;
+            let at = sk.center(index).or_else(|| {
+                // A bowed curve can lie entirely outside a tight view of its chord midpoint.
+                match &sk.curves.get(index)?.kind {
+                    // The control points of a closed spline need not lie on it.
+                    solidcraft_sketch::CurveKind::Spline { .. } => sk.polyline(index).first().copied(),
+                    solidcraft_sketch::CurveKind::Conic { a, .. } => sk.point(*a),
+                    _ => Some(sk.line_or_arc_seg(index)?.mid()),
+                }
+            })?;
+            Some((solved.plane.to_world(at), solved.plane.normal()))
         }
         Sel::Plane { name, feature: picked } => {
             // The design's world planes keep the precedence they always had: `XY` looks at the
@@ -334,6 +378,13 @@ fn normal_target(s: &Session) -> Option<(cad_values::Vec3, cad_values::Vec3)> {
                 cad_values::Plane::named(name).or_else(feature)
             };
             plane.map(|plane| (plane.origin, plane.normal()))
+        }
+        // A finished sketch over a face takes the click there, so its profile stands for the face
+        // (#33732). Look At frames the whole of the sketch being edited instead.
+        Sel::Profile { sketch, index } if s.active_sketch != Some(*sketch) => {
+            let solved = state.sketch(*sketch)?;
+            let profile = solved.profiles.get(*index)?;
+            Some((solved.plane.to_world(profile.centroid), solved.plane.normal()))
         }
         _ => None,
     })
@@ -358,7 +409,7 @@ fn status_details(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn normal_to(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "view.normal_to";
-    let (point, normal) = normal_target(s).ok_or_else(|| bad(cmd, "select a planar face or plane"))?;
+    let (point, normal) = normal_target(s).ok_or_else(|| bad(cmd, NORMAL_TO_NEEDS))?;
     let cam = given_camera(s, p)?
         .filter(|cam| cam.yaw.abs() <= 1e6 && cam.roll.abs() <= 1e6 && cam.pitch.abs() <= std::f64::consts::FRAC_PI_2)
         .ok_or_else(|| bad(cmd, "invalid camera"))?;
@@ -449,8 +500,14 @@ fn zoom_mode(_s: &mut Session, p: &Value) -> Result<Value> {
 fn spin(_s: &mut Session, p: &Value) -> Result<Value> {
     view_toggle(p, "view.spin", "on")
 }
+fn wireframe(_s: &mut Session, p: &Value) -> Result<Value> {
+    view_toggle(p, "view.wireframe", "on")
+}
 fn grid(_s: &mut Session, p: &Value) -> Result<Value> {
     view_toggle(p, "view.grid", "on")
+}
+fn quick_measure(_s: &mut Session, p: &Value) -> Result<Value> {
+    view_toggle(p, "view.quick_measure", "on")
 }
 fn ground_shadow(_s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(mode) = p.get("mode") {
@@ -866,7 +923,9 @@ mod tests {
             ("view.orbit_mode", "on"),
             ("view.zoom_mode", "on"),
             ("view.spin", "on"),
+            ("view.wireframe", "on"),
             ("view.grid", "on"),
+            ("view.quick_measure", "on"),
             ("view.ground_shadow", "on"),
             ("view.navigation_bar", "visible"),
             ("view.parts_library", "visible"),
@@ -891,7 +950,9 @@ mod tests {
             "view.zoom_mode",
             "view.spin",
             "view.visual_style",
+            "view.wireframe",
             "view.grid",
+            "view.quick_measure",
             "view.ground_shadow",
             "view.navigation_bar",
             "view.parts_library",
@@ -1079,6 +1140,132 @@ mod tests {
         assert!(s.execute("view.top", &json!({"camera": Camera { distance: -1.0, ..Default::default() }})).is_err());
     }
 
+    fn check_edge_view(s: &mut Session, pick: [f64; 3], target: Vec3, axis: Vec3) {
+        let name = s.world_state().unwrap().bodies[0].name.clone();
+        s.execute("select.set", &json!({"items":[{"type":"edge","body":name,"point":pick}]})).unwrap();
+        let selection = s.selection.clone();
+        let cam = Camera { distance: 123.0, fov: 0.6, yaw: 0.3, pitch: 0.4, ..Default::default() };
+        s.execute("view.normal_to", &json!({"camera":cam})).unwrap();
+        let first = s.camera.unwrap();
+        // Each pole view stops one microradian short of vertical. Compare each
+        // direction to the exact axis rather than adding the two camera offsets.
+        let side = if first.back().dot(axis) > 0.0 { axis } else { -axis };
+        assert!(first.back().dist(side) < 2e-6);
+        s.execute("view.normal_to", &json!({})).unwrap();
+        let other = s.camera.unwrap();
+        assert!(other.back().dist(-side) < 2e-6);
+        for view in [first, other] {
+            assert!(view.target.dist(target) < 1e-8, "{view:?}");
+            assert_eq!((view.distance, view.fov, view.up), (cam.distance, cam.fov, cam.up));
+        }
+        assert_eq!(s.selection, selection);
+    }
+
+    #[test]
+    fn normal_to_selection_looks_along_lines_and_centres_arcs_and_placed_rims() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":40,"width":30,"height":20})).unwrap();
+        check_edge_view(&mut s, [7., 0., 20.], Vec3::new(7., 0., 20.), Vec3::X);
+        s.selection.clear();
+        s.execute("solid.fillet", &json!({"edges":[[40,30,10]],"radius":5})).unwrap();
+        // A 3-4-5 offset from the centre of the top quarter circle.
+        check_edge_view(&mut s, [38., 29., 20.], Vec3::new(35., 25., 20.), Vec3::Z);
+
+        let mut s = Session::default();
+        s.execute("component.create", &json!({"name":"Part","grounded":false})).unwrap();
+        s.execute("solid.cylinder", &json!({"radius":5,"height":10})).unwrap();
+        s.execute("occurrence.move", &json!({"occurrence":"Part:1","axis":[1,0,0],"angle":"90 deg","translate":[50,20,10]})).unwrap();
+        // The rim at local z=10 now lies at world y=10.
+        check_edge_view(&mut s, [53., 10., 14.], Vec3::new(50., 10., 10.), Vec3::Y);
+    }
+
+    #[test]
+    fn normal_to_selection_uses_a_planar_elliptical_edge_at_the_pick() {
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane":"XY","name":"Oval"})).unwrap();
+        s.execute("sketch.ellipse", &json!({"center":[30,20],"major":[45,20],"minor_radius":8})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.extrude", &json!({"sketch":"Oval","distance":10,"operation":"new"})).unwrap();
+        check_edge_view(&mut s, [39., 26.4, 10.], Vec3::new(39., 26.4, 10.), Vec3::Z);
+    }
+
+    #[test]
+    fn normal_to_selection_uses_the_placed_plane_of_an_open_curve_only_after_finishing() {
+        let mut s = Session::default();
+        s.execute("component.create", &json!({"name":"Part","grounded":false})).unwrap();
+        s.execute("sketch.create", &json!({"plane":"XY"})).unwrap();
+        let sketch = s.active_sketch.unwrap();
+        let line = s.execute("sketch.line", &json!({"points":[[2,3],[12,3]]})).unwrap();
+        let id = line["curves"][0].as_str().unwrap().to_owned();
+        let curve = Sel::SketchCurve { sketch: Some(sketch), id: id.clone() };
+        s.selection = vec![curve.clone()];
+        assert!(s.execute("view.normal_to", &json!({})).is_err());
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("occurrence.move", &json!({"occurrence":"Part:1","axis":[1,0,0],"angle":"90 deg","translate":[50,20,10]})).unwrap();
+        for selected in [curve, Sel::ExternalSketchCurve { sketch, id }] {
+            s.selection = vec![selected];
+            s.execute("view.normal_to", &json!({})).unwrap();
+            let cam = s.camera.unwrap();
+            assert!(cam.back().dot(Vec3::Y).abs() > 0.999999);
+            assert!(cam.target.dist(Vec3::new(57., 20., 13.)) < 1e-8);
+        }
+    }
+
+    #[test]
+    fn normal_to_selection_aims_at_the_start_of_a_bowed_conic() {
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane":"XY"})).unwrap();
+        let sketch = s.active_sketch.unwrap();
+        let conic = s.execute("sketch.conic", &json!({"start":[0,50],"end":[20,50],"apex":[10,70],"rho":0.5})).unwrap();
+        let id = conic["curves"][0].as_str().unwrap().to_owned();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.selection = vec![Sel::ExternalSketchCurve { sketch, id }];
+        s.execute("view.normal_to", &json!({})).unwrap();
+        assert!(s.camera.unwrap().target.dist(Vec3::new(0., 50., 0.)) < 1e-8);
+    }
+
+    /// The closed cubic over these control points touches none of them. Its first piece starts at
+    /// (P1 + 4 P2 + P3) / 6 = ((0 + 480 + 120) / 6, (0 + 0 + 120) / 6).
+    #[test]
+    fn normal_to_selection_aims_at_a_point_on_a_closed_control_spline() {
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane":"XY"})).unwrap();
+        let sketch = s.active_sketch.unwrap();
+        let points = [[0, 0], [120, 0], [120, 120], [0, 120]];
+        s.execute("sketch.spline.control_point", &json!({"points":points,"degree":3,"periodic":true})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let id = s.world_state().unwrap().sketch(sketch).unwrap().sketch.curves[0].id.clone();
+        s.selection = vec![Sel::ExternalSketchCurve { sketch, id }];
+        s.execute("view.normal_to", &json!({})).unwrap();
+        let target = s.camera.unwrap().target;
+        assert!(target.dist(Vec3::new(100., 20., 0.)) < 1e-8, "{target:?}");
+    }
+
+    #[test]
+    fn normal_to_selection_rejects_spatial_wires_and_stale_or_invalid_picks() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"body_name":"Block","length":10,"width":10,"height":10})).unwrap();
+        s.execute("sketch.create", &json!({"plane":"XY"})).unwrap();
+        let sketch = s.active_sketch.unwrap();
+        s.execute("sketch.options", &json!({"sketch_3d":true})).unwrap();
+        let wire = s.execute("sketch.line3d", &json!({"points":[[0,0,0],[24,5,12]]})).unwrap();
+        let id = wire["created"]["wires"][0].as_str().unwrap().to_owned();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let before = s.camera;
+        for bad in [
+            Sel::ExternalSketchCurve { sketch, id },
+            Sel::ExternalSketchCurve { sketch, id: "gone".into() },
+            Sel::SketchCurve { sketch: None, id: "unknown".into() },
+            Sel::Edge { body: "missing".into(), index: 0, point: Vec3::ZERO },
+            Sel::Edge { body: "Block".into(), index: usize::MAX, point: Vec3::ZERO },
+            Sel::Edge { body: "Block".into(), index: 0, point: Vec3::new(f64::NAN, 0., 0.) },
+        ] {
+            s.selection = vec![bad];
+            assert!(s.execute("view.normal_to", &json!({})).is_err());
+            assert_eq!(s.camera, before);
+        }
+    }
+
     #[test]
     fn normal_to_selection_rejects_curved_missing_and_invalid_inputs() {
         let mut s = Session::default();
@@ -1125,6 +1312,51 @@ mod tests {
             assert!(to.back().dist(face.plane_normal.unwrap()) < 2e-6);
             assert!(to.target.dist(face.centroid) < 1e-9);
         }
+    }
+
+    /// A finished sketch over a face: a click there picks its profile, not the face (#33732).
+    #[test]
+    fn normal_to_selection_faces_the_plane_of_a_selected_sketch_profile() {
+        let mut s = Session::default();
+        s.execute("component.create", &json!({"name":"Part","grounded":false})).unwrap();
+        s.execute("solid.box", &json!({"length":40,"width":30,"height":20})).unwrap();
+        s.execute("sketch.create", &json!({"plane":{"face":[20,15,20]}})).unwrap();
+        let sketch = s.active_sketch.unwrap();
+        s.execute("sketch.rectangle.two_point", &json!({"p0":[2,3],"p1":[12,9]})).unwrap();
+        // The open sketch's own profile stays with Look At, which frames the whole sketch.
+        s.selection = vec![Sel::Profile { sketch, index: 0 }];
+        assert!(s.execute("view.normal_to", &json!({})).is_err());
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let cam = Camera { roll: 1.4, distance: 123.0, ..Default::default() };
+        let document = s.doc.to_json();
+        let undo = s.undo.len();
+        let look = |s: &mut Session, cam: Camera| -> Camera {
+            s.selection = vec![Sel::Profile { sketch, index: 0 }];
+            let result = s.execute("view.normal_to", &json!({"camera":cam})).unwrap();
+            serde_json::from_value(result["camera"].clone()).unwrap()
+        };
+        let to = look(&mut s, cam);
+        assert!(to.back().dist(Vec3::Z) < 2e-6, "{:?}", to.back());
+        assert!((to.target.z - 20.0).abs() < 1e-9, "centred on the profile, on the face: {:?}", to.target);
+        assert_eq!((to.distance, to.fov, to.up, to.roll), (cam.distance, cam.fov, cam.up, 0.0));
+        let flipped = look(&mut s, to);
+        assert!(flipped.back().dist(-Vec3::Z) < 2e-6, "asked again, the other side: {:?}", flipped.back());
+        assert_eq!(s.doc.to_json(), document);
+        assert_eq!(s.undo.len(), undo);
+
+        // The part stands up (90 degrees about X) and moves: the sketch goes with it.
+        s.execute("occurrence.move", &json!({"occurrence":"Part:1","translate":[50,0,0],"axis":[1,0,0],"angle":"90 deg"})).unwrap();
+        let moved = look(&mut s, cam);
+        let state = s.world_state().unwrap();
+        let ss = state.sketch(sketch).unwrap();
+        assert!(ss.plane.normal().dist(-Vec3::Y) < 1e-9, "{:?}", ss.plane.normal());
+        assert!(moved.back().dist(-Vec3::Y) < 2e-6, "{:?}", moved.back());
+        assert!(moved.target.dist(ss.plane.to_world(ss.profiles[0].centroid)) < 1e-9, "{:?}", moved.target);
+
+        s.selection = vec![Sel::Profile { sketch, index: 99 }];
+        assert!(s.execute("view.normal_to", &json!({})).is_err(), "a profile that is gone");
+        s.selection = vec![Sel::Profile { sketch: u64::MAX, index: 0 }];
+        assert!(s.execute("view.normal_to", &json!({})).is_err(), "a sketch that is gone");
     }
 
     /// #1541: left, right, up and down turn a quarter turn, or `degrees` (the arrow keys' 15°).
@@ -1747,18 +1979,19 @@ mod ambient_occlusion_tests {
 /// One preset for contact shading, tessellation and supersampling. MSAA stays independent.
 fn graphics_preset(_s: &mut Session, p: &Value) -> Result<Value> {
     let preset = match p.get("preset").and_then(Value::as_str) {
+        Some("default") => GraphicsPreset::Default,
         Some("quality") => GraphicsPreset::Quality,
         Some("performance") => GraphicsPreset::Performance,
-        _ => return Err(bad("view.graphics_preset", "preset must be performance or quality")),
+        _ => return Err(bad("view.graphics_preset", "preset must be default, performance or quality")),
     };
-    let enabled = preset == GraphicsPreset::Quality;
+    let quality = preset == GraphicsPreset::Quality;
     typed_reply(
         "view.graphics_preset",
         GraphicsPresetResult {
             preset,
-            enabled,
-            display_quality: if enabled { PresetQuality::Fine } else { PresetQuality::Normal },
-            supersampling: if enabled { 2.0 } else { 1.0 },
+            enabled: preset != GraphicsPreset::Performance,
+            display_quality: if quality { PresetQuality::Fine } else { PresetQuality::Normal },
+            supersampling: if quality { 2.0 } else { 1.0 },
             supersampling_adaptive: true,
             param_warnings: Vec::new(),
         },
@@ -1773,11 +2006,11 @@ mod graphics_preset_tests {
     fn presets_validate_without_changing_design_or_history() {
         let mut s = Session::default();
         let before = s.doc.to_json();
-        for (preset, enabled) in [("quality", true), ("performance", false)] {
+        for (preset, enabled, quality) in [("default", true, false), ("quality", true, true), ("performance", false, false)] {
             assert_eq!(
                 s.execute("view.graphics_preset", &json!({"preset":preset})).unwrap(),
-                json!({"preset":preset,"enabled":enabled,"display_quality":if enabled { "fine" } else { "normal" },
-                    "supersampling":if enabled { 2.0 } else { 1.0 },"supersampling_adaptive":true})
+                json!({"preset":preset,"enabled":enabled,"display_quality":if quality { "fine" } else { "normal" },
+                    "supersampling":if quality { 2.0 } else { 1.0 },"supersampling_adaptive":true})
             );
         }
         for params in [json!({}), json!({"preset":"fast"}), json!({"preset":true}), json!({"preset":null})] {

@@ -161,6 +161,13 @@ entirely inside the removed span disappears from the drawing.
 Linear dimensions between points, straight-edge length dimensions, dimensions
 between faces (a shaft's length between its end faces) and diameters between
 a cylinder's silhouettes can span a break when their anchors lie on retained
-geometry. Each cut must meet exactly two distinct profile boundaries, straight
+geometry. An angle dimension can share a view with a break, added before or
+after it, when neither of its edges crosses a cut at a slant: an edge wholly on
+one side of every cut keeps its direction, and so does an edge running along
+the shortening axis, such as a long bar's side, which the break only slides
+along itself. The angle between a bar's mitred end and its long side is
+therefore kept when the bar is broken in its straight middle. A cut across a
+slanted edge would draw it turned, so it is refused, naming the angle
+dimension. Each cut must meet exactly two distinct profile boundaries, straight
 or curved. A cut through separated pieces, or through a hole as well as the
 outline, is refused. Shaded styles and mixed-angle cuts need further work.

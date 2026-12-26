@@ -53,9 +53,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&ADD_CONTRACT)
         .output(output_schema_for::<NoteResult>)
         .params(
-            "anchor: {sheet: id or name}, {view: id}, {edge: {view, edge}} or {corner: {view, corner}} (an edge or a corner as drawing.dimension.add \
+            "anchor: {sheet: id or name}, {view: id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority)}, {edge: {view, edge}} or {corner: {view, corner}} (an edge or a corner as drawing.dimension.add \
              takes it; its leader ends there); at: [x, y] on paper in mm, from the sheet's lower-left corner or the view's centre; content: text, \
-             or [{text} or {field: {source: component|drawing|sheet|revision, key, format?}}]; cap_mm?: 0.5..100, its text height; wrap_mm?: 1..5000, the width on paper its lines wrap to, broken between words (a word wider than it stands alone; its own line breaks stay; default: none, each line as long as its text); align?: left (default: the text starts at `at`), centre (the text is centred on `at`) or right (the text ends at `at`), each line of several standing the same way; at_edge?: middle (default) or picked, where an edge anchor's leader ends: on the edge's middle, or at its `point`, kept as a part of the edge's length; branches?: [{edge} or\
+             or [{text} or {field: {source: component|drawing|sheet|revision, key, format?}}]; cap_mm?: 0.5..100, its text height; wrap_mm?: 1..5000, the width on paper its lines wrap to, broken between words (a word wider than it stands alone; its own line breaks stay; default: none, each line as long as its text); align?: left (default: the text starts at `at`), centre (the text is centred on `at`) or right (the text ends at `at`), each line of several standing the same way; at_edge?: middle (default) or picked, where an edge anchor's leader ends: on the edge's middle, or at its `point`, kept as a part of the edge's length; branches?: [{edge} or \
              {corner}], more leaders of a note on a view, 16 leaders in all, its anchor's included → what drawing.note.inspect answers \
              for it. Saved by name, never the point picked; an edge or a corner on a part its view doesn't \
              draw is refused. One undo step; no model is evaluated.",
@@ -145,14 +145,14 @@ pub(super) fn anchor(s: &Session, record: &Drawing, param: AnchorParam, at_edge:
     let on_view = |view: u64| record.view(view).map(|_| view).ok_or_else(|| bad(cmd, format!("the drawing has no view {}", ids::encode(view))));
     Ok(match param {
         AnchorParam::Sheet(named) => Anchor::Sheet(crate::drawing_scene::sheet_id(record, &named, cmd)?),
-        AnchorParam::View(view) => Anchor::View(on_view(view.0)?),
+        AnchorParam::View(view) => Anchor::View(on_view(view.resolve(s, cmd)?)?),
         AnchorParam::Edge { view, edge: picked } => {
             let edge = s.doc.edge_reference(&s.model, &picked.pick, &picked.path).map_err(|why| bad(cmd, why.to_string()))?;
             let along = super::drawing_balloon::leader_along(s, &edge, &picked.pick, at_edge, cmd)?;
-            Anchor::Edge { view: on_view(view.0)?, edge, along }
+            Anchor::Edge { view: on_view(view.resolve(s, cmd)?)?, edge, along }
         }
         AnchorParam::Corner { view, corner } => Anchor::Corner {
-            view: on_view(view.0)?,
+            view: on_view(view.resolve(s, cmd)?)?,
             point: s.doc.corner_reference(&s.model, &corner.pick, &corner.path).map_err(|why| bad(cmd, why.to_string()))?,
         },
     })
@@ -385,7 +385,8 @@ pub(crate) fn alone_on_view(
     let on = view_on_sheet(s, d, view, note.paths().next().is_some(), INSPECT).map_err(|why| why.to_string())?;
     let tips = note_tips(s, d, note, r, &on.frame, INSPECT);
     // Asks for a font to fall back to and doesn't wait: add and its dry run run on the window thread.
-    let paper = note_group(note, text, &tips, LineKind::Thin.width_mm(on.line_group), &PaperFonts::new(&d.font, &d.language, false));
+    let paper =
+        note_group(note, text, &tips, LineKind::Thin.width_mm(on.line_group), d.view_terminator(view), &PaperFonts::new(&d.font, &d.language, false));
     let alone = alone_scene(&paper, on.centre, on.size)?;
     Ok((paper, on.centre, alone))
 }
@@ -409,7 +410,7 @@ fn layout_on_sheet(s: &Session, d: &Drawing, note: &Note, r: &Resolved, text: &s
                 None => return (None, None),
             };
             // Asks for a font to fall back to and doesn't wait: add and its dry run run on the window thread.
-            let paper = note_group(note, text, &[], line_mm, &PaperFonts::new(&d.font, &d.language, false));
+            let paper = note_group(note, text, &[], line_mm, d.sheet_terminator(at), &PaperFonts::new(&d.font, &d.language, false));
             if let Err(why) = alone_scene(&paper, Vec2::ZERO, size) {
                 return (None, Some(why));
             }
@@ -424,7 +425,7 @@ fn layout_on_sheet(s: &Session, d: &Drawing, note: &Note, r: &Resolved, text: &s
     let layout = &paper.layout;
     let reply = NoteLayoutResult {
         leaders: layout.lines.iter().map(|(_, line)| line.iter().map(at).collect()).collect(),
-        arrows: layout.arrows.iter().map(|(tip, dir)| ArrowResult { tip: at(tip), points: [dir.x, dir.y] }).collect(),
+        arrows: layout.arrows.iter().map(|(tip, dir)| ArrowResult { tip: at(tip), points: [dir.x, dir.y], end: None }).collect(),
         text_box: layout.text_boxes.first().map(|corners| corners.each_ref().map(at)),
     };
     (Some(reply), paper.why)

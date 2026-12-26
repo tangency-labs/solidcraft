@@ -27,9 +27,14 @@
 //! most [`DEPTH`] times, at most [`PAIRS`] pairs per curve and piece list.
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 
+use cad_geom::interval::{round_up, Ivl};
+
+use crate::blend::blend_setback::SpringCurve;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::Result;
+use crate::geom::extent3d::Extent3d;
 use crate::geom::vector3d::sqrt;
 use crate::kernel::Kernel;
 use crate::math::Vec3;
@@ -409,6 +414,113 @@ pub fn clear_of(k: &Kernel, curve: &[Hom], pieces: &[Vec<Hom>], gap: f64) -> Res
         }
     }
     Ok(Clearance::Clear)
+}
+
+/// Choose the chord's cylindrical spring, or a lift in a certified interval if the chord
+/// runs into a trim. The midpoint must stay in the face's proved box, so projecting that
+/// box onto the cylinder axis bounds every possible lift. At fixed curve parameter the
+/// displacement is linear in lift. Its norm per unit lift is at most `(3/8)/min W`,
+/// because the only changing Bernstein term is `6s²(1-s)²/W(s)`. Certifying the
+/// middle curve with that extra gap proves clearance for the entire lift interval.
+///
+/// The caller checks the rest of the removed piece on the chosen curve. An exhausted
+/// subdivision budget means clearance could not be proved.
+///
+/// # Errors
+/// Cancellation or an error from the bounding or clearance query.
+pub fn fit_cylindrical_spring(
+    k: &Kernel,
+    spring: &SpringCurve,
+    axis: Vec3,
+    face_box: impl FnOnce() -> Result<Option<Extent3d>>,
+    mut clear: impl FnMut(&SpringCurve, f64) -> Result<bool>,
+) -> Result<Option<(SpringCurve, f64)>> {
+    const HALF_PEAK: f64 = 0.375;
+
+    let chord = spring.chord_lift;
+    let lifted = |lift| spring.clone().axially_lifted(axis, lift);
+    if !chord.is_finite() {
+        return Ok(None);
+    }
+    let preferred = lifted(chord);
+    if clear(&preferred, 0.0)? {
+        return Ok(Some((preferred, chord)));
+    }
+
+    let min_w = spring
+        .from_p
+        .curve
+        .iter()
+        .chain(&spring.from_q.curve)
+        .fold(f64::INFINITY, |m, p| m.min(p[3]));
+    let drift = round_up((HALF_PEAK / min_w) * (1.0 + gamma(8)));
+    if !(drift.is_finite() && drift > 0.0) {
+        return Ok(None);
+    }
+    let mut near = chord;
+    // Include lift zero as a seed to preserve a proved fit even where the open
+    // interval around it is narrower than the subdivision budget can resolve.
+    let mut good = if chord != 0.0 && clear(spring, 0.0)? {
+        0.0
+    } else {
+        let Some(bounds) = face_box()? else {
+            return Ok(None);
+        };
+        let Some(&[x, y, z, w]) = spring.from_p.curve.last() else {
+            return Ok(None);
+        };
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for corner in bounds.corners() {
+            // Project the relative homogeneous midpoint with outward rounding.
+            let term = |c, h, a| (Ivl::from(c).mul_f64(w) - Ivl::from(h)).mul_f64(a);
+            let dz =
+                term(corner.x, x, axis.x) + term(corner.y, y, axis.y) + term(corner.z, z, axis.z);
+            let bound = dz / Ivl::from(HALF_PEAK);
+            if !bound.is_finite() {
+                return Ok(None);
+            }
+            lo = lo.min(bound.lo);
+            hi = hi.max(bound.hi);
+        }
+        if lo.partial_cmp(&hi) != Some(std::cmp::Ordering::Less) {
+            return Ok(None);
+        }
+        near = chord.max(lo).min(hi);
+        let mut cells = VecDeque::from([(near, hi), (lo, near)]);
+        let mut seed = None;
+        // Two cells at the root and up to six rounds of binary subdivision.
+        for _ in 0..254 {
+            k.check_cancelled(OP)?;
+            let Some((a, b)) = cells.pop_front() else {
+                break;
+            };
+            let m = a.midpoint(b);
+            if !(a < m && m < b) {
+                continue;
+            }
+            let radius = round_up((m - a).max(b - m));
+            if clear(&lifted(m), round_up(drift * radius))? {
+                seed = Some(m);
+                break;
+            }
+            cells.extend([(a, m), (m, b)]);
+        }
+        let Some(seed) = seed else { return Ok(None) };
+        seed
+    };
+    // Refine toward the chord with a proved interval around each new choice.
+    // One eighth of each step keeps that interval narrow as the bracket shrinks.
+    for _ in 0..8 {
+        k.check_cancelled(OP)?;
+        let next = near.midpoint(good);
+        if clear(&lifted(next), round_up(drift * (good - next).abs() * 0.125))? {
+            good = next;
+        } else {
+            near = next;
+        }
+    }
+    Ok(Some((lifted(good), good)))
 }
 
 #[cfg(test)]

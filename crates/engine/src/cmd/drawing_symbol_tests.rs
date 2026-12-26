@@ -230,6 +230,7 @@ fn viewed() -> (Session, u64, u64, Value) {
         breaks: None,
         label: None,
         rotation: 0.0,
+        name: String::new(),
     })]);
     d.validate().unwrap();
     s.doc_mut().put_drawing(Arc::new(d));

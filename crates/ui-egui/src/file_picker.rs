@@ -64,23 +64,24 @@ impl Wake for Repaint {
     }
 }
 
+/// The panic the Objective-C binding raises when AppKit cannot make a panel.
+#[cfg(any(target_os = "macos", test))]
+fn panel_unavailable(message: &str) -> bool {
+    message.contains("unexpected NULL returned from +[NSSavePanel savePanel]")
+        || message.contains("unexpected NULL returned from +[NSOpenPanel openPanel]")
+}
+
 // AppKit can return nil when constructing a native panel. The Objective-C
-// binding panics in that case; treat just this known failure as cancellation.
+// binding panics in that case; turn just this known failure into a recoverable dialog error.
 fn guard_picker<T>(f: impl FnOnce() -> T) -> Result<T, ()> {
     #[cfg(any(target_os = "macos", test))]
     {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        // Caught here and told to the user, so it is no crash to report.
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| solidcraft_engine::crash::expected(panel_unavailable, f))) {
             Ok(value) => Ok(value),
             Err(payload) => {
                 let message = payload.downcast_ref::<String>().map(String::as_str).or_else(|| payload.downcast_ref::<&str>().copied());
-                if message.is_some_and(|m| {
-                    m.contains("unexpected NULL returned from +[NSSavePanel savePanel]")
-                        || m.contains("unexpected NULL returned from +[NSOpenPanel openPanel]")
-                }) {
-                    Err(())
-                } else {
-                    std::panic::resume_unwind(payload)
-                }
+                if message.is_some_and(panel_unavailable) { Err(()) } else { std::panic::resume_unwind(payload) }
             }
         }
     }
@@ -118,6 +119,11 @@ impl SolveApp {
         if self.file_picker_busy() {
             return;
         }
+        // A file dropped on the window answers for the dialog (`drop_path`), which never shows.
+        if let Some(path) = self.dropped_pick.take() {
+            complete(self, Some(path));
+            return;
+        }
         // The dialog offers the files installed importer plugins read too.
         solidcraft_engine::io::formats::set_plugin_open_filters(solidcraft_engine::plugin::open_filters(&self.session));
         self.begin_picker(|services| services.pick_open.as_ref().map(|pick| pick(filters)), Box::new(complete));
@@ -134,12 +140,18 @@ impl SolveApp {
         if self.file_picker_busy() {
             return;
         }
-        solidcraft_engine::io::formats::set_plugin_open_filters(solidcraft_engine::plugin::open_filters(&self.session));
-        let Some(future) = self.services.pick_open_many.as_ref().map(|pick| pick(&filters)) else {
-            complete(self, Vec::new());
+        // A dropped file answers here too, as in [`Self::pick_open_filters`].
+        if let Some(path) = self.dropped_pick.take() {
+            complete(self, vec![path]);
             return;
-        };
-        self.begin_file_task(future, complete);
+        }
+        solidcraft_engine::io::formats::set_plugin_open_filters(solidcraft_engine::plugin::open_filters(&self.session));
+        let future = guard_picker(|| self.services.pick_open_many.as_ref().map(|pick| pick(&filters)));
+        match future {
+            Ok(Some(future)) => self.begin_guarded_picker(Ok(future), complete),
+            Ok(None) => complete(self, Vec::new()),
+            Err(()) => self.begin_guarded_picker::<Vec<String>>(Err(()), complete),
+        }
     }
 
     /// Ask for one file of a kind (`label`, `extensions`), with the host's dialog for it, or the
@@ -163,6 +175,8 @@ impl SolveApp {
         if self.file_picker_busy() {
             return;
         }
+        // Read now, not at the start of the frame: a tab's menu switches designs, then saves.
+        *self.services.save_dialog_own.borrow_mut() = self.session.path.iter().chain(self.session.drawing_files.values()).cloned().collect();
         self.begin_picker(|services| services.pick_save.as_ref().map(|pick| pick(name, extensions)), Box::new(complete));
     }
 
@@ -184,8 +198,8 @@ impl SolveApp {
         }
         match self.services.pick_files.as_ref() {
             Some(pick) => {
-                let future = pick(label, extensions);
-                self.begin_file_task(future, complete);
+                let future = guard_picker(|| pick(label, extensions));
+                self.begin_guarded_picker(future, complete);
             }
             None => self.pick_file(label, extensions, move |app, path| complete(app, path.into_iter().collect())),
         }
@@ -200,8 +214,8 @@ impl SolveApp {
         }
         match self.services.pick_folders.as_ref() {
             Some(pick) => {
-                let future = pick();
-                self.begin_file_task(future, complete);
+                let future = guard_picker(pick);
+                self.begin_guarded_picker(future, complete);
             }
             None => self.pick_folder("", move |app, path| complete(app, path.into_iter().collect())),
         }
@@ -216,8 +230,8 @@ impl SolveApp {
         }
         match self.services.pick_files_or_folders.as_ref() {
             Some(pick) => {
-                let future = pick();
-                self.begin_file_task(future, complete);
+                let future = guard_picker(pick);
+                self.begin_guarded_picker(future, complete);
             }
             None => complete(self, Vec::new()),
         }
@@ -235,15 +249,25 @@ impl SolveApp {
     }
 
     fn begin_picker(&mut self, open: impl FnOnce(&crate::Services) -> Option<FilePickerFuture>, complete: Completion) {
-        let mut future = match guard_picker(|| open(&self.services)) {
-            Ok(Some(future)) => future,
-            Ok(None) => {
-                complete(self, None);
-                return;
-            }
+        match guard_picker(|| open(&self.services)) {
+            Ok(Some(future)) => self.begin_guarded_picker(Ok(future), complete),
+            Ok(None) => complete(self, None),
+            Err(()) => self.begin_guarded_picker::<Option<String>>(Err(()), complete),
+        }
+    }
+
+    // Panel creation can happen either in the service call or on the first poll.
+    // All single and batch pickers must cross both boundaries.
+    fn begin_guarded_picker<T: Default + 'static>(
+        &mut self,
+        future: Result<Pin<Box<dyn Future<Output = T>>>, ()>,
+        complete: impl FnOnce(&mut SolveApp, T) + 'static,
+    ) {
+        let mut future = match future {
+            Ok(future) => future,
             Err(()) => {
-                complete(self, None);
-                self.set_status(tr!(self, "file.picker_unavailable").to_string(), true);
+                self.picker_unavailable();
+                complete(self, T::default());
                 return;
             }
         };
@@ -255,10 +279,58 @@ impl SolveApp {
         self.begin_file_task(future, move |app, result| match result {
             Ok(path) => complete(app, path),
             Err(()) => {
-                complete(app, None);
-                app.set_status(tr!(app, "file.picker_unavailable").to_string(), true);
+                app.picker_unavailable();
+                complete(app, T::default());
             }
         });
+    }
+
+    fn picker_unavailable(&mut self) {
+        // The copies have each part where a release still computing puts it.
+        crate::joint_drag::land(self);
+        crate::save_job::land_behind(self);
+        let mut message = tr!(self, "file.picker_unavailable").to_string();
+        if self.session.is_dirty() {
+            if let Some(autosave) = self.autosave.as_mut() {
+                let dir = autosave.dir.display().to_string();
+                let result = autosave.save(&self.session);
+                message = match result {
+                    Ok(_) => format!("{message} {}", tr!(self, "file.picker_recovery_saved", path = &dir)),
+                    Err(error) => format!("{message} {} {error}", tr!(self, "file.picker_recovery_failed")),
+                };
+            } else {
+                message = format!("{message} {}", tr!(self, "file.picker_recovery_failed"));
+            }
+        }
+        // Which unsaved designs Save writes with no dialog, and which only a dialog can.
+        let (mut savable, mut unsavable, mut not_kept) = (false, false, None);
+        let mut autosave = self.autosave.as_mut();
+        for session in self.docs.background().chain([&self.session]).filter(|s| s.is_dirty()) {
+            if crate::recovery_ui::has_own_file(session) {
+                savable = true;
+                continue;
+            }
+            unsavable = true;
+            match autosave.as_mut().map(|a| a.keep_copy(session)) {
+                Some(Ok(())) => {}
+                Some(Err(error)) => not_kept = Some(error.to_string()),
+                None => not_kept = Some(String::new()),
+            }
+        }
+        if savable {
+            message = format!("{message} {}", tr!(self, "file.picker_save_first"));
+        }
+        // Quitting is advised only when nothing would be lost by it.
+        message = match not_kept {
+            Some(error) => format!("{message} {} {error}", tr!(self, "file.picker_keep_open")),
+            None => {
+                if unsavable {
+                    message = format!("{message} {}", tr!(self, "file.picker_kept_copy"));
+                }
+                format!("{message} {}", tr!(self, "file.picker_restart"))
+            }
+        };
+        self.set_status_sticky(message);
     }
 
     /// Keep the existing picker/input lock while asynchronous file work runs.
@@ -298,10 +370,28 @@ impl SolveApp {
                 let mut params = params;
                 params["path"] = json!(path);
                 let result = app.run(&command, params);
-                if command == "parameters.export"
-                    && let Some(dialog) = app.params.as_mut()
-                {
-                    dialog.error = result.err();
+                if command == "parameters.export" {
+                    // An export that wrote no parameter says why, as a hint since nothing failed:
+                    // the design's parameters are all dimensions, which export does not write
+                    // (#28815).
+                    let (error, notice) = match result {
+                        Ok(reply) => (
+                            None,
+                            reply.get("note").and_then(Value::as_str).map(|_| {
+                                let n = reply["not_exported"].as_u64().unwrap_or(0);
+                                if n == 1 {
+                                    tr!(app, "parameters.export.only_dimensions_one").to_string()
+                                } else {
+                                    tr!(app, "parameters.export.only_dimensions_many", count = &n.to_string())
+                                }
+                            }),
+                        ),
+                        Err(e) => (Some(e), None),
+                    };
+                    if let Some(dialog) = app.params.as_mut() {
+                        dialog.error = error;
+                        dialog.notice = notice;
+                    }
                 }
             }
         });
@@ -420,6 +510,101 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_native_panels_write_recovery_before_completion() {
+        // Nine host services, with both eager and lazy AppKit construction.
+        for kind in 0..9 {
+            for during_poll in [false, true] {
+                let mut h = crate::scenario::Harness::new();
+                h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+                let before = h.app.session.doc.to_json();
+                let dir = h.dir.join("panel-recovery");
+                crate::recovery_ui::start(&mut h.app, &dir, std::time::Duration::ZERO);
+                let fail = move || {
+                    if !during_poll {
+                        panic!("unexpected NULL returned from +[NSOpenPanel openPanel]");
+                    }
+                };
+                let single = move || -> FilePickerFuture {
+                    fail();
+                    Box::pin(async { panic!("unexpected NULL returned from +[NSSavePanel savePanel]") })
+                };
+                let batch = move || -> FilesPickerFuture {
+                    fail();
+                    Box::pin(async { panic!("unexpected NULL returned from +[NSOpenPanel openPanel]") })
+                };
+                let completed = Rc::new(Cell::new(false));
+                let done = completed.clone();
+                let check = move |app: &mut SolveApp| {
+                    // Recovery must already be durable when cancellation is delivered.
+                    let autosave = app.autosave.as_ref().unwrap();
+                    let saver = autosave.active.as_ref().unwrap();
+                    let (doc, _) = solidcraft_engine::recovery::load(&autosave.dir, &saver.id).unwrap();
+                    assert_eq!(doc.to_json(), app.session.doc.to_json());
+                    assert!(app.status.as_ref().is_some_and(|(message, _, error)| *error && message.contains(&autosave.dir.display().to_string())));
+                    done.set(true);
+                };
+                let one = move |app: &mut SolveApp, path: Option<String>| {
+                    assert!(path.is_none());
+                    check(app);
+                };
+                let done = completed.clone();
+                let many = move |app: &mut SolveApp, paths: Vec<String>| {
+                    assert!(paths.is_empty());
+                    let autosave = app.autosave.as_ref().unwrap();
+                    let saver = autosave.active.as_ref().unwrap();
+                    let (doc, _) = solidcraft_engine::recovery::load(&autosave.dir, &saver.id).unwrap();
+                    assert_eq!(doc.to_json(), app.session.doc.to_json());
+                    assert!(app.status.as_ref().is_some_and(|(message, _, error)| *error && message.contains(&autosave.dir.display().to_string())));
+                    done.set(true);
+                };
+                match kind {
+                    0 => {
+                        h.app.services.pick_save = Some(Box::new(move |_, _| single()));
+                        h.app.pick_save("part.sc", &["sc"], one);
+                    }
+                    1 => {
+                        h.app.services.pick_open = Some(Box::new(move |_| single()));
+                        h.app.pick_open(one);
+                    }
+                    2 => {
+                        h.app.services.pick_file = Some(Box::new(move |_, _| single()));
+                        h.app.pick_file("Files", &[], one);
+                    }
+                    3 => {
+                        h.app.services.pick_folder = Some(Box::new(move |_| single()));
+                        h.app.pick_folder("", one);
+                    }
+                    4 => {
+                        h.app.services.pick_program = Some(Box::new(move |_| single()));
+                        h.app.pick_program("Program", one);
+                    }
+                    5 => {
+                        h.app.services.pick_open_many = Some(Box::new(move |_| batch()));
+                        h.app.pick_open_many_for(&[], many);
+                    }
+                    6 => {
+                        h.app.services.pick_files = Some(Box::new(move |_, _| batch()));
+                        h.app.pick_files("Files", &[], many);
+                    }
+                    7 => {
+                        h.app.services.pick_folders = Some(Box::new(batch));
+                        h.app.pick_folders(many);
+                    }
+                    _ => {
+                        h.app.services.pick_files_or_folders = Some(Box::new(batch));
+                        h.app.pick_files_or_folders(many);
+                    }
+                }
+                tick(&mut h.app, &h.ctx);
+                assert!(completed.get());
+                assert!(!h.app.file_picker_busy());
+                assert!(h.app.session.is_dirty());
+                assert_eq!(h.app.session.doc.to_json(), before);
+            }
+        }
+    }
+
+    #[test]
     fn unavailable_native_save_panel_keeps_unsaved_design() {
         for during_poll in [false, true] {
             let mut h = crate::scenario::Harness::new();
@@ -442,6 +627,96 @@ mod tests {
         }
     }
 
+    /// #37497: a dialog that cannot be made fails again on every retry. The message says to quit
+    /// and reopen, and a design with no file is still there afterwards, even after Don't Save,
+    /// with the changes made since. Once saved, it is not offered again.
+    #[test]
+    fn a_failed_save_panel_keeps_a_never_saved_design_through_quit() {
+        use crate::documents::{Answer, answer_prompt, close, request_quit};
+        #[derive(Clone, Copy, Debug)]
+        enum Then {
+            // The dialog works after all.
+            Save,
+            SaveWhileClosing,
+            EditAndCloseUnsaved,
+            EditAndQuitUnsaved,
+        }
+        for then in [Then::Save, Then::SaveWhileClosing, Then::EditAndCloseUnsaved, Then::EditAndQuitUnsaved] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+            let mut latest = h.app.session.doc.to_json();
+            let dir = h.dir.join("panel-kept");
+            crate::recovery_ui::start(&mut h.app, &dir, std::time::Duration::ZERO);
+            h.app.services.pick_save = Some(Box::new(|_, _| panic!("unexpected NULL returned from +[NSSavePanel savePanel]")));
+            // Two tries make one copy.
+            for _ in 0..2 {
+                crate::toolbar::save(&mut h.app);
+                tick(&mut h.app, &h.ctx);
+            }
+            let shown = h.app.status.as_ref().map(|(_, at, _)| *at);
+            assert!(shown.is_some() && h.app.status_sticky_at == shown, "it stays until it is closed");
+            let status = h.app.status.as_ref().map(|(text, _, _)| text.clone()).unwrap_or_default();
+            assert!(status.contains("choose Don't Save") && status.contains("Quit and reopen SolidCraft"), "{status}");
+            assert!(!status.contains("File > Save"), "a never-saved design has no file to save to: {status}");
+            let path = h.dir.join("Kept.sc").to_string_lossy().into_owned();
+            if matches!(then, Then::EditAndCloseUnsaved | Then::EditAndQuitUnsaved) {
+                h.app.run("solid.box", json!({"length":20,"width":20,"height":20})).unwrap();
+                assert_ne!(h.app.session.doc.to_json(), latest);
+                latest = h.app.session.doc.to_json();
+            }
+            match then {
+                Then::Save => {
+                    h.app.run("file.save", json!({"path": path})).unwrap();
+                }
+                Then::SaveWhileClosing => {
+                    let chosen = path.clone();
+                    h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.clone())))));
+                    close(&mut h.app, 0, false);
+                    answer_prompt(&mut h.app, Answer::Save);
+                    tick(&mut h.app, &h.ctx);
+                    crate::save_job::tick(&mut h.app, true);
+                    assert!(h.app.session.path.is_none() && !h.app.session.is_dirty(), "the saved tab closed");
+                    assert!(std::path::Path::new(&path).is_file());
+                }
+                Then::EditAndCloseUnsaved => {
+                    close(&mut h.app, 0, false);
+                    answer_prompt(&mut h.app, Answer::DontSave);
+                    assert!(!h.app.session.is_dirty(), "the tab closed");
+                }
+                Then::EditAndQuitUnsaved => {
+                    request_quit(&mut h.app);
+                    answer_prompt(&mut h.app, Answer::DontSave);
+                    assert!(h.app.quit_requested);
+                }
+            }
+            assert!(crate::recovery_ui::close(&mut h.app).is_empty());
+            let left = solidcraft_engine::recovery::orphans(&dir);
+            if matches!(then, Then::Save | Then::SaveWhileClosing) {
+                assert!(left.is_empty(), "{then:?}: {left:?}");
+            } else {
+                assert_eq!(left.len(), 1, "{then:?}: {left:?}");
+                let (doc, _) = solidcraft_engine::recovery::load(&dir, &left[0].id).unwrap();
+                assert_eq!(doc.to_json(), latest, "{then:?}");
+            }
+        }
+    }
+
+    /// #37497: a design that has a file is saved by File > Save, with no dialog.
+    #[test]
+    fn a_failed_save_panel_says_to_save_a_design_that_has_a_file() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+        let path = h.dir.join("Filed.sc").to_string_lossy().into_owned();
+        h.app.run("file.save", json!({"path": path})).unwrap();
+        h.app.run("solid.box", json!({"length":20,"width":20,"height":20})).unwrap();
+        h.app.services.pick_save = Some(Box::new(|_, _| panic!("unexpected NULL returned from +[NSSavePanel savePanel]")));
+        crate::toolbar::save_as(&mut h.app);
+        tick(&mut h.app, &h.ctx);
+        let status = h.app.status.as_ref().map(|(text, _, _)| text.clone()).unwrap_or_default();
+        assert!(status.contains("File > Save") && status.contains("Quit and reopen SolidCraft"), "{status}");
+        assert!(!status.contains("Don't Save"), "{status}");
+    }
+
     #[test]
     fn save_as_waits_for_its_path_and_saves_only_on_completion() {
         let mut h = crate::scenario::Harness::new();
@@ -454,6 +729,28 @@ mod tests {
         finish(&mut h.app, &answer, Some(path.to_string_lossy().into_owned()));
         assert!(path.is_file() && !h.app.session.is_dirty());
         assert_eq!(h.app.session.path.as_deref(), path.to_str());
+    }
+
+    /// Export DXF and SVG of a sketch from the window say what the flat file leaves out.
+    #[test]
+    fn a_sketch_export_shows_what_it_leaves_out() {
+        for (command, name) in [("sketch.export_dxf", "mixed.dxf"), ("sketch.export_svg", "mixed.svg")] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.run("sketch.create3d", json!({})).unwrap();
+            h.app.run("sketch.line3d", json!({"points": [[0, 0, 0], [10, 0, 5]]})).unwrap();
+            h.app.run("sketch.line", json!({"points": [[0, 0], [40, 10]]})).unwrap();
+            let sketch = h.app.session.active_sketch.unwrap();
+            let answer = picker(&mut h.app, true);
+            let path = h.dir.join(name);
+            h.app.pick_save_command(name, &[], command, json!({"sketch": sketch}));
+            finish(&mut h.app, &answer, Some(path.to_string_lossy().into_owned()));
+            assert!(path.is_file(), "{command}");
+            assert!(
+                h.app.status.as_ref().is_some_and(|(text, _, error)| text.contains("leaves out the sketch's 1 3D curve") && !error),
+                "{command}: {:?}",
+                h.app.status
+            );
+        }
     }
 
     /// The sheet-metal Output buttons must ask where to save, not discard the headless

@@ -1,1 +1,0 @@
-exchange: a cone read from a file with its top on the axis keeps that top at zero, not a rounding below it (tangency-labs/solidcore#3689)

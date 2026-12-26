@@ -32,7 +32,7 @@ use solidcore::curve::from_parameters::{
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::extent1d::Extent1d;
 use solidcore::kernel::Kernel;
-use solidcore::surface::face_surface::face_surface;
+use solidcore::surface::face_surface::{face_surface, on_smooth_piece};
 use solidcore::surface::procedural_blend::convert::{
     adopt_definitions, adopt_unchecked_definitions,
 };
@@ -479,12 +479,16 @@ fn data(k: &Kernel, rec: &r::Brep, bare: &[(u32, u32, u32)]) -> R<BrepData> {
     };
 
     // Regions and shells: each region gets its own copy of each shell it lists.
-    let enclosed_by = |s: u32| {
+    let outside_of = |s: u32| {
         rec.regions
             .iter()
             .enumerate()
-            .skip(1)
-            .find(|(_, g)| g.shells.first() == Some(&s))
+            .find(|(ri, g)| {
+                g.shells
+                    .iter()
+                    .enumerate()
+                    .any(|(pos, &x)| x == s && (*ri == 0 || pos > 0))
+            })
             .map(|(i, _)| i)
     };
     let listed = |s: u32| rec.regions.iter().filter(|g| g.shells.contains(&s)).count();
@@ -531,16 +535,17 @@ fn data(k: &Kernel, rec: &r::Brep, bare: &[(u32, u32, u32)]) -> R<BrepData> {
                 }
             };
             let uses: Vec<(u32, bool)> = if listed(s) == 2 {
-                // A closed shell: its normals (out of the material) point into the region that
-                // is not material. As the outer shell of region ri the shell encloses ri; as an
-                // inner shell ri lies outside it.
-                let inside = enclosed_by(s)
-                    .ok_or(Unsupported::Invalid("a closed shell encloses no region"))?;
-                let inside_is_void = rec.regions.get(inside).is_some_and(|g| g.void);
+                // A closed shell: its normals (out of the enclosed region, or into a cavity in
+                // material) point into the outside region unless it is material. As the outer
+                // shell of region ri the shell encloses ri; as an inner shell ri lies outside it.
+                let outside = outside_of(s)
+                    .ok_or(Unsupported::Invalid("a closed shell has no outside region"))?;
+                let cavity_in_material =
+                    outside > 0 && rec.regions.get(outside).is_some_and(|g| !g.void);
                 let normals_into_this = if pos == 0 && ri > 0 {
-                    inside_is_void
+                    cavity_in_material
                 } else {
-                    !inside_is_void
+                    !cavity_in_material
                 };
                 faces
                     .iter()
@@ -676,6 +681,13 @@ fn data(k: &Kernel, rec: &r::Brep, bare: &[(u32, u32, u32)]) -> R<BrepData> {
                 f.domain,
                 &boundary(rec, f)?,
             )?,
+        };
+        // a spline face kept to the piece of its surface between the creases beside it
+        let made = match (&f.surface, &f.nurbs, pcurve_hull(f)) {
+            (r::Surface::Spline { .. } | r::Surface::RationalSpline { .. }, None, Some(hull)) => {
+                on_smooth_piece(k, made, hull)?
+            }
+            _ => made,
         };
         let mut fd = FaceData::default();
         fd.zone_tol_3d = zone;
@@ -930,6 +942,36 @@ fn adopt(
         adopt_sweeps(k, b, &sweeps)?;
     }
     Ok(())
+}
+
+/// The box `[[u0, u1], [v0, v1]]` of the control points of face `f`'s pcurves, which holds
+/// every loop of the face (a spline's points, a rational one's homogeneous points over their
+/// weights, all positive, hold its curve: `build` runs `validate_built` first, whose pcurve check
+/// refuses a weight below 1e-12 or a number that is not finite). `None` for a face with a vertex
+/// loop or no edge.
+fn pcurve_hull(f: &r::Face) -> Option<[[f64; 2]; 2]> {
+    let mut hull: Option<[[f64; 2]; 2]> = None;
+    let mut add = |u: f64, v: f64| {
+        let h = hull.get_or_insert([[u, u], [v, v]]);
+        h[0] = [h[0][0].min(u), h[0][1].max(u)];
+        h[1] = [h[1][0].min(v), h[1][1].max(v)];
+    };
+    for l in &f.loops {
+        let r::Loop::Edges { edges } = l else {
+            return None;
+        };
+        for e in edges {
+            match &e.pcurve {
+                r::Curve2::Spline { points, .. } => points.iter().for_each(|p| add(p[0], p[1])),
+                r::Curve2::RationalSpline { homogeneous, .. } => {
+                    for p in homogeneous {
+                        add(p[0] / p[2], p[1] / p[2]);
+                    }
+                }
+            }
+        }
+    }
+    hull.filter(|h| h.iter().flatten().all(|x| x.is_finite()))
 }
 
 /// The curves of a ball patch face's loops, for [`face_surface`] to certify on its sphere:

@@ -68,17 +68,6 @@ pub(crate) fn add_number<'a>(
                 None => parse(text),
             }
         });
-    // The wheel steps a field being edited as the arrow keys do (`DragValue` takes those itself).
-    if let Some(host) = crate::expressions(ui.ctx()) {
-        let hovered = ui.ctx().read_response(id).is_some_and(|last| ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| last.rect.contains(p)));
-        let notches = host.wheel_steps(ui, id, hovered).clamp(-100, 100);
-        let key = if notches > 0 { egui::Key::ArrowUp } else { egui::Key::ArrowDown };
-        ui.ctx().input_mut(|i| {
-            for _ in 0..notches.unsigned_abs() {
-                i.events.push(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
-            }
-        });
-    }
     let response = ui.add(drag);
     note_value_focus(ui.ctx(), &response);
     let (pass, focus) = (ui.ctx().cumulative_pass_nr(), ui.memory(|memory| memory.has_focus(id)));
@@ -97,6 +86,47 @@ pub(crate) fn add_number<'a>(
 pub(crate) fn add_plain_number<'a>(ui: &mut egui::Ui, drag: egui::DragValue<'a>, parse: impl 'a + Fn(&str) -> Option<f64>) -> egui::Response {
     let formatter = ui.style().number_formatter.clone();
     add_number(ui, drag, move |value, decimals| formatter.format(value, decimals), parse)
+}
+
+/// Whether the next `DragValue` to be added in `ui` (identified by `id`) is hovered, clipped to
+/// `ui.clip_rect()`, and not covered by another layer.
+pub(crate) fn hovered_number(ui: &egui::Ui, id: egui::Id) -> bool {
+    ui.is_enabled()
+        && ui.ctx().read_response(id).is_some_and(|last| {
+            ui.input(|i| i.pointer.hover_pos())
+                .is_some_and(|p| last.rect.intersect(ui.clip_rect()).contains(p) && ui.ctx().layer_id_at(p).is_none_or(|top| top == last.layer_id))
+        })
+}
+
+/// Read and claim any focused or hover step count (`1.0` per arrow/notch, `10.0` with Shift,
+/// `0.1` with Alt) for the next `DragValue` in `ui`.
+pub(crate) fn take_numeric_step_delta(ui: &egui::Ui) -> f64 {
+    let Some(host) = crate::expressions(ui.ctx()) else { return 0.0 };
+    let id = ui.next_auto_id();
+    host.numeric_step_delta(ui, id, hovered_number(ui, id))
+}
+
+/// Apply any numeric step for the next `DragValue` in `ui` to `value` (multiplied by `step_size`
+/// and optionally clamped to `range`), returning whether `value` changed.
+pub(crate) fn step_f64(ui: &egui::Ui, value: &mut f64, range: Option<std::ops::RangeInclusive<f64>>, step_size: f64) -> bool {
+    let steps = take_numeric_step_delta(ui);
+    if steps == 0.0 || !steps.is_finite() || step_size <= 0.0 || !step_size.is_finite() {
+        return false;
+    }
+    let raw = *value + steps * step_size;
+    if !raw.is_finite() {
+        return false;
+    }
+    let next = match range {
+        Some(range) => raw.clamp(*range.start(), *range.end()),
+        None => raw,
+    };
+    if next != *value {
+        *value = next;
+        true
+    } else {
+        false
+    }
 }
 
 /// Record a numeric editor's text without changing its editing or completion contract.

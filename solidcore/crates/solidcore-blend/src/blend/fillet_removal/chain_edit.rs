@@ -15,7 +15,7 @@ use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::SolverOperation;
 use crate::kernel::Kernel;
-use crate::math::{Point3, Vec3};
+use crate::math::{Point3, Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
@@ -87,8 +87,13 @@ fn retained_sides(
     b: &Brep,
     sections: &[Section],
     junctions: &[Junction],
+    corners: &[FaceId],
 ) -> Result<(Vec<Join>, SideTargets)> {
-    let faces: BTreeSet<_> = sections.iter().map(|s| s.face).collect();
+    let faces: BTreeSet<_> = sections
+        .iter()
+        .map(|s| s.face)
+        .chain(corners.iter().copied())
+        .collect();
     let strip: BTreeSet<_> = sections
         .iter()
         .flat_map(|s| s.rails)
@@ -249,6 +254,9 @@ fn side_edit(
             curve.edit_parameterization_exactly(k, &span)?;
         }
     }
+    // An end cap's edge along a filled corner runs back to the sharp corner, not on to it. Its
+    // trims stop there too: a loop joins its edges at the ends of their trims.
+    let shortened = low > old_span.min() + EFF_ZERO || high < old_span.max() - EFF_ZERO;
     let mut trims = Vec::new();
     for use_id in uses {
         let Some(old) = eu::uv_trim_curve_pointer(b, use_id)? else {
@@ -264,6 +272,13 @@ fn side_edit(
                     return Err(stopped(RemovalStop::CurveNotExtended));
                 };
                 uv = Curve::from(continued);
+            }
+        }
+        if shortened && bspline_part_with_nurb(&uv)?.is_some() {
+            let mut actual = span;
+            uv.trim(k, &mut actual, TrimMode::Notify)?;
+            if actual != span {
+                uv.edit_parameterization_exactly(k, &span)?;
             }
         }
         trims.push((use_id, uv));
@@ -543,9 +558,10 @@ pub(super) fn remove_chain(
     b: &mut Brep,
     sections: &[Section],
     junctions: &[Junction],
+    corners: &[FaceId],
     tol: f64,
 ) -> Result<()> {
-    let (joins, targets) = retained_sides(b, sections, junctions)?;
+    let (joins, targets) = retained_sides(b, sections, junctions, corners)?;
     let mut sides = Vec::new();
     for (e, ends) in targets {
         RingFilletRemoval::extend_circular_support(k, b, e, ends, tol)?;
@@ -558,14 +574,18 @@ pub(super) fn remove_chain(
     for section in sections {
         open_supports(k, b, section, &mut domains)?;
     }
-    for section in sections {
+    for face in sections
+        .iter()
+        .map(|s| s.face)
+        .chain(corners.iter().copied())
+    {
         with_kernel_callbacks(k, b, |k, b, env| {
             delete_face(
                 k,
                 b,
                 env,
                 &mut Marks::default(),
-                section.face,
+                face,
                 DeleteFaceOptions {
                     // Once the last incident face has gone, an internal cross edge is a wire.
                     delete_edges_vertices: true,
@@ -591,17 +611,31 @@ pub(super) fn remove_chain(
             )?;
         }
     }
+    // A vertex glued away is its keeper from then on: the three vertices of a corner are
+    // glued pair by pair into one.
+    let mut glued: BTreeMap<VertexId, VertexId> = BTreeMap::new();
+    let resolve = |glued: &BTreeMap<VertexId, VertexId>, mut v: VertexId| {
+        while let Some(&w) = glued.get(&v) {
+            v = w;
+        }
+        v
+    };
     for join in joins {
         if let Some(e) = join.cap_edge {
             with_kernel_callbacks(k, b, |k, b, env| {
                 delete_edge(k, b, &mut DeleteEnv::from_notify(env), e, None)
             })?;
         }
+        let (keep, remove) = (resolve(&glued, join.keep), resolve(&glued, join.remove));
+        if keep == remove {
+            continue;
+        }
         // GlueVertices encloses the distance between its inputs in the surviving
         // tolerance. Both old vertices now represent the same computed sharp corner.
-        set_vertex_point(k, b, join.keep, join.point)?;
-        set_vertex_point(k, b, join.remove, join.point)?;
-        glue_vertices(k, b, Some(join.keep), Some(join.remove), None)?;
+        set_vertex_point(k, b, keep, join.point)?;
+        set_vertex_point(k, b, remove, join.point)?;
+        glue_vertices(k, b, Some(keep), Some(remove), None)?;
+        glued.insert(remove, keep);
     }
     for section in sections {
         let [keep, remove] = section.rails;

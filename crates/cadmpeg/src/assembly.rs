@@ -8,6 +8,11 @@
 //! it is, under a root named after the file. An occurrence that mirrors or scales is left out with
 //! the reason, as a body whose own placement does is ([`solidcore_cadir::read_bodies`]), and so are the bodies
 //! of its part and of everything under it: they do not come in where the file defines them.
+//!
+//! A part in another file (a Creo assembly's components) is read from that file where the import
+//! can ([`crate::creo::Externals`]): its bodies are placed where the occurrence puts it, and its
+//! own tree hangs under the occurrence's node. Each file is read once over the whole import, and
+//! its later placements are copies, whichever assemblies place it.
 
 use std::collections::{HashMap, HashSet};
 
@@ -38,6 +43,7 @@ pub(crate) fn placed(
     product: &str,
     read: Vec<Unplaced>,
     layers: &crate::records::HiddenLayers,
+    externals: Option<&crate::creo::Externals>,
     warnings: &mut Vec<String>,
 ) -> (Vec<RecordBody>, Vec<StepNode>, Vec<Origin>) {
     // A root definition the file names (a STEP assembly's top product) is a node of its own, as
@@ -58,9 +64,14 @@ pub(crate) fn placed(
         read: &read,
         bodies: Vec::new(),
         origins: Vec::new(),
+        sources: Vec::new(),
         first: HashMap::new(),
+        grafted: HashMap::new(),
+        said: HashSet::new(),
+        externals,
         layers,
         visits: 0,
+        level: 0,
         full: false,
         warnings,
     };
@@ -86,15 +97,18 @@ pub(crate) fn placed(
         walk.children.insert(d.id.as_str(), placed);
     }
     let reached = reached(&roots, &walk.children, &walk.definitions, &walk.meshes);
-    let mut tree: Vec<StepNode> = Vec::with_capacity(roots.len() + 1);
-    for o in roots {
-        let mut stack = Vec::new();
-        tree.push(walk.node(o, &Transform::identity(), &[], false, 0, &mut stack));
-    }
     // Bodies no occurrence reaches stay where they are, under a root named after the file. Those
     // of an occurrence left out (and of everything under it) stay out, as its warning says.
     let loose: Vec<usize> = (0..read.len()).filter(|&i| read.get(i).is_some_and(|u| !reached.contains(u.body.as_str()))).collect();
-    if !loose.is_empty() {
+    let mut tree: Vec<StepNode> = Vec::with_capacity(roots.len() + 1);
+    walk.level = externals.map_or(0, |e| e.level(roots.len() + usize::from(!loose.is_empty())));
+    if walk.fits(0) {
+        for o in roots {
+            let mut stack = Vec::new();
+            tree.push(walk.node(o, &Transform::identity(), &[], false, 0, &mut stack));
+        }
+    }
+    if !loose.is_empty() && walk.level < IMPORT_MAX_DEPTH {
         let mut node = StepNode {
             name: product.to_string(),
             occurrence: None,
@@ -113,8 +127,12 @@ pub(crate) fn placed(
             node.bodies.push(walk.bodies.len());
             walk.bodies.push(RecordBody { path: vec![product.to_string()], ..u.record.clone() });
             walk.origins.push(Origin { body: u.body.clone(), world: IDENTITY });
+            walk.source(i);
         }
         tree.push(node);
+    }
+    if let Some(externals) = externals {
+        externals.set_sources(walk.sources);
     }
     (walk.bodies, tree, walk.origins)
 }
@@ -154,12 +172,23 @@ struct Walk<'a, 'w> {
     bodies: Vec<RecordBody>,
     /// Where each of `bodies` came from: its neutral-model body and its occurrence's placement.
     origins: Vec<Origin>,
+    /// The part each of `bodies` is over a whole Creo import; empty for other formats.
+    sources: Vec<crate::creo::Source>,
     /// What the file's hidden layers hide.
     layers: &'a crate::records::HiddenLayers,
     /// The read bodies some occurrence placed, each with the body its first placement is: later
     /// placements are copies of that one.
     first: HashMap<usize, usize>,
+    /// The same for the bodies of parts read from other files, by the part's file and its index
+    /// there: a part two subassemblies place is one part here.
+    grafted: HashMap<crate::creo::Source, usize>,
+    /// The warnings taken from those files: a part's are said once, not once per subassembly.
+    said: HashSet<String>,
+    /// Where parts in other files are read from, when they can be.
+    externals: Option<&'a crate::creo::Externals>,
     visits: usize,
+    /// How many products are above this file's own in the import's tree.
+    level: usize,
     /// The body limit was reached and said so.
     full: bool,
     warnings: &'w mut Vec<String>,
@@ -176,6 +205,42 @@ impl Walk<'_, '_> {
             self.warnings.push(format!("more than {IMPORT_MAX_BODIES} bodies: the rest are left out"));
         }
         false
+    }
+
+    /// Whether a product `depth` levels below this file's own fits the levels an import's tree
+    /// takes; says so when not.
+    fn fits(&mut self, depth: usize) -> bool {
+        if self.level + depth < IMPORT_MAX_DEPTH {
+            return true;
+        }
+        let why = match self.externals {
+            Some(externals) => externals.too_deep(),
+            None => "assembly nested too deeply: some components were left out".into(),
+        };
+        if self.said.insert(why.clone()) {
+            self.warnings.push(why);
+        }
+        false
+    }
+
+    /// Whether `n` more component instances fit under the import's limit; says so once when not.
+    fn visit(&mut self, n: usize) -> bool {
+        let before = self.visits;
+        self.visits = before.saturating_add(n);
+        if self.visits <= IMPORT_MAX_VISITS {
+            return true;
+        }
+        if before <= IMPORT_MAX_VISITS {
+            self.warnings.push(format!("more than {IMPORT_MAX_VISITS} component instances: the rest are left out"));
+        }
+        false
+    }
+
+    /// The body just placed is this file's own read body `i`.
+    fn source(&mut self, i: usize) {
+        if let Some(externals) = self.externals {
+            self.sources.push((externals.key().to_string(), i));
+        }
     }
 
     /// The node of occurrence `o` under a parent placed by `parent` (`path`: the products above),
@@ -197,15 +262,11 @@ impl Walk<'_, '_> {
             children: Vec::new(),
         };
         let label = if name.is_empty() { o.id.as_str().to_string() } else { name.clone() };
-        if depth > IMPORT_MAX_DEPTH || stack.iter().any(|s| s == o.id.as_str()) {
-            self.warnings.push("assembly nested too deeply or recursive: some components were left out".into());
+        if stack.iter().any(|s| s == o.id.as_str()) {
+            self.warnings.push("assembly recursive: some components were left out".into());
             return node;
         }
-        self.visits += 1;
-        if self.visits > IMPORT_MAX_VISITS {
-            if self.visits == IMPORT_MAX_VISITS + 1 {
-                self.warnings.push(format!("more than {IMPORT_MAX_VISITS} component instances: the rest are left out"));
-            }
+        if !self.visit(1) {
             return node;
         }
         let local = match local(o) {
@@ -273,20 +334,105 @@ impl Walk<'_, '_> {
                         };
                         self.bodies.push(placed);
                         self.origins.push(Origin { body: u.body.clone(), world });
+                        self.source(i);
                     }
                 }
             }
-            None if external => self.warnings.push(format!("{label}: not imported: it is a part in another file")),
+            None if external => match (self.externals, stored) {
+                (Some(externals), Some(d)) => match externals.read(d, self.level + depth) {
+                    // The file's own components count as this file's do: a few files that place
+                    // each other twice a level can stand for more of them than memory holds.
+                    Ok(child) => {
+                        if self.visit(child.nodes) {
+                            self.graft(&mut node, &child, &column_major(&world), &path, hidden, o);
+                        }
+                    }
+                    Err(why) => self.warnings.push(format!("{label}: not imported: {why}")),
+                },
+                _ => self.warnings.push(format!("{label}: not imported: it is a part in another file")),
+            },
             None => self.warnings.push(format!("{label}: not imported: the file does not say which part it is")),
         }
         stack.push(o.id.as_str().to_string());
         let children = self.children.get(o.prototype.as_str()).cloned().unwrap_or_default();
-        for c in children {
+        let deeper = children.is_empty() || self.fits(depth + 1);
+        for c in children.into_iter().filter(|_| deeper) {
             let child = self.node(c, &world, &path, hidden, depth + 1, stack);
             node.children.push(child);
         }
         stack.pop();
         node
+    }
+}
+
+impl Walk<'_, '_> {
+    /// Place `file`, a part or assembly read from another file, where occurrence `o` puts it
+    /// (`world`), under `node`: each body placed in world coordinates (a part's first placement
+    /// keeps the records, later ones are copies), and the file's tree under the node, its bodies
+    /// numbered as placed here.
+    fn graft(&mut self, node: &mut StepNode, file: &crate::creo::ReadFile, world: &M4, path: &[String], hidden: bool, o: &Occurrence) {
+        let child = &file.records;
+        let instance = o.name.as_deref().map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
+        let single = child.tree.len() == 1;
+        for w in &child.warnings {
+            if self.said.insert(w.clone()) {
+                self.warnings.push(w.clone());
+            }
+        }
+        let mut at: HashMap<usize, usize> = HashMap::new();
+        for (j, (b, source)) in child.bodies.iter().zip(&file.sources).enumerate() {
+            if !self.room() {
+                break;
+            }
+            let placement = solidcraft_doc::mat_mul(world, &b.placement.unwrap_or(IDENTITY));
+            let part = match self.grafted.get(source) {
+                Some(&first) => {
+                    RecordBody { brep: None, face_origin: Vec::new(), mesh: None, copy_of: Some(first), unchecked_faces: Vec::new(), ..b.clone() }
+                }
+                // A copy whose original did not fit is left out with it.
+                None if b.copy_of.is_some() => continue,
+                None => {
+                    self.grafted.insert(source.clone(), self.bodies.len());
+                    b.clone()
+                }
+            };
+            // The file's own root is this node: its name is not repeated in the path.
+            let below = b.path.iter().skip(usize::from(single)).cloned();
+            let placed = RecordBody {
+                name: if b.name.is_empty() { node.name.clone() } else { b.name.clone() },
+                path: path.iter().cloned().chain(below).collect(),
+                instance: b.instance.clone().or_else(|| instance.clone()),
+                hidden: hidden || b.hidden,
+                placement: (placement != IDENTITY).then_some(placement),
+                ..part
+            };
+            at.insert(j, self.bodies.len());
+            self.bodies.push(placed);
+            // No body of this file's model: the file's own figures were checked when it was read.
+            self.origins.push(Origin { body: String::new(), world: *world });
+            self.sources.push(source.clone());
+        }
+        let renumber = |n: &StepNode| renumbered(n, &at);
+        match child.tree.as_slice() {
+            [root] => {
+                let root = renumber(root);
+                node.bodies.extend(root.bodies);
+                node.children.extend(root.children);
+            }
+            roots => node.children.extend(roots.iter().map(renumber)),
+        }
+    }
+}
+
+/// `n` and the nodes under it with their bodies numbered by `at` (a body not in it left out).
+fn renumbered(n: &StepNode, at: &HashMap<usize, usize>) -> StepNode {
+    let (bodies, items): (Vec<usize>, Vec<u64>) =
+        n.bodies.iter().enumerate().filter_map(|(k, b)| Some((*at.get(b)?, n.items.get(k).copied().unwrap_or_default()))).unzip();
+    StepNode {
+        bodies,
+        items: if n.items.is_empty() { Vec::new() } else { items },
+        children: n.children.iter().map(|c| renumbered(c, at)).collect(),
+        ..n.clone()
     }
 }
 

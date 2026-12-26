@@ -1,10 +1,10 @@
 //! Quad extrusion without compacting control IDs or changing surviving face slots.
 use super::{Cage, EdgeCrease, Result, VertexCrease, bad, key};
 use cad_values::Vec3;
-use solidcraft_geom::form_services::form_cage::{self as kernel, ExtrusionSelection};
+use solidcraft_kernel::form_services::form_cage::{self as kernel, ExtrusionSelection};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub use solidcraft_geom::form_services::form_cage::ExtrusionWall as Wall;
+pub use solidcraft_kernel::form_services::form_cage::ExtrusionWall as Wall;
 
 pub struct Extrusion {
     pub cage: Cage,

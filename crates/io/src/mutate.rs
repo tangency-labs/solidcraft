@@ -27,9 +27,9 @@ fn stl_survives_mutation() {
 #[test]
 fn obj_survives_mutation() {
     let good = crate::obj(&[("Cube".into(), cube())]).into_bytes();
-    assert!(crate::read_obj(&good, "fuzz").is_ok());
+    assert!(crate::read_obj(&good, "fuzz", &mut |_| Err(String::new())).is_ok());
     survives("OBJ", &mutations(&good, true, 0x0b1), usize::MAX, |b| {
-        crate::read_obj(b, "fuzz").ok().map(|(objects, _)| objects.iter().map(|o| o.triangles.len()).sum())
+        crate::read_obj(b, "fuzz", &mut |_| Err(String::new())).ok().map(|(objects, _)| objects.iter().map(|o| o.triangles.len()).sum())
     });
 }
 
@@ -246,7 +246,7 @@ fn designs_survive_mutation() {
         corner_normals: Default::default(),
         fan_diagonals: Default::default(),
     };
-    let preview = crate::DesignPreview { meshes: vec![mesh] };
+    let preview = crate::DesignPreview { meshes: vec![mesh], ..Default::default() };
     let container = crate::write_design_container_with_preview(&doc, crate::DesignCompression::Fast, Some(&preview)).unwrap();
     assert!(crate::read_design(&container).is_ok() && crate::read_design_preview(&container).is_some());
     survives("design container", &mutations(&container, false, 0xde5), usize::MAX, |b| {

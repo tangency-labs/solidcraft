@@ -30,15 +30,9 @@ use super::checks::{Ended, HealedBody, ImportChecks};
 use super::{FileMaterial, ImportIssue, ImportReport, ImportedBody, StepImport, StepNode};
 use crate::{KernelError, Result};
 
-/// Where converted imports are kept, and who computed them.
-pub trait ImportStore: Send + Sync {
-    /// Who computes what this store keeps: an entry is found only by the same identity.
-    fn identity(&self) -> &str;
-    /// The bytes kept under `key` (64 lowercase hex digits), if any.
-    fn read(&self, key: &str) -> Option<Vec<u8>>;
-    /// Keep `bytes` under `key`; a failure is only an import read again next time.
-    fn write(&self, key: &str, bytes: &[u8]);
-}
+/// Where converted imports are kept, and who computed them: kernel-api's trait, so a build with
+/// no kernel names it too.
+pub use solidcraft_kernel_api::import::ImportStore;
 
 static STORE: RwLock<Option<Arc<dyn ImportStore>>> = RwLock::new(None);
 
@@ -67,11 +61,12 @@ pub fn with_import_store<R>(store: Arc<dyn ImportStore>, f: impl FnOnce() -> R) 
     f()
 }
 
-/// The installed store, with the key of `text` read selecting `body_index` and healing or not
-/// (`heal`) under this thread's rigor.
-pub(super) fn find(text: &str, body_index: Option<usize>, heal: bool) -> Option<(Arc<dyn ImportStore>, String)> {
+/// The installed store, with the key of `text` read selecting `body_index`, healing or not
+/// (`heal`), and reading closed-shell surface models as surfaces or solids
+/// (`closed_surface_models`) under this thread's rigor.
+pub(super) fn find(text: &str, body_index: Option<usize>, heal: bool, closed_surface_models: bool) -> Option<(Arc<dyn ImportStore>, String)> {
     let store = ON_THREAD.with(|s| s.borrow().clone()).or_else(|| STORE.read().unwrap_or_else(PoisonError::into_inner).clone())?;
-    let key = key(store.identity(), text, body_index, heal, &format!("{:?}", crate::rigor::rigor()));
+    let key = key(store.identity(), text, body_index, heal, closed_surface_models, &format!("{:?}", crate::rigor::rigor()));
     Some((store, key))
 }
 
@@ -80,9 +75,9 @@ pub(super) fn find(text: &str, body_index: Option<usize>, heal: bool) -> Option<
 /// 4: bodies keep the material the file states, so an import kept before that is read again.
 const MAGIC: &[u8; 8] = b"SCSTEPI4";
 
-fn key(identity: &str, text: &str, body_index: Option<usize>, heal: bool, rigor: &str) -> String {
+fn key(identity: &str, text: &str, body_index: Option<usize>, heal: bool, closed_surface_models: bool, rigor: &str) -> String {
     let text = Sha256::digest(text.as_bytes());
-    let what = serde_json::json!([MAGIC.as_slice(), identity, format!("{text:x}"), body_index, heal, rigor]);
+    let what = serde_json::json!([MAGIC.as_slice(), identity, format!("{text:x}"), body_index, heal, rigor, closed_surface_models]);
     format!("{:x}", Sha256::digest(what.to_string().as_bytes()))
 }
 
@@ -346,6 +341,9 @@ struct KeptBody {
     closed: bool,
     file_faces: usize,
     refused: Option<String>,
+    /// What the body's notes say of how it was imported.
+    #[serde(default)]
+    import_note: Option<String>,
     hidden: bool,
     layer: Option<String>,
     #[serde(default)]
@@ -455,6 +453,7 @@ fn encode_with(read: &StepImport, check: Option<(&[ImportIssue], &[HealedBody])>
             closed: b.closed,
             file_faces: b.file_faces,
             refused: b.refused.clone(),
+            import_note: b.body.import_note.as_deref().map(str::to_owned),
             hidden: b.hidden,
             layer: b.layer.clone(),
             material: b.material.clone(),
@@ -531,28 +530,22 @@ pub(super) fn decode(bytes: &[u8]) -> Result<StepImport> {
     if &magic != MAGIC {
         return Err(invalid("another format"));
     }
-    let take = |rest: &mut &[u8], len: u64| -> Result<Vec<u8>> {
-        let len = usize::try_from(len).ok().filter(|n| *n <= rest.len()).ok_or_else(|| invalid("cut short"))?;
-        let (head, tail) = rest.split_at(len);
-        *rest = tail;
-        Ok(head.to_vec())
-    };
     let mut len = [0u8; 8];
     rest.read_exact(&mut len).map_err(invalid)?;
-    let record = take(&mut rest, u64::from_le_bytes(len))?;
-    let kept: Kept = serde_json::from_slice(&record).map_err(invalid)?;
+    let kept: Kept = serde_json::from_slice(take(&mut rest, u64::from_le_bytes(len))?).map_err(invalid)?;
     let count = kept.bodies.len();
     let healed = kept.check.as_ref().map_or(0, |c| c.healed.len());
     if count > super::MAX_BODIES || healed > count || kept.shares.len() > count + healed {
         return Err(invalid("too many bodies"));
     }
-    let mut body_breps = Vec::with_capacity(count);
+    // The B-reps are read where they are in `bytes`, not copied: the bodies', then the healed
+    // parts'.
+    let mut breps = Vec::with_capacity(count + healed);
     for b in &kept.bodies {
-        body_breps.push(take(&mut rest, b.bytes)?);
+        breps.push(take(&mut rest, b.bytes)?);
     }
-    let mut heal_breps = Vec::with_capacity(healed);
     for h in kept.check.iter().flat_map(|c| &c.healed) {
-        heal_breps.push(take(&mut rest, h.bytes)?);
+        breps.push(take(&mut rest, h.bytes)?);
     }
     // The shares' B-reps up to the first one cut short: a share before it that does not decode
     // is still the error, as when each share was decoded as it was taken.
@@ -575,7 +568,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<StepImport> {
         return Err(invalid("bytes after the last body"));
     }
     // The bodies' and healed parts' B-reps, each decoded on its own, taken below in order.
-    let mut decoded = decode_breps(body_breps.iter().chain(&heal_breps)).into_iter();
+    let mut decoded = decode_breps(&breps).into_iter();
     let mut next_decoded = || decoded.next().unwrap_or_else(|| Err(invalid("missing body")));
     let shared = |body: crate::Body, share: Option<(usize, [[f64; 4]; 4])>| -> Result<crate::Body> {
         Ok(match share {
@@ -587,6 +580,10 @@ pub(super) fn decode(bytes: &[u8]) -> Result<StepImport> {
     for b in kept.bodies {
         let body = shared(next_decoded()?, b.share)?;
         b.measure.seed(&body)?;
+        let body = match b.import_note {
+            Some(note) => body.with_import_note(note),
+            None => body,
+        };
         b.known.seed(&body);
         bodies.push(ImportedBody {
             source_item: b.source_item,
@@ -640,11 +637,19 @@ pub(super) fn decode(bytes: &[u8]) -> Result<StepImport> {
     })
 }
 
+/// The next `len` bytes of `rest`, borrowed from the same bytes, and `rest` moved past them.
+fn take<'a>(rest: &mut &'a [u8], len: u64) -> Result<&'a [u8]> {
+    let whole: &'a [u8] = rest;
+    let len = usize::try_from(len).ok().filter(|n| *n <= whole.len()).ok_or_else(|| invalid("cut short"))?;
+    let (head, tail) = whole.split_at(len);
+    *rest = tail;
+    Ok(head)
+}
+
 /// Each B-rep decoded as the model cache decodes its bodies, on threads, in order: a decode
 /// reads only its own bytes, so the bodies and the first error are those of a serial decode.
-fn decode_breps<'a>(breps: impl IntoIterator<Item = &'a Vec<u8>>) -> Vec<Result<crate::Body>> {
-    let breps: Vec<&[u8]> = breps.into_iter().map(Vec::as_slice).collect();
-    crate::par::map_on_threads(&breps, super::parallel::workers(), |brep| {
+fn decode_breps(breps: &[&[u8]]) -> Vec<Result<crate::Body>> {
+    crate::par::map_on_threads(breps, super::parallel::workers(), |brep| {
         #[cfg(test)]
         if std::thread::current().name() == Some("solidcraft-each") {
             DECODED_ON_HELPERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -705,6 +710,10 @@ pub(super) fn decode_serial(bytes: &[u8]) -> Result<StepImport> {
     for (b, brep) in kept.bodies.into_iter().zip(body_breps) {
         let body = shared(&brep, b.share)?;
         b.measure.seed(&body)?;
+        let body = match b.import_note {
+            Some(note) => body.with_import_note(note),
+            None => body,
+        };
         bodies.push(ImportedBody {
             source_item: b.source_item,
             face_origin: b.face_origin,

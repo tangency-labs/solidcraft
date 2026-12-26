@@ -59,7 +59,7 @@ pub fn is_reflection(m: &Mat) -> bool {
 
 /// The mirror plane of `m` in world coordinates.
 pub fn world_plane(doc: &Document, st: Option<&ModelState>, plane: &PlaneRef, frame: u64) -> Result<Plane> {
-    world_plane_in(doc, st, plane, frame, &doc.component_transform(frame), &doc.param_values().0)
+    world_plane_in(doc, st, plane, frame, &doc.component_transform(frame), &doc.evaluation_values())
 }
 
 /// [`world_plane`], given where component `frame` is placed in the world (`f`) and the values of
@@ -141,10 +141,11 @@ impl<'a> Lookup<'a> {
         }
     }
 
-    /// [`Document::param_values`].
+    /// [`Document::evaluation_values`]: a plane's offset or origin like `1 - w` reads its bare
+    /// number in the design's unit, as the features read it (#31221).
     fn values(&mut self) -> &BTreeMap<String, Value> {
         let doc = self.doc;
-        self.vals.get_or_insert_with(|| doc.param_values().0)
+        self.vals.get_or_insert_with(|| doc.evaluation_values())
     }
 
     /// [`mid_plane`] of what `component` shows, square to `axis`.
@@ -187,6 +188,47 @@ fn placed_by(lookup: &mut Lookup, st: Option<&ModelState>, m: &OccurrenceMirror)
         return Err(DocError::Invalid("the mirrored placement is not a rigid move".into()));
     }
     Ok(local)
+}
+
+/// What an open says of the mirrored occurrences `doc`, a design as it opened, holds elsewhere
+/// than this version mirrors them. A design saved before #31221 placed them by the millimetre
+/// reading of a plane offset or origin like `1 - w`; the refresh that ends the open moves them,
+/// and they must not move without a word. Nothing is said, and nothing worked out, of a design
+/// in millimetres or without such a plane.
+pub fn moving_after_open(doc: &Document, st: Option<&ModelState>) -> Vec<String> {
+    /// The most occurrences named one by one.
+    const NAMED: usize = 20;
+    let in_millimetres = crate::expr::unit_info(doc.units.trim()).is_none_or(|(_, scale)| scale == 1.0);
+    if in_millimetres || doc.assembly.mirrors.is_empty() {
+        return Vec::new();
+    }
+    let reads = |json: serde_json::Result<String>| json.is_ok_and(|json| crate::eval::plane_length_in_design_unit(&json));
+    if !doc.assembly.mirrors.iter().any(|m| reads(serde_json::to_string(&m.plane)))
+        && !doc.features.iter().any(|f| reads(serde_json::to_string(&f.kind)))
+    {
+        return Vec::new();
+    }
+    let moves: HashMap<u64, Mat> = follow(doc, st).0.into_iter().collect();
+    let moving: Vec<&Occurrence> = doc
+        .occurrences
+        .iter()
+        .filter(|o| moves.get(&o.id).is_some_and(|to| to.iter().flatten().zip(o.transform.iter().flatten()).any(|(a, b)| (a - b).abs() > 1e-6)))
+        .collect();
+    let mut said: Vec<String> = moving
+        .iter()
+        .take(NAMED)
+        .map(|o| {
+            format!(
+                "{} is mirrored elsewhere than where the design was saved: a plane offset or origin like `1 - w` now reads its bare number in the design's unit ({})",
+                o.name,
+                doc.units.trim()
+            )
+        })
+        .collect();
+    if moving.len() > NAMED {
+        said.push(format!("{} more mirrored occurrences are elsewhere for the same reason", moving.len() - NAMED));
+    }
+    said
 }
 
 /// The occurrences whose placement the design's mirror relations change, with where they go,
@@ -380,16 +422,13 @@ mod tests {
         let turned = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [5.0, -3.0, 2.0, 1.0]];
         doc.occurrences.iter_mut().filter(|o| o.component == sub).for_each(|o| o.transform = turned);
         let first = doc.occurrences.iter().find(|o| o.component == a).cloned().unwrap();
-        let mut next = doc.next_id.max(1);
         while doc.occurrences.len() < 100_000 {
             let k = doc.occurrences.len();
             let mut o = first.clone();
-            (o.id, o.name, o.parent) = (next, format!("A:{k}"), if k.is_multiple_of(2) { sub } else { 0 });
+            (o.id, o.name, o.parent) = (doc.allocate_model_id().unwrap(), format!("A:{k}"), if k.is_multiple_of(2) { sub } else { 0 });
             o.transform[3][0] = k as f64;
             doc.occurrences.push(o);
-            next += 1;
         }
-        doc.next_id = next;
         let plane = PlaneRef::Custom { plane: Plane::from_normal(Vec3::new(-7.0, 0.0, 0.0), Vec3::new(1.0, 0.2, 0.0)).unwrap() };
         let local = reflection(&Plane::from_normal(Vec3::new(0.0, 0.0, 0.0), Vec3::X).unwrap());
         let ids: Vec<u64> = doc.occurrences.iter().map(|o| o.id).collect();
@@ -429,16 +468,13 @@ mod tests {
             });
         }
         let first = doc.occurrences.iter().find(|o| o.component == a).cloned().unwrap();
-        let mut next = doc.next_id.max(1);
         while doc.occurrences.len() < 2 * MAX_MIRRORS {
             let k = doc.occurrences.len();
             let mut o = first.clone();
-            (o.id, o.name) = (next, format!("A:{k}"));
+            (o.id, o.name) = (doc.allocate_model_id().unwrap(), format!("A:{k}"));
             o.transform[3][0] = k as f64;
             doc.occurrences.push(o);
-            next += 1;
         }
-        doc.next_id = next;
         let plane = PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "YZ".into() }), distance: crate::Expr::new("p19999") };
         let local = reflection(&Plane::from_normal(Vec3::new(0.0, 0.0, 0.0), Vec3::X).unwrap());
         let ids: Vec<u64> = doc.occurrences.iter().map(|o| o.id).collect();

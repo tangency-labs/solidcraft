@@ -18,7 +18,8 @@
 //! import for `assemble`, and holds it for the operations that follow. A kernel that does not
 //! import it is a fallback, refused when the run refuses solidcore's answers. The body itself, its
 //! record and its history are solidcore's either way. The features that build assemblies (emboss,
-//! raised band, lip) stay feature code in `feature-plastic`.
+//! raised band, lip) stay feature code in `feature-plastic`; a kernel that raises a lip's band
+//! itself is asked for it first ([`held_raise_band`]), so a body it holds is not taken apart.
 
 use solidcraft_kernel_api::{Modelling, OpKind};
 
@@ -27,6 +28,7 @@ pub use solidcraft_kernel_api::assembly::{AEdge, AFace, AUse, Assembly, Assembly
 use solidcraft_kernel_api::record::brep::history::FaceProv;
 
 use crate::{Body, Result, Which, which};
+use solidcraft_kernel_api::record::Vec3;
 use solidcraft_kernel_solidcore::backend::Solidcore;
 
 /// The body `assembly` builds, with the history over the one operand `from` whose faces are
@@ -51,6 +53,24 @@ pub fn body(assembly: &Assembly) -> Result<Body> {
     match which(OpKind::Assemble) {
         Which::Solidcore => taken(Solidcore.assemble(assembly, None)),
     }
+}
+
+/// The band of the planar face of `body` at `at` raised by `height` along the face's normal,
+/// `width` wide along its outer loop (`outside`) or its inner loop (a plastic part's lip), as the
+/// kernel holding `body` raises it ([`solidcraft_kernel_api::HeldKernel::raise_band`]) when the
+/// route asks that kernel first for assembling: its body, adopted with its history over `[body]`,
+/// or its refusal. `None` when the body is solidcore's or another kernel's, or the kernel does not
+/// raise bands, fails or panics (counted, logged; never refused for the run's fallback policy):
+/// the lip is built from solidcore's form of the body then (`feature-plastic`'s
+/// `lip::raise_band`), as every assembly is.
+pub fn held_raise_band(body: &Body, at: Vec3, width: f64, height: f64, outside: bool) -> Option<Result<Body>> {
+    let held = body.held_body()?;
+    let what = OpKind::Assemble.name();
+    if solidcraft_kernel_api::asked::active_for(what)?.backend() != held.backend() {
+        return None;
+    }
+    let made = crate::held_kernel::offer(what, |k| k.raise_band(held, at, width, height, outside))?;
+    Some(made.and_then(|made| solidcraft_kernel_solidcore::adopt::made_from(made, body)))
 }
 
 /// Solidcore's assembled body `made`, taken by the kernel the route asks first for assembling

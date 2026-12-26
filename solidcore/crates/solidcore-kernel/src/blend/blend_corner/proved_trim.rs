@@ -27,9 +27,10 @@ use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::kernel::Kernel;
-use crate::math::Point3;
+use crate::math::{Point2, Point3};
 use crate::nurbs::b_spline_curve::p2::ControlPointForm;
 use crate::nurbs::b_spline_curve::BSplineCurve;
+use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::crv_fit::p1::ParamMethod;
 use crate::surface::surface::exact_pieces::certified_lift;
 use crate::surface::surface::p4::NoObject;
@@ -126,7 +127,7 @@ pub fn lifted_trim(
     if !dropped.success || dropped.gap > tol {
         return Ok(None);
     }
-    let mut count = 8;
+    let mut count: usize = 8;
     loop {
         k.check_cancelled(OP)?;
         let mut params = Vec::new();
@@ -145,6 +146,14 @@ pub fn lifted_trim(
             guess = foot;
             params.push(t);
             feet.push(Point3::new(foot.x, foot.y, 0.0));
+        }
+        // a foot at an end of the edge on a pole of the round takes the free parameter the
+        // trim arrives at it with
+        for (end, near, next) in [
+            (0, 1, 2),
+            (count, count.saturating_sub(1), count.saturating_sub(2)),
+        ] {
+            on_pole_as_arrived(k, surface, &domain, &mut feet, [end, near, next], tol)?;
         }
         let mut fitted = BSplineCurve::create_interpolating_curve_with_params(
             ParamMethod::ChordLength,
@@ -168,9 +177,65 @@ pub fn lifted_trim(
     }
 }
 
+/// Where `feet[end]` lies on a pole of `surface` (a side of `domain` the surface collapses
+/// along to one point, [`Surface::is_singularity`] at `tol`), its free parameter along that
+/// side as the trim arrives at it: carried on in a line from the feet `near` and `next`
+/// beside it (the feet are at even steps of the edge's parameter). Every value of the free
+/// parameter names the pole's one point, so the foot's own is whatever the solve drifted
+/// to, and the trim fitted through it turned along the pole to reach it: a dog leg the body
+/// check refuses (`Bad UVTrimCurve Near Pole`), and only proved within `tol` once cut into
+/// [`MOST`] intervals (SolidCraft #28481: a ball's end section from its rim to its pole, the
+/// pole's foot at u = 0.74 where the section runs at u = 0). The foot keeps its point, the
+/// pole; the trim is proved against the edge after this as before. The value is held in
+/// `domain`. A foot off every pole is left as it is.
+///
+/// # Errors
+///
+/// Those of the singularity test.
+fn on_pole_as_arrived(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &Extent2d,
+    feet: &mut [Point3],
+    [end, near, next]: [usize; 3],
+    tol: f64,
+) -> Result<()> {
+    let (Some(&at), Some(&a), Some(&b)) = (feet.get(end), feet.get(near), feet.get(next)) else {
+        return Ok(());
+    };
+    let sing = surface.is_singularity(k, Point2::new(at.x, at.y), tol, false)?;
+    if !sing.singular {
+        return Ok(());
+    }
+    let (lo, hi) = (domain.min(), domain.max());
+    let side = |x: f64, lo: f64, hi: f64| {
+        let reach = 1e-9 * (1.0 + (hi - lo).abs());
+        (x - lo).abs() <= reach || (x - hi).abs() <= reach
+    };
+    let carried = |a: f64, b: f64, lo: f64, hi: f64| (2.0 * a - b).max(lo).min(hi);
+    let held = match sing.direction {
+        // a pole of constant v: u runs along it
+        SurfParamType::U if side(at.y, lo.y, hi.y) => {
+            Point3::new(carried(a.x, b.x, lo.x, hi.x), at.y, 0.0)
+        }
+        SurfParamType::V if side(at.x, lo.x, hi.x) => {
+            Point3::new(at.x, carried(a.y, b.y, lo.y, hi.y), 0.0)
+        }
+        _ => return Ok(()),
+    };
+    if !(held.x.is_finite() && held.y.is_finite()) {
+        return Ok(());
+    }
+    if let Some(slot) = feet.get_mut(end) {
+        *slot = held;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::curve::curve::CurveKind;
     use crate::curve::line::Line;
     use crate::geom::axis2_placement::Axis2Placement;
     use crate::nurbs::b_spline_surface::BSplineSurface;
@@ -271,6 +336,49 @@ mod tests {
                 Point3::new(0.4, 0.0, 0.0),
             ]
         );
+    }
+
+    /// `S(u, v) = (v (2u - 1), v, v + u^2 v^2)` over the unit square: a fan that collapses to
+    /// the origin along `v = 0`, a pole.
+    fn fan() -> Surface {
+        // the Bezier points of x = 2uv - v, y = v, z = v + u^2 v^2 at (i/2, j/2) blossoms
+        let point = |i: usize, j: usize| {
+            let (u, v) = (i as f64 / 2.0, j as f64 / 2.0);
+            // u^2 blossoms to 0, 0, 1 and v^2 to 0, 0, 1 at i, j = 0, 1, 2
+            let (uu, vv) = ([0.0, 0.0, 1.0][i], [0.0, 0.0, 1.0][j]);
+            CPoint::new(2.0 * u * v - v, v, v + uu * vv, 1.0)
+        };
+        let rows = (0..3)
+            .map(|i| (0..3).map(|j| point(i, j)).collect())
+            .collect();
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let net = NlSurface::new(rows, 2, 2, knots.clone(), knots).unwrap();
+        Surface::from(BSplineSurface::from_nurb(net, false))
+    }
+
+    /// SolidCraft #28481: an edge that runs into the fan's pole along its iso line
+    /// `u = 0.6`, `S(0.6, 1 - t)`. Its trim is that line to its end: the end's foot, the pole,
+    /// takes the `u` the trim arrives with, not one the solve drifts to along the pole, and
+    /// the trim runs along no part of the pole.
+    #[test]
+    fn an_edge_into_a_pole_lifts_to_a_trim_that_arrives_on_its_own_line() {
+        let k = Kernel::default();
+        let tol = 1e-6;
+        // (0.2 v, v, v + 0.36 v^2) at v = 1 - t, a quadratic: its Bezier points
+        let edge = Curve::from(spline(
+            &[[0.2, 1.0, 1.36], [0.1, 0.5, 0.5], [0.0, 0.0, 0.0]],
+            3,
+        ));
+        let trim = lifted_trim(&k, &fan(), &edge, tol).unwrap().unwrap();
+        let CurveKind::BSpline(fitted) = trim.kind() else {
+            panic!("a fitted trim is a B-spline");
+        };
+        let (points, _) = fitted.control_polygon().unwrap();
+        for p in &points {
+            assert!((p.x - 0.6).abs() < 1e-9, "{points:?}");
+        }
+        let end = trim.evaluate_point(&k, 1.0).unwrap();
+        assert!(end.y.abs() < 1e-9, "{end:?}");
     }
 
     /// The curve `S(t, 0.2 + 0.6 t)` runs across the trough from one side of it to the

@@ -343,6 +343,28 @@ pub(crate) fn cancel(ctx: &egui::Context, id: egui::Id) {
     ctx.data_mut(|d| d.remove::<State>(id));
 }
 
+/// The centre ball's fill and rim.
+const BALL: Color32 = Color32::from_gray(235);
+const BALL_RIM: Color32 = Color32::from_gray(60);
+
+/// The triad drawn but not live: where it would go, before anything is picked. It takes no
+/// pointer input, so a click goes to the model under it.
+pub(crate) fn paint_preview(painter: &egui::Painter, proj: &Proj, t: &Triad) {
+    let Some(sh) = mm_per_px(proj, t.center).and_then(|mm| shapes(proj, t, mm * LEN_PX)) else { return };
+    let tk = Tokens::get();
+    let col = |i: usize| tk.axes()[i.min(2)].gamma_multiply(0.7);
+    for (i, pts) in &sh.rings {
+        painter.add(Shape::line(pts.clone(), Stroke::new(1.8, col(*i))));
+    }
+    for (i, q) in &sh.planes {
+        painter.extend(projected_polygon(q, col(*i).gamma_multiply(0.35), Stroke::new(1.0, col(*i))));
+    }
+    for (i, a, b, _) in &sh.arrows {
+        arrow(painter, *a, *b, col(*i), false);
+    }
+    painter.circle(sh.ball, 6.0, BALL, Stroke::new(1.5, BALL_RIM));
+}
+
 /// Hit-test before registering the dynamic egui drag widget or changing the camera.
 pub(crate) fn contains_pointer(proj: &Proj, t: &Triad, p: Pos2) -> bool {
     mm_per_px(proj, t.center).and_then(|scale| shapes(proj, t, scale * LEN_PX)).is_some_and(|sh| hit(&sh, p).is_some())
@@ -390,20 +412,38 @@ pub fn take_click(ui: &egui::Ui, id: egui::Id) -> Option<Handle> {
     })
 }
 
-/// Draw the triad and run a drag on it. `step` is the distance snap step.
+/// Draw the triad and run a drag on it. `step` is the distance snap step in millimetres.
 pub fn show(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::Id, t: &Triad, step: f64) -> Option<Drag> {
     show_mode(ui, painter, proj, id, t, step, false)
 }
-pub(crate) fn show_mode(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::Id, t: &Triad, step: f64, scale: bool) -> Option<Drag> {
-    show_with(ui, painter, proj, id, t, step, scale, false)
+
+/// Run a move drag with the caller's snap setting. `None` skips distance and angle snapping.
+pub(crate) fn show_with_snap(ui: &egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::Id, t: &Triad, step: Option<f64>) -> Option<Drag> {
+    show_with(ui, painter, proj, id, t, step, false, false)
 }
+
+pub(crate) fn show_mode(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::Id, t: &Triad, step: f64, scale: bool) -> Option<Drag> {
+    // Form can omit distance snapping while keeping the five-degree angle steps.
+    show_with(ui, painter, proj, id, t, Some(step), scale, false)
+}
+
 /// As [`show`], with rings that report the turn unsnapped, for the caller to hold its own
 /// angle at the round ones ([`sticky_angle`]).
 pub(crate) fn show_sticky_rings(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::Id, t: &Triad, step: f64) -> Option<Drag> {
-    show_with(ui, painter, proj, id, t, step, false, true)
+    show_with(ui, painter, proj, id, t, Some(step), false, true)
 }
+
 #[allow(clippy::too_many_arguments)]
-fn show_with(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::Id, t: &Triad, step: f64, scale: bool, sticky: bool) -> Option<Drag> {
+fn show_with(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    proj: &Proj,
+    id: egui::Id,
+    t: &Triad,
+    step: Option<f64>,
+    scale: bool,
+    sticky: bool,
+) -> Option<Drag> {
     let tk = Tokens::get();
     ui.data_mut(|d| d.remove::<Handle>(id.with("click")));
     let l = mm_per_px(proj, t.center)? * LEN_PX;
@@ -460,11 +500,11 @@ fn show_with(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::
             arrow(painter, *a, *b, col(Handle::Axis(*i), *i), hot(Handle::Axis(*i)));
         }
     }
-    let bc = if hot(Handle::Ball) { tk.accent } else { Color32::from_gray(235) };
+    let bc = if hot(Handle::Ball) { tk.accent } else { BALL };
     if scale {
         painter.rect_filled(Rect::from_center_size(sh.ball, vec2(12.0, 12.0)), 1.0, bc);
     } else {
-        painter.circle(sh.ball, 6.0, bc, Stroke::new(1.5, Color32::from_gray(60)));
+        painter.circle(sh.ball, 6.0, bc, Stroke::new(1.5, BALL_RIM));
     }
     // The handle under the press itself, owned as `hovered` is (this layer, inside the view): a
     // press and release in one frame can end with the pointer somewhere else, even off the triad.
@@ -492,7 +532,8 @@ fn show_with(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::
     ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     let r = crate::motion::handle(ui, Rect::from_center_size(p, vec2(24.0, 24.0)), id.with("hit"), Sense::drag());
     // Free drag is driven by the per-frame thread-local set from prefs::manipulator_free_held.
-    let free = crate::tool_modifiers::manipulator_free();
+    let free = crate::tool_modifiers::manipulator_free() || step.is_none();
+    let step = step.unwrap_or(0.0);
     if state.is_some() || r.dragged() || r.drag_started() {
         crate::tool_modifiers::set_manipulator_dragging(true);
     }
