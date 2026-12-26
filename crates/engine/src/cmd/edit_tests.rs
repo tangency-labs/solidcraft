@@ -7916,3 +7916,80 @@ fn editing_a_chamfers_angle_beside_its_second_distance_is_refused_not_ignored() 
     let error = s.execute("timeline.edit", &json!({"feature": "Ch", "set": {"distance2": "1"}})).unwrap_err().to_string();
     assert!(error.contains("not both"), "{error}");
 }
+
+#[test]
+fn timeline_suppress_by_expression_follows_parameters_rename_undo_and_roundtrip() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "len", "expression": "150 mm", "unit": "mm"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Base"}));
+    let rib_id =
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [30, 0, 0], "body_name": "Rib", "name": "Rib"}))["feature"]
+            .as_u64()
+            .unwrap();
+    assert_eq!(s.model.state().bodies.len(), 2);
+
+    // Invalid / dimensioned / conflicting calls are refused cleanly.
+    assert!(s.execute("timeline.suppress", &json!({"feature": "Rib", "expression": "len"})).is_err());
+    assert!(s.execute("timeline.suppress", &json!({"feature": "Rib", "suppressed": true, "expression": "1"})).is_err());
+
+    // Set NX-style expression: active when len > 100 mm (1), suppressed otherwise (0).
+    let res = run(&mut s, "timeline.suppress", json!({"feature": "Rib", "expression": "if(gt(len, 100 mm), 1, 0)"}));
+    assert_eq!(res["suppressed"], json!(false));
+    assert_eq!(res["expression"], json!("if(gt(len, 100 mm), 1, 0)"));
+    assert_eq!(s.model.state().bodies.len(), 2);
+
+    // Inspect reports suppress_expr.
+    let info = run(&mut s, "timeline.inspect", json!({"feature": "Rib"}));
+    assert_eq!(info["suppress_expr"], json!("if(gt(len, 100 mm), 1, 0)"));
+
+    // Deleting the referenced parameter is refused while the suppression expression uses it.
+    assert!(s.execute("parameters.delete", &json!({"name": "len"})).is_err());
+
+    // Changing len below 100 mm suppresses Rib automatically in one rebuild.
+    let changed = run(&mut s, "parameters.change", json!({"name": "len", "expression": "80 mm"}));
+    assert_eq!(changed["switched"], json!([{"feature": rib_id, "name": "Rib", "suppressed": true}]));
+    assert!(s.doc.feature(rib_id).unwrap().suppressed);
+    assert_eq!(s.model.state().bodies.len(), 1);
+
+    // Renaming the parameter rewrites the suppression expression and keeps it working.
+    run(&mut s, "parameters.rename", json!({"name": "len", "new_name": "plate_len"}));
+    assert_eq!(s.doc.feature(rib_id).unwrap().suppress_expr.as_deref(), Some("if(gt(plate_len, 100 mm), 1, 0)"));
+
+    // Raising plate_len above 100 mm unsuppresses Rib automatically.
+    let changed = run(&mut s, "parameters.change", json!({"name": "plate_len", "expression": "140 mm"}));
+    assert_eq!(changed["switched"], json!([{"feature": rib_id, "name": "Rib", "suppressed": false}]));
+    assert!(!s.doc.feature(rib_id).unwrap().suppressed);
+    assert_eq!(s.model.state().bodies.len(), 2);
+
+    // Save and reload preserves suppress_expr.
+    let saved = serde_json::to_string(&s.doc).unwrap();
+    let reopened = solidcraft_doc::format::read(&saved).unwrap();
+    assert_eq!(reopened.feature(rib_id).unwrap().suppress_expr.as_deref(), Some("if(gt(plate_len, 100 mm), 1, 0)"));
+
+    // Clearing via expression: null removes the expression and allows deleting the parameter.
+    run(&mut s, "timeline.suppress", json!({"feature": "Rib", "expression": null}));
+    assert!(s.doc.feature(rib_id).unwrap().suppress_expr.is_none());
+    run(&mut s, "parameters.delete", json!({"name": "plate_len"}));
+
+    // Undo restores the parameter and the suppression expression.
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.feature(rib_id).unwrap().suppress_expr.as_deref(), Some("if(gt(plate_len, 100 mm), 1, 0)"));
+
+    // Point 1: a suppression expression that stops working keeps the old state and reports a warning.
+    run(&mut s, "parameters.add", json!({"name": "n", "expression": "1", "unit": ""}));
+    run(&mut s, "timeline.suppress", json!({"feature": "Rib", "expression": "1 / n"}));
+    assert!(!s.doc.feature(rib_id).unwrap().suppressed);
+    let div0 = run(&mut s, "parameters.change", json!({"name": "n", "expression": "0"}));
+    assert!(!s.doc.feature(rib_id).unwrap().suppressed, "failing expression leaves feature in previous state");
+    let warns = div0["suppression_warnings"].as_array().expect("suppression_warnings reported");
+    assert!(warns.iter().any(|w| w.as_str().is_some_and(|t| t.contains("Rib"))), "{div0}");
+
+    // Point 5: pasting a feature re-evaluates its suppression expression against current parameters.
+    run(&mut s, "timeline.suppress", json!({"feature": "Rib", "expression": "if(gt(plate_len, 100 mm), 1, 0)"}));
+    run(&mut s, "timeline.copy", json!({"features": ["Rib"]}));
+    run(&mut s, "parameters.change", json!({"name": "plate_len", "expression": "80 mm"}));
+    let pasted = run(&mut s, "timeline.paste", json!({}));
+    let pasted_id = pasted["pasted"][0]["id"].as_u64().unwrap();
+    assert!(s.doc.feature(pasted_id).unwrap().suppressed, "pasted feature evaluates expression against current plate_len=80 mm");
+}

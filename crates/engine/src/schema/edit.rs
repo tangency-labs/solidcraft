@@ -824,10 +824,16 @@ pub struct TimelineSuppressParams {
     #[schemars(with = "FolderIds")]
     pub groups: Option<FolderIds>,
     /// True to suppress, false to bring back. Default: toggle: all of them are suppressed unless
-    /// all already are, then all are brought back. `null` is read as absent.
+    /// all already are, then all are brought back. `null` is read as absent. Cannot be combined
+    /// with a non-empty `expression`.
     #[serde(default, deserialize_with = "suppressed_flag", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<bool>")]
     pub suppressed: Option<bool>,
+    /// Optional parameter expression driving suppression (`<= 0` suppresses, `> 0` keeps active).
+    /// Pass `null` or `""` to clear an existing expression and return to manual suppression.
+    #[serde(default, deserialize_with = "suppress_expression_arg", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<String>")]
+    pub expression: Option<Option<String>>,
 }
 
 fn suppressed_flag<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
@@ -838,12 +844,24 @@ fn suppressed_flag<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::E
     }
 }
 
+fn suppress_expression_arg<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(Some(None)),
+        Value::String(s) if s.trim().is_empty() => Ok(Some(None)),
+        Value::String(s) => Ok(Some(Some(s))),
+        _ => Err(D::Error::custom(whole("`expression` must be text or null"))),
+    }
+}
+
 /// What `timeline.suppress` returns: one feature given alone is named by `feature`; folders add
 /// `joints` and `groups`.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct TimelineSuppressResult {
     #[serde(flatten)]
     pub changed: SuppressChanged,
+    /// The suppression expression set by this call, when one was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expression: Option<String>,
     /// Features that worked before the change and now fail. Absent when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failing: Vec<FailingFeature>,
@@ -868,8 +886,9 @@ pub enum SuppressChanged {
     Features {
         /// The features changed, by id.
         features: Vec<u64>,
-        /// Whether they are suppressed now.
-        suppressed: bool,
+        /// Whether they are suppressed now. Omitted when clearing expressions preserves mixed states.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        suppressed: Option<bool>,
     },
     /// Timeline folders were given.
     Folders {
@@ -880,8 +899,9 @@ pub enum SuppressChanged {
         /// The folders given, by id.
         #[schemars(with = "Vec<u64>")]
         groups: Vec<ObjectId>,
-        /// Whether they are suppressed now.
-        suppressed: bool,
+        /// Whether they are suppressed now. Omitted when clearing expressions preserves mixed states.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        suppressed: Option<bool>,
     },
 }
 
@@ -1090,6 +1110,9 @@ pub struct FeatureInfo {
     /// The type, in words.
     pub type_name: String,
     pub suppressed: bool,
+    /// Optional parameter expression driving `suppressed` (`<= 0` suppresses, `> 0` keeps active).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suppress_expr: Option<String>,
     /// Whether the feature is after the history marker, so it is not built.
     pub rolled_back: bool,
     /// The fields `timeline.edit`'s `set` changes, with their values now. A fillet's and a
@@ -2168,6 +2191,7 @@ mod tests {
             ("timeline.suppress", json!({"features": vec![1; 10_001]})),
             ("timeline.suppress", json!({"feature": 1, "suppressed": "yes"})),
             ("timeline.suppress", json!({"feature": 1, "suppressed": 1})),
+            ("timeline.suppress", json!({"feature": 1, "expression": 123})),
             ("timeline.suppress", json!({"feature": 1, "groups": null})),
             ("timeline.suppress", json!({"feature": 1, "groups": "a"})),
             ("timeline.suppress", json!({"feature": 1, "groups": [true]})),

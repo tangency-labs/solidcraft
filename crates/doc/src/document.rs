@@ -7561,6 +7561,9 @@ pub struct Feature {
     pub name: String,
     #[serde(default)]
     pub suppressed: bool,
+    /// Optional parameter expression driving `suppressed` (`<= 0` suppresses, `> 0` keeps active).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suppress_expr: Option<crate::Expr>,
     /// Names for the bodies this feature creates (in order); missing ones are numbered after the
     /// first (`Ribs (4)`), or get `BodyN` when there is none (or see `shell_piece_order`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -11003,6 +11006,7 @@ impl Document {
             id,
             name,
             suppressed: false,
+            suppress_expr: None,
             body_names: Vec::new(),
             requested_body_names: Vec::new(),
             param_names: Vec::new(),

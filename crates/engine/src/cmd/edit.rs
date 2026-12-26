@@ -248,7 +248,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
         "feature: id|name | features: [id|name] | groups: [timeline folder ids] (every feature and joint in those folders and their nested \
          folders; one undo step), suppressed?: bool (default toggles: features and joints are all \
-         suppressed unless all of them already are, then all are unsuppressed) → feature: id (or features: [ids]; groups: [ids] and joints: [ids] when groups are given), suppressed, \
+         suppressed unless all of them already are, then all are unsuppressed), expression?: string|null (unitless parameter expression driving suppression: <= 0 suppresses, > 0 keeps active; null or empty clears it) → feature: id (or features: [ids]; groups: [ids] and joints: [ids] when groups are given), suppressed, expression?, \
          failing?: [{feature, error}] lists features that worked before the change and now fail",
     ),
     CommandSpec::new("timeline.edit", "Edit Feature", crate::checked!("timeline.edit", edit_feature))
@@ -1735,19 +1735,48 @@ fn suppress(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.is_empty() && joints.is_empty() {
         return Err(bad(cmd, "the timeline folders hold no features or joints"));
     }
-    let want = match bool_(p, "suppressed") {
-        Some(b) => b,
+    enum ExprAction {
+        KeepManual,
+        Clear,
+        Set(String),
+    }
+    let expr_action = match p.get("expression") {
+        None => ExprAction::KeepManual,
+        Some(Value::Null) => ExprAction::Clear,
+        Some(Value::String(text)) if text.trim().is_empty() => ExprAction::Clear,
+        Some(Value::String(text)) => ExprAction::Set(text.trim().to_string()),
+        Some(_) => return Err(bad(cmd, "`expression` must be text or null")),
+    };
+    let explicit_suppressed = match bool_(p, "suppressed") {
+        Some(b) => Some(b),
         None if p.get("suppressed").is_some_and(|v| !v.is_null()) => return Err(bad(cmd, "`suppressed` must be true or false")),
+        None => None,
+    };
+    if matches!(expr_action, ExprAction::Set(_)) && explicit_suppressed.is_some() {
+        return Err(bad(cmd, "`suppressed` and `expression` cannot both be set"));
+    }
+    if matches!(expr_action, ExprAction::Set(_)) && !joints.is_empty() {
+        return Err(bad(cmd, "timeline joints do not support suppression expressions"));
+    }
+    let want = match (&expr_action, explicit_suppressed) {
+        (ExprAction::Set(text), _) => s.doc.eval_suppress_expr(text).map_err(|e| bad(cmd, e.to_string()))?,
+        (ExprAction::Clear, Some(b)) => b,
+        (ExprAction::Clear, None) => {
+            ids.iter().all(|id| s.doc.feature(*id).is_some_and(|f| f.suppressed))
+                && joints.iter().all(|id| s.doc.assembly.joints.iter().any(|joint| joint.id == *id && joint.suppressed))
+        }
+        (ExprAction::KeepManual, Some(b)) => b,
         // Toggle: one feature flips; several are all suppressed unless all already are.
-        None => {
+        (ExprAction::KeepManual, None) => {
             !(ids.iter().all(|id| s.doc.feature(*id).is_some_and(|f| f.suppressed))
                 && joints.iter().all(|id| s.doc.assembly.joints.iter().any(|joint| joint.id == *id && joint.suppressed)))
         }
     };
-    if want {
+    let change_suppressed = !matches!((&expr_action, explicit_suppressed), (ExprAction::Clear, None));
+    if change_suppressed && want {
         s.pin_body_names();
     }
-    let keep = if want { counted_names_from(s, &ids) } else { Vec::new() };
+    let keep = if change_suppressed && want { counted_names_from(s, &ids) } else { Vec::new() };
     // One command, so one undo step however many features it changes.
     let doc = s.doc_mut();
     for (id, made, left_out, layout) in &keep {
@@ -1758,10 +1787,27 @@ fn suppress(s: &mut Session, p: &Value) -> Result<Value> {
     let was_suppressed: Vec<u64> = ids.iter().copied().filter(|id| doc.feature(*id).is_some_and(|f| f.suppressed)).collect();
     for id in &ids {
         let f = doc.feature_mut(*id).ok_or_else(|| bad(cmd, format!("no feature {id}")))?;
-        f.suppressed = want;
+        match &expr_action {
+            ExprAction::Set(text) => {
+                f.suppress_expr = Some(text.as_str().into());
+                f.suppressed = want;
+            }
+            ExprAction::Clear => {
+                f.suppress_expr = None;
+                if let Some(b) = explicit_suppressed {
+                    f.suppressed = b;
+                }
+            }
+            ExprAction::KeepManual => {
+                f.suppress_expr = None;
+                f.suppressed = want;
+            }
+        }
     }
-    super::joints::suppress_joints(s.doc_mut(), &joints, want);
-    if !want {
+    if change_suppressed {
+        super::joints::suppress_joints(s.doc_mut(), &joints, want);
+    }
+    if change_suppressed && !want {
         let back: Vec<u64> = ids.iter().copied().filter(|id| was_suppressed.contains(id)).collect();
         if let Some((name, later)) = unsuppressed_but_lost(s, &back) {
             return Err(bad(
@@ -1773,12 +1819,30 @@ fn suppress(s: &mut Session, p: &Value) -> Result<Value> {
             ));
         }
     }
-    let changed = match ids.as_slice() {
-        [id] if groups.is_empty() && p.get("features").is_none_or(Value::is_null) => SuppressChanged::One { feature: *id, suppressed: want },
-        _ if groups.is_empty() => SuppressChanged::Features { features: ids, suppressed: want },
-        _ => SuppressChanged::Folders { features: ids, joints, groups, suppressed: want },
+    let expression = match expr_action {
+        ExprAction::Set(text) => Some(text),
+        _ => None,
     };
-    reply(cmd, TimelineSuppressResult { changed, failing: Vec::new(), param_warnings: Vec::new() })
+    let reported_suppressed = if change_suppressed {
+        Some(want)
+    } else {
+        let mut states = ids
+            .iter()
+            .filter_map(|id| s.doc.feature(*id).map(|f| f.suppressed))
+            .chain(joints.iter().filter_map(|id| s.doc.assembly.joints.iter().find(|j| j.id == *id).map(|j| j.suppressed)));
+        match states.next() {
+            Some(first) if states.all(|st| st == first) => Some(first),
+            _ => None,
+        }
+    };
+    let changed = match ids.as_slice() {
+        [id] if groups.is_empty() && p.get("features").is_none_or(Value::is_null) => {
+            SuppressChanged::One { feature: *id, suppressed: reported_suppressed.unwrap_or(want) }
+        }
+        _ if groups.is_empty() => SuppressChanged::Features { features: ids, suppressed: reported_suppressed },
+        _ => SuppressChanged::Folders { features: ids, joints, groups, suppressed: reported_suppressed },
+    };
+    reply(cmd, TimelineSuppressResult { changed, expression, failing: Vec::new(), param_warnings: Vec::new() })
 }
 
 /// Refuse a number in `set` that a design file cannot hold (more than [`solidcraft_doc::format::MAX_REAL`]
@@ -2192,7 +2256,8 @@ fn command_profiles(s: &mut Session, set: &Value, before: &Value, cmd: &str) -> 
 
 /// Fields of a stored feature left out of its definition: bookkeeping timeline.edit recomputes, and
 /// the name and suppression, which timeline.rename and timeline.suppress change.
-const NOT_EDITABLE: &[&str] = &["id", "type", "name", "suppressed", "param_names", "edge_refs", "edge_names", "face_names", "sheet_walls"];
+const NOT_EDITABLE: &[&str] =
+    &["id", "type", "name", "suppressed", "suppress_expr", "param_names", "edge_refs", "edge_names", "face_names", "sheet_walls"];
 
 /// A construction reference given in part (`{"name": "B"}`, from `axis.name`) takes the `type` of
 /// the stored one at the same place, so [`resolve_feature_names`] reads its name (#28953).
@@ -2464,6 +2529,7 @@ fn feature_info(s: &Session, f: &Feature, rolled_back: bool) -> Result<FeatureIn
         kind: f.kind.kind_key().to_string(),
         type_name: f.kind.type_name().to_string(),
         suppressed: f.suppressed,
+        suppress_expr: f.suppress_expr.as_deref().map(str::to_string),
         rolled_back,
         definition: def,
         position_now,
@@ -2645,6 +2711,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     for (field, now, command) in [
         ("name", Value::from(f.name.as_str()), "timeline.rename"),
         ("suppressed", Value::from(f.suppressed), "timeline.suppress"),
+        ("suppress_expr", f.suppress_expr.as_deref().map_or(Value::Null, Value::from), "timeline.suppress"),
         ("component", Value::from(f.component), "component.move_features"),
     ] {
         if set.get(field).is_some_and(|given| *given != now) {

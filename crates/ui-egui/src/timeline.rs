@@ -931,6 +931,13 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     // rule off it is an extra entry, and this one still acts on this feature alone.
     if !rule.many {
         v.push(Item::action("timeline.suppress", solidcraft_ui_text::tr_by_id(suppress), "suppress").with(json!({ "feature": id })));
+        v.push(Item::action("ui.suppressExpression", tr!("timeline.suppress_by_expression"), "params").with(json!({ "feature": id })));
+        if feature.suppress_expr.is_some() {
+            v.push(
+                Item::action("timeline.suppress", tr!("timeline.clear_suppress_expression"), "suppress")
+                    .with(json!({ "feature": id, "expression": null })),
+            );
+        }
     }
     if let Some((label, params)) = suppress_selected(app, id) {
         v.push(Item::action("timeline.suppress", &label, "suppress").with(params));

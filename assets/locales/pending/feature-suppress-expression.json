@@ -1,0 +1,58 @@
+{
+  "en": {
+    "timeline.clear_suppress_expression": "Clear Suppression Expression",
+    "timeline.suppress_by_expression": "Suppress by Expression...",
+    "timeline.suppress_expr_hint": "Unitless expression: <= 0 suppresses, > 0 keeps active. Leave blank to clear.",
+    "timeline.suppress_expr_label": "Expression",
+    "timeline.suppress_expr_title": "SUPPRESS BY EXPRESSION"
+  },
+  "ar": {
+    "timeline.clear_suppress_expression": "مسح تعبير الكتم",
+    "timeline.suppress_by_expression": "كتم بالتعبير...",
+    "timeline.suppress_expr_hint": "تعبير بلا وحدات: <= 0 يكتم، > 0 يبقي نشطاً. اتركه فارغاً للمسح.",
+    "timeline.suppress_expr_label": "التعبير",
+    "timeline.suppress_expr_title": "كتم بالتعبير"
+  },
+  "de": {
+    "timeline.clear_suppress_expression": "Unterdrückungsausdruck löschen",
+    "timeline.suppress_by_expression": "Durch Ausdruck unterdrücken...",
+    "timeline.suppress_expr_hint": "Einheitenloser Ausdruck: <= 0 unterdrückt, > 0 bleibt aktiv. Leer lassen zum Löschen.",
+    "timeline.suppress_expr_label": "Ausdruck",
+    "timeline.suppress_expr_title": "DURCH AUSDRUCK UNTERDRÜCKEN"
+  },
+  "he": {
+    "timeline.clear_suppress_expression": "נקה ביטוי השהיה",
+    "timeline.suppress_by_expression": "השהה לפי ביטוי...",
+    "timeline.suppress_expr_hint": "ביטוי ללא יחידות: <= 0 משהה, > 0 משאיר פעיל. השאר ריק לניקוי.",
+    "timeline.suppress_expr_label": "ביטוי",
+    "timeline.suppress_expr_title": "השהיה לפי ביטוי"
+  },
+  "ja": {
+    "timeline.clear_suppress_expression": "抑制式をクリア",
+    "timeline.suppress_by_expression": "式で抑制...",
+    "timeline.suppress_expr_hint": "無次元式: <= 0 で抑制、> 0 で有効。空欄でクリアします。",
+    "timeline.suppress_expr_label": "式",
+    "timeline.suppress_expr_title": "式で抑制"
+  },
+  "ko": {
+    "timeline.clear_suppress_expression": "억제 식 지우기",
+    "timeline.suppress_by_expression": "식으로 억제...",
+    "timeline.suppress_expr_hint": "무차원 식: <= 0 이면 억제, > 0 이면 활성 유지. 비워 두면 지워집니다.",
+    "timeline.suppress_expr_label": "식",
+    "timeline.suppress_expr_title": "식으로 억제"
+  },
+  "vi": {
+    "timeline.clear_suppress_expression": "Xóa biểu thức ẩn",
+    "timeline.suppress_by_expression": "Ẩn bằng biểu thức...",
+    "timeline.suppress_expr_hint": "Biểu thức không đơn vị: <= 0 để ẩn, > 0 để giữ hoạt động. Để trống để xóa.",
+    "timeline.suppress_expr_label": "Biểu thức",
+    "timeline.suppress_expr_title": "ẨN BẰNG BIỂU THỨC"
+  },
+  "zh": {
+    "timeline.clear_suppress_expression": "清除抑制表达式",
+    "timeline.suppress_by_expression": "按表达式抑制...",
+    "timeline.suppress_expr_hint": "无量纲表达式：<= 0 抑制，> 0 保持激活。留空以清除。",
+    "timeline.suppress_expr_label": "表达式",
+    "timeline.suppress_expr_title": "按表达式抑制"
+  }
+}

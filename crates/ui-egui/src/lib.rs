@@ -2813,6 +2813,14 @@ impl SolveApp {
             }
             _ => r,
         };
+        if let Ok(v) = &r
+            && let Some(arr) = v.get("suppression_warnings").and_then(Value::as_array)
+        {
+            let lines: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+            if !lines.is_empty() {
+                self.set_status(lines.join("; "), false);
+            }
+        }
         // A grant taken back here that the shared store still holds is not taken back: say so.
         let r = match r {
             Ok(v) if matches!(id.to_ascii_lowercase().as_str(), "plugin.install" | "plugin.remove" | "plugin.revoke") => {

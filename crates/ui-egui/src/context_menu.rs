@@ -1249,8 +1249,14 @@ fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     if is_construction {
         items.push(act("ui.originPart", "Show/Hide", "eye").key("V").with(json!({ "keys": [id], "show": !visible })));
     }
+    items.push(suppress.on(exists));
+    items.push(one(act("ui.suppressExpression", tr!("timeline.suppress_by_expression"), "params").with(json!({"feature": id})).on(exists)));
+    if feature.is_some_and(|f| f.suppress_expr.is_some()) {
+        items.push(one(act("timeline.suppress", tr!("timeline.clear_suppress_expression"), "suppress")
+            .with(json!({"feature": id, "expression": null}))
+            .on(exists)));
+    }
     items.extend([
-        suppress.on(exists),
         one(act("timeline.roll_to", "Roll Back Here", "rollback").with(json!({"feature":id})).on(exists)),
         act("ui.cut", "Cut", "cut").key(&crate::ui_kit::chord_label("Ctrl+X")).on(exists && crate::edit_clipboard::can_cut(app)),
         act("ui.copy", "Copy", "copy").key(&crate::ui_kit::chord_label("Ctrl+C")).on(exists && crate::edit_clipboard::something_to_copy(app)),

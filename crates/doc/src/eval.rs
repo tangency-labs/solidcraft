@@ -6605,6 +6605,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         id,
         name,
         suppressed,
+        suppress_expr,
         body_names,
         requested_body_names: _,
         param_names,
@@ -6650,6 +6651,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
     *id == b.id
         && *name == b.name
         && *suppressed == b.suppressed
+        && *suppress_expr == b.suppress_expr
         && *body_names == b.body_names
         && *param_names == b.param_names
         && *component == b.component

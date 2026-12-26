@@ -46,6 +46,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::Measure { .. } => Some("inspect.measure"),
         Kind::Section { .. } => Some("inspect.section"),
         Kind::Rename { .. } => Some("timeline.rename"),
+        Kind::SuppressExpression { .. } => Some("timeline.suppress"),
         Kind::RenameGroup { .. } => Some("timeline.rename_group"),
         Kind::ConfirmDelete { .. } => Some("timeline.delete"),
         Kind::Extrude { .. } => Some("solid.extrude"),
@@ -2821,6 +2822,18 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::Rename { name, .. } | Kind::RenameGroup { name, .. } => {
             enter |=
                 render(host, [Field::accessory("name", crate::tool_form::Accessory::InitialFocus { label: "Name", text: name, expression: false })]);
+        }
+        Kind::SuppressExpression { expr, .. } => {
+            enter |= render(
+                host,
+                [
+                    Field::accessory(
+                        "expression",
+                        crate::tool_form::Accessory::InitialFocus { label: tr!("timeline.suppress_expr_label"), text: expr, expression: true },
+                    ),
+                    Field::hint("suppress_expr_hint", tr!("timeline.suppress_expr_hint")),
+                ],
+            );
         }
         _ => {}
     }

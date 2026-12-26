@@ -1007,6 +1007,9 @@ pub struct ConfigActivationSummary {
     pub removed_bodies: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+    /// One line for each feature whose suppression expression failed to evaluate after switching rows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suppression_warnings: Vec<String>,
 }
 
 /// What `config.update_from_design` returns: the table after the update, and what it took.
@@ -1053,4 +1056,7 @@ pub struct ConfigActivation {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+    /// One line for each feature whose suppression expression failed to evaluate after switching rows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suppression_warnings: Vec<String>,
 }

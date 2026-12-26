@@ -339,7 +339,7 @@ fn fill_foreign(doc: &mut Document, mut foreign: BTreeMap<u64, Value>) {
 fn unwrapped(feature: &mut Value) {
     let Some(wrapper) = feature.as_object_mut() else { return };
     let Some(Value::Object(mut raw)) = wrapper.remove("raw") else { return };
-    for key in ["id", "name", "suppressed", "component"] {
+    for key in ["id", "name", "suppressed", "suppress_expr", "component"] {
         match wrapper.get(key) {
             // Left out as a writer leaves it out, unless the file said it.
             Some(v) if key != "id" && !raw.contains_key(key) && looks_default(v) => {}

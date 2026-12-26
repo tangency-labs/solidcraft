@@ -343,6 +343,7 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
                 body: ParamChangedBody::Deleted { deleted: n.trim().to_string() },
                 param_warnings: Vec::new(),
                 mate_warnings,
+                suppression_warnings: Vec::new(),
                 lost_with_copies: Vec::new(),
             },
         );
@@ -421,13 +422,13 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(f) = bool_(p, "favorite") {
         s.doc_mut().set_favorite(&name, f)?;
     }
-    let switched = switch_by_rules(s, &before);
     s.doc.check_edit_limits()?;
     if let Some(expr) = e.as_deref()
         && let Some(flipped) = normalize_negative_dimension(s, &name, expr)
     {
         e = Some(flipped);
     }
+    let (switched, suppression_warnings) = switch_by_rules(s, &before);
     if e.is_some() {
         keep_dimension_start(s, &name);
         keep_lines_at_rounds(s);
@@ -457,7 +458,16 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let mate_warnings = broken_mates(s, &issues_before);
     let lost_with_copies = lost_with_pattern_copies(s, &patterned);
-    reply(cmd, ParamChanged { body: ParamChangedBody::One(Box::new(one)), param_warnings: Vec::new(), mate_warnings, lost_with_copies })
+    reply(
+        cmd,
+        ParamChanged {
+            body: ParamChangedBody::One(Box::new(one)),
+            param_warnings: Vec::new(),
+            mate_warnings,
+            suppression_warnings,
+            lost_with_copies,
+        },
+    )
 }
 
 /// A negative value on a sided distance dimension flips the free side to the opposite side of its
@@ -752,13 +762,13 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues, i
     let live_before = s.model.state().driven_params();
     let before = s.doc.param_values_with(Some(&live_before)).0;
     s.doc_mut().change_params_atomic(&list)?;
-    let switched = switch_by_rules(s, &before);
     s.doc.check_edit_limits()?;
     for (name, expr) in &list {
         normalize_negative_dimension(s, name, expr);
         keep_dimension_start(s, name);
     }
     keep_lines_at_rounds(s);
+    let (switched, suppression_warnings) = switch_by_rules(s, &before);
     s.settle_value_edit(solved)?;
     let live_driven = s.model.state().driven_params();
     let (vals, _) = s.doc.param_values_with(Some(&live_driven));
@@ -774,7 +784,7 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues, i
     };
     let mate_warnings = broken_mates(s, issues_before);
     let lost_with_copies = lost_with_pattern_copies(s, &patterned);
-    reply(cmd, ParamChanged { body, param_warnings: Vec::new(), mate_warnings, lost_with_copies })
+    reply(cmd, ParamChanged { body, param_warnings: Vec::new(), mate_warnings, suppression_warnings, lost_with_copies })
 }
 
 /// A line for each joint that held before the value edit and does not now: one the solve now
@@ -834,21 +844,28 @@ fn gap_in_design_unit(why: &str, units: &str) -> String {
     format!("off by {}{rest}", solidcraft_doc::display_units::format_length(mm, units, 4))
 }
 
-/// The configuration rules that switch a feature's suppression and read a parameter this edit
-/// changed (`Document::apply_suppression_rules`), applied before the design is rebuilt, so that
-/// one rebuild has them: `[{feature, name, suppressed}]` for each feature they switched.
-fn switch_by_rules(s: &mut Session, before: &std::collections::BTreeMap<String, expr::Value>) -> Vec<SwitchedFeature> {
-    if s.doc.configs.rules.is_empty() {
-        return Vec::new();
+/// The feature suppression expressions (`Document::apply_suppression_expressions`) and
+/// configuration rules (`Document::apply_suppression_rules`) that switch a feature's suppression,
+/// applied before the design is rebuilt, so that one rebuild has them:
+/// `[{feature, name, suppressed}]` for each feature they switched.
+fn switch_by_rules(s: &mut Session, before: &std::collections::BTreeMap<String, expr::Value>) -> (Vec<SwitchedFeature>, Vec<String>) {
+    let outcome = s.doc_mut().apply_suppression_expressions();
+    let suppression_warnings = outcome.format_warnings();
+    let mut switched = outcome.switched;
+    if !s.doc.configs.rules.is_empty() {
+        for (id, suppressed) in s.doc_mut().apply_suppression_rules(before) {
+            switched.retain(|(existing, _)| *existing != id);
+            switched.push((id, suppressed));
+        }
     }
-    let switched = s.doc_mut().apply_suppression_rules(before);
-    switched
+    let switched = switched
         .into_iter()
         .map(|(id, suppressed)| {
             let name = s.doc.features.iter().find(|f| f.id == id).map(|f| f.name.clone());
             SwitchedFeature { feature: id, name, suppressed }
         })
-        .collect()
+        .collect();
+    (switched, suppression_warnings)
 }
 
 fn list(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1199,9 +1216,10 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let solved = s.solved_sketches();
     let issues_before = s.joint_issues().clone();
     let names = s.doc_mut().import_params(&text)?;
+    let suppression_warnings = s.doc_mut().apply_suppression_expressions().format_warnings();
     s.settle_value_edit(&solved)?;
     let mate_warnings = broken_mates(s, &issues_before);
-    reply(cmd, ParamImportResult { imported: names, errors: failing(s), param_warnings: Vec::new(), mate_warnings })
+    reply(cmd, ParamImportResult { imported: names, errors: failing(s), param_warnings: Vec::new(), mate_warnings, suppression_warnings })
 }
 
 fn evaluate(s: &mut Session, p: &Value) -> Result<Value> {
