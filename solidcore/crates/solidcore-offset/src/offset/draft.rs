@@ -1105,7 +1105,7 @@ pub fn full_round_followers_and_lines(
     use crate::topology::face::p2::tolerance as face_tolerance;
     use crate::topology::topology_traverser::face_edges;
     let Some((_, pull)) = draft.pull().length_and_unit() else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     };
     // the face across edge `e` from face `f`, on a manifold edge
     let across = |e, f| -> Result<Option<FaceId>> {
