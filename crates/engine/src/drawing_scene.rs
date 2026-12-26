@@ -1817,12 +1817,13 @@ impl Annotation {
     }
 
     /// Whether what it shows reads the document as well as the model, so it is read again after any
-    /// change to it: a note's text with a field reads the drawing's and the design's fields, a hardware callout's its
+    /// change to it: a dimension that follows a sketch dimension reads its tolerance and role, a note's
+    /// text with a field reads the drawing's and the design's fields, a hardware callout's its
     /// drawing's unit and language, and a
     /// balloon's number its parts list and the design's parts.
     fn reads_document(&self) -> bool {
         match self {
-            Annotation::Dimension(_) => false,
+            Annotation::Dimension(dimension) => dimension.tolerance_from.is_some(),
             Annotation::Note(note, _) => note.hardware.is_some() || note.content.0.iter().any(|part| matches!(part, Part::Field { .. })),
             Annotation::Balloon(_) => true,
         }

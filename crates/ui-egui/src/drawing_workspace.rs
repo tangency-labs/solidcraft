@@ -4266,6 +4266,67 @@ mod tests {
         assert!(close(stored(&h), (0.254, 0.0508)), "{:?}", stored(&h));
     }
 
+    /// #39134: the panel of a dimension that shows its sketch dimension's fit shows that fit and says
+    /// where it is changed. Its rows take no click, and OK on another field sets no tolerance of its own.
+    #[test]
+    fn the_dimension_panel_shows_a_sketch_dimensions_fit_and_leaves_it_to_the_sketch() {
+        use serde_json::json;
+        use solidcraft_engine::doc::ids;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1280, "height": 1600}));
+        for (id, params) in [
+            ("sketch.create", json!({"plane": "XY", "name": "Disc"})),
+            ("sketch.circle.center", json!({"center": [0, 0], "radius": 10})),
+            ("sketch.dimension", json!({"entities": ["c1"], "type": "diameter", "value": 20, "tolerance": {"fit": "H7"}})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "Disc", "distance": 5})),
+        ] {
+            h.app.run(id, params).unwrap();
+        }
+        enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        let view = json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": [120, 120]});
+        let view = h.app.run("drawing.view.base", view).unwrap()["view"].clone();
+        let made = h.app.run("drawing.dimension.from_model", json!({"view": view, "sketch": "Disc"})).unwrap();
+        let id = ids::decode(made["added"][0]["dimension"].as_str().unwrap()).unwrap();
+        h.app.drawing_workspace.options = Some(Tool::Dimension(Some(id)));
+        h.frames(4);
+        for text in ["H7", "Set on the sketch dimension. Change it in the sketch."] {
+            h.step(&json!({"expect": {"shown": text}})).unwrap();
+        }
+        h.step(&json!({"widget": "Normal", "near": "Role"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"expect": {"not_shown": "Basic"}})).unwrap();
+
+        h.step(&json!({"widget": "2", "near": "Decimals"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "3"})).unwrap();
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(2);
+        let dimension = h.app.session.drawing("test").unwrap().dimension(id).unwrap();
+        assert!(dimension.decimals == 3 && dimension.own().is_plain(), "{dimension:?}");
+
+        // Moved to the disc's other rim with the panel open, it follows the sketch no more. The fit
+        // shown until then isn't left in the fields for OK to save; the decimals picked are.
+        h.app.drawing_workspace.options = Some(Tool::Dimension(Some(id)));
+        h.frames(4);
+        h.step(&json!({"expect": {"shown": "H7"}})).unwrap();
+        h.step(&json!({"widget": "3", "near": "Decimals"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "4"})).unwrap();
+        h.frames(2);
+        let onto = json!({"dimension": ids::encode(id), "slot": "edge", "pick": {"edge": [0, 10, 5]}});
+        h.app.run("drawing.dimension.attach", onto).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.session.drawing("test").unwrap().dimension(id).unwrap().tolerance_from, None);
+        h.step(&json!({"expect": {"not_shown": "Set on the sketch dimension. Change it in the sketch."}})).unwrap();
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(2);
+        let dimension = h.app.session.drawing("test").unwrap().dimension(id).unwrap();
+        assert!(dimension.decimals == 4 && dimension.own().is_plain(), "{dimension:?}");
+    }
+
     /// A template asked for as .json, or under a .scdwg drawing name, goes beside it as .scdwgt, and
     /// the status line says so.
     #[test]

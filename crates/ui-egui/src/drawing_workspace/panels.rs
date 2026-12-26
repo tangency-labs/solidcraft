@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 use solidcraft_engine::doc::drawing::view::{MAX_VIEW_NAME_BYTES, SetBy, ViewKind};
 use solidcraft_engine::doc::drawing::{
     Drawing, MAX_DPI, MAX_NAME_BYTES, MIN_DPI, Sheet,
-    dimension::{DimensionKind, DimensionRole, DimensionTolerance},
+    dimension::{Annotated, DimensionKind, DimensionRole, DimensionTolerance},
     length_format::{DEFAULT_DENOMINATOR, DENOMINATORS, LengthFormat},
     measure::{LinearDirection, Reading},
 };
@@ -724,6 +724,11 @@ pub(super) struct DimensionEdit {
     /// Its first end's style and its second's, each 0 for its sheet's, else one past its place in
     /// `EndStyle::ALL`.
     ends: [usize; 2],
+    /// What the sketch dimension it follows says beside its value, read at this revision of the
+    /// design ([`solidcraft_engine::cmd::drawing_followed_tolerance`]).
+    followed: (u64, Option<Annotated>),
+    /// Whether `role` and `tolerance` are that sketch dimension's, not typed here.
+    of_sketch: bool,
 }
 
 /// A tolerance as the dimension editor shows and takes it: the choice (0 none, 1 deviations, 2
@@ -834,12 +839,56 @@ pub(super) fn offset_mm(typed: &str) -> Option<f64> {
     ui_kit::parse_number(typed.trim().trim_end_matches("mm"))
 }
 
+/// A dimension's role, and its tolerance in `suffix` while it is a normal one: whether what is typed
+/// there reads.
+fn role_and_tolerance(ui: &mut egui::Ui, edit: &mut DimensionEdit, suffix: &str) -> bool {
+    let roles = [tr!("ui.drawing_panel.role_normal"), tr!("ui.drawing_panel.role_auxiliary"), tr!("ui.drawing_panel.role_exact")];
+    edit.role = edit.role.min(roles.len() - 1);
+    ui_kit::choice_row(ui, tr!("ui.drawing_panel.role"), "drawing:dimension:role", &mut edit.role, &roles);
+    if edit.role == 0 {
+        let kinds = [
+            tr!("ui.drawing_panel.none"),
+            tr!("ui.drawing_panel.tolerance_deviations"),
+            tr!("ui.drawing_panel.tolerance_limits"),
+            tr!("ui.drawing_panel.tolerance_fit"),
+        ];
+        let fields = &mut edit.tolerance;
+        fields.choice = fields.choice.min(kinds.len() - 1);
+        ui_kit::choice_row(ui, tr!("ui.drawing_panel.tolerance"), "drawing:dimension:tolerance", &mut fields.choice, &kinds);
+        match fields.choice {
+            1 => {
+                ui_kit::text_row(ui, tr!("ui.drawing_panel.tolerance_plus"), &mut fields.first, suffix);
+                ui_kit::text_row(ui, tr!("ui.drawing_panel.tolerance_minus"), &mut fields.second, suffix);
+            }
+            2 => {
+                ui_kit::text_row(ui, tr!("ui.drawing_panel.tolerance_upper"), &mut fields.first, suffix);
+                ui_kit::text_row(ui, tr!("ui.drawing_panel.tolerance_lower"), &mut fields.second, suffix);
+            }
+            3 => {
+                ui_kit::text_row(ui, tr!("ui.drawing_panel.tolerance_fit"), &mut fields.first, "H7");
+            }
+            _ => {}
+        }
+        tolerance_param(fields, suffix).is_some()
+    } else {
+        caption(ui, "ui.drawing_panel.tolerance_with_role");
+        true
+    }
+}
+
 /// A placed dimension's options: how far its line sits from what it measures, whether it reads
 /// the length or angle as the view shows it or as the model has it, how many decimals its number
 /// shows, the text shown instead of the number (none: the number), and, but for a chain's or a
-/// set's, its role (auxiliary or exact) or its tolerance. Apply and OK change it through
+/// set's, its role (auxiliary or exact) or its tolerance: shown, not changed, while they are those of
+/// the sketch dimension it was brought in from (#39134). Apply and OK change it through
 /// `drawing.dimension.edit`, in one undo step. Returns whether to close.
 pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: u64) -> bool {
+    let kept = app.drawing_workspace.dimension_edit.take().filter(|edit| edit.dimension == selected);
+    let revision = app.session.revision;
+    let followed = match &kept {
+        Some(edit) if edit.followed.0 == revision => edit.followed.1.clone(),
+        _ => solidcraft_engine::cmd::drawing_followed_tolerance(&app.session, selected),
+    };
     let placed = app.session.drawing("drawing.inspect").ok().and_then(|drawing| {
         let item = drawing.dimension(selected)?;
         let kind = match item.kind {
@@ -850,19 +899,24 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
         let single = !matches!(item.kind, DimensionKind::Chain { .. } | DimensionKind::Baseline { .. } | DimensionKind::Ordinate { .. });
         let units = app.session.doc.drawing_units(drawing);
         let suffix = if kind == 2 { "\u{b0}" } else { solidcraft_engine::doc::display_units::unit_scale(units).1 };
-        let role = match item.role {
+        // Its own, where it has any, else the sketch dimension's, which only the sketch changes.
+        let theirs = followed.clone().filter(|_| item.own().is_plain());
+        let of_sketch = theirs.is_some();
+        let shows = theirs.unwrap_or_else(|| item.own());
+        let role = match shows.role {
             DimensionRole::Normal => 0,
             DimensionRole::Auxiliary => 1,
             DimensionRole::Exact => 2,
         };
         let ends = [item.first_end, item.second_end].map(ends_choice);
         let shown = (kind, item.offset_mm, usize::from(item.decimals), reading_choice(&item.kind), item.override_text.clone().unwrap_or_default());
-        Some((shown, single, suffix, role, tolerance_fields(item.tolerance.as_ref(), kind == 2, units), ends, ends_shown(&item.kind)))
+        let limits = (role, tolerance_fields(shows.tolerance.as_ref(), kind == 2, units), of_sketch);
+        Some((shown, single, suffix, limits, ends, ends_shown(&item.kind)))
     });
-    let Some(((kind, offset, decimals, reading, text), single, suffix, role, tolerance, ends, ends_shown)) = placed else {
+    let Some(((kind, offset, decimals, reading, text), single, suffix, (role, tolerance, of_sketch), ends, ends_shown)) = placed else {
         return super::inset(ui, |ui| ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked());
     };
-    let mut edit = app.drawing_workspace.dimension_edit.take().filter(|edit| edit.dimension == selected).unwrap_or_else(|| DimensionEdit {
+    let mut edit = kept.unwrap_or_else(|| DimensionEdit {
         dimension: selected,
         offset: format!("{offset} mm"),
         decimals,
@@ -871,7 +925,15 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
         role,
         tolerance: tolerance.clone(),
         ends,
+        followed: (revision, None),
+        of_sketch,
     });
+    edit.followed = (revision, followed);
+    // The sketch's are never typed here, nor left behind as if they were once it follows none.
+    if of_sketch || edit.of_sketch {
+        (edit.role, edit.tolerance) = (role, tolerance.clone());
+    }
+    edit.of_sketch = of_sketch;
     let (cancel, apply, ok) = super::inset(ui, |ui| {
         ui.add_enabled_ui(false, |ui| {
             segments(
@@ -904,36 +966,9 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
         let mut typed = true;
         if single {
             ui_kit::section_heading(ui, tr!("ui.drawing_panel.role_and_tolerance"));
-            let roles = [tr!("ui.drawing_panel.role_normal"), tr!("ui.drawing_panel.role_auxiliary"), tr!("ui.drawing_panel.role_exact")];
-            edit.role = edit.role.min(roles.len() - 1);
-            ui_kit::choice_row(ui, tr!("ui.drawing_panel.role"), "drawing:dimension:role", &mut edit.role, &roles);
-            if edit.role == 0 {
-                let kinds = [
-                    tr!("ui.drawing_panel.none"),
-                    tr!("ui.drawing_panel.tolerance_deviations"),
-                    tr!("ui.drawing_panel.tolerance_limits"),
-                    tr!("ui.drawing_panel.tolerance_fit"),
-                ];
-                let fields = &mut edit.tolerance;
-                fields.choice = fields.choice.min(kinds.len() - 1);
-                ui_kit::choice_row(ui, tr!("ui.drawing_panel.tolerance"), "drawing:dimension:tolerance", &mut fields.choice, &kinds);
-                match fields.choice {
-                    1 => {
-                        ui_kit::text_row(ui, tr!("ui.drawing_panel.tolerance_plus"), &mut fields.first, suffix);
-                        ui_kit::text_row(ui, tr!("ui.drawing_panel.tolerance_minus"), &mut fields.second, suffix);
-                    }
-                    2 => {
-                        ui_kit::text_row(ui, tr!("ui.drawing_panel.tolerance_upper"), &mut fields.first, suffix);
-                        ui_kit::text_row(ui, tr!("ui.drawing_panel.tolerance_lower"), &mut fields.second, suffix);
-                    }
-                    3 => {
-                        ui_kit::text_row(ui, tr!("ui.drawing_panel.tolerance_fit"), &mut fields.first, "H7");
-                    }
-                    _ => {}
-                }
-                typed = tolerance_param(fields, suffix).is_some();
-            } else {
-                caption(ui, "ui.drawing_panel.tolerance_with_role");
+            typed = ui.add_enabled_ui(!of_sketch, |ui| role_and_tolerance(ui, &mut edit, suffix)).inner || of_sketch;
+            if of_sketch {
+                caption(ui, "ui.drawing_panel.tolerance_of_sketch");
             }
         }
         let valid = offset_mm(&edit.offset).is_some() && typed;

@@ -222,6 +222,7 @@ fn placing_leaves_the_callers_dimensions_as_they_were() {
         second_end: None,
         tolerance: None,
         role: None,
+        tolerance_from: None,
         choose_diameter: false,
         fit_sheet: false,
         clear_face_ends: false,

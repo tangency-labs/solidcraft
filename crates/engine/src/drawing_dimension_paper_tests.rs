@@ -1,6 +1,6 @@
 use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec3};
-use solidcraft_doc::drawing::dimension::{AngleArm, Member, ModelEdge, ModelFace, ModelPoint, Silhouette, Status};
+use solidcraft_doc::drawing::dimension::{AngleArm, Annotated, Member, ModelEdge, ModelFace, ModelPoint, Silhouette, Status};
 use solidcraft_doc::drawing::flat_ref::FlatRef;
 use solidcraft_doc::drawing::measure::{Measured, Reading, SilhouetteSide};
 use solidcraft_geom::Aabb2;
@@ -35,6 +35,7 @@ fn dimension(kind: DimensionKind, offset_mm: f64, text: TextPlace) -> Dimension 
         role: Default::default(),
         last_good: None,
         from_model: None,
+        tolerance_from: None,
         extension_from_point: false,
     }
 }
@@ -73,6 +74,8 @@ fn read(points: &[[f64; 2]], text: &str) -> Resolved {
         number: None,
         label: None,
         tolerance: None,
+        shows: Default::default(),
+        followed: None,
         warnings: Vec::new(),
         members: Vec::new(),
         exact: true,
@@ -2401,8 +2404,8 @@ fn a_dimensions_text_and_set_spacing_follow_the_text_height() {
 #[test]
 fn an_exact_dimension_draws_its_number_in_a_box() {
     let normal = dimension(length(LinearDirection::Horizontal), 10.0, TextPlace::Centred);
-    let exact = Dimension { role: DimensionRole::Exact, ..normal.clone() };
     let r = read(&[[0.0, 0.0], [40.0, 0.0]], "40.00");
+    let exact = Resolved { shows: Annotated { role: DimensionRole::Exact, tolerance: None }, ..r.clone() };
     let closed = |on: &OnPaper| -> Vec<Vec<Vec2>> {
         on.group
             .items
@@ -2417,7 +2420,7 @@ fn an_exact_dimension_draws_its_number_in_a_box() {
     };
     let plain = laid(&normal, &r, &view_at("1:1")).unwrap();
     assert!(closed(&plain).is_empty());
-    let on = laid(&exact, &r, &view_at("1:1")).unwrap();
+    let on = laid(&normal, &exact, &view_at("1:1")).unwrap();
     let boxes = closed(&on);
     assert_eq!(boxes.len(), 1, "{boxes:?}");
     let around = &on.layout.text_boxes[0];

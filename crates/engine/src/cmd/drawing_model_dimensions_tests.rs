@@ -1,6 +1,7 @@
 use solidcraft_derive::json;
 
 use super::*;
+use crate::drawing_scene::tests::{in_the_model, reopened, with_the_model};
 use crate::schema::tests::conforms;
 
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
@@ -677,4 +678,489 @@ fn a_circle_built_off_its_sketchs_plane_and_a_centre_distance_come_in() {
     // Again: each is shown already, so nothing comes in twice.
     let again = brought(&mut s, &top, json!({"sketch": "Flange"}));
     assert!(added(&mut s, &again).is_empty() && skipped_for(&again, "already_shown").len() == want.len(), "{again}");
+}
+
+/// The plate of #39134: 80 x 50 x 12 from the sketch `Plate` on XY with a ⌀20 hole at (40, 25), and a
+/// drawing of it, open, with a top view its four sketch dimensions are brought into. In the sketch the
+/// bottom is 80 ±0.1, the hole ⌀20 H7, the right side 50 exact, and the hole 40 from the left corner
+/// with no tolerance. The session, the sketch's dimensions and the drawing's, both in that order.
+fn toleranced_plate() -> (Session, [String; 4], [Value; 4]) {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
+    let outline = json!({"points": [[0, 0], [80, 0], [80, 50], [0, 50]], "closed": true, "infer": false, "ids": ["bottom", "right", "top", "left"]});
+    let corner = run(&mut s, "sketch.line", outline)["created"]["points"][0].clone();
+    let hole = run(&mut s, "sketch.circle.center", json!({"center": [40, 25], "radius": 10}))["created"].clone();
+    run(&mut s, "sketch.dimension", json!({"entities": ["bottom"], "value": 80, "tolerance": {"plus": 0.1, "minus": 0.1}}));
+    run(&mut s, "sketch.dimension", json!({"entities": [hole["curves"][0]], "type": "diameter", "value": 20, "tolerance": {"fit": "H7"}}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["right"], "value": 50}));
+    run(&mut s, "sketch.dimension", json!({"entities": [corner, hole["points"][0]], "type": "horizontal", "value": 40}));
+    let sketched: [String; 4] = dimensions_of(&s, "Plate").try_into().unwrap();
+    run(&mut s, "sketch.dimension_tolerance", json!({"dimension": sketched[2], "role": "exact"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Plate", "distance": 12, "body_name": "Plate"}));
+    let top = view(&mut s, json!("top"), [150.0, 150.0]);
+    let reply = brought(&mut s, &top, json!({"sketch": "Plate"}));
+    let made: Vec<(String, Value)> = reply["added"].as_array().unwrap().iter().map(|a| (name(&a["from"]), a["dimension"].clone())).collect();
+    assert_eq!(made.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(), sketched, "{reply}");
+    let drawn: Vec<Value> = made.into_iter().map(|(_, d)| d).collect();
+    (s, sketched, drawn.try_into().unwrap())
+}
+
+/// `sketch.dimension_tolerance` on a dimension of the sketch `Plate`, with the drawing closed as the
+/// model changes only then.
+fn tolerance_in_the_sketch(s: &mut Session, dimension: &str, set: Value) {
+    let mut p = json!({"sketch": "Plate", "dimension": dimension});
+    p.as_object_mut().unwrap().extend(set.as_object().unwrap().clone());
+    in_the_model(s, "sketch.dimension_tolerance", p);
+}
+
+/// `text` with the diameter sign ⌀ (U+2300), whichever of it and Ø (U+00D8) the program writes.
+fn diameter_sign(text: &str) -> String {
+    text.replace('\u{d8}', "⌀")
+}
+
+/// What each of `dimensions` says it shows, and the same from its group on the sheet: its text, and
+/// whether a box is drawn round it.
+fn shown<const N: usize>(s: &mut Session, dimensions: &[Value; N]) -> [(String, bool); N] {
+    let scene = run(s, "drawing.scene", json!({"sheet": "Sheet 1"}));
+    dimensions.each_ref().map(|d| {
+        let id = ids::decode(d.as_str().unwrap()).unwrap();
+        let group = scene["scene"]["groups"].as_array().unwrap().iter().find(|g| g["object"] == json!(id)).unwrap();
+        let items = group["items"].as_array().unwrap();
+        let on_paper: String = items.iter().filter(|i| i["kind"] == "text").map(|i| i["text"].as_str().unwrap()).collect();
+        let text = run(s, "drawing.dimension.inspect", json!({"dimension": d}))["text"].as_str().unwrap().to_string();
+        assert_eq!(on_paper, text, "the sheet and inspect say the same");
+        (diameter_sign(&text), items.iter().any(|i| i["kind"] == "stroke" && i["closed"] == json!(true)))
+    })
+}
+
+/// #39134: a sketch dimension's tolerance, fit or exact mark was left off the dimension that shows it
+/// on the sheet, which read `80.00`, `⌀20.00` and an unboxed `50.00`. It shows them, one with none
+/// reads as before, and a change in the sketch shows with the drawing itself left as it was, as does
+/// undoing it.
+#[test]
+fn a_sketch_dimensions_tolerance_shows_on_the_sheet_and_follows_the_sketch() {
+    let (mut s, [width, bore, height, across], drawn) = toleranced_plate();
+    let as_set = [("80.00 ±0.10", false), ("⌀20.00 H7", false), ("50.00", true), ("40.00", false)].map(|(t, b)| (t.to_string(), b));
+    assert_eq!(shown(&mut s, &drawn), as_set);
+
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    tolerance_in_the_sketch(&mut s, &bore, json!({"tolerance": {"fit": "H8"}}));
+    let mut changed = as_set.clone();
+    changed[1].0 = "⌀20.00 H8".into();
+    assert_eq!(shown(&mut s, &drawn), changed);
+    tolerance_in_the_sketch(&mut s, &width, json!({"tolerance": null}));
+    tolerance_in_the_sketch(&mut s, &height, json!({"role": "auxiliary"}));
+    tolerance_in_the_sketch(&mut s, &across, json!({"tolerance": {"plus": 0.05, "minus": 0.05}}));
+    let all = [("80.00", false), ("⌀20.00 H8", false), ("(50.00)", false), ("40.00 ±0.05", false)].map(|(t, b)| (t.to_string(), b));
+    assert_eq!(shown(&mut s, &drawn), all);
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before, "the drawing isn't changed");
+
+    with_the_model(&mut s, |s| (0..3).for_each(|_| drop(run(s, "edit.undo", json!({})))));
+    assert_eq!(shown(&mut s, &drawn), changed);
+    in_the_model(&mut s, "edit.undo", json!({}));
+    assert_eq!(shown(&mut s, &drawn), as_set);
+    in_the_model(&mut s, "edit.redo", json!({}));
+    assert_eq!(shown(&mut s, &drawn), changed);
+
+    let drawing = s.open_drawing.unwrap();
+    let mut opened = reopened(&mut s, drawing, "sketch-tolerance.solidcraft");
+    assert_eq!(shown(&mut opened, &drawn), changed);
+    tolerance_in_the_sketch(&mut opened, &bore, json!({"tolerance": {"fit": "G7"}}));
+    assert_eq!(shown(&mut opened, &drawn)[1].0, "⌀20.00 G7");
+}
+
+/// What `drawing.dimension.inspect` says of `dimension`: its text, and its warnings as one string.
+fn said(s: &mut Session, dimension: &Value) -> (String, String) {
+    let reply = run(s, "drawing.dimension.inspect", json!({"dimension": dimension}));
+    let warnings: Vec<&str> = reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    (diameter_sign(reply["text"].as_str().unwrap()), warnings.join(" "))
+}
+
+/// The sketch's tolerance is the one there is: an edit on the sheet that would put another over it, or
+/// take it off, is refused with where to change it, and changes nothing; the rest of the dimension is
+/// edited as before. While the sketch dimension has none, the sheet's takes one of its own, which
+/// stays when the sketch dimension is given one, with a warning; taken off, the sketch's shows.
+#[test]
+fn the_sheet_sets_no_tolerance_over_the_sketchs() {
+    let (mut s, [_, _, _, across], [_, bore, height, by_hand]) = toleranced_plate();
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let steps = s.undo.len();
+    let deviations = json!({"plus": 0.2, "minus": 0.2});
+    let over = [
+        (&bore, json!({"tolerance": {"fit": "H8"}})),
+        (&bore, json!({"tolerance": null})),
+        (&bore, json!({"tolerance": null, "role": "exact"})),
+        (&bore, json!({"role": "auxiliary", "offset_mm": 20})),
+        (&height, json!({"role": "normal"})),
+        (&height, json!({"tolerance": deviations, "role": "normal"})),
+    ];
+    for (dimension, set) in over {
+        let e = s.execute("drawing.dimension.edit", &json!({"dimension": dimension, "set": set})).err().map(|e| e.to_string());
+        let e = e.unwrap_or_else(|| panic!("accepted: {set}"));
+        assert!(e.contains("sketch `Plate`") && e.contains("sketch.dimension_tolerance"), "{set}: {e}");
+    }
+    assert_eq!((s.drawing("test").unwrap().to_json().unwrap(), s.undo.len()), (before, steps));
+
+    let edit = |s: &mut Session, dimension: &Value, set: Value| {
+        run(s, "drawing.dimension.edit", json!({"dimension": dimension, "set": set}))["changed"].clone()
+    };
+    assert_eq!(edit(&mut s, &bore, json!({"decimals": 1, "role": "normal"})), json!(["decimals"]));
+    assert_eq!(said(&mut s, &bore), ("⌀20.0 H7".into(), String::new()));
+
+    assert_eq!(edit(&mut s, &by_hand, json!({"tolerance": deviations})), json!(["tolerance"]));
+    assert_eq!(said(&mut s, &by_hand), ("40.00 ±0.20".into(), String::new()));
+    tolerance_in_the_sketch(&mut s, &across, json!({"tolerance": {"plus": 0.05, "minus": 0.05}}));
+    let (text, warned) = said(&mut s, &by_hand);
+    assert_eq!(text, "40.00 ±0.20", "its own isn't lost");
+    assert!(warned.contains("of its own") && warned.contains(&across), "{warned}");
+    let followed = run(&mut s, "drawing.dimension.inspect", json!({"dimension": by_hand}))["followed"].clone();
+    assert_eq!(followed, json!({"tolerance": {"plus": 0.05, "minus": 0.05}, "role": "normal"}));
+    assert_eq!(edit(&mut s, &by_hand, json!({"tolerance": null})), json!(["tolerance"]));
+    assert_eq!(said(&mut s, &by_hand), ("40.00 ±0.05".into(), String::new()));
+}
+
+/// A drawing saved before #39134 names no sketch dimension whose tolerance to show, so it reads as it
+/// did and takes tolerances of its own; a copy of a view shows the sketch's as the view does.
+#[test]
+fn an_older_drawing_reads_as_it_did_and_a_copied_view_follows_the_sketch() {
+    let (mut s, [_, bore, ..], drawn) = toleranced_plate();
+    let top = ids::encode(s.drawing("test").unwrap().views[0].id);
+    let sheet = run(&mut s, "drawing.sheet.add", json!({"name": "Sheet 2"}))["sheet"].clone();
+    let copy = run(&mut s, "drawing.view.copy_to_sheet", json!({"view": top, "sheet": sheet, "position_mm": [150, 150]}))["view"].clone();
+    let copied: Vec<Value> =
+        s.drawing("test").unwrap().dimensions.iter().filter(|d| json!(ids::encode(d.view)) == copy).map(|d| json!(ids::encode(d.id))).collect();
+    let texts = |s: &mut Session, of: &[Value]| of.iter().map(|d| said(s, d).0).collect::<Vec<_>>();
+    assert_eq!(texts(&mut s, &copied), ["80.00 ±0.10", "⌀20.00 H7", "50.00", "40.00"]);
+    tolerance_in_the_sketch(&mut s, &bore, json!({"tolerance": {"fit": "H8"}}));
+    assert_eq!(texts(&mut s, &copied)[1], "⌀20.00 H8");
+
+    s.edit_drawing("test", |d| {
+        d.dimensions.iter_mut().for_each(|dimension| Arc::make_mut(dimension).tolerance_from = None);
+        Ok(())
+    })
+    .unwrap();
+    let drawing = s.open_drawing.unwrap();
+    let mut older = reopened(&mut s, drawing, "older-drawing.solidcraft");
+    assert_eq!(shown(&mut older, &drawn), ["80.00", "⌀20.00", "50.00", "40.00"].map(|t| (t.to_string(), false)));
+    run(&mut older, "drawing.dimension.edit", json!({"dimension": drawn[1], "set": {"tolerance": {"fit": "G6"}}}));
+    assert_eq!(said(&mut older, &drawn[1]), ("⌀20.00 G6".into(), String::new()));
+}
+
+/// A tolerance is its sketch dimension's alone. Once the sketch has lost that dimension, or the one on
+/// the sheet reads another value or is attached to something else, it isn't shown, and why is said;
+/// the sheet's then takes one of its own.
+#[test]
+fn a_tolerance_isnt_shown_on_what_its_sketch_dimension_doesnt_measure() {
+    let (mut s, [_, bore, ..], [width, hole, ..]) = toleranced_plate();
+    in_the_model(&mut s, "sketch.delete", json!({"sketch": "Plate", "entities": [bore]}));
+    let (text, warned) = said(&mut s, &hole);
+    assert_eq!(text, "⌀20.00");
+    assert!(warned.contains(&bore) && warned.contains("no longer in the design"), "{warned}");
+    in_the_model(&mut s, "edit.undo", json!({}));
+    assert_eq!(said(&mut s, &hole), ("⌀20.00 H7".into(), String::new()));
+
+    run(&mut s, "drawing.dimension.edit", json!({"dimension": hole, "set": {"diameter": false}}));
+    let (text, warned) = said(&mut s, &hole);
+    assert_eq!(text, "R10.00", "H7 is the diameter's");
+    assert!(warned.contains("no longer reads the value"), "{warned}");
+    run(&mut s, "drawing.dimension.edit", json!({"dimension": hole, "set": {"tolerance": {"plus": 0.1, "minus": 0.1}}}));
+    assert_eq!(said(&mut s, &hole).0, "R10.00 ±0.10");
+
+    let onto = json!({"dimension": width, "slot": "edge", "pick": {"edge": [40, 50, 12]}});
+    let attached = run(&mut s, "drawing.dimension.attach", onto);
+    assert_eq!(attached["text"], json!("80.00"), "the far side reads the same, but isn't the side the sketch dimensions");
+    assert!(attached["warnings"].to_string().contains("no longer shows the tolerance"), "{attached}");
+}
+
+/// The plate's ⌀20 H7 hole loses its rim to a round. Repaired to either rim it has now, the one the round
+/// left or the one on top, the dimension measures the same hole and still shows H7. On another ⌀20 hole
+/// of the plate, or one on the same axis in a lid above, it reads ⌀20 too, but H7 isn't that hole's: the
+/// repair says it no longer shows it, and undone, the dimension follows the sketch's again.
+#[test]
+fn a_repair_onto_another_hole_of_the_size_leaves_the_sketchs_tolerance() {
+    let (mut s, _, [_, hole, ..]) = toleranced_plate();
+    with_the_model(&mut s, |s| {
+        run(s, "solid.fillet", json!({"body": "Plate", "radius": 1, "edges": [[46, 33, 0]]}));
+        let bore = |at: [i32; 3], body: &str| json!({"position": at, "direction": [0, 0, -1], "diameter": 20, "targets": [body]});
+        run(s, "solid.hole", bore([65, 25, 12], "Plate"));
+        run(s, "solid.box", json!({"length": 80, "width": 50, "height": 10, "corner": [0, 0, 20], "body_name": "Lid", "operation": "new"}));
+        run(s, "solid.hole", bore([40, 25, 30], "Lid"));
+    });
+    let inspect = |s: &mut Session| run(s, "drawing.dimension.inspect", json!({"dimension": hole}));
+    let lost = inspect(&mut s);
+    assert_eq!(lost["status"], "lost", "{lost}");
+    let follows = lost["record"]["tolerance_from"].clone();
+    assert!(follows.is_object(), "{lost}");
+    for (rim, same_hole) in [([46, 33, 1], true), ([46, 33, 12], true), ([71, 33, 12], false), ([46, 33, 30], false)] {
+        let steps = s.undo.len();
+        let repaired = run(&mut s, "drawing.dimension.repair", json!({"dimension": hole, "slot": "edge", "pick": {"edge": rim}}));
+        assert_eq!((&repaired["status"], s.undo.len()), (&json!("ok"), steps + 1), "{rim:?}: {repaired}");
+        let text = diameter_sign(repaired["text"].as_str().unwrap());
+        assert_eq!(text, if same_hole { "⌀20.00 H7" } else { "⌀20.00" }, "{rim:?}: {repaired}");
+        assert_eq!(repaired["record"].get("tolerance_from"), same_hole.then_some(&follows), "{rim:?}: {repaired}");
+        assert_eq!(repaired["warnings"].to_string().contains("no longer shows the tolerance"), !same_hole, "{rim:?}: {repaired}");
+        run(&mut s, "edit.undo", json!({}));
+        let undone = inspect(&mut s);
+        assert_eq!((&undone["status"], &undone["record"]), (&lost["status"], &lost["record"]), "{rim:?}: undone, it follows the sketch's again");
+    }
+}
+
+/// The plate extruded anew from its sketch is another feature's body, so every dimension is lost. Each
+/// reference repaired to where the sketch's dimension measures still follows that one: a side, the hole,
+/// a corner and the hole's centre. The far side reads the same 80, but isn't the side the sketch dimensions.
+#[test]
+fn a_repair_to_what_the_sketch_dimensions_keeps_its_tolerance() {
+    let (mut s, _, drawn) = toleranced_plate();
+    let extrude = s.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Extrude { .. })).unwrap().id;
+    with_the_model(&mut s, |s| {
+        run(s, "timeline.delete", json!({"feature": extrude}));
+        run(s, "solid.extrude", json!({"sketch": "Plate", "distance": 12, "body_name": "Plate"}));
+    });
+    let repair = |s: &mut Session, dimension: &Value, slot: &str, pick: Value| {
+        let reply = run(s, "drawing.dimension.repair", json!({"dimension": dimension, "slot": slot, "pick": pick}));
+        let left = reply["warnings"].to_string().contains("no longer shows the tolerance");
+        assert_eq!(reply["record"].get("tolerance_from").is_none(), left, "{reply}");
+        (reply["text"].as_str().map(diameter_sign), left)
+    };
+    let [width, hole, height, across] = &drawn;
+    assert_eq!(repair(&mut s, width, "edge", json!({"edge": [40, 50, 0]})), (Some("80.00".into()), true));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(repair(&mut s, width, "edge", json!({"edge": [40, 0, 0]})), (Some("80.00 ±0.10".into()), false));
+    assert_eq!(repair(&mut s, hole, "edge", json!({"edge": [46, 33, 0]})), (Some("⌀20.00 H7".into()), false));
+    assert_eq!(repair(&mut s, height, "edge", json!({"edge": [80, 25, 0]})), (Some("50.00".into()), false));
+    let centre_first =
+        run(&mut s, "drawing.dimension.inspect", json!({"dimension": across}))["record"]["kind"]["linear"]["a"]["centre"] == json!(true);
+    let [corner, centre] = if centre_first { ["b", "a"] } else { ["a", "b"] };
+    assert_eq!(repair(&mut s, across, corner, json!({"corner": [0, 0, 0]})), (None, false), "its other end is still lost");
+    assert_eq!(repair(&mut s, across, centre, json!({"corner": {"centre": [46, 33, 0]}})), (Some("40.00".into()), false));
+}
+
+/// Another direction measures another size, even where it reads the same: the 60 across a square
+/// plate from corner to corner is 60 up it too, and the sketch's tolerance is only of the one across.
+/// The edit says it no longer shows it, and may give the dimension one of its own at once.
+#[test]
+fn a_dimension_turned_another_way_leaves_the_sketchs_tolerance() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Square"}));
+    let outline = json!({"points": [[0, 0], [60, 0], [60, 60], [0, 60]], "closed": true, "infer": false});
+    let points = run(&mut s, "sketch.line", outline)["created"]["points"].clone();
+    let across = json!({"entities": [points[0], points[2]], "type": "horizontal", "value": 60, "tolerance": {"plus": 0.1, "minus": 0.1}});
+    run(&mut s, "sketch.dimension", across);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Square", "distance": 10}));
+    let top = view(&mut s, json!("top"), [150.0, 150.0]);
+    let drawn = brought(&mut s, &top, json!({"sketch": "Square"}))["added"][0]["dimension"].clone();
+    assert_eq!(said(&mut s, &drawn), ("60.00 ±0.10".into(), String::new()));
+
+    let edit = |s: &mut Session, set: Value| run(s, "drawing.dimension.edit", json!({"dimension": drawn, "set": set}));
+    let same = edit(&mut s, json!({"direction": "horizontal", "decimals": 1}));
+    assert_eq!((&same["changed"], same.get("warnings")), (&json!(["decimals"]), None));
+    assert_eq!(said(&mut s, &drawn).0, "60.0 ±0.1");
+    let turned = edit(&mut s, json!({"direction": "vertical"}));
+    assert_eq!(turned["changed"], json!(["direction"]));
+    assert!(turned["warnings"].to_string().contains("no longer shows the tolerance"), "{turned}");
+    assert_eq!(said(&mut s, &drawn), ("60.0".into(), String::new()));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(said(&mut s, &drawn).0, "60.0 ±0.1");
+    edit(&mut s, json!({"direction": "vertical", "tolerance": {"plus": 0.2, "minus": 0.2}}));
+    assert_eq!(said(&mut s, &drawn), ("60.0 ±0.2".into(), String::new()));
+}
+
+/// The sheet reads the 30° between a wedge's lines where the sketch has it as -30° or as 210°. The
+/// tolerance allows the same angles there: +1°/-2° of -30° is +2°/-1° of 30°, and within 211° and 209°
+/// is within 31° and 29°.
+#[test]
+fn a_sketch_angles_tolerance_is_told_beside_the_angle_the_sheet_reads() {
+    for (value, tolerance, text) in [
+        ("30 deg", json!({"plus": 1, "minus": 2}), "30.00° +1.00°/−2.00°"),
+        ("-30 deg", json!({"plus": 1, "minus": 2}), "30.00° +2.00°/−1.00°"),
+        ("-30 deg", json!({"upper": -29, "lower": -32}), "32.00°/29.00°"),
+        ("210 deg", json!({"plus": 1, "minus": 2}), "30.00° +1.00°/−2.00°"),
+        ("210 deg", json!({"upper": 211, "lower": 209}), "31.00°/29.00°"),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wedge"}));
+        let outline = json!({"points": [[0, 0], [60, 0], [60, 34.64101615137754]], "closed": true, "infer": false, "ids": ["base", "rise", "slope"]});
+        run(&mut s, "sketch.line", outline);
+        run(&mut s, "sketch.dimension", json!({"entities": ["base", "slope"], "type": "angle", "value": value, "tolerance": tolerance}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Wedge", "distance": 10}));
+        let top = view(&mut s, json!("top"), [150.0, 150.0]);
+        let reply = brought(&mut s, &top, json!({"sketch": "Wedge"}));
+        assert_eq!(said(&mut s, &reply["added"][0]["dimension"]), (text.into(), String::new()), "{value} {tolerance}");
+    }
+}
+
+/// A suppressed sketch says nothing about the model as it is, so its tolerance isn't followed, and why
+/// is said, until it is back.
+#[test]
+fn a_suppressed_sketchs_tolerance_isnt_followed() {
+    let (mut s, [_, bore, ..], [_, hole, ..]) = toleranced_plate();
+    let inspect = |s: &mut Session| run(s, "drawing.dimension.inspect", json!({"dimension": hole}));
+    assert_eq!(inspect(&mut s)["followed"], json!({"tolerance": {"fit": "H7"}, "role": "normal"}));
+    let sketch = s.doc.find_feature("Plate").unwrap().id;
+    in_the_model(&mut s, "timeline.suppress", json!({"feature": sketch, "suppressed": true}));
+    let without = inspect(&mut s);
+    assert_eq!(without.get("followed"), None, "{without}");
+    let warned = without["warnings"].to_string();
+    assert!(warned.contains(&bore) && warned.contains("isn't in the model now"), "{warned}");
+    in_the_model(&mut s, "timeline.suppress", json!({"feature": sketch, "suppressed": false}));
+    assert_eq!(said(&mut s, &hole), ("⌀20.00 H7".into(), String::new()));
+}
+
+/// The dimensions `reply` added, in its order.
+fn drawn_by(reply: &Value) -> Vec<Value> {
+    reply["added"].as_array().unwrap().iter().map(|a| a["dimension"].clone()).collect()
+}
+
+/// A lid of its own, a box of the plate's 80 x 50 and 10 high at `z`, with a ⌀20 hole on the axis of the
+/// plate's.
+fn add_lid(s: &mut Session, z: i32) {
+    run(s, "solid.box", json!({"length": 80, "width": 50, "height": 10, "corner": [0, 0, z], "body_name": "Lid", "operation": "new"}));
+    run(s, "solid.hole", json!({"position": [40, 25, z + 10], "direction": [0, 0, -1], "diameter": 20, "targets": ["Lid"]}));
+}
+
+/// A tolerance is only of what its sketch made, never of what reads the same. With the plate's extrude
+/// suppressed, the lid's hole is the only ⌀20 on the axis of the sketch's; where the lid lies on the
+/// sketch's plane, its sides and its corner are where the sketch's are too. Each comes in, as it did
+/// without tolerances, but with none and no box, and one that names the sketch's all the same (a drawing
+/// saved so) says why it doesn't show it. With the extrude back, a new drawing takes the plate's with theirs.
+#[test]
+fn another_features_geometry_of_the_same_size_shows_no_tolerance_of_the_sketch() {
+    for (z, texts) in [(20, vec!["⌀20.00"]), (0, vec!["80.00", "⌀20.00", "50.00", "40.00"])] {
+        let (mut s, [_, bore, ..], _) = toleranced_plate();
+        let extrude = s.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Extrude { .. })).unwrap().id;
+        run(&mut s, "drawing.close", json!({}));
+        run(&mut s, "timeline.suppress", json!({"feature": extrude, "suppressed": true}));
+        add_lid(&mut s, z);
+        let top = view(&mut s, json!("top"), [150.0, 150.0]);
+        let reply = brought(&mut s, &top, json!({"sketch": "Plate"}));
+        let drawn = drawn_by(&reply);
+        assert_eq!(drawn.len(), texts.len(), "at {z}: {reply}");
+        for (dimension, text) in drawn.iter().zip(&texts) {
+            let [(shows, boxed)] = shown(&mut s, std::array::from_ref(dimension));
+            assert_eq!((shows.as_str(), boxed), (*text, false), "at {z}: {reply}");
+            assert_eq!(said(&mut s, dimension).1, "", "at {z}: {text}");
+            let record = run(&mut s, "drawing.dimension.inspect", json!({"dimension": dimension}))["record"].clone();
+            assert!(record["from_model"].is_object() && record.get("tolerance_from").is_none(), "at {z}: {record}");
+        }
+
+        s.edit_drawing("test", |d| {
+            for dimension in d.dimensions.iter_mut().map(Arc::make_mut) {
+                dimension.tolerance_from = dimension.from_model.clone();
+            }
+            Ok(())
+        })
+        .unwrap();
+        let hole = &drawn[texts.iter().position(|text| *text == "⌀20.00").unwrap()];
+        let (text, warned) = said(&mut s, hole);
+        assert_eq!(text, "⌀20.00", "at {z}");
+        assert!(warned.contains("doesn't measure what") && warned.contains(&bore), "at {z}: {warned}");
+
+        if z == 20 {
+            run(&mut s, "drawing.close", json!({}));
+            run(&mut s, "timeline.suppress", json!({"feature": extrude, "suppressed": false}));
+            let top = view(&mut s, json!("top"), [150.0, 150.0]);
+            let reply = brought(&mut s, &top, json!({"sketch": "Plate"}));
+            let drawn: [Value; 4] = drawn_by(&reply).try_into().unwrap();
+            let with_theirs = [("80.00 ±0.10", false), ("⌀20.00 H7", false), ("50.00", true), ("40.00", false)];
+            assert_eq!(shown(&mut s, &drawn), with_theirs.map(|(t, b)| (t.to_string(), b)));
+        }
+    }
+}
+
+/// The sketch's own hole shows its fit from any body the sketch makes, and before a nearer one: with the
+/// plate's extrude suppressed, a cover extruded from the same sketch 20 above its plane has the ⌀20 H7
+/// hole, and the lid that lies on the plane one of the size on the same axis.
+#[test]
+fn a_hole_of_the_sketchs_own_comes_before_a_nearer_one_of_another_feature() {
+    let (mut s, _, _) = toleranced_plate();
+    let extrude = s.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Extrude { .. })).unwrap().id;
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "timeline.suppress", json!({"feature": extrude, "suppressed": true}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Plate", "distance": 12, "start_offset": 20, "operation": "new", "body_name": "Cover"}));
+    for lid in [false, true] {
+        if lid {
+            run(&mut s, "drawing.close", json!({}));
+            add_lid(&mut s, 0);
+        }
+        let top = view(&mut s, json!("top"), [150.0, 150.0]);
+        let reply = brought(&mut s, &top, json!({"sketch": "Plate"}));
+        let texts: Vec<String> = drawn_by(&reply).iter().map(|d| said(&mut s, d).0).collect();
+        let want = if lid { vec!["80.00", "⌀20.00 H7", "50.00", "40.00"] } else { vec!["⌀20.00 H7"] };
+        assert_eq!(texts, want, "with the lid: {lid}: {reply}");
+        let hole = &drawn_by(&reply)[usize::from(lid)];
+        let record = run(&mut s, "drawing.dimension.inspect", json!({"dimension": hole}))["record"].clone();
+        assert_eq!(record["kind"]["radial"]["edge"]["body"], "Cover", "with the lid: {lid}: {record}");
+    }
+}
+
+/// A sketch that only cuts a hole into an older box places it from its own origin, which is the box's
+/// corner: that corner is the box's, but the hole is the sketch's, so the 40 ±0.05 between them shows, as
+/// the hole's H7 does. Both still do in a new drawing once the hole's rim on the sketch's plane is rounded.
+#[test]
+fn a_hole_cut_into_an_older_body_keeps_the_tolerance_of_its_place() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 50, "height": 12, "corner": [0, 0, 0], "body_name": "Block", "operation": "new"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hole"}));
+    let hole = run(&mut s, "sketch.circle.center", json!({"center": [40, 25], "radius": 10}))["created"].clone();
+    let fit = json!({"entities": [hole["curves"][0]], "type": "diameter", "value": 20, "tolerance": {"fit": "H7"}});
+    run(&mut s, "sketch.dimension", fit);
+    let place = json!({"entities": ["origin", hole["points"][0]], "type": "horizontal", "value": 40, "tolerance": {"plus": 0.05, "minus": 0.05}});
+    run(&mut s, "sketch.dimension", place);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Hole", "distance": 12, "operation": "cut", "targets": ["Block"]}));
+    for rounded in [false, true] {
+        if rounded {
+            run(&mut s, "drawing.close", json!({}));
+            run(&mut s, "solid.fillet", json!({"body": "Block", "radius": 1, "edges": [[46, 33, 0]]}));
+        }
+        let top = view(&mut s, json!("top"), [150.0, 150.0]);
+        let reply = brought(&mut s, &top, json!({"sketch": "Hole"}));
+        let texts: Vec<(String, String)> = drawn_by(&reply).iter().map(|d| said(&mut s, d)).collect();
+        assert_eq!(texts, ["⌀20.00 H7", "40.00 ±0.05"].map(|t| (t.to_string(), String::new())), "rounded: {rounded}: {reply}");
+    }
+}
+
+/// A cone lofted between a ⌀30 and a ⌀20 circle, each with a fit, and made anew, so both dimensions are
+/// lost. Each repaired onto its own circle, the very edge its sketch dimensions, keeps its fit, though a
+/// cone has no cylinder for the two rims to share. Onto the other circle it doesn't.
+#[test]
+fn a_circle_of_a_cone_repaired_onto_itself_keeps_the_sketchs_tolerance() {
+    let mut s = Session::default();
+    for (name, z, radius, fit) in [("Low", 0, 15, "H7"), ("High", 20, 10, "H8")] {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+        let circle = run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": radius}))["created"]["curves"][0].clone();
+        let dimension = json!({"entities": [circle], "type": "diameter", "value": 2 * radius, "tolerance": {"fit": fit}});
+        run(&mut s, "sketch.dimension", dimension);
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let cone = json!({"sections": [{"sketch": "Low"}, {"sketch": "High"}], "operation": "new", "body_name": "Cone"});
+    run(&mut s, "solid.loft", cone.clone());
+    let loft = s.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Loft { .. })).unwrap().id;
+    let top = view(&mut s, json!("top"), [150.0, 150.0]);
+    let reply = brought(&mut s, &top, json!({}));
+    let [low, high]: [Value; 2] = drawn_by(&reply).try_into().unwrap();
+    assert_eq!([&low, &high].map(|d| said(&mut s, d)), ["⌀30.00 H7", "⌀20.00 H8"].map(|t| (t.to_string(), String::new())), "{reply}");
+    with_the_model(&mut s, |s| {
+        run(s, "timeline.delete", json!({"feature": loft}));
+        run(s, "solid.loft", cone);
+    });
+    // Points of the two circles off their quarter turns: 9² + 12² = 15² and 6² + 8² = 10².
+    let (on_low, on_high) = (json!([9, 12, 0]), json!([6, 8, 20]));
+    for (dimension, rim, text, own) in [
+        (&low, &on_low, "⌀30.00 H7", true),
+        (&high, &on_high, "⌀20.00 H8", true),
+        (&low, &on_high, "⌀20.00", false),
+        (&high, &on_low, "⌀30.00", false),
+    ] {
+        let lost = run(&mut s, "drawing.dimension.inspect", json!({"dimension": dimension}));
+        assert_eq!(lost["status"], "lost", "{lost}");
+        let repaired = run(&mut s, "drawing.dimension.repair", json!({"dimension": dimension, "slot": "edge", "pick": {"edge": rim}}));
+        assert_eq!(repaired["text"].as_str().map(diameter_sign).as_deref(), Some(text), "{repaired}");
+        assert_eq!(repaired["record"].get("tolerance_from").is_some(), own, "{repaired}");
+        assert_eq!(repaired["warnings"].to_string().contains("no longer shows the tolerance"), !own, "{repaired}");
+        run(&mut s, "edit.undo", json!({}));
+    }
 }

@@ -7,7 +7,11 @@
 //! as `add` places one ([`placed`]) and kept only when it reads the model dimension's own value, so
 //! an edge the sketch didn't make is never taken for one it did. A dimension saves which model
 //! dimension it shows, and one a dimension of the drawing already shows is skipped, so each shows
-//! once. Everything added is one undo step; nothing is laid out beyond `add`'s default place.
+//! once. One that shows a sketch's dimension shows that one's tolerance, fit or exact mark too, read
+//! from the sketch each time ([`Dimension::tolerance_from`], #39134), where what was found was made
+//! from the sketch by its names ([`measures_sketched`]): another feature's hole of the size on the
+//! same axis comes in without one. Everything added is one undo step; nothing is laid out beyond
+//! `add`'s default place.
 
 use cad_geom::det::DetMath;
 use std::collections::HashSet;
@@ -17,9 +21,9 @@ use std::sync::Arc;
 use cad_values::{Plane, Vec2, Vec3};
 use serde_json::Value;
 use solidcraft_doc::drawing::Drawing;
-use solidcraft_doc::drawing::coverage::{is_cap, made_by};
+use solidcraft_doc::drawing::coverage::{is_cap, made_by, made_from_sketch, measures_sketched};
 use solidcraft_doc::drawing::dimension::{
-    AngleArm, CornerPick, Dimension, DimensionKind, EdgePick, ModelDimension, ModelEdge, ModelFace, Silhouette, Status,
+    AngleArm, CornerPick, Dimension, DimensionKind, EdgePick, ModelDimension, ModelEdge, ModelFace, Reference, Silhouette, Status,
 };
 use solidcraft_doc::drawing::measure::{LinearDirection, Reading, SilhouetteSide};
 use solidcraft_doc::model_ref::ModelPoint;
@@ -78,7 +82,9 @@ pub static COMMANDS: &[CommandSpec] =
              distance between its two caps, a box's Length, Width and Height as the distance between its two faces along x, y or z, a \
              fillet's Radius and a hole's Diameter as the radial dimension of a circular edge of that size on a face it made (a hole's on a \
              view that sees that edge edge-on as the diameter between its wall's silhouettes), a cylinder's Height as the distance \
-             between its caps and its Radius as a cap edge's radius, or on a side view as its diameter between its silhouettes. Each is kept only when it reads the model dimension's value. reason is one \
+             between its caps and its Radius as a cap edge's radius, or on a side view as its diameter between its silhouettes. Each is kept only when it reads the model dimension's value. One that shows a sketch's dimension shows that one's tolerance, \
+             fit or role (sketch.dimension_tolerance) too, and follows it when it changes in the sketch, but only on what was made \
+             from that sketch: another feature's hole of the same size on the same axis comes in without it. reason is one \
              of a closed list: already_shown (a dimension of the drawing shows it: shown_as), not_supported, driven (a driven sketch \
              dimension), not_face_on, not_found (no edge, corner or face, or several, at its points), not_drawn (the view doesn't \
              draw its body), unmeasurable, value_differs (what was found reads another value), in_component (a sketch or feature \
@@ -138,7 +144,9 @@ fn from_model(s: &mut Session, p: &Value) -> Result<Value> {
                 continue;
             }
         };
-        match place(s, &mut staged, view, measure)? {
+        // Only a sketch's dimension has a tolerance or a role to show (#39134).
+        let follows = matches!(candidate.model, ModelDimension::Sketch { .. }).then(|| candidate.model.clone());
+        match place(s, &mut staged, view, measure, follows.as_ref())? {
             Ok(mut dimension) => {
                 dimension.from_model = Some(candidate.model);
                 let dimension = Arc::new(dimension);
@@ -161,20 +169,38 @@ fn from_model(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// `measure` placed on `view` as `drawing.dimension.add` places a dimension, when its view draws
 /// and measures it and it reads its model dimension's value; else the measure it falls back on,
-/// and failing that too, why the first is skipped.
-fn place(s: &mut Session, staged: &mut Drawing, view: u64, mut measure: Measure) -> Result<std::result::Result<Dimension, (SkipReason, String)>> {
+/// and failing that too, why the first is skipped. It shows the tolerance and role of `follows`, a
+/// dimension of a sketch, where it measures what that one defines ([`measures_sketched`]).
+fn place(
+    s: &mut Session,
+    staged: &mut Drawing,
+    view: u64,
+    mut measure: Measure,
+    follows: Option<&ModelDimension>,
+) -> Result<std::result::Result<Dimension, (SkipReason, String)>> {
     let fallback = measure.or.take();
-    let first = place_one(s, staged, view, measure)?;
+    let first = place_one(s, staged, view, measure, follows)?;
     match (first, fallback) {
-        (Err(why), Some(other)) => Ok(place(s, staged, view, *other)?.map_err(|_| why)),
+        (Err(why), Some(other)) => Ok(place(s, staged, view, *other, follows)?.map_err(|_| why)),
         (first, _) => Ok(first),
     }
 }
 
 /// `measure` alone placed on `view`, as [`place`] places it.
-fn place_one(s: &mut Session, staged: &mut Drawing, view: u64, measure: Measure) -> Result<std::result::Result<Dimension, (SkipReason, String)>> {
+fn place_one(
+    s: &mut Session,
+    staged: &mut Drawing,
+    view: u64,
+    measure: Measure,
+    follows: Option<&ModelDimension>,
+) -> Result<std::result::Result<Dimension, (SkipReason, String)>> {
     let fit_sheet = matches!(measure.kind, DimensionKind::Radial { .. });
     let true_size = measure.true_size;
+    let defines = |of: &&ModelDimension| match of {
+        ModelDimension::Sketch { sketch, constraint } => measures_sketched(&s.doc, &measure.kind, *sketch, constraint),
+        ModelDimension::Feature { .. } => false,
+    };
+    let tolerance_from = follows.filter(defines).cloned();
     let new = NewDimension {
         view,
         kind: measure.kind,
@@ -188,6 +214,7 @@ fn place_one(s: &mut Session, staged: &mut Drawing, view: u64, measure: Measure)
         second_end: None,
         tolerance: None,
         role: None,
+        tolerance_from,
         choose_diameter: false,
         fit_sheet,
         clear_face_ends: false,
@@ -364,8 +391,10 @@ fn sketch_measure(
     // A circle a feature made off the sketch's plane (a boss inside a plate, a counterbore from
     // the top) has no edge where the sketch drew it: its edge is the model's circular edge about
     // the same axis, of its radius, nearest the plane (#33303). The reading still decides.
-    let lifted = |centre: Vec2, radius: Option<f64>| round_edges(s, state, &ss.plane, world(centre), radius);
-    // The edge of sketch curve `curve`, a circle or an arc: at the sketch's plane, else lifted.
+    let lifted = |centre: Vec2, radius: Option<f64>| round_edges(s, state, ss, world(centre), radius);
+    let made_here = |edge: &ModelEdge| made_from_sketch(doc, Reference::Edge(edge), ss.feature);
+    // The edge of sketch curve `curve`, a circle or an arc: at the sketch's plane, else lifted. One
+    // another feature made at the plane comes after those lifted from the sketch's own.
     let round = |curve: usize| -> std::result::Result<Vec<ModelEdge>, (SkipReason, String)> {
         let at_plane = edge(on_round(curve)?);
         let (centre, radius) = match sketch.curves.get(curve).map(|c| &c.kind) {
@@ -373,12 +402,20 @@ fn sketch_measure(
             Some(CurveKind::Arc { c: centre, a, .. }) => (point(*centre)?, point(*centre)?.dist(point(*a)?)),
             _ => return at_plane.map(|e| vec![e]),
         };
+        if let Ok(found) = &at_plane
+            && made_here(found)
+        {
+            return at_plane.map(|e| vec![e]);
+        }
+        let mut found: Vec<ModelEdge> = lifted(centre, Some(radius)).into_iter().map(|(_, edge)| edge).collect();
         match at_plane {
-            Ok(found) => Ok(vec![found]),
-            Err(why) => {
-                let found: Vec<ModelEdge> = lifted(centre, Some(radius)).into_iter().map(|(_, edge)| edge).collect();
-                if found.is_empty() { Err(why) } else { Ok(found) }
+            Ok(other) => {
+                found.retain(made_here);
+                found.push(other);
+                Ok(found)
             }
+            Err(why) if found.is_empty() => Err(why),
+            Err(_) => Ok(found),
         }
     };
     // Sketch point `p` on the model: a corner, else the centre of the circles and arcs about it.
@@ -479,6 +516,26 @@ fn sketch_measure(
     }
 }
 
+/// How dimension `constraint` of the design's own sketch `sketch` shows on a view looking along
+/// `basis`, as the model is now, with its tolerance: each measure this command would try for it
+/// there, in turn, that measures what it defines ([`measures_sketched`]); none when it wouldn't
+/// bring it in.
+pub(super) fn shown_as(s: &Session, sketch: u64, constraint: &str, basis: &Plane) -> Vec<DimensionKind> {
+    if s.doc.feature(sketch).is_none_or(|f| f.component != 0) {
+        return Vec::new();
+    }
+    let state = s.model.state();
+    let found = state.sketch(sketch).and_then(|ss| ss.sketch.constraints.iter().find(|c| c.id == constraint).map(|c| (ss, c)));
+    let mut next = found.and_then(|(ss, c)| sketch_measure(s, &state, ss, c, basis).ok());
+    let mut kinds = Vec::new();
+    while let Some(measure) = next {
+        kinds.push(measure.kind);
+        next = measure.or.map(|other| *other);
+    }
+    kinds.retain(|kind| measures_sketched(&s.doc, kind, sketch, constraint));
+    kinds
+}
+
 /// `tried` as one measure: the first, falling back on each next one in turn; at most
 /// [`MAX_TRIED`] of them.
 fn chain(mut tried: Vec<Measure>) -> Option<Measure> {
@@ -486,16 +543,17 @@ fn chain(mut tried: Vec<Measure>) -> Option<Measure> {
     tried.into_iter().rev().fold(None, |rest: Option<Measure>, measure| Some(Measure { or: rest.map(Box::new), ..measure }))
 }
 
-/// The design's own circular edges about the line through `centre` along `plane`'s normal, of
-/// `radius` when one is given, nearest the plane first: where a circle of a sketch on `plane`
-/// shows on the model when no edge lies on the plane itself (#33303). Read from the exact edges
-/// of the design's own bodies; a mesh body has none.
-fn round_edges(s: &Session, state: &ModelState, plane: &Plane, centre: Vec3, radius: Option<f64>) -> Vec<(EdgePick, ModelEdge)> {
+/// The design's own circular edges about the line through `centre` along the normal of `ss`'s
+/// plane, of `radius` when one is given: where a circle of the sketch shows on the model when no
+/// edge lies on the plane itself (#33303). Those made from the sketch come first, then the nearest
+/// the plane: another feature's hole on the same axis may lie nearer. Read from the exact edges of
+/// the design's own bodies; a mesh body has none.
+fn round_edges(s: &Session, state: &ModelState, ss: &SolvedSketch, centre: Vec3, radius: Option<f64>) -> Vec<(EdgePick, ModelEdge)> {
     use cad_geom::vec_geom::line_point_distance;
     use solidcraft_kernel::EdgeCurveKind;
-    let normal = plane.normal();
+    let normal = ss.plane.normal();
     let near = |a: f64, b: f64| (a - b).abs() <= AGREES * b.abs().max(1.0);
-    let mut found: Vec<(f64, EdgePick, ModelEdge)> = Vec::new();
+    let mut found: Vec<(bool, f64, EdgePick, ModelEdge)> = Vec::new();
     // The design's own bodies only: a component's body keeps its geometry in its component's
     // frame, where a circle about the same numbers is another circle.
     let own = |b: &&solidcraft_doc::ModelBody| !b.body.is_mesh() && s.doc.model_body_component(b) == 0;
@@ -511,12 +569,13 @@ fn round_edges(s: &Session, state: &ModelState, plane: &Plane, centre: Vec3, rad
             }
             let pick = EdgePick::Index { body: body.name.clone(), index };
             if let Ok(edge) = s.doc.edge_reference(&s.model, &pick, &[]) {
-                found.push((plane.height(center).abs(), pick, edge));
+                let other = !made_from_sketch(&s.doc, Reference::Edge(&edge), ss.feature);
+                found.push((other, ss.plane.height(center).abs(), pick, edge));
             }
         }
     }
-    found.sort_by(|a, b| a.0.total_cmp(&b.0));
-    found.into_iter().map(|(_, pick, edge)| (pick, edge)).collect()
+    found.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    found.into_iter().map(|(_, _, pick, edge)| (pick, edge)).collect()
 }
 
 /// Which silhouette of each circle's wall a distance between circles that lie as `circles` says
@@ -554,6 +613,14 @@ fn walls(s: &Session, edge: &ModelEdge) -> Vec<ModelFace> {
         }
     }
     out
+}
+
+/// Whether circles `a` and `b` bound one cylinder made from sketch `sketch`, as a hole's two rims do:
+/// its size and its centre are the sketch's at either. Another hole of the size, on the same axis
+/// too, has a wall of its own, and a cone's rims have a size each.
+pub(super) fn one_wall(s: &Session, sketch: u64, a: &ModelEdge, b: &ModelEdge) -> bool {
+    let beside = walls(s, b);
+    walls(s, a).iter().any(|wall| beside.contains(wall) && made_from_sketch(&s.doc, Reference::Face(wall), sketch))
 }
 
 /// The paper direction of sketch axis `axis` on a view looking along `basis`: the view's

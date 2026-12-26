@@ -59,9 +59,10 @@
 //! drawing saves (a whole number past it reads, then saves as one the file's check refuses); the
 //! offset and the text place are on paper ([`is_paper_coordinate`]); at most [`MAX_DECIMALS`]
 //! decimals; an override text of 1 to [`MAX_TEXT_BYTES`] bytes; a last good value from 0 to
-//! [`MAX_REAL`]; a model dimension's constraint id or parameter label of 1 to
-//! [`MAX_MODEL_NAME_BYTES`] bytes; at most [`MAX_DIMENSIONS`] dimensions, listed by id. Two
-//! dimensions that show one model dimension aren't refused, so a file a hand edit doubled opens.
+//! [`MAX_REAL`]; a model dimension's constraint id or parameter label, the one it shows and the one
+//! whose tolerance it shows, of 1 to [`MAX_MODEL_NAME_BYTES`] bytes; at most [`MAX_DIMENSIONS`]
+//! dimensions, listed by id. Two dimensions that show one model dimension aren't refused, so a file a
+//! hand edit doubled opens.
 //!
 //! [`Document::resolve_dimensions`] finds what a dimension measures again, strictly: an edge by
 //! its name, or the one edge between the faces it names, never the piece nearest an old pick; a
@@ -92,7 +93,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::brep::{Curve, Frame};
 
 use super::centre_mark::MarkCircle;
-use super::coverage::{edge_makers, face_maker};
+use super::coverage::{edge_makers, face_maker, measures_sketched};
 use super::flat_ref::{self, FlatFeatures, FlatPlace, FlatRef};
 use super::length_format::{LengthFormat, fractional_inches, rounded_to_fraction};
 use super::view::{MAX_BODY_BYTES, ResolvedView, ViewKind};
@@ -305,6 +306,9 @@ pub const MAX_TEXT_BYTES: usize = 1024;
 pub const MAX_CHAIN_POINTS: usize = 64;
 /// The longest constraint id or parameter label a model dimension names, in bytes.
 pub const MAX_MODEL_NAME_BYTES: usize = 256;
+/// How far a dimension's reading may be from the sketch dimension it follows, for each unit of the
+/// value (model millimetres, or radians for an angle), and at least: both come from exact geometry.
+const FOLLOWS: f64 = 1e-6;
 /// The most targets a set of dimensions from one origin measures.
 pub const MAX_SET_TARGETS: usize = 64;
 
@@ -316,6 +320,21 @@ pub use solidcraft_sketch::DimensionTolerance;
 /// text in parentheses, or an exact (basic) one, its text in a box; the one type sketch dimensions
 /// use. Auxiliary and exact dimensions take no tolerance.
 pub use solidcraft_sketch::DimensionRole;
+
+/// What a dimension says beside its value: its tolerance or fit code, and its role. A drawing
+/// dimension's own, or those of the sketch dimension it follows ([`Dimension::tolerance_from`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Annotated {
+    pub tolerance: Option<DimensionTolerance>,
+    pub role: DimensionRole,
+}
+
+impl Annotated {
+    /// Whether it says nothing: no tolerance, and a normal role.
+    pub fn is_plain(&self) -> bool {
+        self.tolerance.is_none() && self.role.is_normal()
+    }
+}
 
 /// One dimension of a drawing.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -358,6 +377,12 @@ pub struct Dimension {
     /// drawing ([`Drawing::showing`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_model: Option<ModelDimension>,
+    /// The sketch dimension whose tolerance and role it shows while it has neither of its own
+    /// (#39134): read from the sketch each time, never copied here, so a change there shows. A
+    /// copied view's dimension keeps it, where `from_model` stays with the first. None for one
+    /// brought in before #39134, which shows only its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerance_from: Option<ModelDimension>,
     /// How its dimension lines end at the first thing it measures from, over its sheet's end style
     /// ([`super::Drawing::dimension_ends`]): whichever end the view shows on the left. A radius has
     /// this end only, and a diameter's is the rim nearest its text.
@@ -390,6 +415,25 @@ impl ModelDimension {
         match self {
             ModelDimension::Sketch { constraint: name, .. } | ModelDimension::Feature { param: name, .. } => name,
         }
+    }
+
+    /// It in words, for a message: "dimension `c3` of sketch `Plate`".
+    pub fn in_words(&self, doc: &Document) -> String {
+        let (id, what, of) = match self {
+            ModelDimension::Sketch { sketch, .. } => (*sketch, "dimension", "sketch"),
+            ModelDimension::Feature { feature, .. } => (*feature, "parameter", "feature"),
+        };
+        match doc.feature(id) {
+            Some(f) => format!("{what} `{}` of {of} `{}`", self.name(), f.name),
+            None => format!("{what} `{}`", self.name()),
+        }
+    }
+}
+
+impl Dimension {
+    /// Its own tolerance and role, as saved.
+    pub fn own(&self) -> Annotated {
+        Annotated { tolerance: self.tolerance.clone(), role: self.role }
     }
 }
 
@@ -645,7 +689,7 @@ impl Drawing {
                 check_direction(*direction, Reading::Projected)?;
                 let instead = || "a chain shows its members' numbers, never a text instead".into();
                 require(d.override_text.is_none(), instead)?;
-                require(d.tolerance.is_none(), || "a chain shows its members' numbers, never a tolerance".into())?;
+                require(d.tolerance.is_none() && d.tolerance_from.is_none(), || "a chain shows its members' numbers, never a tolerance".into())?;
                 require(d.role.is_normal(), || "a chain's members are normal dimensions, never auxiliary or exact".into())?;
             }
             DimensionKind::Baseline { origin, targets, direction } | DimensionKind::Ordinate { origin, targets, direction } => {
@@ -654,7 +698,7 @@ impl Drawing {
                 check_direction(*direction, Reading::Projected)?;
                 let instead = || "a set shows each target's number, never a text instead".into();
                 require(d.override_text.is_none(), instead)?;
-                require(d.tolerance.is_none(), || "a set shows each target's number, never a tolerance".into())?;
+                require(d.tolerance.is_none() && d.tolerance_from.is_none(), || "a set shows each target's number, never a tolerance".into())?;
                 require(d.role.is_normal(), || "a set's numbers are normal dimensions, never auxiliary or exact".into())?;
             }
             DimensionKind::Cylinder { face } | DimensionKind::Sphere { face } | DimensionKind::Cone { face } | DimensionKind::Torus { face } => {
@@ -713,6 +757,9 @@ impl Drawing {
         };
         require(d.from_model.as_ref().is_none_or(name_fits), || {
             format!("the model dimension it shows is named in 1 to {MAX_MODEL_NAME_BYTES} bytes, without control characters")
+        })?;
+        require(d.tolerance_from.as_ref().is_none_or(name_fits), || {
+            format!("the model dimension whose tolerance it shows is named in 1 to {MAX_MODEL_NAME_BYTES} bytes, without control characters")
         })?;
         solidcraft_sketch::tolerance::check_annotation(d.role, d.tolerance.as_ref(), None, d.kind.is_angle()).map_err(DocError::Invalid)?;
         match &d.override_text {
@@ -931,6 +978,11 @@ pub struct Resolved {
     pub label: Option<LabelKind>,
     /// Structured tolerance layout when the dimension displays a tolerance or fit code.
     pub tolerance: Option<ResolvedTolerance>,
+    /// The tolerance and role it shows: its own, else those it follows.
+    pub shows: Annotated,
+    /// What the sketch dimension it follows says beside its value, when it says anything and this
+    /// still reads that dimension ([`Dimension::tolerance_from`]).
+    pub followed: Option<Annotated>,
     /// Warnings about how the dimension reads (such as rounding moving the nominal outside tolerance).
     pub warnings: Vec<String>,
     /// A chain's members, from its first point to its last, or a set's, one for each target in its
@@ -2172,6 +2224,18 @@ impl Document {
         }
     }
 
+    /// What the model's own dimension `of` says beside its value, as the design has it now: `None`
+    /// when the design no longer has it. A feature's parameter says nothing yet.
+    pub fn annotated(&self, of: &ModelDimension) -> Option<Annotated> {
+        match of {
+            ModelDimension::Sketch { sketch, constraint } => {
+                let dimension = self.sketch(*sketch).ok()?.constraints.iter().find(|c| c.id == *constraint)?;
+                Some(Annotated { tolerance: dimension.tolerance.clone(), role: dimension.role })
+            }
+            ModelDimension::Feature { feature, .. } => self.feature(*feature).map(|_| Annotated::default()),
+        }
+    }
+
     /// The dimensions `wanted` of `drawing` (one of this design's drawings) as `model` (this
     /// design's) has them now: what each measures found again by name, measured on its view, and
     /// the text it shows. A body is looked up and its edge names worked out once for the call,
@@ -2728,13 +2792,27 @@ impl<'a> Lookup<'a> {
         let length = |m: Measured| profiled_label(LabelKind::Length, m.value, units, d.decimals, format, number);
         let number = measured.zip(label).map(|(m, kind)| profiled_label(kind, m.value, units, d.decimals, format, number));
         let (members, points, reach, exact) = found.map_or_else(Default::default, |f| (f.members, f.points, f.reach, f.exact));
-        let (text, tolerance, warnings) = resolve_display(d, measured, label, number.as_deref(), units, format);
+        let own = d.own();
+        let (followed, unfollowed) = match self.followed(d, measured) {
+            Ok(followed) => (followed, None),
+            Err(why) => (None, Some(why)),
+        };
+        let shows = if own.is_plain() { followed.clone().unwrap_or_default() } else { own };
+        let (text, tolerance, mut warnings) = resolve_display(d, shows.tolerance.as_ref(), measured, label, number.as_deref(), units, format);
+        warnings.extend(unfollowed);
+        if let (Some(theirs), Some(from)) = (&followed, &d.tolerance_from)
+            && *theirs != shows
+        {
+            warnings.push(format!("it shows a tolerance or role of its own, not the one of {}", from.in_words(self.doc)));
+        }
         Resolved {
             status,
-            text: text.map(|text| in_role(d.role, text)),
+            text: text.map(|text| in_role(shows.role, text)),
             number,
             label,
             tolerance,
+            shows,
+            followed,
             warnings,
             members: members.into_iter().map(|m| Member { measured: m, text: length(m) }).collect(),
             exact,
@@ -2742,6 +2820,39 @@ impl<'a> Lookup<'a> {
             reach,
             measured,
         }
+    }
+
+    /// What the sketch dimension `d` follows says beside its value ([`Dimension::tolerance_from`]),
+    /// `None` when it says nothing or `d` follows none: read from the design's sketch, as it is
+    /// now, and told beside the value as `d` reads it ([`DimensionTolerance::beside`]). A tolerance
+    /// is only that dimension's, so it isn't shown, and why is said, when the sketch has lost the
+    /// dimension or isn't in the model (suppressed), or `d`, reading `measured`, no longer reads its
+    /// value (its diameter shown where the sketch has a radius) or measures what wasn't made from the
+    /// sketch ([`measures_sketched`]).
+    fn followed(&self, d: &Dimension, measured: Option<Measured>) -> std::result::Result<Option<Annotated>, String> {
+        let Some(from @ ModelDimension::Sketch { sketch, constraint }) = &d.tolerance_from else { return Ok(None) };
+        let says =
+            self.doc.annotated(from).ok_or_else(|| format!("{}, whose tolerance it follows, is no longer in the design", from.in_words(self.doc)))?;
+        if says.is_plain() {
+            return Ok(None);
+        }
+        // The value as the model solved it: none where the sketch isn't in the model now.
+        let solved = self.state.sketch(*sketch).and_then(|s| s.sketch.constraints.iter().find(|c| c.id == *constraint));
+        let value = solved
+            .and_then(|c| c.kind.value())
+            .ok_or_else(|| format!("{} isn't in the model now, so that one's tolerance or role isn't shown", from.in_words(self.doc)))?;
+        // The sheet reads a size without the sign a sketch may give it, and between two lines the
+        // angle of the lines, which a sketch's may be half a turn more than.
+        let expected = if d.kind.is_angle() { value.abs().rem_euclid(PI) } else { value.abs() };
+        if measured.is_some_and(|m| (m.value - expected).abs() > FOLLOWS * expected.max(1.0)) {
+            return Err(format!("it no longer reads the value of {}, so that one's tolerance or role isn't shown", from.in_words(self.doc)));
+        }
+        // Another feature's hole of the size, on the same axis, reads that value too.
+        if measured.is_some() && !measures_sketched(self.doc, &d.kind, *sketch, constraint) {
+            let from = from.in_words(self.doc);
+            return Err(format!("it doesn't measure what {from} defines, so that one's tolerance or role isn't shown"));
+        }
+        Ok(Some(Annotated { tolerance: says.tolerance.map(|t| t.beside(value, expected)), role: says.role }))
     }
 
     /// `d` found and measured on `view`, a flat pattern view when it draws a body's flat, else the
@@ -4217,10 +4328,11 @@ pub fn in_role(role: DimensionRole, text: String) -> String {
     }
 }
 
-/// Formats `d`'s displayed text, optional structured ISO 129-1 tolerance layout, and any warnings
-/// from `measured` and `label` in `units`.
+/// Formats `d`'s displayed text with `shown`, the tolerance it shows, an optional structured ISO
+/// 129-1 tolerance layout, and any warnings from `measured` and `label` in `units`.
 fn resolve_display(
     d: &Dimension,
+    shown: Option<&DimensionTolerance>,
     measured: Option<Measured>,
     label: Option<LabelKind>,
     number: Option<&str>,
@@ -4228,7 +4340,7 @@ fn resolve_display(
     format: LengthFormat,
 ) -> (Option<String>, Option<ResolvedTolerance>, Vec<String>) {
     let plain_fallback = || d.override_text.as_deref().map_or_else(|| number.map(str::to_string), |t| Some(text_shown(t, number)));
-    let (Some(m), Some(kind), Some(num_str), Some(tol)) = (measured, label, number, d.tolerance.as_ref()) else {
+    let (Some(m), Some(kind), Some(num_str), Some(tol)) = (measured, label, number, shown) else {
         return (plain_fallback(), None, Vec::new());
     };
     if d.override_text.as_deref().is_some_and(|t| !text_shows_value(t)) {
