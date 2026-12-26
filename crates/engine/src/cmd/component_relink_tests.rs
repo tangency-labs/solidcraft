@@ -207,7 +207,7 @@ fn linked_cosmetic_threads_keep_their_bodies_placements_and_saved_records() {
     let f = renumbered.feature_mut(feature).unwrap();
     assert_eq!(f.body_names.len(), 2);
     f.body_names.reverse();
-    f.link_faces.reverse();
+    std::sync::Arc::make_mut(&mut f.link_faces).reverse();
     f.link_threads.reverse();
     fn reverse_indices(nodes: &mut [solidcraft_doc::kernel::StepNode]) {
         for node in nodes {
@@ -1113,7 +1113,8 @@ fn truncated_64_char_prefix_does_not_consolidate_unrelated_long_material_names()
 
 /// PR #21663 review: deleting a sub-component whose body belongs to a surviving parent Import
 /// feature removes that deleted body's material assignment and prunes its orphaned `(linked N)`
-/// material while keeping the surviving sibling body's material assignment intact.
+/// material while keeping the surviving sibling body's material assignment intact. The deleted
+/// body's identification colour goes with it too, or a later body of that name would take it.
 #[test]
 fn deleting_subcomponent_of_surviving_import_clears_its_material_and_prunes_linked_copy() {
     let dir = folder("properties-surviving-import-delete");
@@ -1142,6 +1143,9 @@ fn deleting_subcomponent_of_surviving_import_clears_its_material_and_prunes_link
     });
     let parent = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
     assert!(s.doc.user_material("Custom alloy (linked 1)").is_some());
+    for (body, color) in [("First", "#ff0000"), ("Second", "#00ff00")] {
+        run(&mut s, "appearance.identification_color", json!({"body": body, "color": color}));
+    }
 
     // Place `First` under a child component inside `parent` so deleting that child keeps the
     // parent Import feature alive and adds `First`'s slot to `Import.skip`.
@@ -1156,6 +1160,10 @@ fn deleting_subcomponent_of_surviving_import_clears_its_material_and_prunes_link
     assert_eq!(s.doc.materials.get("Second").map(String::as_str), Some("Steel"), "surviving body keeps its material");
     assert!(s.doc.user_material("Custom alloy (linked 1)").is_none(), "orphaned linked material must be pruned");
     assert!(s.doc.user_material("Custom alloy").is_some(), "base user material stays");
+    assert!(s.doc.identification_body("First").is_none(), "deleted imported body colour must be cleared");
+    assert_eq!(s.doc.identification_body("Second").unwrap().color, [0, 255, 0], "surviving body keeps its colour");
+    run(&mut s, "component.delete", json!({"component": parent}));
+    assert!(s.doc.identification.bodies.is_empty(), "with the import gone, no colour is left");
     let _ = std::fs::remove_dir_all(dir);
 }
 
