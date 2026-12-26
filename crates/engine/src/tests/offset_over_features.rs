@@ -526,6 +526,101 @@ fn a_fillet_0_69_0_left_open_over_a_low_tube_closes_when_opened() {
     assert!((volume(&mut s) - want).abs() < 1e-4, "rebuilt: {} against {want}", volume(&mut s));
 }
 
+/// `fillet-over-a-bored-boss-0.70.0.sc`, saved by SolidCraft 0.70.0 (`solidcraft-cli run --save`):
+/// two parts as above, the boss 0.15 tall with a hole of radius 0.8 that isn't drilled through: from
+/// 0.05 up in the boss ("Blind"), and from 2 down in the floor ("Floor"). 0.70.0 filled the first
+/// hole and left a pit in the fillet over the whole boss of the second, with no message. Now both
+/// holes go on up through the fillet (#38840). Opened, both parts are shown as saved; the rebuild
+/// says that they came out differently and keeps them, and Undo shows it.
+#[test]
+fn fillets_0_70_0_made_over_a_bored_boss_say_so_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-over-a-bored-boss-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let filled = 13_000.0 + (1.0 - PI / 4.0) * 1_440.0;
+    let bore = 0.64 * PI;
+    let saved = [("Blind", filled), ("Floor", filled - (under_foot(1.5) - 0.15 * 2.25 * PI) - bore * 2.15)];
+    for (name, want) in saved {
+        let got = volume_of(&mut s, name);
+        assert!((got - want).abs() < 1e-4, "{name} as saved: {got} against {want}");
+    }
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Blind") && said.contains("Floor") && said.contains("came out differently"), "{said}");
+    for (name, want) in saved {
+        let got = volume_of(&mut s, name);
+        assert!((got - want).abs() < 1e-4, "{name} kept: {got} against {want}");
+    }
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    for (name, want) in [("Blind", filled - (under_foot(0.8) - 0.05 * bore)), ("Floor", filled - 2.0 * bore - under_foot(0.8))] {
+        let got = volume_of(&mut s, name);
+        assert!((got - want).abs() < 1e-4, "{name} rebuilt: {got} against {want}");
+    }
+}
+
+/// A round of 5 at a wall's foot covers a tube 0.4 high, 2 from the wall, whose hole of radius 0.25
+/// ends 0.2 below the floor. A slot 14.5 to 17 from the edge crosses the round's far side, so the
+/// round is made with the floor carried on across it. The hole stays open up to the round
+/// (#39830): against the same part without the tube, which is the round alone, the hole takes its
+/// `0.2 pi 0.25^2` below the floor and the round over its circle. The hole used to be filled above
+/// the floor and left as a closed space under it.
+#[test]
+fn a_round_run_past_a_slot_keeps_a_shallow_hole_in_the_tube_it_covers_open() {
+    const TUBE: f64 = 0.25;
+    let mut volume = [0.0; 2];
+    for (tube, volume) in [false, true].into_iter().zip(&mut volume) {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, -30, 0], "length": 40, "width": 30, "height": 10, "body_name": "P"}));
+        run(&mut s, "solid.box", json!({"corner": [0, -10, 10], "length": 40, "width": 10, "height": 12, "operation": "join"}));
+        if tube {
+            run(&mut s, "solid.cylinder", json!({"base": [10, -12, 9], "axis": "Z", "radius": 0.5, "height": 1.4, "operation": "join"}));
+            run(&mut s, "solid.cylinder", json!({"base": [10, -12, 9.8], "axis": "Z", "radius": TUBE, "height": 30, "operation": "cut"}));
+        }
+        run(&mut s, "solid.box", json!({"corner": [24, -17, 6], "length": 3, "width": 2.5, "height": 40, "operation": "cut"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[3, -10, 10]], "radius": 5}));
+        *volume = volume_of(&mut s, "P");
+    }
+    let n = 20_000;
+    let step = PI / f64::from(n);
+    // the round's height over the circle's chord 2 - 0.25 cos a from the wall, over the half angle
+    let over: f64 = (0..n)
+        .map(|i| {
+            let a = (f64::from(i) + 0.5) * step;
+            let t = 2.0 - TUBE * a.det_cos();
+            2.0 * TUBE * TUBE * a.det_sin() * a.det_sin() * (5.0 - (25.0 - (5.0 - t) * (5.0 - t)).sqrt()) * step
+        })
+        .sum();
+    let [bare, open] = volume;
+    let want = bare - 0.2 * PI * TUBE * TUBE - over;
+    assert!((open - want).abs() < 1e-5, "{open} against {want}");
+}
+
+/// A round of 2.943 where a wall leans back from a floor 1.394 wide, too narrow for it, over a boss
+/// 0.0271 high with a hole down through it. On the first face the kernel carries on, the round
+/// would fill the hole. It is refused by naming the hole, never made on another face instead: that
+/// one ends elsewhere and came out 0.0732 larger than the same round with the boss and the hole made
+/// after it, with no message (#38840).
+#[test]
+fn a_round_refused_for_a_hole_is_not_made_on_another_face_instead() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 20, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "S"}));
+    let outline = json!([[-15, -5], [1.394, -5], [1.394, 0], [0, 0], [-2.0876, 2.8137], [-15, 2.8137]]);
+    run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 40, "body_name": "A"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [0.588, 0, -1], "axis": "Z", "radius": 0.506, "height": 1.0271, "operation": "join", "targets": ["A"]}),
+    );
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [0.588, 0, -2.205], "axis": "Z", "radius": 0.29, "height": 62.205, "operation": "cut", "targets": ["A"]}),
+    );
+    let e = s.execute("solid.fillet", &json!({"edges": [[0, 17, 0]], "radius": 2.943})).unwrap_err().to_string();
+    assert!(e.contains("would remove the hole inside its band at (0.588, 0.000, 0.000)"), "{e}");
+}
+
 /// The same pins and holes beside the bend of a sheet 3 thick and 20 wide: its upright leg's inner
 /// face moves in, and the bend's inner round [`R`] rolls over them. The leg gains `17 x 20 d`,
 /// the round over the pin or in the hole as in [`with`], and the outer round of 5 stays.
