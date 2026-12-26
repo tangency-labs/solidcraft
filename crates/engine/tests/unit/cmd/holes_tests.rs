@@ -1214,3 +1214,29 @@ fn a_thread_depth_leaves_out_wall_a_later_cut_removed() {
         assert!(close(&h["depth"], 10.0) && close(&h["thread_depth"], depth), "{h}");
     }
 }
+
+/// #34959: Offset Face on the crest of a modelled M8 tapped hole through a 40 x 40 x 12 plate
+/// grows the crest 0.1 into the hole, beside its kept flanks (the kernel's count of the work is
+/// `a_tapped_holes_crest_grows_beside_its_flanks_in_few_reach_pieces` in solidcore-ops).
+///
+/// The volume in closed form (ISO 68-1 internal groove, P = 1.25, major radius R = 4, crest
+/// radius rho = 6.647 / 2, H = 12): at radius r the land keeps w(r) = P - P/8 - 2 tan30 (R - r)
+/// of every pitch, so the plate with the hole has
+/// 19200 - pi rho^2 H - (H/P) int_rho^R 2 pi r (P/8 + 2 tan30 (R - r)) dr = 18703.6790, and the
+/// crest moved 0.1 into the hole adds (H/P) int_(rho-0.1)^rho 2 pi r w(r) dr = 5.0381:
+/// 18708.7170. The flanks lie within the sweep's P/10000 of their screw surfaces (172.73 mm^2
+/// each), so the volume is within 0.09 mm^3, under 1e-5 of it.
+#[test]
+fn offset_face_grows_a_modelled_threads_crest_into_its_hole() {
+    // As the app runs a new design, with "Certify geometry" off: with it on, the kernel's check
+    // of the moved body refuses the move (check 16011), as the kernel rig's replay of this body does.
+    solidcraft_engine::kernel::rigor::following_designs(|| {
+        let mut s = crate::session();
+        assert!(!s.doc.certify_geometry);
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 12, "corner": [-20, -20, 0], "name": "plate"}));
+        run(&mut s, "solid.hole", json!({"position": [0, 0, 12], "thread": "M8", "modeled": true, "name": "tapped"}));
+        run(&mut s, "solid.offset_face", json!({"faces": [[2.787, 1.81, 6.675]], "distance": 0.1}));
+        let v = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((v - 18_708.717).abs() < 1e-5 * 18_708.717, "volume {v}");
+    });
+}

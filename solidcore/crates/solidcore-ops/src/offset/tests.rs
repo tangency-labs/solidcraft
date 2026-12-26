@@ -6024,6 +6024,54 @@ fn a_hole_wall_moved_in_proves_the_block_once() {
     assert_eq!(report.failures, 0, "{}", report.text);
 }
 
+/// A tapped hole's crest moved beside its kept flanks (#34959): the M8 thread SolidCraft models
+/// in a 40 x 40 x 12 plate (`b1` of `tests/data/issue_34959_tapped_hole.bodies.json.gz`, the
+/// body the app offset, as the kernel rig replays it), its crest's eleven pieces (record faces 6
+/// to 16, the hole's cylinder between the turns) moved 0.1 into the hole, as the app moves them
+/// (`Contract::Closed`). Each crest edge is a helix beside a flank's net, as far from the moved
+/// cylinder all along it, so bounding its reach to within the tolerance halved every edge down
+/// to the reach proof's limit of pieces (16384), each a section proof against the net: minutes
+/// for the move. A moved cylinder's meeting with a kept net is only a length to extend by, as a
+/// moved torus's is, and is bounded to within a part of it.
+///
+/// The work counts only if the move got past its reach proof, so the outcome is asserted too: this
+/// replayed body is refused after the move, by the check of the moved body (16011, the rig's
+/// refusal of #34959's case), and stays as it was. A refusal before that, as `ReachUncertified`,
+/// would leave the count low without the fix. Should the body move, as the app's own does, its
+/// volume is the closed form of the engine's test of the command: the plate with its hole,
+/// 18703.6790, and the crest's lands 0.1 further in, 5.0381, to within 1e-5 of it. Each of the
+/// eleven pieces has an edge beside either flank (record faces 18 and 19), bounded by one section
+/// at least: 22.
+#[test]
+fn a_tapped_holes_crest_grows_beside_its_flanks_in_few_reach_pieces() {
+    use solidcore::kernel::WorkCounters;
+    all_fixes();
+    let (b, o) = saved_body("issue_34959_tapped_hole");
+    let faces: Vec<usize> = (6..=16).collect();
+    let before = volume(&b);
+    let (moved, sections) = session::counted(WorkCounters::reach_net_sections, || {
+        offset_faces_with(&b, &o, &faces, 0.1, Contract::Closed)
+    });
+    let (expected, within) = match moved {
+        Ok(_) => (18_708.717, 1e-5),
+        Err(Error::OffsetRefused {
+            why:
+                crate::OffsetRefusal::Unsound {
+                    what:
+                        crate::Unsoundness::Check {
+                            first: Some((16011, _)),
+                            ..
+                        },
+                },
+            ..
+        }) => (before, 1e-12),
+        other => panic!("{other:?} after {sections} sections"),
+    };
+    let after = volume(&b);
+    assert!(rel(after, expected) < within, "{after} vs {expected}");
+    assert!((22..65_536).contains(&sections), "{sections} sections");
+}
+
 /// The whole cylinder wall through `at` of `b` moved `d` along its outward normal (#27064): a
 /// sound, closed solid of `expected` volume (within the wall's tolerance band) with the faces,
 /// edges and vertices it had, and the rings the move committed (`WorkCounters::cylinder_rings`,
@@ -23292,9 +23340,14 @@ mod tube_pinch {
 /// A body saved by SolidCraft for #20432, `b1` of `tests/data/issue_20432_<name>.bodies.json.gz`
 /// (the solid before the shell, as the app built it), with its record order.
 fn issue_20432_body(name: &str) -> (Body, Order) {
+    saved_body(&format!("issue_20432_{name}"))
+}
+
+/// `b1` of `tests/data/<file>.bodies.json.gz`, a body SolidCraft saved, with its record order.
+fn saved_body(file: &str) -> (Body, Order) {
     use std::io::Read as _;
     let case = format!(
-        "{}/../solidcore/tests/data/issue_20432_{name}.bodies.json.gz",
+        "{}/../solidcore/tests/data/{file}.bodies.json.gz",
         env!("CARGO_MANIFEST_DIR")
     );
     let mut text = String::new();

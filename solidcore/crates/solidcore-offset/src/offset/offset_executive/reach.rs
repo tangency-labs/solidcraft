@@ -6167,6 +6167,7 @@ pub fn local_extension_reach_across(
                     let guess = std::cell::Cell::new(None);
                     let boundary_sides = std::cell::Cell::new(None);
                     let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
+                        k.work_counters.add_reach_net_section();
                         quadric_net_piece(over, mid, dt, q, n, &guess, &boundary_sides)
                     };
                     // recorded under the quadric's bits and the net's ([`net::Net::bits`]),
