@@ -387,6 +387,8 @@ pub struct PickList<'a> {
     /// A row's own turn in degrees, for a row that has one (a Frame Member's path line): shown in an angle box with
     /// a button that turns it another 90°.
     pub turn: Option<&'a dyn Fn(usize) -> Option<f64>>,
+    /// The turn's button flips the row's item half a turn (⇅: an Endplate Connector's plate), not a quarter.
+    pub flip: bool,
     /// How many rows show before the list scrolls; None: ten.
     pub rows: Option<u8>,
 }

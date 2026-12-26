@@ -6148,7 +6148,7 @@ fn is_zero_u32(v: &u32) -> bool {
 }
 
 /// A parameter that is left out when it is 0 (an optional shape knob).
-fn is_zero(v: &f64) -> bool {
+pub(crate) fn is_zero(v: &f64) -> bool {
     *v == 0.0
 }
 

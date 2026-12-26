@@ -13030,14 +13030,17 @@ fn inspect_lists_section_and_checks() {
     let r = run(&mut s, "frame.end_plate.inspect", json!({"feature": id}));
     assert_eq!(r["mark"], "EP-1");
     assert_eq!(r["variant"], "Rect Tube 40x40x3, square cut");
-    assert_eq!(r["ends"], json!([{"number": 1, "body": "EP-1.1", "face_body": null}, {"number": 2, "body": "EP-1.2", "face_body": null}]));
+    assert_eq!(
+        r["ends"],
+        json!([{"number": 1, "body": "EP-1.1", "face_body": null, "turn": 0.0}, {"number": 2, "body": "EP-1.2", "face_body": null, "turn": 0.0}])
+    );
     // With a face plate, an end names its body too.
     let mut fp = capped_post(tube());
     let face = json!({"x0": -40, "x1": 40, "y0": -40, "y1": 40, "thickness": 10});
     let top_fp = face_pick(&fp, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
     let fid = run(&mut fp, "frame.end_plate", json!({"faces": [top_fp], "face_plate": face}))["feature"].clone();
     let ends = run(&mut fp, "frame.end_plate.inspect", json!({"feature": fid}))["ends"].clone();
-    assert_eq!(ends, json!([{"number": 1, "body": "EP-1.1", "face_body": "EP-1.1 FP"}]));
+    assert_eq!(ends, json!([{"number": 1, "body": "EP-1.1", "face_body": "EP-1.1 FP", "turn": 0.0}]));
     // The tube's outline and its hole, 40 across about the centre.
     let section = r["section"].as_array().unwrap();
     assert_eq!(section.len(), 2, "{r}");
@@ -13234,6 +13237,8 @@ fn end_plate_hostile_params_never_panic() {
         json!({"faces": [json!({"face": top["face"], "body": "Post", "index": top["index"], "number": 0})]}),
         json!({"faces": [json!({"face": top["face"], "body": "Post", "index": top["index"], "number": 1_000_001})]}),
         json!({"faces": [top.clone()], "direction": "sideways"}),
+        json!({"faces": [json!({"face": top["face"], "body": "Post", "index": top["index"], "turn": 1e300})]}),
+        json!({"faces": [json!({"face": top["face"], "body": "Post", "index": top["index"], "turn": "90 deg"})]}),
         json!({"faces": [{"face": [1e308, 0, 0], "body": "Post", "index": 0}]}),
         json!({"faces": [{"face": [0, 0, 300], "body": "Post", "index": u64::MAX}]}),
         json!({"faces": [one, also_one]}),
@@ -13527,6 +13532,66 @@ fn three_end_plates() -> Session {
     run(&mut s, "frame.end_plate", p);
     run(&mut s, "body.rename", json!({"body": "EP-1.2", "name": "Brace plate"}));
     s
+}
+
+/// The turns of the ends of Endplate Connector `id`.
+fn end_turns(s: &Session, id: u64) -> Vec<f64> {
+    let solidcraft_doc::FeatureKind::FrameEndPlate { ends, .. } = &s.doc.feature(id).unwrap().kind else { panic!() };
+    ends.iter().map(|e| e.turn).collect()
+}
+
+/// Each end's plate takes its own turn: one flipped points the other way with its hole, its name
+/// and type stay, and a split, a saved file and an edit keep it.
+#[test]
+fn end_plate_turns_each_ends_plate_by_its_own_angle() {
+    let mut s = two_posts(tube());
+    let pick = |s: &Session, body: &str, x: f64, turn: Value| {
+        let mut f = face_pick(s, body, [x, 0.0, 300.0], [0.0, 0.0, 1.0]);
+        f["turn"] = turn;
+        f
+    };
+    let faces = [pick(&s, "Post", 18.5, json!(0)), pick(&s, "Post2", 218.5, json!(-180))];
+    // 100 to one side of the post and 30 to the other three.
+    let p = json!({"faces": faces, "plate": {"x0": -30, "x1": 100, "y0": -30, "y1": 30, "thickness": 10}, "holes": [{"x": 70, "y": 0}], "bolt": 12});
+    let r = run(&mut s, "frame.end_plate", p);
+    let id = r["id"].as_u64().or_else(|| r["feature"].as_u64()).unwrap_or_else(|| s.doc.features.last().unwrap().id);
+    assert_eq!(plate_names(&mut s), ["EP-1.1", "EP-1.2"], "{r}");
+    assert_eq!(end_turns(&s, id), [0.0, 180.0], "kept within one turn");
+    let (a, b) = (measured(&mut s, "EP-1.1"), measured(&mut s, "EP-1.2"));
+    // About the posts' centres, x = 0 and x = 200, the one is the other pointing back.
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+    let (lo, hi) = ([a.2[0], a.2[1]], [a.3[0], a.3[1]]);
+    assert!(near(b.2[0] - 200.0, -hi[0]) && near(b.3[0] - 200.0, -lo[0]) && near(b.2[1], -hi[1]) && near(b.3[1], -lo[1]), "{a:?} {b:?}");
+    assert!(rel(a.1, b.1) < 1e-9 && rel(a.1, (130.0 * 60.0 - PI * 49.0) * 10.0) < 1e-6, "{a:?} {b:?}");
+    let r = run(&mut s, "frame.end_plate.inspect", json!({"feature": id}));
+    assert_eq!((&r["ends"][0]["turn"], &r["ends"][1]["turn"]), (&json!(0.0), &json!(180.0)), "{r}");
+    assert!(!r["checks"].to_string().contains("turned"), "a flipped plate still covers the tube: {r}");
+    // Saved only on the end that has one, and read back.
+    let saved = s.doc.to_json();
+    assert_eq!(saved.matches("\"turn\"").count(), 1, "{saved}");
+    let read = solidcraft_doc::Document::from_json(&saved).unwrap();
+    assert_eq!(read.feature(id).unwrap().kind, s.doc.feature(id).unwrap().kind);
+    // Split off, the end keeps its turn.
+    let r = run(&mut s, "frame.end_plate.split", json!({"feature": id, "ends": [2]}));
+    assert_eq!((end_turns(&s, id), end_turns(&s, r["feature"].as_u64().unwrap())), (vec![0.0], vec![180.0]));
+    let split = measured(&mut s, "EP-2.2");
+    assert!(split.2.iter().chain(&split.3).zip(b.2.iter().chain(&b.3)).all(|(p, q)| near(*p, *q)), "{split:?} {b:?}");
+}
+
+/// A turned plate whose hole lands on the member's steel, or that no longer covers the member,
+/// is named in the checks; it is built all the same.
+#[test]
+fn end_plate_checks_name_the_turned_plate_that_misses_its_member() {
+    let mut s = two_posts(tube());
+    let mut faces = [face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]), face_pick(&s, "Post2", [218.5, 0.0, 300.0], [0.0, 0.0, 1.0])];
+    faces[1]["turn"] = json!(180);
+    let p = json!({"faces": faces, "plate": {"x0": -20, "x1": 100, "y0": -30, "y1": 10, "thickness": 10}, "holes": [{"x": 70, "y": 0}], "bolt": 12});
+    let r = run(&mut s, "frame.end_plate", p);
+    assert_eq!(r["created_bodies"], json!(["EP-1.1", "EP-1.2"]), "{r}");
+    let id = s.doc.features.last().unwrap().id;
+    let r = run(&mut s, "frame.end_plate.inspect", json!({"feature": id}));
+    let named: Vec<&str> = r["checks"].as_array().unwrap().iter().filter_map(|c| c["text"].as_str()).filter(|t| t.starts_with("EP-1.")).collect();
+    assert_eq!(named, ["EP-1.2, turned 180°: the plate doesn't cover the whole section"], "{r}");
 }
 
 #[test]

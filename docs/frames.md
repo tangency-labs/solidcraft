@@ -716,6 +716,27 @@ feature, so it lasts through save, undo and edits.
 {"command": "frame.member", "params": {"sketch": "Frame", "profile": {"kind": "channel", "height": 200, "width": 90, "web": 7, "flange": 14}, "anchor": "top_right", "turns": {"l1": 180, "l3": 180}}}
 ```
 
+## An end plate's own turn
+
+In the **Endplate Connector**, each **Member Ends** row starts with its plate's name and has a small angle box and a ⇅ button: the box is
+how far that end's plate is turned, and ⇅ flips it 180° (again puts it back). A turn other than 0 shows
+in the accent colour. The command takes it as `turn` on a pick in `faces`, in degrees, and saves it with
+the end, so it lasts through save, undo, edits and Split.
+
+- The end plate and its face plate turn together with their holes, in the plane of the end, **about the
+  profile's centre**, anticlockwise seen from outside the member. The member stays where it is, and the
+  Mating Surface's holes go with the plate.
+- Turned plates stay in the same type, with the same mark and numbers: one plate to cut, mounted another
+  way round.
+- A turned plate that no longer covers its member, or has a hole on the member's steel, is built, and
+  named under the checks.
+- The Edit Plate sketch shows the plate as drawn; when the first end is turned, its profile is shown
+  turned behind it.
+
+```json
+{"command": "frame.end_plate", "params": {"faces": [{"face": [18.5, 0, 300], "body": "Post", "index": 7}, {"face": [18.5, 0, 0], "body": "Post", "index": 6, "turn": 180}]}}
+```
+
 ## Rotate Member
 
 **Rotate Member** (WELDMENTS › MODIFY, `frame.rotate_member`) turns one member about its own line
