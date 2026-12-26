@@ -81,7 +81,7 @@ first and last point are apart, and a line then closes the profile.
 How a body, face or component looks on screen and in renders.
 
 An appearance sets colour and surface finish only. It has no effect on mass or strength. Compare
-*material* and *display opacity*.
+*material*, *display opacity* and *identification colour*.
 
 - **In SolidCraft:** `appearance.assign`, `appearance.library`, `appearance.list`; the
   `appearances` design-file key.
@@ -570,6 +570,20 @@ On a bar with parallel sides, the radius is half the distance between the sides.
 In SolidCraft, choose **Full round** in Fillet or use `solid.fillet` with `type: full_round`.
 The three face picks are a side, the end to round and the opposite side, in that order.
 
+### fullness
+
+How far a surface swells beyond the plain one: 0 is the plain surface, more is fuller, less is
+flatter.
+
+On a patch or a boundary surface it moves the middle and leaves the picked edges where they are.
+
+- **In SolidCraft:** the **Fullness** row of Patch and Boundary Surface; the `crown` parameter of
+  `surface.patch` and `surface.boundary`, from -0.9 to 3, and of `surface.loft`, one for each end.
+- **Don't use:** crown (in the window), tension, tangent weight.
+- **Elsewhere:** bulge, crown, tangent length, tangent magnitude.
+- **For translators:** how full or rounded the shape is, not how much of something is filled in, and
+  not a volume.
+
 ### gather radius
 
 Radius of the surface neighbourhood used to estimate illumination from nearby photon hits.
@@ -592,6 +606,16 @@ features are computed.
 - **For translators:** not a rigid group (a joint), not a fixed browser *folder* and not a
   *sketch group*.
 
+### identification colour
+
+A colour that distinguishes a feature, body or component in the modelling view.
+
+The design saves the colour separately from the *appearance* and *material*. Renders and
+exports ignore it.
+
+- **In SolidCraft:** **Identification Color** (`appearance.identification_color`) assigns the colour.
+  **Component Colors** (`inspect.colored_components`) shows or hides it in the view.
+
 ### interleaved grooves
 
 The count of separate helical grooves a thread has wound side by side at an even spacing, each turn
@@ -603,6 +627,23 @@ of the thread then advancing that many pitches.
 - **Elsewhere:** number of starts, multi-start thread, multiple-start thread, number of leads.
 - **For translators:** a count of grooves wound together; not the turns of one groove along the
   thread, and not the end the thread starts from.
+
+### Interpolate
+
+A Form edit that moves control points until the Form's surface passes through the places where
+the points were.
+
+A Form's surface lies inside its cage and misses its control points. Interpolate solves for the
+cage whose surface passes through them, and tells the largest deviation that remains.
+
+- **In SolidCraft:** `form.prototype.interpolate` with `vertices`; the `interpolate` of its reply
+  and of a `form.prototype.tool.preview` reply (`points`, `held`, `moved`, `largest_move`,
+  `before`, `deviation`); **Interpolate** in the Forms panel's alignment section.
+- **Don't use:** fit (Finish fits CAD surfaces to a Form), snap, pull (Pull moves points onto a
+  body), surface points (a choice of which points an edit moves).
+- **Elsewhere:** interpolating subdivision, limit-point fitting, pass through points, cage fitting.
+- **For translators:** the mathematical term, as in "the curve interpolates its points": the
+  surface passes through them. Not a blend between two shapes or two values.
 
 ### item number
 
@@ -1335,6 +1376,19 @@ Smooth takes the whole step, Even out only the part of it that lies along the ca
 - **Elsewhere:** relax, Laplacian smoothing; tangential smoothing, slide (Even out).
 - **For translators:** Smooth is the action here, not the soft selection falloff of the same
   name; Even out spreads the points evenly and is not "flatten".
+
+### snap (while drawing)
+
+The place near the cursor that a drawing tool puts the next point on: a sketch point, the crossing
+of two curves, the midpoint of a line, or the nearest place on a curve.
+
+The tool takes one by itself. Next Snap and Previous Snap choose another, which is then *held*: the
+point stays on it while the cursor moves.
+
+- **In SolidCraft:** `sketch.snap`, `sketch.snap.next`, `sketch.snap.previous`.
+- **Don't use:** magnet, osnap.
+- **Elsewhere:** object snap, inference, quick snap.
+- **For translators:** not a snap fit, which is a plastic part's catch.
 
 ### standard part
 
