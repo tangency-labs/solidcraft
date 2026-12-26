@@ -217,6 +217,7 @@ use crate::topology::brep::p3 as brep_p3;
 use crate::topology::brep::p4 as brep_p4;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3 as eu3;
+use crate::topology::face::kept_loops::KeptLoops;
 use crate::topology::face::p2 as fp2;
 use crate::topology::face::p3 as fp3;
 use crate::topology::face::p4::BrepSeamObjects;
@@ -683,6 +684,36 @@ pub fn calculate_uv_domain_from_uv_trim_curves_into(
     want_2nd_max_gap: bool,
     out: &mut UvDomainFromTrim,
 ) -> Result<()> {
+    uv_domain_from_uv_trim_curves_keeping(
+        k,
+        b,
+        f,
+        limit_domain,
+        want_max_gap,
+        want_2nd_max_gap,
+        out,
+        None,
+    )
+}
+
+/// Not upstream: [`calculate_uv_domain_from_uv_trim_curves_into`], which with `kept` does not
+/// evaluate the loops it remembers and nothing has written since, and remembers the others in
+/// it ([`KeptLoops`]). The outputs are the same with and without it.
+///
+/// # Errors
+///
+/// As [`calculate_uv_domain_from_uv_trim_curves`].
+#[allow(clippy::too_many_arguments)] // upstream's, and what is remembered
+pub(crate) fn uv_domain_from_uv_trim_curves_keeping(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    limit_domain: bool,
+    want_max_gap: bool,
+    want_2nd_max_gap: bool,
+    out: &mut UvDomainFromTrim,
+    mut kept: Option<&mut KeptLoops>,
+) -> Result<()> {
     // Init output
     *out = UvDomainFromTrim {
         domain: fp2::uv_domain(b, f)?,
@@ -704,7 +735,8 @@ pub fn calculate_uv_domain_from_uv_trim_curves_into(
         .unwrap_or_else(|_| Extent2d::new());
 
     // place a UVTrimCurve on each Face->Edgeuse
-    match create_uv_trim_curves(k, b, f) {
+    let made = fp3::create_uv_trim_curves_keeping(k, b, f, kept.as_deref_mut());
+    match made {
         Ok(()) => {}
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
         // Return the default from above.
@@ -717,7 +749,21 @@ pub fn calculate_uv_domain_from_uv_trim_curves_into(
     let mut face_domain = Extent2d::new();
     let mut box_set = false;
     for (ii, &lu) in loopuses.iter().enumerate() {
+        if !want_max_gap {
+            if let Some(boxes) = kept.as_deref().and_then(|kept| kept.boxes(b, lu)) {
+                for (jj, uv_crv_box) in boxes.enumerate() {
+                    face_domain = if ii == 0 && jj == 0 {
+                        *uv_crv_box
+                    } else {
+                        face_domain.union(uv_crv_box)
+                    };
+                    box_set = true;
+                }
+                continue;
+            }
+        }
         let edgeuses = eu1::loopuse_edgeuses(b, lu)?;
+        let mut boxes = Vec::new();
         let mut this_max = 0.0;
         let mut this_2nd_max = 0.0;
 
@@ -740,6 +786,9 @@ pub fn calculate_uv_domain_from_uv_trim_curves_into(
 
             // convert 3d Extent to 2d
             let uv_crv_box = Extent2d::from_extent3d(&uv_box);
+            if kept.is_some() {
+                boxes.push(uv_crv_box);
+            }
 
             // get union of Edgeuse UVTrimCurve BoundingBoxes
             face_domain = if ii == 0 && jj == 0 {
@@ -750,6 +799,9 @@ pub fn calculate_uv_domain_from_uv_trim_curves_into(
             box_set = true;
         }
 
+        if let Some(kept) = kept.as_deref_mut() {
+            kept.set_boxes(b, lu, boxes);
+        }
         if want_max_gap && out.max_uv_loop_gap < this_max {
             out.max_uv_loop_gap = this_max;
         }

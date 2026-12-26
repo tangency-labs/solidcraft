@@ -58,6 +58,7 @@ use crate::topology::brep_cache::{arena_identity, BrepCache, CacheObject, CacheS
 use crate::topology::edge as ed;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3 as eu3;
+use crate::topology::face::kept_loops::KeptLoops;
 use crate::topology::face::p2 as fp2;
 use crate::topology::face::p3 as fp3;
 use crate::topology::face::p3::{FaceIntersectCaches, FaceIntersectOptions, IntersectObject};
@@ -203,6 +204,9 @@ pub(super) struct ArenaPair<'a> {
     /// use of a B-rep other than a face intersection or a classification query
     /// ([`ClassGeometryMut::topology_entity_for_query`]) empties them.
     face_caches: [FaceIntersectCaches; 2],
+    /// The loops [`ProtoBrep::face_trim_uv_domain`] has boxed, per B-rep: a split leaves every
+    /// other loop of the face as it is.
+    kept_loops: [KeptLoops; 2],
     /// Retained traversal mark tables for `brep_delete_face`, reused across face deletions
     /// so repeated `DeleteFace` calls do not reallocate and zero-fill mark arrays each time.
     delete_marks: [crate::topology::topology_traverser::Marks; 2],
@@ -312,6 +316,7 @@ impl ArenaPair<'_> {
             cache_kernels,
             caches: [std::cell::OnceCell::new(), std::cell::OnceCell::new()],
             face_caches: [FaceIntersectCaches::new(), FaceIntersectCaches::new()],
+            kept_loops: [KeptLoops::default(), KeptLoops::default()],
             delete_marks: [
                 crate::topology::topology_traverser::Marks::default(),
                 crate::topology::topology_traverser::Marks::default(),
@@ -885,7 +890,13 @@ impl ProtoBrep<H> for ArenaPair<'_> {
         if face.kind != K_FACE {
             return Err(invalid("not a face handle"));
         }
-        let b = self.brep_m(face)?;
+        let slot = usize::try_from(face.b).unwrap_or(usize::MAX);
+        self.clear_face_caches(slot);
+        let b = self
+            .breps
+            .get_mut(slot)
+            .and_then(Option::as_deref_mut)
+            .ok_or_else(|| invalid("handle names an absent B-rep"))?;
         let f = fid(face);
         b.face(f).map_err(|_| invalid("unknown face handle"))?;
         let mut output = crate::topology::face::p1::UvDomainFromTrim {
@@ -893,7 +904,7 @@ impl ProtoBrep<H> for ArenaPair<'_> {
             max_uv_loop_gap: 0.0,
             second_max_uv_loop_gap: 0.0,
         };
-        let result = crate::topology::face::p1::calculate_uv_domain_from_uv_trim_curves_into(
+        let result = crate::topology::face::p1::uv_domain_from_uv_trim_curves_keeping(
             k,
             b,
             f,
@@ -901,6 +912,7 @@ impl ProtoBrep<H> for ArenaPair<'_> {
             false,
             false,
             &mut output,
+            self.kept_loops.get_mut(slot),
         );
         if let Err(error) = result {
             if error.is_unported_or_cancelled() {
@@ -2809,5 +2821,49 @@ mod tests {
         // a failure that is not the bound passes through unchanged
         let other = invalid("not the bound");
         assert_eq!(growth_past_bound(other.clone()), other);
+    }
+
+    /// tangency-labs/solidcraft#35333: working out a face's trim domain leaves its loops
+    /// known to the pair, so the domain after the next split evaluates only what that split
+    /// wrote.
+    #[test]
+    fn a_face_domain_leaves_its_loops_known() {
+        let mut k = Kernel::default();
+        let mut b = crate::primitive::api_primitives::create_cylinder(
+            &mut k,
+            Point3::new(1.0, 2.0, 3.0),
+            0.5,
+            1.0,
+        )
+        .unwrap();
+        let faces: Vec<FaceId> = b.faces().ids().collect();
+        assert_eq!(faces.len(), 3);
+        Context::with_notification_context(&mut k, |k, context| {
+            let (mut curves, mut extra) = (Vec::new(), Vec::new());
+            let mut records = crate::topology::topology::NotifyRecords::new();
+            let mut attributes = AttributeStore::new();
+            let mut pair = ArenaPair::new(
+                &mut b,
+                None,
+                &mut curves,
+                &mut extra,
+                &mut records,
+                &mut attributes,
+                [Kernel::default(), Kernel::default()],
+                context,
+                None,
+                NotificationKeys::Namespace(4),
+            );
+            for f in faces {
+                let first = pair.face_trim_uv_domain(k, encode(EntityRef::Face(f), false));
+                let b = pair.breps[0].as_deref().unwrap();
+                for lu in crate::topology::face::p4::upward_loopuses(b, f, false, None).unwrap() {
+                    assert!(pair.kept_loops[0].boxes(b, lu).is_some(), "{f:?}");
+                }
+                let again = pair.face_trim_uv_domain(k, encode(EntityRef::Face(f), false));
+                assert_eq!(first.unwrap(), again.unwrap());
+            }
+        })
+        .unwrap();
     }
 }
