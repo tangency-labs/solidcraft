@@ -1,0 +1,1 @@
+blend: A round or chamfer whose edge ends where the part runs on beside it, a wall stepped back by less than the round, ends square at its edge's end; it cut a slit along that wall to the part's far side.

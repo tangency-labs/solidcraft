@@ -713,7 +713,200 @@ impl RunOut {
         }
         Ok(true)
     }
+
+    /// Where `piece`, a piece of the part within this convex edge's prism that its cut takes
+    /// away, runs on along the edge's line instead of falling away from the blend: where it
+    /// lies against a flat face that runs along the line off the planes the section's sides
+    /// along the part lie in (the edge's two faces, and a chamfer's own face). There the prism
+    /// would cut a slit along that face as far as the part goes. Such a face is
+    ///
+    /// - a side of the strip a round's section keeps behind its faces
+    ///   ([`RunOutSection::Round`]): material stands in the strip, which is to lie in the air;
+    /// - a wall wholly past an end of the edge, which the part steps back to by less than the
+    ///   blend's reach, where the piece comes to a blunt end beyond it
+    ///   ([`Self::ends_bluntly`]). A piece that thins out to nothing along such a wall is the
+    ///   blend running out of the part by itself. A wall that lies beside the edge, at least in
+    ///   part, is within the blend's band there, which the plan has judged: a strip the blend
+    ///   swallows ([`onto_faces_beyond`]), or a slot in a face of the edge.
+    ///
+    /// A face crossing the line (an end the prism runs out through), a curved face and the
+    /// round's own arc are not such faces. None for a section past a narrow side, which runs
+    /// along the face it keeps by design ([`plan_past_narrow_side`]).
+    ///
+    /// # Errors
+    /// Those of the topology walks and of the surfaces' planarity test.
+    pub fn runs_on(&self, k: &Kernel, piece: &Brep) -> Result<RunsOn> {
+        let mut on = RunsOn::default();
+        let Some((_, along)) = self.x.cross(self.y).length_and_unit() else {
+            return Ok(on);
+        };
+        // the section's sides that lie in a plane of the part: a point and a direction each
+        // and the strip's sides
+        let between = |p: [f64; 2], q: [f64; 2]| (p, [q[0] - p[0], q[1] - p[1]]);
+        let (sides, strip): (Vec<Side>, Vec<Side>) = match self.section {
+            RunOutSection::Triangle([o, a, c]) => {
+                (vec![between(o, a), between(o, c), between(a, c)], vec![])
+            }
+            RunOutSection::Round { t0, t1, behind, .. } => (
+                vec![([0.0; 2], t0), ([0.0; 2], t1)],
+                vec![
+                    between(t1, behind[0]),
+                    between(behind[0], behind[1]),
+                    between(behind[1], behind[2]),
+                    between(behind[2], t0),
+                ],
+            ),
+            RunOutSection::PastSide { .. } | RunOutSection::Quad(_) => return Ok(on),
+        };
+        let approx = brep_approx_tol_3d(k, piece, SmallTopoType::default());
+        let near = brep_zone_tol_3d(k, piece, SmallTopoType::default())
+            .max(self.tolerance)
+            .max(self.reach * 1e-7);
+        let length = self.edge_length(along);
+        for &f in piece.face_list() {
+            let Some(n) = plane_normal(k, piece, f, approx)? else {
+                continue;
+            };
+            if n.dot(along).abs() > ALONG_THE_LINE {
+                continue;
+            }
+            // the face's offset across the line, and its extent along it
+            let mut offset = None;
+            let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+            for v in crate::topology::face::p4::vertices(piece, f, None, false, None)? {
+                let from_start = vertex::point(piece, v)? - self.origin;
+                offset.get_or_insert_with(|| n.dot(from_start));
+                low = low.min(from_start.dot(along));
+                high = high.max(from_start.dot(along));
+            }
+            let Some(offset) = offset else {
+                continue;
+            };
+            let n2 = [n.dot(self.x), n.dot(self.y)];
+            let on_one_of = |sides: &[Side]| {
+                sides.iter().any(|&(p, d)| {
+                    let len = det::hypot(d[0], d[1]);
+                    len > 0.0
+                        && (n2[0] * d[0] + n2[1] * d[1]).abs() <= ALONG_THE_LINE * len
+                        && (n2[0] * p[0] + n2[1] * p[1] - offset).abs() <= near
+                })
+            };
+            if on_one_of(&sides) {
+                continue;
+            }
+            let in_strip = on_one_of(&strip);
+            if low >= length - near {
+                on.past_end =
+                    on.past_end || in_strip || self.ends_bluntly(k, piece, along, low, near)?;
+            } else if high <= near {
+                on.past_start = on.past_start
+                    || in_strip
+                    || self.ends_bluntly(k, piece, along * -1.0, -high, near)?;
+            } else if in_strip {
+                on.beside = true;
+            }
+        }
+        Ok(on)
+    }
+
+    /// Whether `piece` comes to a blunt end along `on` (the edge's direction or its opposite)
+    /// further than `from` along it from the edge's start: a face there looks out along `on` by
+    /// more than [`BLUNT`] at one of its corners. A piece without one thins out to nothing under
+    /// faces that slope gently across the line. A face whose normal is not found counts as
+    /// blunt.
+    ///
+    /// # Errors
+    /// Those of the topology walks and of the faces' normals.
+    fn ends_bluntly(
+        &self,
+        k: &Kernel,
+        piece: &Brep,
+        on: Vec3,
+        from: f64,
+        near: f64,
+    ) -> Result<bool> {
+        for &f in piece.face_list() {
+            for v in crate::topology::face::p4::vertices(piece, f, None, false, None)? {
+                let at = vertex::point(piece, v)?;
+                if (at - self.origin).dot(on) <= from + near {
+                    continue;
+                }
+                if face_normal_at(k, piece, f, at, near)?.is_none_or(|n| n.dot(on) > BLUNT) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// This run-out ended square to the edge at each of the edge's ends past which the part
+    /// runs on (`on`, [`Self::runs_on`]): the blend stops at the end of its edge there, with a
+    /// flat face, and is carried on past the other end as before. `None` where the part runs on
+    /// beside the edge itself.
+    #[must_use]
+    pub fn ended_where(&self, on: RunsOn) -> Option<Self> {
+        if on.beside {
+            return None;
+        }
+        let (_, along) = self.x.cross(self.y).length_and_unit()?;
+        let mut ended = *self;
+        if on.past_start {
+            ended.from = 0.0;
+        }
+        if on.past_end {
+            ended.to = self.edge_length(along);
+        }
+        Some(ended)
+    }
+
+    /// The edge's length: twice as far along it as its middle, where [`Self::inside`] lies.
+    fn edge_length(&self, along: Vec3) -> f64 {
+        2.0 * (self.inside - self.origin).dot(along)
+    }
 }
+
+/// Where a run-out's cut meets a flat face running along the edge's line off the blend's own
+/// sides ([`RunOut::runs_on`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RunsOn {
+    /// Wholly before the edge's start.
+    pub past_start: bool,
+    /// Wholly past the edge's end.
+    pub past_end: bool,
+    /// Beside the edge itself, at least in part: material in the section's strip there.
+    pub beside: bool,
+}
+
+impl RunsOn {
+    /// Whether there is any such face.
+    #[must_use]
+    pub fn any(self) -> bool {
+        self.past_start || self.past_end || self.beside
+    }
+
+    /// The faces of either.
+    #[must_use]
+    pub fn or(self, other: Self) -> Self {
+        Self {
+            past_start: self.past_start || other.past_start,
+            past_end: self.past_end || other.past_end,
+            beside: self.beside || other.beside,
+        }
+    }
+}
+
+/// The greatest cosine between a flat face's normal and a run-out's line for
+/// [`RunOut::runs_on`] to take the face as running along the line, and between its normal and a
+/// side of the section for it to lie in that side's plane: about a ten-thousandth of a degree.
+const ALONG_THE_LINE: f64 = 2e-6;
+
+/// A side of a run-out's section: a point on it and its direction.
+type Side = ([f64; 2], [f64; 2]);
+
+/// How far a face's outward normal turns along a run-out's line (the cosine of the angle between
+/// them) for [`RunOut::ends_bluntly`] to take the piece as ending on it: a face steeper than 30
+/// degrees across the line. A round thins out only under a slope well below that.
+const BLUNT: f64 = 0.5;
 
 /// Whether `b`, the part within slab `s`, is a uniform prism along the slab's normal, within
 /// `b`'s own tolerance: each of its faces is a wall or a cap.
