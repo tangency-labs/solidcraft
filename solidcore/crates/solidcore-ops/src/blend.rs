@@ -13304,14 +13304,14 @@ fn chamfer_sides_tried(
 
 /// (not upstream) An equal chamfer of `edges` (distances `each`) that everything else has `refused`,
 /// between flat faces whose ends are flat: the half-space it takes, cut as its prism
-/// ([`RunOutPlan::ChamferCut`]), and the faces made. Along any other open convex edges it is cut
+/// ([`RunOutPlan::ChamferCut`]), and the faces made. Along any other open convex edge it is cut
 /// through its lines ([`tangent_end`]): the foot of a loft beside a chamfered corner, whose line
 /// passes that chamfer's end and runs on over the next wall (solidcraft#41179). Tried last, so
 /// nothing built otherwise changes, and only for want of room or a blend that failed to build:
 /// invalid input (a face picked that is not its edge's) stands, as the cut is not told the faces
 /// picked and would build past the mistake. Chamfers that meet at a vertex are cut only where their
-/// corner is `mitred`, which is what the cuts leave of it; as prisms only where the blend failed to
-/// build: a refusal for want of room names what does fit, and stands.
+/// corner is `mitred`, which is what the cuts leave of it, and where the blend failed to build: a
+/// refusal of several for want of room names what does fit, and stands.
 ///
 /// A chamfer refused because it breaks through a wall is cut between its edge's ends instead
 /// ([`RunOutPlan::ChamferThroughWalls`]), unless the caller keeps hollows closed
@@ -13382,7 +13382,9 @@ fn cut_where_refused(
                     ..
                 }
             );
-            if !mitred || breaks_through {
+            // chamfers that have no room beside each other are refused with the sizes that fit
+            let crowded = edges.len() > 1 && !meeting;
+            if !mitred || crowded || breaks_through {
                 return Err(refused);
             }
             let made = to_tangent_end(|| {
