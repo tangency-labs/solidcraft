@@ -61,15 +61,17 @@ use solidcore::blend::blend_refusal::{
 };
 use solidcore::blend::blend_setback::keep_curved_fills;
 use solidcore::blend::chain_seams::{
-    seam_turns_for_open_round, seam_turns_off_chain, seams_back, sphere_seam_turns_off_chain,
-    sphere_seam_turns_off_corners, sphere_seam_turns_onto_pole_edges, turn_seams, TurnedSeam,
+    seam_turns_for_open_round, seam_turns_off_chain, seam_turns_off_contacts, seams_back,
+    sphere_seam_turns_off_chain, sphere_seam_turns_off_corners, sphere_seam_turns_onto_pole_edges,
+    turn_seams, TurnedSeam,
 };
 use solidcore::blend::chamfer_side::{
     faces_along, faces_along_steady, sides_kept_along_chains, sides_kept_along_chains_tied,
     wedge_at_middle,
 };
 use solidcore::blend::contact_crossings::{
-    may_cross_seams, split_at_contact_crossings, split_at_junction_crossings, SeamSplit as Split,
+    may_cross_seams, rolled_faces, split_at_contact_crossings, split_at_junction_crossings,
+    SeamSplit as Split,
 };
 use solidcore::blend::definition_check::{BlendFaceKind, BlendFaceLog, MadeBlendFace};
 use solidcore::blend::fillet_executive::p3::{
@@ -2031,7 +2033,8 @@ fn pass_turning_seams_sound(
 /// what it made, where it builds; otherwise `None`, with the body, the face log and the
 /// kernel error noted as this call found them. Where the pass split off the edges' junctions
 /// does not build, it is run once more split at the crossings there too
-/// ([`split_at_junction_crossings`], solidcraft#20018).
+/// ([`split_at_junction_crossings`], solidcraft#20018). Where neither builds, the pass runs last
+/// with the seams its contacts cross turned instead ([`pass_turning_rolled_seams`]).
 ///
 /// # Errors
 ///
@@ -2057,6 +2060,12 @@ fn split_from_before(
             Ok(_) | Err(_) => {}
         }
     }
+    k.blend_face_log = log_before.cloned();
+    match pass_turning_rolled_seams(k, b, p) {
+        Ok(Some(Ok(made))) => return Ok(Some(made)),
+        Err(e) if e.is_cancelled() => return Err(e),
+        Ok(_) | Err(_) => {}
+    }
     b.restore(failed);
     k.blend_face_log = log_failed;
     crate::session::note_back(note);
@@ -2066,6 +2075,37 @@ fn split_from_before(
 /// How a split pass splits a body's edges for their radii: one of
 /// [`split_at_contact_crossings`] and [`split_at_junction_crossings`].
 type SplitEdges = fn(&mut Kernel, &mut Brep, &[EdgeId], &[f64]) -> solidcore::Result<Option<Split>>;
+
+/// The pass `p`, a constant round, with the seams of the faces beyond its own that its ball rolls
+/// on to turned out of its contacts' way ([`seam_turns_off_contacts`], solidcraft#41240). The
+/// edges are not split. `None`, `b` as it came in, where no such seam is in the way.
+///
+/// # Errors
+/// Those of the walk along the edges, the turns and the pass.
+fn pass_turning_rolled_seams(
+    k: &mut Kernel,
+    b: &mut Brep,
+    p: &Pass<'_>,
+) -> solidcore::Result<Option<std::result::Result<Made, Refused>>> {
+    let Section::Round(radii) = p.section else {
+        return Ok(None);
+    };
+    if radii.len() != p.edges.len() || !p.laws.is_empty() || !p.setbacks.is_empty() {
+        return Ok(None);
+    }
+    let rolled = rolled_faces(k, b, p.edges, radii)?;
+    let turns = seam_turns_off_contacts(k, b, p.edges, &rolled)?;
+    if turns.is_empty() {
+        return Ok(None);
+    }
+    let mut stopped = Stopped::default();
+    crate::attempts::run_nested("ops.pass.turning_rolled_seams", || {
+        as_this_try_asks(k, |k| {
+            pass_turning_seams(k, b, p.clone(), &mut stopped, turns)
+        })
+    })
+    .map(Some)
+}
 
 /// The pass `p`, a constant round, run again with each of its edges split where its ball's
 /// contact crosses a tangent seam of the faces it rolls on, as `split_edges` finds them

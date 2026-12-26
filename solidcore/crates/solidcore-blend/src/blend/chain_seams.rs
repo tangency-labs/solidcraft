@@ -43,6 +43,7 @@
 //! | [`seam_turns_off_chain`]  | the turns the faces beside a chain take: which faces, to which surfaces |
 //! | [`sphere_seam_turns_off_corners`] | a sphere whose seam ends at a corner of the chain, turned about its axis so the seam leaves it (T-7759) |
 //! | [`sphere_seam_turns_onto_pole_edges`] | a sphere with a seam at a pole the chain reaches, turned so its seam runs along an edge of the chain there |
+//! | [`seam_turns_off_contacts`] | a face beyond the chain's own whose seam the ball's contacts cross, turned about its axis so the seam leaves them (solidcraft#41240) |
 //! | [`turn_seams`]            | those turns made ([`turn_seam`])                           |
 //! | [`seams_back`]            | the turned seams put back once the blend has built         |
 //! | [`analytic_seam_in_gap`]  | a cylinder, cone, sphere, torus or other surface of revolution turned so its seam lies in the middle of the widest gap the chain's edges leave ([`seam_into_widest_gap`]) |
@@ -80,13 +81,14 @@
 //!
 //! Deviations: none (not a port). No recursion.
 
+use crate::blend::contact_crossings::RolledFace;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::step_edge::{edge_interval, EdgeVertices};
 use crate::error::{Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::kernel::Kernel;
-use crate::math::det;
+use crate::math::{det, Point3};
 use crate::surface::spline_seam::spline_seam_at;
 use crate::surface::step_seam::seam_into_widest_gap;
 use crate::surface::step_window::{has_exact_nurb, BoundaryEdge};
@@ -238,12 +240,7 @@ pub fn sphere_seam_turns_off_corners(
             continue;
         }
         let turned = turned_by(k, &was, &position, gap + 0.5 * width - seam_at)?;
-        let key = turned_placed(&turned);
-        let mut taken = turns.iter().any(|(_, t)| turned_placed(&t.turned) == key);
-        for &g in b.face_list() {
-            taken |= g != f && b.face(g)?.surface.as_ref().and_then(turned_placed) == key;
-        }
-        if taken {
+        if placement_taken(b, f, &turned, &turns)? {
             continue;
         }
         turns.push((f, TurnedSeam { was, turned }));
@@ -376,15 +373,107 @@ pub fn sphere_seam_turns_onto_pole_edges(
             continue;
         }
         let turned = turned_by(k, &was, &position, onto - seam_at)?;
-        let key = turned_placed(&turned);
-        let mut taken = turns.iter().any(|(_, t)| turned_placed(&t.turned) == key);
-        for &g in b.face_list() {
-            taken |= g != f && b.face(g)?.surface.as_ref().and_then(turned_placed) == key;
-        }
-        if taken {
+        if placement_taken(b, f, &turned, &turns)? {
             continue;
         }
         turns.push((f, TurnedSeam { was, turned }));
+    }
+    Ok(turns)
+}
+
+/// (solidcraft#41240) The turns that the faces beyond a chain's own take where a round's ball
+/// rolls on across a smooth edge and on over the face's seam: each cylinder, cone, sphere, torus or
+/// other surface of revolution of `rolled` whose seam meridian lies within the ball's reach of the
+/// contacts on it, turned about its axis so that its seam lies in the middle of the widest gap the contacts leave there. The
+/// roll-over reads a contact in the chart continued past the seam, where it classifies one period
+/// off the face, so the round is not rolled over and is refused as leaving its face. A face with an
+/// edge of the chain `chain`, or whose seam ends on it, takes no turn (the chain's own faces'
+/// seams are [`crate::blend::seam_pieces`]'s and [`seam_turns_off_chain`]'s).
+///
+/// # Errors
+/// Those of the topology walks, the seam tests, the edges' evaluations and the placement.
+pub fn seam_turns_off_contacts(
+    k: &Kernel,
+    b: &mut Brep,
+    chain: &[EdgeId],
+    rolled: &[RolledFace],
+) -> Result<Vec<(FaceId, TurnedSeam)>> {
+    let mut chain_vertices = Vec::new();
+    for &e in chain {
+        let (s, z) = edge::start_end_vertices(b, e)?;
+        chain_vertices.extend([s, z].into_iter().flatten());
+    }
+    let mut turns = Vec::new();
+    for RolledFace {
+        face,
+        reach,
+        contacts,
+    } in rolled
+    {
+        let Some(was) = b.face(*face)?.surface.clone() else {
+            continue;
+        };
+        let position = match was.kind() {
+            SurfaceKind::Cone(c) => *c.rev().position(),
+            SurfaceKind::Sphere(s) => *s.base().position(),
+            SurfaceKind::Torus(t) => *t.base().position(),
+            SurfaceKind::SurfOfRevolution(r) => *r.position(),
+            _ => continue,
+        };
+        let mut seam_at = None;
+        let mut on_chain = false;
+        for e in face4::edges(b, *face, None, false, None)? {
+            on_chain |= chain.contains(&e);
+            if edge::faces(b, e, None)?.as_slice() != [*face] || !edge::is_seam(k, b, e)? {
+                continue;
+            }
+            let Some(angle) = meridian_angle(k, b, &position, e)? else {
+                continue;
+            };
+            seam_at = Some(angle);
+            let (s, z) = edge::start_end_vertices(b, e)?;
+            on_chain |= [s, z]
+                .into_iter()
+                .flatten()
+                .any(|v| chain_vertices.contains(&v));
+        }
+        let Some(seam_at) = seam_at.filter(|_| !on_chain) else {
+            continue;
+        };
+        // each two neighbouring contacts' arc round the axis, wider by the ball's reach
+        let mut windows = Vec::new();
+        let mut near = false;
+        for &[p, q] in contacts {
+            let (Some(a), Some(z)) = (angle_about(&position, p), angle_about(&position, q)) else {
+                continue;
+            };
+            let off = |p: Point3| {
+                let d = p - position.origin();
+                det::hypot(d.dot(position.x_axis()), d.dot(position.y_axis()))
+            };
+            let clear = det::atan2(*reach, off(p).min(off(q)));
+            let turn = core::f64::consts::TAU;
+            let ahead = (z - a).rem_euclid(turn);
+            let (start, width) = if ahead <= core::f64::consts::PI {
+                (a, ahead)
+            } else {
+                (z, turn - ahead)
+            };
+            let window = ((start - clear).rem_euclid(turn), width + 2.0 * clear);
+            near |= (seam_at - window.0).rem_euclid(turn) <= window.1;
+            windows.push(window);
+        }
+        if !near {
+            continue;
+        }
+        let Some((gap, width)) = widest_gap(&mut windows) else {
+            continue;
+        };
+        let turned = turned_by(k, &was, &position, gap + 0.5 * width - seam_at)?;
+        if placement_taken(b, *face, &turned, &turns)? {
+            continue;
+        }
+        turns.push((*face, TurnedSeam { was, turned }));
     }
     Ok(turns)
 }
@@ -513,12 +602,7 @@ fn chain_seam_turns(
         };
         // [`seams_back`] finds the turned faces by their turned surface: no other face, before
         // or turned, may already lie on it
-        let key = turned_placed(&turned);
-        let mut taken = turns.iter().any(|(_, t)| turned_placed(&t.turned) == key);
-        for &g in b.face_list() {
-            taken |= g != f && b.face(g)?.surface.as_ref().and_then(turned_placed) == key;
-        }
-        if taken {
+        if placement_taken(b, f, &turned, &turns)? {
             continue;
         }
         turns.push((f, TurnedSeam { was, turned }));
@@ -614,6 +698,26 @@ fn turned_placed(s: &Surface) -> Option<(Axis2Placement, u64)> {
         SurfaceKind::Sphere(sphere) => Some((*sphere.base().position(), sphere.radius().to_bits())),
         _ => cylinder_placed(s),
     }
+}
+
+/// Whether another face of `b`, or a face of `turns` once turned, lies on the surface `turned`
+/// that face `f` would be given ([`turned_placed`]).
+fn placement_taken(
+    b: &Brep,
+    f: FaceId,
+    turned: &Surface,
+    turns: &[(FaceId, TurnedSeam)],
+) -> Result<bool> {
+    let Some(key) = turned_placed(turned) else {
+        return Ok(false);
+    };
+    let mut taken = turns
+        .iter()
+        .any(|(_, t)| turned_placed(&t.turned) == Some(key));
+    for &g in b.face_list() {
+        taken |= g != f && b.face(g)?.surface.as_ref().and_then(turned_placed) == Some(key);
+    }
+    Ok(taken)
 }
 
 /// A cylinder's placement and radius, the key [`seams_back`] finds a turned cylinder's faces by.
