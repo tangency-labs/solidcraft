@@ -21,8 +21,9 @@ use crate::offset::{Surf, surf_of};
 /// runs on into, end to end), and its radius. The patch's ends are sections of the round, arcs
 /// of its radius, where it meets the round's next face; the round runs on across every such
 /// arc into faces of that radius (a cylinder, torus or sphere of it, or another free-form
-/// face), and never into a selected face or a plane. `None` where the patch has no arc, or the
-/// round runs on into no face.
+/// face), and never into a selected face or a plane, nor across a crease ([`turns`]): the arcs a
+/// bar swept along an arc has between its sides are no sections of a round (#38595). `None`
+/// where the patch has no arc, or the round runs on into no face.
 fn later_round(body: &Body, rec: &Brep, del: &BTreeSet<usize>, patch: usize) -> Option<(BTreeSet<usize>, f64)> {
     let tol = crate::body::round_edge_tolerance_at(body.size());
     let carries = |g: usize| !del.contains(&g) && !matches!(surf_of(rec, g), Some(Surf::Plane { .. }));
@@ -43,13 +44,27 @@ fn later_round(body: &Body, rec: &Brep, del: &BTreeSet<usize>, patch: usize) -> 
             if faces.contains(&g) || !carries(g) || !fits(g) {
                 continue;
             }
-            if section(e).is_some_and(|r| (r - radius).abs() <= tol) {
+            if section(e).is_some_and(|r| (r - radius).abs() <= tol) && !turns(body, e, f, g) {
                 faces.insert(g);
                 queue.push_back(g);
             }
         }
     }
     (faces.len() > 1).then_some((faces, radius))
+}
+
+/// Whether faces `f` and `g` meet in a crease at the middle of their edge `e`: their outward
+/// normals there are over 45° apart ([`solidcore_ops::measure::angle_between_deg`]). A round runs
+/// on smoothly across its sections, also into a fitted corner patch, which is a small part of that
+/// off at most. An edge whose normals cannot be read is not taken for a crease.
+fn turns(body: &Body, e: usize, f: usize, g: usize) -> bool {
+    let Some(form) = body.ops_body() else { return false };
+    let (ops, order) = &*form;
+    let normal = |face: usize| ops.face_normal_at_edge(order, e, face).ok().map(|n| n.value);
+    match (normal(f), normal(g)) {
+        (Some(a), Some(b)) => solidcore_ops::measure::angle_between_deg(a, b) > 45.0,
+        _ => false,
+    }
 }
 
 /// A free-form face beside a selected face `by`, not selected, that is the corner patch of a

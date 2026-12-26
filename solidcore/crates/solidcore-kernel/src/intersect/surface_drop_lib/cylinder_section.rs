@@ -1,5 +1,5 @@
-//! The exact UV curve of a curve lying on a cylinder: the replacement (WR-680) of the
-//! traced fit `SmSurface::DropCurve` makes for it.
+//! The exact UV curve of a curve lying on a cylinder or a cone: the replacement (WR-680,
+//! #34987) of the traced fit `SmSurface::DropCurve` makes for it.
 //!
 //! Upstream: none. `SmSurface::DropCurve` (`source/SMLib/src/SmSurfaceDropLib.cpp`,
 //! [`Surface::drop_curve_base`]) traces every curve on a surface other than a plane and
@@ -30,6 +30,17 @@
 //! it crosses a joint of the circle's segments. A plane section of the cylinder (an
 //! ellipse, circle or line) is such a curve, and so is an exact round's rail on it.
 //!
+//! On a cone (#34987) the circle of the row the construction reads shrinks along the axis
+//! by the factor `rho`, affine in the height and 0 at the apex: the point of the cone is on
+//! the ray of the circle's point `(x / rho, y / rho)`. The barycentric coordinates of that
+//! point times `rho` are linear in `(x, y, rho)`, and `s / (1 - s)` is a ratio of two of
+//! them, so `rho` cancels and only takes the place of the constant term's `W(t)`: the
+//! degrees are those of the cylinder, whose `rho` is 1. The trace fitted a small section
+//! round the apex up to 3e-4 off, or not at all, as the section's angle there turns within
+//! the drop tolerance; the closed form reads the angle from the point, however near the
+//! apex. A curve through the apex itself has no angle there: a denominator is 0, and the
+//! drop traces.
+//!
 //! A crossing within a pole (check test #15's tolerance, `SM_ZONE_TOL_3D / 10`) of a
 //! knot, an end of the interval or another crossing is no break (#2427): the piece
 //! between them would be a span the check reports. The piece next to it runs on past
@@ -38,22 +49,30 @@
 //! and the two agree at the joint to first order when the circle's parametrisation is
 //! continuous in speed, so the lifted curve stays
 //! on round-off. The check below measures it at that end, where it is furthest off.
+//! On segments of a quarter turn the two part by 0.42 of the square of the way past the
+//! joint over the radius: under 1e-12 on a radius of 1, but 3e-8 on a section of radius
+//! 1.5e-5 round a cone's apex (#34987). That piece, and the next one, which starts at its
+//! end, may therefore be off by up to a pole's square over the radius, and by no more than the
+//! drop's tolerance; a section that passes the axis within a pole is traced.
 //!
 //! Deviations: not a port. The result is used only where it checks out: the curve is a
 //! B-spline kind with its NURB (B-spline, line, ellipse or circle, parabola, hyperbola)
-//! over the interval; it does not cross the cylinder's seam or leave the domain; it is
+//! over the interval; it does not cross the surface's seam or leave the domain; it is
 //! of positive degree and not an iso-parameter line (`DropIsoCurve` already gives those exactly); every
 //! piece's denominator has positive Bezier weights (a piece is halved up to
 //! [`MAX_HALVINGS`] times to get there) and the weights fit NLib's range; and the UV
 //! curve lifted onto the surface is within [`ON_SURFACE_REL`] (relative to the model's
-//! size) of the curve at sampled parameters. Otherwise the answer is `None` and the
+//! size) of the curve at sampled parameters; and on a cone the body check takes its shape
+//! ([`check_takes`]). Otherwise the answer is `None` and the
 //! drop traces as upstream. No recursion: the pieces wait on an explicit list, bounded
 //! by the halvings.
 
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{ignored, Result, SolidError};
+use crate::geom::assert_array::ObjectKey;
 use crate::geom::extent1d::Extent1d;
-use crate::geom::extent2d::Extent2d;
+use crate::geom::extent2d::{Extent2d, SS_NONE};
+use crate::geom::revolve_plane::bernstein_roots;
 use crate::geom::tol::ZONE_TOL_3D;
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{Point3, Vec3};
@@ -69,7 +88,7 @@ use crate::surface::cone::Cone;
 use crate::surface::surface::{Surface, SurfaceKind};
 
 /// How far, relative to `1 +` the model's size (the largest sampled point's distance
-/// from the origin plus the radius), the UV curve lifted onto the cylinder may be from
+/// from the origin plus the radius), the UV curve lifted onto the surface may be from
 /// the curve at a sampled parameter: round-off, far below any drop tolerance.
 pub const ON_SURFACE_REL: f64 = 1e-10;
 
@@ -78,6 +97,9 @@ pub const MAX_HALVINGS: usize = 8;
 
 /// Samples per piece of the curve at which a crossing of a segment joint is looked for.
 const CROSSING_SAMPLES: usize = 32;
+
+/// Two crossings of a joint closer than this (as a fraction of their piece) are not told apart.
+const CROSSING_APART: f64 = 1e-6;
 
 /// Samples per piece at which the UV curve is checked against the curve.
 const CHECK_SAMPLES: usize = 8;
@@ -92,6 +114,8 @@ const BISECTIONS: usize = 80;
 /// span of the curve whose control points all lie within it of each other is a pole the
 /// check reports, so a joint crossing that close to another break is no break (#2427).
 const POLE: f64 = ZONE_TOL_3D / 10.0;
+
+const OP: &str = "intersect::surface_drop_lib::cylinder_section::exact_uv_curve";
 
 /// A homogeneous point `(w x, w y, w z, w)`.
 type H4 = [f64; 4];
@@ -202,7 +226,7 @@ fn product(a: &[f64], b: &[f64]) -> Option<Vec<f64>> {
     Some(out)
 }
 
-/// One rational quadratic Bezier segment of the cylinder's circle.
+/// One rational quadratic Bezier segment of the section's circle.
 struct Segment {
     /// Its NURB parameter range on the circle.
     knots: [f64; 2],
@@ -254,20 +278,20 @@ impl Segment {
         g[0] * x + g[1] * y + h
     }
 
-    /// The Bernstein coefficients of `b_i W` from the homogeneous section-plane
-    /// coordinates `(X, Y, W)` of the curve's Bezier control points.
-    fn weighted_bary(&self, xyw: &[[f64; 3]], i: usize) -> Option<Vec<f64>> {
+    /// The Bernstein coefficients of `b_i rho W` from the homogeneous section-plane
+    /// coordinates `(X, Y, rho W)` of the curve's Bezier control points ([`Section::rho`]).
+    fn weighted_bary(&self, xyr: &[[f64; 3]], i: usize) -> Option<Vec<f64>> {
         let g = *self.g.get(i)?;
         let h = *self.h.get(i)?;
         Some(
-            xyw.iter()
-                .map(|&[x, y, w]| g[0] * x + g[1] * y + h * w)
+            xyr.iter()
+                .map(|&[x, y, r]| g[0] * x + g[1] * y + h * r)
                 .collect(),
         )
     }
 }
 
-/// The cylinder's NURB in the form the construction reads.
+/// The cylinder's or cone's NURB in the form the construction reads.
 struct Section {
     /// A point of the axis.
     origin: Point3,
@@ -275,8 +299,12 @@ struct Section {
     axis: Vec3,
     e1: Vec3,
     e2: Vec3,
-    /// The circle's radius.
+    /// The circle's radius: that of the NURB's first row, on a cone of its larger one.
     radius: f64,
+    /// The height of the circle, and how the factor `rho` of the radius grows with the
+    /// height from there: 0 on a cylinder.
+    circle_height: f64,
+    d_rho: f64,
     /// The circle's segments, in order.
     segments: Vec<Segment>,
     /// The joints between the segments and the circle's ends, in the section plane.
@@ -298,13 +326,17 @@ impl Section {
         [d.dot(self.e1), d.dot(self.e2), d.dot(self.axis), w]
     }
 
-    /// The section of a cylinder's NURB: its circle direction of degree 2, its linear
-    /// direction of degree 1 with two rows of the same weights, the rows at two
-    /// heights; `None` for any other.
+    /// The radius at the point of local coordinates `p` ([`Section::local`]) over the
+    /// circle's, times the point's weight.
+    fn rho(&self, p: [f64; 4]) -> f64 {
+        let [_, _, h, w] = p;
+        w + (h - self.circle_height * w) * self.d_rho
+    }
+
+    /// The section of a cylinder's or cone's NURB: its circle direction of degree 2, its
+    /// linear direction of degree 1 with two rows of the same weights, the rows at two
+    /// heights, one a multiple of the other about the axis; `None` for any other.
     fn of(cone: &Cone) -> Option<Self> {
-        if !cone.is_cylinder() {
-            return None;
-        }
         let rev = cone.rev();
         let nurb = rev.base().gw_nurb()?;
         let swap = rev.swap_uv();
@@ -343,6 +375,8 @@ impl Section {
             e1,
             e2,
             radius: 0.0,
+            circle_height: 0.0,
+            d_rho: 0.0,
             segments: Vec::new(),
             joints: Vec::new(),
             v0: 0.0,
@@ -369,12 +403,40 @@ impl Section {
             let [x, y, _, w] = section.local(p);
             [x / w, y / w]
         };
+        let mut circle = &row0;
+        let mut circle_height = h0;
+        let mut d_rho = 0.0;
+        if !cone.is_cylinder() {
+            let size = |row: &[H4]| {
+                let [x, y] = in_plane(*row.first()?);
+                Some(det::hypot(x, y))
+            };
+            let (r0, r1) = (size(&row0)?, size(&row1)?);
+            let (other, other_height, large) = if r1 > r0 {
+                circle = &row1;
+                circle_height = h1;
+                (&row0, h0, r1)
+            } else {
+                (&row1, h1, r0)
+            };
+            let [ax, ay] = in_plane(*circle.first()?);
+            let [bx, by] = in_plane(*other.first()?);
+            let ratio = (ax * bx + ay * by) / (large * large);
+            for (&a, &b) in circle.iter().zip(other) {
+                let ([ax, ay], [bx, by]) = (in_plane(a), in_plane(b));
+                let off = det::hypot(bx - ratio * ax, by - ratio * ay);
+                if off.is_nan() || off > 1e-12 * (1.0 + large + origin.length()) {
+                    return None;
+                }
+            }
+            d_rho = (ratio - 1.0) / (other_height - circle_height);
+        }
         for s in 2..=n_circle {
             let (lo, hi) = (*circle_knots.get(s)?, *circle_knots.get(s + 1)?);
             if lo >= hi {
                 continue;
             }
-            let b = bezier(&row0, circle_knots, 2, s, lo, hi)?;
+            let b = bezier(circle, circle_knots, 2, s, lo, hi)?;
             let [b0, b1, b2] = <[H4; 3]>::try_from(b).ok()?;
             let q = [in_plane(b0), in_plane(b1), in_plane(b2)];
             let w = [b0[3], b1[3], b2[3]];
@@ -402,6 +464,8 @@ impl Section {
             }
         }
         section.radius = radius;
+        section.circle_height = circle_height;
+        section.d_rho = d_rho;
         section.segments = segments;
         section.joints = joints;
         section.v0 = v0;
@@ -412,7 +476,8 @@ impl Section {
 
     /// The parameters `t` in `(a, b)` where the curve's Bezier piece over `[a, b]`
     /// (local homogeneous control points `xyw`, see [`Section::local`]) crosses the ray
-    /// from the axis through a joint.
+    /// from the axis through a joint; `None` where they cannot be told apart (the curve touches
+    /// a joint's ray without crossing it, or crosses it twice in one place).
     fn crossings(&self, xyw: &[[f64; 3]], a: f64, b: f64) -> Option<Vec<f64>> {
         let mut out = Vec::new();
         for &[jx, jy] in &self.joints {
@@ -420,6 +485,7 @@ impl Section {
             let along: Vec<f64> = xyw.iter().map(|&[x, y, _]| jx * x + jy * y).collect();
             let at = |s: usize| s as f64 / CROSSING_SAMPLES as f64;
             let mut prev = casteljau(&across, 0.0)?;
+            let mut roots = Vec::new();
             for m in 1..=CROSSING_SAMPLES {
                 let f = casteljau(&across, at(m))?;
                 let root = if prev == 0.0 {
@@ -452,8 +518,22 @@ impl Section {
                     None
                 };
                 prev = f;
-                let Some(s) = root else { continue };
-                if s > CROSSING_END && s < 1.0 - CROSSING_END && casteljau(&along, s)? > 0.0 {
+                roots.extend(root);
+            }
+            // two crossings between two samples: the roots isolated by the coefficients' signs
+            let mut isolated = bernstein_roots(&across);
+            let inside = |s: &f64| *s > CROSSING_END && *s < 1.0 - CROSSING_END;
+            roots.retain(inside);
+            isolated.retain(inside);
+            if isolated.len() != roots.len() {
+                let apart = |w: &[f64]| matches!(w, [p, q] if q - p >= CROSSING_APART);
+                if !isolated.windows(2).all(apart) {
+                    return None;
+                }
+                roots = isolated;
+            }
+            for s in roots {
+                if casteljau(&along, s)? > 0.0 {
                     out.push(a + s * (b - a));
                 }
             }
@@ -464,14 +544,22 @@ impl Section {
     /// The homogeneous UV control points (in the NURB's `(u, v)` order, then the
     /// weight) of the curve's Bezier piece with homogeneous control points `bez`, on
     /// the circle segment its middle lies on (whose index is returned too); `None`
-    /// when the middle is on no segment or a weight is not positive.
+    /// when the middle is on no segment or at a cone's apex, or a weight is not positive.
     fn uv_piece(&self, bez: &[H4]) -> Option<(usize, Vec<[f64; 3]>)> {
         let local: Vec<[f64; 4]> = bez.iter().map(|&p| self.local(p)).collect();
-        let xyw: Vec<[f64; 3]> = local.iter().map(|&[x, y, _, w]| [x, y, w]).collect();
+        let rhos: Vec<f64> = local.iter().map(|&p| self.rho(p)).collect();
+        let xyr: Vec<[f64; 3]> = local
+            .iter()
+            .zip(&rhos)
+            .map(|(&[x, y, _, _], &r)| [x, y, r])
+            .collect();
         let coef = |f: fn(&[f64; 4]) -> f64| -> Vec<f64> { local.iter().map(f).collect() };
         let (xs, ys, ws) = (coef(|l| l[0]), coef(|l| l[1]), coef(|l| l[3]));
-        let w_mid = casteljau(&ws, 0.5)?;
-        let (x_mid, y_mid) = (casteljau(&xs, 0.5)? / w_mid, casteljau(&ys, 0.5)? / w_mid);
+        let r_mid = casteljau(&rhos, 0.5)?;
+        if r_mid <= 0.0 {
+            return None;
+        }
+        let (x_mid, y_mid) = (casteljau(&xs, 0.5)? / r_mid, casteljau(&ys, 0.5)? / r_mid);
         let (index, segment) = self
             .segments
             .iter()
@@ -481,9 +569,9 @@ impl Section {
             return None;
         }
         let [w0, w1, w2] = segment.w;
-        let b0 = segment.weighted_bary(&xyw, 0)?;
-        let b1 = segment.weighted_bary(&xyw, 1)?;
-        let b2 = segment.weighted_bary(&xyw, 2)?;
+        let b0 = segment.weighted_bary(&xyr, 0)?;
+        let b1 = segment.weighted_bary(&xyr, 1)?;
+        let b2 = segment.weighted_bary(&xyr, 2)?;
         // s = n / d on the segment
         let n: Vec<f64> = b1
             .iter()
@@ -540,6 +628,8 @@ struct Piece {
     t: [f64; 2],
     segment: usize,
     ctrl: Vec<[f64; 3]>,
+    /// It runs on past a joint that is no break, on the extension of its segment.
+    past_joint: bool,
 }
 
 /// Whether the piece over `[a, b]` of the B-spline of degree `p` with control points
@@ -589,6 +679,7 @@ fn pieces(section: &Section, nurb: &NurbCurve, interval: &Extent1d) -> Option<Ve
     // its neighbour runs past the joint instead, by less than a pole, on the extension
     // of its circle segment (the check in `exact_uv_curve` measures it at that end)
     let mut breaks = vec![t0];
+    let mut passed = Vec::new();
     for w in knot_breaks.windows(2) {
         let &[a, b] = w else { return None };
         let span = span_of(knots, p, n, a, b)?;
@@ -604,16 +695,20 @@ fn pieces(section: &Section, nurb: &NurbCurve, interval: &Extent1d) -> Option<Ve
         crossings.sort_by(f64::total_cmp);
         let mut kept = vec![a];
         for c in crossings {
-            if !is_pole(&pw, knots, p, span, *kept.last()?, c)? {
+            if is_pole(&pw, knots, p, span, *kept.last()?, c)? {
+                passed.push(c);
+            } else {
                 kept.push(c);
             }
         }
         while kept.len() > 1 && is_pole(&pw, knots, p, span, *kept.last()?, b)? {
-            kept.pop();
+            passed.extend(kept.pop());
         }
         breaks.extend(kept.into_iter().skip(1));
         breaks.push(b);
     }
+
+    passed.sort_by(f64::total_cmp);
 
     // the pieces, halved where a weight is not positive (in order: the left half first)
     let mut todo: Vec<([f64; 2], usize)> = breaks
@@ -632,6 +727,9 @@ fn pieces(section: &Section, nurb: &NurbCurve, interval: &Extent1d) -> Option<Ve
                 t: [a, b],
                 segment,
                 ctrl,
+                past_joint: passed
+                    .get(passed.partition_point(|&c| c <= a))
+                    .is_some_and(|&c| c < b),
             });
         } else if halvings < MAX_HALVINGS {
             let m = 0.5 * (a + b);
@@ -762,20 +860,21 @@ fn join(pieces: &[Piece], uv_domain: &Extent2d, uv_tol: f64) -> Result<Option<Uv
     Ok(Some(data))
 }
 
-/// The exact UV curve on the cylinder `surface` of `curve` over `interval` (see the
+/// The exact UV curve on the cylinder or cone `surface` of `curve` over `interval` (see the
 /// module notes), within `uv_domain`; `None` where it does not apply or does not
-/// check out, and the drop traces.
+/// check out, and the drop traces. `drop_tol` is the drop's tolerance.
 ///
 /// # Errors
 ///
 /// [`SolidError::InvalidInput`] for a NaN UV domain bound at an endpoint to be clamped;
-/// [`SolidError::Unported`] from the evaluations.
+/// [`SolidError::Unported`] from the evaluations; a cancellation.
 pub(crate) fn exact_uv_curve(
     k: &Kernel,
     surface: &Surface,
     uv_domain: &Extent2d,
     curve: &Curve,
     interval: &Extent1d,
+    drop_tol: f64,
 ) -> Result<Option<BSplineCurve>> {
     let SurfaceKind::Cone(cone) = surface.kind() else {
         return Ok(None);
@@ -815,9 +914,17 @@ pub(crate) fn exact_uv_curve(
 
     // the check: lifted onto the surface, the UV curve is on the curve
     let mut worst = 0.0_f64;
+    let mut worst_past_joint = 0.0_f64;
+    let mut least_radius = f64::INFINITY;
     let mut size = section.radius;
+    let mut before = false;
+    // (past a joint the gap grows with the way from it, and the next piece's shrinks from its
+    // start on, so each is greatest at a piece's end, which is a sample)
     for piece in &pieces {
+        k.check_cancelled(OP)?;
         let [a, b] = piece.t;
+        let past_joint = piece.past_joint || before;
+        before = piece.past_joint;
         for i in 0..=CHECK_SAMPLES {
             let t = a + (b - a) * (i as f64 / CHECK_SAMPLES as f64);
             let Some(uv) = ignored(uv_curve.evaluate_point(t))? else {
@@ -837,14 +944,48 @@ pub(crate) fn exact_uv_curve(
             if !gap.is_finite() {
                 return Ok(None);
             }
-            worst = worst.max(gap);
+            let worst = if past_joint {
+                let from_axis = (on_curve - section.origin).cross(section.axis);
+                least_radius = least_radius.min(from_axis.length());
+                &mut worst_past_joint
+            } else {
+                &mut worst
+            };
+            *worst = worst.max(gap);
             size = size.max(on_curve.length() + section.radius);
         }
     }
-    if worst > ON_SURFACE_REL * (1.0 + size) {
+    let round_off = ON_SURFACE_REL * (1.0 + size);
+    if worst > round_off
+        || least_radius <= POLE
+        || worst_past_joint > round_off.max(POLE * POLE / least_radius)
+        || worst.max(worst_past_joint) > drop_tol
+    {
+        return Ok(None);
+    }
+    // (a cylinder's sections keep their exact curve: it has no pole)
+    if !cone.is_cylinder() && !check_takes(k, surface, &uv_curve)? {
         return Ok(None);
     }
     Ok(Some(uv_curve))
+}
+
+/// Whether the body check takes `uv_curve` as a trim on `surface`: its control polygon does not
+/// turn to follow a pole (edge use test #20) and it passes the check of a UV curve on its
+/// surface (`SmBSplineCurve::AssertValid`, whose test #11 is the least speed).
+///
+/// The curve can be on the section to round-off and still fail either. Near the apex the
+/// section's angle turns fast, and the few control points of a rational piece step along the
+/// apex's side of the domain and off it again, where the trace's many short cubic spans do not.
+fn check_takes(k: &Kernel, surface: &Surface, uv_curve: &BSplineCurve) -> Result<bool> {
+    let sing = surface.get_singularities(k, false, false)?.singular;
+    if sing != SS_NONE {
+        let domain = surface.natural_uv_domain_with_nurb(k)?;
+        if uv_curve.dog_leg_near_sides(sing, &domain)?.is_some() {
+            return Ok(false);
+        }
+    }
+    uv_curve.assert_valid_on(k, None, false, ObjectKey(0), Some(surface))
 }
 
 #[cfg(test)]
@@ -860,6 +1001,7 @@ mod tests {
             t: [0.0, 1.0],
             segment: 0,
             ctrl: vec![[0.0, 0.0, 1.0], [1.0, 1.0, 1.0]],
+            past_joint: false,
         }];
         for domain in [
             Extent2d::from_bounds(f64::NAN, 0.0, 1.0, 1.0),
@@ -937,7 +1079,7 @@ mod tests {
         let (s, d) = cylinder(k);
         let c = section(k, turn, tilt);
         let ivl = Extent1d::from_min_max(0.05, 0.95);
-        let uv = exact_uv_curve(k, &s, &d, &c, &ivl).unwrap();
+        let uv = exact_uv_curve(k, &s, &d, &c, &ivl, ZONE_TOL_3D).unwrap();
         let uv = uv.unwrap_or_else(|| panic!("turn {turn}: no exact UV curve"));
         (s, c, uv)
     }
@@ -1010,6 +1152,218 @@ mod tests {
         assert_eq!((spans(&uv), spans(&near)), (7, 4), "{:?}", uv.knots(None));
     }
 
+    /// The whole section, from the seam round to the seam, a plane leaning 20 degrees cuts
+    /// `depth` below the apex of a cone of base radius 15 and height 20, both times `size`, for
+    /// a cone whose first row is its base, one whose first row is its apex, and a frustum. The
+    /// apex is at (30, 20, 20). With `x^2 + y^2 = m^2 z^2` (m = 3/4) and the plane's axes e = (1, 0, 0)
+    /// and f = (0, c, -s), the section is the ellipse with centre `depth s c (1 + m^2) / q`
+    /// along f and semi-axes `depth m / sqrt(q)` along e and `depth m / q` along f, where
+    /// `q = c^2 - m^2 s^2`. It starts at its vertex on f, which is at angle 90 degrees, and so
+    /// does each cone, its seam `off_seam` past there round the axis.
+    fn cone_sections(
+        k: &Kernel,
+        size: f64,
+        depth: f64,
+        off_seam: f64,
+    ) -> Vec<(Surface, Extent2d, Curve)> {
+        let apex = Point3::new(30.0, 20.0, 20.0);
+        let (s, c) = (0.342_020_143_325_668_7, 0.939_692_620_785_908_4);
+        let m2 = 9.0 / 16.0;
+        let q = c * c - m2 * s * s;
+        let e = Vec3::X;
+        let f = Vec3::new(0.0, c, -s);
+        let centre = apex - Vec3::new(0.0, s, c) * depth + f * (depth * s * c * (1.0 + m2) / q);
+        let seam = Vec3::new(-off_seam, 1.0, 0.0).unitize().unwrap();
+        let down = Vec3::new(0.0, 0.0, -1.0);
+        let cone = |origin: Point3, y_axis: Vec3, r0: f64, r1: f64, height: f64| {
+            let mut cone = Cone::new_bounded(
+                origin, seam, y_axis, r0, r1, 0.0, 360.0, height, false, false, false,
+            );
+            cone.make_nurb(k).unwrap();
+            Surface::from(cone)
+        };
+        [
+            cone(
+                apex + down * (20.0 * size),
+                Vec3::Z.cross(seam),
+                15.0 * size,
+                0.0,
+                20.0 * size,
+            ),
+            cone(apex, down.cross(seam), 0.0, 15.0 * size, 20.0 * size),
+            // its apex is outside, so only a section below its top is on it
+            cone(
+                apex + down * (20.0 * size),
+                Vec3::Z.cross(seam),
+                15.0 * size,
+                0.375 * size,
+                19.5 * size,
+            ),
+        ]
+        .into_iter()
+        .take(if depth > size { 3 } else { 2 })
+        .map(|cone| {
+            let domain = cone.natural_uv_domain_with_nurb(k).unwrap();
+            let section = Ellipse::new(
+                k,
+                centre,
+                f,
+                e,
+                Extent1d::from_min_max(0.0, 360.0),
+                depth * 0.75 / q,
+                depth * 0.75 / det::sqrt(q),
+                &EllipseOptions::default(),
+            )
+            .unwrap();
+            (cone, domain, Curve::from(section))
+        })
+        .collect()
+    }
+
+    /// #34987: a section whose knots fall within a pole of the joint crossings, 1e-6 from
+    /// them, on a radius of only 1.5e-5: a plane leaning 5 degrees, 2e-5 below the apex, the
+    /// seam a quarter turn from the section's vertices and the section starting on it. Its
+    /// pieces run on past the joints, so it is not on the curve to round-off, but it is far
+    /// within the drop's tolerance and has no span that check test #15 reports. The trace
+    /// was 1e-4 off.
+    #[test]
+    fn a_small_cone_section_runs_past_a_joint_within_a_pole() {
+        let k = Kernel::default();
+        let whole = Extent1d::from_min_max(0.0, 1.0);
+        let (s, c) = (0.087_155_742_747_658_17, 0.996_194_698_091_745_5);
+        let (m, depth, height) = (0.75, 2e-5, 20.0);
+        let q = c * c - m * m * s * s;
+        let (e, f) = (Vec3::X, Vec3::new(0.0, c, -s));
+        let apex = Point3::new(30.0, 20.0, 20.0);
+        let centre = apex - Vec3::new(0.0, s, c) * depth + f * (depth * s * c * (1.0 + m * m) / q);
+        let (major, minor) = (depth * m / q, depth * m / det::sqrt(q));
+        for side in [1.0, -1.0] {
+            let seam = e * side;
+            let mut cone = Cone::new_bounded(
+                apex - Vec3::Z * height,
+                seam,
+                Vec3::Z.cross(seam),
+                m * height,
+                0.0,
+                0.0,
+                360.0,
+                height,
+                false,
+                false,
+                false,
+            );
+            cone.make_nurb(&k).unwrap();
+            let surface = Surface::from(cone);
+            let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
+            // the angle at which the section is over the seam
+            let angle = det::acos((apex.y - centre.y) / (major * c)) * 180.0 / std::f64::consts::PI;
+            let start = side * angle;
+            let section = Curve::from(
+                Ellipse::new(
+                    &k,
+                    centre,
+                    f,
+                    e,
+                    Extent1d::from_min_max(start, start + 360.0),
+                    major,
+                    minor,
+                    &EllipseOptions::default(),
+                )
+                .unwrap(),
+            );
+            let exact =
+                |tol: f64| exact_uv_curve(&k, &surface, &domain, &section, &whole, tol).unwrap();
+            let uv = exact(ZONE_TOL_3D).unwrap_or_else(|| panic!("{side}: no exact UV curve"));
+            let gap = lift_gap(&k, &surface, &section, &uv);
+            assert!((1e-9..1e-7).contains(&gap), "{side}: {gap} off the curve");
+            assert!(!uv.has_internal_pole(&k, CHECK_POLE).unwrap());
+            // a drop that asks for more is traced
+            assert!(exact(1e-9).is_none());
+        }
+    }
+
+    /// #34987: the UV curve of a cone's section is on the section to round-off however small
+    /// it is, and turns once round the cone. The traced fit of the smallest here was 1e-4 off.
+    #[test]
+    fn a_cone_section_round_its_apex_is_exact() {
+        let k = Kernel::default();
+        let whole = Extent1d::from_min_max(0.0, 1.0);
+        for depth in [0.00002, 0.0001, 0.01, 2.0] {
+            for (i, (s, d, c)) in cone_sections(&k, 1.0, depth, 0.0).iter().enumerate() {
+                let label = format!("depth {depth} cone {i}");
+                let uv = exact_uv_curve(&k, s, d, c, &whole, ZONE_TOL_3D).unwrap();
+                let uv = uv.unwrap_or_else(|| panic!("{label}: no exact UV curve"));
+                let gap = lift_gap(&k, s, c, &uv);
+                assert!(gap < EXACT_GAP, "{label}: {gap} off the curve");
+                let u = |t: f64| uv.evaluate_point(t).unwrap().x;
+                let turn = (u(1.0) - u(0.0)).abs();
+                let period = d.u_interval().length();
+                assert!((turn - period).abs() < 1e-7 * period, "{label}: {turn}");
+            }
+        }
+    }
+
+    /// #34987: a section 2.5 below the apex of a cone 200 high is within a fiftieth of its
+    /// height from the apex, and its exact UV curve's control polygon turns there by 76 degrees
+    /// off the apex's side of the domain. The body check refuses that as a trim: it is traced.
+    #[test]
+    fn a_cone_section_whose_exact_curve_the_check_refuses_is_traced() {
+        let k = Kernel::default();
+        let whole = Extent1d::from_min_max(0.0, 1.0);
+        for (i, (s, d, c)) in cone_sections(&k, 10.0, 2.5, 0.0).iter().enumerate() {
+            let uv = exact_uv_curve(&k, s, d, c, &whole, ZONE_TOL_3D).unwrap();
+            assert!(uv.is_none(), "cone {i}: exact");
+        }
+    }
+
+    /// A curve that crosses a joint's ray and comes back between two samples, at 0.01 and 0.02
+    /// of its piece, is cut at both crossings; one that only touches the ray is traced.
+    #[test]
+    fn two_crossings_between_two_samples_are_both_found() {
+        let k = Kernel::default();
+        let (s, _) = cylinder(&k);
+        let SurfaceKind::Cone(cone) = s.kind() else {
+            panic!("no cylinder");
+        };
+        let section = Section::of(cone).unwrap();
+        // x = R and y = (t - p) (t - q), whose Bernstein coefficients are below
+        let crossings = |p: f64, q: f64| {
+            let y = [p * q, p * q - 0.5 * (p + q), (1.0 - p) * (1.0 - q)];
+            section.crossings(&y.map(|y| [R, y, 1.0]), 0.0, 1.0)
+        };
+        let two = crossings(0.01, 0.02).unwrap();
+        assert_eq!(two.len(), 2, "{two:?}");
+        assert!((two[0] - 0.01).abs() < 1e-12 && (two[1] - 0.02).abs() < 1e-12);
+        assert_eq!(crossings(0.01, 0.51).unwrap().len(), 2);
+        assert_eq!(crossings(0.3, 0.3), None);
+    }
+
+    /// A section through the apex has no angle there, and one that crosses the seam has two
+    /// ends there: neither has an exact UV curve.
+    #[test]
+    fn a_cone_section_at_the_apex_or_across_the_seam_is_traced() {
+        let k = Kernel::default();
+        let whole = Extent1d::from_min_max(0.0, 1.0);
+        for (s, d, c) in &cone_sections(&k, 1.0, 0.01, 0.1) {
+            assert!(exact_uv_curve(&k, s, d, c, &whole, ZONE_TOL_3D)
+                .unwrap()
+                .is_none());
+            // two lines down the cone in one plane with the axis, joined at the apex
+            let apex = CPoint::new(30.0, 20.0, 20.0, 1.0);
+            let foot = |x: f64| CPoint::new(30.0 + x, 20.0, 4.0, 1.0);
+            let n = NurbCurve::new(
+                vec![foot(-12.0), apex, foot(12.0)],
+                1,
+                vec![0.0, 0.0, 0.5, 1.0, 1.0],
+            )
+            .unwrap();
+            let over = Curve::from(BSplineCurve::from_nurb(n, 3, false));
+            assert!(exact_uv_curve(&k, s, d, &over, &whole, ZONE_TOL_3D)
+                .unwrap()
+                .is_none());
+        }
+    }
+
     /// A constant curve inside one circle segment, away from seams and segment joints.
     fn degree_zero_curve() -> Curve {
         let n = NurbCurve::new(vec![CPoint::new(12.8, 9.6, 10.0, 1.0)], 0, vec![0.0, 1.0]).unwrap();
@@ -1022,9 +1376,11 @@ mod tests {
         let (s, domain) = cylinder(&k);
         let curve = degree_zero_curve();
         let interval = Extent1d::from_min_max(0.0, 1.0);
-        assert!(exact_uv_curve(&k, &s, &domain, &curve, &interval)
-            .unwrap()
-            .is_none());
+        assert!(
+            exact_uv_curve(&k, &s, &domain, &curve, &interval, ZONE_TOL_3D)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
