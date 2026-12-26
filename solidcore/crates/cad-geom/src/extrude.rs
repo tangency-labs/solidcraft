@@ -1,5 +1,6 @@
 //! Extrusion extents and distances along a draft's pull direction.
 
+use crate::Aabb3;
 use crate::det::DetMath;
 use crate::plane_geom::PlaneGeom;
 use crate::vec_geom::Vec2Geom;
@@ -91,6 +92,103 @@ pub fn draft_neutral_distances(heights: [f64; 2], angles: [f64; 2]) -> Option<[f
         .then_some(distances)
 }
 
+/// The stretches of a line from 0 to `length` where `holds` is true, given every place it may
+/// change (`cuts`: distances along the line, in any order, those beyond its ends too). It is
+/// asked once between each two cuts, at the middle. Cuts within `tol` of each other or of an end
+/// are one, and an end is given exactly. With `joined`, stretches that meet at a cut are one.
+pub fn stretches_where(
+    mut cuts: Vec<f64>,
+    length: f64,
+    tol: f64,
+    joined: bool,
+    mut holds: impl FnMut(f64) -> bool,
+) -> Vec<[f64; 2]> {
+    cuts.retain(|c| *c > tol && *c < length - tol);
+    cuts.sort_by(f64::total_cmp);
+    cuts.dedup_by(|next, kept| *next - *kept <= tol);
+    let mut out: Vec<[f64; 2]> = Vec::new();
+    let mut from = 0.0;
+    for to in cuts.into_iter().chain([length]) {
+        if to > from && holds(from.midpoint(to)) {
+            match out.last_mut() {
+                Some(last) if joined && last[1] == from => last[1] = to,
+                _ => out.push([from, to]),
+            }
+        }
+        from = to;
+    }
+    out
+}
+
+/// Reference frame for growth from the midpoint of an open run. The positive
+/// axis is either normal to the drawing or perpendicular to its chord in the drawing.
+pub fn wall_axis(plane: Plane, a: Vec2, b: Vec2, normal: bool) -> Option<Plane> {
+    let dir = if normal {
+        plane.normal()
+    } else {
+        plane.dir_to_world(crate::sketch::line_direction(a, b)?.perp())
+    };
+    Plane::from_normal(plane.to_world(a.lerp(b, 0.5)), dir)
+}
+
+/// Reasons why no finite forward extrusion reaches a target plane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WallStopError {
+    /// The travel direction runs parallel to the target.
+    Parallel,
+    /// Part of the start already lies on or beyond the target.
+    Behind,
+    /// The required extent exceeds the supported range.
+    OutOfRange,
+}
+
+/// A square stop needs just one depth. For a slant or varying start, span the full wall
+/// and its projection on the target, then cut back with the exact plane.
+/// Returns the distance and whether an exact trim is needed.
+pub fn wall_stop_run(
+    plane: Plane,
+    pts: &[Vec2],
+    t: f64,
+    extensions: Option<Aabb3>,
+    axis: &Plane,
+    stop: &Plane,
+) -> Result<(f64, bool), WallStopError> {
+    if pts.is_empty() {
+        return Err(WallStopError::Behind);
+    }
+    let mut bounds = Aabb3::EMPTY;
+    // A cosine near one cannot bound the height error over a long or wide wall.
+    // Only parallel normals guarantee a constant stop over the entire section.
+    let mut square = crate::vector::cross(axis.normal().into(), stop.normal().into()) == [0.; 3];
+    let mut run = 0.;
+    for q in pts {
+        let p = plane.to_world(*q);
+        let ray = Plane { origin: p, ..*axis };
+        let hit = stop
+            .intersect_ray(p, axis.normal())
+            .ok_or(WallStopError::Parallel)?;
+        run = ray.height(hit);
+        if !(run > 1e-9 && run <= 1e9) {
+            return Err(WallStopError::Behind);
+        }
+        square &= axis.height(p).abs() <= 1e-9;
+        bounds.add(p);
+    }
+    if square {
+        return Ok((run, false));
+    }
+    if let Some(extra) = extensions {
+        bounds = bounds.union(&extra);
+    }
+    let bounds = bounds.inflated(t);
+    let projection = bounds.image_bounds(|p| stop.intersect_ray(p, axis.normal()).unwrap_or(p));
+    let far = bounds.union(&projection).diagonal();
+    if !(far > run && far <= 1e9) {
+        return Err(WallStopError::OutOfRange);
+    }
+    Ok((far, true))
+}
+
 /// How far a wall leaning `draft` radians from straight, either way, has moved across the
 /// extrusion after `depth` along it.
 #[must_use]
@@ -157,6 +255,53 @@ mod tests {
         }
         assert!(draft_neutral_distances([0.0; 2], [0.1; 2]).is_none());
         assert!(draft_neutral_distances([f64::MAX, 1.0], [0.5, 0.1]).is_none());
+    }
+
+    #[test]
+    fn stretches_end_at_the_cuts_and_join_across_one_that_changes_nothing() {
+        // In material from 2 to 5 and from 7 on, with a cut at 3 that changes nothing. The
+        // cuts just inside the ends, past them and twice over add no stretch.
+        let cuts = vec![
+            7.0,
+            5.0,
+            3.0,
+            2.0,
+            2.0 + 1e-9,
+            1e-9,
+            10.0 - 1e-9,
+            12.0,
+            -1.0,
+            f64::NAN,
+        ];
+        let solid = |s: f64| (2.0..5.0).contains(&s) || s > 7.0;
+        let apart = stretches_where(cuts.clone(), 10.0, 1e-6, false, solid);
+        assert_eq!(apart, [[2.0, 3.0], [3.0, 5.0], [7.0, 10.0]]);
+        let joined = stretches_where(cuts, 10.0, 1e-6, true, solid);
+        assert_eq!(joined, [[2.0, 5.0], [7.0, 10.0]]);
+        assert_eq!(
+            stretches_where(Vec::new(), 4.0, 1e-6, true, |_| true),
+            [[0.0, 4.0]]
+        );
+        assert!(stretches_where(vec![1.0], 0.0, 1e-6, true, |_| true).is_empty());
+    }
+
+    #[test]
+    fn a_shallow_slope_still_needs_an_exact_wall_trim() {
+        let line = [Vec2::ZERO, Vec2::new(1000., 0.)];
+        let axis = Plane::XY;
+        let origin = Vec3::new(0., 0., 10.);
+        let run = |normal| {
+            let stop = Plane::from_normal(origin, normal).unwrap();
+            wall_stop_run(Plane::XY, &line, 2., None, &axis, &stop).unwrap()
+        };
+        assert_eq!(run(Vec3::Z), (10., false));
+        assert_eq!(run(-Vec3::Z), (10., false));
+        // z = 10 + 1e-6 x rises 0.001 along the line. A slope across the 2 mm
+        // thickness needs a trim too, even though both endpoints read exactly 10.
+        for normal in [Vec3::new(-1e-6, 0., 1.), Vec3::new(0., -1e-6, 1.)] {
+            let (far, trim) = run(normal);
+            assert!(trim && far > 10.001);
+        }
     }
 
     #[test]

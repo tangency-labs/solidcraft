@@ -53,13 +53,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("rib")
         .contract(&RIB_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("operation?: join (default) or new (keep fitted walls separate); sketch, curves: [open curve ids, in order]; thickness (across the sketch plane, or across the curves when normal); depth? (default: to the next face); draft?: angle (default zero, positive narrows both wall faces along the pull); pull?: X|Y|Z|[x,y,z] (default against growth); flip?: bool (fill to the other side); direction?: in_plane|normal (grow across the sketch plane, the default, or along its normal); extend?: bool (run the curves' open ends on to the body; default false); whole_curves?: bool (default true: in the plane, the wall's side along the curves follows them exactly, one face per spline or ellipse, and the far side too with a depth the body does not cut short; along the normal, both sides are the curves' exact offsets, one face per spline or ellipse on each side; false: they follow samples of the curves, as ribs saved before it keep); symmetric?: bool (grow to both sides of the curves, or of the sketch plane with direction normal; default false); copies_keep_side?: bool (default true: with direction normal, a mirrored or patterned copy of a one-sided wall grows to the side of the sketch the wall took; false: each copy decides again, as ribs saved before it keep)", feature_common_doc!())),
+        .params(concat!("operation?: join (default) or new (keep fitted walls separate); sketch, curves: [open curve ids, in order]; thickness (across the sketch plane, or across the curves when normal); depth? (default: to the next face); growth_offset? (positive along growth); to? (plane or {face: [x,y,z]} on a planar face instead of depth, sets the direction); clearance? (positive stops short of to, negative goes past); depth2? or to2? (independent opposite side); clearance2? (at to2); draft?: angle (default zero, positive narrows both wall faces along the pull); pull?: X|Y|Z|[x,y,z] (default against growth); flip?: bool (fill to the other side); direction?: in_plane|normal (grow across the sketch plane, the default, or along its normal); extend?: bool (run the curves' open ends on to the body; default false); whole_curves?: bool (default true: in the plane, the wall's side along the curves follows them exactly, one face per spline or ellipse, and the far side too with a depth the body does not cut short; along the normal, both sides are the curves' exact offsets, one face per spline or ellipse on each side; false: they follow samples of the curves, as ribs saved before it keep); symmetric?: bool (grow to both sides of the curves, or of the sketch plane with direction normal; default false); copies_keep_side?: bool (default true: with direction normal, a mirrored or patterned copy of a one-sided wall grows to the side of the sketch the wall took; false: each copy decides again, as ribs saved before it keep)", feature_common_doc!())),
     CommandSpec::new("solid.web", "Web", crate::checked!("solid.web", web)).begins_edit()
         .at("SOLID", "CREATE")
         .icon("web")
         .contract(&RIB_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("operation?: join (default) or new (keep fitted walls separate); sketch, curves: [open curve ids] (one wall each); thickness; depth? (default: to the next face); draft?: angle (default zero, positive narrows both wall faces along the pull); pull?: X|Y|Z|[x,y,z] (default against growth); flip?: bool; direction?: in_plane|normal; extend?: bool (default false); whole_curves?: bool (default true, as solid.rib); symmetric?: bool (grow to both sides of the curves, or of the sketch plane with direction normal; default false); copies_keep_side?: bool (default true: with direction normal, a mirrored or patterned copy of a one-sided wall grows to the side of the sketch the wall took; false: each copy decides again, as ribs saved before it keep)", feature_common_doc!())),
+        .params(concat!("operation?: join (default) or new (keep fitted walls separate); sketch, curves: [open curve ids] (one wall each); thickness; depth? (default: to the next face); growth_offset? (positive along growth); to? (plane or {face: [x,y,z]} on a planar face instead of depth, sets the direction); clearance? (positive stops short of to, negative goes past); depth2? or to2? (independent opposite side); clearance2? (at to2); draft?: angle (default zero, positive narrows both wall faces along the pull); pull?: X|Y|Z|[x,y,z] (default against growth); flip?: bool; direction?: in_plane|normal; extend?: bool (default false); whole_curves?: bool (default true, as solid.rib); symmetric?: bool (grow to both sides of the curves, or of the sketch plane with direction normal; default false); copies_keep_side?: bool (default true: with direction normal, a mirrored or patterned copy of a one-sided wall grows to the side of the sketch the wall took; false: each copy decides again, as ribs saved before it keep)", feature_common_doc!())),
     CommandSpec::new("solid.emboss", "Emboss", crate::checked!("solid.emboss", emboss)).begins_edit()
         .at("SOLID", "CREATE")
         .icon("emboss")
@@ -154,11 +154,11 @@ fn coil_body(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => p,
     };
-    let turns = match coil_expr(p, "revolutions", cmd)? {
+    let turns = match optional_expr(p, "revolutions", cmd)? {
         Some(n) => Some(n),
-        None => coil_expr(p, "turns", cmd)?,
+        None => optional_expr(p, "turns", cmd)?,
     };
-    let (height, pitch) = (coil_expr(p, "height", cmd)?, coil_expr(p, "pitch", cmd)?);
+    let (height, pitch) = (optional_expr(p, "height", cmd)?, optional_expr(p, "pitch", cmd)?);
     // Each one given is read here: with all three given, a height that can't be read would be
     // dropped without a word.
     for (value, kind, what) in [(&turns, Kind::Unitless, "revolutions"), (&height, Kind::Length, "height"), (&pitch, Kind::Length, "pitch")] {
@@ -245,7 +245,7 @@ fn coil_body(s: &mut Session, p: &Value) -> Result<Value> {
         Some("outside") => 1,
         Some(o) => return Err(bad(cmd, format!("unknown section position `{o}` (inside, center or outside)"))),
     };
-    let start_angle = coil_expr(p, "start_angle", cmd)?;
+    let start_angle = optional_expr(p, "start_angle", cmd)?;
     if let Some(a) = &start_angle {
         check_expr(s, a, Kind::Angle, cmd, "start_angle")?;
     }
@@ -311,9 +311,9 @@ fn coil_height_refusal(s: &Session, p: &Value, cmd: &str, turns: &Expr, height: 
     ))
 }
 
-/// A Coil's optional expression `k`: left out, null or blank text is none; any other value that is
+/// An optional expression `k`: left out, null or blank text is none; any other value that is
 /// not a number in range or an expression is refused, naming `k`, rather than taken as left out.
-fn coil_expr(p: &Value, k: &str, cmd: &str) -> Result<Option<Expr>> {
+fn optional_expr(p: &Value, k: &str, cmd: &str) -> Result<Option<Expr>> {
     match p.get(k) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(t)) if t.trim().is_empty() => Ok(None),
@@ -341,15 +341,39 @@ fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
     }
     let thickness = req_expr(cmd, p, "thickness")?;
     check_expr(s, &thickness, Kind::Length, cmd, "thickness")?;
-    let depth = super::features::optional_expr(p, "depth", cmd)?;
-    if let Some(d) = &depth {
-        check_expr(s, d, Kind::Length, cmd, "depth")?;
-    }
+    let length = |key| -> Result<Option<Expr>> {
+        let value = optional_expr(p, key, cmd)?;
+        if let Some(e) = &value {
+            check_expr(s, e, Kind::Length, cmd, key)?;
+        }
+        Ok(value)
+    };
+    let stop = |key: &str| -> Result<Option<solidcraft_doc::PlaneRef>> {
+        let Some(v) = p.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
+        // A face attachment already belongs to the active component. Only an explicit
+        // plane arrives in world coordinates.
+        if v.get("face").is_some() {
+            return super::sketch::face::capture(s, v, cmd).map(Some);
+        }
+        let mut plane = super::features::plane_param_named(s, Some(v), cmd, key)?;
+        super::component::plane_to_active_frame(s, &mut plane);
+        Ok(Some(plane))
+    };
+    let depth = length("depth")?;
+    let extent = solidcraft_doc::RibExtent {
+        growth_offset: length("growth_offset")?,
+        to: stop("to")?,
+        clearance: length("clearance")?,
+        depth2: length("depth2")?,
+        to2: stop("to2")?,
+        clearance2: length("clearance2")?,
+    };
+    let extent = (extent != Default::default()).then(|| Box::new(extent));
     let draft = super::features::optional_expr(p, "draft", cmd)?;
     if let Some(d) = &draft {
         check_expr(s, d, Kind::Angle, cmd, "draft")?;
     }
-    let pull = p
+    let mut pull = p
         .get("pull")
         .filter(|v| !v.is_null())
         .map(super::axis_dir_form)
@@ -358,6 +382,10 @@ fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
         .map(Dir);
     if pull.is_some() && draft.is_none() {
         return Err(bad(cmd, "a pull direction needs a draft angle"));
+    }
+    // Like an explicit stop plane, the pull arrives in world coordinates.
+    if let Some(pull) = &mut pull {
+        super::component::dir_to_active_frame(s, pull);
     }
     let flip = bool_(p, "flip").unwrap_or(false);
     let normal = match str_(p, "direction").map(str::to_ascii_lowercase).as_deref() {
@@ -383,17 +411,18 @@ fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
         Some(Value::String(op)) => return Err(bad(cmd, format!("unknown operation `{}` (join or new)", op.to_ascii_lowercase()))),
         Some(_) => return Err(bad(cmd, "operation must be join or new")),
     };
-    add_feature(
+    super::features::add_feature_local(
         s,
         p,
         FeatureKind::Rib {
             new_body,
+            draft,
+            pull,
             sketch: SketchId(sketch),
             curves,
             thickness,
             depth,
-            draft,
-            pull,
+            extent,
             flip,
             web,
             normal,

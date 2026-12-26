@@ -2599,6 +2599,17 @@ pub fn plane_to_active_frame(s: &Session, plane: &mut solidcraft_doc::PlaneRef) 
     }
 }
 
+/// [`to_active_frame`] for one direction, of a feature whose other geometry is already in the
+/// frame: it turns with the frame and is never moved.
+pub fn dir_to_active_frame(s: &Session, dir: &mut solidcraft_doc::Dir) {
+    if !moves_into_active_frame(s) {
+        return;
+    }
+    if let Some(inv) = solidcraft_doc::mat_inverse(&s.active_component_frame()) {
+        dir.0 = solidcraft_doc::apply_vector(&inv, dir.0);
+    }
+}
+
 fn cycle_color(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.cycle_color";
     let id = component(s, p, "component", cmd)?;
