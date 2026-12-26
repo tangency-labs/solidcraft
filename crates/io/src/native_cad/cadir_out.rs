@@ -183,7 +183,16 @@ impl PartExportCtx<'_> {
                 .map(|m| m.map(|(mass, centre, inertia)| BodyMass { mass, centre, inertia }))
                 .map_err(|e| e.to_string())
         });
-        Part { body, frame_error, component, hidden_in, mass }
+        Part {
+            body,
+            frame_error,
+            component,
+            hidden_in,
+            mass,
+            collision: self.doc.collision_shape(&b.name),
+            contact: self.doc.body_contact(&b.name),
+            closed: b.is_closed(),
+        }
     }
 
     /// Fallback [`Part`] when a worker thread panics while building `b`.
@@ -195,6 +204,9 @@ impl PartExportCtx<'_> {
             component,
             hidden_in,
             mass: self.physics.then(|| Err("CADIR export worker failed".to_string())),
+            collision: self.doc.collision_shape(&b.name),
+            contact: self.doc.body_contact(&b.name),
+            closed: false,
         }
     }
 }

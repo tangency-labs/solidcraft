@@ -920,9 +920,11 @@ fn copied_body_properties(session: &Session, names: &[String]) -> Document {
                 && !doc.user_materials.iter().any(|m| m.name == defined.name)
             {
                 doc.user_materials.push(defined.clone());
+                doc.set_material_contact(&defined.name, session.doc.material_contact(&defined.name));
             }
             doc.materials.insert(name.clone(), material.to_string());
         }
+        doc.take_built_in_contact(&session.doc, session.doc.resolved_body_material(name).unwrap_or(solidcraft_doc::DEFAULT_MATERIAL));
         let component = state.body(name).map(|body| session.doc.model_body_component(body)).filter(|c| *c != 0);
         let look = session.doc.appearances.bodies.get(name).or_else(|| component.and_then(|c| session.doc.appearances.components.get(&c)));
         if let Some(look) = look {
@@ -9662,6 +9664,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         triangle_edge_bodies,
         massless_bodies,
         user_materials,
+        material_contacts,
         appearances,
         identification,
         body_components,
@@ -9742,6 +9745,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *triangle_edge_bodies == b.triangle_edge_bodies
         && *massless_bodies == b.massless_bodies
         && *user_materials == b.user_materials
+        && *material_contacts == b.material_contacts
         && *appearances == b.appearances
         && *identification == b.identification
         && *body_components == b.body_components

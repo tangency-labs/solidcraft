@@ -1,0 +1,20 @@
+{
+  "en": {
+    "cmd.material_contact": "Material Contact"
+  },
+  "ar": {
+    "cmd.material_contact": "تلامس المادة"
+  },
+  "he": {
+    "cmd.material_contact": "מגע חומר"
+  },
+  "ja": {
+    "cmd.material_contact": "材料の接触"
+  },
+  "vi": {
+    "cmd.material_contact": "Tiếp xúc vật liệu"
+  },
+  "zh": {
+    "cmd.material_contact": "材料接触"
+  }
+}

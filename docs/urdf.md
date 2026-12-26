@@ -72,9 +72,14 @@ created:
 
 ## Joint dynamics
 
-`joint.dynamics {joint, index?, effort?, velocity?, damping?, friction?}` saves what a simulator
-reads for one joint value, in the design, in SI units: effort in N or N m, velocity in m/s or rad/s,
-damping in N s/m or N m s/rad, friction in N or N m. Editing a joint shows them under **Dynamics**.
+`joint.dynamics {joint, index?, effort?, velocity?, damping?, friction?, armature?, drive_stiffness?,
+drive_damping?, drive_target?}` saves what a simulator reads for one joint value, in the design, in
+SI units: effort in N or N m, velocity in m/s or rad/s, damping in N s/m or N m s/rad, friction in N
+or N m, armature (a motor's rotor inertia seen at the joint) in kg or kg m², and a position drive's
+stiffness (N/m or N m/rad), damping and target (m or rad), its output limited by the effort. URDF
+has no armature or drive: MJCF writes the armature, OpenUSD physics both. Edit Joint shows effort,
+velocity, damping and friction under **Dynamics**. Set the armature and the drive with
+`joint.dynamics`; Edit Joint keeps those values. `joint.list` reports all of them.
 The joint solver does not use them. `damping` and `friction` are written as `<dynamics>` only where
 set. In a chain, each step uses the values of the joint value it follows.
 
