@@ -1,0 +1,38 @@
+{
+  "en": {
+    "ui.drawing_settings.dimension_style": "Dimension Style",
+    "ui.drawing_settings.standard": "Standard",
+    "ui.drawing_settings.standard_iso_point": "ISO (.)",
+    "ui.drawing_settings.standard_iso_comma": "ISO (,)",
+    "ui.drawing_settings.standard_asme": "ASME Y14.5",
+    "ui.drawing_settings.decimal_marker": "Decimal marker",
+    "ui.drawing_settings.marker_point": ". Point",
+    "ui.drawing_settings.marker_comma": ", Comma",
+    "ui.drawing_settings.leading_zeros": "Leading zeros",
+    "ui.drawing_settings.trailing_zeros": "Trailing zeros",
+    "ui.drawing_settings.zeros_show": "Show",
+    "ui.drawing_settings.zeros_hide": "Hide",
+    "ui.drawing_settings.trailing_zeros_help": "Hide turns 10.00 into 10 and 10.50 into 10.5.",
+    "ui.drawing_settings.linear_decimals": "Linear decimals",
+    "ui.drawing_settings.angular_decimals": "Angular decimals",
+    "ui.drawing_settings.tolerance_decimals": "Tolerance decimals"
+  },
+  "tr": {
+    "ui.drawing_settings.dimension_style": "Ölçülendirme Stili",
+    "ui.drawing_settings.standard": "Standart",
+    "ui.drawing_settings.standard_iso_point": "ISO (.)",
+    "ui.drawing_settings.standard_iso_comma": "ISO (,)",
+    "ui.drawing_settings.standard_asme": "ASME Y14.5",
+    "ui.drawing_settings.decimal_marker": "Ondalık ayırıcı",
+    "ui.drawing_settings.marker_point": ". Nokta",
+    "ui.drawing_settings.marker_comma": ", Virgül",
+    "ui.drawing_settings.leading_zeros": "Baştaki sıfırlar",
+    "ui.drawing_settings.trailing_zeros": "Sondaki sıfırlar",
+    "ui.drawing_settings.zeros_show": "Göster",
+    "ui.drawing_settings.zeros_hide": "Gizle",
+    "ui.drawing_settings.trailing_zeros_help": "Gizle ayarı 10.00 değerini 10, 10.50 değerini 10.5 olarak gösterir.",
+    "ui.drawing_settings.linear_decimals": "Doğrusal ondalık",
+    "ui.drawing_settings.angular_decimals": "Açısal ondalık",
+    "ui.drawing_settings.tolerance_decimals": "Tolerans ondalık"
+  }
+}

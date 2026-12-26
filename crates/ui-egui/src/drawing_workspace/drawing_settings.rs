@@ -187,6 +187,126 @@ fn rows(ui: &mut egui::Ui, drawing: &Drawing, font_filter: &mut String, note: Op
         help(ui, label, "ui.drawing_settings.deferred_help");
     }
 
+    let current_profile = drawing.drafting_profile().clone();
+    ui.separator();
+    ui_kit::section_heading(ui, tr!("ui.drawing_settings.dimension_style"));
+
+    let preset_label = tr!("ui.drawing_settings.standard");
+    let presets = [
+        ("iso_decimal_point", tr!("ui.drawing_settings.standard_iso_point")),
+        ("iso_129_1", tr!("ui.drawing_settings.standard_iso_comma")),
+        ("asme_y14_5", tr!("ui.drawing_settings.standard_asme")),
+    ];
+    let mut preset_idx = presets.iter().position(|(id, _)| *id == current_profile.id).unwrap_or(0);
+    let preset_names: Vec<&str> = presets.iter().map(|(_, name)| *name).collect();
+    let preset_clicked = ui_kit::row(ui, preset_label, |ui| {
+        ui_kit::segmented(ui, &mut preset_idx, &preset_names, ui_kit::Segments { workspace_accent: true, ..Default::default() })
+    });
+    if preset_clicked
+        && let Some((id, _)) = presets.get(preset_idx)
+        && *id != current_profile.id
+    {
+        change = Some(("profile", json!(*id)));
+    }
+
+    use solidcraft_engine::doc::display_units::DecimalMarker;
+    let marker_label = tr!("ui.drawing_settings.decimal_marker");
+    let marker_labels = [tr!("ui.drawing_settings.marker_point"), tr!("ui.drawing_settings.marker_comma")];
+    let mut marker_idx = usize::from(current_profile.number.marker == DecimalMarker::Comma);
+    let marker_clicked = ui_kit::row(ui, marker_label, |ui| {
+        ui_kit::segmented(ui, &mut marker_idx, &marker_labels, ui_kit::Segments { workspace_accent: true, ..Default::default() })
+    });
+    if marker_clicked {
+        let next_marker = if marker_idx == 0 { DecimalMarker::Point } else { DecimalMarker::Comma };
+        if next_marker != current_profile.number.marker {
+            let mut next = current_profile.clone();
+            next.number.marker = next_marker;
+            if let Ok(value) = serde_json::to_value(next) {
+                change = Some(("profile", value));
+            }
+        }
+    }
+
+    let zero_labels = [tr!("ui.drawing_settings.zeros_show"), tr!("ui.drawing_settings.zeros_hide")];
+    let lz_label = tr!("ui.drawing_settings.leading_zeros");
+    let mut lz_selected = usize::from(!current_profile.number.leading_zero);
+    let lz_clicked = ui_kit::row(ui, lz_label, |ui| {
+        ui_kit::segmented(ui, &mut lz_selected, &zero_labels, ui_kit::Segments { workspace_accent: true, ..Default::default() })
+    });
+    if lz_clicked {
+        let want_leading = lz_selected == 0;
+        if want_leading != current_profile.number.leading_zero {
+            let mut next = current_profile.clone();
+            next.number.leading_zero = want_leading;
+            if let Ok(value) = serde_json::to_value(next) {
+                change = Some(("profile", value));
+            }
+        }
+    }
+
+    let tz_label = tr!("ui.drawing_settings.trailing_zeros");
+    let mut tz_selected = usize::from(!current_profile.number.trailing_zeros);
+    let tz_clicked = ui_kit::row(ui, tz_label, |ui| {
+        ui_kit::segmented(
+            ui,
+            &mut tz_selected,
+            &zero_labels,
+            ui_kit::Segments {
+                workspace_accent: true,
+                targets: &["drawing:drawing_settings:trailing_zeros:show", "drawing:drawing_settings:trailing_zeros:hide"],
+                ..Default::default()
+            },
+        )
+    });
+    if tz_clicked {
+        let want_trailing = tz_selected == 0;
+        if want_trailing != current_profile.number.trailing_zeros {
+            let mut next = current_profile.clone();
+            next.number.trailing_zeros = want_trailing;
+            if let Ok(value) = serde_json::to_value(next) {
+                change = Some(("profile", value));
+            }
+        }
+    }
+    help(ui, tz_label, "ui.drawing_settings.trailing_zeros_help");
+
+    let dec_labels = ["0", "1", "2", "3", "4"];
+    let mut len_dec = usize::from(current_profile.length_decimals).min(4);
+    let len_clicked = ui_kit::row(ui, tr!("ui.drawing_settings.linear_decimals"), |ui| {
+        ui_kit::segmented(ui, &mut len_dec, &dec_labels, ui_kit::Segments { workspace_accent: true, ..Default::default() })
+    });
+    if len_clicked && len_dec as u8 != current_profile.length_decimals {
+        let mut next = current_profile.clone();
+        next.length_decimals = len_dec as u8;
+        if let Ok(value) = serde_json::to_value(next) {
+            change = Some(("profile", value));
+        }
+    }
+
+    let mut ang_dec = usize::from(current_profile.angle_decimals).min(4);
+    let ang_clicked = ui_kit::row(ui, tr!("ui.drawing_settings.angular_decimals"), |ui| {
+        ui_kit::segmented(ui, &mut ang_dec, &dec_labels, ui_kit::Segments { workspace_accent: true, ..Default::default() })
+    });
+    if ang_clicked && ang_dec as u8 != current_profile.angle_decimals {
+        let mut next = current_profile.clone();
+        next.angle_decimals = ang_dec as u8;
+        if let Ok(value) = serde_json::to_value(next) {
+            change = Some(("profile", value));
+        }
+    }
+
+    let mut tol_dec = usize::from(current_profile.tolerance_decimals).min(4);
+    let tol_clicked = ui_kit::row(ui, tr!("ui.drawing_settings.tolerance_decimals"), |ui| {
+        ui_kit::segmented(ui, &mut tol_dec, &dec_labels, ui_kit::Segments { workspace_accent: true, ..Default::default() })
+    });
+    if tol_clicked && tol_dec as u8 != current_profile.tolerance_decimals {
+        let mut next = current_profile;
+        next.tolerance_decimals = tol_dec as u8;
+        if let Ok(value) = serde_json::to_value(next) {
+            change = Some(("profile", value));
+        }
+    }
+
     ui.separator();
     ui_kit::text(ui, tr!("ui.drawing_settings.drawing_immediate"), ui_kit::Text::Note("drawing_settings_immediate"));
     change
@@ -264,4 +384,40 @@ fn help(ui: &mut egui::Ui, label: &str, id: &'static str) {
     ui_kit::below_row_control(ui, label, ui.available_width(), |ui| {
         ui_kit::text(ui, solidcraft_ui_text::tr_by_id(id), ui_kit::Text::Note(id));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use solidcraft_engine::doc::display_units::DecimalMarker;
+    use solidcraft_engine::doc::drafting_profile::DraftingProfile;
+
+    #[test]
+    fn dimension_style_preserves_older_asme_drawing_and_updates_profile() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        s.execute("drawing.create", &json!({})).unwrap();
+        s.execute("drawing.set", &json!({"profile": "asme_y14_5"})).unwrap();
+        let before = s.drawing("drawing.inspect").unwrap().drafting_profile().clone();
+        assert_eq!(before.id, "asme_y14_5");
+
+        let mut next = before.clone();
+        next.number.trailing_zeros = false;
+        next.number.marker = DecimalMarker::Comma;
+        next.number.leading_zero = false;
+        next.length_decimals = 3;
+        s.execute("drawing.set", &json!({"profile": serde_json::to_value(&next).unwrap()})).unwrap();
+
+        let after = s.drawing("drawing.inspect").unwrap().drafting_profile().clone();
+        assert_eq!(after.id, "asme_y14_5");
+        assert!(!after.number.trailing_zeros);
+        assert_eq!(after.number.marker, DecimalMarker::Comma);
+        assert!(!after.number.leading_zero);
+        assert_eq!(after.length_decimals, 3);
+
+        // Switching to a built-in preset by id works as before.
+        s.execute("drawing.set", &json!({"profile": "iso_129_1"})).unwrap();
+        let iso = s.drawing("drawing.inspect").unwrap().drafting_profile().clone();
+        assert_eq!(iso.id, DraftingProfile::library().into_iter().find(|p| p.id == "iso_129_1").unwrap().id);
+    }
 }
