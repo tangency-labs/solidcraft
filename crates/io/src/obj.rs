@@ -201,7 +201,9 @@ fn library_colors(bytes: &[u8], colors: &mut std::collections::HashMap<String, [
 /// Meshes of an OBJ file and what could not be read. `load` reads the material libraries it names,
 /// by their file names.
 pub fn read_obj(bytes: &[u8], default_name: &str, load: crate::Loader<'_>) -> Result<(Vec<MeshObject>, Vec<String>)> {
-    let text = String::from_utf8_lossy(bytes);
+    // A byte order mark, as Windows editors write, is no part of the first line: left on, that line
+    // is not read, and when it is a vertex every face names the wrong corners.
+    let text = String::from_utf8_lossy(crate::without_byte_order_mark(bytes));
     let mut verts: Vec<Vec3> = Vec::new();
     // Objects: name, polygons as vertex indices into `verts`, and the fan diagonals
     // (file-vertex pairs) their splits add inside a face.
@@ -760,6 +762,19 @@ mod tests {
         // A comment after a real continuation is dropped, and the next line still joins.
         let (objs, _) = read_obj(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 \\\n3 # done\n", "x").unwrap();
         assert_eq!(objs[0].triangles.len(), 1);
+    }
+
+    /// A byte order mark in front of the first line is no part of it. Left on a first vertex, the
+    /// vertex is lost and each face takes the corners one further on.
+    #[test]
+    fn a_byte_order_mark_does_not_lose_the_first_line() {
+        let src = "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 9 9 9\nf 1 2 3\n";
+        let (objs, warnings) = read_obj(format!("\u{feff}{src}").as_bytes(), "x").unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(objs[0].positions, [Vec3::ZERO, Vec3::X, Vec3::Y]);
+        assert_eq!(objs[0].triangles, [[0, 1, 2]]);
+        let (objs, _) = read_obj("\u{feff}o Plate\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n".as_bytes(), "x").unwrap();
+        assert_eq!(objs[0].name, "Plate");
     }
 
     #[test]
