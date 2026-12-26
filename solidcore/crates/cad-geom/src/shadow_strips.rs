@@ -51,6 +51,10 @@ impl View {
         })
     }
 
+    fn is_finite(&self) -> bool {
+        finite(self.up) && finite(self.x) && finite(self.y)
+    }
+
     /// The view along `up` in which a cylinder's straight lines, along `axis`, run along the
     /// strips; `None` if the axis runs along `up`.
     pub(super) fn across(up: Vec3, axis: Vec3) -> Option<View> {
@@ -100,8 +104,30 @@ pub struct Patch {
     /// Its edges as straight pieces, in any order. An edge the face uses twice (a seam) is
     /// given twice. For [`Shape::Box`], any pieces whose ends include the corners of the box.
     pub outline: Vec<[Vec3; 2]>,
-    /// How far the outline may lie from the true edge.
+    /// How far the outline may lie from the true edge. A point this near a line where a
+    /// round face turns over, to face the other way, counts as on it.
     pub error: f64,
+}
+
+impl Patch {
+    /// Whether every number in it is finite.
+    fn is_finite(&self) -> bool {
+        let shape = match self.shape {
+            Shape::Plane { normal } => finite(normal),
+            Shape::Cylinder {
+                origin,
+                axis,
+                radius,
+                outward,
+            } => finite(origin) && finite(axis) && radius.is_finite() && outward.is_finite(),
+            Shape::Box => true,
+        };
+        shape && self.error.is_finite() && self.outline.iter().flatten().all(|p| finite(*p))
+    }
+}
+
+fn finite(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
 }
 
 /// What the caller takes as equal, and how finely to work.

@@ -9,7 +9,7 @@ use super::{Halt, Poll, Shape, Tolerances, View};
 use crate::det;
 use crate::vec_geom::Vec3Geom as _;
 
-/// Two strip limits closer than this are one.
+/// Two strip limits, or the facing sides of two pieces, closer than this are one.
 const SAME_LIMIT: f64 = 1e-9;
 
 /// What covers a region. Areas are on the region's own surface, not as seen.
@@ -19,17 +19,22 @@ pub(super) struct Covered {
     pub(super) total: f64,
     /// The area under a blocker.
     pub(super) blocked: f64,
-    /// The area under the box of a face that could not be read, and under nothing else.
+    /// The area that only what could not be read may cover: the box of a face, or a blocker
+    /// whose outline doesn't close.
     pub(super) unsure: f64,
     /// The largest single blocked piece: its area and its middle, on the region's surface.
     pub(super) widest: Option<(f64, Vec3)>,
     /// The faces that block some of it.
     pub(super) by: BTreeSet<usize>,
+    /// The outline doesn't close, or the view or a tolerance is not a finite number: none of
+    /// these numbers can be trusted.
+    pub(super) open: bool,
 }
 
 /// The area of `region` under `blockers`: regions of the same solid that face the other way,
 /// and all regions of other solids. "Under" is further along `region`'s own side. A
-/// cylindrical region needs the view [`View::across`] its axis.
+/// cylindrical region needs the view [`View::across`] its axis. Where a blocker's outline
+/// doesn't close, all it spans counts as `unsure`.
 ///
 /// # Errors
 ///
@@ -42,6 +47,10 @@ pub(super) fn covered(
     poll: &mut Poll<'_>,
 ) -> Result<Covered, Halt> {
     let mut out = Covered::default();
+    if !(view.is_finite() && tol.height.is_finite() && tol.overlap.is_finite()) {
+        out.open = true;
+        return Ok(out);
+    }
     let Some(measure) = Measure::of(region, view) else {
         return Ok(out);
     };
@@ -66,7 +75,8 @@ pub(super) fn covered(
             middle: 0.5 * (left + right),
             right,
         };
-        let pieces = own.pieces(strip);
+        let (pieces, open) = own.pieces(strip);
+        out.open |= open;
         while let Some(next) = waiting.next_if(|(b, _)| b.min[0] <= strip.middle) {
             live.push(next);
         }
@@ -74,7 +84,12 @@ pub(super) fn covered(
         let mut over = Vec::with_capacity(live.len());
         for (blocker, sweep) in &mut live {
             poll.tick(1)?;
-            over.push((*blocker, sweep.pieces(strip)));
+            let (mut theirs, open) = sweep.pieces(strip);
+            if open {
+                // Where it lies here is not known: it may cover all that it spans.
+                theirs = vec![Piece::level(blocker.min[1], blocker.max[1])];
+            }
+            over.push((*blocker, theirs, open));
         }
 
         for piece in pieces {
@@ -82,9 +97,11 @@ pub(super) fn covered(
             // What any blocker covers, and what a face that was read covers.
             let mut any = Vec::new();
             let mut known = Vec::new();
-            for (blocker, theirs) in &over {
+            for (blocker, theirs, open) in &over {
                 for shared in theirs.iter().filter_map(|t| piece.overlap(*t)) {
-                    if shared.high.middle - shared.low.middle <= tol.overlap {
+                    // Reaching further than the region at all, it may lie over any of it.
+                    if *open {
+                        any.push((shared, blocker.face));
                         continue;
                     }
                     let at = [strip.middle, shared.middle()];
@@ -101,15 +118,18 @@ pub(super) fn covered(
                     if region.side * (height - region.height(view, at)) <= tol.height {
                         continue;
                     }
-                    any.push(shared);
+                    any.push((shared, blocker.face));
                     if !matches!(blocker.shape, Shape::Box) {
-                        known.push(shared);
-                        out.by.insert(blocker.face);
+                        known.push((shared, blocker.face));
                     }
                 }
             }
             let mut under_known = 0.0;
-            for joined in union(known) {
+            // The width is asked of the joined pieces, or narrow faces side by side would
+            // cover nothing.
+            let wide = |(joined, _): &(Piece, Vec<usize>)| joined.width() > tol.overlap;
+            for (joined, faces) in union(known).into_iter().filter(wide) {
+                out.by.extend(faces);
                 let area = measure.area(joined, strip);
                 under_known += area;
                 if out.widest.is_none_or(|(widest, _)| area > widest) {
@@ -119,7 +139,11 @@ pub(super) fn covered(
                     out.widest = Some((area, lifted));
                 }
             }
-            let under_any: f64 = union(any).iter().map(|j| measure.area(*j, strip)).sum();
+            let under_any: f64 = union(any)
+                .into_iter()
+                .filter(wide)
+                .map(|(joined, _)| measure.area(joined, strip))
+                .sum();
             out.blocked += under_known;
             out.unsure += (under_any - under_known).max(0.0);
         }
@@ -224,6 +248,24 @@ struct Piece {
 }
 
 impl Piece {
+    /// The piece between two values of y, all across a strip.
+    fn level(low: f64, high: f64) -> Piece {
+        let line = |y: f64| Line {
+            left: y,
+            middle: y,
+            right: y,
+        };
+        Piece {
+            low: line(low),
+            high: line(high),
+        }
+    }
+
+    /// How far it reaches in y, in the middle of the strip.
+    fn width(self) -> f64 {
+        self.high.middle - self.low.middle
+    }
+
     /// The y half way up, in the middle of the strip.
     fn middle(self) -> f64 {
         0.5 * (self.low.middle + self.high.middle)
@@ -246,18 +288,20 @@ impl Piece {
     }
 }
 
-/// The pieces of one strip joined where they overlap or touch, so that nothing counts twice.
-fn union(mut pieces: Vec<Piece>) -> Vec<Piece> {
-    pieces.sort_by(|a, b| a.low.middle.total_cmp(&b.low.middle));
-    let mut joined: Vec<Piece> = Vec::new();
-    for piece in pieces {
+/// The pieces of one strip joined where they overlap or touch, so that nothing counts twice,
+/// each with the faces its parts are of.
+fn union(mut pieces: Vec<(Piece, usize)>) -> Vec<(Piece, Vec<usize>)> {
+    pieces.sort_by(|a, b| a.0.low.middle.total_cmp(&b.0.low.middle));
+    let mut joined: Vec<(Piece, Vec<usize>)> = Vec::new();
+    for (piece, face) in pieces {
         match joined.last_mut() {
-            Some(last) if piece.low.middle <= last.high.middle => {
+            Some((last, faces)) if piece.low.middle <= last.high.middle + SAME_LIMIT => {
                 if piece.high.middle > last.high.middle {
                     last.high = piece.high;
                 }
+                faces.push(face);
             }
-            _ => joined.push(piece),
+            _ => joined.push((piece, vec![face])),
         }
     }
     joined
@@ -280,9 +324,10 @@ impl Sweep {
         }
     }
 
-    /// What the outline holds of a strip, by the even-odd count. The strips must be asked for
-    /// from left to right.
-    fn pieces(&mut self, strip: Strip) -> Vec<Piece> {
+    /// What the outline holds of a strip, by the even-odd count, and whether an edge is left
+    /// without a partner, as only an outline that doesn't close leaves one. The strips must
+    /// be asked for from left to right.
+    fn pieces(&mut self, strip: Strip) -> (Vec<Piece>, bool) {
         while let Some(edge) = self.waiting.next_if(|e| e[0][0] <= strip.middle) {
             self.across.push(edge);
         }
@@ -301,11 +346,9 @@ impl Sweep {
             })
             .collect();
         lines.sort_by(|a, b| a.middle.total_cmp(&b.middle));
-        let (pairs, _) = lines.as_chunks::<2>();
-        pairs
-            .iter()
-            .map(|&[low, high]| Piece { low, high })
-            .collect()
+        let (pairs, alone) = lines.as_chunks::<2>();
+        let pieces = pairs.iter().map(|&[low, high]| Piece { low, high });
+        (pieces.collect(), !alone.is_empty())
     }
 }
 
@@ -375,7 +418,7 @@ mod tests {
 
     use cad_values::Vec3;
 
-    use super::super::seen::Seen;
+    use super::super::seen::{Seen, Unusable};
     use super::super::{Halt, Patch, Poll, Shape, Tolerances, View};
     use super::{Covered, covered};
     use crate::det;
@@ -479,10 +522,10 @@ mod tests {
     /// Measures the side `side` of `region` under `patches`, choosing the blockers as a caller
     /// does: of its own solid what faces the other way, of other solids everything.
     fn under(region: &Patch, patches: &[Patch], view: &View, side: f64) -> Covered {
-        let region = Seen::new(region, view, side).unwrap();
+        let region = Seen::new(region, view, side).unwrap().unwrap();
         let seen: Vec<(f64, Seen)> = patches
             .iter()
-            .flat_map(|p| [1.0, -1.0].map(|s| Seen::new(p, view, s).map(|seen| (s, seen))))
+            .flat_map(|p| [1.0, -1.0].map(|s| Seen::new(p, view, s).unwrap().map(|seen| (s, seen))))
             .flatten()
             .collect();
         let blockers: Vec<&Seen> = seen
@@ -605,10 +648,20 @@ mod tests {
             outline: boss.outline.clone(),
             ..boss
         };
-        let top = Seen::new(&boss, &view, 1.0).unwrap();
+        let top = Seen::new(&boss, &view, 1.0).unwrap().unwrap();
         near(top.height(&view, [6.0, 15.0]), 8.0, 1e-9);
-        let ceiling = Seen::new(&hole, &view, -1.0).unwrap();
+        let ceiling = Seen::new(&hole, &view, -1.0).unwrap().unwrap();
         near(ceiling.height(&view, [6.0, 15.0]), 8.0, 1e-9);
+        // The other side of each lies the other way.
+        let whole = whole_cylinder(v(0.0, 1.0, 0.0), 10.0, 30.0, 0.0);
+        let bored = Patch {
+            shape: hole.shape,
+            ..whole.clone()
+        };
+        let bottom = Seen::new(&whole, &view, -1.0).unwrap().unwrap();
+        near(bottom.height(&view, [6.0, 15.0]), -8.0, 1e-9);
+        let floor = Seen::new(&bored, &view, 1.0).unwrap().unwrap();
+        near(floor.height(&view, [6.0, 15.0]), -8.0, 1e-9);
     }
 
     #[test]
@@ -630,7 +683,7 @@ mod tests {
             let patch = whole_cylinder(axis, 10.0, 30.0, seam);
             // The half that faces up: π × 10 × 30.
             near(under(&patch, &[], &view, 1.0).total, 942.478, 0.01);
-            let up = Seen::new(&patch, &view, 1.0).unwrap();
+            let up = Seen::new(&patch, &view, 1.0).unwrap().unwrap();
             assert!(up.holds([0.01, 15.0]) && up.holds([9.0, 1.0]));
             assert!(!up.holds([10.5, 15.0]) && !up.holds([0.0, 31.0]));
         }
@@ -690,8 +743,8 @@ mod tests {
         let view = upright();
         let plate = rect(0.0, 0.0, 100.0, 0.0, 100.0, true);
         let lug = rect(15.0, 10.0, 28.0, 50.0, 50.02, false);
-        let plate = Seen::new(&plate, &view, 1.0).unwrap();
-        let lug = Seen::new(&lug, &view, -1.0).unwrap();
+        let plate = Seen::new(&plate, &view, 1.0).unwrap().unwrap();
+        let lug = Seen::new(&lug, &view, -1.0).unwrap().unwrap();
         let stopped = || true;
         let mut poll = Poll::new(&stopped, None);
         let got = covered(&plate, &[&lug], &view, &tolerances(), &mut poll);
@@ -703,8 +756,8 @@ mod tests {
         let view = upright();
         let plate = rect(0.0, 0.0, 100.0, 0.0, 100.0, true);
         let lug = rect(15.0, 10.0, 28.0, 50.0, 50.02, false);
-        let plate = Seen::new(&plate, &view, 1.0).unwrap();
-        let lug = Seen::new(&lug, &view, -1.0).unwrap();
+        let plate = Seen::new(&plate, &view, 1.0).unwrap().unwrap();
+        let lug = Seen::new(&lug, &view, -1.0).unwrap().unwrap();
         let stopped = || false;
         let mut poll = Poll::new(&stopped, Some(1));
         let got = covered(&plate, &[&lug], &view, &tolerances(), &mut poll);
@@ -725,5 +778,304 @@ mod tests {
         );
         let bottom = other(rect(0.0, 0.0, 5.0, 0.0, 5.0, false));
         near(under(&region, &[bottom], &upright(), 1.0).blocked, 0.0, 0.0);
+    }
+
+    /// A picture measured with x and y along the world's.
+    fn square_on() -> View {
+        View {
+            up: v(0.0, 0.0, 1.0),
+            x: v(1.0, 0.0, 0.0),
+            y: v(0.0, 1.0, 0.0),
+        }
+    }
+
+    /// [`square_on`] turned by `angle` about `up`.
+    fn turned(angle: f64) -> View {
+        let (s, c) = det::sin_cos(angle);
+        View {
+            up: v(0.0, 0.0, 1.0),
+            x: v(c, s, 0.0),
+            y: v(-s, c, 0.0),
+        }
+    }
+
+    /// The half under its axis of a cylinder of radius 4 and length 30 along Y, the corners
+    /// of its end arcs lifted by `noise` and those of its straight edges lowered by it.
+    fn lower_half(noise: f64) -> Patch {
+        let (x, z) = (v(1.0, 0.0, 0.0), v(0.0, 0.0, 1.0));
+        let along = v(0.0, 30.0, 0.0);
+        let mut first = arc(v(0.0, 0.0, 0.0), 4.0, x, z, PI, TAU);
+        let mut second = arc(along, 4.0, x, z, TAU, PI);
+        let ends = [
+            first[0],
+            *first.last().unwrap(),
+            second[0],
+            *second.last().unwrap(),
+        ];
+        let lift = v(0.0, 0.0, noise);
+        for points in [&mut first, &mut second] {
+            let last = points.len() - 1;
+            points[0] += lift;
+            points[last] -= lift;
+        }
+        let mut outline: Vec<[Vec3; 2]> = lines(&first).chain(lines(&second)).collect();
+        outline.push([ends[1] + lift, ends[2] - lift]);
+        outline.push([ends[3] - lift, ends[0] + lift]);
+        cylinder(v(0.0, 0.0, 0.0), v(0.0, 1.0, 0.0), 4.0, 1.0, outline)
+    }
+
+    fn floor_under_it() -> Patch {
+        rect(-10.0, -40.0, 40.0, -20.0, 50.0, true)
+    }
+
+    /// A tilted shadow ends in tips thinner than `overlap`, which do not count: less than
+    /// 2e-3 × 2e-3 at each of its four corners.
+    const TIPS: f64 = 1.6e-5;
+
+    #[test]
+    fn a_round_blocker_with_its_seam_at_the_side_casts_its_whole_shadow() {
+        // With the axis along Y the angle 0 from X is the side, where the face turns over.
+        let round = [whole_cylinder(v(0.0, 1.0, 0.0), 4.0, 30.0, 0.0)];
+        // The axis along the strips, across them, and at odd angles to them.
+        for angle in [0.0, FRAC_PI_2, FRAC_PI_4, 0.3] {
+            // Its shadow is 2 × 4 wide and 30 long, on a floor below it and on a ceiling
+            // above it: one half of it casts each.
+            let ceiling = rect(10.0, -40.0, 40.0, -20.0, 50.0, false);
+            for (plate, side) in [(floor_under_it(), 1.0), (ceiling, -1.0)] {
+                let got = under(&plate, &round, &turned(angle), side);
+                near(got.blocked, 240.0, TIPS);
+                near(got.unsure, 0.0, 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn noise_on_the_turn_over_line_loses_nothing() {
+        // The last of these has no error to hide the noise in.
+        for (noise, error) in [(1e-12, SAG), (-1e-12, SAG), (1e-9, SAG), (1e-12, 0.0)] {
+            for angle in [0.0, FRAC_PI_2, FRAC_PI_4] {
+                let half = Patch {
+                    error,
+                    ..lower_half(noise)
+                };
+                let got = under(&floor_under_it(), &[half], &turned(angle), 1.0);
+                near(got.blocked, 240.0, TIPS);
+                near(got.unsure, 0.0, 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_blocker_that_does_not_close_is_unsure_not_free() {
+        let region = rect(0.0, 0.0, 10.0, 0.0, 10.0, true);
+        // The edges of a 5 × 5 square, each left out in turn.
+        for gone in 0..4 {
+            let mut lid = rect(5.0, 2.0, 7.0, 2.0, 7.0, false);
+            lid.outline.remove(gone);
+            let got = under(&region, &[lid], &square_on(), 1.0);
+            near(got.blocked + got.unsure, 25.0, 1e-9);
+        }
+        // Without its edge along y = 2, which runs across the strips, nothing is certain.
+        let mut lid = rect(5.0, 2.0, 7.0, 2.0, 7.0, false);
+        lid.outline.remove(0);
+        let got = under(&region, &[lid], &square_on(), 1.0);
+        near(got.blocked, 0.0, 0.0);
+        near(got.unsure, 25.0, 1e-9);
+        assert!(got.by.is_empty());
+    }
+
+    #[test]
+    fn narrow_blockers_side_by_side_count_together() {
+        let region = rect(0.0, 0.0, 10.0, 0.0, 10.0, true);
+        // 1,000 strips 0.0015 wide and 10 long, their shared sides rounded apart. Widths are
+        // measured along the strips, so with the narrow side along y one more strip, alone
+        // and 0.001 wide, is too narrow to count.
+        let (wide, long) = (0.0015, (0.0, 10.0));
+        for along_x in [true, false] {
+            for boxed in [false, true] {
+                let strip = |face: usize, from: f64, to: f64| {
+                    let (x, y) = if along_x {
+                        ((from, to), long)
+                    } else {
+                        (long, (from, to))
+                    };
+                    let flat = rect(5.0, x.0, x.1, y.0, y.1, false);
+                    let shape = if boxed { Shape::Box } else { flat.shape };
+                    Patch {
+                        face,
+                        shape,
+                        ..flat
+                    }
+                };
+                let mut lids: Vec<Patch> = (0..1000)
+                    .map(|i| {
+                        let from = f64::from(i) * wide;
+                        strip(i as usize, from, from + wide)
+                    })
+                    .collect();
+                if !along_x {
+                    lids.push(strip(5000, 8.0, 8.001));
+                }
+                let got = under(&region, &lids, &square_on(), 1.0);
+                // 1.5 × 10.
+                if boxed {
+                    near(got.unsure, 15.0, 1e-9);
+                    near(got.blocked, 0.0, 0.0);
+                    assert!(got.by.is_empty());
+                } else {
+                    near(got.blocked, 15.0, 1e-9);
+                    near(got.unsure, 0.0, 1e-9);
+                    assert_eq!(got.by, (0..1000).collect());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_sliver_along_the_turn_over_line_faces_neither_way() {
+        // 1e-4 radians to each side of the line: 4e-4 from it, within the outline's error.
+        let (x, y, z) = (v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0), v(0.0, 0.0, 1.0));
+        let low = arc(v(0.0, 0.0, 0.0), 4.0, x, z, -1e-4, 1e-4);
+        let high = arc(y * 30.0, 4.0, x, z, 1e-4, -1e-4);
+        let mut outline: Vec<[Vec3; 2]> = lines(&low).chain(lines(&high)).collect();
+        outline.push([*low.last().unwrap(), high[0]]);
+        outline.push([*high.last().unwrap(), low[0]]);
+        let sliver = cylinder(v(0.0, 0.0, 0.0), y, 4.0, 1.0, outline);
+        for side in [1.0, -1.0] {
+            assert!(matches!(Seen::new(&sliver, &square_on(), side), Ok(None)));
+        }
+    }
+
+    #[test]
+    fn the_halves_of_a_hole_cover_each_other_and_those_of_a_boss_do_not() {
+        let axis = v(0.0, 1.0, 0.0);
+        let view = View::across(v(0.0, 0.0, 1.0), axis).unwrap();
+        let boss = whole_cylinder(axis, 4.0, 30.0, 0.0);
+        let hole = Patch {
+            shape: Shape::Cylinder {
+                origin: v(0.0, 0.0, 0.0),
+                axis,
+                radius: 4.0,
+                outward: -1.0,
+            },
+            ..boss.clone()
+        };
+        for side in [1.0, -1.0] {
+            // Half of the wall: π × 4 × 30.
+            let got = under(&hole, std::slice::from_ref(&hole), &view, side);
+            near(got.total, 376.991, 0.01);
+            near(got.blocked, 376.991, 0.01);
+            let got = under(&boss, std::slice::from_ref(&boss), &view, side);
+            near(got.blocked, 0.0, 0.0);
+        }
+    }
+
+    #[test]
+    fn a_region_that_does_not_close_is_told() {
+        let mut region = rect(0.0, 0.0, 10.0, 0.0, 10.0, true);
+        assert!(!under(&region, &[], &square_on(), 1.0).open);
+        region.outline.remove(0);
+        assert!(under(&region, &[], &square_on(), 1.0).open);
+    }
+
+    #[test]
+    fn a_turn_over_line_crossed_an_odd_number_of_times_is_unusable() {
+        // Without the arc at y = 0 each straight line of the turn-over is crossed once.
+        let mut half = lower_half(0.0);
+        half.outline.retain(|[a, b]| a.y + b.y > 0.0);
+        assert!(matches!(
+            Seen::new(&half, &square_on(), -1.0),
+            Err(Unusable)
+        ));
+    }
+
+    #[test]
+    fn a_number_that_cannot_be_used_is_never_passed_over() {
+        let good = rect(0.0, 0.0, 10.0, 0.0, 10.0, true);
+        let corner = |value: f64| {
+            let mut patch = good.clone();
+            patch.outline[1][0].z = value;
+            patch
+        };
+        let shaped = |shape: Shape| Patch {
+            shape,
+            ..good.clone()
+        };
+        let round = |origin: f64, axis: f64, radius: f64, outward: f64| {
+            shaped(Shape::Cylinder {
+                origin: v(origin, 0.0, 0.0),
+                axis: v(0.0, axis, 0.0),
+                radius,
+                outward,
+            })
+        };
+        let mut endless_box = corner(f64::INFINITY);
+        endless_box.shape = Shape::Box;
+        let bad = [
+            ("a corner", corner(f64::NAN)),
+            ("a height", corner(f64::INFINITY)),
+            ("a box's side", endless_box),
+            (
+                "a normal",
+                shaped(Shape::Plane {
+                    normal: v(0.0, 0.0, f64::NAN),
+                }),
+            ),
+            (
+                "no normal",
+                shaped(Shape::Plane {
+                    normal: v(0.0, 0.0, 0.0),
+                }),
+            ),
+            (
+                "an error",
+                Patch {
+                    error: f64::NAN,
+                    ..good.clone()
+                },
+            ),
+            ("an origin", round(f64::NAN, 1.0, 4.0, 1.0)),
+            ("an axis", round(0.0, f64::INFINITY, 4.0, 1.0)),
+            ("no axis", round(0.0, 0.0, 4.0, 1.0)),
+            ("a radius", round(0.0, 1.0, f64::NAN, 1.0)),
+            ("no radius", round(0.0, 1.0, 0.0, 1.0)),
+            ("an outward side", round(0.0, 1.0, 4.0, f64::NAN)),
+            ("no outward side", round(0.0, 1.0, 4.0, 0.0)),
+        ];
+        for (what, patch) in bad {
+            let got = Seen::new(&patch, &square_on(), 1.0);
+            assert!(matches!(got, Err(Unusable)), "{what}");
+        }
+        let blind = View {
+            x: v(f64::NAN, 0.0, 0.0),
+            ..square_on()
+        };
+        assert!(matches!(Seen::new(&good, &blind, 1.0), Err(Unusable)));
+
+        // In the sum itself, a view or a tolerance that cannot be used spoils every number.
+        let view = square_on();
+        let region = Seen::new(&good, &view, 1.0).unwrap().unwrap();
+        let stopped = || false;
+        let open = |view: &View, tol: Tolerances| {
+            let mut poll = Poll::new(&stopped, None);
+            covered(&region, &[], view, &tol, &mut poll).unwrap().open
+        };
+        assert!(!open(&view, tolerances()));
+        assert!(open(&blind, tolerances()));
+        let tol = tolerances();
+        assert!(open(
+            &view,
+            Tolerances {
+                height: f64::NAN,
+                ..tol
+            }
+        ));
+        assert!(open(
+            &view,
+            Tolerances {
+                overlap: f64::INFINITY,
+                ..tol
+            }
+        ));
     }
 }

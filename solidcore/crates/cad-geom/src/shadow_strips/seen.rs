@@ -10,6 +10,12 @@ use crate::vec_geom::{EPS, Vec3Geom as _};
 /// A straight piece of an outline in the picture, its ends as `[x, y]`.
 pub(super) type Edge = [[f64; 2]; 2];
 
+/// A patch that can't be read: a number that is not finite, a direction, a radius or an
+/// outward side that is degenerate, or a line where a round face turns over that the outline
+/// crosses an odd number of times.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Unusable;
+
 /// The part of a patch that faces one way along the view, seen along it.
 pub(super) struct Seen {
     pub(super) face: usize,
@@ -33,15 +39,23 @@ pub(super) struct Seen {
 }
 
 impl Seen {
-    /// The part of the patch that itself faces up (`side` 1.0) or down (-1.0); `None` when
-    /// nothing of it does.
-    pub(super) fn new(patch: &Patch, view: &View, side: f64) -> Option<Seen> {
+    /// The part of the patch that itself faces up (`side` 1.0) or down (-1.0); `Ok(None)`
+    /// when nothing of it does.
+    ///
+    /// # Errors
+    ///
+    /// [`Unusable`] when the patch or the view can't be read. It may still cover others, so
+    /// it must not be left out as if it faced neither way.
+    pub(super) fn new(patch: &Patch, view: &View, side: f64) -> Result<Option<Seen>, Unusable> {
+        if !(patch.is_finite() && view.is_finite() && side.is_finite()) {
+            return Err(Unusable);
+        }
         let mut shape = patch.shape;
         let outline = match &mut shape {
             Shape::Plane { normal } => {
-                *normal = normal.normalized()?;
+                *normal = normal.normalized().ok_or(Unusable)?;
                 if normal.dot(view.up) * side <= EPS {
-                    return None;
+                    return Ok(None);
                 }
                 patch.outline.clone()
             }
@@ -51,18 +65,21 @@ impl Seen {
                 radius,
                 outward,
             } => {
-                *axis = axis.normalized()?;
-                if *radius <= EPS {
-                    return None;
+                *axis = axis.normalized().ok_or(Unusable)?;
+                if *radius <= EPS || outward.abs() != 1.0 {
+                    return Err(Unusable);
                 }
-                facing_part(
+                let part = facing_part(
                     &patch.outline,
                     *origin,
                     *axis,
                     *radius,
                     *outward * side,
                     view.up,
-                )?
+                    patch.error.max(EPS),
+                )?;
+                let Some(part) = part else { return Ok(None) };
+                part
             }
             Shape::Box => patch.outline.clone(),
         };
@@ -72,7 +89,9 @@ impl Seen {
         } else {
             outline.iter().map(|&[p, q]| [see(p), see(q)]).collect()
         };
-        let on_plane = outline.first()?[0];
+        let Some(&[on_plane, _]) = outline.first() else {
+            return Ok(None);
+        };
 
         let mut min = [f64::INFINITY; 2];
         let mut max = [f64::NEG_INFINITY; 2];
@@ -92,7 +111,7 @@ impl Seen {
             low -= radius;
             high += radius;
         }
-        (!edges.is_empty()).then_some(Seen {
+        Ok((!edges.is_empty()).then_some(Seen {
             face: patch.face,
             solid: patch.solid,
             side,
@@ -103,7 +122,7 @@ impl Seen {
             max,
             low,
             high,
-        })
+        }))
     }
 
     /// How high the surface lies along the view's `up` at a point of the picture. For a box,
@@ -148,7 +167,8 @@ impl Seen {
 
 /// The outline of the part of a cylindrical face whose normal out of the material has a share
 /// along `up`, of the sign `sign` gives it (`outward` times the side asked for). `None` where
-/// the axis runs along `up`, so that no part has.
+/// the axis runs along `up`, so that no part has. A point within `band` of the lines where the
+/// face turns over is on them.
 fn facing_part(
     outline: &[[Vec3; 2]],
     origin: Vec3,
@@ -156,11 +176,19 @@ fn facing_part(
     radius: f64,
     sign: f64,
     up: Vec3,
-) -> Option<Vec<[Vec3; 2]>> {
-    let towards = (up - axis * axis.dot(up)).normalized()?;
+    band: f64,
+) -> Result<Option<Vec<[Vec3; 2]>>, Unusable> {
+    let Some(towards) = (up - axis * axis.dot(up)).normalized() else {
+        return Ok(None);
+    };
     let sideways = axis.cross(towards);
-    // Positive on the wanted half; zero along the two straight lines where it turns over.
-    let wanted = |p: Vec3| (p - origin).dot(towards) * sign;
+    // Positive on the wanted half; zero along the two straight lines where it turns over. A
+    // point near them is taken as exactly on them: the bare sign there is rounding noise,
+    // and copies of one corner that disagreed would lose a crossing.
+    let wanted = |p: Vec3| {
+        let height = (p - origin).dot(towards) * sign;
+        if height.abs() <= band { 0.0 } else { height }
+    };
 
     let mut part = Vec::new();
     // Where the outline crosses each turn-over line, by position along the axis.
@@ -185,11 +213,13 @@ fn facing_part(
     // Along a turn-over line the face lies between each pair of crossings.
     for mut line in [left, right] {
         line.sort_by(|a, b| a.0.total_cmp(&b.0));
-        for &[a, b] in line.as_chunks::<2>().0 {
-            part.push([a.1, b.1]);
+        let (pairs, alone) = line.as_chunks::<2>();
+        if !alone.is_empty() {
+            return Err(Unusable);
         }
+        part.extend(pairs.iter().map(|[a, b]| [a.1, b.1]));
     }
-    Some(part)
+    Ok(Some(part))
 }
 
 /// The edges of the convex hull of some points of the picture; none for points on one line.
