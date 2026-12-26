@@ -81,6 +81,8 @@ pub struct SweepClearanceParams {
     pub direction: Option<Direction3>,
     /// The joint to drive instead: its id or name. `from`, `to` and `step` are then values of
     /// its first coordinate, as `joint.drive` takes them (degrees for an angle, mm for a distance).
+    /// Refused, with the reason `joint.drive` gives, when the joint can move nothing (its chain is
+    /// joined to nothing grounded, it is suppressed): no position would be reached.
     #[serde(default)]
     pub joint: Option<IdOrName>,
     /// Where the sweep starts (a distance along `direction`, or a joint value).

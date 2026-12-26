@@ -451,9 +451,11 @@ moves nothing.
 The drive says so: `joint.drive` answers `moved: false` with a `reason` and the `unconnected`
 part ("Pedestal:1 is not connected to anything grounded"), the Drive Joints dialog shows the same
 row, `motion.play` lists such joints under `unmoved`, and `joint.list` names every such chain under
-`floating`. Ground a part of the chain, or join it to a grounded part (a rigid as-built joint keeps
-it where it is), and it moves. A joint on a part that isn't placed now, because the active
-configuration suppresses the part, is listed with `inactive: true` and is in no such chain.
+`floating`. `inspect.sweep_clearance`, `joint.sweep` and `joint.find_limits` refuse such a joint with
+the same reason, as they would only measure parts that stand still. Ground a part of the chain, or
+join it to a grounded part (a rigid as-built joint keeps it where it is), and it moves. A joint on a
+part that isn't placed now, because the active configuration suppresses the part, is listed with
+`inactive: true` and is in no such chain.
 
 An imported assembly holds each of its parts with a rigid joint, so `joint.list` on it can run to
 hundreds of rows. Filters keep only the rows asked for: `moving_only` leaves out rigid,

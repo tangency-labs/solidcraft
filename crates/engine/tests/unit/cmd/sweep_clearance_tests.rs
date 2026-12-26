@@ -343,3 +343,74 @@ fn the_reply_says_only_the_positions_tried_were_measured() {
     let r = run(&mut s, SWEEP, json!({"occurrence": b, "direction": [1, 0, 0], "from": 0, "to": 10, "step": 5}));
     assert!(r["sampling"].as_str().unwrap_or_default().contains("5 mm"), "{r}");
 }
+
+/// The hinged blocks, and a second pair of cubes, `BC` (x 40 to 50) and `BD` (x 60 to 70), on a
+/// revolute `Loose` about the vertical line `x = 55, y = 5`: nothing joins C or D to the grounded A.
+fn hinge_beside_a_loose_one() -> Session {
+    let mut s = hinge();
+    block(&mut s, "C", "BC", 40.0);
+    block(&mut s, "D", "BD", 60.0);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let at = |o: u64| json!({"occurrence": o, "point": [55, 5, 0], "z": [0, 0, 1]});
+    let (c, d) = (occurrence(&s, "C"), occurrence(&s, "D"));
+    run(&mut s, "joint.create", json!({"type": "revolute", "a": at(c), "b": at(d), "name": "Loose"}));
+    s
+}
+
+/// A joint that can move nothing reaches no position, so none is reported as measured: the sweep
+/// is refused with the reason `joint.drive` gives, also for a single position and for the value
+/// the joint has. It used to answer the same clearances at every angle.
+#[test]
+fn a_joint_that_moves_nothing_is_refused_with_the_reason_joint_drive_gives() {
+    let mut s = hinge_beside_a_loose_one();
+    let sweep = |joint: &str, from: f64, to: f64| json!({"occurrence": "D", "joint": joint, "from": from, "to": to, "step": 15, "clearance": 100});
+    let driven = run(&mut s, "joint.drive", json!({"joint": "Loose", "value": 30}));
+    assert_eq!(driven["moved"], false, "{driven}");
+    let why = driven["reason"].as_str().unwrap();
+    assert!(why.contains("C:1 is not connected to anything grounded"), "{driven}");
+    for (from, to) in [(-8.0, -8.0), (0.0, 0.0), (9.0, 9.0), (0.0, 30.0)] {
+        let refused = s.execute(SWEEP, &sweep("Loose", from, to)).unwrap_err().to_string();
+        assert!(refused.contains(why), "{from} to {to}: {refused}");
+    }
+    // Joined to the grounded block, the same joint turns and the clearances follow.
+    run(&mut s, "joint.as_built", json!({"type": "rigid", "a": "A", "b": "C", "name": "Mount"}));
+    let mut seen = Vec::new();
+    for x in [0.0, 45.0, 90.0] {
+        let r = run(&mut s, SWEEP, sweep("Loose", x, x));
+        seen.push(f(&pair(&r, "BD", "BA")["min_clearance"]));
+    }
+    assert!(seen.windows(2).all(|w| (w[0] - w[1]).abs() > 0.5), "{seen:?}");
+    // Suppressed, it moves nothing again.
+    run(&mut s, "joint.edit", json!({"joint": "Loose", "suppressed": true}));
+    let refused = s.execute(SWEEP, &sweep("Loose", 0.0, 30.0)).unwrap_err().to_string();
+    assert!(refused.contains("Loose is suppressed"), "{refused}");
+}
+
+/// Two joints in a motion link, each on a chain of its own that nothing grounded reaches:
+/// `joint.drive` moves nothing and gives no reason, and the sweep is still refused past the value
+/// the joint has.
+#[test]
+fn a_linked_joint_that_moves_nothing_is_refused_past_its_value() {
+    let mut s = hinge_beside_a_loose_one();
+    block(&mut s, "E", "BE", 80.0);
+    block(&mut s, "F", "BF", 100.0);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let at = |o: u64| json!({"occurrence": o, "point": [95, 5, 0], "z": [0, 0, 1]});
+    let (e, f) = (occurrence(&s, "E"), occurrence(&s, "F"));
+    run(&mut s, "joint.create", json!({"type": "revolute", "a": at(e), "b": at(f), "name": "Follower"}));
+    run(&mut s, "joint.motion_link", json!({"a": "Loose", "b": "Follower", "ratio": 1}));
+    let sweep = |to: f64| json!({"occurrence": "D", "joint": "Loose", "from": 0, "to": to, "step": 15, "clearance": 100});
+    run(&mut s, SWEEP, sweep(0.0));
+    let refused = s.execute(SWEEP, &sweep(30.0)).unwrap_err().to_string();
+    assert!(refused.contains("cannot be driven to 15") && refused.contains("moves nothing"), "{refused}");
+}
+
+/// A whole turn brings the part back where it is: the position was reached, though the drive to it
+/// moved nothing.
+#[test]
+fn a_whole_turn_is_swept_to_its_end() {
+    let mut s = hinge();
+    let b = occurrence(&s, "B");
+    let r = run(&mut s, SWEEP, json!({"occurrence": b, "joint": "Hinge", "from": -360, "to": 360, "step": 90}));
+    assert_eq!(r["steps"], 9, "{r}");
+}

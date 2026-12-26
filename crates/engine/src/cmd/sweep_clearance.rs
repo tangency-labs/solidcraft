@@ -36,7 +36,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Sweep Clearance",
     .contract(&CONTRACT)
     .output(output_schema_for::<SweepClearance>)
     .params(
-        "occurrence: id|name (the occurrence that moves); direction?: [x,y,z] (a pure translation: from, to and step are distances along it in mm, from where the occurrence is) or joint?: id|name (drive that joint instead: from, to and step are values of its first coordinate, as joint.drive takes them, degrees or mm; exactly one of direction and joint); \
+        "occurrence: id|name (the occurrence that moves); direction?: [x,y,z] (a pure translation: from, to and step are distances along it in mm, from where the occurrence is) or joint?: id|name (drive that joint instead: from, to and step are values of its first coordinate, as joint.drive takes them, degrees or mm; refused with the reason joint.drive gives when the joint can move nothing; exactly one of direction and joint); \
          from: number; to: number; step: number above 0 (the positions tried are from, from ± step, … and to; at most 1000); \
          bodies?: [bodies of the occurrence, or occurrences inside it] (the moving bodies checked; the rest of it moves with them and is not checked; default: all of them); against?: [bodies or occurrences] (default: every other body); clearance?: mm (default 0: a pair is in contact when it overlaps; with a clearance, also when closer than it); \
          contact_tolerance?: above 0 (refine each pair's first contact by bisection between the last clear position and the first in contact until the interval is no longer than this); \
@@ -142,9 +142,35 @@ fn pose(s: &Session, motion: &Motion, x: f64, cache: &Arc<Mutex<PairCache>>) -> 
             if r.get("stopped_by_loop").is_some_and(Value::is_object) {
                 return Err(bad(CMD, format!("the joint cannot be driven to {x}: a closed loop stops it")));
             }
+            // A joint that can move nothing (its chain joined to nothing grounded, suppressed, both
+            // sides grounded, its origins lost) leaves the parts where they are: measured, every
+            // position would read as clear as the design is.
+            if let Some(why) = r.get("reason").and_then(Value::as_str) {
+                return Err(bad(CMD, format!("the joint cannot be driven to {x}: {why}")));
+            }
+            // Nor is a position reached when nothing moved toward it and no reason is given (motion
+            // links between chains joined to nothing grounded).
+            if r.get("moved").and_then(Value::as_bool) == Some(false) && !stands_at(s, *id, x) {
+                return Err(bad(CMD, format!("the joint cannot be driven to {x}: driving it moves nothing")));
+            }
         }
     }
     Ok(t)
+}
+
+/// Whether joint `id` already has its first coordinate at `x` (degrees or mm; for an angle, give
+/// or take whole turns): a drive there rightly moves nothing.
+fn stands_at(s: &Session, id: u64, x: f64) -> bool {
+    let Some(joint) = s.doc.assembly.joints.iter().find(|j| j.id == id) else { return false };
+    let values = super::joints::active_joint_values(&s.doc);
+    let now = values.get(&id).unwrap_or(&joint.values).first().copied().unwrap_or(0.0);
+    let off = if joint.kind.is_angle(0) {
+        let turn = (x - now.to_degrees()).rem_euclid(360.0);
+        turn.min(360.0 - turn)
+    } else {
+        (x - now).abs()
+    };
+    off <= 1e-6
 }
 
 /// `t`, a copy of `s` posed by [`pose`], to keep for later without the bodies placed for it. A

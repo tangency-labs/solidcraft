@@ -223,6 +223,30 @@ fn a_sweep_refuses_what_it_cannot_do() {
     assert!(s.execute("joint.sweep", &json!({"joint": "Lock", "from": 0, "to": 1})).is_err(), "a rigid joint does not move");
 }
 
+/// A joint on a chain nothing grounded reaches moves nothing, whatever its value: Sweep Joint and
+/// Find Limits refuse it with the reason `joint.drive` gives. They used to sweep parts that stood
+/// still and find them clear all the way.
+#[test]
+fn a_joint_on_a_floating_chain_is_refused_not_swept_clear() {
+    let mut s = door();
+    block(&mut s, "Stand", [300.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+    block(&mut s, "Leaf", [300.0, 0.0, 10.0], [100.0, 4.0, 50.0]);
+    let at = |o: &str| json!({"occurrence": o, "point": [300, 0, 10], "z": [0, 0, 1]});
+    run(&mut s, "joint.create", json!({"type": "revolute", "a": at("Stand"), "b": at("Leaf"), "flip": true, "name": "Loose"}));
+    let driven = run(&mut s, "joint.drive", json!({"joint": "Loose", "value": 30}));
+    let why = driven["reason"].as_str().unwrap_or_default();
+    assert!(why.starts_with("Stand:1 is not connected to anything grounded"), "{driven}");
+    let sweep = json!({"joint": "Loose", "from": 0, "to": 90});
+    for (command, params) in [("joint.sweep", sweep.clone()), ("joint.find_limits", json!({"joint": "Loose"}))] {
+        let e = s.execute(command, &params).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains(why), "{command}: {e}");
+    }
+    // Its stand grounded, the joint is swept.
+    let stand = occ(&s, "Stand");
+    run(&mut s, "occurrence.ground", json!({"occurrence": stand, "grounded": true}));
+    run(&mut s, "joint.sweep", sweep);
+}
+
 /// Past its sample cap a sweep stops at the last sample it took, clear, instead of failing
 /// (#5963): 4096 steps of 1e-6° from 0.
 #[test]

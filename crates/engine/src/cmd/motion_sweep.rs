@@ -11,11 +11,11 @@ use std::sync::Arc;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_doc::Document;
-use solidcraft_doc::joints::{Joint, JointKind};
+use solidcraft_doc::joints::{Joint, JointKind, Solution};
 
 use super::analysis::{MAX_BUDGET_S, checked_pairs, part_place, set_aside_intended};
 use super::contact_sweep::{ContactGeometry, Gap, MAX_INTERSECTIONS, MemberKey, member_pair, out_of_intersections, ran_out};
-use super::{drive_with_contact, joint_id, value};
+use super::{cannot_move, drive_with_contact, joint_id, value};
 use crate::cmd::joints::coupling_words;
 use crate::params::{bad, bool_, num};
 use crate::schema::joint_sweep::{NearestGap, SampleGap, SweepResult, SweepSample};
@@ -431,17 +431,22 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
         *limit = None;
     }
     let given = BTreeSet::from([(id, index)]);
-    let drive_to = |t: &mut Session, v: f64| -> Result<Value> {
+    let drive_to = |t: &mut Session, v: f64| -> Result<(Value, Solution)> {
         let mut q = t.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.values.clone()).unwrap_or_default();
         q.resize(q.len().max(dofs), 0.0);
         if let Some(x) = q.get_mut(index) {
             *x = v;
         }
-        Ok(drive_with_contact(t, &[(id, q)], &given)?.0)
+        drive_with_contact(t, &[(id, q)], &given)
     };
     let reached = |t: &Session| t.doc.assembly.joints.iter().find(|j| j.id == id).and_then(|j| j.values.get(index).copied()).unwrap_or(0.0);
 
-    let r = drive_to(&mut t, from)?;
+    let (r, sol) = drive_to(&mut t, from)?;
+    // A joint that can move nothing (its chain joined to nothing grounded, say) leaves the parts
+    // where they are at every sample, which would read as clear all the way.
+    if let Some((why, _)) = cannot_move(&t, &sol, id) {
+        return Err(bad(cmd, why));
+    }
     if r["stopped_by_loop"].is_object() {
         return Err(bad(cmd, "the joint cannot reach `from`: a closed loop it is in does not close there"));
     }
@@ -753,7 +758,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
                 t.doc = lo_doc.clone();
                 break 'sweep;
             }
-            let r = drive_to(&mut t, target)?;
+            let (r, _) = drive_to(&mut t, target)?;
             let v = reached(&t);
             let Some(found) = within(contact(&t, &mut work, &geometry), &mut ran)? else {
                 stop = budget_stop(lo_v);
