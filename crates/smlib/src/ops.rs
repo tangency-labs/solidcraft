@@ -914,6 +914,13 @@ impl Brep {
         core::offset::curved_wall_at_four_face_corner(self.core())
     }
 
+    /// The flat faces that are parts of the ends opened by the faces at the given indices in this
+    /// body's face order, but are not among them, meeting them at corners only; and whether an
+    /// inward wall of `wall` can hold no lid over those parts, whatever way the shell is made.
+    pub fn rest_of_flat_ends(&self, open: &[usize], wall: f64) -> Result<(Vec<usize>, bool)> {
+        core::offset::rest_of_flat_ends(self.core(), open, wall)
+    }
+
     /// The solid with the faces nearest to `faces` (each within `tolerance`) moved `distance`
     /// along their outward normals (negative: into the body), onto their surfaces' offsets, the
     /// faces around them extended or trimmed to meet them. Faces moved in past all of the body
