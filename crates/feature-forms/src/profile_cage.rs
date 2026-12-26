@@ -70,7 +70,8 @@ mod tests {
 
     #[test]
     fn a_chain_reads_its_curves_in_its_order_with_their_pieces() {
-        let edge = |key: &str, x: f64| PathEdge { key: key.into(), points: vec![Vec3::new(x, 0.0, 0.0), Vec3::new(x + 1.0, 0.0, 0.0)] };
+        let edge =
+            |key: &str, x: f64| PathEdge { key: key.into(), points: vec![Vec3::new(x, 0.0, 0.0), Vec3::new(x + 1.0, 0.0, 0.0)], tangents: [None; 2] };
         let edges = [edge("a", 0.0), edge("b", 1.0)];
         let chain = |edges: &[(usize, bool)]| Chain { key: "profile".into(), edges: edges.to_vec(), nodes: [0, 0], closed: false };
         let pieces = BTreeMap::from([("b".to_owned(), vec![Piece { last: 1, tangents: [Vec3::X, Vec3::X] }])]);
