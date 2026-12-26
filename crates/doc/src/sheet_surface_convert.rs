@@ -4611,6 +4611,12 @@ pub struct SurfaceSheet {
     /// feature builds the body from the sheet again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub altered_by: Option<String>,
+    /// The base feature that keeps the body as it was saved, while this version builds another from
+    /// the sheet (#41034). Every later feature works on the body as saved; none reads its change
+    /// onto the sheet and builds the body from it. `altered_by` is the same feature until a later
+    /// one changes the body, and then that one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_as_saved: Option<String>,
     /// What Scale did to the body while the sheet could not follow it (see `altered_by`): a map
     /// in the body's frame, column-major. The perforation holes, which are not in the body, are
     /// scaled by it (see [`crate::sheet_surface_perforation`]).
@@ -4797,6 +4803,10 @@ pub struct HoleRecord {
     /// A drilled circle's wall has a point-based role in place of a sketch curve.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) drill_role: Option<String>,
+    /// A cut across a bend, whose walls builds before this record named from geometry: those
+    /// names stay theirs as former names (see `lineage::Operand::Grown`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) unnamed_before: bool,
 }
 
 /// The sketch frame of a cap of panel `i` of a sheet developed as `dev`, whose chart `frame` puts
@@ -5019,6 +5029,16 @@ pub(crate) fn free_form_contour(id: &str) -> DocError {
     ))
 }
 
+/// What a sheet says of a countersink that reaches a bend: it is a panel's, and a bend has no
+/// place for its cone.
+pub(crate) const COUNTERSINK_IN_BEND: &str = "a countersink reaches into a bend zone: not supported yet";
+
+/// Whether the opening `circle` of a countersink, in the flat, reaches a bend's zone or a tab of
+/// one, of the flat's `pieces`.
+pub(crate) fn reaches_bend(circle: &Loop2, pieces: &[(Piece, Region2)]) -> bool {
+    pieces.iter().any(|(piece, region)| matches!(piece, Piece::Zone(_) | Piece::Tab(..)) && !crate::sheet_surface::loop_clear_of(circle, region))
+}
+
 impl SurfaceSheet {
     /// Read only the sidecar captured with this exact current source region.
     pub(crate) fn panel_origins(&self, i: usize) -> RegionOrigins {
@@ -5148,6 +5168,7 @@ impl SurfaceSheet {
             labels: Vec::new(),
             bores: Vec::new(),
             altered_by: None,
+            kept_as_saved: None,
             scaled: None,
             frames: Vec::new(),
             perforations: Vec::new(),
@@ -5388,6 +5409,7 @@ impl SurfaceSheet {
             labels: Vec::new(),
             bores: Vec::new(),
             altered_by: None,
+            kept_as_saved: None,
             scaled: None,
             frames: Vec::new(),
             perforations: Vec::new(),
@@ -5422,11 +5444,25 @@ impl SurfaceSheet {
         self.perforations.iter().flat_map(|p| self.perforation_holes(p).into_iter().map(|c| (c, p.diameter / 2.0))).collect()
     }
 
+    /// Says that the body is kept as saved (see `kept_as_saved`), for what can't work on it.
+    pub fn kept_note(&self) -> String {
+        format!("`{}` is kept as it was saved, and this version builds it differently from its sheet metal features", self.body)
+    }
+
+    /// Why a sheet metal feature can't change the body kept as saved (see `kept_as_saved`).
+    pub fn kept_refusal(&self) -> String {
+        format!("{}, which would lose the shape as saved: choose Use Rebuilt Body first", self.kept_note())
+    }
+
     /// Whether the flat describes the body: refused while a feature the sheet can't hold changed
     /// it (see `altered_by`).
     pub fn flat_matches_body(&self) -> Result<()> {
         match &self.altered_by {
             None => Ok(()),
+            Some(_) if self.kept_as_saved.is_some() => Err(DocError::Invalid(format!(
+                "{}, so the flat pattern, DXF and bend table would not match the part: Use Rebuilt Body gives this version's body, with its flat pattern",
+                self.kept_note()
+            ))),
             Some(feature) => Err(DocError::Invalid(format!(
                 "not supported yet: the flat pattern of `{}` can't include {feature}, which changed the body after its sheet metal features, so the flat pattern, DXF and bend table would not match the part; remove or suppress {feature}, or make that shape with sheet metal features",
                 self.body
@@ -5615,12 +5651,25 @@ impl SurfaceSheet {
     /// `regions` of a plane parallel to a flat panel, seen through it along the plane's normal,
     /// in the flat: through the panel nearest the plane of those that hold the first region's
     /// inner point (of two as near, the one with more material, then the first by name: never by
-    /// the panels' order). None where no panel does.
+    /// the panels' order). None where no panel does. Laid flat, the plane is read straight onto
+    /// the flat, whatever the regions lie on: a panel, a bend or a roll.
     pub fn flat_of(&self, plane: &Plane, regions: &[Region2]) -> Option<Vec<Region2>> {
+        let normal = plane.normal();
+        let parallel = |z: Vec3| z.cross(normal).len() <= 1e-6;
+        if self.unfolded {
+            if !parallel(self.flat.z) {
+                return None;
+            }
+            let inv = self.flat.inverse();
+            let map = |p: Vec2| {
+                let q = inv.point(plane.to_world(p));
+                Vec2::new(q.x, q.y)
+            };
+            return Some(regions.iter().map(|r| rigid_region(r, map)).collect());
+        }
         let dev = self.develop().ok()?;
         let frames = crate::sheet_surface_cuts::frames(self, &dev).ok()?;
         let first = regions.first()?.interior_point();
-        let normal = plane.normal();
         let chart = |frame: &Rigid3, p: Vec2| {
             let q = frame.inverse().point(plane.to_world(p));
             Vec2::new(q.x, q.y)
@@ -5629,7 +5678,7 @@ impl SurfaceSheet {
         let mut best: Option<(f64, &Panel, Rigid2, Rigid3)> = None;
         for (i, (panel, frame)) in self.sheet.panels.iter().zip(&frames).enumerate() {
             let (Surface::Plane, Some(frame), Some(Some(at))) = (&panel.surface, frame, dev.placements.get(i)) else { continue };
-            if frame.z.cross(normal).len() > 1e-6 || !crate::sheet_surface_cuts::holds(&panel.region.outer, chart(frame, first)) {
+            if !parallel(frame.z) || !crate::sheet_surface_cuts::holds(&panel.region.outer, chart(frame, first)) {
                 continue;
             }
             let d = (frame.shift - plane.origin).dot(normal).abs();
@@ -5857,14 +5906,12 @@ impl SurfaceSheet {
         for cs in &self.countersinks {
             let Some(place) = dev.placements.get(cs.panel).copied().flatten() else { continue };
             let circle = Loop2::circle(place.point(cs.center), cs.outer_radius);
-            for (piece, region) in pieces {
-                if matches!(piece, Piece::Zone(_) | Piece::Tab(..)) && !crate::sheet_surface::loop_clear_of(&circle, region) {
-                    return Err(DocError::Invalid("a countersink reaches into a bend zone: not supported yet".into()));
-                }
+            if reaches_bend(&circle, pieces) {
+                return Err(DocError::Invalid(COUNTERSINK_IN_BEND.into()));
             }
             for tr in dev.trims.iter().filter(|tr| tr.panel == cs.panel) {
                 if !crate::sheet_surface::loop_clear_of(&circle, &tr.region) {
-                    return Err(DocError::Invalid("a countersink reaches into a bend zone: not supported yet".into()));
+                    return Err(DocError::Invalid(COUNTERSINK_IN_BEND.into()));
                 }
             }
         }
