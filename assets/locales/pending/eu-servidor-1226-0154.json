@@ -34,7 +34,7 @@
     "ui.agent_chat_stopped_kept_changed": "Geldituta. Bitartean diseinua aldatu duzu, beraz dagoeneko egindako urratsak bertan geratzen dira.",
     "ui.agent_chat_stopped_undone": "Geldituta, {n} urrats desegin dira",
     "ui.agent_chat_stopped_undone_one": "Geldituta, urrats 1 desegin da",
-    "ui.drawing_gdt.why_runout_needs_surface": "Irteerak gainazal bat kontrolatzen du: aukeratu bere aurpegia, bere ertza edo, marrazki batean, bere diametro-kota.",
+    "ui.drawing_gdt.why_runout_needs_surface": "Oszilazioak gainazal bat kontrolatzen du: aukeratu bere aurpegia, bere ertza edo, marrazki batean, bere diametro-kota.",
     "ui.material_review.poisson_ratio": "Poissonen erlazioa",
     "ui.material_review.reduction_of_area": "Azaleraren murrizketa",
     "ui.material_review.secondary_compression_modulus": "Bigarren konpresio-modulua",
