@@ -20,7 +20,7 @@ use cad_values::{Loop2, MAX_BEZIER_DEGREE, Region2, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::{Aabb2, Aabb3, Bvh, Ring};
 
-use crate::model::{CurveKind, Sketch};
+use crate::model::{Curve, CurveKind, Sketch};
 use crate::shape::{Shape, intersections, intersections_within};
 use crate::union_find::{find, union};
 
@@ -1879,39 +1879,33 @@ fn searched_curves(sk: &Sketch) -> Vec<usize> {
 /// both ends meet a loose end (a real curve end no other real curve touches), so a
 /// helper line between two corners, or a projected (linked) edge, never counts.
 fn closing_line_candidates(sk: &Sketch) -> Vec<usize> {
-    let mut real_ends: Vec<Vec2> = Vec::new();
-    for c in sk.curves.iter() {
-        if c.construction || c.centerline || c.infinite {
-            continue;
-        }
-        let Some((a, b)) = c.kind.ends() else { continue };
-        let (Some(pa), Some(pb)) = (sk.point(a), sk.point(b)) else { continue };
-        if pa.is_finite() && pb.is_finite() {
-            real_ends.push(pa);
-            real_ends.push(pb);
-        }
-    }
-    // A loose end is touched by exactly one real curve end: its own. A corner where
-    // two real curves meet is not loose, so a helper line drawn corner to corner (to
-    // measure from, say) cannot become a side and reshape a saved profile.
-    let loose_ends: Vec<Vec2> =
-        real_ends.iter().copied().filter(|p| real_ends.iter().filter(|q| p.dist(**q) <= ENDPOINT_JOIN_TOL).count() == 1).collect();
-    if loose_ends.is_empty() {
-        return Vec::new();
-    }
-    let touches_loose_end = |p: Vec2| loose_ends.iter().any(|q| p.dist(*q) <= ENDPOINT_JOIN_TOL);
-    sk.curves
+    let ends = |c: &Curve| {
+        let (a, b) = c.kind.ends()?;
+        let (pa, pb) = (sk.point(a)?, sk.point(b)?);
+        (pa.is_finite() && pb.is_finite()).then_some((pa, pb))
+    };
+    let candidates: Vec<(usize, (Vec2, Vec2))> = sk
+        .curves
         .iter()
         .enumerate()
         .filter(|(_, c)| (c.construction || c.centerline) && !c.infinite && c.link.is_none())
         .filter(|(_, c)| matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. }))
-        .filter(|(_, c)| {
-            let Some((a, b)) = c.kind.ends() else { return false };
-            let (Some(pa), Some(pb)) = (sk.point(a), sk.point(b)) else { return false };
-            pa.is_finite() && pb.is_finite() && pa.dist(pb) > MERGE_TOL && touches_loose_end(pa) && touches_loose_end(pb)
-        })
-        .map(|(i, _)| i)
-        .collect()
+        .filter_map(|(i, c)| Some((i, ends(c)?)))
+        .filter(|(_, (a, b))| a.dist(*b) > MERGE_TOL)
+        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let real_ends: Vec<Vec2> =
+        sk.curves.iter().filter(|c| !(c.construction || c.centerline || c.infinite)).filter_map(ends).flat_map(|(a, b)| [a, b]).collect();
+    // A loose end is touched by exactly one real curve end: its own. A corner where
+    // two real curves meet is not loose, so a helper line drawn corner to corner (to
+    // measure from, say) cannot become a side and reshape a saved profile. Asked only of
+    // the ends a candidate meets: comparing every end with every other took a second on an
+    // open run of 9,000 lines.
+    let near = |p: Vec2| real_ends.iter().filter(move |q| p.dist(**q) <= ENDPOINT_JOIN_TOL);
+    let meets_loose_end = |p: Vec2| near(p).any(|q| near(*q).count() == 1);
+    candidates.into_iter().filter(|(_, (a, b))| meets_loose_end(*a) && meets_loose_end(*b)).map(|(i, _)| i).collect()
 }
 
 fn search(sk: &Sketch, max_edges: usize, split: bool, cached: bool) -> ProfileSearch {
@@ -6825,6 +6819,36 @@ mod tests {
         assert!(profiles[0].outer_curves.contains(&"axis".to_string()), "the centerline closes it");
         assert!(!profiles[0].outer_curves.contains(&"helper".to_string()), "the helper is no side");
         assert!((profiles[0].area - 200.0).abs() < 1e-6, "area {}", profiles[0].area);
+    }
+
+    /// A long open run of lines (a staircase of 1 mm steps) has no profile, also with helper
+    /// lines between its corners, and one centerline joining its two ends closes it.
+    #[test]
+    fn a_long_open_run_closes_on_its_centerline_only() {
+        const STEPS: u32 = 1000;
+        let mut sk = Sketch::new();
+        let (mut at, mut area) = (Vec2::ZERO, 0.0);
+        for k in 0..STEPS {
+            for d in [Vec2::X, Vec2::Y] {
+                sk.add_line(at, at + d, None, None, None).unwrap();
+                at += d;
+            }
+            // Between heights k and k + 1 the run stands at x = k + 1.
+            area += f64::from(k) + 1.0;
+        }
+        sk.add_line(at, Vec2::new(0.0, at.y), None, None, None).unwrap();
+        assert!(find_profiles(&sk).is_empty(), "an open run");
+        for k in (0..STEPS - 2).step_by(100).map(f64::from) {
+            let helper = sk.add_line(Vec2::new(k + 1.0, k + 1.0), Vec2::new(k + 2.0, k + 2.0), None, None, None).unwrap();
+            sk.curves[helper].construction = true;
+        }
+        assert!(find_profiles(&sk).is_empty(), "helper lines between corners close nothing");
+        let axis = sk.add_line(Vec2::new(0.0, at.y), Vec2::ZERO, None, None, Some("axis")).unwrap();
+        sk.curves[axis].centerline = true;
+        let profiles = find_profiles(&sk);
+        assert_eq!(profiles.len(), 1, "the centerline closes the run");
+        assert_eq!(profiles[0].outer_curves.len(), 2 * STEPS as usize + 2, "every step and the centerline, no helper");
+        assert!((profiles[0].area - area).abs() < 1e-6, "area {} vs {area}", profiles[0].area);
     }
 
     /// A construction diagonal across a rectangle closed by a centerline does not cut
