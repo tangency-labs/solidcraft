@@ -8993,6 +8993,44 @@ mod tests {
         assert_eq!(shells(&old, "Joined"), 2);
     }
 
+    /// #40106: a round of radius 10 and a wall 45 long tangent to each of its ends, each leaning 10°
+    /// in, 10 high. Moved in by 3 the two walls pass through each other at x = 0,
+    /// y = 7 / sin 10° = 40.31: the sheet is built uncut as before, 2 · 45 · 10 + 7 · (200° in
+    /// radians) · 10 = 1144.35, with a warning that names both. By 2 they stay clear of each other
+    /// and nothing is said; nor of the faces moved apart, which may cross as asked.
+    #[test]
+    fn offset_surface_says_which_two_walls_cross() {
+        let mut s = Session::default();
+        let (c, d) = (10f64.to_radians().det_cos(), 10f64.to_radians().det_sin());
+        let (x, y) = (10.0 * c, 10.0 * d);
+        let (ox, oy) = (x - 45.0 * d, y + 45.0 * c);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[ox, oy], [x, y]]}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [x, y], "through": [0, -10], "end": [-x, y]}));
+        run(&mut s, "sketch.line", json!({"points": [[-x, y], [-ox, oy]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l1", "a1", "l2"], "distance": 10, "body_name": "P"}));
+        // the two walls on P, the flat faces leaning to either side, as a script reads their indices
+        let faces = run(&mut s, "model.faces", json!({"body": "P"}))["faces"].as_array().unwrap().clone();
+        let wall = |side: f64| {
+            let middle = |f: &&Value| (f["centroid"][0].as_f64().unwrap() - side * (x + ox) / 2.0).abs() < 1e-6 && !f["plane_normal"].is_null();
+            faces.iter().find(middle).unwrap()["index"].as_u64().unwrap()
+        };
+        let (a, b) = (wall(1.0).min(wall(-1.0)), wall(1.0).max(wall(-1.0)));
+        let mut offset = |distance: f64, corners: &str, name: &str| {
+            let p = json!({"body": "P", "faces": [[0, -10, 5]], "chain": true, "distance": distance, "corners": corners, "body_name": name});
+            let reply = run(&mut s, "surface.offset", p);
+            let want = 900.0 + 10.0 * (10.0 - distance) * 200f64.to_radians();
+            assert!((area(&s, name) - want).abs() < 1e-5, "{name}: {}", area(&s, name));
+            reply["warning"].as_str().map(str::to_string)
+        };
+        let said = offset(3.0, "extended", "Crossing").expect("a warning");
+        let named = format!("Offset: the offsets of faces {}, {} (indices {a}, {b}) of `P` cross each other at [0, 40.311, ", a + 1, b + 1);
+        assert!(said.starts_with(&named), "{said}, not {named}");
+        assert_eq!(offset(2.0, "extended", "Clear"), None);
+        assert_eq!(offset(3.0, "apart", "Apart"), None);
+    }
+
     /// A positive Offset Surface distance goes outward from the solid on a mirrored body too
     /// (#20236), picked as the issue picks them (no body named): a 10 mm cube on x = 5..15
     /// mirrored in YZ, its copy on x = -15..-5. The mirror uses the copy's faces from their

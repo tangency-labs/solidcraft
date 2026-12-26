@@ -90,3 +90,37 @@ fn a_slanted_corner_a_surface_offset_saved_by_0_71_0_left_apart_says_it_came_out
     run(&mut opened, "edit.undo", json!({}));
     moved(&mut opened, 9, 1, joined, "rebuilt");
 }
+
+/// #40106: SolidCraft 0.72.0 saved `surface-offset-walls-crossing-0.72.0.sc`: a round of radius 10
+/// and a wall 45 long tangent to each of its ends, each leaning 10 degrees in, 10 high (P), moved in
+/// by 3 (O), where the two walls pass through each other. 0.72.0 said nothing. The sheet opens and
+/// rebuilds as it was saved, three faces of 2 (45) 10 + 7 (200 degrees in radians) 10 in all, with
+/// nothing to say of a difference and nothing unsaved, and the step now has the warning.
+#[test]
+fn walls_that_cross_in_a_surface_offset_saved_by_0_72_0_keep_their_shape_and_are_said() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-offset-walls-crossing-0.72.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let holds = |s: &mut Session, when: &str| {
+        let m = run(s, "inspect.measure", json!({"bodies": ["O"]}));
+        let b = &m["bodies"][0];
+        let want = 900.0 + 70.0 * 200f64.to_radians();
+        assert_eq!((b["kernel"]["faces"].as_u64(), b["kernel"]["shells"].as_u64()), (Some(3), Some(1)), "{when}: {b}");
+        assert!(rel(b["area_mm2"].as_f64().unwrap(), want) < 1e-8, "{when}: {b}");
+    };
+    holds(&mut opened, "as saved");
+    let said = opened.settle_recheck(true);
+    assert!(said.is_empty() && !opened.is_dirty(), "{said:?}");
+    holds(&mut opened, "rebuilt");
+    let warnings: Vec<String> = opened.model.results.iter().filter_map(|r| r.warning.clone()).collect();
+    let [warning] = warnings.as_slice() else { panic!("one step warns: {warnings:?}") };
+    // the two flat walls on the body the step was picked on, by the index a script reads
+    let faces = run(&mut opened, "model.faces", json!({"body": "P"}))["faces"].as_array().unwrap().clone();
+    let lean = |f: &Value| f["plane_normal"][0].as_f64();
+    let walls: Vec<&Value> = faces.iter().filter(|f| lean(f).is_some()).collect();
+    let [one, other] = walls.as_slice() else { panic!("two flat walls: {faces:?}") };
+    assert!(lean(one).unwrap() * lean(other).unwrap() < -0.9, "they lean to either side: {faces:?}");
+    let (a, b) = (one["index"].as_u64().unwrap(), other["index"].as_u64().unwrap());
+    let named = format!("the offsets of faces {}, {} (indices {a}, {b}) of `P` cross each other at [0, 40.311, ", a + 1, b + 1);
+    assert!(warning.contains(&named), "{warning}, not {named}");
+}
