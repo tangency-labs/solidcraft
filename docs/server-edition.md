@@ -182,12 +182,15 @@ listed.
 | --- | --- |
 | `GET /api/v1/health` | `200 {"ok": true}`. No token, no other detail. |
 | `GET /api/v1/info` | `{"version", "commit", "mcp", "max_upload", "extensions", "open"}`; `open` is the design `--dir` named, or `null`. |
-| `GET /api/v1/folder/{path}` | One folder, for the folder browser: `{"path", "folders": [{"name", "path"}], "files": [{"name", "path", "size", "modified", "etag"}]}`, each sorted by name. `GET /api/v1/folder` is the top. |
+| `GET /api/v1/folder/{path}` | One folder, for the folder browser: `{"path", "folders": [{"name", "path"}], "files": [{"name", "path", "size", "modified", "etag"}], "truncated"}`, each sorted by name. `GET /api/v1/folder` is the top. |
 | `PUT /api/v1/folder/{path}` | New folder: makes `path` inside a folder that exists (`201`; `200` when it is already there). |
-| `GET /api/v1/files` | Every design file in the folder and below (at most 10,000, 16 levels deep), sorted by path, for agents and scripts. |
+| `GET /api/v1/files` | Every design file in the folder and below (at most 10,000, 16 levels deep), sorted by path, for agents and scripts: `{"files": [{"path", "size", "modified", "etag"}], "truncated"}`. |
 | `GET /api/v1/files/{path}` | The file's bytes, `application/octet-stream`, with `ETag`. |
 | `PUT /api/v1/files/{path}` | Save the request body as the file. With `If-Match: <etag>` it saves only when the file is still that version (`412` otherwise), so a browser never silently overwrites a save made meanwhile; `If-None-Match: *` saves only a new file (Save As to a name that is free). Answers `{"path", "size", "modified", "etag"}`. |
 | `DELETE /api/v1/files/{path}` | Delete the file (`If-Match` as for `PUT`). Folders are never deleted. |
+
+`truncated` is `true` when a listing may leave something out: there are more than 10,000 entries, or
+the server couldn't read part of the folder (a subfolder it has no permission for, for example).
 
 Errors are `{"error": "<what went wrong, in words>"}` with `400` (a bad path or request), `401`,
 `403` (an origin not allowed, a file marked read-only on disk, or a folder the server can't write),

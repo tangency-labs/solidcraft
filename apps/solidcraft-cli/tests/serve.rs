@@ -648,6 +648,20 @@ fn a_read_only_or_missing_data_folder_says_so() {
     }
     set_read_only(&s.data, false);
 
+    // A subfolder the server may not read: the listing says that it isn't whole.
+    use std::os::unix::fs::PermissionsExt as _;
+    let closed = s.data.join("closed");
+    std::fs::create_dir(&closed).unwrap();
+    std::fs::write(s.data.join("open.sc"), b"x").unwrap();
+    assert_eq!(authed(&s.addr, "GET", "/api/v1/files", &[], b"").json()["truncated"], false);
+    assert_eq!(authed(&s.addr, "GET", "/api/v1/folder", &[], b"").json()["truncated"], false);
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&closed).is_err() {
+        let listed = authed(&s.addr, "GET", "/api/v1/files", &[], b"").json();
+        assert_eq!((&listed["files"][0]["path"], &listed["truncated"]), (&json!("open.sc"), &json!(true)), "{listed}");
+    }
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o700)).unwrap();
+
     std::fs::remove_dir_all(&s.data).unwrap();
     for (method, path) in [("GET", "/api/v1/files"), ("GET", "/api/v1/folder"), ("GET", "/api/v1/files/a.sc"), ("PUT", "/api/v1/files/a.sc")] {
         let r = authed(&s.addr, method, path, &[], b"x");

@@ -76,9 +76,9 @@ impl Store {
     pub fn list(&self) -> Result<Response, HttpError> {
         self.check_root()?;
         let mut out = Vec::new();
-        walk(&self.root, "", 0, &mut out);
+        let whole = walk(&self.root, "", 0, &mut out);
         out.sort_by(|a, b| a.0.cmp(&b.0));
-        let truncated = out.len() > MAX_LISTED;
+        let truncated = !whole || out.len() > MAX_LISTED;
         out.truncate(MAX_LISTED);
         let files: Vec<Value> = out.into_iter().map(|(path, meta)| describe(&path, &meta)).collect();
         Ok(Response::json(200, &json!({"files": files, "truncated": truncated})))
@@ -109,14 +109,29 @@ impl Store {
         })?;
         let join = |name: &str| if rel.is_empty() { name.to_string() } else { format!("{rel}/{name}") };
         let (mut folders, mut files) = (Vec::new(), Vec::new());
-        for entry in entries.flatten().take(MAX_LISTED) {
+        let mut truncated = false;
+        for entry in entries {
+            let Ok(entry) = entry else {
+                truncated = true;
+                break;
+            };
             let Ok(name) = entry.file_name().into_string() else { continue };
             if name.starts_with('.') {
                 continue;
             }
             // Not followed: a link is neither a folder nor a file here.
-            let Ok(meta) = entry.metadata() else { continue };
+            let meta = match entry.metadata() {
+                Ok(meta) => meta,
+                Err(e) => {
+                    truncated |= !gone(&e);
+                    continue;
+                }
+            };
             let path = join(&name);
+            if folders.len() + files.len() >= MAX_LISTED {
+                truncated = true;
+                break;
+            }
             if meta.is_dir() && check_folder(&path).is_ok() {
                 folders.push(json!({"name": name, "path": path}));
             } else if meta.is_file() && check_relative(&path).is_ok() {
@@ -128,7 +143,7 @@ impl Store {
         let key = |v: &Value| v["name"].as_str().unwrap_or("").to_lowercase();
         folders.sort_by_key(key);
         files.sort_by_key(key);
-        Ok(Response::json(200, &json!({"path": rel, "folders": folders, "files": files})))
+        Ok(Response::json(200, &json!({"path": rel, "folders": folders, "files": files, "truncated": truncated})))
     }
 
     /// `PUT /api/v1/folder/{rel}`: make one new folder inside an existing one.
@@ -335,28 +350,45 @@ fn temp_file(dir: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
 }
 
 /// The design files under `dir` (`rel` its path in the data folder), without following links
-/// or entering hidden folders.
-fn walk(dir: &Path, rel: &str, depth: usize, out: &mut Vec<(String, std::fs::Metadata)>) {
+/// or entering hidden folders. `false`: something there could not be read, so files may be missing.
+fn walk(dir: &Path, rel: &str, depth: usize, out: &mut Vec<(String, std::fs::Metadata)>) -> bool {
     if depth >= MAX_DEPTH || out.len() > MAX_LISTED {
-        return;
+        return true;
     }
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => return gone(&e),
+    };
+    let mut whole = true;
+    for entry in entries {
+        let Ok(entry) = entry else { return false };
         let Ok(name) = entry.file_name().into_string() else { continue };
         if name.starts_with('.') {
             continue;
         }
-        let Ok(meta) = entry.metadata() else { continue };
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            Err(e) => {
+                whole &= gone(&e);
+                continue;
+            }
+        };
         let path = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
         if meta.is_dir() {
-            walk(&entry.path(), &path, depth + 1, out);
+            whole &= walk(&entry.path(), &path, depth + 1, out);
         } else if meta.is_file() && check_relative(&path).is_ok() {
             out.push((path, meta));
             if out.len() > MAX_LISTED {
-                return;
+                return whole;
             }
         }
     }
+    whole
+}
+
+/// Whether what a listing couldn't read was deleted meanwhile: then nothing is missing from it.
+fn gone(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::NotFound
 }
 
 #[cfg(test)]
@@ -395,5 +427,25 @@ mod tests {
         assert_eq!(check_relative(&deep).map_err(|e| e.status).err(), Some(400));
         let deepest = format!("{}x.sc", "a/".repeat(MAX_DEPTH - 1));
         assert!(check_relative(&deepest).is_ok());
+    }
+
+    #[test]
+    fn a_folder_with_too_many_entries_says_so() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-serve-many-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..MAX_LISTED {
+            std::fs::write(dir.join(format!("{i}.sc")), b"").unwrap();
+        }
+        let store = Store::new(&dir).unwrap();
+        let listed = |r: Result<Response, HttpError>| -> (usize, Value) {
+            let Ok(Response { body: Body::Bytes(b), .. }) = r else { panic!("no listing") };
+            let v: Value = serde_json::from_slice(&b).unwrap();
+            (v["files"].as_array().unwrap().len(), v["truncated"].clone())
+        };
+        assert_eq!(listed(store.folder("")), (MAX_LISTED, json!(false)));
+        std::fs::write(dir.join("one more.sc"), b"").unwrap();
+        assert_eq!(listed(store.folder("")), (MAX_LISTED, json!(true)));
+        assert_eq!(listed(store.list()), (MAX_LISTED, json!(true)));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
