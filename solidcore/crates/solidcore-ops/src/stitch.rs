@@ -467,7 +467,7 @@ pub struct Overhang {
     pub face: usize,
     /// The face it runs on past.
     pub past: usize,
-    /// The middle of the free edge.
+    /// The middle of the free edge; the end of the joint where the edge turns off the joint's line.
     pub at: Point3,
     /// The middle of the joint.
     pub joint: Point3,
@@ -478,8 +478,8 @@ pub struct Overhang {
 /// The free edges of `body` (`order` its record's) that run on past the end of a joint of two
 /// sheets, such as the foot of a wall wider than the floor it was sewn to
 /// ([`solidcore::query::overhangs::overhangs`], which says what counts as one). `sheets` and
-/// `reach` are those of [`open_slots`], and `slots` its answer: a joint that ends at a slot is told
-/// of there. The body is only read.
+/// `reach` are those of [`open_slots`], and `slots` its answer, or none where slots are not told of:
+/// a joint that ends at one of them is told of there. The body is only read.
 ///
 /// # Errors
 /// [`Error::Argument`] for a `reach` that is not finite and at least 0; the kernel's error.
@@ -528,11 +528,12 @@ pub fn overhangs(
 
 /// Whether the sheet `body` goes on all round `p`, a point of the joint of two sheets cut from it
 /// and another: the joint runs through this one
-/// ([`solidcore::query::overhangs::runs_through`]). The body is only read.
+/// ([`solidcore::query::overhangs::runs_through`]). `None` where the kernel can't say. The body is
+/// only read.
 ///
 /// # Errors
 /// [`Error::Argument`] for a `tolerance` that is not finite and at least 0; the kernel's error.
-pub fn runs_through(body: &Body, p: Point3, tolerance: f64) -> Result<bool> {
+pub fn runs_through(body: &Body, p: Point3, tolerance: f64) -> Result<Option<bool>> {
     if !(tolerance.is_finite() && tolerance >= 0.0) {
         return Err(Error::Argument);
     }

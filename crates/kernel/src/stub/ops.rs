@@ -2890,7 +2890,7 @@ pub fn sewn_open_slots(_sewn: &Body, _tol: f64) -> Result<Vec<OpenSlot>> {
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn sewn_left_open(_sewn: &Body, _wholes: &[&Body], _tol: f64) -> Result<LeftOpen> {
+pub fn sewn_left_open(_sewn: &Body, _wholes: &[&Body], _tol: f64, _gaps: bool) -> Result<LeftOpen> {
     refused("the gaps a stitch leaves open")
 }
 

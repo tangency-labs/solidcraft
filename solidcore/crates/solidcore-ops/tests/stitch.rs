@@ -562,7 +562,7 @@ fn the_edges_that_run_on_past_a_joint_are_listed() {
         for o in &found {
             assert!((o.joint.x - 20.0).abs() < 1e-9 && o.joint.z.abs() < 1e-9);
             for (whole, through) in [(&floor, false), (&wide, false)] {
-                assert_eq!(runs_through(whole, o.joint, 1e-6).unwrap(), through);
+                assert_eq!(runs_through(whole, o.joint, 1e-6).unwrap(), Some(through));
             }
             let behind = sheet(&[
                 [0., -30., 0.],
@@ -570,8 +570,8 @@ fn the_edges_that_run_on_past_a_joint_are_listed() {
                 [40., 40., 0.],
                 [0., 40., 0.],
             ]);
-            assert!(runs_through(&behind, o.joint, 1e-6).unwrap());
-            assert!(!runs_through(&same, o.at, 1e-6).unwrap());
+            assert_eq!(runs_through(&behind, o.joint, 1e-6).unwrap(), Some(true));
+            assert_eq!(runs_through(&same, o.at, 1e-6).unwrap(), Some(false));
         }
     }
     let sewn = sew(&[&floor, &wide], 1e-6).unwrap().body;
@@ -593,6 +593,177 @@ fn the_edges_that_run_on_past_a_joint_are_listed() {
         assert_eq!(refused, Error::Argument, "{reach}");
         let refused = runs_through(&floor, want[0].joint, reach).unwrap_err();
         assert_eq!(refused, Error::Argument, "{reach}");
+    }
+}
+
+/// The flat sheet inside `sides`, given in the plane of x and y, or of x and z where `upright`: a line
+/// from a point to a point, or an arc about a centre from an angle to an angle, counter-clockwise.
+fn outlined(upright: bool, sides: &[Side]) -> Body {
+    let at = |[a, b]: [f64; 2]| {
+        if upright {
+            [a, 0.0, b]
+        } else {
+            [a, b, 0.0]
+        }
+    };
+    let curves: Vec<Curve> = sides
+        .iter()
+        .map(|side| match *side {
+            Side::Line(a, b) => Curve::Line {
+                start: at(a),
+                end: at(b),
+            },
+            Side::Arc(center, radius, [start, end]) => Curve::Arc {
+                center: at(center),
+                axis: if upright {
+                    [0.0, -1.0, 0.0]
+                } else {
+                    [0.0, 0.0, 1.0]
+                },
+                reference: [1.0, 0.0, 0.0],
+                radius,
+                start,
+                end,
+            },
+        })
+        .collect();
+    planar_faces(&curves).unwrap()
+}
+
+/// A side of a sheet ([`outlined`]).
+#[derive(Clone, Copy)]
+enum Side {
+    Line([f64; 2], [f64; 2]),
+    Arc([f64; 2], f64, [f64; 2]),
+}
+
+/// Sheets whose outlines curve, joined on a line from x 0 to 40 at y 0, z 0. An outline that leads
+/// round its sheet to the joint's other end is no opening, and one that comes back farther along
+/// the line is.
+///
+/// - A wall whose foot reaches 5 past a square floor either way and then goes round corners of
+///   radius 5: both ends of the foot, middles -2.5 and 42.5.
+/// - A round wall about (20, 48) of radius 52 = sqrt(20^2 + 48^2), so that its foot is as wide as
+///   the floor. It bulges past the floor on both sides, and is told of at the joint's ends.
+/// - A floor of radius sqrt(20^2 + 50^2) about (20, 50), whose rim parts from the line by the angle
+///   of tangent 20 / 50, 21.8 degrees, under a wall that reaches 40 past it: the wall runs on, at
+///   -20 and 60, and the rim doesn't. Under a wall as wide as the joint it is the rim that runs on.
+/// - A wall with an arched opening in its foot from x 15 to 25, over a notch of the floor there. The
+///   arch leaves the foot at 30 degrees: radius 10 about (20, -10 cos 30).
+#[test]
+fn an_outline_that_leads_round_a_sheet_is_no_opening() {
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_3, PI, TAU};
+    // Which sheet runs on past which, and where along x it is told of: all of the places, or some.
+    type Told<'a> = (usize, usize, &'a [f64], bool);
+    all_fixes();
+    let line = Side::Line;
+    let floor = square(0.0, 40.0);
+    let quarter = |c: [f64; 2], n: f64| Side::Arc(c, 5.0, [(n - 1.0) * FRAC_PI_2, n * FRAC_PI_2]);
+    let rounded = outlined(
+        true,
+        &[
+            line([-5., 0.], [0., 0.]),
+            line([0., 0.], [40., 0.]),
+            line([40., 0.], [45., 0.]),
+            quarter([45., 5.], 0.0),
+            line([50., 5.], [50., 15.]),
+            quarter([45., 15.], 1.0),
+            line([45., 20.], [-5., 20.]),
+            quarter([-5., 15.], 2.0),
+            line([-10., 15.], [-10., 5.]),
+            quarter([-5., 5.], 3.0),
+        ],
+    );
+    // From (40, 0) round over the top to (0, 0), about (20, `up`).
+    let round = |upright: bool, up: f64| {
+        let radius = (400.0 + up * up).sqrt();
+        let half = solidcore::math::det::atan(20.0 / up);
+        let ends = [half - FRAC_PI_2, TAU - half - FRAC_PI_2];
+        let foot = line([0., 0.], [40., 0.]);
+        outlined(upright, &[foot, Side::Arc([20., up], radius, ends)])
+    };
+    let wall = |x0: f64, x1: f64| {
+        let mut sides = vec![line([0., 0.], [40., 0.])];
+        if x0 < 0.0 {
+            sides.insert(0, line([x0, 0.], [0., 0.]));
+            sides.push(line([40., 0.], [x1, 0.]));
+        }
+        sides.extend([
+            line([x1, 0.], [x1, 20.]),
+            line([x1, 20.], [x0, 20.]),
+            line([x0, 20.], [x0, 0.]),
+        ]);
+        outlined(true, &sides)
+    };
+    let arched = outlined(
+        true,
+        &[
+            line([0., 0.], [15., 0.]),
+            Side::Arc([20., -(75.0_f64.sqrt())], 10.0, [FRAC_PI_3, PI - FRAC_PI_3]),
+            line([25., 0.], [40., 0.]),
+            line([40., 0.], [40., 20.]),
+            line([40., 20.], [0., 20.]),
+            line([0., 20.], [0., 0.]),
+        ],
+    );
+    let notched = sheet(&[
+        [0., 0., 0.],
+        [15., 0., 0.],
+        [15., 3., 0.],
+        [25., 3., 0.],
+        [25., 0., 0.],
+        [40., 0., 0.],
+        [40., 40., 0.],
+        [0., 40., 0.],
+    ]);
+    let cases: [(&str, [&Body; 2], Option<Told>); 5] = [
+        (
+            "rounded corners",
+            [&floor, &rounded],
+            Some((1, 0, &[-2.5, 42.5], true)),
+        ),
+        (
+            "a round wall",
+            [&floor, &round(true, 48.0)],
+            Some((1, 0, &[0., 40.], false)),
+        ),
+        (
+            "past a round floor",
+            [&round(false, 50.0), &wall(-40., 80.)],
+            Some((1, 0, &[-20., 60.], true)),
+        ),
+        (
+            "on a round floor",
+            [&round(false, 50.0), &wall(0., 40.)],
+            Some((0, 1, &[0., 40.], false)),
+        ),
+        ("an arch", [&notched, &arched], None),
+    ];
+    for (what, sheets, told) in cases {
+        for turned in [false, true] {
+            let place = |i: usize| if turned { 1 - i } else { i };
+            let both = [sheets[place(0)], sheets[place(1)]];
+            let sewn = sew(&both, 1e-6).unwrap().body;
+            let (_, order) = sewn.to_record().unwrap();
+            let of = [Some(0), Some(1)];
+            let found = overhangs(&sewn, &order, &of, &[], 1e-6).unwrap();
+            let Some((past, base, xs, all)) = told else {
+                assert!(found.is_empty(), "{what}: {found:?}");
+                continue;
+            };
+            assert!(!found.is_empty() && found.len() <= 2, "{what}: {found:?}");
+            let mut at: Vec<f64> = found.iter().map(|o| o.at.x).collect();
+            at.sort_by(f64::total_cmp);
+            at.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+            let near = |x: &f64| xs.iter().any(|want| (x - want).abs() < 1e-6);
+            assert!(at.iter().all(near), "{what}: {found:?}");
+            assert!(!all || at.len() == xs.len(), "{what}: {found:?}");
+            for o in &found {
+                assert_eq!((o.face, o.past), (place(past), place(base)), "{what}");
+                assert!(o.at.y.abs() < 1e-6 && o.at.z.abs() < 1e-6, "{what}: {o:?}");
+                assert!((o.joint.x - 20.0).abs() < 1e-6, "{what}: {o:?}");
+            }
+        }
     }
 }
 

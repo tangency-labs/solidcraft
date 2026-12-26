@@ -395,7 +395,7 @@ fn along(a: Vec3, b: Vec3) -> bool {
 
 /// The height of each of `points` over face `f`'s surface continued; no answers where the
 /// surface has none.
-fn heights(
+pub(super) fn heights(
     k: &Kernel,
     brep: &Brep,
     f: FaceId,
