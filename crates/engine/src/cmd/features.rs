@@ -1798,6 +1798,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         f.keep_removed = keep_removed;
         f.edge_refs = refs;
         f.edge_names = names;
+        f.settle_extension_names();
         f.face_names = face_names;
         f.plain_face_names = false;
         f.piece_face_names = false;

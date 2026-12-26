@@ -3020,6 +3020,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             })
             .collect();
         nf.edge_names = if names.iter().all(String::is_empty) { Vec::new() } else { names };
+        nf.settle_extension_names();
     }
     // New or reordered flange edges (or edges re-sent at the same coordinates): their names now, so
     // each edge's own angle and height stay with the edge they were given for.

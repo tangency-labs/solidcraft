@@ -162,7 +162,7 @@ pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, Str
         let point = if on { Some(near) } else { lookup.middle(i) };
         point.map(|point| EdgeHit { edge: i, point, verified: verified(i), on_point: on }).ok_or_else(|| "edge".into())
     };
-    if let Some(i) = edges.find_exact(name) {
+    if let Some(i) = edges.find_exact(name).or_else(|| naming::legacy_rim_edge(b, name)) {
         return exact(i, on_edge(i)?);
     }
     // By the faces it separates: the best way any edge matches.
@@ -1787,11 +1787,18 @@ fn edge_through(b: &ModelBody, m: &Mesh, near: Vec3) -> Option<usize> {
 /// well, so it names none. `None` too for a mesh body, a point that is not finite, or a point a
 /// pick's reach from every edge but a periodic face's seam or a pole.
 fn exact_edge_through(b: &ModelBody, near: Vec3) -> Option<usize> {
-    let reach = pick_reach(b);
     let (d, i) = solidcraft_kernel::comb_edge_near(&b.body, near).ok().flatten()?;
-    let ends = b.body.topology().edge_vertices(i)?;
-    let clear_of_ends = ends.iter().all(|v| b.body.vertex_point(*v as usize).is_some_and(|p| p.dist(near) > reach));
-    (d <= reach && clear_of_ends).then_some(i)
+    (d <= pick_reach(b) && clear_of_edge_ends(b, i, near)).then_some(i)
+}
+
+/// A pick within reach of either vertex may also pick the neighbouring edge.
+pub(crate) fn clear_of_edge_ends(b: &ModelBody, edge: usize, at: Vec3) -> bool {
+    let Some(ends) = b.body.topology().edge_vertices(edge) else { return false };
+    let reach = pick_reach(b);
+    ends.into_iter().all(|v| {
+        let Some(end) = b.body.vertex_point(v as usize) else { return false };
+        matches!(solidcraft_kernel::points::points_meet(at.into(), end.into(), reach), Ok(false))
+    })
 }
 
 /// The edge a stored edge name `wanted` (without its number) meant when no edge's faces answer to

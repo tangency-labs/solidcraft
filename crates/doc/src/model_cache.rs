@@ -424,6 +424,7 @@ struct BodyKey {
     sheet: bool,
     sketch_frames: usize,
     frame_member_line: Option<Arc<str>>,
+    rim_anchor: Option<Arc<crate::naming::RimAnchor>>,
     name: String,
     source_name: Option<String>,
     source_transform: [u64; 16],
@@ -453,6 +454,7 @@ impl BodyKey {
             sheet: b.sheet,
             sketch_frames: b.sketch_frames.as_ref().map_or(0, |f| Arc::as_ptr(f) as usize),
             frame_member_line: b.frame_member_line.clone(),
+            rim_anchor: b.rim_anchor.clone(),
             name: b.name.clone(),
             source_name: b.source_name.clone(),
             source_transform,
@@ -628,6 +630,9 @@ impl Writer {
         }
         if let Some(m) = b.support_frame.as_deref() {
             r["support_frame"] = json!(m);
+        }
+        if let Some(anchor) = &b.rim_anchor {
+            r["rim_anchor"] = json!(anchor.as_ref());
         }
         if let Some(line) = &b.frame_member_line {
             r["frame_member_line"] = json!(line.as_ref());
@@ -1137,6 +1142,9 @@ impl Model {
             if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { draft: Some(_), .. })) {
                 records["rib_draft_records"] = json!(1);
             }
+            if has_rim_source(doc) {
+                records["rim_anchor_records"] = json!(1);
+            }
             if has_modelled_tap(doc) {
                 records["tapped_thread_records"] = json!(1);
             }
@@ -1313,6 +1321,13 @@ impl SavedModel {
                     return Err(bad("saved model: support frame"));
                 }
                 b.support_frame = Some(std::sync::Arc::new(m));
+            }
+            if let Some(value) = r.get("rim_anchor") {
+                let anchor: crate::naming::RimAnchor = decode(value).map_err(|_| bad("saved model: rim anchor"))?;
+                if anchor.edge >= b.body.edge_count() || !crate::persistent_name::text_fits_name(&anchor.source) {
+                    return Err(bad("saved model: rim anchor"));
+                }
+                b.rim_anchor = Some(Arc::new(anchor));
             }
             b.frame_member_line = r.get("frame_member_line").map(|v| text(Some(v)).map(Arc::from)).transpose()?;
             b.transferred = r.get("transferred").and_then(Json::as_bool).unwrap_or(false);
@@ -2075,6 +2090,9 @@ impl SavedModel {
         if let (Some(heals), Some(out)) = (self.records.get("import_heals"), records.as_object_mut()) {
             out.insert("import_heals".into(), heals.clone());
         }
+        if let Some(version) = self.records.get("rim_anchor_records") {
+            records["rim_anchor_records"] = version.clone();
+        }
         if let Some(version) = self.records.get("round_member_records") {
             records["round_member_records"] = version.clone();
         }
@@ -2168,7 +2186,7 @@ impl Model {
     ///
     /// When `saved` is a thinned model cache whose final active state is kept and every
     /// soundness precondition holds (no errored or posed features, no active rollback, no
-    /// capture-position timeline, no driven parameters, no unsettled legacy folds, every
+    /// capture-position timeline, no driven parameters, no unsettled sheet picks, every
     /// feature's `skipped` flag matches `doc`, and `doc_fingerprint` proves no feature,
     /// parameter, placement, import or saved feature fingerprint changed), the final state is
     /// adopted directly without calling [`Model::evaluate`] to reconstruct omitted intermediate
@@ -2196,6 +2214,14 @@ impl Model {
             && saved.records.get("round_member_records").and_then(Json::as_u64) != Some(1)
         {
             return Err(bad("saved model: member records need reevaluation"));
+        }
+        // Another build's model can still be shown as saved while it rebuilds. Only a
+        // numbered extension needs the original sheet's anchor immediately, on open.
+        if saved.records.get("rim_anchor_records").and_then(Json::as_u64) != Some(1)
+            && (fingerprints_match || doc.has_unsettled_extensions())
+            && has_rim_source(doc)
+        {
+            return Err(bad("saved model: sheet rim anchors need reevaluation"));
         }
         if !saved.supports_rib_new_body(doc) {
             return Err(bad("saved model: separate walls need reevaluation"));
@@ -2510,7 +2536,7 @@ impl Model {
             && doc.marker.is_none_or(|m| m >= doc.features.len())
             && !has_capture_position
             && !doc.has_driven_params()
-            && !has_unsettled_fold(doc)
+            && !doc.has_unsettled_sheet_picks()
             && skipped_matches_doc
             && final_state_kept(&results)
             && doc_fingerprint_matches(records, doc, &vals, &import_digests, ctx, &results);
@@ -2721,10 +2747,8 @@ fn final_state_kept(results: &[FeatureResult]) -> bool {
     results.get(last_active..).is_some_and(|tail| tail.iter().all(|r| !r.unkept))
 }
 
-/// Whether `doc` holds any legacy sheet fold/jog whose staying side must still be settled from
-/// `model.state_before(f.id)` on open ([`Document::with_fold_sides`]).
-fn has_unsettled_fold(doc: &Document) -> bool {
-    doc.features.iter().any(|f| matches!(f.kind, FeatureKind::SheetFold { stays: None, .. } | FeatureKind::SheetJog { stays: None, .. }))
+fn has_rim_source(doc: &Document) -> bool {
+    doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Patch { sketch: Some(_), .. } | FeatureKind::SurfaceExtrude { .. }))
 }
 
 /// A failing sketch's lost projections as its record keeps them.

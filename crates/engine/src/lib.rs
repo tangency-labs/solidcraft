@@ -3059,8 +3059,8 @@ impl Session {
         let linked_bodies = !std::mem::take(&mut doc.linked_bodies_left_out);
         let doc = Arc::new(doc);
         let model = model(&doc)?;
-        // Settling fold sides evaluates: not for a picture of the saved model.
-        if doc.with_fold_sides(&model).is_some() {
+        // Settling sheet picks evaluates: not for a picture of the saved model.
+        if doc.with_settled_sheet_picks(&model).is_some() {
             return None;
         }
         let mut session = Session { linked_bodies, ..Self::with_model(doc, visibility, model) };
@@ -3098,11 +3098,10 @@ impl Session {
             .filter(|model| model.heals() == solidcraft_kernel::heals_tolerance_defects())
     }
 
-    /// `doc` with each fold that keeps no side of its line that stays (a design saved before
-    /// folds kept one) given the side it folds now, and `model` evaluated on it: from then on that
-    /// side stays, wherever the fold's line moves. As they are where every fold keeps its side.
-    fn with_fold_sides(doc: Arc<Document>, mut model: Model) -> (Arc<Document>, Model) {
-        match doc.with_fold_sides(&model) {
+    /// Keep the fold sides and extension edges an older design builds with, before any edit
+    /// moves them. Evaluate again only where a pick gained its persistent identity.
+    fn with_settled_sheet_picks(doc: Arc<Document>, mut model: Model) -> (Arc<Document>, Model) {
+        match doc.with_settled_sheet_picks(&model) {
             Some(settled) => {
                 let doc = Arc::new(settled);
                 model.evaluate_shared(&doc);
@@ -3112,10 +3111,9 @@ impl Session {
         }
     }
 
-    /// A session on `doc` evaluated as `model`, with what it hides. A design opened from before
-    /// folds kept which side stays has each fold's side settled first ([`Self::with_fold_sides`]).
+    /// A session on `doc` evaluated as `model`, with what it hides.
     pub(crate) fn with_model(doc: Arc<Document>, visibility: Visibility, model: Model) -> Self {
-        let (doc, model) = Self::with_fold_sides(doc, model);
+        let (doc, model) = Self::with_settled_sheet_picks(doc, model);
         let document_id = solidcraft_doc::ids::new_document_id();
         let design_state = Arc::downgrade(&doc);
         let issued_ids = doc.next_id;

@@ -1778,6 +1778,7 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
             extend_target,
             // `frames` put the picks on their bodies (its `surface.extend` row).
             picks_on_bodies: true,
+            numbered_edges: false,
         },
     )
 }
@@ -5679,6 +5680,225 @@ mod tests {
         run(&mut s, "solid.extrude", json!({"sketch": "R", "distance": 3, "body_name": "Solid"}));
         assert!((volume(&s, "Walls") - volume(&s, "Solid")).abs() < 1e-9);
         assert!((volume(&s, "Walls") - 180.0).abs() < 1e-9);
+    }
+
+    fn extended_wall(w: i32, h: i32, pick: [i32; 3], distance: i32) -> Session {
+        let mut s = Session::default();
+        for (name, mm) in [("W", w), ("H", h)] {
+            run(&mut s, "parameters.add", json!({"name": name, "expression": format!("{mm} mm")}));
+        }
+        run(&mut s, "sketch.create", json!({"name": "Foot", "plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], ["W", 0]], "closed": false}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "Foot", "distance": "H", "curves": ["l1"], "body_name": "S"}));
+        run(&mut s, "surface.extend", json!({"body": "S", "edges": [pick], "distance": distance}));
+        s
+    }
+
+    fn resize_sheet(s: &mut Session, name: &str, mm: impl std::fmt::Display) {
+        let r = run(s, "parameters.change", json!({"name": name, "expression": format!("{mm} mm")}));
+        assert_eq!(r["errors"], json!([]), "{r}");
+    }
+
+    // The area distinguishes horizontal from vertical. Both limits tell opposite sides apart.
+    fn check_wall(s: &Session, [left, bottom, right, top]: [f64; 4]) {
+        let want = (right - left) * (top - bottom);
+        let got = area(s, "S");
+        let bb = bbox(s, "S");
+        assert!((got - want).abs() < 1e-6, "{got} vs {want} mm², {bb:?}");
+        assert!((bb.min.x - left).abs() < 1e-6 && (bb.max.x - right).abs() < 1e-6, "{bb:?}");
+        assert!((bb.min.z - bottom).abs() < 1e-6 && (bb.max.z - top).abs() < 1e-6, "{bb:?}");
+    }
+
+    #[test]
+    fn extend_keeps_each_side_when_a_wall_becomes_taller_than_wide() {
+        for (pick, limits) in [
+            ([50, 0, 60], [0., 0., 100., 150.]),
+            ([50, 0, 0], [0., -10., 100., 140.]),
+            ([100, 0, 30], [0., 0., 110., 140.]),
+            ([0, 0, 30], [-10., 0., 100., 140.]),
+        ] {
+            let mut s = extended_wall(100, 60, pick, 10);
+            resize_sheet(&mut s, "H", 140);
+            check_wall(&s, limits);
+            let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            check_wall(&cold, limits);
+        }
+    }
+
+    fn wall_with_numbered_top() -> solidcraft_doc::Document {
+        let s = extended_wall(100, 60, [50, 0, 60], 10);
+        let mut doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+        let f = doc.features.last_mut().unwrap();
+        // The old ordering in X was left, bottom, top, right.
+        let FeatureKind::SurfaceExtend { edges, .. } = &f.kind else { panic!("expected an extension") };
+        let before = s.model.state_before(f.id);
+        f.edge_names = solidcraft_doc::naming::edge_names_at(before.body("S").unwrap(), &solidcraft_doc::plain(edges));
+        assert!(f.edge_names[0].ends_with("~3") && !f.edge_names[0].contains("#[rim:"));
+        doc
+    }
+
+    #[test]
+    fn extend_keeps_a_previously_numbered_side_on_the_first_resize_after_open() {
+        let doc = wall_with_numbered_top();
+        // A point-only design must not silently acquire a name when opened.
+        let mut unnamed = doc.clone();
+        unnamed.features.last_mut().unwrap().edge_names.clear();
+        let points = Session::new(unnamed);
+        assert!(points.doc.features.last().unwrap().edge_names.is_empty());
+        check_wall(&points, [0., 0., 100., 70.]);
+        let mut reopened = Session::new(doc);
+        check_wall(&reopened, [0., 0., 100., 70.]);
+        resize_sheet(&mut reopened, "H", 140);
+        check_wall(&reopened, [0., 0., 100., 150.]);
+    }
+
+    #[test]
+    fn extend_settles_a_numbered_side_after_final_only_cache_adoption() {
+        let doc = wall_with_numbered_top();
+        let mut model = solidcraft_doc::Model::new();
+        model.evaluate(&doc);
+        let saved = model.saved(&doc).unwrap();
+        let pieces: Vec<_> = (0..saved.bodies.len()).map(|i| vec![(i, 1 << 20)]).collect();
+        let (thinned, _, _) = saved.thinned(&pieces, 0).unwrap();
+        assert_eq!(thinned.records["states"].as_array().unwrap().len(), 1);
+
+        let adopted = solidcraft_doc::Model::adopt_final_only(&doc, &thinned).unwrap();
+        assert!(!adopted.has_unkept(), "settlement needs the sheet before the extension");
+        let mut reopened = Session::with_model(doc.into(), Default::default(), adopted);
+        assert!(reopened.doc.features.last().unwrap().edge_names[0].contains("#[rim:"));
+        resize_sheet(&mut reopened, "H", 140);
+        check_wall(&reopened, [0., 0., 100., 150.]);
+    }
+
+    #[test]
+    fn extend_keeps_the_top_when_the_pick_becomes_a_corner() {
+        for h in [30, 60] {
+            let mut s = extended_wall(100, h, [50, 0, h], 10);
+            for w in [50.0001, 50.0, 49.9999, 49.99, 49.95, 49.90, 49.0, 51.0] {
+                resize_sheet(&mut s, "W", w);
+                check_wall(&s, [0., 0., w, f64::from(h + 10)]);
+            }
+        }
+    }
+
+    #[test]
+    fn extend_keeps_the_top_on_both_sides_of_square_after_reopening() {
+        let s = extended_wall(80, 45, [40, 0, 45], 8);
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for h in [70, 120, 70] {
+            resize_sheet(&mut s, "H", h);
+            check_wall(&s, [0., 0., 80., f64::from(h + 8)]);
+        }
+    }
+
+    #[test]
+    fn extend_keeps_the_left_edge_when_patch_corners_swap_x_order() {
+        for (shear, legacy) in [(-1, false), (1, false), (-1, true)] {
+            let mut s = Session::default();
+            run(&mut s, "parameters.add", json!({"name": "Shift", "expression": format!("{shear} mm")}));
+            run(&mut s, "sketch.create", json!({"name": "R", "plane": "XY"}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 0], ["100 mm + Shift", 60], ["Shift", 60]], "closed": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": "R", "body_name": "S"}));
+            run(&mut s, "surface.extend", json!({"body": "S", "edges": [[f64::from(shear) / 2., 30, 0]], "distance": 10}));
+            let mut doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+            let mut s = if legacy {
+                // At -1 the old X-first loop began at the top left and ran down the left edge.
+                let pick = &mut doc.features.last_mut().unwrap().edge_names[0];
+                *pick = format!("{}#[rim:4]~1", pick.split_once("#[rim:").unwrap().0);
+                Session::new(doc)
+            } else {
+                let saved = s.model.saved(&s.doc).unwrap();
+                let adopted = solidcraft_doc::Model::adopt(&doc, &saved).unwrap();
+                let f = doc.features.last().unwrap();
+                let before = adopted.state_before(f.id);
+                assert_eq!(solidcraft_doc::surface_edge_names(&doc, &before, f.component, &f.kind), f.edge_names);
+                Session::with_model(doc.into(), Default::default(), adopted)
+            };
+            assert!(s.doc.features.last().unwrap().edge_names[0].contains("#[rim:4:l1]"));
+            resize_sheet(&mut s, "Shift", -shear);
+            let bb = bbox(&s, "S");
+            // Only the left boundary moves. Both horizontal edges stay at y = 0 and 60.
+            assert!(bb.min.x < -9. && (bb.max.x - f64::from(100 + (-shear).max(0))).abs() < 1e-6, "{bb:?}");
+            assert!(bb.min.y.abs() < 1e-6 && (bb.max.y - 60.).abs() < 1e-6, "{bb:?}");
+        }
+    }
+
+    #[test]
+    fn extend_keeps_the_start_of_an_angled_wall_when_ends_swap_x_order() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "Shift", "expression": "-1 mm"}));
+        run(&mut s, "sketch.create", json!({"name": "Foot", "plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], ["Shift", 100]], "closed": false}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "Foot", "distance": 60, "curves": ["l1"], "body_name": "S"}));
+        run(&mut s, "surface.extend", json!({"body": "S", "edges": [[0, 0, 30]], "distance": 10}));
+        for shear in [1, -1] {
+            resize_sheet(&mut s, "Shift", shear);
+            let bb = bbox(&s, "S");
+            assert!(bb.min.y < -9. && (bb.max.y - 100.).abs() < 1e-6, "{bb:?}");
+            assert!(bb.min.z.abs() < 1e-6 && (bb.max.z - 60.).abs() < 1e-6, "{bb:?}");
+        }
+    }
+
+    #[test]
+    fn extend_on_a_cylinder_allows_final_only_cache_adoption() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "T"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "T", "distance": 10, "body_name": "Tube"}));
+        run(&mut s, "surface.extend", json!({"body": "Tube", "edges": [[0, 5, 10]], "distance": 3}));
+        let doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+        let pick = &doc.features.last().unwrap().edge_names[0];
+        assert!(pick.contains('~') && !pick.contains("#[rim:"));
+        // A cylinder from before the format change settles once, keeping the same pick.
+        let mut old = doc.clone();
+        let FeatureKind::SurfaceExtend { numbered_edges, .. } = &mut old.features.last_mut().unwrap().kind else { panic!() };
+        *numbered_edges = false;
+        let reopened = Session::new(old);
+        assert_eq!(&reopened.doc.features.last().unwrap().edge_names[0], pick);
+        assert!(reopened.doc.with_settled_sheet_picks(&reopened.model).is_none());
+        let saved = s.model.saved(&s.doc).unwrap();
+        let pieces: Vec<_> = (0..saved.bodies.len()).map(|i| vec![(i, 1 << 20)]).collect();
+        let (thinned, _, _) = saved.thinned(&pieces, 0).unwrap();
+        assert_eq!(thinned.records["states"].as_array().unwrap().len(), 1);
+        let adopted = solidcraft_doc::Model::adopt_final_only(&doc, &thinned).unwrap();
+        assert!(adopted.has_unkept(), "a seam has no simple rim to settle");
+        assert!(doc.with_settled_sheet_picks(&adopted).is_none());
+    }
+
+    #[test]
+    fn extend_keeps_the_far_side_of_a_deeper_patch() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "H", "expression": "60 mm"}));
+        run(&mut s, "sketch.create", json!({"name": "R", "plane": "XY"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, "H"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "R", "body_name": "S"}));
+        run(&mut s, "surface.extend", json!({"body": "S", "edges": [[50, 60, 0]], "distance": 10}));
+        resize_sheet(&mut s, "H", 140);
+        let bb = bbox(&s, "S");
+        assert!((area(&s, "S") - 15000.).abs() < 1e-6, "{bb:?}");
+        assert!(bb.min.y.abs() < 1e-6 && (bb.max.y - 150.).abs() < 1e-6, "{bb:?}");
+    }
+
+    #[test]
+    fn extend_keeps_the_step_when_it_passes_the_middle_of_a_patch() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "Step", "expression": "40 mm"}));
+        run(&mut s, "sketch.create", json!({"name": "L", "plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 0], [100, 30], ["Step", 30], ["Step", 60], [0, 60]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "L", "body_name": "S"}));
+        run(&mut s, "surface.extend", json!({"body": "S", "edges": [[40, 45, 0]], "distance": 5}));
+        resize_sheet(&mut s, "Step", 55);
+        // The front strip stays 100 × 30. Only the back strip grows from 55 to 60.
+        let got = area(&s, "S");
+        let bb = bbox(&s, "S");
+        assert!((got - (100. + 60.) * 30.).abs() < 1e-6, "{got}");
+        assert!(bb.min.y.abs() < 1e-6 && (bb.max.x - 100.).abs() < 1e-6, "{bb:?}");
     }
 
     /// Walls extruded to a parameter's height and their top rim patched (#33103). The patch kept
