@@ -33,7 +33,9 @@
 
 use std::cell::Cell;
 
-use solidcore::blend::band_islands::{chord_radius, holds_more, islands_in_band, BandIsland};
+use solidcore::blend::band_islands::{
+    bored_beside_holes, chord_radius, holds_more, islands_in_band, BandIsland,
+};
 use solidcore::blend::fillet_executive::session::with_features_kept_in_fills;
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
 use solidcore::geom::attribute::{Attribute, AttributeHandle, Behavior};
@@ -97,7 +99,14 @@ pub fn lost_beside(
     };
     let islands = crate::session::with_body("blend_band_features", &copy, |k, b| {
         let chord = chord_radius(k, b, e, reach)?;
-        islands_in_band(k, b, &[(e, reach), (e, chord)]).map(Some)
+        let picked = [(e, reach), (e, chord)];
+        let mut islands = islands_in_band(k, b, &picked)?;
+        match bored_beside_holes(k, b, &picked) {
+            Ok(beside) => islands.extend(beside),
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(_) => {} // (the others are still watched)
+        }
+        Ok(Some(islands))
     });
     let mut islands = match islands {
         Ok(Some(islands)) => islands,

@@ -108,6 +108,113 @@ pub fn islands_in_band(
     Ok(found)
 }
 
+/// The bosses with a hole in their top that stand beside a hole in the face of a concave one of the
+/// `picked` edges, in one rim with it, which [`islands_in_band`] doesn't take: a hole right through
+/// leads on to the rest of the part. As islands of their tops alone, inside the bands.
+///
+/// # Errors
+/// A failed read of the topology or geometry, and a cancellation.
+pub fn bored_beside_holes(
+    k: &mut Kernel,
+    b: &mut Brep,
+    picked: &[(EdgeId, f64)],
+) -> Result<Vec<BandIsland>> {
+    let zone = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
+    let mut found: Vec<BandIsland> = Vec::new();
+    for &(e, r) in picked {
+        let width = band_width(r, wedge_at_middle(k, b, e)?) * BAND_MARGIN;
+        if !(width.is_finite() && width > 0.0) || !is_concave_edge(k, b, e)? {
+            continue;
+        }
+        for face in edge::faces(b, e, None)? {
+            for l in crate::topology::face::p2::loops(b, face, false, None)? {
+                if loopuse::is_outer_loop(b, l)? {
+                    continue;
+                }
+                let rim: Vec<EdgeId> = loopuse::loop_edges(b, l)?.into_iter().flatten().collect();
+                let mut rises = Vec::new();
+                for &g in &rim {
+                    if is_concave_edge(k, b, g)? {
+                        rises.push(g);
+                    }
+                }
+                if rises.is_empty()
+                    || rises.len() == rim.len()
+                    || !rim_in_band(k, b, &rim, e, width)?
+                {
+                    continue;
+                }
+                for foot in rises {
+                    if let Some(boss) = bored_on(k, b, (foot, face), zone)? {
+                        if !found.iter().any(|i| i.far == boss.far) {
+                            found.push(boss);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The boss whose wall stands on `face` at the edge `foot`, where its top has a hole in it:
+/// [`bored_beside_holes`].
+///
+/// # Errors
+/// A failed read, and a cancellation.
+fn bored_on(
+    k: &Kernel,
+    b: &mut Brep,
+    (foot, face): (EdgeId, FaceId),
+    zone: f64,
+) -> Result<Option<BandIsland>> {
+    let Some(sfu) = crate::topology::face::p2::outer_faceuse(b, face)? else {
+        return Ok(None);
+    };
+    let up = face_normal_at_edge(k, b, foot, face, sfu)?.normal.value;
+    let Some(curve) = b.edge(foot)?.curve.as_ref() else {
+        return Ok(None);
+    };
+    let at = curve.evaluate_point(k, edge::interval(b, foot)?.evaluate(0.5))?;
+    let mut top: Option<(f64, FaceId)> = None;
+    for wall in edge::faces(b, foot, None)? {
+        if wall == face {
+            continue;
+        }
+        for e in crate::topology::face::p4::edges(b, wall, None, false, None)? {
+            for f in edge::faces(b, e, None)? {
+                if f == wall || f == face {
+                    continue;
+                }
+                let height = (face_internal_point(k, b, f)? - at).dot(up);
+                if height > 2.0 * zone && top.is_none_or(|(best, _)| height > best) {
+                    top = Some((height, f));
+                }
+            }
+        }
+    }
+    let Some((height, far)) = top else {
+        return Ok(None);
+    };
+    let (bores, brim) = bored(k, b, far, (height, up), zone)?;
+    // from over the boss, by its top's edge, to a little inside it
+    let off = up * -probe_step(height, zone);
+    let Some(&[_, over]) = brim.first() else {
+        return Ok(None);
+    };
+    Ok(Some(BandIsland {
+        faces: BTreeSet::from([far]),
+        at,
+        probe: over + off * 2.0,
+        around: Vec::new(),
+        bores,
+        brim,
+        fills: true,
+        far,
+        off,
+    }))
+}
+
 /// How far from the edge, in band widths, every point of an island's rim lies: the islands
 /// this module takes are the small holes and bosses beside a round, not the rest of the part
 /// past a rim the round runs out over.
