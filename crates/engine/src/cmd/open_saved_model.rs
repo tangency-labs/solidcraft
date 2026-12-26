@@ -1334,24 +1334,87 @@ struct BuildsNow {
     name: String,
     /// The bodies it changed, made or used up, and those that show its work since ([`reached`]).
     bodies: BTreeSet<String>,
+    /// Those of them that stay as saved: a later step had worked on them ([`WorkedOn`]).
+    stay: BTreeSet<String>,
+}
+
+/// What a step worked on that the saved model built and that fails in the rebuild.
+struct WorkedOn {
+    /// Its place in the timeline.
+    at: usize,
+    /// The bodies it takes by name and those it changed, made or used up, as they are called now;
+    /// `None` where the file has no state from before or after it.
+    bodies: Option<BTreeSet<String>>,
+}
+
+/// The steps of `opened` that `saved` built and that fail in `model`, the rebuild, with the bodies
+/// each worked on; `now_called` is the name a body has now.
+fn worked_on(opened: &Document, saved: &SavedModel, model: &solidcraft_doc::Model, now_called: &dyn Fn(&str) -> String) -> Vec<WorkedOn> {
+    let failing = saved.no_longer_building(opened, model);
+    if failing.is_empty() {
+        return Vec::new();
+    }
+    let after = saved.states_after().unwrap_or_default();
+    let place = |id: u64| opened.features.iter().position(|f| f.id == id);
+    let worked = |(id, before): (u64, Option<Arc<ModelState>>)| {
+        let at = place(id)?;
+        let bodies = before.zip(after.get(at).cloned().flatten()).map(|(before, after)| {
+            let named = opened.features.get(at).map(|f| works_on(&f.kind, &before)).unwrap_or_default();
+            named.into_iter().chain(changed_between(&before, &after)).map(|name| now_called(&name)).collect()
+        });
+        Some(WorkedOn { at, bodies })
+    };
+    failing.into_iter().filter_map(worked).collect()
+}
+
+/// The bodies that are only in one of the two states or have another shape in the other.
+fn changed_between(before: &ModelState, after: &ModelState) -> BTreeSet<String> {
+    let changed = before.bodies.iter().filter(|b| after.body(&b.name).is_none_or(|now| !now.body.same_shape(&b.body)));
+    changed.chain(after.bodies.iter().filter(|b| before.body(&b.name).is_none())).map(|b| b.name.clone()).collect()
 }
 
 /// The steps of `doc`, whose rebuild is `model`, that failed when `saved` was saved and build now,
 /// and whose work one of the bodies `shown`, shown as rebuilt, has in it. What else such a step
 /// reached is shown as rebuilt too, so a further step that reached that is one of them.
-fn building_now(doc: &Document, opened: &Document, model: &solidcraft_doc::Model, saved: &SavedModel, shown: &BTreeSet<String>) -> Vec<BuildsNow> {
+///
+/// Not so a body that a later step had worked on when the design was saved and that step fails now:
+/// the rebuild has not that work, so the body stays as saved. One of a link (`linked`) can't stay, and
+/// one the step itself changes is where the body it used up went.
+fn building_now(
+    doc: &Document,
+    opened: &Document,
+    model: &solidcraft_doc::Model,
+    saved: &SavedModel,
+    shown: &BTreeSet<String>,
+    linked: &dyn Fn(&str) -> bool,
+) -> Vec<BuildsNow> {
     if shown.is_empty() {
         return Vec::new();
     }
     let built = saved.built_features();
+    let renames = opened.body_renames_to(doc);
+    let worked = worked_on(opened, saved, model, &|name| renames.get(name).cloned().unwrap_or_else(|| name.to_string()));
+    let now = model.state();
+    let stay_as_saved = |step: u64, bodies: &BTreeSet<String>| -> BTreeSet<String> {
+        let Some(place) = opened.features.iter().position(|f| f.id == step) else { return BTreeSet::new() };
+        let own = model.result(step).map(|r| changed_between(&model.state_before(step), &r.state)).unwrap_or_default();
+        let later = |name: &String| worked.iter().any(|w| w.at > place && w.bodies.as_ref().is_none_or(|bodies| bodies.contains(name)));
+        let stays = |name: &&String| !linked(name) && (now.body(name).is_none() || !own.contains(*name)) && later(name);
+        bodies.iter().filter(stays).cloned().collect()
+    };
     let mut others: Vec<BuildsNow> = model
         .results
         .iter()
         .filter(|r| !r.skipped && r.error.is_none() && !built.contains(&r.id))
         // One edited since the design opened builds for the edit.
         .filter(|r| opened.feature(r.id).is_some_and(|f| doc.feature(r.id) == Some(f)))
-        .map(|r| BuildsNow { name: r.name.clone(), bodies: reached(doc, model, r.id) })
+        .map(|r| (r, reached(doc, model, r.id)))
+        .filter(|(_, bodies)| !bodies.is_empty())
+        .map(|(r, bodies)| BuildsNow { name: r.name.clone(), stay: stay_as_saved(r.id, &bodies), bodies })
         .collect();
+    for step in &mut others {
+        step.bodies.retain(|name| !step.stay.contains(name));
+    }
     let mut shown = shown.clone();
     let mut found = Vec::new();
     while let Some(at) = others.iter().position(|step| !step.bodies.is_disjoint(&shown)) {
@@ -1370,24 +1433,17 @@ fn reached(doc: &Document, model: &solidcraft_doc::Model, feature: u64) -> BTree
     let mut found = BTreeSet::new();
     for step in model.results.iter().skip_while(|r| r.id != feature).filter(|r| !r.skipped && r.error.is_none()) {
         let (before, after) = (model.state_before(step.id), &step.state);
-        let gone_or_new = || {
-            let gone = before.bodies.iter().filter(|b| after.body(&b.name).is_none());
-            gone.chain(after.bodies.iter().filter(|b| before.body(&b.name).is_none())).map(|b| b.name.clone())
-        };
-        let changed =
-            || before.bodies.iter().filter(|b| after.body(&b.name).is_some_and(|now| !now.body.same_shape(&b.body))).map(|b| b.name.clone());
         if step.id == feature {
-            found.extend(gone_or_new().chain(changed()));
+            found.extend(changed_between(&before, after));
             continue;
         }
         let Some(f) = doc.feature(step.id) else { continue };
         if !works_on(&f.kind, &before).iter().any(|name| found.contains(name)) {
             continue;
         }
-        found.extend(gone_or_new());
-        if matches!(f.kind, FeatureKind::Combine { .. }) {
-            found.extend(changed());
-        }
+        let both = |name: &String| before.body(name).is_some() && after.body(name).is_some();
+        let combine = matches!(f.kind, FeatureKind::Combine { .. });
+        found.extend(changed_between(&before, after).into_iter().filter(|name| combine || !both(name)));
     }
     found
 }
@@ -1406,17 +1462,23 @@ fn works_on(kind: &FeatureKind, state: &ModelState) -> Vec<String> {
 
 /// What is said of the step `step`, which builds now: `linked` are the bodies of linked components
 /// it reached, each with its component, `gone` the saved bodies the rebuild has no more because of
-/// it, and `as_rebuilt` the others shown as rebuilt with it.
-fn builds_now(step: &BuildsNow, linked: &[(String, String)], gone: &[String], as_rebuilt: &[String]) -> String {
+/// it, and `as_rebuilt` the others shown as rebuilt with it; `kept` are those that stay as saved.
+fn builds_now(step: &BuildsNow, linked: &[(String, String)], gone: &[String], as_rebuilt: &[String], kept: &[String]) -> String {
     let mut said = format!("{} failed when this design was saved and builds in this version of SolidCraft", step.name);
     if let Some((body, component)) = linked.iter().find(|(body, _)| step.bodies.contains(body)) {
-        said += &format!(". Its work shows on {body}, which follows the file of the linked component {component}, so all of what it does is shown");
+        said += &format!(". Its work shows on {body}, which follows the file of the linked component {component}");
+        if kept.is_empty() {
+            said += ", so all of what it does is shown";
+        }
     }
     if !gone.is_empty() {
         said += &format!(". Used up by it now, and not kept as saved: {}", gone.join(", "));
     }
     if !as_rebuilt.is_empty() {
         said += &format!(". Shown as rebuilt with it, not kept as saved: {}", as_rebuilt.join(", "));
+    }
+    if !kept.is_empty() {
+        said += &format!(". Not shown as rebuilt with it, because later steps had worked on it when the design was saved: {}", kept.join(", "));
     }
     said
 }
@@ -1811,21 +1873,27 @@ fn keep_bodies(
     let edited_too = edited.into_iter().flat_map(|edited| edited.changed.iter().map(String::as_str));
     let linked: Vec<(String, String)> =
         changes.iter().map(|(body, _, _)| body.name.as_str()).chain(edited_too).filter_map(|name| Some((name.to_string(), link_of(name)?))).collect();
-    let now_built = building_now(&before.doc, opened, &s.model, model, &linked.iter().map(|(name, _)| name.clone()).collect());
-    // Each with the first step that reached it: the saved bodies gone, and those shown as rebuilt.
-    let mut with_step: Vec<[Vec<String>; 2]> = now_built.iter().map(|_| Default::default()).collect();
+    let shown_linked = linked.iter().map(|(name, _)| name.clone()).collect();
+    let now_built = building_now(&before.doc, opened, &s.model, model, &shown_linked, &|name| link_of(name).is_some());
+    // Each with the first step that reached it: the saved bodies gone, those shown as rebuilt, and those that stay.
+    let mut with_step: Vec<[Vec<String>; 3]> = now_built.iter().map(|_| Default::default()).collect();
     let mut candidates: Vec<(&ModelBody, String, bool, Frozen, std::collections::BTreeSet<String>)> = Vec::new();
     for (body, why, still_built) in changes {
         let why = why.unwrap_or_default();
         let component = link_of(&body.name);
         let step = now_built.iter().position(|step| step.bodies.contains(&body.name));
-        if let Some([gone, as_rebuilt]) = step.and_then(|at| with_step.get_mut(at)).filter(|_| component.is_none() || !still_built) {
+        if let Some([gone, as_rebuilt, _]) = step.and_then(|at| with_step.get_mut(at)).filter(|_| component.is_none() || !still_built) {
             if still_built {
                 as_rebuilt.push(format!("{} ({why})", body.name));
             } else {
                 gone.push(body.name.clone());
             }
             continue;
+        }
+        if step.is_none()
+            && let Some([.., kept]) = now_built.iter().position(|step| step.stay.contains(&body.name)).and_then(|at| with_step.get_mut(at))
+        {
+            kept.push(body.name.clone());
         }
         if let Some(component) = component {
             warnings.push(format!(
@@ -1845,7 +1913,7 @@ fn keep_bodies(
             Err(e) => warnings.push(not_kept(&body.name, &why, &e.to_string())),
         }
     }
-    warnings.extend(now_built.iter().zip(&with_step).map(|(step, [gone, as_rebuilt])| builds_now(step, &linked, gone, as_rebuilt)));
+    warnings.extend(now_built.iter().zip(&with_step).map(|(step, [gone, as_rebuilt, kept])| builds_now(step, &linked, gone, as_rebuilt, kept)));
     if candidates.is_empty() && (total > 0 || used.is_empty()) {
         return (warnings, BTreeMap::new());
     }
@@ -3206,6 +3274,101 @@ mod tests {
         assert_eq!(now.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), [a.as_str(), "E"], "{now:?}");
         let said = super::keep_saved_model(&mut s, &model).join(" ");
         assert_eq!(sizes(&s), of(&[(&a, 1117.0), ("E", 8.0)]), "{said}");
+    }
+
+    /// #41275, review: the tool was worked on after the Combine that failed, so it holds work the
+    /// rebuild has not: it stays as saved, as D does above, and Undo shows the design rebuilt. It is used
+    /// up where the later step was suppressed, worked on another body, or builds now: a fillet of
+    /// radius 1 on its edge at x = y = 12 takes 4 (1 - pi / 4) = 0.858, off the block B was joined to too.
+    #[test]
+    fn a_tool_later_steps_worked_on_stays_when_its_combine_builds_now() {
+        type Then<'a> = &'a dyn Fn(&mut Session, &str);
+        let boxed = |s: &mut Session, name: &str, side: f64, at: f64| {
+            s.execute(
+                "solid.box",
+                &json!({"body_name": name, "length": side, "width": side, "height": side, "corner": [at, at, at], "operation": "new"}),
+            )
+            .unwrap();
+        };
+        let run = |s: &mut Session, command: &str, params: serde_json::Value| {
+            s.execute(command, &params).unwrap();
+        };
+        let moved = json!({"bodies": ["B"], "translate": [200, 0, 0], "name": "M"});
+        let cases: [(&str, Then, &[(&str, f64)]); 8] = [
+            ("moved away", &|s, _| run(s, "solid.move", json!({"bodies": ["B"], "translate": [200, 0, 0]})), &[("B", 64.0)]),
+            ("scaled", &|s, _| run(s, "solid.scale", json!({"bodies": ["B"], "factor": "2"})), &[("B", 512.0)]),
+            // D shares 2 x 2 x 2 with B
+            (
+                "D joined to it",
+                &|s, _| {
+                    boxed(s, "D", 5.0, 10.0);
+                    combine(s, "C2", "B", "D", "join", false);
+                },
+                &[("B", 181.0)],
+            ),
+            (
+                "it cuts D and is kept",
+                &|s, _| {
+                    boxed(s, "D", 5.0, 10.0);
+                    combine(s, "C2", "D", "B", "cut", true);
+                },
+                &[("B", 64.0), ("D", 117.0)],
+            ),
+            ("an edge rounded", &|s, _| run(s, "solid.fillet", json!({"edges": [[12, 12, 10]], "radius": 1})), &[("B", 63.142)]),
+            (
+                "moved, suppressed",
+                &|s, _| {
+                    run(s, "solid.move", moved.clone());
+                    run(s, "timeline.suppress", json!({"feature": "M", "suppressed": true}));
+                },
+                &[],
+            ),
+            ("another body", &|s, _| boxed(s, "E", 1.0, 50.0), &[("E", 1.0)]),
+            ("the linked body moved", &|s, a| run(s, "solid.move", json!({"bodies": [a], "translate": [0, 200, 0]})), &[]),
+        ];
+        for (operation, size) in [("cut", 992.0), ("join", 1056.0)] {
+            for (what, then, rest) in &cases {
+                // The steps after it are made with C1 refused, as they were then.
+                let (mut s, a) = linked_with(false, &|s, a| {
+                    combine(s, "C1", a, "B", operation, false);
+                    let listed = |s: &mut Session, on: bool| {
+                        let mut doc = (*s.doc).clone();
+                        for f in doc.features.iter_mut().filter(|f| f.name == "C1") {
+                            if let solidcraft_doc::FeatureKind::Combine { target, tools, .. } = &mut f.kind {
+                                tools.truncate(1);
+                                tools.extend(on.then(|| target.clone()));
+                            }
+                        }
+                        s.set_doc(doc);
+                        s.refresh();
+                    };
+                    listed(s, true);
+                    then(s, a);
+                    listed(s, false);
+                });
+                let model = saved_refusing(&s, &["C1"]);
+                let steps = s.undo.len();
+                let rebuilt = sizes(&s);
+                let said = super::keep_saved_model(&mut s, &model).join(" ");
+                // The joined block has B's edge, so the fillet is on it.
+                let on_the_block = operation == "join" && *what == "an edge rounded";
+                let rest = if on_the_block { &[] } else { *rest };
+                let shown = sizes(&s);
+                for body in of(&[(&a, if on_the_block { 1055.142 } else { size })]).into_iter().chain(of(rest)) {
+                    assert!(shown.contains(&body), "{operation}, {what}: {body:?} of {shown:?}: {said}");
+                }
+                assert!(said.contains("C1 failed when this design was saved"), "{operation}, {what}: {said}");
+                let stays = rest.iter().any(|(name, _)| *name == "B");
+                assert_eq!(shown.iter().any(|(name, _)| name == "B"), stays, "{operation}, {what}: {shown:?}: {said}");
+                assert_eq!(said.contains("later steps had worked on it when the design was saved: B"), stays, "{operation}, {what}: {said}");
+                assert_eq!(said.contains("not kept as saved: B"), !stays, "{operation}, {what}: {said}");
+                assert_eq!(s.undo.len(), steps + usize::from(stays), "{operation}, {what}");
+                if stays {
+                    s.execute("edit.undo", &json!({})).unwrap();
+                    assert_eq!(sizes(&s), rebuilt, "{operation}, {what}, after Undo");
+                }
+            }
+        }
     }
 
     /// #41275, with the linked body edited while the design was rebuilt beside the window: the tool is
