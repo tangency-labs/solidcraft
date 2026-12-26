@@ -41498,6 +41498,224 @@ fn blends_taking_a_plus_whole_leave_no_wedge_at_its_inside_corners() {
     }
 }
 
+/// A slab `length` x `width` from the origin, `height` high, its end at x = 0 an arc through
+/// `(-bulge, width / 2)` (a notch, `bulge` negative), and the four edges of its top.
+fn slab_with_an_arc_end(length: f64, width: f64, height: f64, bulge: f64) -> (Body, [usize; 4]) {
+    let half = width / 2.0;
+    let radius = (half * half + bulge * bulge) / (2.0 * bulge.abs());
+    // the centre, and the arc from (0, width) to (0, 0) about it: counter-clockwise bulging out,
+    // clockwise in a notch
+    let centre = bulge.signum() * (radius - bulge.abs());
+    let turn = 2.0 * half.atan2(radius - bulge.abs());
+    let line = |start: [f64; 2], end: [f64; 2]| Curve::Line {
+        start: [start[0], start[1], 0.0],
+        end: [end[0], end[1], 0.0],
+    };
+    let profile = [
+        line([0.0, 0.0], [length, 0.0]),
+        line([length, 0.0], [length, width]),
+        line([length, width], [0.0, width]),
+        Curve::Arc {
+            center: [centre, half, 0.0],
+            axis: [0.0, 0.0, bulge.signum()],
+            reference: [-centre / radius, half / radius, 0.0],
+            radius,
+            start: 0.0,
+            end: turn,
+        },
+    ];
+    let b = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        height,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let top = [
+        edge_at(&b, [length / 2.0, 0.0, height]),
+        edge_at(&b, [length, half, height]),
+        edge_at(&b, [length / 2.0, width, height]),
+        edge_at(&b, [-bulge, half, height]),
+    ];
+    (b, top)
+}
+
+/// Every top edge of a slab 20 x 6 x 15 with an arc for its end, rounded or chamfered at half its
+/// width, takes the top whole (tangency-labs/solidcraft#32838): the blends of the long edges meet
+/// along its middle. The arc bulges out by 2, by 3 (a half circle, tangent to the sides) or in
+/// by 1. The straight edges alone decide that size: the top is deepest along its middle, clear of
+/// the arc. Main failed there with no size and no cause.
+///
+/// The section `d` in from every wall has the straight part `(L - d - c) (W - 2d)`, `c` the arc's
+/// centre along x, and with `h = W / 2 - d` and `q` the arc's radius less `d` (plus `d` in the
+/// notch) the arc's `h sqrt(q^2 - h^2) + q^2 asin(h / q)`, added, or taken off in the notch. A
+/// chamfer takes it over the depths 0 to `s`; a round has `d = r (1 - cos u)` at `r sin u` over
+/// its axes, so `r cos u du` of height. Simpson's rule: 1835.7274 for the round of the end
+/// bulging by 2, 1914.2522 by 3, 1649.8999 for the notch.
+#[test]
+fn blends_taking_a_top_with_an_arc_end_whole_build_its_ridge() {
+    let (length, width, height) = (20.0, 6.0, 15.0);
+    let size: f64 = width / 2.0;
+    for bulge in [2.0, 3.0, -1.0_f64] {
+        let radius = (size * size + bulge * bulge) / (2.0 * bulge.abs());
+        let centre = bulge.signum() * (radius - bulge.abs());
+        let section = |d: f64| {
+            let h = size - d;
+            let q = radius - bulge.signum() * d;
+            let arc = h * (q * q - h * h).max(0.0).sqrt() + q * q * (h / q).min(1.0).asin();
+            (length - d - centre) * 2.0 * h + bulge.signum() * arc
+        };
+        let simpson = |f: &dyn Fn(f64) -> f64, to: f64| {
+            let n = 2000_u32;
+            let step = to / f64::from(n);
+            let sum: f64 = (0..=n)
+                .map(|i| {
+                    let weight = if i == 0 || i == n {
+                        1.0
+                    } else if i % 2 == 1 {
+                        4.0
+                    } else {
+                        2.0
+                    };
+                    weight * f(f64::from(i) * step)
+                })
+                .sum();
+            sum * step / 3.0
+        };
+        for kind in [Blend::Round, Blend::Chamfer] {
+            let (b, top) = slab_with_an_arc_end(length, width, height, bulge);
+            assert!(rel(volume(&b), section(0.0) * height) < 1e-9, "{bulge}");
+            let made = blend(&b, kind, &top, &[size], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{kind:?}, bulge {bulge}: {e:?}"));
+            assert_eq!(made.made.len(), 4, "{kind:?}, bulge {bulge}");
+            assert!(
+                b.check(CheckLevel::All).unwrap().is_valid(),
+                "{kind:?}, bulge {bulge}"
+            );
+            // the bottom, four sides and four blends, as a block's
+            assert_eq!(b.counts().unwrap(), [9, 17, 10], "{kind:?}, bulge {bulge}");
+            let blended = if kind == Blend::Round {
+                simpson(
+                    &|u: f64| section(size * (1.0 - u.cos())) * size * u.cos(),
+                    PI / 2.0,
+                )
+            } else {
+                simpson(&section, size)
+            };
+            let want = section(0.0) * (height - size) + blended;
+            assert!(
+                rel(volume(&b), want) < 1e-7,
+                "{kind:?}, bulge {bulge}: {} vs {want}",
+                volume(&b)
+            );
+        }
+    }
+}
+
+/// The part of tangency-labs/solidcraft#32838: a slab 1 wide whose arc end, of radius 0.50038,
+/// bulges by 0.52, a little past the half circle, so that it meets the sides at inside corners of
+/// 2 degrees. Rounded at 0.5 all round its top the sides' rounds meet, and what the arc's round
+/// leaves is a speck 0.0004 in radius. No blend made alone and intersected is right at an inside
+/// corner, so it is refused, saying that the face is used up and naming a size, which builds. Main
+/// failed at a corner, naming neither.
+#[test]
+fn rounds_using_up_a_top_with_an_arc_past_the_half_circle_name_a_size_that_builds() {
+    for size in [0.5, 0.5001] {
+        let (b, top) = slab_with_an_arc_end(1.16, 1.0, 10.0, 0.52);
+        let before = volume(&b);
+        let refused = blend(&b, Blend::Round, &top, &[size], &[], Corners::Filled);
+        let Err(Error::TooLarge {
+            size: named,
+            builds: true,
+            why: Some(solidcore_ops::RoomReason::FaceConsumed),
+            ..
+        }) = refused
+        else {
+            panic!("{size}: {refused:?}")
+        };
+        assert!(named > 0.48 && named < 0.5, "{size}: {named}");
+        assert_eq!(b.counts().unwrap(), [6, 12, 8], "{size}");
+        assert!(rel(volume(&b), before) < 1e-12, "{size}");
+        blend(&b, Blend::Round, &top, &[named], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{size}, at {named}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{size}");
+    }
+}
+
+/// Faces with an arc for an end that the size their straight edges alone give does not take whole
+/// as its limit (tangency-labs/solidcraft#32838).
+///
+/// A slab 1 x 6 with an end bulging by 1: its straight edges are 3 from the point `(-2, 3)`, past
+/// the arc, while the top is no deeper than 1 (half its 2 mm along the middle). Rounds and
+/// chamfers at 3 are past its limit and refused, the slab as it was.
+///
+/// Sides that part from a straight end 4 wide (x = 20) to an arc 16 wide (x = 0): the point as far
+/// from the end as from both sides is `d = 2 / tan((90 deg - atan 0.3) / 2)` = 2.68806 deep, but the
+/// top is deeper toward the arc. What a round of 2.6881 uses up is the end's edge, not the top, and
+/// the refusal says so and names a size that builds.
+#[test]
+fn a_top_with_an_arc_end_is_not_at_its_limit_off_the_face_or_where_its_sides_part() {
+    for kind in [Blend::Round, Blend::Chamfer] {
+        let (b, top) = slab_with_an_arc_end(1.0, 6.0, 15.0, 1.0);
+        let before = volume(&b);
+        let refused = blend(&b, kind, &top, &[3.0], &[], Corners::Filled);
+        assert!(refused.is_err(), "{kind:?}: {refused:?}");
+        assert_eq!(b.counts().unwrap(), [6, 12, 8], "{kind:?}");
+        assert!(rel(volume(&b), before) < 1e-12, "{kind:?}");
+    }
+
+    // the arc from (0, 8) through (-3, 0) to (0, -8)
+    let radius = (64.0 + 9.0) / 6.0;
+    let centre = radius - 3.0;
+    let line = |start: [f64; 2], end: [f64; 2]| Curve::Line {
+        start: [start[0], start[1], 0.0],
+        end: [end[0], end[1], 0.0],
+    };
+    let profile = [
+        line([0.0, -8.0], [20.0, -2.0]),
+        line([20.0, -2.0], [20.0, 2.0]),
+        line([20.0, 2.0], [0.0, 8.0]),
+        Curve::Arc {
+            center: [centre, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [-centre / radius, 8.0 / radius, 0.0],
+            radius,
+            start: 0.0,
+            end: 2.0 * 8.0_f64.atan2(centre),
+        },
+    ];
+    let b = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        15.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let top = [
+        edge_at(&b, [10.0, -5.0, 15.0]),
+        edge_at(&b, [20.0, 0.0, 15.0]),
+        edge_at(&b, [10.0, 5.0, 15.0]),
+        edge_at(&b, [-3.0, 0.0, 15.0]),
+    ];
+    let refused = blend(&b, Blend::Round, &top, &[2.6881], &[], Corners::Filled);
+    let Err(Error::TooLarge {
+        size: named,
+        builds: true,
+        why: Some(solidcore_ops::RoomReason::CornersTakeWholeEdge),
+        ..
+    }) = refused
+    else {
+        panic!("{refused:?}")
+    };
+    assert!(named > 2.6 && named < 2.6881, "{named}");
+    blend(&b, Blend::Round, &top, &[named], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+}
+
 /// Two chamfers on a rib's top edges at half its width meet on one line, the top gone (a
 /// roof). A part per billion over that size is the same coincidence and builds the same roof;
 /// main refused it as the bands overlapping. Volume `L W H - L s^2`, two triangles `s^2 / 2`

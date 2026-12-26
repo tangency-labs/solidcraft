@@ -35,6 +35,12 @@
 //! centre). Every edge at their ends is convex, as a mitre's third edge is: at an inside corner
 //! a chamfer alone ends at the corner, not at its plane.
 //!
+//! An edge of the face may be curved (a slab whose end is an arc, tangent to its sides or not):
+//! its blend alone runs on past its ends, or meets a neighbour's across a smooth joint at one
+//! section, as the blends together do, so the same intersection holds. The kernel names the event
+//! there only where the straight edges alone decide the face's depth
+//! ([`polygon_fit`](solidcore::blend::fillet_executive::session::fit_size::polygon_fit)).
+//!
 //! Volumes of the limiting bodies (pinned in the blend tests): a block `L × W × H` (`L ≥ W`), its
 //! four top edges chamfered at `W / 2`, keeps `L W (H − W/2) + W² (3L − W) / 12` (a hip roof);
 //! rounded at `r = W / 2`, `L W (H − r) + π r² (L − W) / 2 + 8 r³ / 3` (at height `t` over the
@@ -65,7 +71,7 @@ impl AttributeHandlers for TakenWholeMade {}
 /// which the kernel refused as taking polygon faces whole exactly at their limit, built as the
 /// module says. `body` takes the result; the faces the blends made, by index in its face list.
 /// `None`, `body` untouched, where the blends are not such (two sizes, fewer than two edges, an
-/// edge concave or curved, an end not a mitre of two picked edges at a convex corner), a blend alone is refused
+/// edge concave or closed on itself, an end not a mitre of two picked edges at a convex corner), a blend alone is refused
 /// or an intersection gives nothing.
 ///
 /// # Errors
@@ -107,13 +113,11 @@ pub(super) fn at_limit_apart(
             }
         }
         for &e in &picked {
-            // convex and straight: a blend that adds material, or of a curved edge, is not this
+            // convex, with two ends: a blend that adds material, or of a whole rim, is not this
             if solidcore::blend::fillet_solver::p5::is_concave_edge(k, b, e)? {
                 return Ok(Ok(None));
             }
-            let straight = edge::evaluation_curve(b, e)?
-                .is_some_and(|c| matches!(c.kind(), solidcore::curve::curve::CurveKind::Line(_)));
-            if !straight {
+            if edge::is_closed(b, e)? {
                 return Ok(Ok(None));
             }
             // a chamfer of a straight edge between planes, alone, is the part cut by its plane

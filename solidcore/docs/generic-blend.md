@@ -1326,7 +1326,9 @@ Each cause is decided from its own geometry, before the construction that it wou
 - **A polygon face taken whole.** A plane face bounded by straight edges, every one blended, is taken
   whole once the balls reach its deepest point (`NoteFitOfPolygonsTakenWhole`'s bound). This is
   judged before the corners and the trace, whose rails would have no length. The refusal names
-  that depth, open.
+  that depth, open. Some of the edges may be curved (a slab with an arc for an end) where the
+  straight ones alone set that depth: a deepest point of theirs, on the face, that no curved edge's
+  ball reaches first (`polygon_fit`). Sides that part toward the curved edge set none.
 - **A collapsed offset.** A ball as wide as a face it rolls on (a cylinder or sphere of its radius,
   with the ball inside) has its offset of that face collapsed onto the axis or centre, so its centre
   is fixed. The zone it sweeps ends in a section of the ball only where the plane through an end of
