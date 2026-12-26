@@ -149,6 +149,7 @@ mod feature_edit;
 mod finish_field;
 #[cfg(test)]
 mod font_literals_tests;
+pub(crate) mod font_preview;
 pub mod fonts;
 pub mod forms_prototype;
 pub use solidcraft_ui_kit::frame;
@@ -377,6 +378,7 @@ pub(crate) mod pen_wheel;
 pub mod pencil;
 pub mod personal_sheet_rules;
 pub(crate) mod pick_index;
+pub(crate) mod pick_policy;
 pub(crate) mod place_gizmo;
 mod plane_resize;
 mod plugin_events;
@@ -1953,6 +1955,12 @@ impl SolveApp {
             applied_system_fonts: false,
         };
         easyprint_ui::install(&mut app);
+        // Test-owned view memory: never the developer's per-user data folder.
+        #[cfg(test)]
+        {
+            app.docs.view_memory =
+                view_memory::Store::Folder(std::env::temp_dir().join(format!("solidcraft-ui-test-view-memory-{}", std::process::id())));
+        }
         app
     }
 
@@ -2101,6 +2109,8 @@ impl SolveApp {
         self.mesh_pictures = gpu::mesh_picture::MeshPictures::new(rs, egui_wgpu::RendererOptions::default());
         let (installed, stats, tess_ready) = solidcraft_viewport_egui::adopt(rs, built.built);
         self.viewport.gpu = Some(installed);
+        // wgpu rewrites each depth as `2z - w` there.
+        self.viewport.rounded_depth = rs.adapter.get_info().backend == egui_wgpu::wgpu::Backend::Gl;
         self.viewport.gpu_preparing = false;
         self.viewport.tess_ready = tess_ready;
         self.viewport.draw_stats = Some(stats);
@@ -3300,6 +3310,21 @@ impl SolveApp {
                 }
                 if id == "sketch.fillet" {
                     used_up_status(self, language, v);
+                }
+                if matches!(id, "sketch.delete" | "selection.delete")
+                    && v.get("released_patterns").and_then(Value::as_array).is_some_and(|patterns| !patterns.is_empty())
+                {
+                    // Part of a sketch pattern went, and the copies left are loose (#39672): say so, with Undo.
+                    self.set_status(tr!(language, "sketch.delete_pattern_released"), false);
+                    self.status_undo = true;
+                }
+                if matches!(id, "parameters.change" | "sketch.pattern.rectangular" | "sketch.pattern.circular")
+                    && let Some(lost) = v.get("lost_with_copies").and_then(Value::as_array).filter(|lost| !lost.is_empty())
+                {
+                    // What was on copies that a pattern no longer makes, or made anew, went with them (#39672).
+                    let count = lost.len().to_string();
+                    self.set_status(tr!(language, "sketch.lost_with_pattern_copies", count = &count), false);
+                    self.status_undo = true;
                 }
                 if id == "occurrence.ground" {
                     unground_joint_status(self, language, v);
@@ -5873,7 +5898,8 @@ impl SolveApp {
     /// on its own asks for its placement: two placements started at once would replace each
     /// other's read, so in a drop of several files an SVG goes in as it is drawn. While a dropped
     /// SVG is being placed, another drop is refused with a message: going in, it could open a
-    /// design or start a sketch and so cancel that placement.
+    /// design or start a sketch and so cancel that placement. Of several pictures only the last is
+    /// placed, and a message names the others.
     pub fn drop_paths(&mut self, paths: &[String]) {
         let paths: Vec<String> = paths.iter().filter(|p| !p.is_empty()).cloned().collect();
         if paths.is_empty() {
@@ -5887,6 +5913,18 @@ impl SolveApp {
         let alone = paths.len() == 1;
         for path in &paths {
             self.drop_one(path, alone);
+        }
+        // The Canvas tool holds one picture: of several, the last stays and the others are named.
+        let pictures: Vec<String> = paths
+            .iter()
+            .filter(|p| sketch_tools::is_canvas_image(p))
+            .map(|p| std::path::Path::new(p).file_name().map_or_else(|| p.clone(), |n| n.to_string_lossy().into_owned()))
+            .collect();
+        if let Some((placing, left)) = pictures.split_last()
+            && !left.is_empty()
+        {
+            let left = left.join(", ");
+            self.set_localized_status(tr!("ui.drop_one_picture", placing = placing, left = &left).to_string(), true);
         }
     }
 
@@ -6551,6 +6589,8 @@ impl SolveApp {
         frame_watch::enters(self, "control jobs");
         self.poll_control_jobs(ctx);
         self.drain_control(ctx);
+        // Panel replies must progress even when a clean view hides the plugin UI.
+        plugin_menu::poll(self);
         frame_watch::step(self, "control jobs");
         self.follow_view_request(true);
         self.return_from_extrude_view();
@@ -6978,7 +7018,7 @@ impl SolveApp {
         plugin_panels::prepare(self, ui.ctx());
         render_workspace::displayed::begin(self);
         let _blur_scope = self.blur.begin(ui.ctx());
-        value_step::set_enabled(ui.ctx(), self.preferences.step_values);
+        value_step::configure(ui.ctx(), self.preferences.step_values, self.preferences.wheel_focused_only);
         canvas::set_boxes_shown(ui.ctx(), self.preferences.value_boxes_in_view);
         canvas::share_box_drag(ui.ctx());
         if let Some(dock) = canvas::take_box_dock_change(ui.ctx()) {
@@ -7065,8 +7105,12 @@ impl SolveApp {
             view_windows::show_clean(self, ui);
             if matches!(self.dialog.as_ref().map(|dialog| &dialog.kind), Some(dialogs::Kind::InsertDesign(_))) {
                 dialogs::show(self, ui.ctx());
+            } else {
+                dialogs::poll_apply(self, ui.ctx());
             }
             insert_design_options::show(self, ui.ctx());
+            // The quit waits for its answer, clean view or not.
+            update::at_quit::show(self, ui.ctx());
             return;
         }
         if !self.embedded && !self.embed_editor {
@@ -7090,6 +7134,7 @@ impl SolveApp {
         forms_prototype::repair_prompt(self, ui.ctx());
         link_folders_prompt::show(self, ui.ctx());
         update::show(self, ui.ctx());
+        update::at_quit::show(self, ui.ctx());
         install::show(self, ui.ctx());
         // Settings › AI's Add agent dialog: Settings opens over Home too (#3483).
         if agent_chat::shown(self) {
@@ -7102,6 +7147,7 @@ impl SolveApp {
             app_bar_custom::home_escape(self, ui.ctx());
             home::show(self, ui);
             if self.home.open {
+                dialogs::poll_apply(self, ui.ctx());
                 // Agent detection runs in the background and is only received by `agent_chat::poll`
                 // Polling here is required for the detection to complete on Home
                 agent_chat::poll(self, ui.ctx());
@@ -7215,9 +7261,11 @@ impl SolveApp {
     }
 
     /// Whether the host can close: queued view preferences have reached disk, or quitting has
-    /// waited `view_memory::QUIT_WAIT` (10 s) for them (another process may hold their file).
+    /// waited `view_memory::QUIT_WAIT` (10 s) for them (another process may hold their file); and
+    /// what quitting does about the other programs from this installation is decided
+    /// (`update::at_quit`).
     pub fn ready_to_quit(&self) -> bool {
-        self.quit_requested && crate::view_memory::quit_may_proceed(&self.quit_wait)
+        self.quit_requested && crate::view_memory::quit_may_proceed(&self.quit_wait) && update::at_quit::settled(self)
     }
 
     fn show_workspace(&mut self, ui: &mut egui::Ui) {
@@ -7316,6 +7364,9 @@ impl SolveApp {
 
     fn request_must_hold_for(&self, req: &ControlRequest, target: control_job::JobTarget, waits: bool, shot_waits: bool) -> bool {
         shot_waits
+            // Panel entries must snapshot the committed feature, even when its apply result
+            // is ready but the dialog has not adopted it yet in this frame.
+            || (self.applying.is_some() && plugin_menu::is_panel_run(self, req.serial))
             || (!control_job::is_read_only_request(req) && waits && control_job::changes_the_design(&req.method))
             // An in-place link or point-cloud reload updates the shown design asynchronously (e.g.
             // after `component.finish_edit`), so follow-up design inspections wait for it to land
@@ -7329,14 +7380,24 @@ impl SolveApp {
             || (open_meshing::active(self) && req.method == "ui.screenshot")
     }
 
-    fn is_mutating_existing_tab(req: &ControlRequest) -> bool {
+    pub(crate) fn is_mutating_existing_tab(req: &ControlRequest) -> bool {
         if control_job::is_read_only_request(req) || !control_job::changes_the_design(&req.method) {
             return false;
         }
         if matches!(req.method.as_str(), "engine.execute" | "command")
             && let Some(cmd) = req.params.get("command").or_else(|| req.params.get("id")).and_then(Value::as_str)
             && let Some(id) = solidcraft_engine_app::find_command(cmd).map(|s| s.id)
-            && matches!(id, "document.list" | "document.activate" | "doc.open" | "file.new" | "view.next_tab" | "view.previous_tab")
+            && matches!(
+                id,
+                "document.list"
+                    | "document.activate"
+                    | "doc.open"
+                    | "file.new"
+                    | "view.next_tab"
+                    | "view.previous_tab"
+                    | "edit.checkpoint"
+                    | "edit.restore_checkpoint"
+            )
         {
             return false;
         }
