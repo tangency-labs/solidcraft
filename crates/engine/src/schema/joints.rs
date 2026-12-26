@@ -1396,6 +1396,10 @@ pub struct ValueDynamics {
     pub damping: Option<f64>,
     /// Friction, in N or N m.
     pub friction: Option<f64>,
+    /// The rotor inertia a motor adds at the joint, in kg m² or kg.
+    pub armature: Option<f64>,
+    /// The position drive, `null` when there is none.
+    pub drive: Option<JointDriveResult>,
 }
 
 /// A joint's type as the replies name it.
@@ -3726,6 +3730,31 @@ pub struct JointDynamicsParams {
     /// Friction, in N or N m. 0 or more.
     #[serde(default)]
     pub friction: Option<f64>,
+    /// The rotor inertia a motor adds at the joint through its gearing, in kg m² (a turning value)
+    /// or kg (a sliding one). 0 or more.
+    #[serde(default)]
+    pub armature: Option<f64>,
+    /// A position drive's stiffness, in N m/rad or N/m: a drive holds the value at
+    /// `drive_target`, its output limited by `effort`. 0 or more. Default: no drive.
+    #[serde(default)]
+    pub drive_stiffness: Option<f64>,
+    /// The drive's damping, in N m s/rad or N s/m. 0 or more; needs `drive_stiffness`. Default: 0.
+    #[serde(default)]
+    pub drive_damping: Option<f64>,
+    /// The drive's target, in rad or m; needs `drive_stiffness`. Default: 0.
+    #[serde(default)]
+    pub drive_target: Option<f64>,
+}
+
+/// A position drive as `joint.dynamics` and `joint.list` return it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct JointDriveResult {
+    /// N m/rad or N/m.
+    pub stiffness: f64,
+    /// N m s/rad or N s/m.
+    pub damping: f64,
+    /// rad or m.
+    pub target: f64,
 }
 
 /// What `joint.dynamics` returns.
@@ -3743,6 +3772,10 @@ pub struct JointDynamicsResult {
     pub damping: Option<f64>,
     /// The friction now saved.
     pub friction: Option<f64>,
+    /// The armature now saved.
+    pub armature: Option<f64>,
+    /// The drive now saved.
+    pub drive: Option<JointDriveResult>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

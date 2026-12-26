@@ -781,6 +781,10 @@ pub struct ExportParams {
     /// stops the pair first. Default: 0.
     #[serde(default)]
     pub follower_margin: Option<f64>,
+    /// OpenUSD physics only: whether an articulation's links collide with each other
+    /// (`physxArticulation:enabledSelfCollisions`). Default: not written, the simulator decides.
+    #[serde(default)]
+    pub self_collision: Option<bool>,
     /// OpenUSD only: `occurrence` names each placement as the design does (`Arm_1`); `component`
     /// names a component placed once after the component (`Arm`). Default: occurrence.
     #[serde(default)]
@@ -1051,6 +1055,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             couplings: None,
             follower_margin: None,
             link_names: None,
+            self_collision: None,
             writer: None,
             name: None,
             is_static: None,
@@ -1148,6 +1153,7 @@ impl<'de> Deserialize<'de> for ExportParams {
         };
         out.floating_base = usd_flag("floating_base")?;
         out.physics_scene = usd_flag("physics_scene")?;
+        out.self_collision = usd_flag("self_collision")?;
         out.couplings =
             usd_key("couplings")?.map(|v| UsdCouplings::deserialize(v).map_err(|_| refuse("`couplings` must be mimic or joints"))).transpose()?;
         out.follower_margin = usd_key("follower_margin")?
