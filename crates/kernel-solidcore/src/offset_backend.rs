@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore_record::Vec3;
 use solidcraft_smlib::history::Order;
-use solidcraft_smlib::{Brep, CheckLevel, Error as SmError, ShellRules};
+use solidcraft_smlib::{Brep, Error as SmError, ShellRules};
 
 use crate::body::Body;
 use crate::history::{Change, EdgeOrigin, FaceOrigin, History};
@@ -348,8 +348,8 @@ fn check_result(name: &str, b: &Body, sb: &Brep, body: &Body, history: &Option<H
 /// An error with `detail`, what SMLib's check refuses `body` for (the result of `name` on `b`
 /// with `history`), unless `sb`, the input, already fails it the same way.
 fn refused_unless_inherited(name: &str, b: &Body, sb: &Brep, body: &Body, history: &Option<History>, detail: String) -> Result<()> {
-    // on a copy, as the boolean checks its operands: `sb` is the body's kept form, which later operations share
-    let input = sb.try_clone().and_then(|c| c.check(CheckLevel::All));
+    // as the boolean checks its operands: `sb` is the body's kept form, which later operations share
+    let input = crate::validation::operand_check(crate::validation::Judged::Open(sb), &detail);
     // With its history, so what the step carried over untouched may keep the warnings its
     // input came with (solidcore#3653).
     let with_history = history.is_some().then(|| body.clone().with_checked_history(history.clone(), &crate::record::counts(&[b])));

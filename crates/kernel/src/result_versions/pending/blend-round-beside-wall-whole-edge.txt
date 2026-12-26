@@ -1,1 +1,0 @@
-blend: a round or chamfer that is cut off by a wall standing beside its edge goes along the whole edge or is refused, where a piece of it between the wall and the edge's end was left sharp (#39360)

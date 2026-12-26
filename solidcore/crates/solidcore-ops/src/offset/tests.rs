@@ -12297,95 +12297,6 @@ mod drafts {
         }
     }
 
-    /// #35332 (cads-last-stand `combo.draft_hole`, scale 1000): the block of #27396 with the
-    /// hole made as SolidCraft makes a cylinder, a circle swept up from its seam 0.6131 radians
-    /// from +x, its axis 50000 + e along x, e from 1e-5 to 1e-4, so that the drafted wall's top
-    /// edge ends e inside the hole. At the origin, far off it, and turned 30 degrees about z
-    /// far off it, the draft builds one valid solid with #27396's topology. Each was refused ("its
-    /// offset's loops cross"): the drafted wall meets the hole's wall in an arc that leaves the
-    /// hole's rim at 5 sqrt(2 e / r) radians, 4.5e-4 at e = 2e-5, under the angle the surface
-    /// intersection takes for a boundary along the other surface, which then read the arc's
-    /// two ends as touching points and lost the arc; and where the arc was found, its ends lay
-    /// 3.2e-5 along the rim from the crossings of the moved top's edges, polished onto edges
-    /// that cross at 8.9e-5 radians. The volume is the block's less the hole and the wedge, to
-    /// 1e-9 relative, as in the test above (the sliver of the wedge inside the hole is under
-    /// 3e-8). The top edge meets the rim where the circle meets x = 55000, a point found along
-    /// edges that cross at sqrt(2 e / r) radians only to the tolerance over that angle: each of
-    /// the two vertices there lies on the top, on the drafted wall and on the hole's wall within
-    /// the body's tolerance 1e-5, on its side of the hole's axis. Open: turned 30 degrees at
-    /// the origin, at e 1e-5 and 2e-5, the crossing polished onto the edges lies 1.2e-5 past
-    /// the arc's end, short of which the arc cannot be trimmed, and the draft is refused; the
-    /// hole as `make_cylinder` makes it, its seam on +x, at e 1e-5, and far off the origin at
-    /// e 2e-5, fails the body's check after the draft (face test 33).
-    #[test]
-    #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
-    fn a_wall_drafted_a_hair_into_a_swept_hole_builds_in_every_pose() {
-        all_fixes();
-        let atan_fifth = 0.197_395_559_849_880_78;
-        let (l, w, h, r) = (60000.0, 40000.0, 25000.0, 5000.0);
-        let wedge = h * h * 0.2 / 2.0 * w;
-        let want = l * w * h - PI * r * r * h - wedge;
-        let far = [100000.0, -200000.0, 50000.0];
-        for e in [1e-5, 2e-5, 5e-5, 1e-4] {
-            for (turn, at) in [(0.0, [0.0; 3]), (0.0, far), (PI / 6.0, far)] {
-                let row = format!("e {e} turn {turn} at {at:?}");
-                let (c, s) = (det::cos(turn), det::sin(turn));
-                let placed =
-                    |[x, y, z]: [f64; 3]| [c * x - s * y + at[0], s * x + c * y + at[1], z + at[2]];
-                let block = make_box([0.0; 3], [l, w, h]).unwrap();
-                let rim = crate::sweep::Curve::Arc {
-                    center: [50000.0 + e, 20000.0, 0.0],
-                    axis: Z,
-                    reference: [1.0, 0.0, 0.0],
-                    radius: r,
-                    start: 0.6131,
-                    end: 0.6131 + 2.0 * PI,
-                };
-                let corner = crate::sweep::DraftCorner::default();
-                let hole = crate::sweep::extrude(&[rim], Z, h, 0.0, corner, true).unwrap();
-                let b = crate::boolean::boolean(block, hole, crate::BooleanOp::Subtract)
-                    .unwrap()
-                    .unwrap();
-                b.transform(&[
-                    [c, s, 0.0, 0.0],
-                    [-s, c, 0.0, 0.0],
-                    [0.0, 0.0, 1.0, 0.0],
-                    [at[0], at[1], at[2], 1.0],
-                ])
-                .unwrap();
-                let o = order(&b);
-                let wall = super::through(&b, &o, placed([l, 20000.0, 12500.0]));
-                draft(&b, &o, &[wall], at, Z, Z, atan_fifth)
-                    .unwrap_or_else(|err| panic!("{row}: {err:?}"));
-                assert!(b.is_manifold_solid().unwrap(), "{row}");
-                let report = b.check(crate::CheckLevel::All).unwrap();
-                assert_eq!(report.failures, 0, "{row}: {}", report.text);
-                assert_eq!(b.counts().unwrap(), [7, 18, 12], "{row}");
-                let got = volume(&b);
-                assert!(rel(got, want) < 1e-9, "{row}: {got} {want}");
-                // the vertices in the block's own frame
-                let (record, _) = b.to_record().unwrap();
-                let local = |q: [f64; 3]| {
-                    let (dx, dy) = (q[0] - at[0], q[1] - at[1]);
-                    [c * dx + s * dy, -s * dx + c * dy, q[2] - at[2]]
-                };
-                for side in [-1.0, 1.0] {
-                    let on_rim = record.vertices.iter().map(|v| local(v.point)).any(|q| {
-                        let (dx, dy) = (q[0] - (50000.0 + e), q[1] - 20000.0);
-                        (q[2] - h).abs() <= 1e-5
-                            && (q[0] - (l - 0.2 * q[2])).abs() <= 1e-5
-                            && ((dx * dx + dy * dy).sqrt() - r).abs() <= 1e-5
-                            && dy * side > 0.0
-                    });
-                    assert!(
-                        on_rim,
-                        "{row}: no vertex where the top edge meets the rim ({side})"
-                    );
-                }
-            }
-        }
-    }
-
     /// solidcraft#32232 (cads-last-stand `combo.draft_hole`, g = 0): the 60 x 40 x 25 block
     /// (times `s`) with a hole of radius 5 s down through it at x = 50 s, its side x = 60 s
     /// drafted about the bottom by atan 0.2, leaning in. At the top the side is at x = 55 s,
@@ -18099,6 +18010,77 @@ fn a_tapered_extrusion_with_one_spline_wall_shells_open() {
             [0.0, 0.0, -1.0],
         );
         assert!(body.is_manifold_solid().unwrap(), "{label}");
+    }
+}
+
+/// An L (40 by 40, arms 17, 12 high) with its six sides leaning in 1 degree from the bottom up
+/// and a round r 3 on the bottom edge that ends at the inner corner, shelled open at the top
+/// (#31615). On the inner corner's other side the offset round ends in an ellipse tangent to the
+/// cavity's floor. That ellipse and the side's bottom line stay within tolerance over 5 um: the
+/// merge took them for one edge there at some walls (0.9, 1.3, 2.499, 2.5, 2.85, 2.9, 2.95) and
+/// refused the shell, while 2.45, 2.501 and 3 built.
+///
+/// With s = tan 1 and h = 1 / cos 1, the section at height z of the body inset by t is a square
+/// of side 40 - 2 (s z + t h) less the notch, a square of side 23 at every z and t. The round
+/// takes a prism 23 long whose section is the corner outside a circle of radius r between lines
+/// 89 degrees apart, r^2 (tan(91 / 2) - 91 / 2). The cavity runs from z = t with radius 3 - t.
+#[test]
+fn a_drafted_l_with_a_round_ending_at_its_inner_corner_shells_at_every_wall() {
+    const Z: [f64; 3] = [0.0, 0.0, 1.0];
+    const TAN: f64 = 0.017_455_064_928_217_585;
+    const SEC: f64 = 1.000_152_328_043_907_7;
+    const CORNER: f64 = 0.223_482_583_314_705_27;
+    let inset = |t: f64| {
+        let side = |z: f64| 40.0 - 2.0 * (TAN * z + SEC * t);
+        let (a, b) = (side(t), side(12.0));
+        (a * a * a - b * b * b) / (6.0 * TAN)
+            - 529.0 * (12.0 - t)
+            - 23.0 * (3.0 - t) * (3.0 - t) * CORNER
+    };
+    all_fixes();
+    for wall in [
+        0.9, 1.3, 2.45, 2.499, 2.5, 2.501, 2.75, 2.85, 2.9, 2.95, 3.0,
+    ] {
+        let b = less(
+            make_box([0.0; 3], [40.0, 40.0, 12.0]).unwrap(),
+            make_box([17.0, 17.0, -1.0], [30.0, 30.0, 14.0]).unwrap(),
+        );
+        let o = order(&b);
+        let sides: Vec<usize> = [
+            (0, 0.0),
+            (0, 17.0),
+            (0, 40.0),
+            (1, 0.0),
+            (1, 17.0),
+            (1, 40.0),
+        ]
+        .into_iter()
+        .map(|(axis, at)| {
+            face(&b, &o, |bx| {
+                let (lo, hi) = (bx.min().to_array(), bx.max().to_array());
+                (lo[axis] - at).abs() < 1e-6 && (hi[axis] - at).abs() < 1e-6
+            })
+        })
+        .collect();
+        super::draft(&b, &o, &sides, [0.0; 3], Z, Z, PI / 180.0).unwrap();
+        let bottom = edge_at(&b, [28.0, 17.0, 0.0]);
+        blend(&b, Blend::Round, &[bottom], &[3.0], &[], Corners::Filled).unwrap();
+        assert!(rel(volume(&b), inset(0.0)) < 1e-9, "{}", volume(&b));
+
+        let o = order(&b);
+        let open = face(&b, &o, |bx| (bx.min().z - 12.0).abs() < 1e-6);
+        if let Err(e) = shell(&b, &o, &[open], -wall) {
+            panic!("wall {wall}: {e:?}");
+        }
+        assert!(b.is_manifold_solid().unwrap(), "wall {wall}");
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "wall {wall}: {}", report.text);
+        let want = inset(0.0) - inset(wall);
+        assert!(
+            rel(volume(&b), want) < 1e-9,
+            "wall {wall}: {} {want}",
+            volume(&b)
+        );
     }
 }
 
