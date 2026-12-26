@@ -519,7 +519,8 @@ fn foot(b: &Brep, faces: &[FaceId]) -> Result<Option<(FaceId, Vec<EdgeId>)>> {
 /// longer than the wall and stays off that plane, so it leaves the feature through one of the
 /// body's own faces, not the cap: every point of the feature is within the wall of the body's
 /// outside. The slab's directions tried are the axes and the chords of the foot's edges, each
-/// laid in the plane, and each square to those in the plane.
+/// laid in the plane, and each square to those in the plane. Upright bosses are measured by
+/// their cylinders first ([`upright_bosses_within`]).
 fn thin_on_a_planar_foot(k: &Kernel, b: &Brep, faces: &[FaceId], wall: f64) -> Result<bool> {
     let Some((on, edges)) = foot(b, faces)? else {
         return Ok(false);
@@ -531,6 +532,9 @@ fn thin_on_a_planar_foot(k: &Kernel, b: &Brep, faces: &[FaceId], wall: f64) -> R
         return Ok(false);
     }
     let n = stands_on.normal;
+    if upright_bosses_within(k, b, faces, n, 2.0 * wall)? {
+        return Ok(true);
+    }
     let mut chords = vec![
         Vec3::new(1.0, 0.0, 0.0),
         Vec3::new(0.0, 1.0, 0.0),
@@ -564,6 +568,73 @@ fn thin_on_a_planar_foot(k: &Kernel, b: &Brep, faces: &[FaceId], wall: f64) -> R
         }
     }
     within_width(k, b, faces, &directions, 2.0 * wall)
+}
+
+/// Whether `faces` are the sides and ends of round bosses standing along `n` that all lie
+/// between two planes along `n` at most `width` apart (solidcraft#18284). Each face is a
+/// cylinder with the material inside it ([`boss_cylinder`]) and its axis along `n`
+/// ([`AXIS_PARALLEL`]), or a plane bounded only by such cylinders of `faces`, which therefore
+/// lies where they do. Across a direction square to `n` a cylinder reaches its radius either
+/// side of its axis, so this measures it exactly, where its control hull ([`within_width`])
+/// reaches past it. The directions tried are those square to the line between two of the axes,
+/// [`MAX_DIRECTIONS`] at most: bosses in a row are narrowest there, no wider than the widest of
+/// them.
+fn upright_bosses_within(
+    k: &Kernel,
+    b: &Brep,
+    faces: &[FaceId],
+    n: Vec3,
+    width: f64,
+) -> Result<bool> {
+    let mut bosses: Vec<(FaceId, Point3, f64)> = Vec::new();
+    let mut ends = Vec::new();
+    for &f in faces {
+        if plane(b, f)?.is_some() {
+            ends.push(f);
+            continue;
+        }
+        let Some((origin, axis, radius)) = boss_cylinder(k, b, f)? else {
+            return Ok(false);
+        };
+        if axis.cross(n).length() > AXIS_PARALLEL {
+            return Ok(false);
+        }
+        bosses.push((f, origin, radius));
+    }
+    for f in ends {
+        for e in face_edges(b, f)? {
+            for g in edge::faces(b, e, None)? {
+                if g != f && !bosses.iter().any(|(side, ..)| *side == g) {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    let tolerance = b.tolerance();
+    let mut tried = 0;
+    for (i, (_, one, _)) in bosses.iter().enumerate() {
+        for (_, other, _) in bosses.iter().skip(i + 1) {
+            let apart = *other - *one;
+            let Some((_, across)) = n.cross(apart).length_and_unit() else {
+                continue;
+            };
+            if tried == MAX_DIRECTIONS {
+                return Ok(false);
+            }
+            tried += 1;
+            k.check_cancelled("offset::thin_features::upright_bosses_within")?;
+            let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+            for (_, origin, radius) in &bosses {
+                let at = across.dot(*origin - *one);
+                low = low.min(at - radius);
+                high = high.max(at + radius);
+            }
+            if high - low <= width + tolerance {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// [`thin_on_a_planar_foot`], a failure of the certificate (not a cancellation, nor an

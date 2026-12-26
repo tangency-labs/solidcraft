@@ -813,6 +813,67 @@ fn crossing_bosses_shell_below_where_their_insets_part_and_name_that_wall_past_i
     }
 }
 
+/// solidcraft#18284: a cylinder D 100, h 50 with bosses r 10, h 20 in a row on top, each
+/// overlapping the next, shelled closed by a wall as thick as their radius or a little thicker.
+/// No point of the bosses lies deeper than 10 under their sides, so they hold no hollow and
+/// stay solid. Two of them, sides and tops, are more than half of the body's few faces, so they
+/// come off only where they are proved thin. That proof measured the sides by their control
+/// hulls, which reach past the radius, and across the axes and the foot's chords only: every
+/// such shell with a wall under about 1.02 radii was refused, and thicker ones too where the row
+/// was turned. By hand: the cylinder, 125000 pi, and the bosses, 20 U, less the cylinder's
+/// hollow, pi (50 - t)^2 (50 - 2t). U is the area of the discs, each lens counted once: with
+/// L(d) = 200 acos(d / 20) - d sqrt(400 - d^2) / 2, U = 200 pi - L(d) for two, 300 pi - 2 L(18)
+/// for three 18 apart.
+#[test]
+#[allow(clippy::disallowed_methods)] // the turn places the test bodies, not ops geometry
+fn thin_bosses_that_overlap_in_a_row_stay_solid_on_a_round_body() {
+    all_fixes();
+    let row = |n: usize, apart: f64, turn: f64| {
+        let (sin, cos) = det::sin_cos(turn);
+        let mut b = make_cylinder([0.0; 3], 50.0, 50.0).unwrap();
+        for i in 0..n {
+            // about the middle of the row
+            let at = apart * (i as f64 - (n - 1) as f64 / 2.0);
+            let boss = make_cylinder([at * cos, at * sin, 50.0], 10.0, 20.0).unwrap();
+            b = crate::boolean::boolean(b, boss, crate::BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+        }
+        b
+    };
+    for (n, apart, discs) in [
+        (2, 18.0, 616.573_349_342_438_3),
+        (2, 19.9999, 628.318_526_501_590_4),
+        (3, 18.0, 918.987_433_325_897_2),
+    ] {
+        for turn in [0.0, 0.7] {
+            for t in [10.0, 10.1, 13.0] {
+                let b = row(n, apart, turn);
+                let want =
+                    125_000.0 * PI + 20.0 * discs - PI * (50.0 - t) * (50.0 - t) * (50.0 - 2.0 * t);
+                shells_to(
+                    &b,
+                    &[],
+                    t,
+                    want,
+                    &format!("{n} bosses {apart} apart, turned {turn}"),
+                );
+            }
+        }
+    }
+    // three about one point, 9 from it: that point is 10.76 from their sides, deeper than the
+    // wall, so they are not proved thin
+    let mut b = make_cylinder([0.0; 3], 50.0, 50.0).unwrap();
+    for turn in [0.0, 2.0 * PI / 3.0, 4.0 * PI / 3.0] {
+        let (sin, cos) = det::sin_cos(turn);
+        let boss = make_cylinder([9.0 * cos, 9.0 * sin, 50.0], 10.0, 20.0).unwrap();
+        b = crate::boolean::boolean(b, boss, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+    }
+    assert!(shell(&b, &order(&b), &[], -10.0).is_err());
+}
+
 /// A shell keeps its rounds by their definitions. The shell's working copy is the body
 /// itself, definitions included, so a round's offset is the round of the moved radius on the
 /// offset supports (`Surface::create_offset_surface`, solidcore #2487), not a generic offset of
