@@ -726,7 +726,7 @@ pub(crate) fn ball_reading() -> BallReading {
 /// tolerance ([`ContactReadings::on_loose_edges`]): an edge read from a file can lie 0.04 beside its
 /// face, and two bodies' walls can run a hair apart.
 ///
-/// Last, one that does not stand is tried with every cap that seems to be within the tolerance
+/// Last, one that does not stand is tried with every cap proved within the tolerance
 /// taken as a touch ([`ContactReadings::closing_kept_caps`], tangency-labs/solidcraft#41500): a
 /// ball that reaches a millionth past a flat face right at its rim.
 /// In a later try of the operation ([`trying_again`]) those two are not tried again.

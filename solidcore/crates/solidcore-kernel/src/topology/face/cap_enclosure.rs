@@ -88,13 +88,18 @@ pub(crate) enum CapVerdict {
     /// Proved the cap exceeds `approx_tol_3d` or is not a single local cap. Must NOT be collapsed.
     KeepCrossing,
     /// Proved the entire cap stays within `approx_tol_3d` as for [`CapVerdict::Collapse`], the
-    /// point its middle, but a real trim boundary or hole of one of the faces cuts it, so it is
-    /// a crossing. A boolean that is refused may take it as a touch at that point
-    /// ([`crate::kernel::ContactReadings::closing_kept_caps`]).
+    /// point its middle and proved to be on both trimmed faces, but a real trim boundary or hole
+    /// of one of them cuts it, so it is a crossing. A boolean that is refused may take it as a
+    /// touch at that point ([`crate::kernel::ContactReadings::closing_kept_caps`]).
     CutByTrim(Point3),
+    /// As [`CapVerdict::CutByTrim`], but whether a trim boundary cuts the cap could not be
+    /// decided. Callers keep the crossing and count the decline, as for
+    /// [`CapVerdict::Undecided`], and a boolean that is refused may take it as a touch: that it
+    /// is within the tolerance is proved.
+    TrimUndecided(Point3),
     /// Supported pair kind where neither collapse nor crossing could be proved (search budget
-    /// exhausted, cap height straddles `[tau_upper, tau_lower]`, non-decomposable trim curve,
-    /// or failed geometric query). Callers keep the crossing and count the decline.
+    /// exhausted, cap height straddles `[tau_upper, tau_lower]`, or failed geometric query).
+    /// Callers keep the crossing and count the decline.
     Undecided,
     /// Pair kind has no enclosure yet, or the cap of a plane/B-spline pair lies across the
     /// B-spline's seam (or its curve is open), or its blend has no certified bound: the
@@ -113,15 +118,38 @@ enum EdgeBallVerdict {
     Undecided,
 }
 
-/// Three-way outcome of [`cap_footprint_inside_trimmed_face`].
+/// Outcome of [`cap_footprint_inside_trimmed_face`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FootprintVerdict {
     /// Proved `witness` lies on the trimmed face and the entire 3D ball clears all real trims.
     Inside,
-    /// Proved `witness` is outside the trimmed face or a real trim/pinhole enters the ball.
+    /// `witness` lies on the trimmed face or its boundary, and a real trim/pinhole enters the ball.
     CutByTrim,
-    /// Could not decide (failed classification, unsupported edge curve, or budget exhausted).
+    /// `witness` lies on the trimmed face, but whether a trim enters the ball could not be decided
+    /// (unsupported edge curve, or budget exhausted).
+    TrimUndecided,
+    /// `witness` is not on the trimmed face: the middle of a cap round a hole of it. The cap's
+    /// rim may cross the face even so.
+    WitnessOutside,
+    /// Could not decide where `witness` lies (failed classification).
     Undecided,
+}
+
+/// The verdict on a cap proved within the tolerance whose middle is `p_mid`, from its footprints
+/// on the two trimmed faces. A cap with its middle off a face is no touch: the middle would be
+/// dropped there, and with it the part of the crossing that is on both faces.
+fn trimmed_cap_verdict(footprints: [FootprintVerdict; 2], p_mid: Point3) -> CapVerdict {
+    use FootprintVerdict::{CutByTrim, Inside, TrimUndecided, Undecided, WitnessOutside};
+    match footprints {
+        [Inside, Inside] => CapVerdict::Collapse(p_mid),
+        [WitnessOutside, _]
+        | [_, WitnessOutside]
+        | [CutByTrim, Undecided]
+        | [Undecided, CutByTrim] => CapVerdict::KeepCrossing,
+        [Undecided, _] | [_, Undecided] => CapVerdict::Undecided,
+        [CutByTrim, _] | [_, CutByTrim] => CapVerdict::CutByTrim(p_mid),
+        [TrimUndecided, _] | [_, TrimUndecided] => CapVerdict::TrimUndecided(p_mid),
+    }
 }
 
 /// Three-way outcome of analytic cap geometry enclosure (`plane_sphere` / `sphere_sphere`).
@@ -780,16 +808,11 @@ fn cap_footprint_inside_trimmed_face(
         Err(err) if err.is_unported_or_cancelled() => return Err(err),
         Err(_) => return Ok(FootprintVerdict::Undecided),
     };
-    let witness_ok = if allow_seam_or_pole_class {
-        matches!(
-            pct,
-            PointClassType::Face | PointClassType::Edge | PointClassType::Vertex
-        )
-    } else {
-        pct == PointClassType::Face
-    };
-    if !witness_ok {
-        return Ok(FootprintVerdict::CutByTrim);
+    match pct {
+        PointClassType::Face => {}
+        PointClassType::Edge | PointClassType::Vertex if allow_seam_or_pole_class => {}
+        PointClassType::Edge | PointClassType::Vertex => return Ok(FootprintVerdict::CutByTrim),
+        _ => return Ok(FootprintVerdict::WitnessOutside),
     }
 
     let mut any_undecided = false;
@@ -803,7 +826,7 @@ fn cap_footprint_inside_trimmed_face(
         }
         let rec = b.edge(e)?;
         let Some(crv) = rec.curve.as_ref() else {
-            return Ok(FootprintVerdict::Undecided);
+            return Ok(FootprintVerdict::TrimUndecided);
         };
         let edge_tol = edge::tolerance(b, e)?;
         let clearance = round_up(radius + round_up(surface_eps + round_up(edge_tol + face_tol)));
@@ -840,7 +863,7 @@ fn cap_footprint_inside_trimmed_face(
     }
 
     Ok(if any_undecided {
-        FootprintVerdict::Undecided
+        FootprintVerdict::TrimUndecided
     } else {
         FootprintVerdict::Inside
     })
@@ -885,9 +908,6 @@ fn enclose_plane_sphere(
         pln.eps,
         false,
     )?;
-    if pln_v == FootprintVerdict::CutByTrim {
-        return Ok(CapVerdict::CutByTrim(p_mid));
-    }
 
     let sph_v = cap_footprint_inside_trimmed_face(
         k,
@@ -898,14 +918,8 @@ fn enclose_plane_sphere(
         sph.eps,
         true,
     )?;
-    if sph_v == FootprintVerdict::CutByTrim {
-        return Ok(CapVerdict::CutByTrim(p_mid));
-    }
-    if pln_v == FootprintVerdict::Undecided || sph_v == FootprintVerdict::Undecided {
-        return Ok(CapVerdict::Undecided);
-    }
 
-    Ok(CapVerdict::Collapse(p_mid))
+    Ok(trimmed_cap_verdict([pln_v, sph_v], p_mid))
 }
 
 /// Pure geometric enclosure for Plane vs. Sphere.
@@ -1033,19 +1047,10 @@ fn enclose_sphere_sphere(
 
     let v0 =
         cap_footprint_inside_trimmed_face(k, breps.brep_mut(0), faces[0], p0, r0, sp0.eps, true)?;
-    if v0 == FootprintVerdict::CutByTrim {
-        return Ok(CapVerdict::CutByTrim(p_mid));
-    }
     let v1 =
         cap_footprint_inside_trimmed_face(k, breps.brep_mut(1), faces[1], p1, r1, sp1.eps, true)?;
-    if v1 == FootprintVerdict::CutByTrim {
-        return Ok(CapVerdict::CutByTrim(p_mid));
-    }
-    if v0 == FootprintVerdict::Undecided || v1 == FootprintVerdict::Undecided {
-        return Ok(CapVerdict::Undecided);
-    }
 
-    Ok(CapVerdict::Collapse(p_mid))
+    Ok(trimmed_cap_verdict([v0, v1], p_mid))
 }
 
 /// Pure geometric enclosure for Sphere vs. Sphere.
@@ -2079,7 +2084,11 @@ fn enclose_plane_bspline(
         tol,
         &mut cut_at_seam,
     )?;
-    Ok(if cut_at_seam && verdict == CapVerdict::Undecided {
+    let undecided = matches!(
+        verdict,
+        CapVerdict::Undecided | CapVerdict::TrimUndecided(_)
+    );
+    Ok(if cut_at_seam && undecided {
         CapVerdict::Unsupported
     } else {
         verdict
@@ -2438,9 +2447,6 @@ fn enclose_plane_bspline_in_box(
         pln.eps,
         false,
     )?;
-    if pln_v == FootprintVerdict::CutByTrim {
-        return Ok(CapVerdict::CutByTrim(p_mid));
-    }
     let bsp_v = cap_footprint_inside_trimmed_face(
         k,
         breps.brep_mut(sides[1]),
@@ -2450,11 +2456,9 @@ fn enclose_plane_bspline_in_box(
         bsp_data.eps,
         true,
     )?;
-    if bsp_v == FootprintVerdict::CutByTrim {
-        return Ok(CapVerdict::CutByTrim(p_mid));
-    }
-    if pln_v == FootprintVerdict::Undecided || bsp_v == FootprintVerdict::Undecided {
-        return Ok(CapVerdict::Undecided);
+    let verdict = trimmed_cap_verdict([pln_v, bsp_v], p_mid);
+    if verdict == CapVerdict::KeepCrossing {
+        return Ok(verdict);
     }
 
     // Sanity check that evaluating the exact surface at `(u_c, v_c)` stays finite.
@@ -2465,7 +2469,7 @@ fn enclose_plane_bspline_in_box(
         return Ok(CapVerdict::Undecided);
     }
 
-    Ok(CapVerdict::Collapse(p_mid))
+    Ok(verdict)
 }
 
 #[cfg(test)]
@@ -2867,6 +2871,79 @@ mod tests {
                 CapVerdict::KeepCrossing if height > 1.0 => {}
                 other => panic!("x {x}, height {height}: {other:?}"),
             }
+        }
+    }
+
+    /// The same shallow cap, 0.2 of the tolerance high, over a ring whose hole is smaller than the
+    /// cap's rim: the rim, `sqrt(0.4 tol)` in radius, is on the ring all round, and its middle is
+    /// in the hole. As a touch at the middle the whole crossing would be lost, so it is one with
+    /// every reading. With the hole beside the middle but inside the rim it is a cap a trim cuts.
+    #[test]
+    fn a_shallow_cap_round_a_hole_is_a_crossing() {
+        use crate::primitive::api_curves::create_circle;
+        use crate::primitive::api_primitives::create_sphere;
+        use crate::primitive::api_trim_ops::create_planar_faces;
+        use crate::topology::brep::p1::faces;
+
+        let mut k = Kernel::default();
+        let tol = k.tolerances.approx_tol_3d;
+        let rim = (0.4 * tol).sqrt();
+        for (at, hole) in [(0.0, 0.7 * rim), (0.6 * rim, 0.3 * rim)] {
+            let circles = [
+                Curve::from(create_circle(Vec3::ZERO, 1.0).unwrap()),
+                Curve::from(create_circle(Vec3::new(at, 0.0, 0.0), hole).unwrap()),
+            ];
+            let mut ring = create_planar_faces(&mut k, &circles).unwrap();
+            let mut ball =
+                create_sphere(&mut k, Vec3::new(0.0, 0.0, 1.0 - 0.2 * tol), 1.0).unwrap();
+            let (flat, round) = (faces(&ring, None).unwrap(), faces(&ball, None).unwrap());
+            assert_eq!((flat.len(), round.len()), (1, 1));
+            let surface = |b: &Brep, f: FaceId| {
+                let s = b.face(f).unwrap().surface.as_ref().unwrap();
+                s.clone_for_evaluation().unwrap()
+            };
+            let surfaces = [surface(&ring, flat[0]), surface(&ball, round[0])];
+            let verdict = enclose_cap(
+                &k,
+                &mut CapBreps::Two(&mut ring, &mut ball),
+                [flat[0], round[0]],
+                [&surfaces[0], &surfaces[1]],
+                [None, None],
+                &mut PairPatches::default(),
+                tol,
+            )
+            .unwrap();
+            if at == 0.0 {
+                assert_eq!(verdict, CapVerdict::KeepCrossing);
+            } else {
+                assert!(
+                    matches!(verdict, CapVerdict::CutByTrim(p) if p.distance(Vec3::ZERO) <= tol)
+                );
+            }
+        }
+    }
+
+    /// A cap is a touch, or may be one on a boolean's last try, only with its middle on both
+    /// faces; one whose trims are not decided says so.
+    #[test]
+    fn a_caps_verdict_asks_for_its_middle_on_both_faces() {
+        use FootprintVerdict::{CutByTrim, Inside, TrimUndecided, Undecided, WitnessOutside};
+        let p = Vec3::new(1.0, 2.0, 3.0);
+        for (pair, verdict) in [
+            ([Inside, Inside], CapVerdict::Collapse(p)),
+            ([Inside, CutByTrim], CapVerdict::CutByTrim(p)),
+            ([TrimUndecided, CutByTrim], CapVerdict::CutByTrim(p)),
+            ([Inside, TrimUndecided], CapVerdict::TrimUndecided(p)),
+            ([Inside, Undecided], CapVerdict::Undecided),
+            ([TrimUndecided, Undecided], CapVerdict::Undecided),
+            ([CutByTrim, Undecided], CapVerdict::KeepCrossing),
+            ([CutByTrim, WitnessOutside], CapVerdict::KeepCrossing),
+            ([Inside, WitnessOutside], CapVerdict::KeepCrossing),
+            ([Undecided, WitnessOutside], CapVerdict::KeepCrossing),
+        ] {
+            let [a, b] = pair;
+            assert_eq!(trimmed_cap_verdict([a, b], p), verdict, "{pair:?}");
+            assert_eq!(trimmed_cap_verdict([b, a], p), verdict, "{pair:?}, turned");
         }
     }
 

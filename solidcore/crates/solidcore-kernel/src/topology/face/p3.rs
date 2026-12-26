@@ -3814,25 +3814,24 @@ pub fn face_intersect_breps_cached(
                                 k.work_counters.add_cap_enclosure_proved_crossing();
                                 k.contact_readings().closes_kept_cap().then_some(centre)
                             }
-                            CapVerdict::Undecided | CapVerdict::Unsupported => {
-                                let measured = cap_centre_within_tolerance(
-                                    k,
-                                    curve,
-                                    [
-                                        (&surface, &domain, uv1, this_handle),
-                                        (other_surface, &other_domain, uv2, other_handle),
-                                    ],
-                                    &mut sided,
-                                    approx_tol_3d,
-                                )?;
-                                if verdict == CapVerdict::Undecided {
-                                    k.work_counters.add_cap_enclosure_undecided();
-                                    // (not proved, so only such a boolean takes it so)
-                                    measured.filter(|_| k.contact_readings().closes_kept_cap())
-                                } else {
-                                    measured
-                                }
+                            CapVerdict::TrimUndecided(centre) => {
+                                k.work_counters.add_cap_enclosure_undecided();
+                                k.contact_readings().closes_kept_cap().then_some(centre)
                             }
+                            CapVerdict::Undecided => {
+                                k.work_counters.add_cap_enclosure_undecided();
+                                None
+                            }
+                            CapVerdict::Unsupported => cap_centre_within_tolerance(
+                                k,
+                                curve,
+                                [
+                                    (&surface, &domain, uv1, this_handle),
+                                    (other_surface, &other_domain, uv2, other_handle),
+                                ],
+                                &mut sided,
+                                approx_tol_3d,
+                            )?,
                         }
                     }
                     _ => None,

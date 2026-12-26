@@ -270,7 +270,7 @@ enum Note {
     KeptApart = 1 << 19,
     /// A step onto a near crossing of two branches was taken (#40934).
     SteppedThrough = 1 << 20,
-    /// A cap that seems to be within the tolerance was kept a crossing (#41500).
+    /// A cap within the tolerance was kept a crossing for an edge that cuts it, or may (#41500).
     CapKept = 1 << 21,
 }
 
@@ -775,10 +775,9 @@ impl ContactReadings {
     }
 }
 
-/// Whether a cap two faces enclose, which they seem to do within the tolerance of each other, is a
-/// touch where it was kept a crossing (not upstream, tangency-labs/solidcraft#41500), and whether
-/// one was kept: where an edge of one of them cuts it, or where samples of its rim say that it is
-/// within the tolerance and no proof does.
+/// Whether a cap two faces enclose, proved to be within the tolerance of both with its middle on
+/// both, is a touch where it was kept a crossing (not upstream, tangency-labs/solidcraft#41500),
+/// and whether one was kept: where an edge of one of the faces cuts it, or may do.
 impl ContactReadings {
     /// These readings with every such cap a touch at its middle. They
     /// note into the same record.
