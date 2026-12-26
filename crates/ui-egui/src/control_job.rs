@@ -480,6 +480,7 @@ fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str)
         "model.edges"
             | "model.faces"
             | "model.select"
+            | "inspect.measure"
             | "inspect.machinability"
             | "inspect.center_of_mass"
             | "assembly.mass_properties"
@@ -493,6 +494,10 @@ fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str)
     ) {
         copy.pending_poses.clone_from(&session.pending_poses);
         copy.drag_preview.clone_from(&session.drag_preview);
+    }
+    // It measures cut faces of the section on show.
+    if id == "inspect.measure" {
+        copy.cut_as(session);
     }
     copy
 }
@@ -1051,6 +1056,7 @@ fn evaluate_ahead_for(
     // request's own level.
     let reading = answers.clone().map(|answers| {
         let mut copy = session.scratch();
+        copy.cut_as(session);
         if let Ok(Some(level)) = crate::control::request_param_check(method, request) {
             copy.param_check = level;
         }
@@ -2180,6 +2186,11 @@ impl SolveApp {
         // The request's own level (#9184) checks it on the copy, and the reply says so, as
         // `control::handle` does; a word that is no level is refused there.
         let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
+        let writes_file = ANSWERED_ON_A_COPY.contains(&id);
+        // A file has the part where a release still computing puts it.
+        if writes_file {
+            crate::joint_drag::land(self);
+        }
         let shows = Shows::asked(&self.session, self.docs.views.active().id, id, &params);
         let shown = shows.as_ref().map(|shows| shows.copy.clone());
         let mut copy = copy_session_for_read(&self.session, id);
@@ -2217,7 +2228,6 @@ impl SolveApp {
             Some(reply)
         });
         let Some(rx) = rx else { return Some(req) };
-        let writes_file = ANSWERED_ON_A_COPY.contains(&id);
         let job = ControlJob {
             label: label(self, id),
             req,
@@ -2247,6 +2257,7 @@ impl SolveApp {
         let Ok(scope) = crate::control::request_scope_for_control(&self.session, &req) else { return Some(req) };
         let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
         let mut copy = self.session.scratch();
+        copy.cut_as(&self.session);
         if let Some(level) = level {
             copy.param_check = level;
         }
@@ -2705,7 +2716,11 @@ impl SolveApp {
         saved_events: Vec<crate::control::BackgroundSavedEvent>,
         saved_recent_paths: Vec<String>,
         revoked_plugins: Vec<String>,
+        starred_look: bool,
     ) {
+        if starred_look {
+            crate::render_workspace::library::favorites_changed(self);
+        }
         if !saved_events.is_empty() || !saved_recent_paths.is_empty() {
             crate::control::post_background_saved(self, saved_events, saved_recent_paths);
         }
@@ -2747,11 +2762,12 @@ impl SolveApp {
         let mut need_repaint = false;
         let mut need_poll_repaint = false;
         let mut check_idle_release = false;
-        let (saved_events, saved_recent_paths, revoked_plugins) = {
-            let SolveApp { docs, preferences, policy, keymap, help, plugins, agent_chat, frame_watch, .. } = self;
+        let (saved_events, saved_recent_paths, revoked_plugins, starred_look) = {
+            let SolveApp { docs, preferences, library_places, policy, keymap, help, plugins, agent_chat, frame_watch, .. } = self;
             let mut shared_chat = preferences.agent_shared_session.then_some(agent_chat);
             let mut bg = crate::control::BackgroundContext {
                 preferences,
+                library_places,
                 policy,
                 keymap,
                 viewport_dark,
@@ -2769,6 +2785,7 @@ impl SolveApp {
                 saved_events: Vec::new(),
                 saved_recent_paths: Vec::new(),
                 revoked_plugins: Vec::new(),
+                starred_look: false,
                 read_answers: None,
             };
             for slot in docs.background_mut() {
@@ -2959,9 +2976,9 @@ impl SolveApp {
                 bg.read_answers = None;
                 let _ = job.req.reply.send(reply);
             }
-            (bg.saved_events, bg.saved_recent_paths, bg.revoked_plugins)
+            (bg.saved_events, bg.saved_recent_paths, bg.revoked_plugins, bg.starred_look)
         };
-        self.finish_background_effects(saved_events, saved_recent_paths, revoked_plugins);
+        self.finish_background_effects(saved_events, saved_recent_paths, revoked_plugins, starred_look);
         if check_idle_release {
             crate::documents::release_idle_background_forms(self);
         }
@@ -3022,11 +3039,12 @@ impl SolveApp {
         let mut check_idle_release = false;
         // A request waits for its design's checks: a frame looks at them again soon.
         let mut checks_running = false;
-        let (saved_events, saved_recent_paths, revoked_plugins) = {
-            let SolveApp { docs, preferences, policy, keymap, help, plugins, agent_chat, frame_watch, .. } = self;
+        let (saved_events, saved_recent_paths, revoked_plugins, starred_look) = {
+            let SolveApp { docs, preferences, library_places, policy, keymap, help, plugins, agent_chat, frame_watch, .. } = self;
             let mut shared_chat = preferences.agent_shared_session.then_some(agent_chat);
             let mut bg = crate::control::BackgroundContext {
                 preferences,
+                library_places,
                 policy,
                 keymap,
                 viewport_dark,
@@ -3044,6 +3062,7 @@ impl SolveApp {
                 saved_events: Vec::new(),
                 saved_recent_paths: Vec::new(),
                 revoked_plugins: Vec::new(),
+                starred_look: false,
                 read_answers: None,
             };
             'slots: for slot in docs.background_mut() {
@@ -3138,9 +3157,9 @@ impl SolveApp {
                     }
                 }
             }
-            (bg.saved_events, bg.saved_recent_paths, bg.revoked_plugins)
+            (bg.saved_events, bg.saved_recent_paths, bg.revoked_plugins, bg.starred_look)
         };
-        self.finish_background_effects(saved_events, saved_recent_paths, revoked_plugins);
+        self.finish_background_effects(saved_events, saved_recent_paths, revoked_plugins, starred_look);
         if check_idle_release {
             crate::documents::release_idle_background_forms(self);
         }
@@ -3171,8 +3190,8 @@ impl SolveApp {
         let apply_off_thread = self.apply_off_thread;
         #[cfg(test)]
         let apply_gate = self.apply_gate.clone();
-        let (saved_events, saved_recent_paths, revoked_plugins) = {
-            let SolveApp { docs, preferences, policy, keymap, help, plugins, .. } = self;
+        let (saved_events, saved_recent_paths, revoked_plugins, starred_look) = {
+            let SolveApp { docs, preferences, library_places, policy, keymap, help, plugins, .. } = self;
             let Some(slot) = docs.slot_for_tab_mut(tab_id) else {
                 let _ = req.reply.send(json!({"ok": false, "error": "no open design matches `document` (document.list names the open designs)"}));
                 return;
@@ -3191,6 +3210,7 @@ impl SolveApp {
             req.started.store(true, Ordering::Relaxed);
             let mut bg = crate::control::BackgroundContext {
                 preferences,
+                library_places,
                 policy,
                 keymap,
                 viewport_dark,
@@ -3208,6 +3228,7 @@ impl SolveApp {
                 saved_events: Vec::new(),
                 saved_recent_paths: Vec::new(),
                 revoked_plugins: Vec::new(),
+                starred_look: false,
                 read_answers: None,
             };
             if let Some(req) = offload_background_chat_control(
@@ -3223,9 +3244,9 @@ impl SolveApp {
                 let reply = crate::control::handle_background_slot(slot, &mut bg, None, &req);
                 let _ = req.reply.send(reply);
             }
-            (bg.saved_events, bg.saved_recent_paths, bg.revoked_plugins)
+            (bg.saved_events, bg.saved_recent_paths, bg.revoked_plugins, bg.starred_look)
         };
-        self.finish_background_effects(saved_events, saved_recent_paths, revoked_plugins);
+        self.finish_background_effects(saved_events, saved_recent_paths, revoked_plugins, starred_look);
         crate::documents::release_background_forms_for_tab(self, tab_id);
         ctx.request_repaint();
     }
@@ -3400,6 +3421,11 @@ fn answer_on_a_copy_for(
 ) -> Option<ControlRequest> {
     let Ok(scope) = crate::control::request_scope_for_control(&slot.session, &req) else { return Some(req) };
     let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
+    let writes_file = ANSWERED_ON_A_COPY.contains(&id);
+    // A file has the part where a release still computing puts it.
+    if writes_file && let Err(e) = crate::joint_drag::land_behind(slot) {
+        log::warn!("a dragged part went back: {e}");
+    }
     let shows = Shows::asked(&slot.session, slot.active_view(), id, &params);
     let shown = shows.as_ref().map(|shows| shows.copy.clone());
     let mut copy = copy_session_for_read(&slot.session, id);
@@ -3436,7 +3462,6 @@ fn answer_on_a_copy_for(
         Some(reply)
     });
     let Some(rx) = rx else { return Some(req) };
-    let writes_file = ANSWERED_ON_A_COPY.contains(&id);
     let job = ControlJob {
         label: label_for(&bg.preferences.language, id),
         req,
@@ -3539,6 +3564,9 @@ fn offload_background_chat_control(
     #[cfg(test)] apply_gate: &Option<Arc<std::sync::Mutex<Receiver<()>>>>,
 ) -> Option<ControlRequest> {
     crate::plugins::apply_policy(&mut slot.session, bg.preferences);
+    // A plugin reads them on a copy of the session.
+    crate::library_picks::sync(&mut slot.session, bg.preferences);
+    crate::library_places::give(&mut slot.session, bg.library_places);
     if cfg!(not(target_arch = "wasm32"))
         && matches!(req.method.as_str(), "engine.execute" | "command")
         && let Some((command, params)) = executed(&req.params)
@@ -3943,6 +3971,52 @@ mod tests {
         assert_ne!(placed(&s), at);
         for read in ["model.edges", "model.faces", "model.select", "inspect.machinability", "inspect.center_of_mass", "assembly.mass_properties"] {
             assert_eq!(placed(&copy_session_for_read(&s, read)), placed(&s), "{read}");
+        }
+    }
+
+    /// An agent's measure of a cut face runs on a copy, alone and in a dry run's batch, and the
+    /// copy cuts where the window does: a 40 x 30 x 20 mm box cut at Y 15 has one of 40 x 20 mm,
+    /// also while a drag shows the box 50 mm further on.
+    #[test]
+    fn a_cut_face_is_measured_on_a_copy() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("component.create", json!({"name": "Slider"})).unwrap();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+        h.app.run("inspect.section", json!({"plane": "XZ", "at": 15})).unwrap();
+        h.app.session.settle_feature_checks(true);
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+        let plane = h.app.session.section[0].id;
+        let measure = |x: f64| {
+            let face = json!({"type": "cut_face", "body": "Block", "plane": plane, "point": [x, 15, 10]});
+            json!({"command": "inspect.measure", "params": {"items": [face]}})
+        };
+        let dry = json!({"commands": [measure(10.0)], "rollback": true, "discard": true});
+        for (method, params, dragged) in
+            [("engine.execute", measure(10.0), false), ("engine.batch", dry, false), ("engine.execute", measure(80.0), true)]
+        {
+            if dragged {
+                let part = &h.app.session.doc.occurrences[0];
+                let mut pose = part.transform;
+                pose[3][0] += 50.0;
+                let moves = [(part.id, pose)].into();
+                h.app.session.drag_preview = Some(solidcraft_engine::DragPreview { design: h.app.session.doc.clone(), moves });
+            }
+            let (req, reply) = ControlRequest::new(method, params);
+            assert!(req.ticket.take());
+            assert!(h.app.offload_control_into(&h.ctx, req, JobTarget::App).is_none(), "{method}: answered on a copy");
+            if let Some(job) = h.app.control_answering.last_mut() {
+                let answer = job.done.recv().expect("the copy answers");
+                let (tx, done) = std::sync::mpsc::channel();
+                tx.send(answer).unwrap();
+                job.done = done;
+                h.app.poll_control_jobs(&h.ctx);
+            }
+            let got = reply.try_recv().expect("answered once the copy is done");
+            let result = if method == "engine.batch" { &got["result"]["results"][0] } else { &got["result"] };
+            let area = result["items"][0]["area_mm2"].as_f64().unwrap_or(f64::NAN);
+            assert!((area - 800.0).abs() < 1e-6, "{method}: {got}");
         }
     }
 

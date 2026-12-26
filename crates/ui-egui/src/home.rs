@@ -838,6 +838,7 @@ enum FileAction {
     ViewDxf,
     Properties,
     Settings,
+    ImportSettings,
     Shortcuts,
     Crashes,
     About,
@@ -960,7 +961,16 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 Section::Export => "home.export_hint",
             })
             .into(),
-        error: app.status.as_ref().filter(|(_, _, error)| *error).map(|(message, _, _)| message.as_str().into()),
+        error: app.status.as_ref().filter(|(_, _, error)| *error).map(|(message, _, _)| {
+            if let Some(text) = crate::prefs::import_limit_notice(app) {
+                start_page::PageError {
+                    message: text.into(),
+                    action: Some((tr!(app, "prefs.open_import_settings").into(), FileAction::ImportSettings)),
+                }
+            } else {
+                start_page::PageError { message: message.as_str().into(), action: None }
+            }
+        }),
         body: match app.home.section {
             Section::Start => start_page::Body::Start(Box::new(start_body(app))),
             Section::Recovery => start_page::Body::Reviews(recovery_body(app)),
@@ -1366,6 +1376,7 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, action: FileAction) {
             app.start("document.metadata");
         }
         FileAction::Settings => crate::prefs::open_at(app, 0),
+        FileAction::ImportSettings => crate::prefs::open_import_limit(app),
         FileAction::Shortcuts => {
             app.keymap.open = true;
         }

@@ -344,6 +344,7 @@ fn has_edge_picks(kind: &FeatureKind) -> bool {
         | FeatureKind::Dogbone { edges, .. }
         | FeatureKind::SheetHem { edges, .. } => !edges.is_empty(),
         FeatureKind::SheetFlange { edges, .. } => !edges.is_empty(),
+        FeatureKind::SheetPath { .. } => true,
         kind if kind.edge_path().is_some() => true,
         FeatureKind::Hole { references, .. } | FeatureKind::Cylinder { references, .. } | FeatureKind::Cone { references, .. } => {
             !references.is_empty()
@@ -405,6 +406,12 @@ fn capture_pick_names(s: &mut Session, step_raw: &Map<String, Value>, f: &mut Fe
                     f.edge_names = names;
                 }
             }
+            FeatureKind::SheetPath { edge, body, .. } if need_edge_names => {
+                let names = solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &st, body, f.component, std::slice::from_ref(&edge.0));
+                if names.iter().any(|n| !n.is_empty()) {
+                    f.edge_names = names;
+                }
+            }
             FeatureKind::Hole { position, references, .. } if need_edge_names => {
                 let edges: Vec<_> = references.iter().map(|r| r.edge.0).collect();
                 let names = solidcraft_doc::hole_reference::reference_edge_names(&st, position.0, &edges);
@@ -459,6 +466,7 @@ fn capture_pick_names(s: &mut Session, step_raw: &Map<String, Value>, f: &mut Fe
         if let Some(names) = names
             && names.iter().any(|n| !n.is_empty())
         {
+            f.piece_face_names = solidcraft_doc::offset_face_names_one_piece(&st, &f.kind, &names);
             f.sheet_walls = solidcraft_doc::sheet_walls(&s.doc, &st, &f.kind, &names, f.component);
             f.face_names = names;
         }
@@ -652,7 +660,7 @@ script_fields! {
     ],
     other: [
         // File, load, naming and allocation state.
-        load_warnings, faces_renumbered, pieces_named_before, pieces_never_asked, kept_faces, joins_saved_as_one, body_name_log,
+        load_warnings, faces_renumbered, pieces_named_before, rounds_named_before, renamed_faces, pieces_never_asked, kept_faces, joins_saved_as_one, body_name_log,
         newer_file, container_generator, weld_touches, kernel, next_id, reserved_body_names, first_box_picks, deleted_feature_names,
         next_component_color_index, linked_bodies_left_out, plugin_data_omissions,
         // Additional weld and review records.
