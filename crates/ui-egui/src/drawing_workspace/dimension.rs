@@ -1489,8 +1489,8 @@ mod tests {
         let front = s.execute("drawing.view.base", &json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [100, 120]})).unwrap()
             ["view"]
             .clone();
-        let iso =
-            s.execute("drawing.view.projected", &json!({"parent": front, "side": "above_right", "place": {"at": [260, 180]}})).unwrap()["view"].clone();
+        let iso = s.execute("drawing.view.projected", &json!({"parent": front, "side": "above_right", "place": {"at": [260, 180]}})).unwrap()["view"]
+            .clone();
         let app = SolveApp::new(s, crate::Services::default());
         let front_id = ids::decode(front.as_str().unwrap()).unwrap();
         let iso_id = ids::decode(iso.as_str().unwrap()).unwrap();

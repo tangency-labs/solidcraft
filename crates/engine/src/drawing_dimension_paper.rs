@@ -831,7 +831,9 @@ fn pieces(
             Some(vec![radial(centre, [start, mid, end], *diameter, offset, place, text())?])
         }
         (DimensionKind::Chain { direction, .. }, points) => chain(points, *direction, basis, offset, resolved, edges, set),
-        (DimensionKind::Baseline { direction, .. }, points) => baseline(points, *direction, basis, offset, resolved, edges, set, stack_mm_for(cap_mm)),
+        (DimensionKind::Baseline { direction, .. }, points) => {
+            baseline(points, *direction, basis, offset, resolved, edges, set, stack_mm_for(cap_mm))
+        }
         // As a circle's or an arc's, on the arc of its contour it reads on.
         (DimensionKind::Sphere { .. }, &[centre, start, mid, end]) => {
             let diameter = resolved.label == Some(LabelKind::SphericalDiameter);

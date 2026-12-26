@@ -700,14 +700,23 @@ mod tests {
 
         // X and Y edges prefer vertical Z extension lines.
         let ext_x = axonometric_extension_axis(&iso, px).unwrap();
-        assert!((ext_x.x - pz.x).abs() < 1e-9 && (ext_x.y - pz.y).abs() < 1e-9, "{ext_x:?}");
+        assert!(
+            (ext_x.x - pz.x).abs() < 1e-9 && (ext_x.y - pz.y).abs() < 1e-9,
+            "{ext_x:?}"
+        );
         let ext_y = axonometric_extension_axis(&iso, py).unwrap();
-        assert!((ext_y.x - pz.x).abs() < 1e-9 && (ext_y.y - pz.y).abs() < 1e-9, "{ext_y:?}");
+        assert!(
+            (ext_y.x - pz.x).abs() < 1e-9 && (ext_y.y - pz.y).abs() < 1e-9,
+            "{ext_y:?}"
+        );
         // Vertical Z edge uses an oblique X extension line oriented with ext · n > 0.
         let ext_z = axonometric_extension_axis(&iso, pz).unwrap();
         let n_z = Vec2::new(-pz.y, pz.x);
         assert!(ext_z.x * n_z.x + ext_z.y * n_z.y > 0.5, "{ext_z:?}");
-        assert!((ext_z.x.abs() - px.x.abs()).abs() < 1e-9 && (ext_z.y.abs() - px.y.abs()).abs() < 1e-9, "{ext_z:?}");
+        assert!(
+            (ext_z.x.abs() - px.x.abs()).abs() < 1e-9 && (ext_z.y.abs() - px.y.abs()).abs() < 1e-9,
+            "{ext_z:?}"
+        );
     }
 
     #[test]

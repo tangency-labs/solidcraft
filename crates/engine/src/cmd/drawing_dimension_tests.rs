@@ -8975,8 +8975,8 @@ fn pictorial_and_isometric_views_default_to_true_readings() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 50, "width": 40, "height": 30, "corner": [0, 0, 0], "body_name": "Block", "operation": "new"}));
     run(&mut s, "drawing.create", json!({}));
-    let front = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [100, 100]}))["view"]
-        .clone();
+    let front =
+        run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [100, 100]}))["view"].clone();
     let right = run(&mut s, "drawing.view.projected", json!({"parent": front, "side": "right", "place": {"at": [220, 100]}}))["view"].clone();
     let pictorial =
         run(&mut s, "drawing.view.projected", json!({"parent": front, "side": "above_right", "place": {"at": [220, 200]}}))["view"].clone();

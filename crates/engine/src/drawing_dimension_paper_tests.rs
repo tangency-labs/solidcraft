@@ -2721,7 +2721,8 @@ fn isometric_dimensions_draw_oblique_extension_lines_and_drag_round_trip() {
         (Vec3::ZERO, Vec3::new(0.0, 0.0, 30.0), pz, px, "30.00"),
     ];
     for (a, b, edge_dir, want_ext, label) in cases {
-        let d = dimension(DimensionKind::Length { edge: edge(), direction: LinearDirection::Aligned, reading: Reading::True }, 12.0, TextPlace::Centred);
+        let d =
+            dimension(DimensionKind::Length { edge: edge(), direction: LinearDirection::Aligned, reading: Reading::True }, 12.0, TextPlace::Centred);
         let r = resolved_edge(a, b, label);
         let on = paper_group(
             &d,
@@ -2748,8 +2749,7 @@ fn isometric_dimensions_draw_oblique_extension_lines_and_drag_round_trip() {
         // Drag::Text round-trips the text centre to the dragged point for both text directions.
         for text_dir in [TextDirection::Aligned, TextDirection::Unidirectional] {
             let target = Vec2::new(15.0, 18.0);
-            let (offset, place) =
-                dragged(&d, &r, &iso, 0.0, None, text_dir, &fonts, ViewShape::default(), Drag::Text(target), TEXT_MM).unwrap();
+            let (offset, place) = dragged(&d, &r, &iso, 0.0, None, text_dir, &fonts, ViewShape::default(), Drag::Text(target), TEXT_MM).unwrap();
             let moved = dimension(d.kind.clone(), offset, place);
             let laid = paper_group(
                 &moved,

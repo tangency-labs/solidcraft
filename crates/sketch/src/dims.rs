@@ -672,14 +672,7 @@ pub fn dim_layout_reaching(f: &DimFrame, text: Option<Vec2>, px: f64, half: Vec2
 /// text box's half size in the text's own direction ([`DimLayout::text_dir`]). When `ext` is
 /// `Some(u)` on a linear frame, extension lines run obliquely along `u` (e.g. an isometric axis)
 /// rather than perpendicular to `dir`.
-pub fn dim_layout_sized(
-    f: &DimFrame,
-    text: DimText,
-    sizes: &DimSizes,
-    half: Vec2,
-    reach: [Option<(Vec2, Vec2)>; 2],
-    ext: Option<Vec2>,
-) -> DimLayout {
+pub fn dim_layout_sized(f: &DimFrame, text: DimText, sizes: &DimSizes, half: Vec2, reach: [Option<(Vec2, Vec2)>; 2], ext: Option<Vec2>) -> DimLayout {
     // The text's place from the frame's origin, given its default place.
     let place = |default: Vec2| match (text, *f) {
         (DimText::At(t), _) => t,
