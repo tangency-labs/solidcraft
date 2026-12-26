@@ -115,7 +115,46 @@ fn frames(pts: &[Vec3], tangents: &[Vec3]) -> Option<Vec<[Vec3; 3]>> {
         r = (r - tn * r.dot(tn)).normalized()?;
         out.push([tn, r, tn.cross(r)]);
     }
+    close_frames(pts, &mut out);
     Some(out)
+}
+
+/// On a closed path the rotation-minimising frame carried once round generally comes back
+/// turned about the tangent (the path's holonomy: any non-planar loop). Spread that turn evenly
+/// along the length run, so the last frame is the first again and the seam closes with no jump
+/// and the least twist. Paths that already close (planar loops) are left exactly as they were.
+fn close_frames(pts: &[Vec3], f: &mut [[Vec3; 3]]) {
+    if f.len() != pts.len() || pts.len() < 2 {
+        return;
+    }
+    let (Some(p0), Some(pn)) = (pts.first(), pts.last()) else { return };
+    let total: f64 = pts.windows(2).map(|w| w[0].dist(w[1])).sum();
+    if !(total > 0.0) || p0.dist(*pn) > 1e-7 * (1.0 + total) {
+        return;
+    }
+    let (Some(first), Some(last)) = (f.first().copied(), f.last().copied()) else { return };
+    // A closed path's first and last tangents must agree before spreading the turn.
+    if first[0].dist(last[0]) > 1e-9 {
+        return;
+    }
+    let angle = last[1].cross(first[1]).dot(first[0]).det_atan2(last[1].dot(first[1]));
+    if !angle.is_finite() || angle.abs() <= 1e-9 {
+        return;
+    }
+    let mut run = 0.0;
+    for (i, fi) in f.iter_mut().enumerate() {
+        if let Some(prev) = i.checked_sub(1).and_then(|j| pts.get(j)).zip(pts.get(i)) {
+            run += prev.0.dist(*prev.1);
+        }
+        let (sin, cos) = (angle * run / total).det_sin_cos();
+        let [t, r, _] = *fi;
+        let r = r * cos + t.cross(r) * sin;
+        *fi = [t, r, t.cross(r)];
+    }
+    // The end is the start again, exactly.
+    if let Some(end) = f.last_mut() {
+        *end = first;
+    }
 }
 
 /// Frames square to the path whose turn about it keeps `d`'s projection: none where the path
@@ -770,5 +809,102 @@ mod tests {
         let max = SweepOptions { twist: SweepOptions::MAX_TWIST, scale: 0.5, ..SweepOptions::default() };
         assert!(crate::sweep_with(&Plane::XY, &holed, &up(10.0), &max).is_ok());
         assert!(SweepOptions::default().is_default());
+    }
+
+    /// A closed space curve sampled at `n` points, the last the first again.
+    fn closed_curve(n: usize, f: impl Fn(f64) -> Vec3) -> Vec<Vec3> {
+        let mut out: Vec<Vec3> = (0..n).map(|i| f(std::f64::consts::TAU * i as f64 / n as f64)).collect();
+        out.extend(out.first().copied());
+        out
+    }
+
+    /// Closed non-planar rails: a trefoil knot, a saddle-shaped loop and a tilted circle with a
+    /// wobble. Each has a holonomy (the rotation-minimising frame comes back turned, by about
+    /// 2.2, 0.17 and 0.87 rad); mirror-symmetric loops have none, so these have no mirror.
+    fn closed_rails(n: usize) -> Vec<(&'static str, Vec<Vec3>)> {
+        let tilt = 30f64.to_radians();
+        vec![
+            (
+                "trefoil",
+                closed_curve(n, |t| {
+                    Vec3::new(t.det_sin() + 2.0 * (2.0 * t).det_sin(), t.det_cos() - 2.0 * (2.0 * t).det_cos(), -(3.0 * t).det_sin()) * 10.0
+                }),
+            ),
+            (
+                "saddle",
+                closed_curve(n, |t| {
+                    Vec3::new(30.0 * t.det_cos(), 30.0 * t.det_sin(), 15.0 * (2.0 * t).det_cos() + 8.0 * (3.0 * t).det_sin() + 6.0 * t.det_cos())
+                }),
+            ),
+            (
+                "wobble",
+                closed_curve(n, |t| {
+                    let (x, y, z) = (25.0 * t.det_cos() + 3.0 * (2.0 * t).det_cos(), 25.0 * t.det_sin(), 6.0 * (3.0 * t).det_sin());
+                    Vec3::new(x, y * tilt.det_cos() - z * tilt.det_sin(), y * tilt.det_sin() + z * tilt.det_cos())
+                }),
+            ),
+        ]
+    }
+
+    fn polyline_length(p: &[Vec3]) -> f64 {
+        p.windows(2).map(|w| w[0].dist(w[1])).sum()
+    }
+
+    /// Along a closed non-planar path the frames' closing turn is spread evenly by length, the
+    /// last frame is the first exactly, and the turn is the least that closes (at most half a
+    /// turn).
+    #[test]
+    fn closed_path_frames_spread_the_holonomy() {
+        for (name, rail) in closed_rails(120) {
+            let mut tangents = Vec::with_capacity(rail.len());
+            let n = rail.len() - 1;
+            for i in 0..=n {
+                let prev = rail[(i + n - 1) % n];
+                let next = rail[(i + 1) % n];
+                tangents.push((next - prev).normalized().unwrap());
+            }
+            let closed = super::frames(&rail, &tangents).unwrap();
+            assert_eq!(closed.first(), closed.last(), "{name}: the seam frames differ");
+            // The same frames left open (the end nudged off the start): the plain carried frames.
+            let mut nudged = rail.clone();
+            *nudged.last_mut().unwrap() += Vec3::new(0.0, 0.0, 1e-3);
+            let open = super::frames(&nudged, &tangents).unwrap();
+            let about = |a: Vec3, b: Vec3, t: Vec3| a.cross(b).dot(t).det_atan2(a.dot(b));
+            let holonomy = about(open.last().unwrap()[1], open.first().unwrap()[1], tangents[0]);
+            assert!(holonomy.abs() > 1e-3, "{name}: holonomy {holonomy}");
+            let total = polyline_length(&rail);
+            let mut run = 0.0;
+            for i in 0..rail.len() {
+                if i > 0 {
+                    run += rail[i - 1].dist(rail[i]);
+                }
+                if i + 1 == rail.len() {
+                    break;
+                }
+                let turned = about(open[i][1], closed[i][1], tangents[i]);
+                assert!((turned - holonomy * run / total).abs() < 1e-4, "{name}: station {i} turned {turned}");
+                let [t, r, b] = closed[i];
+                assert!(t.dot(r).abs() < 1e-12 && (r.len() - 1.0).abs() < 1e-12 && b.dist(t.cross(r)) < 1e-12);
+            }
+        }
+    }
+
+    /// A closed smooth non-planar rail (trefoil knot) swept with a square closes cleanly without
+    /// caps once the holonomy is spread evenly along the loop.
+    #[test]
+    fn closed_non_planar_path_sweeps_closed_solid() {
+        let (_, rail) = closed_rails(80).into_iter().next().unwrap();
+        let mut tangents = Vec::with_capacity(rail.len());
+        let n = rail.len() - 1;
+        for i in 0..=n {
+            let prev = rail[(i + n - 1) % n];
+            let next = rail[(i + 1) % n];
+            tangents.push((next - prev).normalized().unwrap());
+        }
+        let plane = Plane::from_normal(rail[0], tangents[0]).unwrap();
+        let ctl = SweepOptions::default();
+        let st = super::controlled_stations(&plane, &rail, &tangents, &[], &ctl).unwrap();
+        let profile = crate::numbered::NumberedLoop { lp: square(1.2).outer, from: Vec::new() };
+        assert!(super::closing_offset(&plane, &profile, &st).is_ok());
     }
 }
