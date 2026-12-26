@@ -12012,6 +12012,7 @@ impl Document {
             sk.points.iter().zip(&from.points).any(|(p, q)| (p.fixed || p.link.is_some()) && p.id == q.id && p.pos != q.pos)
                 || sk.curves.iter().zip(&from.curves).any(|(c, s)| c.link.is_some() && c.id == s.id && linked_radius(c) != linked_radius(s))
         });
+        let before = offsets.then(|| sk.clone());
         let mut report = solidcraft_sketch::solve_after_edit_with_analysis(sk, stored, was(sk).as_deref(), first_analysis);
         // Links that moved far (a large change of a size upstream): when the jump fails, or
         // lands on the mirror image of a side or turn the stored sketch has, or turns a line
@@ -12041,7 +12042,25 @@ impl Document {
             // Source dimensions may have moved curves during the solve.
             sk.refresh_offsets()?;
             report = if report.ok() {
-                solidcraft_sketch::solve_with(sk, &solidcraft_sketch::Hold::default(), None, analysis, None)
+                // This solve starts from the first one's result and compares nothing with the
+                // stored state: a smooth joint the first one doubled back is still a refusal
+                // where it stays so with the offsets in place (#39654).
+                let folded = report.folded;
+                let mut again = solidcraft_sketch::solve_with(sk, &solidcraft_sketch::Hold::default(), None, analysis, None);
+                if again.ok()
+                    && !folded.is_empty()
+                    && let Some(before) = &before
+                {
+                    for id in solidcraft_sketch::joints_doubled_back(before, sk).into_iter().filter(|id| folded.contains(id)) {
+                        if !again.failing.contains(&id) {
+                            again.failing.push(id.clone());
+                        }
+                        if !again.folded.contains(&id) {
+                            again.folded.push(id);
+                        }
+                    }
+                }
+                again
             } else {
                 solidcraft_sketch::solve_after_edit_with_analysis(sk, stored, was(sk).as_deref(), analysis)
             };

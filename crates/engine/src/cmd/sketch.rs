@@ -957,7 +957,9 @@ fn shrank_to_point(before: f64, after: f64) -> bool {
 /// that short. 1e-6 let a side squeezed to 1.2e-6 by one solve through, and the next solve
 /// took it the rest of the way. An arc is judged twice, by its radius and by its length, each
 /// against its own size before: an arc whose sweep closes up has both ends on one point, whatever
-/// its radius, and an arc that was a hair long still loses its radius to nothing.
+/// its radius, and an arc that was a hair long still loses its radius to nothing. A line a
+/// little longer than 1e-5 after counts as well when the solve lost its direction
+/// ([`off_its_axis`]).
 fn shrunk(before: &Sketch, after: &Sketch) -> Option<String> {
     let sizes = |sk: &Sketch, i: usize| -> [Option<f64>; 2] {
         match sk.curves.get(i).map(|c| &c.kind) {
@@ -970,9 +972,25 @@ fn shrunk(before: &Sketch, after: &Sketch) -> Option<String> {
     (0..before.curves.len().min(after.curves.len()))
         .find(|&i| {
             let (b, a) = (sizes(before, i), sizes(after, i));
-            b.iter().zip(&a).any(|pair| matches!(pair, (Some(b), Some(a)) if shrank_to_point(*b, *a)))
+            b.iter()
+                .zip(&a)
+                .any(|pair| matches!(pair, (Some(b), Some(a)) if shrank_to_point(*b, *a) || (*b > 1e-3 && *a < 1e-3 && off_its_axis(after, i))))
         })
         .and_then(|i| after.curves.get(i).map(|c| c.id.clone()))
+}
+
+/// Whether line `l`, shorter than 1e-3, visibly leaves the direction its Horizontal or Vertical
+/// constraint asks for. The solver accepts a line's ends 1e-6 out of level, which on a line this
+/// short can be any direction: squeezed that far the line only seems to hold the constraint, and
+/// what is tangent to it leans over with it (#39656). A line that is meant to be this short is
+/// solved to far less than the 1e-4 (its slope) allowed here.
+fn off_its_axis(sk: &Sketch, l: usize) -> bool {
+    let Some(along) = line_pts(sk, l).and_then(|(a, b)| cad_geom::sketch::line_direction(a, b)) else { return false };
+    sk.constraints.iter().filter(|c| !c.driven).any(|c| match c.kind {
+        ConstraintKind::Horizontal { l: held } => held == l && cad_geom::sketch::along(Vec2::Y, along).abs() > 1e-4,
+        ConstraintKind::Vertical { l: held } => held == l && cad_geom::sketch::along(Vec2::X, along).abs() > 1e-4,
+        _ => false,
+    })
 }
 
 /// Why a solve that shrank `curve` to a point is refused; a group's curve or axis names the group,

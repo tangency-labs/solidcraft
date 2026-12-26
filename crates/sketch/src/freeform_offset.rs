@@ -1187,6 +1187,44 @@ mod tests {
         assert_eq!(reopened, sk);
     }
 
+    /// #39654: an offset that gains points hides no fold elsewhere in the sketch. A line runs smoothly
+    /// into an arc, and its start is put past the joint, so that it doubles back over the arc,
+    /// while the source of the offset grows until the offset needs more points.
+    #[test]
+    fn an_offset_that_gains_points_does_not_hide_a_joint_doubled_back() {
+        let mut sk = Sketch::new();
+        let mut at = |x: f64, y: f64| sk.add_point(Vec2::new(x, y), None).unwrap();
+        let [start, joint, centre, far] = [at(100.0, 0.0), at(130.0, 0.0), at(130.0, 10.0), at(140.0, 10.0)];
+        let [a, apex, b] = [at(10.0, 0.0), at(10.0, 5.0), at(0.0, 5.0)];
+        let line = sk.add_curve(CurveKind::Line { a: start, b: joint }, None).unwrap();
+        let arc = sk.add_curve(CurveKind::Arc { c: centre, a: joint, b: far }, None).unwrap();
+        let tangent = sk.add_constraint(crate::ConstraintKind::Tangent { a: line, b: arc }, None).unwrap();
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let source = sk.add_curve(CurveKind::Conic { a, b, apex, rho: w / (1.0 + w) }, None).unwrap();
+        sk.add_freeform_offset(source, true, -1.0).unwrap();
+        let before = sk.clone();
+        for major in [12.0, 16.0, 20.0, 24.0] {
+            sk.points[a].pos.x = major;
+            sk.points[apex].pos.x = major;
+            sk.refresh_offsets().unwrap();
+            if sk.points.len() > before.points.len() {
+                break;
+            }
+        }
+        assert!(sk.points.len() > before.points.len(), "the offset gained points");
+        assert!(crate::joints_doubled_back(&before, &sk).is_empty(), "the joint is smooth still");
+        sk.points[start].pos.x = 160.0;
+        assert_eq!(crate::joints_doubled_back(&before, &sk), std::slice::from_ref(&tangent));
+        // A joint is told by its ids, not by its places in the tables.
+        let mut moved = sk.clone();
+        moved.constraints.insert(0, moved.constraints[0].clone());
+        moved.constraints[0].id = "other".into();
+        assert_eq!(crate::joints_doubled_back(&before, &moved), [tangent]);
+        // One of another curve is not the joint there was.
+        sk.curves[line].id = "another".into();
+        assert!(crate::joints_doubled_back(&before, &sk).is_empty());
+    }
+
     #[test]
     fn certified_offset_closed_chain_refuses_natural_spline_seam_atomically() {
         let (mut sk, source) = ellipse();

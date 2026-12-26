@@ -3183,19 +3183,30 @@ fn solve_after_edit_now(sk: &mut Sketch, old: &DrivingValues, stored: Option<&[V
     }
     let old_values: Vec<Option<f64>> = sk.constraints.iter().map(|c| old.get(&c.id).copied()).collect();
     let before = stored.is_none().then(|| sk.clone());
+    // The joints the stored curves run through smoothly, where there is a path of values to
+    // follow from there to the new ones.
+    let joints = before.as_ref().filter(|b| changed_values(b, &old).is_some()).map(smooth_joints).unwrap_or_default();
     let mut budget = Budget::full().for_edit(edit_work());
-    let report = solve_from(sk, &Hold::default(), stored, analysis, Some(&old_values), &mut budget);
-    let report = if report.keeps_orientation() {
-        report
-    } else {
-        match before.and_then(|before| solve_in_steps(&before, &old, analysis, &mut budget)) {
-            Some((stepped, stepped_report)) => {
-                *sk = stepped;
-                stepped_report
-            }
-            None => report,
+    let mut report = solve_from(sk, &Hold::default(), stored, analysis, Some(&old_values), &mut budget);
+    let mut doubled = doubled_joints(sk, &joints);
+    if !doubled.is_empty() && before.as_ref().is_none_or(|b| !solved_for(b, &old)) {
+        doubled.clear();
+    }
+    if !(report.keeps_orientation() && doubled.is_empty())
+        && let Some((stepped, stepped_report)) = before.and_then(|before| solve_in_steps(&before, &old, &joints, analysis, &mut budget))
+    {
+        *sk = stepped;
+        report = stepped_report;
+        doubled.clear();
+    }
+    for id in doubled {
+        if !report.failing.contains(&id) {
+            report.failing.push(id.clone());
         }
-    };
+        if !report.folded.contains(&id) {
+            report.folded.push(id);
+        }
+    }
     keep_sides_at_zero(sk, &drawn);
     report
 }
@@ -3272,21 +3283,15 @@ pub fn keep_point_order(stored: &mut ConstraintKind, solved: &ConstraintKind) {
 /// values a step before still reaches them keeping every turn (the linkage family in
 /// `continuation_tests`). `None` when no try reaches the new values keeping every orientation,
 /// when nothing that can be stepped changed, or when the sketch is not solved for the old values.
-fn solve_in_steps(start: &Sketch, old: &DrivingValues, analysis: Analysis, budget: &mut Budget) -> Option<(Sketch, SolveReport)> {
-    let changed: Vec<(usize, f64, f64)> = start
-        .constraints
-        .iter()
-        .enumerate()
-        .filter_map(|(i, c)| {
-            let new = c.kind.value()?;
-            let was = *old.get(&c.id)?;
-            (was != new && was.is_finite() && new.is_finite()).then_some((i, was, new))
-        })
-        .collect();
-    let steppable = |&(i, was, new): &(usize, f64, f64)| start.constraints.get(i).is_some_and(|c| steppable(&c.kind, was, new));
-    if changed.is_empty() || !changed.iter().all(steppable) || !solved_for(start, old) {
-        return None;
-    }
+/// No step may make one of `joints` (the smooth joints of `start`, see [`smooth_joints`]) double back.
+fn solve_in_steps(
+    start: &Sketch,
+    old: &DrivingValues,
+    joints: &[SmoothJoint],
+    analysis: Analysis,
+    budget: &mut Budget,
+) -> Option<(Sketch, SolveReport)> {
+    let changed = changed_values(start, old).filter(|_| solved_for(start, old))?;
     'tries: for steps in EDIT_STEPS {
         if budget.numeric_exhausted() {
             return None;
@@ -3310,7 +3315,7 @@ fn solve_in_steps(start: &Sketch, old: &DrivingValues, analysis: Analysis, budge
             let mut step = Budget::full().for_edit(left_before);
             let report = solve_from(&mut at, &Hold::default(), None, step_analysis, Some(&from), &mut step);
             budget.charge_numeric(left_before - step.numeric_left().unwrap_or(0));
-            if !report.keeps_orientation() {
+            if !report.keeps_orientation() || !doubled_joints(&at, joints).is_empty() {
                 continue 'tries;
             }
             values = at.driving_values();
@@ -3319,6 +3324,128 @@ fn solve_in_steps(start: &Sketch, old: &DrivingValues, analysis: Analysis, budge
         return last.map(|report| (at, report));
     }
     None
+}
+
+/// The values of `sk` that differ from `old` (constraint index, old value, new value); `None` when
+/// none does, or when one of them cannot be stepped (see [`steppable`]).
+fn changed_values(sk: &Sketch, old: &DrivingValues) -> Option<Vec<(usize, f64, f64)>> {
+    let mut changed = Vec::new();
+    for (i, c) in sk.constraints.iter().enumerate() {
+        let (Some(new), Some(&was)) = (c.kind.value(), old.get(&c.id)) else { continue };
+        if was != new && was.is_finite() && new.is_finite() {
+            if !steppable(&c.kind, was, new) {
+                return None;
+            }
+            changed.push((i, was, new));
+        }
+    }
+    (!changed.is_empty()).then_some(changed)
+}
+
+/// A joint a Tangent or Curvature constraint holds between the ends of two open curves, where the
+/// second goes on the way the first arrives. Both constraints hold as well where the second curve
+/// doubles back over the first, in a sharp point: a line run through zero length, or an arc on
+/// the other side of the one it touches. That is another solution, not the one that was drawn.
+struct SmoothJoint {
+    /// The constraint's index.
+    constraint: usize,
+    /// Each curve with its end point at the joint.
+    ends: [(usize, usize); 2],
+}
+
+/// Ends no further apart than this (mm) are one place: the two curves meet there, and a curve
+/// whose own ends are that close has no direction to compare.
+const TOGETHER: f64 = 1e-5;
+
+impl SmoothJoint {
+    /// Whether the curves go on through the joint (`true`) or double back at it in the state `s`;
+    /// `None` when they do not meet, one of them has no direction there, or they are not tangent
+    /// there (a pair whose ends only happen to meet may touch somewhere else).
+    fn goes_on(&self, s: &State) -> Option<bool> {
+        // The way the curve leaves the joint. Its tangent runs from its start to its end.
+        let leaves = |(curve, p): (usize, usize)| -> Option<Vec2> {
+            let (start, end) = s.sk.curves.get(curve)?.kind.ends()?;
+            if s.p(start).dist(s.p(end)) <= TOGETHER {
+                return None;
+            }
+            let along = s.tangent_at(curve, p)?;
+            Some(if p == start { along } else { along * -1.0 })
+        };
+        let [a, b] = self.ends;
+        if s.p(a.1).dist(s.p(b.1)) > TOGETHER {
+            return None;
+        }
+        let turn = cad_geom::sketch::along(leaves(a)?, leaves(b)?);
+        (turn.abs() > 0.5).then_some(turn < 0.0)
+    }
+
+    /// This joint of `from` in `to`, by the ids of its entities; `None` where one of them is gone
+    /// or a curve has other end points.
+    fn found_in(&self, from: &Sketch, to: &Sketch) -> Option<SmoothJoint> {
+        let point = |i: usize| -> Option<usize> {
+            let id = &from.points.get(i)?.id;
+            // Nearly always the same place in the table.
+            if to.points.get(i).is_some_and(|p| p.id == *id) { Some(i) } else { to.points.iter().position(|p| p.id == *id) }
+        };
+        let id = &from.constraints.get(self.constraint)?.id;
+        let constraint = to.constraints.iter().position(|c| c.id == *id)?;
+        let (ConstraintKind::Tangent { a, b } | ConstraintKind::Smooth { a, b }) = to.constraints.get(constraint)?.kind else { return None };
+        let end = |(curve, p): (usize, usize), now: usize| -> Option<(usize, usize)> {
+            let (was, is) = (from.curves.get(curve)?, to.curves.get(now)?);
+            let ((start, end), ends) = (was.kind.ends()?, is.kind.ends()?);
+            (was.id == is.id && (point(start)?, point(end)?) == ends).then_some((now, point(p)?))
+        };
+        Some(SmoothJoint { constraint, ends: [end(self.ends[0], a)?, end(self.ends[1], b)?] })
+    }
+}
+
+/// The joints of `sk` that Tangent and Curvature constraints hold and its curves run through
+/// smoothly. One that already doubles back is not among them: nothing keeps it so.
+fn smooth_joints(sk: &Sketch) -> Vec<SmoothJoint> {
+    let lay = as_it_stands(sk);
+    let now = State { sk, lay: &lay, x: &[] };
+    sk.constraints
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !c.driven)
+        .filter_map(|(constraint, c)| {
+            let (ConstraintKind::Tangent { a, b } | ConstraintKind::Smooth { a, b }) = c.kind else { return None };
+            let (pa, pb) = sk.smooth_ends(a, b)?;
+            Some(SmoothJoint { constraint, ends: [(a, pa), (b, pb)] })
+        })
+        .filter(|joint| joint.goes_on(&now) == Some(true))
+        .collect()
+}
+
+/// The constraints (by id) of the `joints` whose curves double back where `sk` has them now.
+fn doubled_joints(sk: &Sketch, joints: &[SmoothJoint]) -> Vec<String> {
+    if joints.is_empty() {
+        return Vec::new();
+    }
+    let lay = as_it_stands(sk);
+    let now = State { sk, lay: &lay, x: &[] };
+    joints
+        .iter()
+        .filter(|joint| joint.goes_on(&now) == Some(false))
+        .filter_map(|joint| sk.constraints.get(joint.constraint).map(|c| c.id.clone()))
+        .collect()
+}
+
+/// The Tangent and Curvature constraints (by id) at joints that the curves of `before` run through
+/// smoothly and that double back in a sharp point in `after`, the same sketch solved for other
+/// values. A [`solve_with`] does not look at that, [`solve_after_edit`] does: ask this before the
+/// result of the first is stored as the state the second starts from. A joint is looked for in
+/// `after` by the ids of its constraint, its curves and their end points, so entities that came or
+/// went elsewhere (an offset curve that gained points) hide none; one whose own entities changed
+/// is not among them.
+pub fn joints_doubled_back(before: &Sketch, after: &Sketch) -> Vec<String> {
+    let joints: Vec<SmoothJoint> = smooth_joints(before).iter().filter_map(|joint| joint.found_in(before, after)).collect();
+    doubled_joints(after, &joints)
+}
+
+/// The layout that reads every point and radius of `sk` where it is, with no variables.
+fn as_it_stands(sk: &Sketch) -> Layout {
+    Layout { pvar: vec![None; sk.points.len()], rvar: vec![None; sk.curves.len()], n: 0, points: 0, slide: Vec::new(), heavy: Vec::new() }
 }
 
 /// How many steps [`solve_in_steps`] tries a value edit in, fewest first.
