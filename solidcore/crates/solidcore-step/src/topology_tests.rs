@@ -5366,6 +5366,142 @@ fn a_solid_with_five_voids_is_oriented_without_an_enclosure() {
     }
 }
 
+/// #35840: an inside-out void in a `BREP_WITH_VOIDS` must still be turned inward even when the
+/// outer shell's sign cannot be settled (for example because a spline lid has > 4096 control
+/// points along `v`, exceeding both the quadrature and enclosure work budgets). The outer shell
+/// stays as read (`enclosing_shell_first == false`), while the void is turned inward so its
+/// volume is subtracted instead of added, the kernel check passes with zero failures, and a
+/// boolean cut through the cavity succeeds.
+#[test]
+fn an_inside_out_void_is_still_turned_when_the_outer_shell_exceeds_the_work_budget() {
+    use solidcore_ops::body::make_box;
+    use solidcore_ops::boolean::{BooleanOp, boolean};
+
+    let mut w = W::default();
+    let poles = 4_097usize;
+    let degree = 3usize;
+    let spans = poles - degree;
+    let length = 40.96_f64;
+    let width = 10.0_f64;
+
+    // Clamped uniform knot vector of length poles + degree + 1 over [0, spans].
+    let mut knot_vec = Vec::with_capacity(poles + degree + 1);
+    knot_vec.extend(std::iter::repeat_n(0.0_f64, degree + 1));
+    for i in 1..spans {
+        knot_vec.push(i as f64);
+    }
+    knot_vec.extend(std::iter::repeat_n(spans as f64, degree + 1));
+
+    // Exact Marsden blossom for y(u) = length * (u / spans) and z(u) = 10 + 4 t (1 - t), t = u / spans.
+    let s = spans as f64;
+    let yz = |i: usize| -> (f64, f64) {
+        let (k1, k2, k3) = (knot_vec[i + 1], knot_vec[i + 2], knot_vec[i + 3]);
+        let lin = (k1 + k2 + k3) / (3.0 * s);
+        let quad = (k1 * k2 + k2 * k3 + k3 * k1) / (3.0 * s * s);
+        (length * lin, 10.0 + 4.0 * (lin - quad))
+    };
+
+    let mults = (0..=spans).map(|i| if i == 0 || i == spans { degree + 1 } else { 1 }.to_string()).collect::<Vec<_>>().join(",");
+    let knots = (0..=spans).map(|i| format!("{i}.")).collect::<Vec<_>>().join(",");
+
+    // Two u-rows (x = 0 and x = width), each with 4097 v-control points along y.
+    let rows: Vec<Vec<u64>> = [0.0_f64, width]
+        .iter()
+        .map(|&x| {
+            (0..poles)
+                .map(|i| {
+                    let (y, z) = yz(i);
+                    w.pt([x, y, z])
+                })
+                .collect()
+        })
+        .collect();
+    let curve = |w: &mut W, ids: &[u64]| {
+        w.add(format!("B_SPLINE_CURVE_WITH_KNOTS('',{degree},({}),.UNSPECIFIED.,.F.,.F.,({mults}),({knots}),.UNSPECIFIED.)", list(ids)))
+    };
+    let (left_c, right_c) = (curve(&mut w, &rows[0]), curve(&mut w, &rows[1]));
+
+    let corners: [V; 4] = [[0.0, 0.0, 0.0], [width, 0.0, 0.0], [width, length, 0.0], [0.0, length, 0.0]];
+    let lids: [V; 4] = [[0.0, 0.0, 10.0], [width, 0.0, 10.0], [width, length, 10.0], [0.0, length, 10.0]];
+    let low: Vec<(u64, V)> = corners.iter().map(|p| (w.vertex(*p), *p)).collect();
+    let high: Vec<(u64, V)> = lids.iter().map(|p| (w.vertex(*p), *p)).collect();
+
+    let top_left = w.add(format!("EDGE_CURVE('',#{},#{},#{left_c},.T.)", high[0].0, high[3].0));
+    let top_right = w.add(format!("EDGE_CURVE('',#{},#{},#{right_c},.T.)", high[1].0, high[2].0));
+    let mut line = |a: (u64, V), z: (u64, V)| {
+        let d = sub3(z.1, a.1);
+        w.line_edge(a, z, true, len3(d))
+    };
+    let (ab, bc, dc, da) = (line(low[0], low[1]), line(low[1], low[2]), line(low[3], low[2]), line(low[3], low[0]));
+    let (a_up, b_up, c_up, d_up) = (line(low[0], high[0]), line(low[1], high[1]), line(low[2], high[2]), line(low[3], high[3]));
+    let (top_front, top_back) = (line(high[0], high[1]), line(high[3], high[2]));
+
+    // B-spline surface: degree 1 in u (2 poles along x), degree 3 in v (4097 poles along y).
+    // Natural normal ∂u × ∂v points along +z (outward).
+    let net = rows.iter().map(|row| format!("({})", list(row))).collect::<Vec<_>>().join(",");
+    let lid = w
+        .add(format!("B_SPLINE_SURFACE_WITH_KNOTS('',1,{degree},({net}),.UNSPECIFIED.,.F.,.F.,.F.,(2,2),({mults}),(0.,1.),({knots}),.UNSPECIFIED.)"));
+    let face = |w: &mut W, uses: &[(u64, bool)], surface: u64| {
+        let oes: Vec<u64> = uses.iter().map(|&(e, o)| w.oe(e, o)).collect();
+        let bound = w.bound(&oes, true, true);
+        w.face(&[bound], surface, true)
+    };
+    let mut outer_faces = vec![face(&mut w, &[(top_front, true), (top_right, true), (top_back, false), (top_left, false)], lid)];
+    let planes: [(V, V, V, [(u64, bool); 4]); 5] = [
+        ([0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], [(da, false), (dc, true), (bc, false), (ab, false)]),
+        ([0.0, 0.0, 0.0], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [(ab, true), (b_up, true), (top_front, false), (a_up, false)]),
+        ([0.0, length, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [(d_up, true), (top_back, true), (c_up, false), (dc, false)]),
+        ([0.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [(a_up, true), (top_left, true), (d_up, false), (da, true)]),
+        ([width, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [(bc, true), (c_up, true), (top_right, false), (b_up, false)]),
+    ];
+    for (o, z, x, uses) in planes {
+        let p = w.plane(o, z, x);
+        outer_faces.push(face(&mut w, &uses, p));
+    }
+    let outer = closed_shell(&mut w, &outer_faces);
+
+    // Inside-out 4×4×4 box void centred at (5, 20, 5): faces point outward (+volume) instead of
+    // into the cavity, as exporters that flip ORIENTED_CLOSED_SHELL over inward faces produce.
+    let inner_faces = box_faces(&mut w, [3.0, 18.0, 3.0], [7.0, 22.0, 7.0], BoxStyle::default(), &mut |_, _| Vec::new());
+    let inner = closed_shell(&mut w, &inner_faces);
+    let void = w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{inner},.T.)"));
+    let solid = w.add(format!("BREP_WITH_VOIDS('lid block',#{outer},(#{void}))"));
+
+    let s = one_solid(&w.file(&[solid]));
+    assert!(!s.sheet);
+    assert_eq!(s.brep.shells.len(), 2);
+    assert_eq!(s.brep.faces.len(), 12);
+    // Outer shell exceeds both quadrature and enclosure budgets, so enclosing_shell_first is false.
+    assert!(crate::kernel::shell_volume_estimate(&s.brep, 0).is_none());
+    let err = crate::kernel::shell_volume_positive(&s.brep, 0).unwrap_err();
+    assert!(err.contains("work budget"), "{err}");
+    assert!(!s.enclosing_shell_first);
+
+    // Every void face must now point inward toward the cavity centre (5, 20, 5).
+    for (shell, p, n) in sides(&s.brep) {
+        if shell == 1 {
+            let d = sub3([5.0, 20.0, 5.0], p);
+            assert!(d[0] * n[0] + d[1] * n[1] + d[2] * n[2] > 0.0, "void face still points outward: {p:?} {n:?}");
+        }
+    }
+
+    // Exact volume = outer - void (not outer + void), zero check failures, and box cut succeeds.
+    let outer_vol = width * length * (10.0 + 2.0 / 3.0);
+    let expected_vol = outer_vol - 64.0;
+    let (body, _) = solidcore_ops::Body::from_record(&s.brep, s.enclosing_shell_first).unwrap();
+    let check = body.check(solidcore_ops::CheckLevel::All).unwrap();
+    assert_eq!(check.failures, 0, "{check:?}");
+    let vol = body.volume(1e-7).unwrap();
+    assert!((vol - expected_vol).abs() < 1e-6 * expected_vol, "volume {vol} vs expected {expected_vol} (outer+void={})", outer_vol + 64.0);
+
+    let cutter = make_box([-5.0, 10.0, 5.0], [20.0, 10.0, 20.0]).unwrap();
+    let cut = boolean(body, cutter, BooleanOp::Subtract).unwrap().expect("cut through void should produce a solid");
+    let cut_check = cut.check(solidcore_ops::CheckLevel::All).unwrap();
+    assert_eq!(cut_check.failures, 0, "{cut_check:?}");
+    let cut_vol = cut.volume(1e-7).unwrap();
+    assert!(cut_vol > 0.0 && cut_vol < vol, "cut volume {cut_vol} vs {vol}");
+}
+
 /// A void written facing out, as the outer shell faces: the volume estimate does not support
 /// the side its place gives it, so the certified enclosure still runs and turns it into the
 /// cavity.

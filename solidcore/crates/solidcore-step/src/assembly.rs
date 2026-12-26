@@ -2052,8 +2052,9 @@ impl<'t> Assembly<'t> {
             // Each shell's side is settled by the kernel's translation-invariant volume estimate
             // where it supports the side the shell's place gives it, and by its interval enclosure
             // otherwise, instead of world-origin `face_flux` quadrature (#23913). A shell whose
-            // sign cannot be certified is left as read, and with it the body where the outer
-            // shell's is not.
+            // sign cannot be certified is left as read (and `sides_known` becomes `false`), while
+            // every other shell is still checked independently so an inconclusive outer shell does
+            // not leave an inside-out void unturned (#35840).
             sides_known = true;
             for shell in 0..brep.shells.len() {
                 let cavity = shell > 0;
@@ -2068,10 +2069,7 @@ impl<'t> Assembly<'t> {
                 };
                 let Ok(positive) = sign else {
                     sides_known = false;
-                    if cavity {
-                        continue;
-                    }
-                    break;
+                    continue;
                 };
                 if positive == cavity {
                     let Some(Shell::Faces { faces, .. }) = brep.shells.get_mut(shell) else { return Err("shell reference".into()) };

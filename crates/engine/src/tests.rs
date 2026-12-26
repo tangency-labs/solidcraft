@@ -2933,6 +2933,8 @@ mod weaving_blend_saved;
 mod window_round_saved;
 mod xz_plane;
 
+mod lid_block_cavity_saved;
+
 /// Plan area a round of radius `r` fills at the concave corner `x` where circles (c1, r1) and
 /// (c2, r2) cross: the triangle of its contacts and the corner, less the three circular segments.
 fn round_gap(c1: [f64; 2], r1: f64, c2: [f64; 2], r2: f64, x: [f64; 2], r: f64) -> f64 {
