@@ -64,10 +64,23 @@ rigid, revolute, slider, cylindrical, planar and ball joints (revolute and slide
 the others are written without them, with a warning), each grounded placement fixed to the world, each
 placement of a component as a rigid body, each component's mass, centre of mass and principal inertia from
 its bodies' materials, and a physics scene. Gears between two revolute joints and a rack and pinion become
-PhysX gear and rack-and-pinion joints that couple the two joints. PhysX's gears turn opposite ways and its
-rack moves with the pinion's turn, so gears that turn the same way (an internal gear, or reversed
-gears), a rack that moves against the pinion's turn, other joint kinds, suppressed joints, screws, cams
-and other motion links are left out with a warning. With bodies chosen, or a placement that is not rigid, no physics is written, and a
+PhysX gear and rack-and-pinion joints beside the articulation, which Newton does not read. With
+`couplings: mimic`, each motion link between revolute or slider joints (gears, a rack and pinion, a screw)
+becomes instead a mimic constraint on the joint it drives, inside the articulation, which Newton and Isaac
+Sim both read: the driven joint's value is the ratio times its driver's, with the ratio's sign. Between two
+joints of one kind it is written both as PhysX's mimic and as Newton's (`NewtonMimicAPI`), with MuJoCo's
+equality parameters (`MjcEqualityJointAPI`'s `solref` 0.005 s, critically damped, and a nearly hard
+`solimp`), so a coupling carrying load holds in Newton's MuJoCo solver. A chain of
+links is coupled to its farthest written driver. A driven joint without limits gets its driver's range
+through the link, which PhysX needs before it applies a mimic; `follower_margin` (degrees, or mm for a
+slider) widens it so the driver's own limit stops the pair first. A link whose driver has no limits, or
+whose joints are not in one articulation (PhysX applies a mimic only within one), stays a PhysX coupling
+joint, with a warning. Cams, suppressed joints and links of other joint kinds are left out with a warning.
+For a robot a simulator loads as it is: `floating_base: true` leaves the grounded placements free instead
+of fixed to the world (the articulation stays rooted there); `physics_scene: false` leaves the scene out,
+for an asset loaded into a simulator's own scene; `name` names the root prim; and
+`link_names: component` names each part placed once after its component (`Arm`, not `Arm_1`). The joints
+keep their names. With bodies chosen, or a placement that is not rigid, no physics is written, and a
 warning says why. With `render_setup: <name>` and a `.usdz` path, the images that render setup gives the
 bodies (base colour, roughness, metallic, and a normal map the file can show as the renderer does) go
 into the package, on each body's mesh; a `.usda` or `.usdc` file is written without them, with a warning.
@@ -618,8 +631,11 @@ limit is raised.
 A larger file is refused before it is read, and the message says how to raise the limit. In the
 desktop app you can raise both:
 
-- **Preferences › General › Largest file to open** sets each limit in MB, from its default up to
-  16 GB (16384 MB). It is kept between runs; Restore page defaults on the General page puts back 512 MB
+- **Preferences › General › File size limits** sets each limit in MB, from its default up to
+  16 GB (16384 MB). **STEP and import** also controls how much data the FreeCAD reader can
+  keep while opening a file. Even a small compressed file can reach that limit. When you
+  can raise it, **Open import settings** in the error takes you to the highlighted field.
+  The setting is kept between runs; Restore page defaults on the General page puts back 512 MB
   and 256 MB.
 - **`--max-file-size SIZE`** at launch (`solidcraft --max-file-size 2GB big-assembly.step`) raises
   both limits for that run only, over the preference, without saving anything. SIZE is a number
