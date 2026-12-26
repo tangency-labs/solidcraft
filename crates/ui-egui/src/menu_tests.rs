@@ -2771,7 +2771,7 @@ fn empty_space_leads_with_create_sketch() {
     let mut app = sample_app();
     let items = context_menu::items(&app, &Target::Viewport);
     let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).filter(|l| !l.is_empty()).collect();
-    assert_eq!(labels[..2], ["Create Sketch", "Pan"], "{labels:?}");
+    assert_eq!(labels[..3], ["Create Sketch", "Move/Copy", "Pan"], "{labels:?}");
     assert_eq!(items.first().map(|i| i.label.as_str()), Some("Create Sketch"), "first, as on a plane");
     assert!(items.get(1).is_some_and(|i| i.id == "-"), "then a separator, as on a plane");
     assert_eq!(labels.iter().filter(|l| **l == "Create Sketch").count(), 1, "{labels:?}");
@@ -4867,6 +4867,19 @@ fn show_hide_on_a_plane_row_tells_a_selected_namesake_apart() {
     app.run("select.set", json!({"items": [{"type": "plane", "name": "Mid", "feature": mids[1]}, {"type": "feature", "id": upper}]})).unwrap();
     act(&mut app, &Target::Plane { id: mids[0] }, "Show/Hide");
     assert!(!app.session.visibility.hidden_origin.iter().any(|n| n == "Upper"), "{:?}", app.session.visibility.hidden_origin);
+}
+
+/// A face of a locked body is not moved from the right-click list: the row is left out, as the
+/// body's own Move/Copy is off for it.
+#[test]
+fn a_locked_bodys_face_has_no_move_copy() {
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20})).unwrap();
+    let mut app = SolveApp::new(s, Services::default());
+    app.session.selection = vec![solidcraft_engine::Sel::Face { body: "Body1".into(), index: 0, point: Vec3::new(3.0, 5.0, 20.0) }];
+    assert!(find(&context_menu::items(&app, &Target::Viewport), "Move/Copy").enabled, "an unlocked body's face");
+    app.session.visibility.locked_bodies.push("Body1".into());
+    assert!(context_menu::items(&app, &Target::Viewport).iter().all(|i| i.label != "Move/Copy"), "a locked body's face");
 }
 
 /// The menu row `label` of a component's Browser menu (in flyout `flyout`, if given): the key it

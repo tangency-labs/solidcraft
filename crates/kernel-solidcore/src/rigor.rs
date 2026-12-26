@@ -38,6 +38,26 @@ pub fn with_rigor<R>(rigor: Rigor, f: impl FnOnce() -> R) -> R {
     )
 }
 
+/// Runs `f` with this thread's kernel work a second try of work whose result the body check refused,
+/// where `on` ([`Runtime::set_thread_second_try`]), the thread's own setting back afterwards, also
+/// when `f` panics.
+pub fn second_try<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            crate::backend::Solidcore.set_thread_second_try(self.0);
+        }
+    }
+    let _restore = Restore(crate::backend::Solidcore.set_thread_second_try(on));
+    f()
+}
+
+/// Whether this thread's kernel work is a second try ([`second_try`]), for the work it hands to
+/// other threads.
+pub(crate) fn is_second_try() -> bool {
+    solidcore_ops::session::second_try()
+}
+
 /// What proving a body's unchecked faces gave ([`crate::Body::prove`]): kernel-api's value, so a
 /// build with no kernel names it too.
 pub use solidcraft_kernel_api::rigor::Proved;
@@ -423,5 +443,41 @@ mod tests {
         taken(&open, unchecked.len(), "a proved face deleted");
         taken(&crate::surfaces::reverse_faces(&open, &[]).unwrap(), unchecked.len(), "turned over");
         taken(&crate::surfaces::as_surface(&fast).unwrap(), unchecked.len(), "as a surface");
+    }
+
+    /// The same shell opened along the edges of one unproved wall (#34051). Opened along one of
+    /// them it stays one body with every mark; opened along all of them the wall comes off alone,
+    /// with its own mark, and the rest keeps the others.
+    #[test]
+    fn a_fast_body_opened_along_edges_keeps_its_faces_unchecked() {
+        use solidcore_record::{Loop2, Plane, Vec2, Vec3, brep};
+        use solidcraft_geom::PlaneGeom as _;
+        let sq = Loop2::polygon(&[Vec2::new(-20.0, -20.0), Vec2::new(20.0, -20.0), Vec2::new(20.0, 20.0), Vec2::new(-20.0, 20.0)]);
+        let loft = crate::loft(&[(Plane::XY, sq), (Plane::XY.offset(40.0), Loop2::circle(Vec2::ZERO, 10.0))]).unwrap();
+        let fast = with_rigor(Rigor::Fast, || crate::shell(&loft, &[Vec3::new(0.0, 0.0, 40.0)], 1.0)).unwrap();
+        let unchecked = fast.unchecked_faces();
+        let wall = *unchecked.last().expect("the walls' sampled nets come back unchecked");
+        let lines = fast.edge_polylines(0.01).unwrap();
+        // A point inside each edge of the wall: a drawn point between its ends, or a line's middle.
+        let mut round: Vec<Vec3> = Vec::new();
+        for l in &fast.record().faces[wall].loops {
+            let brep::Loop::Edges { edges } = l else { panic!("the wall has edges") };
+            for u in edges {
+                let line = &lines[u.edge as usize];
+                let inside = if line.len() > 2 { line[line.len() / 2] } else { (line[0] + line[1]) * 0.5 };
+                round.push(inside);
+            }
+        }
+        let checked = |body: &crate::Body, faces: usize, marks: usize, what: &str| {
+            assert_eq!((body.face_count(), body.unchecked_faces().len()), (faces, marks), "{what}");
+            assert!(body.smlib().is_ok(), "{what}: {:?}", body.smlib_refusal());
+        };
+        let (pieces, rest) = crate::surfaces::unstitch_edges(&fast, &round[..1]).unwrap();
+        assert!(pieces.is_empty(), "one edge takes nothing off");
+        checked(&rest.unwrap(), fast.face_count(), unchecked.len(), "opened along one edge");
+        let (pieces, rest) = crate::surfaces::unstitch_edges(&fast, &round).unwrap();
+        assert_eq!(pieces.len(), 1, "the wall comes off");
+        checked(&pieces[0], 1, 1, "the wall alone");
+        checked(&rest.unwrap(), fast.face_count() - 1, unchecked.len() - 1, "the rest");
     }
 }
