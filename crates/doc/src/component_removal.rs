@@ -90,6 +90,7 @@ impl Document {
         self.materials.retain(|name, _| !gone.contains(name));
         self.file_materials.retain(|name, _| !gone.contains(name));
         self.appearances.bodies.retain(|name, _| !gone.contains(name));
+        self.identification.bodies.retain(|name, _| !gone.contains(name));
         self.appearances.faces.retain(|face| !gone.contains(&face.body));
         // The looks the saved display states keep go too, or applying one paints the later body.
         for looks in self.display_states.iter_mut().chain(self.config_display_states.values_mut().flatten()).filter_map(|s| s.appearances.as_mut()) {
@@ -260,6 +261,7 @@ impl Document {
             }
         }
         self.components.retain(|c| !removed_components.contains(&c.id));
+        self.identification.assemblies.retain(|id, _| !removed_components.contains(id));
         for c in self.components.iter_mut() {
             if let Some(up) = kept_up.get(&c.id) {
                 c.parent = *up;
