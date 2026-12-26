@@ -1342,10 +1342,10 @@ pub fn any_on_an_edge(k: &Kernel, b: &Brep, points: &[Point3], tolerance: f64) -
 /// The feet of the walls standing on a flat face, by how each wall stands ([`feet_on`]).
 struct Feet {
     /// The feet of walls ruled along the face's normal.
-    feet: Vec<EdgeId>,
+    edges: Vec<EdgeId>,
     /// Each of those feet with its wall.
     walls: Vec<(EdgeId, Wall)>,
-    /// The feet among [`Self::feet`] whose wall is a plane.
+    /// The feet among [`Self::edges`] whose wall is a plane.
     planar: Vec<Foot>,
     /// The feet of plane walls at any other slope.
     slanted: Vec<Foot>,
@@ -1355,7 +1355,7 @@ struct Feet {
 /// the one wall each is the foot of.
 fn feet_on(k: &Kernel, b: &mut Brep, f: FaceId, up: Vec3, picked: &[EdgeId]) -> Result<Feet> {
     let mut out = Feet {
-        feet: Vec::new(),
+        edges: Vec::new(),
         walls: Vec::new(),
         planar: Vec::new(),
         slanted: Vec::new(),
@@ -1375,7 +1375,7 @@ fn feet_on(k: &Kernel, b: &mut Brep, f: FaceId, up: Vec3, picked: &[EdgeId]) -> 
             if matches!(wall, Wall::Plane) {
                 out.planar.push((g, *w));
             }
-            out.feet.push(g);
+            out.edges.push(g);
             out.walls.push((g, wall));
         } else if outward_plane(k, b, *w).is_ok() {
             out.slanted.push((g, *w));
@@ -1426,7 +1426,7 @@ pub fn plan(
             // the concave edges of the face not picked whose walls are ruled along its normal;
             // and (T-7242) those whose wall is a plane at any slope, each with that wall
             let Feet {
-                feet,
+                edges: feet,
                 mut walls,
                 planar,
                 slanted,
@@ -1477,7 +1477,7 @@ pub fn plan(
                         }
                         let more = feet_on(k, b, g, up, picked)?;
                         if more.slanted.is_empty() {
-                            all.0.extend(more.feet);
+                            all.0.extend(more.edges);
                             all.1.extend(more.walls);
                             parts.push(g);
                         }
