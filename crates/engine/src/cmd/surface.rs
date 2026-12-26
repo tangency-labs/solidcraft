@@ -1424,7 +1424,7 @@ fn surface_fillet(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => return Err(bad(cmd, "`type` must be constant, chord, curvature or variable")),
     };
     if !matches!(section, SurfaceFilletType::Variable { .. })
-        && let Some(key) = ["radius2", "start", "mid", "swap_ends"].into_iter().find(|key| p.get(*key).is_some_and(|v| *key == "mid" || !v.is_null()))
+        && let Some(key) = ["radius2", "start", "mid", "swap_ends"].into_iter().find(|key| p.get(*key).is_some_and(|v| !v.is_null()))
     {
         return Err(bad(
             cmd,
@@ -2440,7 +2440,7 @@ mod tests {
         sheet(&mut s, "XY", "A", [-10., -10.], [10., 10.]);
         sheet(&mut s, "XZ", "B", [-10., -10.], [10., 10.]);
         let mut p = json!({"a":{"body":"A","point":[-4,6,0]},"b":{"body":"B","point":[4,0,6]},
-                           "radius":1,"start":null,"radius2":null,"swap_ends":null});
+                           "radius":1,"start":null,"radius2":null,"swap_ends":null,"mid":null});
         let mut constant = Session::new((*s.doc).clone());
         run(&mut constant, "surface.fillet", p.clone());
         p["type"] = json!("variable");
@@ -2483,7 +2483,6 @@ mod tests {
         let base = json!({"a":{"body":"A","point":[-4,6,0]}, "b":{"body":"B","point":[4,0,6]}, "radius":1,"type":"variable","radius2":2});
         for extra in [
             json!({"radius2":null}),
-            json!({"mid":null}),
             json!({"start":"bad"}),
             json!({"radius2":-1}),
             json!({"type":"chord"}),
@@ -2613,7 +2612,7 @@ mod tests {
             (json!({"start": [-10, 0, 0]}), Some("leave `start` out")),
             (json!({"mid": [[0.5, 3]]}), Some("leave `mid` out")),
             (json!({"swap_ends": true}), Some("leave `swap_ends` out")),
-            (json!({"radius2": null, "start": null, "swap_ends": null}), None),
+            (json!({"radius2": null, "start": null, "mid": null, "swap_ends": null}), None),
         ] {
             let mut both = p.clone();
             both.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());

@@ -32,10 +32,9 @@ fn surface_variable_fillet_schema_accepts_measured_positions() {
         "type":"variable","radius":1,"radius2":2,"continuity":"g4","start":[0,0,0],"swap_ends":true,
         "mid":[[0.2,1],[{"distance":"offset"},"2 mm"],[{"construct_point":"Guide"},3]]
     });
-    for valid in [true, false] {
-        if !valid {
-            p["mid"] = json!([[{"distance":3,"construct_point":"Guide"},2]]);
-        }
+    let measured = p["mid"].clone();
+    for (mid, valid) in [(measured, true), (json!(null), true), (json!([[{"distance":3,"construct_point":"Guide"},2]]), false)] {
+        p["mid"] = mid;
         let issues = crate::schema::issues("surface.fillet", &p);
         assert_eq!(issues.is_empty(), valid, "{p}: {issues:?}");
         assert_eq!(conforms(schema, schema, &p), valid, "{p}");

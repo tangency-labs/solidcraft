@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use super::check::whole;
 use super::features::FilletPositionParam;
-use super::types::{AngleExpr, FeatureCommon, LengthExpr, Point3, feature_common, present};
+use super::types::{AngleExpr, FeatureCommon, LengthExpr, Point3, feature_common};
 
 /// One of the two faces to round between: a surface body (of any number of faces) or a solid
 /// body, and a point on the face. At most one of the two may be a solid.
@@ -83,8 +83,8 @@ pub struct SurfaceFilletParams {
     /// Intermediate [position, radius] pairs on one open tangent seam. A fraction runs from
     /// 0 to 1, a distance follows the entire seam, and a construction point projects to its
     /// nearest member. Up to 32 distinct interior positions with smooth interpolation.
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Vec<(FilletPositionParam, LengthExpr)>", length(max = 32))]
+    #[serde(default)]
+    #[schemars(length(max = 32))]
     pub mid: Option<Vec<(FilletPositionParam, LengthExpr)>>,
     /// A hold line in place of `radius` (#30367): {"sketch": the sketch, "curves": its curve ids in
     /// order (a piece in another sketch as {"sketch", "curve"})}, a chain of curves on `a`'s face
