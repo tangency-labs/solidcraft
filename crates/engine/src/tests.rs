@@ -2921,6 +2921,7 @@ mod surface_pick_on_seam_saved;
 mod sweep_into_itself;
 mod tab_slot_moved_saved;
 mod tangent_split_refused_saved;
+mod thickened_large_disc_saved;
 mod thickened_loft_steps_saved;
 mod thickened_slot_cover_saved;
 mod thin_lens_saved;

@@ -2692,6 +2692,8 @@ impl Model {
         // (the file keeps each warning as its feature gave it)
         model.settle_cavity_notes();
         model.leave_out_repaired_imports(doc);
+        // Last, with the bodies each feature made filled in above.
+        crate::eval::note_loose_letters(doc, &mut model.results);
         Ok(model)
     }
 }
@@ -3584,7 +3586,9 @@ mod tests {
         let mut first = Model::new();
         first.evaluate(&plate);
         let body = crate::BodyName(first.state().bodies[0].name.clone());
-        plate.add_feature(FeatureKind::SheetRecognize { body, face: None, skip: Vec::new(), bends: Vec::new(), rule: None }, None).unwrap();
+        plate
+            .add_feature(FeatureKind::SheetRecognize { body, face: None, skip: Vec::new(), bends: Vec::new(), rule: None, keep_radii: false }, None)
+            .unwrap();
 
         for doc in [&opened, &plate] {
             let mut model = Model::new();

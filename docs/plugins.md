@@ -1729,8 +1729,10 @@ A panel with little content, such as a button row over a short table, can declar
 opens at: `"default_height": 160`, in points. The host uses it when it first docks the panel, at
 the bottom or in a side column. A height below one control row opens at one control row, and a
 height above 1200 opens at 1200. The value must be a positive number, or the manifest is refused.
-Once the user resizes the panel, their height wins. Without the key a panel opens 320 points tall.
-Changing the height keeps the panel's remembered placement.
+Once the user resizes the panel, their height wins. If a saved height came from an earlier
+plugin default rather than a user resize, a changed manifest default replaces it. Existing
+saved layouts without this distinction keep their saved height until reset. Without the key
+a panel opens 320 points tall. Changing the height keeps the panel's remembered placement.
 
 The phase 2 host draws groups, tabs, splits, forms, buttons, toolbars, lists, tables, text,
 progress and empty states. Trees, charts and newer widget versions show a placeholder.
