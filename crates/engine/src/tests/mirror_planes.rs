@@ -1332,3 +1332,51 @@ fn untargeted_hole_and_cut_copies_follow_the_moved_body_with_a_second_body_prese
         assert_eq!(on_b, vec![[-20.0, 120.0], [20.0, 120.0], [40.0, 120.0]], "target_b={target_b}");
     }
 }
+
+/// #39643: the hole's copies follow the plate it is in whenever the second body was made: after the
+/// hole, before or after the Move (0.71.0 had these right), or first in the design, before the plate
+/// (0.71.0 left the copies where the hole was drawn).
+#[test]
+fn copies_of_a_hole_follow_its_plate_whenever_the_second_body_is_made() {
+    let plate = ("solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 40, "height": 10, "body_name": "Plate", "operation": "new_body"}));
+    let second =
+        ("solid.box", json!({"corner": [0, 200, 0], "length": 20, "width": 20, "height": 10, "body_name": "Second", "operation": "new_body"}));
+    let hole = ("solid.hole", json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6, "depth": 10, "name": "H"}));
+    let shift = ("solid.move", json!({"bodies": ["Plate"], "translate": [-50, 0, 0]}));
+    let orders = [
+        ("after the hole", [&plate, &hole, &second, &shift]),
+        ("after the move", [&plate, &hole, &shift, &second]),
+        ("first", [&second, &plate, &hole, &shift]),
+    ];
+    let mirror = ("solid.mirror", json!({"features": ["H"], "plane": "YZ"}), 30.0);
+    let pattern = ("solid.pattern.rectangular", json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30}), 0.0);
+    for (made, order) in orders {
+        for (command, params, copy) in [&mirror, &pattern] {
+            let mut s = Session::default();
+            for (command, params) in order {
+                run(&mut s, command, params.clone());
+            }
+            run(&mut s, command, params.clone());
+            assert_eq!(hole_centres(&mut s), vec![[-30.0, 20.0], [*copy, 20.0]], "second body made {made}, {command}");
+        }
+    }
+}
+
+/// `mirror-after-one-body-moved-0.71.0.sc` was saved by the 0.71.0 release from the design of
+/// #39643: a plate with an untargeted hole at x = 20, a second body, the plate alone moved by
+/// -50, the hole mirrored over YZ. 0.71.0 put the copy at x = -20, next to the hole. The design
+/// opens as saved, the rebuild says the plate came out differently, and Undo shows the copy at
+/// x = 30.
+#[test]
+fn a_hole_mirrored_after_its_plate_alone_moved_saved_by_0_71_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/mirror-after-one-body-moved-0.71.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = hole_centres(&mut opened);
+    assert_eq!(saved, vec![[-30.0, 20.0], [-20.0, 20.0]], "shown as saved");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Plate came out differently"), "{said}");
+    assert_eq!(hole_centres(&mut opened), saved, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert_eq!(hole_centres(&mut opened), vec![[-30.0, 20.0], [30.0, 20.0]]);
+}
