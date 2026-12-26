@@ -414,7 +414,11 @@ fn join_seam_splits(
 /// # Errors
 ///
 /// Those of copying `b`; a cancellation, or an unported step, of a turn or the join.
-fn join_on_copy(k: &mut Kernel, b: &mut Brep, split: &SeamSplit) -> Result<Option<SolidError>> {
+pub(crate) fn join_on_copy(
+    k: &mut Kernel,
+    b: &mut Brep,
+    split: &SeamSplit,
+) -> Result<Option<SolidError>> {
     let mut trial = b.clone_standing_for_self_keeping_definitions()?;
     let join = join_across_seam(
         k,

@@ -1,0 +1,1 @@
+blend: a variable round of a closed edge whose radius law changes slope where the edge meets itself trims a corner crossing that runs past its rail points, or takes the arc by the corner ball of a closed one, where it was refused (#29648)
