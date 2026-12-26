@@ -11399,6 +11399,95 @@ fn a_consistent_solid_facing_out_is_kept_on_its_volume_estimate() {
     assert_eq!(crate::kernel::solid_faces_out(&lid.brep, 0), Ok(true));
 }
 
+/// #3058: a ball written as two half spheres that meet along two half circles from pole to pole,
+/// as a board's solder balls are. No edge runs along a pole, where each half's loop jumps half a
+/// turn round the sphere, and that jump holds the half's whole flux: the volume estimate takes
+/// it in, so the ball's sides are kept with no certified enclosure. Written inside out, the
+/// estimate is the negated volume, and the ball is still proved inward and turned.
+#[test]
+fn a_ball_of_two_halves_is_kept_on_its_volume_estimate() {
+    let (c, r) = ([3.0, -2.0, 0.18], 0.18);
+    for (inward, axis, reference) in
+        [(false, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]), (false, [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]), (true, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0])]
+    {
+        let mut w = W::default();
+        let (south, north) = (w.vertex([c[0], c[1], c[2] - r]), w.vertex([c[0], c[1], c[2] + r]));
+        let arc = |w: &mut W, from, to, x: V| {
+            let circle = w.circle(c, [0.0, -1.0, 0.0], x, r);
+            w.add(format!("EDGE_CURVE('',#{from},#{to},#{circle},.T.)"))
+        };
+        let up = arc(&mut w, south, north, [0.0, 0.0, -1.0]);
+        let down = arc(&mut w, north, south, [0.0, 0.0, 1.0]);
+        let halves: Vec<u64> = [true, false]
+            .into_iter()
+            .map(|forward| {
+                let at = w.axis(c, axis, reference);
+                let sphere = w.add(format!("SPHERICAL_SURFACE('',#{at},{})", real(r)));
+                let uses = if forward { [w.oe(up, true), w.oe(down, true)] } else { [w.oe(down, false), w.oe(up, false)] };
+                let bound = w.bound(&uses, true, true);
+                w.face(&[bound], sphere, true)
+            })
+            .collect();
+        let shell = closed_shell(&mut w, &halves);
+        let shell = if inward { w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{shell},.F.)")) } else { shell };
+        let solid = w.add(format!("MANIFOLD_SOLID_BREP('ball',#{shell})"));
+        let before = crate::kernel::shell_signs_certified();
+        let s = one_solid(&w.file(&[solid]));
+        let certified = crate::kernel::shell_signs_certified() - before;
+        let turned = s.notes.iter().any(|n| n.contains("turned outward"));
+        assert_eq!((certified, turned), (usize::from(inward), inward), "{axis:?} {reference:?}: {:?}", s.notes);
+
+        let ball = 4.0 / 3.0 * PI * r * r * r;
+        let (volume, flux) = crate::kernel::shell_volume_estimate(&s.brep, 0).unwrap();
+        assert!((volume - ball).abs() < 0.01 * ball, "{volume} of {ball}");
+        assert!((flux - ball).abs() < 0.01 * ball, "each half's flux is half the ball's volume: {flux} of {ball}");
+    }
+}
+
+/// #3058: half a ball of radius 7 with its flat side in two half discs, written inside out and
+/// tilted (the flat side's normal (1, 2, 2) / 3, the sphere's axis -(2, 1, -2) / 3). Without the
+/// line along the sphere's poles the volume estimate came out positive, and the half ball was
+/// kept inside out, with no volume to measure. With it the estimate is the negated volume, so the
+/// half ball is proved inward and turned.
+#[test]
+fn a_tilted_half_ball_written_inside_out_is_turned_outward() {
+    let r = 7.0;
+    let third = |v: V| v.map(|x| x / 3.0);
+    let minus = |v: V| v.map(|x| -x);
+    // the flat side's normal, the poles' line, and square to both
+    let (n, d, y) = (third([1.0, 2.0, 2.0]), third([2.0, 1.0, -2.0]), third([-2.0, 2.0, -1.0]));
+    let from: V = std::array::from_fn(|i| 0.96 * y[i] - 0.28 * n[i]);
+    let o = [0.0; 3];
+    let mut w = W::default();
+    let (top, bottom) = (w.vertex(d.map(|x| r * x)), w.vertex(d.map(|x| -r * x)));
+    let edge = |w: &mut W, curve: u64| w.add(format!("EDGE_CURVE('',#{top},#{bottom},#{curve},.T.)"));
+    let circle = w.circle(o, n, d, r);
+    let one = edge(&mut w, circle);
+    let circle = w.circle(o, minus(n), d, r);
+    let two = edge(&mut w, circle);
+    let (start, along) = (w.pt(d.map(|x| r * x)), w.dir(minus(d)));
+    let along = w.add(format!("VECTOR('',#{along},1.)"));
+    let line = w.add(format!("LINE('',#{start},#{along})"));
+    let line = edge(&mut w, line);
+    let at = w.axis(o, minus(d), from);
+    let sphere = w.add(format!("SPHERICAL_SURFACE('',#{at},{})", real(r)));
+    let (below, above) = (w.plane(o, minus(n), minus(d)), w.plane(o, n, minus(d)));
+    let faces: Vec<u64> = [(sphere, (two, true), (one, false)), (below, (two, false), (line, true)), (above, (one, true), (line, false))]
+        .into_iter()
+        .map(|(surface, first, second)| {
+            let uses = [w.oe(first.0, first.1), w.oe(second.0, second.1)];
+            let bound = w.bound(&uses, true, false);
+            w.face(&[bound], surface, false)
+        })
+        .collect();
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('half ball',#{shell})"));
+    let s = one_solid(&w.file(&[solid]));
+    assert!(s.notes.iter().any(|n| n.contains("turned outward")), "{:?}", s.notes);
+    let (volume, half) = (volume_of(&s), 2.0 / 3.0 * PI * r * r * r);
+    assert!((volume - half).abs() < 1e-9 * half, "{volume}, not {half}");
+}
+
 /// #24948 with #21738: a solid the file writes inside out (a cube given through an
 /// ORIENTED_CLOSED_SHELL `.F.`, and the curved spline-lid block written facing in) is still read
 /// facing out. Its sides as written have a negative volume estimate, so the estimate never keeps

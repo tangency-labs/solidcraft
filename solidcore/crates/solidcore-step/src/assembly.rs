@@ -1471,8 +1471,8 @@ impl<'t> Assembly<'t> {
     /// Notes in `reading` the faces that could be read either way, in shells of a solid whose
     /// volume has the certified sign its place rules out: positive for a void, negative for any
     /// other. A sign that is not certified (a volume near zero) says nothing. The estimate
-    /// ([`crate::kernel::shell_volume_estimate`]) is not asked: it leaves out the sides of a
-    /// completed face at its poles.
+    /// ([`crate::kernel::shell_volume_estimate`]) is not asked: it has no bound, and only a proved
+    /// sign may say that a face was read the wrong way.
     fn note_inside_out(&self, brep: &Brep, shells: &[Vec<(u32, bool)>], kind: Kind, reading: &mut Reading) {
         for (k, shell) in shells.iter().enumerate() {
             let held: Vec<u64> = shell

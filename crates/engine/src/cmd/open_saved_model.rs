@@ -87,6 +87,9 @@ const FOLLOWS_ITS_CURVE: &str = "a flat side now follows the curve it was drawn 
 const CHANGED_AREA: &str = "its changed faces have an area of ";
 const CHANGED_VOLUME: &str = "volume ";
 const CHANGED_CENTRE: &str = "its centre of mass is at ";
+/// How the difference starts of a body whose saved shape cannot be measured, where the rebuilt one
+/// has a volume ([`changed_size`]). The saved one is not kept ([`keep_bodies`]).
+const GAINED_VOLUME: &str = "it had no volume that could be measured, ";
 /// How many rim points of a face its inside points are spread towards.
 const MAX_SPREAD: usize = 4;
 /// How many nearby members a point is put to the exact solve against, one at a time, before all.
@@ -319,7 +322,8 @@ fn edges_meet(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool 
 /// place in the order (a spline to the last digit) have their area measured, and none where all of
 /// those are planes, cylinders, cones, spheres and tori, which cannot fold between the same edges.
 /// The volume is measured then too only where a face points the other way ([`points_another_way`]).
-/// A body that cannot be measured is not said to differ.
+/// A saved solid that cannot be measured, one that faces inward, differs from a rebuilt one with a
+/// volume (#3058). Any other body that cannot be measured is not said to differ.
 ///
 /// What may differ follows from the faces lying within `tol` of each other. Moving a face's rim by
 /// `tol` changes its area by up to `tol` times the rim's length. Moving the face itself changes it
@@ -360,7 +364,13 @@ fn changed_size(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f
     };
     #[cfg(test)]
     MEASURED.with(|n| n.set(n.get() + 1));
-    let (ma, mb) = (solidcraft_kernel::measure_mass(a).ok()?, solidcraft_kernel::measure_mass(b).ok()?);
+    let mb = solidcraft_kernel::measure_mass(b).ok()?;
+    let ma = match solidcraft_kernel::measure_mass(a) {
+        Ok(ma) => ma,
+        // (stopped work says nothing of the body)
+        Err(solidcraft_kernel::KernelError::Stopped(_)) => return None,
+        Err(_) => return (mb.volume > 0.0).then(|| format!("{GAINED_VOLUME}{:.3} mm³ rebuilt", mb.volume)),
+    };
     let volume_tol = tol * ma.area.max(mb.area) + 1e-6 * ma.volume.abs().max(mb.volume.abs()).max(1.0);
     if (ma.volume - mb.volume).abs() > volume_tol {
         return Some(format!("{CHANGED_VOLUME}{:.3} mm³ saved, {:.3} mm³ rebuilt", ma.volume, mb.volume));
@@ -1705,6 +1715,14 @@ fn keep_bodies(
             warnings.push(format!(
                 "{} came out differently when this version of SolidCraft rebuilt the design ({why}): it is shown as rebuilt, \
                  not kept as saved, so the linked component {component} still follows its file",
+                body.name
+            ));
+            continue;
+        }
+        // A saved shape without a volume is no use to later steps, which the kernel refuses on it.
+        if why.starts_with(GAINED_VOLUME) {
+            warnings.push(format!(
+                "{} came out differently when this version of SolidCraft rebuilt the design ({why}): it is shown as rebuilt",
                 body.name
             ));
             continue;
@@ -3225,6 +3243,56 @@ mod tests {
         let (outer, cavity) = (4500.0 - 80.0 * std::f64::consts::PI, 2352.0 - 108.0 * std::f64::consts::PI);
         let want = format!("volume {:.3} mm³ saved, {:.3} mm³ rebuilt", outer + cavity, outer - cavity);
         assert_eq!(difference(&saved, Some(other)), Some(want));
+    }
+
+    /// `body` with the faces of its shells `turned` pointing the other way.
+    #[cfg(feature = "solidcore")]
+    fn shells_turned(body: &solidcraft_kernel::Body, turned: &[usize]) -> solidcraft_kernel::Body {
+        let mut record = body.record().clone();
+        for shell in turned {
+            let solidcraft_kernel::api::record::brep::Shell::Faces { faces, .. } = &mut record.shells[*shell] else { panic!("a shell of faces") };
+            faces.iter_mut().for_each(|face| face.forward = !face.forward);
+        }
+        solidcraft_kernel::Body::from_record(record.canonical().unwrap().brep).unwrap()
+    }
+
+    /// #3058: a saved solid that faces inward has no volume to measure. Where the rebuilt one has
+    /// one, the open says so with it and shows the rebuilt body, with no undo step. Where neither
+    /// can be measured (`-20³ + 18³` and `-20³ - 18³`), nothing is said, though faces of the two
+    /// point different ways, so both were looked at.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_saved_body_without_a_volume_is_said_only_where_the_rebuilt_one_has_one() {
+        let hollow = hollow_cube();
+        let with = |body: &solidcraft_kernel::Body| {
+            let mut s = hollow_cube();
+            Arc::make_mut(&mut s.model.results.last_mut().unwrap().state).bodies[0].body = body.clone();
+            s
+        };
+        let cube = hollow.model.state().body("Cube").unwrap().body.clone();
+        let (inward, both) = (shells_turned(&cube, &[0]), shells_turned(&cube, &[0, 1]));
+        for body in [&inward, &both] {
+            assert!(solidcraft_kernel::measure_mass(body).is_err(), "no volume to measure");
+        }
+        let opened = |was: &solidcraft_kernel::Body, now: &solidcraft_kernel::Body| {
+            let old = with(was);
+            let saved = old.model.saved(&old.doc).expect("saved model");
+            let mut s = with(now);
+            super::MEASURED.with(|n| n.set(0));
+            let steps = s.undo.len();
+            let said = super::keep_saved_model(&mut s, &saved);
+            assert!(super::MEASURED.with(std::cell::Cell::get) > 0, "the two are measured");
+            assert_eq!(s.undo.len(), steps, "nothing is kept as saved");
+            said
+        };
+        let said = opened(&inward, &cube);
+        let [line] = said.as_slice() else { panic!("one line: {said:?}") };
+        assert_eq!(
+            line,
+            "Cube came out differently when this version of SolidCraft rebuilt the design (it had no volume that could be measured, 2168.000 mm³ rebuilt): it is shown as rebuilt"
+        );
+        assert_eq!(opened(&both, &inward), Vec::<String>::new(), "neither can be measured");
+        assert_eq!(opened(&inward, &both), Vec::<String>::new(), "neither can be measured");
     }
 
     /// Opening a design whose saved model has the cavity filled says so. The saved body can't be

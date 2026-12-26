@@ -1890,8 +1890,9 @@ fn a_perforated_sheet_weighs_without_its_holes() {
 }
 
 /// One pin modelled two ways, as a cylinder and as a revolved rectangle: one part with one mass.
-/// The kernel measures a body on its exact surfaces (`smlib::measure`), and both pins have the same
-/// cylinder and planes, so they measure exactly alike. A pin 0.1% wider is another part.
+/// The kernel measures a body on its exact surfaces (`smlib::measure`), so both have the mass of the
+/// cylinder they are, but for the last digits: their circles run over other parameters (0 to 1, and
+/// 0 to 22), and the sums over them round differently. A pin 0.1% wider is another part.
 #[test]
 fn equal_parts_modelled_apart_have_one_mass() {
     let mut s = Session::default();
@@ -1911,7 +1912,11 @@ fn equal_parts_modelled_apart_have_one_mass() {
         run(s, "component.properties", json!({"component": name}))["total"]["mass_g"].as_f64().unwrap()
     };
     let (cylinder, revolved) = (pin(&mut s, "Pin A", false, 7.0), pin(&mut s, "Pin B", true, 7.0));
-    assert_eq!(cylinder.to_bits(), revolved.to_bits(), "{cylinder} g as a cylinder, {revolved} g revolved");
+    let want = std::f64::consts::PI * 3.5 * 3.5 * 31.0 * s.doc.density("Pin A") / 1000.0;
+    for (what, grams) in [("as a cylinder", cylinder), ("revolved", revolved)] {
+        assert!((grams - want).abs() <= 1e-12 * want, "{grams} g {what}, not {want}");
+    }
+    assert!((cylinder - revolved).abs() <= 1e-14 * want, "{cylinder} g as a cylinder, {revolved} g revolved");
     let r = run(&mut s, "assembly.bom", json!({"mass": true}));
     assert_eq!(r["rows"].as_array().map(Vec::len), Some(1), "{r}");
     assert!(r["rows"][0]["mass_g"].as_f64().is_some(), "one mass for both: {r}");
