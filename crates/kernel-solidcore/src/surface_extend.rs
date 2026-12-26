@@ -504,7 +504,8 @@ fn continued(
         // one built long to be trimmed back to a target is measured at the middle, as before:
         // the target, not the length, sets where it ends
         let measure = if exact { Measure::AllAlong } else { Measure::AtMiddle };
-        let (out, notes) = one_face(body, &past_seams(body, at)?, distance, mode, measure, false)?;
+        let (out, notes) =
+            one_face(body, &past_seams(body, at)?, distance, mode, measure, false).map_err(|r| if exact { r } else { together(r, picked) })?;
         return Ok((out, vec![0], BTreeSet::new(), notes, Vec::new()));
     }
     let r = body.record();
@@ -570,7 +571,8 @@ fn continued(
                         };
                         (r, false)
                     })?,
-                    None => one_face(&alone, &points, distance, mode, Measure::AtMiddle, keep_side_splits).map_err(|e| (e, false))?,
+                    None => one_face(&alone, &points, distance, mode, Measure::AtMiddle, keep_side_splits)
+                        .map_err(|r| (if exact { r } else { together(r, &edges.iter().map(|e| (*e, f)).collect::<Vec<_>>()) }, false))?,
                 };
                 added = added.saturating_add(longer.edge_count().saturating_sub(alone.edge_count()));
                 for &e in edges {
@@ -691,6 +693,19 @@ const OPEN_BY_AT_MOST: f64 = 0.1;
 /// How many times as wide the gap is tried next where a sheet does not build with it. A face
 /// beside others needs one that grows with its radius: 0.063 at radius 10, 0.204 at 100.
 const WIDER: f64 = 4.0;
+
+/// The refusal `r` of one face extended past `picked` (edge, face), for the search for a length
+/// ([`searched`]). Past several edges the kernel grows one after the other, so the distance it names
+/// is the room the last has once the others are `distance` out: no limit of the length they all can
+/// go, and below zero where the others took more than there is. It is not handed on then: the search
+/// halves its way to a length that builds (#41326).
+fn together(r: Refusal, picked: &[(usize, usize)]) -> Refusal {
+    let several = picked.iter().map(|(e, _)| *e).collect::<BTreeSet<_>>().len() > 1;
+    match r {
+        Refusal::TooFar { at, distance, why, .. } if several => Refusal::TooFar { at, distance, why, largest: None },
+        r => r,
+    }
+}
 
 /// [`continued`] for an extension built `length` long to be cut back at a target, its far end
 /// kept off the sheet. The search for the length ([`searched`]) tries the longest the kernel
@@ -2111,7 +2126,9 @@ fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, 
             Err(e) => return Err(e.into()),
         };
         // short of the longest, a cut that keeps part of the far edge may only be too short
-        if (shortened || length < longest) && keeps_far_edge(body, &long, &grown_in(&long, &grown)?, &cut, far_tolerance(body.size(), length))? {
+        if (shortened || length < longest)
+            && keeps_far_edge(body, &long, &grown_in(&long, &grown)?, Some(&face_origins(&long)?), &cut, far_tolerance(body.size(), length))?
+        {
             return Ok(None);
         }
         Ok(Some((crate::record::after(cut, &long, &crate::record::counts(&[body])), free)))
@@ -2478,7 +2495,7 @@ fn past_the_body(body: &Body, long: &Body, grown: &[usize], inside: &[Vec3], tar
             Err(e) => return Err(e),
         };
     }
-    if keeps_far_edge(body, long, &grown_in(long, grown)?, &cut, far_tolerance(body.size(), long.size()))? {
+    if keeps_far_edge(body, long, &grown_in(long, grown)?, Some(&face_origins(long)?), &cut, far_tolerance(body.size(), long.size()))? {
         return Err(runs_past_the_body());
     }
     let points: Vec<Vec3> = met.iter().flat_map(|(_, p)| p.iter().copied()).collect();
@@ -3094,7 +3111,7 @@ fn law_up_to_tools(
                 Err(e) => return Err(e),
             };
         }
-        if keeps_far_edge(body, &long, &(0..long.face_count()).collect(), &cut, far_tolerance(body.size(), length))? {
+        if keeps_far_edge(body, &long, &(0..long.face_count()).collect(), None, &cut, far_tolerance(body.size(), length))? {
             return Ok(None);
         }
         Ok(Some(cut))
@@ -3236,31 +3253,44 @@ fn reached_body<T>(reach: Reach<T>, refused: Option<KernelError>) -> Result<T> {
 /// far edge (the target missed it there): a point of a far edge (an edge of `long`'s faces
 /// `faces` that touches the surface `body` nowhere: neither end on it, nor a point between, as the
 /// rim of a sheet both ends of which grew has, running over the sheet from one far edge to the
-/// other) within `tol` of `cut`. `faces` are the faces
-/// that grew (a strip's every face, an extension's [`grown_in`]): a face that did not grow lies
-/// on `body`, edges and all, so it holds no far edge. Only their edges are asked whether they
-/// end on `body`, each a query over all its faces: asked of every edge of `long`, a sheet of many
-/// faces cost their square.
-fn keeps_far_edge(body: &Body, long: &Body, faces: &BTreeSet<usize>, cut: &Body, tol: f64) -> Result<bool> {
+/// other) within `tol` of `cut`. `faces` are the faces that grew (a strip's every face, an
+/// extension's [`grown_in`]): a face that did not grow lies on `body`, edges and all, so it holds
+/// no far edge.
+///
+/// `own` gives the face of `body` each face of `long` was ([`face_origins`]), for an extension: its
+/// edges touch the sheet where they touch that face. The face beside it is not asked: an arc that
+/// runs on from a flat wall comes back to it so flatly that its far end lies within `tol` of the
+/// wall while it is still far from the arc (#41326). A strip stands on edges of any face, and is
+/// asked of all (`None`).
+fn keeps_far_edge(body: &Body, long: &Body, faces: &BTreeSet<usize>, own: Option<&[usize]>, cut: &Body, tol: f64) -> Result<bool> {
     let r = long.record();
-    let edges: BTreeSet<usize> = faces
-        .iter()
-        .filter_map(|f| r.faces.get(*f))
-        .flat_map(|f| &f.loops)
-        .flat_map(|l| match l {
-            brep::Loop::Edges { edges } => edges.as_slice(),
-            brep::Loop::Vertex { .. } => &[],
+    // the edges of `faces`, each with the faces of `body` its own faces were
+    let mut edges: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    for &f in faces {
+        for l in r.faces.get(f).map_or(&[][..], |face| face.loops.as_slice()) {
+            let brep::Loop::Edges { edges: used } = l else { continue };
+            for u in used {
+                edges.entry(u.edge as usize).or_default().extend(own.and_then(|own| own.get(f)));
+            }
+        }
+    }
+    let on_sheet = |p: Vec3, was: &BTreeSet<usize>| -> Result<bool> {
+        Ok(match own {
+            Some(_) => body.faces_within(p, tol)?.iter().any(|(g, _)| was.contains(g)),
+            None => body.face_at(p, tol).is_some(),
         })
-        .map(|u| u.edge as usize)
-        .collect();
-    for e in long.edges(tol)?.into_iter().filter(|e| edges.contains(&e.index)) {
+    };
+    for e in long.edges(tol)? {
+        let Some(was) = edges.get(&e.index) else { continue };
         let (Some(a), Some(b)) = (e.points.first(), e.points.last()) else { continue };
-        if body.face_at(*a, tol).is_some() || body.face_at(*b, tol).is_some() {
+        if on_sheet(*a, was)? || on_sheet(*b, was)? || !e.points.iter().chain([&e.mid]).any(|p| cut.face_at(*p, 2.0 * tol).is_some()) {
             continue;
         }
-        if e.points.iter().chain([&e.mid]).any(|p| cut.face_at(*p, 2.0 * tol).is_some())
-            && !e.points.iter().chain([&e.mid]).any(|p| body.face_at(*p, tol).is_some())
-        {
+        let mut over = false;
+        for p in e.points.iter().chain([&e.mid]) {
+            over = over || on_sheet(*p, was)?;
+        }
+        if !over {
             return Ok(true);
         }
     }
@@ -3829,18 +3859,21 @@ mod tests {
     /// Both ends of the quarter strip out up to a plane that crosses its cylinder at `first` and
     /// `second` degrees: the area is 10 · height times the angle from the one round to the other
     /// over the strip. The rim from far edge to far edge was taken for a far edge the plane had
-    /// left on, so no length was long enough, and it was refused at any height.
+    /// left on, so no length was long enough, and it was refused at any height. 1000 high the first
+    /// length tried is past the turn for both ends, and the distance named there is no limit.
     #[test]
     fn both_ends_extended_up_to_a_plane_stop_at_its_two_crossings() {
-        for (height, (first, second)) in
-            [20.0, 1000.0].into_iter().flat_map(|h| [(130.0_f64, 320.0_f64), (100.0, 350.0), (160.0, 290.0), (100.0, 320.0)].map(|c| (h, c)))
+        for (height, (first, second)) in [20.0, 1000.0]
+            .into_iter()
+            .flat_map(|h| [(130.0_f64, 320.0_f64), (100.0, 350.0), (160.0, 290.0), (100.0, 320.0), (165.0, 285.0)].map(|c| (h, c)))
         {
             let strip = tall_strip(FRAC_PI_2, height);
             let (middle, half) = ((0.5 * (first + second)).to_radians(), (0.5 * (second - first)).to_radians());
             let out = Vec3::new(middle.det_cos(), middle.det_sin(), 0.0);
             let tool = SplitTool::Plane(Plane::from_normal(out * (10.0 * half.det_cos()), out).unwrap());
             let at = [Vec3::new(0.0, 10.0, 0.5 * height), Vec3::new(10.0, 0.0, 0.5 * height)];
-            let got = extend_surface(&strip, &at, &with(ExtendMode::Natural, ExtendLimit::UpTo(&tool), true)).unwrap();
+            let got = extend_surface(&strip, &at, &with(ExtendMode::Natural, ExtendLimit::UpTo(&tool), true))
+                .unwrap_or_else(|e| panic!("{height} high, {first} and {second}: {e}"));
             let want = 10.0 * height * (first + 360.0 - second).to_radians();
             assert!(rel(area(&got), want) < 1e-6, "{height} high, {first} and {second}: {} vs {want}", area(&got));
             assert_eq!((got.face_count(), edges(&got)), (1, 4), "{height} high, {first} and {second}");
@@ -3889,7 +3922,9 @@ mod tests {
             let want = height * (15.0 + 10.0 * (PI - 0.6f64.det_acos()));
             assert!(rel(area(&got), want) < 1e-6, "{height}: {} vs {want}", area(&got));
             assert_eq!(got.face_count(), 2, "{height}");
-            to(Vec3::new(-1.0, 0.0, -6.0 / height)).unwrap_err();
+            if let Ok(got) = to(Vec3::new(-1.0, 0.0, -6.0 / height)) {
+                panic!("{height} high, up to the leaning plane: built, area {}", area(&got));
+            }
         }
     }
 
