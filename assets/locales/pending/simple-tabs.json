@@ -1,0 +1,34 @@
+{
+  "en": {
+    "prefs.tabs_simple": "Basic tabs only",
+    "prefs.tabs_show_all": "Show all tabs"
+  },
+  "ar": {
+    "prefs.tabs_simple": "علامات التبويب الأساسية فقط",
+    "prefs.tabs_show_all": "إظهار كل علامات التبويب"
+  },
+  "de": {
+    "prefs.tabs_simple": "Nur die Grundtabs",
+    "prefs.tabs_show_all": "Alle Tabs anzeigen"
+  },
+  "he": {
+    "prefs.tabs_simple": "רק הכרטיסיות הבסיסיות",
+    "prefs.tabs_show_all": "הצג את כל הכרטיסיות"
+  },
+  "ja": {
+    "prefs.tabs_simple": "基本のタブだけ",
+    "prefs.tabs_show_all": "すべてのタブを表示"
+  },
+  "ko": {
+    "prefs.tabs_simple": "기본 탭만",
+    "prefs.tabs_show_all": "모든 탭 보기"
+  },
+  "vi": {
+    "prefs.tabs_simple": "Chỉ các thẻ cơ bản",
+    "prefs.tabs_show_all": "Hiện tất cả các thẻ"
+  },
+  "zh": {
+    "prefs.tabs_simple": "仅基本选项卡",
+    "prefs.tabs_show_all": "显示所有选项卡"
+  }
+}

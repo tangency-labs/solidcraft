@@ -859,6 +859,19 @@ pub fn set_tab_shown(app: &mut crate::SolveApp, tab: &str, shown: bool) {
     }
 }
 
+/// The tabs Basic tabs only keeps: everyday modelling, importing and viewing.
+pub const BASIC_TABS: &[&str] = &["MODEL", "INSERT", "VIEW"];
+
+/// Basic tabs only (Settings › Interface): hide every other choosable tab, keeping [`BASIC_TABS`].
+pub fn show_basic_tabs_only(app: &mut crate::SolveApp) {
+    app.preferences.hidden_toolbar_tabs = choosable_tabs().filter(|tab| !BASIC_TABS.contains(tab)).map(str::to_string).collect();
+}
+
+/// Show every choosable tab again (Settings › Interface).
+pub fn show_all_tabs(app: &mut crate::SolveApp) {
+    app.preferences.hidden_toolbar_tabs.clear();
+}
+
 /// Every design tab stays hidden until the person chooses to show it again.
 pub fn visible_tabs(app: &crate::SolveApp) -> Vec<&'static str> {
     if crate::drawing_workspace::active(app) || sheet_scope(app) {
@@ -2194,6 +2207,19 @@ mod tests {
         h.app.run("select.set", json!({"items":[{"type":"body","name":"Rail (2)"}]})).unwrap();
         sync_context(&mut h.app);
         assert_eq!(h.app.ui.tab, "WELDMENTS");
+    }
+
+    /// Basic tabs only leaves MODEL, INSERT and VIEW showing; Show all tabs brings every tab back.
+    #[test]
+    fn basic_tabs_only_keeps_three_tabs_and_show_all_restores_them() {
+        let mut h = crate::scenario::Harness::new();
+        h.frames(2);
+        show_basic_tabs_only(&mut h.app);
+        assert_eq!(visible_tabs(&h.app), ["MODEL", "INSERT", "VIEW"]);
+        assert!(!h.app.preferences.hidden_toolbar_tabs.iter().any(|tab| BASIC_TABS.contains(&tab.as_str())));
+        show_all_tabs(&mut h.app);
+        assert!(h.app.preferences.hidden_toolbar_tabs.is_empty());
+        assert_eq!(visible_tabs(&h.app), choosable_tabs().collect::<Vec<_>>());
     }
 
     /// Tabs show until the person hides them, from the same menu and Settings, down

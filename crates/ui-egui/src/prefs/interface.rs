@@ -804,6 +804,14 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
                     }
                 }
             });
+            ui.horizontal_wrapped(|ui| {
+                if ui_kit::button(ui, tr!(app, "prefs.tabs_simple"), ui_kit::Button::Normal).clicked() {
+                    crate::workspace::show_basic_tabs_only(app);
+                }
+                if ui_kit::button(ui, tr!(app, "prefs.tabs_show_all"), ui_kit::Button::Ghost).clicked() {
+                    crate::workspace::show_all_tabs(app);
+                }
+            });
             check_columns(
                 ui,
                 app,
