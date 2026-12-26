@@ -1292,6 +1292,37 @@ fn save_selection_lists_a_named_selection_whose_select_picks_the_components_agai
     assert_eq!(h.app.session.doc.named_selections[0].items.len(), 1);
 }
 
+/// Select on a named selection whose saved parts are gone says how many it did not select.
+#[test]
+fn select_on_a_named_selection_says_how_many_of_its_items_are_gone() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let mut placed = Vec::new();
+    let mut components = Vec::new();
+    for name in ["LED1", "LED2", "USB"] {
+        let made = h.app.run("component.create", json!({"name": name})).unwrap();
+        placed.push(made["occurrence"].as_u64().unwrap());
+        components.push(made["component"].as_u64().unwrap());
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+    }
+    h.app.session.selection = placed.iter().map(|o| Sel::Occurrence { path: vec![*o] }).collect();
+    h.app.run("named_selection.save", json!({"name": "Electronics"})).unwrap();
+    let select = |h: &mut Harness| {
+        let menu = context_menu::items(&h.app, &Target::NamedSelection { name: "Electronics".into() });
+        let select = menu.iter().find(|i| i.id == "named_selection.apply").unwrap();
+        h.app.status = None;
+        context_menu::run_item(&mut h.app, select, egui::Pos2::ZERO);
+        h.app.status.clone().map(|(text, _, error)| (text, error))
+    };
+    assert_eq!(select(&mut h), None, "everything saved is still there");
+    h.app.run("component.delete", json!({"component": components[0]})).unwrap();
+    h.app.run("component.delete", json!({"component": components[1]})).unwrap();
+    let said = "Electronics: saved items not selected, as they can no longer be found in the design: 2.";
+    assert_eq!(select(&mut h), Some((said.to_string(), false)));
+    assert!(h.app.messages.iter().any(|m| m.text == said), "kept in Messages");
+    assert_eq!(h.app.session.selection, vec![Sel::Occurrence { path: vec![placed[2]] }]);
+}
+
 /// #33830: the Select icon on a named selection picks its parts and leaves the keyboard
 /// free, so Isolate (Ctrl+I) works on that selection.
 #[test]
