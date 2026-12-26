@@ -1,1 +1,0 @@
-blend: both edges of a low step beside a hole are built together again, not one side first (#40031, takes out #36762)
