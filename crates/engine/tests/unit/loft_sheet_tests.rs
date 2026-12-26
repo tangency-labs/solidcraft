@@ -278,6 +278,29 @@ fn a_loft_whose_walls_cross_saved_by_0_67_1_says_so_on_open() {
     assert!(as_saved(&kept), "the saved body is kept after redo: {kept:?}");
 }
 
+/// `loft-comb-to-circle-0.72.0.sc` was saved by the SolidCraft 0.72.0 release CLI: #34009's comb
+/// outline of 20 edges lofted 40 mm up to a circle, whose walls crossed each other, 13,440.95 mm³.
+/// Its walls now stay apart. Opened, the saved body is shown and kept and the user is told the loft
+/// came out differently, and Undo shows it rebuilt: 40 mm times the mean of the areas of the sections
+/// between, 15,080 mm³ by adding them up apart from the kernel (how a wide arc's points are spaced
+/// moves it by less than 1 %).
+#[test]
+fn a_loft_of_a_comb_to_a_circle_saved_by_0_72_0_is_kept_as_saved() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-comb-to-circle-0.72.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo"), "{said}");
+    let kept = volume(&mut opened);
+    assert!((kept - 13_440.95).abs() < 0.01, "the saved body is shown: {kept}");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = volume(&mut opened);
+    assert!((rebuilt - 15_080.0).abs() < 150.0, "rebuilt: {rebuilt}");
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+}
+
 /// `loft-groove-floor-turns-0.70.0.sc` was saved by the SolidCraft 0.70.0 release CLI: #36702's
 /// plate 60 x 30 with a V-groove 15 deep, its flat floor 10, 0.5 and 0.5 mm wide at x = 0, 30 and
 /// 60. The smooth curve through those widths goes below zero between the last two sections, so
