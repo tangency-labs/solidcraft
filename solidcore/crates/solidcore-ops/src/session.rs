@@ -410,16 +410,12 @@ fn settling_crossed<T>(
     let second = second_try();
     // As before short closed edges were kept, and nothing is tried inside it: without the crossings
     // the first try added, held against what that found of them.
-    let found = FIRST_DIPS.with(|d| d.borrow().clone());
-    if let (true, Some(dips)) = (further_try() && deletes_closed_edges(), found) {
+    let of_choice = FIRST_CROSSINGS.with(|c| c.borrow().clone());
+    let without_than = if second { HELD } else { HELD_WITHOUT };
+    let again = further_try() && deletes_closed_edges();
+    if let Some(found) = of_choice.as_ref().filter(|c| again && c.any()) {
         let without = settled(&AddedCrossings::left_out(), &mut attempt, &stands).0;
-        let than = if second { HELD } else { HELD_WITHOUT };
-        let deep: Vec<[f64; 3]> = dips
-            .iter()
-            .filter(|d| d.tolerances > than)
-            .map(|d| d.at)
-            .collect();
-        return refuted(&without, &deep).unwrap_or(without);
+        return refuted(&without, &deeper(&found.dips(), without_than, second)).unwrap_or(without);
     }
     let crossings = if second {
         AddedCrossings::noting_every_dip()
@@ -431,17 +427,11 @@ fn settling_crossed<T>(
         return first;
     }
     let dips = crossings.dips();
-    if crossings.any() && !further_try() {
-        FIRST_DIPS.with(|d| {
-            let mut d = d.borrow_mut();
-            d.get_or_insert_with(Vec::new).extend_from_slice(&dips);
-        });
+    if let Some(found) = of_choice.filter(|_| crossings.any() && !further_try()) {
+        found.note();
+        found.note_dips(&dips);
     }
-    let deeper = |than: f64| -> Vec<[f64; 3]> {
-        let deep = |d: &&Dip| d.tolerances > than;
-        let points = |d: &Dip| std::iter::once(d.at).chain(second.then_some(d.middle));
-        dips.iter().filter(deep).flat_map(points).collect()
-    };
+    let deeper = |than| deeper(&dips, than, second);
     let right = stood.unwrap_or_else(|| stands(&first)) && refuted(&first, &deeper(HELD)).is_none();
     if right && !(held && crossings.of_a_wall()) {
         return first;
@@ -457,8 +447,15 @@ fn settling_crossed<T>(
         let _ = (take_failure_detail(), take_failure_code());
         return first;
     }
-    let than = if second { HELD } else { HELD_WITHOUT };
-    refuted(&without, &deeper(than)).unwrap_or(without)
+    refuted(&without, &deeper(without_than)).unwrap_or(without)
+}
+
+/// The points of those of `dips` deeper than `than` that an answer is held against: in a second try
+/// (`second`) also the one between each dip and the plane ([`settling_contacts_held`]).
+fn deeper(dips: &[Dip], than: f64, second: bool) -> Vec<[f64; 3]> {
+    let deep = |d: &&Dip| d.tolerances > than;
+    let points = |d: &Dip| std::iter::once(d.at).chain(second.then_some(d.middle));
+    dips.iter().filter(deep).flat_map(points).collect()
 }
 
 /// [`settling_contacts`] with the crossings a curve's solve left out taken as `crossings` says: the
@@ -529,7 +526,7 @@ pub fn settling_choices<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -
         answer
     };
     let before = ContactReadings::choosing_as_before();
-    FIRST_DIPS.with(std::cell::RefCell::take);
+    let _noted = FirstCrossings::noted();
     let kept = choosing(&before, false);
     if (!before.chose_apart() && before.other_choices().is_empty()) || stands(&kept.0) {
         return put_back(kept);
@@ -549,6 +546,22 @@ pub fn settling_choices<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -
         }
     }
     put_back(kept)
+}
+
+/// While held, the crossings the first try of [`settling_choices`] adds are noted for its further
+/// tries ([`FIRST_CROSSINGS`]). What was noted before is put back after it, also on a panic.
+struct FirstCrossings(Option<AddedCrossings>);
+
+impl FirstCrossings {
+    fn noted() -> Self {
+        Self(FIRST_CROSSINGS.with(|c| c.replace(Some(AddedCrossings::default()))))
+    }
+}
+
+impl Drop for FirstCrossings {
+    fn drop(&mut self) {
+        FIRST_CROSSINGS.with(|c| c.replace(self.0.take()));
+    }
 }
 
 /// Whether this thread's calls delete short closed edges ([`ClosedEdges::Deleted`]).
@@ -1295,9 +1308,9 @@ thread_local! {
     static SECOND_TRY: Cell<bool> = const { Cell::new(false) };
     /// Whether this thread is in a later try of an operation ([`trying_again`]).
     static TRYING_AGAIN: Cell<bool> = const { Cell::new(false) };
-    /// The dips of the curves the first try of [`settling_choices`] added crossings to, where it
-    /// added some ([`settling_contacts_held`]).
-    static FIRST_DIPS: std::cell::RefCell<Option<Vec<Dip>>> = const { std::cell::RefCell::new(None) };
+    /// The crossings the first try of [`settling_choices`] added, and their dips. `None` outside one
+    /// ([`FirstCrossings`]).
+    static FIRST_CROSSINGS: std::cell::RefCell<Option<AddedCrossings>> = const { std::cell::RefCell::new(None) };
     /// Whether this thread's calls are a further try of [`settling_choices`] ([`further_try`]).
     static FURTHER_TRY: Cell<bool> = const { Cell::new(false) };
     /// How this thread's booleans read spheres ([`settling_latitudes`]).

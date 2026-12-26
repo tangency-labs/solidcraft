@@ -1613,3 +1613,59 @@ fn a_further_try_of_a_choice_does_the_operation_once() {
     ];
     assert_eq!(tries.split_last(), Some((&(true, true), first.as_slice())));
 }
+
+/// The crossings a combine's first try adds are noted for its further tries only: an operation outside
+/// one notes nothing, and one inside another, also one that panics, leaves the outer one's as they are.
+#[test]
+fn a_first_trys_crossings_are_noted_for_its_own_further_tries() {
+    let dip = |x| dip_at(x, 2000.0);
+    let adds = |x: f64| {
+        settling_contacts(
+            || {
+                CONTACTS.with(|c| {
+                    let c = c.borrow();
+                    c.crossings().note();
+                    c.crossings().note_dips(&[dip(x)]);
+                });
+            },
+            |()| true,
+        );
+    };
+    let noted = || FIRST_CROSSINGS.with(|c| c.borrow().as_ref().map(AddedCrossings::dips));
+    adds(1.0);
+    assert_eq!(noted(), None);
+    settling_choices(
+        || {
+            adds(2.0);
+            settling_choices(|| adds(3.0), |()| true);
+            let stopped = catch_unwind(|| {
+                settling_choices(|| panic!("inside the inner one"), |()| true);
+            });
+            assert!(stopped.is_err());
+            assert_eq!(noted(), Some(vec![dip(2.0)]));
+        },
+        |()| true,
+    );
+    assert_eq!(noted(), None);
+}
+
+/// In a second try the further try without the first one's crossings is held against the points between
+/// its dips and the plane too, as every other answer there is.
+#[test]
+fn a_further_try_is_held_against_the_same_points_as_the_others() {
+    let dips = [dip_at(1.0, 2000.0), dip_at(2.0, 500.0), dip_at(3.0, 50.0)];
+    let at = |x: f64| [x, 0.0, 0.0];
+    let middle = |x: f64| [x, 0.0, 1.0];
+    assert_eq!(deeper(&dips, HELD_WITHOUT, false), [at(1.0)]);
+    let both = [at(1.0), middle(1.0), at(2.0), middle(2.0)];
+    assert_eq!(deeper(&dips, HELD, true), both);
+}
+
+/// A dip at `x` on the X axis, `tolerances` deep, with its middle point 1 above it.
+fn dip_at(x: f64, tolerances: f64) -> Dip {
+    Dip {
+        at: [x, 0.0, 0.0],
+        middle: [x, 0.0, 1.0],
+        tolerances,
+    }
+}
