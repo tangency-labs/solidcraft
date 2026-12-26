@@ -9664,6 +9664,277 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
+    /// The records of the STEP file `text`, in lower case, and what is wrong with them, a line for
+    /// each kind of mistake with the first instance it is in: a record the edition of AP242 the file
+    /// declares does not have (`xtask/step-records.txt` lists every record with its editions), or one
+    /// with another number of attributes than the schema gives it (`step_written_records.txt`).
+    fn step_file_records(text: &str) -> (std::collections::BTreeSet<String>, Vec<String>) {
+        use solidcraft_kernel::api::record::step::{p21, protocol};
+        use std::collections::{BTreeMap, BTreeSet};
+        let lines = |list: &'static str| list.lines().filter(|l| !l.is_empty() && !l.starts_with('#'));
+        let editions: BTreeMap<&str, (u8, u8)> = lines(include_str!("../../../../xtask/step-records.txt"))
+            .map(|line| {
+                let words: Vec<&str> = line.split(' ').collect();
+                let (first, last) = words[2].split_once('-').unwrap_or_else(|| panic!("`{line}`: the third word is `<first>-<last edition>`"));
+                (words[0], (first.parse().unwrap(), last.parse().unwrap()))
+            })
+            .collect();
+        let attributes: BTreeMap<&str, (usize, usize)> = lines(include_str!("step_written_records.txt"))
+            .map(|line| {
+                let words: Vec<&str> = line.split(' ').collect();
+                (words[0], (words[1].parse().unwrap(), words[2].parse().unwrap()))
+            })
+            .collect();
+        let file = p21::parse(text).unwrap();
+        let edition = match protocol::declared(&file.schemas).protocol {
+            protocol::Protocol::Ap242(Some(edition)) => edition.number(),
+            other => return (BTreeSet::new(), vec![format!("the file declares {other}, not an edition of AP242")]),
+        };
+        let (mut records, mut wrong) = (BTreeSet::new(), BTreeMap::new());
+        for (id, entity) in &file.entities {
+            for record in &entity.records {
+                let (name, written) = (record.name.to_lowercase(), record.params.len());
+                let mistake = match (editions.get(name.as_str()), attributes.get(name.as_str())) {
+                    (None, _) => Some(format!("{} is a record of no edition of AP242, and the file declares edition {edition}", record.name)),
+                    (Some((first, last)), _) if !(first..=last).contains(&&edition) => {
+                        let those = if first == last { format!("edition {first}") } else { format!("editions {first} to {last}") };
+                        Some(format!("{} is not a record of AP242 edition {edition}, only of {those}", record.name))
+                    }
+                    (_, None) => Some(format!("{} has no line in step_written_records.txt: add it with its numbers of attributes", record.name)),
+                    // In an instance of several records each has only the attributes it adds itself.
+                    (_, Some((all, own))) => {
+                        let expected = if entity.is_complex() { *own } else { *all };
+                        (written != expected)
+                            .then(|| format!("{} has {expected} attributes in AP242 edition {edition}, the file writes {written}", record.name))
+                    }
+                };
+                if let Some(mistake) = mistake {
+                    wrong.entry(mistake).or_insert(*id);
+                }
+                records.insert(name);
+            }
+        }
+        (records, wrong.into_iter().map(|(mistake, id)| format!("#{id}: {mistake}")).collect())
+    }
+
+    /// The designs whose STEP files are checked against the schema, each with the
+    /// `file.export_step` parameters: together they write every record `step_written_records.txt` lists.
+    fn step_export_samples() -> Vec<(&'static str, Session, Value)> {
+        let run = |s: &mut Session, command: &str, params: Value| s.execute(command, &params).unwrap_or_else(|e| panic!("{command} {params}: {e}"));
+        // Flat, round and free-form faces, a cavity, a wall that closes on itself, an open surface,
+        // a see-through body, a coloured face, a material and a folder.
+        let parts = || {
+            let mut s = Session::default();
+            for (command, params) in [
+                ("solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"})),
+                ("solid.cone", json!({"radius": 10, "height": 15, "base": [0, 100, 0], "body_name": "Cone"})),
+                ("solid.sphere", json!({"radius": 5, "center": [0, 0, 300], "body_name": "Ball"})),
+                ("solid.torus", json!({"major": 10, "minor": 2, "center": [0, 0, -200], "body_name": "Ring"})),
+                ("solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [200, 0, 0], "body_name": "Hollow"})),
+                ("solid.sphere", json!({"radius": 4, "center": [210, 10, 10], "operation": "cut", "targets": ["Hollow"]})),
+                ("solid.cylinder", json!({"radius": 5, "height": 30, "base": [100, 0, 0], "body_name": "Rod"})),
+                ("solid.split_body", json!({"body": "Rod", "plane": {"origin": [100, 0, 15], "normal": [1, 0, 1]}})),
+                ("sketch.create", json!({"plane": "XY", "name": "Square"})),
+                ("sketch.rectangle.two_point", json!({"p0": [290, -10], "p1": [310, 10]})),
+                ("sketch.finish", json!({})),
+                ("sketch.create", json!({"plane": {"origin": [0, 0, 15], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Round"})),
+                ("sketch.circle.center", json!({"center": [300, 0], "radius": 6})),
+                ("sketch.finish", json!({})),
+                ("solid.loft", json!({"sections": [{"sketch": "Square"}, {"sketch": "Round"}], "operation": "new", "body_name": "Transition"})),
+                ("sketch.create", json!({"plane": "XY", "name": "Oval"})),
+                ("sketch.ellipse", json!({"center": [400, 0], "major": [420, 0], "minor_radius": 8})),
+                ("sketch.finish", json!({})),
+                ("solid.extrude", json!({"sketch": "Oval", "distance": 10, "operation": "new", "body_name": "Oval"})),
+                ("sketch.create", json!({"plane": "XY", "name": "Open"})),
+                ("sketch.spline.fit_point", json!({"points": [[600, 0], [610, 10], [620, 0]]})),
+                ("sketch.finish", json!({})),
+                ("surface.extrude", json!({"sketch": "Open", "curves": ["s1"], "distance": 10, "body_name": "Wave"})),
+                ("appearance.assign", json!({"bodies": ["Block"], "color": "#2040c0", "opacity": 0.5})),
+                ("appearance.assign", json!({"faces": [[20, 15, 20]], "color": "#ff0000"})),
+                ("material.assign", json!({"bodies": ["Ring"], "material": "Aluminum"})),
+                ("browser.group", json!({"folder": "bodies", "name": "Frame", "items": ["Block"]})),
+            ] {
+                run(&mut s, command, params);
+            }
+            s
+        };
+        // A frame with a bolt in it, each with a part number and a revision.
+        let assembly = || {
+            let mut s = Session::default();
+            run(&mut s, "document.metadata.set", json!({"values": {"part_number": "A-100", "revision": "B"}}));
+            run(&mut s, "component.create", json!({"name": "Frame"}));
+            run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 4, "body_name": "Bar"}));
+            run(&mut s, "component.metadata.set", json!({"component": "Frame", "part_number": "F-1", "revision": "C"}));
+            run(&mut s, "component.create", json!({"name": "Bolt"}));
+            run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 12, "base": [10, 5, 4], "body_name": "Shank"}));
+            run(&mut s, "appearance.assign", json!({"bodies": ["Shank"], "color": "#888888"}));
+            s
+        };
+        // A block with three holes: datums on faces, an edge and a diameter, every characteristic,
+        // and every kind of dimension, with limits or (`fits`) a fit class and theoretical values.
+        let annotated = |fits: bool| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
+            for (x, radius) in [(40, 6), (15, 4), (65, 4)] {
+                run(
+                    &mut s,
+                    "solid.cylinder",
+                    json!({"radius": radius, "height": 42, "base": [x, -1, 15], "axis": "Y", "operation": "cut", "targets": ["Box"]}),
+                );
+            }
+            let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].clone();
+            let edge = |at: [i32; 3]| json!({"edge": at, "body": "Box"});
+            let vertex = |at: [i32; 3]| json!({"vertex": at, "body": "Box"});
+            for (entities, kind, tolerance) in [
+                (json!([edge([46, 0, 15])]), Some("diameter"), json!({"plus": 0.1, "minus": 0.05})),
+                (json!([edge([19, 0, 15])]), Some("diameter"), Value::Null),
+                (json!([edge([0, 0, 15]), edge([80, 0, 15])]), None, json!({"plus": 0.2, "minus": 0.2})),
+                (json!([edge([0, 0, 15]), edge([30, 0, 0])]), Some("angle"), json!({"plus": 0.5, "minus": 0.25})),
+                (json!([vertex([0, 0, 0]), vertex([0, 0, 30])]), Some("vertical"), Value::Null),
+                // From the axis of the first hole.
+                (json!(["c1.center", edge([80, 0, 15])]), None, Value::Null),
+            ] {
+                let mut p = json!({"sketch": plane, "entities": entities, "text_at": [40, -15]});
+                if let Some(kind) = kind {
+                    p["type"] = json!(kind);
+                }
+                if !tolerance.is_null() {
+                    p["tolerance"] = tolerance;
+                }
+                run(&mut s, "sketch.dimension", p);
+            }
+            let dimensions = run(&mut s, "annotation.list", json!({"kind": "dimension"}))["items"].clone();
+            let dimension = |at: usize| dimensions[at]["id"].clone();
+            run(&mut s, "sketch.dimension_tolerance", json!({"sketch": plane, "dimension": dimension(1), "count": 2}));
+            if fits {
+                run(&mut s, "sketch.dimension_tolerance", json!({"sketch": plane, "dimension": dimension(0), "tolerance": {"fit": "H7"}}));
+                run(&mut s, "sketch.dimension_tolerance", json!({"sketch": plane, "dimension": dimension(2), "tolerance": null, "role": "exact"}));
+            }
+            let (bottom, side, top) = (json!({"face": [40, 5, 0]}), json!({"face": [80, 5, 5]}), json!({"face": [40, 5, 30]}));
+            let (hole, size) = (json!({"face": [46, 20, 15]}), json!({"dimension": dimension(0)}));
+            let rim = json!({"edge": {"edge": [20, 0, 0]}});
+            for controls in [&bottom, &json!({"face": [0, 5, 5]}), &json!({"edge": {"edge": [20, 0, 30]}}), &size] {
+                run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": controls, "at": [0, -10]}));
+            }
+            let (a, ab) = (json!([{"letters": "A"}]), json!([{"letters": "A"}, {"letters": "B", "material": "least"}]));
+            let none = json!([]);
+            for (characteristic, controls, datums, more) in [
+                ("straightness", &rim, &none, None),
+                ("flatness", &top, &none, None),
+                ("roundness", &hole, &none, None),
+                ("cylindricity", &hole, &none, None),
+                ("line_profile", &top, &none, None),
+                ("surface_profile", &top, &none, None),
+                ("parallelism", &top, &a, None),
+                ("perpendicularity", &side, &ab, None),
+                ("angularity", &side, &a, None),
+                ("position", &size, &ab, Some("maximum")),
+                ("concentricity", &size, &a, Some("")),
+                ("symmetry", &size, &a, None),
+                ("circular_runout", &hole, &a, None),
+                ("total_runout", &hole, &a, None),
+            ] {
+                let mut p = json!({"plane": plane, "controls": controls, "at": [60, 40], "characteristic": characteristic, "tolerance_mm": 0.1});
+                if datums != &none {
+                    p["datums"] = datums.clone();
+                }
+                if let Some(material) = more {
+                    p["diameter"] = json!(true);
+                    if !material.is_empty() {
+                        p["material"] = json!(material);
+                    }
+                }
+                run(&mut s, "annotation.frame.add", p);
+            }
+            s
+        };
+        vec![
+            ("one part of several bodies", parts(), json!({})),
+            ("a part for each body", parts(), json!({"structure": "products"})),
+            ("named faces", parts(), json!({"persistent_face_names": true})),
+            ("an assembly", assembly(), json!({})),
+            ("one component of it", assembly(), json!({"structure": "component"})),
+            ("tolerances and limits", annotated(false), json!({"pmi": true})),
+            ("tolerances and fits", annotated(true), json!({"pmi": true})),
+        ]
+    }
+
+    /// #40821: every record a STEP export writes, alone or as a part of an instance of several
+    /// records, is one the edition of AP242 the file declares has, with as many attributes as the
+    /// schema gives it; `step_written_records.txt` lists exactly the records written.
+    #[test]
+    fn a_step_export_writes_only_records_its_edition_has_with_all_their_attributes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("part.step");
+        let mut written = std::collections::BTreeSet::new();
+        for (name, mut s, mut params) in step_export_samples() {
+            params["path"] = json!(path);
+            for edition in [1, 3, 4] {
+                params["ap242_edition"] = json!(edition);
+                let reply = s.execute("file.export_step", &params).unwrap();
+                assert!(reply["pmi"].get("not_written").is_none() && reply.get("skipped").is_none(), "{name}: {reply}");
+                let text = std::fs::read_to_string(&path).unwrap();
+                assert!(text.contains(&format!("442 {} 1 4 }}", [1, 0, 4, 7][edition - 1])), "{name}: the file declares edition {edition}");
+                let (records, wrong) = step_file_records(&text);
+                assert!(wrong.is_empty(), "{name}, edition {edition}:\n{}", wrong.join("\n"));
+                written.extend(records);
+            }
+        }
+        let listed: Vec<&str> =
+            include_str!("step_written_records.txt").lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split(' ').next()).collect();
+        assert!(listed.is_sorted(), "step_written_records.txt is sorted");
+        let gone: Vec<&&str> = listed.iter().filter(|r| !written.contains(**r)).collect();
+        assert!(gone.is_empty(), "no sample writes these any more, so nothing checks them: add a sample, or delete their lines: {gone:?}");
+    }
+
+    /// The check above does find a wrong record, and says which one it is and in which edition: one
+    /// of another edition or of none, alone or in an instance of several records, and one with an
+    /// attribute too many or too few.
+    #[test]
+    fn a_step_file_with_a_wrong_record_is_told_with_the_record_and_the_edition() {
+        let file = |version: u8, data: &str| {
+            format!(
+                "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\nFILE_NAME('','',(''),(''),'','','');\n\
+                 FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF {{ 1 0 10303 442 {version} 1 4 }}'));\nENDSEC;\nDATA;\n\
+                 #1=CARTESIAN_POINT('',(0.,0.,0.));\n{data}\nENDSEC;\nEND-ISO-10303-21;\n"
+            )
+        };
+        let wrong = |version: u8, data: &str| step_file_records(&file(version, data)).1.join("\n");
+        assert_eq!(wrong(1, "#2=VERTEX_POINT('',#1);"), "");
+        let unit = "#2=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));";
+        assert_eq!(wrong(1, unit), "");
+        for (version, data, message) in [
+            // Edition 4 alone has the first, Editions 1 to 3 the second.
+            (1, "#2=A3M_DATA_QUALITY_CRITERION('',(#1));", "#2: A3M_DATA_QUALITY_CRITERION is not a record of AP242 edition 1, only of edition 4"),
+            (
+                7,
+                "#2=RIGHT_TO_USAGE_ASSOCIATION('',#1);",
+                "#2: RIGHT_TO_USAGE_ASSOCIATION is not a record of AP242 edition 4, only of editions 1 to 3",
+            ),
+            (
+                4,
+                "#2=(A3M_DATA_QUALITY_CRITERION()REPRESENTATION_ITEM(''));",
+                "#2: A3M_DATA_QUALITY_CRITERION is not a record of AP242 edition 3, only of edition 4",
+            ),
+            (4, "#2=VERTEX_PONT('',#1);", "#2: VERTEX_PONT is a record of no edition of AP242, and the file declares edition 3"),
+            (
+                1,
+                "#2=CIRCULAR_RUNOUT_TOLERANCE('','',#1,#1,(#1),$);",
+                "#2: CIRCULAR_RUNOUT_TOLERANCE has 5 attributes in AP242 edition 1, the file writes 6",
+            ),
+            (7, "#2=VERTEX_POINT('');", "#2: VERTEX_POINT has 2 attributes in AP242 edition 4, the file writes 1"),
+            (7, "#2=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(*,.MILLI.,.METRE.));", "#2: SI_UNIT has 2 attributes in AP242 edition 4, the file writes 3"),
+            (
+                1,
+                "#2=SHELL_BASED_WIREFRAME_MODEL('',(#1));",
+                "#2: SHELL_BASED_WIREFRAME_MODEL has no line in step_written_records.txt: add it with its numbers of attributes",
+            ),
+        ] {
+            assert_eq!(wrong(version, data), message);
+        }
+        assert_eq!(wrong(9, ""), "the file declares AP242, not an edition of AP242");
+    }
+
     /// `doc.open` brings a STEP file's PMI in exactly when `pmi: true` is given, whether the import
     /// is fresh or reused from the cache, and whatever an earlier open of the file asked for.
     #[test]
