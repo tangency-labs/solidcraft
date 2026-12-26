@@ -424,8 +424,9 @@ fn lacking(sets: &Sets, round: &[usize], undecided: &BTreeSet<usize>) -> BTreeSe
 /// The sets on the one side of a wall and those on the other, from the sets that lack a face at
 /// each of its edges: two at one edge are on opposite sides. A ring's two flat faces, for one,
 /// are joined by its walls alone, and are found to be of one solid because each lies opposite
-/// the same other solid. `None` where the edges don't tie every set to one side.
-fn two_sides(at_edges: &[Vec<usize>]) -> Option<[BTreeSet<usize>; 2]> {
+/// the same other solid. `None` where the edges don't tie every set to one side; with `some`, the
+/// sets the edges do tie to the first of them are enough.
+fn two_sides(at_edges: &[Vec<usize>], some: bool) -> Option<[BTreeSet<usize>; 2]> {
     let mut opposite: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
     for lack in at_edges {
         match lack.as_slice() {
@@ -437,6 +438,7 @@ fn two_sides(at_edges: &[Vec<usize>]) -> Option<[BTreeSet<usize>; 2]> {
                 opposite.entry(*one).or_default().insert(*other);
                 opposite.entry(*other).or_default().insert(*one);
             }
+            _ if some => {}
             _ => return None,
         }
     }
@@ -451,8 +453,45 @@ fn two_sides(at_edges: &[Vec<usize>]) -> Option<[BTreeSet<usize>; 2]> {
             }
         }
     }
-    let tied = near.is_disjoint(&far) && near.len() + far.len() == opposite.len();
+    let tied = near.is_disjoint(&far) && (some || near.len() + far.len() == opposite.len());
     tied.then_some([near, far])
+}
+
+/// Joins a set that lacks a face somewhere to the one other set that lacks one at each of the same
+/// places, and says whether it found one. So a wall that lies against several smaller ones, or one
+/// of those, goes to its own solid: the wall it lies against has an edge of its own somewhere, or
+/// none at one of these. Where an undecided wall may be what is lacking, nothing is joined.
+fn join_what_is_lacking(
+    sets: &mut Sets,
+    round_edges: &[Vec<usize>],
+    undecided: &BTreeSet<usize>,
+) -> bool {
+    let mut open: BTreeMap<usize, Option<BTreeSet<usize>>> = BTreeMap::new();
+    for round in round_edges {
+        let here = lacking(sets, round, undecided);
+        let unsure = round.iter().any(|f| undecided.contains(f));
+        for solid in &here {
+            let others = open
+                .entry(*solid)
+                .or_insert_with(|| Some(here.iter().filter(|o| *o != solid).copied().collect()));
+            if unsure {
+                *others = None;
+            } else if let Some(others) = others {
+                others.retain(|o| here.contains(o));
+            }
+        }
+    }
+    let found = open.iter().find_map(|(&solid, others)| {
+        let mut others = others.as_ref()?.iter();
+        others
+            .next()
+            .filter(|_| others.next().is_none())
+            .map(|&other| (solid, other))
+    });
+    if let Some((solid, other)) = found {
+        sets.join(solid, other);
+    }
+    found.is_some()
 }
 
 /// Joins the faces of each shell in `sets`, given the faces round each place where free edges
@@ -464,6 +503,10 @@ fn two_sides(at_edges: &[Vec<usize>]) -> Option<[BTreeSet<usize>; 2]> {
 /// other undecided walls too, as of a cube among cubes, goes to the solid that lacks a face all
 /// round it; the wall left over is then a face like any other. Which of a pair goes to which
 /// solid is free: they lie on each other, and neither is sewn to anything.
+///
+/// Walls of different sizes that lie on each other are no pair. Each goes where the places say
+/// that a face is lacking ([`join_what_is_lacking`]), and a pair with such walls at some of its
+/// edges is given by the others: which of the pair goes to which side is free.
 fn sort_out(sets: &mut Sets, round_edges: &[Vec<usize>], twins: &[[usize; 2]]) -> bool {
     let mut undecided: BTreeSet<usize> = twins.iter().flatten().copied().collect();
     let mut at_face: BTreeMap<usize, Vec<&Vec<usize>>> = BTreeMap::new();
@@ -489,6 +532,9 @@ fn sort_out(sets: &mut Sets, round_edges: &[Vec<usize>], twins: &[[usize; 2]]) -
             }
         }
         if left.is_empty() {
+            if join_what_is_lacking(sets, round_edges, &undecided) {
+                continue;
+            }
             return true;
         }
         // What the edges say of each wall left: at each of them, the solids that lack a face.
@@ -506,18 +552,20 @@ fn sort_out(sets: &mut Sets, round_edges: &[Vec<usize>], twins: &[[usize; 2]]) -
                 .collect::<Vec<Vec<usize>>>()
         };
         let before = left.len();
-        left.retain(|pair| {
-            let Some(sides) = two_sides(&says(sets, &undecided, pair)) else {
-                return true;
-            };
-            for (wall, side) in pair.iter().zip(sides) {
-                for solid in side {
-                    sets.join(*wall, solid);
+        let give =
+            |sets: &mut Sets, undecided: &mut BTreeSet<usize>, pair: &[usize; 2], some: bool| {
+                let Some(sides) = two_sides(&says(sets, undecided, pair), some) else {
+                    return false;
+                };
+                for (wall, side) in pair.iter().zip(sides) {
+                    for solid in side {
+                        sets.join(*wall, solid);
+                    }
+                    undecided.remove(wall);
                 }
-                undecided.remove(wall);
-            }
-            false
-        });
+                true
+            };
+        left.retain(|pair| !give(sets, &mut undecided, pair, false));
         if left.len() < before {
             continue;
         }
@@ -546,9 +594,16 @@ fn sort_out(sets: &mut Sets, round_edges: &[Vec<usize>], twins: &[[usize; 2]]) -
             undecided.remove(&y);
             false
         });
-        if left.len() == before {
-            return false;
+        if left.len() < before || join_what_is_lacking(sets, round_edges, &undecided) {
+            continue;
         }
+        let Some(at) = left
+            .iter()
+            .position(|pair| give(sets, &mut undecided, pair, true))
+        else {
+            return false;
+        };
+        left.remove(at);
     }
 }
 
@@ -598,6 +653,59 @@ mod tests {
             .collect();
         sizes.sort_unstable();
         assert_eq!(sizes, [(3, true), (4, false)], "{parts:?}");
+    }
+
+    /// A box (0 to 4, its side 5) beside two stacked ones: the lower (6 to 9, its top 10, its side
+    /// 11) and the upper (12 to 15, its bottom 16, its side 17). The side 5 lies against both 11
+    /// and 17, and only the walls between the two boxes are a pair. Each side goes to its own box.
+    #[test]
+    fn a_wall_against_two_smaller_ones_goes_to_its_own_solid() {
+        let round: [&[usize]; 26] = [
+            &[0, 1],
+            &[1, 2],
+            &[0, 3],
+            &[1, 3],
+            &[2, 3],
+            &[0, 4],
+            &[1, 4],
+            &[2, 4],
+            &[0, 5, 6, 11],
+            &[2, 5, 8, 11],
+            &[3, 5, 9, 11],
+            &[0, 5, 12, 17],
+            &[2, 5, 14, 17],
+            &[4, 5, 15, 17],
+            &[6, 7],
+            &[7, 8],
+            &[6, 9],
+            &[7, 9],
+            &[8, 9],
+            &[12, 13],
+            &[13, 14],
+            &[12, 15],
+            &[13, 15],
+            &[14, 15],
+            &[11, 10, 16, 17],
+            &[6, 10, 16, 12],
+        ];
+        let mut round = round.to_vec();
+        round.extend([&[7, 10, 16, 13][..], &[8, 10, 16, 14][..]]);
+        let parts = parts(18, &round, &[[10, 16]]).unwrap();
+        let boxes = [
+            (0..6).collect(),
+            (6..12).collect(),
+            (12..18).collect::<Vec<usize>>(),
+        ];
+        assert_eq!(parts, boxes);
+    }
+
+    /// Four faces round one circle, as a disc and a dome on two open ends: any two fit each other,
+    /// so nothing is guessed.
+    #[test]
+    fn faces_that_fit_more_than_one_other_are_not_guessed() {
+        let round: [&[usize]; 1] = [&[0, 1, 2, 3]];
+        let parts = parts(4, &round, &[]).unwrap();
+        assert_eq!(parts.len(), 4, "{parts:?}");
     }
 
     /// Two walls with nothing round them but each other, as two copies of one closed shell: no

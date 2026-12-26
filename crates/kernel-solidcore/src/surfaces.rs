@@ -7259,6 +7259,41 @@ mod tests {
         assert!(extrude_sheet(&Plane::XY, &[nan], 0.0, 1.0).is_err());
     }
 
+    /// Boxes where one wall lies against walls of two others, or of three round a corner, taken
+    /// apart and sewn in both orders (#40899): the T-junctions give each side the same edges, but
+    /// no two of the walls there are the same. Every box keeps its faces and its volume.
+    #[test]
+    fn boxes_with_a_wall_against_two_smaller_ones_keep_their_volume() {
+        let bx = |a: [f64; 3], b: [f64; 3]| crate::box_solid(Vec3::new(a[0], a[1], a[2]), Vec3::new(b[0], b[1], b[2])).unwrap();
+        let cases = [
+            vec![bx([8., 0., 0.], [27., 11., 10.]), bx([8., 0., 10.], [27., 11., 16.]), bx([0.; 3], [8., 11., 16.])],
+            vec![
+                bx([0.; 3], [27., 24., 8.]),
+                bx([0., 0., 8.], [11., 24., 17.]),
+                bx([11., 0., 8.], [27., 13., 17.]),
+                bx([11., 13., 8.], [27., 24., 17.]),
+            ],
+            vec![
+                bx([0.; 3], [12., 16., 11.]),
+                bx([0., 0., 11.], [12., 16., 22.]),
+                bx([12., 0., 0.], [15., 16., 22.]),
+                bx([15., 0., 0.], [24., 16., 9.]),
+            ],
+        ];
+        for (case, boxes) in cases.iter().enumerate() {
+            let volume: f64 = boxes.iter().map(|b| crate::measure(b).unwrap().volume).sum();
+            let mut faces: Vec<Body> = boxes.iter().flat_map(|b| unstitch(b, &[]).unwrap().0).collect();
+            for order in ["first to last", "last to first"] {
+                let sewn =
+                    stitch_at_requested_tolerance(&faces.iter().collect::<Vec<_>>(), 0.0).unwrap_or_else(|e| panic!("case {case}, {order}: {e}"));
+                let m = crate::measure(&sewn).unwrap();
+                assert!((m.volume - volume).abs() < 1e-6 * volume, "case {case}, {order}: {} of {volume}", m.volume);
+                assert_eq!((m.faces, m.shells, sewn.is_surface()), (faces.len(), boxes.len(), false), "case {case}, {order}");
+                faces.reverse();
+            }
+        }
+    }
+
     /// A box taken apart into its six faces (each a 10 × 10 surface) and stitched back into
     /// the same solid; two picked faces come off on their own, the other four stay together;
     /// a one-face body has nothing to take apart.
