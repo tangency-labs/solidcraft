@@ -13,7 +13,7 @@
 use super::Body;
 use super::blend::{pick_miss, points_ok, tolerance_ok};
 use super::call::ops_as;
-use crate::{Error, Result};
+use crate::{Error, Result, ShellRules};
 
 /// Application errors for ops' offset refusals: specialised wall answers keep
 /// their fields; other typed refusals keep the kernel diagnostic alongside them.
@@ -125,19 +125,19 @@ pub(crate) fn shell(body: &Body, points: &[[f64; 3]], tolerance: f64, thickness:
         return Err(Error::Argument);
     }
     let open = picked_faces("smlib_shell", body, points, tolerance)?;
-    shell_faces(body, &open, thickness).map(|(made, _)| made)
+    shell_faces(body, &open, thickness, ShellRules::Usual).map(|(made, _)| made)
 }
 
 /// Open faces identified in the operand's own order, carrying that order through the copy. With
-/// the shell, the walls it left thicker than asked.
-pub(crate) fn shell_faces(body: &Body, open: &[usize], thickness: f64) -> Result<(Body, Vec<solidcore_ops::offset::ThickWall>)> {
+/// the shell, made by `rules`, the walls it left thicker than asked.
+pub(crate) fn shell_faces(body: &Body, open: &[usize], thickness: f64, rules: ShellRules) -> Result<(Body, Vec<solidcore_ops::offset::ThickWall>)> {
     if open.len() > crate::MAX_POINTS || !distance_ok(thickness) {
         return Err(Error::Argument);
     }
     const CALL: &str = "smlib_shell";
     let (w, order) = ordered_copy(CALL, body)?;
     match ops_as(CALL, &[("brep", body)], offset_error, || {
-        solidcore_ops::offset::shell_with_walls(&w, &order, open, thickness, solidcore_ops::Contract::Closed)
+        solidcore_ops::offset::shell_with_walls(&w, &order, open, thickness, solidcore_ops::Contract::Closed, rules)
     }) {
         Ok(walls) => Ok((w, walls)),
         // (#18568) said why where a face's outline touches itself: the copy was put back as it
@@ -148,6 +148,14 @@ pub(crate) fn shell_faces(body: &Body, open: &[usize], thickness: f64) -> Result
         },
         Err(e) => Err(e),
     }
+}
+
+/// Whether four faces or more meet at a corner of `body`, one of them curved
+/// ([`solidcore_ops::Body::curved_wall_at_four_face_corner`]).
+pub(crate) fn curved_wall_at_four_face_corner(body: &Body) -> Result<bool> {
+    const CALL: &str = "curved_wall_at_four_face_corner";
+    require_finished(CALL, body)?;
+    ops_as(CALL, &[], offset_error, || body.curved_wall_at_four_face_corner())
 }
 
 /// (#18568) A failure that does not say why: a bare status, solidcore's text, a result that is

@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore_record::Vec3;
 use solidcraft_smlib::history::Order;
-use solidcraft_smlib::{Brep, CheckLevel, Error as SmError};
+use solidcraft_smlib::{Brep, Error as SmError, ShellRules};
 
 use crate::body::Body;
 use crate::history::{Change, EdgeOrigin, FaceOrigin, History};
@@ -268,8 +268,8 @@ fn check_result(name: &str, b: &Body, sb: &Brep, body: &Body, history: &Option<H
     let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {name}"), body.kernel_record())? else {
         return Ok(());
     };
-    // on a copy, as the boolean checks its operands: `sb` is the body's kept form, which later operations share
-    let input = sb.try_clone().and_then(|c| c.check(CheckLevel::All));
+    // as the boolean checks its operands: `sb` is the body's kept form, which later operations share
+    let input = crate::validation::operand_check(crate::validation::Judged::Open(sb), &detail);
     // With its history, so what the step carried over untouched may keep the warnings its
     // input came with (solidcore#3653).
     let with_history = history.is_some().then(|| body.clone().with_checked_history(history.clone(), &crate::record::counts(&[b])));
@@ -400,21 +400,41 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     // wall the refusal names does build. The kernel's shell gives its result by the topology test
     // alone (the plain call's contract), so this check is the one the result gets.
     // A refusal comes with the kernel's own, where the shell itself was refused.
-    let once = |t: f64| {
+    let once = |t: f64, rules: ShellRules| {
         crate::validation::validating(crate::Validation::EachStep, || {
             let (result, walls) =
-                tagged.shell_faces_with_walls(&opened, -t).map_err(|e| Box::new((refused("shell", Some(t), e.clone()), Some(e))))?;
+                tagged.shell_faces_with_walls(&opened, -t, rules).map_err(|e| Box::new((refused("shell", Some(t), e.clone()), Some(e))))?;
             finish_run("shell", b, &sb, order.clone(), result).map(|made| (made, walls)).map_err(|e| Box::new((e, None)))
         })
         .0
     };
     // A refused wall whose intersections could be drawn otherwise where two faces touch is tried
     // with that drawing (#36869); the refusal shown is the first.
+    let stands = |done: &std::result::Result<_, Box<(KernelError, Option<SmError>)>>| {
+        done.as_ref().err().is_none_or(|refusal| crate::smlib_boolean::stopped(&refusal.0))
+    };
+    let by = |t: f64, rules: ShellRules| solidcore_ops::session::settling_node_ends(|| once(t, rules), stands);
+    // A shell the kernel still refuses is tried last by the rules for a curved wall that touches
+    // its neighbours at a corner (solidcore#3776): after every way that builds it without them, so
+    // that what builds without them keeps its body. A fast run leaves them to the certified run,
+    // which may build the shell without them; it says so, or the evaluation could keep its refusal
+    // as final. That holds with no certified run behind it too: a preview would show, and offer to
+    // later picks, a body OK does not make.
     let attempt = |t: f64| {
-        let stands = |done: &std::result::Result<_, Box<(KernelError, Option<SmError>)>>| {
-            done.as_ref().err().is_none_or(|refusal| crate::smlib_boolean::stopped(&refusal.0))
-        };
-        solidcore_ops::session::settling_node_ends(|| once(t), stands)
+        let first = by(t, ShellRules::Usual);
+        let refused = matches!(&first, Err(refusal) if refusal.1.as_ref().is_some_and(rules_may_cure));
+        if !refused || stands(&first) || !tagged.curved_wall_at_four_face_corner().unwrap_or(false) {
+            return first;
+        }
+        if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
+            crate::rigor::worded_by_rigor();
+            return first;
+        }
+        let code = first.as_ref().err().and_then(|refusal| crate::failure::code_for(&refusal.0));
+        solidcore_ops::session::settling_by(first, || by(t, ShellRules::TouchingWalls), stands).map_err(|refusal| {
+            let (error, failure) = *refusal;
+            Box::new((crate::failure::remember(error, code), failure))
+        })
     };
     let ((r, h), walls) = match attempt(thickness) {
         Ok(done) => done,
@@ -478,6 +498,13 @@ pub(crate) fn fold_bound(e: &SmError, thickness: f64) -> Option<f64> {
         SmError::WallFolds { largest: Some(l), .. } if l.is_finite() && *l >= 0.0 && *l < thickness => Some(*l),
         _ => None,
     }
+}
+
+/// A refusal of the shell's offset, which other rules for it can cure: not of its arguments or for
+/// want of room inside, found before any offset is made, and not for two faces measured apart at a
+/// corner ([`gap_left_open`]), which a fast run refuses at once and finally (#37063).
+fn rules_may_cure(e: &SmError) -> bool {
+    !matches!(e, SmError::Argument | SmError::NoRoom | SmError::WallLeavesNoRoom { .. }) && gap_left_open(e).is_none()
 }
 
 /// A refusal a thinner wall can cure: a fold, or a result that is not a solid.

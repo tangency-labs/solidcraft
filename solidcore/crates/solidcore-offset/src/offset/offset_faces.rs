@@ -4797,6 +4797,8 @@ impl OffsetFacesExecutive {
         } else {
             Vec::new()
         };
+        // a blend's side was kept on its own face at a joint (#20018)
+        let kept_a_side = std::cell::Cell::new(false);
         // (not in the fork, tangency-labs/solidcraft#30685) a round made keeping edges is put
         // back keeping them, in a session of its own: a session keeps them only for a round
         // that is alone in it
@@ -4804,6 +4806,7 @@ impl OffsetFacesExecutive {
         // one session for the edges not in `keeping`, then one for each of those
         let put = |k: &mut Kernel,
                    b: &mut Brep,
+                   roll_over_at_joints: bool,
                    keep: bool,
                    past_gaps: bool,
                    keeping: &[usize]|
@@ -4840,6 +4843,7 @@ impl OffsetFacesExecutive {
                     .collect();
                 let mut session = FilletSession::new(k, b)?;
                 session.set_keep_edges(keep_edges);
+                session.set_roll_over_at_joints(roll_over_at_joints);
                 // (not in the fork) a round taller than the wall beside it, rolled over that wall's
                 // far edge, can close here without the moved face: such a move is refused
                 session.withhold_rolls_past_walls();
@@ -4853,6 +4857,9 @@ impl OffsetFacesExecutive {
                 let info = session.error_info();
                 (made.code, made.comment) = (info.code, info.comment.clone());
                 made.crossed_gap |= session.crossed_gap();
+                if session.kept_a_side_at_a_joint() {
+                    kept_a_side.set(true);
+                }
                 drop(session);
                 if made.status.is_err() {
                     break;
@@ -4861,12 +4868,17 @@ impl OffsetFacesExecutive {
             }
             Ok(made)
         };
-        let once = |k: &mut Kernel, b: &mut Brep, keep: bool, past_gaps: bool| -> Result<PutBack> {
+        let once = |k: &mut Kernel,
+                    b: &mut Brep,
+                    roll_over_at_joints: bool,
+                    keep: bool,
+                    past_gaps: bool|
+         -> Result<PutBack> {
             if alone.is_empty() {
-                return put(k, b, keep, past_gaps, &[]);
+                return put(k, b, roll_over_at_joints, keep, past_gaps, &[]);
             }
             let before = b.snapshot()?;
-            match put(k, b, keep, past_gaps, &alone) {
+            match put(k, b, roll_over_at_joints, keep, past_gaps, &alone) {
                 Ok(made) => {
                     let done = match &made.status {
                         Ok(()) => !closed || crate::topology::brep::p2::is_closed_manifold(b)?,
@@ -4882,17 +4894,21 @@ impl OffsetFacesExecutive {
             // edges that cannot be kept so: the rounds roll past them
             *b = Brep::default();
             b.restore(before);
-            put(k, b, keep, past_gaps, &[])
+            put(k, b, roll_over_at_joints, keep, past_gaps, &[])
         };
         // (not in the fork, tangency-labs/solidcraft#37597) Where the blends end at a groove the
         // move opened across them and do not go back so, they run on past it.
-        let blend = |k: &mut Kernel, b: &mut Brep, keep: bool| -> Result<PutBack> {
+        let blend = |k: &mut Kernel,
+                     b: &mut Brep,
+                     roll_over_at_joints: bool,
+                     keep: bool|
+         -> Result<PutBack> {
             let whole = |b: &Brep, made: &PutBack| -> Result<bool> {
                 Ok(made.status.is_ok()
                     && (!closed || crate::topology::brep::p2::is_closed_manifold(b)?))
             };
             let before = b.snapshot()?;
-            let first = once(k, b, keep, false)?;
+            let first = once(k, b, roll_over_at_joints, keep, false)?;
             if !first.crossed_gap
                 || matches!(&first.status, Err(e) if e.is_unported_or_cancelled())
                 || whole(b, &first)?
@@ -4901,7 +4917,7 @@ impl OffsetFacesExecutive {
             }
             let after = std::mem::take(b);
             b.restore(before);
-            match once(k, b, keep, true) {
+            match once(k, b, roll_over_at_joints, keep, true) {
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
                 Ok(PutBack { status: Err(e), .. }) if e.is_unported_or_cancelled() => {
                     return Err(e)
@@ -4912,18 +4928,36 @@ impl OffsetFacesExecutive {
             *b = after;
             Ok(first)
         };
-        let made = if watched.is_empty() && !open {
-            blend(k, b, false)?
-        } else {
-            put_back_round(k, b, closed, &watched, blend)?
+        let put = |k: &mut Kernel, b: &mut Brep, roll_over_at_joints: bool| -> Result<PutBack> {
+            if watched.is_empty() && !open {
+                blend(k, b, roll_over_at_joints, false)
+            } else {
+                put_back_round(k, b, closed, &watched, |k, b, keep| {
+                    blend(k, b, roll_over_at_joints, keep)
+                })
+            }
         };
+        // with the sides at joints kept on their faces; where that does not put the blends
+        // back and one was kept, again with those rolled over (#20018, not in the fork)
+        let again = std::cell::Cell::new(false);
+        let mut made = b.with_rollback(
+            |b| {
+                let made = put(k, b, false);
+                again.set(kept_a_side.get() && !is_put_back(&made, b, closed)?);
+                made
+            },
+            |_| !again.get(),
+        );
+        if again.get() {
+            made = put(k, b, true);
+        }
         let PutBack {
             status,
             code,
             comment,
             lost,
             crossed_gap: _,
-        } = made;
+        } = made?;
         if let Some((what, at)) = lost {
             return Err(self.refuse(
                 OffsetFacesRefusal::NotPutBack,
@@ -5056,6 +5090,18 @@ fn put_back_round(
     }
     *b = after;
     first
+}
+
+/// Whether the followed blends are back on `b` as [`put_back_round`] or its `blend` left it: made,
+/// with nothing lost and a `closed` body closed. A cancel counts as back: nothing is left to try.
+fn is_put_back(made: &Result<PutBack>, b: &Brep, closed: bool) -> Result<bool> {
+    match made {
+        Err(e) | Ok(PutBack { status: Err(e), .. }) => Ok(e.is_cancelled()),
+        Ok(made) => {
+            Ok(made.lost.is_none()
+                && (!closed || crate::topology::brep::p2::is_closed_manifold(b)?))
+        }
+    }
 }
 
 /// Step 4 of a face move whose blends follow: along the normals
