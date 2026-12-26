@@ -23,9 +23,13 @@ function fake(world = {}) {
           const permission = (world.perms || {})[username] || 'none';
           return { data: { permission } };
         },
-        getCommit: async () => ({ data: { commit: { committer: { date: world.pushed || ago(H) } } } }),
+        getCommit: async ({ ref }) => {
+          const date = typeof world.pushed === 'function' ? world.pushed(ref) : (world.pushed || ago(H));
+          return { data: { commit: { committer: { date } } } };
+        },
       },
-      pulls: { get: async () => ({ data: { head: { sha: 'abc' } } }) },
+      // A `pushed` function receives the pull number; otherwise every PR shares the date.
+      pulls: { get: async ({ pull_number }) => ({ data: { head: { sha: String(pull_number) } } }) },
       reactions: { createForIssueComment: rec('react') },
       issues: {
         getLabel: async () => {
@@ -271,12 +275,12 @@ test('sweep releases a claim older than 72 h with no PR', async () => {
 test('sweep keeps a young claim and a claim with a fresh PR, using the latest label time', async () => {
   let w = fake({ issues: [issue(7)], timeline: [labeled(ago(100 * H)), labeled(ago(5 * H))] });
   assert.deepEqual(await claim.sweep({ github: w.github, context: { repo }, now: NOW }), []);
-  w = fake({ issues: [issue(7)], timeline: [labeled(ago(500 * H)), pr(9)], pushed: ago(3 * 24 * H) });
+  w = fake({ issues: [issue(7)], timeline: [labeled(ago(500 * H)), pr(9, 'bob')], pushed: ago(3 * 24 * H) });
   assert.deepEqual(await claim.sweep({ github: w.github, context: { repo }, now: NOW }), []);
 });
 
 test('sweep releases a claim whose PR has been idle for 14 days', async () => {
-  const w = fake({ issues: [issue(7)], timeline: [labeled(ago(500 * H)), pr(9)], pushed: ago(15 * 24 * H) });
+  const w = fake({ issues: [issue(7)], timeline: [labeled(ago(500 * H)), pr(9, 'bob')], pushed: ago(15 * 24 * H) });
   assert.deepEqual(await claim.sweep({ github: w.github, context: { repo }, now: NOW }), [7]);
   assert.match(find(w.calls, 'comment')[1].body, /14 days/);
 });
@@ -290,6 +294,43 @@ test('an incidental PR mention does not extend a claim past 72 hours', async () 
   const w = fake({
     issues: [issue(7)],
     timeline: [labeled(ago(80 * H)), pr(9, 'bob', 'open', { title: 'Other work', body: 'See #7.' })],
+    pushed: ago(H),
+  });
+  assert.deepEqual(await claim.sweep({ github: w.github, context: { repo }, now: NOW }), [7]);
+  assert.match(find(w.calls, 'comment')[1].body, /No draft PR showed up within 72 h/);
+});
+
+test('someone else\'s fresh linked PR does not keep a stale claim from lapsing', async () => {
+  // The claimant's own PR has been idle for 15 days, but another person's PR that
+  // references the issue was pushed recently: the claim must lapse anyway (issue #34404).
+  const w = fake({
+    issues: [issue(7)],
+    timeline: [labeled(ago(500 * H)), pr(9, 'bob'), pr(12, 'mallory')],
+    pushed: (n) => (Number(n) === 9 ? ago(15 * 24 * H) : ago(H)), // bob's PR stale, mallory's fresh
+  });
+  assert.deepEqual(await claim.sweep({ github: w.github, context: { repo }, now: NOW }), [7]);
+  assert.match(find(w.calls, 'comment')[1].body, /14 days/);
+});
+
+test('the claimant\'s own fresh PR keeps the claim even when others also linked PRs', async () => {
+  const w = fake({
+    issues: [issue(7)],
+    timeline: [
+      labeled(ago(500 * H)),
+      pr(9, 'bob', 'open', { title: 'Old work', body: 'Resolves #7.' }),
+      pr(12, 'mallory'),
+    ],
+    pushed: ago(2 * 24 * H),
+  });
+  assert.deepEqual(await claim.sweep({ github: w.github, context: { repo }, now: NOW }), []);
+});
+
+test('a claimant with no open PR left lapses on the 72 h rule even if others linked PRs', async () => {
+  // The claimant's PR is gone (closed) while another person's open PR remains:
+  // the claim is treated as having no PR at all.
+  const w = fake({
+    issues: [issue(7)],
+    timeline: [labeled(ago(80 * H)), pr(9, 'bob', 'closed'), pr(12, 'mallory')],
     pushed: ago(H),
   });
   assert.deepEqual(await claim.sweep({ github: w.github, context: { repo }, now: NOW }), [7]);

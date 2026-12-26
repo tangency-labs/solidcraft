@@ -120,16 +120,25 @@ async function lastPush(github, context, pr) {
 }
 
 // Where a claimed issue stands: when it lapses, and whether it is free to release now.
+// Only PRs the claimant themselves authored keep the claim alive: someone else's open PR
+// that mentions the issue must not extend it (issue #34404). The claimant is whoever the
+// issue's assignees or the bot's last "Claimed by @user" reply names; if neither names
+// anyone, fall back to every linked PR as before. When the claimant has no open PR left
+// (merged, closed, or never opened), the claim lapses on the no-PR rule.
 async function claimStatus(github, context, issue, now) {
   const timeline = await getTimeline(github, context, issue.number);
   const since = await labeledAt(github, context, issue, timeline);
   const pulls = linkedPulls(timeline, context, issue.number);
-  if (pulls.length === 0) {
+  const claimants = new Set((issue.assignees || []).map((a) => a.login));
+  const recorded = recordedClaimant(timeline);
+  if (recorded) claimants.add(recorded);
+  const own = claimants.size === 0 ? pulls : pulls.filter((pr) => pr.user && claimants.has(pr.user.login));
+  if (own.length === 0) {
     const expires = since + CLAIM_HOURS * HOUR;
     return { pulls, since, expires, release: now >= expires, reason: 'no PR' };
   }
   let newest = 0;
-  for (const pr of pulls) newest = Math.max(newest, await lastPush(github, context, pr));
+  for (const pr of own) newest = Math.max(newest, await lastPush(github, context, pr));
   const expires = newest + PR_IDLE_DAYS * 24 * HOUR;
   return { pulls, since, expires, release: now >= expires, reason: 'idle PR' };
 }
