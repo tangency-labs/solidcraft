@@ -572,7 +572,7 @@ pub fn its_edges_and_vertices_lie_on_it(
     b: &mut solidcore::topology::Brep,
     f: solidcore::topology::FaceId,
 ) -> solidcore::Result<bool> {
-    use solidcore::topology::{edgeuse::p1 as edgeuse, face::p2 as face, vertex, vertexuse};
+    use solidcore::topology::{edgeuse::p1 as edgeuse, face::p2 as face, vertexuse};
     if !its_edges_lie_on_it(k, b, f)? {
         return Ok(false);
     }
@@ -585,13 +585,7 @@ pub fn its_edges_and_vertices_lie_on_it(
         let Some(vu) = edgeuse::vertexuse(b, eu)? else {
             continue;
         };
-        let Some(v) = vertexuse::vertex(b, vu)? else {
-            continue;
-        };
-        let tolerance = vertex::tolerance(b, v)?;
-        if vertexuse::vertex_face_gap(k, b, vu, true)?
-            .is_some_and(|gap| gap.gap_3d > tolerance / 2.0)
-        {
+        if !vertexuse::lies_on_its_face(k, b, vu)? {
             return Ok(false);
         }
     }
