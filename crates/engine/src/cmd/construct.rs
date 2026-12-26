@@ -398,8 +398,8 @@ fn geo_in(s: &Session, v: Option<&Value>, cmd: &str, what: &str, st: &solidcraft
                 GeoRef::World { axis: a.to_ascii_uppercase() }
             } else {
                 // Kept by its id (#28953): an id or a name finds the axis here, once.
-                match construction_feature(s, a, "construction axis", cmd)? {
-                    Some(f) if matches!(f.kind, FeatureKind::ConstructionAxis { .. }) => GeoRef::Axis { feature: f.id.into() },
+                match construction_named(s, a, "construction axis", cmd)? {
+                    Some((id, FeatureKind::ConstructionAxis { .. })) => GeoRef::Axis { feature: id.into() },
                     // A component origin axis: saved as its datum, so it follows the placement.
                     _ => match crate::origins::datum(a).filter(|d| matches!(d.item, DatumItem::X | DatumItem::Y | DatumItem::Z)) {
                         Some(datum) => GeoRef::Datum { datum },
@@ -409,8 +409,8 @@ fn geo_in(s: &Session, v: Option<&Value>, cmd: &str, what: &str, st: &solidcraft
             }
         }
         Ok(GeoForm::ConstructPoint(n)) => {
-            match construction_feature(s, n, "construction point", cmd)? {
-                Some(f) if matches!(f.kind, FeatureKind::ConstructionPoint { .. }) => GeoRef::ConstructPoint { feature: f.id.into() },
+            match construction_named(s, n, "construction point", cmd)? {
+                Some((id, FeatureKind::ConstructionPoint { .. })) => GeoRef::ConstructPoint { feature: id.into() },
                 // A component origin's O point: its datum, so it follows the placement.
                 _ => match crate::origins::datum(n).filter(|d| d.item == DatumItem::O) {
                     Some(datum) => GeoRef::Datum { datum },
@@ -446,13 +446,20 @@ fn geo_in(s: &Session, v: Option<&Value>, cmd: &str, what: &str, st: &solidcraft
 /// a name that several construction features share is refused with their ids, for the caller to
 /// give one. `None`: no construction feature has that id or name.
 pub(crate) fn construction_feature<'a>(s: &'a Session, key: &str, what: &str, cmd: &str) -> Result<Option<&'a solidcraft_doc::Feature>> {
-    let construction = |f: &solidcraft_doc::Feature| {
-        matches!(f.kind, FeatureKind::ConstructionAxis { .. } | FeatureKind::ConstructionPoint { .. } | FeatureKind::ConstructionPlane { .. })
-    };
-    s.doc.find_one_feature_in(key, Some(s.active_component), construction).map_err(|ids| {
-        let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
-        bad(cmd, format!("several construction features are called `{key}` (ids {ids}): give the {what}'s id"))
-    })
+    s.doc.find_one_feature_in(key, Some(s.active_component), |f| f.kind.is_construction()).map_err(|ids| several_named(key, what, &ids, cmd))
+}
+
+/// [`construction_feature`], or a pattern's copy of one (#26900), which has no feature: its id, and
+/// the kind of it or of the construction it copies.
+pub(crate) fn construction_named<'a>(s: &'a Session, key: &str, what: &str, cmd: &str) -> Result<Option<(u64, &'a FeatureKind)>> {
+    let found = s.doc.find_one_construction(&s.model.state(), key, Some(s.active_component), |f| f.kind.is_construction());
+    let id = found.map_err(|ids| several_named(key, what, &ids, cmd))?;
+    Ok(id.and_then(|id| Some((id, &s.doc.feature(s.doc.copy_source(id))?.kind))))
+}
+
+fn several_named(key: &str, what: &str, ids: &[u64], cmd: &str) -> crate::EngineError {
+    let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+    bad(cmd, format!("several construction features are called `{key}` (ids {ids}): give the {what}'s id"))
 }
 
 fn t_param(s: &Session, p: &Value, cmd: &str) -> Result<solidcraft_doc::Expr> {

@@ -414,11 +414,9 @@ fn plane(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Option<usize>
             let r = super::features::plane_param(s, Some(v), cmd)?;
             let solidcraft_doc::PlaneRef::Construction { feature, .. } = &r else { return Err(bad(cmd, "`plane` must be a plane")) };
             let st = s.world_state()?;
-            let c = st
-                .construct
-                .iter()
-                .find(|c| c.feature == feature.0)
-                .ok_or_else(|| bad(cmd, format!("construction plane `{feature}` is not built (rolled back, suppressed or failed)")))?;
+            let c = st.construct.iter().find(|c| c.feature == feature.0).ok_or_else(|| {
+                bad(cmd, format!("construction plane `{}` is not built (rolled back, suppressed or failed)", s.doc.construction_shown(feature.0)))
+            })?;
             let solidcraft_doc::construct::ConstructGeom::Plane(pl) = &c.geom else {
                 return Err(bad(cmd, format!("construction plane `{}` is not built (rolled back, suppressed or failed)", c.name)));
             };

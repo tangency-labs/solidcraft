@@ -9277,7 +9277,16 @@ impl Document {
     /// counter alone: unlike [`Self::allocate_id`] they skip the floor over the other kinds'
     /// ids, which gives the same id in a healthy design, where the counter is past every id.
     pub fn allocate_model_id(&mut self) -> Result<u64> {
-        Self::take_id(&mut self.next_id, 1)
+        Self::take_model_id(&mut self.next_id)
+    }
+
+    /// [`Self::allocate_model_id`] on the counter borrowed apart from the rest of the design. The
+    /// ids past [`MAX_FEATURE_ID`] are a pattern's copies' (#26900, `construct::copy_id`).
+    pub(crate) fn take_model_id(counter: &mut u64) -> Result<u64> {
+        if *counter > MAX_FEATURE_ID {
+            return Err(DocError::Invalid("too many items in the design".into()));
+        }
+        Self::take_id(counter, 1)
     }
 
     /// Where every new id is taken from the counter: the counter, or `floor` if that is larger,
@@ -10737,7 +10746,36 @@ impl Document {
     /// Find a feature by id (number) or name.
     /// How an error names the feature `id` a reference keeps: its name, or the name it had when
     /// it was deleted (#28953), or the bare id when neither is known.
+    /// The component of construction geometry `id`: its feature's, or for a pattern's copy its
+    /// pattern's (#26900), since a copy has no feature.
+    pub fn construction_component(&self, id: u64) -> Option<u64> {
+        self.feature(crate::construct::made_by(id)).map(|f| f.component)
+    }
+
+    /// The construction a pattern's copy `id` copies (#26900), else `id` itself.
+    pub fn copy_source(&self, id: u64) -> u64 {
+        match crate::construct::copy_of(id).and_then(|(pattern, source, _)| self.feature(pattern).map(|p| (&p.kind, source))) {
+            Some((FeatureKind::Pattern { features, .. }, source)) => features.get(source).map_or(id, |s| s.0),
+            _ => id,
+        }
+    }
+
+    /// Construction geometry `id` as a message shows it: by its label while what makes it is in the
+    /// design, else the id as given.
+    pub fn construction_shown(&self, id: u64) -> String {
+        if self.feature(crate::construct::made_by(id)).is_some() { self.feature_label(id) } else { id.to_string() }
+    }
+
     pub fn feature_label(&self, id: u64) -> String {
+        // A pattern's copy of construction geometry: its source's name and its instance (#26900).
+        if let Some((pattern, source, instance)) = crate::construct::copy_of(id)
+            && let Some(FeatureKind::Pattern { features, .. }) = self.feature(pattern).map(|f| &f.kind)
+            && let Some(source) = features.get(source)
+        {
+            // Its source by name, not through this again: a file may list a copy as its own source.
+            let name = self.feature(source.0).map(|f| f.name.clone()).or_else(|| self.deleted_feature_names.get(&source.0).cloned());
+            return format!("{} ({instance})", name.unwrap_or_else(|| format!("#{}", source.0)));
+        }
         match self.feature(id) {
             Some(f) => f.name.clone(),
             None => self.deleted_feature_names.get(&id).cloned().unwrap_or_else(|| format!("#{id}")),
@@ -10773,21 +10811,30 @@ impl Document {
         keep: impl Fn(&Feature) -> bool,
         prefer: impl Fn(&Feature) -> bool,
     ) -> std::result::Result<Option<&Feature>, Vec<u64>> {
-        let own = |f: &Feature| component.is_some_and(|c| f.component == c);
-        let exact = |f: &Feature| f.name == r;
-        let any_case = |f: &Feature| same_feature_name(&f.name, r);
-        let by_id = |f: &Feature| r.parse::<u64>().is_ok_and(|id| f.id == id);
-        let steps: [&dyn Fn(&Feature) -> bool; 5] = [&|f| own(f) && exact(f), &exact, &by_id, &|f| own(f) && any_case(f), &any_case];
-        for step in steps {
-            let found: Vec<&Feature> = self.features.iter().filter(|f| keep(f) && step(f)).collect();
-            let preferred: Vec<&Feature> = found.iter().copied().filter(|f| prefer(f)).collect();
-            match (&found[..], &preferred[..]) {
-                ([], _) => {}
-                ([f], _) | (_, [f]) => return Ok(Some(*f)),
-                _ => return Err(found.iter().map(|f| f.id).collect()),
-            }
-        }
-        Ok(None)
+        let kept: Vec<&Feature> = self.features.iter().filter(|f| keep(f)).collect();
+        one_named(&kept, |f| (f.id, f.name.as_str(), f.component), r, component, prefer)
+    }
+
+    /// The id of the one construction plane, axis or point `keep` accepts that the text `r` names:
+    /// a feature, or a pattern's copy of one in `st` (#26900), whose source `keep` is asked about.
+    /// Both are looked up together, by the rule of [`Self::find_one_feature_in`].
+    pub fn find_one_construction(
+        &self,
+        st: &crate::ModelState,
+        r: &str,
+        component: Option<u64>,
+        keep: impl Fn(&Feature) -> bool,
+    ) -> std::result::Result<Option<u64>, Vec<u64>> {
+        let features = self.features.iter().filter(|f| keep(f)).map(|f| (f.id, f.name.as_str(), f.component));
+        let copies = st
+            .construct
+            .iter()
+            // Only what a step below could take: a design may hold many copies.
+            .filter(|c| crate::construct::copy_of(c.feature).is_some() && (same_feature_name(&c.name, r) || c.feature.to_string() == r))
+            .filter(|c| self.feature(self.copy_source(c.feature)).is_some_and(&keep))
+            .filter_map(|c| Some((c.feature, c.name.as_str(), self.construction_component(c.feature)?)));
+        let kept: Vec<(u64, &str, u64)> = features.chain(copies).collect();
+        Ok(one_named(&kept, |c| c, r, component, |_| false)?.map(|c| c.0))
     }
 
     /// The one feature [`Self::find_one_feature_in`] finds, or why there is none: `what` names
@@ -11018,6 +11065,10 @@ impl Document {
         if f.id == 0 {
             // Reserved below, with a kept id, once nothing refuses the feature.
             f.id = self.next_model_id();
+            // Ids past this are a pattern's copies' (#26900, `construct::copy_id`).
+            if f.id > MAX_FEATURE_ID {
+                return Err(DocError::Invalid("too many items in the design".into()));
+            }
         } else if f.id > MAX_FEATURE_ID {
             return Err(DocError::Invalid(format!("feature id {} is out of range", f.id)));
         } else if self.feature(f.id).is_some() || self.user_parameter_groups.groups().iter().any(|group| group.id == f.id) {
@@ -11629,7 +11680,7 @@ impl Document {
                     // A name that could not be resolved when an older design opened keeps id 0,
                     // which no feature has (#1134): the reference dangles, as it always did.
                     _ => {
-                        let shown = self.feature(feature.0).map(|f| f.name.clone()).unwrap_or_else(|| feature.to_string());
+                        let shown = self.construction_shown(feature.0);
                         Err(DocError::Unknown(format!("construction plane `{shown}`")))
                     }
                 }
@@ -12368,4 +12419,38 @@ pub fn material_density(name: &str) -> Option<f64> {
 /// How a textual reference matches a feature name: ASCII case does not matter.
 pub fn same_feature_name(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
+}
+
+/// The one of `items` that the text `r` names, by the rule of [`Document::find_one_feature_in`].
+/// `of` gives an item's id, name and component.
+fn one_named<'n, T: Copy>(
+    items: &[T],
+    of: impl Fn(T) -> (u64, &'n str, u64),
+    r: &str,
+    component: Option<u64>,
+    prefer: impl Fn(T) -> bool,
+) -> std::result::Result<Option<T>, Vec<u64>> {
+    let own = |c: u64| component == Some(c);
+    let typed = r.parse::<u64>().ok();
+    let steps: [&dyn Fn(u64, &str, u64) -> bool; 5] = [
+        &|_, name, c| own(c) && name == r,
+        &|_, name, _| name == r,
+        &|id, _, _| typed == Some(id),
+        &|_, name, c| own(c) && same_feature_name(name, r),
+        &|_, name, _| same_feature_name(name, r),
+    ];
+    for step in steps {
+        let takes = |item: &T| {
+            let (id, name, c) = of(*item);
+            step(id, name, c)
+        };
+        let found: Vec<T> = items.iter().copied().filter(takes).collect();
+        let preferred: Vec<T> = found.iter().copied().filter(|item| prefer(*item)).collect();
+        match (&found[..], &preferred[..]) {
+            ([], _) => {}
+            ([item], _) | (_, [item]) => return Ok(Some(*item)),
+            _ => return Err(found.iter().map(|item| of(*item).0).collect()),
+        }
+    }
+    Ok(None)
 }

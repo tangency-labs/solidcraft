@@ -10314,9 +10314,7 @@ fn reference_pick(s: &Session, r: &solidcraft_engine::doc::ObjectRef) -> Option<
         GeoRef::Plane { plane: PlaneRef::Origin { name } } => Some(Sel::Plane { name: name.clone(), feature: None }),
         // A part's origin plane, by the key the view picks it by (`o:2/origin/XY`).
         GeoRef::Plane { plane: PlaneRef::Datum { datum } } => Some(Sel::Plane { name: datum.key(), feature: None }),
-        GeoRef::Plane { plane: PlaneRef::Construction { feature, .. } } => {
-            s.doc.feature(feature.0).map(|f| Sel::Plane { name: f.name.clone(), feature: Some(f.id) })
-        }
+        GeoRef::Plane { plane: p @ PlaneRef::Construction { .. } } => plane_sel(s, p),
         // A point that is gone stays the reference until another is picked (#28953).
         GeoRef::ConstructPoint { feature } => construction_pick(s, feature.0, gone_point),
         GeoRef::SketchPoint { sketch, point } => Some(Sel::ExternalSketchPoint { sketch: *sketch, id: point.clone() }),
@@ -15397,7 +15395,12 @@ pub(crate) fn parting_draft_flat_back(app: &SolveApp, inputs: &[SelInput], saved
 pub(crate) fn plane_sel(s: &Session, pl: &PlaneRef) -> Option<Sel> {
     match pl {
         PlaneRef::Origin { name } => Some(Sel::Plane { name: name.clone(), feature: None }),
-        PlaneRef::Construction { feature, .. } => s.doc.feature(feature.0).map(|f| Sel::Plane { name: f.name.clone(), feature: Some(f.id) }),
+        PlaneRef::Construction { feature, .. } => match s.doc.feature(feature.0) {
+            Some(f) => Some(Sel::Plane { name: f.name.clone(), feature: Some(f.id) }),
+            // A pattern's copy of a plane, which has no feature (#26900).
+            None => solidcraft_engine::doc::construct::copy_of(feature.0)
+                .map(|_| Sel::Plane { name: s.doc.feature_label(feature.0), feature: Some(feature.0) }),
+        },
         PlaneRef::Custom { plane } => face_sel(s, plane.origin),
         // The point picked on the face: the plane's origin can lie off the face (#3567).
         PlaneRef::Face { at, .. } => face_sel(s, *at),

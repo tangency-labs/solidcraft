@@ -1099,20 +1099,18 @@ impl Mapper<'_> {
         // first (#11258), never the first plane of that name in the timeline. A name several
         // planes share is left for the command to refuse.
         let is_plane = |f: &solidcraft_doc::Feature| matches!(f.kind, solidcraft_doc::FeatureKind::ConstructionPlane { .. });
-        let named = match self.s.doc.find_one_feature_in(&name, Some(self.s.active_component), is_plane) {
-            Ok(Some(f)) => Some(f),
-            Ok(None) => self.s.doc.find_feature(&name),
-            Err(_) => return None,
-        };
+        // A pattern's copy of a plane too (#26900), in its pattern's component.
+        let state = self.s.model.state();
+        let named = self.s.doc.find_one_construction(&state, &name, Some(self.s.active_component), is_plane).ok()?;
         let (source, plane) = match named {
-            Some(f) if is_plane(f) => {
+            Some(id) => {
+                let f = self.s.doc.feature(solidcraft_doc::construct::made_by(id))?;
                 let source =
                     if f.component == self.s.active_component { self.f.active } else { self.s.placed_document().component_transform(f.component) };
                 if alike(&source, &target) {
                     return None;
                 }
-                let state = self.s.model.state();
-                let found = state.construct.iter().find(|c| c.feature == f.id).and_then(|c| match &c.geom {
+                let found = state.construct.iter().find(|c| c.feature == id).and_then(|c| match &c.geom {
                     solidcraft_doc::construct::ConstructGeom::Plane(p) => Some(*p),
                     _ => None,
                 });
@@ -1127,7 +1125,7 @@ impl Mapper<'_> {
                 }
             }
             // Not a plane: the command refuses it.
-            Some(_) => return None,
+            None if self.s.doc.find_feature(&name).is_some() => return None,
             None => match cad_values::Plane::named(&name) {
                 Some(p) => {
                     if alike(&self.f.active, &target) {

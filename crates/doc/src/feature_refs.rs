@@ -339,7 +339,7 @@ impl FeatureKind {
     pub fn names_feature(&self, id: u64, name: &str) -> bool {
         let mut found = false;
         self.walk_refs(&mut |r| match r {
-            Ref::Feature(x) => found |= x.0 == id,
+            Ref::Feature(x) => found |= crate::construct::made_by(x.0) == id,
             Ref::FeatureName(n) => found |= n.as_ref() == name,
             _ => {}
         });
@@ -362,7 +362,8 @@ impl FeatureKind {
         let mut v = Vec::new();
         self.walk_refs(&mut |r| match r {
             Ref::Sketch(id) => v.push(id.0),
-            Ref::Feature(id) => v.push(id.0),
+            // A pattern's copy of construction geometry is the pattern's (#26900).
+            Ref::Feature(id) => v.push(crate::construct::made_by(id.0)),
             _ => {}
         });
         v
@@ -389,8 +390,8 @@ impl FeatureKind {
                 }
             }
             Ref::Feature(id) => {
-                if let Some(n) = ids.get(&id.0) {
-                    *id = FeatureId(*n);
+                if let Some(n) = crate::construct::moved_id(id.0, ids) {
+                    *id = FeatureId(n);
                 }
             }
             Ref::FeatureName(name) => {

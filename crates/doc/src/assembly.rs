@@ -325,8 +325,10 @@ pub fn capture_sketch_plane_placement(doc: &Document, plane: &mut PlaneRef, auth
     for _ in 0..=64 {
         match current {
             PlaneRef::Construction { feature, placement } => {
-                let source = doc.feature(feature.0).ok_or_else(|| DocError::Unknown(format!("construction plane {feature}")))?;
-                if !matches!(source.kind, FeatureKind::ConstructionPlane { .. }) {
+                // A pattern's copy of a plane (#26900) is in its pattern's component.
+                let made = crate::construct::made_by(feature.0);
+                let source = doc.feature(made).ok_or_else(|| DocError::Unknown(format!("construction plane {feature}")))?;
+                if made == feature.0 && !matches!(source.kind, FeatureKind::ConstructionPlane { .. }) {
                     return Err(DocError::Invalid(format!("feature {feature} is not a construction plane")));
                 }
                 if author == 0 || source.component == author {
@@ -366,7 +368,8 @@ pub fn reframe_plane_placements(plane: &mut PlaneRef, author: &Mat, source: impl
         match current {
             PlaneRef::Construction { feature, placement } => {
                 if let Some(saved) = placement {
-                    let from = source(feature.0);
+                    // A pattern's copy is where its pattern is (#26900).
+                    let from = source(crate::construct::made_by(feature.0));
                     if !is_placement(author) || !is_placement(&from) || !is_placement(saved) {
                         return Err(DocError::Invalid("invalid construction plane frame change".into()));
                     }
@@ -1939,7 +1942,7 @@ impl Document {
             }
             // The identity is a rigid motion, so the placement needs no check.
             // [`Document::allocate_model_id`], on the counter borrowed apart from the occurrences.
-            let id = Document::take_id(next_id, 1)?;
+            let id = Document::take_model_id(next_id)?;
             let count = counts.entry(component).or_default();
             let next = *count + 1;
             *count = next;

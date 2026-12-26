@@ -117,7 +117,7 @@ pub fn capture_missing_sketch_references(doc: &mut Document, id: u64, frame: Opt
     for _ in 0..=64 {
         match base {
             PlaneRef::Construction { feature: source, placement: None }
-                if doc.feature(source.0).is_some_and(|source| source.component != feature.component) =>
+                if doc.construction_component(source.0).is_some_and(|component| component != feature.component) =>
             {
                 let mut captured = plane.clone();
                 crate::capture_sketch_plane_placement(doc, &mut captured, feature.component, &frame)?;
@@ -4649,7 +4649,7 @@ pub fn resolve_model_plane(
             LinkSource::Plane { .. } | LinkSource::ConstructionPlane { .. } => match link_plane(doc, &source) {
                 Some((pr, label)) => {
                     let owner = match &pr {
-                        PlaneRef::Construction { feature, .. } => doc.feature(feature.0).map(|f| f.component).unwrap_or(0),
+                        PlaneRef::Construction { feature, .. } => doc.construction_component(feature.0).unwrap_or(0),
                         _ => 0,
                     };
                     doc.resolve_plane_in(vals, &pr, 0, owner, Some(st))
@@ -5377,7 +5377,7 @@ fn plane_in_sketch_frame(doc: &Document, pr: &PlaneRef, plane: Plane, st: &Model
         return Ok(plane);
     }
     // The component the construction plane belongs to: the frame its geometry is in.
-    let owner = doc.features.iter().find(|f| f.id == feature.0).map(|f| f.component).unwrap_or(*author);
+    let owner = doc.construction_component(feature.0).unwrap_or(*author);
     if owner == *author {
         return Ok(plane);
     }

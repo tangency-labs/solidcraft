@@ -6796,7 +6796,7 @@ fn construction_axis_segments_in(shown: &ShownSession<'_>) -> Vec<(String, Optio
             _ => None,
         })
         .collect();
-    out.extend(construction_axes_where(shown, |_, name| app.session.construction_visible(name)));
+    out.extend(construction_axes_where(shown, |id, name| app.session.construct_visible(id, name)));
     out
 }
 
@@ -6911,7 +6911,7 @@ pub fn construction_points(app: &SolveApp) -> Vec<(String, Vec3)> {
 /// construction point's feature id (none for a component's origin point), which a pick carries.
 fn construction_points_in(shown: &ShownSession<'_>) -> Vec<(String, Option<u64>, Vec3)> {
     let app = shown.app;
-    construction_points_where(shown, |_, name| app.session.construction_visible(name))
+    construction_points_where(shown, |id, name| app.session.construct_visible(id, name))
         .into_iter()
         .chain(app.session.shown_component_origins().into_iter().filter_map(|(name, g)| match g {
             solidcraft_engine::doc::construct::ConstructGeom::Point(p) => Some((name, None, p)),
@@ -6946,7 +6946,7 @@ pub fn construction_quads(app: &SolveApp) -> Vec<(String, Vec3, [Vec3; 4])> {
 /// construction plane's feature id (none for a component's origin plane), which a pick carries.
 fn construction_quads_in(shown: &ShownSession<'_>) -> Vec<(String, Option<u64>, Vec3, [Vec3; 4])> {
     let app = shown.app;
-    construction_planes_where(shown, |_, name| app.session.construction_visible(name))
+    construction_planes_where(shown, |id, name| app.session.construct_visible(id, name))
         .into_iter()
         .chain(app.session.shown_component_origins().into_iter().filter_map(|(name, g)| match g {
             solidcraft_engine::doc::construct::ConstructGeom::Plane(p) => {

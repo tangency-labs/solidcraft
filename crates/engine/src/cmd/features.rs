@@ -3350,7 +3350,7 @@ pub(crate) fn axis_param(s: &Session, sketch: u64, p: &Value, cmd: &str) -> Resu
         _ => None,
     };
     if let Some(axis) = construction {
-        return Ok(AxisRef::Construction { feature: axis.id.into() });
+        return Ok(AxisRef::Construction { feature: axis.into() });
     }
     match str_(p, "axis") {
         Some(a @ ("X" | "Y" | "Z")) => Ok(AxisRef::World { axis: a.into() }),
@@ -3374,10 +3374,12 @@ fn is_sketch_line(s: &Session, sketch: u64, curve: &str) -> bool {
     matches!(s.doc.feature(sketch).map(|f| &f.kind), Some(FeatureKind::Sketch { sketch, .. }) if sketch.curve_index(curve).is_some())
 }
 
-/// The construction axis `key` finds: its id, or its name in any letter case. A name that several
-/// construction features share is refused with their ids (#28953).
-fn construction_axis<'a>(s: &'a Session, key: &str, cmd: &str) -> Result<Option<&'a solidcraft_doc::Feature>> {
-    Ok(super::construct::construction_feature(s, key, "construction axis", cmd)?.filter(|f| matches!(f.kind, FeatureKind::ConstructionAxis { .. })))
+/// The construction axis `key` finds, as its id: its id, or its name in any letter case, or a
+/// pattern's copy of one (#26900). A name that several construction features share is refused with
+/// their ids (#28953).
+fn construction_axis(s: &Session, key: &str, cmd: &str) -> Result<Option<u64>> {
+    let found = super::construct::construction_named(s, key, "construction axis", cmd)?;
+    Ok(found.filter(|(_, kind)| matches!(kind, FeatureKind::ConstructionAxis { .. })).map(|(id, _)| id))
 }
 
 /// A size given both as a radius and as a diameter must say one thing: the radius is used, so a
@@ -5958,9 +5960,9 @@ fn named_axis_line(
     if let Some(axis) = construction_axis(s, a, cmd)? {
         let (_, _, origin, dir) = crate::view::construction_axes(s)
             .into_iter()
-            .find(|(id, ..)| *id == axis.id)
+            .find(|(id, ..)| *id == axis)
             .ok_or_else(|| bad(cmd, format!("construction axis `{a}` has no geometry: fix its definition first")))?;
-        return Ok((origin, dir, None, Some(axis.id.into())));
+        return Ok((origin, dir, None, Some(axis.into())));
     }
     if let Some(datum) = crate::origins::datum(a).filter(|d| matches!(d.item, DatumItem::X | DatumItem::Y | DatumItem::Z)) {
         let (origin, dir) = s.origin_axis(a).ok_or_else(|| bad(cmd, format!("no axis `{a}`")))?;
@@ -5989,11 +5991,12 @@ fn mirror_plane_into(s: &Session, kind: &mut FeatureKind, target: &solidcraft_do
     let FeatureKind::Mirror { plane, .. } = kind else { return };
     let (source, found) = match &*plane {
         PlaneRef::Construction { feature, placement: None } => {
-            let Some(f) = s.doc.feature(feature.0) else { return };
+            // A pattern's copy is in its pattern's component (#26900).
+            let Some(f) = s.doc.feature(solidcraft_doc::construct::made_by(feature.0)) else { return };
             let source =
                 if f.component == s.active_component { s.active_component_frame() } else { s.placed_document().component_transform(f.component) };
             let state = s.model.state();
-            let found = state.construct.iter().find(|c| c.feature == f.id).and_then(|c| match &c.geom {
+            let found = state.construct.iter().find(|c| c.feature == feature.0).and_then(|c| match &c.geom {
                 solidcraft_doc::construct::ConstructGeom::Plane(p) => Some(*p),
                 _ => None,
             });
@@ -6542,7 +6545,9 @@ fn pattern_sources(s: &Session, p: &Value, cmd: &str) -> Result<(Vec<solidcraft_
     }
     let bodies = string_list(cmd, p, "bodies")?;
     if bodies.is_empty() {
-        return Ok((source_features(s, p, cmd)?, empty()));
+        let features = source_features(s, p, cmd)?;
+        construction_pattern_alone(s, p, &features, cmd)?;
+        return Ok((features, empty()));
     }
     let resolved = placed_bodies(s, bodies, cmd)?;
     let st = s.model.state();
@@ -6556,6 +6561,20 @@ fn pattern_sources(s: &Session, p: &Value, cmd: &str) -> Result<(Vec<solidcraft_
         }
     }
     Ok((Vec::new(), resolved))
+}
+
+/// Construction geometry is copied on its own (#26900): with nothing else, its copies not joined,
+/// named by their source, and every one of them made.
+fn construction_pattern_alone(s: &Session, p: &Value, features: &[solidcraft_doc::FeatureId], cmd: &str) -> Result<()> {
+    if !solidcraft_doc::construction_sources(&s.doc, features).map_err(|e| bad(cmd, e.to_string()))? {
+        return Ok(());
+    }
+    let empty = |v: &Value| v.is_null() || v == &Value::Bool(false) || v.as_array().is_some_and(Vec::is_empty);
+    let given = |key: &str| p.get(key).is_some_and(|v| !empty(v));
+    if let Some(key) = ["join", "body_names", "body_name_template", "skip", "skip_members"].into_iter().find(|key| given(key)) {
+        return Err(bad(cmd, format!("`{key}` is for bodies: a pattern of construction geometry makes construction geometry")));
+    }
+    Ok(())
 }
 
 fn picks_faces(p: &Value) -> bool {
@@ -7474,9 +7493,9 @@ impl Session {
         let placed_doc = self.placed_document();
         let pl_world = match &plane {
             solidcraft_doc::PlaneRef::Construction { feature, placement: None } => {
-                if let Some(f) = self.doc.feature(feature.0)
+                if let Some(f) = self.doc.feature(solidcraft_doc::construct::made_by(feature.0))
                     && let Some(solidcraft_doc::construct::ConstructGeom::Plane(pl)) =
-                        state.construct.iter().find(|c| c.feature == f.id).map(|c| &c.geom)
+                        state.construct.iter().find(|c| c.feature == feature.0).map(|c| &c.geom)
                 {
                     let src = if f.component == self.active_component {
                         self.active_component_frame()
@@ -7922,11 +7941,13 @@ pub(super) fn plane_param(s: &Session, v: Option<&Value>, cmd: &str) -> Result<s
 pub(super) fn plane_param_named(s: &Session, v: Option<&Value>, cmd: &str, key: &str) -> Result<solidcraft_doc::PlaneRef> {
     use solidcraft_doc::PlaneRef;
     const WANT: &str = PLANE_FORMS;
-    // A construction plane by the one rule every name lookup follows (#11258, #28953).
+    // A construction plane, or a pattern's copy of one (#26900), by the one rule every name lookup
+    // follows (#11258, #28953).
     let is_plane = |f: &solidcraft_doc::Feature| matches!(f.kind, FeatureKind::ConstructionPlane { .. });
-    let plane_named = |r: &str| s.doc.find_one_feature_in(r, Some(s.active_component), is_plane);
+    let st = s.model.state();
+    let plane_named = |r: &str| s.doc.find_one_construction(&st, r, Some(s.active_component), is_plane);
     let construction = |r: &str| match plane_named(r) {
-        Ok(Some(f)) => Ok(PlaneRef::Construction { feature: f.id.into(), placement: None }),
+        Ok(Some(id)) => Ok(PlaneRef::Construction { feature: id.into(), placement: None }),
         Ok(None) => match s.doc.find_feature(r) {
             Some(f) => Err(bad(cmd, format!("`{key}`: `{}` is not a construction plane (a plane is {WANT})", f.name))),
             None => Err(bad(cmd, format!("`{key}`: no plane `{r}` (a plane is {WANT})"))),
@@ -7938,14 +7959,14 @@ pub(super) fn plane_param_named(s: &Session, v: Option<&Value>, cmd: &str, key: 
     };
     match v {
         Some(Value::String(n)) if cad_values::Plane::named(n.trim()).is_some() => {
-            if let Ok(Some(f)) = plane_named(n.trim()) {
+            if let Ok(Some(id)) = plane_named(n.trim()) {
                 return Err(bad(
                     cmd,
                     format!(
                         "`{key}`: plane `{}` is ambiguous: an origin-plane alias and a construction plane; use `{}` for the origin plane, construction plane feature id {}, or an explicit {{origin, normal}} plane",
                         n.trim(),
                         origin_plane_alias(n).unwrap_or("XY"),
-                        f.id
+                        id
                     ),
                 ));
             }

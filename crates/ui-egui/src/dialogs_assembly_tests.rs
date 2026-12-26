@@ -5714,7 +5714,8 @@ fn edit_joint_preserves_plane_and_axis_sides() {
         .unwrap();
     let plane_joint_id = j_plane["joint"].as_u64().unwrap();
     let edit_plane = edit_joint(&app, plane_joint_id).unwrap();
-    assert_eq!(edit_plane.inputs[0].items, vec![Sel::Plane { name: "WorkPlane".into(), feature: None }]);
+    // With its id, as a pick in the view has.
+    assert_eq!(edit_plane.inputs[0].items, vec![Sel::Plane { name: "WorkPlane".into(), feature: Some(feat_id) }]);
     let cmds = apply_commands(&app, &edit_plane).unwrap();
     assert!(cmds[0].1.get("a").is_none() && cmds[0].1.get("b").is_none(), "unchanged sides are not re-sent");
     app.run("joint.delete", json!({"joint": plane_joint_id})).unwrap();
@@ -5741,7 +5742,8 @@ fn edit_joint_preserves_plane_and_axis_sides() {
         .unwrap();
     let axis_joint_id = j_axis["joint"].as_u64().unwrap();
     let edit_axis = edit_joint(&app, axis_joint_id).unwrap();
-    assert_eq!(edit_axis.inputs[0].items, vec![Sel::Axis { name: "WorkAxis".into(), feature: None }]);
+    let axis = app.session.doc.find_feature("WorkAxis").unwrap().id;
+    assert_eq!(edit_axis.inputs[0].items, vec![Sel::Axis { name: "WorkAxis".into(), feature: Some(axis) }]);
     let cmds = apply_commands(&app, &edit_axis).unwrap();
     assert!(cmds[0].1.get("a").is_none() && cmds[0].1.get("b").is_none(), "unchanged sides are not re-sent");
 }
@@ -7509,6 +7511,36 @@ fn intended_pairs_stay_in_the_pair_choice_beside_many_clashes() {
         pairs.iter().any(|(a, b, l)| (a, b) == (&"W".to_string(), &"B".to_string()) && matches!(l, super::Listed::Intended { .. })),
         "the intended pair is offered"
     );
+}
+
+/// Copies two patterns make of one construction share a name: a joint side takes the one picked,
+/// by its id, and shows it again when the joint is edited (#26900).
+#[test]
+fn a_joint_side_takes_the_picked_copy_of_two_that_share_a_name() {
+    let mut app = two_boxes();
+    app.run("construct.point.vertex", json!({"point": {"point": [0, 0, 0]}, "name": "P"})).unwrap();
+    app.run("construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "W"})).unwrap();
+    app.run("construct.axis.two_points", json!({"a": {"point": [0, 0, 0]}, "b": {"point": [0, 0, 10]}, "name": "A"})).unwrap();
+    for spacing in [10, 25] {
+        for source in ["P", "W", "A"] {
+            let dir = if source == "W" { [0, 0, 1] } else { [1, 0, 0] };
+            app.run("solid.pattern.rectangular", json!({"features": [source], "dir1": dir, "count1": 2, "spacing1": spacing})).unwrap();
+        }
+    }
+    let second = |name: &str| app.session.model.state().construct.iter().filter(|c| c.name == name).nth(1).unwrap().feature;
+    let point = Sel::ConstructionPoint { name: "P (2)".into(), feature: Some(second("P (2)")) };
+    assert!(snap_of(&app.session, &point).unwrap().at.dist(Vec3::new(25.0, 0.0, 0.0)) < 1e-6);
+    let plane = Sel::Plane { name: "W (2)".into(), feature: Some(second("W (2)")) };
+    assert!((snap_of(&app.session, &plane).unwrap().at.z - 30.0).abs() < 1e-6);
+    let axis = Sel::Axis { name: "A (2)".into(), feature: Some(second("A (2)")) };
+    assert!((snap_of(&app.session, &axis).unwrap().at.x - 25.0).abs() < 1e-6);
+    for (name, pick) in [("OnPlane", plane), ("OnAxis", axis)] {
+        let mut params = snap_of(&app.session, &pick).unwrap().param;
+        params["name"] = json!(name);
+        app.run("joint.origin", params).unwrap();
+        let saved = app.session.doc.assembly.origins.iter().find(|o| o.name == name).unwrap().origin.clone();
+        assert_eq!(side_pick(&app, &saved), Some(pick), "{name}");
+    }
 }
 
 /// Regression test for #35034: while the Joint tool waits for its Component picks, the Angle field

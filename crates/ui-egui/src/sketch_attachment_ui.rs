@@ -305,7 +305,10 @@ pub(crate) fn plane_description(doc: &solidcraft_engine::doc::Document, plane: &
         match plane {
             PlaneRef::Origin { name } => tr!("sketch_panel.plane_origin", plane = name),
             PlaneRef::Construction { feature, .. } => {
-                doc.feature(feature.0).map(|f| f.name.clone()).unwrap_or_else(|| tr!("sketch_panel.plane_fixed").to_owned())
+                // A pattern's copy by its label, "Plane1 (2)" (#26900).
+                doc.feature(solidcraft_engine::doc::construct::made_by(feature.0))
+                    .map(|_| doc.feature_label(feature.0))
+                    .unwrap_or_else(|| tr!("sketch_panel.plane_fixed").to_owned())
             }
             // A sketch's plane: the sketch, by name, as a construction plane is.
             PlaneRef::Sketch { sketch } => {

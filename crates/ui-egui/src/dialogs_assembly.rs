@@ -941,22 +941,18 @@ fn sync_joint_side_inputs(app: &SolveApp, was: [bool; 2], f: &JointForm, inputs:
 /// shows its component.
 pub(crate) fn side_pick(app: &SolveApp, o: &JointOrigin) -> Option<Sel> {
     let s = &app.session;
+    // A construction, or a pattern's copy of one (#26900), by its label and its id.
+    let construction = |id: u64| s.doc.construction_component(id).map(|_| (s.doc.feature_label(id), Some(id)));
     let (pick, face, edge) = match &o.snap {
         Snap::FaceCenter { pick, face, .. } | Snap::CircleCenter { pick, face, .. } => (*pick, face.as_deref(), None),
         Snap::Edge { pick, edge, .. } => (*pick, None, edge.as_deref()),
         Snap::Plane { plane, .. } => {
-            let name = match plane.as_ref() {
-                solidcraft_engine::doc::PlaneRef::Origin { name } => Some(name.clone()),
-                solidcraft_engine::doc::PlaneRef::Datum { datum } => Some(datum.key()),
-                solidcraft_engine::doc::PlaneRef::Construction { feature, .. } => {
-                    let id = feature.0;
-                    s.doc
-                        .feature(id)
-                        .map(|f| f.name.clone())
-                        .or_else(|| s.model.state().construct.iter().find(|c| c.feature == id).map(|c| c.name.clone()))
-                }
-                _ => None,
-            }?;
+            let (name, feature) = match plane.as_ref() {
+                solidcraft_engine::doc::PlaneRef::Origin { name } => (name.clone(), None),
+                solidcraft_engine::doc::PlaneRef::Datum { datum } => (datum.key(), None),
+                solidcraft_engine::doc::PlaneRef::Construction { feature, .. } => construction(feature.0)?,
+                _ => return None,
+            };
             if matches!(plane.as_ref(), solidcraft_engine::doc::PlaneRef::Datum { .. }) {
                 return Some(Sel::Plane { name, feature: None });
             }
@@ -966,18 +962,17 @@ pub(crate) fn side_pick(app: &SolveApp, o: &JointOrigin) -> Option<Sel> {
                 let occ_name = s.doc.occurrences.iter().find(|occ| occ.id == o.occurrence).map(|occ| occ.name.as_str()).unwrap_or("");
                 if occ_name.is_empty() { name } else { format!("{occ_name}/{name}") }
             };
-            return Some(Sel::Plane { name, feature: None });
+            return Some(Sel::Plane { name, feature });
         }
         Snap::Axis { axis, .. } => {
-            let name = match axis.as_ref() {
-                solidcraft_engine::doc::joints::AxisRef::Name(name) => Some(name.clone()),
-                solidcraft_engine::doc::joints::AxisRef::Target(solidcraft_engine::doc::joints::AxisTarget::Origin { axis }) => Some(axis.clone()),
-                solidcraft_engine::doc::joints::AxisRef::Target(solidcraft_engine::doc::joints::AxisTarget::Construction { feature }) => {
-                    s.doc.feature(feature.0).map(|f| f.name.clone())
-                }
-                solidcraft_engine::doc::joints::AxisRef::Target(solidcraft_engine::doc::joints::AxisTarget::Datum { datum }) => Some(datum.key()),
-                _ => None,
-            }?;
+            use solidcraft_engine::doc::joints::{AxisRef, AxisTarget};
+            let (name, feature) = match axis.as_ref() {
+                AxisRef::Name(name) => (name.clone(), None),
+                AxisRef::Target(AxisTarget::Origin { axis }) => (axis.clone(), None),
+                AxisRef::Target(AxisTarget::Construction { feature }) => construction(feature.0)?,
+                AxisRef::Target(AxisTarget::Datum { datum }) => (datum.key(), None),
+                _ => return None,
+            };
             if matches!(axis.as_ref(), solidcraft_engine::doc::joints::AxisRef::Target(solidcraft_engine::doc::joints::AxisTarget::Datum { .. })) {
                 return Some(Sel::Axis { name, feature: None });
             }
@@ -987,7 +982,7 @@ pub(crate) fn side_pick(app: &SolveApp, o: &JointOrigin) -> Option<Sel> {
                 let occ_name = s.doc.occurrences.iter().find(|occ| occ.id == o.occurrence).map(|occ| occ.name.as_str()).unwrap_or("");
                 if occ_name.is_empty() { name } else { format!("{occ_name}/{name}") }
             };
-            return Some(Sel::Axis { name, feature: None });
+            return Some(Sel::Axis { name, feature });
         }
         Snap::SketchPoint { sketch, point, .. } => {
             let path = origin_placement(s, o)?;
@@ -1598,8 +1593,12 @@ pub(crate) fn snap_tag(s: &SnapPt) -> &'static str {
 pub fn snap_of(s: &Session, sel: &Sel) -> Option<SnapPt> {
     let model_st = s.model.state();
     let st = crate::open_meshing::session_world(s);
+    // The construction a pick is of: by its id when it carries one, as a pattern's copies can share
+    // a name (#26900).
+    let picked =
+        |c: &solidcraft_engine::doc::construct::Construct, name: &str, feature: Option<u64>| feature.map_or(c.name == name, |id| c.feature == id);
     let (body, mut snap) = match sel {
-        Sel::Plane { name, .. } => {
+        Sel::Plane { name, feature } => {
             // A datum side round-trips through its key: the pick stands for that placement's datum.
             if let Some(datum) = solidcraft_engine::doc::construct::DatumRef::parse_key(name) {
                 let occ = datum.path.last().copied().unwrap_or(0);
@@ -1627,23 +1626,23 @@ pub fn snap_of(s: &Session, sel: &Sel) -> Option<SnapPt> {
                 let occ = model_st
                     .construct
                     .iter()
-                    .find(|c| c.name == *name)
+                    .find(|c| picked(c, name, *feature))
                     .and_then(|c| {
-                        let comp = s.doc.feature(c.feature).map(|f| f.component).unwrap_or(0);
+                        let comp = s.doc.construction_component(c.feature).unwrap_or(0);
                         if comp == 0 { Some(0) } else { s.doc.occurrence_of(comp).map(|o| o.id) }
                     })
                     .unwrap_or(0);
                 (occ, name.as_str())
             };
             let upper = plane_name.to_ascii_uppercase();
-            let (local_origin, local_normal) = if matches!(upper.as_str(), "XY" | "XZ" | "YZ") {
+            let (local_origin, local_normal) = if feature.is_none() && matches!(upper.as_str(), "XY" | "XZ" | "YZ") {
                 let p = cad_values::Plane::named(&upper)?;
                 (p.origin, p.normal().normalized().unwrap_or(Vec3::Z))
             } else {
                 let selected_component = if occ == 0 { 0 } else { s.doc.occurrences.iter().find(|o| o.id == occ).map(|o| o.component).unwrap_or(0) };
                 let c = model_st.construct.iter().find(|c| {
-                    c.name == plane_name
-                        && s.doc.feature(c.feature).map(|f| f.component) == Some(selected_component)
+                    picked(c, plane_name, *feature)
+                        && s.doc.construction_component(c.feature) == Some(selected_component)
                         && matches!(&c.geom, solidcraft_engine::doc::construct::ConstructGeom::Plane(_))
                 })?;
                 match &c.geom {
@@ -1654,9 +1653,9 @@ pub fn snap_of(s: &Session, sel: &Sel) -> Option<SnapPt> {
             let t = if occ == 0 { solidcraft_engine::doc::IDENTITY } else { solidcraft_engine::doc::joints::occurrence_world(&s.doc, occ) };
             let at = solidcraft_engine::doc::apply_point(&t, local_origin);
             let z = solidcraft_engine::doc::apply_vector(&t, local_normal).normalized().unwrap_or(Vec3::Z);
-            ("", SnapPt { at, z, kind: SnapKind::FaceCenter, param: json!({"occurrence": occ, "plane": plane_name}) })
+            ("", SnapPt { at, z, kind: SnapKind::FaceCenter, param: json!({"occurrence": occ, "plane": Sel::pick_key(plane_name, *feature)}) })
         }
-        Sel::Axis { name, .. } => {
+        Sel::Axis { name, feature } => {
             if let Some(datum) = solidcraft_engine::doc::construct::DatumRef::parse_key(name) {
                 let occ = datum.path.last().copied().unwrap_or(0);
                 let t = if occ == 0 { solidcraft_engine::doc::IDENTITY } else { solidcraft_engine::doc::joints::occurrence_world(&s.doc, occ) };
@@ -1683,16 +1682,16 @@ pub fn snap_of(s: &Session, sel: &Sel) -> Option<SnapPt> {
                 let occ = model_st
                     .construct
                     .iter()
-                    .find(|c| c.name == *name)
+                    .find(|c| picked(c, name, *feature))
                     .and_then(|c| {
-                        let comp = s.doc.feature(c.feature).map(|f| f.component).unwrap_or(0);
+                        let comp = s.doc.construction_component(c.feature).unwrap_or(0);
                         if comp == 0 { Some(0) } else { s.doc.occurrence_of(comp).map(|o| o.id) }
                     })
                     .unwrap_or(0);
                 (occ, name.as_str())
             };
             let upper = axis_name.to_ascii_uppercase();
-            let (local_origin, local_dir) = if matches!(upper.as_str(), "X" | "Y" | "Z") {
+            let (local_origin, local_dir) = if feature.is_none() && matches!(upper.as_str(), "X" | "Y" | "Z") {
                 let d = match upper.as_str() {
                     "X" => Vec3::X,
                     "Y" => Vec3::Y,
@@ -1700,7 +1699,7 @@ pub fn snap_of(s: &Session, sel: &Sel) -> Option<SnapPt> {
                 };
                 (Vec3::ZERO, d)
             } else {
-                let c = model_st.construct.iter().find(|c| c.name == axis_name)?;
+                let c = model_st.construct.iter().find(|c| picked(c, axis_name, *feature))?;
                 match &c.geom {
                     solidcraft_engine::doc::construct::ConstructGeom::Axis { origin, dir } => (*origin, dir.normalized().unwrap_or(Vec3::Z)),
                     _ => return None,
@@ -1709,15 +1708,15 @@ pub fn snap_of(s: &Session, sel: &Sel) -> Option<SnapPt> {
             let t = if occ == 0 { solidcraft_engine::doc::IDENTITY } else { solidcraft_engine::doc::joints::occurrence_world(&s.doc, occ) };
             let at = solidcraft_engine::doc::apply_point(&t, local_origin);
             let z = solidcraft_engine::doc::apply_vector(&t, local_dir).normalized().unwrap_or(Vec3::Z);
-            ("", SnapPt { at, z, kind: SnapKind::EdgeMid, param: json!({"occurrence": occ, "axis": axis_name}) })
+            ("", SnapPt { at, z, kind: SnapKind::EdgeMid, param: json!({"occurrence": occ, "axis": Sel::pick_key(axis_name, *feature)}) })
         }
-        Sel::ConstructionPoint { name, .. } => {
-            let c = model_st.construct.iter().find(|c| c.name == *name)?;
+        Sel::ConstructionPoint { name, feature } => {
+            let c = model_st.construct.iter().find(|c| picked(c, name, *feature))?;
             let p = match &c.geom {
                 solidcraft_engine::doc::construct::ConstructGeom::Point(p) => *p,
                 _ => return None,
             };
-            let comp = s.doc.feature(c.feature).map(|f| f.component).unwrap_or(0);
+            let comp = s.doc.construction_component(c.feature).unwrap_or(0);
             let occ = if comp == 0 { 0 } else { s.doc.occurrence_of(comp).map(|o| o.id).unwrap_or(0) };
             let t = if occ == 0 { solidcraft_engine::doc::IDENTITY } else { solidcraft_engine::doc::joints::occurrence_world(&s.doc, occ) };
             let at = solidcraft_engine::doc::apply_point(&t, p);

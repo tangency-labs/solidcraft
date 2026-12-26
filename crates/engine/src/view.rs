@@ -2284,7 +2284,8 @@ fn constructs(s: &Session) -> Vec<(u64, String, solidcraft_doc::construct::Const
     st.construct
         .iter()
         .filter_map(|c| {
-            let f = s.doc.feature(c.feature).filter(|f| !f.suppressed)?;
+            // A pattern's copy shows while its pattern is not suppressed (#26900).
+            let f = s.doc.feature(solidcraft_doc::construct::made_by(c.feature)).filter(|f| !f.suppressed)?;
             // With a joint drag's shown frame, so it follows its part while that is dragged.
             let m = *frames.entry(f.component).or_insert_with(|| s.shown_component_transform(f.component));
             if solidcraft_doc::is_identity(&m) {

@@ -910,17 +910,20 @@ fn scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
         }
         if let FeatureKind::Sketch { plane, sketch } = &f.kind {
             // Nor does a construction plane that belongs outside it (#30330), also under one
-            // of its own: each plane is made before what is built on it, so the chain ends.
+            // of its own, or of the plane a pattern copies (#26900). None is looked at twice.
+            let mut seen = BTreeSet::new();
             let mut next = construction_under(plane);
-            while let Some(id) = next {
-                let used = source.feature(id);
-                if !inside.contains(&id) && !carried.contains(&id) {
-                    let used = used.map_or("a construction plane", |p| p.name.as_str());
+            while let Some(id) = next.filter(|id| seen.insert(*id)) {
+                // A pattern's copy goes where its pattern does (#26900).
+                let made = solidcraft_doc::construct::made_by(id);
+                let used = source.feature(made);
+                if !inside.contains(&made) && !carried.contains(&made) {
+                    let used = if used.is_some() { source.feature_label(id) } else { "a construction plane".into() };
                     return Err(bad(cmd, format!("{} is drawn on {used}, which stays outside {name}", f.name)));
                 }
                 next = match used.map(|u| &u.kind) {
-                    Some(FeatureKind::ConstructionPlane { plane }) => construction_under(plane).filter(|under| *under < id),
-                    _ => None,
+                    Some(FeatureKind::ConstructionPlane { plane }) => construction_under(plane),
+                    _ => Some(source.copy_source(id)),
                 };
             }
             for link in sketch.links.iter().filter(|link| !link.frozen) {
@@ -3970,6 +3973,21 @@ mod tests {
         let part = run(&mut s, "component.create", json!({"name": "Part A"}))["component"].as_u64().unwrap();
         run(&mut s, "construct.plane.offset", json!({"base": "Ref plane", "offset": 5, "name": "Local"}));
         run(&mut s, "sketch.create", json!({"plane": "Local"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [30, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 5}));
+        assert_eq!(s.extract_refusal(part).as_deref(), Some("Sketch1 is drawn on Ref plane, which stays outside Part A"));
+    }
+
+    /// The same when the sketch is on a pattern's copy of that plane (#26900).
+    #[test]
+    fn a_sketch_on_a_copy_of_a_plane_built_on_an_outside_plane_is_refused_by_name() {
+        let mut s = Session::default();
+        run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Ref plane"}));
+        let part = run(&mut s, "component.create", json!({"name": "Part A"}))["component"].as_u64().unwrap();
+        run(&mut s, "construct.plane.offset", json!({"base": "Ref plane", "offset": 5, "name": "Local"}));
+        run(&mut s, "solid.pattern.rectangular", json!({"features": ["Local"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 10}));
+        run(&mut s, "sketch.create", json!({"plane": "Local (2)"}));
         run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [30, 20]}));
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.extrude", json!({"distance": 5}));

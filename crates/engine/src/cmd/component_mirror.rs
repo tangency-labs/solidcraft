@@ -96,7 +96,7 @@ pub(crate) fn mirror(s: &mut Session, p: &Value, cmd: &str, frame: u64) -> Resul
         super::super::sketch::face::capture_positions(s, &plane)?;
     }
     let frame = match &plane {
-        PlaneRef::Construction { feature, placement: None } => s.doc.feature(feature.0).map_or(0, |f| f.component),
+        PlaneRef::Construction { feature, placement: None } => s.doc.construction_component(feature.0).unwrap_or(0),
         // A picked face is kept in the active component's frame.
         PlaneRef::Face { .. } => s.active_component,
         _ => frame,

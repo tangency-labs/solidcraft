@@ -1407,7 +1407,7 @@ fn make_symmetric(s: &mut Session, p: &Value) -> Result<Value> {
 fn plane_component(s: &Session, reference: &crate::doc::PlaneRef, picked: bool) -> u64 {
     use crate::doc::PlaneRef;
     match reference {
-        PlaneRef::Construction { feature, placement: None } => s.doc.feature(feature.0).map_or(s.active_component, |f| f.component),
+        PlaneRef::Construction { feature, placement: None } => s.doc.construction_component(feature.0).unwrap_or(s.active_component),
         PlaneRef::Custom { .. } | PlaneRef::Placed { .. } | PlaneRef::Datum { .. } if !picked => 0,
         _ => s.active_component,
     }

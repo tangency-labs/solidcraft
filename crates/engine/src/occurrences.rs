@@ -1658,6 +1658,18 @@ impl Session {
         self.item_folder_hidden(&Self::folder_scope(path), component, folder, &id.to_string())
     }
 
+    /// Is the construction geometry `id`, called `name`, shown? A pattern's copy has no feature of
+    /// its own (#26900): it is hidden by name, or with its pattern's folder, group or placement.
+    pub fn construct_visible(&self, id: u64, name: &str) -> bool {
+        let made = solidcraft_doc::construct::made_by(id);
+        if made == id {
+            return self.construction_visible(name);
+        }
+        !self.visibility.hidden_origin.iter().any(|h| h == name)
+            && self.feature_placement_visible(made)
+            && !self.feature_folder_hidden(made, "construction")
+    }
+
     /// Is construction geometry or an origin item (by name) shown: not hidden itself, nor by
     /// its folder or a group it is in, nor by a hidden placement of its component?
     pub fn construction_visible(&self, name: &str) -> bool {

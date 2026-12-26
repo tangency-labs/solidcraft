@@ -2016,7 +2016,7 @@ fn axis_ref(doc: &Document, st: &ModelState, occurrence: u64, side: (u64, &[u64]
                 return Err(DocError::Invalid(format!("construction `{label}` is not an axis")));
             };
             // Only in the component that owns it: no reach into another component.
-            if doc.feature(c.feature).map_or(0, |f| f.component) != comp {
+            if doc.construction_component(c.feature).unwrap_or(0) != comp {
                 return Err(DocError::Unknown(format!("construction axis `{label}` in this component")));
             }
             Ok((*origin, *dir))
@@ -2282,7 +2282,7 @@ fn resolve_snap(doc: &Document, st: &ModelState, o: &JointOrigin, side: &JointOr
             // side's exact occurrence, not `resolve_datum_in`'s first-placement mapping.
             let pl = match plane.as_ref() {
                 PlaneRef::Construction { feature, .. } => {
-                    if doc.feature(feature.0).map(|f| f.component) != Some(comp) {
+                    if doc.construction_component(feature.0) != Some(comp) {
                         return Err(DocError::Unknown(format!("construction plane is not on this component (occurrence {})", o.occurrence)));
                     }
                     doc.resolve_plane_in(params.plane_values(), plane, 0, comp, Some(st))?

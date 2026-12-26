@@ -261,6 +261,8 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
         match &mut f.kind {
             FeatureKind::Sketch { plane, sketch } => {
                 let delta = |id| {
+                    // A pattern's copy moves with its pattern (#26900).
+                    let id = solidcraft_doc::construct::made_by(id);
                     s.doc
                         .feature(id)
                         .filter(|_| moving.contains(&id))
