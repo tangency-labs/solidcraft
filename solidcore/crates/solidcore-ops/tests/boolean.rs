@@ -7542,6 +7542,108 @@ fn rod(base: [f64; 3], radius: f64, height: f64) -> Body {
     .unwrap()
 }
 
+/// tangency-labs/solidcraft#37662: two cylinders of radius 5 (or 5 and 3) along z that overlap by
+/// a hair, turned so that the line they touch along lies near a seam of one: the seam lies
+/// `share` half widths of the overlap from its middle, just inside or just outside the lines the
+/// walls cross in. A seam just outside leaves two slivers, one of each wall, between the crossing
+/// and the seam. One was kept and the other deleted, and the join and the intersection were
+/// refused ("SMLib's result is not a closed solid"). Volumes: two circles of radii `r` and `q`,
+/// `d` apart, share `r² (α − sin α cos α) + q² (β − sin β cos β)`, with `cos α` and `cos β` the
+/// crossing's distances along the line between the axes over the radii.
+///
+/// The volume holds to a millionth of what the two share. A join may keep either wall over the
+/// sliver, so it may also be off by the sliver: at `x` half widths from the middle the walls stand
+/// apart as `x² - 1`, so between 1 and `share` that is `(share³ / 3 - share + 2/3) / (4/3)` of what
+/// they share.
+///
+/// Some results are closed and hold the right volume, but fail the body check, for edges that lie
+/// on each other in part (test 34), and SolidCraft refuses them, as before. They are counted here,
+/// so one that starts to pass shows.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own measure, not ops geometry
+fn cylinders_crossing_by_a_hair_beside_a_seam_build() {
+    all_fixes();
+    let (r, h) = (5.0_f64, 20.0);
+    let mut failed = Vec::new();
+    let mut refused = Vec::new();
+    let mut n = 0;
+    for q in [5.0_f64, 3.0] {
+        for (low, height) in [(0.0, h), (5.0, 10.0)] {
+            for overlap in [2.1e-5, 5e-5, 1e-4] {
+                let d = r + q - overlap;
+                // the crossing's distance from the first axis, and the half angle at it, from the
+                // part of `r` past it, which keeps its digits
+                let past = overlap * (2.0 * q - overlap) / (2.0 * d);
+                let half = 2.0 * (past / (2.0 * r)).sqrt().asin();
+                let other = 2.0 * ((overlap - past) / (2.0 * q)).sqrt().asin();
+                // a - sin a cos a, by its series: the angles are small
+                let part = |a: f64, r: f64| {
+                    let a2 = a * a;
+                    r * r * a * a2 * (2.0 / 3.0 - a2 * (2.0 / 15.0 - a2 * 4.0 / 315.0))
+                };
+                let lens = (part(half, r) + part(other, q)) * height;
+                for share in [0.98, 1.01, 1.02, 1.1, 1.15, -1.02] {
+                    for turn in [0.0, PI] {
+                        let near = if turn == 0.0 { half } else { other };
+                        let (s, c) = det::sin_cos(0.6131 + share * near + turn);
+                        for op in [BooleanOp::Union, BooleanOp::Intersect] {
+                            n += 1;
+                            let whole = PI * r * r * h;
+                            let second = PI * q * q * height;
+                            // what the sliver of a join may hold, of what the two share
+                            let x = f64::abs(share);
+                            let (expected, sliver) = if op == BooleanOp::Union {
+                                (
+                                    whole + second - lens,
+                                    0.75 * (x.powi(3) / 3.0 - x + 2.0 / 3.0),
+                                )
+                            } else {
+                                (lens, 0.0)
+                            };
+                            let a = rod([0.0; 3], r, h);
+                            let b = rod([d * c, d * s, low], q, height);
+                            let body = boolean(a, b, op);
+                            if let Ok(Some(b)) = &body {
+                                if !b.check(CheckLevel::All).unwrap().is_valid() {
+                                    refused.push((format!("{op:?}"), overlap, share));
+                                }
+                            }
+                            let got = body.map(|b| b.map(|b| volume(&b)));
+                            let within = (1e-6 + sliver) * lens + 1e-13 * expected;
+                            if !matches!(&got, Ok(Some(v)) if (v - expected).abs() <= within) {
+                                failed.push(format!(
+                                    "{op:?} q {q} height {height} overlap {overlap:e} share \
+                                     {share} turn {turn:.1}: {got:?}, expected {expected}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "{} of {n}\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+    // How many of each operation, overlap and share fail the check, 20 in all.
+    let still = [
+        ("Union", 1e-4, 1.01, 4),
+        ("Union", 1e-4, 1.02, 4),
+        ("Union", 1e-4, -1.02, 4),
+        ("Union", 2.1e-5, 1.01, 2),
+        ("Intersect", 1e-4, 0.98, 6),
+    ];
+    for (op, overlap, share, count) in still {
+        let of = |r: &&(String, f64, f64)| r.0 == op && r.1 == overlap && r.2 == share;
+        let found = refused.iter().filter(of).count();
+        assert_eq!(found, count, "{op}, overlap {overlap:e}, share {share}");
+    }
+    assert_eq!(refused.len(), 20, "{refused:?}");
+}
+
 /// The record's vertex nearest `corner`, its distance from the seam (`off_seam` of its
 /// point) and the record's tolerance.
 #[allow(clippy::disallowed_methods)] // the test's own measure, not ops geometry
@@ -20067,6 +20169,86 @@ fn a_sphere_cut_by_a_cylinder_touching_its_pole_passes_the_check() {
         assert!(
             (got - want).abs() < 1e-9 * want,
             "z {z} rho {rho}: volume {got} vs {want}"
+        );
+    }
+}
+
+/// solidcraft#38652: a cylinder of radius 7.006 cut by a crossing one that is a hair thinner and
+/// touches its wall from inside on one side. On the other side the two walls cross in two lines
+/// that pass each other a neck apart (0.079 mm for the first case); the trace that starts at the
+/// touching point stepped from one line to the other there, and the extra line it drew parted the
+/// result, which kept one of its two pieces with no message. Checked against the volume from the
+/// two cylinders' formulas: at a height `y` square to both axes each is a strip, and the strips
+/// share a parallelogram.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own formula, not ops computing geometry
+fn a_cylinder_cut_by_a_thinner_one_touching_its_wall_keeps_both_ends() {
+    const R: f64 = 7.006;
+    const SEAM: f64 = 0.6131;
+    all_fixes();
+    let common = |r: f64, d: f64, angle: f64| {
+        let n = 20_000;
+        let (lo, hi) = ((-R).max(-d - r), R.min(r - d));
+        let (mid, half) = ((lo + hi) / 2.0, (hi - lo) / 2.0);
+        let sum: f64 = (0..n)
+            .map(|i| {
+                let t = -PI / 2.0 + PI * (f64::from(i) + 0.5) / f64::from(n);
+                let y = mid + half * t.sin();
+                let wide = |r: f64, y: f64| (r * r - y * y).max(0.0).sqrt();
+                4.0 * wide(R, y) * wide(r, y + d) * half * t.cos()
+            })
+            .sum();
+        sum * PI / f64::from(n) / angle.sin()
+    };
+    let turned =
+        |x: [f64; 3], y: [f64; 3]| [0, 1, 2].map(|i| x[i] * SEAM.cos() + y[i] * SEAM.sin());
+    let cylinder = |base: [f64; 3], axis: [f64; 3], reference: [f64; 3], radius: f64| {
+        let circle = Curve::Arc {
+            center: base,
+            axis,
+            reference,
+            radius,
+            start: 0.0,
+            end: TAU,
+        };
+        extrude(&[circle], axis, 60.0, 0.0, DraftCorner::default(), true).unwrap()
+    };
+    let (x, y) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    // How much thinner the tool is, the angle between the axes, how far its axis lies off the
+    // other's as a share of that (1: the walls touch), and which way its seam faces.
+    for (thinner, degrees, share, seam) in [
+        (5.517785501396588e-05, 65.6873446653226_f64, 1.0, 0),
+        (1e-5, 50.0, 1.0, 0),
+        (1e-5, 50.0, 1.0, 1),
+        (1e-5, 90.0, 1.0, 0),
+        (3e-5, 65.6873446653226, 1.001, 0),
+        (1e-5, 70.0, 1.001, 0),
+        (1e-4, 30.0, 1.0, 0),
+        (1e-3, 40.0, 1.0, 0),
+    ] {
+        let case = format!("{thinner:e} thinner at {degrees} degrees, {share}, seam {seam}");
+        let angle = degrees.to_radians();
+        let (s, c) = (angle.sin(), angle.cos());
+        let (r, d) = (R - thinner, thinner * share);
+        let reference = if seam == 0 {
+            turned(y, [-c, 0.0, s])
+        } else {
+            turned([c, 0.0, -s], y)
+        };
+        let a = cylinder([0.0, 0.0, -30.0], [0.0, 0.0, 1.0], turned(x, y), R);
+        let b = cylinder([-30.0 * s, -d, -30.0 * c], [s, 0.0, c], reference, r);
+        let cut = boolean(a, b, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{case}: {e}"))
+            .unwrap_or_else(|| panic!("{case}: nothing left"));
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{case}: {}", report.text);
+        let (volume, want) = (
+            cut.volume(1e-6).unwrap(),
+            PI * R * R * 60.0 - common(r, d, angle),
+        );
+        assert!(
+            (volume - want).abs() < 1e-3,
+            "{case}: {volume} mm3, want {want}"
         );
     }
 }

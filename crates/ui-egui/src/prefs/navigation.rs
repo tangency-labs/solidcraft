@@ -132,6 +132,10 @@ fn mouse(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
         });
         let auto = setting::touchpad_auto_preset(app, ui).backing_on_hover_text(tr!("nav.touchpad_auto.help"));
         crate::scenario::publish_target("prefs:touchpad_auto_preset", auto.rect);
+        if app.preferences.nav == "catia" {
+            let roll = setting::catia_edge_roll(app, ui).backing_on_hover_text(tr!("nav.catia_edge_roll.help"));
+            crate::scenario::publish_target("prefs:catia_edge_roll", roll.rect);
+        }
         if app.preferences.nav == "maya" {
             let axis = setting::maya_horizontal_zoom(app, ui).backing_on_hover_text(tr!(app, "nav.maya_horizontal_zoom.help"));
             crate::scenario::publish_target("prefs:maya_horizontal_zoom", axis.rect);
@@ -378,39 +382,43 @@ fn wheel(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
                 crate::scenario::publish_target("prefs:zoom_stop_at_model", response.rect);
             });
         });
-        let mut labels = vec!["ui.wheel_zoom_speed", "prefs.trackpad_zoom_modifier"];
-        if cfg!(target_arch = "wasm32") {
-            labels.push("prefs.browser_scroll_wheel");
-        }
+        let labels = ["ui.wheel_zoom_speed", "prefs.browser_scroll_wheel", "prefs.trackpad_zoom_modifier"];
         let label_width = labels.into_iter().map(|id| ui_kit::ContentWidth::label(ui, app.tr_by_id(id))).fold(0.0, f32::max);
         ui_kit::settings_form(ui, label_width, |ui| {
             setting::wheel_zoom_speed(app, ui);
-            if cfg!(target_arch = "wasm32") {
-                ui_kit::row(ui, tr!(app, "prefs.browser_scroll_wheel"), |ui| {
-                    let choice = &mut app.preferences.browser_scroll_wheel;
-                    let label_id = |value| match value {
-                        BrowserScrollWheel::Automatic => "prefs.browser_scroll_wheel.automatic",
-                        BrowserScrollWheel::AlwaysZoom => "prefs.browser_scroll_wheel.always_zoom",
-                        BrowserScrollWheel::AlwaysPan => "prefs.browser_scroll_wheel.always_pan",
-                    };
-                    ui_kit::settings_control_width(ui, t.space_24 * 7.0 + t.space_12, |ui| {
-                        let response =
-                            ui_kit::dropdown_menu(ui, "pref_browser_scroll_wheel", solidcraft_ui_text::tr_by_id(label_id(*choice)), |ui| {
-                                for (id, value) in [
-                                    ("automatic", BrowserScrollWheel::Automatic),
-                                    ("always_zoom", BrowserScrollWheel::AlwaysZoom),
-                                    ("always_pan", BrowserScrollWheel::AlwaysPan),
-                                ] {
-                                    if ui_kit::list_picker(ui, id, solidcraft_ui_text::tr_by_id(label_id(value)), *choice == value).clicked() {
-                                        *choice = value;
-                                    }
-                                }
-                            })
-                            .backing_on_hover_text(tr!("prefs.browser_scroll_wheel.help"));
-                        crate::scenario::publish_target("prefs:browser_scroll_wheel", response.rect);
-                    });
+            ui_kit::row(ui, tr!(app, "prefs.browser_scroll_wheel"), |ui| {
+                let choice = &mut app.preferences.browser_scroll_wheel;
+                let label_id = |value| match value {
+                    BrowserScrollWheel::Automatic => "prefs.browser_scroll_wheel.automatic",
+                    BrowserScrollWheel::AlwaysZoom => "prefs.browser_scroll_wheel.always_zoom",
+                    BrowserScrollWheel::AlwaysPan => "prefs.browser_scroll_wheel.always_pan",
+                };
+                let options: &[(&str, BrowserScrollWheel)] = if cfg!(target_arch = "wasm32") {
+                    &[
+                        ("automatic", BrowserScrollWheel::Automatic),
+                        ("always_zoom", BrowserScrollWheel::AlwaysZoom),
+                        ("always_pan", BrowserScrollWheel::AlwaysPan),
+                    ]
+                } else {
+                    &[("automatic", BrowserScrollWheel::Automatic), ("always_zoom", BrowserScrollWheel::AlwaysZoom)]
+                };
+                let help = if cfg!(target_arch = "wasm32") {
+                    tr!("prefs.browser_scroll_wheel.help")
+                } else {
+                    tr!("prefs.browser_scroll_wheel.help_desktop")
+                };
+                ui_kit::settings_control_width(ui, t.space_24 * 7.0 + t.space_12, |ui| {
+                    let response = ui_kit::dropdown_menu(ui, "pref_browser_scroll_wheel", solidcraft_ui_text::tr_by_id(label_id(*choice)), |ui| {
+                        for &(id, value) in options {
+                            if ui_kit::list_picker(ui, id, solidcraft_ui_text::tr_by_id(label_id(value)), *choice == value).clicked() {
+                                *choice = value;
+                            }
+                        }
+                    })
+                    .backing_on_hover_text(help);
+                    crate::scenario::publish_target("prefs:browser_scroll_wheel", response.rect);
                 });
-            }
+            });
             ui_kit::row(ui, tr!(app, "prefs.trackpad_zoom_modifier"), |ui| {
                 let platform = crate::tool_modifiers::Platform::of(ui.ctx());
                 let choice = &mut app.preferences.trackpad_zoom_modifier;

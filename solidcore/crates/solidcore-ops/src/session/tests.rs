@@ -1476,3 +1476,64 @@ fn a_cut_wrong_at_a_dip_with_and_without_the_crossing_is_made_without_the_split(
     assert!(!valid(&split.unwrap().unwrap()));
     assert_eq!(runs.take(), [false]);
 }
+
+/// Where no answer stands, a ball is read three more ways, each once: a point beside a pole is
+/// taken as on it there from the start, and is not first tried as off it again.
+#[test]
+fn the_other_readings_of_a_ball_do_not_try_its_poles_twice() {
+    let tried = std::cell::RefCell::new(Vec::new());
+    let refused = settling_latitudes(
+        || {
+            settling_poles(
+                || {
+                    let poles = CONTACTS.with(|c| c.borrow().poles().reading());
+                    tried.borrow_mut().push((ball_reading(), poles));
+                    // (so that every reading runs)
+                    CONTACTS.with(|c| c.borrow().kept_short().note());
+                    false
+                },
+                |&built| built,
+            )
+        },
+        |&built| built,
+    );
+    assert!(!refused);
+    let later = BallReading::OTHERS.map(|b| (b, PoleReading::ByDerivatives));
+    let first = (BallReading::USUAL, PoleReading::ByDistance);
+    assert_eq!(tried.take(), [&[first], &later[..]].concat());
+    assert!(!TRYING_AGAIN.with(Cell::get));
+}
+
+/// tangency-labs/solidcraft#40550: a refused operation on balls is done again with faces that may
+/// reach a pole only by a latitude with which some face was kept short of one: by the other it
+/// would do the same again. An answer that stands ends it, and one inside another tells it.
+#[test]
+fn balls_are_not_read_again_where_that_changes_nothing() {
+    let usual = BallReading::USUAL;
+    let [axis, poles, both] = BallReading::OTHERS;
+    // which latitudes keep a face short, and what runs then
+    for (short, stands_by, ran) in [
+        (vec![], None, vec![usual, axis]),
+        (vec![usual], None, vec![usual, axis, poles]),
+        (vec![axis], None, vec![usual, axis, both]),
+        (vec![usual, axis], None, vec![usual, axis, poles, both]),
+        (vec![usual, axis], Some(poles), vec![usual, axis, poles]),
+        (vec![usual], Some(usual), vec![usual]),
+    ] {
+        let runs = std::cell::RefCell::new(Vec::new());
+        let attempt = || {
+            let reading = ball_reading();
+            runs.borrow_mut().push(reading);
+            if short.contains(&reading) {
+                CONTACTS.with(|c| c.borrow().kept_short().note());
+            }
+            Some(reading) == stands_by
+        };
+        let own = KeptShort::default();
+        let readings = ContactReadings::default().with_kept_short(own.clone());
+        let stood = with_readings(readings, || settling_latitudes(attempt, |r| *r));
+        assert_eq!(runs.take(), ran, "{short:?}");
+        assert_eq!(stood, stands_by.is_some());
+        assert_eq!(own.any(), !short.is_empty());
+    }
+}

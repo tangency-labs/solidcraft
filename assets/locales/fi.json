@@ -3498,7 +3498,7 @@
   "prefs.browser_hover_shows_origin": "Näytä osoittimen alla oleva origon kohde selaimessa",
   "prefs.browser_hover_shows_origin_help": "Kun osoitin on selaimessa origon tason, akselin tai pisteen päällä, se näytetään näkymässä, myös piilotettuna. Pois: vain jo näkyvä origotaso korostuu.",
   "prefs.browser_reveal_on_hover": "Näytä osoitettaessa",
-  "prefs.browser_scroll_wheel": "Vierityspyörä selaimessa",
+  "prefs.browser_scroll_wheel": "Vierityspyörä",
   "prefs.browser_scroll_wheel.always_pan": "Panoroi aina",
   "prefs.browser_scroll_wheel.always_zoom": "Zoomaa aina",
   "prefs.browser_scroll_wheel.automatic": "Automaattinen",

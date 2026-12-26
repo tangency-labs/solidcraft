@@ -1036,12 +1036,17 @@ pub(crate) fn mesh_adjacency(b: &ModelBody) -> Vec<(usize, usize)> {
 /// geometry: where each face's sample points lie on the input's faces. Faces sharing a name are
 /// pieces of one, told apart afterwards.
 pub(crate) fn geometric_names(b: &ModelBody, o: &NamingOrigin, nf: usize) -> Vec<String> {
+    geometric_names_from(b, o, nf, &face_names)
+}
+
+/// [`geometric_names`] with the input bodies' faces named as `named` says.
+pub(crate) fn geometric_names_from(b: &ModelBody, o: &NamingOrigin, nf: usize, named: &dyn Fn(&ModelBody) -> Arc<Vec<String>>) -> Vec<String> {
     // A rigid Move changes coordinates, not topology or face ownership. Geometric
     // overlap with the unmoved input cannot recover the names at the new position.
     if matches!(o.feature.kind, FeatureKind::Move { .. })
         && let Some(input) = o.before.body(&b.name)
     {
-        return face_names(input).as_ref().clone();
+        return named(input).as_ref().clone();
     }
     let m = b.mesh();
     let size = b.body.size().max(1e-6);
@@ -1080,7 +1085,7 @@ pub(crate) fn geometric_names(b: &ModelBody, o: &NamingOrigin, nf: usize) -> Vec
         .take(64)
         .map(|x| {
             let n = face_count(x);
-            (x, FaceIndex::new(&x.mesh(), n), face_names(x))
+            (x, FaceIndex::new(&x.mesh(), n), named(x))
         })
         .collect();
     let fid = o.feature.id;
@@ -1089,14 +1094,8 @@ pub(crate) fn geometric_names(b: &ModelBody, o: &NamingOrigin, nf: usize) -> Vec
     // A pattern or mirror copy: its faces lie on its source's faces moved by one instance.
     let found = names.iter().filter(|n| n.is_some()).count();
     if !o.mats.is_empty() && found * 2 < nf.max(1) {
-        let all: Vec<(&ModelBody, FaceIndex, Arc<Vec<String>>)> = o
-            .before
-            .bodies
-            .iter()
-            .filter(|x| !x.body.is_mesh())
-            .take(64)
-            .map(|x| (x, FaceIndex::new(&x.mesh(), face_count(x)), face_names(x)))
-            .collect();
+        let all: Vec<(&ModelBody, FaceIndex, Arc<Vec<String>>)> =
+            o.before.bodies.iter().filter(|x| !x.body.is_mesh()).take(64).map(|x| (x, FaceIndex::new(&x.mesh(), face_count(x)), named(x))).collect();
         let mut best: Option<(usize, usize, Vec<Option<String>>)> = None;
         for (k, mat) in o.mats.iter().enumerate() {
             let Some(inv) = crate::mat_inverse(mat) else { continue };
@@ -2056,6 +2055,20 @@ pub fn face_on_body(body: &ModelBody, name: &str, p: Vec3) -> Option<(usize, Vec
 pub fn face_pick_on_body(st: &ModelState, body: &str, name: &str, p: Vec3) -> Option<(usize, Vec3)> {
     let hit = crate::name_lookup::locate_owned_face(st, body, name, p)?;
     Some((hit.face, hit.exact_pick(st, p).unwrap_or(hit.point)))
+}
+
+/// The face named `name` of `body` for a feature that only needs the surface it lies on (the tool
+/// face of a Surface Trim, say), with the point the feature takes on it: found on that body alone, as
+/// the feature finds it, so a piece of a face that was split since stands for the whole face. The
+/// point keeps clear of the face's edges, so a pick there finds this face again and not its neighbour.
+pub fn level_face_pick_on_body(body: &ModelBody, name: &str, p: Vec3) -> Option<(usize, Vec3)> {
+    if body.body.is_mesh() {
+        return None;
+    }
+    let mut st = ModelState::default();
+    st.bodies.push(body.clone());
+    let hit = crate::name_lookup::locate_level_face_on_body(&st, Some(body.name.as_str()), name, p)?;
+    Some((hit.face, hit.pick_point(&st, p)))
 }
 
 #[cfg(test)]

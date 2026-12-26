@@ -99,6 +99,36 @@ pub(super) fn bridge_strands(first: usize, second: usize) -> Result<Vec<[usize; 
         .collect()
 }
 
+/// How many points a [`BridgeOptions::offset`] turns a boundary of `count` points on: a whole
+/// turn is no turn.
+pub(super) fn bridge_turn(count: usize, offset: i64) -> Result<usize> {
+    let whole = i64::try_from(count).map_err(|_| bad("bridge boundary budget exceeded"))?;
+    let turn = offset.checked_rem_euclid(whole).ok_or_else(|| bad("empty bridge boundary"))?;
+    usize::try_from(turn).map_err(|_| bad("invalid bridge offset"))
+}
+
+/// The faces of a bridge of `segments` rows from ring `a` to ring `b`, both running the same way
+/// round, and the strands its rings lie along, as the two points each strand joins. The rows of
+/// points are the two rings and between them `segments - 1` rings of new points, which have as
+/// many points as the ring with fewer: ring `r` is the points `first_new + r * strands + s`, one
+/// on each strand `s`, counted from `a`. One row of faces has no strands.
+pub(super) fn bridge_rows(a: &[usize], b: &[usize], segments: usize, first_new: usize) -> Result<(Vec<[usize; 2]>, Vec<Vec<usize>>)> {
+    let mut strands = Vec::new();
+    let mut rows = vec![a.to_vec()];
+    if segments > 1 {
+        strands = bridge_strands(a.len(), b.len())?.into_iter().map(|[i, j]| [a[i], b[j]]).collect();
+        for ring in 0..segments - 1 {
+            rows.push((0..strands.len()).map(|strand| first_new + ring * strands.len() + strand).collect());
+        }
+    }
+    rows.push(b.to_vec());
+    let mut faces = Vec::new();
+    for (near, far) in rows.iter().zip(rows.iter().skip(1)) {
+        bridge_row(near, far, &mut faces);
+    }
+    Ok((strands, faces))
+}
+
 impl Cage {
     /// Split a closed base cage along a separating seam, with independent
     /// compact controls on each new free boundary.
@@ -525,10 +555,18 @@ impl Cage {
     /// then has four sides (see [`bridge_cells`]). The points of both openings keep their places and
     /// numbers; the rings of [`BridgeOptions::segments`] are new points after them.
     pub fn bridge_with(&self, vertices: [usize; 2], options: BridgeOptions) -> Result<Self> {
+        let (a, mut b) = self.bridge_loops(vertices, options)?;
+        self.bridge_paired(&a, &mut b, options.offset)?;
+        let (strands, faces) = bridge_rows(&a, &b, options.segments, self.points.len())?;
+        self.with_bridge(self.bridge_rings(&strands, options)?, faces)
+    }
+    /// The two boundaries a bridge joins, the second one against its winding. Refuses what
+    /// `options` cannot be.
+    pub(super) fn bridge_loops(&self, vertices: [usize; 2], options: BridgeOptions) -> Result<(Vec<usize>, Vec<usize>)> {
         let loops = self.boundary_loops()?;
         let first = loops.iter().position(|l| l.contains(&vertices[0])).ok_or_else(|| bad("pick the first boundary"))?;
         let second = loops.iter().position(|l| l.contains(&vertices[1])).ok_or_else(|| bad("pick the second boundary"))?;
-        let a = loops.get(first).ok_or_else(|| bad("missing first boundary"))?;
+        let a = loops.get(first).ok_or_else(|| bad("missing first boundary"))?.clone();
         let mut b = loops.get(second).ok_or_else(|| bad("missing second boundary"))?.clone();
         if first == second || a.len() > 256 || b.len() > 256 {
             return Err(bad("bridge requires separate compatible boundaries within256 controls"));
@@ -547,6 +585,11 @@ impl Cage {
             return Err(bad(&format!("Bridge takes a blend from 0 to 1, not {}", options.blend)));
         }
         b.reverse();
+        Ok((a, b))
+    }
+    /// Turns `b` to its nearest pairing with `a`, of equally near ones the least turn, and on by
+    /// `offset` points.
+    pub(super) fn bridge_paired(&self, a: &[usize], b: &mut [usize], offset: i64) -> Result<()> {
         let mut best = None;
         for shift in 0..b.len() {
             let mut score = 0.0;
@@ -559,29 +602,24 @@ impl Cage {
         }
         let nearest = best.ok_or_else(|| bad("empty bridge boundary"))?.0;
         // The nearest pairing, turned by the offset: a whole turn is no turn.
-        let count = i64::try_from(b.len()).map_err(|_| bad("bridge boundary budget exceeded"))?;
-        let turn = usize::try_from(options.offset.rem_euclid(count)).map_err(|_| bad("invalid bridge offset"))?;
-        let turned = (nearest + turn) % b.len();
+        let turned = (nearest + bridge_turn(b.len(), offset)?) % b.len();
         b.rotate_left(turned);
+        Ok(())
+    }
+    /// Where the points of a bridge's rings lie, ring by ring and in each ring strand by strand
+    /// (the kernel's `form_cage::bridge`). One row of faces has no strands and no rings.
+    pub(super) fn bridge_rings(&self, strands: &[[usize; 2]], options: BridgeOptions) -> Result<Vec<Vec3>> {
+        if strands.is_empty() {
+            return Ok(Vec::new());
+        }
+        solidcraft_kernel::form_services::form_cage::bridge_rings(&self.points, &self.faces, strands, options.segments, options.blend)
+            .map_err(|error| bad(&error.to_string()))
+    }
+    /// This cage with more points after its own, and more faces.
+    pub(super) fn with_bridge(&self, points: Vec<Vec3>, faces: Vec<Vec<usize>>) -> Result<Self> {
         let mut out = self.clone();
-        // The rows of points from the first opening to the second: the openings, and between them
-        // the rings, which have as many points as the opening with fewer.
-        let mut rows = vec![a.clone()];
-        if options.segments > 1 {
-            let strands: Vec<[usize; 2]> = bridge_strands(a.len(), b.len())?.into_iter().map(|[i, j]| [a[i], b[j]]).collect();
-            let rings =
-                solidcraft_kernel::form_services::form_cage::bridge_rings(&self.points, &self.faces, &strands, options.segments, options.blend)
-                    .map_err(|error| bad(&error.to_string()))?;
-            let first_new = out.points.len();
-            out.points.extend(rings);
-            for ring in 0..options.segments - 1 {
-                rows.push((0..strands.len()).map(|strand| first_new + ring * strands.len() + strand).collect());
-            }
-        }
-        rows.push(b);
-        for (near, far) in rows.iter().zip(rows.iter().skip(1)) {
-            bridge_row(near, far, &mut out.faces);
-        }
+        out.points.extend(points);
+        out.faces.extend(faces);
         out.edit_budget()?;
         out.finish_edit()
     }
