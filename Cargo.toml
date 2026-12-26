@@ -329,6 +329,9 @@ web-sys = "0.3"
 windows-sys = "0.61"
 winit = { version = "0.30", default-features = false }
 winreg = "0.56"
+# Windows calls through safe functions (MIT; no dependencies, no build script). This exact version:
+# its source was read before it came in.
+winsafe = { version = "=0.0.29", default-features = false }
 wit-component = { version = "0.254", default-features = false }
 x11rb = { version = "0.13", default-features = false }
 zbus = { version = "5", default-features = false }

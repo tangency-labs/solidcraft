@@ -171,6 +171,12 @@ impl Notices {
                 n.dismiss();
             });
         }
+        if app.links_postponed == Some(app.session.uid) {
+            add(&format!("links_postponed:{}", app.session.uid), message("ui.links_postponed_low_memory"), Persistent, &|n| {
+                n.respond("update", message("cmd.component_update_links"), primary, None);
+                n.dismiss();
+            });
+        }
         if let Some(since) = app.computing_shown_since().filter(|_| !(app.preferences.operations_panel && app.operations.rect.is_some())) {
             let seconds = ((frame.now_ms - since) / 1000.0).floor().max(0.0);
             let text = Text::Msg { id: MessageId("dialog.computing".into()), args: [("seconds".into(), Arg::Text(format!("{seconds:.0}")))].into() };
@@ -324,6 +330,11 @@ fn respond(app: &mut SolveApp, id: &NodeId, button: &str) -> Outcome {
                 crate::toolbar::save_as_named(app, &name, solidcraft_engine::io::DESIGN_EXT);
             }
         }
+        ("links_postponed", "update") => {
+            app.links_postponed = None;
+            crate::network_prompt::update_links(app);
+        }
+        ("links_postponed", "dismiss") => app.links_postponed = None,
         ("status", "use_rebuilt") => {
             let offered = app.offers_rebuilt();
             app.status = None;

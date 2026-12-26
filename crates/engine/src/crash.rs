@@ -47,6 +47,7 @@ use std::sync::{Mutex, OnceLock};
 
 use serde_json::{Value, json};
 use solidcraft_doc::{Document, drawing};
+pub use solidcraft_kernel::{HostMemory, set_host_memory_probe};
 
 use crate::Session;
 use crate::io::civil;
@@ -65,6 +66,94 @@ pub const MAX_DESIGN_BYTES: usize = 10 << 20;
 const MAX_JOURNAL_BYTES: u64 = 512 << 10;
 /// Command parameters recorded per command.
 const MAX_PARAMS_BYTES: usize = 4 << 10;
+/// Commit and private memory statistics attached to a journal step or crash report.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CrashMemory {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_used_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_limit_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_private_bytes: Option<u64>,
+}
+
+impl CrashMemory {
+    fn from_host(host: HostMemory) -> Option<Self> {
+        let sample = Self {
+            commit_used_bytes: host.commit_used_bytes,
+            commit_limit_bytes: host.commit_limit_bytes,
+            process_private_bytes: host.process_private_bytes,
+        };
+        (!sample.is_empty()).then_some(sample)
+    }
+
+    fn is_empty(self) -> bool {
+        self.commit_used_bytes.is_none() && self.commit_limit_bytes.is_none() && self.process_private_bytes.is_none()
+    }
+}
+
+/// Memory telemetry serialized under `report["system"]["memory"]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ReportMemory {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_used_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_limit_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_private_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_commit_used_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_commit_limit_bytes: Option<u64>,
+}
+
+impl ReportMemory {
+    fn from_before(before: CrashMemory) -> Option<Self> {
+        let m = Self {
+            commit_used_bytes: before.commit_used_bytes,
+            commit_limit_bytes: before.commit_limit_bytes,
+            process_private_bytes: before.process_private_bytes,
+            exit_commit_used_bytes: None,
+            exit_commit_limit_bytes: None,
+        };
+        (!m.is_empty()).then_some(m)
+    }
+
+    fn merge(before: Option<CrashMemory>, at_exit: Option<CrashMemory>) -> Option<Self> {
+        let m = match (before, at_exit) {
+            (Some(b), Some(e)) => Self {
+                commit_used_bytes: b.commit_used_bytes,
+                commit_limit_bytes: b.commit_limit_bytes,
+                process_private_bytes: b.process_private_bytes,
+                exit_commit_used_bytes: e.commit_used_bytes,
+                exit_commit_limit_bytes: e.commit_limit_bytes,
+            },
+            (Some(b), None) => return Self::from_before(b),
+            (None, Some(e)) => Self {
+                commit_used_bytes: None,
+                commit_limit_bytes: None,
+                process_private_bytes: None,
+                exit_commit_used_bytes: e.commit_used_bytes,
+                exit_commit_limit_bytes: e.commit_limit_bytes,
+            },
+            (None, None) => return None,
+        };
+        (!m.is_empty()).then_some(m)
+    }
+
+    fn is_empty(self) -> bool {
+        self.commit_used_bytes.is_none()
+            && self.commit_limit_bytes.is_none()
+            && self.process_private_bytes.is_none()
+            && self.exit_commit_used_bytes.is_none()
+            && self.exit_commit_limit_bytes.is_none()
+    }
+}
+
+fn capture_memory() -> Option<CrashMemory> {
+    solidcraft_kernel::probe_host_memory().and_then(CrashMemory::from_host)
+}
+
 /// Recent commands shown in a report.
 const RECENT: usize = 32;
 const MAX_FRAMES: usize = 60;
@@ -933,13 +1022,14 @@ pub(crate) fn command_begin(s: &Session, id: &str, params: &Value) {
     if !s.crash_journal {
         return;
     }
+    let memory = capture_memory();
     let Ok(mut j) = state.journal.lock() else { return };
     let ptr = std::sync::Arc::as_ptr(&s.doc) as usize;
     if ptr != j.last_doc {
         // The design changed outside commands (opened, a new tab, a dialog): what is it now?
         j.rebase(&journal_base(s), ptr, Some(s.ids.seed()));
     }
-    j.run(id, params);
+    j.run(id, params, memory);
 }
 
 fn journal_base(s: &Session) -> Value {
@@ -974,7 +1064,7 @@ pub(crate) fn accepted_command(
         let base = if at_session { journal_base(s) } else { json!("unknown") };
         j.rebase(&base, ptr, at_session.then(|| s.ids.seed()));
     }
-    j.run(id, params);
+    j.run(id, params, None);
     j.done(&Ok(()), changed);
     j.last_doc = std::sync::Arc::as_ptr(after) as usize;
 }
@@ -991,10 +1081,14 @@ pub(crate) fn command_done(
     outcome: std::result::Result<(), String>,
 ) {
     let Some(state) = STATE.get() else { return };
-    if journaled && let Ok(mut j) = state.journal.lock() {
+    let memory = if journaled && let Ok(mut j) = state.journal.lock() {
+        let memory = j.running_memory.take();
         j.done(&outcome, changed);
         j.last_doc = std::sync::Arc::as_ptr(after) as usize;
-    }
+        memory.and_then(ReportMemory::from_before)
+    } else {
+        None
+    };
     if IN_COMMAND.with(Cell::get) > 0 {
         return;
     }
@@ -1026,6 +1120,7 @@ pub(crate) fn command_done(
             // This run, as its journal names it: the log the app keeps finds its lines by it.
             fields: [("run".to_string(), json!({ "pid": std::process::id(), "start": utc(state.started) }))].into_iter().collect(),
             attach: Vec::new(),
+            memory,
         };
         write_report(state, kind, Some(&p), extra);
     }
@@ -1141,8 +1236,13 @@ pub(crate) fn compute_begin(s: &mut Session, id: &str, params: &Value) -> Option
     if trace.bytes + bytes > MAX_JOURNAL_BYTES {
         trace.forget_replay();
     }
+    let memory = capture_memory();
     let thread = std::thread::current().name().map(|name| limited(name, 63));
-    let record = json!({"base": trace.base, "commands": trace.commands, "running": command, "thread": thread}).to_string();
+    let mut record_value = json!({"base": trace.base, "commands": trace.commands, "running": command, "thread": thread});
+    if let Some(mem) = memory {
+        record_value["memory"] = json!(mem);
+    }
+    let record = record_value.to_string();
     // One small file per active command keeps concurrent copies separate. A file cut short
     // during the write does not name a command that had yet to start.
     let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(&path) else {
@@ -1186,6 +1286,8 @@ struct Journal {
     header: String,
     /// Where the running command's line starts (to take it back when it changed nothing).
     running_at: Option<u64>,
+    /// Memory snapshot captured right before the running command started.
+    running_memory: Option<CrashMemory>,
     /// The latest startup step's line and name, and the renderer's line (kept across rebases).
     phase: Option<String>,
     phase_step: Option<String>,
@@ -1217,6 +1319,7 @@ impl Journal {
             last_doc: 0,
             header,
             running_at: None,
+            running_memory: None,
             phase: None,
             phase_step: None,
             running: false,
@@ -1250,6 +1353,7 @@ impl Journal {
         self.full = false;
         self.generation = SEQ.fetch_add(1, Ordering::Relaxed);
         self.running_at = None;
+        self.running_memory = None;
         self.last_doc = doc;
         let h = self.header.clone();
         self.write(&h);
@@ -1263,7 +1367,7 @@ impl Journal {
         }
     }
 
-    fn run(&mut self, id: &str, params: &Value) {
+    fn run(&mut self, id: &str, params: &Value, memory: Option<CrashMemory>) {
         if self.full {
             return;
         }
@@ -1273,16 +1377,19 @@ impl Journal {
             return;
         }
         self.running_at = Some(self.bytes);
+        self.running_memory = memory;
         let id = Value::String(id.to_string()).to_string();
+        let mem = memory.and_then(|m| serde_json::to_string(&m).ok()).map(|m| format!(",\"memory\":{m}")).unwrap_or_default();
         let line = match bounded_json(params, MAX_PARAMS_BYTES) {
-            Some(p) => format!("{{\"run\":{id},\"params\":{p}}}"),
-            None => format!("{{\"run\":{id},\"params_omitted\":true}}"),
+            Some(p) => format!("{{\"run\":{id},\"params\":{p}{mem}}}"),
+            None => format!("{{\"run\":{id},\"params_omitted\":true{mem}}}"),
         };
         self.write(&line);
     }
 
     fn done(&mut self, outcome: &std::result::Result<(), String>, changed: bool) {
         let at = self.running_at.take();
+        self.running_memory = None;
         if self.full {
             return;
         }
@@ -1315,6 +1422,8 @@ struct JournalRead {
     replay: Vec<Value>,
     /// The command that was running, if one was.
     in_flight: Option<Value>,
+    /// Memory snapshot captured immediately before the command in flight started.
+    memory: Option<CrashMemory>,
     computing: bool,
     recent: Vec<Value>,
     complete: bool,
@@ -1338,6 +1447,8 @@ struct UnfinishedCompute {
     commands: Vec<Value>,
     running: Value,
     thread: Option<String>,
+    #[serde(default)]
+    memory: Option<CrashMemory>,
 }
 
 impl JournalRead {
@@ -1365,6 +1476,7 @@ impl JournalRead {
             .max_by_key(|(seq, _)| *seq);
         let Some((_, work)) = latest else { return };
         self.in_flight = Some(work.running);
+        self.memory = work.memory.filter(|m| !m.is_empty());
         self.computing = true;
         self.replay.clear();
         self.ids = None;
@@ -1411,6 +1523,7 @@ fn read_journal_prefix(mut file: File, bytes: u64) -> JournalRead {
     let read = file.seek(SeekFrom::Start(0)).is_ok() && file.take(bytes).read_to_string(&mut text).is_ok();
     let mut r = JournalRead { complete: true, torn: !read || !(text.is_empty() || text.ends_with('\n')), ..Default::default() };
     let mut running: Option<Value> = None;
+    let mut running_memory: Option<CrashMemory> = None;
     for (i, line) in text.lines().enumerate() {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             r.torn |= !line.trim().is_empty();
@@ -1432,6 +1545,7 @@ fn read_journal_prefix(mut file: File, bytes: u64) -> JournalRead {
             r.replay.clear();
             r.recent.clear();
             running = None;
+            running_memory = None;
         } else if let Some(id) = v.get("run") {
             let c = match v.get("params") {
                 Some(p) => json!({ "command": id, "params": p }),
@@ -1441,7 +1555,9 @@ fn read_journal_prefix(mut file: File, bytes: u64) -> JournalRead {
                 }
             };
             running = Some(c);
+            running_memory = v.get("memory").and_then(|m| serde_json::from_value::<CrashMemory>(m.clone()).ok()).filter(|m| !m.is_empty());
         } else if let Some(ok) = v.get("ok").and_then(Value::as_bool) {
+            running_memory = None;
             if let Some(c) = running.take() {
                 let mut shown = c.clone();
                 shown["ok"] = json!(ok);
@@ -1465,6 +1581,7 @@ fn read_journal_prefix(mut file: File, bytes: u64) -> JournalRead {
         }
     }
     r.in_flight = running;
+    r.memory = running_memory;
     let n = r.recent.len();
     r.recent.drain(..n.saturating_sub(RECENT));
     r
@@ -1559,9 +1676,10 @@ impl std::fmt::Display for ProcessExit {
     }
 }
 
-/// Keep the watchdog's observation beside the child's journal, even when it won't restart the app.
+/// Keep the watchdog's observation beside the child's journal, even when it won't restart the app,
+/// optionally recording system memory metrics captured when the child exited.
 /// Clean sessions remove their journal. Without one there is no unclean exit to report.
-pub fn record_exit(dir: &Path, run: &crate::recovery::Run, status: std::process::ExitStatus) {
+pub fn record_exit(dir: &Path, run: &crate::recovery::Run, status: std::process::ExitStatus, memory: Option<HostMemory>) {
     let exit = status.code().map(ProcessExit::Code);
     #[cfg(unix)]
     let exit = {
@@ -1570,10 +1688,32 @@ pub fn record_exit(dir: &Path, run: &crate::recovery::Run, status: std::process:
     };
     if let Some(exit) = exit
         && let Some(path) = journal_for_run(dir, run)
-        && let Ok(bytes) = serde_json::to_vec(&exit)
+        && let Ok(mut value) = serde_json::to_value(exit)
     {
-        let _ = solidcraft_io::write_atomic(&path.with_extension("exit.json"), &bytes, false);
+        if let Some(mem) = memory.and_then(|mut h| {
+            h.process_private_bytes = None;
+            CrashMemory::from_host(h)
+        }) && let Ok(mem_value) = serde_json::to_value(mem)
+            && let Some(obj) = value.as_object_mut()
+        {
+            obj.insert("memory".into(), mem_value);
+        }
+        if let Ok(bytes) = serde_json::to_vec(&value) {
+            let _ = solidcraft_io::write_atomic(&path.with_extension("exit.json"), &bytes, false);
+        }
     }
+}
+
+fn read_exit_file(path: &Path) -> Option<(ProcessExit, Option<CrashMemory>)> {
+    let file = File::open(path).ok()?;
+    let mut value: Value = serde_json::from_reader(file.take(1024)).ok()?;
+    let memory = value
+        .as_object_mut()
+        .and_then(|obj| obj.remove("memory"))
+        .and_then(|mem| serde_json::from_value::<CrashMemory>(mem).ok())
+        .filter(|m| !m.is_empty());
+    let exit = serde_json::from_value::<ProcessExit>(value).ok()?;
+    Some((exit, memory))
 }
 
 /// The process id in a journal's name (`<time>-<pid>-<seq>.jsonl`).
@@ -1685,13 +1825,17 @@ fn unclean_exit(dir: &Path, build: &Build, journal: &Path) {
             Vec::new(),
         ),
     };
-    let exit: Option<ProcessExit> =
-        File::open(journal.with_extension("exit.json")).ok().and_then(|f| serde_json::from_reader(f.take(128)).ok()).or_else(|| {
+    let (exit, exit_memory): (Option<ProcessExit>, Option<CrashMemory>) = match read_exit_file(&journal.with_extension("exit.json")) {
+        Some((status, mem)) => (Some(status), mem),
+        None => {
             // The macOS helper cannot wait on its parent. The native signal handler records the number.
-            let n = native.as_ref()?;
-            n.get("signal")?.as_str()?;
-            Some(ProcessExit::Signal(i32::try_from(n.get("number")?.as_i64()?).ok()?))
-        });
+            let status = native.as_ref().and_then(|n| {
+                n.get("signal")?.as_str()?;
+                Some(ProcessExit::Signal(i32::try_from(n.get("number")?.as_i64()?).ok()?))
+            });
+            (status, None)
+        }
+    };
     let class = if native.is_some() { "native exception" } else { "unclean exit" };
     let (message, sig) = match exit {
         // The signature ignores digits in its second argument. Keep the status in the first
@@ -1713,6 +1857,7 @@ fn unclean_exit(dir: &Path, build: &Build, journal: &Path) {
             last_doc: 0,
             header: String::new(),
             running_at: None,
+            running_memory: None,
             phase: None,
             phase_step: None,
             running: false,
@@ -1733,7 +1878,9 @@ fn unclean_exit(dir: &Path, build: &Build, journal: &Path) {
         bump(dir, &id, n);
         return;
     }
+    let before = j.memory;
     let mut extra = from_journal(j);
+    extra.memory = ReportMemory::merge(before, exit_memory);
     if let Some(status) = exit {
         extra.fields.insert("exit_status".into(), json!(status));
     }
@@ -1760,6 +1907,7 @@ struct Extra {
     fields: serde_json::Map<String, Value>,
     /// Files moved into the report's folder: (key in `files`, source, name in the folder).
     attach: Vec<(String, PathBuf, String)>,
+    memory: Option<ReportMemory>,
 }
 
 /// Design and replay from a journal: the base design (autosave or saved file) and the commands
@@ -1815,6 +1963,7 @@ fn from_journal(j: JournalRead) -> Extra {
     if let Some(kernel) = j.header.get("kernel") {
         fields.insert("kernel".into(), kernel.clone());
     }
+    let before_memory = j.memory.and_then(ReportMemory::from_before);
     Extra {
         // A copy may have opened a file the live design never knew about. Its exact command
         // is available in the local replay; the report that can be shared needs only the ID.
@@ -1829,12 +1978,16 @@ fn from_journal(j: JournalRead) -> Extra {
         notes,
         fields,
         attach: Vec::new(),
+        memory: before_memory,
     }
 }
 
 fn write_from_journal(state: &State, kind: &str, p: Option<&Panic>) -> Option<String> {
     let j = read_live_journal(state);
-    let extra = from_journal(j);
+    let mut extra = from_journal(j);
+    if extra.memory.is_none() {
+        extra.memory = capture_memory().and_then(ReportMemory::from_before);
+    }
     write_report(state, kind, p, extra)
 }
 
@@ -1888,6 +2041,10 @@ fn write_report(state: &State, kind: &str, p: Option<&Panic>, extra: Extra) -> O
             _ => None,
         };
         let environment = state.environment.lock().map(|e| e.clone()).unwrap_or_default();
+        let mut system = json!({ "os": std::env::consts::OS, "arch": std::env::consts::ARCH, "environment": environment });
+        if let Some(memory) = extra.memory.filter(|m| !m.is_empty()) {
+            system["memory"] = json!(memory);
+        }
         let mut report = json!({
             "format": FORMAT,
             "id": id,
@@ -1897,7 +2054,7 @@ fn write_report(state: &State, kind: &str, p: Option<&Panic>, extra: Extra) -> O
             "first_seen": utc(t),
             "last_seen": utc(t),
             "app": { "version": state.build.version, "commit": state.build.commit, "built": state.build.built },
-            "system": { "os": std::env::consts::OS, "arch": std::env::consts::ARCH, "environment": environment },
+            "system": system,
             "session": { "uptime_s": t.saturating_sub(state.started) },
             "message": p.map(|p| p.message.clone()),
             "location": p.map(|p| p.location.clone()),

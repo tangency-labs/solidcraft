@@ -429,10 +429,23 @@ pub(crate) fn read(app: &mut SolveApp, components: Vec<u64>) {
     begin_read(app, components, None);
 }
 
+/// Whether too little of Windows' commit limit is left for a read nobody asked for: under 4 GiB,
+/// or an eighth of the limit when that is less. Never elsewhere: only Windows reports a limit.
+fn low_memory_for_auto_update() -> bool {
+    solidcraft_engine::kernel::probe_host_memory()
+        .and_then(|host| Some((host.commit_available_bytes()?, host.commit_limit_bytes?)))
+        .is_some_and(|(free, limit)| free < (limit / 8).min(4 << 30))
+}
+
 /// [`read`], for the reads the design makes by itself (its tab came back, it was just opened):
 /// within the folders of the program that opened the design, if one did. Otherwise a link a
 /// plugin inserted is read within the folders that plugin could read, on its own.
 fn read_unasked(app: &mut SolveApp, components: Vec<u64>) {
+    if low_memory_for_auto_update() {
+        app.links_postponed = Some(app.session.uid);
+        return;
+    }
+    app.links_postponed = None;
     let (mut plain, mut scoped) = (Vec::new(), Vec::new());
     for c in components {
         let plugin = app
@@ -2266,5 +2279,191 @@ mod tests {
         let closed = crate::documents::close_clean(&mut app, &json!({"document_id": assy_id})).unwrap();
         assert_eq!(closed["closed_document_id"], json!(assy_id));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The notice is painted over the model, not only listed, above the status line that the open or
+    /// the save left there.
+    #[test]
+    fn the_postponed_links_notice_is_painted() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.frames(2);
+        assert!(crate::scenario::rect_of("toast:links_postponed").is_none());
+        h.app.set_status("Saved", false);
+        h.app.links_postponed = Some(h.app.session.uid);
+        h.frames(2);
+        let notice = crate::scenario::rect_of("toast:links_postponed").expect("the notice is drawn");
+        let status = crate::scenario::rect_of("toast").expect("the status line is drawn");
+        assert!(notice.bottom() < status.top(), "{notice:?} over {status:?}");
+        h.app.links_postponed = None;
+        h.frames(2);
+        assert!(crate::scenario::rect_of("toast:links_postponed").is_none());
+    }
+
+    #[test]
+    fn auto_update_links_postpones_below_headroom_threshold_retries_later_and_never_blocks_requested_updates() {
+        const GB: u64 = 1 << 30;
+        const MB: u64 = 1 << 20;
+        use solidcraft_engine::kernel::{HostMemory, with_host_memory_for_test};
+
+        crate::i18n::install();
+        let (mut app, folder, plate, _cube) = two_links("low-mem");
+        assert!((volume(&app) - 7000.0).abs() < 1e-6);
+
+        let postponed_notice = |app: &SolveApp| {
+            let module = app.ui_runtime.placement(app, "notices", None).expect("notices module");
+            let crate::ui_intent::NodeKind::Feed { entries } = &module.root.kind else {
+                panic!("unexpected notices root");
+            };
+            let found = entries.iter().find_map(|entry| {
+                if !entry.id.as_str().starts_with("notices/links_postponed:") {
+                    return None;
+                }
+                let crate::ui_intent::NodeKind::Notice { actions, .. } = &entry.kind else { return None };
+                let btn = actions.iter().find(|action| action.id.as_str().ends_with("/update")).expect("Update Links button").clone();
+                Some((module.instance.clone(), btn))
+            });
+            found.map(|(instance, btn)| (module, instance, btn))
+        };
+
+        // Part changes while away; simulate 128 GiB Windows host with no pagefile (CommitLimit = 128 GiB),
+        // plenty of physical RAM (16 GiB) yet only 1 GiB commit headroom remaining (< min(4 GiB, 16 GiB) = 4 GiB).
+        crate::documents::switch(&mut app, 1);
+        save_part(&plate, [10.0, 20.0, 30.0], true);
+        let low_128g = HostMemory {
+            ram_available_bytes: Some(16 * GB),
+            ram_total_bytes: Some(128 * GB),
+            commit_used_bytes: Some(127 * GB),
+            commit_limit_bytes: Some(128 * GB),
+            process_private_bytes: Some(40 * GB),
+        };
+        with_host_memory_for_test(Some(low_128g), || {
+            crate::documents::switch(&mut app, 0);
+        });
+        assert!(app.file_load.idle(), "automatic link update must be postponed when commit headroom is below min(4 GiB, limit / 8)");
+        assert!((volume(&app) - 7000.0).abs() < 1e-6, "postponed update leaves existing bodies intact: {}", volume(&app));
+        assert!(out_of_date(&mut app), "link stays marked out of date so later attempts can retry");
+        assert_eq!(app.links_postponed, Some(app.session.uid));
+        assert!(postponed_notice(&app).is_some(), "notice must expose an Update Links button on the postponed tab");
+
+        // Switching to the other tab must NOT show the postponed notice belonging to tab 0.
+        crate::documents::switch(&mut app, 1);
+        assert!(postponed_notice(&app).is_none(), "notice must not leak onto another open tab");
+        with_host_memory_for_test(Some(low_128g), || {
+            crate::documents::switch(&mut app, 0);
+        });
+        assert!(app.file_load.idle() && postponed_notice(&app).is_some(), "the notice comes back with its tab");
+
+        // Non-Windows host sample (no commit_limit/commit_used reported, even with low free RAM) is never blocked.
+        let linux_low_ram = HostMemory {
+            ram_available_bytes: Some(256 * MB),
+            ram_total_bytes: Some(16 * GB),
+            commit_used_bytes: None,
+            commit_limit_bytes: None,
+            process_private_bytes: None,
+        };
+        with_host_memory_for_test(Some(linux_low_ram), || {
+            come_back(&mut app);
+        });
+        assert!((volume(&app) - 7250.0).abs() < 1e-6, "non-Windows platforms without commit limit stay unchanged: {}", volume(&app));
+        assert_eq!(app.links_postponed, None);
+
+        // Saving the assembly with an out-of-date link and opening it under low commit keeps the
+        // postponed notice even after `file_load` sets the "Opened ..." status toast.
+        let assy = folder.join("assembly_open_postponed.solidcraft");
+        app.run("file.save", json!({"path": assy})).unwrap();
+        crate::documents::switch(&mut app, 1);
+        save_part(&plate, [10.0, 20.0, 35.0], false);
+        let mut opened_app = SolveApp::new(Session::default(), Default::default());
+        with_host_memory_for_test(Some(low_128g), || {
+            open(&mut opened_app, &assy, false);
+        });
+        assert!((volume(&opened_app) - 7250.0).abs() < 1e-6, "opened assembly skips unasked update under low commit");
+        assert_eq!(opened_app.links_postponed, Some(opened_app.session.uid));
+        assert!(postponed_notice(&opened_app).is_some(), "opened assembly keeps its postponed notice after status toast");
+
+        // On a 128 GiB machine with 4.5 GiB commit free (>= 4 GiB cap), automatic updates still proceed.
+        crate::documents::switch(&mut app, 1);
+        save_part(&plate, [10.0, 20.0, 36.0], false);
+        let above_128g = HostMemory {
+            ram_available_bytes: Some(16 * GB),
+            ram_total_bytes: Some(128 * GB),
+            commit_used_bytes: Some(128 * GB - (4 * GB + 512 * MB)),
+            commit_limit_bytes: Some(128 * GB),
+            process_private_bytes: Some(40 * GB),
+        };
+        with_host_memory_for_test(Some(above_128g), || {
+            come_back(&mut app);
+        });
+        assert!((volume(&app) - 8200.0).abs() < 1e-6, "next usual trigger updates once headroom recovers: {}", volume(&app));
+
+        // On a 16 GiB machine (limit / 8 = 2 GiB < 4 GiB): 1.5 GiB is postponed, and clicking the
+        // notice's Update Links button runs it explicitly even while memory remains critical.
+        crate::documents::switch(&mut app, 1);
+        save_part(&plate, [10.0, 20.0, 40.0], false);
+        let low_16g = HostMemory {
+            ram_available_bytes: Some(1536 * MB),
+            ram_total_bytes: Some(16 * GB),
+            commit_used_bytes: Some(16 * GB - 1536 * MB),
+            commit_limit_bytes: Some(16 * GB),
+            process_private_bytes: None,
+        };
+        with_host_memory_for_test(Some(low_16g), || {
+            crate::documents::switch(&mut app, 0);
+        });
+        assert!(app.file_load.idle() && app.links_postponed == Some(app.session.uid), "1.5 GiB < 2 GiB threshold on 16 GiB limit must postpone");
+        assert!((volume(&app) - 8200.0).abs() < 1e-6);
+
+        let critical = HostMemory {
+            ram_available_bytes: Some(16 * GB),
+            ram_total_bytes: Some(128 * GB),
+            commit_used_bytes: Some(128 * GB - 42 * MB),
+            commit_limit_bytes: Some(128 * GB),
+            process_private_bytes: Some(45 * GB),
+        };
+        let ctx = egui::Context::default();
+        with_host_memory_for_test(Some(critical), || {
+            let (live_module, instance, live_btn) = postponed_notice(&app).expect("Update Links button");
+            app.dispatch_placed_intent(
+                &ctx,
+                &live_module,
+                crate::ui_intent::Intent {
+                    node: live_btn.id,
+                    instance,
+                    act: crate::ui_intent::Act::Activate,
+                    phase: crate::ui_intent::Phase::Commit,
+                },
+                None,
+            );
+            settle(&mut app);
+        });
+        assert!((volume(&app) - 9000.0).abs() < 1e-6, "clicking Update Links button on notice must never be blocked: {}", volume(&app));
+        assert_eq!(app.links_postponed, None);
+
+        // Agent / programmatic control request for `component.update_links` also passes under 42 MiB.
+        save_part(&plate, [10.0, 20.0, 42.0], false);
+        with_host_memory_for_test(Some(critical), || {
+            let (req, _reply) = crate::control::ControlRequest::new("engine.execute", json!({"command": "component.update_links", "params": {}}));
+            assert!(crate::file_load::control(&mut app, req).is_none());
+            settle(&mut app);
+        });
+        assert!((volume(&app) - 9400.0).abs() < 1e-6, "agent-requested Update Links must never be blocked: {}", volume(&app));
+
+        // Verify 2.5 GiB runs automatically on 16 GiB host (threshold is limit/8 = 2 GiB, not 4 GiB).
+        crate::documents::switch(&mut app, 1);
+        save_part(&plate, [10.0, 20.0, 45.0], false);
+        let above_16g = HostMemory {
+            ram_available_bytes: Some(2560 * MB),
+            ram_total_bytes: Some(16 * GB),
+            commit_used_bytes: Some(16 * GB - 2560 * MB),
+            commit_limit_bytes: Some(16 * GB),
+            process_private_bytes: None,
+        };
+        with_host_memory_for_test(Some(above_16g), || {
+            come_back(&mut app);
+        });
+        assert!((volume(&app) - 10000.0).abs() < 1e-6, "2.5 GiB >= 2 GiB threshold on 16 GiB host updates automatically: {}", volume(&app));
+
+        let _ = std::fs::remove_dir_all(folder);
     }
 }

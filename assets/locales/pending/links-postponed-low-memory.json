@@ -1,0 +1,29 @@
+{
+  "en": {
+    "ui.links_postponed_low_memory": "Changed linked designs were not updated because available memory is low. Run Update Links when memory is free."
+  },
+  "ar": {
+    "ui.links_postponed_low_memory": "لم يتم تحديث التصاميم المرتبطة المعدلة بسبب انخفاض الذاكرة المتاحة. شغّل تحديث الروابط عندما تتوفر الذاكرة."
+  },
+  "de": {
+    "ui.links_postponed_low_memory": "Geänderte verknüpfte Entwürfe wurden wegen geringem verfügbarem Speicher nicht aktualisiert. Führen Sie Verknüpfungen aktualisieren aus, sobald Speicher frei ist."
+  },
+  "fr": {
+    "ui.links_postponed_low_memory": "Les conceptions liées modifiées n'ont pas été mises à jour faute de mémoire disponible. Lancez Mettre à jour les liens lorsque de la mémoire est libérée."
+  },
+  "he": {
+    "ui.links_postponed_low_memory": "תכנונים מקושרים שהשתנו לא עודכנו עקב זיכרון פנוי נמוך. הפעל את עדכון קישורים כשמתפנה זיכרון."
+  },
+  "ja": {
+    "ui.links_postponed_low_memory": "利用可能なメモリが不足しているため、変更されたリンク設計は更新されませんでした。メモリが空いたら「リンクを更新」を実行してください。"
+  },
+  "ko": {
+    "ui.links_postponed_low_memory": "사용 가능한 메모리가 부족하여 변경된 링크 설계를 업데이트하지 못했습니다. 메모리가 확보되면 링크 업데이트를 실행하세요."
+  },
+  "vi": {
+    "ui.links_postponed_low_memory": "Các thiết kế liên kết đã thay đổi không được cập nhật do bộ nhớ khả dụng thấp. Hãy chạy Cập nhật liên kết khi có thêm bộ nhớ trống."
+  },
+  "zh": {
+    "ui.links_postponed_low_memory": "由于可用内存不足，未能更新已更改的链接设计。请在释放内存后运行“更新链接”。"
+  }
+}

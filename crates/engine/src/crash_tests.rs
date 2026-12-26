@@ -20,7 +20,18 @@ fn child() {
         return;
     };
     let dir = PathBuf::from(dir);
-    let fresh = install(dir.clone(), build());
+    let fresh = if mode == "recover_misleading_memory" {
+        let next_launch = HostMemory {
+            ram_available_bytes: Some(50 << 30),
+            ram_total_bytes: Some(64 << 30),
+            commit_used_bytes: Some(111),
+            commit_limit_bytes: Some(222),
+            process_private_bytes: Some(333),
+        };
+        solidcraft_kernel::with_host_memory_for_test(Some(next_launch), || install(dir.clone(), build()))
+    } else {
+        install(dir.clone(), build())
+    };
     println!("FRESH {}", serde_json::to_string(&fresh).unwrap());
     // Dying while starting up, before any command: in a graphics driver, with or without what
     // a native crash handler caught.
@@ -328,6 +339,34 @@ fn child() {
         }
         "abort" => {
             let _ = s.execute("diagnostics.crash_test", &json!({"mode": "abort"}));
+        }
+        "memory_abort" => {
+            let crashed_mem = HostMemory {
+                ram_available_bytes: Some(16 << 30),
+                ram_total_bytes: Some(128 << 30),
+                commit_used_bytes: Some(137_394_913_280),
+                commit_limit_bytes: Some(137_438_953_472),
+                process_private_bytes: Some(48_318_382_080),
+            };
+            solidcraft_kernel::with_host_memory_for_test(Some(crashed_mem), || {
+                let _ = s.execute("diagnostics.crash_test", &json!({"mode": "abort"}));
+            });
+        }
+        "memory_scratch_abort" => {
+            let copy_mem = HostMemory {
+                ram_available_bytes: Some(16 << 30),
+                ram_total_bytes: Some(128 << 30),
+                commit_used_bytes: Some(137_394_913_280),
+                commit_limit_bytes: Some(137_438_953_472),
+                process_private_bytes: Some(48_318_382_080),
+            };
+            let mut copy = s.scratch();
+            let _ = solidcraft_kernel::with_host_memory_for_test(Some(copy_mem), || {
+                copy.run_copy_command("component.update_links", &json!({}), |_| -> crate::Result<()> {
+                    println!("MEMORY_SCRATCH_READY");
+                    std::process::abort();
+                })
+            });
         }
         "scratch_abort" => {
             let mut discarded = s.scratch();
@@ -1363,4 +1402,96 @@ fn a_run_ended_while_its_window_was_stuck_says_what_it_was_doing() {
     let (s, _) = only_report(&d);
     assert!(s.message.contains("the window not responding (3.0 s in one frame, after the step \"model scene\" (idle))"), "{}", s.message);
     let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn pre_command_commit_and_private_memory_survive_abort_without_sampling_next_launch() {
+    let d = fresh_dir("mem-abort");
+    let (_, ok) = run_child(&d, "memory_abort");
+    assert!(!ok, "the child aborted");
+    // Recover while simulating completely different memory on the next launch.
+    let (out, ok) = run_child(&d, "recover_misleading_memory");
+    assert!(ok, "{out}");
+    let (s, v) = only_report(&d);
+    assert_eq!(s.kind, "unclean_exit");
+    assert_eq!(
+        v["system"]["memory"],
+        json!({
+            "commit_used_bytes": 137_394_913_280_u64,
+            "commit_limit_bytes": 137_438_953_472_u64,
+            "process_private_bytes": 48_318_382_080_u64,
+        }),
+        "expected pre-command memory, not next-launch memory: {v}"
+    );
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn compute_copy_commit_and_exit_memory_are_recorded_and_legacy_reports_stay_readable() {
+    let d = fresh_dir("mem-scratch");
+    let (out, ok) = run_child(&d, "memory_scratch_abort");
+    assert!(!ok && out.contains("MEMORY_SCRATCH_READY"), "{out}");
+
+    // Simulate watchdog recording post-exit system commit headroom in exit.json.
+    let journal = fs::read_dir(d.join("sessions"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().and_then(|x| x.to_str()) == Some("jsonl"))
+        .unwrap();
+    let exit_path = journal.with_extension("exit.json");
+    let exit_json = json!({
+        "code": 0xC000_0409_u32.cast_signed(),
+        "memory": {
+            "commit_used_bytes": 90_000_000_000_u64,
+            "commit_limit_bytes": 137_438_953_472_u64,
+        }
+    });
+    fs::write(&exit_path, exit_json.to_string()).unwrap();
+
+    // Recover with misleading next-launch memory: only recorded snapshots may appear.
+    let (out, ok) = run_child(&d, "recover_misleading_memory");
+    assert!(ok, "{out}");
+    let (s, v) = only_report(&d);
+    assert_eq!(s.kind, "unclean_exit");
+    assert!(s.message.contains("while computing `component.update_links` beside the window"), "{}", s.message);
+    assert!(s.message.contains("exit code 0xC0000409"), "{}", s.message);
+    assert_eq!(
+        v["system"]["memory"],
+        json!({
+            "commit_used_bytes": 137_394_913_280_u64,
+            "commit_limit_bytes": 137_438_953_472_u64,
+            "process_private_bytes": 48_318_382_080_u64,
+            "exit_commit_used_bytes": 90_000_000_000_u64,
+            "exit_commit_limit_bytes": 137_438_953_472_u64,
+        }),
+        "expected the copy's memory and the memory at exit: {v}"
+    );
+    let _ = fs::remove_dir_all(&d);
+
+    // A legacy report folder without `system.memory` must still list and read cleanly.
+    let legacy_dir = fresh_dir("mem-legacy-report");
+    let legacy_id = "20261012-162341-bb60791ed6692f1d";
+    fs::create_dir_all(legacy_dir.join(legacy_id)).unwrap();
+    fs::write(
+        legacy_dir.join(legacy_id).join("report.json"),
+        json!({
+            "format": FORMAT,
+            "id": legacy_id,
+            "kind": "unclean_exit",
+            "count": 1,
+            "first_seen": "2026-10-12T16:23:41Z",
+            "last_seen": "2026-10-12T16:23:41Z",
+            "app": {"version": "0.57.0", "commit": "abc1234", "built": "2026-10-12"},
+            "system": {"os": "windows", "arch": "x86_64", "environment": "Renderer: Test"},
+            "message": "SolidCraft 0.57.0 ended without a clean exit",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let listed = list(&legacy_dir);
+    assert_eq!(listed.len(), 1);
+    let loaded = read(&legacy_dir, legacy_id).unwrap();
+    assert!(loaded["system"].get("memory").is_none());
+    let _ = fs::remove_dir_all(&legacy_dir);
 }

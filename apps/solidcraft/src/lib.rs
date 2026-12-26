@@ -37,6 +37,8 @@ mod device_lost;
 mod device_recovery;
 mod gpu_probe;
 #[cfg(target_os = "windows")]
+mod host_memory;
+#[cfg(target_os = "windows")]
 mod local_zone;
 #[cfg(target_os = "windows")]
 mod native_crash;
@@ -1975,6 +1977,8 @@ pub fn run() -> eframe::Result {
         let adapter = graphics().and_then(|v| v.get("adapter").and_then(serde_json::Value::as_str).map(str::to_string));
         gpu_probe::child(&rest, adapter.as_deref(), |backend| wgpu_options(startup::cpu_renderer_env(backend), backend));
     }
+    #[cfg(target_os = "windows")]
+    host_memory::install();
     // One engine binary serves the window and the CLI: each package's `solidcraft-cli` starts this
     // program with `--cli` (packaging/*/package.*). The CLI never enters the watchdog: it has no
     // window to lose and no design to restore. On Windows it loads none of the window's libraries

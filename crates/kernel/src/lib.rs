@@ -45,6 +45,7 @@ pub use solidcraft_kernel_api::import::ImportStore;
 /// The stub build's direction and frame measures and their refusal, under the solidcore build's names.
 #[cfg(not(feature = "solidcore"))]
 pub use solidcraft_kernel_api::measure::ParallelTurnError;
+pub use solidcraft_kernel_api::memory::{HostMemory, probe_host_memory, set_host_memory_probe, with_host_memory_for_test};
 /// The stub build's STEP and IGES export, under the solidcore build's names: kernel-api's values,
 /// every write refused.
 #[cfg(not(feature = "solidcore"))]

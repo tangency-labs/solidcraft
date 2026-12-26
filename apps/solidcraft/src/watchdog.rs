@@ -535,7 +535,11 @@ pub fn run(
         token.remove();
         let Ok(status) = status else { return Some(1) };
         if let Some(dir) = crashes {
-            solidcraft_engine::crash::record_exit(dir, &ran, status);
+            #[cfg(target_os = "windows")]
+            let exit_memory = crate::host_memory::sample_system();
+            #[cfg(not(target_os = "windows"))]
+            let exit_memory = None;
+            solidcraft_engine::crash::record_exit(dir, &ran, status, exit_memory);
         }
         let (why, code) = match classify(&status) {
             Exit::Plain(code) => return Some(code),
