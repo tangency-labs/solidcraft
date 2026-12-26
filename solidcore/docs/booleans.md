@@ -831,6 +831,22 @@ along a slab's edge at 5° and a rod/round curve across it at 40° end 9.3e-5 ap
 point (1e-5 / sin 5° = 1.1e-4). The two crossings of the sphere's circles by the box edge, 1.5e-4
 apart, are crossed at sines of 0.26 and more: 3.9e-5 each, two points.
 
+A self-loop that runs from a corner, where a line edge of each operand cross, to a point not proved
+apart from it is that corner. A bar goes through a slab's lower edge, which is rounded at r = 8. The
+bar's own lower edge is chamfered, and the two undersides lie on one plane. The round meets the
+chamfer in an ellipse. It passes the crossing of the chamfer's lower edge, along x, and the round's
+lower edge, along y, tangent to the first and square to the second. With the bar lifted by 1e-9, a
+rounding, the ellipse meets the chamfer's edge √(2 · 8 · 1e-9) = 1.3e-4 along x from there. The two
+crossings are one proto vertex, and the ellipse's piece between them is a self-loop there. Upstream
+splits a self-loop longer than twice its tolerance into two definitions, one at each end. Both lay on
+the same two edges, and the merge refused the vertex for both ends (`MergedVertexReaches`). The
+piece's ends are one place along the round's edge, and it is absorbed into the corner's definition,
+as a piece grazing a face is (`grazing_self_loop_absorbable`, `proto_topology/p2.rs`;
+`a_chamfered_bar_flush_with_a_slabs_rounded_edge_joins`, `solidcore-ops/tests/boolean.rs`). A stretch
+whose ends lie apart along both edges still splits: a boss's arc that crosses a block's edge twice,
+2.8e-3 apart, keeps the sliver between the crossings
+(`a_boss_overhanging_a_block_edge_by_the_tolerance_sum_is_valid`).
+
 Two points stay two before there are proto vertices, too. A face pair's interval whose ends are two
 points (farther apart than any of their tolerances reaches, `interval_ends_are_two_points`,
 `intersect/curve_class/p3.rs`) is a curve of its own even when it is shorter than the intersector's

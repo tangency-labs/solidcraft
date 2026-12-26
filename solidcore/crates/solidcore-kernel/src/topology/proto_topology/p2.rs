@@ -824,6 +824,37 @@ pub(crate) fn exactly_placed<O: ClassObject>(brep: &impl ProtoBrep<O>, o: Option
     }
 }
 
+/// Not upstream: whether `p` and `q` are one place along the line edge `edge`: their
+/// separation along its line, with its rounding, is within `within` and the edge's tolerance,
+/// so copies of a definition on the edge at the two would split it at one place. False for an
+/// edge that is no line.
+fn one_place_along_line_edge<O: Copy>(
+    brep: &impl ProtoBrep<O>,
+    edge: O,
+    p: Point3,
+    q: Point3,
+    within: f64,
+) -> bool {
+    let Some(tolerance) = brep.topology_tolerance(edge) else {
+        return false;
+    };
+    let Some(direction) = brep
+        .edge_curve(edge)
+        .flatten()
+        .and_then(|c| brep.curve(c))
+        .and_then(|c| match c.kind() {
+            CurveKind::Line(line) => Some(line.line_vector()),
+            _ => None,
+        })
+    else {
+        return false;
+    };
+    let length = direction.length();
+    let chord = q - p;
+    let along = chord.dot(direction).abs() / length + gamma(8) * chord.length();
+    length > 0.0 && along <= min2(tolerance, within)
+}
+
 /// `pEdge->GetCurve()` dereferenced.
 fn edge_curve_of<O: Copy>(brep: &impl ProtoBrep<O>, edge: O) -> Result<O> {
     brep.edge_curve(edge)
@@ -3397,14 +3428,17 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
     /// Not upstream (#29332): whether a self-loop proto edge `pe` at `pv` that would otherwise
     /// split `vd0` (`add_vtx_def`) into two definitions at `pt0` and `pt1` is a grazing-contact
-    /// stretch that must be absorbed into `vd0` to avoid a dangling degree-1 spur on a face
-    /// or a spurious closed loop on a seam (tangency-labs/solidcore#3651).
+    /// stretch that must be absorbed into `vd0` to avoid a dangling degree-1 spur on a face,
+    /// a spurious closed loop on a seam (tangency-labs/solidcore#3651), or a sliver edge
+    /// on each of two crossing edges.
     ///
     /// Absorbs only when:
     /// - `vd0` lies on a face and at most one other proto edge meets `pv` (at least one end
-    ///   would have no other edge on the face), or a trim meets a straight seam at `vd0`,
-    ///   the whole analytic stretch lies in the trim's tolerance tube, and the stretch
-    ///   projects to one point on the seam within tolerance,
+    ///   would have no other edge on the face); or `vd0` lies on an edge in each operand,
+    ///   one end of the stretch at `vd0`, and either neither edge is a seam and the ends are
+    ///   one place along a line edge of the two ([`one_place_along_line_edge`]), or a trim
+    ///   meets a straight seam at `vd0`, the whole analytic stretch lies in the trim's
+    ///   tolerance tube, and the stretch projects to one point on the seam within tolerance,
     /// - `pt0` and `pt1` are not proved apart by `pv`'s grazing uncertainty regions
     ///   ([`Self::points_not_proved_apart_at`]),
     /// - every edge definition's certified convex hull stays within the grazing span around
@@ -3444,9 +3478,11 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             }
             None
         } else {
-            // Both copies would inherit the seam classification. If they split the
-            // seam at one place, the imprint closes a loop on the periodic face
-            // while the other operand gets two vertices on its trim.
+            // Both copies would inherit vd0's two edges. Where the ends are one place along
+            // one edge and two along the other, that one is split once and the other twice: a
+            // sliver edge whose two ends the merge then makes one vertex. On a seam, the
+            // imprint also closes a loop on the periodic face while the other operand gets two
+            // vertices on its trim.
             if v0.src_topo_type(1) != PointClassType::Edge
                 || v0.src_topo_type(2) != PointClassType::Edge
                 || min2(centre.distance(pt0), centre.distance(pt1)) > vd_tol
@@ -3455,22 +3491,34 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             }
             let a = seam_curve(brep, v0.brep_point_classif(1))?;
             let b = seam_curve(brep, v0.brep_point_classif(2))?;
-            let Some(axis) = a.xor(b).and_then(straight_seam_axis) else {
-                return Ok(None);
-            };
-            let trim_side = if a.is_some() { 2 } else { 1 };
-            let Some(trim) = v0.src_topo(trim_side) else {
-                return Ok(None);
-            };
-            let (Some(trim_interval), Some(Some(trim_curve))) =
-                (brep.edge_interval(trim), brep.edge_curve(trim))
-            else {
-                return Ok(None);
-            };
-            let Some(trim_curve) = brep.curve(trim_curve) else {
-                return Ok(None);
-            };
-            Some((axis, trim_curve, trim_interval))
+            if a.is_none() && b.is_none() {
+                let edges = [v0.src_topo(1), v0.src_topo(2)];
+                if !edges
+                    .into_iter()
+                    .flatten()
+                    .any(|e| one_place_along_line_edge(brep, e, pt0, pt1, min2(vd_tol, pe_tol)))
+                {
+                    return Ok(None);
+                }
+                None
+            } else {
+                let Some(axis) = a.xor(b).and_then(straight_seam_axis) else {
+                    return Ok(None);
+                };
+                let trim_side = if a.is_some() { 2 } else { 1 };
+                let Some(trim) = v0.src_topo(trim_side) else {
+                    return Ok(None);
+                };
+                let (Some(trim_interval), Some(Some(trim_curve))) =
+                    (brep.edge_interval(trim), brep.edge_curve(trim))
+                else {
+                    return Ok(None);
+                };
+                let Some(trim_curve) = brep.curve(trim_curve) else {
+                    return Ok(None);
+                };
+                Some((axis, trim_curve, trim_interval))
+            }
         };
         if !self.points_not_proved_apart_at(k, pv, pt0, vd_tol, pt1, vd_tol)? {
             return Ok(None);
@@ -6097,8 +6145,9 @@ mod tests {
     /// definition lies on a face (at least one side) with at most one other incident proto
     /// edge and ends not proved apart by the vertex's grazing uncertainty regions is absorbed
     /// into that vertex definition instead of splitting into a dangling degree-1 spur; when
-    /// two or more other proto edges meet the vertex, without overlapping grazing regions, or
-    /// on an `(Edge, Edge)` definition it stays split into two vertex definitions.
+    /// two or more other proto edges meet the vertex, or without overlapping grazing regions,
+    /// it stays split into two vertex definitions. On an `(Edge, Edge)` definition it is
+    /// absorbed when it starts there and its ends are one place along one of the two edges.
     #[test]
     fn grazing_self_loop_absorbs_only_when_unproved_apart_on_face_without_closed_loop() {
         use super::super::p1::DeclaredContact;
@@ -6117,37 +6166,30 @@ mod tests {
             pc
         };
 
-        let run_case = |pc1: PointClassification<H>,
+        let mid = Point3::new(0.0, 16.1, 12.5);
+        let run_case = |at: Point3,
+                        pc1: PointClassification<H>,
                         pc2: PointClassification<H>,
                         other_edges: usize,
                         with_grazing: bool|
          -> (bool, usize, bool) {
             let mut geo = Geo {
-                curves: vec![line([p0.x, p0.y, p0.z], [p1.x, p1.y, p1.z])],
+                curves: vec![
+                    line([p0.x, p0.y, p0.z], [p1.x, p1.y, p1.z]),
+                    line([p0.x, p0.y, p0.z], [p0.x, p0.y + 1.0, p0.z]),
+                ],
                 edge_ivl: vec![
                     (e0.0, Extent1d::from_min_max(0.0, 1.0), 1e-5, 0),
-                    (e1.0, Extent1d::from_min_max(0.0, 1.0), 1e-5, 0),
+                    (e1.0, Extent1d::from_min_max(0.0, 1.0), 1e-5, 1),
                 ],
                 ..Geo::default()
             };
             let mut m = manager();
-            let pv = m
-                .new_proto_vertex(Point3::new(0.0, 16.1, 12.5), 1e-5)
-                .unwrap();
+            let pv = m.new_proto_vertex(at, 1e-5).unwrap();
             m.add_proto_vertex(pv);
             let vd = m
                 .insert_vertex_definition(
-                    VertexDefinition::new(
-                        &k,
-                        &geo,
-                        &pc1,
-                        &pc2,
-                        Point3::new(0.0, 16.1, 12.5),
-                        1e-5,
-                        1e-6,
-                        None,
-                    )
-                    .unwrap(),
+                    VertexDefinition::new(&k, &geo, &pc1, &pc2, at, 1e-5, 1e-6, None).unwrap(),
                 )
                 .unwrap();
             m.add_vertex_definition(pv, vd).unwrap();
@@ -6207,10 +6249,10 @@ mod tests {
             let pe_ref = m.proto_edge(pe).unwrap();
             if absorbable {
                 let tol = m.vertex_def(vd).unwrap().tolerance(&k);
-                let half_span = p0.distance(Point3::new(0.0, 16.1, 12.5));
+                let reach = max2(p0.distance(at), p1.distance(at));
                 assert!(
-                    tol >= half_span,
-                    "absorbed grazing hull must be covered by vertex tolerance: tol={tol} half_span={half_span}"
+                    tol >= reach,
+                    "absorbed grazing hull must be covered by vertex tolerance: tol={tol} reach={reach}"
                 );
             }
             (
@@ -6222,27 +6264,39 @@ mod tests {
 
         // (Face, Edge) + 1 other proto edge + grazing uncertainty region: absorbed.
         assert_eq!(
-            run_case(face_pc(F0), edge_pc(e0), 1, true),
+            run_case(mid, face_pc(F0), edge_pc(e0), 1, true),
             (true, 0, true),
             "grazing face self-loop with one other proto edge must absorb"
         );
         // (Face, Edge) + 2 other proto edges: stays split so a closed loop keeps both ends.
         assert_eq!(
-            run_case(face_pc(F0), edge_pc(e0), 2, true),
+            run_case(mid, face_pc(F0), edge_pc(e0), 2, true),
             (false, 1, false),
             "vertex with two other proto edges must keep both ends"
         );
         // (Face, Edge) without grazing uncertainty region: stays split.
         assert_eq!(
-            run_case(face_pc(F0), edge_pc(e0), 1, false),
+            run_case(mid, face_pc(F0), edge_pc(e0), 1, false),
             (false, 1, false),
             "unmarked sharp crossing must keep both ends"
         );
-        // (Edge, Edge) pair even with grazing uncertainty region: stays split.
+        // (Edge, Edge), the ends one place along the edge square to the piece: absorbed.
         assert_eq!(
-            run_case(edge_pc(e0), edge_pc(e1), 1, true),
+            run_case(p0, edge_pc(e0), edge_pc(e1), 1, true),
+            (true, 0, true),
+            "a self-loop from an edge crossing, one place along one edge, must absorb"
+        );
+        // (Edge, Edge), the ends apart along both edges: stays split.
+        assert_eq!(
+            run_case(p0, edge_pc(e0), edge_pc(e0), 1, true),
             (false, 1, false),
-            "(Edge, Edge) self-loop must keep both ends"
+            "ends apart along both edges must stay two"
+        );
+        // (Edge, Edge) with neither end at the definition: stays split.
+        assert_eq!(
+            run_case(mid, edge_pc(e0), edge_pc(e1), 1, true),
+            (false, 1, false),
+            "a self-loop with no end at its definition must keep both ends"
         );
     }
 
