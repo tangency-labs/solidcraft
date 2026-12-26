@@ -1530,8 +1530,8 @@ pub struct FilletParams {
     /// Use a fraction from the start, `{distance: length}` or `{construct_point: name}`.
     /// On an open tangent chain, distances follow the whole chain from the chosen
     /// start and construction points project to the nearest place on any member.
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Vec<(FilletPositionParam, LengthExpr)>", length(max = 98))]
+    #[serde(default)]
+    #[schemars(length(max = 98))]
     pub mid: Option<Vec<(FilletPositionParam, LengthExpr)>>,
     /// `type: variable`: smooth instead of straight between the radii. Default: false.
     #[serde(default)]

@@ -4534,8 +4534,10 @@ fn fillet_mid(s: &Session, p: &Value, smooth: bool) -> Result<Vec<solidcraft_doc
     use solidcraft_doc::{FilletMid, FilletPosition};
 
     let cmd = "solid.fillet";
-    let Some(rows) = p.get("mid") else { return Ok(Vec::new()) };
-    let rows = rows.as_array().ok_or_else(|| bad(cmd, "`mid` is a list of [position, radius] pairs"))?;
+    let rows = match p.get("mid") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(rows) => rows.as_array().ok_or_else(|| bad(cmd, "`mid` is a list of [position, radius] pairs"))?,
+    };
     // RadiusSpline takes 100 control radii. Each span after the first point adds
     // three control radii when smooth, one when straight. Both ends are given separately.
     let max = if smooth { 32 } else { 98 };

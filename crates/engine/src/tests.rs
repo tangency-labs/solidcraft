@@ -9364,6 +9364,32 @@ fn variable_fillet_takes_a_doubled_position_once() {
     }
 }
 
+/// #38960: `mid: null` is no radii between the ends, as leaving it out is, also where a fillet that has
+/// one is edited: 2 to 5 mm over 20 mm, with the removed volume of `chord_and_variable_fillets`.
+#[test]
+fn a_variable_fillet_with_mid_null_is_the_one_without() {
+    use crate::schema::ParamCheck;
+
+    let build = |level: ParamCheck, extra: Value| {
+        let mut s = Session { param_check: level, ..Session::default() };
+        run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30, "body_name": "B"}));
+        let mut p = json!({"edges": [[10, 10, 30]], "type": "variable", "radius": 2, "radius2": 5, "start": [10, 0, 30], "name": "Round"});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        run(&mut s, "solid.fillet", p.clone());
+        (s, p)
+    };
+    for level in [ParamCheck::Off, ParamCheck::Strict] {
+        let without = volume(&mut build(level, json!({})).0);
+        assert!(rel(without, 6000.0 - (1.0 - PI / 4.0) * 20.0 * (4.0 + 10.0 + 25.0) / 3.0) < 1e-4, "{without}");
+        assert_eq!(volume(&mut build(level, json!({"mid": null})).0), without);
+        let (mut s, mut p) = build(level, json!({"mid": [[0.5, 5]]}));
+        assert!(volume(&mut s) < without);
+        p["mid"] = Value::Null;
+        run(&mut s, "timeline.redefine", json!({"feature": "Round", "command": "solid.fillet", "params": p}));
+        assert_eq!(volume(&mut s), without);
+    }
+}
+
 /// Both distance expressions and the side swap survive a design round trip.
 #[test]
 fn two_distance_fillet_reopens_and_rebuilds() {
