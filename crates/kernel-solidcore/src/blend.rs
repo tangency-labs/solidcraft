@@ -1011,7 +1011,8 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
             solidcore_ops::CarryOnBool::Cut => crate::BoolOp::Cut,
             solidcore_ops::CarryOnBool::Intersect => crate::BoolOp::Intersect,
         };
-        crate::boolean(a, b, op)
+        // refused here, the round goes on to its own next way
+        solidcore_ops::session::choosing_as_before(|| crate::boolean(a, b, op))
     }
 
     fn closing(&self, lids: &[solidcore_ops::Lids], close: impl FnOnce() -> Result<Option<Body>>) -> Result<Option<Body>> {

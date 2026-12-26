@@ -1,0 +1,1 @@
+boolean: a boolean refused where two walls part very slowly (two cylinders crossing by a hair at a small angle, a cylinder just touching two sides of a tilted block) is done again without the lens rule and shorter steps of #34616 (#39510, #39679)

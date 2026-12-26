@@ -1739,15 +1739,19 @@ fn sector_classify(
                 // the face; otherwise grow geometrically to leave flat/tangent stretches.
                 let step = step_off_distance;
                 let denom = min_dist - last_min;
-                let aimed = if denom > EFF_ZERO {
+                let lenses = k.contact_readings().lenses();
+                let aimed = if denom > EFF_ZERO && !lenses.are_left_out() {
                     parting_step((last_round_step, last_min), (step, min_dist), tolerance)
                         .filter(|&next| next > step)
                 } else {
                     None
                 };
                 step_off_distance = match aimed {
-                    Some(next) => next.min(3.0 * step),
-                    None => 3.0 * step,
+                    Some(next) if next < 3.0 * step => {
+                        lenses.note();
+                        next
+                    }
+                    _ => 3.0 * step,
                 };
             } else if count > 2 {
                 let denom = min_dist - last_min;
