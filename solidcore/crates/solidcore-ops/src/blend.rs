@@ -13713,7 +13713,11 @@ pub fn fillet_variable_chain_from_section(
 ) -> Result<()> {
     let once = || fillet_variable_chain_once(body, edges, start, degree, knots, radii, section);
     let run = || or_with_trace_ends_closed(|| law_corners_or_as_before(body, once));
-    or_with_corners_after_the_trim(body, run, once)
+    or_with_wider_crossings(
+        body,
+        || or_with_corners_after_the_trim(body, run, once),
+        once,
+    )
 }
 
 /// [`fillet_variable_chain_from_section`]'s one attempt.
@@ -13897,7 +13901,53 @@ fn fillet_variable_impl(
         )
     };
     let run = || or_with_trace_ends_closed(|| law_corners_or_as_before(body, once));
-    or_with_corners_after_the_trim(body, run, once)
+    or_with_wider_crossings(
+        body,
+        || or_with_corners_after_the_trim(body, run, once),
+        once,
+    )
+}
+
+/// COMPROMISE: `run`, a variable round with all it tries, its law's peaks built only where a traced
+/// crossing of the sides starts and ends at the rail points, and, where it is refused after such a crossing was
+/// missing, `again`, one plain attempt of it with the wider search for that crossing, which trims
+/// a longer one, takes an arc of a closed one and does without one that is not traced
+/// (tangency-labs/solidcraft#36858). A round that built without the wider search stays the one it
+/// was, one face across a slight peak: split there it is nearer its balls by some hundredths of a
+/// mm3, but the pick of a saved design's later step on that one face finds nothing any more.
+///
+/// The second try's result passes the checks every blend's does, and where it does not build the
+/// first refusal stands. A cancellation, a fuel limit or a body changed meanwhile ends it at once.
+fn or_with_wider_crossings<T>(
+    body: &Body,
+    run: impl FnOnce() -> Result<T>,
+    again: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    use solidcore::blend::law_corners::{corners_left_to_wider_search, with_traced_crossings_only};
+    let before = corners_left_to_wider_search();
+    // the body as the first try finds it: a failed try leaves it so, and the second keeps a
+    // result only on the body still so
+    let edits = body.edits_now();
+    let refused = match with_traced_crossings_only(run) {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+            return Err(e)
+        }
+        Err(e) if corners_left_to_wider_search() != before => e,
+        made => return made,
+    };
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    let made = crate::body::expecting_unchanged(body, edits, || {
+        crate::attempts::run("ops.blend.wider_crossings", again)
+    });
+    match made {
+        Ok(made) => Ok(made),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Err(_) => {
+            crate::session::note_back(note);
+            crate::session::failure_back(failed);
+            Err(refused)
+        }
+    }
 }
 
 /// COMPROMISE (tangency-labs/solidcraft#41070): `run`, a variable round with all it tries, and,
