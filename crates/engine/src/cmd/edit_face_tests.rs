@@ -264,7 +264,7 @@ fn a_strip_whose_corner_is_now_refused_opens_as_saved_and_says_so() {
     run(&mut s, "doc.open", json!({"path": path}));
     assert!(kept(&s), "shown as saved: {:?}", lip(&s));
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Lip1 built when this design was saved and no longer builds"), "{said}");
+    assert!(said.contains("Lip1 can't be rebuilt in this version"), "{said}");
     assert!(said.contains("overlap at the corner at") && said.contains("can't be cut back there"), "{said}");
     assert!(kept(&s), "kept as saved: {:?}, {said}", lip(&s));
 
