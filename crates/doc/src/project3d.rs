@@ -7,6 +7,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{LinkSource, WireCurve};
 
 use crate::eval::ModelState;
+use crate::hole_reference::{exact_face_distances, nearest_exact_face, not_stopped};
 
 /// The body of a body or face reference and, for a face reference, the faces (indices in the
 /// body's face order) of the freeform surface its face is part of ([`smooth_patch`]), on the named
@@ -32,22 +33,29 @@ fn part_of<'a>(st: &'a ModelState, src: &LinkSource) -> crate::Result<Option<(&'
 ///
 /// A click saves a point of a display triangle. A flat face's triangles lie in it, so a point off
 /// every face, but no further than its body's triangles stand off a curved one, was clicked on a
-/// curved face, even where the flat face across an edge is nearer. A point further off, on a model changed since,
-/// is on the nearest face of all; of faces as near, the first.
+/// curved face, even where the flat face across an edge is nearer. A point further off, on a model
+/// changed since, is on the nearest face of all; of faces as near, the first.
 pub(crate) fn picked_face<'a>(among: &[&'a crate::ModelBody], at: Vec3) -> crate::Result<Option<(&'a crate::ModelBody, usize)>> {
     let mut hits: Vec<(u8, f64, &'a crate::ModelBody, usize)> = Vec::new();
     for &b in among {
         // Each body by its own triangles: a large one elsewhere says nothing about this one's.
         let reach = b.display_tol();
-        // A body the kernel can't measure in one pass is measured face by face below.
-        for (face, distance) in b.body.faces_within(at, reach).unwrap_or_default() {
+        // A body the kernel can't measure in one pass is measured face by face, so another body's
+        // hit doesn't hide it.
+        let near = match b.body.faces_within(at, reach) {
+            Ok(near) => near,
+            Err(_) => exact_face_distances(b, at)?.into_iter().filter(|(_, distance)| *distance <= reach).collect(),
+        };
+        for (face, distance) in near {
             let rank = if distance <= b.body.tolerance() { 0 } else { 1 + u8::from(b.body.planar_face(face).is_some()) };
             hits.push((rank, distance, b, face));
         }
     }
+    // The pass over a body does not see a stop, and one stopped may have measured only some faces.
+    not_stopped()?;
     if hits.is_empty() {
         for &b in among {
-            hits.extend(crate::hole_reference::nearest_exact_face(b, at)?.map(|(distance, face)| (0, distance, b, face)));
+            hits.extend(nearest_exact_face(b, at)?.map(|(distance, face)| (0, distance, b, face)));
         }
     }
     Ok(hits.into_iter().min_by(|x, y| x.0.cmp(&y.0).then(x.1.total_cmp(&y.1))).map(|(_, _, b, face)| (b, face)))
