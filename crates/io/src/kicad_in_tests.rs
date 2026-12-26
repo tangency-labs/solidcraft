@@ -3396,9 +3396,16 @@ fn modelled_copper_takes_each_layers_thickness_from_the_stackup() {
         stackup.replace("(thickness 0.018)", "(thickness 5)").replace("(thickness 0.07)", "").replacen("(thickness 0.0152)", "(thickness nan)", 1);
     let board = parse_kicad_board(FOUR_LAYERS.replacen("(gr_rect", &format!("{odd}\n  (gr_rect"), 1).as_bytes(), "b.kicad_pcb").unwrap();
     assert_eq!(board.copper_thicknesses, [("In2.Cu".to_string(), 0.0152)]);
-    let (meshes, _) = modelled_copper(&FOUR_LAYERS.replacen("(gr_rect", &format!("{odd}\n  (gr_rect"), 1));
+    // The layers whose thickness is given but cannot be used are named in a warning; B.Cu, which
+    // gives none, is not.
+    assert_eq!(board.unread_copper_thicknesses, ["F.Cu", "In1.Cu"]);
+    let (meshes, warnings) = modelled_copper(&FOUR_LAYERS.replacen("(gr_rect", &format!("{odd}\n  (gr_rect"), 1));
     let front = z_range(meshes.iter().find(|mesh| mesh.name == "Copper F.Cu").unwrap());
     assert!(near(front.1 - front.0, COPPER_THICKNESS), "{front:?}");
+    assert!(
+        warnings.contains(&"the stackup gives F.Cu, In1.Cu a copper thickness that cannot be used, so it is 0.035 mm".to_string()),
+        "{warnings:?}"
+    );
     // Two 15.2 µm inner foils do not fit in a 0.02 mm board: they are left out, as on a board
     // thinner than one foil, rather than drawn inside each other.
     let options = KicadOptions { copper: KicadCopper::Mesh, components: false, silkscreen: false, thickness: Some(0.02), ..Default::default() };
@@ -3406,7 +3413,7 @@ fn modelled_copper_takes_each_layers_thickness_from_the_stackup() {
     let imported = read_kicad(source.as_bytes(), "thin.kicad_pcb", &options, &mut load).unwrap();
     let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = imported.feature.kind else { panic!("expected a mesh import") };
     assert!(!meshes.iter().any(|mesh| mesh.name.contains("In1") || mesh.name.contains("In2")));
-    assert!(imported.feature.warnings.iter().any(|w| w.contains("thinner")), "{:?}", imported.feature.warnings);
+    assert!(imported.feature.warnings.iter().any(|w| w.contains("do not fit")), "{:?}", imported.feature.warnings);
 
     // Foils that fit together but would sit in each other where they are placed are left out too:
     // with no dielectric thicknesses the layers are spaced evenly, and in a 0.12 mm board a 0.09 mm
@@ -3571,7 +3578,7 @@ fn footprint_copper_graphics_and_wildcard_pads_reach_the_inner_layers_or_are_rep
     let imported = read_kicad(thin.as_bytes(), "board.kicad_pcb", &modelled, &mut load).unwrap();
     let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = imported.feature.kind else { panic!("expected a mesh import") };
     assert!(!meshes.iter().any(|mesh| mesh.name.contains("In1")), "no inner copper in a board thinner than the foil");
-    assert!(imported.feature.warnings.iter().any(|w| w.contains("thinner")), "{:?}", imported.feature.warnings);
+    assert!(imported.feature.warnings.iter().any(|w| w.contains("do not fit")), "{:?}", imported.feature.warnings);
 }
 
 /// One hole of each kind: a via, a plated pin, a peg's unplated hole, a mounting hole's plated
@@ -4090,7 +4097,7 @@ fn exact_stackup_keeps_inner_foils_inside_a_thinner_typed_board() {
     // With no room for both foils, one beside the other, they are left out with a warning.
     let (meshes, warnings) = exact_stack_meshes(&exact_stack_board(EXACT_FOUR, 1.5425), true, Some(0.05));
     assert!(!meshes.iter().any(|m| m.name.starts_with("Copper In")));
-    assert!(warnings.iter().any(|w| w.contains("thinner than the copper")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.contains("do not fit")), "{warnings:?}");
 }
 
 #[test]

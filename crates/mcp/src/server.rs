@@ -66,6 +66,10 @@ impl ResourceSubscriptions {
         Ok(())
     }
 
+    pub(crate) fn contains(&self, uri: &str) -> bool {
+        self.uris.contains(uri)
+    }
+
     pub(crate) fn unsubscribe(&mut self, uri: &str) -> bool {
         self.uris.remove(uri)
     }
@@ -90,10 +94,10 @@ impl ResourceSubscriptions {
 }
 
 /// Whether `uri` reflects the active design and should receive `notifications/resources/updated`
-/// when the design changes. The static command catalog (`solidcraft://commands`) is unaffected by
-/// design edits.
+/// when the design changes. The command catalog, one command's documentation and the bundled skill
+/// documents are unaffected by design edits.
 fn uri_affected_by_design_change(uri: &str) -> bool {
-    uri != "solidcraft://commands"
+    uri != "solidcraft://commands" && !uri.starts_with("solidcraft://command/") && !uri.starts_with("solidcraft://skill/")
 }
 
 /// Whether calling `name` with `args` may mutate the active design or switch tabs, so post-call
@@ -684,9 +688,17 @@ impl Agent {
         self.initialized || !self.subscriptions.is_empty() || self.notification_sink.is_some()
     }
 
-    /// Whether `uri` names a resource currently served by this server.
-    fn is_known_resource(&self, uri: &str) -> bool {
-        self.resources().iter().any(|r| r.get("uri").and_then(Value::as_str) == Some(uri))
+    /// `Ok` when `resources/read` would serve `uri`: a listed resource, or one made from a
+    /// resource template whose target exists.
+    fn check_resource(&mut self, uri: &str) -> Result<(), ResourceError> {
+        if self.resources().iter().any(|r| r.get("uri").and_then(Value::as_str) == Some(uri)) {
+            return Ok(());
+        }
+        match crate::resources::read_template(self.backend.as_mut(), uri) {
+            Some(Ok(_)) => Ok(()),
+            Some(Err(e)) => Err(ResourceError::Internal(e)),
+            None => Err(ResourceError::NotFound(format!("unknown resource `{uri}`"))),
+        }
     }
 
     /// Capture the baseline design state without emitting notifications if none is recorded yet.
@@ -1064,8 +1076,9 @@ impl Tools for Agent {
     }
 
     fn subscribe_resource(&mut self, uri: &str) -> Result<(), ResourceError> {
-        if !self.is_known_resource(uri) {
-            return Err(ResourceError::NotFound(format!("unknown resource `{uri}`")));
+        // An existing subscription stays valid after its target is deleted.
+        if !self.subscriptions.contains(uri) {
+            self.check_resource(uri)?;
         }
         self.subscriptions.subscribe(uri)?;
         if self.backend.in_process() || !self.defer_remote_baseline {
@@ -1075,10 +1088,10 @@ impl Tools for Agent {
     }
 
     fn unsubscribe_resource(&mut self, uri: &str) -> Result<(), ResourceError> {
-        if self.subscriptions.unsubscribe(uri) || self.is_known_resource(uri) {
+        if self.subscriptions.unsubscribe(uri) {
             return Ok(());
         }
-        Err(ResourceError::NotFound(format!("unknown resource `{uri}`")))
+        self.check_resource(uri)
     }
 
     fn on_initialized(&mut self) {
