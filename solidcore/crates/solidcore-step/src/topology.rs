@@ -2092,7 +2092,9 @@ fn resolvable(curve: BCurve) -> R<BCurve> {
             None => p * b.dist(*a) / span,
             Some(w) => {
                 let (Some(wa), Some(wb), Some((d, least))) = (w.get(i), w.get(i + 1), spread(w, i)) else { continue };
-                p * ((wa + wb) * d).min(wb * b.dist(*a) + (wb - wa).abs() * d) / (span * least)
+                // In weights over the least: `span * least` itself can round to zero.
+                let (wa, wb) = (wa / least, wb / least);
+                p * ((wa + wb) * d).min(wb * b.dist(*a) + (wb - wa).abs() * d) / span
             }
         };
         speed = speed.max(term);

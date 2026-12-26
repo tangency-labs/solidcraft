@@ -3043,6 +3043,14 @@ fn a_rational_curve_with_a_sliver_of_a_last_span_keeps_its_knots() {
     assert_eq!(resolvable(curve.clone()).unwrap(), curve);
 }
 
+#[test]
+fn a_rational_curve_with_tiny_weights_and_spans_is_rescaled() {
+    let (w, t) = (1e-310, 1e-15);
+    let knots = vec![0.0, 0.0, 0.0, t, t, t];
+    let homogeneous = [[0.0, 0.0, 0.0], [0.001, 0.0, 0.0], [0.001, 0.001, 0.0]].map(|[x, y, z]| [x * w, y * w, z * w, w]).to_vec();
+    assert!(resolvable(BCurve::RationalSpline { knots, homogeneous }).is_ok());
+}
+
 fn rational_spline_cylinder(w: &mut W, r: f64, z0: f64, z1: f64, quarters: usize, u_circ: bool) -> u64 {
     use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_4, SQRT_2};
     let n_circ = 2 * quarters + 1;
@@ -3186,6 +3194,41 @@ fn a_seam_that_ends_beside_a_joint_of_a_helixs_pieces_is_not_taken_to_meet_the_n
         let area = 66.25 * PI;
         assert!((mass.area - area).abs() < 1e-3 * area, "off {off}: area {} for {area}", mass.area);
     }
+}
+
+/// The bore's crest again, its groove's wall at 0°, in line with the circle's vertex: the only
+/// ruling from that vertex ends at the foot of the wall, which goes on along it. The wall was
+/// taken for a second meeting at the seam's end and the face left out.
+#[test]
+fn a_seam_that_ends_where_a_wall_goes_on_along_its_ruling_is_placed() {
+    let (r, top) = (5.0, 8.0);
+    let mut w = W::default();
+    let start = [r, 0.0, 0.0];
+    let v = w.vertex(start);
+    let circle = arc_about_z(&mut w, (v, v), r, 0.0);
+    let (low_curve, [low_foot, low_top]) = rising_quarters(&mut w, r, 0.0, 2.0, 1.0, 6);
+    let (high_curve, [high_foot, high_top]) = rising_quarters(&mut w, r, 0.0, 3.0, 1.0, 5);
+    let (lf, hf, lt, ht) = (w.vertex(low_foot), w.vertex(high_foot), w.vertex(low_top), w.vertex(high_top));
+    let low = w.add(format!("EDGE_CURVE('',#{lf},#{lt},#{low_curve},.T.)"));
+    let high = w.add(format!("EDGE_CURVE('',#{hf},#{ht},#{high_curve},.T.)"));
+    let wall = w.line_edge((lf, low_foot), (hf, high_foot), true, 1.0);
+    let rim = arc_about_z(&mut w, (lt, ht), r, top);
+    let a = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let cylinder = w.add(format!("CYLINDRICAL_SURFACE('',#{a},{})", real(r)));
+    let below = w.oe(circle, true);
+    let above = [(rim, false), (low, false), (wall, true), (high, true)].map(|(e, o)| w.oe(e, o));
+    let bounds = [w.bound(&[below], true, true), w.bound(&above, false, true)];
+    let face = w.face(&bounds, cylinder, true);
+    let open = w.add(format!("OPEN_SHELL('',(#{face}))"));
+    let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('crest',(#{open}))"));
+    // one_solid asserts that import has no refusals and validates the complete record.
+    let s = one_solid(&w.file_with_uncertainty(&[model], 0.01));
+    assert_eq!(s.brep.faces.len(), 1, "{:?}", s.notes);
+    let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+    assert_eq!(body.check(solidcore_ops::CheckLevel::All).unwrap().failures, 0);
+    let mass = body.mass_properties(1e-6).unwrap();
+    let area = 66.25 * PI;
+    assert!((mass.area - area).abs() < 1e-3 * area, "area {} for {area}", mass.area);
 }
 
 /// A seam's angle test (`seams::angular_sign`): a ruling's angular speed is 0, and rounding

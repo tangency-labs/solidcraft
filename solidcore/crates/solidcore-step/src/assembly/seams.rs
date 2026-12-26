@@ -4309,7 +4309,8 @@ impl Assembly<'_> {
     /// of a helix, the next quarter of a circle) has the piece across the joint come that near
     /// without crossing: where both run one way round the axis the loop passes the ruling once
     /// there, and that piece is the loop going on from the seam's end, no matter unless it reaches
-    /// back along the seam from there by more than the tolerance. Vertices are tried in loop order,
+    /// back along the seam from there by more than the tolerance; nor is a wall along the ruling
+    /// that starts where the seam ends. Vertices are tried in loop order,
     /// `la`'s first.
     fn wound_band_seam(&mut self, fi: usize, la: usize, lb: usize, ax: &Axis, eval: &SurfaceEval, splits: &mut usize) -> R<()> {
         let frame = Perpendicular::new(ax);
@@ -4400,7 +4401,9 @@ impl Assembly<'_> {
                 // from there. It is on the seam only where it reaches back along it.
                 let goes_on = crossed.is_some_and(|(at, way)| {
                     let apart = at.abs_diff(place);
-                    way.is_some() && way == runs && (apart == 1 || apart.checked_add(1) == Some(count))
+                    // (or a piece that runs no one way, a wall along the ruling, from the
+                    // vertex where the seam ends)
+                    way.is_some() && (way == runs || runs.is_none()) && (apart == 1 || apart.checked_add(1) == Some(count))
                 });
                 if !(goes_on && reach > d - self.tol) {
                     other = other.min(reach);
