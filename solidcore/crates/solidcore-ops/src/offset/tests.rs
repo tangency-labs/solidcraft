@@ -8220,10 +8220,9 @@ fn a_round_top_moves_up_past_its_own_axis() {
 }
 
 /// solidcraft#39008, on a closed edge: a ball's cap on a round pin, moved up past the ball's
-/// centre. The pin's side meets the ball in two circles, and the lower was nearer. A dome that
-/// has not left its rim behind is built. Moved further than its ball's radius, the old pole is
-/// nearer the ball's other one, where its seam then ended: up to that radius every move is built,
-/// and past it the part is right or refused, never wrong.
+/// centre. The pin's side meets the ball in two circles, and the lower was nearer. Moved further
+/// than its ball's radius, the old pole is nearer the ball's other one, where its seam then ended,
+/// and the old face's middle nearer the ball's far side, which turned the ball inside out.
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 #[test]
 fn a_domed_pins_dome_moves_up_past_its_own_centre() {
@@ -8231,7 +8230,7 @@ fn a_domed_pins_dome_moves_up_past_its_own_centre() {
     for (r, h) in [(8.2_f64, 8.0_f64), (9.0, 8.0), (14.0, 8.0), (20.0, 8.0)] {
         let c = (r * r - h * h).sqrt();
         let floor = 0.5 * c;
-        for step in [0.9, 1.1, 1.5, 2.0, 3.0, 5.0] {
+        for step in [0.9, 1.1, 1.5, 2.0, 3.0, 5.0, 8.0] {
             let ball = make_sphere([0.0; 3], r).unwrap();
             let pin = make_cylinder([0.0, 0.0, floor], h, 3.0 * r).unwrap();
             let b = crate::boolean::boolean(ball, pin, crate::BooleanOp::Intersect)
@@ -8251,10 +8250,7 @@ fn a_domed_pins_dome_moves_up_past_its_own_centre() {
                 [0.0, 0.0, 1.0],
                 0.0,
             );
-            if step * c > r && moved.is_err() {
-                continue;
-            }
-            assert!(moved.unwrap());
+            assert!(moved.unwrap(), "r {r}, {step} c");
             let cap = PI * (r - c) * (r - c) * (2.0 * r + c) / 3.0;
             let want = PI * h * h * (c - floor + step * c) + cap;
             let got = volume(&b);
@@ -8275,7 +8271,8 @@ fn a_domed_pins_dome_moves_up_past_its_own_centre() {
 fn a_turned_groove_moves_down_past_the_height_of_its_ends() {
     all_fixes();
     let hollow = |z: f64| 2.0 * PI * 25.0 * (16.0 * z - 48.0 - 100.0 * 0.8_f64.asin());
-    for down in [3.0, 6.12, 9.0, 12.0, 15.0] {
+    // (from past the groove's radius on, its old middle is nearer the ring's far side)
+    for down in [3.0, 6.12, 9.0, 12.0, 15.0, 30.0] {
         let cut = |a, b| {
             crate::boolean::boolean(a, b, crate::BooleanOp::Subtract)
                 .unwrap()
@@ -8479,7 +8476,7 @@ fn a_pins_hollow_end_moves_down_past_its_rim() {
     let rim = 20.0 + 3.0 * c;
     let cap = PI * (r - c) * (r - c) * (2.0 * r + c) / 3.0;
     let hollow = |z: f64| PI * h * h * z - cap;
-    for step in [0.5, 1.05, 1.2, 1.5, 1.9, 2.0] {
+    for step in [0.5, 1.05, 1.2, 1.5, 1.9, 2.0, 2.5] {
         let b = crate::boolean::boolean(
             make_cylinder([0.0; 3], h, rim + 2.0).unwrap(),
             make_sphere([0.0, 0.0, rim + c], r).unwrap(),
