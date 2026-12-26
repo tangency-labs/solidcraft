@@ -4048,8 +4048,8 @@ fn untrim_edited(s: Session, id: u64, change: impl Fn(&mut Dialog)) -> (Session,
 /// changed, leaves everything where it is and the feature as it was saved: each face keeps its
 /// point and the frame it was picked in. For one face (every hole, or its hole picked) and for
 /// both, in either pick order; copied and in place; made in the root, in PB and in PA; the moves
-/// captured or not. The Face box holds each face where its body is shown: 2 or 4 from the side it
-/// was picked at. From the root, A is picked where it is modelled and PA then moves by 100: its
+/// captured or not. The Face box holds each face where its body is shown, within 5 of the side
+/// it was picked near. From the root, A is picked where it is modelled and PA then moves by 100: its
 /// copy stays at x 0…20 and stays there after the edit. Before, OK sent the point where A is now,
 /// taken as a new pick, and the copy moved to x 100…120.
 #[test]
@@ -4057,9 +4057,9 @@ fn an_unchanged_edit_of_an_untrim_of_moved_parts_changes_nothing() {
     let a = json!({"body": "A", "point": [4, 2, 0]});
     let b = json!({"body": "B", "point": [104, 2, 30]});
     let picks = [vec![&a], vec![&b], vec![&a, &b], vec![&b, &a]];
-    // (made in; how far PA and PB move along x afterwards: a face picked where it is shown must
-    // still be under its pick)
-    for (active, pa, pb) in [("root", 100, 1), ("PB", 3, 1), ("PA", 1, 3)] {
+    // (made in; how far PA and PB move along x afterwards: a face or hole picked where it is shown
+    // moves by 1 from the component it was picked in, so that it is still under its pick)
+    for (active, pa, pb) in [("root", 100, 1), ("PB", 2, 1), ("PA", 1, 2)] {
         for faces in &picks {
             for (in_place, hole, captured) in
                 [(false, false, true), (false, false, false), (true, false, true), (true, false, false), (false, true, true), (true, true, true)]
@@ -4078,6 +4078,8 @@ fn an_unchanged_edit_of_an_untrim_of_moved_parts_changes_nothing() {
                 untrim_move(&mut s, "PA", json!([pa, 0, 0]), captured);
                 untrim_move(&mut s, "PB", json!([pb, 0, 0]), captured);
                 let (shown, saved) = (untrim_shown(&s), untrim_saved(&s, id));
+                let whole = shown.iter().filter(|(_, m)| m[6] == 40_000_000).count();
+                assert_eq!(whole, faces.len(), "{case}: the moves keep the Untrim's result: {shown:?}");
                 let kind = s.doc.feature(id).unwrap().kind.clone();
                 let (s, held) = untrim_edited(s, id, |d| assert_eq!(d.inputs[1].items.len(), usize::from(hole), "{case}"));
                 assert_eq!(held.len(), faces.len(), "{case}: {held:?}");
