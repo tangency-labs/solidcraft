@@ -148,6 +148,110 @@ fn wide_cell_editor_has_one_inside_ring_around_the_editor_and_note() {
     }
 }
 
+/// #30991: a translucent error fill lets its background through, so error text is measured over the
+/// dialog body in a cell and over the popup's `control_fill` in the larger editor. The built-in
+/// themes' error fills are opaque; an imported theme's need not be.
+///
+/// The fill is red at alpha 51 of 255, a fifth:
+/// - over the white dialog body (255, 0.8 * 255, 0.8 * 255) = (255, 204, 204), of luminance
+///   0.2126 + 0.7874 * 0.6038 = 0.6881;
+/// - over the black popup (0.2 * 255, 0, 0) = (51, 0, 0), of luminance 0.2126 * 0.0331 = 0.0070.
+///
+/// The error red (128, 0, 0), of luminance 0.2126 * 0.2159 = 0.0459, reads in the cell at
+/// 0.7381 / 0.0959 = 7.70:1 but in the popup only at 0.0959 / 0.0570 = 1.68:1. There it moves
+/// toward the white ink in steps of 1/64: step 26 is (180, 104, 104), of luminance 0.2060 and at
+/// 0.2560 / 0.0570 = 4.49:1; step 27 is (182, 108, 108), of luminance 0.2175 and at
+/// 0.2675 / 0.0570 = 4.69:1, the first to reach 4.5:1.
+#[test]
+fn cell_editor_error_text_reads_over_the_background_its_fill_is_painted_on() {
+    use egui::Color32;
+    let t = solidcraft_theme::Tokens {
+        form_ink: Color32::WHITE,
+        form_error: Color32::from_rgb(128, 0, 0),
+        form_error_fill: Color32::from_rgba_unmultiplied(255, 0, 0, 51),
+        dialog_body: Color32::WHITE,
+        control_fill: Color32::BLACK,
+        ..solidcraft_theme::Tokens::light()
+    };
+    let _tokens = solidcraft_theme::scoped_panel_tokens(t);
+    let ratio = |ink, ground| solidcraft_theme::contrast_ratio(ink, solidcraft_theme::composite(t.form_error_fill, ground));
+    assert!((ratio(t.form_error, t.control_fill) - 1.68).abs() < 0.01, "the red alone does not read in the popup");
+    for (wide, ground, ink, contrast) in [(false, t.dialog_body, t.form_error, 7.70), (true, t.control_fill, Color32::from_rgb(182, 108, 108), 4.69)]
+    {
+        let ctx = context();
+        let id = egui::Id::unique("error_ink");
+        let mut value = "a long expression that wraps over the neighbouring cells".to_owned();
+        ctx.memory_mut(|m| m.request_focus(id));
+        let mut last = egui::FullOutput::default();
+        for _ in 0..4 {
+            last = raw_frame(&ctx, egui::RawInput::default(), |ui| {
+                scope(ui, |ui| {
+                    ui.set_width(100.0);
+                    if wide {
+                        wide_cell_editor(ui, id, &mut value, "", true, 460.0, ("", false));
+                    } else {
+                        cell_editor(ui, id, &mut value, "", true);
+                    }
+                });
+            });
+        }
+        let inks: Vec<_> =
+            text_shapes(&last).filter(|text| text.galley.job.text == value).map(|text| text.galley.job.sections[0].format.color).collect();
+        assert_eq!(inks, [ink], "wide {wide}");
+        assert!((ratio(ink, ground) - contrast).abs() < 0.01, "wide {wide}: {:.2}", ratio(ink, ground));
+    }
+}
+
+/// #30991: an error value in a table and the error note in the larger editor have no box of their
+/// own, so they are measured on the dialog body and on the popup's `control_fill`.
+///
+/// In Nord's colours the red (191, 97, 106), of luminance 0.2067, moves toward the ink
+/// (236, 239, 244) in steps of 1/64 until it reads at 4.5:1:
+/// - on the dialog body (46, 52, 64), of luminance 0.0341, the red is at 0.2567 / 0.0841 = 3.05:1;
+///   step 18 is (204, 137, 145), of luminance 0.3277 and at 0.3777 / 0.0841 = 4.49:1; step 19 is
+///   (204, 139, 147), of luminance 0.3341 and at 0.3841 / 0.0841 = 4.57:1;
+/// - on the popup (59, 66, 82), of luminance 0.0544, the red is at 0.2567 / 0.1044 = 2.46:1;
+///   step 28 is (211, 159, 166), of luminance 0.4140 and at 0.4640 / 0.1044 = 4.45:1; step 29 is
+///   (211, 161, 169), of luminance 0.4220 and at 0.4720 / 0.1044 = 4.52:1.
+#[test]
+fn error_values_and_the_larger_editors_error_note_read_without_a_box() {
+    use egui::Color32;
+    let t = solidcraft_theme::Tokens {
+        form_ink: Color32::from_rgb(236, 239, 244),
+        form_error: Color32::from_rgb(191, 97, 106),
+        dialog_body: Color32::from_rgb(46, 52, 64),
+        control_fill: Color32::from_rgb(59, 66, 82),
+        ..solidcraft_theme::Tokens::dark()
+    };
+    let _tokens = solidcraft_theme::scoped_panel_tokens(t);
+    let ctx = context();
+    let id = egui::Id::unique("error_note");
+    let mut value = "a long expression that wraps over the neighbouring cells".to_owned();
+    ctx.memory_mut(|m| m.request_focus(id));
+    let mut last = egui::FullOutput::default();
+    for _ in 0..4 {
+        last = raw_frame(&ctx, egui::RawInput::default(), |ui| {
+            scope(ui, |ui| {
+                ui.set_width(100.0);
+                wide_cell_editor(ui, id, &mut value, "", true, 460.0, ("Error note", true));
+                text(ui, "Error value", Text::Value("error_value", true));
+            });
+        });
+    }
+    for (shown, ground, ink, before, after) in [
+        ("Error value", t.dialog_body, Color32::from_rgb(204, 139, 147), 3.05, 4.57),
+        ("Error note", t.control_fill, Color32::from_rgb(211, 161, 169), 2.46, 4.52),
+    ] {
+        let inks: Vec<_> =
+            text_shapes(&last).filter(|text| text.galley.job.text == shown).map(|text| text.galley.job.sections[0].format.color).collect();
+        assert_eq!(inks, [ink], "{shown}");
+        for (ink, contrast) in [(t.form_error, before), (ink, after)] {
+            let ratio = solidcraft_theme::contrast_ratio(ink, ground);
+            assert!((ratio - contrast).abs() < 0.01, "{shown}: {ink:?} is {ratio:.2}");
+        }
+    }
+}
+
 #[test]
 fn combo_backing_zero_preserves_stock_shapes_and_semantics() {
     let fixture = |stock: bool| {
@@ -448,6 +552,54 @@ fn multiline_text_retains_focus_id_and_three_line_geometry() {
     frame(&ctx, pointer(at, true), &mut draw);
     frame(&ctx, pointer(at, false), &mut draw);
     assert!(ctx.memory(|m| m.has_focus(id)));
+}
+
+/// The scroll area of a note's text took all the room there was, so the frame around the text box
+/// was much wider than the box and covered the model and the browser (#39424).
+#[test]
+fn a_note_field_is_as_wide_as_asked_and_scrolls_a_long_note() {
+    use egui::{Event, Modifiers, MouseWheelSource, MouseWheelUnit, RawInput, Rect, TouchPhase, vec2};
+
+    const WIDTH: f32 = 240.0;
+    const HEIGHT: f32 = 100.0;
+    const MARGIN: f32 = 4.0;
+    for text in ["", "Ream after plating", &"Ream after plating. ".repeat(60)] {
+        let ctx = context();
+        let id = egui::Id::unique("note_width");
+        let mut value = text.to_string();
+        let mut time = 0.0;
+        let mut draw = |events| {
+            time += 1.0 / 30.0;
+            let (mut frame, mut field) = (Rect::NOTHING, Rect::NOTHING);
+            raw_frame(&ctx, RawInput { time: Some(time), events, ..Default::default() }, |ui| {
+                assert!(ui.available_width() > 2.0 * WIDTH, "there is room for a frame that is too wide");
+                let shown = egui::Frame::NONE.inner_margin(MARGIN).show(ui, |ui| note_field(ui, id, &mut value, "", WIDTH, HEIGHT).0.rect);
+                (frame, field) = (shown.response.rect, shown.inner);
+            });
+            (frame, field)
+        };
+        draw(vec![]);
+        let (frame, field) = draw(vec![]);
+        assert!((frame.width() - (WIDTH + 2.0 * MARGIN)).abs() < 0.5, "{} letters: the frame is {} wide", text.len(), frame.width());
+        assert!(frame.height() <= HEIGHT + 2.0 * MARGIN + 0.5, "{frame:?}");
+        if text.len() < 100 {
+            assert!(frame.contains_rect(field), "a short note is in sight: {field:?} in {frame:?}");
+            continue;
+        }
+        assert!(field.height() > HEIGHT, "the long note is taller than its box: {field:?}");
+        let wheel = Event::MouseWheel {
+            unit: MouseWheelUnit::Point,
+            delta: vec2(0.0, -60.0),
+            modifiers: Modifiers::NONE,
+            phase: TouchPhase::Move,
+            source: MouseWheelSource::Unknown,
+        };
+        draw(vec![Event::PointerMoved(frame.center())]);
+        draw(vec![wheel]);
+        let (still, scrolled) = draw(vec![]);
+        assert_eq!(still, frame);
+        assert!(scrolled.top() < field.top(), "the wheel scrolls the note inside its box: {scrolled:?}");
+    }
 }
 
 #[test]
@@ -831,6 +983,113 @@ fn searchable_dropdown_empty_match_keeps_enter_and_escape_in_the_popup() {
     frame(&ctx, vec![], &mut draw);
     assert!(registry::handle_at("dialog:Font search").is_none());
     assert!(picked.is_none());
+}
+
+#[test]
+fn searchable_dropdown_with_painter_visits_only_visible_and_overscan_rows_and_falls_back_on_false() {
+    struct CountingPainter {
+        painted: Vec<String>,
+        prefetched: Vec<String>,
+        accept_even: bool,
+    }
+    impl SearchRowPainter for CountingPainter {
+        fn paint_row(&mut self, _ui: &mut Ui, _rect: egui::Rect, option: &SearchOption<'_>, _ink: egui::Color32) -> SearchRowPaint {
+            self.painted.push(option.value.to_owned());
+            if self.accept_even && option.value.ends_with('0') { SearchRowPaint::Painted } else { SearchRowPaint::Fallback }
+        }
+        fn prefetch(&mut self, option: &SearchOption<'_>) {
+            self.prefetched.push(option.value.to_owned());
+        }
+    }
+
+    let ctx = crate::test_support::context();
+    let names: Vec<String> = (0..200).map(|i| format!("Family {i:03}")).collect();
+    let options: Vec<_> = names.iter().map(|name| SearchOption { value: name, label: name, handle: None }).collect();
+    let mut filter = String::new();
+    let widget = std::cell::Cell::new(egui::Id::NULL);
+    let painter = std::cell::RefCell::new(CountingPainter { painted: Vec::new(), prefetched: Vec::new(), accept_even: true });
+    let mut draw = |ui: &mut Ui| {
+        ui.set_width(300.0);
+        row(ui, "Font", |ui| {
+            widget.set(ui.make_persistent_id(egui::IdSalt::new("lazy_fonts")));
+            let mut p = painter.borrow_mut();
+            searchable_dropdown_with_painter(ui, "lazy_fonts", "Family 000", &mut filter, &options, None, None, &mut *p);
+        });
+    };
+    frame(&ctx, vec![], &mut draw);
+    assert!(painter.borrow().painted.is_empty(), "closed popup must never invoke the row painter");
+
+    let at = registry::handle_at("dialog:Font").unwrap();
+    frame(&ctx, pointer(at, true), &mut draw);
+    frame(&ctx, pointer(at, false), &mut draw);
+    painter.borrow_mut().painted.clear();
+    painter.borrow_mut().prefetched.clear();
+    let mut output = egui::FullOutput::default();
+    for _ in 0..3 {
+        painter.borrow_mut().painted.clear();
+        painter.borrow_mut().prefetched.clear();
+        output = raw_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0))),
+                focused: true,
+                ..Default::default()
+            },
+            |ui| scope(ui, &mut draw),
+        );
+    }
+    let painter = painter.borrow();
+    assert!(
+        !painter.painted.is_empty() && painter.painted.len() < 25,
+        "only visible rows should be painted out of 200 options, got {}",
+        painter.painted.len()
+    );
+    assert!(painter.prefetched.len() <= 8, "overscan prefetch should be bounded, got {}", painter.prefetched.len());
+    let mut fallback_texts = Vec::new();
+    for clipped in &output.shapes {
+        each_shape(&clipped.shape, &mut |shape| {
+            if let egui::Shape::Text(text) = shape {
+                fallback_texts.push(text.galley.job.text.clone());
+            }
+        });
+    }
+    assert!(fallback_texts.iter().any(|t| t == "Family 001"), "rows where paint_row returns false must fall back to UI text");
+    assert!(!fallback_texts.iter().any(|t| t == "Family 010"), "rows where paint_row returns true must not double-paint UI text");
+    // A painted dropdown widens its popup to `form_card_width` even inside a narrow control column.
+    let popup = ctx.read_response(widget.get().with("popup")).expect("font dropdown popup rect").rect;
+    assert!(
+        popup.width() >= solidcraft_theme::Tokens::get().form_card_width - 1.0,
+        "font dropdown popup should widen to readable width: {}",
+        popup.width()
+    );
+}
+
+#[test]
+fn plain_searchable_dropdown_widens_popup_for_long_option_labels() {
+    let ctx = crate::test_support::context();
+    let mut filter = String::new();
+    let options = [
+        SearchOption { value: "short", label: "Short", handle: Some("plain:short") },
+        SearchOption { value: "long", label: "A much wider command label than the narrow combo control", handle: Some("plain:long") },
+    ];
+    let mut draw = |ui: &mut Ui| {
+        ui.set_width(180.0);
+        row(ui, "Action", |ui| {
+            searchable_dropdown(ui, "plain_wide_options", "Short", &mut filter, &options, None, None);
+        });
+    };
+    frame(&ctx, vec![], &mut draw);
+    let combo = registry::handle_at("dialog:Action").unwrap();
+    frame(&ctx, pointer(combo, true), &mut draw);
+    frame(&ctx, pointer(combo, false), &mut draw);
+    frame(&ctx, vec![], &mut draw);
+    let item = registry::handle_at("plain:short").unwrap();
+    assert!(
+        (item.x - combo.x).abs() > 1.0,
+        "plain searchable_dropdown should expand to fit wider option labels instead of pinning rows to the combo centre (item x={}, combo x={})",
+        item.x,
+        combo.x
+    );
 }
 
 #[test]
