@@ -1,0 +1,27 @@
+{
+  "es": {
+    "file.picker_keep_open": "No salgas todavía: un diseño sin archivo solo se puede guardar mediante el diálogo, y no se pudo conservar ninguna copia.",
+    "file.picker_kept_copy": "SolidCraft conservó una copia de cada diseño que no puede guardar sin el diálogo: si te lo pregunta al salir, puedes elegir No guardar para ellos, y SolidCraft te ofrecerá recuperarlos al volver a abrirse.",
+    "file.picker_restart": "Sal de SolidCraft, ábrelo de nuevo e inténtalo otra vez.",
+    "file.picker_save_first": "Primero guarda tus cambios con Archivo > Guardar, que no necesita diálogo si el diseño ya tiene archivo.",
+    "section.refs_add": "Añadir referencia",
+    "section.refs_at": "Punto en la arista",
+    "section.refs_axis": "Eje",
+    "section.refs_centre": "Centro",
+    "section.refs_direction": "Elige una dirección a lo largo del plano.",
+    "section.refs_limit": "Quita una referencia antes de elegir otra combinación.",
+    "section.refs_line": "Elige una segunda línea o un punto fuera del eje.",
+    "section.refs_middle": "Punto medio",
+    "section.refs_move": "Mover el plano por el punto",
+    "section.refs_normal": "Normal al eje",
+    "section.refs_pick": "Siguiente selección",
+    "section.refs_pivot": "Mover pivote",
+    "section.refs_points": "Elige tres puntos, o añade un eje o un plano.",
+    "section.refs_rim": "Eje del borde",
+    "section.refs_snap": "Elige un punto del modelo.",
+    "section.refs_through": "Por el eje",
+    "section.refs_tip": "Elige un plano, cara, eje, arista o punto. Mantén pulsado para ver otras selecciones.",
+    "sketch.delete_pattern_released": "Eliminado. Se liberó el patrón del croquis: las copias restantes son ahora geometría normal y ya no siguen su cantidad ni su espaciado.",
+    "sketch.lost_with_pattern_copies": "Se eliminaron copias del patrón del croquis. Restricciones y cotas que se fueron con ellas: {count}"
+  }
+}
