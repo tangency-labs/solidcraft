@@ -186,6 +186,13 @@ jobs:
       - name: Build without the compiler cache if it could not be set up
         if: steps.sccache.outcome == 'failure'
         run: echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+      - name: Install cargo-auditable
+        run: |
+          if cargo install cargo-auditable --version 0.7.7 --locked; then
+            echo "SOLIDCRAFT_AUDITABLE=1" >> "$GITHUB_ENV"
+          else
+            echo "::warning::Could not install cargo-auditable. Building without Rust dependency metadata."
+          fi
       - name: Build and package (AppImage, deb, rpm, tar.gz)
         run: packaging/linux/package.sh
       - name: Compiler cache statistics
@@ -198,6 +205,18 @@ jobs:
           rpm -qip dist/release/*.rpm
           rpm -qlp dist/release/*.rpm | grep -E '/usr/bin/solidcraft$|THIRD-PARTY-LICENSES.txt'
           tar -tzf dist/release/solidcraft-[0-9]*-linux-*.tar.gz | grep -E '/bin/solidcraft$|THIRD-PARTY-LICENSES.txt'
+          if [ "${SOLIDCRAFT_AUDITABLE:-0}" = 1 ]; then
+            # The app tarball contains a CLI launcher. The standalone CLI ships separately.
+            audit_dir=$(mktemp -d)
+            trap 'rm -rf "$audit_dir"' EXIT
+            app="solidcraft-$SOLIDCRAFT_VERSION-linux-${{ matrix.arch }}"
+            cli="solidcraft-cli-$SOLIDCRAFT_VERSION-linux-${{ matrix.arch }}"
+            tar -xzf "dist/release/$app.tar.gz" -C "$audit_dir"
+            tar -xzf "dist/release/$cli.tar.gz" -C "$audit_dir"
+            for exe in "$app/bin/solidcraft" "$app/bin/solidcraft-cli" "$cli/solidcraft-cli"; do
+              readelf --wide --section-headers "$audit_dir/$exe" | grep -F '.dep-v0'
+            done
+          fi
           ldd target/release/solidcraft
           for appimage in dist/release/*.AppImage; do
             chmod +x "$appimage"
