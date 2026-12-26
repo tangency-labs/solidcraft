@@ -2149,7 +2149,7 @@ fn cylinder_outline(
     };
     // Its length as the sheet draws it, its way on the view's own axes, whatever its turn on the sheet.
     let on_paper = on.frame.to_paper(c.origin + way * c.radius).dist(on.frame.to_paper(c.origin));
-    let offset = basis.dir_to_local(way).normalized()? * on_paper;
+    let offset = cad_geom::sketch::line_direction(Vec2::ZERO, basis.dir_to_local(way))? * on_paper;
     Some(Outline { seen, way, offset })
 }
 
