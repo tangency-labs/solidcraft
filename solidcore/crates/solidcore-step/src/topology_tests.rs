@@ -1708,6 +1708,107 @@ fn repaired_ellipsoid_halves_and_drills_preserve_volume_in_both_frames() {
     assert!(invalid.is_empty(), "{invalid:?}");
 }
 
+// Both signs of y, before and after writing the explicit seam. A valid shell alone
+// does not show whether the Boolean kept the correct side of the meridian.
+fn check_seam_halves(mut s: Solid, a: f64, c: f64) {
+    use solidcore_ops::boolean::{BooleanOp, boolean};
+    use solidcore_ops::check::CheckLevel;
+
+    let half = 2. * PI * a * a * c / 3.;
+    for pass in 0..=1 {
+        if pass == 1 {
+            let file = p21::parse(&written_keeping(&s.brep, |_| true).text).unwrap();
+            assert_eq!(boundary_counts(&file)[1], 1);
+            s = one_solid_with(&file, &KernelTrims);
+            assert!(!s.notes.iter().any(|n| n.contains("closed on themselves") || n.contains("repaired spline seams")), "{:?}", s.notes);
+        }
+        let mut total = 0.;
+        for y in [0., -2. * a] {
+            let (body, _) = solidcore_ops::Body::from_record(&s.brep, true).unwrap();
+            assert!(body.check(CheckLevel::All).unwrap().is_valid());
+            let tool = solidcore_ops::make_box([-2. * a, y, -2. * c], [4. * a, 2. * a, 4. * c]).unwrap();
+            let cut = boolean(body, tool, BooleanOp::Subtract).unwrap().unwrap();
+            let check = cut.check(CheckLevel::All).unwrap();
+            assert!(check.is_valid(), "pass {pass}, y={y}: {check:?}");
+            let volume = cut.mass_properties(1e-9).unwrap().volume;
+            assert!((volume / half - 1.).abs() < 1e-8, "pass {pass}, y={y}: {volume} vs {half}");
+            total += volume;
+        }
+        assert!((total / (2. * half) - 1.).abs() < 1e-8);
+    }
+}
+
+#[test]
+fn large_shifted_seam_halves_survive_step_exchange() {
+    let (a, c) = (1000., 440.);
+    for swap in [false, true] {
+        for reverse in [false, true] {
+            let data = ellipsoid_data(&[[0., 0., -c], [0., 0., c]], (swap, reverse), (a, c), 0., 1e-7, 5.7e-8, ellipsoid_weight);
+            let s = one_solid(&parse(&data));
+            let edge = &s.brep.edges[0];
+            let curve = CurveEval::new(&edge.curve).unwrap();
+            let surface = SurfaceEval::new(s.brep.faces[0].parameters()).unwrap();
+            for t in [0., 2.] {
+                let p = curve.point(t).unwrap();
+                assert!(p.dist(Vec3::new(0., 0., (t - 1.) * c)) <= edge.tolerance);
+                for u in [0., 4.] {
+                    assert!(surface.point(if swap { [t, u] } else { [u, t] }).unwrap().dist(p) <= edge.tolerance);
+                }
+            }
+            check_seam_halves(s, a, c);
+        }
+    }
+}
+
+#[test]
+fn unequal_seam_weights_preserve_halves_through_step_exchange() {
+    let (a, c) = (10., 8.);
+    for both in [false, true] {
+        for reverse in [false, true] {
+            let data = ellipsoid_data(&[[0., 0., -c]], (false, reverse), (a, c), 0., 1e-7, 0., |i, j| {
+                let delta = match (i, j) {
+                    (8, 1) => -2e-10,
+                    (8, 2) => 3e-10,
+                    (0, 3) if both => 4e-10,
+                    _ => 0.,
+                };
+                ellipsoid_weight(i, j) * (1. + delta)
+            });
+            let s = one_solid(&parse(&data));
+            let BSurface::RationalSpline { homogeneous, .. } = s.brep.faces[0].parameters() else { panic!("a spline") };
+            assert_eq!(homogeneous[0], homogeneous[8]);
+            for (j, h) in homogeneous[0].iter().enumerate() {
+                assert_eq!(h[3], ellipsoid_weight(0, j), "both={both}, reverse={reverse}, j={j}");
+            }
+            check_seam_halves(s, a, c);
+        }
+    }
+}
+
+fn source_spline(file: &p21::Exchange) -> BSurface {
+    let (&id, _) = file.entities.iter().find(|(_, e)| e.record("RATIONAL_B_SPLINE_SURFACE").is_some()).unwrap();
+    let source = Reader::new(file, crate::read::Units::default()).surface(id).unwrap();
+    let crate::geom::Surface::BSpline(spline) = &*source else { panic!("a B-spline surface") };
+    map_bspline_surface(spline).unwrap()
+}
+
+#[test]
+fn explicit_seam_with_unequal_weights_preserves_halves() {
+    let (a, c) = (10., 8.);
+    let mut s = one_solid(&spline_ellipsoid(&[], false, (a, c), 0., 1e-7, 0., ellipsoid_weight));
+    let face = &mut s.brep.faces[0];
+    let BSurface::RationalSpline { homogeneous, .. } = face.nurbs.as_mut().unwrap_or(&mut face.surface) else { panic!("a spline") };
+    // Leave the seam edge and all Cartesian controls in place. Only the surface's
+    // last equatorial weight changes, enough to exceed the evaluator's relative cutoff.
+    homogeneous[8][2] = homogeneous[8][2].map(|x| x * (1. + 2e-9));
+    let file = p21::parse(&written_keeping(&s.brep, |_| true).text).unwrap();
+    assert_eq!(boundary_counts(&file)[1], 1);
+    assert_eq!(SurfaceEval::new(&source_spline(&file)).unwrap().domain().period[0], None);
+    let imported = one_solid_with(&file, &KernelTrims);
+    assert_eq!(SurfaceEval::new(imported.brep.faces[0].parameters()).unwrap().domain().period[0], Some(4.));
+    check_seam_halves(imported, a, c);
+}
+
 #[test]
 fn spline_ellipsoid_seam_weights_at_and_near_the_poles_preserve_the_whole_face() {
     let c = 6.280277340791552;
@@ -8849,6 +8950,76 @@ fn a_rational_surface_is_closed_only_while_its_weights_move_it_within_the_tolera
     }
     assert!(moved <= tol, "moved {moved}");
     assert!(closed_within(&tube(1.01 * bound), tol).is_none(), "outside the bound");
+}
+
+#[test]
+fn whole_seam_gap_must_fit_file_uncertainty_even_when_the_evaluator_wraps() {
+    // The evaluator's 1e-9 of the net extent exceeds this 0.5 nm gap.
+    let file = spline_ellipsoid(&[], false, (1000., 440.), 0., 1e-7, 5e-7, ellipsoid_weight);
+    assert_eq!(SurfaceEval::new(&source_spline(&file)).unwrap().domain().period[0], Some(4.));
+    let result = read_solids(&file);
+    assert!(result.solids.is_empty());
+    assert!(result.failures.iter().any(|f| f.message.contains("a face without an edge loop")), "{:?}", result.failures);
+}
+
+#[test]
+fn translated_seam_gap_is_checked_before_division_rounds_it_down() {
+    // At x = 2e8, the equator's stored homogeneous coordinates differ by
+    // 3 ulps of 1.6e8. Dividing before subtracting loses one quarter of the gap.
+    let (x, y, w) = (200000000., 200000000.00000012, 0.8);
+    let tol = 1e-7;
+    assert!((y * w - x * w) / w > tol && (y * w) / w - (x * w) / w < tol);
+    let file = spline_ellipsoid(&[], false, (10., 8.), x - 10., tol, y - x, |i, _| if i == 0 || i == 8 { w } else { 1. });
+    let result = read_solids(&file);
+    assert!(result.solids.is_empty(), "a gap outside file uncertainty was repaired");
+    assert!(result.failures.iter().any(|f| f.message.contains("a face without an edge loop")), "{:?}", result.failures);
+}
+
+#[test]
+fn a_polynomial_seam_accepts_exactly_the_file_tolerance() {
+    let gap = 1. / 1048576.;
+    let patch = BSurface::Spline {
+        u_knots: vec![0., 0., 1., 2., 3., 3.],
+        v_knots: vec![0., 0., 1., 2., 2.],
+        points: [(1., 0.), (-1., 1.), (-1., -1.), (1. + gap, 0.)].map(|(x, y)| vec![[0., 0., -1.], [x, y, 0.], [0., 0., 1.]]).to_vec(),
+    };
+    assert!(Assembly::new(gap.next_down(), None).whole_spline(&patch, &[]).is_err());
+    assert!(Assembly::new(gap, None).whole_spline(&patch, &[]).is_ok());
+}
+
+#[test]
+fn shifted_seam_preserves_independent_row_scales_and_asymmetric_interior() {
+    // A piecewise linear ring between poles. Perturb just the last equatorial
+    // point. Changing the scale of that row would change the last span's speed.
+    for scale in [0.5, 2., 1. + 1e-6, 1. + 5e-10] {
+        for middle in [1., 0.625] {
+            let patch = |gap: f64| {
+                let row = |x, y, w: f64, m: f64| vec![[0., 0., -w, w], [x * w * m, y * w * m, 0., w * m], [0., 0., w, w]];
+                BSurface::RationalSpline {
+                    u_knots: vec![0., 0., 1., 2., 3., 3.],
+                    v_knots: vec![0., 0., 1., 2., 2.],
+                    homogeneous: vec![row(1., 0., 1., 1.), row(-1., 1., 1., middle), row(-1., -1., 1., 1.), row(1. + gap, 0., scale, 1.)],
+                }
+            };
+            let tol = 1e-7;
+            let (fixed, bound) = close_spline_within(&patch(tol / 2.), tol, Some((0, true))).unwrap();
+            assert!(bound <= tol);
+            let BSurface::RationalSpline { homogeneous, .. } = &fixed else { panic!("a rational spline") };
+            assert_eq!(homogeneous[3][1][3], scale);
+            let expected = SurfaceEval::new(&patch(0.)).unwrap();
+            let actual = SurfaceEval::new(&fixed).unwrap();
+            assert_eq!(actual.domain().period, [Some(3.), None]);
+            for u in [0., 0.5, 1.5, 2.5, 3.0_f64.next_down()] {
+                for v in [0.5, 1., 1.5] {
+                    let (p, du, dv) = expected.derivs(u, v).unwrap();
+                    let (q, eu, ev) = actual.derivs(u, v).unwrap();
+                    // On a unit span the linear rational basis derivative is at
+                    // most max(w0/w1,w1/w0), here at most 2 in either direction.
+                    assert!(p.dist(q) <= tol && du.dist(eu) <= 2. * tol && dv.dist(ev) <= 2. * tol, "{scale} {middle} {u} {v}");
+                }
+            }
+        }
+    }
 }
 
 #[test]

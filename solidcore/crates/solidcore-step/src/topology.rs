@@ -2089,54 +2089,87 @@ pub(crate) fn close_spline_within(s: &BSurface, tol: f64, seam: Option<(usize, b
         if !(scale > 0.0 && scale.is_finite()) {
             return None;
         }
-        // A product of two rational curves has proportional weight rows. When
-        // the seam positions already agree to rounding and just one end breaks
-        // this pattern, averaging spreads its error to both sides of the pole.
-        // Keep the end that agrees with every interior profile, in either order.
-        let matches_profile = |line: &[[f64; 4]]| {
-            let net = if d == 0 { &rows } else { &columns };
-            let w = weight_scale(line);
-            net.iter().skip(1).take(net.len().saturating_sub(2)).all(|other| {
-                let v = weight_scale(other);
-                line.iter().zip(other).all(|(p, q)| {
-                    let (x, y) = (p[3] / w, q[3] / v);
-                    x > 0.0 && y > 0.0 && (x - y).abs() <= 4.0 * f64::EPSILON * x.max(y)
-                })
+        // A product of two rational curves has proportional weight rows.
+        // Preserve a matching meridian at its original homogeneous scale when
+        // the two scales agree to the reader's weight tolerance. A distinct
+        // scale belongs to the surface and must survive closing the seam.
+        let net = if d == 0 { &rows } else { &columns };
+        let interior = || net.iter().skip(1).take(net.len().saturating_sub(2));
+        let proportional = |line: &[[f64; 4]], other: &[[f64; 4]]| {
+            let (w, v) = (weight_scale(line), weight_scale(other));
+            line.iter().zip(other).all(|(p, q)| {
+                let (x, y) = (p[3] / w, q[3] / v);
+                x > 0.0 && y > 0.0 && (x - y).abs() <= 4.0 * f64::EPSILON * x.max(y)
             })
         };
-        let coincident = pole_seam
-            && a.iter().zip(b).all(|(x, y)| point(x).zip(point(y)).is_some_and(|(p, q)| p.dist(q) <= 4.0 * f64::EPSILON * p.len().max(q.len())));
-        let keep_first = coincident && matches_profile(a);
-        let keep_last = coincident && matches_profile(b);
+        let matches_profile = |line: &[[f64; 4]]| interior().all(|other| proportional(line, other));
+        // A translated meridian also moves its poles. Compare both with the
+        // collapsed sides so reversing the parameter keeps the same meridian.
+        let pole_gap = |line: &[[f64; 4]]| -> Option<f64> {
+            let mut gap = 0.0_f64;
+            for other in interior() {
+                gap = gap.max(point(line.first()?)?.dist(point(other.first()?)?)).max(point(line.last()?)?.dist(point(other.last()?)?));
+            }
+            Some(gap)
+        };
+        // Disjoint weight errors can spoil both profiles. Only combine controls
+        // at coincident positions, using a shared weight to set the scale.
+        let combined = || {
+            let k = a.iter().zip(b).position(|(x, y)| x[3] == y[3])?;
+            let factor = a.get(k)?[3] / mid.get(k)?[3];
+            let mut line = Vec::new();
+            for ((x, y), m) in a.iter().zip(b).zip(mid) {
+                let (p, q) = (point(x)?, point(y)?);
+                if p.dist(q) > 4.0 * f64::EPSILON * p.len().max(q.len()) {
+                    return None;
+                }
+                let target = m[3] * factor;
+                line.push(if (y[3] - target).abs() < (x[3] - target).abs() { *y } else { *x });
+            }
+            matches_profile(&line).then_some(line)
+        };
+        // Even a small common factor is evidence of a distinct row scale.
+        let copy = if pole_seam && (scale == 1. || ((scale - 1.).abs() <= 1e-9 && !proportional(a, b))) {
+            match (matches_profile(a), matches_profile(b)) {
+                (true, true) if pole_gap(b)? < pole_gap(a)? => Some(b.clone()),
+                (true, _) => Some(a.clone()),
+                (false, true) => Some(b.clone()),
+                (false, false) => combined(),
+            }
+        } else {
+            None
+        };
         let (mut gap, mut moved, mut width, mut weights) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+        let mut positions_differ = false;
         let mut first = Vec::new();
         let mut last = Vec::new();
         for (i, ((x, y), m)) in a.iter().zip(b).zip(mid).enumerate() {
             let (p, q, r) = (point(x)?, point(y)?, point(m)?);
-            // whole_spline checks each collapsed side against its first point. Keep
-            // that pole on both ends of the period, so making the pole exact later
-            // cannot move the surface away from the seam edge built here.
             let pole = pole_seam && (i == 0 || i + 1 == a.len());
-            let left = match (keep_first, keep_last) {
-                (true, false) => *x,
-                (false, true) => y.map(|v| v / scale),
-                _ if pole => *x,
-                _ => mean(x, &y.map(|v| v / scale)),
+            let (left, right) = match &copy {
+                Some(line) => (*line.get(i)?, *line.get(i)?),
+                None => {
+                    let left = if pole { *x } else { mean(x, &y.map(|v| v / scale)) };
+                    (left, left.map(|v| v * scale))
+                }
             };
-            let right = left.map(|v| v * scale);
             if !left.iter().chain(&right).all(|v| v.is_finite()) {
                 return None;
             }
-            gap = gap.max(p.dist(q));
+            // Outward rounding can give a positive bound even for identical
+            // Cartesian controls. It limits a repair, never requests one.
+            positions_differ |= p != q;
+            // Unit weights need no projection. Keep the inclusive comparison
+            // for Cartesian gaps exactly equal to the file uncertainty.
+            gap = gap.max(if x[3] == 1. && y[3] == 1. { p.dist(q) } else { seam_displacement_upper(*x, *y, [p.x, p.y, p.z])? });
             moved = moved.max(seam_displacement_upper(*x, left, [p.x, p.y, p.z])?).max(seam_displacement_upper(*y, right, [q.x, q.y, q.z])?);
             width = width.max(p.dist(r));
             for (old, new) in [(x[3], left[3]), (y[3], right[3])] {
                 let change = (old - new).abs();
                 if change > 0.0 {
-                    // For a copied profile the entire correction falls on one row.
                     // Bound each changed weight against its own denominator:
                     // sum N_i |dw_i| / sum N_i w'_i <= max_i |dw_i| / w'_i.
-                    let denominator = if keep_first != keep_last { new } else { least_weight.min(new) };
+                    let denominator = if copy.is_some() { new } else { least_weight.min(new) };
                     weights = weights.max(next_up(next_up(change) / denominator));
                 }
             }
@@ -2149,7 +2182,7 @@ pub(crate) fn close_spline_within(s: &BSurface, tol: f64, seam: Option<(usize, b
         // is exact, while the weight differences and the arithmetic round outward here.
         let weight_movement = if weights == 0.0 { 0.0 } else { next_up(weights * size) };
         let movement = next_up(moved + weight_movement);
-        let bounded = (gap > 0.0 || (seam.is_some() && weights > 0.0)) && width > 10.0 * tol && movement <= tol;
+        let bounded = (positions_differ || (seam.is_some() && weights > 0.0)) && width > 10.0 * tol && movement <= tol;
         (gap <= tol && movement.is_finite() && (bounded || compatible)).then_some((d, first, last, movement))
     };
     let (d, first, last, movement) = match seam {
