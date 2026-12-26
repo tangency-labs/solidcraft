@@ -358,7 +358,7 @@ pub(super) fn round_over(
         return Ok(None);
     };
     #[cfg(test)]
-    if let Some(edit) = AFTER_SEARCH_COPY.with(std::cell::Cell::take) {
+    if let Some(edit) = AFTER_SEARCH_COPY.with(Cell::take) {
         edit(body);
     }
     let Ok(picks) = super::each_once(&input.edges, edges) else {
@@ -564,8 +564,7 @@ fn give_back(
 thread_local! {
     /// An edit of the body made once, right after [`round_over`] took the copy it searches, as
     /// another thread's could be (unit tests only).
-    static AFTER_SEARCH_COPY: std::cell::Cell<Option<fn(&Body)>> =
-        const { std::cell::Cell::new(None) };
+    static AFTER_SEARCH_COPY: Cell<Option<fn(&Body)>> = const { Cell::new(None) };
 }
 
 #[cfg(test)]
