@@ -93,7 +93,7 @@ fn out_of_step(doc: &Document, sketch: &Sketch) -> bool {
 /// The spline that curve `curve` of sketch `from` is, or is projected from through other sketches.
 /// `None` where it is no spline, or one that evaluating its sketch can give other points: read from
 /// the model, or an offset.
-fn source_shape(doc: &Document, mut from: u64, mut curve: &str) -> Option<Shape> {
+fn source_shape<'a>(doc: &'a Document, mut from: u64, mut curve: &'a str) -> Option<Shape> {
     for _ in 0..=doc.features.len() {
         let sketch = doc.sketch(from).ok()?;
         let c = sketch.curves.get(sketch.curve_index(curve)?)?;
