@@ -54,6 +54,13 @@ fn exceeds(x: f64, bound: f64) -> bool {
 /// net built is certified against the base itself, whatever it is).
 const RECOGNITION: f64 = 1.0e3 * EFF_ZERO;
 
+/// How near a control point of a base must be to the turn of its profile point for the two to be
+/// one point: [`RECOGNITION`] at the scale of `extent`, how far the shape reaches, and the
+/// rounding of coordinates of magnitude `size`.
+pub(crate) fn turn_tolerance(extent: f64, size: f64) -> f64 {
+    RECOGNITION * (1.0 + extent) + 64.0 * f64::EPSILON * size
+}
+
 /// A base's structure as a surface of revolution, its circles along the first parameter of
 /// the net as held (`swapped` when they run along the base's v).
 pub(super) struct Revolution {
@@ -177,7 +184,7 @@ fn recognise_along_u(t: &Nurb, swapped: bool) -> Option<Revolution> {
             (from - axis * from.dot(axis)).length()
         })
         .fold(0.0_f64, f64::max);
-    let near_local = RECOGNITION * (1.0 + extent) + 64.0 * f64::EPSILON * size;
+    let near_local = turn_tolerance(extent, size);
     let w0 = at(0, widest)?.1;
     let mut dirs: Vec<Vec3> = (0..n)
         .map(|i| at(i, widest).map(|(x, _)| (x - origin) / radius))

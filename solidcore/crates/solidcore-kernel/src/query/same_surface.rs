@@ -10,6 +10,8 @@
 //! |------------------|----------|
 //! | [`same_surface`] | (none)   |
 //! | [`Analytic`]     | (none)   |
+//! | [`same_revolution`] | (none) |
+//! | [`same_offset_revolution`] | (none) |
 //!
 //! **The comparison.** A cylinder is a cone of half-angle 0, and a torus with no hole (major
 //! radius within `tol` of 0) is the sphere of its minor radius, as
@@ -56,6 +58,10 @@ use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent3d::Extent3d;
 use crate::math::det;
 use crate::nurbs::math::gamma;
+use crate::offset::construction::sheets::turn_tolerance;
+use crate::surface::face_surface::spline_record;
+use crate::surface::procedural_blend::convert::surface_of;
+use crate::surface::procedural_blend::record::{NurbsSurfaceRecord, OffsetDefinitionRecord};
 use crate::surface::surface::p8::{balls_agree, coaxial_cones_agree, tori_agree};
 use crate::Vec3;
 
@@ -474,6 +480,75 @@ pub fn same_revolution(
     };
     ka.curve
         .proved_together(&k, &ka.interval, &kb.curve, &kb.interval, meridian_tol, &[])
+}
+
+/// Whether two certified offset sheets, given by their definitions `a` and `b`, are one surface
+/// with the same outward side: the one surface of revolution ([`same_revolution`]) moved by the
+/// one distance to the one side. `a_out` and `b_out` say whether the outward normal of the face
+/// on each sheet is its net's own.
+///
+/// The definitions answer it, not the nets. A turned base's net is its circles raised to degree 3
+/// ([`crate::offset::construction::sheets`]), so [`same_revolution`], which reads circles of
+/// degree 2, takes it for no revolution, and a net lies only within its certificate's bound of
+/// the offset.
+///
+/// `tol` bounds how far the distances may differ. The bases are held to a tighter one, how near
+/// a base's own control points must be to its profile's turn for the offset's construction to
+/// take it as turned (`turn_tolerance`), and never a looser one than `tol`: the offset moves
+/// each point along the normal, and two surfaces within `tol` of each other can have normals
+/// that carry their offsets further apart than `tol`. Halves of one turned face agree to
+/// rounding; two faces that only look alike don't, and stay two.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] when `tol` is negative or not finite; those of making the bases'
+/// surfaces and of [`same_revolution`].
+#[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing guards
+pub fn same_offset_revolution(
+    a: &OffsetDefinitionRecord,
+    a_out: bool,
+    b: &OffsetDefinitionRecord,
+    b_out: bool,
+    tol: f64,
+) -> Result<bool> {
+    if !(tol.is_finite() && tol >= 0.0) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "tolerance must be finite and non-negative",
+        ));
+    }
+    // Whether the outward side is the base's own normal's, and the distance towards it. The
+    // net's normal is its base's, turned over by a map that reverses one direction or swaps them.
+    let outward = |d: &OffsetDefinitionRecord, out: bool| {
+        let [bu, bv] = d.map.b;
+        let turned_over = ((bu < 0.0) != (bv < 0.0)) != d.map.swapped;
+        let out = out != turned_over;
+        (out, if out { d.distance } else { -d.distance })
+    };
+    let ((a_out, a_distance), (b_out, b_distance)) = (outward(a, a_out), outward(b, b_out));
+    let apart = (a_distance - b_distance).abs();
+    if !(apart <= tol) {
+        return Ok(false);
+    }
+    let base = |d: &OffsetDefinitionRecord| spline_record(&surface_of(&d.base)?);
+    let near = base_tolerance(&a.base)
+        .max(base_tolerance(&b.base))
+        .min(tol - apart);
+    same_revolution(&base(a)?, a_out, &base(b)?, b_out, near)
+}
+
+/// `turn_tolerance` for the control net of a turned base: its points' largest coordinate and
+/// how far they reach from the first of them.
+fn base_tolerance(net: &NurbsSurfaceRecord) -> f64 {
+    let mut first = None;
+    let (mut extent, mut size) = (0.0_f64, 0.0_f64);
+    for (i, &[x, y, z]) in net.points.iter().enumerate() {
+        let w = net.weights.as_ref().and_then(|w| w.get(i)).unwrap_or(&1.0);
+        let p = Vec3::new(x / w, y / w, z / w);
+        extent = extent.max((p - *first.get_or_insert(p)).length());
+        size = size.max(p.max_dimension());
+    }
+    turn_tolerance(extent, size)
 }
 
 /// Resolve a `PlacedRevolution` directly or recognise a `RationalSpline` as one, adjusting
@@ -1262,5 +1337,117 @@ mod tests {
             forward: false,
         };
         assert!(!same_revolution(&half_pos, true, &rat_b, true, 1e-12).unwrap());
+    }
+
+    /// The offset by `distance` of a quarter of a barrel about z, turned from the quarter
+    /// `quarter` on: the profile (20, 0), (`bulge`, 15), (20, 30) in (r, z), the circles along u
+    /// as they turn, so the base's normal points away from the axis; `reversed`, with the
+    /// profile the other way round, so it points at the axis. The map is the identity.
+    fn barrel_offset(
+        quarter: usize,
+        bulge: f64,
+        reversed: bool,
+        distance: f64,
+    ) -> OffsetDefinitionRecord {
+        use crate::surface::procedural_blend::record::ParameterMapRecord;
+        let around = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)];
+        let ((x0, y0), (x1, y1)) = (around[quarter], around[quarter + 1]);
+        let circle = [
+            (x0, y0, 1.0),
+            (x0 + x1, y0 + y1, core::f64::consts::FRAC_1_SQRT_2),
+            (x1, y1, 1.0),
+        ];
+        let mut profile = [(20.0, 0.0), (bulge, 15.0), (20.0, 30.0)];
+        if reversed {
+            profile.reverse();
+        }
+        let (mut points, mut weights) = (Vec::new(), Vec::new());
+        for (x, y, w) in circle {
+            for (r, z) in profile {
+                points.push([r * x * w, r * y * w, z * w]);
+                weights.push(w);
+            }
+        }
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        OffsetDefinitionRecord {
+            base: NurbsSurfaceRecord {
+                u_degree: 2,
+                v_degree: 2,
+                u_count: 3,
+                v_count: 3,
+                u_knots: knots.clone(),
+                v_knots: knots,
+                points,
+                weights: Some(weights),
+            },
+            distance,
+            bound: 1e-6,
+            map: ParameterMapRecord {
+                a: [0.0, 0.0],
+                b: [1.0, 1.0],
+                swapped: false,
+            },
+        }
+    }
+
+    /// Two quarters of a barrel, offset by 0.5 away from its axis, are one surface where they
+    /// face the same way, however either base or net runs: a base with its profile reversed has
+    /// its normal at the axis, so its distance is -0.5 and its outward side its net's other one,
+    /// and a net that runs against its base in one direction, or swaps the two, turns its normal
+    /// over. Not with another distance, on the other side, or facing the other way.
+    ///
+    /// Two barrels 5e-4 apart in their middle control point are one surface within 1e-3
+    /// ([`same_revolution`]), but their offsets by 100 aren't: at (20, 0) the profile's direction
+    /// is (4, 15) against (4.0005, 15), an angle of 15 * 5e-4 / (4² + 15²) = 3.1e-5, which moves
+    /// the offset there by 3.1e-3. So the bases must agree to rounding, and these are two.
+    #[test]
+    fn same_offset_revolution_asks_the_one_base_the_distance_and_the_side() {
+        let tol = 1e-3;
+        let one = |a: (&OffsetDefinitionRecord, bool), b: (&OffsetDefinitionRecord, bool)| {
+            let answer = same_offset_revolution(a.0, a.1, b.0, b.1, tol).unwrap();
+            let back = same_offset_revolution(b.0, b.1, a.0, a.1, tol).unwrap();
+            assert_eq!(answer, back, "not symmetric");
+            answer
+        };
+        let first = barrel_offset(0, 24.0, false, 0.5);
+        let second = barrel_offset(1, 24.0, false, 0.5);
+        assert!(one((&first, true), (&first, true)));
+        assert!(one((&first, true), (&second, true)));
+        assert!(one((&first, false), (&second, false)));
+        assert!(!one((&first, true), (&second, false)));
+
+        let reversed = barrel_offset(1, 24.0, true, -0.5);
+        assert!(one((&first, true), (&reversed, false)));
+        assert!(!one((&first, true), (&reversed, true)));
+        let mut backwards = second.clone();
+        (backwards.map.a, backwards.map.b) = ([1.0, 0.0], [-1.0, 1.0]);
+        let mut swapped = second.clone();
+        swapped.map.swapped = true;
+        for net in [&backwards, &swapped] {
+            assert!(one((&first, true), (net, false)));
+            assert!(!one((&first, true), (net, true)));
+        }
+
+        for distance in [0.7, -0.5, 0.0] {
+            let other = barrel_offset(1, 24.0, false, distance);
+            assert!(!one((&first, true), (&other, true)), "{distance}");
+        }
+        assert!(!one(
+            (&first, true),
+            (&barrel_offset(1, 24.0, true, 0.5), false)
+        ));
+
+        let (near, far) = (
+            barrel_offset(0, 24.0, false, 100.0),
+            barrel_offset(1, 24.0005, false, 100.0),
+        );
+        let base =
+            |d: &OffsetDefinitionRecord| spline_record(&surface_of(&d.base).unwrap()).unwrap();
+        assert!(same_revolution(&base(&near), true, &base(&far), true, tol).unwrap());
+        assert!(!one((&near, true), (&far, true)));
+
+        for bad in [-1.0, f64::NAN, f64::INFINITY] {
+            assert!(same_offset_revolution(&first, true, &second, true, bad).is_err());
+        }
     }
 }

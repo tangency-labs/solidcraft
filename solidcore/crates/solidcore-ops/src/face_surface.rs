@@ -10,6 +10,7 @@ use solidcore::kernel::Kernel;
 use solidcore::surface::face_evaluation as fe;
 use solidcore::surface::face_surface::{face_surface, FaceSurface as KernelFace};
 use solidcore::surface::procedural_blend::convert::definition_surface;
+use solidcore_record::brep::blend::OffsetDefinitionRecord;
 use solidcore_record::brep::{Brep, Loop, Surface};
 
 use crate::error::{Error, Result};
@@ -482,6 +483,31 @@ pub fn same_revolution(
     let a = solidcore_convert::surface(a).map_err(|_| Error::Argument)?;
     let b = solidcore_convert::surface(b).map_err(|_| Error::Argument)?;
     solidcore::query::same_surface::same_revolution(&a, a_out, &b, b_out, tol)
+        .map_err(crate::error::status)
+}
+
+/// Whether two faces kept as the offsets `a` and `b` (`Face::keeps_offset`) lie on one surface:
+/// the same surface of revolution moved by the same distance to the same side, with the same
+/// outward side, decided from the definitions
+/// (`solidcore::query::same_surface::same_offset_revolution`). `a_out` and `b_out` say whether
+/// a face's outward normal is its net's own, `tol` bounds how far their distances may differ.
+///
+/// # Errors
+///
+/// [`Error::Refused`] for a negative or non-finite tolerance or a base that is no surface; the
+/// kernel's refusals of the comparison.
+pub fn same_offset_revolution(
+    a: &OffsetDefinitionRecord,
+    a_out: bool,
+    b: &OffsetDefinitionRecord,
+    b_out: bool,
+    tol: f64,
+) -> Result<bool> {
+    let (a, b) = (
+        solidcore_convert::blend::offset(a),
+        solidcore_convert::blend::offset(b),
+    );
+    solidcore::query::same_surface::same_offset_revolution(&a, a_out, &b, b_out, tol)
         .map_err(crate::error::status)
 }
 

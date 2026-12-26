@@ -864,7 +864,7 @@ impl Face {
     /// ([`blend::BlendDefinition::Offset`]), with the net that stands for it in `nurbs`
     /// (tangency-labs/solidcraft#32919).
     pub fn keeps_offset(&self) -> bool {
-        self.nurbs.is_some() && self.surface.is_offset()
+        self.surface.kept_offset(self.nurbs.as_ref()).is_some()
     }
 
     /// The surface the face counts as ([`Surface::modelled_on`]): its own, but its net where it
@@ -875,9 +875,17 @@ impl Face {
 }
 
 impl Surface {
-    /// Whether this is the definition of a certified offset sheet.
-    fn is_offset(&self) -> bool {
-        matches!(self, Surface::Blend { definition } if matches!(definition.as_ref(), blend::BlendDefinition::Offset(_)))
+    /// The offset a face on this surface, with the NURBS form `net`, keeps: the definition of a
+    /// certified offset sheet, with the net that stands for it ([`Face::keeps_offset`]). `None`
+    /// for any other face.
+    pub fn kept_offset(&self, net: Option<&Surface>) -> Option<&blend::OffsetDefinitionRecord> {
+        match self {
+            Surface::Blend { definition } if net.is_some() => match definition.as_ref() {
+                blend::BlendDefinition::Offset(offset) => Some(offset),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     /// What a face on this surface, with the NURBS form `net`, counts as wherever its kind is
@@ -889,7 +897,7 @@ impl Surface {
     /// patch's net only draws a surface that is known exactly, so its face is never a spline face.
     pub fn modelled_on<'a>(&'a self, net: Option<&'a Surface>) -> &'a Surface {
         match net {
-            Some(net) if self.is_offset() => net,
+            Some(net) if self.kept_offset(Some(net)).is_some() => net,
             _ => self,
         }
     }

@@ -287,7 +287,7 @@ impl<'a> Faces<'a> {
     }
 
     /// Do faces `a` and `b` lie on one surface: the same analytic surface, the same surface of
-    /// revolution (a kept offset's net among them, [`crate::offset::one_turned_surface`]), or the
+    /// revolution (the kept offsets of one too, [`crate::offset::one_turned_surface`]), or the
     /// very same free-form surface record (pieces cut from one surface)?
     /// Worked out once per pair ([`Faces::same_uncached`]).
     fn same(&self, a: usize, b: usize) -> bool {
@@ -310,13 +310,14 @@ impl<'a> Faces<'a> {
                 Shape::Record(r) => match (r.faces.get(a), r.faces.get(b)) {
                     (Some(x), Some(y)) => {
                         let sides = || crate::offset::record_face_sense(r, a).zip(crate::offset::record_face_sense(r, b));
-                        x.surface == y.surface || crate::offset::one_turned_surface(x.modelled(), y.modelled(), sides, self.tol)
+                        let (on_x, on_y) = ((&x.surface, x.nurbs.as_ref()), (&y.surface, y.nurbs.as_ref()));
+                        x.surface == y.surface || crate::offset::one_turned_surface(on_x, on_y, sides, self.tol)
                     }
                     _ => false,
                 },
                 Shape::Held(h) => match (h.exact(a), h.exact(b)) {
                     (Some(x), Some(y)) => {
-                        let (on_x, on_y) = (x.surface.modelled_on(x.form.as_ref()), y.surface.modelled_on(y.form.as_ref()));
+                        let (on_x, on_y) = ((&x.surface, x.form.as_ref()), (&y.surface, y.form.as_ref()));
                         x.surface == y.surface || crate::offset::one_turned_surface(on_x, on_y, || h.sense(a).zip(h.sense(b)), self.tol)
                     }
                     _ => false,
