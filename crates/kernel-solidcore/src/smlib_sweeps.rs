@@ -130,6 +130,7 @@ pub(crate) fn refuse(what: &str) -> KernelError {
 
 mod imp {
     use cad_geom::det::DetMath;
+    use cad_geom::mitre_box::MitreBox;
     use std::collections::BTreeSet;
 
     use solidcore_ops::sweep::Curve as SkinCurve;
@@ -1360,7 +1361,7 @@ mod imp {
                         cut.holds(p, gap + before.as_ref().map_or(step, |b| b.to_world(*q).dist(p)))
                     } else {
                         // past the mitre and beside the block, as round a tight arc: left standing
-                        (p - cut.at).dot(cut.n) > 1e-6 && !cut.holds(p, 0.0)
+                        cut.past(p) > 1e-6 && !cut.holds(p, 0.0)
                     }
                 });
                 if wrong {
@@ -1628,37 +1629,7 @@ mod imp {
         (behind / m.cos_half) * 1.1 + section_span * 1e-3 + 1e-6
     }
 
-    /// The box a mitre cuts away ([`mitre_box`]), in the corner's frame at `at`: `n` square to the
-    /// mitre's plane, on the side cut away, `u` the corner's axis and `v` square to both.
-    struct MitreBox {
-        at: Vec3,
-        n: Vec3,
-        u: Vec3,
-        v: Vec3,
-        /// From where to where it runs along `u` and `v`.
-        across: [(f64, f64); 2],
-        /// How far it runs along `n` from the mitre's plane.
-        depth: f64,
-        /// How far back along the run the mitre reaches from the corner.
-        back: f64,
-    }
-
-    impl MitreBox {
-        /// Whether `p` lies in the box, or within `margin` of it in each of its directions.
-        fn holds(&self, p: Vec3, margin: f64) -> bool {
-            let d = p - self.at;
-            [(d.dot(self.n), (0.0, self.depth)), (d.dot(self.u), self.across[0]), (d.dot(self.v), self.across[1])]
-                .into_iter()
-                .all(|(x, (from, to))| x >= from - margin && x <= to + margin)
-        }
-    }
-
-    /// What a mitre cuts away: a box on the `+cut_normal` side of the plane through `at` square
-    /// to the unit `cut_normal`, fitted tightly in the corner's orthonormal frame
-    /// `(cut_normal, axis, cut_normal × axis)` around the corner section (`pieces` in
-    /// `(origin, x, y)`) swept along `dir` over both the forward `lead` and the inner-side
-    /// crossing back to the mitre plane. Sizing in the corner frame keeps an out-of-plane profile
-    /// offset along `axis` from bloating the box across the path's plane (#13543, #23185).
+    /// What a mitre cuts away ([`MitreBox`]) of the corner section, `pieces` in `(origin, x, y)`.
     #[allow(clippy::too_many_arguments)]
     fn mitre_box(
         origin: Vec3,
@@ -1672,62 +1643,7 @@ mod imp {
         lead: f64,
         adjacent_arc: Option<(Vec3, Vec3, f64)>,
     ) -> MitreBox {
-        let n = cut_normal;
-        let u = axis;
-        let v = n.cross(u);
-        let cos_half = dir.dot(n).max(1e-6);
-        let ahead = reach_along(origin, x, y, pieces, at, n).max(0.0);
-        let back = ahead / cos_half;
-
-        let u_min = -reach_along(origin, x, y, pieces, at, -u);
-        let u_max = reach_along(origin, x, y, pieces, at, u);
-        let dv = dir.dot(v);
-        let s_v_min = (-back * dv).min(lead * dv);
-        let s_v_max = (-back * dv).max(lead * dv);
-        let v_min = -reach_along(origin, x, y, pieces, at, -v) + s_v_min;
-        let v_max = reach_along(origin, x, y, pieces, at, v) + s_v_max;
-        let n_max = ahead + lead * cos_half;
-
-        // When the adjacent segment is a circular arc, bound how far rotating the corner section
-        // around the arc's axis over `back / radius` can move it in each cutter coordinate. For a
-        // coplanar arc (`arc_axis ∥ u`), `u_perp` and `u × arc_axis` are both zero, so `arc_pad_u`
-        // stays zero and straight/coplanar runs remain tightly bounded along `u`.
-        let (arc_pad_u, arc_pad_v, arc_pad_n) = match adjacent_arc {
-            Some((center, arc_axis, arc_angle)) if back > 0.0 => {
-                let radius = at.dist(center);
-                match arc_axis.normalized() {
-                    Some(k) if radius > 0.0 => {
-                        let theta = ((back / radius) * 1.1).min(arc_angle.abs());
-                        let one_minus_cos = if theta >= std::f64::consts::PI { 2.0 } else { 1.0 - theta.det_cos() };
-                        let sin_bound = if theta >= std::f64::consts::FRAC_PI_2 { 1.0 } else { theta.det_sin() };
-                        let arc_disp = |w: Vec3| -> f64 {
-                            let w_perp = w - k * w.dot(k);
-                            let w_cross = w.cross(k);
-                            let r_w = if w_perp.len() > 1e-12 {
-                                reach_along(origin, x, y, pieces, center, w_perp).abs().max(reach_along(origin, x, y, pieces, center, -w_perp).abs())
-                            } else {
-                                0.0
-                            };
-                            let c_w = if w_cross.len() > 1e-12 {
-                                reach_along(origin, x, y, pieces, at, w_cross).abs().max(reach_along(origin, x, y, pieces, at, -w_cross).abs())
-                            } else {
-                                0.0
-                            };
-                            one_minus_cos * r_w + sin_bound * c_w
-                        };
-                        (arc_disp(u), arc_disp(v), arc_disp(n))
-                    }
-                    _ => (0.0, 0.0, 0.0),
-                }
-            }
-            _ => (0.0, 0.0, 0.0),
-        };
-        let pad_u = 0.05 * (u_max - u_min).max(0.0) + arc_pad_u + 1e-3;
-        let pad_v = 0.05 * (v_max - v_min).max(0.0) + 0.05 * (lead + back) + arc_pad_v + 1e-3;
-        let pad_n = 0.05 * n_max.max(0.0) + arc_pad_n + 1e-3;
-
-        let across = [(u_min - pad_u, u_max + pad_u), (v_min - pad_v, v_max + pad_v)];
-        MitreBox { at, n, u, v, across, depth: n_max + pad_n, back }
+        MitreBox::new(|from, d| reach_along(origin, x, y, pieces, from, d), at, dir, cut_normal, axis, lead, adjacent_arc)
     }
 
     /// The solid a mitre cuts away: [`mitre_box`]'s.
