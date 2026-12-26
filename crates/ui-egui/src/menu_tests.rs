@@ -171,10 +171,15 @@ fn a_sketch_curve_in_the_viewport_offers_the_sketch_menu() {
     };
     app.run("select.set", json!({"items": [{"type": "external_sketch_curve", "sketch": sketch, "id": curve}]})).unwrap();
     let items = context_menu::items(&app, &Target::Viewport);
-    // Item for item the browser row's menu, with the viewport's Clear Selection after it.
+    // Item for item the browser row's menu, with Normal to Selection for the picked curve after
+    // Look At, and the viewport's Clear Selection at the end.
     let row = context_menu::items(&app, &Target::Sketch { id: sketch });
     let labels = |v: &[Item]| v.iter().map(|i| i.label.clone()).collect::<Vec<_>>();
-    assert_eq!(labels(&items), [labels(&row), vec![String::new(), "Clear Selection".to_string()]].concat());
+    let mut expected = labels(&row);
+    let look_at = expected.iter().position(|label| label == "Look At").expect("the sketch's menu has Look At");
+    expected.insert(look_at + 1, "Normal to Selection".to_string());
+    expected.extend([String::new(), "Clear Selection".to_string()]);
+    assert_eq!(labels(&items), expected);
     let edit = find(&items, "Edit Sketch");
     assert_eq!(edit.id, "ui.editSketch");
     assert_eq!(edit.params, Some(json!({"sketch": sketch})));

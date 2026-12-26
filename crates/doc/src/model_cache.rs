@@ -329,6 +329,14 @@ impl std::io::Write for UpTo {
     }
 }
 
+/// What `record` takes in a list of records: its text and the comma after it. Counted, not
+/// written out: a large design's records would each be held again as text (#37289).
+/// `usize::MAX` for one that cannot be written.
+fn record_len(record: &Json) -> usize {
+    let mut text = UpTo { left: usize::MAX };
+    serde_json::to_writer(&mut text, record).map_or(usize::MAX, |()| (usize::MAX - text.left).saturating_add(1))
+}
+
 fn hex(v: u64) -> String {
     format!("{v:016x}")
 }
@@ -586,13 +594,14 @@ impl Writer {
             return *i;
         }
         let names = crate::naming::names(b);
-        // A Split Face piece's former name follows (only then, so other records read as before).
+        // A face's former names follow (only then, so other records read as before).
         let info: Vec<Json> = names
             .info
             .iter()
-            .map(|i| match &i.former {
-                Some(former) => json!([i.aliases, i.bounds, i.verified, i.synonyms, former]),
-                None => json!([i.aliases, i.bounds, i.verified, i.synonyms]),
+            .map(|i| match (&i.former, &i.edge_former) {
+                (former, Some(edge_former)) => json!([i.aliases, i.bounds, i.verified, i.synonyms, former, edge_former]),
+                (Some(former), None) => json!([i.aliases, i.bounds, i.verified, i.synonyms, former]),
+                (None, None) => json!([i.aliases, i.bounds, i.verified, i.synonyms]),
             })
             .collect();
         self.names.push(json!({"faces": *names.faces, "info": info}));
@@ -1193,7 +1202,14 @@ impl PendingChecks {
 /// A face's [`FaceInfo`] as the model cache keeps it: its aliases, bounds, whether exact, its
 /// synonyms and, for a Split Face piece, the name it had before (absent in records without one).
 #[derive(serde::Deserialize)]
-struct SavedFaceInfo(Vec<String>, std::collections::BTreeSet<String>, bool, Vec<String>, #[serde(default)] Option<String>);
+struct SavedFaceInfo(
+    Vec<String>,
+    std::collections::BTreeSet<String>,
+    bool,
+    Vec<String>,
+    #[serde(default)] Option<String>,
+    #[serde(default)] Option<String>,
+);
 
 /// `T` read from a saved record where it is: `serde_json::from_value` would take a copy of the
 /// record's whole JSON first.
@@ -1253,7 +1269,14 @@ impl SavedModel {
             }
             let info = info
                 .into_iter()
-                .map(|SavedFaceInfo(aliases, bounds, verified, synonyms, former)| FaceInfo { aliases, synonyms, bounds, verified, former })
+                .map(|SavedFaceInfo(aliases, bounds, verified, synonyms, former, edge_former)| FaceInfo {
+                    aliases,
+                    synonyms,
+                    bounds,
+                    verified,
+                    former,
+                    edge_former,
+                })
                 .collect();
             names.push(Arc::new(Names::new(faces, info)));
         }
@@ -1885,7 +1908,7 @@ impl SavedModel {
             out
         };
         // What each record takes in the file.
-        let bytes = |list: &[Json]| list.iter().map(|r| serde_json::to_vec(r).map_or(usize::MAX, |b| b.len().saturating_add(1))).collect::<Vec<_>>();
+        let bytes = |list: &[Json]| list.iter().map(record_len).collect::<Vec<_>>();
         let (state_bytes, body_bytes) = (bytes(states.as_slice()), bytes(model_bodies.as_slice()));
         let (name_bytes, sketch_bytes) = (bytes(names.as_slice()), bytes(sketches.as_slice()));
         // What each state's feature took to evaluate, and the final state.
@@ -2042,14 +2065,19 @@ impl SavedModel {
             o.insert("before".into(), json!(before));
             out_rounds.push(r);
         }
-        let mut records = json!({
-            "features": out_features, "states": out_states, "model_bodies": out_bodies, "names": kept_of(names.as_slice(), &names_used),
-            "sketches": kept_of(sketches.as_slice(), &sketches_used), "threads": threads, "rounds": out_rounds,
-            "sketch_key_sets": key_sets,
-            "named_faces": named_faces,
-        });
+        let mut records = moved([
+            ("features", Json::Array(out_features)),
+            ("states", Json::Array(out_states)),
+            ("model_bodies", Json::Array(out_bodies)),
+            ("names", Json::Array(kept_of(names.as_slice(), &names_used))),
+            ("sketches", Json::Array(kept_of(sketches.as_slice(), &sketches_used))),
+            ("threads", Json::Array(threads)),
+            ("rounds", Json::Array(out_rounds)),
+            ("sketch_key_sets", Json::Array(key_sets)),
+            ("named_faces", Json::Array(named_faces)),
+        ]);
         if let (Some(_), Some(out)) = (self.records.get("surface_sheets"), records.as_object_mut()) {
-            out.insert("surface_sheets".into(), json!(surface_sheets));
+            out.insert("surface_sheets".into(), Json::Array(surface_sheets));
         }
         // The check mode the results were evaluated under, as the model records it (a model
         // that records none stays without one: adopting it is refused either way).
@@ -2943,6 +2971,14 @@ fn has_modelled_tap(doc: &Document) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A record counts as its text and one comma: `{"a":"é\n"}` is `{"a":"` (6 bytes), `é` (2),
+    /// the escaped newline (2) and `"}` (2), 12 bytes, so 13 with the comma. `[]` is 2, so 3.
+    #[test]
+    fn a_record_is_counted_as_it_is_written() {
+        assert_eq!(record_len(&json!({"a": "é\n"})), 13);
+        assert_eq!(record_len(&json!([])), 3);
+    }
     use cad_values::Vec2;
     use solidcraft_sketch::Sketch;
 
@@ -3316,6 +3352,43 @@ mod tests {
         assert!(saved.records["features"][1]["results"].get("offset").is_none());
     }
 
+    #[test]
+    fn opening_a_saved_cut_with_an_old_boolean_tag_rechecks_only_the_cut() {
+        use kernel::result_versions::{Family, version};
+        let mut doc = Document::new("saved cut validation");
+        for (corner, size, operation) in [("0", "20", Operation::NewBody), ("15", "10", Operation::Cut)] {
+            doc.add_feature(
+                FeatureKind::Box {
+                    corner: std::array::from_fn(|_| crate::Expr::from(corner)),
+                    length: size.into(),
+                    width: size.into(),
+                    height: size.into(),
+                    centred: false,
+                    operation,
+                    turn: None,
+                },
+                None,
+            )
+            .unwrap();
+        }
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        let mut saved = model.saved(&doc).unwrap();
+        let current = version(Family::Boolean);
+        assert_eq!(saved.records["features"][1]["results"]["boolean"], json!(current));
+        saved.records["features"][1]["results"]["boolean"] = json!(current - 1);
+        let kept = saved.up_to_first_changed(&doc).unwrap();
+        assert!(kept.records["features"][0].get("state").is_some());
+        assert!(kept.records["features"][1].get("state").is_none());
+        let rebuilt = Model::adopt(&doc, &kept).unwrap();
+        assert_eq!(rebuilt.last_recomputed, 1);
+        assert!(rebuilt.results.iter().all(|r| r.error.is_none()));
+        let fresh = rebuilt.saved(&doc).unwrap();
+        assert_eq!(fresh.records["features"][1]["results"]["boolean"], json!(current));
+        assert_eq!(Model::adopt(&doc, &fresh.up_to_first_changed(&doc).unwrap()).unwrap().last_recomputed, 0);
+    }
+
     /// A box, then a 20 x 20 square sketched beside it and extruded: the sketch's id.
     fn box_and_extruded_sketch(doc: &mut Document) -> u64 {
         doc.add_feature(
@@ -3510,6 +3583,7 @@ mod tests {
                 extent: serde_json::from_value(json!({"distance": "10"})).unwrap(),
                 to_next: false,
                 whole_curves: false,
+                omit_construction: false,
             },
             None,
         )
