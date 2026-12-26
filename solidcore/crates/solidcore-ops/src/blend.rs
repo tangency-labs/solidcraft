@@ -11447,12 +11447,16 @@ fn blend_running_out(
     let Some((plans, expect, separation)) = planned else {
         return Ok(None);
     };
-    if let Some(separation) = separation {
+    let mut clipped = if let Some(separation) = separation {
         let stop = crate::cancel::current();
-        if !chamfer_cuts_are_apart(&snapshot, &plans, separation.pairs(stop.as_ref()))? {
+        let Some(cuts) = separate_chamfer_cuts(&snapshot, &plans, separation.pairs(stop.as_ref()))?
+        else {
             return Ok(None);
-        }
-    }
+        };
+        cuts
+    } else {
+        HashMap::new()
+    };
     // a chamfer that keeps the far edge leaves all that stands on its faces standing, and never
     // a piece loose: what stood on the floor of a pocket in the strip it takes off, say. One
     // through a wall leaves none loose either: a rim that nothing holds together would fall in two
@@ -11473,9 +11477,9 @@ fn blend_running_out(
     let mut built = None;
     // The next run is last. A fill that would weld a loose solid is put
     // back once, stopped short of it where it reaches that solid's edge.
-    let mut runs = plans;
+    let mut runs: Vec<_> = plans.into_iter().enumerate().collect();
     runs.reverse();
-    while let Some(run) = runs.pop() {
+    while let Some((index, run)) = runs.pop() {
         let p = &run;
         let out: &Body = built.as_ref().unwrap_or(&snapshot);
         // A connected piece may have carried the same section across two picks.
@@ -11491,15 +11495,21 @@ fn blend_running_out(
                 continue;
             }
         }
-        // Mitred cuts use the original material. A previous fill can
+        // Mitred cuts and pieces proved separate use the original material. A previous fill can
         // change the backing face of a split straight edge as well.
-        let source = if p.cut_together || (p.concave && (p.has_stops() || p.shared)) {
+        let clipped_piece = clipped.remove(&index).map(|(piece, _)| piece);
+        let source = if clipped_piece.is_some()
+            || p.cut_together
+            || (p.concave && (p.has_stops() || p.shared))
+        {
             &snapshot
         } else {
             out
         };
         let mut prism = Prism::of(p);
-        let within = if p.concave {
+        let within = if clipped_piece.is_some() {
+            clipped_piece
+        } else if p.concave {
             backed_fill(source, &prism, p)?
         } else {
             crate::boolean::boolean(source.copy()?, prism.body(p)?, crate::BooleanOp::Intersect)?
@@ -11553,7 +11563,7 @@ fn blend_running_out(
         // Where that section cannot be cut, the round is built as it was planned.
         match flush_past_side(p, &pieces, source, out) {
             Ok(Some(flush)) => {
-                runs.push(flush);
+                runs.push((index, flush));
                 continue;
             }
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
@@ -11623,7 +11633,7 @@ fn blend_running_out(
             let Some(short) = p.short_of_loose() else {
                 return Ok(None);
             };
-            runs.push(short);
+            runs.push((index, short));
             continue;
         }
         if let Some(limits) = &limits {
@@ -12462,13 +12472,13 @@ fn blend_pieces(within: &Body, p: &solidcore::blend::run_out::RunOut) -> Result<
     Ok(pieces)
 }
 
-/// Prove each pair separate on the original body. Cache the clipped pieces for contact checks
-/// with the body's tolerance, including pieces whose world-axis boxes overlap.
-fn chamfer_cuts_are_apart(
+/// Prove each pair separate on the original body and return their clipped pieces for subtraction.
+/// The contact check uses the body's tolerance, including for pieces with overlapping boxes.
+fn separate_chamfer_cuts(
     body: &Body,
     plans: &[solidcore::blend::run_out::RunOut],
     pairs: impl Iterator<Item = solidcore::Result<[usize; 2]>>,
-) -> Result<bool> {
+) -> Result<Option<HashMap<usize, (Body, f64)>>> {
     use std::collections::hash_map::Entry;
 
     let tolerance = body.tolerance()?;
@@ -12478,7 +12488,7 @@ fn chamfer_cuts_are_apart(
         for index in [a, b] {
             if let Entry::Vacant(slot) = cuts.entry(index) {
                 let Some(plan) = plans.get(index) else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 let Some(within) = crate::boolean::boolean(
                     body.copy()?,
@@ -12486,23 +12496,23 @@ fn chamfer_cuts_are_apart(
                     crate::BooleanOp::Intersect,
                 )?
                 else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 let Ok([piece]) = <[Body; 1]>::try_from(blend_pieces(&within, plan)?) else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 let tolerance = tolerance.max(plan.tolerance).max(piece.tolerance()?);
                 slot.insert((piece, tolerance));
             }
         }
         let Some(((a, tol_a), (b, tol_b))) = cuts.get(&a).zip(cuts.get(&b)) else {
-            return Ok(false);
+            return Ok(None);
         };
         if a.meets(b, tol_a.max(*tol_b))? {
-            return Ok(false);
+            return Ok(None);
         }
     }
-    Ok(true)
+    Ok(Some(cuts))
 }
 
 /// Run-out `p` closed along the narrow face it runs past
