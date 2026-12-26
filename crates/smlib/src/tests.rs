@@ -167,6 +167,8 @@ const NO_KERNEL: &[&str] = &[
     "kept_edges",
     // whether a blend since the scope left a ride on an edge out: the same, no kernel call
     "left_a_ride",
+    // whether a chamfer since the scope cut past an edge it was to keep: a count too
+    "cut_past",
     // the body told checked for the next blend of it (its stamp read under its lock), no kernel call
     "with_input_checked",
     // how far a taper reached before its walls closed, from the profile: arithmetic, no kernel call
@@ -214,6 +216,10 @@ const ANSWERING: &[&str] = &[
     "fillet_variable_edge",
     "fillet_variable_chain",
     "fillet_variable_chain_edges",
+    "fillet_measured_chain",
+    "fillet_measured_chain_edges",
+    "hold_line_radii",
+    "hold_line_radii_edges",
     "chamfer_sides",
     "chamfer_sides_edges",
     "chamfer_sides_firsts",
@@ -225,6 +231,7 @@ const ANSWERING: &[&str] = &[
     "shell_faces_with_walls",
     "curved_wall_at_four_face_corner",
     "offset_faces_by_index",
+    "offset_faces_keeping_rounds",
     "offset_faces",
     "transform_face",
     "thicken",
@@ -247,12 +254,14 @@ const ANSWERING: &[&str] = &[
     "extend_sheet_measured",
     "extend_sheet_keeping_splits",
     "extend_distances_at_corners",
+    "extend_room_to_a_turn",
     "face_points",
     "trim_by_dropped_curves",
     "trim_faces_by_curves",
     "stitch",
     "stitch_at_requested_tolerance",
     "stitch_uncovered",
+    "stitch_imported",
     "sheet_from_net",
     "offset_sheet",
     "offset_sheet_joined",
@@ -415,6 +424,11 @@ fn every_entry_point_answers() {
     says("fillet_variable_edge", a.fillet_variable_edge(0, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
     says("fillet_variable_chain", a.fillet_variable_chain(&edge, 0.1, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
     says("fillet_variable_chain_edges", a.fillet_variable_chain_edges(&[0], p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
+    says("fillet_measured_chain", a.fillet_measured_chain(&edge, 0.1, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
+    says("fillet_measured_chain_edges", a.fillet_measured_chain_edges(&[0], p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
+    let hold = [p(0.0, 8.0, 10.0), p(10.0, 8.0, 10.0)];
+    says("hold_line_radii", a.hold_line_radii(&edge, 0.1, p(0.0, 10.0, 10.0), &hold, hold[0]));
+    says("hold_line_radii_edges", a.hold_line_radii_edges(&[0], p(0.0, 10.0, 10.0), &hold, hold[0]));
     says("chamfer_sides", a.chamfer_sides(&edge, 0.1, 1.0, ChamferSecond::Distance(2.0), p(0.0, 0.0, 1.0)));
     says("chamfer_sides_edges", a.chamfer_sides_edges(&[0], 1.0, ChamferSecond::Distance(2.0), p(0.0, 0.0, 1.0)));
     says("chamfer_sides_firsts", a.chamfer_sides_firsts(&edge, 0.1, 1.0, ChamferSecond::Distance(2.0), &[p(0.0, 0.0, 1.0)]));
@@ -429,6 +443,7 @@ fn every_entry_point_answers() {
     says("offset_faces", a.offset_faces(&top, 0.1, 1.0));
     says("offset_faces_by_index", a.offset_faces_by_index(&[0], 1.0).map(|(moved, _)| moved));
     assert!(a.offset_faces_by_index(&[usize::MAX], 1.0).is_err());
+    assert!(a.offset_faces_keeping_rounds(&[usize::MAX], &[], 1.0).is_err());
     let lost_face = crate::PickedFace { index: usize::MAX, at: top[0], tolerance: 0.1 };
     assert!(a.transform_face(lost_face, p(0.0, 0.0, 1.0), top[0], p(0.0, 0.0, 1.0), 0.0).is_err());
     says("thicken", a.thicken(1.0, false));
@@ -458,6 +473,7 @@ fn every_entry_point_answers() {
     says("extend_sheet_measured", sheet.extend_sheet_measured(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural, Measure::AtMiddle));
     says("extend_sheet_keeping_splits", sheet.extend_sheet_keeping_splits(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural, Measure::AtMiddle));
     says("extend_distances_at_corners", sheet.extend_distances_at_corners(&[p(5.0, 0.0, 5.0)], 0.1, 1.0, Continuation::Natural));
+    says("extend_room_to_a_turn", sheet.extend_room_to_a_turn(&[p(5.0, 0.0, 5.0)], 0.1));
     assert!(sheet.extend_distances_at_corners(&[], 0.1, 1.0, Continuation::Natural).is_err());
     assert!(a.extend_distances_at_corners(&[p(5.0, 10.0, 10.0)], 0.1, f64::NAN, Continuation::Natural).is_err());
     says("face_points", a.face_points());
@@ -466,6 +482,7 @@ fn every_entry_point_answers() {
     says("stitch", sheet.stitch(0.1));
     says("stitch_at_requested_tolerance", sheet.stitch_at_requested_tolerance(0.1));
     says("stitch_uncovered", sheet.stitch_uncovered(0.1));
+    says("stitch_imported", sheet.stitch_imported(0.1));
     says("sheet_from_net", Brep::sheet_from_net([1, 1], None, &[vec![[0.0; 3], [1.0, 0.0, 0.0]], vec![[0.0, 1.0, 0.0], [1.0, 1.0, 0.0]]], None));
     says("sheet_from_net", Brep::sheet_from_net([3, 3], None, &[vec![[f64::NAN; 3]]], None));
     says("offset_sheet", sheet.offset_sheet(1.0));
