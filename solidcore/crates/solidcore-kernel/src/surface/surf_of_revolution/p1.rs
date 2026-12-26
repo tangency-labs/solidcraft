@@ -264,7 +264,7 @@ pub(crate) fn gen_adjust_step_interval(k: &Kernel, c: &mut Curve, ivl: &Extent1d
 
 /// `GetOrCreateGwNurbPointer` of a generator: makes the NURB of an analytic kind when
 /// missing (status ignored).
-fn gen_ensure_nurb(k: &Kernel, c: &mut Curve) -> Result<()> {
+pub(crate) fn gen_ensure_nurb(k: &Kernel, c: &mut Curve) -> Result<()> {
     match c.kind_mut() {
         CurveKind::BSpline(_) => Ok(()),
         CurveKind::Ellipse(e) => {
@@ -2659,10 +2659,12 @@ impl crate::geom::content::Content for SurfOfRevolution {
 mod tests {
     use super::*;
     use crate::curve::line::{BoundedLineOptions, Line};
+    use crate::geom::assert_array::ObjectKey;
     use crate::math::INFINITE_PARAMETER;
     use crate::nurbs::b_spline_curve::p1::NurbCircleParam;
     use crate::nurbs::crv_basic::Curve as NurbCurve;
     use crate::nurbs::math::{CPoint, NOW};
+    use crate::surface::surface::Surface;
 
     fn k() -> Kernel {
         Kernel::default()
@@ -3273,9 +3275,9 @@ mod tests {
                 "{name} at {uv:?}: back at {back:?}"
             );
         }
-        let surface = crate::surface::surface::Surface::from(s);
+        let surface = Surface::from(s);
         let mut reports = crate::geom::assert_array::AssertArray::new();
-        let key = crate::geom::assert_array::ObjectKey(1);
+        let key = ObjectKey(1);
         let valid = surface.assert_valid(&k, Some(&mut reports), 2, key);
         assert!(valid.unwrap(), "{name}: {:?}", reports.reports());
     }
@@ -3340,6 +3342,450 @@ mod tests {
                 assert_converts(&format!("X axis {x:?}, [{start}, {end}]"), s);
             }
         }
+    }
+
+    /// The largest distance of `off` from the offset of `s` by `d`, worked out from the
+    /// profile alone. `S(u, v) = Rz(u) P(v)` has the normal `Rz(u) N(v)` with `N` along
+    /// `(z x P) x P'` (the other way with u and v swapped), so the offset is the revolution of
+    /// `P + d N`: every point of `off` must have the radius and height of a point of that
+    /// curve (4000 chords, within 1e-7 of it here), and its corners must be the corners of `s`
+    /// moved by `d N`.
+    fn distance_from_the_true_offset(s: &SurfOfRevolution, off: &Surface, d: f64) -> f64 {
+        let k = k();
+        let domain = s.step_uv_domain();
+        let side = if s.swap_uv() { -d } else { d };
+        let moved = |u: f64, v: f64| {
+            let at = |v| s.evaluate_step_point(&k, Point2::new(u, v)).unwrap();
+            let p = at(v);
+            // the derivative to second order, from points inside the profile
+            let h = if v + 2e-5 <= domain.max().y {
+                1e-5
+            } else {
+                -1e-5
+            };
+            let tangent = (4.0 * at(v + h) - at(v + 2.0 * h) - 3.0 * p) / h;
+            let n = Vec3::Z.cross(p).cross(tangent);
+            p + side / n.length() * n
+        };
+        let (from, to) = (domain.min(), domain.max());
+        let meridian: Vec<(f64, f64)> = (0..=4000)
+            .map(|i| moved(from.x, from.y + (to.y - from.y) * f64::from(i) / 4000.0))
+            .map(|p| (det::hypot(p.x, p.y), p.z))
+            .collect();
+        let nat = off.natural_uv_domain_with_nurb(&k).unwrap();
+        let point = |a: f64, b: f64| {
+            let (a, b) = if s.swap_uv() { (b, a) } else { (a, b) };
+            off.evaluate_point(&k, nat.evaluate(a, b)).unwrap()
+        };
+        let mut worst = 0.0_f64;
+        for (a, u) in [(0.0, from.x), (1.0, to.x)] {
+            for (b, v) in [(0.0, from.y), (1.0, to.y)] {
+                worst = worst.max(point(a, b).distance(moved(u, v)));
+            }
+        }
+        for i in 0..=8 {
+            for j in 0..=8 {
+                let q = point(f64::from(i) / 8.0, f64::from(j) / 8.0);
+                let (r, z) = (det::hypot(q.x, q.y), q.z);
+                let nearest = meridian.windows(2).fold(f64::INFINITY, |best, w| {
+                    let ((r0, z0), (r1, z1)) = (w[0], w[1]);
+                    let (dr, dz) = (r1 - r0, z1 - z0);
+                    let t = ((r - r0) * dr + (z - z0) * dz) / (dr * dr + dz * dz);
+                    let t = t.clamp(0.0, 1.0);
+                    best.min(det::hypot(r - r0 - t * dr, z - z0 - t * dz))
+                });
+                worst = worst.max(nearest);
+            }
+        }
+        worst
+    }
+
+    /// solidcraft#33592: the offset of a surface of revolution is at its distance along the
+    /// surface's normal, wherever the profile lies about the axis and wherever the sweep
+    /// starts, and it passes the surface check. The copies of the sweep circle were flipped to
+    /// the other side of the axis for a sweep starting between 90 and 270 degrees, and the
+    /// profile was moved within the frame's x-z plane whether it lay there or not.
+    #[test]
+    fn an_offset_lies_along_the_normals_whatever_the_profile_and_sweep() {
+        let k = k();
+        let profiles = [
+            ("line in the xz plane", slanted_line(0.0, 1.0)),
+            (
+                "cubic in the xz plane",
+                cubic(
+                    &[
+                        [2.0, 0.0, 0.0],
+                        [2.3, 0.0, 1.0],
+                        [2.1, 0.0, 2.0],
+                        [2.5, 0.0, 3.0],
+                    ],
+                    0.0,
+                    1.0,
+                ),
+            ),
+            (
+                "cubic beside the axis",
+                cubic(
+                    &[
+                        [2.0, 0.0, 0.0],
+                        [2.0, 1.0, 1.0],
+                        [2.5, 2.0, 2.0],
+                        [2.0, 3.0, 3.0],
+                    ],
+                    0.0,
+                    1.0,
+                ),
+            ),
+            (
+                "cubic in space",
+                cubic(
+                    &[
+                        [2.0, 0.0, 0.0],
+                        [2.0, 2.0, 1.0],
+                        [0.0, 3.0, 2.0],
+                        [-2.0, 2.0, 3.0],
+                    ],
+                    0.0,
+                    1.0,
+                ),
+            ),
+        ];
+        let sweeps = [
+            (0.0, 360.0),
+            (0.0, 90.0),
+            (80.0, 170.0),
+            (100.0, 200.0),
+            (200.0, 260.0),
+            (280.0, 350.0),
+            (-60.0, 30.0),
+            (-120.0, 60.0),
+        ];
+        let mut wrong = Vec::new();
+        for (name, profile) in &profiles {
+            for (from, to) in sweeps {
+                for x in [Vec3::X, -Vec3::X] {
+                    for swap in [false, true] {
+                        let domain = Extent2d::from_bounds(from, 0.0, to, 1.0);
+                        let y = Vec3::Z.cross(x);
+                        let gen = profile.clone();
+                        let mut s =
+                            SurfOfRevolution::new(&k, gen, Vec3::ZERO, x, y, domain, swap).unwrap();
+                        s.make_nurb(&k).unwrap();
+                        let surface = Surface::from(s.clone());
+                        for d in [0.1, -0.1] {
+                            let off = surface.create_offset_surface(&k, d, 1e-6).unwrap().unwrap();
+                            let e = distance_from_the_true_offset(&s, &off, d);
+                            let valid = off.assert_valid(&k, None, 2, ObjectKey(1)).unwrap();
+                            if e.is_nan() || e > 1e-6 || !valid {
+                                wrong.push(format!(
+                                    "{name}, [{from}, {to}], X {:+}, swapped {swap}, by {d}: {e:.3e} off, valid {valid}",
+                                    x.x
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// The largest distance, in radius and height, of the points `P + d N` of `s`'s profile for
+    /// `v` in `[low, high]` from the profile of `off` (the true offset's points, against `off`'s
+    /// meridian at its first angle as 50000 chords). Unlike [`distance_from_the_true_offset`] it
+    /// measures a stretch of the profile only, away from where it touches the axis. The chords
+    /// are within `L^2 k / (8 n^2)` of the meridian, under 4e-8 for the length `L < 13` and the
+    /// curvature `k <= 4` of the profiles here.
+    fn distance_to_the_offset_profile(
+        s: &SurfOfRevolution,
+        off: &Surface,
+        d: f64,
+        low: f64,
+        high: f64,
+    ) -> f64 {
+        let k = k();
+        let domain = s.step_uv_domain();
+        let side = if s.swap_uv() { -d } else { d };
+        let u = domain.min().x;
+        let at = |v| s.evaluate_step_point(&k, Point2::new(u, v)).unwrap();
+        let nat = off.natural_uv_domain_with_nurb(&k).unwrap();
+        let meridian: Vec<(f64, f64)> = (0..=50000)
+            .map(|i| {
+                let (a, b) = (0.0, f64::from(i) / 50000.0);
+                let (a, b) = if s.swap_uv() { (b, a) } else { (a, b) };
+                off.evaluate_point(&k, nat.evaluate(a, b)).unwrap()
+            })
+            .map(|p| (det::hypot(p.x, p.y), p.z))
+            .collect();
+        let mut worst = 0.0_f64;
+        for i in 0..=60 {
+            let v = low + (high - low) * f64::from(i) / 60.0;
+            let p = at(v);
+            let h = 1e-5;
+            let tangent = (at(v + h) - at(v - h)) * (0.5 / h);
+            let n = Vec3::Z.cross(p).cross(tangent);
+            let q = p + side / n.length() * n;
+            let (r, z) = (det::hypot(q.x, q.y), q.z);
+            let nearest = meridian.windows(2).fold(f64::INFINITY, |best, w| {
+                let ((r0, z0), (r1, z1)) = (w[0], w[1]);
+                let (dr, dz) = (r1 - r0, z1 - z0);
+                let t = (((r - r0) * dr + (z - z0) * dz) / (dr * dr + dz * dz)).clamp(0.0, 1.0);
+                best.min(det::hypot(r - r0 - t * dr, z - z0 - t * dz))
+            });
+            worst = worst.max(nearest);
+        }
+        worst
+    }
+
+    /// [`generator_side`](super::super::p2::generator_side) reads a line or circle from the
+    /// NURB it makes for it, measured from the axis through `origin`: a lazy line (no NURB yet)
+    /// behind the axis, ahead of it and across it, from two axes; a line that ends on an axis a
+    /// million along x, 1.2e-10 past it by rounding (the spacing of doubles there), within the
+    /// zero of its size; a whole circle about `(-3, 0, 1)` in the x-z plane, behind the axis
+    /// with radius 1 and across it with radius 4; and arcs of the circle of radius 4, whose
+    /// whole circle crosses the axis, read over the arc alone: the half from 90 to 270 degrees
+    /// (`x <= -3`) behind, the same half mirrored about the axis (`x >= 3`) ahead, and the arc
+    /// from -60 to 60 degrees (`x` from -1 to 1) across. Each arc is read as constructed (the
+    /// constructor makes its NURB) and with its NURB made again. An arc reaches this without
+    /// its NURB only from a file read ([`Ellipse::empty`] filled); the half behind, built that
+    /// way about the origin and read from an axis 3 along x, must read the same.
+    #[test]
+    fn a_line_or_circle_generator_s_side_is_read_from_its_nurb() {
+        let k = k();
+        let side = |c: Curve, origin: Vec3| {
+            super::super::p2::generator_side(&k, &c, origin, Vec3::X).unwrap()
+        };
+        let line = |a: Vec3, b: Vec3| {
+            let l = Line::from_points(a, b, 3);
+            assert!(l.base().gw_nurb().is_none());
+            Curve::from(l)
+        };
+        for o in [Vec3::ZERO, Vec3::new(10.0, 0.0, 5.0)] {
+            let at = |x: f64, z: f64| o + Vec3::new(x, 0.0, z);
+            assert_eq!(side(line(at(-1.0, 0.0), at(-2.0, 1.0)), o), -1.0, "{o:?}");
+            assert_eq!(side(line(at(1.0, 0.0), at(2.0, 1.0)), o), 1.0, "{o:?}");
+            assert_eq!(side(line(at(-1.0, 0.0), at(2.0, 1.0)), o), 1.0, "{o:?}");
+        }
+        let far = Vec3::new(1.0e6, 0.0, 0.0);
+        let grazing = line(
+            far + Vec3::new(1.0e-10, 0.0, 0.0),
+            far + Vec3::new(-1.0, 0.0, 1.0),
+        );
+        assert_eq!(side(grazing, far), -1.0);
+        let circle = |radius: f64| {
+            let whole = Extent1d::from_min_max(0.0, 360.0);
+            let centre = Vec3::new(-3.0, 0.0, 1.0);
+            let options = EllipseOptions::default();
+            let c = Ellipse::new_circle(&k, centre, Vec3::X, Vec3::Z, whole, radius, &options);
+            Curve::from(c.unwrap())
+        };
+        assert_eq!(side(circle(1.0), Vec3::ZERO), -1.0);
+        assert_eq!(side(circle(4.0), Vec3::ZERO), 1.0);
+        let arc = |centre: f64, from: f64, to: f64, again: bool| {
+            let span = Extent1d::from_min_max(from, to);
+            let centre = Vec3::new(centre, 0.0, 1.0);
+            let options = EllipseOptions::default();
+            let c = Ellipse::new_circle(&k, centre, Vec3::X, Vec3::Z, span, 4.0, &options);
+            let mut c = c.unwrap();
+            if again {
+                c.make_nurb(&k).unwrap();
+            }
+            Curve::from(c)
+        };
+        for again in [false, true] {
+            assert_eq!(
+                side(arc(-3.0, 90.0, 270.0, again), Vec3::ZERO),
+                -1.0,
+                "{again}"
+            );
+            assert_eq!(
+                side(arc(3.0, -90.0, 90.0, again), Vec3::ZERO),
+                1.0,
+                "{again}"
+            );
+            assert_eq!(
+                side(arc(-3.0, -60.0, 60.0, again), Vec3::ZERO),
+                1.0,
+                "{again}"
+            );
+        }
+        let mut read = Ellipse::empty(3);
+        read.set_radius(4.0);
+        read.set_step_interval(Extent1d::from_min_max(90.0, 270.0));
+        assert!(read.base().gw_nurb().is_none());
+        assert_eq!(side(Curve::from(read), Vec3::new(3.0, 0.0, 0.0)), -1.0);
+    }
+
+    /// The side a generator lies on is read from the whole generator, not from its ends and
+    /// middle. Two quartic profiles `x(t) = x0 + c t (1 - t) (2t - 1)^2`, `z = 4t`, have their
+    /// ends and middle at `x0`. The first (`x0 = 0`, `c = -16`) lies behind the axis and touches
+    /// it only at those three points. The second (`x0 = -0.2`, `c = 16`) lies on both sides and
+    /// is ahead of the axis only between them. A generator on both sides keeps the side of +x,
+    /// right for its part ahead of the axis. Each whole profile is swept, and its offset is
+    /// measured over a stretch away from the axis: the first over `t` in `[0.1, 0.4]` (`x` from
+    /// -1 to -0.15), the second over `[0.05, 0.35]`, wholly ahead (`x` from 0.12 to 0.8). Read
+    /// from the three points, the first took the side of +x and the second that of -x, and each
+    /// offset lay about 2 |d| from the true one there. A third profile is the half of the circle
+    /// of radius 4 about `(-3, 0, 1)` from 90 to 270 degrees, behind the axis though its whole
+    /// circle crosses it, measured from 100 to 260 degrees (its offset is the concentric arc).
+    #[test]
+    fn a_generator_s_side_is_read_between_its_ends_and_middle() {
+        let k = k();
+        // the Bernstein coefficients of `t (1 - t) (2t - 1)^2` are 0, 1/4, -1/3, 1/4, 0
+        let quartic = |x: [f64; 5]| {
+            let z = [0.0, 1.0, 2.0, 3.0, 4.0];
+            let net = x
+                .iter()
+                .zip(z)
+                .map(|(&x, z)| CPoint::new(x, 0.0, z, NOW))
+                .collect();
+            let knots = vec![0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+            let nurb = NurbCurve::new(net, 4, knots).unwrap();
+            Curve::from(BSplineCurve::from_nurb(nurb, 4, false))
+        };
+        let half = Ellipse::new_circle(
+            &k,
+            Vec3::new(-3.0, 0.0, 1.0),
+            Vec3::X,
+            Vec3::Z,
+            Extent1d::from_min_max(90.0, 270.0),
+            4.0,
+            &EllipseOptions::default(),
+        )
+        .unwrap();
+        let profiles = [
+            (
+                "behind",
+                quartic([0.0, -4.0, 16.0 / 3.0, -4.0, 0.0]),
+                (0.0, 1.0),
+                0.1,
+                0.4,
+            ),
+            (
+                "on both sides",
+                quartic([-0.2, 3.8, -0.2 - 16.0 / 3.0, 3.8, -0.2]),
+                (0.0, 1.0),
+                0.05,
+                0.35,
+            ),
+            (
+                "half circle behind",
+                Curve::from(half),
+                (90.0, 270.0),
+                100.0,
+                260.0,
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (name, profile, (start, end), low, high) in &profiles {
+            for (from, to) in [(0.0, 360.0), (80.0, 170.0), (200.0, 260.0)] {
+                for swap in [false, true] {
+                    let domain = Extent2d::from_bounds(from, *start, to, *end);
+                    let gen = profile.clone();
+                    let mut s =
+                        SurfOfRevolution::new(&k, gen, Vec3::ZERO, Vec3::X, Vec3::Y, domain, swap)
+                            .unwrap();
+                    s.make_nurb(&k).unwrap();
+                    let surface = Surface::from(s.clone());
+                    for d in [0.1, -0.1] {
+                        let off = surface.create_offset_surface(&k, d, 1e-6).unwrap().unwrap();
+                        let e = distance_to_the_offset_profile(&s, &off, d, *low, *high);
+                        if e.is_nan() || e > 1e-6 {
+                            wrong.push(format!(
+                                "{name}, [{from}, {to}], swapped {swap}, by {d}: {e:.3e} off"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// solidcraft#33592: the side of a profile of degree 11, past the degree the spans' ranges
+    /// take, is read from its control points, and a profile they leave open keeps the side of +x
+    /// rather than refusing the offset. The Bezier profiles of degree 11 with the controls
+    /// `x_i = -2 + 0.3 sin(1.3 i)`, `z_i = 4 i / 11` (`x` from -2.3 to -1.7, wholly behind the
+    /// axis) and the same mirrored (wholly ahead) read -1 and 1, and each swept and offset by
+    /// 0.1 either way lies on the true offset over `t` in `[0.02, 0.98]`; the side was refused
+    /// and the offset with it. The controls `x_i = -1 + 2 i / 11 + 0.3 sin(1.3 i)` lie on both
+    /// sides of the axis, and so does the profile: 1, not a refusal. So do the profiles the
+    /// controls cannot bound, a weight below or at zero (the quadratic with controls
+    /// `(-1, 0)`, `(-2, 1)`, `(-1, 2)` and the middle weight -0.5 or 0).
+    #[test]
+    fn a_generator_of_any_degree_has_its_side_read_or_kept() {
+        let k = k();
+        let side = |c: &Curve| super::super::p2::generator_side(&k, c, Vec3::ZERO, Vec3::X);
+        let profile = |x: &dyn Fn(f64) -> f64| {
+            let net = (0..12)
+                .map(|i| {
+                    let i = f64::from(i);
+                    CPoint::new(x(i), 0.0, 4.0 * i / 11.0, NOW)
+                })
+                .collect();
+            let knots = [[0.0; 12], [1.0; 12]].concat();
+            let nurb = NurbCurve::new(net, 11, knots).unwrap();
+            Curve::from(BSplineCurve::from_nurb(nurb, 11, false))
+        };
+        let behind = profile(&|i| -2.0 + 0.3 * det::sin(1.3 * i));
+        let ahead = profile(&|i| 2.0 - 0.3 * det::sin(1.3 * i));
+        let across = profile(&|i| -1.0 + 2.0 * i / 11.0 + 0.3 * det::sin(1.3 * i));
+        let mut wrong = Vec::new();
+        for (name, gen, want) in [
+            ("behind", &behind, -1.0),
+            ("ahead", &ahead, 1.0),
+            ("across", &across, 1.0),
+        ] {
+            match side(gen) {
+                Ok(got) if got == want => {}
+                got => wrong.push(format!("{name}: side {got:?}, not {want}")),
+            }
+        }
+        for weight in [-0.5, 0.0] {
+            let net = vec![
+                CPoint::new(-1.0, 0.0, 0.0, NOW),
+                CPoint::new(-2.0 * weight, 0.0, weight, weight),
+                CPoint::new(-1.0, 0.0, 2.0, NOW),
+            ];
+            let nurb = NurbCurve::new(net, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+            let gen = Curve::from(BSplineCurve::from_nurb(nurb, 2, false));
+            let got = side(&gen);
+            if got.as_ref().ok() != Some(&1.0) {
+                wrong.push(format!("middle weight {weight}: side {got:?}, not 1"));
+            }
+        }
+        for (name, gen) in [("behind", &behind), ("ahead", &ahead)] {
+            for swap in [false, true] {
+                let domain = Extent2d::from_bounds(0.0, 0.0, 360.0, 1.0);
+                let mut s = SurfOfRevolution::new(
+                    &k,
+                    gen.clone(),
+                    Vec3::ZERO,
+                    Vec3::X,
+                    Vec3::Y,
+                    domain,
+                    swap,
+                )
+                .unwrap();
+                s.make_nurb(&k).unwrap();
+                let surface = Surface::from(s.clone());
+                for d in [0.1, -0.1] {
+                    match surface.create_offset_surface(&k, d, 1e-6) {
+                        Ok(Some(off)) => {
+                            let e = distance_to_the_offset_profile(&s, &off, d, 0.02, 0.98);
+                            if e.is_nan() || e > 1e-6 {
+                                wrong.push(format!("{name}, swapped {swap}, by {d}: {e:.3e} off"));
+                            }
+                        }
+                        Ok(None) => {
+                            wrong.push(format!("{name}, swapped {swap}, by {d}: no offset"));
+                        }
+                        Err(e) => wrong.push(format!("{name}, swapped {swap}, by {d}: {e}")),
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
     }
 
     /// A profile a hair off the X axis's half plane is measured from itself too: the line from

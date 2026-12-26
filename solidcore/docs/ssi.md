@@ -372,7 +372,14 @@ In the port (`do_intersection_with_caches`, `intersect/surface_intersector/p5.rs
 
 The 5 and 2 degree thresholds are where interior loops go missing: a small loop between nearly
 tangent surfaces has every seed below them. The port (WR-79) traces such
-seeds on probation and keeps the trace only as a closed crossing loop larger than twice the tolerance.
+seeds on probation and keeps the trace only as a closed crossing loop larger than twice the tolerance,
+or as an arc a domain side cuts such a loop into. A ring in a ball that touches it all round, but for
+the ball's centre a hair off the ring's axis, crosses it in a loop round a sliver half the ring long,
+along the ring's seam, which cuts it into two arcs. The traces of both were dropped as open, and the cut
+came out as if the centres were one. Between two exact surfaces the trace is now proved to be a crossing
+(going out across it, the two sides come to lie clear of the other surface on opposite sides of it) and
+the arc is found over the seam, one root per point, with its ends where the seam itself crosses the
+other surface, so both arcs end at the same points (`adv_surface_intersector/side_arcs.rs`).
 
 In `ssi` (`ssi/src/intersect.rs`, `piece.rs`) completeness is proved instead of seeded:
 1. each B-spline is cut into rational Bézier pieces by knot insertion [12];
@@ -400,14 +407,6 @@ Port (`intersect/surface_intersector/p3.rs`, `compute_next_point`; `p4.rs`, `tra
   well inside both limits (an eighth of the tolerance, a quarter of the angle) grows it by 1.5.
 - **End.** The trace stops at a domain boundary, at a through, start or end point it snaps to
   (`test_point`), on reaching a curve already found, or after 5000 points (an error).
-- **Two branches that nearly cross.** Where a step's normals come within 3 degrees of parallel, the
-  trace looks for a point with parallel normals nearby and steps onto it (`compute_point_values_on`,
-  `p2.rs`). It is a branch point only where the surfaces meet there. Where they are apart by more than
-  a contact's gap (`CONTACT_GAP`, a tenth of the tolerance, the same limit up to which the
-  singular-point splits accept a contact), the two branches pass each other like the arms of a
-  hyperbola, and a step onto the point leads through onto the other arm, on a curve that is then not
-  split. Such a step is refused even where its span keeps within the tolerance (`check_next_span`,
-  `p3.rs`), and the trace goes round on its own arm in shorter steps.
 - **A corner on a knot line.** Across a `C0` knot line where a first derivative jumps (a
   degree-1 profile's corner, a degree-1 surface's crease) the curve's direction in that surface's
   parameters jumps, and every step past the line is solved from the wrong side: the trace stalls a
@@ -521,7 +520,7 @@ point. The fork's fixes, all always on:
 | fix (record, issue) | what it adds | file |
 |---|---|---|
 | singular-point splits (WR-77, #393) | samples \|n1 × n2\| along each crossing curve, refines each sharp minimum by golden section, and splits the curve where the sine is below 1e-6 and rises above 1e-3 on both sides, more than ten approximation tolerances from its ends. Not the fork's: the split is at the singular point itself, the contact (the surfaces meeting with parallel normals) the tangent tracer solves from the minimum, and both pieces are moved onto it by the move's blend along each piece (each control point by its Greville abscissa's share, times its weight on a rational curve with positive weights), which moves no point further than the move; a UV curve's move takes none of its control points out of its domain or further out than it was, and each moved UV curve is proved inside its domain as the trace takes it (enlarged by the trace's `uv_tol`, `EFF_ZERO (1 + max_dimension)`, within which `trace_curve_with` takes a traced point to be in it) by its control points, refined into Bézier pieces and halved where one stands outside, in rounded intervals, or the curve is put back unsplit (§8, item 6; traced curves touching a side can have a control point past it by rounding, 5e-18 to 1.1e-16 in `tests/issue_2110_tangent_cylinders_union.rs`); the deviation recorded is the 3D curve's, grown by its move, and does not cover how far each surface's image of a moved UV curve is from the 3D curve, which on a surface that is not affine is not the 3D move (open, §8 item 4); a minimum with no contact within the tracer's node reach is not split. The minimum is only where the traced approximation passes closest to the point: two branches crossing there, each split at its own minimum, ended apart by more than the tolerance and met at no vertex. Where the trace turns there from one branch onto the other (the two pieces' branches differ), each piece then leaves the point along its own branch (#25966): the branches are the null lines of the difference of the two surfaces' second fundamental forms in the common tangent plane, the piece's the one nearest its chord to its first knot at least the node reach away (within 30°), and its 3D end tangent is turned onto it by moving the control point next to its end onto that ray at its old distance, a move added to the piece's deviation; the control point next to the end of each UV curve moves by the drop of that move into the surface's parameters at the point, so the surface's image of the UV curve follows the 3D turn to first order (exactly on an affine surface). The turns come after every piece is moved onto its singular points, since a later move of a piece's start reaches the control point next to its end, and a piece is turned in all three curves or in none (none where a UV curve's moved control point would leave its domain). A trace that turns there from one branch onto the other (a branch point on a side of the domain, the far half of the X outside it) keeps one tangent, n1 × n2's limit along neither branch; both pieces hooked onto the branches' bisector over their last span, their edges read as tangent at the vertex, and a boolean joined them across it into one edge with a corner (a crown arc touching a flat top between two rounds). A trace that passes through the point along one branch already leaves it along that branch and is not turned: turning its pieces bent crossings at their ends, and joins through such points were refused | `surface_intersector/singular_splits.rs` |
-| tangent curve tracer (WR-75, #395) | traces tangent curves the marcher cannot follow: Levenberg-Marquardt on S1 − S2 = 0 with n1 ∥ n2, directions probed on a small circle in the tangent plane; traces crossing branches through tangent contact nodes and reports the nodes. Not in a self intersection whose two domains overlap or touch, where every point solves these equations at equal parameters | `surface_intersector/tangent_curves.rs`, `tangent_tracer.rs` |
+| tangent curve tracer (WR-75, #395) | traces tangent curves the marcher cannot follow: Levenberg-Marquardt on S1 − S2 = 0 with n1 ∥ n2, directions probed on a small circle in the tangent plane; traces crossing branches through tangent contact nodes and reports the nodes. Not the fork's (solidcraft#38652): on a crossing branch, a step after which n1 × n2 runs the other way against the direction travelled has left its branch for the one beside it and is halved; from the first such step the march goes on along n1 × n2, before it as the fork's (`crossing_way`). Two cylinders of nearly equal radius that touch from inside on one side pass each other on the other side in two branches a neck apart (0.079 mm for radii 7.006 and 5.5e-5 less); a step of 0.18 mm crossed the neck, and the extra curve parted the cut's result, which lost a piece. Not in a self intersection whose two domains overlap or touch, where every point solves these equations at equal parameters | `surface_intersector/tangent_curves.rs`, `tangent_tracer.rs` |
 | tangential contact points (WR-74, #394) | Newton on a 4 × 4 system (the gap along S2's tangents, S1's tangents against n2) from the leaf pairs the interior search skips, plus the poles; a root is a touch point when the gap is below 1e-7 of the tolerance and the normals agree to 1e-4 rad | `adv_surface_intersector/tangent_contacts.rs` |
 | tangent curves traced once (WR-76, #392) | one start point per cluster of tangent boundary start points, so an open tangent curve is traced once | `surface_intersector/p5.rs` |
 | pole point keeps its tangent (WR-550) | a point at a pole keeps its exact limit tangent when stepping back | `surface_intersector/p1.rs` |
@@ -569,13 +568,17 @@ coincidence check first and returns the faces' own edge curves trimmed to each o
 
 `face_intersect` (`topology/face/p3.rs`) calls `global_surface_intersect_with_context` over the two
 faces' UV domains with the curve angle tolerance, then for each curve:
-- a crossing curve that bounds a cap within the tolerance is a touch at the B-rep's tolerance: at each
-  of eight points the surfaces' crossing angle θ over twice the curve's curvature κ (the cap's height
-  to second order: r² / 2R for a sphere cut in a circle of radius r) is at most the tolerance, its
-  centre of curvature lies within the tolerance of both surfaces (which a tangent curve's does not),
-  and the curve becomes a touch point at that centre, once per cap (`cap_centre_within_tolerance`,
-  WR-79, #2412). An edge there would join faces within tolerance of each other across a band
-  tol / θ wide, wider than the cap, which the merge pairs as coincident;
+- a crossing curve that bounds a cap within the tolerance is a touch at the B-rep's tolerance
+  (WR-79, #2412). For plane/sphere (and `BallPatch`), sphere/sphere, and plane/B-spline (and
+  `ProceduralBlend`) pairs, `cap_enclosure::enclose_cap` (`topology/face/cap_enclosure.rs`) decides
+  collapse or crossing with outward-rounded interval arithmetic, division-free Bernstein residual
+  enclosure over a seeded sign-component outer moat (never trusting a fitted UV pcurve alone to
+  clip the cap), certified 2D rational ray-casting, and certified global Bézier trim-boundary
+  clearance (keeping the curve if undecided). All other pair kinds (such as B-spline/B-spline), and
+  caps across the seam of a closed B-spline and on blends without a certified bound, still use the eight-sample centre-of-curvature check `cap_centre_within_tolerance` until after the SSI
+  switchover (Phase A1). When collapsed, the curve becomes a touch point once per cap. An edge there
+  would join faces within tolerance of each other across a band tol / θ wide, wider than the cap,
+  which the merge pairs as coincident;
 - a degenerate curve (a touch point) is classified at its point on both faces and kept as a point when
   it is on or inside both;
 - every other curve is classified on each face (`curve_on_classify_mut`), with its UV curve when SSI
@@ -650,9 +653,30 @@ bound (`c7_tiny_loop_parab_1e-7`). Other conics take the field path.
 segment of the cylinder's circle, s / (1 − s) is a ratio of affine functions of the point, so a
 rational curve of degree p on the cylinder has a rational parameter s(t) of degree p and an axial
 height that is a polynomial over its weight. `surface_drop_lib/cylinder_section.rs` builds it in the
-curve's own parameter with twice its degree (WR-680); a curve it does not apply to is traced. On a
-plane every curve's UV image is the same curve in the plane's frame.
-Other exact pcurves (sphere, cone, torus sections) are open work.
+curve's own parameter with twice its degree (WR-680); a curve it does not apply to is traced.
+On a cone the same ratio holds for the point scaled about the axis to the circle's radius. The scale
+ρ is affine in the height, so the ratio's terms are linear in (x, y, ρ), ρ cancels, and the degrees
+are the cylinder's. The angle comes from the point itself, however near the apex the section passes:
+the traced fit of a section 2e-5 below an apex was up to 3e-4 off, several times the section's
+width, since a whole turn there fits within the drop tolerance. A curve through the apex has no
+angle there and is traced. A piece that ends within 1e-6 of a joint of the circle's segments runs on
+past it on its own segment's extension; there the UV curve is off by up to the square of that way
+over the radius, never by more than the drop tolerance.
+Being on the section does not make the curve a trim the body check takes, which also reads its shape
+in (u, v). On a cone a section is traced where its exact curve would fail there (`check_takes`), in
+two ways. A little below the apex the few control points of a rational piece turn to follow the apex's
+side of the domain. On a cone metres wide v runs over thousands and u does not, so the curve nearly
+stops in (u, v) where its height along the axis turns; that it does not stop on the surface is proved only for
+polynomial trims (`trim_image.rs`), which the traced fit is and a rational curve is not.
+On a plane every curve's UV image is the same curve in the plane's frame.
+Other exact pcurves (sphere, torus sections) are open work.
+
+**Where a closed section starts.** The start of a closed section is a vertex of the result that
+neither body has. An oblique section of a whole cone or cylinder starts at the end of its major
+axis. Within the two faces' tolerances of the seam that start was taken for the seam's crossing, and
+beside a cone's apex the two are a good part of a turn apart. There the section starts on the seam
+instead: the seam is a generator, so its crossing is a line's with the plane (`Cone::seam_start`,
+`surface/cone/p3.rs`).
 
 ## 6. Certification and tolerances
 
@@ -712,7 +736,7 @@ and why the approximation tolerance is half of it.
 | touch point inside both faces (#17 gap 1) | no boundary start, normals within 5° at every seed | missed (#394); found by the tangential contact search (WR-74) | a proved extremum of g at zero | always on |
 | branch point (#17 gap 3) | the marcher steps straight through; one curve where two end | wrong topology (#393); fixed by the singular-point split | a proved saddle; branches joined through it, vertex reported | #393 |
 | small loop, nearly tangent (#17 gap 2) | every seed below the 5°/2° thresholds | missed (#396); found by the start points on probation (WR-79) | loop-free pairs cannot hide it; closed form for plane/sphere and degree-2 | always on |
-| small circle taken as a point | gap to tangency within tolerance though the circle is not | fixed (WR-79): the sphere's closed forms collapse a circle only when its radius is within the tolerance; `FaceIntersect` takes a circle whose cap lies within the tolerance as a touch (§4.6) | the radius from √((R − \|d\|)(R + \|d\|)) | |
+| small circle taken as a point | gap to tangency within tolerance though the circle is not | fixed (WR-79, #2412): the sphere's closed forms collapse a circle only when its radius is within the tolerance; `FaceIntersect` takes a circle whose cap is proved within tolerance as a touch for plane/sphere, sphere/sphere and plane/B-spline pairs (`cap_enclosure`), and falls back to the sampled check for other pairs (§4.6) | the radius from √((R − \|d\|)(R + \|d\|)) | |
 | coincident faces | normals parallel everywhere | closed forms for planes, coaxial revolutions, parallel cylinders; else the boolean's coincidence check before SSI | region boundary from the field's zero coefficients | |
 | near-coincident strip | two planes within tolerance across a strip; the crossing is fixed only to tol / sin θ | the crossing is no event, decided before the faces are intersected (by default) | patches 1e-8 apart, separating only at second order: refused (`y23_fig1d_two_quads`) | |
 | grazing | boxes just touch; a boundary meets the other surface tangentially | `grazing_box_process`, `do_boundary_plane_test` | the pair is apart or refused | |
@@ -808,7 +832,7 @@ boolean's side.
 | [#2538](https://github.com/tangency-labs/solidcore/issues/2538) | a notch cylinder along a slanted box edge fails (1001, #36) |
 
 **Work that has no issue yet**, to be filed before it is claimed: a certified bound for general
-intersection curves (§6.1); exact pcurves for sphere, cone and torus sections; the merge of the two
+intersection curves (§6.1); exact pcurves for sphere and torus sections; the merge of the two
 implementations ([layers.md](layers.md) §2, step 4 of its order).
 
 ## 10. If you're stuck
