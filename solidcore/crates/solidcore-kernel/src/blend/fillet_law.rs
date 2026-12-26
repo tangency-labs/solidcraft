@@ -198,16 +198,20 @@ impl FilletLaw {
         self
     }
 
-    /// This law going on past its fit as `past_fit` says, the whole fillet's.
+    /// This law going on past its fit as `past_fit` says, the whole fillet's. A round that goes on
+    /// straight is only tried once the fillet was refused, so its surface is proved the short way
+    /// ([`Self::proves_shortly`]): proved as the first try's is, a refusal of 9 s took 5 minutes.
     #[must_use]
     pub fn with_past_fit(mut self, past_fit: &PastFit) -> Self {
         self.past_fit = past_fit.clone();
+        self.short_proof |= past_fit.straight;
         self
     }
 
     /// Whether the round's surface is proved with coarser pieces and a limit on the work
     /// ([`crate::blend::fillet_section::section::GnSectionFsg::proving_shortly`], #32976): a
-    /// round that runs on per end, or along a chain that was refused before. A round tried
+    /// round that runs on per end, along a chain that was refused before, or straight on past its
+    /// law's fit. A round tried
     /// before is proved as it was.
     #[must_use]
     pub fn proves_shortly(&self) -> bool {

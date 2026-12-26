@@ -1,1 +1,0 @@
-make: a Surface Sweep along a path with a sharp corner drops the stretch a run is carried on past that corner where it is a wall of its own that the mitre does not cut (a straight profile beside an arc), which it kept (#37441)
