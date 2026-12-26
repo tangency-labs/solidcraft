@@ -388,6 +388,17 @@ branches that are not columns along one direction, multiple attachments, cavity-
 branches, and infeasibility without an opposite plane pair still require the general arrangement and cavity rule. This event does not complete
 S3–S5 or change the existing refusal for exactly meeting planes.
 
+A modelled thread that the wall uses up is another such event, taken before any face is offset
+(`screw_reach/thread_core.rs`, #29672). As a rod is inset, a thread's two flanks move towards each
+other through its ridge while the root and crest lands sink. The flanks' exact sections in the
+meridian plane, enclosed in interval arithmetic over the whole move, order the ridge's gap by
+radius, so once it is negative at the sunk root it is negative at every radius of the thread
+(`section_order.rs`, `Band::closed_at_inner_land`). The mitred cavity is then the inset of the
+rod's core, the cylinder of the root radius between the same caps, and the offset is made from that
+core; the shell's outer operand keeps the thread. The scope is a rod of one single-start thread on
+a coordinate direction that runs from one flat cap to the other. A thread on part of a rod or on a
+larger body, or a wall that leaves some of the ridge, takes the ordinary offset.
+
 The executive also takes out a face whose offset is empty because its neighbours' offsets
 overtake it (a face eliminated by the offset, one of the changes of topology a shell meets
 [6]), for the shapes below.
