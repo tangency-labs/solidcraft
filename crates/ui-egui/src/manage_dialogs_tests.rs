@@ -621,13 +621,19 @@ fn a_configuration_that_fails_to_rebuild_says_so_under_its_activate_button_until
     h.frames(3);
     assert_eq!(h.app.session.doc.configs.active.as_deref(), Some("Default"));
     assert!(h.widget(&warning).is_some(), "still failing: it has not been rebuilt");
+    assert!(h.widget("Not rebuilt since the last change").is_none(), "nothing changed (#37784)");
     // Its value fixed, it is still marked until it is rebuilt; Rebuild All does that.
     h.app.run("config.row", json!({"name":"Inside out","values":{"radius":"4 mm"}})).unwrap();
     h.frames(3);
     assert!(h.widget(&warning).is_some());
+    assert!(h.widget("Rows not rebuilt since the last change").is_some());
+    assert!(h.widget("Not rebuilt since the last change").is_some());
+    assert!(scenario::rect_of("config:unchecked:Inside out").is_some(), "under the row whose value changed");
     h.step(&json!({"click":{"handle":"config:rebuild_all"}})).unwrap();
     h.frames(3);
     assert!(h.widget(&warning).is_none(), "it builds now");
+    assert!(h.widget("Rows not rebuilt since the last change").is_none(), "and every row is built");
+    assert!(h.widget("Not rebuilt since the last change").is_none());
     assert_eq!(h.app.session.doc.configs.active.as_deref(), Some("Default"), "Rebuild All changes nothing");
 }
 
