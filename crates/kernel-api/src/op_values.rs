@@ -367,6 +367,11 @@ pub struct LoftShape {
     /// points, as before #38055, so a loft made then keeps the shape it had, creased at the arcs'
     /// ends. Off, it leaves by the distances between the circles' points: round about one axis.
     pub control_point_ends: bool,
+    /// Where an open section has fewer curves than another, its longest is cut in half, and of two
+    /// equally long ones always the last. Off, the rounding of their lengths says which, as before
+    /// #38790, so a loft made then keeps its shape, but one moved by a hair can come out as another.
+    /// Closed sections are matched the old way whatever it says.
+    pub steady_halves: bool,
 }
 
 impl Default for LoftShape {
@@ -378,6 +383,7 @@ impl Default for LoftShape {
             draft: [0.0; 2],
             homogeneous_spacing: false,
             control_point_ends: false,
+            steady_halves: false,
         }
     }
 }

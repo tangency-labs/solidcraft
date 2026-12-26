@@ -814,6 +814,7 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
         rails_leaning: false,
         measured_spacing: true,
         measured_ends: true,
+        steady_halves: true,
         stays_surface,
         connectors,
         leave,

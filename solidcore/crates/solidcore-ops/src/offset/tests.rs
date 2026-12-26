@@ -11903,7 +11903,7 @@ fn closed_spline_loft(sections: [(&[[f64; 2]; 6], f64); 2], start: usize) -> Bod
         pieces: pieces(p, z),
         joins: joins.clone(),
     });
-    let curves: Vec<Vec<Curve>> = loft_runs(&given, true, true)
+    let curves: Vec<Vec<Curve>> = loft_runs(&given, true, true, true)
         .unwrap()
         .into_iter()
         .map(|runs| {
