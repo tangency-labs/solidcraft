@@ -31,6 +31,8 @@
 //!    inner point at `λ_v J⁺ b` from its edge point (`λ_v` copied, `J⁺ b` the kernel's
 //!    `face_chart::tangent_preimage` of the 3D bisector). ψ is always solved on the layout's own
 //!    cage: a cage the user split or merged has the same charts and parameters, so the same ψ.
+//!    On a plane the start is opened where it folds (parent module, step 6), and ψ is the start itself read in the face's (u, v): the two are one there
+//!    (`correspondence` notes, Planar exactness), so the fit has nothing to move.
 //! 5. **The fit**: where an edge asks G1 or G2, the start's pass 2 first (as Fill's
 //!    `filled_sheet`); then at the start's fit stations, ψ there, left out where ψ folds or the
 //!    kernel's exact point-in-face test does not hold its (u, v) (`Query::face_holds_uv`), the old
@@ -69,7 +71,7 @@ use solidcore_nurbs::tspline::attach::{RunFit, Side};
 use solidcore_nurbs::tspline::correspondence::{loop_winds, FitMeasure, Station};
 use solidcore_nurbs::tspline::start::{KinkColumn, Role};
 use solidcore_nurbs::tspline::{SplitReport, TSpline};
-use solidcore_record::brep::{Brep, Loop};
+use solidcore_record::brep::{Brep, Loop, Surface};
 use solidcore_record::Vec3 as PlainVec3;
 
 use super::join::{sewn_replaced, FillBody, RimLoops};
@@ -296,9 +298,13 @@ fn read<'a>(rf: &ReplaceFace<'a>) -> Result<Read<'a>> {
     })
 }
 
-/// ψ (module notes, step 4), on the layout's own cage.
-fn psi_of(laid: &Laid, face: u32) -> Result<TSpline> {
+/// ψ (module notes, step 4), on the layout's own cage; on a plane, pass 1's `start` in
+/// the face's parameters.
+fn psi_of(laid: &Laid, face: u32, start: &TSpline) -> Result<TSpline> {
     let record = &laid.record;
+    if on_plane(record, face) {
+        return psi_on_plane(laid, face, start);
+    }
     let uv = |l: &Link, s: f64| -> Result<[f64; 3]> {
         let [u, v] = uv_on(record, face, l, l.record_at(s)?)?;
         Ok([u, v, 0.0])
@@ -343,6 +349,31 @@ fn psi_of(laid: &Laid, face: u32) -> Result<TSpline> {
         .start_roles(&runs, &kinks)
         .map_err(|e| cage_err(&e))?;
     fitted.start_solve(&roles).map_err(|e| cage_err(&e))
+}
+
+/// Whether the face is a plane's.
+fn on_plane(record: &Brep, face: u32) -> bool {
+    record.faces.get(face as usize).is_some_and(|f| {
+        matches!(
+            f.surface,
+            Surface::Plane { .. } | Surface::PlaneThrough { .. }
+        )
+    })
+}
+
+/// ψ on a plane: `start` read in the face's parameters, point by point (module notes, step 4).
+fn psi_on_plane(laid: &Laid, face: u32, start: &TSpline) -> Result<TSpline> {
+    let record = &laid.record;
+    let l = laid.links.first().ok_or(Error::Argument)?;
+    let t = place_param(l, 0.0)?;
+    let at = l.point(l.param(0.0, true))?;
+    let uv = uv_on(record, face, l, t)?;
+    let (su, sv) = partials_on(record, face, l, t)?;
+    start
+        .psi_on_plane((at.into(), uv), &|step| {
+            tangent_preimage(su, sv, step.into())
+        })
+        .map_err(|e| cage_err(&e))
 }
 
 /// Stations with their targets on the old face (module notes, steps 5 and 6).
@@ -392,7 +423,9 @@ fn fitted(
     face: usize,
 ) -> Result<(TSpline, Vec<Role>)> {
     let (start, roles) = if laid.sides.iter().any(|s| s.order > 0) {
-        let (cage, roles, _) = pass_two(&start.0, &laid.record, &laid.sides)?;
+        let face = u32::try_from(face).map_err(|_| Error::Argument)?;
+        let opening = on_plane(&laid.record, face).then_some(laid.tolerance);
+        let (cage, roles, _) = pass_two(&start.0, &laid.record, &laid.sides, opening)?;
         (cage, roles)
     } else {
         start
@@ -464,10 +497,10 @@ pub fn replace_on(rf: &ReplaceFace<'_>, cage: Option<&TSpline>) -> Result<Replac
     let read = read(rf)?;
     let tolerance = rf.body.tolerance()?;
     let laid = laid_out_on(&read.rim, Some(read.face), cage)?;
-    let psi = psi_of(&laid, read.face)?;
+    let (start, roles) = pass_one(&laid.cage, &laid, on_plane(&laid.record, read.face))?;
+    let psi = psi_of(&laid, read.face, &start)?;
     let record = laid.record.clone();
     let query = Query::new(&record);
-    let (start, roles) = pass_one(&laid.cage, &laid)?;
     let (used, sheet) = {
         if let Some(given) = cage {
             same_atlas(&laid.cage, &laid.sides, given)?;
@@ -542,10 +575,14 @@ pub fn replace_start_on(rf: &ReplaceFace<'_>, cage: &TSpline) -> Result<(TSpline
             reason: "a cage its sides' attach rule would still refine: apply the rule to it first",
         });
     }
-    let psi = psi_of(&laid, read.face)?;
+    let first = pass_one(
+        &seated(&laid, cage)?,
+        &laid,
+        on_plane(&laid.record, read.face),
+    )?;
+    let psi = psi_of(&laid, read.face, &first.0)?;
     let record = laid.record.clone();
     let query = Query::new(&record);
-    let first = pass_one(&seated(&laid, cage)?, &laid)?;
     let (fit, roles) = fitted(&laid, first, &psi, &query, rf.face)?;
     if fit.points().len() != cage.points().len() {
         return Err(Error::Internal(
