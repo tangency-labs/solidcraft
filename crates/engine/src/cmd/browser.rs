@@ -4200,7 +4200,7 @@ pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str, mo
     let renames = BTreeMap::from([(old.clone(), name.to_string())]);
     apply_feature_body_renames(s, cmd, fid, &pairs, &renames, &st)?;
     // A sketch projecting the body in another placement of its component keeps it.
-    super::sketch_project::follow_placed_renames(s.doc_mut(), &st, &placed, Some((&old, name)));
+    super::sketch_project::follow_placed_renames(s.doc_mut(), &st, &placed, Some((&previous, &old, name)));
     s.remember_body_rename(&previous, &old, name);
     if moved {
         // The command changed two names, so the refresh after it can't follow this rename on its
@@ -4418,7 +4418,7 @@ pub(super) fn rename_import_bodies_batch(
     // freed by an earlier rename in this batch does not collide under WorldNames.
     if !placed.is_empty() {
         let post_st = s.model.state();
-        if super::sketch_project::follow_placed_renames_batch_session(s, &post_st, &placed, &renames_btree) {
+        if super::sketch_project::follow_placed_renames_batch_session(s, &post_st, &before_doc, &placed, &renames_btree) {
             s.refresh();
         }
     }
