@@ -1684,8 +1684,9 @@ impl Net {
         self.offset.is_none() && form.gw_nurb() == Some(&self.nurb)
     }
 
-    /// A straight, isoparametric trim along a clamped boundary of the net. The
-    /// extracted control row lies on the net and the UV trim supplies its range.
+    /// A straight, isoparametric trim along a clamped boundary of the net. Returns the
+    /// full extracted boundary row and its clamped knot range on the net (after checking
+    /// that the UV trim lies within that range).
     pub(super) fn boundary_trim(&self, trim: &Curve) -> Result<Option<(BSplineCurve, Extent1d)>> {
         let line;
         let form = match trim.kind() {
@@ -1722,7 +1723,7 @@ impl Net {
         let curve = extract_iso_crv(&self.nurb, at, direction)?;
         Ok(Some((
             BSplineCurve::from_nurb(curve, 3, false),
-            Extent1d::from_min_max(lo, hi),
+            Extent1d::from_min_max(lower, upper),
         )))
     }
 
@@ -1821,6 +1822,12 @@ impl Net {
         let Some((_, mut t)) = best else {
             return Ok(None);
         };
+        let closed = if along_u {
+            self.closed[0]
+        } else {
+            self.closed[1]
+        };
+        let period = r1 - r0;
         for _ in 0..NEWTON_STEPS {
             let Some((x, su, sv)) = at(t)? else {
                 return Ok(None);
@@ -1830,7 +1837,12 @@ impl Net {
             if !(dd.is_finite() && dd > 0.0) {
                 break;
             }
-            t = (t - (x - p).dot(d) / dd).max(r0).min(r1);
+            let next = t - (x - p).dot(d) / dd;
+            t = if closed && period > 0.0 && next.is_finite() {
+                r0 + (next - r0).rem_euclid(period)
+            } else {
+                next.max(r0).min(r1)
+            };
         }
         Ok(Some(t))
     }
@@ -1928,34 +1940,9 @@ impl Net {
                 ([(x - origin).dot(normal)], [[normal.dot(d)]])
             }))
         };
-        // Newton's start: the row's point nearest the plane, on a grid along it (the point
-        // nearest the vertex can be where the row is tangent to the plane, a tangent edge's,
-        // where Newton's step is not defined)
-        let mut start: Option<(f64, f64)> = None;
-        for i in 0..=GUESS_GRID {
-            let t = r0 + (r1 - r0) * f64::from(i) / f64::from(GUESS_GRID);
-            if let Some((x, _, _)) = numbers(t)? {
-                let d = (x - origin).dot(normal).abs();
-                if d.is_finite() && start.is_none_or(|(b, _)| d < b) {
-                    start = Some((d, t));
-                }
-            }
-        }
-        let Some((_, t)) = start else {
-            return Ok(None);
-        };
         let inverse = |j: &[[f64; 1]; 1]| {
             let [[a]] = *j;
             (a.is_finite() && a != 0.0).then(|| [[1.0 / a]])
-        };
-        let Some(root) = newton([t], &at, &inverse)? else {
-            return Ok(None);
-        };
-        let Some((_, j)) = at(root)? else {
-            return Ok(None);
-        };
-        let Some(c) = inverse(&j) else {
-            return Ok(None);
         };
         let value = |y: [Ivl; 1]| -> Result<Option<[Ivl; 1]>> {
             let [t] = y;
@@ -1965,15 +1952,84 @@ impl Net {
             let [t] = y;
             Ok(jet(t)?.map(|g| [[dot(n, if along_u { g.su } else { g.sv })]]))
         };
-        let Some([t]) = krawczyk(root, c, &value, &jacobian)? else {
-            return Ok(None);
+        let certify = |seed: f64| -> Result<Option<f64>> {
+            let Some(root) = newton([seed], &at, &inverse)? else {
+                return Ok(None);
+            };
+            let Some((_, j)) = at(root)? else {
+                return Ok(None);
+            };
+            let Some(c) = inverse(&j) else {
+                return Ok(None);
+            };
+            let Some([t]) = krawczyk(root, c, &value, &jacobian)? else {
+                return Ok(None);
+            };
+            let built = if along_u {
+                self.jet_as_built(t, Ivl::from(fixed), p)?
+            } else {
+                self.jet_as_built(Ivl::from(fixed), t, p)?
+            };
+            Ok(built.map(|g| length_bound(sub(g.p, point(p)))))
         };
-        let built = if along_u {
-            self.jet_as_built(t, Ivl::from(fixed), p)?
-        } else {
-            self.jet_as_built(Ivl::from(fixed), t, p)?
-        };
-        Ok(built.map(|g| length_bound(sub(g.p, point(p)))))
+        // Sample the row on a grid to find sign-change brackets (which avoid starting Newton
+        // at an extremum where `normal · tangent == 0`, such as `t = 0` on a circle aligned
+        // with the plane normal) as well as fallback seeds with nonzero derivative for
+        // crossings on an open row's continuation past its ends.
+        let mut samples: Vec<(f64, f64, bool)> = Vec::new();
+        for i in 0..=GUESS_GRID {
+            let t = r0 + (r1 - r0) * f64::from(i) / f64::from(GUESS_GRID);
+            if let Some((x, su, sv)) = numbers(t)? {
+                let h = (x - origin).dot(normal);
+                let d = if along_u { su } else { sv };
+                let slope = normal.dot(d);
+                if h.is_finite() {
+                    samples.push((t, h, slope.is_finite() && slope != 0.0));
+                }
+            }
+        }
+        let mut nearest: Option<f64> = None;
+        for &(t, h, has_slope) in &samples {
+            if h == 0.0 && has_slope {
+                if let Some(reach) = certify(t)? {
+                    nearest = Some(nearest.map_or(reach, |old| old.min(reach)));
+                }
+            }
+        }
+        for pair in samples.windows(2) {
+            let [(t0, h0, _), (t1, h1, _)] = *pair else {
+                continue;
+            };
+            if (h0 < 0.0 && h1 > 0.0) || (h0 > 0.0 && h1 < 0.0) {
+                let denom = h0.abs() + h1.abs();
+                let frac = if denom > 0.0 && denom.is_finite() {
+                    (h0.abs() / denom).clamp(0.05, 0.95)
+                } else {
+                    0.5
+                };
+                let seed = t0 + (t1 - t0) * frac;
+                if let Some(reach) = certify(seed)? {
+                    nearest = Some(nearest.map_or(reach, |old| old.min(reach)));
+                }
+            }
+        }
+        if nearest.is_some() {
+            return Ok(nearest);
+        }
+        // Fallback: no sign change on the sample grid (e.g. crossing on the ruled continuation
+        // past an open row's end, or a narrow dip between samples). Try every nonzero-slope
+        // sample and keep the certified crossing nearest `p`.
+        let mut candidates: Vec<(f64, f64)> = samples
+            .into_iter()
+            .filter_map(|(t, h, has_slope)| has_slope.then_some((h.abs(), t)))
+            .collect();
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, seed) in candidates {
+            if let Some(reach) = certify(seed)? {
+                nearest = Some(nearest.map_or(reach, |old| old.min(reach)));
+            }
+        }
+        Ok(nearest)
     }
 
     /// The sides (`BoxSide::ALL` order) whose boundary row on the net itself (not its offset,
@@ -4748,6 +4804,102 @@ mod tests {
             .unwrap()
             .is_none(),
             "point past VMin must not snap to VMin"
+        );
+    }
+
+    /// Closed circular boundary row: `row_near` wraps across the periodic seam `u = 0` when
+    /// a vertex sits just below `2*pi`, and `row_meets` certifies crossings when `t = 0` is
+    /// an extremum (`normal · tangent == 0`), when a plane hits an exact grid sample (`x = 0`),
+    /// and when both crossings lie strictly between `GUESS_GRID = 8` samples (`22.5°`).
+    #[test]
+    fn closed_row_near_wraps_seam_and_row_meets_avoids_extremum_stall() {
+        use crate::math::det;
+        let k = Kernel::default();
+        let w = core::f64::consts::FRAC_1_SQRT_2;
+        let r = 17.0_f64;
+        // Full 360° rational quadratic circle at z = 20 (side 2 = VMin) and r = 20 at z = 17.
+        let ring = [
+            (1.0, 0.0, 1.0),
+            (1.0, 1.0, w),
+            (0.0, 1.0, 1.0),
+            (-1.0, 1.0, w),
+            (-1.0, 0.0, 1.0),
+            (-1.0, -1.0, w),
+            (0.0, -1.0, 1.0),
+            (1.0, -1.0, w),
+            (1.0, 0.0, 1.0),
+        ];
+        let ctrl: Vec<Vec<CPoint>> = ring
+            .iter()
+            .map(|&(cx, cy, wt)| {
+                vec![
+                    CPoint::new(cx * r * wt, cy * r * wt, 20.0 * wt, wt),
+                    CPoint::new(cx * 20.0 * wt, cy * 20.0 * wt, 17.0 * wt, wt),
+                ]
+            })
+            .collect();
+        let patch = Patch::new(
+            ctrl,
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let surface = Surface::from(BSplineSurface::from_nurb(patch, false));
+        let net = Net::of(&k, &surface, 1e-6).unwrap().unwrap();
+        assert!(net.closed[0], "u direction must be closed");
+
+        // 1. `row_near` on a point at -5.57° (just before u = 4 = seam): must wrap past u = 0.
+        let theta = -5.57_f64.to_radians();
+        let p_below_seam = Vec3::new(r * det::cos(theta), r * det::sin(theta), 20.0);
+        let dist = net.row_near(2, p_below_seam).unwrap().unwrap();
+        assert!(
+            dist <= 1e-9,
+            "row_near must wrap across periodic seam, got {dist}"
+        );
+
+        // 2. `row_meets` for x = 16 where t = 0 is a tangent extremum (dx/du == 0):
+        // nearest crossing from (15, +8, 20) is (16, +sqrt(33), 20).
+        let p_top = Vec3::new(15.0, 8.0, 20.0);
+        let dy = 8.0 - 33.0_f64.sqrt();
+        let want_x16 = (1.0_f64 + dy * dy).sqrt();
+        let got_x16 = net
+            .row_meets(2, Vec3::new(16.0, 0.0, 20.0), Vec3::X, p_top)
+            .unwrap()
+            .expect("x = 16 must certify despite extremum at t = 0");
+        assert!(
+            (got_x16 - want_x16).abs() < 1e-6,
+            "x = 16: got {got_x16}, want {want_x16}"
+        );
+
+        // 3. `row_meets` for x = 0 (exact grid hits at 90° and 270°): from y = -8 pick 270°.
+        let p_neg = Vec3::new(15.0, -8.0, 20.0);
+        let want_x0 = (15.0_f64 * 15.0 + 9.0 * 9.0).sqrt();
+        let got_x0 = net
+            .row_meets(2, Vec3::new(0.0, 0.0, 20.0), Vec3::X, p_neg)
+            .unwrap()
+            .expect("x = 0 exact grid hit must certify");
+        assert!(
+            (got_x0 - want_x0).abs() < 1e-6,
+            "x = 0: got {got_x0}, want {want_x0}"
+        );
+
+        // 4. `row_meets` for 22.5° plane at d = 16.5 (all 9 grid samples have h < 0):
+        // crossings at 22.5° ± acos(16.5 / 17), picking the one nearer p_below_seam (-5.57°).
+        let a = 22.5_f64.to_radians();
+        let n = Vec3::new(det::cos(a), det::sin(a), 0.0);
+        let alpha = det::acos(16.5 / r);
+        let near_angle = a - alpha;
+        let near_pt = Vec3::new(r * det::cos(near_angle), r * det::sin(near_angle), 20.0);
+        let want_225 = (near_pt - p_below_seam).length();
+        let got_225 = net
+            .row_meets(2, n * 16.5 + Vec3::new(0.0, 0.0, 20.0), n, p_below_seam)
+            .unwrap()
+            .expect("22.5° between-samples crossing must certify");
+        assert!(
+            (got_225 - want_225).abs() < 1e-6,
+            "22.5°: got {got_225}, want {want_225}"
         );
     }
 }

@@ -799,10 +799,11 @@ is not on the edge's curve, the mate is refused (`OffsetFailure::TangentEndOffCu
 
 **A plane crossing a kept rail.** At a three-face corner, a kept spline and a kept
 quadric can meet tangentially along an edge. The spline's UV trim identifies the
-isoparametric boundary row and its interval on the kept surface. A Bernstein identity
-places that row on the quadric to rounding. Opposite signed plane heights enclose a
-crossing inside the trim. The control hull of the bracket bounds the distance from
-the old vertex (`kept_rail_corner` in `reach.rs`).
+isoparametric boundary row on the kept surface. A Bernstein identity places that full
+row on the quadric to rounding. Opposite signed plane heights enclose a crossing along
+that row (both inside and beyond the old trim interval, subdividing straddling spans and
+checking shared knot breakpoints), and the control hull of the nearest bracket bounds the
+distance from the old vertex (`kept_rail_corner` in `reach.rs`).
 For a round that carries an [exact definition](definitions-and-certificates.md#33-exact-rounds),
 the reach check verifies that its rational form represents the definition with bound zero.
 This lets the check use the round's surface while its definition is still attached.
