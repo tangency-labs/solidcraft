@@ -2014,6 +2014,18 @@ fn gap_shown_past(
     Ok(false)
 }
 
+/// The values of the increasing list `at` strictly between `lo` and `hi`.
+fn between(at: &[f64], lo: f64, hi: f64) -> &[f64] {
+    at.get(at.partition_point(|&x| x <= lo)..at.partition_point(|&x| x < hi))
+        .unwrap_or(&[])
+}
+
+/// The values of the increasing list `at` from `lo` to `hi`, both taken in.
+fn from_to(at: &[f64], lo: f64, hi: f64) -> &[f64] {
+    at.get(at.partition_point(|&x| x < lo)..at.partition_point(|&x| x <= hi))
+        .unwrap_or(&[])
+}
+
 /// How far the curve `cn` jumps at its knot `y` ([`jumps`]), rounded up: from its points
 /// over the last units in the last place before `y`, which are the span's that ends there
 /// and hold that span's limit at `y` (an interval that ends on a knot is the span it lies
@@ -2279,10 +2291,10 @@ fn piece_reparametrised_within(
     let cp = scaled(*c1, p1);
     let h = Ivl::from(b) - Ivl::from(a);
     let surf_centre = centre && s.far_from_origin;
-    let corner = sides.trim_kinks.iter().any(|&x| a < x && x < b)
-        || sides.curve_kinks.iter().any(|&x| r0.lo < x && x < r0.hi)
-        || sides.trim_jumps.iter().any(|&x| a <= x && x <= b)
-        || sides.curve_jumps.iter().any(|&x| r0.lo <= x && x <= r0.hi);
+    let corner = !(between(&sides.trim_kinks, a, b).is_empty()
+        && between(&sides.curve_kinks, r0.lo, r0.hi).is_empty()
+        && from_to(&sides.trim_jumps, a, b).is_empty()
+        && from_to(&sides.curve_jumps, r0.lo, r0.hi).is_empty());
     if corner {
         let (p, slack) = s.partials_with(&wd, 1, 0, surf_centre)?;
         let sw = plus(scaled(p.at(1, 0), w1.x), scaled(p.at(0, 1), w1.y));
@@ -2350,18 +2362,14 @@ fn across_joints(
     cpp: V3<Ivl>,
     centre: bool,
 ) -> Result<Option<(Ivl, f64)>> {
-    if sides.trim_kinks.iter().any(|&x| a < x && x < b)
-        || sides.trim_jumps.iter().any(|&x| a <= x && x <= b)
-        || sides.curve_jumps.iter().any(|&y| r0.lo <= y && y <= r0.hi)
+    if !(between(&sides.trim_kinks, a, b).is_empty()
+        && from_to(&sides.trim_jumps, a, b).is_empty()
+        && from_to(&sides.curve_jumps, r0.lo, r0.hi).is_empty())
     {
         return Ok(None);
     }
     let mut steps = Ivl::from(0.0);
-    for &y in sides
-        .curve_kinks
-        .iter()
-        .filter(|&&y| r0.lo < y && y < r0.hi)
-    {
+    for &y in between(&sides.curve_kinks, r0.lo, r0.hi) {
         let Some(size) = turn_size(sides.curve, y)? else {
             return Ok(None);
         };
