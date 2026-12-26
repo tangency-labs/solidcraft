@@ -23,10 +23,10 @@ use crate::params::{
 };
 use crate::schema::sketch_modify::{
     BreakParams, BreakResult, ChamferDistanceAngleParams, ChamferEqualParams, ChamferResult, ChamferTwoParams, CircularPatternParams, ExtendParams,
-    ExtendResult, FilletParams, FilletResult, MAX_BREAK_POINTS, MAX_COPIES, MAX_INSTANCES, MAX_PATH_POINTS, MirrorParams, MirrorResult, MoveParams,
-    MoveResult, OffsetBreakParams, OffsetBreakResult, OffsetParams, OffsetResult, OffsetSide, PatternResult, RectangularPatternParams, ScaleParams,
-    ScaleResult, SpatialMoveParams, TransformParams, TransformResult, TrimOutcome, TrimParams, TrimPathParams, TrimPathResult, TrimResult,
-    UsedUpLine,
+    ExtendResult, FilletParams, FilletResult, MAX_BREAK_POINTS, MAX_COPIES, MAX_INSTANCES, MAX_OFFSET_CHAINS, MAX_OFFSET_CURVES, MAX_PATH_POINTS,
+    MirrorParams, MirrorResult, MoveParams, MoveResult, OffsetBreakParams, OffsetBreakResult, OffsetParams, OffsetResult, OffsetSide, PatternResult,
+    RectangularPatternParams, ScaleParams, ScaleResult, SpatialMoveParams, TransformParams, TransformResult, TrimOutcome, TrimParams, TrimPathParams,
+    TrimPathResult, TrimResult, UsedUpLine,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -6559,8 +6559,8 @@ fn unknown_curve_error(doc: &solidcraft_doc::Document, cmd: &str, id: &str) -> c
 fn offset(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.offset";
     let ids = string_list(cmd, p, "curves")?;
-    if ids.is_empty() || ids.len() > 500 {
-        return Err(bad(cmd, "`curves` must list 1…500 curves"));
+    if ids.is_empty() || ids.len() > MAX_OFFSET_CURVES {
+        return Err(bad(cmd, format!("`curves` must list 1…{MAX_OFFSET_CURVES} curves")));
     }
     let (value, expression) = offset_length(s, p, "distance", false)?;
     let expression = if value > 0.0 { expression } else { format!("-({})", solidcraft_doc::expr::without_formula_marker(&expression)) };
@@ -6633,7 +6633,12 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
             ids.iter().map(|id| sk.curve_index(id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))).collect::<Result<_>>()?;
         let mut pending = ids.clone();
         let mut sides = Vec::new();
+        let mut chains = 0;
         while !pending.is_empty() {
+            if chains == MAX_OFFSET_CHAINS {
+                return Err(bad(cmd, format!("`curves` form more than {MAX_OFFSET_CHAINS} separate chains; offset them in smaller groups")));
+            }
+            chains += 1;
             let options = OffsetOptions { side, side_of_chain: true, chain: use_chain, distance: d0, symmetric, distance2 };
             let (group, sources) = offset_ladder(sk, cmd, &pending, &selection, &eligible, options, instances, &made)?;
             let before = pending.len();
