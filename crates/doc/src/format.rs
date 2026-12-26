@@ -1038,7 +1038,7 @@ const FACE_CENTRES_EXACT: &str = "import-closed-surface-models";
 
 /// Leave the joint origins of `d`, read from a file of format `version`, at the face centres the
 /// build that saved it had: see [`crate::joints::Assembly::keep_mesh_centres`].
-fn keep_mesh_centres(d: &mut Document, version: u32, applied: Option<&[String]>) {
+pub(crate) fn keep_mesh_centres(d: &mut Document, version: u32, applied: Option<&[String]>) {
     if DESIGN.predates_change(version, applied, FACE_CENTRES_EXACT) {
         d.assembly.keep_mesh_centres();
     }
