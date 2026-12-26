@@ -78,7 +78,9 @@ use crate::surface::surface::Surface;
 use crate::topology::brep::validation::spatial::SpatialIndex;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::loopuse::{uv_corner_boundaries_with_topology, QueryTopology};
-use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, FaceTopologyStamps, LoopId, LoopuseId};
+use crate::topology::{
+    Brep, EdgeId, EdgeuseId, FaceId, FaceTopologyStamps, FaceuseId, LoopId, LoopuseId,
+};
 
 /// Upper bound of the steps along one edge use and of the re-evaluations of one step
 /// (upstream's infinite-loop guards).
@@ -1654,7 +1656,11 @@ struct IndexedInnerLoop {
 
 impl IndexedInnerLoop {
     fn build(k: &Kernel, b: &Brep, face: FaceId, loop_id: LoopId, loopuse_id: LoopuseId) -> Self {
-        let Ok(eus) = eu1::loopuse_edgeuses(b, loopuse_id) else {
+        // (a loop without its own loop use is walked for every point, as
+        // [`WalkExclusion::excludes`] leaves it to the walk, which refuses it)
+        let has_use = b.loop_(loop_id).is_ok_and(|l| l.loopuse.is_some());
+        let edgeuses = has_use.then(|| eu1::loopuse_edgeuses(b, loopuse_id).ok());
+        let Some(eus) = edgeuses.flatten() else {
             return Self {
                 loop_id,
                 loopuse_id,
@@ -1820,6 +1826,7 @@ impl LoopBucket {
 /// `O(N log N)` total work while preserving exact ascending `face::p2::loops` order.
 pub(crate) struct FaceLoopIndex {
     face: FaceId,
+    faceuse: FaceuseId,
     outer_loop: Option<LoopId>,
     outer_is_first: bool,
     loopuses: Vec<LoopuseId>,
@@ -1866,6 +1873,7 @@ impl FaceLoopIndex {
         }
         Some(Self {
             face,
+            faceuse: up_fu,
             outer_loop,
             outer_is_first,
             loopuses,
@@ -1901,8 +1909,18 @@ impl FaceLoopIndex {
         self.all_have_trims
     }
 
+    /// Whether the face's loops, edges and trims are as they were when this index was built or
+    /// last synced. A write to a face's own record (its surface's owner is cleared while a
+    /// curve is classified) leaves it fresh: the index holds nothing of the surface.
     #[must_use]
     pub(crate) fn is_fresh(&self, b: &Brep) -> bool {
+        self.stamps
+            .matches_boundary_of(b, self.face, Some(self.faceuse))
+    }
+
+    /// Whether no face record was written either since this index was built or last synced.
+    #[must_use]
+    pub(crate) fn whole_brep_unwritten(&self, b: &Brep) -> bool {
         self.stamps.matches_all(b)
     }
 

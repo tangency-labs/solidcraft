@@ -1007,13 +1007,14 @@ pub struct WriteStamps {
 }
 
 /// Compact write stamps for the B-rep arenas that determine a face's loops, edges,
-/// vertices, UV trims, and tolerances (`faces`, `faceuses`, `loopuses`, `edgeuses`,
-/// `vertexuses`, `vertices`, `edges`), sharing one [`Origin`].
+/// vertices, UV trims, and tolerances (`faces`, `faceuses`, `loops`, `loopuses`,
+/// `edgeuses`, `vertexuses`, `vertices`, `edges`), sharing one [`Origin`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FaceTopologyStamps {
     origin: Origin,
     faces: u64,
     faceuses: u64,
+    loops: u64,
     loopuses: u64,
     edgeuses: u64,
     vertexuses: u64,
@@ -1022,6 +1023,12 @@ pub(crate) struct FaceTopologyStamps {
 }
 
 impl FaceTopologyStamps {
+    /// Whether this snapshot was taken of `b`, as it is now or as it was before.
+    #[must_use]
+    pub(crate) fn is_of(&self, b: &Brep) -> bool {
+        b.faces.origin() == &self.origin
+    }
+
     /// Zero-allocation check against `b` (no `Arc` clone): `true` only when none of the
     /// face/loop/edge/vertex arenas were mutably accessed since this snapshot.
     #[must_use]
@@ -1029,6 +1036,7 @@ impl FaceTopologyStamps {
         b.faces.origin() == &self.origin
             && b.faces.writes() == self.faces
             && b.faceuses.writes() == self.faceuses
+            && b.loops.writes() == self.loops
             && b.loopuses.writes() == self.loopuses
             && b.edgeuses.writes() == self.edgeuses
             && b.vertexuses.writes() == self.vertexuses
@@ -1036,7 +1044,21 @@ impl FaceTopologyStamps {
             && b.edges.writes() == self.edges
     }
 
-    /// Zero-allocation check against `b`'s boundary arenas (`faceuses`, `loopuses`,
+    /// [`Self::matches_boundary`], and `face` still has the face use `faceuse` and a surface: all
+    /// that listing the loops, edges and vertices of `face` reads.
+    #[must_use]
+    pub(crate) fn matches_boundary_of(
+        &self,
+        b: &Brep,
+        face: FaceId,
+        faceuse: Option<FaceuseId>,
+    ) -> bool {
+        self.matches_boundary(b)
+            && b.face(face)
+                .is_ok_and(|f| f.faceuse == faceuse && f.surface.is_some())
+    }
+
+    /// Zero-allocation check against `b`'s boundary arenas (`faceuses`, `loops`, `loopuses`,
     /// `edgeuses`, `vertexuses`, `vertices`, `edges`), ignoring writes to `faces` (such as
     /// temporary `clear_surface_owner` scopes).
     #[must_use]
@@ -1044,6 +1066,7 @@ impl FaceTopologyStamps {
     pub(crate) fn matches_boundary(&self, b: &Brep) -> bool {
         b.faces.origin() == &self.origin
             && b.faceuses.writes() == self.faceuses
+            && b.loops.writes() == self.loops
             && b.loopuses.writes() == self.loopuses
             && b.edgeuses.writes() == self.edgeuses
             && b.vertexuses.writes() == self.vertexuses
@@ -1060,6 +1083,7 @@ impl Brep {
             origin: self.faces.origin().clone(),
             faces: self.faces.writes(),
             faceuses: self.faceuses.writes(),
+            loops: self.loops.writes(),
             loopuses: self.loopuses.writes(),
             edgeuses: self.edgeuses.writes(),
             vertexuses: self.vertexuses.writes(),

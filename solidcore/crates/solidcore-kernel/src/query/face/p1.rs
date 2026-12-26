@@ -1599,7 +1599,7 @@ fn point_3d_classify_edit_cached(
     let uv_domain = fp2::uv_domain(&b, f)?;
     // HANG-29: refuse coordinates the point classification cannot handle
     if !point_cache.is_some_and(|c| c.coords_verified_fresh(&b)) {
-        crate::query::face::p3::check_face_coordinates(k, &b, f, OP_POINT)?;
+        super::point_memo::check_face_coordinates(k, &b, f, OP_POINT)?;
     }
 
     // init output - SM_PC_UNKNOWN is used for OUTSIDE the face's trim boundary
