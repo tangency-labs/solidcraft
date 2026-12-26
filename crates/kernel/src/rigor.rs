@@ -41,6 +41,21 @@ pub fn second_try<R>(on: bool, f: impl FnOnce() -> R) -> R {
     }
 }
 
+/// [`with_rigor`], where `again` as the certified run of work that was refused fast: the kernel may
+/// then leave out a try the fast run made that the proofs cannot turn
+/// ([`solidcraft_kernel_api::runtime::Runtime::set_thread_certified_again`]).
+pub fn with_rigor_again<R>(rigor: Rigor, again: bool, f: impl FnOnce() -> R) -> R {
+    match which(OpKind::Runtime) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => solidcraft_kernel_solidcore::rigor::certified_again(again, || with_rigor(rigor, f)),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => {
+            let _ = again;
+            with_rigor(rigor, f)
+        }
+    }
+}
+
 /// `body` with its blend faces unchecked when this thread is [`Rigor::Fast`] and the body does not
 /// already name any; a certified thread, a mesh, and a body that already names unchecked faces are
 /// unchanged. The stub build builds no faces, so its bodies are unchanged.

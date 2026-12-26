@@ -234,6 +234,20 @@ pub fn set_thread_second_try(on: bool) -> bool {
     SECOND_TRY.with(|c| c.replace(on))
 }
 
+/// Sets whether this thread's calls from now on run work again with every proof that was refused
+/// without them, giving the setting before, for the caller to put back. A try the refused run made
+/// and that the proofs cannot turn is then left out (a blend's brief one,
+/// tangency-labs/solidcraft#38700).
+pub fn set_thread_certified_again(on: bool) -> bool {
+    CERTIFIED_AGAIN.with(|c| c.replace(on))
+}
+
+/// Whether this thread's calls run refused work again ([`set_thread_certified_again`]).
+#[must_use]
+pub fn certified_again() -> bool {
+    CERTIFIED_AGAIN.with(Cell::get)
+}
+
 /// Whether this thread's calls are a second try ([`set_thread_second_try`]).
 #[must_use]
 pub fn second_try() -> bool {
@@ -1105,6 +1119,8 @@ thread_local! {
     static CERTIFY: Cell<bool> = const { Cell::new(true) };
     /// Whether this thread's calls try work the body check refused again ([`second_try`]).
     static SECOND_TRY: Cell<bool> = const { Cell::new(false) };
+    /// Whether this thread's calls run work refused without the proofs again ([`certified_again`]).
+    static CERTIFIED_AGAIN: Cell<bool> = const { Cell::new(false) };
     /// How this thread's booleans read spheres ([`settling_latitudes`]).
     static BALLS: Cell<BallReading> = const { Cell::new(BallReading::USUAL) };
     /// How this thread's calls read contacts ([`settling_contacts`]).

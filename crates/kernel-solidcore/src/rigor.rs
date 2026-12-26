@@ -58,6 +58,26 @@ pub(crate) fn is_second_try() -> bool {
     solidcore_ops::session::second_try()
 }
 
+/// Runs `f` with this thread's kernel work a certified run of work that was refused fast, where `on`
+/// ([`Runtime::set_thread_certified_again`]), the thread's own setting back afterwards, also when
+/// `f` panics.
+pub fn certified_again<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            crate::backend::Solidcore.set_thread_certified_again(self.0);
+        }
+    }
+    let _restore = Restore(crate::backend::Solidcore.set_thread_certified_again(on));
+    f()
+}
+
+/// Whether this thread's kernel work runs refused work again ([`certified_again`]), for the work it
+/// hands to other threads.
+pub(crate) fn is_certified_again() -> bool {
+    solidcore_ops::session::certified_again()
+}
+
 /// What proving a body's unchecked faces gave ([`crate::Body::prove`]): kernel-api's value, so a
 /// build with no kernel names it too.
 pub use solidcraft_kernel_api::rigor::Proved;

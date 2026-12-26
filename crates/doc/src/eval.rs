@@ -13889,8 +13889,10 @@ impl Model {
                             let mut stopped = false;
                             // Its steps made its bodies: a failure after that is the check's.
                             let mut made = false;
+                            // The certified run of a refused fast one, not of a refused check.
+                            let again = at != start_at && check_refusal.is_none();
                             let r = kernel::rigor::second_try(check_refusal.is_some(), || {
-                                kernel::with_rigor(at, || {
+                                kernel::rigor::with_rigor_again(at, again, || {
                                     kernel::guard(&f.name, || {
                                         let _val_guard = EvalValidationGuard::new(validation);
                                         if let Ok(mut c) = self.cache.lock() {

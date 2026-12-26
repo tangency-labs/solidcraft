@@ -5270,8 +5270,8 @@ fn in_brief_try() -> bool {
 
 /// The most checks of the kernel the brief try of [`or_with_trace_ends_closed`] runs for: a
 /// count of work, the same on every machine. The rounds beside a chamfer it built, of some 700
-/// drafted parts, took up to 134,000.
-const BRIEF_TRY_POLLS: u64 = 200_000;
+/// drafted parts, took up to 143,000.
+const BRIEF_TRY_POLLS: u64 = 160_000;
 
 /// Whether `e` is how a blend is refused that a trace run on past its end leaves open: made, and
 /// then not a closed or not a valid solid. Every round the brief try built was refused so before.
@@ -5309,7 +5309,8 @@ fn in_trace_try<T>(state: TraceTry, run: impl FnOnce() -> T) -> (T, TraceTry) {
 /// straight edge and that of the corner after it does (tangency-labs/solidcraft#38700), once more
 /// with such a trace ended there ([`TraceEnding::ClosedOrAcross`]). It comes last, so it changes
 /// no blend that builds without it, and is kept brief, as most blends it comes to stay refused:
-/// - It comes only after a refusal it can cure ([`trace_ends_can_cure`]).
+/// - It comes only after a refusal it can cure ([`trace_ends_can_cure`]), and not again in the run
+///   with every proof that follows a refused one without ([`crate::session::certified_again`]).
 /// - Of the retries inside a blend it runs only the two some rounds need beside it, at a looser
 ///   tolerance ([`or_at_a_looser_tolerance`]) and without stops at knot lines
 ///   ([`or_without_knot_stops`]); the others find [`in_brief_try`] and leave their refusal as it
@@ -5346,7 +5347,7 @@ fn or_with_trace_ends_closed<T>(run: impl Fn() -> Result<T>) -> Result<T> {
         }
         as_refused();
     }
-    if !(left.across && trace_ends_can_cure(&refused)) {
+    if !left.across || !trace_ends_can_cure(&refused) || crate::session::certified_again() {
         return Err(refused);
     }
     let work = crate::cancel::CancelToken::with_fuel(BRIEF_TRY_POLLS);

@@ -733,6 +733,17 @@ fn a_brief_try_comes_only_after_a_refusal_it_can_cure() {
     assert!(matches!(made, Err(Error::NoRoom)) && tries == 1);
 }
 
+/// Work run again with every proof after a refusal without them made its brief try then.
+#[test]
+fn a_brief_try_is_not_made_again_with_the_proofs() {
+    let own = crate::session::set_thread_certified_again(true);
+    let (made, tries) = refused_then(ACROSS, &Error::NotSolid, || Ok(7));
+    let (whole, _) = refused_then(SHORT, &Error::NotSolid, || Ok(7));
+    crate::session::set_thread_certified_again(own);
+    assert!(matches!(made, Err(Error::NotSolid)) && tries == 1);
+    assert!(matches!(whole, Ok(7)));
+}
+
 /// After a trace left short the next try comes whatever the refusal is, a whole one with every
 /// retry and no limit to its work; the brief one only after that is refused too, and only for a
 /// trace that ran on.

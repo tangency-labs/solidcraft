@@ -87,6 +87,10 @@ impl Runtime for Solidcore {
     fn set_thread_second_try(&self, on: bool) -> bool {
         session::set_thread_second_try(on)
     }
+
+    fn set_thread_certified_again(&self, on: bool) -> bool {
+        session::set_thread_certified_again(on)
+    }
 }
 
 #[cfg(test)]

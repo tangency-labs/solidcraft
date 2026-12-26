@@ -57,6 +57,13 @@ pub trait Runtime: Backend {
     fn set_thread_second_try(&self, _on: bool) -> bool {
         false
     }
+    /// Whether this thread's calls of the kernel from now on run work again with every proof that was
+    /// refused without them, giving what it was before, for the caller to put back: the kernel may
+    /// then leave out a try the refused run made that the proofs cannot turn. A kernel with no such
+    /// tries ignores it and always gives `false`.
+    fn set_thread_certified_again(&self, _on: bool) -> bool {
+        false
+    }
     /// Forgets the last failed call on this thread, before the work whose failure is asked about.
     /// A kernel that keeps no failure codes has nothing to forget.
     fn clear_failures(&self) {}
