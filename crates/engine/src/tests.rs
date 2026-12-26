@@ -2642,6 +2642,7 @@ mod shell_lost_top_saved;
 mod shell_post_with_a_side_boss;
 mod shell_thin_rounds_saved;
 mod shelled_ball_saved;
+mod shelled_hole_wall_saved;
 mod shelled_rim_sweep_saved;
 mod short_pin_under_a_blend;
 mod small_chamfer_on_a_steep_flat_saved;

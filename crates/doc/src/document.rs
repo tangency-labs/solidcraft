@@ -7500,6 +7500,7 @@ pub struct Feature {
     /// they name into pieces (before `format/pending/plain-face-names.rs`): a name that now
     /// matches several pieces of one face still means the one piece its saved point lies on, as
     /// the build that saved it resolved it. Names saved after name the piece itself.
+    /// So are names of a shell's inner walls saved before `format/pending/shell-wall-labels.rs`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plain_face_names: bool,
     /// Offset Faces saved before a pick of every piece of a split face saved that face's own name

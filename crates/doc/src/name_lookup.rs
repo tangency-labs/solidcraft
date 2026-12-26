@@ -188,18 +188,21 @@ pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, Str
     };
     let numbered = wanted.len() != name.len();
     let Some((_, cands)) = best else {
+        let relabelled = || relabelled_shell_edge(b, &lookup, &faces, wanted, near).map(at_pick).map(Ok);
         if let Some(hit) = recover_numbered_sphere_edge(b, &faces, wanted, near) {
             return hit;
         }
         if loose {
             return resuffixed_edge(b, lookup.faces(), &faces, wanted, near, !numbered)
                 .map(resuffixed)
+                .or_else(relabelled)
                 .unwrap_or_else(|| Err(format!("edge `{name}` no longer exists")));
         }
         return renamed_edge(b, &faces, wanted, near)
             .map(at_pick)
             .map(Ok)
             .or_else(|| resuffixed_edge(b, lookup.faces(), &faces, wanted, near, false).map(resuffixed))
+            .or_else(relabelled)
             .unwrap_or_else(|| Err(format!("edge `{name}` no longer exists")));
     };
     // When the faces of several numbered edges bound one edge now, every one of their names
@@ -3961,6 +3964,129 @@ impl Drop for PlainFaceNames {
     }
 }
 
+/// The inner wall of a shell, or the rim of its opening, that a design saved by 0.72.0 or before
+/// names after the wrong face (#30903): there a piece could take the label of a face it has nothing
+/// to do with (`F7:inner(F1:+z)#[F1:-z,F7:inner(F2:side),F7:inner(F2:top)]` for a piece of
+/// `F7:inner(F2:side)`, `F1:-x#[F7:inner(F2:side)]` for the rim on `F1:-z`). The faces the name
+/// lists around it are right, so it is a face of the same shell that all of them still bound; of
+/// several, the one nearest the saved pick.
+///
+/// A name whose own face is only gone must not find another. So the face the wrong label belongs to
+/// must still be there, a wall must be listed itself (its other piece, told by the wall's name)
+/// with another face beside it, and a pick of a face, not `on_edge`, must be nearer the face found than the
+/// surface of the label's own. A wall that has the name's own label needs none of this.
+///
+/// Only for a feature marked as saved then ([`plain_face_names`]).
+fn relabelled_shell_face<'a>(
+    bodies: impl Iterator<Item = (usize, &'a ModelBody)>,
+    name: &str,
+    pick: Option<Vec3>,
+    on_edge: bool,
+) -> Option<(usize, &'a ModelBody, usize)> {
+    if !PLAIN_FACE_NAMES.with(|c| c.get()) {
+        return None;
+    }
+    let p = pick.filter(|p| p.is_finite())?;
+    let name = crate::persistent_name::written_now(name);
+    let (core, at) = crate::history_names::instance_suffix(&name);
+    let (stem, around) = crate::piece_names::piece_parts(core)?;
+    let wall_of = shell_of_inner_wall(stem);
+    let shell = wall_of.or_else(|| around.iter().find_map(|f| shell_of_inner_wall(f)))?;
+    if around.is_empty() {
+        return None;
+    }
+    let mut found = None;
+    for (bi, b) in bodies.filter(|(_, b)| !b.body.is_mesh()) {
+        let names = naming::names(b);
+        // Each face of the same copy, by its own name.
+        let own_names: Vec<(usize, String)> = names
+            .faces
+            .iter()
+            .enumerate()
+            .filter_map(|(face, own)| {
+                let own = crate::persistent_name::written_now(own);
+                let (own, here) = crate::history_names::instance_suffix(&own);
+                (here == at).then(|| (face, strip_piece(own).to_string()))
+            })
+            .collect();
+        let labelled: Vec<usize> = own_names.iter().filter(|(_, own)| own == stem).map(|(face, _)| *face).collect();
+        let off = |face: usize| b.body.closest_to_point(&[face], &[], p.into()).ok().flatten().map(|c| c.distance);
+        // A piece of the label's own face that is gone was on that face's plane or cylinder, past its edges now.
+        let label_off = labelled
+            .iter()
+            .filter_map(|&face| {
+                let surface = solidcraft_kernel::face_surface(&b.body, face);
+                let foot = surface.and_then(|s| solidcraft_kernel::datum::surface_foot_and_normal(s, p).ok());
+                foot.map(|(foot, _)| p.dist(foot)).or_else(|| off(face))
+            })
+            .min_by(f64::total_cmp);
+        let faces: Vec<usize> = own_names
+            .iter()
+            .filter(|(face, own)| {
+                let bounded = names.info.get(*face).is_some_and(|info| around.iter().all(|f| f == own || info.bounds.contains(*f)));
+                let same_kind = shell_of_inner_wall(own) == wall_of.map(|_| shell);
+                if !bounded || !same_kind {
+                    return false;
+                }
+                if own == stem {
+                    return wall_of.is_some();
+                }
+                // Any wall would answer a list of nothing but itself.
+                let listed = wall_of.is_none() || (around.iter().any(|f| f == own) && around.iter().any(|f| f != own));
+                let nearer = || on_edge || off(*face).zip(label_off).is_some_and(|(this, label)| this < label);
+                listed && !labelled.is_empty() && nearer()
+            })
+            .map(|(face, _)| *face)
+            .collect();
+        let face = match faces.as_slice() {
+            [] => continue,
+            [one] => *one,
+            several => nearest_piece(b, several, p)?,
+        };
+        if found.is_some() {
+            return None;
+        }
+        found = Some((bi, b, face));
+    }
+    found
+}
+
+/// The edge named `wanted` (without its number) between such a face ([`relabelled_shell_face`]) and
+/// another face: the one edge of the wall now, beside a face or a piece of a face of the other
+/// name, that the saved pick lies on. The other face can be a piece told apart by the wrong name
+/// too, so only its own name is compared.
+fn relabelled_shell_edge(b: &ModelBody, lookup: &LookupEdges<'_>, faces: &Names, wanted: &str, near: Vec3) -> Option<usize> {
+    let parts = split_top_level_bars(wanted);
+    let [one, two] = parts.as_slice() else { return None };
+    let mut found = None;
+    for (wall, beside) in [(one, two), (two, one)] {
+        let Some((_, _, wall)) = relabelled_shell_face(std::iter::once((0, b)), wall, Some(near), true) else { continue };
+        let beside = crate::persistent_name::written_now(beside);
+        for (i, fs) in lookup.faces().iter().enumerate() {
+            let other = match fs.as_slice() {
+                [a, c] if *a as usize == wall => *c as usize,
+                [a, c] if *c as usize == wall => *a as usize,
+                _ => continue,
+            };
+            let same = faces.faces.get(other).is_some_and(|n| strip_piece(&crate::persistent_name::written_now(n)) == strip_piece(&beside));
+            if !same || found == Some(i) || !lookup.near(i, near).ok()? {
+                continue;
+            }
+            if found.is_some() {
+                return None;
+            }
+            found = Some(i);
+        }
+    }
+    found
+}
+
+/// The `F7` of a shell's inner wall `F7:inner(F2:side)`; `None` for any other face.
+fn shell_of_inner_wall(stem: &str) -> Option<&str> {
+    let (shell, _) = stem.split_once(":inner(")?;
+    (!shell.contains([':', '('])).then_some(shell)
+}
+
 /// [`locate_face`] among `bodies` (with their indices): the one face the name finds there.
 fn locate_in<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)> + Clone, name: &str, pick: Option<Vec3>) -> Result<FaceHit, Miss> {
     let today = face_named_as_both_caps(bodies.clone().map(|(_, b)| b), name, pick);
@@ -3991,7 +4117,9 @@ fn locate_in<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)> + Clone, n
         Some(FaceHit { body, face, point, verified: naming::names(b).verified(face), on_point: distance <= (b.body.size() * 1e-3).max(1e-3) })
     };
     let Some((level, faces)) = best else {
-        return resuffixed_face(&stem, name, pick, found).map_or_else(|| recover_numbered_sphere_face(bodies, name, pick), Ok);
+        return resuffixed_face(&stem, name, pick, found)
+            .or_else(|| relabelled_shell_face(bodies.clone(), name, pick, false).and_then(found))
+            .map_or_else(|| recover_numbered_sphere_face(bodies, name, pick), Ok);
     };
     if let [one] = faces.as_slice() {
         return found(*one).ok_or(Miss::Gone);
@@ -5189,6 +5317,63 @@ mod tests {
         let faces = vec![blend.into(), "F2:side:l1".into(), "F2:side:l2".into(), "F2:side:l3".into(), "F2:side:l4".into(), "F2:top".into()];
         body.names = NameCell::known(Arc::new(faces));
         body
+    }
+
+    /// A block's faces as a shell names them: the wall of a hole (x = 10) with that hole's top
+    /// (z = 4) beside it, the inner wall under the block's top (x = 0), and the rim (y = 0) round
+    /// the hole on the block's bottom.
+    #[test]
+    fn a_shells_face_saved_under_a_wrong_label_is_found_and_one_that_is_gone_is_not() {
+        use crate::history_names::FaceInfo;
+        let solid = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 6., 4.)).unwrap();
+        let mut body = ModelBody::new("Block".into(), solid, 1);
+        let faces = body.body.faces(0.01).unwrap();
+        let mut names = Names::default();
+        names.info.resize(faces.len(), FaceInfo::default());
+        let names_of_faces = Arc::make_mut(&mut names.faces);
+        names_of_faces.resize(faces.len(), String::new());
+        for face in &faces {
+            let n = face.plane_normal.unwrap();
+            let (name, bounds): (_, &[&str]) = if n.x > 0.9 {
+                ("F7:inner(F2:side)#[F7:inner(F2:top)]", &["F7:inner(F2:top)", "F1:-z"])
+            } else if n.z > 0.9 {
+                ("F7:inner(F2:top)", &["F7:inner(F2:side)"])
+            } else if n.x < -0.9 {
+                ("F7:inner(F1:+z)", &[])
+            } else if n.y < -0.9 {
+                ("F1:-z", &["F7:inner(F2:side)", "F4:side"])
+            } else if n.y > 0.9 {
+                ("F1:-x", &[])
+            } else {
+                continue;
+            };
+            names_of_faces[face.index] = name.to_string();
+            names.info[face.index] = FaceInfo { bounds: bounds.iter().map(|b| b.to_string()).collect(), verified: true, ..FaceInfo::default() };
+        }
+        body.names = NameCell::saved(Arc::new(names), None);
+        let find = |name: &str, p: Vec3| {
+            let hit = locate_in(std::iter::once((0, &body)), name, Some(p)).ok()?;
+            Some(strip_piece(&naming::names(&body).faces[hit.face]).to_string())
+        };
+        let (on_wall, on_rim) = (Vec3::new(10., 3., 2.), Vec3::new(5., 0., 2.));
+        let wall = "F7:inner(F1:+z)#[F1:-z,F7:inner(F2:side),F7:inner(F2:top)]";
+        let rim = "F1:-x#[F4:side,F7:inner(F2:side)]";
+        assert_eq!(find(wall, on_wall), None, "only a feature saved then may have such a label");
+        let _plain = plain_face_names(true);
+        assert_eq!(find(wall, on_wall).as_deref(), Some("F7:inner(F2:side)"));
+        assert_eq!(find(rim, on_rim).as_deref(), Some("F1:-z"));
+        // The picked wall went with its hole, F4: no other wall stands in for it.
+        assert_eq!(find("F7:inner(F4:side)#[F7:inner(F2:top)]", on_wall), None);
+        assert_eq!(find("F7:inner(F4:side)#[F7:inner(F2:side)]", on_wall), None);
+        // The wall isn't listed, so the label can't be one it took.
+        assert_eq!(find("F7:inner(F1:+z)#[F1:-z,F7:inner(F2:top)]", on_wall), None);
+        // One face listed alone could be any wall.
+        assert_eq!(find("F7:inner(F1:+z)#[F7:inner(F2:top)]", on_wall), None);
+        // The pick was on the face the label belongs to, so the label is right and its piece is gone.
+        assert_eq!(find(wall, Vec3::new(0., 9., 2.)), None);
+        // A face the rim's name lists is gone, or the label's own is.
+        assert_eq!(find("F1:-x#[F5:side,F7:inner(F2:side)]", on_rim), None);
+        assert_eq!(find("F1:+y#[F4:side,F7:inner(F2:side)]", on_rim), None);
     }
 
     #[test]

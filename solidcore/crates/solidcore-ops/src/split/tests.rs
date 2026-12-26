@@ -531,6 +531,185 @@ fn body_touched_by_a_tool_from_outside_is_refused() {
     assert!(split_body(&roofed, &tool).unwrap().is_none());
 }
 
+/// Splitting a swept block with a closed spherical tool keeps vertex and edge application
+/// attributes off the spherical cut faces (#30903).
+///
+/// The swept block's `brep_copy` assigns compact vertex ids starting at 0, so primary
+/// `VertexId(1)` takes namespace-0 key `ObjectKey(1 + (4 << 32))`, the same integer as the
+/// sphere tool's `notify_ref(FaceId(0))` surface owner. `MakeFaceuse`'s surface-attribute
+/// copy must skip non-surface attributes so primary vertex labels never land on cut faces.
+#[test]
+fn sphere_split_keeps_vertex_application_attributes_off_cut_faces() {
+    use solidcore::curve::curve::Curve;
+    use solidcore::curve::line::Line;
+    use solidcore::geom::attribute::{
+        ids, Attribute, AttributeHandlers, AttributeView, Behavior, ObjectKey, Placement,
+    };
+    use solidcore::geom::vector3d::{Point3, Vec3};
+    use solidcore::primitive::api_trim_ops::create_planar_faces_with_edges;
+    use solidcore::primitive::primitive_creation::model::PrimitiveModel;
+    use solidcore::sweep::topology_sweep::engine::SweepTargets;
+    use solidcore::sweep::topology_sweep::geometry::SweepGeometry;
+    use solidcore::sweep::topology_sweep::{TopologySweep, TopologySweepOptions};
+    use solidcore::sweep::trans_sweep_geometry::TranslationalSweepGeometry;
+    use solidcore::EntityRef;
+    use std::f64::consts::PI;
+
+    const LABEL: u64 = ids::USER_1 + 1;
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct Label(String);
+
+    impl AttributeHandlers for Label {
+        fn copy(
+            &self,
+            _view: &AttributeView<'_>,
+            _from: ObjectKey,
+            to: ObjectKey,
+        ) -> solidcore::Result<Vec<Placement>> {
+            Ok(vec![Placement::Add {
+                on: to,
+                attribute: Attribute::application(LABEL, Behavior::Copy, self.clone()),
+            }])
+        }
+    }
+
+    let swept_block = || -> Body {
+        let corners = [[0.0, 0.0], [10.0, 0.0], [10.0, 20.0], [0.0, 20.0]];
+        let point = |i: usize| Point3::new(corners[i % 4][0], corners[i % 4][1], 0.0);
+        let edges: Vec<Curve> = (0..4)
+            .map(|i| Curve::from(Line::from_points(point(i), point(i + 1), 3)))
+            .collect();
+        let brep = crate::session::run("swept_block", |k| {
+            let (mut profile, _) = create_planar_faces_with_edges(k, &edges)?;
+            let main = PrimitiveModel::MAIN;
+            let region = profile.infinite_region().map(|r| (main, r));
+            let mut targets = SweepTargets {
+                faces_higher: Some(
+                    profile
+                        .face_list()
+                        .iter()
+                        .map(|f| Some((main, *f)))
+                        .collect(),
+                ),
+                ..SweepTargets::default()
+            };
+            let along = SweepGeometry::Translation(TranslationalSweepGeometry::new(Vec3::new(
+                0.0, 0.0, 200.0,
+            )));
+            let mut model = PrimitiveModel::new(k, std::mem::take(&mut profile));
+            TopologySweep::new(TopologySweepOptions::default()).do_sweep(
+                &mut model,
+                &along,
+                Some(main),
+                region,
+                &mut targets,
+            )?;
+            let mut swept = model.into_brep()?;
+            swept.refresh_cached_topology();
+            Ok(Some(swept))
+        })
+        .unwrap()
+        .unwrap();
+        Body::new(brep)
+    };
+
+    let sphere = Tool {
+        surface: RecordSurface::Sphere {
+            frame: Frame {
+                origin: [5.0, 10.0, 60.0],
+                x_axis: X,
+                y_axis: Y,
+            },
+            radius: 30.0,
+        },
+        domain: [[0.0, 2.0 * PI], [-PI / 2.0, PI / 2.0]],
+    };
+
+    for (how, block) in [
+        (
+            "make_box",
+            make_box([0.0, 0.0, 0.0], [10.0, 20.0, 200.0]).unwrap(),
+        ),
+        ("TopologySweep", swept_block()),
+    ] {
+        {
+            let mut brep = block.lock();
+            for (i, f) in brep.face_list().to_vec().into_iter().enumerate() {
+                brep.add_attribute(
+                    EntityRef::Face(f),
+                    Attribute::application(LABEL, Behavior::Copy, Label(format!("face {i}"))),
+                )
+                .unwrap();
+            }
+            for (i, e) in brep.edge_list().to_vec().into_iter().enumerate() {
+                brep.add_attribute(
+                    EntityRef::Edge(e),
+                    Attribute::application(LABEL, Behavior::Copy, Label(format!("edge {i}"))),
+                )
+                .unwrap();
+            }
+            for (i, v) in brep.vertex_list().to_vec().into_iter().enumerate() {
+                brep.add_attribute(
+                    EntityRef::Vertex(v),
+                    Attribute::application(LABEL, Behavior::Copy, Label(format!("vertex {i}"))),
+                )
+                .unwrap();
+            }
+        }
+
+        let (inside, outside) = split_body(&block, &sphere).unwrap().unwrap();
+        for (part_name, part) in [("inside", &inside), ("outside", &outside)] {
+            valid(part_name, part);
+            let brep = part.lock();
+            let mut unlabelled_faces = 0usize;
+            for &face in brep.face_list() {
+                let labels: Vec<&str> = brep
+                    .entity_attributes(EntityRef::Face(face))
+                    .into_iter()
+                    .filter(|(_, a)| a.attribute_id() == LABEL)
+                    .filter_map(|(_, a)| a.application_value::<Label>().map(|l| l.0.as_str()))
+                    .collect();
+                if labels.is_empty() {
+                    unlabelled_faces += 1;
+                }
+                for label in labels {
+                    assert!(
+                        label.starts_with("face "),
+                        "{how} {part_name} {face:?} carried non-face label {label:?}"
+                    );
+                }
+            }
+            assert_eq!(
+                unlabelled_faces, 2,
+                "{how} {part_name} should have two unlabelled spherical cut faces"
+            );
+            for &edge in brep.edge_list() {
+                for (_, a) in brep.entity_attributes(EntityRef::Edge(edge)) {
+                    if let Some(l) = a.application_value::<Label>() {
+                        assert!(
+                            l.0.starts_with("edge "),
+                            "{how} {part_name} {edge:?} carried non-edge label {:?}",
+                            l.0
+                        );
+                    }
+                }
+            }
+            for &vertex in brep.vertex_list() {
+                for (_, a) in brep.entity_attributes(EntityRef::Vertex(vertex)) {
+                    if let Some(l) = a.application_value::<Label>() {
+                        assert!(
+                            l.0.starts_with("vertex "),
+                            "{how} {part_name} {vertex:?} carried non-vertex label {:?}",
+                            l.0
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The body split is never changed.
 #[test]
 fn the_body_stays_as_it_was() {

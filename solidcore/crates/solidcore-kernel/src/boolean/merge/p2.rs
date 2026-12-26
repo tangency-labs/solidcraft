@@ -721,10 +721,29 @@ pub fn make_faceuse_attempt(
     )
 }
 
+/// Kernel attributes that upstream attaches to `SmSurface` rather than `SmFace`
+/// (`SM_AI_SURFACEMAP`, `SM_AI_FILLET_EDGEMAP`, `SM_AI_FILLET_VERTMAP`).
+///
+/// In solidcore a surface shares its owning face's key rather than having an address of
+/// its own, and under namespace 0 an operand surface's `notify_ref` owner key
+/// (`1 + (4 << 32) + i`) coincides with primary `Vertex(i + 1)`'s notification key
+/// (while an owner-less surface's arena key coincides with primary `Brep(i)`).
+/// Restricting the surface copy to surface-owned attributes keeps `MakeFaceuse` from
+/// pulling topology or application attributes off an aliased key or double-copying a
+/// face's application attributes before `copy.notify` (#30903).
+const fn is_surface_attribute(id: u64) -> bool {
+    matches!(
+        id,
+        crate::geom::attribute::ids::SURFACEMAP
+            | crate::geom::attribute::ids::FILLET_EDGEMAP
+            | crate::geom::attribute::ids::FILLET_VERTMAP
+    )
+}
+
 /// The attributes of the copy `MakeFaceuse` makes of a face's surface: upstream's
 /// `CopyAndAddAnalytics` copies the surface through its copy constructor (or
-/// `IsNurbSurfacePlane`'s `SM_NO_COPY`), which copies every attribute of the other
-/// face's surface onto the new face's, a reference attribute (`SM_AI_SURFACEMAP`)
+/// `IsNurbSurfacePlane`'s `SM_NO_COPY`), which copies surface-owned attributes of the
+/// other face's surface onto the new face's, a reference attribute (`SM_AI_SURFACEMAP`)
 /// gaining the copy as a user. A surface goes by its owner's name (the arena name
 /// without one), as the merges' surface identities.
 fn copy_surface_attributes(
@@ -745,7 +764,12 @@ fn copy_surface_attributes(
     };
     let (from, to) = (surface_key(other, from_face)?, surface_key(brep, to_face)?);
     for h in attributes.attributes(from.key) {
-        attributes.copy(h, from.key, to.key)?;
+        if attributes
+            .get(h)
+            .is_some_and(|a| is_surface_attribute(a.attribute_id()))
+        {
+            attributes.copy(h, from.key, to.key)?;
+        }
     }
     Ok(())
 }
@@ -2752,6 +2776,102 @@ mod tests {
         assert_eq!(
             attributes.users(map).unwrap(),
             vec![from.key, to.key, arena.key]
+        );
+    }
+
+    /// `copy_surface_attributes` copies only surface-owned kernel attributes
+    /// (`SURFACEMAP`, `FILLET_EDGEMAP`, `FILLET_VERTMAP`). Topology and application
+    /// attributes on the same raw key — including primary `Vertex(1)` under namespace 0,
+    /// which shares `ObjectKey(1 + (4 << 32))` with `notify_ref(Face(0))` — are left
+    /// alone and their `AttributeHandlers::copy` is not called (#30903).
+    #[test]
+    fn surface_copy_skips_non_surface_and_application_attributes() {
+        use crate::geom::attribute::{
+            ids, Attribute, AttributeHandlers, AttributeStore, AttributeView, Behavior, ObjectKey,
+            Placement,
+        };
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::loopuse::notify_ref;
+        use crate::EntityRef;
+
+        const APP_ID: u64 = ids::USER_1 + 1;
+
+        #[derive(Clone, Debug, PartialEq)]
+        struct Tag(u32);
+
+        impl AttributeHandlers for Tag {
+            fn copy(
+                &self,
+                _view: &AttributeView<'_>,
+                _from: ObjectKey,
+                to: ObjectKey,
+            ) -> Result<Vec<Placement>> {
+                Ok(vec![Placement::Add {
+                    on: to,
+                    attribute: Attribute::application(APP_ID, Behavior::Copy, self.clone()),
+                }])
+            }
+        }
+
+        let mut k = Kernel::default();
+        let mut other = create_box(&mut k, Point3::ZERO, 1.0, 2.0, 3.0).unwrap();
+        let mut brep = create_box(&mut k, Point3::ZERO, 1.0, 2.0, 3.0).unwrap();
+        let from_face = other.faces().ids().next().unwrap();
+        let to_face = brep.faces().ids().nth(1).unwrap();
+        let from = notify_ref(EntityRef::Face(from_face));
+        let to = crate::boolean::merge::p4::notification_key(0, false, EntityRef::Face(to_face));
+        // Namespace-0 primary Vertex(face_index + 1) collides with notify_ref(Face(face_index)).
+        let aliased_vertex = crate::boolean::merge::p4::notification_key(
+            0,
+            false,
+            EntityRef::Vertex(VertexId::from_index(from_face.index() + 1)),
+        );
+        assert_eq!(from.key, aliased_vertex.key);
+
+        let _ = other
+            .face_mut(from_face)
+            .unwrap()
+            .surface
+            .as_mut()
+            .unwrap()
+            .set_owner(Some(from));
+        let _ = brep
+            .face_mut(to_face)
+            .unwrap()
+            .surface
+            .as_mut()
+            .unwrap()
+            .set_owner(Some(to));
+
+        let mut attributes = AttributeStore::new();
+        let app = attributes
+            .insert(Attribute::application(APP_ID, Behavior::Copy, Tag(1)))
+            .unwrap();
+        let user_long = attributes
+            .insert(Attribute::long(ids::USER_1 + 2, 42, Behavior::Copy))
+            .unwrap();
+        let edge_map = attributes
+            .insert(Attribute::long(ids::FILLET_EDGEMAP, 1, Behavior::Reference))
+            .unwrap();
+        let vert_map = attributes
+            .insert(Attribute::long(ids::FILLET_VERTMAP, 0, Behavior::Reference))
+            .unwrap();
+        for h in [app, user_long, edge_map, vert_map] {
+            attributes.add_attribute(from.key, h).unwrap();
+        }
+
+        copy_surface_attributes(&mut attributes, &other, from_face, &brep, to_face).unwrap();
+
+        assert_eq!(attributes.find_attribute(to.key, APP_ID), None);
+        assert_eq!(attributes.find_attribute(to.key, ids::USER_1 + 2), None);
+        assert_eq!(
+            attributes.find_attribute(to.key, ids::FILLET_EDGEMAP),
+            Some(edge_map)
+        );
+        assert_eq!(
+            attributes.find_attribute(to.key, ids::FILLET_VERTMAP),
+            Some(vert_map)
         );
     }
 
