@@ -3182,6 +3182,30 @@ fn the_bodies_of_a_pattern_keep_their_own_findings() {
     assert_eq!(fixed[0]["gone"].as_array().map(Vec::len), Some(1), "{r}");
 }
 
+/// Without `review` a check says what it said before there were reviews: of several saved contacts
+/// that cover a pair, the first saved counts. A review names the one its decision is.
+#[test]
+fn a_check_without_review_names_the_contact_saved_first() {
+    let mut s = Session::default();
+    let k = run(&mut s, "component.create", json!({"name": "K"}))["occurrence"].as_u64().unwrap();
+    cube(&mut s, "KB", 10.0, [0.0, 0.0, 5.0]);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "Plate"}));
+    run(&mut s, "assembly.intended_contact.add", json!({"a": "K:1", "b": "Plate", "reason": "all of it"}));
+    run(&mut s, "assembly.intended_contact.add", json!({"a": "KB", "b": "Plate", "reason": "press fit"}));
+    let check = |s: &mut Session, review: bool| run(s, "inspect.clearance", json!({"clearance": 0.5, "review": review}))["intended"][0].clone();
+    let (plain, reviewed) = (check(&mut s, false), check(&mut s, true));
+    assert_eq!((&plain["reason"], &plain["saved"]["a"]), (&json!("all of it"), &json!({"occurrence": k})), "{plain}");
+    let r = run(&mut s, "inspect.interference", json!({}));
+    assert_eq!(r["interferences"][0]["intent"], "intended: declared (all of it)", "{r}");
+    assert_eq!((&reviewed["reason"], &reviewed["saved"]["a"]), (&json!("press fit"), &json!({"body": "KB"})), "{reviewed}");
+    assert_eq!(reviewed["review"]["reason"], "press fit", "{reviewed}");
+
+    // A pair to deal with counts over the contact of the whole part, in both.
+    set(&mut s, "KB", "Plate", "to_fix", "too deep");
+    assert_eq!((check(&mut s, false), check(&mut s, true)), (Value::Null, Value::Null));
+}
+
 /// Two copies of one part keep separate decisions, also when the first is deleted and its name
 /// goes to the second. A decision for the two bodies counts over one for the whole part.
 #[test]

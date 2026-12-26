@@ -1087,11 +1087,12 @@ pub(super) fn clearance(s: &Session, p: &Value, cmd: &str, pairs_asked: Option<&
         Vec::new()
     };
     // Pairs declared intended, for the session or saved in the design (#32248), are listed apart.
-    let declared = super::interference::Declared::new(s);
+    // A review names the contact that is the pair's decision.
+    let (declared, reviewed) = (super::interference::Declared::new(s), pairs_asked.is_some());
     let mut intended = Vec::new();
     let overlaps: Vec<_> = overlaps
         .into_iter()
-        .filter(|o| match declared.declaration(&o.a, &o.b) {
+        .filter(|o| match declared.declaration(&o.a, &o.b, reviewed) {
             Some(d) => {
                 let (reason, saved, session) = (d.reason.to_string(), d.saved.map(SavedContactSides::of), d.session);
                 intended.push(IntendedPair {
@@ -1110,7 +1111,7 @@ pub(super) fn clearance(s: &Session, p: &Value, cmd: &str, pairs_asked: Option<&
         .collect();
     let near: Vec<_> = near
         .into_iter()
-        .filter(|n| match declared.declaration(&n.a, &n.b) {
+        .filter(|n| match declared.declaration(&n.a, &n.b, reviewed) {
             Some(d) => {
                 let (reason, saved, session) = (d.reason.to_string(), d.saved.map(SavedContactSides::of), d.session);
                 intended.push(IntendedPair {
