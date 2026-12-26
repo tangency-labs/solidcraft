@@ -3743,6 +3743,137 @@ fn an_edge_at_its_own_pace_along_a_boundary_gets_a_reparametrised_line() {
     assert_eq!(boundary_iso(&bump, &flat, [0., 1.], 1e-3).unwrap(), None);
 }
 
+/// A loft's face between two quarter circles about the axis x = y = 10, as SolidCraft writes it to
+/// STEP: a rational patch of degree 1 in u and 4 in v, each row a rational quartic of two spans
+/// (knots 4, 4.5, 5), the file's numbers; the circle of radius 5 at z = 57 on its row u = 0 as the
+/// importer holds a circle, the rational quadratic quarter from (10, 5, 57) through the corner
+/// (5, 5, 57), weight √½, to (5, 10, 57), on [3, 4]. The row is that arc (every point of it is 5
+/// from the axis) at another pace: both start at the same speed and are on the arc's bisector in
+/// the middle, and in between the row is 0.0414 mm from the circle at equal parameter, so the
+/// straight line along it is no proof, and the pair (a quadratic and a quartic) has no closed form
+/// ([`boundary_iso`]). The paced line ([`boundary_paced`]) maps the circle's parameter onto the
+/// row's: the pcurve `(0, g(t))`, `g` rising from 4 to 5, lifts onto the circle's closed form (the
+/// quarter is at the angle `φ` from the bisector with `tan(φ / 2) = tan(π / 8) (2 s − 1)`,
+/// `s = t − 3`) within what it certifies, at every parameter looked at. The proof polls the
+/// caller's cancel token: a cancelled one stops it, asked before any answer is remembered for the
+/// question.
+#[test]
+fn a_circle_at_its_own_pace_along_a_rational_boundary_gets_a_reparametrised_line() {
+    let rows: [([[f64; 3]; 8], [f64; 8]); 2] = [
+        (
+            [
+                [10.0, 5.000000000000003, 57.0],
+                [9.116116523516814, 5.000000000000001, 57.000000000000014],
+                [8.176046595539253, 5.209833405026026, 57.00000000000001],
+                [7.2466575451737825, 5.682274642960738, 57.0],
+                [5.682274642960738, 7.246657545173786, 57.0],
+                [5.209833405026025, 8.176046595539253, 57.00000000000001],
+                [5.000000000000001, 9.116116523516816, 57.000000000000014],
+                [5.0, 9.999999999999998, 57.0],
+            ],
+            [
+                1.0,
+                0.9999999999999999,
+                0.9928511301977577,
+                0.9831298471372338,
+                0.9831298471372338,
+                0.9928511301977578,
+                0.9999999999999999,
+                1.0,
+            ],
+        ),
+        (
+            [
+                [10.0, 3.499999999999999, 87.0],
+                [9.116116523516812, 3.5, 87.0],
+                [7.9707863636896725, 3.6636041569259445, 87.0],
+                [6.614423083589393, 4.193188760985488, 87.00000000000001],
+                [4.193188760985486, 6.614423083589398, 87.00000000000001],
+                [3.6636041569259428, 7.970786363689675, 87.0],
+                [3.5, 9.116116523516814, 87.0],
+                [3.5, 9.999999999999998, 87.0],
+            ],
+            [
+                1.0,
+                1.0,
+                0.9795375207303021,
+                0.9524151991991672,
+                0.9524151991991672,
+                0.9795375207303023,
+                1.0,
+                1.0,
+            ],
+        ),
+    ];
+    let surface = Surface::RationalSpline {
+        u_knots: vec![0., 0., 1., 1.],
+        v_knots: vec![4., 4., 4., 4., 4., 4.5, 4.5, 4.5, 5., 5., 5., 5., 5.],
+        homogeneous: rows
+            .iter()
+            .map(|(points, weights)| {
+                points
+                    .iter()
+                    .zip(weights)
+                    .map(|(p, w)| homogeneous(*p, *w))
+                    .collect()
+            })
+            .collect(),
+    };
+    let circle = Curve::RationalSpline {
+        knots: vec![3., 3., 3., 4., 4., 4.],
+        homogeneous: vec![
+            homogeneous([10., 5., 57.], 1.),
+            homogeneous([5., 5., 57.], 0.5_f64.sqrt()),
+            homogeneous([5., 10., 57.], 1.),
+        ],
+    };
+    assert_eq!(
+        boundary_iso(&surface, &circle, [3., 4.], BOUNDARY_GAP_CAP),
+        Ok(None),
+        "no closed form"
+    );
+    let cancelled = CancelToken::new();
+    cancelled.cancel();
+    assert_eq!(
+        boundary_paced(&surface, &circle, [3., 4.], Some(&cancelled)),
+        Err(Error::Cancelled)
+    );
+    let found = boundary_paced(&surface, &circle, [3., 4.], None)
+        .unwrap()
+        .expect("the circle's map onto the row");
+    assert_eq!(found.side, 2, "the row u = 0");
+    assert!(found.gap <= BOUNDARY_GAP_CAP, "{}", found.gap);
+    let Curve2::Spline { knots, points } = &found.pcurve else {
+        panic!("a spline pcurve")
+    };
+    assert!(
+        points.len() > 2,
+        "{} points: not the straight line",
+        points.len()
+    );
+    assert_eq!(knots.len(), points.len() + 2);
+    assert!(points.iter().all(|q| q[0] == 0.0), "on u = 0");
+    assert!(
+        points.windows(2).all(|w| w[0][1] <= w[1][1]),
+        "rising from 4 to 5"
+    );
+    let on = SurfaceEval::new(&surface).unwrap();
+    let mut widest = 0.0_f64;
+    for k in 0..=256 {
+        let t = 3. + f64::from(k) / 256.;
+        let phi = 2. * det::atan(det::tan(PI / 8.) * (2. * (t - 3.) - 1.));
+        let a = -0.75 * PI - phi;
+        let exact = Vec3::new(10. + 5. * det::cos(a), 10. + 5. * det::sin(a), 57.);
+        let lifted = on.point(eval(&found.pcurve, t).unwrap()).unwrap();
+        widest = widest.max(lifted.dist(exact));
+    }
+    assert!(
+        widest <= found.gap,
+        "lifts {widest} off, proved {}",
+        found.gap
+    );
+}
+
 /// An edge 16 µm off a patch's boundary is another curve, not exporter rounding: no proof, no
 /// cover, however large the tolerance the file allows.
 #[test]

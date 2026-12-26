@@ -194,6 +194,8 @@ const NO_READ_BACK: &[&str] = &[];
 /// (0.9999999999999999, 0, 0) where it was exactly (1, 0, 0), a direction the writer had shared, so
 /// the text has one `DIRECTION` more and later entities move up by one. Every other line is the
 /// same text after that renumbering.
+/// On this branch, `lens-loft-rims-the-kernel-trims-hold.step` moves the same way with that change:
+/// 2 `DIRECTION` lines, by at most 3.9e-31 a number (components of about 1e-15).
 #[rustfmt::skip]
 const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/closed-spline-cylinder.step", "5d02991369dbe395"),
@@ -201,12 +203,15 @@ const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/cone-wall-starting-at-a-vertex-coarse-tolerance.step", "d24337364b1c676a"),
     ("solidcore/crates/solidcore-step/tests/fixtures/cylinder-cross-hole-occ.step", "3d5e36248565489c"),
     ("solidcore/crates/solidcore-step/tests/fixtures/discord-2026-10-30-fillet.step", "f6a05adbd46d2d49"),
+    ("solidcore/crates/solidcore-step/tests/fixtures/lens-loft-rims-the-kernel-trims-hold.step", "cd70e3c221083ef9"),
+    ("solidcore/crates/solidcore-step/tests/fixtures/lofted-bend-arc-on-a-loft-row.step", "7c01eb332dd99150"),
     ("solidcore/crates/solidcore-step/tests/fixtures/rod_doubled_edge.step", "f62a5527aa22d610"),
     // #431: remeasuring the 24 over-wide edges and their vertices changes only #8, the
     // exported uncertainty, from 0.00010310795324751082 mm to 9.994469179163577E-5 mm.
     ("solidcore/crates/solidcore-step/tests/fixtures/rounded-cube-conic-corners.step", "e2b38893d7b1838b"),
     ("solidcore/crates/solidcore-step/tests/fixtures/ruled-spline-patch-reparametrised.step", "2ab4b20e67da1d6a"),
     ("solidcore/crates/solidcore-step/tests/fixtures/stepped_tapered_hole.step", "dfba907fbd37efb2"),
+    ("solidcore/crates/solidcore-step/tests/fixtures/u-section-loft-half-circle-rims.step", "ce59dba4e23d0950"),
     ("tests/kernel-cases/import/1721-closed-bspline-tube-face/input.step", "f55e475a97e6fc98"),
     ("tests/kernel-cases/import/2043-outer-bound-opposing-surface-sense/input.step", "a4b0fec26512f855"),
     ("tests/kernel-cases/import/258-cone-point-vertex/input.step", "cffc334cd839f926"),

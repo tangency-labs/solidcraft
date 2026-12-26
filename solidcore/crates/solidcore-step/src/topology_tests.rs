@@ -9967,6 +9967,92 @@ fn an_edge_refitted_at_its_own_pace_along_a_patch_boundary_is_read_without_the_p
     assert!(report.is_valid(), "refitted patch boundary: {report}");
 }
 
+/// A bracket bent through a loft, as SolidCraft 0.71.0 writes it: the loft's face is a rational
+/// patch whose end rows are quarter circles, quartics of two spans, and its edge at z = 57 is the
+/// extrusion's circle, the same arc as the row (every point of the row is 5 mm from the axis, to
+/// 4.4e-15) at another pace: the circle's rational quadratic is 0.0414 mm from the row at equal
+/// parameter a third of the way along, and on it at both ends and in the middle. No straight line
+/// in (u, v) is its pcurve. The kernel's trim is the row's straight line, which the iso drop takes
+/// from its two stations, 0.0408 mm off the circle: the read gives way to the row's line at the
+/// circle's own pace (`boundary_paced`), its map proved within the boundary proof's cap
+/// (`BOUNDARY_GAP_CAP`, 1e-3 mm) and covered `PROVED_GAP_FACTOR` (2) times: no tolerance past
+/// 3e-3 mm, a note of at most 1e-3 mm, and a body the check takes. Before, the read raised the
+/// circle's tolerance to 0.122 mm to cover the straight line: the check refused that.
+#[test]
+fn a_circle_along_a_loft_row_at_another_pace_reads_on_its_map_onto_the_row() {
+    let ex = p21::parse(include_str!("../tests/fixtures/lofted-bend-arc-on-a-loft-row.step")).unwrap();
+    let read = read_solids_with(&ex, &solidcore_ops::pcurve::KernelTrims);
+    assert!(read.failures.is_empty(), "{:?}", read.failures);
+    assert_eq!(read.solids.len(), 1);
+    let s = &read.solids[0];
+    for note in s.notes.iter().filter(|n| n.contains("lie off their faces")) {
+        let gap: f64 = note.split("(up to ").nth(1).and_then(|t| t.split(" mm").next()).unwrap().parse().unwrap();
+        assert!(gap <= 1e-3, "{note}");
+    }
+    let widest = s.brep.edges.iter().map(|e| e.tolerance).fold(0.0_f64, f64::max);
+    assert!(widest <= 3e-3, "an edge tolerance of {widest} mm");
+    let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
+    let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+}
+
+/// A U section (a half circle closed by three lines, radius 8) extruded 10 mm and lofted to a U of
+/// radius 7, as SolidCraft 0.71.0 writes it: the loft's face is a rational patch whose end rows
+/// are the half circles, and its edges there are the extrusion's circle and the end's, the same
+/// arcs as the rows at another pace. The kernel's trims of those edges lie within the file's
+/// tolerance (2e-5 mm), so the read keeps them, as one without the row's line at an edge's own
+/// pace does: no note, no tolerance past the file's, and a body the check takes. The row's line at
+/// the circles' pace (`boundary_paced`) is proved only within 1e-4 mm, farther off than the
+/// kernel's trims, and taking it raised both circles' tolerances with a note.
+#[test]
+fn a_loft_rim_the_kernel_trims_within_the_tolerance_keeps_its_trim() {
+    let ex = p21::parse(include_str!("../tests/fixtures/u-section-loft-half-circle-rims.step")).unwrap();
+    let read = read_solids_with(&ex, &solidcore_ops::pcurve::KernelTrims);
+    assert!(read.failures.is_empty(), "{:?}", read.failures);
+    assert_eq!(read.solids.len(), 1);
+    let s = &read.solids[0];
+    assert!(s.notes.iter().all(|n| !n.contains("lie off their faces")), "{:?}", s.notes);
+    // The file's uncertainty, as written.
+    let stated = 2.000000000391887e-5;
+    let widest = s.brep.edges.iter().map(|e| e.tolerance).fold(0.0_f64, f64::max);
+    assert!(widest <= stated, "an edge tolerance of {widest} mm");
+    let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
+    let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+}
+
+/// The review's part 76: two lens profiles (each two arcs) lofted 50.34 mm, with an extrusion on
+/// top, as SolidCraft 0.72.0 writes it. The loft's rims are the lens arcs, on its face's end rows
+/// at another pace, and the kernel's trims of them lie within the file's tolerance (2e-5 mm): the
+/// read keeps them, as one without the row's line at an edge's own pace does. No note, no
+/// tolerance past the file's, a body the check takes, and a shell 0.4 mm thick open at the bottom
+/// builds. The rows' lines at the arcs' pace, proved only within about 1e-4 mm, raised the rims'
+/// tolerances with a note, and the shell then refused a merged vertex those raises reached.
+#[test]
+fn a_lens_loft_whose_rims_the_kernel_trims_within_the_tolerance_reads_clean_and_shells() {
+    let ex = p21::parse(include_str!("../tests/fixtures/lens-loft-rims-the-kernel-trims-hold.step")).unwrap();
+    let read = read_solids_with(&ex, &solidcore_ops::pcurve::KernelTrims);
+    assert!(read.failures.is_empty(), "{:?}", read.failures);
+    assert_eq!(read.solids.len(), 1);
+    let s = &read.solids[0];
+    assert!(s.notes.iter().all(|n| !n.contains("lie off their faces")), "{:?}", s.notes);
+    // The file's uncertainty, as written.
+    let stated = 2.0000000010048594e-5;
+    let widest = s.brep.edges.iter().map(|e| e.tolerance).fold(0.0_f64, f64::max);
+    assert!(widest <= stated, "an edge tolerance of {widest} mm");
+    let (body, order) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
+    assert!(body.check(solidcore_ops::check::CheckLevel::All).unwrap().is_valid());
+    // The bottom: the plane through z = 0 (the first lens's sketch plane).
+    let bottom = s
+        .brep
+        .faces
+        .iter()
+        .position(|f| matches!(f.surface, BSurface::Plane { origin, u_axis, v_axis } if origin[2] == 0.0 && u_axis[2] == 0.0 && v_axis[2] == 0.0))
+        .expect("the bottom face");
+    solidcore_ops::offset::shell(&body, &order, &[bottom], -0.4).unwrap();
+    assert!(body.check(solidcore_ops::check::CheckLevel::All).unwrap().is_valid());
+}
+
 /// `text` with the reference direction of every conical surface's placement turned about its axis by `angle`.
 fn cone_frames_turned(text: &str, angle: f64) -> String {
     let refs = |s: &str| -> Vec<u64> {

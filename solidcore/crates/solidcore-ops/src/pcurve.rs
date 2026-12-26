@@ -633,6 +633,37 @@ pub fn boundary_covers(
     k::boundary_covers(&face.surface, converted, domain, margin, max_tolerance)
 }
 
+/// The line along a whole boundary curve of the spline patch `surface` at the pace of the edge
+/// `curve` on its `interval`, where the closed forms have none, and its proved gap (mm)
+/// ([`solidcore::eval::pcurve::boundary_paced`]): for a caller that has the kernel's trim of the
+/// edge and takes this line only where it is proved the closer. The token of this thread's ops
+/// calls ([`crate::cancel`]) is polled by the proof.
+///
+/// # Errors
+/// [`Error::Invalid`] for a malformed record or interval; [`Error::Cancelled`] where the token
+/// stopped the proof.
+pub fn boundary_paced(
+    surface: &Surface,
+    curve: &Curve,
+    interval: [f64; 2],
+) -> Result<Option<(Curve2, f64)>> {
+    let edge = EdgeUse {
+        edge: 0,
+        curve,
+        interval,
+        forward: true,
+        tolerance: 0.0,
+        given: None,
+    };
+    let face = Converted::new(surface, &[vec![edge]])?;
+    let Some(one) = face.loops.first().and_then(|l| l.first()) else {
+        return Ok(None);
+    };
+    let cancel = crate::cancel::current();
+    let found = k::boundary_paced(&face.surface, &one.curve, interval, cancel.as_ref())?;
+    Ok(found.map(|b| (solidcore_convert::record_curve2(b.pcurve), b.gap)))
+}
+
 /// The pcurve on a cylinder or cone face `label` (on its NURBS form `form` when the face has
 /// one) of a B-spline edge `curve` folded across it, on the edge's `interval`
 /// ([`solidcore::eval::folded::folded_pcurve`]). `None` for another face or curve, a record

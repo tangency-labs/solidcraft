@@ -37,6 +37,7 @@ use super::uv::{self, Domain};
 use super::vec::{v3, VecExt};
 use super::{Axes, Curve, Curve2, CurveEval, EvalError, Surface, SurfaceEval};
 use crate::geom::certified::{next_down, next_up};
+use crate::kernel::CancelToken;
 use crate::math::det;
 use crate::math::Vec3;
 use crate::nurbs::crv_basic::Curve as NlCurve;
@@ -107,8 +108,8 @@ pub fn loop_is_clockwise(
 }
 
 /// Why no pcurves: the records are malformed or out of bounds (`Invalid`), no pcurve within
-/// the tolerance was found or the geometry is not supported (`Failed`), or the fit would exceed
-/// its caps (`TooLarge`).
+/// the tolerance was found or the geometry is not supported (`Failed`), the fit would exceed
+/// its caps (`TooLarge`), or the caller's cancel token stopped a proof (`Cancelled`).
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum Error {
     /// The records are malformed or out of bounds.
@@ -120,6 +121,9 @@ pub enum Error {
     /// The fit would exceed its caps.
     #[error("{0}")]
     TooLarge(String),
+    /// The caller's cancel token stopped a proof part way (cancelled, or out of fuel).
+    #[error("cancelled")]
+    Cancelled,
 }
 
 type Result<T> = std::result::Result<T, Error>;
@@ -424,7 +428,8 @@ pub struct BoundaryIso {
 /// The pcurve of an edge that is a whole boundary curve of the spline patch `surface`, with a
 /// proved bound on its gap, or `None` where that cannot be proved within `cap` mm (another
 /// surface, a periodic patch, an edge that is not a whole line or B-spline curve, one that lies
-/// on no boundary).
+/// on no boundary). A pair with no closed form here (a rational curve on a side of another
+/// degree) gets its line from [`boundary_paced`].
 ///
 /// The four boundary curves of the patch are its end iso-curves, which are copies of control
 /// rows. Each is put on the edge's interval by an affine map of its knots (a B-spline's own
@@ -457,7 +462,41 @@ pub fn boundary_iso(
         SurfaceEval::Eval(EvalSurface::Nurbs(n), _) => {
             check_boundary_net(&n)?;
             // No face box here: any side of the patch is a candidate.
-            boundary_of(&n, curve, interval, cap, None)
+            boundary_of(&n, curve, interval, cap, None, Along::Closed, None)?
+        }
+        _ => None,
+    })
+}
+
+/// The line along a whole boundary curve of the spline patch `surface` at the pace of an edge
+/// that has no closed form there ([`boundary_iso`]): a rational edge or boundary but for two of
+/// one degree (a circle's quadratic on a loft's quartic row), mapped by the proved
+/// piecewise-linear map (`boundary_reparam`), with its proved gap, within the policy's cap of
+/// 10⁻³ mm. `None` where there is none. For a caller that has another pcurve of the edge (the
+/// kernel's trim) and takes this line only where it is proved closer than that one: the line
+/// leaves the edge up to its gap, often more than the trim a kernel fits.
+///
+/// # Errors
+/// As [`boundary_iso`]; [`Error::Cancelled`] where `cancel` stopped the proof, which polls it on
+/// each piece.
+pub fn boundary_paced(
+    surface: &Surface,
+    curve: &Curve,
+    interval: [f64; 2],
+    cancel: Option<&CancelToken>,
+) -> Result<Option<BoundaryIso>> {
+    let [t0, t1] = interval;
+    #[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing
+    if !(t0.is_finite() && t1.is_finite() && t0 < t1) {
+        return Err(Error::Invalid(format!("boundary pcurve of [{t0}, {t1}]")));
+    }
+    super::check::surface(surface).map_err(|e| Error::Invalid(e.to_string()))?;
+    check_boundary_curve(curve)?;
+    Ok(match SurfaceEval::new(surface)? {
+        SurfaceEval::Eval(EvalSurface::Nurbs(n), _) => {
+            check_boundary_net(&n)?;
+            let cap = BOUNDARY_GAP_CAP;
+            boundary_of(&n, curve, interval, cap, None, Along::Paced, cancel)?
         }
         _ => None,
     })
@@ -663,7 +702,7 @@ fn covered_on(
     let SurfaceEval::Eval(EvalSurface::Nurbs(n), _) = &on.surface else {
         return Ok(None);
     };
-    let Some(found) = boundary_of(n, curve, interval, cap, on.face) else {
+    let Some(found) = boundary_of(n, curve, interval, cap, on.face, Along::Closed, None)? else {
         return Ok(None);
     };
     let covered = tolerance.max(margin * found.gap);
@@ -807,26 +846,38 @@ fn patch_box(nl: &NlSurface) -> Option<[[f64; 2]; 2]> {
 }
 
 /// [`boundary_iso`] on a patch already evaluated, the numbers checked, with the sides outside
-/// the face's parameter box `face` (where it has one) dropped before they are ranked.
+/// the face's parameter box `face` (where it has one) dropped before they are ranked: the lines
+/// `along` names.
+///
+/// # Errors
+/// [`Error::Cancelled`] where `cancel` stopped the proof of a map at the edge's pace.
 fn boundary_of(
     n: &Nurbs,
     curve: &Curve,
     [t0, t1]: [f64; 2],
     cap: f64,
     face: Option<[[f64; 2]; 2]>,
-) -> Option<BoundaryIso> {
+    along: Along,
+    cancel: Option<&CancelToken>,
+) -> Result<Option<BoundaryIso>> {
     // A periodic direction has no boundary to be the edge of (its two ends are one curve, and
     // the loop's pcurves run round it).
     if n.closed().iter().any(|c| *c) {
-        return None;
+        return Ok(None);
     }
     if n.count().iter().any(|c| *c > MAX_BOUNDARY_POINTS) {
-        return None;
+        return Ok(None);
     }
-    let nl = n.nl_surface()?;
-    let (edge, moved) = edge_form(curve, [t0, t1])?;
+    let Some(nl) = n.nl_surface() else {
+        return Ok(None);
+    };
+    let Some((edge, moved)) = edge_form(curve, [t0, t1]) else {
+        return Ok(None);
+    };
     // Clamped, so the boundary is the knots' ends and its extraction a copy.
-    let [[u0, u1], [v0, v1]] = patch_box(nl)?;
+    let Some([[u0, u1], [v0, v1]]) = patch_box(nl) else {
+        return Ok(None);
+    };
     let inside = |q: [f64; 2]| {
         face.is_none_or(|b| {
             q.iter()
@@ -848,10 +899,12 @@ fn boundary_of(
             edge.derivs(t, Side::Left, 0).ok()?.first().copied()
         }
     };
-    let (e0, e1) = (
-        end(t0, edge.knots().first(), edge.cpts().first())?,
-        end(t1, edge.knots().last(), edge.cpts().last())?,
-    );
+    let (Some(e0), Some(e1)) = (
+        end(t0, edge.knots().first(), edge.cpts().first()),
+        end(t1, edge.knots().last(), edge.cpts().last()),
+    ) else {
+        return Ok(None);
+    };
     let mut best: Option<BoundaryIso> = None;
     for (side, (dir, at, a, b)) in sides.into_iter().enumerate() {
         // A side the face's box does not hold is no boundary of the face.
@@ -862,66 +915,71 @@ fn boundary_of(
             continue;
         };
         let iso = unit_weighted(iso);
-        let (i0, i1) = (
-            point_of(iso.cpts().first()?)?,
-            point_of(iso.cpts().last()?)?,
-        );
+        let (Some(i0), Some(i1)) = (
+            iso.cpts().first().and_then(point_of),
+            iso.cpts().last().and_then(point_of),
+        ) else {
+            return Ok(None);
+        };
         for reversed in [false, true] {
             // Ends first: a boundary whose ends are not the edge's is not proved.
             let (s, e) = if reversed { (i1, i0) } else { (i0, i1) };
             if !(s.dist(e0) <= cap && e.dist(e1) <= cap) {
                 continue;
             }
-            let proved = if edge.is_rational() || iso.is_rational() {
-                rational_gap_of(&edge, &iso, reversed, [t0, t1])
-            } else {
-                boundary_gap_of(&edge, moved, &iso, reversed, [t0, t1])
-            };
-            // The straight line at the edge's own pace where it is proved; failing that (an edge
-            // that lies on the boundary at a pace of its own is far from it at equal parameter),
-            // the line along the boundary with the pace the edge has ([`reparametrised`], and
-            // [`mobius`] for a rational one).
-            let line = proved.filter(|g| *g <= cap).map(|gap| {
-                let (from, to) = if reversed { (b, a) } else { (a, b) };
-                (
-                    gap,
-                    Curve2::Spline {
-                        knots: vec![t0, t0, t1, t1],
-                        points: vec![from, to],
-                    },
-                )
-            });
-            let found = line.or_else(|| {
-                if edge.is_rational() || iso.is_rational() {
-                    // A polynomial one against a rational one has no proof here.
-                    return (edge.is_rational() && iso.is_rational())
-                        .then(|| -> Option<(f64, Curve2)> {
-                            let natural = [[u0, u1], [v0, v1]];
-                            let held = (dir, at, pace_across(nl, dir, at)?);
-                            rational_along(&edge, &iso, reversed, [t0, t1], held, natural)
+            let rational = edge.is_rational() || iso.is_rational();
+            let mobius = edge.is_rational() && iso.is_rational() && edge.degree() == iso.degree();
+            let found = match along {
+                Along::Closed => {
+                    let proved = if rational {
+                        rational_gap_of(&edge, &iso, reversed, [t0, t1])
+                    } else {
+                        boundary_gap_of(&edge, moved, &iso, reversed, [t0, t1])
+                    };
+                    // The straight line at the edge's own pace where it is proved; failing that
+                    // (an edge that lies on the boundary at a pace of its own is far from it at
+                    // equal parameter), the line along the boundary with the pace the edge has:
+                    // [`mobius`] for two rational curves of one degree, [`reparametrised`] for two
+                    // polynomial ones. Any other pair has no closed form: the kernel's trims make
+                    // its pcurve, and a caller that finds that too far asks [`Along::Paced`].
+                    let line = proved.filter(|g| *g <= cap).map(|gap| {
+                        let (from, to) = if reversed { (b, a) } else { (a, b) };
+                        (
+                            gap,
+                            Curve2::Spline {
+                                knots: vec![t0, t0, t1, t1],
+                                points: vec![from, to],
+                            },
+                        )
+                    });
+                    if line.is_some() {
+                        line
+                    } else if mobius {
+                        // The exact Möbius map, alone (where it has none, nothing).
+                        let natural = [[u0, u1], [v0, v1]];
+                        pace_across(nl, dir, at).and_then(|across| {
+                            rational_along(
+                                &edge,
+                                &iso,
+                                reversed,
+                                [t0, t1],
+                                (dir, at, across),
+                                natural,
+                            )
                         })
-                        .flatten();
+                    } else if rational {
+                        None
+                    } else {
+                        paced(&edge, &iso, reversed, [t0, t1], (dir, at), moved, None)?
+                    }
                 }
-                // Asked at the policy's own cap whatever the caller's, so one answer serves every
-                // ask of the edge; the caller's cap is applied to it below.
-                let r = reparametrised(&edge, &iso, reversed, [t0, t1], BOUNDARY_GAP_CAP)?;
-                let gap = (r.gap + moved) * (1.0 + gamma(2));
-                let points: Vec<[f64; 2]> = r
-                    .iso
-                    .iter()
-                    .map(|g| {
-                        if dir == Direction::U {
-                            [*g, at]
-                        } else {
-                            [at, *g]
-                        }
-                    })
-                    .collect();
-                let mut knots = vec![t0];
-                knots.extend(&r.params);
-                knots.push(t1);
-                Some((gap, Curve2::Spline { knots, points }))
-            });
+                // The proved piecewise-linear map of every pair with a rational curve that the
+                // Möbius map does not take (a circle's quadratic on a loft's quartic row).
+                Along::Paced if rational && !mobius => {
+                    paced(&edge, &iso, reversed, [t0, t1], (dir, at), moved, cancel)?
+                }
+                Along::Paced => None,
+            };
             let Some((gap, pcurve)) = found else {
                 continue;
             };
@@ -930,7 +988,58 @@ fn boundary_of(
             }
         }
     }
-    best
+    Ok(best)
+}
+
+/// The line along the boundary curve `iso` (the parameter of the other direction than `dir` held
+/// at `at`) with the pace `edge` has ([`reparametrised`]), and its gap with the edge's move onto
+/// its interval added. Asked at the policy's own cap whatever the caller's, so one answer serves
+/// every ask of the edge; the caller's cap is applied to it after.
+///
+/// # Errors
+/// [`Error::Cancelled`] where `cancel` stopped the proof (its only error).
+fn paced(
+    edge: &NlCurve,
+    iso: &NlCurve,
+    reversed: bool,
+    [t0, t1]: [f64; 2],
+    (dir, at): (Direction, f64),
+    moved: f64,
+    cancel: Option<&CancelToken>,
+) -> Result<Option<(f64, Curve2)>> {
+    let found = reparametrised(edge, iso, reversed, [t0, t1], BOUNDARY_GAP_CAP, cancel)
+        .map_err(|_| Error::Cancelled)?;
+    Ok(found.map(|r| {
+        let gap = (r.gap + moved) * (1.0 + gamma(2));
+        let points: Vec<[f64; 2]> = r
+            .iso
+            .iter()
+            .map(|g| {
+                if dir == Direction::U {
+                    [*g, at]
+                } else {
+                    [at, *g]
+                }
+            })
+            .collect();
+        let mut knots = vec![t0];
+        knots.extend(&r.params);
+        knots.push(t1);
+        (gap, Curve2::Spline { knots, points })
+    }))
+}
+
+/// Which lines along a patch's side [`boundary_of`] looks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Along {
+    /// The closed forms: the straight line at the edge's own pace, the exact Möbius map of two
+    /// rational curves of one degree, and the proved piecewise-linear map of two polynomial
+    /// ones. The pcurves the closed forms and the importer's cover take before any kernel trim.
+    Closed,
+    /// The proved piecewise-linear map of any other pair with a rational curve: a line for a
+    /// caller that has another pcurve of the edge and takes this one only where it is the closer
+    /// ([`boundary_paced`]).
+    Paced,
 }
 
 /// The pcurve of a rational edge along the boundary curve `iso` (the parameter of the other
@@ -1483,6 +1592,7 @@ fn each_pcurve(
                     Error::Invalid(_) => Error::Invalid(message),
                     Error::Failed(_) => Error::Failed(message),
                     Error::TooLarge(_) => Error::TooLarge(message),
+                    Error::Cancelled => Error::Cancelled,
                 }
             });
             if let Err(e @ (Error::Invalid(_) | Error::TooLarge(_))) = pc {
@@ -1711,7 +1821,10 @@ impl On {
         let SurfaceEval::Eval(EvalSurface::Nurbs(n), _) = &self.surface else {
             return None;
         };
-        boundary_of(n, record, range, 0.5 * tol, self.face)
+        // (the closed forms, asked with no token: they have no error)
+        boundary_of(n, record, range, 0.5 * tol, self.face, Along::Closed, None)
+            .ok()
+            .flatten()
             .filter(|b| self.lifts(&b.pcurve, curve, range, 0.5 * tol))
     }
 
