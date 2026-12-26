@@ -2339,7 +2339,10 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
         }
         FeatureKind::SurfaceRevolve { sketch, profiles, curves, axis, angle, angle2, symmetric, .. } => {
             let (pick, stored) = match axis {
-                AxisRef::World { axis } => (Some(Sel::Axis { name: axis.to_ascii_uppercase(), feature: None }), None),
+                AxisRef::World { axis: name } => match crate::dialogs::placed_world_axis(frame, axis) {
+                    Some(line) => (None, Some(line)),
+                    None => (Some(Sel::Axis { name: name.to_ascii_uppercase(), feature: None }), None),
+                },
                 AxisRef::SketchAxis { axis } => (Some(Sel::Axis { name: axis.to_ascii_lowercase(), feature: None }), None),
                 AxisRef::SketchLine { curve, sketch: Some(owner) } => (Some(crate::selection::curve_pick(curve, *owner, s.active_sketch)), None),
                 AxisRef::SketchLine { curve, sketch: None } => (Some(crate::selection::curve_pick(curve, sketch.0, s.active_sketch)), None),
