@@ -1,1 +1,0 @@
-blend: a round's side edge that a seam splits in two is read as in 0.72.0 again (takes out #36311)
