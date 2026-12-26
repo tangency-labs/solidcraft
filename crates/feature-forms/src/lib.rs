@@ -1,5 +1,7 @@
 //! Bounded Catmull-Clark mesh previews for the local Forms experiment.
 //! The control cage stays authoritative; subdivision creates a new quad mesh.
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use cad_values::Vec3;

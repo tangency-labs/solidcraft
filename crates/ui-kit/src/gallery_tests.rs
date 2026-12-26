@@ -596,7 +596,7 @@ pub const ELEMENTS: &[Element] = &[
     element!("catalog_footer_height", |ui, _| {
         let expected = catalog_footer_height(ui);
         catalog_footer(ui, "Click to apply to the selection.");
-        assert_eq!(solidcraft_ui_registry::rect_of("catalog:footer").unwrap().height(), expected);
+        assert_eq!(solidcraft_ui_registry::rect_of("catalog:footer").map(|rect| rect.height()), Some(expected));
     }),
     element!("catalog_footer_with_tip", |ui, _| {
         catalog_footer_with_tip(ui, "Click to apply to the selection.", "Paint and drag assignment are not supported yet.");
@@ -2354,6 +2354,12 @@ fn every_element_has_geometry_and_stays_in_its_allocation_in_both_themes() {
 /// `context()`.
 #[cfg(any(test, feature = "test-support"))]
 pub fn check_elements(elements: &[Element], context: fn() -> egui::Context) {
+    // The pointer over what the last pass published as `name`.
+    let hover = |name: &str| -> Vec<egui::Event> {
+        let rect = solidcraft_ui_registry::rect_of(name);
+        assert!(rect.is_some(), "nothing to hover: {name} is missing");
+        rect.map(|rect| egui::Event::PointerMoved(rect.center())).into_iter().collect()
+    };
     let previous = solidcraft_theme::is_dark();
     for dark in [false, true] {
         solidcraft_theme::set_dark(dark);
@@ -2363,9 +2369,9 @@ pub fn check_elements(elements: &[Element], context: fn() -> egui::Context) {
             ctx.set_visuals(if dark { egui::Visuals::dark() } else { egui::Visuals::light() });
             for pass in 0..3 {
                 let events = if element.name.starts_with("checkbox_hovered") && pass > 0 {
-                    vec![egui::Event::PointerMoved(solidcraft_ui_registry::rect_of("gallery:allocation").expect("hover allocation").center())]
+                    hover("gallery:allocation")
                 } else if element.name == "table_selection" && pass > 0 {
-                    vec![egui::Event::PointerMoved(solidcraft_ui_registry::rect_of("dialog:table:selection:Depth").expect("hover row").center())]
+                    hover("dialog:table:selection:Depth")
                 } else {
                     vec![]
                 };
@@ -2391,14 +2397,15 @@ pub fn check_elements(elements: &[Element], context: fn() -> egui::Context) {
                     },
                 );
                 output.textures_delta.clear();
-                let rect = solidcraft_ui_registry::rect_of(published.0).unwrap_or_else(|| panic!("{name}: missing {}", published.0));
+                let rect = solidcraft_ui_registry::rect_of(published.0);
+                assert!(rect.is_some(), "{name}: missing {}", published.0);
+                let rect = rect.unwrap_or(egui::Rect::NOTHING);
                 assert!(rect.is_finite() && rect.is_positive(), "{name}: {rect:?}");
                 assert!(allocation.expand(1.0).contains_rect(rect), "{name}: {rect:?} outside {allocation:?}");
                 if let Some(handle) = published.1 {
-                    assert!(
-                        rect.contains(solidcraft_ui_registry::handle_at(handle).unwrap_or_else(|| panic!("{name}: missing {handle}"))),
-                        "{name}: handle outside {rect:?}"
-                    );
+                    let at = solidcraft_ui_registry::handle_at(handle);
+                    assert!(at.is_some(), "{name}: missing {handle}");
+                    assert!(at.is_some_and(|at| rect.contains(at)), "{name}: handle outside {rect:?}");
                 }
                 if published.0.starts_with("dialog:row:") {
                     let expected_height = if name == "sized_row" { row_height() * 2.0 } else { Tokens::get().control_height };
@@ -3176,7 +3183,7 @@ fn shortcuts_hover_and_focus_outline_stays_inside_the_clipped_cell() {
                     output.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.stroke.color == t.form_primary)).collect();
                 assert_eq!(rings.len(), 1, "{chord:?}, pass {pass}: hover/focus ring");
                 for ring in rings {
-                    let egui::Shape::Rect(shape) = &ring.shape else { unreachable!() };
+                    let egui::Shape::Rect(shape) = &ring.shape else { panic!("a ring is a rectangle") };
                     assert_eq!(shape.stroke_kind, egui::StrokeKind::Inside);
                     assert!(target.contains_rect(ring.shape.visual_bounding_rect()), "the full stroke stays inside its own target");
                     assert!(ring.clip_rect.contains_rect(ring.shape.visual_bounding_rect()), "no side is cut by the cell");

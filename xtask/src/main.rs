@@ -11,6 +11,7 @@ mod app_icons;
 mod assets;
 mod book;
 mod ci;
+mod crash_lints;
 mod document_icons;
 mod drawing_corpus;
 mod drawing_standards;
@@ -77,6 +78,7 @@ commands:
                   `layers --kernel-coupling-print` prints today's coupling in its format
                   and no app crate names a kernel module inside an open maths crate
                   (solidcore_nurbs::tspline: through solidcraft_kernel::tspline; xtask/src/kernel_modules.rs);
+                  and every crate in crates/ denies unwrap, expect and panic (xtask/src/crash_lints.rs)
                   and every app that has the window turns on all default features of solidcraft-ui-egui
   shared          check that each shared crate (layers' Shared class) has workspace lints, a licence,
                   a README and no includes from outside its directory, then build and test it in a
@@ -576,6 +578,7 @@ fn cmd_layers(base: Option<&str>) -> Result<(), String> {
     violations.extend(kernel_coupling::renamed(&meta, &root()));
     // Kernel modules inside the open maths crates (the T-spline module): only through the router.
     violations.extend(kernel_modules::check(&solidcore_paths::scan(&root(), &kernel_modules::idents(), &[])?));
+    violations.extend(crash_lints::check(&root(), &crates)?);
     println!();
     if violations.is_empty() {
         println!("OK: {} crates, no layering or solidcore seam violations.", crates.len());

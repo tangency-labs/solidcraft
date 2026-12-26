@@ -795,7 +795,7 @@ fn the_host_can_supply_the_visible_table_window_after_scrolling() {
     test.frame(vec![]);
     let wanted = test.state.visible_rows(&test.d.module, &test.d.root.id).unwrap();
     assert!(wanted.contains(&500) && wanted.start > 400, "{wanted:?}");
-    let NodeKind::Collection(c) = &mut test.d.root.kind else { unreachable!() };
+    let NodeKind::Collection(c) = &mut test.d.root.kind else { panic!("the root is a collection") };
     c.window.start = wanted.start;
     c.window.rows = wanted.clone().map(|i| serde_json::from_value(json!({"id":format!("test/row:{i}"),"depth":0,"label":{"user":i.to_string()},"selected":false,"availability":"enabled","badges":[],"cells":[]})).unwrap()).collect();
     test.frame(vec![]);
