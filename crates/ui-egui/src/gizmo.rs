@@ -109,7 +109,9 @@ struct State {
     /// Grab point on the plane (planes, ball) or parameter along the axis.
     grab: Vec3,
     t0: f64,
-    /// Ring: last angle seen and the angle turned so far.
+    /// Ring: the directions it measures its turn from, as they were at the press (the turn can take
+    /// the triad along), the last angle seen and the angle turned so far.
+    basis: (Vec3, Vec3),
     last: f64,
     turned: f64,
     /// A head-on arrow: where the press was, the arrow's screen direction and mm per pixel.
@@ -558,7 +560,7 @@ fn show_with(
             let h = hovered?;
             let from = ui.input(|i| i.pointer.press_origin()).unwrap_or(p);
             let c = t.center;
-            let mut s = State { handle: h, center: c, grab: c, t0: 0.0, last: 0.0, turned: 0.0, head_on: None };
+            let mut s = State { handle: h, center: c, grab: c, t0: 0.0, basis: (Vec3::X, Vec3::Y), last: 0.0, turned: 0.0, head_on: None };
             match h {
                 Handle::Axis(i) => match sh.arrows.iter().find(|a| a.0 == i).and_then(|a| a.3) {
                     Some(dir) => s.head_on = Some((from, dir, mm_per_px(proj, c)?)),
@@ -566,7 +568,8 @@ fn show_with(
                 },
                 Handle::Ring(i) => {
                     let q = on_plane(proj, from, c, t.frame[i])? - c;
-                    let (e1, e2) = t.basis(i);
+                    s.basis = t.basis(i);
+                    let (e1, e2) = s.basis;
                     s.last = solidcraft_kernel::form_maths::ring_angle(q, e1, e2);
                 }
                 _ => s.grab = on_plane(proj, from, c, plane_normal(h))?,
@@ -602,7 +605,7 @@ fn show_with(
         }
         Handle::Ring(i) => {
             if let Some(q) = on_plane(proj, p, st.center, t.frame[i]).map(|q| q - st.center) {
-                let (e1, e2) = t.basis(i);
+                let (e1, e2) = st.basis;
                 let th = solidcraft_kernel::form_maths::ring_angle(q, e1, e2);
                 let mut d = th - st.last;
                 while d > std::f64::consts::PI {
