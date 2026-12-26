@@ -44,7 +44,10 @@
 //! nothing else of the body within `d` of a dimple: each face but the top, the wall and the
 //! other end has a box apart from the dimple's grown by `d`, or lies on the top's side behind
 //! it and apart from the hole's column, or is a plane square to the axis further than `d`
-//! below the apex ([`clear`]). A hole that pinches with something else within `d` of a dimple
+//! below the apex ([`clear`]). The boxes lie along the coordinates, and that of a wall standing
+//! at an angle to them covers far more than the wall, so a face they do not settle is measured
+//! from the axis itself ([`Clearance`]), which gives the same answer however the part is
+//! turned. A hole that pinches with something else within `d` of a dimple
 //! is refused as its tube's fold (`OffsetFailure::TubeFolds`, naming its rim and the largest
 //! distance short of its radius): the dimple there is not the space the rim alone leaves.
 //! Anything else (an elliptic rim, a cone or B-spline wall, a top not square to the axis, an
@@ -58,13 +61,13 @@ mod corners;
 use super::consumed;
 use super::covered_recess::{edges_across, loop_count, outward_normal};
 use crate::curve::curve::Curve;
-use crate::error::EntityRef;
+use crate::error::{ignored, EntityRef};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent3d::Extent3d;
 use crate::kernel::Kernel;
 use crate::math::{det, Point3, Vec3};
 use crate::nurbs::b_spline_curve::{BSplineCurve, NurbCircleParam};
-use crate::query::api_queries::face_bounding_box;
+use crate::query::api_queries::{closest_to_points, face_bounding_box};
 use crate::surface::surface::SurfaceKind;
 use crate::sweep::directed;
 use crate::topology::brep::p1 as bp1;
@@ -73,11 +76,12 @@ use crate::topology::brep::p3::{
     brep_copy, delete_face, merge_brep, notify_serial, topology_ref, with_kernel_callbacks,
     DeleteFaceOptions,
 };
+use crate::topology::brep::p5::transform;
 use crate::topology::brep::p8::{create_planar_face_with_3d_curves, FaceBuildEnv};
 use crate::topology::face::p2 as face2;
 use crate::topology::loopuse::notify_ref;
 use crate::topology::topology_traverser::Marks;
-use crate::topology::{edge, vertex, Brep, EdgeId, FaceId};
+use crate::topology::{edge, vertex, Brep, BrepId, EdgeId, FaceId};
 use crate::Result;
 
 const OP: &str = "offset::offset_executive::tube_pinch";
@@ -150,9 +154,162 @@ fn apex_height(rho: f64, d: f64) -> f64 {
     (d * d - rho * rho).max(0.0).sqrt()
 }
 
+/// The space an event changes over a rim, for [`Clearance::keeps_off`]: it lies between the
+/// apex's height and `d` over the rim's plane, and at the height `u` within
+/// `reach / rho * (rho - sqrt(d^2 - u^2))` of the axis: all of it within `reach` of the axis,
+/// and at the apex on it.
+#[derive(Debug, Clone, Copy)]
+struct Changed {
+    /// The rim's centre.
+    centre: Point3,
+    /// The rim's plane's outward normal (unit), along the axis.
+    out: Vec3,
+    /// The cylinder's radius.
+    rho: f64,
+    /// How far from the axis the space comes at its top: `rho` over a hole, the sharp corner's
+    /// distance over a round corner.
+    reach: f64,
+    /// The outset's distance.
+    d: f64,
+}
+
+/// A copy of the body turned so that an axis is z: a box there gives a face's heights along the
+/// axis exactly, however the body stands. The faces keep their ids.
+struct Upright {
+    /// A kernel of the copy's own, so that nobody is told of its edits.
+    kernel: Kernel,
+    body: Brep,
+    /// The body's frame on the copy's axes: z along the axis.
+    frame: Axis2Placement,
+}
+
+impl Upright {
+    /// `b` turned about the origin so that the unit `axis` is z.
+    fn new(k: &Kernel, b: &Brep, axis: Vec3) -> Result<Self> {
+        let [_, x, y] = axis.make_unit_ortho_vectors(None)?;
+        let frame = Axis2Placement::new(Point3::ZERO, x, y);
+        let mut kernel = Kernel {
+            tolerances: k.tolerances,
+            fixes: k.fixes,
+            memoize_curve_caches: k.memoize_curve_caches,
+            cancel: k.cancel.clone(),
+            ..Kernel::default()
+        };
+        // (its surfaces' cache slots its own: a cache made on a turned face must not reach `b`)
+        let mut body = b.clone_for_trial()?;
+        transform(&mut kernel, &mut body, &frame.invert(), None, false)?;
+        Ok(Self {
+            kernel,
+            body,
+            frame,
+        })
+    }
+
+    /// Whether the copy stands on `axis` (either way along it), to rounding.
+    fn stands_on(&self, axis: Vec3) -> bool {
+        self.frame.z_axis().cross(axis).length() <= 1e-14
+    }
+}
+
+/// How far faces stand from the space an event changes, measured on the exact trimmed faces. The
+/// turned copy it measures on is made for the first face that needs it and kept for the next
+/// rims on the same axis's direction.
+#[derive(Default)]
+struct Clearance {
+    upright: Option<Upright>,
+}
+
+impl Clearance {
+    /// Whether no point of the face `f` of `b` is within `d` of the space `changed`; also `false`
+    /// where the face's distance is not found.
+    ///
+    /// With heights over the rim's plane, a point of the changed space at the height `u`, with
+    /// `s = sqrt(d^2 - u^2)`, is at most `q = reach / rho (rho - s)` from the axis (`s <= rho`).
+    /// What lies within `d` of it is at most `2 d` high, and:
+    ///
+    /// - It lies within `reach + d` of the axis's point at the height `d`: the changed point is
+    ///   within `reach` of that point, as `q^2 + (d - u)^2 <= q^2 + s^2`, a convex function of
+    ///   `s` that is `reach^2` at `s = 0` and `rho^2` at `s = rho`. A face that ends below (or
+    ///   starts above) that height is measured from the axis at the face's own end: that point
+    ///   is nearer in height to all of the face, so the same bound holds.
+    /// - Behind the rim's plane it lies within `sqrt(reach^2 + h*^2)` of the apex: in the plane it
+    ///   is within `q + s <= reach` of the axis, and further down that shrinks faster than the
+    ///   depth grows. Over a hole that is `d`, the distance itself. A wall that goes down beside
+    ///   the hole is behind the plane, and is measured this way.
+    ///
+    /// # Errors
+    ///
+    /// Those of the copy, its turn and the face's box; a cancellation.
+    fn keeps_off(
+        &mut self,
+        k: &Kernel,
+        b: &Brep,
+        f: FaceId,
+        changed: &Changed,
+        tol: f64,
+    ) -> Result<bool> {
+        let Changed {
+            centre,
+            out,
+            rho,
+            reach,
+            d,
+        } = *changed;
+        if self.upright.as_ref().is_none_or(|u| !u.stands_on(out)) {
+            self.upright = None;
+        }
+        let upright = match &mut self.upright {
+            Some(made) => made,
+            slot => slot.insert(Upright::new(k, b, out)?),
+        };
+        let Upright {
+            kernel,
+            body,
+            frame,
+        } = upright;
+        let foot = Point3::new(
+            centre.dot(frame.x_axis()),
+            centre.dot(frame.y_axis()),
+            centre.dot(frame.z_axis()),
+        );
+        // the face's heights over the rim's plane, the copy's z along `out` or against it
+        let up = if frame.z_axis().dot(out) > 0.0 {
+            1.0
+        } else {
+            -1.0
+        };
+        let bx = face_bounding_box(kernel, body, f, true)?;
+        let ends = [(bx.min().z - foot.z) * up, (bx.max().z - foot.z) * up];
+        let (low, high) = (ends[0].min(ends[1]), ends[0].max(ends[1]));
+        if low > 2.0 * d + tol {
+            return Ok(true);
+        }
+        let h_star = apex_height(rho, d);
+        let (height, clear_at) = if high <= tol {
+            (h_star, (reach * reach + h_star * h_star).sqrt())
+        } else {
+            (d.max(low).min(high), reach + d)
+        };
+        let from = Point3::new(foot.x, foot.y, foot.z + up * height);
+        let id = BrepId::from_index(0);
+        let found = ignored(closest_to_points(kernel, body, id, &[f], &[from]))?;
+        let Some(nearest) = found.and_then(|points| points.into_iter().next()) else {
+            return Ok(false);
+        };
+        Ok(ignored(nearest)?.is_some_and(|near| near.distance > clear_at + tol))
+    }
+}
+
 /// The hole whose wall has the cylinder face `w`, where the outset by `d` pinches its rims
 /// (see the module notes); `None` otherwise.
-fn pinched_hole(k: &Kernel, b: &Brep, w: FaceId, d: f64, tol: f64) -> Result<Option<Hole>> {
+fn pinched_hole(
+    k: &Kernel,
+    b: &Brep,
+    w: FaceId,
+    d: f64,
+    tol: f64,
+    clearance: &mut Clearance,
+) -> Result<Option<Hole>> {
     let cylinder_of = |f: FaceId| -> Result<Option<(Point3, Vec3, f64)>> {
         let Some(surface) = face2::surface(b, f)? else {
             return Ok(None);
@@ -292,13 +449,20 @@ fn pinched_hole(k: &Kernel, b: &Brep, w: FaceId, d: f64, tol: f64) -> Result<Opt
         rho,
         clear: false,
     };
-    hole.clear = clear(k, b, &hole, d, tol)?;
+    hole.clear = clear(k, b, &hole, d, tol, clearance)?;
     Ok(Some(hole))
 }
 
 /// Whether nothing of `b` but the hole's own faces comes within `d` of a dimple of `hole`
 /// (see the module notes).
-fn clear(k: &Kernel, b: &Brep, hole: &Hole, d: f64, tol: f64) -> Result<bool> {
+fn clear(
+    k: &Kernel,
+    b: &Brep,
+    hole: &Hole,
+    d: f64,
+    tol: f64,
+    clearance: &mut Clearance,
+) -> Result<bool> {
     let rho = hole.rho;
     let h_star = apex_height(rho, d);
     for rim in &hole.rims {
@@ -339,7 +503,17 @@ fn clear(k: &Kernel, b: &Brep, hole: &Hole, d: f64, tol: f64) -> Result<bool> {
                     continue;
                 }
             }
-            return Ok(false);
+            // the boxes do not settle it: the face itself
+            let changed = Changed {
+                centre: c,
+                out: a,
+                rho,
+                reach: rho,
+                d,
+            };
+            if !clearance.keeps_off(k, b, f, &changed, tol)? {
+                return Ok(false);
+            }
         }
     }
     Ok(true)
@@ -349,11 +523,12 @@ fn clear(k: &Kernel, b: &Brep, hole: &Hole, d: f64, tol: f64) -> Result<bool> {
 fn pinched_holes(k: &Kernel, b: &Brep, d: f64) -> Result<Vec<Hole>> {
     let tol = b.tolerance();
     let mut holes: Vec<Hole> = Vec::new();
+    let mut clearance = Clearance::default();
     for f in bp1::faces(b, None)? {
         if holes.iter().any(|h| h.walls.contains(&f)) {
             continue;
         }
-        if let Some(hole) = pinched_hole(k, b, f, d, tol)? {
+        if let Some(hole) = pinched_hole(k, b, f, d, tol, &mut clearance)? {
             holes.push(hole);
         }
     }

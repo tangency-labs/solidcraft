@@ -23389,6 +23389,134 @@ mod tube_pinch {
         assert!(rel(volume(&x), before) < 1e-12);
     }
 
+    /// Turns `b` by `z` degrees about z, then by `x` degrees about x, both through the origin.
+    fn turn(b: &Body, (z, x): (f64, f64)) {
+        for (axis, by) in [([0.0, 0.0, 1.0], z), ([1.0, 0.0, 0.0], x)] {
+            b.transform(&crate::affine::rotation([0.0; 3], axis, by * PI / 180.0).unwrap())
+                .unwrap();
+        }
+    }
+
+    /// The turns, about z and then about x, the turned pinch tests stand their bodies in.
+    const TURNS: [(f64, f64); 6] = [
+        (0.0, 0.0),
+        (30.0, 0.0),
+        (45.0, 0.0),
+        (210.0, 0.0),
+        (30.0, 40.0),
+        (137.0, 73.0),
+    ];
+
+    /// #39664: a hole grown past its radius closes however the part is turned. The walls were
+    /// taken to come near the hole where their boxes along the coordinates do, and the box of a
+    /// 40 long wall turned 30 degrees is 35 by 20: the outset was refused as the rim's fold. The
+    /// issue's 40 x 30 x 15 block with a hole of radius 1 through it, 10 from its nearest wall,
+    /// and one 5 deep; and a 20 x 20 x 4 plate whose hole of radius 3 stands 0.5 from a wall,
+    /// which lies behind both rims, nearer the axis than the radius and the distance together.
+    /// The box's outset less a dimple over each rim, as unturned (a floor 5 deep is buried).
+    #[test]
+    fn a_hole_grown_past_its_radius_closes_however_the_part_is_turned() {
+        all_fixes();
+        let drilled = |corner: [f64; 3], size: [f64; 3], at: [f64; 3], rho: f64, depth: f64| {
+            let drill = make_cylinder(at, rho, depth).unwrap();
+            crate::boolean::boolean(
+                make_box(corner, size).unwrap(),
+                drill,
+                crate::BooleanOp::Subtract,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let block = [40.0, 30.0, 15.0];
+        let plate = [20.0, 20.0, 4.0];
+        for (corner, size, at, rho, depth, rims, distances) in [
+            (
+                [0.0; 3],
+                block,
+                [10.0, 20.0, -1.0],
+                1.0,
+                17.0,
+                2,
+                &[1.0, 1.25, 3.0][..],
+            ),
+            (
+                [0.0; 3],
+                block,
+                [10.0, 20.0, 10.0],
+                1.0,
+                6.0,
+                1,
+                &[1.25][..],
+            ),
+            (
+                [-3.5, -10.0, 0.0],
+                plate,
+                [0.0, 0.0, -1.0],
+                3.0,
+                6.0,
+                2,
+                &[4.0][..],
+            ),
+        ] {
+            for &d in distances {
+                let (v0, a0) = grown_box(size[0], size[1], size[2], d);
+                let (dv, ta) = dimple(rho, d, None);
+                let n = f64::from(rims);
+                let want = (v0 - n * dv, a0 + n * (ta - PI * rho * rho));
+                for by in TURNS {
+                    let b = drilled(corner, size, at, rho, depth);
+                    turn(&b, by);
+                    offset_solid(&b, d, true)
+                        .unwrap_or_else(|e| panic!("rho {rho} d {d} turned {by:?}: {e}"));
+                    assert_pinched(&b, want, rho, d, usize::try_from(rims).unwrap(), &[]);
+                }
+            }
+        }
+    }
+
+    /// #39664 for a pocket's round corners, whose clearance was read off the same boxes: the
+    /// pocket of [`round_corners_grown_past_their_radius_keep_their_torus_below_the_apex`] grows
+    /// to the same solid however the block is turned.
+    #[test]
+    fn a_pockets_round_corners_grow_past_their_radius_however_the_part_is_turned() {
+        all_fixes();
+        for by in TURNS {
+            let x = crate::boolean::boolean(
+                make_box([0.0; 3], [40.0, 30.0, 10.0]).unwrap(),
+                rounded_rect(10.0, 30.0, 8.0, 22.0, 2.0, 4.0, 7.0),
+                crate::BooleanOp::Subtract,
+            )
+            .unwrap()
+            .unwrap();
+            turn(&x, by);
+            offset_solid(&x, 3.0, true).unwrap_or_else(|e| panic!("turned {by:?}: {e}"));
+            assert_cornered(&x, (25008.108658735356, 5633.355635493959), 2.0, 3.0, 4);
+        }
+    }
+
+    /// Turned, a boss within the distance of the dimple still refuses the hole (#39664 measures
+    /// it, and does not only drop the boxes): the body of
+    /// [`a_boss_beside_a_pinched_rim_is_refused_as_the_fold`].
+    #[test]
+    fn a_boss_beside_a_pinched_rim_is_refused_however_the_part_is_turned() {
+        all_fixes();
+        for by in TURNS {
+            let boss = make_box([3.5, -1.0, 4.0], [2.0, 2.0, 2.0]).unwrap();
+            let x =
+                crate::boolean::boolean(holed(20.0, 4.0, 3.0, -1.0), boss, crate::BooleanOp::Union)
+                    .unwrap()
+                    .unwrap();
+            turn(&x, by);
+            let before = volume(&x);
+            let e = offset_solid(&x, 4.0, true).unwrap_err();
+            assert!(
+                matches!(e, Error::WallFolds { largest: Some(l), .. } if l < 3.0 && l > 3.0 - 1e-3),
+                "turned {by:?}: {e:?}"
+            );
+            assert!(rel(volume(&x), before) < 1e-12);
+        }
+    }
+
     /// A plate with an elliptic hole (semi-axes 5 and 3) grown by 4: its rim is not a circle,
     /// outside this event, and its offset stays refused.
     #[test]

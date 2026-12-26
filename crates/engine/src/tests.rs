@@ -14203,6 +14203,33 @@ fn combine_cut_offset_round_grows_a_slotted_tool_by_a_hair() {
     assert!((v - (216_000.0 - grown)).abs() < 1e-3, "{v} against {}", 216_000.0 - grown);
 }
 
+/// #39664: a 40 x 30 x 15 tool with a hole of radius 1 through it, grown 1.25 with round edges,
+/// closes the hole and leaves a dimple over each end, turned 30 degrees as drawn (refused before,
+/// "the face's offset would fold there"). The clearance is the box's by Steiner's formula less
+/// two dimples: over a rim of radius r a grown solid leaves out the space within r of the axis,
+/// up to d high and further than d from the rim. As a solid of revolution that is
+/// 2 pi (d r^2 / 2 - r / 2 (r q + d^2 asin(r / d)) + (d^3 - q^3) / 3), with q = sqrt(d^2 - r^2).
+#[test]
+fn combine_cut_offset_closes_a_hole_of_a_turned_tool() {
+    let (a, b, c, r, d) = (40.0f64, 30.0f64, 15.0f64, 1.0f64, 1.25f64);
+    let q = (d * d - r * r).sqrt();
+    let dimple = 2.0 * PI * (d * r * r / 2.0 - r / 2.0 * (r * q + d * d * (r / d).det_asin()) + (d.det_powi(3) - q.det_powi(3)) / 3.0);
+    let grown = a * b * c + 2.0 * (a * b + b * c + c * a) * d + PI * (a + b + c) * d * d + 4.0 / 3.0 * PI * d.det_powi(3) - 2.0 * dimple;
+    for angle in [0, 30] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 140, "width": 140, "height": 60, "corner": [-70, -70, -20], "body_name": "Block"}));
+        run(&mut s, "solid.box", json!({"length": a, "width": b, "height": c, "corner": [0, 0, 0], "body_name": "Tool", "operation": "new"}));
+        run(&mut s, "solid.cylinder", json!({"radius": r, "height": c, "base": [10, 20, 0], "operation": "cut", "targets": ["Tool"]}));
+        if angle != 0 {
+            run(&mut s, "solid.move", json!({"bodies": ["Tool"], "axis": [0, 0, 1], "origin": [0, 0, 0], "angle": format!("{angle} deg")}));
+        }
+        run(&mut s, "solid.combine", json!({"target": "Block", "tools": ["Tool"], "operation": "cut", "offset": d, "offset_edges": "round"}));
+        let v = solidcraft_kernel::measure(&s.model.state().body("Block").unwrap().body).unwrap().volume;
+        let cut = 140.0 * 140.0 * 60.0 - v;
+        assert!((cut - grown).abs() < 1e-3, "{angle}: {cut} vs {grown}");
+    }
+}
+
 /// Regression for #34848: when `solid.combine` cuts with a clearance offset whose grown tool body
 /// fails the kernel validity check, the cut must refuse with a message naming the offset and the
 /// tool body rather than leaving the target unchanged with "the cut removes no material; check
