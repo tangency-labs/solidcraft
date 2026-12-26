@@ -867,7 +867,7 @@ pub(crate) fn repair_cut_pieces(sketch: &mut solidcraft_sketch::Sketch) {
 /// group metadata (empty/overlong ids, duplicates, self-pairs, incomplete mappings) is left
 /// untouched so `validate_patterns` still refuses it.
 pub(crate) fn repair_stale_pattern_groups(sketch: &mut solidcraft_sketch::Sketch) -> Vec<String> {
-    if sketch.patterns.is_empty() {
+    if sketch.patterns.is_empty() && sketch.groups.iter().all(|b| b.patterns.is_empty()) {
         return Vec::new();
     }
     let group_ids: std::collections::HashSet<String> = sketch.groups.iter().map(|g| g.id.clone()).collect();

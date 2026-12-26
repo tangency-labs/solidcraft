@@ -323,6 +323,8 @@ fn check_group(b: &SketchGroup) -> Result<()> {
                 || !bounded(p.spacing2)
                 || p.offsets.len() > 500
                 || p.offsets2.len() > 500
+                || p.offsets.first().is_some_and(|v| *v != 0.0)
+                || p.offsets2.first().is_some_and(|v| *v != 0.0)
                 || p.offsets.iter().any(|v| !bounded(*v))
                 || p.offsets2.iter().any(|v| !bounded(*v))
                 || p.extent.as_ref().is_some_and(|e| !valid_expr(e))
