@@ -80,6 +80,65 @@ fn delete_a_hole_through_the_selection() {
     assert!((volume(&mut s, "Plate") - 15000.0).abs() < 1e-3 * 15000.0, "{}", volume(&mut s, "Plate"));
 }
 
+/// #38575: a wall 2 thick and 20 high with one 30° bend, its inner corner rounded 6, ends 20 short
+/// of the side of its plate, 160 x 140 x 2. The round of 3 along its bent foot comes off: the
+/// plate and the part of the wall above it, 18 high. In plan the wall is 2 wide along its middle
+/// line, 80 to the bend and 60 / cos 30° past it, and the round in the corner adds
+/// 6^2 (tan 15° - 15° in radians). The end's edge on the plate runs back to the sharp corner; its
+/// trims kept their old length, and the round was refused ("Edge/Edge Gap").
+#[test]
+fn the_round_along_a_bent_wall_that_stops_short_comes_off() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 160, "width": 140, "height": 2, "corner": [0, -60, 0], "body_name": "Part"}));
+    let outline =
+        [[0.0, -1.0], [80.26794919243112, -1.0], [140.0, 33.48631561299828], [140.0, 35.79571668975679], [79.73205080756888, 1.0], [0.0, 1.0]];
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wall Sketch"}));
+    run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 20, "operation": "join", "targets": ["Part"], "name": "Wall"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[79.73205080756888, 1.0, 10.0]], "radius": 6, "body": "Part"}));
+    let before = volume(&mut s, "Part");
+    let corner = 36.0 * ((2.0 - 3f64.sqrt()) - std::f64::consts::PI / 12.0);
+    let sharp = 160.0 * 140.0 * 2.0 + 18.0 * (2.0 * (80.0 + 60.0 / (3f64.sqrt() / 2.0)) + corner);
+    assert!((before - sharp).abs() < 1e-7 * sharp, "{before}, want {sharp}");
+    run(&mut s, "solid.fillet", json!({"edges": [[40, 1, 2]], "radius": 3, "body": "Part"}));
+    let picks = [
+        [139.47993607954947, 38.29249068759994, 2.056147992958845],
+        [78.37225361133669, 1.649727142318496, 3.1427968031072258],
+        [68.05957145696321, 1.6652819642599095, 3.1160966867723996],
+    ];
+    run(&mut s, "face.delete", json!({"faces": picks, "body": "Part"}));
+    let v = volume(&mut s, "Part");
+    assert!((v - sharp).abs() < 1e-7 * sharp, "{v}, want {sharp}");
+}
+
+/// #38575: `delete-face-round-of-a-bent-wall-refused-0.70.0.sc`, saved by the SolidCraft 0.70.0
+/// release, is the part above on a plate that was 140 long, up to the wall's end, when the round was
+/// taken off, and was made 160 long after that. 0.70.0 then refused to take the round off, and saved
+/// the part with it. Opened now, the rebuild says that the part came out differently and keeps it,
+/// and Undo shows it without the round.
+#[test]
+fn the_round_along_a_bent_wall_0_70_0_refused_comes_off_when_rebuilt() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/delete-face-round-of-a-bent-wall-refused-0.70.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let (saved, want) = (
+        50_466.471_115_727,
+        44_800.0 + 18.0 * (2.0 * (80.0 + 60.0 / (3f64.sqrt() / 2.0)) + 36.0 * ((2.0 - 3f64.sqrt()) - std::f64::consts::PI / 12.0)),
+    );
+    let is = |s: &mut Session, want: f64, when: &str| {
+        let v = volume(s, "Part");
+        assert!((v - want).abs() < 1e-7 * want, "{when}: {v}, want {want}");
+    };
+    is(&mut opened, saved, "shown as saved");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Part came out differently"), "{said}");
+    is(&mut opened, saved, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    is(&mut opened, want, "rebuilt");
+}
+
 /// #38594: a block 92 x 20 x 56 with a pocket 16 deep, three of its walls flat and the fourth a
 /// cylinder, and a round of 2 all the way round its floor. The four faces of the round come off
 /// together: the pocket is 80 x 30 and the segment under an arc of chord 80 and rise 6. They were

@@ -222,6 +222,32 @@ fn stop_and_the_wall_time_cancel() {
     assert_eq!(e, Some(ScriptError::Cancelled { reason: CancelReason::Deadline { ms: 50 } }));
 }
 
+/// What a run printed before it was ended (the wall time, Stop, the output limit, its own throw)
+/// is left where the host asked for it, never more than the output limit.
+#[test]
+fn a_run_that_is_ended_leaves_what_it_printed() {
+    let r = rt(TsProfile::new(TsLimits { wall_ms: 50, output_bytes: 64, ..limits() }));
+    let kept = |source: &str, run: Run| {
+        let kept = Arc::new(std::sync::Mutex::new(String::new()));
+        let e = r.run(source, &run.keep_failed_output(kept.clone())).err();
+        let text = crate::run::lock(&kept).clone();
+        (e, text)
+    };
+    let still = || Run::new().clock_ms(|| 0);
+    let tick = AtomicU64::new(0);
+    let (e, text) = kept("console.log('pair 1'); for (;;) {}", Run::new().clock_ms(move || tick.fetch_add(10, Ordering::Relaxed)));
+    assert_eq!((e, text.as_str()), (Some(ScriptError::Cancelled { reason: CancelReason::Deadline { ms: 50 } }), "pair 1\n"));
+    // Stop pressed a few checks in, once the script has printed: one there from the start ends it before.
+    let checks = AtomicU64::new(0);
+    let stop = move || checks.fetch_add(1, Ordering::Relaxed) >= 5;
+    let (e, text) = kept("console.log('pair 1'); for (;;) {}", still().stop_when(stop));
+    assert_eq!((e, text.as_str()), (Some(ScriptError::Cancelled { reason: CancelReason::Stop }), "pair 1\n"));
+    let (e, text) = kept("for (;;) console.log('0123456789')", still());
+    assert_eq!((e.map(limit_of), text), (Some(Limit::Output), "0123456789\n".repeat(5)));
+    let (e, text) = kept("console.log('pair 1'); throw new Error('stop')", still());
+    assert!(matches!(e, Some(ScriptError::Runtime { .. })) && text == "pair 1\n", "{e:?} {text}");
+}
+
 #[test]
 fn no_clock_randomness_modules_or_io() {
     let r = plain();

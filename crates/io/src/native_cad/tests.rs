@@ -488,45 +488,11 @@ fn freecad_hole_on_a_face_keeps_the_saved_solid() {
     assert!(history.features.iter().any(|f| f.pointer("/definition/operation/kind").is_some_and(|k| k == "hole")));
 }
 
-/// #37556: the bracket's file with two drawing views of its Body added to Document.xml, one placed
-/// by a projection group's item. The Body comes in as it does without them, with a warning about
-/// the drawings.
+/// #37556: a file with two drawing views of its Body ([`crate::bracket_with_drawing_views`]). The
+/// Body comes in as it does without them, with a warning about the drawings.
 #[test]
 fn a_freecad_file_with_a_drawing_of_its_body_opens() {
-    use std::io::{Cursor, Read, Write};
-
-    let mut source = zip::ZipArchive::new(Cursor::new(BRACKET_FCSTD)).unwrap();
-    let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    for i in 0..source.len() {
-        let mut entry = source.by_index(i).unwrap();
-        if entry.name().unwrap() != "Document.xml" {
-            out.raw_copy_file(entry).unwrap();
-            continue;
-        }
-        let mut xml = String::new();
-        entry.read_to_string(&mut xml).unwrap();
-        let views = [("TechDraw::DrawViewPart", "View"), ("TechDraw::DrawProjGroupItem", "Item")];
-        let declared: String = views.iter().zip(3573..).map(|((t, n), id)| format!(r#"<Object type="{t}" name="{n}" id="{id}" />"#)).collect();
-        let data: String = views
-            .iter()
-            .map(|(_, n)| {
-                format!(
-                    r#"<Object name="{n}"><Properties Count="1" TransientCount="0"><Property name="Source" type="App::PropertyLinkList"><LinkList count="1"><Link value="Bracket"/></LinkList></Property></Properties></Object>"#
-                )
-            })
-            .collect();
-        let depends: String = views.iter().map(|(_, n)| format!(r#"<ObjectDeps Name="{n}" Count="1"><Dep Name="Bracket"/></ObjectDeps>"#)).collect();
-        let xml = xml
-            .replace(r#"<Objects Count="14" Dependencies="1">"#, r#"<Objects Count="16" Dependencies="1">"#)
-            // The dependencies are listed in the objects' order, before the first of them.
-            .replacen("<Object type=", &format!("{depends}<Object type="), 1)
-            .replace("</Objects>", &format!("{declared}</Objects>"))
-            .replace(r#"<ObjectData Count="14">"#, r#"<ObjectData Count="16">"#)
-            .replace("</ObjectData>", &format!("{data}</ObjectData>"));
-        out.start_file("Document.xml", zip::write::SimpleFileOptions::default()).unwrap();
-        out.write_all(xml.as_bytes()).unwrap();
-    }
-    let bytes = out.finish().unwrap().into_inner();
+    let bytes = crate::bracket_with_drawing_views();
     let warned = |sf: &crate::StepFeature| sf.warnings.iter().any(|w| w.contains("drawings are not imported"));
     for reader in READERS {
         let plain = read(BRACKET_FCSTD, "bracket.FCStd", reader);
@@ -541,6 +507,9 @@ fn a_freecad_file_with_a_drawing_of_its_body_opens() {
     // Its history comes over too.
     let d = native_cad_design(&bytes, "drawn.FCStd").unwrap();
     assert_eq!(types(&d), ["Sketch", "ExtrudeFeature", "Sketch", "ExtrudeFeature", "FilletFeature"]);
+    let notes = |d: &NativeDesign| d.warnings.iter().filter(|w| w.contains("drawings are not imported")).count();
+    assert_eq!(notes(&d), 1, "{:?}", d.warnings);
+    assert_eq!(notes(&native_cad_design(BRACKET_FCSTD, "bracket.FCStd").unwrap()), 0);
 }
 
 /// A PartDesign file's solids are its bodies' own shapes: FreeCAD keeps each pad's, pocket's and
