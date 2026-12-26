@@ -60,10 +60,11 @@
             return;
           }
         } catch {}
-        const bar = document.getElementById("solidcraft_progress"), text = document.getElementById("solidcraft_progress_text");
+        const [bar, text, retry] = ["progress", "progress_text", "retry"].map((id) => document.getElementById(`solidcraft_${id}`));
         if (!text) return;
         if (bar) bar.hidden = true;
-        text.textContent = "Some files didn\u2019t arrive. Check your connection, then reload the page.";
+        text.textContent = "Some files didn\u2019t arrive. Check your connection, then try again.";
+        if (retry) retry.hidden = false;
       }, true);
       addEventListener("TrunkApplicationStarted", () => { try { sessionStorage.removeItem(key); } catch {} });
     })();
@@ -93,6 +94,8 @@
     <img src="solidcraft-mark.svg" alt="SolidCraft" width="160" height="183">
     <div id="solidcraft_progress" role="progressbar" aria-label="Loading SolidCraft" aria-valuemin="0" aria-valuemax="100"><div></div></div>
     <p id="solidcraft_progress_text" role="status">Loading&hellip;</p>
+    <!-- Reloads this page alone, so it also works where another site's page embeds the app. -->
+    <button id="solidcraft_retry" type="button" hidden onclick="location.reload()">Try again</button>
   </div>
   <script>
     // Offline use and updates (sw.js; written into release builds by `cargo xtask web-offline`).
@@ -134,19 +137,26 @@
     // size is build.json's: Content-Length is the compressed size when the server compresses, and
     // the kept copy in the browser's storage keeps those headers. Without either, it shows MB only.
     // This script comes after the worker registration's, so its fetch sees the network's response.
+    // A download that breaks off is asked for again after a pause, a few times. The app goes on
+    // compiling meanwhile: what it already has is left out of the new download (the file is named
+    // after its contents, so both are the same).
     (() => {
       const bar = document.getElementById("solidcraft_progress"), text = document.getElementById("solidcraft_progress_text");
-      if (!bar || !text || typeof TransformStream !== "function") return;
-      const inner = window.fetch, mb = (n) => (n / 1e6).toFixed(1);
-      let size = 0, total = 0, done = false, drawn = false, failed = false;
+      const retry = document.getElementById("solidcraft_retry");
+      if (!bar || !text || !retry || typeof ReadableStream !== "function") return;
+      const inner = window.fetch, mb = (n) => (n / 1e6).toFixed(1), pauses = [1000, 3000, 8000];
+      // `size`: the bytes the app has; `got`: those of the download now running.
+      let size = 0, got = 0, total = 0, done = false, drawn = false, failed = false, broken = false, waiting = false;
       const draw = () => {
         drawn = false;
         if (!text.isConnected || failed) return;
-        const known = total > 0 && size <= total, percent = done ? 100 : known ? Math.floor((size / total) * 100) : 0;
+        const known = total > 0 && got <= total, percent = done ? 100 : known ? Math.floor((got / total) * 100) : 0;
+        const what = broken ? "Trying again:" : "Loading";
         bar.classList.toggle("unknown", !known && !done);
         bar.firstElementChild.style.width = `${percent}%`;
         bar.setAttribute("aria-valuenow", String(percent));
-        text.textContent = done ? "Starting\u2026" : known ? `Loading ${mb(size)} / ${mb(total)} MB (${percent}%)` : `Loading ${mb(size)} MB`;
+        text.textContent = done ? "Starting\u2026" : waiting ? "The download broke off. Trying again\u2026"
+          : known ? `${what} ${mb(got)} / ${mb(total)} MB (${percent}%)` : `${what} ${mb(got)} MB`;
       };
       const show = () => { if (!drawn) { drawn = true; requestAnimationFrame(draw); } };
       window.fetch = (...args) => {
@@ -158,20 +168,59 @@
           const listed = build && Array.isArray(build.files) && build.files.find((f) => f.file === file);
           if (listed && listed.size > 0) { total = listed.size; show(); }
         }).catch(() => {});
-        return inner(...args).then((response) => {
+        // The download once more, after the next pause; without one left, the error it ended with.
+        const again = async (error) => {
+          for (;;) {
+            broken = true;
+            const pause = pauses.shift();
+            if (pause === undefined) throw error;
+            waiting = true;
+            show();
+            await new Promise((resolve) => setTimeout(resolve, pause));
+            try {
+              const response = await inner(...args);
+              if (!response.ok || !response.body) throw new Error(`the server answered ${response.status}`);
+              waiting = false;
+              got = 0;
+              show();
+              return response;
+            } catch (e) { error = e; }
+          }
+        };
+        return inner(...args).catch(again).then((response) => {
           if (!response.ok || !response.body) return response;
           const length = Number(response.headers.get("Content-Length"));
           if (!total && !response.headers.get("Content-Encoding") && length > 0) total = length;
-          const count = new TransformStream({
-            transform(chunk, controller) { size += chunk.byteLength; show(); controller.enqueue(chunk); },
-            flush() { done = true; show(); },
+          let reader = response.body.getReader();
+          const body = new ReadableStream({
+            async pull(controller) {
+              for (;;) {
+                let part;
+                try {
+                  part = await reader.read();
+                  if (part.done && got < size) throw new Error("the file on the server changed");
+                } catch (e) {
+                  reader = (await again(e)).body.getReader();
+                  continue;
+                }
+                if (part.done) { done = true; show(); return controller.close(); }
+                const had = size - got;
+                got += part.value.byteLength;
+                show();
+                if (got <= size) continue;
+                size = got;
+                broken = false;
+                return controller.enqueue(had > 0 ? part.value.subarray(had) : part.value);
+              }
+            },
+            cancel(reason) { return reader.cancel(reason); },
           });
           show();
           const headers = new Headers(response.headers);
           headers.delete("Content-Length");
           headers.delete("Content-Encoding");
           const { status, statusText } = response;
-          return new Response(response.body.pipeThrough(count), { status, statusText, headers });
+          return new Response(body, { status, statusText, headers });
         });
       };
       // A download or start that fails before the app runs says so (the app reports its own).
@@ -179,8 +228,9 @@
         if (window.wasmBindings || !text.isConnected || failed) return;
         failed = true;
         bar.hidden = true;
-        const why = String(error && error.message ? error.message : error).replace(/\.+$/, "");
-        text.textContent = `SolidCraft failed to start: ${why}. Reload the page to try again.`;
+        const why = broken ? "the download broke off. Check your connection" : String(error && error.message ? error.message : error).replace(/\.+$/, "");
+        text.textContent = `SolidCraft failed to start: ${why}.`;
+        retry.hidden = false;
       };
       addEventListener("error", (e) => fail(e.error || e.message));
       addEventListener("unhandledrejection", (e) => fail(e.reason));
