@@ -366,9 +366,11 @@ fn a_side_moved_wrong_by_0_73_0_opens_as_saved_and_is_right_when_rebuilt() {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
 
-/// #41009, #41187: two designs saved by 0.72.1 and two saved by 0.73.0 with the wrong body open as
+/// #41009, #41187: two designs saved by 0.72.1 and three saved by 0.73.0 with the wrong body open as
 /// saved. The rebuild says what changed, and Undo shows it: a side moved right, or, where the move is
-/// refused now, the side where it was (15096.218354, as 0.73.0 makes that plate before the move).
+/// refused now, the side where it was (15096.218354 and 37108.665149, as
+/// 0.73.0 makes those plates before the move). The last has the volume it should, 500 mm³ less, but
+/// its foot round is left as a lip 0.1 mm out over the corner.
 #[test]
 fn moves_saved_wrong_open_as_saved_and_say_what_changed() {
     let foot = |b, f, x, y, chamfer| Boss { b, h: 8.0, f, x, y, chamfer };
@@ -381,6 +383,7 @@ fn moves_saved_wrong_open_as_saved_and_say_what_changed() {
         ("plate-side-by-two-feet-refused-0.72.1.sc", 11_284.415_251, "can't be rebuilt in this version", unmoved),
         ("plate-side-by-a-foot-and-a-chamfered-bore-0.73.0.sc", 10_826.113_381, "came out differently", 10_819.670_985),
         ("plate-side-by-a-foot-at-a-narrow-corner-0.73.0.sc", 14_582.114_883, "can't be rebuilt in this version", 15_096.218_354),
+        ("plate-side-by-a-foot-left-as-a-lip-0.73.0.sc", 36_608.665_166, "can't be rebuilt in this version", 37_108.665_149),
     ] {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
         let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
