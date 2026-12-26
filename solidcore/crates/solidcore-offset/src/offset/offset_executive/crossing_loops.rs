@@ -125,7 +125,8 @@ use crate::topology::brep::p2::ArenaNotifyState;
 use crate::topology::brep::p3::{delete_face_with_body_identity, new_brep, DeleteFaceOptions};
 use crate::topology::brep::p5::{make_edge_in_face, EdgeInFace};
 use crate::topology::brep::p7::{
-    make_face_with_curve_owners, make_face_with_curves_with_kernel_context, FaceCurvesInput,
+    make_face_with_curve_owners, make_face_with_curves, make_face_with_curves_with_kernel_context,
+    FaceCurvesInput,
 };
 use crate::topology::brep::p9::{make_vertex_loop, make_vertex_split_edge_with_state};
 use crate::topology::edge::{self, NotificationStores, NotifyState};
