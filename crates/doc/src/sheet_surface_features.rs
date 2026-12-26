@@ -1190,6 +1190,35 @@ impl SurfaceSheet {
         Ok(())
     }
 
+    /// One end of an edge of panel `i` moved in, as it was and as it is moved (`end`), carried out
+    /// along the edge's lines (the edge runs the way `into` from this end) to the edge of a rip
+    /// that ends between the two. A wall taller than the one it meets at a corner steps back above
+    /// the corner's rip, by as much as the rip's lap takes of the wall below it, so that its side
+    /// is one line once the rip is cut (see `close_corners_on`): the end lies on that line, and
+    /// the wall's outline beside the rip runs on the rip's edge, further out. A strip that ended
+    /// on the line would leave the lap standing past the edge's new line, and the rip would cut
+    /// that down to no width. None where no rip ends between the two.
+    fn out_to_rip(&self, i: usize, end: [Vec2; 2], into: Vec2) -> Option<[Vec2; 2]> {
+        let t = self.sheet.thickness;
+        self.sheet.joints.iter().find_map(|joint| {
+            let JointKind::Rip(rip) = &joint.kind else { return None };
+            [(joint.a.panel, true), (joint.b.panel, false)].into_iter().filter(|(panel, _)| *panel == i).find_map(|(_, on_a)| {
+                let band = lap_band(rip, on_a, t).filter(|band| band.cut > ON_LAP)?;
+                let [(s0, n0), (s1, n1)] = end.map(|p| band.at(p));
+                if band.at(end[0] + into).1 <= n0 {
+                    return None;
+                }
+                let on_line = [n0, n1].into_iter().all(|n| (n - band.cut).abs() <= ON_LAP);
+                let past = [0.0, band.length].into_iter().any(|s| (s - s0) * (s - s1) < 0.0);
+                if !(on_line && past) {
+                    return None;
+                }
+                let out = |p: Vec2| cross_lines((p, into), (band.start, band.way));
+                Some([out(end[0])?, out(end[1])?])
+            })
+        })
+    }
+
     /// Where the ends of the edge `a`–`b` of panel `i` land with the edge moved `by` mm outward
     /// (inward where negative), its bend starting `start` mm inside it: at each end the line of
     /// the outline beside the edge is followed to the edge's new line; where it runs nearly along
@@ -1822,7 +1851,16 @@ impl SurfaceSheet {
             // runs a thickness past its anchor and takes that strip, leaving the panel's other
             // edges (and the rips along them) as they are.
             if (run.by > 0.0 || run.by < -t - 1e-9) && (run.strip.1 - run.strip.0).dot(d) > 1e-9 {
-                self.move_stretch(edge.panel, run.strip, run.anchor, run.by)?;
+                let (mut strip, mut moved) = (run.strip, run.anchor);
+                if run.by < 0.0 {
+                    if let Some(x) = self.out_to_rip(edge.panel, [strip.0, moved.0], d) {
+                        [strip.0, moved.0] = x;
+                    }
+                    if let Some(x) = self.out_to_rip(edge.panel, [strip.1, moved.1], -d) {
+                        [strip.1, moved.1] = x;
+                    }
+                }
+                self.move_stretch(edge.panel, strip, moved, run.by)?;
             }
             let bend = Bend {
                 angle: run.angle,

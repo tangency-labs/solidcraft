@@ -10472,6 +10472,51 @@ fn triangle_tray(with_return: bool) -> Session {
     s
 }
 
+/// A return past 90° on a wall that rises past the one beside it. The two walls, 25 high at angles
+/// of their own, end at different heights, and above their corner the taller one's side stands back
+/// by what the corner takes of it. The return's bend starts lower than that, so the wall is cut down
+/// past the corner's end: the cut used to follow the side that stands back, leaving a strip beside it
+/// that the corner then took all of, an outline with a spike of no width that the kernel refused ("a
+/// classification found 0 nearest points on the face's surface"). Beside a wall 40 high, which the
+/// front one doesn't pass, nothing stands back and the return always built: it is the same return.
+#[test]
+fn a_steep_return_on_a_wall_taller_than_the_one_beside_it_builds() {
+    let (t, h) = (2.0, 25.0f64);
+    let build = |front: f64, (left, left_height): (f64, f64), back: f64| {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "sheet.manage_rules",
+            json!({"name": "S2", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "2 mm", "gap": "0.5 mm", "active": true}),
+        );
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [80, 60]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+        run(&mut s, "sheet.flange", json!({"edges": [[40, 0, t]], "height": h, "angle": format!("{front} deg")}));
+        run(&mut s, "sheet.flange", json!({"edges": [[0, 30, t]], "height": left_height, "angle": format!("{left} deg")}));
+        // The return on the front wall's inner edge.
+        let (sin, cos) = front.to_radians().det_sin_cos();
+        let edge = [40.0, t * sin - h * cos, h * sin + t * cos];
+        run(&mut s, "sheet.flange", json!({"edges": [edge], "height": 14, "angle": format!("{back} deg")}));
+        assert!(no_errors_or_warnings(&s), "{front}, {left}, {back}: {:?}", s.model.results);
+        s
+    };
+    for (front, left, back) in [(90.0, 75.0, 105.0), (90.0, 75.0, 120.0), (90.0, 105.0, 120.0), (75.0, 105.0, 120.0), (105.0, 60.0, 120.0)] {
+        let mut s = build(front, (left, h), back);
+        // One flat piece that holds the folded part's metal: a K-factor of 0.5 keeps the volume.
+        let (f, folded) = (flat(&mut s), volume(&mut s));
+        assert_eq!(f["outline"].as_array().map(Vec::len), Some(1), "{front}, {left}, {back}: {f}");
+        let (lengths, beside_taller) = (bend_lengths(&mut s), bend_lengths(&mut build(front, (left, 40.0), back)));
+        assert!(lengths.len() == 3 && beside_taller.len() == 3, "{lengths:?} vs {beside_taller:?}");
+        for (got, want) in lengths.iter().zip(&beside_taller) {
+            assert!((got - want).abs() < 1e-6, "{front}, {left}, {back}: {lengths:?} vs {beside_taller:?}");
+        }
+        run(&mut s, "sheet.unfold", json!({}));
+        assert!(rel(volume(&mut s), folded) < 1e-9, "{front}, {left}, {back}: {folded}");
+    }
+}
+
 /// A return alone on a wall whose corners are acute (#19832): on an equilateral triangle tray
 /// (60°) and on the trapezoid of [`tray_with_returns`] (77.5°), walls 20 high at 90° and a level
 /// return on the wall on y = 0. The walls beside it run in across the return, so its sides are
