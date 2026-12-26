@@ -2057,11 +2057,48 @@ struct KeptDesign {
     /// The design without the bodies that were only there twice
     /// ([`super::kept_body::settle_built_again`]) and before any is kept as saved: what Undo gives.
     before: Arc<Document>,
+    /// Undo and redo steps taken between edits during the rebuild, each paired with the same
+    /// design without the bodies that were only there twice.
+    steps: Vec<(Arc<Document>, Arc<Document>)>,
     model: solidcraft_doc::Model,
     /// What to say.
     said: Vec<String>,
     /// For a design edited meanwhile: the rebuilt bodies from before the edit, by base feature.
     first: BTreeMap<u64, ModelBody>,
+}
+
+/// Leave out any body `step` still holds twice from an older version
+/// ([`super::kept_body::settle_built_again`]), reusing results from `model` evaluated under
+/// `validation`. Returns `Some` only when `step` changes.
+fn settle_step_doc(
+    step: &Arc<Document>,
+    model: &solidcraft_doc::Model,
+    saved: &SavedModel,
+    opened: &Document,
+    validation: solidcraft_kernel::Validation,
+) -> Option<Arc<Document>> {
+    if super::kept_body::kept_as_saved(step).iter().all(|k| k.remove.is_some()) {
+        return None;
+    }
+    let mut doc = (**step).clone();
+    let marker = doc.marker.take();
+    let mut eval = model.clone();
+    eval.set_validation(validation);
+    eval.evaluate(&doc);
+    let mut on = Session::with_model(Arc::new(doc), solidcraft_doc::Visibility::default(), eval);
+    let before = on.doc.clone();
+    super::kept_body::settle_built_again(&mut on, saved, opened);
+    if *on.doc == *before {
+        return None;
+    }
+    let mut settled = (*on.doc).clone();
+    if let Some(m) = marker {
+        let visible: BTreeSet<u64> = step.features.iter().take(m).map(|f| f.id).collect();
+        let at = settled.features.iter().rposition(|f| visible.contains(&f.id)).map_or(0, |i| i + 1);
+        settled.marker = (at < settled.features.len()).then_some(at);
+    }
+    settled.name.clone_from(&step.name);
+    Some(Arc::new(settled))
 }
 
 impl Drop for Recheck {
@@ -2083,7 +2120,7 @@ impl Recheck {
         validation: solidcraft_kernel::Validation,
     ) -> Option<Arc<Recheck>> {
         let saved = saved.map(Arc::new);
-        Recheck::start_after(doc, saved.clone(), saved, None, shown, validation)
+        Recheck::start_after(doc, saved.clone(), saved, None, Vec::new(), shown, validation)
     }
 
     /// [`Recheck::start`] with no model to keep a body from: `names` only says how the design's
@@ -2094,7 +2131,7 @@ impl Recheck {
         shown: Arc<ModelState>,
         validation: solidcraft_kernel::Validation,
     ) -> Option<Arc<Recheck>> {
-        Recheck::start_after(doc, None, names, None, shown, validation)
+        Recheck::start_after(doc, None, names, None, Vec::new(), shown, validation)
     }
 
     /// The model that says how the design's pieces were named, for a rebuild started in this one's place.
@@ -2102,13 +2139,25 @@ impl Recheck {
         self.names.clone()
     }
 
+    /// The saved model and opened design this rebuild compares against, when it can settle doubled
+    /// bodies.
+    fn saved_and_opened(&self) -> Option<(&SavedModel, &Document)> {
+        match (&self.early, &self.saved) {
+            (Some(early), _) => Some((&early.saved, &early.opened)),
+            (None, Some(saved)) => Some((saved, &self.doc)),
+            (None, None) => None,
+        }
+    }
+
     /// [`Recheck::start`], for a design edited (`early`) before its first rebuild ended: with no
-    /// `saved`, since that is of the design as it opened.
+    /// `saved`, since that is of the design as it opened. `steps` are undo/redo steps taken between
+    /// edits that may still hold doubled bodies to settle on the rebuild's thread.
     fn start_after(
         doc: Arc<Document>,
         saved: Option<Arc<SavedModel>>,
         names: Option<Arc<SavedModel>>,
         early: Option<Arc<Early>>,
+        steps: Vec<Arc<Document>>,
         shown: Arc<ModelState>,
         validation: solidcraft_kernel::Validation,
     ) -> Option<Arc<Recheck>> {
@@ -2166,7 +2215,15 @@ impl Recheck {
                         }
                         (None, None) => (Vec::new(), BTreeMap::new(), on.doc.clone()),
                     });
-                    KeptDesign { doc: (*on.doc).clone(), before, model: on.model, said, first }
+                    let settled = solidcraft_doc::progress::watch(watched.clone(), || match &edited {
+                        Some(early) => steps
+                            .iter()
+                            .take_while(|_| !watched.is_cancelled())
+                            .filter_map(|step| Some((step.clone(), settle_step_doc(step, &model, &early.saved, &early.opened, validation)?)))
+                            .collect(),
+                        None => Vec::new(),
+                    });
+                    KeptDesign { doc: (*on.doc).clone(), before, steps: settled, model: on.model, said, first }
                 });
                 let hardware = if kept.is_some() { Vec::new() } else { hardware_differing(&shown, &model.state(), &design, &[]) };
                 let (taken, of) = kept.as_ref().map_or_else(|| (design.clone(), &model), |kept| (Arc::new(kept.doc.clone()), &kept.model));
@@ -2402,11 +2459,13 @@ impl Session {
             if let Some(realigned) = &realigned {
                 self.take_piece_names(realigned);
             }
-            // Undoing the edit gives the design as it opened, each body there once.
-            if let Some(kept) = &kept
-                && kept.before != recheck.doc
-            {
-                self.settle_steps(&recheck.doc, &kept.before);
+            // Undoing the edit gives the design as it opened, each body there once, and any step
+            // between edits made during the rebuild does too.
+            if let Some(kept) = &kept {
+                if kept.before != recheck.doc {
+                    self.settle_steps(&recheck.doc, &kept.before);
+                }
+                self.apply_settled_steps(&kept.steps);
             }
             // The next rebuild settles the names of the pieces the edit made, of a join it switched
             // on; those stored now are not looked at again.
@@ -2422,7 +2481,8 @@ impl Session {
                 Some(Arc::new(Early { saved, opened: recheck.doc.clone(), rebuilt: state, bodies, refused, new }))
             });
             if early.is_some() {
-                self.recheck = Recheck::start_after(self.doc.clone(), None, None, early, self.model.state(), self.validation());
+                let steps = self.unsettled_steps();
+                self.recheck = Recheck::start_after(self.doc.clone(), None, None, early, steps, self.model.state(), self.validation());
                 let later = if wait { self.settle_recheck(true) } else { Vec::new() };
                 return to_check.into_iter().chain(later).collect();
             }
@@ -2449,8 +2509,12 @@ impl Session {
         // that build's bodies back as this build's model. They are evaluated again instead.
         self.forget_step_evaluations();
         let clean = !self.document_differs();
-        if let Some(KeptDesign { mut doc, before, model, said, first }) = kept {
+        if let Some(KeptDesign { mut doc, before, steps, model, said, first }) = kept {
             self.take_settled(before);
+            self.apply_settled_steps(&steps);
+            if let Some((saved, opened)) = recheck.saved_and_opened() {
+                self.settle_remaining_steps(saved, opened, &rebuilt);
+            }
             // Named after the file a save gave it meanwhile, as the design is now.
             doc.name.clone_from(&self.doc.name);
             // The bodies that differ, kept as saved on the rebuild's thread: one undo step that
@@ -2519,8 +2583,49 @@ impl Session {
     /// the bodies that were only there twice ([`Session::take_settled`]).
     fn settle_steps(&mut self, opened: &Document, settled: &Arc<Document>) {
         for step in self.undo.iter_mut().chain(&mut self.redo).filter(|step| !edited(opened, &step.doc)) {
-            step.doc = settled.clone();
+            if step.doc.name == settled.name {
+                step.doc = settled.clone();
+            } else {
+                let mut doc = (**settled).clone();
+                doc.name.clone_from(&step.doc.name);
+                step.doc = Arc::new(doc);
+            }
             step.evaluated = None;
+        }
+    }
+
+    /// Undo and redo steps that still hold an un-removed kept body and differ from the design as
+    /// it is now, deduplicated so each distinct step is settled once on the rebuild's thread.
+    fn unsettled_steps(&self) -> Vec<Arc<Document>> {
+        let mut out: Vec<Arc<Document>> = Vec::new();
+        for step in self.undo.iter().chain(&self.redo) {
+            if !edited(&self.doc, &step.doc)
+                || super::kept_body::kept_as_saved(&step.doc).iter().all(|k| k.remove.is_some())
+                || out.iter().any(|seen| !edited(seen, &step.doc))
+            {
+                continue;
+            }
+            out.push(step.doc.clone());
+        }
+        out
+    }
+
+    /// Apply steps settled on the rebuild's thread to every matching undo and redo step.
+    fn apply_settled_steps(&mut self, steps: &[(Arc<Document>, Arc<Document>)]) {
+        for (was, settled) in steps {
+            self.settle_steps(was, settled);
+        }
+    }
+
+    /// Settle any remaining undo or redo step that still holds a doubled body (for instance, an
+    /// edit made and undone before the first rebuild ended, now sitting in the redo stack).
+    fn settle_remaining_steps(&mut self, saved: &SavedModel, opened: &Document, model: &solidcraft_doc::Model) {
+        let validation = self.validation();
+        let pending = self.unsettled_steps();
+        for step in &pending {
+            if let Some(settled) = settle_step_doc(step, model, saved, opened, validation) {
+                self.settle_steps(step, &settled);
+            }
         }
     }
 
