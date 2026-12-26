@@ -1631,6 +1631,105 @@ fn pattern_on_path_follows_a_bodys_edge_from_the_end_nearest_the_first_point() {
     }
 }
 
+/// A Pattern on Path follows the edges it was picked on by name, as a Pipe does (#35212). A Peg
+/// copied twice, 20 apart, along the back top edge of a 100 x 60 x 20 box, picked at (70, 60, 20):
+/// the copies go toward x = 0 from the far end. With the box then 70 x 80 the saved point lies on
+/// the right edge, and the copies ran along it instead; with the box 100 x 80 it lies on no edge,
+/// and the pattern failed ("no edge near a picked point").
+#[test]
+fn pattern_on_path_follows_its_edge_by_name_when_the_body_changes_size() {
+    let start = |width: &str, depth: &str| {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "W", "expression": width}));
+        run(&mut s, "parameters.add", json!({"name": "D", "expression": depth}));
+        run(&mut s, "solid.box", json!({"length": "W", "width": "D", "height": 20, "body_name": "Block"}));
+        run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [200, 0, 0], "body_name": "Peg"}));
+        s
+    };
+    let pattern = |s: &mut Session, x: f64, y: f64| {
+        let params = json!({"bodies": ["Peg"], "path_body": "Block", "path_edges": [[x, y, 20]], "count": 3, "spacing": 20});
+        run(s, "solid.pattern.path", params)["feature"].as_u64().unwrap()
+    };
+    let names = |s: &Session, id| s.doc.feature(id).map(|f| f.edge_names.clone()).unwrap();
+    for (width, depth) in [("70", "80"), ("100", "80")] {
+        let mut s = start("100", "60");
+        let id = pattern(&mut s, 70.0, 60.0);
+        let picked = names(&s, id);
+        assert_eq!(picked.len(), 1);
+        run(&mut s, "parameters.change", json!({"name": "W", "expression": width}));
+        run(&mut s, "parameters.change", json!({"name": "D", "expression": depth}));
+        // As a pattern made now on the back edge, from its end by x = W.
+        let mut fresh = start(width, depth);
+        pattern(&mut fresh, width.parse::<f64>().unwrap() - 10.0, depth.parse().unwrap());
+        let want = body_boxes(&mut fresh);
+        assert_eq!(body_boxes(&mut s), want, "{width} x {depth}");
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_eq!(body_boxes(&mut reopened), want, "{width} x {depth} reopened");
+        // Its own definition sent back changes nothing.
+        let sent = run(&mut s, "timeline.inspect", json!({"feature": id}))["definition"]["pattern"].clone();
+        run(&mut s, "timeline.edit", json!({"feature": id, "set": {"pattern": sent}}));
+        assert_eq!(names(&s, id), picked, "{width} x {depth}");
+        assert_eq!(body_boxes(&mut s), want, "{width} x {depth} edited");
+    }
+    // A point the edit moved is its own pick: the right edge.
+    let mut s = start("100", "60");
+    let id = pattern(&mut s, 70.0, 60.0);
+    let picked = names(&s, id);
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"pattern": {"path_edges": [[100, 30, 20]]}}}));
+    assert_ne!(names(&s, id), picked);
+}
+
+/// The end a Pattern on Path starts from follows its edges too. A 10 x 100 x 20 block, a path
+/// along two of its top edges picked at (9, 0, 20) and (0, -50, 20), so from the x = 10 end, and a
+/// Peg copied twice, 5 apart. The block then moves 100 along y: the first pick is where the other
+/// short edge now runs, and the path must still start at the x = 10 end, as one picked now does.
+/// The copies are measured from where the Peg sits, so it is tried staying put and moving along.
+#[test]
+fn pattern_on_path_starts_from_the_same_end_when_its_edges_move() {
+    for peg_y in ["0 mm", "Y"] {
+        let start = |y: &str| {
+            let mut s = Session::default();
+            run(&mut s, "parameters.add", json!({"name": "Y", "expression": y}));
+            run(&mut s, "solid.box", json!({"length": 10, "width": 100, "height": 20, "corner": [0, "Y-100 mm", 0], "body_name": "Block"}));
+            run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [300, peg_y, 0], "body_name": "Peg"}));
+            s
+        };
+        let pattern = |s: &mut Session, y: f64| {
+            let params = json!({"bodies": ["Peg"], "path_body": "Block", "path_edges": [[9, y, 20], [0, y - 50.0, 20]], "count": 3, "spacing": 5});
+            run(s, "solid.pattern.path", params)["feature"].as_u64().unwrap()
+        };
+        let mut fresh = start("100 mm");
+        pattern(&mut fresh, 100.0);
+        let want = body_boxes(&mut fresh);
+        let mut s = start("0 mm");
+        let id = pattern(&mut s, 0.0);
+        run(&mut s, "parameters.change", json!({"name": "Y", "expression": "100 mm"}));
+        assert_eq!(body_boxes(&mut s), want, "{peg_y}");
+        let sent = run(&mut s, "timeline.inspect", json!({"feature": id}))["definition"]["pattern"].clone();
+        run(&mut s, "timeline.edit", json!({"feature": id, "set": {"pattern": sent}}));
+        assert_eq!(body_boxes(&mut s), want, "{peg_y} edited");
+        assert_eq!(s.model.result(id).and_then(|r| r.warning.clone()), None, "{peg_y}");
+    }
+}
+
+/// A single edge moved along itself past its own length leaves nothing to say which end was meant:
+/// the pattern says the start is a guess. Moved less, the pick is still on the edge.
+#[test]
+fn pattern_on_path_warns_when_the_start_of_a_single_edge_is_a_guess() {
+    for (x, guess) in [("60", false), ("100", true)] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "X", "expression": "0"}));
+        run(&mut s, "solid.box", json!({"length": 100, "width": 10, "height": 20, "corner": ["X", 0, 0], "body_name": "Block"}));
+        run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [300, 50, 0], "body_name": "Peg"}));
+        let params = json!({"bodies": ["Peg"], "path_body": "Block", "path_edges": [[90, 0, 20]], "count": 3, "spacing": 5});
+        let id = run(&mut s, "solid.pattern.path", params)["feature"].as_u64().unwrap();
+        assert_eq!(s.model.result(id).and_then(|r| r.warning.clone()), None);
+        run(&mut s, "parameters.change", json!({"name": "X", "expression": x}));
+        let warning = s.model.result(id).and_then(|r| r.warning.clone());
+        assert_eq!(warning.is_some_and(|w| w.contains("is a guess")), guess, "{x}");
+    }
+}
+
 /// A Pattern on Path along the edges of a body in another component, moved and turned, follows
 /// the edges where they are shown, picked there; so does a Pipe along them. A 100 long rail in a
 /// part moved 50 along y and turned a quarter about z runs from y = 50 to 150 along x = 0. Before,

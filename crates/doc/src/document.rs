@@ -6635,7 +6635,7 @@ impl FeatureKind {
         matches!(self, FeatureKind::ConstructionPlane { .. } | FeatureKind::ConstructionAxis { .. } | FeatureKind::ConstructionPoint { .. })
     }
 
-    /// The body and the points on its edges that a Sweep, Surface Sweep or Pipe follows as its
+    /// The body and the points on its edges that a Sweep, Surface Sweep, Pipe or Pattern on Path follows as its
     /// path (`path_body` and `path_edges`, one point on each edge): `None` for a path of sketch
     /// curves. The feature's `edge_names` hold the persistent name of each of those edges.
     pub fn edge_path(&self) -> Option<(&BodyName, &[Position])> {
@@ -6645,6 +6645,9 @@ impl FeatureKind {
             | FeatureKind::Pipe { path_body: Some(body), path_edges, .. }
                 if !path_edges.is_empty() =>
             {
+                Some((body, path_edges.as_slice()))
+            }
+            FeatureKind::Pattern { pattern: PatternKind::Path { path_body: Some(body), path_edges, .. }, .. } if !path_edges.is_empty() => {
                 Some((body, path_edges.as_slice()))
             }
             _ => None,

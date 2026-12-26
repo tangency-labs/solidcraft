@@ -26954,7 +26954,7 @@ fn edge_path_body<'a>(doc: &Document, st: &'a ModelState, comp: u64, body: &crat
     Ok(if crate::is_identity(&m) { Cow::Borrowed(found) } else { Cow::Owned(st.body_in_frame(found, &m)?) })
 }
 
-/// The persistent name of each edge a Sweep, Surface Sweep or Pipe follows (`FeatureKind::edge_path`),
+/// The persistent name of each edge a Sweep, Surface Sweep, Pipe or Pattern on Path follows (`FeatureKind::edge_path`),
 /// the edge each of its points picks on the path's body (#35212), in the order of the points. Empty
 /// when `kind` follows no body's edges or no edge has a name (a mesh).
 pub fn edge_path_names(doc: &Document, st: &ModelState, comp: u64, kind: &FeatureKind) -> Vec<String> {
@@ -26969,6 +26969,42 @@ pub fn edge_path_names(doc: &Document, st: &ModelState, comp: u64, kind: &Featur
         })
         .collect();
     if names.iter().all(String::is_empty) { Vec::new() } else { names }
+}
+
+/// The point a Pattern on Path along a body's edges starts nearest, and whether the end that
+/// gives is a guess. That is the first saved point while it lies on its edge. Once it does not, it
+/// is where the edge's name moves it (the point the window shows), which says which end of a chain
+/// is meant when the first pick is on an end edge. It cannot for a single edge, whose moved point
+/// is its middle, so there the saved point stands.
+fn pattern_path_start(
+    doc: &Document,
+    st: &ModelState,
+    comp: u64,
+    body: &crate::BodyName,
+    edges: &[crate::Position],
+    names: &[String],
+) -> (Vec3, bool) {
+    let points: Vec<Vec3> = crate::plain(edges);
+    let Some(saved) = points.first().copied() else { return (Vec3::new(f64::NAN, f64::NAN, f64::NAN), false) };
+    let Ok(b) = edge_path_body(doc, st, comp, body) else { return (saved, false) };
+    let named = path_points_by_name(&b, &points, names);
+    let Some(moved) = named.first().copied().filter(|p| *p != saved) else { return (saved, false) };
+    if points.len() == 1 {
+        return (saved, true);
+    }
+    let Ok(chain) = kernel::chain(&b.body, &named) else { return (saved, true) };
+    let first = kernel::chain(&b.body, &[moved]).ok().and_then(|c| c.first().map(|(edge, _)| *edge));
+    let at_an_end = [chain.first(), chain.last()].iter().any(|end| end.map(|(edge, _)| *edge) == first);
+    (moved, !at_an_end || kernel::chain_closes(&b.body, &chain))
+}
+
+/// The note on a Pattern on Path whose start is a guess ([`pattern_path_start`]).
+fn warn_guessed_path_start(doc: &Document, st: &ModelState, f: &Feature, warning: &mut Option<String>) {
+    let FeatureKind::Pattern { pattern: crate::PatternKind::Path { path_body: Some(body), path_edges, .. }, .. } = &f.kind else { return };
+    if pattern_path_start(doc, st, f.component, body, path_edges, &f.edge_names).1 {
+        let note = "The path's first pick is no longer on its edge, so which end the copies start from is a guess: pick the path again.";
+        append_warning(warning, note.into());
+    }
 }
 
 /// The points of a path on a body's edges, each moved onto the edge its stored name finds on `b`
@@ -26990,7 +27026,7 @@ fn path_points_by_name(b: &ModelBody, points: &[Vec3], names: &[String]) -> Vec<
     points.iter().enumerate().map(|(i, p)| found(i, *p).unwrap_or(*p)).collect()
 }
 
-/// The points of the path of `f`, a Sweep, Surface Sweep or Pipe along a body's edges, where its
+/// The points of the path of `f`, a Sweep, Surface Sweep, Pipe or Pattern on Path along a body's edges, where its
 /// edges are in `st` now, in the order of its `path_edges`: what a window that edits the feature
 /// shows as picked, and sends back. Empty for any other feature.
 pub fn edge_path_points(doc: &Document, st: &ModelState, f: &Feature) -> Vec<Vec3> {
@@ -28964,7 +29000,8 @@ pub fn pattern_marker_info_within(
     copier: Option<usize>,
 ) -> Result<crate::PatternMarkerInfo> {
     let vals = doc.evaluation_values();
-    let sources = PatternSources { features, bodies, placements, seed: None, copier, closed_path: None };
+    let path_names = pattern_path_names(copier.and_then(|i| doc.features.get(i)), pattern);
+    let sources = PatternSources { features, bodies, placements, seed: None, path_names, copier, closed_path: None };
     let transforms = source_pattern_transforms(doc, &vals, st, component, pattern, sources)?;
     let slots = pattern_slots(&vals, &transforms, Some(pattern), FeatureId::DANGLING, true)?;
     let groups = slots.iter().map(|slot| crate::PatternGroupChoice { number: slot.number, address: slot.address(0) }).collect();
@@ -29502,7 +29539,9 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
                 .and_then(|l| occurrence_origin(doc, feature_component, components, seeds, l)),
             ComponentPatternPlan::Chained { features } => chained_pattern_seed_origin(doc, feature_component, features),
         };
-        let mats = match pattern_transforms(doc, &vals, st, feature_component, &pattern, seed) {
+        let path_names = pattern_path_names(doc.feature(feature_id), &pattern);
+        let sources = PatternSources { seed, path_names, ..Default::default() };
+        let mats = match source_pattern_transforms(doc, &vals, st, feature_component, &pattern, sources) {
             Ok(mats) => mats,
             Err(e) => {
                 kept.insert(feature_id);
@@ -29747,6 +29786,9 @@ struct PatternSources<'a> {
     bodies: &'a [crate::BodyName],
     placements: &'a [Vec<u64>],
     seed: Option<Vec3>,
+    /// The edge names a Pattern on Path along a body's edges was saved with
+    /// ([`pattern_path_names`]); empty to read its points alone.
+    path_names: &'a [String],
     /// The timeline index of the Pattern that copies these sources, when it is one in the
     /// timeline: its seed follows only the Moves before it. `None` for a new Pattern, previewed
     /// at the end of the timeline.
@@ -29754,6 +29796,19 @@ struct PatternSources<'a> {
     /// Set by a Pattern on Path whose copies move along a closed path: where the original sits,
     /// and how near it a copy counts as on it (mm). See [`looped_copies`].
     closed_path: Option<&'a std::cell::Cell<Option<(Vec3, f64)>>>,
+}
+
+/// The names of the edges `pattern` follows, as the Pattern feature `f` saved them: only while
+/// `pattern` still has that body and those points, so picks not saved yet are read where they are.
+pub(crate) fn pattern_path_names<'a>(f: Option<&'a Feature>, pattern: &crate::PatternKind) -> &'a [String] {
+    let Some(f) = f else { return &[] };
+    match (&f.kind, pattern) {
+        (
+            FeatureKind::Pattern { pattern: crate::PatternKind::Path { path_body: was, path_edges: saved, .. }, .. },
+            crate::PatternKind::Path { path_body, path_edges, .. },
+        ) if was == path_body && saved == path_edges => &f.edge_names,
+        _ => &[],
+    }
 }
 
 fn pattern_transforms(
@@ -29777,7 +29832,7 @@ fn source_pattern_transforms(
 ) -> Result<Vec<Mat>> {
     let resolved = pattern_total_extent(doc, vals, st, component, &sources, p)?;
     let p = &resolved;
-    let PatternSources { features, bodies, placements, seed, copier, closed_path } = sources;
+    let PatternSources { features, bodies, placements, seed, path_names, copier, closed_path } = sources;
     let count = |e: &str| pattern_count(vals, e);
     let mut out = Vec::new();
     match p {
@@ -29899,8 +29954,8 @@ fn source_pattern_transforms(
             // polylines. Copies turn about the normal of the plane the path lies in.
             let (mut segs, normal) = match path_body {
                 Some(body) => {
-                    let start = path_edges.first().map(|p| p.0).unwrap_or(Vec3::new(f64::NAN, f64::NAN, f64::NAN));
-                    let segs = kernel::PathSeg::flattened(&edge_path_segments(doc, st, component, body, path_edges, &[], start, None)?);
+                    let (start, _) = pattern_path_start(doc, st, component, body, path_edges, path_names);
+                    let segs = kernel::PathSeg::flattened(&edge_path_segments(doc, st, component, body, path_edges, path_names, start, None)?);
                     let normal = kernel::path_plane_normal(&segs, 1e-6);
                     if *orient && normal.is_none() {
                         return Err(DocError::Invalid("copies turn with the path only along a path in one plane".into()));
@@ -31896,7 +31951,8 @@ fn own_copies_noting(
                 (components.is_empty() && doc.is_component_pattern(f.id)).then(|| chained_pattern_seed_origin(doc, f.component, features)).flatten()
             });
             let copier = doc.feature_index(f.id);
-            let sources = PatternSources { features, bodies, placements, seed, copier, closed_path };
+            let path_names = pattern_path_names(Some(f), pattern);
+            let sources = PatternSources { features, bodies, placements, seed, path_names, copier, closed_path };
             source_pattern_transforms(doc, vals, st, f.component, pattern, sources)
         }
         FeatureKind::Mirror { plane, .. } => Ok(vec![mirror_copy(doc, vals, st, f, plane)?]),
@@ -40024,6 +40080,7 @@ fn eval_feature_kind(
             if body_name_template.is_some() && (is_comp_pattern || *join) {
                 return Err(DocError::Invalid("body_name_template requires separate body copies (join: false)".into()));
             }
+            warn_guessed_path_start(doc, st, f, warning);
             // Component placements are reconciled on the document after evaluation (#12116).
             if is_comp_pattern {
                 if *join {
