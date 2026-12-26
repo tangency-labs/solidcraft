@@ -218,7 +218,9 @@ fn a_loft_angle_0_69_0_refused_between_circles_builds_when_opened() {
 
 /// Both fixtures were written by the release CLI of the version in their name: the two
 /// cubic-Bezier sides in `a_single_rail_airfoil_loft_keeps_the_equal_sections_span`, 100 mm apart,
-/// followed by a section scaled by 0.8 and shifted 20 mm over the last 20 mm.
+/// followed by a section scaled by 0.8 and shifted over the last 20 mm: by 20 mm in 0.71.0's, and
+/// by 8 in 0.69.0's, where it stands over the others' middle. Shifted by 20 the old stations tip
+/// out of their planes and run backwards, and such a loft is made anew whichever way it is spaced.
 fn airfoil_loft_saved_by(version: &str) -> Session {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/tests/fixtures/loft-rails-airfoil-{version}.sc"));
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
@@ -234,6 +236,7 @@ fn airfoil_loft_saved_by(version: &str) -> Session {
 fn a_railed_loft_saved_by_0_69_0_rebuilds_as_it_was() {
     let mut opened = airfoil_loft_saved_by("0.69.0");
     let saved = volume(&mut opened);
+    assert!(saved < 100.0 * 162.0, "the old spacing pinches the equal sections' span: {saved}");
     let said = opened.settle_recheck(true).join(" ");
     assert!(!said.contains("came out differently"), "{said}");
     assert!(opened.kept_as_saved().is_empty(), "no saved body is kept in its place");
