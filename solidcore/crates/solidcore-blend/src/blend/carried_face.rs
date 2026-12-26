@@ -894,7 +894,14 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
         // round a hole and what covers it in part the outline turns in, where [`widened`] can't
         // widen it: as a polygon it would leave a gap along every piece of an arc
         let exact = if m.falls.len() < m.rim.len() {
-            mouth_outline(k, b, &m.piece, &m.rim, tol)?
+            let exact = mouth_outline(k, b, &m.piece, &m.rim, tol)?;
+            match exact {
+                // the rim of a hole that leans is not quite the arcs it is within `tol`
+                Some(exact) if leaning_beside_a_foot(k, b, m, tol)?.is_some() => {
+                    through_corners(k, b, &m.piece, &m.rim, &exact)?
+                }
+                exact => exact,
+            }
         } else {
             None
         };
@@ -1200,6 +1207,59 @@ fn beside_a_foot(
     }
     let all = (made_up - whole).abs() <= BORE_BELOW * whole;
     Ok((all && !open.is_empty()).then_some((open, feet)))
+}
+
+/// `outline`, the loop `rim` in the frame of `c` ([`mouth_outline`]), with each of its arcs drawn
+/// through its edge's two ends and its middle, so that it meets the next: one that an edge only lies
+/// near ends beside it. `None` where those three points lie on a line.
+fn through_corners(
+    k: &Kernel,
+    b: &Brep,
+    c: &CarriedFace,
+    rim: &[(EdgeId, OrientType)],
+    outline: &Loop2,
+) -> Result<Option<Loop2>> {
+    let mut segs = Vec::new();
+    for (&(e, way), seg) in rim.iter().zip(&outline.segs) {
+        let (Seg2::Arc { sweep, .. }, Some(curve)) = (seg, b.edge(e)?.curve.as_ref()) else {
+            segs.push(seg.clone());
+            continue;
+        };
+        let span = edge::interval(b, e)?;
+        let point = |t: f64| -> Result<Point2> {
+            let d = curve.evaluate_point(k, span.evaluate(t))? - c.origin;
+            Ok(Point2::new(d.dot(c.along), d.dot(c.across)))
+        };
+        let (mut from, middle, mut to) = (point(0.0)?, point(0.5)?, point(1.0)?);
+        if way != OrientType::Same {
+            std::mem::swap(&mut from, &mut to);
+        }
+        // from the start: the circle through it whose centre is as far from the other two
+        let (p, q) = (
+            [middle.x - from.x, middle.y - from.y],
+            [to.x - from.x, to.y - from.y],
+        );
+        let twice = 2.0 * (p[0] * q[1] - p[1] * q[0]);
+        let (pp, qq) = (p[0] * p[0] + p[1] * p[1], q[0] * q[0] + q[1] * q[1]);
+        let off = [
+            (q[1] * pp - p[1] * qq) / twice,
+            (p[0] * qq - q[0] * pp) / twice,
+        ];
+        if !(off[0].is_finite() && off[1].is_finite()) {
+            return Ok(None);
+        }
+        let start = crate::math::det::atan2(-off[1], -off[0]);
+        let end = crate::math::det::atan2(q[1] - off[1], q[0] - off[0]);
+        // as far round as the arc went, to where this one ends
+        let turns = ((end - start - sweep) / TAU).round();
+        segs.push(Seg2::Arc {
+            center: Point2::new(from.x + off[0], from.y + off[1]),
+            radius: crate::math::det::hypot(off[0], off[1]),
+            start,
+            sweep: end - start - turns * TAU,
+        });
+    }
+    Ok(Some(Loop2 { segs }))
 }
 
 /// Half the longer side of the box round `outline`, a polygon.
