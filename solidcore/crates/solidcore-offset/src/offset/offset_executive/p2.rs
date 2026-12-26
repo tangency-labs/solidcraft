@@ -6073,15 +6073,23 @@ pub(crate) fn copy_local_sweep_attributes(
 ///
 /// # Errors
 ///
-/// Refuses a half that is not a closed manifold solid. Also propagates errors
+/// Refuses a half or union that is not a closed manifold solid. Also propagates errors
 /// from reading the rim, constructing either wall and joining the halves.
 pub fn thicken_symmetric_at_steps(k: &mut Kernel, b: &mut Brep, half: f64) -> Result<Option<Brep>> {
     use crate::boolean::api_brep::boolean;
     if !super::step_gaps::has_rim_step(k, b)? {
         return Ok(None);
     }
+    // A union with an open half can silently return just the closed half.
+    let closed = |made: Brep| -> Result<Brep> {
+        if bp1::num_faces(&made) == 0 || !brep_is_manifold_solid(&made)? {
+            let what = crate::error::offset::Unsoundness::NotManifoldSolid;
+            return Err(Failure::new(OP_SHELL, OffsetFailure::Unsound { what }).into_error());
+        }
+        Ok(made)
+    };
     let wall = |k: &mut Kernel, distance| -> Result<Brep> {
-        let made = shell_brep_simple(
+        closed(shell_brep_simple(
             k,
             b,
             ShellOptions {
@@ -6094,19 +6102,11 @@ pub fn thicken_symmetric_at_steps(k: &mut Kernel, b: &mut Brep, half: f64) -> Re
                 merge_sheet_side_walls: true,
             },
             &[],
-        )?;
-        // A union with an open half can silently return just the closed half.
-        if bp1::num_faces(&made) == 0 || !brep_is_manifold_solid(&made)? {
-            let what = crate::error::offset::Unsoundness::NotManifoldSolid;
-            return Err(Failure::new(OP_SHELL, OffsetFailure::Unsound { what }).into_error());
-        }
-        Ok(made)
+        )?)
     };
     let front = wall(k, half.abs())?;
     let back = wall(k, -half.abs())?;
-    Ok(Some(
-        boolean(k, front, back, BooleanOperation::Union)?.result,
-    ))
+    closed(boolean(k, front, back, BooleanOperation::Union)?.result).map(Some)
 }
 
 /// (not upstream) [`shell_brep_simple_reporting`]'s body, without its report of the seam

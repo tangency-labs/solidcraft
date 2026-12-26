@@ -2840,6 +2840,87 @@ fn thicken_stitched_web_stepped_at_both_ends() {
     check_stitched_wall(&sewn.body, 0.8, true, slab, 22, 36);
 }
 
+/// A shallow crease between a flat wall and a circular wall, bent to either side.
+/// A single shell closes around the step even though the inward half stays open,
+/// while a kink to the opposite side stays refused instead of losing a wall.
+#[test]
+fn thicken_a_gentle_step_keeps_both_offsets_of_each_face() {
+    use solidcore_ops::history::recorded;
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+
+    all_fixes();
+    let radius = 69.98795;
+    let sweep = 0.39867461;
+    let slab = 0.5 * (18.816 * 14.684 + radius * sweep * 11.732);
+
+    for (deg, expect_ok) in [
+        (0.8_f64, true),
+        (1.8_f64, true),
+        (45.0_f64, true),
+        (-0.8_f64, false),
+        (-1.8_f64, false),
+        (-45.0_f64, false),
+    ] {
+        let tall = vertical_sheet([0.; 3], [18.816, 0., 0.], 14.684);
+        let turn = deg.to_radians();
+        let start = -0.5 * PI - turn;
+        let arc = Curve::Arc {
+            center: [18.816 + radius * turn.sin(), radius * turn.cos(), 0.],
+            axis: [0., 0., 1.],
+            reference: [1., 0., 0.],
+            radius,
+            start,
+            end: start + sweep,
+        };
+        let short = extrude(
+            &[arc],
+            [0., 0., 1.],
+            11.732,
+            0.,
+            DraftCorner::Curvature,
+            false,
+        )
+        .unwrap();
+        let sheet = solidcore_ops::stitch::sew(&[&tall, &short], 1e-5)
+            .unwrap()
+            .body;
+        let (sheet, _) = Body::from_record(&sheet.to_record().unwrap().0, false).unwrap();
+        if !expect_ok {
+            assert!(
+                solidcore_ops::thicken(&sheet, 0.5, true).is_err(),
+                "expected refusal at {deg} deg"
+            );
+            continue;
+        }
+        let plain = sheet.copy().unwrap();
+        solidcore_ops::thicken(&plain, 0.5, true).unwrap();
+        let (_, order) = sheet.to_record().unwrap();
+        let history = recorded(&sheet, &order, Made::Offset, || {
+            solidcore_ops::thicken(&sheet, 0.5, true)
+        })
+        .unwrap();
+        for wall in [&plain, &sheet] {
+            assert!(wall.is_manifold_solid().unwrap(), "{deg} deg");
+            let report = wall.check(solidcore_ops::CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{deg} deg: {}", report.text);
+            assert_eq!(wall.face_count().unwrap(), 12, "{deg} deg");
+            let volume = wall.volume(1e-8).unwrap();
+            let tol = if deg.abs() < 5.0 { 1e-3 } else { 0.5 };
+            assert!(
+                (volume - slab).abs() < tol,
+                "{deg} deg: {volume} vs {slab}"
+            );
+        }
+        for face in 0..2 {
+            let skins = history
+                .faces
+                .iter()
+                .filter(|f| f.origins == [FaceOrigin::OffsetOf(face)]);
+            assert_eq!(skins.count(), 2, "{deg} deg: {history:?}");
+        }
+    }
+}
+
 /// With the short sheet's top sloping away from the step, the inward
 /// wall stays open. A union can then keep just the closed outward wall.
 #[test]

@@ -12529,6 +12529,58 @@ mod tests {
         assert!((area(&opened, "Sheet") - sewn).abs() < 1e-6, "as saved and as built here: {}", area(&opened, "Sheet"));
     }
 
+    /// The shorter wall starts at a gentle angle to the taller one. Rotating the arc
+    /// about the seam keeps its length (27.902419 mm) and the sheet area unchanged.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn symmetric_thicken_keeps_a_gently_bent_stepped_wall() {
+        for (degrees, through, end) in [
+            (1.774, [32.711261112, 0.9562], [46.142022004, 4.6450022]),
+            (1.1, [32.69905169, 1.119587241], [46.085491021, 4.966123584]),
+            (1.5, [32.7065295, 1.02263876], [46.119496284, 4.775627148]),
+            (1.8, [32.711693591, 0.949894432], [46.144127026, 4.632601566]),
+            (2.0, [32.714924684, 0.901383622], [46.160131331, 4.537180377]),
+        ] {
+            let mut s = Session::default();
+            let plane = json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+            run(&mut s, "sketch.create", json!({"plane": plane, "name": "SA"}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [18.816, 0]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "SA", "curves": ["l1"], "distance": 14.684, "body_name": "A"}));
+            run(&mut s, "sketch.create", json!({"plane": plane, "name": "SB"}));
+            run(&mut s, "sketch.arc.three_point", json!({"start": [18.816, 0], "through": through, "end": end}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "SB", "curves": ["a1"], "distance": 11.732, "body_name": "B"}));
+            run(&mut s, "surface.stitch", json!({"bodies": ["A", "B"], "allow_open": true, "body_name": "Z"}));
+            s.execute("surface.thicken", &json!({"bodies": ["Z"], "thickness": 0.5, "symmetric": true, "body_name": "T"}))
+                .unwrap_or_else(|e| panic!("{degrees}°: {e}"));
+            let state = s.world_state().unwrap();
+            let wall = &state.body("T").unwrap().body;
+            assert!(wall.is_manifold_solid().unwrap() && solidcraft_kernel::validity(wall).ok(), "{degrees}°");
+            let v = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+            assert!((v - 301.8229).abs() < 1e-3, "{degrees}°: {v}");
+        }
+    }
+
+    /// At the right angle between two 20 mm walls, 0.72.0 kept only the shorter
+    /// wall, cut back 0.25 mm. The two mitres cancel in the rebuilt symmetric wall.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_stepped_symmetric_thicken_saved_by_0_72_0_says_it_came_out_differently() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/stepped-thicken-0.72.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        let saved = volume(&mut s);
+        assert!((saved - (20.0 - 0.25) * 10.0 * 0.5).abs() < 1e-6, "shown as 0.72.0 saved it: {saved}");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("T came out differently"), "{said}");
+        assert!((volume(&mut s) - saved).abs() < 1e-6, "kept as saved");
+        run(&mut s, "edit.undo", json!({}));
+        let now = volume(&mut s);
+        assert!((now - 20.0 * (20.0 + 10.0) * 0.5).abs() < 1e-6, "rebuilt: {now}");
+    }
+
     /// A rectangle patched, trimmed by a plane and thickened; a box's open top patched; a rim
     /// that is not planar patched.
     #[test]

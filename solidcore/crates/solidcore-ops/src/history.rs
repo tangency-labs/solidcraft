@@ -267,6 +267,10 @@ pub(crate) fn untagged_edges(b: &Brep) -> Vec<EdgeId> {
 
 /// Every ops tag and offset role on `b`'s faces and edges removed.
 pub(crate) fn clear(b: &mut Brep) -> Result<()> {
+    clear_marks(b).map_err(status)
+}
+
+fn clear_marks(b: &mut Brep) -> solidcore::Result<()> {
     let entities: Vec<EntityRef> = b
         .face_list()
         .iter()
@@ -281,7 +285,7 @@ pub(crate) fn clear(b: &mut Brep) -> Result<()> {
             .map(|(h, _)| h)
             .collect();
         for h in marks {
-            b.remove_attribute(e, h).map_err(status)?;
+            b.remove_attribute(e, h)?;
         }
     }
     Ok(())
@@ -310,6 +314,62 @@ fn role(b: &Brep, e: EntityRef) -> Option<i64> {
         .into_iter()
         .find(|(_, a)| a.attribute_id() == ids::OFFSET_ROLE)
         .and_then(|(_, a)| a.long_value())
+}
+
+/// The sheet's face tags for a symmetric wall built by moving the sheet back
+/// and shelling it forward. A caller recording history already supplied them.
+pub(crate) struct SheetFaces {
+    count: usize,
+    temporary: bool,
+}
+
+impl SheetFaces {
+    pub(crate) fn tag(b: &mut Brep) -> solidcore::Result<Self> {
+        let count = b.face_list().len();
+        let temporary = !b
+            .face_list()
+            .iter()
+            .any(|&f| tags(b, EntityRef::Face(f)).next().is_some());
+        if temporary {
+            for (i, f) in b.face_list().to_vec().into_iter().enumerate() {
+                b.add_attribute(EntityRef::Face(f), Operand::tag(Carrier::Face(i)))?;
+            }
+        }
+        Ok(Self { count, temporary })
+    }
+
+    /// The shell clears the first offset's roles. Its retained faces are the
+    /// back skin and its offset copies the front. Splits on one side cannot
+    /// stand in for a missing face on the other. Both skins are offsets of
+    /// the original sheet in the caller's history.
+    pub(crate) fn both_skins(self, wall: &mut Brep) -> solidcore::Result<bool> {
+        let mut back = BTreeSet::new();
+        let mut front = BTreeSet::new();
+        for f in wall.face_list().to_vec() {
+            let e = EntityRef::Face(f);
+            let skin = role(wall, e);
+            let side = match skin {
+                None => &mut back,
+                Some(ids::OFFSET_ROLE_COPY) => &mut front,
+                _ => continue,
+            };
+            for tag in tags(wall, e) {
+                if let Carrier::Face(i) = tag {
+                    side.insert(i);
+                }
+            }
+            if !self.temporary && skin.is_none() {
+                wall.add_attribute(
+                    e,
+                    Attribute::long(ids::OFFSET_ROLE, ids::OFFSET_ROLE_COPY, Behavior::Copy),
+                )?;
+            }
+        }
+        if self.temporary {
+            clear_marks(wall)?;
+        }
+        Ok(back.into_iter().eq(0..self.count) && front.into_iter().eq(0..self.count))
+    }
 }
 
 /// The result's history, read off its tags and roles (`out`: the result's record order).
