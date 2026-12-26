@@ -1062,6 +1062,19 @@ fn removal_and_references() {
 }
 
 #[test]
+fn a_point_past_the_range_of_a_sketch_is_refused_with_the_range() {
+    let mut sk = Sketch::new();
+    let before = sk.points.len();
+    // A point a long way off, such as the centre of a nearly straight arc, names where it is and
+    // how far a sketch reaches, not just the numbers.
+    let e = sk.add_point(v(5.0, 2.5e9), None).unwrap_err().to_string();
+    assert!(e.contains("[5.0, 2500000000.0]") && e.contains("outside the range of a sketch (+-1000000000 mm)"), "{e}");
+    let e = sk.add_point(v(f64::NAN, 0.0), None).unwrap_err().to_string();
+    assert!(e.contains("finite"), "{e}");
+    assert_eq!(sk.points.len(), before);
+}
+
+#[test]
 fn hostile_values_rejected() {
     let mut sk = Sketch::new();
     assert!(sk.add_point(v(f64::NAN, 0.0), None).is_err());
@@ -5883,6 +5896,114 @@ fn text_on_a_path_joins_a_group_only_with_its_path_and_edit_contents_tracks_text
     assert!(sk.groups[0].texts.is_empty());
     assert!(!sk.groups[0].curves.contains(&outside_text_curve));
     assert!(sk.validate_groups().is_ok());
+}
+
+/// Closed-path text (circle, including odd chord counts, and ellipse) inside a sketch group
+/// anchors in the group's own frame so turning the group turns the text by the exact angle, while
+/// ungrouped text on the same curve stays at the top and Ungroup returns grouped text to the top
+/// (#36957).
+#[test]
+fn closed_path_text_in_a_group_anchors_in_the_groups_own_frame() {
+    let geom_points = |geom: &[LinkGeom]| -> Vec<Vec2> {
+        geom.iter()
+            .flat_map(|g| match g {
+                LinkGeom::Point(p) => vec![*p],
+                LinkGeom::Line(a, b) => vec![*a, *b],
+                LinkGeom::Circle(c, _) => vec![*c],
+                LinkGeom::Arc { c, a, b } => vec![*c, *a, *b],
+                LinkGeom::Conic { a, apex, b, .. } => vec![*a, *apex, *b],
+                LinkGeom::Ellipse { c, major, .. } => vec![*c, *major],
+                LinkGeom::Spline { pts, .. } => pts.clone(),
+            })
+            .collect()
+    };
+
+    let assert_points_match = |got: &[Vec2], expected: &[Vec2], rot: cad_geom::rigid::Rigid2, ctx: &str| {
+        assert!(!expected.is_empty(), "{ctx}: expected non-empty outline");
+        assert_eq!(got.len(), expected.len(), "{ctx}: outline point count mismatch");
+        let max_err = got.iter().zip(expected).map(|(p, p0)| p.dist(rot.point(*p0))).fold(0.0_f64, f64::max);
+        assert!(max_err < 1e-11, "{ctx}: max_err={max_err}");
+    };
+    let identity = cad_geom::rigid::Rigid2::turn(0.0);
+
+    for (radius, reverse) in [(20.0, false), (21.0, false), (20.0, true)] {
+        let mut sk = Sketch::new();
+        let circle = sk.add_circle(v(0.0, 0.0), radius, None, None).unwrap();
+        let circle_id = sk.curves[circle].id.clone();
+        let style = TextStyle { path: Some(circle_id.clone()), reverse, ..Default::default() };
+        let grouped_src = LinkSource::Text {
+            text: "AB".into(),
+            at: v(0.0, 0.0),
+            height: 5.0,
+            angle: 0.0,
+            font: None,
+            color: None,
+            style: style.clone(),
+            exprs: Default::default(),
+        };
+        let initial_geom = sk.text_source_geometry(&grouped_src).unwrap();
+        let initial_pts = geom_points(&initial_geom);
+        let grouped_link = sk.add_link(LinkKind::Text, grouped_src.clone(), &initial_geom).unwrap();
+        let grouped_curve = sk.curves[sk.link_curves(&grouped_link)[0]].id.clone();
+
+        // A second text on the same circle stays outside the group and must stay at sketch top.
+        let free_link = sk.add_link(LinkKind::Text, grouped_src.clone(), &initial_geom).unwrap();
+
+        let made = sk.make_group(&[circle_id.clone(), grouped_curve], GroupScale::Fixed, None, None).unwrap();
+        let axis_idx = sk.curve_index(&made.axis).unwrap();
+        let (o_idx, x_idx) = sk.curves[axis_idx].kind.ends().unwrap();
+        let o0 = sk.point(o_idx).unwrap();
+        let x0 = sk.point(x_idx).unwrap();
+
+        for deg in [30.0_f64, 90.0, 180.0, -60.0] {
+            let turn = deg.to_radians();
+            let rot = cad_geom::rigid::Rigid2::turn(turn);
+            sk.points[o_idx].pos = rot.point(o0);
+            sk.points[x_idx].pos = rot.point(x0);
+
+            let (turned_geom, _) = sk.saved_text_source_geometry_for(&grouped_link, &grouped_src).unwrap();
+            assert_points_match(&geom_points(&turned_geom), &initial_pts, rot, &format!("r={radius} reverse={reverse} deg={deg}"));
+
+            let (free_geom, _) = sk.saved_text_source_geometry_for(&free_link, &grouped_src).unwrap();
+            assert_points_match(&geom_points(&free_geom), &initial_pts, identity, "ungrouped text on grouped circle must stay at top");
+        }
+
+        // Ungroup returns the text to the top of the circle.
+        sk.ungroup(&made.group).unwrap();
+        let (after_ungroup, _) = sk.saved_text_source_geometry_for(&grouped_link, &grouped_src).unwrap();
+        assert_points_match(&geom_points(&after_ungroup), &initial_pts, identity, "ungrouped text returns to top");
+    }
+
+    // Closed non-circle curve (ellipse): turning the group turns its text by the exact angle.
+    let mut sk = Sketch::new();
+    let c = sk.add_point(v(0.0, 0.0), None).unwrap();
+    let m = sk.add_point(v(24.0, 0.0), None).unwrap();
+    let ellipse = sk.add_curve(CurveKind::Ellipse { c, m, r: 14.0 }, None).unwrap();
+    let ellipse_id = sk.curves[ellipse].id.clone();
+    let src = LinkSource::Text {
+        text: "AB".into(),
+        at: v(0.0, 0.0),
+        height: 4.0,
+        angle: 0.0,
+        font: None,
+        color: None,
+        style: TextStyle { path: Some(ellipse_id.clone()), ..Default::default() },
+        exprs: Default::default(),
+    };
+    let initial_geom = sk.text_source_geometry(&src).unwrap();
+    let initial_pts = geom_points(&initial_geom);
+    let link = sk.add_link(LinkKind::Text, src.clone(), &initial_geom).unwrap();
+    let text_curve = sk.curves[sk.link_curves(&link)[0]].id.clone();
+    let made = sk.make_group(&[ellipse_id, text_curve], GroupScale::Fixed, None, None).unwrap();
+    let axis_idx = sk.curve_index(&made.axis).unwrap();
+    let (o_idx, x_idx) = sk.curves[axis_idx].kind.ends().unwrap();
+    let (o0, x0, m0) = (sk.point(o_idx).unwrap(), sk.point(x_idx).unwrap(), sk.point(m).unwrap());
+    let rot = cad_geom::rigid::Rigid2::turn(75.0_f64.to_radians());
+    sk.points[o_idx].pos = rot.point(o0);
+    sk.points[x_idx].pos = rot.point(x0);
+    sk.points[m].pos = rot.point(m0);
+    let (turned_geom, _) = sk.saved_text_source_geometry_for(&link, &src).unwrap();
+    assert_points_match(&geom_points(&turned_geom), &initial_pts, rot, "ellipse text turned with group");
 }
 
 /// Saved `GroupText` entries round-trip through JSON and reject non-finite or bad data.

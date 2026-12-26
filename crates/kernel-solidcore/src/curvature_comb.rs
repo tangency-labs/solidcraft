@@ -13,7 +13,6 @@ use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_api::picks::EdgeBeside;
 
 use crate::body::Body;
 use crate::iso::IsoLine;
@@ -102,22 +101,6 @@ pub fn edge_distance(body: &Body, edge: usize, at: Vec3) -> Result<Option<f64>> 
         }
         crate::guard("edge distance", || Ok(coarse_near(body, edge, at).and_then(|(curve, _, k)| nearest_on(&curve, k, at))))
     })
-}
-
-/// How edge `edge` of `body` (its index in the body's edge order) runs beside `at`, as solidcore-ops
-/// measures it ([`solidcore_ops::datum::edge_beside`]). `None` for an edge that is not there or has
-/// no direction where it is nearest `at`, and for a mesh body.
-pub fn edge_beside(body: &Body, edge: usize, at: Vec3) -> Result<Option<EdgeBeside>> {
-    if !at.is_finite() {
-        return Err(KernelError::Invalid("the point must be finite".into()));
-    }
-    let Some(form) = body.ops_body() else { return Ok(None) };
-    let (ops, order) = &*form;
-    match solidcore_ops::datum::edge_beside(ops, order, body.record(), edge, at.into()) {
-        Ok(found) => Ok(found.map(|b| EdgeBeside { direction: Vec3::from(b.direction), across: b.across, past: b.past, to_end: b.to_end })),
-        Err(solidcore_ops::Error::Argument) => Ok(None),
-        Err(e) => Err(KernelError::Failed(format!("edge beside a point: {e}"))),
-    }
 }
 
 /// The point of edge `edge` of `body` (its index in the body's edge order) at the middle of its
