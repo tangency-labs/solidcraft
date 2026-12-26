@@ -1324,8 +1324,20 @@ A crease is not a chart cut; it is never moved. Without a proved free strip the 
 its chart. The outer operand of the difference keeps its own chart in either case.
 
 Ops (`solidcore-ops/src/offset.rs`) calls this as `SmApiShellBrepFull` with convex edges extended,
-results merged, the offset solid made and the sheet's side walls merged. `thicken` with
-`symmetric` first offsets the sheet by −t/2 (`offset_brep_simple`), then shells it by t.
+results merged, the offset solid made and the sheet's side walls merged. A symmetric
+`thicken` normally offsets the sheet by −t/2 (`offset_brep_simple`), then shells it by t.
+Where a crease continues as an open rim edge, the first offset creates a step edge
+that would collapse and reverse on the way back. At such a seam,
+`thicken_symmetric_at_steps` builds both halves from the original sheet at ±t/2.
+Each half must be a closed manifold solid before the union removes their shared skin.
+An open half never enters the union, which could otherwise return just the other half.
+If the halves do not close or unite, a gentle bend can still close with the single
+shell from −t/2. Extra caps at the step can hang off the closed wall. In that
+case `make_manifold` extracts the boundary of the finite regions. Ops keeps
+the wall only if it is a manifold solid, passes the full check
+and carries every sheet face's tag on both skins. The shell retains the moved
+sheet on one side and marks its offset copies on the other. Splitting one skin
+cannot make up for losing the other.
 `offset_sheet` is `offset_brep_simple` alone. A result is put in place only once it meets the
 expectation (`finish`, a closed solid for a thicken).
 

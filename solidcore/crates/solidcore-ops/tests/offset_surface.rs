@@ -2781,3 +2781,300 @@ fn issue_3758_draft_of_hole_judges_face_span_not_cutting_tool() {
         "expected DraftConeCloses refusal at 1.95°, got {err:?}"
     );
 }
+
+fn vertical_sheet(start: [f64; 3], end: [f64; 3], height: f64) -> Body {
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    extrude(
+        &[Curve::Line { start, end }],
+        [0.0, 0.0, 1.0],
+        height,
+        0.0,
+        DraftCorner::Curvature,
+        false,
+    )
+    .unwrap()
+}
+
+fn check_stitched_wall(
+    sheet: &Body,
+    t: f64,
+    symmetric: bool,
+    want: f64,
+    faces: usize,
+    vertices: usize,
+) {
+    let wall = sheet.copy().unwrap();
+    solidcore_ops::thicken(&wall, t, symmetric).unwrap();
+    let v = wall.volume(1e-8).unwrap();
+    assert!(
+        rel(v, want) < 1e-9,
+        "t={t}, symmetric={symmetric}: {v} vs {want}"
+    );
+    assert!(wall.is_manifold_solid().unwrap());
+    let report = wall.check(solidcore_ops::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    // One connected shell without handles: V - E + F = 2.
+    assert_eq!(
+        wall.counts().unwrap(),
+        [faces, faces + vertices - 2, vertices]
+    );
+}
+
+/// In cross-section each wall gains or loses a triangle of base t cot(angle/2)
+/// and height t, only along the shared seam. The two corrections cancel for
+/// equal offsets either side of the sheet.
+#[test]
+fn thicken_stitched_walls_at_partial_and_full_seams() {
+    all_fixes();
+    for degrees in [30_f64, 60., 90., 120., 150.] {
+        let angle = degrees.to_radians();
+        for (z, h, steps) in [(0., 20., 0), (0., 10., 1), (5., 10., 2)] {
+            let first = vertical_sheet([0.; 3], [20., 0., 0.], 20.);
+            let second = vertical_sheet([0., 0., z], [20. * angle.cos(), 20. * angle.sin(), z], h);
+            let sewn = solidcore_ops::stitch::sew(&[&first, &second], 1e-5).unwrap();
+            // Six sides and two ends of the mitred section. At a common
+            // end the two rim faces keep their dividing edge for turns
+            // of at least 90 degrees. Each step adds the exposed end of
+            // the tall wall and a separate lid, with three new vertices.
+            let faces = 8 + (2 - steps) * usize::from(degrees <= 90.) + 2 * steps;
+            let vertices = 12 + 3 * steps;
+            let slab = 0.5 * 20. * (20. + h);
+            let mitre = 0.25 * h / (angle / 2.).tan();
+            // Outside, the triangle closes the step. Inside, only an
+            // acute corner has a separate triangle and crossing vertex.
+            let crossed = steps * usize::from(degrees < 90.);
+            check_stitched_wall(
+                &sewn.body,
+                -0.5,
+                false,
+                slab - mitre,
+                faces + crossed,
+                vertices + crossed,
+            );
+            check_stitched_wall(
+                &sewn.body,
+                0.5,
+                false,
+                slab + mitre,
+                faces + steps,
+                vertices,
+            );
+            // Both halves retain the outside triangle, with a step on
+            // each skin and a joint where they meet at the original rim.
+            for t in [-0.5, 0.5] {
+                check_stitched_wall(
+                    &sewn.body,
+                    t,
+                    true,
+                    slab,
+                    faces + steps,
+                    vertices + 2 * steps,
+                );
+            }
+        }
+    }
+}
+
+/// A shorter web between two taller flanges has steps at both ends of each
+/// horizontal rim. Each mitre contributes a square along the web's height.
+#[test]
+fn thicken_stitched_web_stepped_at_both_ends() {
+    all_fixes();
+    let left = vertical_sheet([0.; 3], [12., 0., 0.], 26.);
+    let web = vertical_sheet([0., 21., 3.], [0., 0., 3.], 11.);
+    let right = vertical_sheet([18., 21., 0.], [0., 21., 0.], 20.);
+    let sewn = solidcore_ops::stitch::sew(&[&left, &web, &right], 1e-5).unwrap();
+    let slab = 0.8 * (12. * 26. + 21. * 11. + 18. * 20.);
+    let mitres = 2. * 0.8 * 0.8 * 11.;
+    // Eight sides and two ends, plus four steps as above.
+    check_stitched_wall(&sewn.body, -0.8, false, slab - mitres, 18, 28);
+    check_stitched_wall(&sewn.body, 0.8, false, slab + mitres, 22, 28);
+    check_stitched_wall(&sewn.body, 0.8, true, slab, 22, 36);
+}
+
+/// A shallow crease between a flat wall and a circular wall, bent to either side.
+/// A single shell closes around the step even though the inward half stays open,
+/// while a kink to the opposite side stays refused instead of losing a wall.
+#[test]
+fn thicken_a_gentle_step_keeps_both_offsets_of_each_face() {
+    use solidcore_ops::history::recorded;
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+
+    all_fixes();
+    let radius = 69.98795;
+    let sweep = 0.39867461;
+    let slab = 0.5 * (18.816 * 14.684 + radius * sweep * 11.732);
+
+    for (deg, expect_ok) in [
+        (0.8_f64, true),
+        (1.8_f64, true),
+        (45.0_f64, true),
+        (-0.8_f64, false),
+        (-1.8_f64, false),
+        (-45.0_f64, false),
+    ] {
+        let tall = vertical_sheet([0.; 3], [18.816, 0., 0.], 14.684);
+        let turn = deg.to_radians();
+        let start = -0.5 * PI - turn;
+        let arc = Curve::Arc {
+            center: [18.816 + radius * turn.sin(), radius * turn.cos(), 0.],
+            axis: [0., 0., 1.],
+            reference: [1., 0., 0.],
+            radius,
+            start,
+            end: start + sweep,
+        };
+        let short = extrude(
+            &[arc],
+            [0., 0., 1.],
+            11.732,
+            0.,
+            DraftCorner::Curvature,
+            false,
+        )
+        .unwrap();
+        let sheet = solidcore_ops::stitch::sew(&[&tall, &short], 1e-5)
+            .unwrap()
+            .body;
+        let (sheet, _) = Body::from_record(&sheet.to_record().unwrap().0, false).unwrap();
+        if !expect_ok {
+            assert!(
+                solidcore_ops::thicken(&sheet, 0.5, true).is_err(),
+                "expected refusal at {deg} deg"
+            );
+            continue;
+        }
+        let plain = sheet.copy().unwrap();
+        solidcore_ops::thicken(&plain, 0.5, true).unwrap();
+        let (_, order) = sheet.to_record().unwrap();
+        let history = recorded(&sheet, &order, Made::Offset, || {
+            solidcore_ops::thicken(&sheet, 0.5, true)
+        })
+        .unwrap();
+        for wall in [&plain, &sheet] {
+            assert!(wall.is_manifold_solid().unwrap(), "{deg} deg");
+            let report = wall.check(solidcore_ops::CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{deg} deg: {}", report.text);
+            assert!(wall.counts().unwrap()[0] >= 10, "{deg} deg");
+            let volume = wall.volume(1e-8).unwrap();
+            let tol = if deg.abs() < 5.0 { 1e-3 } else { 0.5 };
+            assert!((volume - slab).abs() < tol, "{deg} deg: {volume} vs {slab}");
+        }
+        for face in 0..2 {
+            let skins = history
+                .faces
+                .iter()
+                .filter(|f| f.origins == [FaceOrigin::OffsetOf(face)]);
+            assert_eq!(skins.count(), 2, "{deg} deg: {history:?}");
+        }
+    }
+}
+
+/// With the short sheet's top sloping away from the step, the inward
+/// wall stays open. A union can then keep just the closed outward wall.
+#[test]
+fn thicken_stepped_sheet_refuses_an_open_half() {
+    use solidcore_ops::sweep::{planar_faces, Curve};
+    use solidcore_ops::{Error, OffsetRefusal, Unsoundness};
+
+    all_fixes();
+    for height in [15., 10.02] {
+        let tall = vertical_sheet([0.; 3], [20., 0., 0.], 20.);
+        let a = [0.; 3];
+        let b = [0., 20., 0.];
+        let c = [0., 20., height];
+        let d = [0., 0., 10.];
+        let short = planar_faces(
+            &[(a, b), (b, c), (c, d), (d, a)].map(|(start, end)| Curve::Line { start, end }),
+        )
+        .unwrap();
+        let sewn = solidcore_ops::stitch::sew(&[&tall, &short], 1e-5).unwrap();
+        for t in [-0.5, 0.5] {
+            let wall = sewn.body.copy().unwrap();
+            let result = solidcore_ops::thicken(&wall, t, true);
+            assert!(
+                matches!(
+                    result,
+                    Err(Error::OffsetRefused {
+                        why: OffsetRefusal::Unsound {
+                            what: Unsoundness::NotManifoldSolid
+                        },
+                        ..
+                    })
+                ),
+                "height={height}, t={t}: {result:?}, volume={:?}",
+                wall.volume(1e-8)
+            );
+        }
+    }
+}
+
+#[test]
+fn thicken_stepped_sheet_keeps_skin_and_rim_origins() {
+    use solidcore_ops::history::recorded;
+    all_fixes();
+    let tall = vertical_sheet([0.; 3], [20., 0., 0.], 20.);
+    let short = vertical_sheet([0.; 3], [0., 20., 0.], 10.);
+    let sewn = solidcore_ops::stitch::sew(&[&tall, &short], 1e-5).unwrap();
+    for (t, symmetric) in [(-0.5, false), (-0.5, true), (0.5, true)] {
+        let wall = sewn.body.copy().unwrap();
+        let (_, order) = wall.to_record().unwrap();
+        let input = wall.adjacency(&order).unwrap();
+        let tall_face = face_at(&wall, &order, [10., 0., 5.]);
+        let short_face = face_at(&wall, &order, [0., 10., 5.]);
+        // Probe each wall a quarter of the thickness inward from the
+        // middle of its own rim edge, clear of the corner and both skins.
+        let mut rim = Vec::new();
+        for (edge, faces) in input.edge_faces.iter().enumerate() {
+            if let &[face] = faces.as_slice() {
+                let mut p = wall.edge_middle(&order, edge).unwrap();
+                if face == tall_face {
+                    p[1] += 0.125;
+                } else {
+                    p[0] += 0.125;
+                }
+                rim.push((edge, p));
+            }
+        }
+        assert_eq!(rim.len(), 7);
+        let history = recorded(&wall, &order, Made::Offset, || {
+            solidcore_ops::thicken(&wall, t, symmetric)
+        })
+        .unwrap();
+        let (_, out) = wall.to_record().unwrap();
+        let check = |point, origin| {
+            let f = face_at(&wall, &out, point);
+            assert_eq!(
+                history.faces[f].origins,
+                [origin],
+                "t={t}, symmetric={symmetric}, point={point:?}"
+            );
+        };
+        for (edge, p) in rim {
+            check(p, FaceOrigin::AlongEdge(edge));
+        }
+        if symmetric {
+            for d in [-0.25, 0.25] {
+                check([10., d, 5.], FaceOrigin::OffsetOf(tall_face));
+                check([d, 10., 5.], FaceOrigin::OffsetOf(short_face));
+            }
+        } else {
+            check([10., 0., 5.], FaceOrigin::Face(tall_face));
+            check([0., 10., 5.], FaceOrigin::Face(short_face));
+            check([10., 0.5, 5.], FaceOrigin::OffsetOf(tall_face));
+            check([0.5, 10., 5.], FaceOrigin::OffsetOf(short_face));
+        }
+    }
+
+    // Without offset roles only the two skins on each original face
+    // carry face origins. The rim edge indices must stay out of that set.
+    let wall = sewn.body;
+    let (_, order) = wall.to_record().unwrap();
+    let plain = recorded(&wall, &order, Made::Plain, || {
+        solidcore_ops::thicken(&wall, -0.5, false)
+    })
+    .unwrap();
+    let mut origins: Vec<_> = plain.faces.into_iter().flat_map(|f| f.origins).collect();
+    origins.sort_unstable();
+    assert_eq!(origins, [0, 0, 1, 1].map(FaceOrigin::Face));
+}

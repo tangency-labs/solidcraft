@@ -1,0 +1,1 @@
+offset: symmetric thickening at a stepped seam keeps both skins of each sheet face or refuses an incomplete wall, and one-sided thickening preserves the full corner where the tall sheet's edge bends at the step (292.1875 to 292.5 mm³)

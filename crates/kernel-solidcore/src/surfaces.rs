@@ -8366,6 +8366,21 @@ mod tests {
         assert!(rel(m.volume, 200.0) < 1e-9 && (m.bbox.min.z + 1.0).abs() < 1e-9, "{:?}", m.bbox);
     }
 
+    /// The two extrusions share ten millimetres of the taller one's edge.
+    /// Only that length gains or loses the square at the mitre.
+    #[test]
+    fn thicken_stitched_extrusions_of_different_heights() {
+        let wall = |b, height| extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: Vec2::ZERO, b }]], 0.0, height).unwrap();
+        let tall = wall(Vec2::new(20.0, 0.0), 20.0);
+        let short = wall(Vec2::new(0.0, 20.0), 10.0);
+        let sheet = stitch(&[&tall, &short], 1e-5).unwrap();
+        for (distance, symmetric, want) in [(-0.5, false, 297.5), (0.5, false, 302.5), (0.5, true, 300.0)] {
+            let body = thicken(&sheet, distance, symmetric).unwrap();
+            let v = measure(&body).unwrap().volume;
+            assert!(!body.is_surface() && rel(v, want) < 1e-9 && body.validity().is_empty(), "{v} vs {want}");
+        }
+    }
+
     /// Three 40 × 20 sheets on the Z axis, 120° apart, stitched and thickened by 1 half each way
     /// (#37023): three 40 × 1 walls 20 tall. Two of them overlap, with h = 1/2, where y runs from
     /// 0 to h between x = 0 and x = min(√3·y, (2h − y)/√3) of one wall's frame, an area of

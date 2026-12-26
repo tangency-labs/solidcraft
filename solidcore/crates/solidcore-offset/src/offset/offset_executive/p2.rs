@@ -412,6 +412,21 @@ pub struct OffsetNotifications<'a> {
     pub merge_identities: Option<&'a dyn SweepIdentities>,
 }
 
+impl OffsetNotifications<'_> {
+    /// A step can put parts of two different rim edges on the same wall.
+    /// Keep the generating edge's history on the wall before stitching,
+    /// without transferring unrelated edge attributes to a face.
+    pub(super) fn copy_rim_origin(&mut self, edge: EdgeId, wall: FaceId) -> Result<()> {
+        let from = (self.original_key_of)(EntityRef::Edge(edge)).key;
+        let to = (self.result_key_of)(EntityRef::Face(wall)).key;
+        let history = crate::geom::attribute::ids::OPS_HISTORY;
+        if let Some(tag) = self.attributes.find_attribute(from, history) {
+            self.attributes.copy(tag, from, to)?;
+        }
+        Ok(())
+    }
+}
+
 impl core::fmt::Debug for OffsetNotifications<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("OffsetNotifications")
@@ -3092,7 +3107,8 @@ impl OffsetExecutive {
             // the edges that run past a step wall's corner or a gap segment's end (after
             // WR-531's caps below, in the fork's order)
             self.reconstruct_periodic_boundaries(kernel, original, notifications)?;
-            let gap_ends = self.close_loop_gaps(kernel, original, notifications)?;
+            let (gap_ends, trimmed_walls) =
+                self.close_loop_gaps(kernel, original, notifications)?;
 
             // Not upstream (WR-531; the fork's tangency-labs/smlib@d5dadaa): a vertex where
             // one face closes on itself to a point (a cone's apex, the tip of a drilled hole:
@@ -3162,7 +3178,7 @@ impl OffsetExecutive {
                 for &edgeuse in &mapped {
                     kernel.check_cancelled(OP_EXTENDED)?;
                     let edge = input_edgeuse_edge(original, edgeuse, OP_EXTENDED)?;
-                    if eu::edge_is_lamina(original, edge)? {
+                    if eu::edge_is_lamina(original, edge)? && !trimmed_walls.contains(&edge) {
                         // SE, not SER, upstream: propagate Unported, ignore other errors but
                         // a defect.
                         let mut stores = NotificationStores {
@@ -3170,12 +3186,15 @@ impl OffsetExecutive {
                             attributes: &mut *notifications.attributes,
                             key_of: notifications.result_key_of,
                         };
-                        super::p1::ignored_unless_defect(self.build_side_wall_of_edgeuse_with(
+                        let made = self.build_side_wall_of_edgeuse_with(
                             kernel,
                             original,
                             Some(edgeuse),
                             Some(&mut NotifyState::from_kernel_stores(&mut stores)),
-                        ))?;
+                        );
+                        if let Some(wall) = super::p1::ignored_unless_defect(made)?.flatten() {
+                            notifications.copy_rim_origin(edge, wall)?;
+                        }
                     }
                 }
                 self.side_walls_to_apexes(kernel, original, &mapped, notifications)?;
@@ -6055,6 +6074,49 @@ pub(crate) fn copy_local_sweep_attributes(
         )?;
     }
     attributes::write_back_attributes(target, &attributes::result_key, &store)
+}
+
+/// A symmetric wall where the rim changes topology at a step. A half
+/// offset gains an edge between the crease and its continuation. Offsetting
+/// that sheet back through the crease would collapse and reverse the edge.
+/// Build both halves from the common sheet and remove their shared skin.
+///
+/// # Errors
+///
+/// Refuses a half or union that is not a closed manifold solid. Also propagates errors
+/// from reading the rim, constructing either wall and joining the halves.
+pub fn thicken_symmetric_at_steps(k: &mut Kernel, b: &mut Brep, half: f64) -> Result<Option<Brep>> {
+    use crate::boolean::api_brep::boolean;
+    if !super::step_gaps::has_rim_step(k, b)? {
+        return Ok(None);
+    }
+    // A union with an open half can silently return just the closed half.
+    let closed = |made: Brep| -> Result<Brep> {
+        if bp1::num_faces(&made) == 0 || !brep_is_manifold_solid(&made)? {
+            let what = crate::error::offset::Unsoundness::NotManifoldSolid;
+            return Err(Failure::new(OP_SHELL, OffsetFailure::Unsound { what }).into_error());
+        }
+        Ok(made)
+    };
+    let wall = |k: &mut Kernel, distance| -> Result<Brep> {
+        closed(shell_brep_simple(
+            k,
+            b,
+            ShellOptions {
+                offset: OffsetOptions {
+                    distance,
+                    extend_convex_edges: true,
+                    merge_results: true,
+                },
+                create_offset_solid: true,
+                merge_sheet_side_walls: true,
+            },
+            &[],
+        )?)
+    };
+    let front = wall(k, half.abs())?;
+    let back = wall(k, -half.abs())?;
+    closed(boolean(k, front, back, BooleanOperation::Union)?.result).map(Some)
 }
 
 /// (not upstream) [`shell_brep_simple_reporting`]'s body, without its report of the seam

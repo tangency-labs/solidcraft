@@ -364,25 +364,29 @@ impl OffsetExecutive {
     ///
     /// Returns the ends of the segments added to the faces' loops (not in the fork): an edge
     /// of another face can run past one, and
-    /// [`OffsetExecutive::split_edges_at_step_corners`] splits it there.
+    /// [`OffsetExecutive::split_edges_at_step_corners`] splits it there. Also returns
+    /// the rim edges whose walls were built together with their corner caps.
     pub(super) fn close_loop_gaps(
         &mut self,
         kernel: &mut Kernel,
         original: &Brep,
         notifications: &mut OffsetNotifications<'_>,
-    ) -> Result<Vec<Point3>> {
+    ) -> Result<(Vec<Point3>, BTreeSet<EdgeId>)> {
         let mut b = self
             .take_offset_brep()
             .ok_or_else(|| null("no offset B-rep"))?;
         let r = self.close_loop_gaps_in(kernel, original, &mut b, notifications);
         self.set_offset_brep(b);
         let segments = r?;
-        self.cap_vertex_gaps(kernel, original, &segments, notifications)?;
-        Ok(segments
-            .iter()
-            .filter(|s| !s.trimmed)
-            .flat_map(|s| [s.from, s.to])
-            .collect())
+        let walls = self.cap_vertex_gaps(kernel, original, &segments, notifications)?;
+        Ok((
+            segments
+                .iter()
+                .filter(|s| !s.trimmed)
+                .flat_map(|s| [s.from, s.to])
+                .collect(),
+            walls,
+        ))
     }
 
     fn close_loop_gaps_in(
@@ -3300,7 +3304,188 @@ impl GapSegment {
     }
 }
 
+/// A crease continued by an open edge ends in a step. Moving the sheet to
+/// one side creates a new rim edge there, which reverses on the other side.
+pub(super) fn has_rim_step(k: &Kernel, b: &mut Brep) -> Result<bool> {
+    use crate::offset::offset_geometry_creation::OffsetGeometryCreation;
+    use crate::topology::edgeuse::p2::is_tangent_sector;
+
+    let angle = OffsetGeometryCreation::default_tangency_tol_radians().to_degrees();
+    for v in bp1::vertices(b, None)? {
+        k.check_cancelled(OP)?;
+        let edges = crate::topology::vertex::edges(b, v, None)?;
+        if edges.len() != 3 {
+            continue;
+        }
+        let mut rim = Vec::new();
+        let mut shared = Vec::new();
+        for e in edges {
+            if eu::edge_is_lamina(b, e)? {
+                rim.push(e);
+            } else {
+                shared.push(e);
+            }
+        }
+        let [crease] = shared.as_slice() else {
+            continue;
+        };
+        let Some([a, c]) = straight_ends(k, b, *crease)? else {
+            continue;
+        };
+        let Some((_, dir)) = (c - a).length_and_unit() else {
+            continue;
+        };
+        for e in rim {
+            let Some([p, q]) = straight_ends(k, b, e)? else {
+                continue;
+            };
+            if (p - q).cross(dir).length() <= b.tolerance() {
+                let u = eu::primary_edgeuse(b, *crease)?
+                    .ok_or_else(|| null("crease without edge use"))?;
+                if !is_tangent_sector(k, b, u, angle, false, true)? {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// A planar rim wall between parallel straight edges. At either end the
+/// offset crease may stop inside the wall, leaving a step along the adjacent
+/// face. The wall must follow that step instead of doubling back over a cap.
+struct RimWall {
+    base: [Point3; 2],
+    offset: [Point3; 2],
+    start: Option<Point3>,
+    end: Option<Point3>,
+    tol: f64,
+}
+
+impl RimWall {
+    fn polygon(&self, corners: Vec<Point3>) -> CapPolygon {
+        CapPolygon {
+            corners,
+            sides: Vec::new(),
+            tol: self.tol,
+            vertex: None,
+            along: None,
+            pinched: false,
+        }
+    }
+
+    fn polygons(&self) -> Result<Vec<CapPolygon>> {
+        use crate::geom::geom_utility::p2::segment_segment_intersect;
+        let [a, b] = self.base;
+        let [c, d] = self.offset;
+        let mut polygons = Vec::new();
+        let mut corners = Vec::new();
+        // Walk c -> a -> b -> d -> c, taking the step at either end.
+        for (p, q, step, start) in [(a, c, self.start, true), (b, d, self.end, false)] {
+            let Some(r) = step else {
+                corners.push(p);
+                continue;
+            };
+            // A step crossing the original rim separates two regions of
+            // opposite sense. At a right angle one shrinks to a line.
+            if let [hit] = segment_segment_intersect(a, b, q, r, self.tol)?.as_slice() {
+                if r.distance(*hit) > self.tol {
+                    let tip = if start {
+                        vec![*hit, r, p]
+                    } else {
+                        vec![*hit, p, r]
+                    };
+                    polygons.push(self.polygon(tip));
+                }
+                corners.push(*hit);
+            } else {
+                corners.extend(if start { [r, p] } else { [p, r] });
+            }
+        }
+        corners.extend([d, c]);
+        polygons.push(self.polygon(corners));
+        Ok(polygons)
+    }
+}
+
 impl OffsetExecutive {
+    /// Where a straight gap and a rim wall lie on the same side of their
+    /// common diagonal, the triangle overlaps the wall. Use its other two
+    /// sides to trim the wall. A gap outside the wall keeps its own cap.
+    fn trim_rim_step(
+        &self,
+        k: &Kernel,
+        original: &Brep,
+        b: &Brep,
+        gap: &GapSegment,
+        walls: &mut BTreeMap<EdgeId, RimWall>,
+    ) -> Result<bool> {
+        let Some(v) = gap.vertex.filter(|_| gap.bridge.is_none()) else {
+            return Ok(false);
+        };
+        let p = original.vertex(v)?.point;
+        let tol = original.tolerance();
+        for e in crate::topology::vertex::edges(original, v, None)? {
+            if !eu::edge_is_lamina(original, e)? {
+                continue;
+            }
+            let Some(base @ [first, last]) = straight_ends(k, original, e)? else {
+                continue;
+            };
+            let start = edge::start_vertex(original, e)? == Some(v);
+            let Some((_, axis)) = (last - first).length_and_unit() else {
+                continue;
+            };
+            for u in edge::edgeuses(original, e, None, None)? {
+                let Some(moved) = self.offset_edgeuse(u) else {
+                    continue;
+                };
+                let Some(edge) = eu::edge(b, moved)? else {
+                    continue;
+                };
+                let Some(mut offset) = straight_ends(k, b, edge)? else {
+                    continue;
+                };
+                if eu::orientation(original, u)? != eu::orientation(b, moved)? {
+                    offset.reverse();
+                }
+                let [c, d] = offset;
+                let (q, far) = if start { (c, last) } else { (d, first) };
+                let r = if q.distance(gap.from) <= gap.tol {
+                    gap.to
+                } else if q.distance(gap.to) <= gap.tol {
+                    gap.from
+                } else {
+                    continue;
+                };
+                let diagonal = q - p;
+                let Some((_, normal)) = diagonal.cross(far - p).length_and_unit() else {
+                    continue;
+                };
+                if (r - p).dot(normal).abs() <= tol
+                    && (d - c).cross(axis).length() <= tol
+                    && (d - c).dot(axis) > tol
+                    && diagonal.cross(r - p).dot(normal) > tol * diagonal.length()
+                {
+                    let wall = walls.entry(e).or_insert(RimWall {
+                        base,
+                        offset,
+                        start: None,
+                        end: None,
+                        tol,
+                    });
+                    if start {
+                        wall.start = Some(r);
+                    } else {
+                        wall.end = Some(r);
+                    }
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// Not in the fork (solidcraft#17469): the offset of an original vertex whose faces'
     /// offsets do not meet in one point. Where they stand apart, `close_loop_gaps` closes
     /// each face's loop at the vertex with its own straight segment, and where the two
@@ -3348,14 +3533,15 @@ impl OffsetExecutive {
         original: &Brep,
         segments: &[GapSegment],
         notifications: &mut OffsetNotifications<'_>,
-    ) -> Result<()> {
+    ) -> Result<BTreeSet<EdgeId>> {
+        let mut walls = BTreeMap::new();
         let (stretches, segments): (Vec<GapSegment>, Vec<GapSegment>) =
             segments.iter().cloned().partition(|s| s.trimmed);
         // (#29124) a thickened sheet's rim corner closes a single segment's chain
         if stretches.is_empty()
             && (segments.is_empty() || (segments.len() < 2 && !self.create_offset_solid()))
         {
-            return Ok(());
+            return Ok(BTreeSet::new());
         }
         let mut polygons: Vec<CapPolygon> = Vec::new();
         {
@@ -3457,6 +3643,11 @@ impl OffsetExecutive {
                     None => None,
                 };
                 if let Some(corner) = rim {
+                    if let [gap] = chain.as_slice() {
+                        if self.trim_rim_step(kernel, original, b, gap, &mut walls)? {
+                            continue;
+                        }
+                    }
                     corners.push(end);
                     sides.push(None);
                     corners.push(corner);
@@ -3499,9 +3690,14 @@ impl OffsetExecutive {
                     continue;
                 }
             }
-            self.cap_gap_polygon(kernel, &polygon, notifications)?;
+            self.cap_gap_polygon(kernel, &polygon, None, notifications)?;
         }
-        Ok(())
+        for (&edge, wall) in &walls {
+            for polygon in wall.polygons()? {
+                self.cap_gap_polygon(kernel, &polygon, Some(edge), notifications)?;
+            }
+        }
+        Ok(walls.into_keys().collect())
     }
 
     /// Not in the fork (#21215): a polygon of [`Self::cap_vertex_gaps`] closed along the
@@ -3760,6 +3956,7 @@ impl OffsetExecutive {
         &mut self,
         kernel: &mut Kernel,
         polygon: &CapPolygon,
+        rim: Option<EdgeId>,
         notifications: &mut OffsetNotifications<'_>,
     ) -> Result<()> {
         let CapPolygon {
@@ -3871,6 +4068,9 @@ impl OffsetExecutive {
             &mut NotifyState::from_kernel_stores(&mut stores),
         )?;
         self.push_closing_face(face);
+        if let Some(edge) = rim {
+            notifications.copy_rim_origin(edge, face)?;
+        }
         if let Some(vertex) = vertex {
             self.relate_vertex_face(vertex, face);
         }
@@ -5147,6 +5347,27 @@ fn set_edge_curve(
 mod tests {
     use super::*;
     use crate::topology::{Edgeuse, EdgeuseOwner, Faceuse};
+
+    /// Two 45-degree steps cross the rim at x = 2 and x = 8. The two
+    /// overhangs face the other way from the wall between the crossings.
+    #[test]
+    fn a_rim_wall_crossed_at_both_ends_keeps_both_overhangs() {
+        let p = |x, z| Point3::new(x, 4.0, z);
+        let wall = RimWall {
+            base: [p(0., 0.), p(10., 0.)],
+            offset: [p(3., 1.), p(7., 1.)],
+            start: Some(p(1., -1.)),
+            end: Some(p(9., -1.)),
+            tol: 1e-6,
+        };
+        let pieces = wall.polygons().unwrap();
+        let [left, right, middle] = pieces.as_slice() else {
+            panic!("expected three pieces, got {}", pieces.len());
+        };
+        assert_eq!(left.corners, [p(2., 0.), p(1., -1.), p(0., 0.)]);
+        assert_eq!(right.corners, [p(8., 0.), p(10., 0.), p(9., -1.)]);
+        assert_eq!(middle.corners, [p(2., 0.), p(8., 0.), p(7., 1.), p(3., 1.)]);
+    }
 
     /// A gap segment's end that the split takes for an end of an edge is that vertex and is
     /// skipped, while one inside the same edge splits it. The split measures along the edge
