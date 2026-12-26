@@ -119,15 +119,15 @@ fn strict_keeps_todays_errors() {
 }
 
 /// #12836: Regrade Linear Master without `presentation` and Export Render Image without `path`
-/// are refused by the check itself: in strict with the check's "is required", where the
-/// handler says serde's "missing field".
+/// are refused by the check itself: in strict with the check's "is required", which the
+/// handler's own refusal says too.
 #[test]
 fn a_key_left_out_is_refused_by_the_check() {
     for (id, p, key) in [("render.result.regrade", json!({}), "presentation"), ("render.export", json!({"format": "png"}), "path")] {
         let messages: Vec<String> = crate::schema::issues(id, &p).into_iter().map(|i| i.message).collect();
         assert_eq!(messages, [format!("`{key}` is required")], "{id} {p}");
         let error = |level: ParamCheck| crate::schema::tests::session_at(level).execute(id, &p).err().map(|e| e.to_string());
-        assert!(error(ParamCheck::Off).is_some_and(|e| e.ends_with(&format!("missing field `{key}`"))), "{id}: {:?}", error(ParamCheck::Off));
+        assert!(error(ParamCheck::Off).is_some_and(|e| e.ends_with(&format!("`{key}` is required"))), "{id}: {:?}", error(ParamCheck::Off));
         assert!(error(ParamCheck::Strict).is_some_and(|e| e.ends_with(&format!("`{key}` is required"))), "{id}: {:?}", error(ParamCheck::Strict));
     }
 }

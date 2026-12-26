@@ -173,6 +173,11 @@ pub struct Query {
     trims: Vec<OnceCell<Option<Vec<Pieces>>>>,
     /// Each edge's Bézier pieces in space ([`Query::edge_form`]), read when first asked for.
     forms: Vec<OnceCell<Option<Pieces>>>,
+    /// Each face's box in space ([`Query::may_lie_on`]), read when first asked for.
+    boxes: Vec<OnceCell<Option<(Vec3, Vec3)>>>,
+    /// How many faces [`Query::faces_at`] has projected a point onto.
+    #[cfg(test)]
+    projected: std::cell::Cell<usize>,
 }
 
 impl Query {
@@ -191,12 +196,16 @@ impl Query {
             .collect();
         let trims = record.faces.iter().map(|_| OnceCell::new()).collect();
         let forms = record.edges.iter().map(|_| OnceCell::new()).collect();
+        let boxes = record.faces.iter().map(|_| OnceCell::new()).collect();
         Query {
             record,
             curves,
             surfaces,
             trims,
             forms,
+            boxes,
+            #[cfg(test)]
+            projected: std::cell::Cell::new(0),
         }
     }
 
@@ -446,12 +455,27 @@ impl Query {
         }
     }
 
+    /// Whether `p` may lie within `accept` mm of face `f`'s parameter surface. A "no" is a proof:
+    /// [`Query::face_uv`] finds only points of that surface inside its own parameter range, the
+    /// whole of it lies in the box of its control points ([`enclosing_box`]), and `p` is further
+    /// than `accept` from that box. A surface with no such box may hold any point.
+    fn may_lie_on(&self, f: usize, p: Vec3, accept: f64) -> bool {
+        let bounds = self.boxes.get(f).and_then(|cell| {
+            *cell.get_or_init(|| enclosing_box(self.record.faces.get(f)?.parameters.as_ref()?))
+        });
+        bounds.is_none_or(|(lo, hi)| !outside_box(p, lo, hi, accept))
+    }
+
     /// The faces `p` lies on (see [`Query::face_contains`]), nearest first, each with how far
-    /// `p` is from it.
+    /// `p` is from it. `p` is projected only onto the faces whose box it is near
+    /// ([`Query::may_lie_on`]): a projection is a search of the whole surface.
     #[must_use]
     pub fn faces_at(&self, p: Vec3, accept: f64) -> Vec<(f64, usize)> {
         let mut out: Vec<(f64, usize)> = (0..self.record.faces.len())
+            .filter(|f| self.may_lie_on(*f, p, accept))
             .filter_map(|f| {
+                #[cfg(test)]
+                self.projected.set(self.projected.get() + 1);
                 let uv = self.face_uv(f, p, accept)?;
                 let q = self.surfaces.get(f)?.as_ref()?.point(uv)?;
                 (self.inside(f, uv) == Some(true) || self.on_loops(f, p, accept))
@@ -2220,11 +2244,17 @@ fn enclosing_box(surface: &Surface) -> Option<(Vec3, Vec3)> {
     }
 }
 
-/// Whether `p` lies outside the box `lo`..`hi` grown by `accept` and 1e-8 of the box's size (as
-/// [`ray_reaches_box`] grows it, so rounding never puts a point of the box outside it).
+/// Whether `p` lies outside the box `lo`..`hi` grown by `accept`, 1e-8 of the box's size and 1e-12
+/// of the largest coordinate, so rounding never puts a point of the box outside it: far from the
+/// origin a control point dropped from its weight and the evaluated surface differ by units in the
+/// last place of the coordinate, whatever the box's size.
 fn outside_box(p: Vec3, lo: Vec3, hi: Vec3, accept: f64) -> bool {
     let size = (hi.x - lo.x).max(hi.y - lo.y).max(hi.z - lo.z).max(0.0);
-    let pad = accept.abs() + size * 1e-8;
+    let far = [lo, hi, p]
+        .iter()
+        .flat_map(|v| [v.x, v.y, v.z])
+        .fold(0.0_f64, |m, c| m.max(c.abs()));
+    let pad = accept.abs() + size * 1e-8 + far * 1e-12;
     p.x < lo.x - pad
         || p.x > hi.x + pad
         || p.y < lo.y - pad
@@ -2475,6 +2505,142 @@ mod tests {
     };
     use crate::eval::{Frame, Surface};
     use crate::math::{Vec2, Vec3};
+
+    /// `n` walls standing on a zigzag along x (pitch 1, 1 deep), 10 high and leaning 0.3 along y at
+    /// one top corner, so none is flat; every second one is used against its natural normal. With
+    /// each wall's middle and the way the zigzag runs there.
+    fn zigzag_walls(n: usize) -> (Query, Vec<(Vec3, Vec3)>) {
+        let at = |i: usize| (i as f64, (i % 2) as f64);
+        let side = |from: [f64; 2], to: [f64; 2]| super::Use {
+            edge: 0,
+            forward: true,
+            pcurve: super::Curve2::Spline {
+                knots: vec![0., 0., 1., 1.],
+                points: vec![from, to],
+            },
+        };
+        let mut faces = Vec::new();
+        let mut middles = Vec::new();
+        for i in 0..n {
+            let ((x0, y0), (x1, y1)) = (at(i), at(i + 1));
+            faces.push(Face {
+                deviation: Some(0.0),
+                parameters: Some(Surface::Spline {
+                    u_knots: vec![0., 0., 1., 1.],
+                    v_knots: vec![0., 0., 1., 1.],
+                    points: vec![
+                        vec![[x0, y0, 0.], [x0, y0, 10.]],
+                        vec![[x1, y1, 0.], [x1, y1 + 0.3, 10.]],
+                    ],
+                }),
+                surface: None,
+                domain: [[0., 1.], [0., 1.]],
+                forward: Some(i % 2 == 0),
+                loops: vec![super::Loop::Edges(vec![
+                    side([0., 0.], [1., 0.]),
+                    side([1., 0.], [1., 1.]),
+                    side([1., 1.], [0., 1.]),
+                    side([0., 1.], [0., 0.]),
+                ])],
+            });
+            // The mean of the four corners: a bilinear wall's point at (1/2, 1/2).
+            let middle = Vec3::new(0.5 * (x0 + x1), 0.5 * (y0 + y1) + 0.075, 5.);
+            middles.push((middle, Vec3::new(x1 - x0, y1 - y0, 0.)));
+        }
+        let edges = vec![super::Edge {
+            curve: None,
+            interval: [0., 1.],
+            faces: Vec::new(),
+        }];
+        (Query::new(Record { edges, faces }), middles)
+    }
+
+    /// Which walls face against the curve they stand on is read with work in step with the number
+    /// of walls: a wall's middle is near the boxes of that wall and at most its two neighbours, so
+    /// `n` middles are projected onto at most 3 n walls, not n². Every second wall is turned, and
+    /// those are the ones found.
+    #[test]
+    fn faces_against_many_walls_projects_onto_the_walls_near_each_sample() {
+        for n in [40, 80] {
+            let (q, middles) = zigzag_walls(n);
+            let against = q.faces_against(Vec3::Z, &middles, 1e-6);
+            assert_eq!(against, (1..n).step_by(2).collect::<Vec<_>>());
+            let projected = q.projected.get();
+            assert!((n..=3 * n).contains(&projected), "{n} walls: {projected}");
+        }
+    }
+
+    /// Far from the origin the box of a weighted wall and the wall's evaluated points round apart: at
+    /// 1e10 mm a unit in the last place is 2e-6 mm. A face that holds a point near the tolerance is
+    /// still found there.
+    #[test]
+    fn a_face_far_from_the_origin_is_found_at_every_point_it_holds() {
+        let accept = 4e-6;
+        let (near, _) = zigzag_walls(1);
+        let mut held = 0;
+        for i in 0..40 {
+            let x = 1e10 + 0.37 * f64::from(i);
+            let row = |y: f64, w: f64| vec![[x * w, y * w, 0., w], [x * w, y * w, 10. * w, w]];
+            let mut record = near.record().clone();
+            record.faces[0].parameters = Some(Surface::RationalSpline {
+                u_knots: vec![0., 0., 1., 1.],
+                v_knots: vec![0., 0., 1., 1.],
+                homogeneous: vec![row(0., 0.7), row(1., 1.3)],
+            });
+            let q = Query::new(record);
+            for uv in [[0.3, 0.4], [0.5, 0.5], [0.8, 0.7]] {
+                let on = q.face_point(0, uv).unwrap();
+                for off in [-1., -0.9, -0.5, 0., 0.5, 0.9, 1.] {
+                    let p = on + Vec3::X * (off * accept);
+                    if q.face_contains(0, p, accept) {
+                        held += 1;
+                        assert_eq!(q.faces_at(p, accept).len(), 1, "x {x} uv {uv:?} off {off}");
+                    }
+                }
+            }
+        }
+        assert!(held > 400, "{held}");
+    }
+
+    /// The faces found at a point are those that hold it when every face is asked, with the point
+    /// on a wall, off it by less than the tolerance, off it by more, and far away. The last wall
+    /// stands in the plane y = 0 with a box of no thickness: only the tolerance decides there.
+    #[test]
+    fn faces_at_a_point_are_those_that_hold_it_when_every_face_is_asked() {
+        let (q, middles) = zigzag_walls(9);
+        let mut record = q.record().clone();
+        let mut flat = record.faces[0].clone();
+        flat.parameters = Some(Surface::Spline {
+            u_knots: vec![0., 0., 1., 1.],
+            v_knots: vec![0., 0., 1., 1.],
+            points: vec![
+                vec![[20., 0., 0.], [20., 0., 10.]],
+                vec![[21., 0., 0.], [21., 0., 10.]],
+            ],
+        });
+        record.faces.push(flat);
+        let q = Query::new(record);
+        let accept = 1e-3;
+        let on = Vec3::new(20.5, 0., 5.);
+        for off in [0., 0.9 * accept, -0.9 * accept] {
+            let found = q.faces_at(on + Vec3::Y * off, accept);
+            assert_eq!(found.iter().map(|x| x.1).collect::<Vec<_>>(), [9], "{off}");
+        }
+        for off in [1.1 * accept, -1.1 * accept, 50.] {
+            assert_eq!(q.faces_at(on + Vec3::Y * off, accept), [], "{off}");
+        }
+        for (middle, _) in middles {
+            for off in [0., 0.5 * accept, 3. * accept, 0.2] {
+                let p = middle + Vec3::Y * off;
+                let mut found: Vec<usize> = q.faces_at(p, accept).iter().map(|x| x.1).collect();
+                found.sort_unstable();
+                let asked: Vec<usize> = (0..q.record().faces.len())
+                    .filter(|f| q.face_contains(*f, p, accept))
+                    .collect();
+                assert_eq!(found, asked, "{p:?}");
+            }
+        }
+    }
 
     /// A ball patch lies on its sphere, so a ray meets it where it meets the sphere: from
     /// (−5, 2, 3) along x, the sphere of radius 2 about (1, 2, 3) is met 6 ∓ 2 along, at 4 and 8

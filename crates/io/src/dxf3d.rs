@@ -70,6 +70,12 @@ pub fn read_dxf_3d_counting(text: &str) -> Result<(Vec<Entity3>, Vec<(String, us
         }
         let end = groups[at + 1..].iter().position(|g| g.0 == 0).map_or(groups.len(), |n| at + 1 + n);
         let body = &groups[at + 1..end];
+        // A hidden entity (group 60 of 1) is no part of the drawing. A hidden polyline's vertices
+        // follow it as records of their own, which are passed over below.
+        if num(body, 60) == 1.0 {
+            at = end;
+            continue;
+        }
         let layer = body.iter().find(|g| g.0 == 8).map_or_else(|| "0".to_string(), |g| g.1.clone());
         let on = |geom: Geom3| Entity3 { layer: layer.clone(), geom };
         match name.as_str() {
@@ -268,7 +274,7 @@ fn num(body: &[(i32, String)], code: i32) -> f64 {
 }
 
 fn groups(text: &str) -> Vec<(i32, String)> {
-    let mut lines = text.lines();
+    let mut lines = crate::text_lines(text);
     let mut out = Vec::new();
     while let (Some(c), Some(v)) = (lines.next(), lines.next()) {
         if let Ok(code) = c.trim().parse::<i32>() {
@@ -384,6 +390,17 @@ mod tests {
         let text = format!("0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n1\n0\nENDSEC\n{}", dxf("0\nLINE\n10\n0\n20\n0\n30\n0\n11\n1\n21\n0\n31\n1\n"));
         let pts = points_of(&read_dxf_3d(&text).unwrap()[0].geom);
         assert!(near(pts[1], (25.4, 0.0, 25.4)), "{pts:?}");
+    }
+
+    /// An entity whose group 60 is 1 is hidden, a polyline with its vertices: it is neither drawn nor
+    /// counted as left out.
+    #[test]
+    fn hidden_entities_are_not_drawn() {
+        let hidden = "0\nLINE\n60\n1\n10\n0\n20\n3\n30\n0\n11\n9\n21\n3\n31\n0\n0\nSPLINE\n60\n1\n0\nPOLYLINE\n60\n1\n66\n1\n70\n8\n0\nVERTEX\n10\n5\n20\n5\n30\n5\n0\nVERTEX\n10\n6\n20\n5\n30\n5\n0\nSEQEND\n";
+        let shown = "0\nLINE\n60\n0\n10\n0\n20\n0\n30\n0\n11\n1\n21\n0\n31\n0\n";
+        let (entities, left_out) = read_dxf_3d_counting(&dxf(&format!("{hidden}{shown}"))).unwrap();
+        assert_eq!(left_out, []);
+        assert_eq!(entities.iter().map(|e| points_of(&e.geom)).collect::<Vec<_>>(), [vec![(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)]]);
     }
 
     #[test]
@@ -510,5 +527,12 @@ mod tests {
     fn a_flat_drawing_does_not_span_z() {
         let t = dxf("0\nLINE\n10\n0\n20\n0\n30\n0\n11\n1\n21\n1\n31\n0\n");
         assert!(!spans_z(&read_dxf_3d(&t).unwrap(), 1e-6));
+    }
+
+    #[test]
+    fn a_3d_dxf_with_carriage_return_line_ends_reads_like_one_with_line_feeds() {
+        let text = dxf("0\nLINE\n10\n0\n20\n0\n30\n0\n11\n1\n21\n2\n31\n3\n").replace('\n', "\r");
+        let pts = points_of(&read_dxf_3d(&text).unwrap()[0].geom);
+        assert!(near(pts[0], (0.0, 0.0, 0.0)) && near(pts[1], (1.0, 2.0, 3.0)), "{pts:?}");
     }
 }
