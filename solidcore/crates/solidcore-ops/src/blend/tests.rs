@@ -529,13 +529,127 @@ fn sides_in_turns_leave_shared_vertex_refusals_unchanged() {
             split: SplitEnds::No,
         };
         for sides in [[Side::Concave, Side::Convex], [Side::Convex, Side::Concave]] {
-            assert!(sides_in_turns(&body, asked, BlendOptions::default(), sides)
-                .unwrap()
-                .is_none());
+            for alone in [false, true] {
+                let made = sides_in_turns(&body, asked, BlendOptions::default(), sides, alone);
+                assert!(made.unwrap().is_none());
+            }
         }
     }
     let after = blend(&body, Blend::Round, &picks, &[100.0], &[], Corners::Filled).unwrap_err();
     assert_eq!(before, after);
+}
+
+/// #40031: `sides_in_turns` with `[Side::Concave, Side::Convex]` must refuse whenever the second
+/// (convex) turn rolls onto or touches a non-planar round face made by the first (concave) turn,
+/// preventing a low step from silently shifting outward when convex-first is unavailable. When the
+/// two rounds stay apart on a tall step, both orders succeed with the same volume.
+#[test]
+fn concave_first_sides_in_turns_refuses_when_convex_turn_touches_concave_round() {
+    let find_edge = |body: &Body, q: Vec3| -> usize {
+        measure_body("find_step_edge", body, |k, b| {
+            for (i, e) in b.edge_list().to_vec().into_iter().enumerate() {
+                if runs_through(k, b, e, (q, 1e-6))? {
+                    return Ok(Ok::<_, Error>(Some(i)));
+                }
+            }
+            Ok(Ok(None))
+        })
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    };
+
+    // Low step (h = 5.402, r = 4.767 -> 2 r > h): concave-first must return None (body untouched),
+    // while convex-first succeeds with the true convex-first S-curve volume.
+    let base = crate::make_box([0.0, 0.0, 0.0], [30.0, 20.0, 10.0]).unwrap();
+    let step = crate::make_box([0.0, 6.141, 10.0], [30.0, 13.859, 5.402]).unwrap();
+    let low = crate::boolean::boolean(base, step, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let hole = crate::make_cylinder([17.0, 10.59, -20.0], 0.321, 60.0).unwrap();
+    let low = crate::boolean::boolean(low, hole, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let low_picks = [
+        find_edge(&low, Vec3::new(5.0, 6.141, 10.0)),
+        find_edge(&low, Vec3::new(5.0, 6.141, 15.402)),
+    ];
+    let low_asked = Asked {
+        order: None,
+        edges: &low_picks,
+        each: &[4.767; 2],
+        edge_turns: &[],
+        split: SplitEnds::No,
+    };
+    let opts = BlendOptions {
+        edge_overflow: EdgeOverflow::RollPast,
+        ..BlendOptions::default()
+    };
+
+    let low_cc = low.copy().unwrap();
+    let v_before = low_cc.volume(1e-9).unwrap();
+    assert!(sides_in_turns(
+        &low_cc,
+        low_asked,
+        opts,
+        [Side::Concave, Side::Convex],
+        true
+    )
+    .unwrap()
+    .is_none());
+    assert!((low_cc.volume(1e-9).unwrap() - v_before).abs() < 1e-9);
+
+    let low_cx = low.copy().unwrap();
+    assert!(sides_in_turns(
+        &low_cx,
+        low_asked,
+        opts,
+        [Side::Convex, Side::Concave],
+        true
+    )
+    .unwrap()
+    .is_some());
+    assert!((low_cx.volume(1e-9).unwrap() - 8164.683751).abs() < 1e-3);
+
+    // Tall step (h = 12.0, r = 3.0 -> 2 r < h): the two rounds do not touch, so both orders build
+    // the exact same volume.
+    let base = crate::make_box([0.0, 0.0, 0.0], [30.0, 20.0, 10.0]).unwrap();
+    let step = crate::make_box([0.0, 8.0, 10.0], [30.0, 12.0, 12.0]).unwrap();
+    let tall = crate::boolean::boolean(base, step, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let tall_picks = [
+        find_edge(&tall, Vec3::new(5.0, 8.0, 10.0)),
+        find_edge(&tall, Vec3::new(5.0, 8.0, 22.0)),
+    ];
+    let tall_asked = Asked {
+        order: None,
+        edges: &tall_picks,
+        each: &[3.0; 2],
+        edge_turns: &[],
+        split: SplitEnds::No,
+    };
+    let tall_cc = tall.copy().unwrap();
+    let tall_cx = tall.copy().unwrap();
+    assert!(sides_in_turns(
+        &tall_cc,
+        tall_asked,
+        opts,
+        [Side::Concave, Side::Convex],
+        true
+    )
+    .unwrap()
+    .is_some());
+    assert!(sides_in_turns(
+        &tall_cx,
+        tall_asked,
+        opts,
+        [Side::Convex, Side::Concave],
+        true
+    )
+    .unwrap()
+    .is_some());
+    assert!((tall_cc.volume(1e-9).unwrap() - tall_cx.volume(1e-9).unwrap()).abs() < 1e-6);
 }
 
 /// A 1 high boss with only its top rounded, at the wall's height too: the foot is still a
