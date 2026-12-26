@@ -2916,12 +2916,13 @@ jobs:
               since=$(gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?event=schedule&per_page=20" \
                 --jq "[.workflow_runs[] | select(.id != $GITHUB_RUN_ID and (.conclusion == \"success\" or .conclusion == \"failure\"))] | first | .created_at // empty") || since=
               since=${since:-$(date -u -d '2 days ago' +%Y-%m-%dT%H:%M:%SZ)}
+              # Every call that fails must reach the last line here, or the issue would say "none".
               prs=$(
-                set -e
+                set -o pipefail
                 for path in crates/gpu crates/viewport-gpu crates/viewport crates/render crates/color crates/doc/src/gpu_plan.rs Cargo.lock; do
-                  gh api --paginate "repos/$GH_REPO/commits?sha=$SHA&since=$since&path=$path&per_page=100" --jq '.[].sha'
+                  gh api --paginate "repos/$GH_REPO/commits?sha=$SHA&since=$since&path=$path&per_page=100" --jq '.[].sha' || exit 1
                 done | sort -u | while read -r commit; do
-                  gh api "repos/$GH_REPO/commits/$commit/pulls" --jq '.[] | select(.merged_at != null and .base.ref == "main") | "#\(.number)"'
+                  gh api "repos/$GH_REPO/commits/$commit/pulls" --jq '.[] | select(.merged_at != null and .base.ref == "main") | "#\(.number)"' || exit 1
                 done | sort -u | paste -sd , - | sed 's/,/, /g'
               ) || prs="the list could not be read"
               body="$body
