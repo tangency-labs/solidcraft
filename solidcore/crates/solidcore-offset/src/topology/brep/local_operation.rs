@@ -2548,6 +2548,7 @@ fn closed_band_refusal(e: SolidError, bands: &[EliminatedBand], closes_at: &[f64
                 largest,
             },
         )
+        .caused_by(e)
         .into_error(),
         None => e,
     }

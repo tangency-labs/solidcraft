@@ -820,6 +820,34 @@ fn a_blind_holes_floor_moved_past_its_mouth_is_a_boss() {
     }
 }
 
+/// #40942 review: a hole's wall split into faces is one wall of the boss its floor becomes, and that
+/// wall descends from all of them.
+#[test]
+fn a_boss_past_a_split_wall_descends_from_each_piece() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 40.0, 20.0)).unwrap();
+    let floor = Vec3::new(20.0, 20.0, 10.0);
+    let hole = boolean(&block, &cylinder(floor, Vec3::Z, 6.0, 10.0).unwrap(), BoolOp::Cut).unwrap().unwrap();
+    let round = |b: &Body| -> Vec<usize> { (0..b.face_count()).filter(|&f| b.planar_face(f).is_none()).collect() };
+    let middle = Plane { origin: floor, ..Plane::YZ };
+    let split = crate::split_faces(&hole, &round(&hole), &crate::SplitTool::Plane(middle)).unwrap();
+    let walls = round(&split);
+    // (three pieces: one half holds the cylinder's seam)
+    assert_eq!(walls.len(), 3);
+    let r = crate::offset_faces(&split, &[floor], 12.0).unwrap();
+    let want = 32000.0 + std::f64::consts::PI * 36.0 * 2.0;
+    assert!((r.measured_volume().unwrap() - want).abs() < 1e-6);
+    let history = r.history().unwrap();
+    history.check(&r, &[&split]).unwrap();
+    let mut named: Vec<usize> = round(&r)
+        .into_iter()
+        .flat_map(|f| history.faces[f].origins.clone())
+        .filter_map(|o| if let FaceOrigin::Face { operand: 0, face } = o { Some(face) } else { None })
+        .collect();
+    named.sort_unstable();
+    named.dedup();
+    assert_eq!(named, walls);
+}
+
 /// #40942: with a leaning wall beside it (a chamfer at the foot of the hole), or a chamfer at the
 /// mouth, the space the floor sweeps past the mouth is not its own shape: refused, and no limit is
 /// named that is more than the distance asked for.
@@ -827,9 +855,13 @@ fn a_blind_holes_floor_moved_past_its_mouth_is_a_boss() {
 fn a_floor_with_a_chamfer_on_its_way_out_is_refused_with_no_false_limit() {
     let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 40.0, 20.0)).unwrap();
     let floor = Vec3::new(20.0, 20.0, 10.0);
-    let hole = boolean(&block, &cylinder(floor, Vec3::Z, 6.0, 10.0).unwrap(), BoolOp::Cut).unwrap().unwrap();
-    for z in [10.0, 20.0] {
-        let b = crate::chamfer(&hole, &[Vec3::new(26.0, 20.0, z)], 1.0).unwrap();
+    let cut = |tool: &Body| boolean(&block, tool, BoolOp::Cut).unwrap().unwrap();
+    let hole = cut(&cylinder(floor, Vec3::Z, 6.0, 10.0).unwrap());
+    let square = cut(&box_solid(Vec3::new(14.0, 14.0, 10.0), Vec3::new(26.0, 26.0, 20.0)).unwrap());
+    let slot = cut(&box_solid(Vec3::new(-1.0, 14.0, 10.0), Vec3::new(41.0, 26.0, 20.0)).unwrap());
+    for (b, z) in [&hole, &square, &slot].into_iter().flat_map(|b| [(b, 10.0), (b, 20.0)]) {
+        let side = if std::ptr::eq(b, &slot) { Vec3::new(20.0, 26.0, z) } else { Vec3::new(26.0, 20.0, z) };
+        let b = crate::chamfer(b, &[side], 1.0).unwrap();
         for by in [11.5, 14.0] {
             let e = crate::offset_faces(&b, &[floor], by).map(|r| r.measured_volume()).unwrap_err().to_string();
             assert!(!e.contains("less than"), "{z} {by}: {e}");
