@@ -348,6 +348,20 @@ pub enum Registration {
 
 pub type Definition = fn() -> Result<Registration, String>;
 
+/// What to add for a new command that has no definition: for one that never opens a tool, the line
+/// to copy.
+fn missing(command: &str, interactive: bool) -> String {
+    let list = "REGISTRATIONS in crates/ui-egui/src/tools.rs";
+    if interactive {
+        return format!(
+            "{command} can open a tool and has no definition. Add one to {list}: \"Registering a command\" in docs/design/ui-architecture.md says how."
+        );
+    }
+    format!(
+        "{command} has no definition. It opens no tool, so add this line to {list}, with your reason:\n    || Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {{ command: \"{command}\", reason: \"why it never opens a tool\" }}),"
+    )
+}
+
 /// Check each live command once. The caller supplies engine contracts and
 /// observed starts without introducing an engine dependency into ui-intent.
 pub fn audit<'a>(
@@ -421,7 +435,7 @@ pub fn audit<'a>(
         }
     }
     if !remaining.is_empty() {
-        return Err(format!("unclassified commands: {remaining:?}"));
+        return Err(remaining.into_iter().map(|command| missing(command, interactive(command))).collect::<Vec<_>>().join("\n"));
     }
     Ok(report)
 }

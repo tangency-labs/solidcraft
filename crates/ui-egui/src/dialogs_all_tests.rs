@@ -8040,7 +8040,7 @@ fn command_registry_requires_classified_tool_modes_and_inputs() {
         |id| solidcraft_engine_app::find_command(id)?.contract.map(|contract| contract.input_schema().as_value().clone()),
         |id| can_start_tool(&h.app, id),
     )
-    .unwrap();
+    .unwrap_or_else(|missing| panic!("{missing}"));
     for note in report {
         eprintln!("Viewport registration: {note}");
     }

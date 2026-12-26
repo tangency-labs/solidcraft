@@ -839,6 +839,21 @@ fn registered_tool_accounts_for_collapsed_fields_and_every_command_input() {
     assert!(audit(["test.depth"], "", &[mislabeled], schema, |_| true).is_err());
 }
 
+/// A new command without a definition is told by name, with the file, and the line to copy where it
+/// opens no tool.
+#[test]
+fn a_command_without_a_definition_says_what_to_add() {
+    let told = form::registration::audit(["test.a", "test.b", "test.old"], "test.old", &[], |_| None, |id| id == "test.b").unwrap_err();
+    let lines: Vec<&str> = told.lines().collect();
+    assert_eq!(lines.len(), 3, "{told}");
+    assert!(lines[0].starts_with("test.a has no definition") && lines[0].contains("REGISTRATIONS in crates/ui-egui/src/tools.rs"), "{told}");
+    assert_eq!(
+        lines[1].trim(),
+        "|| Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive { command: \"test.a\", reason: \"why it never opens a tool\" }),"
+    );
+    assert!(lines[2].starts_with("test.b can open a tool") && lines[2].contains("docs/design/ui-architecture.md"), "{told}");
+}
+
 #[test]
 fn spatial_panel_omission_needs_a_reason_and_reviewer_per_binding() {
     use form::registration::{Input, Mode, Route};
