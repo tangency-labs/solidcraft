@@ -62,11 +62,33 @@ and segments, or **CAD diagnostics** to run a CAD check.
    wall, soft selection works while its influence stays clear of the wall's two
    outer rim handles. **Snap translations** quantises
    movement in the gesture's axis or plane; its increment is frozen until release.
+   **Snap to points** lands a moving point exactly on another point once the
+   pointer brings the two within a few pixels: another point of the Form, a
+   corner, edge middle or centre of a shown body (the points Move and Measure
+   offer), or a point of a shown sketch, on every shown copy of its component
+   and only on curves the view draws (not hidden construction or projected
+   geometry). The point it landed on is marked as a
+   snap point. The point that lands is the one shown on the surface; its cage
+   point moves as far as the surface needs. With **Edit** set to **Cage**, the
+   dragged cage point itself lands, on another cage point or on the bodies and
+   sketches. It applies to drags in the view
+   plane and to the gizmo's centre ball, and a point in reach wins over Snap
+   translations; arrows, plane squares and Shift extrusion keep their step
+   snapping. The moving points are those that take the whole move and land
+   where they are pulled (not frozen points, the fixed rim handles of a Form
+   Surface, points on a mirror plane, or a point moved together with its mirror
+   image) and, unless the gizmo turns about a custom pivot or the Form is
+   symmetric or a frozen point or fixed rim handle is selected, the middle of
+   the selection; every such point is tried, however large the selection.
+   The Form's points the move carries along are no targets: the moved points
+   and, except in Cage, those sharing a face with one (two faces out with a
+   Match, in Cage too), and on a
+   refined Form, whose coarser levels spread a move further, none of its points.
    **Snap scale** scales in whole steps of its increment (0.1 by default) from 1,
    along each scaled axis or uniformly with the centre handle; an axis that is not
    scaled stays at 1, and a factor that would step to zero or below takes the
-   smallest positive step. Its increment is frozen until release too. Both are off
-   by default.
+   smallest positive step. Its increment is frozen until release too. All three
+   are off by default.
    The configured manipulator bypass modifier temporarily disables snapping.
    The numeric **Extrude Faces** and **Extrude Edges** actions use the same
    evaluated cap or rim displacement as Shift-drag. Each accepted action creates
@@ -573,6 +595,15 @@ it off.
 Both tools work on an unrefined Form without Match or Form Surface, and Apply is
 one Undo step.
 
+With symmetry on, **Weld** of another Form keeps it when the joined cage still
+has it, as when the other Form continues both sides alike. **Unweld** keeps it
+when the seam leaves two separate Forms that each have it, as a ring around a
+fuselage does that crosses the mirror plane. Any other Weld or Unweld turns
+symmetry off: a cut along the mirror plane, or one that leaves both parts in one
+Form, where the seam points lie in the same places twice. The tool says so
+before and after Apply, the command replies `symmetry_off: true`, and one Undo
+brings the symmetry back.
+
 A saved circular symmetry has to be the cage's own: every point's partner one
 sector further around, with the faces and creases to match. A design in which
 it is not, which no command writes, opens with that Form's symmetry turned off
@@ -807,12 +838,13 @@ an active Form for export does not finish or mutate the live editor.
 
 ## Known gaps and review boundaries
 
-- With symmetry on, Insert Point, Bridge, Weld, Unweld, refined Erase and Fill,
-  Collapse, New cap, derived caps, trim walls and Form Surface stay unavailable.
-  Circular symmetry also refuses Match and refined Insert Loop, and does not
-  keep a mirror inside each sector. With as many sectors as faces around the
-  axis, a side face touches its own copies, so it extrudes along the axis only.
-  Make symmetric and Make circular do not add or remove points.
+- With symmetry on, Insert Point, Bridge, refined Unweld, the `unweld` tool of
+  `form.prototype.topology` (it detaches faces, for scripts), refined Erase and
+  Fill, Collapse, New cap, derived caps, trim walls and Form Surface stay
+  unavailable. Circular symmetry also refuses Match and refined Insert Loop, and
+  does not keep a mirror inside each sector. With as many sectors as faces
+  around the axis, a side face touches its own copies, so it extrudes along the
+  axis only. Make symmetric and Make circular do not add or remove points.
 - Pull is a one-off edit: the Form keeps no reference to the target, so it
   does not follow when the body changes; pull again. Whether the Form keeps the
   offset between the points is told only for a Form evaluated straight from its
