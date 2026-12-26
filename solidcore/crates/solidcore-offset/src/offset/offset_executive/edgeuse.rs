@@ -1538,6 +1538,11 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         }
     }
 
+    fn in_closing_run(&self, face: Handle) -> bool {
+        matches!(face.object, Object::Topology(Arena::Original, EntityRef::Face(f))
+            if self.inner.closing_runs.contains(&f))
+    }
+
     fn in_round_end(&self, face: Handle) -> bool {
         matches!(face.object, Object::Topology(Arena::Original, EntityRef::Face(f))
             if self.inner.round_ends.faces.contains(&f))

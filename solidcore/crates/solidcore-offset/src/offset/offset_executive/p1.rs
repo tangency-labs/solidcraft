@@ -351,6 +351,12 @@ pub struct OffsetExecutive {
     /// stored as `(kept_rail, extra_rail)` pairs in consecutive squeeze order so each
     /// redundant two-valent seam vertex on the unmated offset sheet is collapsed before mating.
     pub(super) eliminated_strip_extras: Vec<(EdgeId, EdgeId)>,
+    /// Not upstream (solidcraft#41074): those of [`Self::eliminated_strips`] taken out together
+    /// with the strips beside them (`closing_run`), across all of which the faces at the ends of
+    /// the run are mated.
+    pub(super) closing_runs: BTreeSet<FaceId>,
+    /// Not upstream (solidcraft#41074): the faces that close in a section with such a run.
+    pub(super) closed_with_runs: BTreeSet<FaceId>,
     /// Not upstream (solidcraft#19904): in a local operation, the bands the move closes
     /// (`set_eliminated_bands`), each with its two neighbours, also among
     /// [`Self::collapsed_faces`].
@@ -632,6 +638,8 @@ impl OffsetExecutive {
             open_collapsed_faces: Vec::new(),
             eliminated_strips: BTreeMap::new(),
             eliminated_strip_extras: Vec::new(),
+            closing_runs: BTreeSet::new(),
+            closed_with_runs: BTreeSet::new(),
             eliminated_bands: Vec::new(),
             band_opposites: BTreeMap::new(),
             round_ends: super::round_end::RoundEnds::default(),
@@ -1125,8 +1133,8 @@ impl OffsetExecutive {
     /// another round at a corner, or ends on a sliver of a third face) has its rails
     /// told from its ends by what they bound: across a rail it is the radial of the
     /// loop's one other tangent edge onto a face that keeps an offset. `None` when the
-    /// edge use's face did not collapse, the face across collapsed too, or the face has
-    /// another shape.
+    /// edge use's face did not collapse, the face across collapsed too (but for the strips of
+    /// one run, [`Self::closing_runs`]), or the face has another shape.
     ///
     /// # Errors
     ///
@@ -1223,10 +1231,25 @@ impl OffsetExecutive {
         if across == next {
             return Ok(None);
         }
-        match eu::face(original, across)? {
-            Some(face) if self.is_collapsed_face(face) => Ok(None),
-            _ => Ok(Some(across)),
+        // (not upstream, solidcraft#41074) over the other strips of a run that closes
+        let mut across = across;
+        for _ in 0..=self.closing_runs.len() {
+            let Some(face) = eu::face(original, across)?.filter(|f| self.is_collapsed_face(*f))
+            else {
+                return Ok(Some(across));
+            };
+            let edge = eu::edge(original, across)?;
+            let rails = self.eliminated_strips.get(&face);
+            if !self.closing_runs.contains(&face)
+                || !rails.is_some_and(|rails| edge.is_some_and(|e| rails.contains(&e)))
+            {
+                return Ok(None);
+            }
+            let ccw = present(eu::ccw_edgeuse(original, across)?, EU_NO_NEIGHBOUR)?;
+            let opposite = present(eu::ccw_edgeuse(original, ccw)?, EU_NO_NEIGHBOUR)?;
+            across = present(eu::radial(original, opposite)?, EU_NO_NEIGHBOUR)?;
         }
+        Ok(None)
     }
 
     /// The offset B-rep (a defect where it is not there: [`NO_OFFSET`]).

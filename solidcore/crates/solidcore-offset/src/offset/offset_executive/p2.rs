@@ -2688,6 +2688,10 @@ impl OffsetExecutive {
             )?;
             self.collapsed_faces
                 .extend(self.round_ends.faces.iter().copied());
+            // (not upstream, solidcraft#41074) strips beside each other that close in turn
+            if kernel.closing_runs.taken_out() {
+                self.take_out_closing_runs(kernel, original)?;
+            }
         }
         // Not upstream (#18239): an inset whose opposite planar walls meet (a square boss
         // inset by half its width) is refused, as a round's collapse is below, unless the
@@ -2733,6 +2737,18 @@ impl OffsetExecutive {
             } else {
                 self.offset_face_prefix(kernel, original, id, true, notifications)?;
             }
+        }
+        // (not upstream, solidcraft#41074) a strip closed beside a run, and kept, runs backwards
+        if self
+            .closed_with_runs
+            .iter()
+            .any(|&f| !self.is_collapsed_face(f))
+        {
+            let what = crate::error::offset::Unsoundness::NotManifoldSolid;
+            return Err(SolidError::offset(
+                OP_EXTENDED,
+                OffsetFailure::Unsound { what },
+            ));
         }
         // Not upstream (solidcraft#13704): the tangent edges of open faces whose wall's
         // offset, run straight on, crosses the open face are mated, not bridged
@@ -3893,6 +3909,32 @@ impl OffsetExecutive {
         status
     }
 
+    /// Takes the strips that close one after another out of the inset, each run of them
+    /// together (`closing_run`).
+    fn take_out_closing_runs(&mut self, kernel: &Kernel, original: &Brep) -> Result<()> {
+        let runs = super::closing_run::find(
+            kernel,
+            original,
+            self.offset_distance(),
+            crate::math::det::sin(self.tangency_tol_degrees().to_radians()),
+            self.shell_faces(),
+        )?;
+        for run in runs {
+            if run.strips.iter().any(|(f, _)| self.is_collapsed_face(*f)) {
+                continue;
+            }
+            kernel.closing_runs.note(run.proved);
+            for (strip, rails) in run.strips {
+                self.collapsed_faces.push(strip);
+                self.eliminated_strips.insert(strip, rails);
+                self.closing_runs.insert(strip);
+            }
+            self.eliminated_strip_extras.extend(run.ends);
+            self.closed_with_runs.extend(run.closed);
+        }
+        Ok(())
+    }
+
     /// Collapses redundant seam-split rail edges on unmated offset sheets for eliminated
     /// spherical strips (`#34026`), merging each two-valent seam vertex into the adjacent
     /// corner vertex so the kept rail spans the full side before mating across the strip.
@@ -4798,7 +4840,8 @@ impl OffsetExecutive {
         if self.is_collapsed_face(id)
             && (self.operation() == OffsetOperation::LocalOperation
                 || self.eliminated_bands.iter().any(|&(f, _)| f == id)
-                || self.round_ends.faces.contains(&id))
+                || self.round_ends.faces.contains(&id)
+                || self.closing_runs.contains(&id))
         {
             return Ok(());
         }
@@ -6126,6 +6169,12 @@ pub struct SimpleShell {
 /// ball's zone was taken as only touching it is made again with that face cut
 /// ([`crate::kernel::ZoneCrossings`]), and kept on the same two terms.
 ///
+/// (not upstream, solidcraft#41074) An inward shell whose inset lost flat strips beside each other
+/// that close one after another (`closing_run`) is kept where the outline left in their section
+/// is proved, or on those two terms. Else it is made again as it was before, with one of those
+/// strips kept, and that shell or refusal is returned where the first was refused, or this one is
+/// refused or passes, or the first lost the hollow behind an open face.
+///
 /// # Errors
 ///
 /// Those of [`api_shell_brep_full`]; a cancellation, or an unported step, of a seam's turn.
@@ -6138,6 +6187,38 @@ pub fn shell_brep_simple_reporting(
     if options.offset.distance >= 0.0 {
         return shell_trying_splits(kernel, original, options, faces);
     }
+    kernel.closing_runs.take_out(true);
+    let first = shell_cutting_zones(kernel, original, options, faces);
+    let Some(proved) = kernel.closing_runs.take_out(false) else {
+        return first;
+    };
+    let kept = match first {
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => return shell_cutting_zones(kernel, original, options, faces),
+        Ok(made) => made,
+    };
+    let wall = -options.offset.distance;
+    if proved || shell_is_whole(kernel, original, &kept.shell, faces, wall)? {
+        return Ok(kept);
+    }
+    // what was made before keeps a strip that runs backwards: it stands only where it passes
+    let again = shell_cutting_zones(kernel, original, options, faces)?;
+    if shell_is_whole(kernel, original, &again.shell, faces, wall)?
+        || crate::offset::wall_room::opening_lost(kernel, original, &kept.shell, faces, wall)?
+    {
+        return Ok(again);
+    }
+    Ok(kept)
+}
+
+/// [`shell_brep_simple_reporting`]'s inward shell, with the strips that close one after another
+/// taken as the kernel says: with the faces through the end of a ball's zone left uncut, then cut.
+fn shell_cutting_zones(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> Result<SimpleShell> {
     kernel.zone_crossings.set_cut(false);
     let first = shell_leaving_short_walls(kernel, original, options, faces);
     let met = kernel.zone_crossings.set_cut(false);
@@ -6165,12 +6246,9 @@ fn whole_or_refused(
     again: Result<SimpleShell>,
     refused: SolidError,
 ) -> Result<SimpleShell> {
-    use crate::offset::wall_room;
     let wall = -options.offset.distance;
     let kept = again.and_then(|made| {
-        let shell = &made.shell;
-        let whole = !wall_room::opening_lost(kernel, original, shell, faces, wall)?
-            && wall_room::wall_kept(kernel, original, shell, faces, wall)?;
+        let whole = shell_is_whole(kernel, original, &made.shell, faces, wall)?;
         Ok(whole.then_some(made))
     });
     match kept {
@@ -6178,6 +6256,22 @@ fn whole_or_refused(
         Err(e) if e.is_cancelled() => Err(e),
         _ => Err(refused),
     }
+}
+
+/// Whether the inward shell `made` of `original` lost no hollow behind an open face, and its wall
+/// is nowhere thinner than `wall`.
+fn shell_is_whole(
+    kernel: &mut Kernel,
+    original: &Brep,
+    made: &Brep,
+    faces: &[FaceId],
+    wall: f64,
+) -> Result<bool> {
+    use crate::offset::wall_room;
+    Ok(
+        !wall_room::opening_lost(kernel, original, made, faces, wall)?
+            && wall_room::wall_kept(kernel, original, made, faces, wall)?,
+    )
 }
 
 /// [`shell_brep_simple_reporting`]'s inward shell, with the faces through the end of a ball's zone

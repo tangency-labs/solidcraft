@@ -444,6 +444,19 @@ the inset of a common surviving rail face, with the provisional trims and interm
 or outside that plane. The merge clips the run to the intersection line of the surviving faces,
 leaving their new edge (`a_shell_drops_chamfer_strips_where_their_ends_meet_another_bevel`).
 
+Strips beside each other can close one after another (`offset_executive/closing_run.rs`): a strip
+that keeps its width beside its neighbour can lose it once that one is gone and the next face
+stands beside it, as on a spike whose flank is a few flats. A shell's inset follows the section
+of planes parallel to one direction round the body and takes the events in their order, each
+closed side making its neighbours adjacent. Where two or more strips in a row close and the faces
+at both ends of the row are left, those two are mated across all of it; on the row's two caps the
+strips' end edges are made one first and squeezed out together. The outline of the sides left is
+the cavity's where it does not cross itself. Where that is not shown, for a section that does not
+go round the body too, the shell is kept only where its wall passes a check, or where the shell
+made with one of those strips kept, running backwards, fails the same check
+(`small_faces_that_close_one_after_another_leave_the_wall_as_thick_as_asked`). A row beside an
+open face is not taken out this way.
+
 The third shape is a band a local operation closes, a face between two faces whose three
 surfaces are planes, cylinders and cones about one axis (a ring between a countersink's cone and
 the well below it): in the half-plane through the axis each is a line, a moved face's line moves

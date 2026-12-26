@@ -25527,6 +25527,164 @@ fn a_shell_open_beside_a_short_flat_ends_the_next_wall_on_the_open_face_or_is_re
     }
 }
 
+/// solidcraft#41074: small faces beside each other whose insets close one after another, so that the
+/// second, which kept its width beside the first, closes beside the face past it. Each section is
+/// worked out by hand: the outline's sides moved in by the wall `t`, the open side left where it is,
+/// and the sides that have closed left out.
+///
+/// The first is the issue's, a spike whose flank is three flats: the lines of the first flat and its
+/// neighbours, moved in, pass through one point at 0.2025, and those of the second, between the
+/// spike's back and the third flat, at 0.4296. It is made with the issue's wall, and just before and
+/// just past the second distance. In the second part three flats close, in the third two at each
+/// end, and in the fourth two at one end and one at the other. Each is open at the side, and at
+/// the side and the top; made where it is drawn, and turned and moved 100 m away.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own expected value, not ops geometry
+fn small_faces_that_close_one_after_another_leave_the_wall_as_thick_as_asked() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    all_fixes();
+    let area = |at: &[[f64; 2]]| {
+        let twice: f64 = at
+            .iter()
+            .zip(at.iter().cycle().skip(1))
+            .map(|(a, b)| a[0] * b[1] - a[1] * b[0])
+            .sum();
+        0.5 * twice
+    };
+    // where the lines through `a` and `b`, each a pair of points, cross once moved in by `t`
+    // and `u`; the material is on the left
+    let meet = |a: [[f64; 2]; 2], t: f64, b: [[f64; 2]; 2], u: f64| {
+        let line = |[p, q]: [[f64; 2]; 2], t: f64| {
+            let (x, y) = (q[0] - p[0], q[1] - p[1]);
+            let n = [-y / x.hypot(y), x / x.hypot(y)];
+            (n, n[0] * p[0] + n[1] * p[1] + t)
+        };
+        let ((n, c), (m, d)) = (line(a, t), line(b, u));
+        let across = n[0] * m[1] - n[1] * m[0];
+        [
+            (c * m[1] - n[1] * d) / across,
+            (n[0] * d - c * m[0]) / across,
+        ]
+    };
+    let issue = [
+        [0.0, 0.0],
+        [16.346, 0.0],
+        [16.346, 7.881],
+        [15.973, 7.006],
+        [15.67, 6.71],
+        [14.689, 6.264],
+        [13.664, 7.715],
+        [0.0, 7.715],
+    ];
+    let three = [
+        [-4.568, 0.0],
+        [10.453, 0.0],
+        [10.453, 7.81],
+        [10.272, 7.521],
+        [10.037, 7.417],
+        [9.638, 7.408],
+        [9.243, 7.472],
+        [0.0, 7.472],
+        [-1.022, 9.309],
+        [-3.986, 9.114],
+        [-4.01, 8.678],
+        [-4.568, 8.922],
+    ];
+    let both = [
+        [-3.887, 0.0],
+        [8.63, 0.0],
+        [8.63, 7.38],
+        [8.41, 7.386],
+        [7.944, 6.615],
+        [7.546, 4.952],
+        [0.0, 4.952],
+        [-1.62, 6.382],
+        [-3.344, 8.156],
+        [-3.851, 9.944],
+        [-3.887, 10.941],
+    ];
+    let apart = [
+        [-4.997, 0.0],
+        [8.827, 0.0],
+        [8.827, 7.565],
+        [7.012, 7.593],
+        [6.378, 5.989],
+        [0.0, 5.989],
+        [-1.917, 5.621],
+        [-3.602, 5.535],
+        [-4.472, 7.262],
+        [-4.997, 6.374],
+    ];
+    // the open side by its first corner, the sides that have closed, the height and the wall
+    let parts = [
+        (issue.as_slice(), 6, [2, 3].as_slice(), 6.81, 1.911),
+        (issue.as_slice(), 6, [2].as_slice(), 6.81, 0.4286),
+        (issue.as_slice(), 6, [2, 3].as_slice(), 6.81, 0.4306),
+        (three.as_slice(), 6, [2, 3, 4].as_slice(), 9.265, 1.0194),
+        (both.as_slice(), 5, [2, 3, 8, 9].as_slice(), 9.193, 0.3816),
+        (apart.as_slice(), 4, [2, 7, 8].as_slice(), 4.562, 1.1479),
+    ];
+    // turned by 3-4-5 about z and by 5-12-13 about x, the rows the images of the axes
+    let far = [
+        [0.6, 0.8, 0.0, 0.0],
+        [-4.0 / 13.0, 3.0 / 13.0, 12.0 / 13.0, 0.0],
+        [9.6 / 13.0, -7.2 / 13.0, 5.0 / 13.0, 0.0],
+        [100_000.0, -70_000.0, 40_000.0, 1.0],
+    ];
+    for (at, open, gone, height, t) in parts {
+        let side = |i: usize| [at[i % at.len()], at[(i + 1) % at.len()]];
+        let moves = |i: usize| if i == open { 0.0 } else { t };
+        let left: Vec<usize> = (0..at.len()).filter(|i| !gone.contains(i)).collect();
+        let cavity: Vec<[f64; 2]> = left
+            .iter()
+            .zip(left.iter().cycle().skip(1))
+            .map(|(&i, &j)| meet(side(i), moves(i), side(j), moves(j)))
+            .collect();
+        let profile: Vec<Curve> = (0..at.len())
+            .map(|i| {
+                let [a, b] = side(i);
+                Curve::Line {
+                    start: [a[0], a[1], 0.0],
+                    end: [b[0], b[1], 0.0],
+                }
+            })
+            .collect();
+        let [p, q] = side(open);
+        let [first, second] = side(0);
+        let at_side = [(p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0, height / 2.0];
+        let at_top = [(first[0] + second[0]) / 2.0, 0.02, height];
+        for (top, moved) in [(false, false), (true, false), (false, true), (true, true)] {
+            let walls = if top { t } else { 2.0 * t };
+            let want = area(at) * height - area(&cavity) * (height - walls);
+            let up = [0.0, 0.0, 1.0];
+            let b = extrude(&profile, up, height, 0.0, DraftCorner::Curvature, true).unwrap();
+            let mut picks = vec![at_side];
+            if top {
+                picks.push(at_top);
+            }
+            if moved {
+                b.transform(&far).unwrap();
+                for pick in &mut picks {
+                    let [x, y, z] = *pick;
+                    *pick = [0, 1, 2]
+                        .map(|i| x * far[0][i] + y * far[1][i] + z * far[2][i] + far[3][i]);
+                }
+            }
+            let o = order(&b);
+            let faces: Vec<usize> = picks.iter().map(|&pick| through(&b, &o, pick)).collect();
+            shell(&b, &o, &faces, -t).unwrap();
+            let within = if moved { 1e-7 } else { 1e-9 };
+            let got = volume(&b);
+            assert!(
+                rel(got, want) < within,
+                "{t} {top} {moved}: {got}, not {want}"
+            );
+            let failures = b.check(crate::CheckLevel::All).unwrap().failures;
+            assert_eq!(failures, 0, "{t} {top} {moved}");
+        }
+    }
+}
+
 /// solidcraft#37821: where the end past a short flat is narrower than two walls, the cavity
 /// stops before the end and the flat's inset is no part of it.
 ///

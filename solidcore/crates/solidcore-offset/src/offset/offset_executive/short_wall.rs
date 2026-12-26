@@ -881,7 +881,7 @@ impl Wall {
 }
 
 /// The straight line of edge `e`: its first point, its unit direction and its length.
-fn ruling(b: &Brep, e: EdgeId) -> Result<Option<(Point3, Vec3, f64)>> {
+pub(super) fn ruling(b: &Brep, e: EdgeId) -> Result<Option<(Point3, Vec3, f64)>> {
     let Some(CurveKind::Line(line)) = edge::curve(b, e)?.map(Curve::kind) else {
         return Ok(None);
     };

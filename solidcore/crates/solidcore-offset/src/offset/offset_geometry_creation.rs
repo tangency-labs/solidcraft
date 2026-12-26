@@ -348,6 +348,9 @@ const OP_ANALYTICS_EXACT: &str = "offset::offset_geometry_creation::make_edges_o
 /// rail; a loop longer than this is no round of two supports and has none.
 const MAX_COLLAPSED_ROUND_SIDES: usize = 64;
 
+/// The most strips of a run (`closing_run`) crossed: more than a section it follows has.
+const MAX_COLLAPSED_RUN: usize = 257;
+
 /// (not upstream, solidcraft#16983) An extended edge's trim interval on its curve, and
 /// whether its offset is inverted: the trim point of the base edge use's start vertex
 /// lies past the one of its end vertex, as the edge use runs. The two faces' offsets
@@ -1007,6 +1010,12 @@ pub trait OffsetExecutive<O> {
     fn strip_rails(&self, face: O) -> Option<[O; 2]> {
         let _ = face;
         None
+    }
+    /// Not upstream (solidcraft#41074): whether original face `face` is a strip taken out
+    /// together with the strips beside it (`closing_run`); `false` unless the adapter says so.
+    fn in_closing_run(&self, face: O) -> bool {
+        let _ = face;
+        false
     }
     /// Not upstream (solidcraft#19904): the rail opposite original edge `edge` where it is a
     /// rail of a band that closes (`set_eliminated_bands`) or of a collapsed round whole round
@@ -9114,7 +9123,7 @@ impl OffsetGeometryCreation {
     /// third face) has its rails told from its ends by what they bound: across a rail it
     /// is the radial of the loop's one other tangent edge onto a face that keeps an
     /// offset. `None` when the edge use's face did not collapse, the face across collapsed
-    /// too, or the face has another shape. The four-sided test walks the loop's CCW edge
+    /// too (but for the strips of one run, `closing_run`), or the face has another shape. The four-sided test walks the loop's CCW edge
     /// uses; the end edge's two vertices are `GetVertex` / `GetOtherVertex`.
     ///
     /// # Errors
@@ -9261,10 +9270,31 @@ impl OffsetGeometryCreation {
         if across == next {
             return Ok(None);
         }
-        match brep.edgeuse_face(across)? {
-            Some(face) if executive.is_collapsed_face(face) => Ok(None),
-            _ => Ok(Some(across)),
+        // (not upstream, solidcraft#41074) over the other strips of a run that closes
+        let mut across = across;
+        for _ in 0..MAX_COLLAPSED_RUN {
+            let Some(face) = brep
+                .edgeuse_face(across)?
+                .filter(|&f| executive.is_collapsed_face(f))
+            else {
+                return Ok(Some(across));
+            };
+            if !executive.in_closing_run(face)
+                || !Self::collapsed_rail(k, brep, executive, across, tan_tol_deg)?
+            {
+                return Ok(None);
+            }
+            let mut opposite = across;
+            for _ in 0..2 {
+                opposite = brep
+                    .edgeuse_ccw(opposite)?
+                    .ok_or(dangling("edge use without CCW"))?;
+            }
+            across = brep
+                .edgeuse_radial(opposite)?
+                .ok_or(dangling("edge use without radial"))?;
         }
+        Ok(None)
     }
 
     /// `GlobalPointSolve(interval, op, point, tol, target, NULL, requested, solutions)`
