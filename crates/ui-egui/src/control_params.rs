@@ -152,7 +152,7 @@ impl Execute {
 }
 
 /// `engine.batch {commands, rollback?, timings?, profile?, coalesce_parameters?}`.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(crate) struct Batch {
     pub commands: Vec<Value>,
     #[serde(default = "yes")]
