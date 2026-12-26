@@ -457,6 +457,7 @@ impl MovePreview {
             error: None,
             refused: None,
             warning: None,
+            hole_past_body: None,
             bounds,
             layer,
             joints: Vec::new(),
