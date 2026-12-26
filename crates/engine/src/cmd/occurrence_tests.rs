@@ -1903,6 +1903,30 @@ fn pasted_bodies_go_into_the_component_where_the_body_is() {
     assert!(s.model.state().body(&copy).is_none());
 }
 
+/// #41338: a body given twice was copied twice in the same place. The same body in two placements
+/// is two picks, each copied where that placement shows it.
+#[test]
+fn a_body_pasted_twice_from_one_placement_is_refused() {
+    let mut s = Session::default();
+    let (part, occurrence) = created(&mut s, "Part");
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Cube"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.copy", json!({"occurrence": occurrence, "translate": [100, 0, 0]}));
+    let shown: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    let [first, second] = &shown[..] else { panic!("{shown:?}") };
+    let before = s.doc.to_json();
+    for (bodies, twice) in [(json!([first, first]), first), (json!([first, second, second]), second)] {
+        let e = s.execute("component.copy_bodies", &json!({"bodies": bodies, "component": 0})).unwrap_err().to_string();
+        assert!(e.contains(&format!("body `{twice}` was listed more than once")), "{bodies}: {e}");
+        assert_eq!(s.doc.to_json(), before, "{bodies}");
+    }
+    let out = run(&mut s, "component.copy_bodies", json!({"bodies": [first, second], "component": 0}));
+    let world = s.world_state().unwrap();
+    let mut at: Vec<f64> = out["bodies"].as_array().unwrap().iter().map(|b| world.body(b.as_str().unwrap()).unwrap().mesh().bounds().min.x).collect();
+    at.sort_by(f64::total_cmp);
+    assert!(at.len() == 2 && at[0].abs() < 1e-6 && (at[1] - 100.0).abs() < 1e-6, "{at:?} in {out}, from component {part}");
+}
+
 /// #34353: a body with an offset of its own (as a STEP import places a body in its part) is
 /// pasted where it is shown, offset included, both into its own component and into another one.
 /// The part's 20 mm cube is offset up 100, so it and both copies span z 100…120; without the
