@@ -153,6 +153,60 @@ fn a_freecad_box_reads_as_one_solid() {
     assert_one_box(&imported, 6000.0, "block.FCStd");
 }
 
+/// [`BLOCK_FCSTD`] with a preview picture whose bytes don't match the checksum stored for them.
+fn block_with_damaged_picture() -> Vec<u8> {
+    let (name, picture) = (b"thumbnails/Thumbnail.png", b"not the picture that was saved");
+    // From the version needed to the length of the extra field: stored as it is, its checksum 1.
+    let mut entry = [20u16, 0, 0, 0, 0x21].map(u16::to_le_bytes).concat();
+    entry.extend([1, picture.len() as u32, picture.len() as u32].map(u32::to_le_bytes).concat());
+    entry.extend([name.len() as u16, 0].map(u16::to_le_bytes).concat());
+    let end = BLOCK_FCSTD.windows(4).rposition(|w| w == b"PK\x05\x06").unwrap();
+    let number = |at: usize| u32::from_le_bytes(BLOCK_FCSTD[at..at + 4].try_into().unwrap());
+    let (listed, list) = (number(end + 12), number(end + 16));
+    // The picture goes between the file's own entries and the list of them, and last in the list.
+    let local = [&b"PK\x03\x04"[..], &entry, name, picture].concat();
+    let central = [&b"PK\x01\x02\x14\0"[..], &entry, &[0; 10], &list.to_le_bytes(), name].concat();
+    let mut out = [&BLOCK_FCSTD[..list as usize], &local, &BLOCK_FCSTD[list as usize..end], &central, &BLOCK_FCSTD[end..]].concat();
+    let end = end + local.len() + central.len();
+    out[end + 8] += 1;
+    out[end + 10] += 1;
+    out[end + 12..end + 16].copy_from_slice(&(listed + central.len() as u32).to_le_bytes());
+    out[end + 16..end + 20].copy_from_slice(&(list + local.len() as u32).to_le_bytes());
+    out
+}
+
+/// A damaged preview picture costs a FreeCAD file its picture, with a warning, not its solids.
+#[test]
+fn a_freecad_file_with_a_damaged_picture_still_opens() {
+    let imported = import(&block_with_damaged_picture(), Format::FreeCad, &ImportOptions::new("block.FCStd")).unwrap();
+    assert_one_box(&imported, 6000.0, "block.FCStd");
+    assert!(imported.warnings.iter().any(|w| w.contains("thumbnails/Thumbnail.png")), "{:?}", imported.warnings);
+}
+
+/// An entry that could not be read is linked to the document when its span of the archive, which
+/// cadmpeg 0.7.12 links it to, is not listed. A link to anything else that is missing is refused.
+#[test]
+fn an_unread_freecad_entry_is_linked_to_the_document() {
+    let bytes = block_with_damaged_picture();
+    let unread = |ir: &cadmpeg_ir::document::CadIr| {
+        let records = &ir.native.namespace("fcstd").unwrap().arenas()["unknowns"];
+        records.iter().map(|r| (r.id().to_string(), r.field("links").unwrap())).collect::<Vec<_>>()
+    };
+    let checked = |link: &str| {
+        let mut ir = neutral(&bytes, "block.FCStd");
+        let [(id, _)] = unread(&ir).try_into().unwrap();
+        let link = cadmpeg_ir::ids::Identity::new(link).unwrap();
+        assert!(cadmpeg_ir::unknown::part::link_committed(&mut ir, "fcstd", &id, link).unwrap());
+        let result = decode::validated("block.FCStd", "fcstd", &mut ir, &bytes, DEFAULT_MAX_BYTES, &mut Vec::new());
+        let document = ir.native.namespace("fcstd").unwrap().arenas()["document"][0].id().to_string();
+        let [(_, links)] = unread(&ir).try_into().unwrap();
+        (result, links == serde_json::json!([document]))
+    };
+    assert_eq!(checked("fcstd:native:archive-span#999"), (Ok(()), true));
+    let (refused, relinked) = checked("fcstd:native:object#999");
+    assert!(refused.is_err() && !relinked, "{refused:?}");
+}
+
 /// A Rhino file's box: one solid of 6000 mm³ that keeps its object's name.
 #[test]
 fn a_rhino_box_reads_as_one_named_solid() {
@@ -231,6 +285,89 @@ fn a_creo_part_reads_as_one_solid() {
     assert_eq!(counts, [4, 6, 4], "faces, edges, vertices");
 }
 
+/// A Creo file whose length unit cadmpeg does not know (the tetrahedron states none), and a part
+/// that is an open surface: the import says each as an issue of its own kind, before cadmpeg's
+/// many notes, and names the body as one that is no solid. The solid has no such note.
+#[test]
+fn a_creo_import_says_an_assumed_unit_and_an_open_part_first() {
+    use solidcraft_kernel::IssueKind;
+    let chain = crate::creo::Chain::default();
+    let read = || crate::read_nested(TETRA_PRT, Format::Creo, &ImportOptions::new("tetra.prt"), &chain).unwrap();
+    let kinds = |imported: &Imported| {
+        let made = solidcraft_kernel::records_import(&imported.records).unwrap();
+        let kinds: Vec<IssueKind> = made.report.issues.iter().map(|i| i.kind).filter(|k| *k != IssueKind::File).collect();
+        (kinds, made)
+    };
+
+    let (whole, made) = kinds(&import(TETRA_PRT, Format::Creo, &ImportOptions::new("tetra.prt")).unwrap());
+    assert_eq!(whole, [IssueKind::UnitAssumed], "{:?}", made.warnings);
+    assert!(made.warnings[0].contains("taken as millimeters") && made.warnings[0].contains("25.4"), "{:?}", made.warnings);
+    assert!(made.bodies[0].closed && made.bodies[0].refused.is_none());
+
+    let (mut open, sources) = read();
+    open.records.bodies[0].sheet = true;
+    crate::creo::say_first(&mut open, "tetra.prt", &sources, &chain);
+    let (found, made) = kinds(&open);
+    assert_eq!(found, [IssueKind::UnitAssumed, IssueKind::ImportedAsSurfaces], "{:?}", made.warnings);
+    assert!(
+        made.warnings[1].contains("tetra: came in as an open surface, not a solid: all 4 faces found in the file were read, but they do not close"),
+        "{:?}",
+        made.warnings
+    );
+    assert_eq!(made.bodies[0].refused.as_ref(), Some(&made.warnings[1]));
+    assert!(!made.bodies[0].closed);
+}
+
+/// A part that came in without some of its faces: the note says how many of the faces in the file
+/// were read. The tetrahedron has four by its shape, and one is taken from what was read. A part
+/// placed twice counts once, and a face read as two pieces is one face.
+#[test]
+fn an_open_creo_part_says_how_many_of_its_file_s_faces_were_read() {
+    let chain = crate::creo::Chain::default();
+    let read = || crate::read_nested(TETRA_PRT, Format::Creo, &ImportOptions::new("tetra.prt"), &chain).unwrap();
+    let said = |imported: &Imported| imported.records.warnings.iter().find(|w| w.contains("open surface")).cloned().unwrap();
+
+    let (mut open, mut sources) = read();
+    open.records.bodies[0].sheet = true;
+    open.records.bodies[0].face_origin.pop();
+    let mut twice = open.clone();
+    crate::creo::say_first(&mut open, "tetra.prt", &sources, &chain);
+    let note = said(&open);
+    assert!(note.contains("not a solid: only 3 of the 4 faces found in the file could be read"), "{note}");
+
+    let again = twice.records.bodies[0].clone();
+    twice.records.bodies.push(again);
+    sources.push(sources[0].clone());
+    let piece = twice.records.bodies[0].face_origin[0];
+    twice.records.bodies[0].face_origin.push(piece);
+    crate::creo::say_first(&mut twice, "tetra.prt", &sources, &chain);
+    assert!(said(&twice).contains("only 3 of the 4 faces"), "{}", said(&twice));
+}
+
+/// A body said to be an open surface that the kernel then does not take (its placement is not
+/// finite) is said to be not imported, and no longer to have come in as a surface.
+#[test]
+fn a_creo_part_that_is_not_imported_is_not_said_to_be_a_surface() {
+    use solidcraft_kernel::IssueKind;
+    let chain = crate::creo::Chain::default();
+    let (mut open, sources) = crate::read_nested(TETRA_PRT, Format::Creo, &ImportOptions::new("tetra.prt"), &chain).unwrap();
+    open.records.bodies[0].sheet = true;
+    open.records.bodies[0].name = "kept".into();
+    let mut lost = open.records.bodies[0].clone();
+    lost.name = "lost".into();
+    let mut placement = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    placement[3][0] = f64::NAN;
+    lost.placement = Some(placement);
+    open.records.bodies.push(lost);
+    crate::creo::say_first(&mut open, "tetra.prt", &sources, &chain);
+    let made = solidcraft_kernel::records_import(&open.records).unwrap();
+    let of = |kind: IssueKind| made.report.issues.iter().filter(|i| i.kind == kind).map(|i| i.part.as_str()).collect::<Vec<_>>();
+    assert_eq!(made.bodies.len(), 1);
+    assert_eq!((of(IssueKind::ImportedAsSurfaces), of(IssueKind::NotImported)), (vec!["kept"], vec!["lost"]), "{:?}", made.warnings);
+    assert!(!made.warnings.iter().any(|w| w.starts_with("lost: came in")), "{:?}", made.warnings);
+    assert_eq!(made.warnings.len(), made.report.issues.len());
+}
+
 /// The files beside an assembly, by name: `BRACKET` is the tetrahedron, saved as version 2;
 /// `SUBASM` is not there.
 fn beside_members() -> Siblings {
@@ -305,6 +442,55 @@ fn beside(files: Vec<(String, Vec<u8>)>) -> (Siblings, std::sync::Arc<std::sync:
         files.iter().find(|(n, _)| *n == name).cloned()
     }));
     (siblings, asked)
+}
+
+/// `file` with inches stated as its length unit, before the section that starts with `before`.
+fn in_inches(file: &[u8], section: &[u8], before: &[u8]) -> Vec<u8> {
+    let at = file.windows(before.len()).position(|w| w == before).unwrap();
+    [&file[..at], section, b"_principal_sys_units_id\0\x36", &file[at..]].concat()
+}
+
+/// In an assembly the note about an assumed unit is about the file it names: a part of unknown unit
+/// beside an inch part, which came in at its own size, or the assembly file, whose unit is that of
+/// its parts' positions alone. Only a part's note says to scale, and only that part.
+#[test]
+fn a_creo_assembly_names_the_files_whose_unit_is_assumed() {
+    use solidcraft_kernel::IssueKind::{PositionUnitAssumed, UnitAssumed};
+    let inch_part = in_inches(TETRA_PRT, b"#\n#BasicData\n", b"#\n#VisibGeom");
+    let unknown_top = members("ABSENT", [("BRACKET", "prt"), ("BRACKEU", "prt")]);
+    let inch_top = in_inches(&unknown_top, b"", b"#\n#NeuAsmSld");
+    let read = |top: &[u8], second: &[u8]| {
+        let (siblings, _) = beside(vec![("BRACKET.prt".into(), inch_part.clone()), ("BRACKEU.prt".into(), second.to_vec())]);
+        let imported = import(top, Format::Creo, &ImportOptions { siblings: Some(siblings), ..ImportOptions::new("dir/top.asm") }).unwrap();
+        let volumes: Vec<f64> = imported_bodies(&imported).into_iter().map(|(v, _)| v / TETRA_VOLUME).collect();
+        let made = solidcraft_kernel::records_import(&imported.records).unwrap();
+        let units: Vec<_> = made.report.issues.iter().filter(|i| matches!(i.kind, UnitAssumed | PositionUnitAssumed)).cloned().collect();
+        (volumes, units)
+    };
+    // How many times as large as in mm, by volume.
+    let inch = 25.4f64 * 25.4 * 25.4;
+    let sizes = |found: &[f64], want: [f64; 2]| {
+        let mut found = found.to_vec();
+        found.sort_by(f64::total_cmp);
+        assert!(found.len() == 2 && found.iter().zip(want).all(|(f, w)| (f / w - 1.0).abs() < 1e-9), "{found:?} not {want:?}");
+    };
+
+    let (found, units) = read(&inch_top, &inch_part);
+    sizes(&found, [inch, inch]);
+    assert!(units.is_empty(), "{units:?}");
+
+    let (found, units) = read(&inch_top, TETRA_PRT);
+    sizes(&found, [1.0, inch]);
+    assert_eq!(units.iter().map(|i| (i.kind, i.part.as_str())).collect::<Vec<_>>(), [(UnitAssumed, "BRACKEU.prt")]);
+    assert!(units[0].detail.starts_with("BRACKEU.prt: ") && units[0].detail.contains("scale only this part by 25.4"), "{units:?}");
+
+    let (found, units) = read(&unknown_top, &inch_part);
+    sizes(&found, [inch, inch]);
+    assert_eq!(units.iter().map(|i| (i.kind, i.part.as_str())).collect::<Vec<_>>(), [(PositionUnitAssumed, "top.asm")]);
+    assert!(units[0].detail.contains("positions of its parts") && !units[0].detail.contains("25.4"), "{units:?}");
+
+    let (_, units) = read(&unknown_top, TETRA_PRT);
+    assert_eq!(units.iter().map(|i| (i.kind, i.part.as_str())).collect::<Vec<_>>(), [(PositionUnitAssumed, "top.asm"), (UnitAssumed, "BRACKEU.prt")]);
 }
 
 /// Two subassemblies and the assembly itself place the same part: it is looked up and read once,

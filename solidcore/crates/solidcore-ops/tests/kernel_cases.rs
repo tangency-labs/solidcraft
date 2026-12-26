@@ -90,8 +90,8 @@ use solidcore_ops::extend::{extend_sheet_measured, Continuation, Measure};
 use solidcore_ops::split::{split_faces, Tool};
 use solidcore_ops::stitch::{merge_faces, stitch};
 use solidcore_ops::sweep::{
-    extrude, loft, revolve, screw_sweep, sweep_placed, sweep_stations, Affine, Curve, DraftCorner,
-    Ends, SweepFrame,
+    extrude, loft_with, revolve, screw_sweep, sweep_placed, sweep_stations, Affine, Curve,
+    DraftCorner, Ends, LoftOptions, SweepFrame,
 };
 use solidcore_ops::untrim::{untrim_face, Holes};
 use solidcore_ops::{make_sphere, offset, session, Body, FailureCode, Order};
@@ -1009,7 +1009,12 @@ fn call_with_copy(
                 .and_then(|d| u32::try_from(d).ok())
                 .ok_or_else(|| bad("degree"))?;
             let cap = p["cap"].as_bool().ok_or_else(|| bad("cap"))?;
-            made(loft(&sections, degree, cap))
+            // As recorded: a loft of an older design is spaced as it was then.
+            let options = LoftOptions {
+                homogeneous_spacing: p["homogeneous_spacing"].as_bool().unwrap_or(false),
+                ..LoftOptions::default()
+            };
+            made(loft_with(&sections, degree, cap, options))
         }
         "extrude" => {
             let curves = profile(&p["profile"]).ok_or_else(|| bad("profile"))?;

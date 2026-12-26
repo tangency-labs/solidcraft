@@ -310,6 +310,14 @@ pub struct SeamProblem {
     pub near_miss: SurfParamType,
 }
 
+impl SeamProblem {
+    /// No seam crossed, missing or nearly touched.
+    #[must_use]
+    pub fn is_clear(&self) -> bool {
+        [self.crossed, self.missing, self.near_miss] == [SurfParamType::Neither; 3]
+    }
+}
+
 /// `SmFace::HasSeamProblem(rCrvClassU, rCrvClassV, eCrossed, eMissing, eNearMiss,
 /// bTgtLoopsOnly)`: rebuilds the classifications and the problem.
 ///
@@ -1459,6 +1467,30 @@ pub fn set_surface(
     store_surface(k, b, f, this, surface, delete_current)
 }
 
+/// The face's surface replaced by `surface`, which is the face's surface at the same
+/// parameters over the face's box and only reaches further (a continuation keeping its
+/// parameters with a source bound of 0, `Surface::extended_sides_keeping_parameters`), with no
+/// notification: nothing the face's loops, edge uses and vertex uses keep about the surface
+/// (their UV trim curves, gaps and tolerances) changes, so nothing is dropped. The face's
+/// domain stays the box it had: the face covers what it covered, and a face marked
+/// rectangularly trimmed (its domain read as its bounds) stays true. Not upstream.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; [`SolidError::Unported`] from making the NURB.
+pub fn set_surface_continued(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    this: ObjectRef,
+    surface: Surface,
+) -> Result<()> {
+    let domain = b.face(f)?.uv_domain;
+    store_surface(k, b, f, this, surface, true)?;
+    b.face_mut(f)?.uv_domain = domain;
+    Ok(())
+}
+
 /// [`set_surface`] notified through the caller's `env`: `SM_NO_CHANGE_GEOMETRY` carries
 /// `surface_refs` (the new and the old surface's identities, `None` for a surface
 /// without one) as its first and third data arguments; the second
@@ -1647,11 +1679,51 @@ fn remove_uv_trim_curves_notifying(
         .with_status(SM_ERR_NULL_POINTER)
         .into_error()
     })?;
-    for eu in eu1::faceuse_edgeuses(b, fu, false, None)? {
+    let max_eu_steps = b.edgeuses().len();
+    let mut to_clear: Vec<(EdgeuseId, Option<EdgeuseId>)> = Vec::new();
+    for &lu in &b.faceuse(fu)?.loopuses {
+        let Some(start) = eu1::loopuse_start_edgeuse(b, lu)? else {
+            continue;
+        };
+        let mut cur = Some(start);
+        let mut steps = 0usize;
+        while let Some(eu) = cur {
+            if steps > max_eu_steps {
+                return Err(SolidError::invalid_input(
+                    "topology::loopuse",
+                    "loop use CCW chain does not close",
+                ));
+            }
+            steps += 1;
+            let eu_rec = b.edgeuse(eu)?;
+            let next = eu_rec.ccw;
+            let eu_has_trim = eu_rec.uv_trim_curve.is_some();
+            match eu1::mate(b, eu) {
+                Ok(mate_eu) => {
+                    let mate_has_trim = match mate_eu {
+                        Some(m) => b.edgeuse(m)?.uv_trim_curve.is_some(),
+                        None => false,
+                    };
+                    if eu_has_trim || mate_has_trim {
+                        to_clear.push((eu, mate_eu));
+                    }
+                }
+                Err(e) => {
+                    ignore_status(Err::<(), _>(e))?;
+                }
+            }
+            if next == Some(start) {
+                break;
+            }
+            cur = next;
+        }
+    }
+    for (eu, mate_eu) in to_clear {
         // status ignored upstream
-        ignore_status(eu1::set_uv_trim_curve(
+        ignore_status(eu1::set_uv_trim_curve_with_mate(
             b,
             eu,
+            mate_eu,
             eu1::UvTrimCurveArg::Null,
             0.0,
             true,
@@ -1936,7 +2008,29 @@ pub fn shrink_geometry_with(
     key_of: &dyn Fn(EntityRef) -> ObjectRef,
     trim: TrimOptions,
 ) -> Result<()> {
-    shrink_geometry_notifying(k, b, f, key_of, trim, &mut |b, op| face_notify(b, f, op))
+    shrink_geometry_notifying(k, b, f, key_of, SNAP, trim, &mut |b, op| {
+        face_notify(b, f, op)
+    })
+}
+
+/// Not upstream (tangency-labs/solidcraft#37278): [`shrink_geometry`] to the face's own domain
+/// exactly, but for a bound within rounding of a knot. [`shrink_geometry`] keeps the surface where
+/// it runs on past the face by less than a thousandth of the domain's diagonal, which measures an
+/// angle against a length on a cylinder: one 2 m long is kept up to 2 radians past its face.
+///
+/// # Errors
+///
+/// Those of [`shrink_geometry`].
+pub fn shrink_geometry_exactly(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    key_of: &dyn Fn(EntityRef) -> ObjectRef,
+) -> Result<()> {
+    let trim = TrimOptions::default();
+    shrink_geometry_notifying(k, b, f, key_of, 0.0, trim, &mut |b, op| {
+        face_notify(b, f, op)
+    })
 }
 
 /// Shrink with default native trim options and the caller's actual face notifications.
@@ -1951,17 +2045,23 @@ pub fn shrink_geometry_with_notifications(
     env: &mut crate::topology::edge::NotifyEnv<'_>,
 ) -> Result<()> {
     let key_of = env.key_of;
-    shrink_geometry_notifying(k, b, f, key_of, TrimOptions::default(), &mut |b, op| {
+    let trim = TrimOptions::default();
+    shrink_geometry_notifying(k, b, f, key_of, SNAP, trim, &mut |b, op| {
         let this = (env.key_of)(EntityRef::Face(f));
         fp3::notify(b, f, env, None, op, [Some(this), None, None])
     })
 }
 
+/// The share of the face domain's diagonal within which `ShrinkGeometry` keeps the surface's bound.
+const SNAP: f64 = 1.0 / 1000.0;
+
+/// The shrink; a bound of the surface within `snap` of the face domain's diagonal is kept.
 fn shrink_geometry_notifying(
     k: &Kernel,
     b: &mut Brep,
     f: FaceId,
     key_of: &dyn Fn(EntityRef) -> ObjectRef,
+    snap: f64,
     trim: TrimOptions,
     notify: &mut impl FnMut(&mut Brep, NotifyOperation) -> Result<()>,
 ) -> Result<()> {
@@ -1973,7 +2073,7 @@ fn shrink_geometry_notifying(
 
     // compute face domain from boundary curves
     let face_domain = calculate_uv_domain_from_uv_trim_curves(k, b, f, true, false, false)?.domain;
-    let tol = face_domain.size().length() / 1000.0;
+    let tol = face_domain.size().length() * snap;
 
     // get surface's current natural UVDomain
     let surf_domain = surface_deref(b, f)?.natural_uv_domain_with_nurb(k)?;
@@ -2025,11 +2125,9 @@ fn shrink_geometry_notifying(
         }
     }
 
-    // Not upstream (solidcraft#32125): a plane keeps its own bounds across a face too thin
-    // for `SmSurface` test #6, as in the B-rep's shrink. Its rectangular-trim flag is reset
-    // below: a plane's trim does not keep its parameterization, so its UV trims are removed
-    // with their notice.
-    brep_p4::keep_plane_strip_boundaries_apart(k, surface, &surf_domain, &mut min, &mut max)?;
+    // Not upstream (solidcraft#32125): keep a valid support across a thin face, as
+    // in the B-rep's shrink. Its bounds can then extend beyond the rectangular trim.
+    let kept_bounds = brep_p4::keep_shrink_bounds(k, surface, &surf_domain, &mut min, &mut max)?;
 
     // set the (revised) face domain
     let mut new_domain = Extent2d::from_points(min, max);
@@ -2054,6 +2152,8 @@ fn shrink_geometry_notifying(
     // they did and are kept
     if !same_map {
         remove_uv_trim_curves_notifying(b, f, notify)?;
+    } else if kept_bounds {
+        notify(b, NotifyOperation::PreEdit)?;
     }
 
     // Now Trim all Curves to the face edges
@@ -5140,6 +5240,37 @@ mod seam_completion_fault_tests {
                 (sep - u_period).abs() < 1e-6,
                 "seam edge {e:?} uses lie on the same side: {p0:?} vs {p1:?}"
             );
+        }
+    }
+
+    #[test]
+    fn remove_uv_trim_curves_clears_present_and_noop_when_absent() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Vec3::ZERO, 10.0, 20.0, 30.0)
+                .unwrap();
+        let f0 = b.face_list()[0];
+        let fu = fp2::upward_faceuse(&b, f0).unwrap().unwrap();
+        let eus = eu1::faceuse_edgeuses(&b, fu, false, None).unwrap();
+        assert_eq!(eus.len(), 4);
+
+        // Safe no-op when trims are absent.
+        remove_uv_trim_curves(&mut b, f0).unwrap();
+        for &eu in &eus {
+            assert!(eu1::uv_trim_curve(&b, eu).unwrap().0.is_none());
+        }
+
+        // Install trims on every edgeuse of `f0`, then remove them.
+        for &eu in &eus {
+            let _ = get_or_create_uv_trim_curve(&k, &mut b, eu).unwrap();
+        }
+        assert!(eus
+            .iter()
+            .all(|&eu| eu1::uv_trim_curve(&b, eu).unwrap().0.is_some()));
+
+        remove_uv_trim_curves(&mut b, f0).unwrap();
+        for &eu in &eus {
+            assert!(eu1::uv_trim_curve(&b, eu).unwrap().0.is_none());
         }
     }
 }

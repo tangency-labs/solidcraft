@@ -1696,7 +1696,7 @@ fn an_installer_completing_during_graphics_restart_owns_the_pending_launch() {
     poll_install(&mut h.app);
     assert!(!take_graphics_restart(&mut h.app), "the installer must not receive graphics restart options or design paths");
     #[cfg(windows)]
-    let expected = install::relaunch_after(&installer, &arguments, &program);
+    let expected = install::relaunch_after(&installer, &arguments, &program, &install::install_result_file(&program));
     #[cfg(not(windows))]
     let expected = (installer, arguments);
     assert_eq!(take_launch(&mut h.app), Some(expected));
@@ -2110,7 +2110,24 @@ fn process(pid: u32, parent: Option<u32>, exe: &str, args: &[&str], name: &str) 
         exe: Some(PathBuf::from(exe)),
         args: args.iter().map(std::ffi::OsString::from).collect(),
         name: name.into(),
+        started: started(pid),
     }
+}
+
+/// When the fake process `pid` started.
+fn started(pid: u32) -> u64 {
+    1_700_000_000 + u64::from(pid)
+}
+
+/// The reports of servers `pids` waiting for their next call (solidcraft_io::at_work).
+fn idle(pids: &[u32]) -> Vec<solidcraft_io::at_work::Report> {
+    pids.iter().map(|&pid| solidcraft_io::at_work::Report { pid, started: started(pid), calls: 0, holds_work: false }).collect()
+}
+
+/// The MCP servers of [`windows_machine`] all waiting for a call: the apps the launchers started
+/// report it.
+fn windows_idle() -> Vec<solidcraft_io::at_work::Report> {
+    idle(&[22, 24, 32])
 }
 
 /// What a Windows machine with the reports' setup lists: this window (watched by its crash
@@ -2148,7 +2165,7 @@ fn windows_machine() -> Vec<solidcraft_io::processes::Process> {
 fn the_update_finds_the_mcp_servers_ai_apps_left_running_and_other_windows_but_not_itself() {
     crate::i18n::install();
     use others::Role::*;
-    let found = others::find(&windows_machine(), 11, Path::new(r"C:\Program Files\SolidCraft"));
+    let found = others::find(&windows_machine(), 11, Path::new(r"C:\Program Files\SolidCraft"), &windows_idle());
     let mut summary: Vec<_> = found.iter().map(|o| (o.pid, o.role, o.counted, o.launcher, o.started_by.as_deref())).collect();
     summary.sort_by_key(|s| s.0);
     assert_eq!(
@@ -2181,7 +2198,7 @@ fn a_macos_bundle_counts_the_cli_the_app_runs_as_an_mcp_server() {
         process(8, Some(7), app, &["/usr/local/bin/solidcraft-cli", "--cli", "mcp"], "SolidCraft"),
         process(9, Some(1), "/Applications/SolidCraft Old.app/Contents/MacOS/SolidCraft", &["x", "--cli", "mcp"], "SolidCraft"),
     ];
-    let found = others::find(&list, 5, Path::new("/Applications/SolidCraft.app"));
+    let found = others::find(&list, 5, Path::new("/Applications/SolidCraft.app"), &idle(&[8]));
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!((found[0].pid, found[0].role, found[0].counted), (8, others::Role::Background, true));
     assert_eq!(others::describe(&found), "1 MCP server (started by claude)");
@@ -2197,14 +2214,17 @@ struct FakeSystem {
     answers: Vec<u32>,
     /// Programs that can't be asked at all.
     unaskable: Vec<u32>,
+    /// Idle servers that stop when asked to (the others have started a call or hold work since);
+    /// a launcher stops with the app it started.
+    stops: Vec<u32>,
 }
 
 impl FakeSystem {
-    fn close(&self, others: &[others::Other], windows: bool) -> Vec<u32> {
+    fn close(&self, others: &[others::Other], windows: bool) -> Vec<others::Other> {
         self.close_asking(others, windows, true)
     }
 
-    fn close_asking(&self, others: &[others::Other], windows: bool, ask_windows: bool) -> Vec<u32> {
+    fn close_asking(&self, others: &[others::Other], windows: bool, ask_windows: bool) -> Vec<others::Other> {
         let ask = |pid: u32| {
             self.log.borrow_mut().push(format!("ask {pid}"));
             if self.unaskable.contains(&pid) {
@@ -2220,40 +2240,50 @@ impl FakeSystem {
             self.running.borrow_mut().retain(|p| *p != pid);
             true
         };
+        let stop = |pid: u32| {
+            self.log.borrow_mut().push(format!("stop {pid}"));
+            if self.stops.contains(&pid) {
+                self.running.borrow_mut().retain(|p| *p != pid);
+            }
+            true
+        };
         let running = |pid: u32| self.running.borrow().contains(&pid);
         // Waiting takes no time: the fake clock jumps past every grace period.
         let sleep = |_: std::time::Duration| {};
-        let how = others::Ending { ask: &ask, end: &end, running: &running, sleep: &sleep };
-        let left = others::close_asking(others, windows, ask_windows, &how);
-        left.iter().map(|o| o.pid).collect()
+        let how = others::Ending { stop: &stop, ask: &ask, end: &end, running: &running, sleep: &sleep };
+        others::close_asking(others, windows, ask_windows, &how)
     }
 }
 
 #[test]
-fn mcp_servers_are_asked_to_close_then_ended_but_a_window_is_never_ended() {
-    let found = others::find(&windows_machine(), 11, Path::new(r"C:\Program Files\SolidCraft"));
+fn idle_mcp_servers_are_asked_to_stop_and_a_window_is_never_ended() {
+    let found = others::find(&windows_machine(), 11, Path::new(r"C:\Program Files\SolidCraft"), &windows_idle());
     let all: Vec<u32> = found.iter().map(|o| o.pid).collect();
-    // Claude's servers answer the request; Codex's (an older CLI) can't be asked. The other
-    // window keeps a save prompt open.
-    let fake = FakeSystem { running: std::cell::RefCell::new(all.clone()), log: Default::default(), answers: vec![22, 24], unaskable: vec![32] };
-    // The launchers end with their apps; here they don't, so they are ended after the grace.
+    // Claude's servers (and their launchers) stop when asked; Codex's has started a call since
+    // its report, so it refuses. The other window keeps a save prompt open.
+    let fake = FakeSystem {
+        running: std::cell::RefCell::new(all.clone()),
+        log: Default::default(),
+        answers: vec![22, 24, 31, 32],
+        unaskable: vec![],
+        stops: vec![21, 22, 23, 24],
+    };
     let left = fake.close(&found, false);
-    assert_eq!(left, vec![40, 41], "only the window stays: the user decides about it");
+    assert_eq!(left.iter().map(|o| o.pid).collect::<Vec<_>>(), vec![31, 32, 40, 41], "the server that refused, and the window");
     let log = fake.log.borrow().clone();
-    assert!(log.contains(&"ask 22".into()) && log.contains(&"ask 24".into()) && log.contains(&"ask 32".into()));
-    assert!(log.contains(&"end 32".into()), "a server that can't be asked is ended: {log:?}");
-    if cfg!(windows) {
-        assert!(!log.iter().any(|l| l == "ask 21" || l == "ask 23" || l == "ask 31"), "launchers have nothing to ask: {log:?}");
-    }
+    assert!(["stop 22", "stop 24", "stop 32"].iter().all(|l| log.contains(&l.to_string())), "{log:?}");
+    assert!(!log.iter().any(|l| l.starts_with("ask 3") || l.starts_with("end 3")), "a server that refused is never signalled: {log:?}");
+    assert!(left.iter().filter(|o| o.role == others::Role::Background).all(|o| o.busy), "it is at work now: {left:?}");
     assert!(!log.iter().any(|l| l.ends_with(" 40") || l.ends_with(" 41")), "windows are not touched before the user says so: {log:?}");
 
     // Close them and update, where windows are asked (Windows: the close button's request): the
-    // window is asked, never ended; it keeps its prompt open.
+    // server at work is asked and then ended; the window is asked, never ended, and keeps its
+    // prompt open.
     fake.log.borrow_mut().clear();
-    let left = fake.close(&found, true);
-    assert_eq!(left, vec![40, 41]);
+    let left = fake.close(&left, true);
+    assert_eq!(left.iter().map(|o| o.pid).collect::<Vec<_>>(), vec![40, 41]);
     let log = fake.log.borrow().clone();
-    assert!(log.contains(&"ask 41".into()), "{log:?}");
+    assert!(log.contains(&"ask 32".into()) && log.contains(&"ask 41".into()), "{log:?}");
     assert!(!log.contains(&"ask 40".into()), "the window is asked, not the copy that watches it: {log:?}");
     assert!(!log.iter().any(|l| l.starts_with("end 4")), "a window is never ended: {log:?}");
 }
@@ -2265,10 +2295,16 @@ fn mcp_servers_are_asked_to_close_then_ended_but_a_window_is_never_ended() {
 #[test]
 fn on_unix_a_window_is_never_signalled_and_the_update_waits_for_the_user_to_close_it() {
     assert_eq!(others::ASKS_WINDOWS, !cfg!(unix));
-    let found = others::find(&windows_machine(), 11, Path::new(r"C:\Program Files\SolidCraft"));
+    let found = others::find(&windows_machine(), 11, Path::new(r"C:\Program Files\SolidCraft"), &windows_idle());
     let all: Vec<u32> = found.iter().map(|o| o.pid).collect();
-    let fake = FakeSystem { running: std::cell::RefCell::new(all.clone()), log: Default::default(), answers: vec![22, 24], unaskable: vec![32] };
-    let left = fake.close_asking(&found, true, false);
+    let fake = FakeSystem {
+        running: std::cell::RefCell::new(all.clone()),
+        log: Default::default(),
+        answers: vec![22, 24],
+        unaskable: vec![32],
+        stops: Vec::new(),
+    };
+    let left: Vec<u32> = fake.close_asking(&found, true, false).iter().map(|o| o.pid).collect();
     assert_eq!(left, vec![40, 41], "the window stays until the user closes it");
     let log = fake.log.borrow().clone();
     assert!(!log.iter().any(|l| l.ends_with(" 40") || l.ends_with(" 41")), "a window is never signalled: {log:?}");
@@ -2276,7 +2312,8 @@ fn on_unix_a_window_is_never_signalled_and_the_update_waits_for_the_user_to_clos
 
     // The user closes the window while the update waits: nothing is left, and still nothing was
     // sent to it.
-    let user = FakeSystem { running: std::cell::RefCell::new(all), log: Default::default(), answers: vec![22, 24], unaskable: vec![32] };
+    let user =
+        FakeSystem { running: std::cell::RefCell::new(all), log: Default::default(), answers: vec![22, 24], unaskable: vec![32], stops: Vec::new() };
     let waited = std::cell::Cell::new(0u32);
     let ask = |pid: u32| {
         user.log.borrow_mut().push(format!("ask {pid}"));
@@ -2298,22 +2335,32 @@ fn on_unix_a_window_is_never_signalled_and_the_update_waits_for_the_user_to_clos
             user.running.borrow_mut().retain(|p| *p != 40 && *p != 41);
         }
     };
-    let how = others::Ending { ask: &ask, end: &end, running: &running, sleep: &sleep };
+    let stop = |_: u32| true;
+    let how = others::Ending { stop: &stop, ask: &ask, end: &end, running: &running, sleep: &sleep };
     assert!(others::close_asking(&found, true, false, &how).is_empty());
     let log = user.log.borrow().clone();
     assert!(!log.iter().any(|l| l.ends_with(" 40") || l.ends_with(" 41")), "{log:?}");
 }
 
-/// Real programs that look like SolidCraft's: copies of `sleep` named `solidcraft-cli` (a CLI,
+/// Real programs that look like SolidCraft's: copies of a sleeper named `solidcraft-cli` (a CLI,
 /// as an MCP client starts it) and `solidcraft` (a window), in a folder that stands for the
-/// installation. The update finds both, closes the CLI and leaves the window running.
+/// installation. The update finds both; the CLI, which says nothing of its work, is at work: left
+/// alone unasked, and asked to end with SIGTERM once the user says so. The window is left running.
 #[cfg(unix)]
 #[test]
-fn a_running_mcp_server_holding_the_installation_is_closed_and_a_window_is_left_alone() {
+fn a_command_line_run_holding_the_installation_is_ended_only_once_the_user_says_so() {
     let install = scratch();
-    let sleep = ["/bin/sleep", "/usr/bin/sleep"].into_iter().find(|p| Path::new(p).exists()).unwrap();
+    let build = scratch();
+    // A program of our own that only sleeps, built here (whoever runs this has rustc). A copy of the
+    // system's `sleep` does not run everywhere: macOS kills it at launch, and on Ubuntu 26.04 it is
+    // one program for many commands, which goes by its own name and so ends at once when renamed.
+    let source = build.0.join("sleeper.rs");
+    std::fs::write(&source, "fn main() { let s = std::env::args().nth(1).and_then(|a| a.parse().ok()).unwrap_or(0); std::thread::sleep(std::time::Duration::from_secs(s)); }").unwrap();
+    let sleep = build.0.join("sleeper");
+    let out = std::process::Command::new("rustc").arg("-o").arg(&sleep).arg(&source).output().unwrap();
+    assert!(out.status.success(), "rustc: {}", String::from_utf8_lossy(&out.stderr));
     for name in ["solidcraft-cli", "solidcraft"] {
-        std::fs::copy(sleep, install.0.join(name)).unwrap();
+        std::fs::copy(&sleep, install.0.join(name)).unwrap();
     }
     struct Kill(std::process::Child);
     impl Drop for Kill {
@@ -2326,7 +2373,8 @@ fn a_running_mcp_server_holding_the_installation_is_closed_and_a_window_is_left_
     let window = Kill(std::process::Command::new(install.0.join("solidcraft")).arg("601").spawn().unwrap());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let found = loop {
-        let found = others::find(&solidcraft_io::processes::list(), std::process::id(), &install.0);
+        // The server says nothing (no report): it is at work.
+        let found = others::find(&solidcraft_io::processes::list(), std::process::id(), &install.0, &[]);
         if found.len() >= 2 || std::time::Instant::now() > deadline {
             break found;
         }
@@ -2335,8 +2383,13 @@ fn a_running_mcp_server_holding_the_installation_is_closed_and_a_window_is_left_
     let role = |pid: u32| found.iter().find(|o| o.pid == pid).map(|o| o.role);
     assert_eq!(role(server.0.id()), Some(others::Role::Background), "{found:?}");
     assert_eq!(role(window.0.id()), Some(others::Role::Window), "{found:?}");
+    assert!(found.iter().any(|o| o.pid == server.0.id() && o.busy));
+    // Unasked, a program at work is left alone.
     let left = others::close(&found, false, &others::system());
-    assert_eq!(left.iter().map(|o| o.pid).collect::<Vec<_>>(), vec![window.0.id()]);
+    assert!(left.iter().any(|o| o.pid == server.0.id()) && left.iter().any(|o| o.pid == window.0.id()), "{left:?}");
+    // The user said to end it (the window aside, which the user closes on Unix).
+    let servers: Vec<_> = found.iter().filter(|o| o.role == others::Role::Background).cloned().collect();
+    assert!(others::close(&servers, true, &others::system()).is_empty());
     let status = server.0.wait().unwrap();
     use std::os::unix::process::ExitStatusExt as _;
     assert_eq!(status.signal(), Some(15), "asked with SIGTERM, not killed: {status:?}");
@@ -2354,7 +2407,7 @@ fn a_blocked_update_names_what_runs_and_close_them_and_update_goes_on() {
     let installer = (PathBuf::from("msiexec"), vec!["/i".to_string()]);
     h.app.updater.installed = Some(Ok(install::Outcome::Installer(installer.0.clone(), installer.1.clone())));
     h.app.updater.pending = Some(installer.clone());
-    h.app.updater.blocked = others::find(&windows_machine(), 11, Path::new(r"C:\Program Files\SolidCraft"))
+    h.app.updater.blocked = others::find(&windows_machine(), 11, Path::new(r"C:\Program Files\SolidCraft"), &windows_idle())
         .into_iter()
         .filter(|o| o.role == others::Role::Window)
         .collect();
@@ -2388,4 +2441,287 @@ fn a_blocked_update_names_what_runs_and_close_them_and_update_goes_on() {
     assert!(h.app.updater.blocked.is_empty());
     assert_eq!(take_launch(&mut h.app), Some(installer));
     assert!(h.app.quit_requested);
+}
+
+// ---- programs at work, and quitting the last window -------------------------------------------
+
+/// A Mac where Claude's server answers a call, Cursor's waits for one, a command-line run (which
+/// reports nothing) renders, and Finder keeps both Quick Look extensions.
+fn mac_machine() -> Vec<solidcraft_io::processes::Process> {
+    let app = "/Applications/SolidCraft.app/Contents/MacOS/SolidCraft";
+    let plugins = "/Applications/SolidCraft.app/Contents/PlugIns";
+    vec![
+        process(5, Some(1), app, &[app], "SolidCraft"),
+        process(7, Some(1), "/Applications/Claude.app/Contents/MacOS/Claude", &["Claude"], "Claude"),
+        process(8, Some(7), app, &[app, "--cli", "mcp"], "SolidCraft"),
+        process(9, Some(1), "/Applications/Cursor.app/Contents/MacOS/Cursor", &["Cursor"], "Cursor"),
+        process(10, Some(9), app, &[app, "--cli", "mcp"], "SolidCraft"),
+        process(11, Some(1), "/bin/zsh", &["zsh"], "zsh"),
+        process(12, Some(11), app, &[app, "--cli", "run", "part.json", "--out", "part.step"], "SolidCraft"),
+        process(
+            13,
+            Some(1),
+            &format!("{plugins}/SolidCraftThumbnail.appex/Contents/MacOS/solidcraft-thumbnail-extension"),
+            &["solidcraft-thumbnail-extension"],
+            "solidcraft-thumbnail-extension",
+        ),
+        process(
+            14,
+            Some(1),
+            &format!("{plugins}/SolidCraftPreview.appex/Contents/MacOS/solidcraft-preview-extension"),
+            &["solidcraft-preview-extension"],
+            "solidcraft-preview-extension",
+        ),
+    ]
+}
+
+/// Claude's server is answering a call; Cursor's waits.
+fn mac_reports() -> Vec<solidcraft_io::at_work::Report> {
+    vec![
+        solidcraft_io::at_work::Report { pid: 8, started: started(8), calls: 1, holds_work: false },
+        solidcraft_io::at_work::Report { pid: 10, started: started(10), calls: 0, holds_work: false },
+    ]
+}
+
+#[test]
+fn servers_answering_calls_and_command_line_runs_are_at_work_and_quick_look_is_found() {
+    crate::i18n::install();
+    use others::Role::*;
+    let found = others::find(&mac_machine(), 5, Path::new("/Applications/SolidCraft.app"), &mac_reports());
+    let summary: Vec<_> = found.iter().map(|o| (o.pid, o.role, o.busy, o.started_by.as_deref())).collect();
+    assert_eq!(
+        summary,
+        vec![
+            (8, Background, true, Some("Claude")),
+            (10, Background, false, Some("Cursor")),
+            (12, Background, true, Some("zsh")),
+            (13, QuickLook, false, None),
+            (14, QuickLook, false, None),
+        ],
+        "a run reports nothing, so it is at work"
+    );
+    assert_eq!(
+        others::describe(&found),
+        "1 MCP server (started by Cursor), 2 SolidCraft programs at work (started by Claude, zsh), 2 Quick Look extensions"
+    );
+    // A run whose terminal closed belongs to the system now, which started nothing.
+    let app = "/Applications/SolidCraft.app/Contents/MacOS/SolidCraft";
+    let orphan = vec![
+        process(5, Some(1), app, &[app], "SolidCraft"),
+        process(1, None, "/sbin/launchd", &["launchd"], "launchd"),
+        process(30, Some(1), app, &[app, "--cli", "run", "part.json"], "SolidCraft"),
+    ];
+    let found = others::find(&orphan, 5, Path::new("/Applications/SolidCraft.app"), &[]);
+    assert_eq!(others::describe(&found), "1 SolidCraft program at work");
+    // A report left by an earlier program with the same id says nothing about this one.
+    let reused = vec![solidcraft_io::at_work::Report { pid: 10, started: started(10) - 60, calls: 0, holds_work: false }];
+    let found = others::find(&mac_machine(), 5, Path::new("/Applications/SolidCraft.app"), &reused);
+    assert!(found.iter().find(|o| o.pid == 10).is_some_and(|o| o.busy));
+    // On Windows the launcher is at work when the app it started is.
+    let reports = vec![solidcraft_io::at_work::Report { pid: 22, started: started(22), calls: 2, holds_work: false }];
+    let found = others::find(&windows_machine(), 11, Path::new(r"C:\Program Files\SolidCraft"), &reports);
+    let busy = |pid: u32| found.iter().find(|o| o.pid == pid).map(|o| o.busy);
+    assert_eq!((busy(21), busy(22)), (Some(true), Some(true)));
+}
+
+#[test]
+fn programs_at_work_are_ended_only_when_the_user_says_so() {
+    let found = others::find(&mac_machine(), 5, Path::new("/Applications/SolidCraft.app"), &mac_reports());
+    let all: Vec<u32> = found.iter().map(|o| o.pid).collect();
+    let fake = FakeSystem {
+        running: std::cell::RefCell::new(all.clone()),
+        log: Default::default(),
+        answers: all.clone(),
+        unaskable: vec![],
+        stops: vec![10],
+    };
+    let left: Vec<u32> = fake.close(&found, false).iter().map(|o| o.pid).collect();
+    assert_eq!(left, vec![8, 12], "the server answering a call and the run go on");
+    let log = fake.log.borrow().clone();
+    assert!(!log.iter().any(|l| l.ends_with(" 8") || l.ends_with(" 12")), "nothing was sent to them: {log:?}");
+    assert!(["stop 10", "ask 13", "ask 14"].iter().all(|a| log.contains(&a.to_string())), "{log:?}");
+    // Close them and update.
+    assert!(fake.close(&found, true).is_empty());
+    let log = fake.log.borrow().clone();
+    assert!(log.contains(&"ask 8".into()) && log.contains(&"ask 12".into()), "{log:?}");
+}
+
+#[test]
+fn quitting_the_last_window_frees_the_installation_only_for_an_update() {
+    let found = others::find(&mac_machine(), 5, Path::new("/Applications/SolidCraft.app"), &mac_reports());
+    let pids = |list: &[others::Other]| list.iter().map(|o| o.pid).collect::<Vec<_>>();
+    // No update known: only the Quick Look extensions, which hold nothing; the AI apps keep
+    // their servers.
+    let plan = others::at_quit(&found, false).unwrap();
+    assert_eq!((pids(&plan.end), pids(&plan.ask)), (vec![13, 14], vec![]));
+    // An update waits: the waiting server goes too, and the user is asked about the two at work.
+    let plan = others::at_quit(&found, true).unwrap();
+    assert_eq!((pids(&plan.end), pids(&plan.ask)), (vec![10, 13, 14], vec![8, 12]));
+    // Another SolidCraft window still uses the installation: nothing is done.
+    let mut with_window = mac_machine();
+    let app = "/Applications/SolidCraft.app/Contents/MacOS/SolidCraft";
+    with_window.push(process(20, Some(1), app, &[app], "SolidCraft"));
+    let found = others::find(&with_window, 5, Path::new("/Applications/SolidCraft.app"), &mac_reports());
+    assert_eq!(others::at_quit(&found, true), None);
+}
+
+#[test]
+fn the_installation_quitting_frees_is_one_an_updater_replaces_in_place() {
+    let mac = Path::new("/Applications/SolidCraft.app/Contents/MacOS/SolidCraft");
+    assert_eq!(
+        at_quit::root(&InstallKind::MacApp(PathBuf::from("/Applications/SolidCraft.app")), mac),
+        Some(PathBuf::from("/Applications/SolidCraft.app"))
+    );
+    let win = Path::new(r"C:\Users\u\AppData\Local\ArtCraft Launcher\apps\solidcraft\solidcraft.exe");
+    assert_eq!(at_quit::root(&InstallKind::WindowsExe, win), win.parent().map(Path::to_path_buf));
+    assert_eq!(at_quit::root(&InstallKind::LinuxTarball, Path::new("/opt/solidcraft/solidcraft")), Some(PathBuf::from("/opt/solidcraft")));
+    for kind in [InstallKind::Dev, InstallKind::Web, InstallKind::AppImage("/x.AppImage".into()), InstallKind::Deb { repo: true }, InstallKind::Rpm] {
+        assert_eq!(at_quit::root(&kind, Path::new("/usr/bin/solidcraft")), None, "{kind:?}");
+    }
+}
+
+/// A program at work that no system runs: ending it does nothing.
+fn nobody(pid: u32) -> others::Other {
+    others::Other { pid, role: others::Role::Background, counted: true, launcher: false, started_by: Some("Claude".into()), busy: true }
+}
+
+/// A quit with an update waiting finds a program at work: the window stays until the user
+/// answers, Leave them running quits, and so does End them and quit.
+#[test]
+fn quitting_asks_about_programs_at_work_and_either_answer_quits() {
+    for (button, ends) in [("Leave them running", false), ("End them and quit", true)] {
+        let mut h = crate::scenario::Harness::new();
+        at_quit::set_root(&mut h.app, Some(PathBuf::from("/Applications/SolidCraft.app")));
+        // An update waits: a release newer than this build.
+        h.app.updater.release = Some(Release { tag: "v999.0.0".into(), ..release() });
+        h.app.docs.quit_chosen = true;
+        h.app.quit_requested = true;
+        assert!(!h.app.ready_to_quit(), "the window waits for the look");
+        // What the look found (an id no system gives, so nothing real is signalled).
+        let pid = u32::MAX - 7;
+        at_quit::decide(&mut h.app, Some(others::AtQuit { end: Vec::new(), ask: vec![nobody(pid)] }));
+        h.frames(3);
+        assert!(at_quit::asking(&h.app) && !h.app.ready_to_quit());
+        let text = "Still at work from this installation: 1 SolidCraft program at work (started by Claude). An update for SolidCraft is waiting, and it can't replace SolidCraft while they run. Ending them stops what they are doing; AI apps start their MCP servers again when they next need them.";
+        assert!(h.widget(text).is_some(), "the question names what is at work");
+        let at = h.widget(button).unwrap();
+        h.call("ui.click", json!({"x": at[0], "y": at[1]}));
+        h.frames(2);
+        assert!(!at_quit::asking(&h.app) && h.app.ready_to_quit(), "{button} quits");
+        assert_eq!(at_quit::take_ending(&mut h.app).map(|e| e.join().is_ok()), ends.then_some(true), "{button}");
+    }
+}
+
+/// Nothing at work, or a quit without prompts: nothing is asked, and the window closes.
+#[test]
+fn a_quit_with_nothing_at_work_or_without_prompts_asks_nothing() {
+    let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    at_quit::set_root(&mut app, Some(PathBuf::from("/Applications/SolidCraft.app")));
+    app.docs.quit_chosen = true;
+    app.quit_requested = true;
+    at_quit::decide(&mut app, Some(others::AtQuit::default()));
+    assert!(!at_quit::asking(&app) && at_quit::settled(&app));
+    let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    at_quit::set_root(&mut app, Some(PathBuf::from("/Applications/SolidCraft.app")));
+    app.docs.quit_chosen = true;
+    app.quit_requested = true;
+    app.updater.at_quit.unattended = true;
+    at_quit::decide(&mut app, Some(others::AtQuit { end: Vec::new(), ask: vec![nobody(u32::MAX - 8)] }));
+    assert!(!at_quit::asking(&app) && at_quit::settled(&app), "the program at work is left running");
+    assert!(at_quit::take_ending(&mut app).is_none());
+    // The system quitting while the question waits: nobody answers, so the window closes.
+    let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    at_quit::set_root(&mut app, Some(PathBuf::from("/Applications/SolidCraft.app")));
+    app.docs.quit_chosen = true;
+    app.quit_requested = true;
+    at_quit::decide(&mut app, Some(others::AtQuit { end: Vec::new(), ask: vec![nobody(u32::MAX - 9)] }));
+    assert!(at_quit::asking(&app));
+    at_quit::system_quit(&mut app);
+    assert!(at_quit::settled(&app) && at_quit::take_ending(&mut app).is_none());
+    // The system's own quit (shutdown) doesn't look at all.
+    let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    at_quit::set_root(&mut app, Some(PathBuf::from("/Applications/SolidCraft.app")));
+    app.quit_requested = true;
+    assert!(at_quit::settled(&app));
+}
+
+/// The question shows in a clean view too: the quit waits for its answer.
+#[test]
+fn the_quit_question_shows_in_a_clean_view() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("tab.window.clean", json!({"on": true})).unwrap();
+    assert!(crate::view_windows::is_clean(&h.app));
+    at_quit::set_root(&mut h.app, Some(PathBuf::from("/Applications/SolidCraft.app")));
+    h.app.docs.quit_chosen = true;
+    h.app.quit_requested = true;
+    at_quit::decide(&mut h.app, Some(others::AtQuit { end: Vec::new(), ask: vec![nobody(u32::MAX - 10)] }));
+    h.frames(3);
+    let at = h.widget("Leave them running").expect("the question is shown in the clean view");
+    h.call("ui.click", json!({"x": at[0], "y": at[1]}));
+    h.frames(2);
+    assert!(h.app.ready_to_quit());
+}
+
+/// `app.quit {ask: false}`: refused for an unsaved design, it leaves the next quit's question as
+/// it was; accepted while the question is open, it answers Leave them running.
+#[test]
+fn a_quit_without_prompts_leaves_programs_at_work_only_when_it_goes_ahead() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("parameters.add", json!({"name": "width", "expression": "12 mm"})).unwrap();
+    let refused = h.call("app.quit", json!({"ask": false}));
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert!(!h.app.updater.at_quit.unattended, "a refused quit changes nothing");
+
+    let mut h = crate::scenario::Harness::new();
+    at_quit::set_root(&mut h.app, Some(PathBuf::from("/Applications/SolidCraft.app")));
+    h.app.docs.quit_chosen = true;
+    h.app.quit_requested = true;
+    at_quit::decide(&mut h.app, Some(others::AtQuit { end: Vec::new(), ask: vec![nobody(u32::MAX - 11)] }));
+    h.frames(2);
+    assert!(at_quit::asking(&h.app));
+    assert_eq!(h.call("app.quit", json!({"ask": false, "force": true}))["result"]["quitting"], true);
+    h.frames(2);
+    assert!(!at_quit::asking(&h.app) && h.app.ready_to_quit(), "nobody answers: the programs are left running");
+    assert!(at_quit::take_ending(&mut h.app).is_none());
+}
+
+/// End them and quit ends what the question named, and nothing else with consent: a server
+/// that read as idle is only asked to stop, and one that has started a call since (while the
+/// question was open, or whose report could not be brought up to date) refuses and is never
+/// signalled.
+#[test]
+fn end_them_and_quit_signals_only_what_the_question_named() {
+    let found = others::find(&mac_machine(), 5, Path::new("/Applications/SolidCraft.app"), &mac_reports());
+    let plan = others::at_quit(&found, true).unwrap();
+    let pids = |list: &[others::Other]| list.iter().map(|o| o.pid).collect::<Vec<_>>();
+    let ending = at_quit::ending(plan.clone(), at_quit::Answer::End);
+    assert_eq!((pids(&ending.guarded), pids(&ending.consented)), (vec![10, 13, 14], vec![8, 12]));
+    let leaving = at_quit::ending(plan, at_quit::Answer::Leave);
+    assert_eq!((pids(&leaving.guarded), pids(&leaving.consented)), (vec![10, 13, 14], vec![]));
+    // Server 10 read as idle but is answering a call now: it refuses to stop.
+    let all: Vec<u32> = found.iter().map(|o| o.pid).collect();
+    let fake = FakeSystem { running: std::cell::RefCell::new(all.clone()), log: Default::default(), answers: all, unaskable: vec![], stops: vec![] };
+    let left = fake.close(&ending.guarded, false);
+    assert_eq!(pids(&left), vec![10], "{left:?}");
+    assert!(left[0].busy, "it is at work now");
+    let consented = fake.close(&ending.consented, true);
+    assert!(consented.is_empty());
+    let log = fake.log.borrow().clone();
+    assert!(log.contains(&"stop 10".into()), "{log:?}");
+    assert!(!log.iter().any(|l| l == "ask 10" || l == "end 10"), "never signalled: {log:?}");
+    assert!(log.contains(&"ask 8".into()) && log.contains(&"ask 12".into()), "the named ones are ended: {log:?}");
+}
+
+/// With no update waiting, a quit looks for nothing except where there are Quick Look
+/// extensions to end (macOS): elsewhere the window closes at once.
+#[test]
+fn a_quit_with_no_update_waiting_looks_only_on_macos() {
+    let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    at_quit::set_root(&mut app, Some(PathBuf::from("/opt/solidcraft")));
+    app.docs.quit_chosen = true;
+    app.quit_requested = true;
+    assert_eq!(at_quit::settled(&app), !cfg!(target_os = "macos"));
+    app.updater.release = Some(Release { tag: "v999.0.0".into(), ..release() });
+    assert!(!at_quit::settled(&app), "an update waits: it looks");
 }

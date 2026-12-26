@@ -25,7 +25,9 @@
     clippy::indexing_slicing
 )] // test helpers
 use solidcore::blend::blend_corner::BlendCornerEvent;
-use solidcore::blend::blend_refusal::{BlendRefusal, SetbackTooLongWhy, SetbackTooShortWhy};
+use solidcore::blend::blend_refusal::{
+    BlendRefusal, SetbackTooLongWhy, SetbackTooShortWhy, SetbackUncertifiedWhy,
+};
 use solidcore::blend::blend_setback::SpringCurve;
 use solidcore::blend::fillet_executive::session::FilletSession;
 use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
@@ -875,6 +877,7 @@ fn unequal_rounds_are_refused_at_the_cylindrical_spring_trim_limit() {
         pick(&k, &body, [case.v.x, case.v.y, 5.0]),
         pick(&k, &body, [-10.0, 0.0, 10.0]),
     ];
+    let v = vertex_at(&body, case.v);
     let rounded = round_asked(
         &mut k,
         &mut body,
@@ -887,12 +890,66 @@ fn unequal_rounds_are_refused_at_the_cylindrical_spring_trim_limit() {
     assert_eq!(rounded.event, Some(BlendCornerEvent::Setback));
     assert!(!rounded.ok);
     assert_eq!(rounded.fit, 0.0);
+    assert_eq!(
+        rounded.refusal,
+        Some(BlendRefusal::SetbackUncertified {
+            vertex: v,
+            why: SetbackUncertifiedWhy::SpringLeaves,
+        }),
+        "{}",
+        rounded.reason
+    );
     assert!(
         rounded
             .reason
             .contains("within the spring curve's trim limit"),
         "{}",
         rounded.reason
+    );
+}
+
+/// The D prism's corner asked a setback of 3.05, which grows to 3.05 x 1.06 = 3.233 before its
+/// fill is certified (`the_named_setback_builds`), with a bore of radius 0.15 through the top at
+/// 3.25 along the chord from V, midway across the chord round's strip (2 < x < 4). The corner's
+/// piece of the top ends across that strip on y = V.y - s: short of the bore at 3.05, across it
+/// from 3.1, before any fill is certified. The spring curve starts at x = 2 and turns away from
+/// the bore. Refused at V because the piece holds the bore's edge.
+#[test]
+fn unequal_rounds_are_refused_where_the_growing_piece_meets_a_bore() {
+    let (mut k, mut body, _, case) = d_prism_case();
+    let cyl = create_cylinder(
+        &mut k,
+        Point3::new(3.0, case.v.y - 3.25, -1.0),
+        0.15,
+        case.v.z + 2.0,
+    )
+    .unwrap();
+    body = boolean_difference(&mut k, body, cyl).unwrap();
+    let edges = [
+        pick(&k, &body, [4.0, 0.0, 10.0]),
+        pick(&k, &body, [case.v.x, case.v.y, 5.0]),
+        pick(&k, &body, [-10.0, 0.0, 10.0]),
+    ];
+    let v = vertex_at(&body, case.v);
+    let r = round_asked(
+        &mut k,
+        &mut body,
+        &edges,
+        &[2.0, 2.5, 3.0],
+        case.v,
+        Some(3.05),
+    );
+    assert_eq!(r.event, Some(BlendCornerEvent::Setback), "{}", r.reason);
+    assert!(!r.ok, "built over the bore");
+    assert_eq!(r.fit, 0.0, "{}", r.reason);
+    assert_eq!(
+        r.refusal,
+        Some(BlendRefusal::SetbackUncertified {
+            vertex: v,
+            why: SetbackUncertifiedWhy::PieceHoldsEdge,
+        }),
+        "{}",
+        r.reason
     );
 }
 
@@ -2169,6 +2226,46 @@ fn a_bore_inside_the_corners_piece_of_the_top_is_refused_naming_the_setback_that
     assert_eq!(top_circle(&k, &b, outside), 1, "the bore's top circle");
 }
 
+/// The bore of the test above moved to (7.6, 5.4), 0.4 from the chord and 0.68 from the arc,
+/// so within both rounds' strips on the top: the corner's piece of the top holds it at every
+/// setback past where the rails cross, by the piece's closed form at the least such setback
+/// and at the 7.5 asked (between them its end sections only move away from V, and from the
+/// bore). No setback leaves it out: refused at V, naming none.
+#[test]
+fn a_bore_every_corner_piece_holds_is_refused_as_data() {
+    let (bore, radius, asked) = ((7.6, 5.4), 0.15, 7.5);
+    // the rails x = 7 and rho = 8 cross at (7, sqrt(15)): on the chord, 6 - sqrt(15) from V;
+    // the upright's rail on the flat crosses it at 1.5 and the arc's rail 2 down the upright
+    for s in [6.0 - 15.0f64.sqrt(), asked] {
+        let (inside, least) = placed(&top_piece(s), bore);
+        assert!(inside && least > radius, "{s}: {least}");
+    }
+    let name = "d prism, small bore beside the corner";
+    let (mut k, mut b, edges, case) =
+        d_prism_eight_bored(Some(([bore.0, bore.1], radius)), 14, name);
+    let v = vertex_at(&b, case.v);
+    let r = round_asked(
+        &mut k,
+        &mut b,
+        &edges,
+        &[1.0, 1.5, 2.0],
+        case.v,
+        Some(asked),
+    );
+    assert_eq!(r.event, Some(BlendCornerEvent::Setback), "{}", r.reason);
+    assert!(!r.ok, "built over the bore");
+    assert_eq!(r.fit, 0.0, "{}", r.reason);
+    assert_eq!(
+        r.refusal,
+        Some(BlendRefusal::SetbackUncertified {
+            vertex: v,
+            why: SetbackUncertifiedWhy::PieceHoldsEdge,
+        }),
+        "{}",
+        r.reason
+    );
+}
+
 /// An arc of radius `r` about `c` in the plane of the unit vectors `xref` and `yref`, from
 /// angle `a0` to `a1` (radians, from `xref` toward `yref`).
 fn arc_in(k: &Kernel, c: Point3, xref: Vec3, yref: Vec3, r: f64, a0: f64, a1: f64) -> Curve {
@@ -2333,17 +2430,38 @@ fn hip_roof_apex_of_four_rounds_is_a_setback_beside_the_cylinder() {
 /// #13832: the hip roof's apex rounded 1, 1.25, 1.5 and 1.75. No fill up to degree 9 is
 /// certified at the rule's setbacks or at twice them (each degree from 6 up solves its
 /// programme, and the net fails the convexity certificate), so the corner is refused. A
-/// refusal is a typed [`SolidError::BlendRefused`] (as the corner asked too short is, below);
-/// main returns an untyped failure with status 1001 and names no setback (#16398).
+/// refusal is a typed [`SolidError::BlendRefused`] at the apex (as the corner asked too short
+/// is, below), and it names no setback (#16398).
 #[test]
-#[ignore = "fails on main: the curved Setback's refusal when nothing up to twice the rule's setbacks certifies is untyped (#16398)"]
 fn hip_roof_apex_of_unequal_rounds_is_refused_as_data() {
+    hip_roof_apex_is_refused(None);
+}
+
+/// The corner of [`hip_roof_apex_of_unequal_rounds_is_refused_as_data`] with a setback of 3
+/// asked, past the rule's largest (2.625) and, twice it, short of its edges' ends: refused the
+/// same way.
+#[test]
+fn hip_roof_apex_of_unequal_rounds_asked_a_setback_is_refused_as_data() {
+    hip_roof_apex_is_refused(Some(3.0));
+}
+
+fn hip_roof_apex_is_refused(asked: Option<f64>) {
     let radii = [1.0, 1.25, 1.5, 1.75];
     let (mut k, mut b, edges, case) = hip_roof_case(radii, true);
-    let r = round_each(&mut k, &mut b, &edges, &radii, case.v);
+    let v = vertex_at(&b, case.v);
+    let r = round_asked(&mut k, &mut b, &edges, &radii, case.v, asked);
     assert_eq!(r.event, Some(BlendCornerEvent::Setback), "{}", r.reason);
     assert!(!r.ok, "built");
-    assert!(r.refusal.is_some(), "untyped: {}", r.reason);
+    assert_eq!(r.fit, 0.0, "{}", r.reason);
+    assert_eq!(
+        r.refusal,
+        Some(BlendRefusal::SetbackUncertified {
+            vertex: v,
+            why: SetbackUncertifiedWhy::ConcaveFill,
+        }),
+        "{}",
+        r.reason
+    );
 }
 
 /// The setback asked at the cone frustum's corner in the tests below: 0.01 past its least

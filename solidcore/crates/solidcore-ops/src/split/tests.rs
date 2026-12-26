@@ -229,6 +229,27 @@ fn bad_asks_are_refused() {
     );
 }
 
+#[test]
+fn a_contact_search_refuses_a_plane_that_is_none() {
+    let (b, _) = cube();
+    for (origin, normal) in [
+        ([f64::NAN, 0.0, 0.0], [1.0, 0.0, 0.0]),
+        ([0.0, 0.0, 0.0], [f64::INFINITY, 0.0, 0.0]),
+        ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+    ] {
+        let refused = touch_on_plane(&b, origin, normal).err();
+        assert!(
+            matches!(refused, Some(Error::Refused { reason, .. }) if !reason.is_empty()),
+            "{origin:?} {normal:?}: {refused:?}"
+        );
+    }
+    // a box touches itself nowhere
+    assert_eq!(
+        touch_on_plane(&b, [5.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+        Ok(None)
+    );
+}
+
 /// A sheet is no solid to split in two.
 #[test]
 fn a_sheet_is_not_split_into_two_bodies() {
@@ -1208,4 +1229,185 @@ fn a_faceted_body_cut_on_its_flat_top_splits() {
     // the cap's 6: 20 edges.
     assert_eq!(below.counts().unwrap(), [14, 27, 15]);
     assert_eq!(above.counts().unwrap(), [10, 20, 12]);
+}
+
+/// tangency-labs/solidcraft#35235: a cylinder exactly tangent to a box's top face cuts the box
+/// all the way through into one closed solid below and two closed wedges above that kiss along
+/// the tangent line (y = 0, z = 7). `split_body` and `split_body_by_sheet` must keep the cut
+/// regardless of the cylinder's parametric seam angle, and each separated lump must be a valid
+/// manifold solid matching the closed-form volumes; a cylinder that only kisses the top face from
+/// the outside still returns `None`.
+#[test]
+fn a_cylinder_tangent_to_a_box_top_splits_it_into_closed_solids() {
+    rig_fixes();
+    let body = make_box([0.0, -30.0, 0.0], [700.0, 60.0, 7.0]).unwrap();
+    let r = 250.0_f64;
+    let half_w = 30.0_f64;
+    let wedge_want = 700.0
+        * (r * half_w
+            - 0.5 * (half_w * (r * r - half_w * half_w).sqrt() + r * r * (half_w / r).asin()));
+    let back_want = 294_000.0 - 2.0 * wedge_want;
+    let front_want = 2.0 * wedge_want;
+
+    let check_tangent = |label: &str, back: &Body, front: &Body| {
+        valid(&format!("{label} back"), back);
+        valid(&format!("{label} front"), front);
+        assert!(back.is_manifold_solid().unwrap(), "{label} back manifold");
+        assert_eq!(back.solid_count().unwrap(), 1, "{label} back solids");
+        assert!(
+            rel(volume(back), back_want) < 1e-9,
+            "{label} back vol {} vs {back_want}",
+            volume(back)
+        );
+        assert_eq!(front.solid_count().unwrap(), 2, "{label} front solids");
+        assert!(
+            rel(volume(front), front_want) < 1e-9,
+            "{label} front vol {} vs {front_want}",
+            volume(front)
+        );
+        let (rec, _) = front.to_record().unwrap();
+        let regs = rec.material_regions();
+        assert_eq!(regs.len(), 2, "{label} front material regions");
+        for (i, &reg) in regs.iter().enumerate() {
+            let part = rec.part(&[reg]).unwrap();
+            let (lump, _) = Body::from_record(&part.brep, true).unwrap();
+            valid(&format!("{label} lump {i}"), &lump);
+            assert!(
+                lump.is_manifold_solid().unwrap(),
+                "{label} lump {i} manifold"
+            );
+            assert_eq!(lump.counts().unwrap(), [5, 9, 6], "{label} lump {i} counts");
+            assert!(
+                rel(volume(&lump), wedge_want) < 1e-9,
+                "{label} lump {i} vol {} vs {wedge_want}",
+                volume(&lump)
+            );
+        }
+    };
+
+    for (seam_deg, u_axis, v_axis) in [
+        (0, Y, Z),
+        (90, Z, [0.0, -1.0, 0.0]),
+        (180, [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]),
+        (270, [0.0, 0.0, -1.0], Y),
+    ] {
+        let tool = cylinder(
+            [0.0, 0.0, -243.0],
+            u_axis,
+            v_axis,
+            r,
+            [0.0, 360.0],
+            [-10.0, 710.0],
+        );
+        let (back, front) = split_body(&body, &tool)
+            .unwrap()
+            .unwrap_or_else(|| panic!("split_body seam={seam_deg}: tangent cylinder must split"));
+        check_tangent(&format!("split_body seam={seam_deg}"), &back, &front);
+
+        // Also exercise `split_body_by_sheet` (the path Split Body uses for a sketch circle).
+        let sheet = run_on("tangent_sheet", &[("brep", &body)], |k| {
+            let tol = body.lock().tolerance();
+            let t = made(k, &tool)?;
+            Ok(sheet_on(k, t.surface, tol)?.0)
+        })
+        .map(Body::new)
+        .unwrap();
+        let (s_back, s_front) = split_body_by_sheet(&body, &sheet, &sheet.own_order(), 0)
+            .unwrap()
+            .unwrap_or_else(|| {
+                panic!("split_body_by_sheet seam={seam_deg}: tangent cylinder must split")
+            });
+        check_tangent(
+            &format!("split_body_by_sheet seam={seam_deg}"),
+            &s_back,
+            &s_front,
+        );
+    }
+
+    // A cylinder tangent to the top face from the outside does not cut the box.
+    let outside_kiss = cylinder([0.0, 0.0, 257.0], Y, Z, r, [0.0, 360.0], [-10.0, 710.0]);
+    assert!(
+        split_body(&body, &outside_kiss).unwrap().is_none(),
+        "an exterior tangent cylinder must not split the box"
+    );
+}
+
+/// A 40 x 30 x 20 block whose four corners are cubic splines 2 wide and 1.2 deep (each with
+/// its handles 0.6 of the way to the corner), placed ten metres from the origin along each
+/// axis and turned, then written to the record and read back as the app hands a body over.
+/// Split at half height, both halves are valid and each holds half the block. The check held
+/// the stored point of each spline wall's plane to 1e-12 mm (`SmSurfOfExtrusion` test #9),
+/// less than coordinates of 10,000 can carry, so halves were invalid and Split Body refused.
+#[test]
+fn a_block_with_spline_corners_splits_far_from_the_origin() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+
+    let (w, h, high, rx, ry) = (40.0, 30.0, 20.0, 2.0, 1.2);
+    // each corner takes off 97/500 of its rx by ry box: the area between the cubic and the
+    // corner, the integral of x dy along the curve in closed form
+    let half = (w * h - 4.0 * 97.0 / 500.0 * rx * ry) * high / 2.0;
+    let o = [1e4, -1e4, 1e4];
+    let k = [1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0];
+    for turn in [0.3, 0.7, 1.1, 1.5, 1.9, 2.3, 2.7, 3.1] {
+        // the frame turned by `turn` about k (Rodrigues)
+        let (c, s) = (f64::cos(turn), f64::sin(turn));
+        let rot = |v: [f64; 3]| -> [f64; 3] {
+            let kv = k[0] * v[0] + k[1] * v[1] + k[2] * v[2];
+            let kxv = [
+                k[1] * v[2] - k[2] * v[1],
+                k[2] * v[0] - k[0] * v[2],
+                k[0] * v[1] - k[1] * v[0],
+            ];
+            std::array::from_fn(|i| v[i] * c + kxv[i] * s + k[i] * kv * (1.0 - c))
+        };
+        let (x, y, z) = (rot(X), rot(Y), rot(Z));
+        let at = |p: [f64; 3]| -> [f64; 3] {
+            std::array::from_fn(|i| o[i] + p[0] * x[i] + p[1] * y[i] + p[2] * z[i])
+        };
+        let p = |u: f64, v: f64| at([u, v, 0.0]);
+        let line = |a: [f64; 3], b: [f64; 3]| Curve::Line { start: a, end: b };
+        let toward = |a: [f64; 3], b: [f64; 3]| -> [f64; 3] {
+            std::array::from_fn(|i| a[i] + (b[i] - a[i]) * 0.6)
+        };
+        let corner = |a: [f64; 3], tip: [f64; 3], b: [f64; 3]| Curve::Nurbs {
+            degree: 3,
+            points: [a, toward(a, tip), toward(b, tip), b]
+                .iter()
+                .map(|q| [q[0], q[1], q[2], 1.0])
+                .collect(),
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        };
+        let profile = [
+            line(p(rx, 0.0), p(w - rx, 0.0)),
+            corner(p(w - rx, 0.0), p(w, 0.0), p(w, ry)),
+            line(p(w, ry), p(w, h - ry)),
+            corner(p(w, h - ry), p(w, h), p(w - rx, h)),
+            line(p(w - rx, h), p(rx, h)),
+            corner(p(rx, h), p(0.0, h), p(0.0, h - ry)),
+            line(p(0.0, h - ry), p(0.0, ry)),
+            corner(p(0.0, ry), p(0.0, 0.0), p(rx, 0.0)),
+        ];
+        let made = extrude(&profile, z, high, 0.0, DraftCorner::Curvature, true).unwrap();
+        let (record, _) = made.to_record().unwrap();
+        let (b, _) = Body::from_record(&record, false).unwrap();
+        let tool = plane(
+            at([0.0, 0.0, high / 2.0]),
+            x,
+            y,
+            [-100.0, 100.0],
+            [-100.0, 100.0],
+        );
+        let (back, front) = split_body(&b, &tool)
+            .unwrap()
+            .expect("the plane cuts the block");
+        valid(&format!("back, turned {turn}"), &back);
+        valid(&format!("front, turned {turn}"), &front);
+        for part in [&back, &front] {
+            assert!(
+                rel(volume(part), half) < 1e-9,
+                "turned {turn}: {}",
+                volume(part)
+            );
+        }
+    }
 }

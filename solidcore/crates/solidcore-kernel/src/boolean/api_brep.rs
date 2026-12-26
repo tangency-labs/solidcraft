@@ -626,7 +626,7 @@ struct SplitEndJoins {
 fn split_end_joins(k: &Kernel, b: &Brep) -> Result<SplitEndJoins> {
     use crate::nurbs::crv_deviation::norm_up;
     use crate::topology::{edge, vertex, VertexId};
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
 
     const OP: &str = "boolean::api_brep::split_end_joins";
     let none = || SplitEndJoins {
@@ -644,48 +644,132 @@ fn split_end_joins(k: &Kernel, b: &Brep) -> Result<SplitEndJoins> {
         }
         points.push((p, tol, tolerance_scale(tol, p), v));
     }
-    let scales: BTreeSet<Option<i32>> = points.iter().map(|&(_, _, s, _)| s).collect();
-    // each scale's grid holds the vertices of that scale and of every coarser one
-    let mut grids: BTreeMap<Option<i32>, BTreeMap<[i64; 3], Vec<usize>>> = BTreeMap::new();
-    for (i, &(p, _, own, _)) in points.iter().enumerate() {
-        for &s in scales.iter().filter(|&&s| s <= own) {
-            grids
-                .entry(s)
-                .or_default()
-                .entry(grid_cell(s, p))
-                .or_default()
-                .push(i);
-        }
+    if points.is_empty() {
+        return Ok(none());
     }
-    // the coincident vertex pairs (lower index first)
-    let mut close: BTreeSet<(VertexId, VertexId)> = BTreeSet::new();
-    for (i, &(p, tp, own, v)) in points.iter().enumerate() {
+    if points.len() == 1 {
         k.check_cancelled(OP)?;
-        let Some(grid) = grids.get(&own) else {
-            continue;
-        };
-        let [cx, cy, cz] = grid_cell(own, p);
-        let reach: i64 = i64::from(own.is_some());
-        for dx in -reach..=reach {
-            for dy in -reach..=reach {
-                for dz in -reach..=reach {
-                    let key = [
-                        cx.saturating_add(dx),
-                        cy.saturating_add(dy),
-                        cz.saturating_add(dz),
-                    ];
-                    for &j in grid.get(&key).into_iter().flatten() {
+        return Ok(none());
+    }
+    let mut scales: Vec<Option<i32>> = points.iter().map(|&(_, _, s, _)| s).collect();
+    scales.sort_unstable();
+    scales.dedup();
+    // the coincident vertex pairs (lower index first); lookup-only hash grids feed this
+    // deterministic `BTreeSet` so pair discovery order never affects downstream output.
+    let mut close: BTreeSet<(VertexId, VertexId)> = BTreeSet::new();
+    if scales.len() == 1 {
+        // Every vertex shares one tolerance scale: cache each vertex's cell once and probe
+        // `(0, 0, 0)` with `j > i` plus only the 13 lexicographically positive neighbor
+        // offsets so every pair of adjacent cells is checked once instead of twice.
+        const FORWARD_OFFSETS: [[i64; 3]; 13] = [
+            [0, 0, 1],
+            [0, 1, -1],
+            [0, 1, 0],
+            [0, 1, 1],
+            [1, -1, -1],
+            [1, -1, 0],
+            [1, -1, 1],
+            [1, 0, -1],
+            [1, 0, 0],
+            [1, 0, 1],
+            [1, 1, -1],
+            [1, 1, 0],
+            [1, 1, 1],
+        ];
+        if let Some(&own) = scales.first() {
+            let mut grid: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
+            let mut cells: Vec<[i64; 3]> = Vec::new();
+            for (i, &(p, _, _, _)) in points.iter().enumerate() {
+                let cell = grid_cell(own, p);
+                cells.push(cell);
+                grid.entry(cell).or_default().push(i);
+            }
+            for (i, (&(p, tp, _, v), &cell)) in points.iter().zip(&cells).enumerate() {
+                k.check_cancelled(OP)?;
+                if let Some(bucket) = grid.get(&cell) {
+                    for &j in bucket {
+                        if j <= i {
+                            continue;
+                        }
                         let Some(&(q, tq, _, w)) = points.get(j) else {
                             continue;
                         };
-                        if j == i {
-                            continue;
-                        }
                         let Some(d) = norm_up(q.x - p.x, q.y - p.y, q.z - p.z) else {
                             continue;
                         };
                         if d <= tp.min(tq) {
                             close.insert((v.min(w), v.max(w)));
+                        }
+                    }
+                }
+                if own.is_some() {
+                    let [cx, cy, cz] = cell;
+                    for [dx, dy, dz] in FORWARD_OFFSETS {
+                        let key = [
+                            cx.saturating_add(dx),
+                            cy.saturating_add(dy),
+                            cz.saturating_add(dz),
+                        ];
+                        if let Some(bucket) = grid.get(&key) {
+                            for &j in bucket {
+                                let Some(&(q, tq, _, w)) = points.get(j) else {
+                                    continue;
+                                };
+                                let Some(d) = norm_up(q.x - p.x, q.y - p.y, q.z - p.z) else {
+                                    continue;
+                                };
+                                if d <= tp.min(tq) {
+                                    close.insert((v.min(w), v.max(w)));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        // each scale's grid holds the vertices of that scale and of every coarser one
+        let mut grids: Vec<HashMap<[i64; 3], Vec<usize>>> =
+            (0..scales.len()).map(|_| HashMap::new()).collect();
+        for (i, &(p, _, own, _)) in points.iter().enumerate() {
+            for (&s, grid) in scales.iter().zip(grids.iter_mut()) {
+                if s > own {
+                    break;
+                }
+                grid.entry(grid_cell(s, p)).or_default().push(i);
+            }
+        }
+        for (i, &(p, tp, own, v)) in points.iter().enumerate() {
+            k.check_cancelled(OP)?;
+            let Ok(scale_idx) = scales.binary_search(&own) else {
+                continue;
+            };
+            let Some(grid) = grids.get(scale_idx) else {
+                continue;
+            };
+            let [cx, cy, cz] = grid_cell(own, p);
+            let reach: i64 = i64::from(own.is_some());
+            for dx in -reach..=reach {
+                for dy in -reach..=reach {
+                    for dz in -reach..=reach {
+                        let key = [
+                            cx.saturating_add(dx),
+                            cy.saturating_add(dy),
+                            cz.saturating_add(dz),
+                        ];
+                        for &j in grid.get(&key).into_iter().flatten() {
+                            if j == i {
+                                continue;
+                            }
+                            let Some(&(q, tq, _, w)) = points.get(j) else {
+                                continue;
+                            };
+                            let Some(d) = norm_up(q.x - p.x, q.y - p.y, q.z - p.z) else {
+                                continue;
+                            };
+                            if d <= tp.min(tq) {
+                                close.insert((v.min(w), v.max(w)));
+                            }
                         }
                     }
                 }
@@ -1220,8 +1304,83 @@ fn run_merge_boolean_with_driver(
     // edges are fitted tightly where a loose fit would raise the edge again
     // (`Caches::refit_loose_trims`)
     scope.kernel.with_loose_trim_refit(|k| {
-        merge_boolean_with_driver_in(k, brep1, brep2, operation, options, method, driver)
+        // (not upstream, tangency-labs/solidcraft#24694) a boolean refused because a merged
+        // vertex would reach a vertex it does not bound, on an operand with a loose vertex,
+        // runs once more with a curve meeting such a vertex only within half its tolerance of
+        // its edges' ends too (`Caches::loose_vertex_reach`). Every boolean that builds today
+        // keeps its result; when the second try fails too, the first error stands.
+        // A failure to prepare it leaves the first try as it is; a cancellation passes up.
+        let second = match second_try(k, &brep1, &brep2, &driver) {
+            Err(error) if stopped(&error) => return Err(error),
+            prepared => prepared.unwrap_or(None),
+        };
+        let first =
+            merge_boolean_with_driver_in(k, brep1, brep2, operation, options, method, driver);
+        let Err(error) = first else {
+            return first;
+        };
+        let Some((brep1, brep2, driver)) = second else {
+            return Err(error);
+        };
+        if !merged_vertex_reaches(&error) {
+            return Err(error);
+        }
+        k.check_cancelled(OP_BOOLEAN)?;
+        match k.with_loose_vertex_reach(|k| {
+            merge_boolean_with_driver_in(k, brep1, brep2, operation, options, method, driver)
+        }) {
+            Err(again) if !stopped(&again) => Err(error),
+            built_or_stopped => built_or_stopped,
+        }
     })
+}
+
+/// Copies of the operands and of the driver for a second try with
+/// [`Kernel::with_loose_vertex_reach`]; `None` when neither operand has a loose vertex.
+///
+/// # Errors
+///
+/// Those of the loose vertex search and of the copies.
+fn second_try(
+    k: &Kernel,
+    brep1: &Brep,
+    brep2: &Brep,
+    driver: &crate::boolean::merge::p3::DependencyMerge,
+) -> Result<Option<(Brep, Brep, crate::boolean::merge::p3::DependencyMerge)>> {
+    use crate::intersect::curve_class::p5::has_loose_vertex;
+
+    let Some(again) = driver.unstarted_copy() else {
+        return Ok(None);
+    };
+    if !has_loose_vertex(k, brep1)? && !has_loose_vertex(k, brep2)? {
+        return Ok(None);
+    }
+    Ok(Some((
+        brep1.clone_standing_for_self_keeping_definitions()?,
+        brep2.clone_standing_for_self_keeping_definitions()?,
+        again,
+    )))
+}
+
+/// Whether `error`, or an error it comes from, is a cancellation or a spent work limit.
+fn stopped(error: &SolidError) -> bool {
+    std::iter::successors(Some(error), |e| e.cause())
+        .any(|e| e.is_cancelled() || matches!(e, SolidError::OutOfFuel { .. }))
+}
+
+/// Whether `error`, or an error it comes from, is a merge refused because a merged vertex
+/// would reach a vertex it does not bound ([`BooleanFailure::MergedVertexReaches`]), and no
+/// cancellation.
+fn merged_vertex_reaches(error: &SolidError) -> bool {
+    use crate::error::boolean::BooleanFailure;
+    let chain = || std::iter::successors(Some(error), |e| e.cause());
+    !chain().any(SolidError::is_cancelled)
+        && chain().any(|e| {
+            matches!(
+                e.boolean_failure(),
+                Some(BooleanFailure::MergedVertexReaches { .. })
+            )
+        })
 }
 
 /// [`merge_boolean_with_driver`] in its trim refit mode.
@@ -3543,5 +3702,67 @@ mod tests {
             .flat_map(|i| (0..12_u32).map(move |ei| 100_000 + i64::from(i) * 100 + i64::from(ei)))
             .collect();
         assert_eq!(edge_tags, expected_edges);
+    }
+
+    #[test]
+    fn split_end_joins_single_and_multi_scale_match_exact_pairs() {
+        use crate::math::Vec3;
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::vertex;
+
+        let mut k = Kernel::default();
+        // Two boxes touching along the shared edge (x=10, y=10, z in [0,10]):
+        // vertices along that edge coincide while living on separate shells.
+        let a = create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let b = create_box(&mut k, Vec3::new(10.0, 10.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+        let combined = combine_disjoint_breps(&mut k, vec![a, b]).unwrap();
+
+        // Case 1: Single tolerance scale across all vertices (exercises the 14-cell half grid).
+        let single = split_end_joins(&k, &combined).unwrap();
+        assert_eq!(single.vertices.len(), 2);
+        assert_eq!(single.edges.len(), 1);
+        for &(keep, drop) in &single.vertices {
+            let p = combined.vertex(keep).unwrap().point;
+            let q = combined.vertex(drop).unwrap().point;
+            assert!((p - q).length() <= 1e-6);
+        }
+
+        // Case 2: Perturb one shared vertex slightly across a cell boundary within tol and mix
+        // tolerances (zero, tight 1e-6, and coarse 1e-2) so multi-scale grid runs.
+        let mut multi_b = combined;
+        let v_list = multi_b.vertex_list().to_vec();
+        let (keep0, drop0) = single.vertices[0];
+        multi_b.vertex_mut(drop0).unwrap().point += Vec3::new(2.0e-7, -2.0e-7, 1.0e-7);
+        for (idx, &v) in v_list.iter().enumerate() {
+            if v == keep0 || v == drop0 {
+                continue;
+            }
+            if idx % 3 == 0 {
+                multi_b.vertex_mut(v).unwrap().tolerance = 1.0e-2;
+            } else if idx % 3 == 1 && !single.vertices.iter().any(|&(a, b)| a == v || b == v) {
+                multi_b.vertex_mut(v).unwrap().tolerance = 0.0;
+            }
+        }
+        let multi = split_end_joins(&k, &multi_b).unwrap();
+        assert_eq!(multi.vertices, single.vertices);
+        assert_eq!(multi.edges, single.edges);
+        // Sanity check: every joined vertex pair still has live incident edges.
+        for &(keep, drop) in &multi.vertices {
+            assert!(!vertex::edges(&multi_b, keep, None).unwrap().is_empty());
+            assert!(!vertex::edges(&multi_b, drop, None).unwrap().is_empty());
+        }
+
+        // Case 3: Singleton vertex polls cancellation / fuel once before returning no joins,
+        // while an empty B-rep stays poll-free.
+        let empty_b = Brep::default();
+        let mut one_v_b = Brep::default();
+        let _ = one_v_b.add_vertex(Vec3::ZERO);
+        let mut k_zero_fuel = Kernel::default();
+        k_zero_fuel.set_cancel_token(crate::kernel::CancelToken::with_fuel(0));
+        assert!(split_end_joins(&k_zero_fuel, &empty_b).is_ok());
+        assert!(matches!(
+            split_end_joins(&k_zero_fuel, &one_v_b),
+            Err(SolidError::OutOfFuel { .. })
+        ));
     }
 }

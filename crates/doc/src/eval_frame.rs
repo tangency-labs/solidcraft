@@ -2365,15 +2365,26 @@ fn placed_profile(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, s
     }
     // A group's profile point on its lines and its turn about them.
     let place = |g: &frame::MemberGroup| -> Result<(Vec2, f64)> {
-        let at = match g.locate {
-            Some([x, y]) => {
+        // The command never saves both. The last release does when it edits a member with an `offset`
+        // it can't read: the `locate` it wrote is the newer choice.
+        let at = match (g.locate, g.offset) {
+            (Some([x, y]), _) => {
                 // A design file is hostile input: the command checks the point, a file may not.
                 if !(frame::within_profile_size(x) && frame::within_profile_size(y)) {
                     return Err(DocError::Invalid(format!("frame member `locate` must be two finite lengths within {} mm", frame::MAX_PROFILE_SIZE)));
                 }
                 located_point(origin, mirror, [x, y])
             }
-            None => frame::anchor_point(&regions, g.anchor),
+            (None, Some([a, b])) => {
+                if !(frame::within_offset(a) && frame::within_offset(b)) {
+                    return Err(DocError::Invalid(format!(
+                        "frame member `offset` must be two finite lengths within {} mm",
+                        2.0 * frame::MAX_PROFILE_SIZE
+                    )));
+                }
+                frame::anchor_point(&regions, g.anchor) - Vec2::new(a, b)
+            }
+            (None, None) => frame::anchor_point(&regions, g.anchor),
         };
         let turn = match &g.angle {
             Some(e) => val(vals, e, Kind::Angle)?,

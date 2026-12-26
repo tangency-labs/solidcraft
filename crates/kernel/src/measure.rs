@@ -7,7 +7,7 @@
 #[cfg(feature = "solidcore")]
 use solidcraft_kernel_api::Measures;
 use solidcraft_kernel_api::OpKind;
-use solidcraft_kernel_api::pull_side::{FaceFacts, Pull};
+use solidcraft_kernel_api::pull_side::{FaceFacts, NormalsPast, Pull};
 use solidcraft_kernel_api::record::{Plane, Vec3};
 
 pub use solidcraft_kernel_api::measure::{BodyMeasure, MassMeasure, TopoCounts};
@@ -188,6 +188,21 @@ pub fn pull_side_facts(b: &Body, pull: &Pull) -> Result<Vec<FaceFacts>> {
         Which::Solidcore => Solidcore.pull_side_facts(b, pull),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(unbuilt("pull_side_facts")),
+    }
+}
+
+/// Whether each face of `b` in `faces` (its face order) has an outward normal that turns more
+/// than `angle` (radians) from `pull`'s direction anywhere on it, in order ([`NormalsPast`]).
+///
+/// # Errors
+/// A body the kernel cannot read exactly (a mesh body), a pull with no direction, an angle
+/// outside a half turn, a face the body doesn't have.
+pub fn normals_past(b: &Body, faces: &[usize], pull: &Pull, angle: f64) -> Result<Vec<NormalsPast>> {
+    match which(OpKind::Measure) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.normals_past(b, faces, pull, angle),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("normals_past")),
     }
 }
 

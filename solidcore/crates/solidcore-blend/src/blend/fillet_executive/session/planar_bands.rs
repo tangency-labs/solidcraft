@@ -207,10 +207,22 @@ fn band(target: &Brep, solver: &SolverObject, rail: usize) -> Result<Option<Band
         .get(rail)
         .copied()
         .ok_or_else(|| missing(BandInput::ChamferSetback))?;
-    let inward_offset = offsets
+    let other_offset = offsets
         .get(other_rail)
         .copied()
         .ok_or_else(|| missing(BandInput::OtherOffset))?;
+    let own_offset = offsets
+        .get(rail)
+        .copied()
+        .ok_or_else(|| missing(BandInput::FirstOffset))?;
+    // The other support's inward side is the one this rail's foot is on. Its own offset alone
+    // does not tell it: the offset of the support an angle is measured from is 0 or negative
+    // where the wall leans as far as the angle or further. (An extrusion along the plane's
+    // normal is square to the plane, so there the second term is 0.)
+    let inward_offset = match other.kind() {
+        SurfaceKind::Plane(p) => other_offset - own_offset * p.evaluate_normal().dot(plane_normal),
+        _ => other_offset,
+    };
     if !(width.is_finite() && width > 0.0 && inward_offset.is_finite() && inward_offset != 0.0) {
         return Err(SolidError::invalid_input(OP, "invalid constant band width"));
     }
@@ -583,6 +595,18 @@ fn closest_feet(
 /// is `gap^2 - widths^2 < -(2 widths - rounding) rounding`, compared exactly. A rounding
 /// that reaches the widths leaves no gap proved under them: at such a size the coordinates
 /// do not tell the two bands apart.
+/// The one coincidence rule of two parallel bands on a face: their rims meet, and do not
+/// overlap, while the gap between the bands' edges falls short of their widths by no more than
+/// the edges' tolerance (or the coordinates' roundings, where those are larger). Within it the
+/// two rims are one line and the face between them has no extent: the blends build the
+/// face's limiting topology, as at the size where they meet exactly (a roof of two chamfers
+/// at half a rib's width, built at that width a part per billion over as at it). Bands that
+/// are not parallel meet at a point where a corner strip may still need the face beside it
+/// (an open bound): those are compared to the roundings only.
+pub(super) fn meeting_slack(rounding: f64, tolerance: f64) -> f64 {
+    rounding.max(tolerance)
+}
+
 fn gap_proved_under(
     gap_squared: &[f64],
     exact_widths: &[f64],
@@ -679,7 +703,7 @@ pub(super) fn retained_contact(
     // ([`crate::geom::tol::within_contact_tol`]): `gamma(32)` of the largest coordinate
     // involved.
     let size = foot_a.max_dimension().max(foot_b.max_dimension()) + widths;
-    let rounding = crate::nurbs::math::gamma(32) * size;
+    let rounding = meeting_slack(crate::nurbs::math::gamma(32) * size, tolerance);
     let overlapping = gap_proved_under(&gap_squared, &exact_widths, widths, rounding)?;
     let rho = a
         .offsets

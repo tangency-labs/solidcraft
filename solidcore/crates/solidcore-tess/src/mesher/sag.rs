@@ -323,7 +323,7 @@ impl<'a> Poles<'a> {
 
     /// Whether each direction is collapsed at the node of parameters `q`.
     fn at(&self, q: [f64; 2]) -> [bool; 2] {
-        let key = [q[0].to_bits(), q[1].to_bits()];
+        let key = q.map(|x| if x == 0.0 { 0 } else { x.to_bits() });
         if let Some(f) = self.flags.borrow().get(&key) {
             return *f;
         }

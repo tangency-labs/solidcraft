@@ -92,6 +92,7 @@ fn schemas_and_the_key_check_agree() {
         &[
             "body_name",
             "body_names",
+            "copies_keep_side",
             "curves",
             "depth",
             "direction",
@@ -99,6 +100,7 @@ fn schemas_and_the_key_check_agree() {
             "extend",
             "flip",
             "name",
+            "operation",
             "participants",
             "pull",
             "sketch",
