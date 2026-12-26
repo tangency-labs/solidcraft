@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/stitch-wall-inside-a-floor-0.73.0.sc` | SolidCraft | made for the test, not from anyone's model: two flat floors of 100 x 60 mm, each stitched with a wall of 60 x 30 mm that stands inside it, saved with SolidCraft 0.73.0 (#24356) | MIT OR Apache-2.0 |

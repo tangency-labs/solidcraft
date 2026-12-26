@@ -7342,6 +7342,51 @@ mod tests {
         }
     }
 
+    /// `stitch-wall-inside-a-floor-0.73.0.sc`, written by the 0.73.0 release CLI: the floor and wall
+    /// of the test above stitched ("Floor first"), and the same pair 100 further along y stitched
+    /// the other way round ("Wall first"). Each is 100 x 60 + 60 x 30 = 7800 mm2 in two shells, the
+    /// floor's 4 edges and corners and the wall's 4, all 8 edges free. The release knew no
+    /// `divide_faces`, so nothing is divided: the file opens as it was saved, the rebuild finds
+    /// nothing different, and it is the same again rebuilt from the design alone and computed
+    /// anew. An edit that doesn't name the option leaves it so; one that asks for it joins the pair.
+    #[test]
+    fn a_stitch_of_a_wall_inside_a_floor_saved_by_0_73_0_stays_apart() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/stitch-wall-inside-a-floor-0.73.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        let as_saved = |s: &Session, when: &str| {
+            assert_eq!(s.world_state().unwrap().bodies.len(), 2, "{when}");
+            for (stitch, name) in [("Floor first", "Floor"), ("Wall first", "Wall2")] {
+                assert_eq!(topology(s, name), [2, 8, 8, 2, 8], "{when}: {name}");
+                assert!((area(s, name) - 7800.0).abs() < 1e-6, "{when}: {name}: {}", area(s, name));
+                let result = s.model.result(s.doc.find_feature(stitch).unwrap().id).unwrap();
+                let open = format!("Stitch result `{name}` remains open (boundary edges: 8).");
+                assert!(result.error.is_none(), "{when}: {:?}", result.error);
+                assert_eq!(result.warning, Some(open), "{when}");
+            }
+            assert!(!s.doc.to_json().contains("divide_faces"), "{when}");
+        };
+        as_saved(&s, "opened");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("came out differently") && !said.contains("failed"), "{said}");
+        as_saved(&s, "rechecked");
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        as_saved(&cold, "rebuilt from the design alone");
+        let r = run(&mut s, "timeline.compute_all", json!({}));
+        assert_eq!(r["errors"], json!(0), "{r}");
+        as_saved(&s, "computed anew");
+
+        let mut edit = json!({"feature": "Floor first", "command": "surface.stitch", "params": {"bodies": ["Floor", "Wall"]}});
+        run(&mut s, "timeline.redefine", edit.clone());
+        as_saved(&s, "edited without the option");
+        edit["params"]["divide_faces"] = json!(true);
+        run(&mut s, "timeline.redefine", edit);
+        assert_eq!(topology(&s, "Floor"), [3, 13, 10, 1, 10], "joined as in the test above");
+        assert_eq!(on_the_foot_line(&s, "Floor"), [[0, 20], [20, 80], [20, 80], [80, 100]]);
+        assert!((area(&s, "Floor") - 7800.0).abs() < 1e-6, "{}", area(&s, "Floor"));
+        assert_eq!(topology(&s, "Wall2"), [2, 8, 8, 2, 8], "the other Stitch is left as it was");
+    }
+
     /// Where else a wall 30 high can stand on the floor. `out` is the floor's outer edges, `line`
     /// the edges on the lines it is divided along, `foot` the walls' edges on them (a second edge
     /// each beside the floor's, since no edge joins three faces) and off the floor, and `rest` the
