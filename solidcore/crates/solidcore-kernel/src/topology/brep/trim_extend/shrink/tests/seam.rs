@@ -158,29 +158,75 @@ fn a_whole_cone_s_rims_are_pulled_back_along_its_rulings() {
     assert!(l < s && s - l <= short_of(TOL, 21.0), "{l} against {s}");
 }
 
-/// The circle of radius 10 about z, from (10, 0) round to it again, sheared up to z = 14 + 0.3 y:
-/// the rational quadratic net of its four quarters mapped by it, which maps the curve with it.
-fn slanted_rim() -> Curve {
+/// The curve on the cylinder of radius 10 about z, from (10, 0) round to it again, whose heights at
+/// the nine points of the circle's rational quadratic net (its four quarters) are `z`.
+fn round_at(z: [f64; 9]) -> Curve {
     let w = std::f64::consts::FRAC_1_SQRT_2;
-    let p = |x: f64, y: f64, wt: f64| CPoint {
-        x: x * wt,
-        y: y * wt,
-        z: (14.0 + 0.3 * y) * wt,
-        w: wt,
-    };
-    let net = [
-        p(10.0, 0.0, 1.0),
-        p(10.0, 10.0, w),
-        p(0.0, 10.0, 1.0),
-        p(-10.0, 10.0, w),
-        p(-10.0, 0.0, 1.0),
-        p(-10.0, -10.0, w),
-        p(0.0, -10.0, 1.0),
-        p(10.0, -10.0, w),
-        p(10.0, 0.0, 1.0),
+    let xy = [
+        (10.0, 0.0),
+        (10.0, 10.0),
+        (0.0, 10.0),
+        (-10.0, 10.0),
+        (-10.0, 0.0),
+        (-10.0, -10.0),
+        (0.0, -10.0),
+        (10.0, -10.0),
+        (10.0, 0.0),
     ];
+    let net: Vec<CPoint> = xy
+        .iter()
+        .zip(z)
+        .enumerate()
+        .map(|(i, (&(x, y), z))| {
+            let w = if i % 2 == 0 { 1.0 } else { w };
+            CPoint {
+                x: x * w,
+                y: y * w,
+                z: z * w,
+                w,
+            }
+        })
+        .collect();
     let knots = [0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0];
     Curve::from(BSplineCurve::from_data(3, 8, 11, 2, &net, &knots).unwrap())
+}
+
+/// The circle of radius 10 sheared up to z = 14 + 0.3 y: its net mapped by it, which maps the curve
+/// with it.
+fn slanted_rim() -> Curve {
+    round_at([14.0, 17.0, 17.0, 17.0, 14.0, 11.0, 11.0, 11.0, 14.0])
+}
+
+/// The whole cylinder of radius 10 up to `rim`, which starts and ends at (10, 0, `z`).
+fn up_to_rim(k: &mut Kernel, rim: Curve, z: f64) -> (Brep, FaceId) {
+    let surface = round_surface(k, 10.0, 10.0, 20.0);
+    face_on(
+        k,
+        surface,
+        vec![
+            (circle(0.0, 10.0), OrientType::Same),
+            (line([10.0, 0.0, 0.0], [10.0, 0.0, z]), OrientType::Same),
+            (rim, OrientType::Opposite),
+            (line([10.0, 0.0, z], [10.0, 0.0, 0.0]), OrientType::Same),
+        ],
+    )
+}
+
+/// A closed rim that dips to the seam from both sides (its net level at z = 15 but for its ends at
+/// 14, so it leaves them at a slope of 1 in 10) turns a corner there: its ends move apart, by twice
+/// the distance times the slope's sine, and no one edge joins them. Refused as that.
+#[test]
+fn a_closed_rim_with_a_corner_on_the_seam_is_refused() {
+    let mut k = Kernel::default();
+    let rim = round_at([14.0, 15.0, 15.0, 15.0, 15.0, 15.0, 15.0, 15.0, 14.0]);
+    let cut = up_to_rim(&mut k, rim, 14.0);
+    let e = edge_at(&k, &cut.0, [-10.0, 0.0, 15.0]);
+    match shrink_trim(&mut k, &cut.0, cut.1, &[e], 1.0) {
+        Err(SolidError::Unsupported { reason, .. }) => {
+            assert!(reason.contains("a corner on the seam"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 /// The whole cylinder of radius 10 cut at a slant, by z = 14 + 0.3 y, steepest across the seam:
@@ -196,17 +242,7 @@ fn slanted_rim() -> Curve {
 #[test]
 fn a_slanted_rim_crosses_the_seam_away_from_its_own_end() {
     let mut k = Kernel::default();
-    let surface = round_surface(&k, 10.0, 10.0, 20.0);
-    let cut = face_on(
-        &mut k,
-        surface,
-        vec![
-            (circle(0.0, 10.0), OrientType::Same),
-            (line([10.0, 0.0, 0.0], [10.0, 0.0, 14.0]), OrientType::Same),
-            (slanted_rim(), OrientType::Opposite),
-            (line([10.0, 0.0, 14.0], [10.0, 0.0, 0.0]), OrientType::Same),
-        ],
-    );
+    let cut = up_to_rim(&mut k, slanted_rim(), 14.0);
     let rim = edge_at(&k, &cut.0, [0.0, 10.0, 17.0]);
     let round: f64 = (0..64)
         .map(|i| {
