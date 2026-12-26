@@ -310,6 +310,8 @@ fn revolve_axis_hint(locale: Locale, text: &str) -> Option<String> {
 /// The catalog ids of a Delete Face's note of the faces it deleted beyond its pick, the one-face
 /// form of each before the other.
 const DELETE_FACE_GREW: &[&str] = &[
+    "diagnostic.delete_face_grew_continued_one",
+    "diagnostic.delete_face_grew_continued",
     "diagnostic.delete_face_grew_enclosed_one",
     "diagnostic.delete_face_grew_enclosed",
     "diagnostic.delete_face_grew_emptied_one",
@@ -1605,7 +1607,13 @@ mod tests {
     fn delete_face_grown_note_is_translated_with_its_count() {
         install();
         use solidcraft_engine::kernel::Growth;
-        let growths = [(Growth::Enclosed, "enclosed"), (Growth::Emptied, "emptied"), (Growth::Stranded, "stranded"), (Growth::Lump, "lump")];
+        let growths = [
+            (Growth::Continued, "continued"),
+            (Growth::Enclosed, "enclosed"),
+            (Growth::Emptied, "emptied"),
+            (Growth::Stranded, "stranded"),
+            (Growth::Lump, "lump"),
+        ];
         for (growth, key) in growths {
             let note = |faces: Vec<usize>| solidcraft_engine::doc::GrownFaces { body: "Plate".into(), faces, growth }.notice();
             let (one, three) = (note(vec![6]), note(vec![6, 7, 8]));

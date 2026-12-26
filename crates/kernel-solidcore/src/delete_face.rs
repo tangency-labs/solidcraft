@@ -847,14 +847,20 @@ pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<Grown> {
         return Err(refused);
     }
     // Each rule gives the larger selections to try, in order; the first that heals wins.
+    let continued = || vec![other_pieces(body, &rec, &del)];
     let enclosed = || vec![enclosed_faces(&rec, &del)];
     let emptied = || emptied_rounds(body, &rec, &del);
     let stranded = || if refused.to_string().contains(OPEN_GAP) { vec![stranded_faces(&rec, &del)] } else { Vec::new() };
     let lump = || fallen_lump(body, &rec, &del).into_iter().collect();
     // The faces an open-gap refusal names are tried before the corner solve's guess: the
     // refusal has already healed with them.
-    let rules: [(Growth, &dyn Fn() -> Vec<Vec<usize>>); 4] =
-        [(Growth::Enclosed, &enclosed), (Growth::Stranded, &stranded), (Growth::Emptied, &emptied), (Growth::Lump, &lump)];
+    let rules: [(Growth, &dyn Fn() -> Vec<Vec<usize>>); 5] = [
+        (Growth::Continued, &continued),
+        (Growth::Enclosed, &enclosed),
+        (Growth::Stranded, &stranded),
+        (Growth::Emptied, &emptied),
+        (Growth::Lump, &lump),
+    ];
     for (growth, sets) in rules {
         for added in sets() {
             if added.is_empty() {
@@ -960,6 +966,37 @@ fn emptied_rounds(body: &Body, rec: &Brep, del: &BTreeSet<usize>) -> Vec<Vec<usi
         rounds.push(set.difference(del).copied().collect());
     }
     rounds
+}
+
+/// The faces [`Growth::Continued`] adds, for a pick of curved faces only: those that run on from
+/// a picked one, or from one added, on the same surface ([`crate::surface_kind::same_face_record_surface`])
+/// with the same side out. A line the user split a face along ([`Body::split_keep`]) is not crossed.
+fn other_pieces(body: &Body, rec: &Brep, del: &BTreeSet<usize>) -> Vec<usize> {
+    if !one_round(rec, del) && !round_chain(rec, del) {
+        return Vec::new();
+    }
+    let tol = (body.size() * 1e-7).max(1e-9) * 100.0;
+    let keep = body.split_keep();
+    let one_surface = |f: usize, g: usize| {
+        let sense = |f| crate::offset::record_face_sense(rec, f);
+        matches!((rec.faces.get(f), rec.faces.get(g)), (Some(a), Some(b)) if crate::surface_kind::same_face_record_surface(a, b, tol))
+            && sense(f) == sense(g)
+    };
+    let mut all = del.clone();
+    let mut next: Vec<usize> = del.iter().copied().collect();
+    while let Some(f) = next.pop() {
+        for e in crate::offset::face_edges(rec, f) {
+            let beside = rec.edges.get(e as usize).map(faces_of).unwrap_or_default();
+            for g in beside {
+                let split = || !keep.is_empty() && crate::heal::on_split_line(&crate::heal::edge_points(rec, e), keep);
+                if !all.contains(&g) && one_surface(f, g) && !split() {
+                    all.insert(g);
+                    next.push(g);
+                }
+            }
+        }
+    }
+    all.difference(del).copied().collect()
 }
 
 /// Faces left with no edge on the rest of the body once `del` goes: every edge of theirs is

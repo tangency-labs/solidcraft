@@ -9,6 +9,9 @@ use crate::record::brep;
 /// Why a delete grown past the pick (`delete_faces_grown`) deleted faces beyond it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Growth {
+    /// The other pieces of a picked curved face, which the body holds as several faces on one
+    /// surface: a round opened by a later cut and parted along its surface's seam.
+    Continued,
     /// Faces whose every edge borders the pick: a blind hole's floor when its wall is picked.
     Enclosed,
     /// Neighbours the heal shrinks to nothing: the rest of a wedge or tetra, the other wall of
