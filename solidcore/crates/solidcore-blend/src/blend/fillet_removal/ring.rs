@@ -1508,16 +1508,7 @@ impl RingFilletRemoval {
         let far_vertex = edge_vertex(edge::start_vertex(b, far)?, far)?;
         // (status ignored)
         ignore_status(set_vertex_point(k, b, rail_vertex, self.new_vertex))?;
-        let tangent = |b: &Brep, e: EdgeId| -> Result<Vec3> {
-            let c = edge_curve(b, e)?;
-            let pv = c.evaluate(k, edge::interval(b, e)?.evaluate(0.5), 1, true, true)?;
-            pv.get(1).copied().ok_or_else(|| null("short evaluation"))
-        };
-        let orient = if tangent(b, far)?.dot(tangent(b, rail)?) > 0.0 {
-            OrientType::Same
-        } else {
-            OrientType::Opposite
-        };
+        let orient = self.runs_with(k, b, far, rail)?;
         let rail_tol = edge::tolerance(b, rail)?;
         let far_ivl = edge::interval(b, far)?;
         // deletes the rail's curve and UV trims
@@ -1563,6 +1554,51 @@ impl RingFilletRemoval {
         let domain = kept.union(&Extent2d::from_extent3d(&bounds));
         crate::topology::face::p2::set_uv_domain(b, neighbour, &domain)?;
         Ok(())
+    }
+
+    /// Whether the rail `other` runs the way `rail` does: their tangents at the middle of
+    /// `rail` and across from it.
+    ///
+    /// Not upstream (T-7756): `other`'s tangent is taken across from `rail`'s middle, not at
+    /// its own. A rail joined from two pieces starts where they met, and a plug's rim where its
+    /// seam is, away from the other rail's start: the rails' middles are then a quarter turn
+    /// or more apart, and their tangents there say nothing of the way they run.
+    /// A drop that fails takes the tangent at `other`'s own middle, so it never stops a
+    /// removal on its own.
+    fn runs_with(&self, k: &Kernel, b: &Brep, rail: EdgeId, other: EdgeId) -> Result<OrientType> {
+        // (SmCurve's default: non-zero tangents)
+        let pv = edge_curve(b, rail)?.evaluate(
+            k,
+            edge::interval(b, rail)?.evaluate(0.5),
+            1,
+            true,
+            true,
+        )?;
+        let [mid, along, ..] = pv.as_slice() else {
+            return Err(null("short evaluation"));
+        };
+        let c = edge_curve(b, other)?;
+        let ivl = edge::interval(b, other)?;
+        let at = c
+            .drop_point(
+                k,
+                &ivl,
+                *mid,
+                None,
+                self.tol_3d,
+                None,
+                SolverOperation::Minimize,
+            )
+            .ok()
+            .filter(|d| d.success)
+            .map_or_else(|| ivl.evaluate(0.5), |d| d.parameter);
+        let pv = c.evaluate(k, at, 1, true, true)?;
+        let across = pv.get(1).copied().ok_or_else(|| null("short evaluation"))?;
+        Ok(if along.dot(across) > 0.0 {
+            OrientType::Same
+        } else {
+            OrientType::Opposite
+        })
     }
 
     /// `CollectRingTopology`: the rails, the tangent faces, the rails' vertices, the
@@ -2422,50 +2458,7 @@ impl RingFilletRemoval {
 
         let survive_edge = self.rail(0)?;
         let delete_edge = self.rail(1)?;
-        // (SmCurve's default: non-zero tangents)
-        let pv = {
-            let c = edge_curve(b, survive_edge)?;
-            c.evaluate(
-                k,
-                edge::interval(b, survive_edge)?.evaluate(0.5),
-                1,
-                true,
-                true,
-            )?
-        };
-        let [mid0, pv0, ..] = pv.as_slice() else {
-            return Err(null("short evaluation"));
-        };
-        let pv0 = *pv0;
-        // Not upstream (T-7756): rail 1's tangent across from rail 0's middle, not at its
-        // own middle. A rail joined from two pieces starts where they met, away from the
-        // other rail's start, and the rails' middles are then a quarter turn or more apart.
-        // A drop that fails keeps the tangent at rail 1's own middle, as before, so it
-        // never stops a removal on its own.
-        let pv1 = {
-            let c = edge_curve(b, delete_edge)?;
-            let ivl = edge::interval(b, delete_edge)?;
-            let at = c
-                .drop_point(
-                    k,
-                    &ivl,
-                    *mid0,
-                    None,
-                    self.tol_3d,
-                    None,
-                    SolverOperation::Minimize,
-                )
-                .ok()
-                .filter(|d| d.success)
-                .map_or_else(|| ivl.evaluate(0.5), |d| d.parameter);
-            let pv = c.evaluate(k, at, 1, true, true)?;
-            pv.get(1).copied().ok_or_else(|| null("short evaluation"))?
-        };
-        let orient = if pv0.dot(pv1) > 0.0 {
-            OrientType::Same
-        } else {
-            OrientType::Opposite
-        };
+        let orient = self.runs_with(k, b, survive_edge, delete_edge)?;
 
         let new_ivl = new_edge_curve.natural_interval();
         // deletes the rail's curve and UV trims
