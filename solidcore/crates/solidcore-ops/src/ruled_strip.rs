@@ -50,6 +50,20 @@ pub fn cut_away(step: [f64; 3], direction: [f64; 3], eps: f64) -> bool {
     kernel::cut_away(vec(step), vec(direction), eps)
 }
 
+/// The direction square to the normals of two different faces, where a round corner between a strip
+/// off each turns its ruling about that one, and not about the normals' bisector
+/// ([`kernel::corner_axis`]). Each strip as the unit directions of its edge, of its face's normal
+/// and of its ruling at the corner.
+#[must_use]
+pub fn corner_axis(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> Option<[f64; 3]> {
+    let strip = |[along, normal, ruling]: [[f64; 3]; 3]| kernel::AtCorner {
+        along: vec(along),
+        normal: vec(normal),
+        ruling: vec(ruling),
+    };
+    kernel::corner_axis(strip(a), strip(b)).map(|axis| [axis.x, axis.y, axis.z])
+}
+
 /// How many times a strip up to a target is halved while it folds ([`up_to_target`]).
 pub const FOLD_HALVINGS: usize = 60;
 /// How many times the length between the last strip that folded and the first that did not is

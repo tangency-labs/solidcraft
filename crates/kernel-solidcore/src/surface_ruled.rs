@@ -1094,7 +1094,8 @@ struct End {
     at: Vec3,
     ruling: Vec3,
     top: Vec3,
-    /// The unit tangent of the strip's far edge there, and the face's normal.
+    /// The unit tangent of the edge, that of the strip's far edge, and the face's normal there.
+    along: Vec3,
     tangent: Vec3,
     normal: Vec3,
 }
@@ -1134,7 +1135,7 @@ impl Strip {
         let kind = if sampled.planar { Kind::Plane { o: first.0, t: first.1, r: first.3 } } else { Kind::Ruled };
         let line = sampled.planar && base.degree == 1 && base.ctrl.len() == 2 && sampled.affine.is_some();
         let tangent = |f: f64| point_tangent(&top, f).and_then(|(_, t)| t.normalized()).unwrap_or(first.1);
-        let end = |(p, _, n, r): (Vec3, Vec3, Vec3, Vec3), tan: Vec3| End { at: p, ruling: r, top: p + r * d, tangent: tan, normal: n };
+        let end = |(p, t, n, r): (Vec3, Vec3, Vec3, Vec3), tan: Vec3| End { at: p, ruling: r, top: p + r * d, along: t, tangent: tan, normal: n };
         let cone = match sampled.affine {
             Some(Affine::Radial { c, a, scale, .. }) if !sampled.planar && (scale - 1.0).abs() > 1e-12 => Some((c, a)),
             _ => None,
@@ -1473,11 +1474,16 @@ impl Joint {
             return Ok(Joint::Mitre { at: vertex, m, incoming: own(a, ea), outgoing: own(b, eb) });
         }
         // Rounded: the incoming ruling turned into the outgoing one about an axis both keep the
-        // same angle to (the reference direction, or the faces' normal: a cone), else about the
-        // axis square to both (a flat sector).
+        // same angle to (the reference direction, the direction square to the normals of two
+        // different faces, or the faces' normal: a cone), else about the axis square to both (a
+        // flat sector).
         let mut axes: Vec<Vec3> = Vec::new();
         if let RuledMode::Angle { reference: Some(r), .. } = mode {
             axes.push(*r);
+        }
+        let corner = |e: &End| [e.along, e.normal, e.ruling].map(a3);
+        if let Some([x, y, z]) = solidcore_ops::ruled_strip::corner_axis(corner(ea), corner(eb)) {
+            axes.push(Vec3::new(x, y, z));
         }
         if let Some(n) = (ea.normal + eb.normal).normalized() {
             axes.push(n);
@@ -1711,6 +1717,64 @@ mod tests {
             assert_eq!(on_edges_of(&s, &b), 4);
             let sewn = crate::stitch(&[&s], 0.0).unwrap();
             assert_eq!((sewn.face_count(), shared(&sewn), uses(&sewn).len()), (faces, joins, uses(&s).len()), "{r:?}");
+        }
+    }
+
+    /// A strip `width` wide with a round corner, leaning by `lean` degrees from the walls' normal, off
+    /// the level top edges (at z = 20, each `len` long) of two walls of a prism that turn by `turn`
+    /// degrees at the origin.
+    fn round_a_wall_corner(turn: f64, len: f64, width: f64, lean: f64) -> Body {
+        let (s, c) = turn.to_radians().det_sin_cos();
+        let outer = Loop2::polygon(&[Vec2::new(-len, 0.0), Vec2::ZERO, Vec2::new(len * c, len * s), Vec2::new(-len, 2.0 * len)]);
+        let prism = crate::extrude(&Plane::XY, &[Region2 { outer, holes: vec![] }], 0.0, 20.0).unwrap().pop().unwrap();
+        let rim = [Vec3::new(-0.5 * len, 0.0, 20.0), Vec3::new(0.5 * len * c, 0.5 * len * s, 20.0)];
+        let mode = RuledMode::Angle { angle: lean.to_radians(), reference: None };
+        let r = Ruled { corners: RuledCorners::Round, ..ruled(mode, width, Vec3::new(-0.5 * len, 0.0, 10.0)) };
+        ruled_surface(&prism, &rim, &r).unwrap_or_else(|e| panic!("{turn}° at {lean}°: {e}"))
+    }
+
+    /// Strips off two upright walls, leaning by α from the walls' normal, with a round corner
+    /// (#41463): it leans by α all the way round, a cone about the upright, so it is
+    /// w² / 2 · cos α · T for walls that turn by T, a flat fan where α is 0, and no point of the
+    /// strip rises more than w · sin α over the edges. Walls 10 long that turn by 50°, 1 wide, and
+    /// 12 long, 60°, 2 wide; it was 0.647 mm² instead of 0.436 in the first at 1°, and 0.42 mm
+    /// over the strips.
+    #[test]
+    fn a_round_corner_between_two_walls_leans_as_its_strips_do() {
+        for (turn, len, width) in [(50.0, 10.0, 1.0), (60.0, 12.0, 2.0), (80.0, 10.0, 1.0)] {
+            for lean in [0.0, 0.1, 1.0, 3.0, 5.0, 20.0, 54.3, 60.0, 80.0] {
+                let s = round_a_wall_corner(turn, len, width, lean);
+                let told = format!("{turn}° at {lean}°");
+                let (up, out) = f64::to_radians(lean).det_sin_cos();
+                let corner = width * width / 2.0 * out * f64::to_radians(turn);
+                let want = 2.0 * len * width + corner;
+                assert!((area(&s) - want).abs() < 0.05 * corner, "{told}: {} vs {want}", area(&s)); // (measured on meshes)
+                assert_eq!((s.face_count(), shared(&s)), (3, 2), "{told}");
+                let bb = measure(&s).unwrap().bbox;
+                assert!((bb.max.z - 20.0 - width * up).abs() < 1e-4 && (bb.min.z - 20.0).abs() < 1e-6, "{told}: {bb:?}");
+                let cone = (0..s.face_count()).any(|i| match face_surface(&s, i) {
+                    Some(FaceSurface::Cone { half_angle, .. }) => (half_angle - (90.0 - lean).to_radians()).abs() < 1e-6,
+                    _ => false,
+                });
+                assert!(cone || lean == 0.0, "{told}: a cone of the strips' lean");
+            }
+        }
+    }
+
+    /// Across a flat top the corner still turns about the top's normal, and with a pull direction
+    /// about that: a box's top edges, 10 long, 2 wide, at 30° from the top's normal or from up,
+    /// so each corner is a quarter cone of π / 4 · 2 · (2 · sin 30°).
+    #[test]
+    fn a_round_corner_on_one_face_turns_about_its_normal() {
+        let b = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let rim = [Vec3::new(5.0, 0.0, 10.0), Vec3::new(10.0, 5.0, 10.0)];
+        let (top, front) = (Vec3::new(5.0, 5.0, 10.0), Vec3::new(5.0, 0.0, 5.0));
+        let lean = 30f64.to_radians();
+        for (reference, face) in [(None, top), (Some(Vec3::Z), top), (Some(Vec3::Z), front)] {
+            let r = Ruled { corners: RuledCorners::Round, ..ruled(RuledMode::Angle { angle: lean, reference }, 2.0, face) };
+            let s = ruled_surface(&b, &rim, &r).unwrap();
+            let want = 40.0 + PI / 4.0 * 2.0 * 2.0 * lean.det_sin();
+            assert!((area(&s) - want).abs() < 0.01, "{r:?}: {} vs {want}", area(&s)); // (measured on meshes)
         }
     }
 

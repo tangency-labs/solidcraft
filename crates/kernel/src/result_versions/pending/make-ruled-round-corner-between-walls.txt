@@ -1,0 +1,1 @@
+make: Ruled Surface: a round corner between strips off two walls leans as the strips do, a cone about the direction square to both walls' normals (#41463)

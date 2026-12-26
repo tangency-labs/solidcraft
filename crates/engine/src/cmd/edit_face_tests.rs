@@ -158,6 +158,38 @@ fn ruled_strips_saved_by_0_72_0_are_as_wide_as_asked_and_keep_their_handles() {
     assert_eq!(r["errors"], json!(0), "{r}");
 }
 
+/// #41463: `ruled-round-corner-between-walls-0.73.0.sc` was saved by the 0.73.0 release CLI from the
+/// issue's script: two walls 20 high along (-10, 0), (0, 0) and (6.427876, -7.660444), which turn
+/// by 50 degrees, and a `surface.ruled` strip `R` 1 wide off their top edges at 1 degree with a round
+/// corner, then `surface.offset` of that corner by 0.1 (`O`). There the corner went up and over,
+/// 0.647 mm², `R` was 20.6469 mm² and `O` 0.3994.
+///
+/// Opened, both are kept as saved and said to have come out differently, and Undo shows them
+/// rebuilt: the corner leans by 1 degree all round, 1² / 2 · cos 1° · 50° = 0.43626 mm² beside the
+/// strips' 20, and the offset, whose pick lay on the corner, is still the corner's: moved by 0.1
+/// along a cone that leans by 1 degree, it changes by 0.1 · sin 1° · 50° = 0.0015 mm² at most.
+#[test]
+fn a_ruled_round_corner_saved_by_0_73_0_is_kept_and_leans_as_its_strips_when_rebuilt() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/ruled-round-corner-between-walls-0.73.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    let areas = |s: &Session| {
+        let st = s.world_state().unwrap();
+        ["R", "O"].map(|name| st.body(name).unwrap().measure().unwrap().area)
+    };
+    let [strip, offset] = areas(&s);
+    assert!((strip - 20.646_85).abs() < 1e-3 && (offset - 0.399_35).abs() < 1e-3, "kept as saved: {strip}, {offset}");
+    run(&mut s, "edit.undo", json!({}));
+    let corner = 0.436_266;
+    let [strip, offset] = areas(&s);
+    assert!((strip - 20.0 - corner).abs() < 5e-3, "rebuilt: {strip}");
+    assert!((offset - corner).abs() < 5e-3, "rebuilt: {offset}");
+    let r = run(&mut s, "timeline.compute_all", json!({}));
+    assert_eq!(r["errors"], json!(0), "{r}");
+}
+
 /// #40675: a flat strip 6 wide inside a spline bent like a horseshoe, 10 wide at its neck. Its
 /// tightest bend on that side has a radius of 8.06, so no ruling reaches another beside it, but at
 /// the neck the strip's two arms would run over each other: its far edge would cross itself, which
