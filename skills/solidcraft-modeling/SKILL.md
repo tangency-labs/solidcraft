@@ -88,6 +88,7 @@ With only the MCP tools, a part with many steps, computed positions or loops goe
 - **Final look:** one `screenshot {"source":"model","view":"iso","width":480,"height":320}`. Use `"view":"top"` for features inside walls, which the iso view hides. For parts inside others, `"hide": ["Housing"]` or `"opacity": [{"percent": 25, "bodies": ["Housing"]}]` changes that one picture only; never make a material see-through for it.
   - For a design with several bodies, add `"labels":"bodies"` to match their names to the picture. The reply also lists visible bodies without a callout and bodies the camera cannot see.
   - `width` and `height` apply only to model renders.
+  - Model renders and `solidcraft-cli snapshot` leave out canvases and decals (the plain body shows), and the reply does not say so (#33846). `browser.find {"kinds": ["canvas"]}` lists the canvases in the design. To see them, take a window screenshot from a bridged server (`"source":"window"`).
   - When the server is bridged, `source` defaults to the whole app window and `view` also turns the user's camera, so pass `"source":"model"` and leave out `view` unless the user wants the camera moved.
 
 ## Finish
