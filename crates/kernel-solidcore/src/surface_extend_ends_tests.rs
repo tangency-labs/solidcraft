@@ -266,7 +266,7 @@ fn a_side_that_ends_on_its_neighbour_is_cut_all_along_by_what_it_reaches() {
     }
 }
 
-/// The wall 25 high and the line y = 27.5 − 7 (x − 20) / 24: the side's middle is 14.5833 under it, 14
+/// The L's wall 35 high, 25 of it over the foot, and the line y = 27.5 − 7 (x − 20) / 24: the side's middle is 14.5833 under it, 14
 /// square across (the line's normal is (7, 24) / 25), so the search's first length, 1.25 times that, is
 /// 17.5 and puts the side's end on the wall at 27.5, on the line itself, and the rest past it. Nothing
 /// of the side is left: the sheet is all that lies under the line, 33.3333 high at x = 0 and 21.6667 at
@@ -345,7 +345,7 @@ fn arc_through(a: [f64; 2], m: [f64; 2], b: [f64; 2]) -> Seg2 {
 }
 
 /// Trim with Extend of a hand-drawn sheet up to an upright wall. The spline side nearest the wall moves
-/// out and ends on the side (5.346, −1.774)-(16.756, 13.347) beside it, which runs along the wall 19.23
+/// out and ends on the side (5.346, −1.774)-(16.756, 13.347) beside it, which runs along the wall 19.24
 /// away from it all the way: no length brings the moved side's end there onto the wall, and the
 /// trim is refused. A length at which its other end just touches the wall is not enough.
 #[test]
@@ -368,4 +368,22 @@ fn trim_with_extend_is_refused_where_the_moved_side_stays_off_the_wall() {
     let (keep, keep_wall) = (crate::TrimKeep::Side(Vec3::new(10.700718, 5.338893, 0.0)), crate::TrimKeep::Side(Vec3::new(x, y, -19.0)));
     let out = crate::mutual_trim(&s, &wall, keep, keep_wall, true);
     assert_refused(out.map(|(sheet, _)| sheet));
+}
+
+/// A quarter cone, its apex at the origin and its axis Y, 10 in radius at y = 10. Its straight side at
+/// x = 0 turns about the apex, so one end of the moved side stays where it was: no inside corner. Up to
+/// x = -5 the first length, 1.25 times the 5 from the side's middle, is the one taken, a turn of 1.25
+/// at radius 5. Seen along the axis the quarter grows by a triangle from the apex to where the turned
+/// side and the rim (30 degrees past the side) meet the plane, and by the rim's 30 degrees; the cone
+/// is the square root of 2 times that. What the turned side keeps under the plane is left as it always
+/// was.
+#[test]
+fn a_side_that_turns_about_an_apex_is_no_side_that_ends_on_its_neighbour() {
+    let (o, up) = (Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0));
+    let cone = crate::revolve_sheet(&Plane::XY, &[vec![line([0.0, 0.0], [10.0, 10.0])]], o, up, 0.0, FRAC_PI_2).unwrap();
+    let plane = SplitTool::Plane(Plane::from_normal(Vec3::new(-5.0, 0.0, 0.0), Vec3::X).unwrap());
+    let out = extended(&cone, &[Vec3::new(0.0, 5.0, 5.0)], ExtendLimit::UpTo(&plane)).unwrap();
+    let triangle = 0.5 * 5.0 * (75.0_f64.sqrt() - 5.0 / 1.25_f64.det_tan());
+    let seen = 0.25 * PI * 100.0 + triangle + 50.0 * PI / 6.0;
+    assert_area(&out, 2.0_f64.sqrt() * seen);
 }

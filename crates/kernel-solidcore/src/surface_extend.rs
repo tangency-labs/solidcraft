@@ -490,7 +490,7 @@ fn past_seams(body: &Body, at: &[Vec3]) -> Result<Vec<Vec3>> {
 ///
 /// The faces that grew come with the edges each grew past. In the history of an extension built
 /// long to be trimmed back, each of those edges moved out is the edge it was, by the tag the kernel
-/// carries through the extension ([`moved_sides`] reads it): one face's history names every edge so,
+/// carries through the extension ([`sides_ending_on`] reads it): one face's history names every edge so,
 /// and of several faces the sewing follows these.
 ///
 /// Before anything is built, a distance that would take the sheet round a cylinder onto its own
@@ -725,26 +725,30 @@ fn edges_from(now: &Body, was: &BTreeSet<usize>) -> Result<BTreeSet<usize>> {
     Ok(history.edges.iter().enumerate().filter(|(_, e)| e.origins.iter().any(from)).map(|(i, _)| i).collect())
 }
 
-/// The moved sides of `long` (`body` with its faces `grown` continued): its edges that are the edges
-/// grown past, moved out, told by where they come from and not by where they lie ([`continued`]).
-fn moved_sides(long: &Body, grown: &GrownPast) -> Result<BTreeSet<usize>> {
-    edges_from(long, &grown.values().flatten().copied().collect())
-}
-
-/// Of the moved sides of `long` ([`moved_sides`]), those with an end on `body`, the surface as it
-/// was: a side that ends on the side beside it (at an inside corner). Neither a corner the extension
-/// added ([`added_corners`]) nor an edge apart from the surface ([`keeps_far_edge`]) tells whether a
-/// cut keeps part of such a side, so it is followed through the cut: it is cut off where no edge
-/// kept comes from it ([`edges_from`]).
+/// The moved sides of `long` (`body` with its faces `grown` continued) with an end on `body`, the
+/// surface as it was: the edges grown past, moved out, told by where they come from and not by where
+/// they lie ([`continued`]). Such a side ends on the side beside it (at an inside corner). Neither a
+/// corner the extension added ([`added_corners`]) nor an edge apart from the surface
+/// ([`keeps_far_edge`]) tells whether a cut keeps part of it, so it is followed through the cut: it
+/// is cut off where no edge kept comes from it ([`edges_from`]). An end that stays where the side
+/// ended before, at a cone's apex or a pole it turns about, is not on the side beside it.
 fn sides_ending_on(body: &Body, long: &Body, grown: &GrownPast) -> Result<BTreeSet<usize>> {
     let on = near_the_surface(body).max(far_tolerance(body.size(), long.size()));
-    let r = long.record();
+    let same = on_tolerance(long, body);
+    let (r, before) = (long.record(), body.record());
+    let at = |r: &brep::Brep, v: u32| {
+        let w = r.vertices.get(v as usize).ok_or_else(|| failed("cut back", format!("no vertex {v}")))?;
+        Ok::<_, KernelError>(Vec3::new(w.point[0], w.point[1], w.point[2]))
+    };
     let mut out = BTreeSet::new();
-    for e in moved_sides(long, grown)? {
-        for v in record_edge(r, e)?.vertices {
-            let w = r.vertices.get(v as usize).ok_or_else(|| failed("cut back", format!("no vertex {v}")))?;
-            if !body.faces_within(Vec3::new(w.point[0], w.point[1], w.point[2]), on)?.is_empty() {
-                out.insert(e);
+    for e in grown.values().flatten().copied().collect::<BTreeSet<_>>() {
+        let old = record_edge(before, e)?.vertices.iter().map(|v| at(before, *v)).collect::<Result<Vec<_>>>()?;
+        for side in edges_from(long, &BTreeSet::from([e]))? {
+            for v in record_edge(r, side)?.vertices {
+                let p = at(r, v)?;
+                if old.iter().all(|o| p.dist(*o) > same) && !body.faces_within(p, on)?.is_empty() {
+                    out.insert(side);
+                }
             }
         }
     }
@@ -2374,7 +2378,7 @@ fn up_to_body(body: &Body, at: &[Vec3], picked: &[(usize, usize)], target: &Body
     let mut longest: Option<(f64, Body, GrownPast, BTreeSet<usize>, KernelError)> = None;
     let attempt = |length: f64| -> Attempted<Option<((Body, Vec<usize>), BTreeSet<usize>)>> {
         let (long, grown, free, _, _) = continued(body, at, picked, length, mode, false).inspect_err(|r| shortened |= too_long(r))?;
-        match crate::surface_trim::stop_extension(&long, &moved_sides(&long, &grown)?, body, &inside, target) {
+        match crate::surface_trim::stop_extension(&long, &sides_ending_on(body, &long, &grown)?, body, &inside, target) {
             Ok(cut) => Ok(Some(((crate::record::after(cut, &long, &crate::record::counts(&[body])), Vec::new()), free))),
             // a shortened extension, or one short of the longest, that misses part of the body
             // may be too short: the search goes on, the longest such kept
