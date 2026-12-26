@@ -100,7 +100,7 @@ fn schemas_and_the_key_check_agree() {
     );
     assert_keys(input_schema_for::<UnfoldParams>(), &keys(&["body", "fixed"]));
     assert_keys(input_schema_for::<ConvertParams>(), &keys(&["bends", "body", "direction", "engrave", "face", "faces", "keep_body", "rule", "skip"]));
-    assert_keys(input_schema_for::<RecognizeParams>(), &keys(&["bends", "body", "face", "new_rule", "rule", "skip"]));
+    assert_keys(input_schema_for::<RecognizeParams>(), &keys(&["bends", "body", "face", "keep_radii", "new_rule", "rule", "skip"]));
     assert_keys(input_schema_for::<MeasureBodyParams>(), &["body", "face"]);
     assert_keys(input_schema_for::<PathFlangeParams>(), &keys(&["body", "curves", "edge", "radius", "sketch"]));
     assert_keys(input_schema_for::<FlatPatternParams>(), &["body", "summary"]);

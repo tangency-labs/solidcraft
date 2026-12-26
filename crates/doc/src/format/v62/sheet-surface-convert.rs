@@ -71,6 +71,7 @@ mod tests {
                 skip: Vec::new(),
                 bends: Vec::new(),
                 rule: Some("R1".into()),
+                keep_radii: false,
             }
         );
         // An empty list of bend edges is none: a plate too, under the active rule.

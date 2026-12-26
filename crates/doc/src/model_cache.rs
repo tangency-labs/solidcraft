@@ -3563,7 +3563,9 @@ mod tests {
         let mut first = Model::new();
         first.evaluate(&plate);
         let body = crate::BodyName(first.state().bodies[0].name.clone());
-        plate.add_feature(FeatureKind::SheetRecognize { body, face: None, skip: Vec::new(), bends: Vec::new(), rule: None }, None).unwrap();
+        plate
+            .add_feature(FeatureKind::SheetRecognize { body, face: None, skip: Vec::new(), bends: Vec::new(), rule: None, keep_radii: false }, None)
+            .unwrap();
 
         for doc in [&opened, &plate] {
             let mut model = Model::new();

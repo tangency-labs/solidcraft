@@ -1058,6 +1058,62 @@ fn a_helical_seam_of_a_rolled_tube_unrolls_to_straight_lines() {
     assert!(slanted.len() == 2 && slanted.iter().all(|k| (k - slope).abs() < 1e-3), "{slanted:?} against {slope}");
 }
 
+/// A Z of legs 40, 50 and 60 (outer lines), 2 thick, one corner bent R 2 and the other R 6. Drawn
+/// as `modelled_l` is, each corner's two arcs about one centre.
+fn z_of_two_radii(s: &mut Session) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "TwoRadii"}));
+    let k = FRAC_1_SQRT_2;
+    let line = |s: &mut Session, a: [f64; 2], b: [f64; 2]| {
+        run(s, "sketch.line", json!({"points": [a, b]}));
+    };
+    let arc = |s: &mut Session, a: [f64; 2], b: [f64; 2], through: [f64; 2]| {
+        run(s, "sketch.arc.three_point", json!({"start": a, "end": b, "through": through}));
+    };
+    // Down x = 0 to the corner at the origin (material toward +x), along y = 0 to the corner at
+    // (50, 0), then down x = 50: the first bend's outside, and the second's inside, on y = 0.
+    line(s, [0.0, 40.0], [0.0, 4.0]);
+    arc(s, [0.0, 4.0], [4.0, 0.0], [4.0 - 4.0 * k, 4.0 - 4.0 * k]);
+    line(s, [4.0, 0.0], [44.0, 0.0]);
+    arc(s, [44.0, 0.0], [50.0, -6.0], [44.0 + 6.0 * k, -6.0 + 6.0 * k]);
+    line(s, [50.0, -6.0], [50.0, -60.0]);
+    line(s, [50.0, -60.0], [52.0, -60.0]);
+    line(s, [52.0, -60.0], [52.0, -6.0]);
+    arc(s, [52.0, -6.0], [44.0, 2.0], [44.0 + 8.0 * k, -6.0 + 8.0 * k]);
+    line(s, [44.0, 2.0], [4.0, 2.0]);
+    arc(s, [4.0, 2.0], [2.0, 4.0], [4.0 - 2.0 * k, 4.0 - 2.0 * k]);
+    line(s, [2.0, 4.0], [2.0, 40.0]);
+    line(s, [2.0, 40.0], [0.0, 40.0]);
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "TwoRadii", "distance": 100.0, "operation": "new", "body_name": "Z"}));
+}
+
+/// With `keep_radii` each corner of the Z unfolds at the radius it is modelled with: the folded
+/// body is the one modelled, nothing is said, and the flat is its straights, 36 + 40 + 54, and its
+/// two bends' neutral arcs, (π/2)(2 + 0.44·2) and (π/2)(6 + 0.44·2). Without it the R 6 corner
+/// bends at the rule's R 2, as it always has, and a note says so: the straights beside it grow by
+/// 6 − 2 each and its arc is (π/2)(2 + 0.44·2).
+#[test]
+fn keep_radii_unfolds_each_bend_at_its_own_radius() {
+    let arc_of = |r: f64| FRAC_PI_2 * (r + 0.44 * 2.0);
+    for (keep, want, radii) in [(true, 130.0 + arc_of(2.0) + arc_of(6.0), [2.0, 6.0]), (false, 138.0 + 2.0 * arc_of(2.0), [2.0, 2.0])] {
+        let mut s = Session::default();
+        rule(&mut s, "R2", 2.0, 0.44, 2.0, 0.5);
+        z_of_two_radii(&mut s);
+        let before = volume(&mut s);
+        let r = run(&mut s, "sheet.recognize", json!({"body": "Z", "rule": "R2", "keep_radii": keep}));
+        assert_eq!(r["warning"].is_null(), keep, "{r}");
+        assert_eq!((volume(&mut s) - before).abs() < 1e-6 * before, keep, "{} vs {before}", volume(&mut s));
+        let (a, b) = flat_size(&mut s);
+        assert!((a.max(b) - want).abs() < 1e-6 && (a.min(b) - 100.0).abs() < 1e-6, "{a} x {b}, not {want} x 100");
+        let mut got: Vec<f64> = flat(&mut s)["bends"].as_array().into_iter().flatten().filter_map(|b| b["radius"].as_f64()).collect();
+        got.sort_by(f64::total_cmp);
+        assert!(got.len() == 2 && got.iter().zip(radii).all(|(g, w)| (g - w).abs() < 1e-9), "{got:?}");
+    }
+    let mut s = Session::default();
+    z_of_two_radii(&mut s);
+    assert!(s.execute("sheet.recognize", &json!({"body": "Z", "keep_radii": "yes"})).is_err());
+}
+
 /// #36249: a 40 x 1 wall with a half-annular hem (R 0.5 to 1.5) and an optional
 /// 4 x 1 returning layer. Extrusion is 20 mm; revolution is 90° about z = -6.
 fn wall_with_fold(extruded: bool, revolved: bool, hem: bool, returning: bool) -> Session {

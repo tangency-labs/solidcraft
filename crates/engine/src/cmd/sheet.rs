@@ -229,7 +229,8 @@ pub static COMMANDS: &[CommandSpec] = &[
             "body (sheet metal already: a shell, a plate, an imported part, of one even thickness); face?: [x,y,z] on a face, or its \
              name from model.faces, whose side is the sheet's surface (default: the body's largest face's side); skip?: [faces left \
              out]; bends?: [[x,y,z] on sharp edges]; rule? | new_rule?: name (a new rule of the body's own thickness and the radius \
-             most of its modelled bends have, the rest the active rule's). (#6748) The body becomes the rule's sheet with no picks: \
+             most of its modelled bends have, the rest the active rule's); keep_radii?: bool (true: each bend modelled with its radius \
+             keeps it, for a part bent at several radii; default false: every bend takes the rule's). (#6748) The body becomes the rule's sheet with no picks: \
              a cylinder modelled between two planes is a bend, other cylinders and cones are rolls, every other sharp edge is cut \
              open with the rule's gap but the `bends`; a body of walls of two thicknesses is refused, naming them (Convert takes \
              its surfaces). sheet.measure_body reads what Recognize reads",
@@ -1677,8 +1678,13 @@ fn recognize(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => rule_param(s, p, cmd)?,
     };
+    let keep_radii = match p.get("keep_radii") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(keep)) => *keep,
+        Some(_) => return Err(bad(cmd, "`keep_radii` must be true or false")),
+    };
     let bends = bends.into_iter().map(Position).collect();
-    add_feature(s, p, FeatureKind::SheetRecognize { body: BodyName(body), face, skip, bends, rule })
+    add_feature(s, p, FeatureKind::SheetRecognize { body: BodyName(body), face, skip, bends, rule, keep_radii })
 }
 
 /// Body `body` measured for a rule made from it, as Recognize reads it and refused where Recognize

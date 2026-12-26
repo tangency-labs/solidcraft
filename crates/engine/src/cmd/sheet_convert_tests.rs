@@ -535,6 +535,7 @@ fn designs_from_before_bend_edges_open_as_recognize_of_the_plate() {
                 skip: Vec::new(),
                 bends: Vec::new(),
                 rule: rule.clone(),
+                keep_radii: false,
             };
             f.kind = kind;
         }
