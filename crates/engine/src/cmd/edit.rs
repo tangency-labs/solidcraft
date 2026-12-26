@@ -6276,12 +6276,24 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         *to = *was;
         *to_ref = was_ref.clone();
     }
-    if let FeatureKind::Pattern { components, occurrences, .. } = &old.kind
+    if let FeatureKind::Pattern { components, occurrences, pattern: old_layout, seeds: old_seeds, .. } = &old.kind
         && !occurrences.is_empty()
     {
         let made_is_comp_pattern = trial.doc.is_component_pattern(made);
         let removed = match &mut new.kind {
-            FeatureKind::Pattern { components: after, occurrences: copies, .. } if made_is_comp_pattern && after == components => {
+            FeatureKind::Pattern { components: after, occurrences: copies, pattern: layout, seeds, .. }
+                if made_is_comp_pattern && after == components =>
+            {
+                if let solidcraft_doc::PatternKind::SketchDriven { sketch, placed, .. } = layout {
+                    // The old occurrence blocks below correspond to the old destination keys.
+                    placed.clear();
+                    if let solidcraft_doc::PatternKind::SketchDriven { sketch: prior, placed: keys, .. } = old_layout
+                        && prior == sketch
+                        && old_seeds == seeds
+                    {
+                        placed.clone_from(keys);
+                    }
+                }
                 // The constructor built a temporary pattern. Rebuild the edited feature with
                 // its original placements so a spacing or count edit keeps its surviving ids.
                 std::mem::replace(copies, occurrences.clone())

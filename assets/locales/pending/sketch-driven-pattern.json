@@ -1,0 +1,101 @@
+{
+  "ar": {
+    "cmd.solid.pattern.sketch": "نمط يقوده رسم تخطيطي",
+    "feature_name.SketchDrivenPattern": "نمط بالرسم {number}",
+    "help.solid.pattern.sketch": "ضع نسخًا من مجموعة مكونات عند النقاط المرسومة بأداة النقطة في رسم التجميع. عدّل الرسم لنقل النسخ أو إضافتها أو حذفها.",
+    "pattern.driving_sketch": "الرسم المتحكم",
+    "pattern.omit_points": "نقاط لتخطيها",
+    "pattern.seed_point": "النقطة المرجعية",
+    "pattern.seed_point_tip": "حدد نقطة المجموعة الأصلية لتخطيها. إذا لم تحدد نقطة فسيُستخدم أصل المكون الأول.",
+    "pick a point in the driving sketch": "اختر نقطة من الرسم المتحكم.",
+    "select the driving sketch first": "اختر الرسم المتحكم أولاً"
+  },
+  "de": {
+    "cmd.solid.pattern.sketch": "Skizzengesteuertes Muster",
+    "feature_name.SketchDrivenPattern": "Skizzenmuster {number}",
+    "help.solid.pattern.sketch": "Platziert Kopien einer Komponentengruppe an den mit Punkt gesetzten Punkten einer Baugruppenskizze. Über die Skizze lassen sich Kopien verschieben, hinzufügen oder entfernen.",
+    "pattern.driving_sketch": "Steuernde Skizze",
+    "pattern.omit_points": "Zu überspringende Punkte",
+    "pattern.seed_point": "Referenzpunkt",
+    "pattern.seed_point_tip": "Wählen Sie den Punkt der ursprünglichen Gruppe, um ihn auszulassen. Ohne Auswahl gilt der Ursprung der ersten Komponente.",
+    "pick a point in the driving sketch": "Wählen Sie einen Punkt in der steuernden Skizze.",
+    "select the driving sketch first": "Wählen Sie zuerst die steuernde Skizze aus."
+  },
+  "en": {
+    "cmd.solid.pattern.sketch": "Sketch Driven Pattern",
+    "feature_name.SketchDrivenPattern": "SketchDrivenPattern{number}",
+    "help.solid.pattern.sketch": "Place copies of a component group at the points drawn with Point in an assembly sketch. Edit the sketch to move, add or remove copies.",
+    "pattern.driving_sketch": "Driving sketch",
+    "pattern.omit_points": "Points to skip",
+    "pattern.seed_point": "Reference point",
+    "pattern.seed_point_tip": "Select the layout point at the original group to leave it out. With no point selected, copies use the first component’s origin.",
+    "pick a point in the driving sketch": "pick a point in the driving sketch",
+    "select the driving sketch first": "select the driving sketch first"
+  },
+  "fr": {
+    "cmd.solid.pattern.sketch": "Répétition pilotée par une esquisse",
+    "feature_name.SketchDrivenPattern": "RépétitionParEsquisse{number}",
+    "help.solid.pattern.sketch": "Placez des copies d’un groupe de composants aux points créés avec l’outil Point dans une esquisse d’assemblage. Modifiez l’esquisse pour déplacer, ajouter ou supprimer des copies.",
+    "pattern.driving_sketch": "Esquisse pilote",
+    "pattern.omit_points": "Points à ignorer",
+    "pattern.seed_point": "Point de référence",
+    "pattern.seed_point_tip": "Sélectionnez le point de l’esquisse qui correspond au groupe d’origine pour l’ignorer. Sans sélection, les copies utilisent l’origine du premier composant.",
+    "pick a point in the driving sketch": "Choisissez un point dans l’esquisse pilote.",
+    "select the driving sketch first": "Sélectionnez d’abord l’esquisse pilote."
+  },
+  "he": {
+    "cmd.solid.pattern.sketch": "תבנית לפי סקיצה",
+    "feature_name.SketchDrivenPattern": "תבנית לפי סקיצה{number}",
+    "help.solid.pattern.sketch": "הצבת עותקים של קבוצת רכיבים בנקודות שצוירו בכלי הנקודה בסקיצת הרכבה. עריכת הסקיצה מאפשרת להזיז, להוסיף או להסיר עותקים.",
+    "pattern.driving_sketch": "סקיצה מנחה",
+    "pattern.omit_points": "נקודות לדילוג",
+    "pattern.seed_point": "נקודת ייחוס",
+    "pattern.seed_point_tip": "בחירת נקודת הקבוצה המקורית תדלג עליה. ללא בחירה ישמש ראשית הצירים של הרכיב הראשון.",
+    "pick a point in the driving sketch": "יש לבחור נקודה בסקיצה המנחה.",
+    "select the driving sketch first": "יש לבחור תחילה את הסקיצה המנחה"
+  },
+  "ja": {
+    "cmd.solid.pattern.sketch": "スケッチ駆動パターン",
+    "feature_name.SketchDrivenPattern": "スケッチ駆動パターン{number}",
+    "help.solid.pattern.sketch": "アセンブリのスケッチで点ツールを使って配置した各点にコンポーネントのグループを複製します。スケッチを編集して複製の移動、追加、削除ができます。",
+    "pattern.driving_sketch": "駆動スケッチ",
+    "pattern.omit_points": "除外する点",
+    "pattern.seed_point": "基準点",
+    "pattern.seed_point_tip": "元のグループの位置にある点を選ぶと、その点は除外されます。未選択の場合は最初のコンポーネントの原点を使います。",
+    "pick a point in the driving sketch": "駆動スケッチの点を選択してください。",
+    "select the driving sketch first": "先に駆動スケッチを選択してください。"
+  },
+  "ko": {
+    "cmd.solid.pattern.sketch": "스케치 기반 패턴",
+    "feature_name.SketchDrivenPattern": "스케치기반패턴{number}",
+    "help.solid.pattern.sketch": "조립품 스케치에서 점 도구로 만든 각 점에 구성요소 그룹을 복사합니다. 스케치를 편집하여 복사본을 이동, 추가 또는 삭제합니다.",
+    "pattern.driving_sketch": "구동 스케치",
+    "pattern.omit_points": "건너뛸 점",
+    "pattern.seed_point": "참조점",
+    "pattern.seed_point_tip": "원본 그룹 위치의 점을 선택하면 해당 점을 건너뜁니다. 선택하지 않으면 첫 구성요소의 원점을 사용합니다.",
+    "pick a point in the driving sketch": "구동 스케치에서 점을 선택하세요.",
+    "select the driving sketch first": "먼저 구동 스케치를 선택하세요."
+  },
+  "vi": {
+    "cmd.solid.pattern.sketch": "Mẫu theo phác thảo",
+    "feature_name.SketchDrivenPattern": "MẫuTheoPhácThảo{number}",
+    "help.solid.pattern.sketch": "Đặt bản sao của nhóm thành phần tại các điểm được vẽ bằng công cụ Điểm trong phác thảo lắp ráp. Sửa phác thảo để di chuyển, thêm hoặc xóa bản sao.",
+    "pattern.driving_sketch": "Phác thảo điều khiển",
+    "pattern.omit_points": "Điểm bỏ qua",
+    "pattern.seed_point": "Điểm tham chiếu",
+    "pattern.seed_point_tip": "Chọn điểm tại nhóm gốc để bỏ qua điểm đó. Nếu không chọn, dùng gốc tọa độ của thành phần đầu tiên.",
+    "pick a point in the driving sketch": "Chọn một điểm trong phác thảo điều khiển.",
+    "select the driving sketch first": "Trước tiên hãy chọn phác thảo điều khiển."
+  },
+  "zh": {
+    "cmd.solid.pattern.sketch": "草图驱动阵列",
+    "feature_name.SketchDrivenPattern": "草图驱动阵列{number}",
+    "help.solid.pattern.sketch": "在装配草图中用点工具绘制的各点上复制组件组。编辑草图即可移动、添加或删除副本。",
+    "pattern.driving_sketch": "驱动草图",
+    "pattern.omit_points": "跳过的点",
+    "pattern.seed_point": "参考点",
+    "pattern.seed_point_tip": "选择原始组件组所在的点可跳过该点。未选择时使用第一个组件的原点。",
+    "pick a point in the driving sketch": "请选择驱动草图中的点。",
+    "select the driving sketch first": "请先选择驱动草图。"
+  }
+}

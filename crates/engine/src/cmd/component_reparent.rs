@@ -245,7 +245,9 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
                         }
                         skip_members
                     }
-                    solidcraft_doc::PatternKind::Path { skip_members, .. } => skip_members,
+                    solidcraft_doc::PatternKind::SketchDriven { skip_members, .. } | solidcraft_doc::PatternKind::Path { skip_members, .. } => {
+                        skip_members
+                    }
                 };
                 for member in skip_members {
                     if let solidcraft_doc::PatternMemberKey::Stable(solidcraft_doc::PatternMemberIdentity::Body { path, .. }) = &mut member.2 {

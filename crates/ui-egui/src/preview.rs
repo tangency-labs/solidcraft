@@ -1708,7 +1708,7 @@ fn places_components(command: &str, params: &Value) -> bool {
         "timeline.redefine" => (params.get("command").and_then(Value::as_str).unwrap_or_default(), params.get("params").unwrap_or(&Value::Null)),
         _ => (command, params),
     };
-    matches!(command, "solid.pattern.rectangular" | "solid.pattern.circular" | "solid.pattern.path" | "solid.mirror")
+    matches!(command, "solid.pattern.rectangular" | "solid.pattern.circular" | "solid.pattern.path" | "solid.pattern.sketch" | "solid.mirror")
         && ["components", "occurrences"].iter().any(|key| match params.get(*key) {
             Some(Value::Array(list)) => !list.is_empty(),
             Some(Value::String(name)) => !name.is_empty(),

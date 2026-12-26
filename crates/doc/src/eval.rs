@@ -8536,7 +8536,7 @@ fn fixed_pattern(pattern: &crate::PatternKind) -> bool {
     match pattern {
         crate::PatternKind::Rectangular { reference1, reference2, .. } => reference1.is_none() && reference2.is_none(),
         crate::PatternKind::Circular { axis_ref, axis_feature, .. } => axis_ref.is_none() && axis_feature.is_none(),
-        crate::PatternKind::Path { .. } => false,
+        crate::PatternKind::SketchDriven { .. } | crate::PatternKind::Path { .. } => false,
     }
 }
 
@@ -10646,6 +10646,9 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
             for sketch in rails.iter().flat_map(crate::SweepRail::sketches) {
                 read_mapped_sketch(&mut reads, sketch.0);
             }
+        }
+        FeatureKind::Pattern { pattern: crate::PatternKind::SketchDriven { sketch, .. }, .. } => {
+            read_mapped_sketch(&mut reads, sketch.0);
         }
         FeatureKind::Pipe { path_sketch, path_body, .. }
         | FeatureKind::Pattern { pattern: crate::PatternKind::Path { path_sketch, path_body, .. }, .. } => {
@@ -26990,7 +26993,9 @@ fn transform_pattern_copy(kind: &FeatureKind, body: &Body, matrix: Mat) -> Resul
     kernel::transform_matrix(body, matrix).map_err(|e| match (e, kind) {
         (kernel::KernelError::CoordinateCeiling, FeatureKind::Pattern { pattern, .. }) => {
             let message = match pattern {
-                crate::PatternKind::Rectangular { .. } | crate::PatternKind::Path { .. } => PATTERN_SPACING_COORDINATE_RANGE,
+                crate::PatternKind::Rectangular { .. } | crate::PatternKind::SketchDriven { .. } | crate::PatternKind::Path { .. } => {
+                    PATTERN_SPACING_COORDINATE_RANGE
+                }
                 crate::PatternKind::Circular { .. } => PATTERN_CIRCULAR_COORDINATE_RANGE,
             };
             DocError::Invalid(message.into())
@@ -27830,6 +27835,10 @@ fn occurrences_from(doc: &Document, from: u64, ids: &[u64]) -> Option<Mat> {
 /// design's unit (#8523).
 pub fn pattern_matrices(doc: &Document, st: &ModelState, p: &crate::PatternKind) -> Result<Vec<[[f64; 4]; 4]>> {
     let vals = doc.evaluation_values();
+    if matches!(p, PatternKind::SketchDriven { reference: None, .. }) {
+        let saved = doc.features.iter().find(|f| matches!(&f.kind,FeatureKind::Pattern {pattern,..} if std::ptr::eq(pattern,p)));
+        return own_copies(doc, &vals, st, saved.ok_or_else(|| DocError::Invalid("a seed origin needs a saved pattern".into()))?);
+    }
     if let crate::PatternKind::Rectangular { distance1, distance2, .. } = p
         && (*distance1 == crate::PatternDistance::CountTotal || *distance2 == crate::PatternDistance::CountTotal)
     {
@@ -27876,13 +27885,13 @@ impl PatternKind {
 
     pub fn skips(&self) -> &[PatternAddress] {
         match self {
-            Self::Rectangular { skip, .. } | Self::Circular { skip, .. } | Self::Path { skip, .. } => skip,
+            Self::Rectangular { skip, .. } | Self::Circular { skip, .. } | Self::SketchDriven { skip, .. } | Self::Path { skip, .. } => skip,
         }
     }
 
     pub fn skips_mut(&mut self) -> &mut Vec<PatternAddress> {
         match self {
-            Self::Rectangular { skip, .. } | Self::Circular { skip, .. } | Self::Path { skip, .. } => skip,
+            Self::Rectangular { skip, .. } | Self::Circular { skip, .. } | Self::SketchDriven { skip, .. } | Self::Path { skip, .. } => skip,
         }
     }
 }
@@ -28466,8 +28475,12 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
                 .and_then(|l| occurrence_origin(doc, feature_component, components, seeds, l)),
             ComponentPatternPlan::Chained { features } => chained_pattern_seed_origin(doc, feature_component, features),
         };
-        let mats = match pattern_transforms(doc, &vals, st, feature_component, &pattern, seed) {
-            Ok(mats) => mats,
+        let placements = match &pattern {
+            PatternKind::SketchDriven { sketch, reference, excluded, .. } => sketch_placements(doc, st, sketch.0, *reference, excluded, seed),
+            _ => pattern_transforms(doc, &vals, st, feature_component, &pattern, seed).map(|mats| (Vec::new(), mats)),
+        };
+        let (keys, mats) = match placements {
+            Ok(pair) => pair,
             Err(e) => {
                 kept.insert(feature_id);
                 failed.push((FeatureId(feature_id), e));
@@ -28489,6 +28502,35 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
         let mut seen_full = std::collections::HashSet::new();
         // The pattern's components once those no longer placed are dropped, when some are.
         let mut still_placed = None;
+        // A point can be replaced without changing the number of sites. Release its
+        // copies before allocating new ones, even in a design at the occurrence limit.
+        // Keep the original block indices for the surviving points in every seed.
+        let columns = if let (ComponentPatternPlan::Direct { components, .. }, PatternKind::SketchDriven { placed, .. }) = (&kind, &pattern) {
+            let prior: BTreeMap<_, _> = placed.iter().enumerate().map(|(i, k)| (*k, i)).collect();
+            let columns = keys.iter().map(|k| prior.get(k).copied()).collect::<Vec<_>>();
+            let width = previous.len().checked_div(components.len()).unwrap_or(0);
+            let kept_columns = columns.iter().flatten().copied().collect::<std::collections::HashSet<_>>();
+            let retired = previous
+                .iter()
+                .enumerate()
+                .filter_map(|(i, id)| {
+                    let column = i.checked_rem(width)?;
+                    (!kept_columns.contains(&column)).then_some(*id)
+                })
+                .collect::<std::collections::BTreeSet<_>>();
+            let added = components.len().saturating_mul(columns.iter().filter(|c| c.is_none()).count());
+            if doc.occurrences.len().saturating_sub(retired.len()).saturating_add(added) > crate::assembly::MAX_OCCURRENCES {
+                kept.insert(feature_id);
+                failed.push((FeatureId(feature_id), DocError::Invalid("too many occurrences".into())));
+                continue;
+            }
+            if !retired.is_empty() {
+                doc.remove_occurrences(&retired);
+            }
+            Some(columns)
+        } else {
+            None
+        };
         // Where each occurrence is in the design, by id (a design's ids are unique). Until the
         // leftovers are removed below, placements are only added, at the end, so a placement kept
         // from before is looked up here: searching the design for each one cost seconds on every
@@ -28541,13 +28583,13 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
                     if seen_full.insert(seed) {
                         full.push(seed);
                     }
-                    let mut old = block.iter().copied();
                     // The copies are made in the pattern's component; the seed may sit in a
                     // subassembly placed and turned inside it, as a chained pattern's may.
                     let mats_in_parent = pattern_mats_in_parent(doc, feature_component, src.parent, &mats)?;
-                    for m in mats_in_parent.iter() {
+                    for (index, m) in mats_in_parent.iter().enumerate() {
                         let transform = crate::mat_mul(m, &src.transform);
-                        let id = match old.next() {
+                        let column = columns.as_ref().map_or(Some(index), |c| c.get(index).copied().flatten());
+                        let id = match column.and_then(|k| block.get(k)).copied() {
                             Some(id) if at.get(&id).and_then(|i| doc.occurrences.get(*i)).is_some_and(|o| o.component == component) => {
                                 if let Some(o) = at.get(&id).and_then(|i| doc.occurrences.get_mut(*i)) {
                                     o.parent = src.parent;
@@ -28567,7 +28609,9 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
                             full.push(id);
                         }
                     }
-                    leftover.extend(old);
+                    if columns.is_none() {
+                        leftover.extend(block.iter().skip(mats.len()).copied());
+                    }
                 }
                 // A copy in no component's block is not kept either.
                 leftover.extend(previous.get(listed.saturating_mul(old_per)..).unwrap_or(&[]).iter().copied());
@@ -28633,7 +28677,10 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
         if !leftover.is_empty() {
             doc.remove_occurrences(&leftover);
         }
-        if let Some(FeatureKind::Pattern { occurrences, components, .. }) = doc.feature_mut(feature_id).map(|f| &mut f.kind) {
+        if let Some(FeatureKind::Pattern { occurrences, components, pattern, .. }) = doc.feature_mut(feature_id).map(|f| &mut f.kind) {
+            if let PatternKind::SketchDriven { placed, .. } = pattern {
+                *placed = keys;
+            }
             *occurrences = made;
             if let Some(placed) = still_placed {
                 *components = placed;
@@ -28728,6 +28775,48 @@ fn pattern_transforms(
     source_pattern_transforms(doc, vals, st, component, p, PatternSources { seed, ..Default::default() })
 }
 
+/// A layout produces keyed translations, independently of what the pattern copies.
+/// Keep the point key even when two targets occupy the same position.
+fn sketch_placements(
+    doc: &Document,
+    st: &ModelState,
+    sketch: u64,
+    reference: Option<u64>,
+    excluded: &[u64],
+    seed: Option<Vec3>,
+) -> Result<(Vec<u64>, Vec<Mat>)> {
+    let ss = require_sketch(doc, st, sketch, "driving sketch")?;
+    let sites = || ss.sketch.placement_points().map(|(key, p)| (key, ss.plane.to_world(p.pos)));
+    let from = match reference {
+        Some(key) => {
+            sites().find(|(k, _)| *k == key).map(|(_, p)| p).ok_or_else(|| DocError::Invalid("the pattern reference point is missing".into()))?
+        }
+        None => seed.ok_or_else(|| DocError::Invalid("the pattern needs a seed origin".into()))?,
+    };
+    let mut seen = std::collections::HashSet::new();
+    let omit: std::collections::HashSet<_> = excluded.iter().copied().collect();
+    let mut keys = Vec::new();
+    let mut mats = Vec::new();
+    for (key, at) in sites() {
+        if !seen.insert(key) {
+            return Err(DocError::Invalid("duplicate placement identity in driving sketch".into()));
+        }
+        if reference == Some(key) || omit.contains(&key) {
+            continue;
+        }
+        if keys.len() >= MAX_INSTANCES {
+            return Err(DocError::Invalid(format!("at most {MAX_INSTANCES} sketch placements")));
+        }
+        let delta = at - from;
+        if ![delta.x, delta.y, delta.z].into_iter().all(f64::is_finite) {
+            return Err(DocError::Invalid(PATTERN_SPACING_COORDINATE_RANGE.into()));
+        }
+        keys.push(key);
+        mats.push(translation(delta));
+    }
+    Ok((keys, mats))
+}
+
 fn source_pattern_transforms(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
@@ -28742,6 +28831,9 @@ fn source_pattern_transforms(
     let count = |e: &str| pattern_count(vals, e);
     let mut out = Vec::new();
     match p {
+        crate::PatternKind::SketchDriven { sketch, reference, excluded, .. } => {
+            return sketch_placements(doc, st, sketch.0, *reference, excluded, seed).map(|(_, mats)| mats);
+        }
         crate::PatternKind::Rectangular {
             dir1,
             count1,
@@ -29924,9 +30016,10 @@ fn skipped_instances(pattern: &crate::PatternKind) -> &[PatternAddress] {
 
 pub(crate) fn skipped_members(pattern: &crate::PatternKind) -> &[crate::PatternMember] {
     match pattern {
-        PatternKind::Rectangular { skip_members, .. } | PatternKind::Circular { skip_members, .. } | PatternKind::Path { skip_members, .. } => {
-            skip_members
-        }
+        PatternKind::Rectangular { skip_members, .. }
+        | PatternKind::Circular { skip_members, .. }
+        | PatternKind::SketchDriven { skip_members, .. }
+        | PatternKind::Path { skip_members, .. } => skip_members,
     }
 }
 

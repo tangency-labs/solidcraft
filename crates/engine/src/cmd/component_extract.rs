@@ -1026,6 +1026,7 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
                 let members = match pattern {
                     solidcraft_doc::PatternKind::Rectangular { skip_members, .. }
                     | solidcraft_doc::PatternKind::Circular { skip_members, .. }
+                    | solidcraft_doc::PatternKind::SketchDriven { skip_members, .. }
                     | solidcraft_doc::PatternKind::Path { skip_members, .. } => skip_members,
                 };
                 // A saved body identity uses the same occurrence path as its source pick.

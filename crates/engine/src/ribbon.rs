@@ -138,6 +138,7 @@ pub const SECTIONS: &[Section] = &[
             "solid.align",
             "scan.align",
             "solid.pattern.circular",
+            "solid.pattern.sketch",
             "solid.pattern.path",
         ],
     },

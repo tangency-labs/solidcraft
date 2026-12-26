@@ -24,7 +24,7 @@ use crate::schema::features::{
     NoticeAction, OffsetPlaneParams, PipeParams, PlaneAtAngleParams, PressPullParams, PressPullResult, RevolveParams, ScaleParams, ShellParams,
     SphereParams, TorusParams, WedgeParams,
 };
-use crate::schema::features::{PatternCircularParams, PatternPathParams, PatternRectangularParams, PatternResult};
+use crate::schema::features::{PatternCircularParams, PatternPathParams, PatternRectangularParams, PatternResult, PatternSketchParams};
 use crate::schema::features::{ThreadFeatureResult, ThreadParams};
 use crate::schema::hole::HoleParams;
 use crate::schema::inspect::ModelThread;
@@ -56,6 +56,7 @@ const SPLIT_FACE_CONTRACT: TypedContract<SplitFaceParams> = TypedContract::new()
 const SPLIT_BODY_CONTRACT: TypedContract<SplitBodyParams> = TypedContract::new();
 const PATTERN_CIRCULAR_CONTRACT: TypedContract<PatternCircularParams> = TypedContract::new();
 const PATTERN_RECTANGULAR_CONTRACT: TypedContract<PatternRectangularParams> = TypedContract::new();
+const PATTERN_SKETCH_CONTRACT: TypedContract<PatternSketchParams> = TypedContract::new();
 const PATTERN_PATH_CONTRACT: TypedContract<PatternPathParams> = TypedContract::new();
 const PRESS_PULL_CONTRACT: TypedContract<PressPullParams> = TypedContract::new();
 const MOVE_CONTRACT: TypedContract<MoveParams> = TypedContract::new();
@@ -347,6 +348,17 @@ pub static COMMANDS: &[CommandSpec] = &[
             "reversed?: bool (Flip; selects the extra side for even centered counts); ",
             "join?: bool (join the bodies copied from and their copies where they touch or overlap; copies that touch nothing stay bodies of their own; default false); ",
             "skip?: [instance numbers] omits whole placements; skip_members?: [[instance, feature name or ID, zero-based member]] omits individual openings (features and bodies only; 1 is the original and always stays, 2 is the first copy). Saved placement steps and stable member identities can be sent back unchanged",
+            feature_common_doc!(),
+        )),
+    CommandSpec::new("solid.pattern.sketch", "Sketch Driven Pattern", crate::checked!("solid.pattern.sketch", pattern_sketch)).begins_edit()
+        .at("SOLID", "CREATE")
+        .icon("pattern_path")
+        .contract(&PATTERN_SKETCH_CONTRACT)
+        .output(output_schema_for::<PatternResult>)
+        .params(concat!(
+            "components: [names] or occurrences: [root placement paths], sketch: id or name of an assembly sketch. ",
+            "Place the group at each explicit Point. reference?: point id at the seed (left out), default first seed origin. ",
+            "exclude?: [point ids to omit].",
             feature_common_doc!(),
         )),
     CommandSpec::new("solid.pattern.path", "Pattern on Path", crate::checked!("solid.pattern.path", pattern_path)).begins_edit()
@@ -5992,12 +6004,14 @@ fn finish_pattern(
         let skips_members = match &pattern {
             solidcraft_doc::PatternKind::Rectangular { skip_members, .. }
             | solidcraft_doc::PatternKind::Circular { skip_members, .. }
+            | solidcraft_doc::PatternKind::SketchDriven { skip_members, .. }
             | solidcraft_doc::PatternKind::Path { skip_members, .. } => !skip_members.is_empty(),
         };
         if is_comp_pattern && (!pattern.skips().is_empty() || skips_members) {
             let command = match &pattern {
                 solidcraft_doc::PatternKind::Rectangular { .. } => RECTANGULAR_PATTERN,
                 solidcraft_doc::PatternKind::Circular { .. } => CIRCULAR_PATTERN,
+                solidcraft_doc::PatternKind::SketchDriven { .. } => SKETCH_PATTERN,
                 solidcraft_doc::PatternKind::Path { .. } => PATH_PATTERN,
             };
             return Err(bad(command, "skipping instances is available for features and bodies"));
@@ -6059,7 +6073,11 @@ fn finish_pattern(
     // placements it copies are at the root.
     let at_root = || s.active_component == 0 || solidcraft_doc::is_identity(&s.active_component_frame());
     let edits_components = s.redefining.and_then(|id| s.doc.feature(id)).is_some_and(|f| s.doc.is_component_pattern(f.id));
-    let picked = if comps.is_empty() && !edits_components && at_root() { root_placements(&s.doc, &paths) } else { None };
+    let sketch_driven = matches!(pattern, solidcraft_doc::PatternKind::SketchDriven { .. });
+    let picked = if comps.is_empty() && (!edits_components || sketch_driven) && at_root() { root_placements(&s.doc, &paths) } else { None };
+    if sketch_driven && comps.is_empty() && picked.is_none() {
+        return Err(bad(SKETCH_PATTERN, "choose original component placements at the assembly root"));
+    }
     if comps.is_empty() {
         // A placement a linked subassembly keeps is that design's to place, picked by its path too.
         if let Some(why) = paths.iter().filter_map(|path| path.last()).find_map(|last| super::component_link::kept_occurrence_refusal(s, *last)) {
@@ -6077,7 +6095,7 @@ fn finish_pattern(
         {
             return Err(solidcraft_doc::DocError::Invalid("too many occurrences".into()).into());
         }
-        let (mut components, seeds) = picked.unwrap_or_default();
+        let (mut components, mut seeds) = picked.unwrap_or_default();
         for c in &comps {
             // resolve_component (main): ambiguous names error; keep managed Pattern path (#12116).
             let id = s
@@ -6093,6 +6111,22 @@ fn finish_pattern(
                 return Err(bad(cmd, why));
             }
             components.push(id);
+        }
+        if sketch_driven {
+            // Bind even the first placement explicitly. A later reorder must not switch seeds.
+            let selected = (0..components.len())
+                .map(|i| {
+                    s.doc
+                        .pattern_seed_at(&components, &seeds, i)
+                        .filter(|o| o.parent == 0)
+                        .map(|o| o.id)
+                        .ok_or_else(|| bad(SKETCH_PATTERN, "choose root-level components"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if selected.iter().collect::<std::collections::HashSet<_>>().len() != selected.len() {
+                return Err(bad(SKETCH_PATTERN, "choose each placement once"));
+            }
+            seeds = selected;
         }
         // Keep the count/spacing expressions as a Pattern feature so a parameter change rebuilds
         // the placements (#12116). Session::refresh reconciles the occurrences afterwards.
@@ -6354,6 +6388,7 @@ fn pattern_rect(s: &mut Session, p: &Value) -> Result<Value> {
 
 const RECTANGULAR_PATTERN: &str = "solid.pattern.rectangular";
 const CIRCULAR_PATTERN: &str = "solid.pattern.circular";
+const SKETCH_PATTERN: &str = "solid.pattern.sketch";
 const PATH_PATTERN: &str = "solid.pattern.path";
 
 type PatternInput = (Vec<solidcraft_doc::FeatureId>, solidcraft_doc::PatternKind, ResolvedBodies);
@@ -6377,6 +6412,7 @@ pub(super) fn normalize_pattern_exclusions(
         match pattern {
             PatternKind::Rectangular { skip, skip_members, .. }
             | PatternKind::Circular { skip, skip_members, .. }
+            | PatternKind::SketchDriven { skip, skip_members, .. }
             | PatternKind::Path { skip, skip_members, .. } => (skip, skip_members),
         }
     }
@@ -6500,6 +6536,7 @@ pub(super) fn normalize_pattern_exclusions(
     match pattern {
         PatternKind::Rectangular { skip, skip_members, .. }
         | PatternKind::Circular { skip, skip_members, .. }
+        | PatternKind::SketchDriven { skip, skip_members, .. }
         | PatternKind::Path { skip, skip_members, .. } => {
             groups.sort_unstable();
             groups.dedup();
@@ -6905,6 +6942,54 @@ fn circular_pattern_input(s: &Session, p: &Value) -> Result<PatternInput> {
         skip_members,
     };
     Ok((features, pattern, bodies))
+}
+
+fn pattern_sketch(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = SKETCH_PATTERN;
+    let sketch = sketch_id(s, p.get("sketch"), cmd, "sketch")?;
+    if s.active_component != 0 || s.doc.feature(sketch).is_none_or(|f| f.component != 0 || f.suppressed) {
+        return Err(bad(cmd, "choose a driving sketch in the root assembly"));
+    }
+    if ["bodies", "features", "faces", "skip", "skip_members"].iter().any(|key| p.get(key).is_some()) {
+        return Err(bad(cmd, "choose components and use exclude for skipped sketch points"));
+    }
+    let names = string_list(cmd, p, "components")?;
+    let paths = pattern_occurrences(p, cmd)?;
+    if names.is_empty() == paths.is_empty() || paths.iter().any(|path| path.len() != 1) {
+        return Err(bad(cmd, "choose components or their root-level placements"));
+    }
+    // root_placements coalesces repeated picks. Refuse them here just as for names.
+    if paths.iter().collect::<std::collections::HashSet<_>>().len() != paths.len() {
+        return Err(bad(cmd, "choose each placement once"));
+    }
+    let state = s.model.state();
+    let ss = state.sketch(sketch).ok_or_else(|| bad(cmd, "the driving sketch is unavailable"))?;
+    let points: std::collections::BTreeMap<_, _> = ss.sketch.placement_points().map(|(key, q)| (q.id.as_str(), key)).collect();
+    let key = |id: &str| points.get(id).copied().ok_or_else(|| bad(cmd, format!("choose a Point in the driving sketch: {id}")));
+    let reference =
+        p.get("reference").filter(|v| !v.is_null()).map(|v| key(v.as_str().ok_or_else(|| bad(cmd, "reference must be a point id"))?)).transpose()?;
+    let mut excluded = string_list(cmd, p, "exclude")?.iter().map(|id| key(id)).collect::<Result<Vec<_>>>()?;
+    excluded.sort_unstable();
+    excluded.dedup();
+    let count = points.values().filter(|k| Some(**k) != reference && excluded.binary_search(k).is_err()).count();
+    if count == 0 {
+        return Err(bad(cmd, "add a destination with the sketch Point tool"));
+    }
+    if count > solidcraft_doc::MAX_PATTERN_INSTANCES
+        || s.doc.occurrences.len().saturating_add(count.saturating_mul(names.len().max(paths.len()))) > solidcraft_doc::MAX_OCCURRENCES
+    {
+        return Err(bad(cmd, "too many sketch pattern placements"));
+    }
+    let pattern = solidcraft_doc::PatternKind::SketchDriven {
+        sketch: solidcraft_doc::SketchId(sketch),
+        reference,
+        excluded,
+        placed: Vec::new(),
+        skip: Vec::new(),
+        skip_members: Vec::new(),
+    };
+    let (features, bodies) = pattern_sources(s, p, cmd)?;
+    finish_pattern(s, p, features, pattern, bodies)
 }
 
 fn pattern_path(s: &mut Session, p: &Value) -> Result<Value> {

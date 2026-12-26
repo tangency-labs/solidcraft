@@ -3809,7 +3809,12 @@ fn draw_point(s: &mut Session, p: &Value) -> Result<Value> {
                 ),
             ));
         };
-        let ((), info) = edit(s, p, cmd, false, |_, _| Ok(()))?;
+        let ((), info) = edit(s, p, cmd, false, |sk, _| {
+            if let Some(index) = sk.resolve_point(&pid) {
+                sk.mark_placement(index)?;
+            }
+            Ok(())
+        })?;
         return point_reply(pid, Vec::new(), info);
     }
     let ((pid, cons), info) = edit(s, p, cmd, false, |sk, doc| {
@@ -3823,6 +3828,7 @@ fn draw_point(s: &mut Session, p: &Value) -> Result<Value> {
             && let Some(held) = sk.point_index(name).filter(|q| held_in_place(sk, *q))
         {
             replace_held_point(sk, held, at, exprs, cmd)?;
+            sk.mark_placement(held)?;
             return Ok((name.to_string(), Vec::new()));
         }
         let i = match exprs {
@@ -3833,6 +3839,7 @@ fn draw_point(s: &mut Session, p: &Value) -> Result<Value> {
         // A point given an id keeps it: merged into the point it lands on, the id would be gone.
         let keep: &[usize] = if id.is_some() { &[i] } else { &[] };
         let cons = connect_points_keeping(sk, i, p, &[], keep, &mut tracked)?;
+        sk.mark_placement(tracked[0])?;
         Ok((sk.points.get(tracked[0]).map(|q| q.id.clone()).unwrap_or_default(), cons))
     })?;
     point_reply(pid, cons, info)

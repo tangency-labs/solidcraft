@@ -202,6 +202,9 @@ fn first_of_each_key(sk: &Sketch) -> HashMap<SameKey, String> {
 /// A sketch point. `fixed` points are constants for the solver.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SPoint {
+    /// Identity of a point deliberately placed with Point. Endpoint ids can be reused after deletion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<u64>,
     pub id: String,
     pub pos: Vec2,
     #[serde(default)]
@@ -1296,7 +1299,8 @@ impl Sketch {
 
     pub fn new() -> Self {
         Sketch {
-            points: vec![SPoint { id: "origin".into(), pos: Vec2::ZERO, fixed: true, link: None, exprs: None, construction: false }].into(),
+            points: vec![SPoint { placement: None, id: "origin".into(), pos: Vec2::ZERO, fixed: true, link: None, exprs: None, construction: false }]
+                .into(),
             curves: SharedVec::default(),
             constraints: Vec::new(),
             patterns: Vec::new(),
@@ -1476,6 +1480,23 @@ impl Sketch {
         self.add_point_with(p, id, None)
     }
 
+    /// Pattern sites are explicit non-construction points, independent of visibility
+    /// and of any curve later attached to them. Projected geometry is never a site.
+    pub fn placement_points(&self) -> impl Iterator<Item = (u64, &SPoint)> {
+        self.points.iter().skip(1).filter(|p| !p.construction && p.link.is_none()).filter_map(|p| Some((p.placement?, p)))
+    }
+
+    /// Only Point supplies sites for sketch-driven patterns. A snapped point can already exist.
+    pub fn mark_placement(&mut self, index: usize) -> Result<()> {
+        let Some(point) = self.points.get_mut(index) else { return Err(SketchError::Invalid("missing placement point".into())) };
+        if index != 0 && point.link.is_none() && point.placement.is_none() {
+            let serial = self.counters.entry("placement".into()).or_default();
+            *serial = serial.checked_add(1).ok_or_else(|| SketchError::Invalid("point identity exhausted".into()))?;
+            point.placement = Some(*serial);
+        }
+        Ok(())
+    }
+
     /// [`Sketch::add_point`], with the ids a [`SketchBatch`] keeps when given.
     fn add_point_with(&mut self, p: Vec2, id: Option<&str>, taken: Option<&HashSet<String>>) -> Result<usize> {
         let p = Self::check_pos(p)?;
@@ -1483,7 +1504,7 @@ impl Sketch {
             return Err(SketchError::TooLarge);
         }
         let id = self.new_id(id, "p", taken)?;
-        self.points.push(SPoint { id, pos: p, fixed: false, link: None, exprs: None, construction: false });
+        self.points.push(SPoint { placement: None, id, pos: p, fixed: false, link: None, exprs: None, construction: false });
         Ok(self.points.len() - 1)
     }
 

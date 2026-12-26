@@ -2281,6 +2281,24 @@ fn path_required(schema: &mut Schema) {
     require(schema, "count");
 }
 
+/// Place a group at each Point in an assembly sketch.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct PatternSketchParams {
+    /// Driving sketch id or name.
+    pub sketch: SketchRef,
+    /// First placement of each named component, or use occurrences.
+    pub components: Option<NameList>,
+    /// Specific placements from the assembly root.
+    pub occurrences: Option<Vec<Vec<u64>>>,
+    /// Layout point at the seed. Defaults to the first occurrence origin.
+    pub reference: Option<String>,
+    /// A point id or list of point ids to omit from the layout.
+    pub exclude: Option<NameList>,
+    #[serde(flatten, deserialize_with = "feature_common")]
+    pub common: FeatureCommon,
+}
+
 /// Copy features, bodies or components along a chain of sketch curves, or along a chain of a body's
 /// edges. Give one of `features`, `bodies` or `components`, the path (`path_sketch` and `path`, or
 /// `path_body` and `path_edges`), and `spacing` or `distance`. One undo step.

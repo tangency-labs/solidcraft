@@ -7509,3 +7509,63 @@ fn rectangular_pattern_total_length_fields_have_distinct_ids() {
     let second = scenario::rect_of("dialog:extent2").unwrap();
     assert_ne!(first, second);
 }
+
+#[test]
+fn sketch_driven_pattern_uses_browser_sketch_and_edits_the_same_seed() {
+    let mut h = Harness::new();
+    let seed = h.app.run("component.create", json!({"name":"Pin"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length":1,"width":1,"height":2,"corner":[0,0,0]})).unwrap();
+    h.app.run("component.activate", json!({"component":"root"})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Sites"})).unwrap();
+    for (id, x) in [("a", 0), ("b", 10), ("c", 20)] {
+        h.app.run("sketch.point", json!({"id":id,"point":[x,5]})).unwrap();
+    }
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.doc.find_feature("Sites").unwrap().id;
+    h.app.session.selection = vec![Sel::Occurrence { path: vec![seed] }];
+    h.app.start("solid.pattern.sketch");
+    h.frames(2);
+    let d = h.app.dialog.as_mut().unwrap();
+    assert_eq!(d.inputs[0].items.len(), 1);
+    d.active = 1;
+    assert!(crate::browser::pick_sketch_into_dialog(&mut h.app, sketch));
+    let d = h.app.dialog.as_mut().unwrap();
+    d.active = 2;
+    d.pick(&h.app.session, Sel::ExternalSketchPoint { sketch, id: "a".into() });
+    d.active = 3;
+    d.pick(&h.app.session, Sel::ExternalSketchPoint { sketch, id: "b".into() });
+    let d = h.app.dialog.as_ref().unwrap();
+    let commands = apply_commands(&h.app, d).unwrap();
+    assert_eq!(commands[0].1["reference"], json!("a"));
+    assert_eq!(commands[0].1["exclude"], json!(["b"]));
+    let preview = crate::dialogs::preview_commands(&h.app, d).unwrap();
+    let colors = crate::preview::Colors::from_tokens(&solidcraft_theme::Tokens::dark());
+    let built = crate::preview::compute(&h.app.session, &preview, colors).unwrap();
+    assert!((built.bounds.max.x - 21.0).abs() < 1e-6, "the remaining point is 20 mm from the reference");
+    crate::dialogs::confirm(&mut h.app);
+    h.settle();
+    assert_eq!(h.app.session.doc.occurrences.len(), 2);
+    let feature = h.app.session.doc.features.last().unwrap().id;
+    let edit = crate::dialogs::for_feature(&h.app, feature, None).unwrap();
+    let redefine = apply_commands(&h.app, &edit).unwrap();
+    assert_eq!(redefine[0].0, "timeline.redefine");
+    let params = &redefine[0].1["params"];
+    assert_eq!(params["occurrences"], json!([[seed]]));
+    assert_eq!(params["reference"], json!("a"));
+    assert_eq!(params["exclude"], json!(["b"]));
+    let before = h.app.session.doc.occurrences.clone();
+    h.app.run(&redefine[0].0, redefine[0].1.clone()).unwrap();
+    assert_eq!(h.app.session.doc.occurrences, before);
+
+    let FeatureKind::Pattern { pattern: PatternKind::SketchDriven { reference, .. }, .. } =
+        &mut h.app.session.doc_mut().feature_mut(feature).unwrap().kind
+    else {
+        panic!()
+    };
+    *reference = Some(u64::MAX);
+    let mut edit = crate::dialogs::for_feature(&h.app, feature, None).unwrap();
+    let refusal = apply_commands(&h.app, &edit).unwrap_err();
+    assert!(crate::dialogs::missing_pick(&refusal), "{refusal}");
+    edit.inputs[2].items.clear();
+    assert!(apply_commands(&h.app, &edit).is_ok());
+}

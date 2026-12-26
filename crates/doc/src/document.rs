@@ -6122,6 +6122,21 @@ pub struct PatternMarker {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PatternKind {
+    /// Translate the seeds together from their reference to each explicit layout point.
+    SketchDriven {
+        sketch: SketchId,
+        /// Placement serial in the layout. None uses the first seed's origin.
+        reference: Option<u64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        excluded: Vec<u64>,
+        /// Keys for the columns of the last successfully built occurrence blocks.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        placed: Vec<u64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        skip: Vec<PatternAddress>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        skip_members: Vec<PatternMember>,
+    },
     Rectangular {
         dir1: Dir,
         #[walk(unitless = "Quantity")]
@@ -6494,6 +6509,7 @@ impl FeatureKind {
             FeatureKind::Combine { .. } => "CombineFeature",
             FeatureKind::FingerJoint { .. } => "FingerJointFeature",
             FeatureKind::Pattern { pattern: PatternKind::Rectangular { .. }, .. } => "RectangularPatternFeature",
+            FeatureKind::Pattern { pattern: PatternKind::SketchDriven { .. }, .. } => "SketchDrivenPatternFeature",
             FeatureKind::Pattern { pattern: PatternKind::Path { .. }, .. } => "PathPatternFeature",
             FeatureKind::Pattern { .. } => "CircularPatternFeature",
             FeatureKind::Mirror { .. } => "MirrorFeature",
@@ -6737,7 +6753,7 @@ impl FeatureKind {
             "WedgeFeature" => "wedge",
             "CombineFeature" => "combine",
             "FingerJointFeature" => "finger_joint",
-            "RectangularPatternFeature" | "PathPatternFeature" | "CircularPatternFeature" => "pattern",
+            "RectangularPatternFeature" | "PathPatternFeature" | "SketchDrivenPatternFeature" | "CircularPatternFeature" => "pattern",
             "MirrorFeature" => "mirror",
             "ConstructionPlane" => "construction_plane",
             "HoleFeature" => "hole",
@@ -6867,6 +6883,7 @@ impl FeatureKind {
             FeatureKind::Combine { .. } => DefaultFeatureKind::Combine,
             FeatureKind::FingerJoint { .. } => DefaultFeatureKind::FingerJoint,
             FeatureKind::Pattern { pattern: PatternKind::Rectangular { .. }, .. } => DefaultFeatureKind::RectangularPattern,
+            FeatureKind::Pattern { pattern: PatternKind::SketchDriven { .. }, .. } => DefaultFeatureKind::SketchDrivenPattern,
             FeatureKind::Pattern { pattern: PatternKind::Path { .. }, .. } => DefaultFeatureKind::PathPattern,
             FeatureKind::Pattern { .. } => DefaultFeatureKind::CircularPattern,
             FeatureKind::Mirror { .. } => DefaultFeatureKind::Mirror,
@@ -7127,6 +7144,7 @@ define_default_feature_kinds!(
     Combine => ("Combine", "feature_name.Combine", Some("ui.combine")),
     FingerJoint => ("FingerJoint", "feature_name.FingerJoint", Some("cmd.solid.finger_joint")),
     RectangularPattern => ("RectangularPattern", "feature_name.RectangularPattern", Some("ui.rectangular_pattern")),
+    SketchDrivenPattern => ("SketchDrivenPattern", "feature_name.SketchDrivenPattern", Some("cmd.solid.pattern.sketch")),
     PathPattern => ("PathPattern", "feature_name.PathPattern", Some("ui.pattern_on_path")),
     CircularPattern => ("CircularPattern", "feature_name.CircularPattern", Some("ui.circular_pattern")),
     Mirror => ("Mirror", "feature_name.Mirror", Some("ui.mirror")),

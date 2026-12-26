@@ -371,6 +371,7 @@ pub const DOCUMENTED: &[&str] = &[
     "solid.pattern.circular",
     "solid.pattern.path",
     "solid.pattern.rectangular",
+    "solid.pattern.sketch",
     "solid.pipe",
     "solid.press_pull",
     "solid.remove",

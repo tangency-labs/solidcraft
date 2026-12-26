@@ -492,6 +492,7 @@ fn local_pattern_kind(doc: &Document, before: &ModelState, components: &Owners, 
             skip: _,
             skip_members: _,
         } => axis_ref.is_none() && axis_feature.is_none(),
+        crate::PatternKind::SketchDriven { sketch, .. } => own_sketch(doc, components, sketch.0, own),
         crate::PatternKind::Path {
             path_sketch,
             path: _,

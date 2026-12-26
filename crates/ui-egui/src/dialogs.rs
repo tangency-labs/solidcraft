@@ -70,6 +70,7 @@ pub const MODIFIERS: &[ToolModifiers] = &[
     ToolModifiers { tool: "scan.align", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.remove", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     // Pattern parameters are dialog-only - no viewport modifier chords.
+    ToolModifiers { tool: "solid.pattern.sketch", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.pattern.path", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.pattern.rectangular", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.pattern.circular", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
@@ -583,6 +584,7 @@ crate::dialog_descriptor::dialog_descriptors! {
             ScanAlign(Box<crate::dialogs_scan_align::ScanAlignForm>),
             /// Remove bodies from here on in the timeline.
             Remove,
+            SketchDrivenPattern,
             /// Pattern bodies along a path of sketch curves. Orientation and Flip are kept in
             /// `extra` (`orientation`, `flip`), as the command takes them.
             PathPattern {
@@ -1826,6 +1828,15 @@ impl Dialog {
             }
             "scan.align" => crate::dialogs_scan_align::start(s),
             "solid.remove" => Dialog::new(Kind::Remove, vec![SelInput::new("Bodies", selection::BODY_OR_FEATURE, true)]),
+            "solid.pattern.sketch" => Dialog::new(
+                Kind::SketchDrivenPattern,
+                vec![
+                    SelInput::new("Components", selection::OCCURRENCES, true),
+                    SelInput::new("pattern.driving_sketch", selection::FEATURES, false),
+                    SelInput::new("pattern.seed_point", selection::POINTS | selection::EXTERNAL_POINTS, false).tip("pattern.seed_point_tip"),
+                    SelInput::new("pattern.omit_points", selection::POINTS | selection::EXTERNAL_POINTS, true),
+                ],
+            ),
             "solid.pattern.path" => Dialog::new(
                 Kind::PathPattern {
                     count: "4".into(),
@@ -2221,7 +2232,9 @@ impl Dialog {
                 }
                 continue;
             }
-            if matches!(d.kind, Kind::Align { components: true, .. }) || matches!(&d.kind, Kind::ScanAlign(f) if f.target_cloud.is_none()) {
+            if matches!(d.kind, Kind::SketchDrivenPattern | Kind::Align { components: true, .. })
+                || matches!(&d.kind, Kind::ScanAlign(f) if f.target_cloud.is_none())
+            {
                 let occ = match sel {
                     Sel::Occurrence { path } if !path.is_empty() => Some(Sel::Occurrence { path: path.clone() }),
                     Sel::Body { name } => occurrence_path_of_body(s, name).map(|path| Sel::Occurrence { path }),
@@ -2709,6 +2722,7 @@ impl Dialog {
                 | Kind::Align { .. }
                 | Kind::ScanAlign(_)
                 | Kind::Remove
+                | Kind::SketchDrivenPattern
                 | Kind::PathPattern { .. }
                 | Kind::Pipe { .. }
                 | Kind::Stock { .. }
@@ -3037,7 +3051,7 @@ impl Dialog {
     /// Does the active input pick component occurrences rather than bodies?
     pub(crate) fn takes_components(&self) -> bool {
         self.active == 0
-            && (matches!(self.kind, Kind::Align { components: true, .. })
+            && (matches!(self.kind, Kind::SketchDrivenPattern | Kind::Align { components: true, .. })
                 || matches!(&self.kind, Kind::ScanAlign(f) if f.target_cloud.is_none())
                 || self.pattern_uses_components())
     }
@@ -3307,6 +3321,12 @@ impl Dialog {
             let sel = Sel::Feature { id: *sketch };
             return offset_base_sketch(s, &sel).map(|_| sel);
         }
+        if matches!(self.kind, Kind::SketchDrivenPattern) && self.active == 1 {
+            return match h {
+                Hit::SketchPoint { sketch, .. } | Hit::SketchCurve { sketch, .. } => Some(Sel::Feature { id: *sketch }),
+                _ => None,
+            };
+        }
         // Features are also picked on the canvas: a face stands for the feature that made it.
         if inp.accept == selection::FEATURES {
             return match h {
@@ -3494,6 +3514,13 @@ impl Dialog {
     /// already there, in click order, as picks in the view do. False when the click is not one of
     /// those (the caller selects it as usual).
     pub fn pick_sketch(&mut self, s: &Session, id: u64) -> bool {
+        if matches!(self.kind, Kind::SketchDrivenPattern)
+            && self.active == 1
+            && s.doc.feature(id).is_some_and(|f| matches!(f.kind, FeatureKind::Sketch { .. }))
+        {
+            self.pick(s, Sel::Feature { id });
+            return true;
+        }
         if self.refuse_sketch(s, id) {
             return true;
         }
@@ -3649,6 +3676,16 @@ impl Dialog {
         }
         if self.active_input().is_some_and(|i| i.rejects(&sel)) {
             return;
+        }
+        if matches!(self.kind, Kind::SketchDrivenPattern) && self.active == 1 {
+            if !matches!(sel,Sel::Feature{id} if s.doc.feature(id).is_some_and(|f| matches!(f.kind,FeatureKind::Sketch { .. }))) {
+                return;
+            }
+            if !sels(self, 1).contains(&sel) {
+                for input in self.inputs.iter_mut().skip(2) {
+                    input.items.clear();
+                }
+            }
         }
         // Align Scan takes source points even when the viewport shows them in a new placement.
         if let Kind::ScanAlign(form) = &self.kind
@@ -5342,6 +5379,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::Remove => "REMOVE",
         Kind::ChatContext => "PICK CONTEXT",
         Kind::PluginPick { .. } => "PLUGIN",
+        Kind::SketchDrivenPattern => "cmd.solid.pattern.sketch",
         Kind::PathPattern { .. } => "PATTERN ON PATH",
         Kind::Split { .. } => "SPLIT BODY",
         Kind::Thread { .. } => "THREAD",
@@ -12701,6 +12739,37 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             put_bodies_and_features(&mut p, sels(d, 0), "bodies", "body_features", None);
             ("solid.remove", p)
         }
+        Kind::SketchDrivenPattern => {
+            need(0, "components")?;
+            need(1, "the driving sketch")?;
+            let Some(Sel::Feature { id }) = sels(d, 1).first() else {
+                return Err(tr!("pattern.driving_sketch").into());
+            };
+            let paths = sels(d, 0)
+                .iter()
+                .filter_map(|sel| match sel {
+                    Sel::Occurrence { path } => Some(path),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let mut p = json!({"sketch": id,"occurrences":paths});
+            let point = |sel: &Sel| -> Result<String, String> {
+                match sel {
+                    Sel::ExternalSketchPoint { sketch, id: point } if sketch == id => Ok(point.clone()),
+                    Sel::SketchPoint { id: point } => {
+                        point.strip_prefix(&format!("{id}:")).map(str::to_owned).ok_or_else(|| "pick a point in the driving sketch".into())
+                    }
+                    _ => Err("pick a point in the driving sketch".into()),
+                }
+            };
+            if let Some(sel) = sels(d, 2).first() {
+                p["reference"] = json!(point(sel)?);
+            }
+            if !sels(d, 3).is_empty() {
+                p["exclude"] = json!(sels(d, 3).iter().map(point).collect::<Result<Vec<_>, _>>()?);
+            }
+            ("solid.pattern.sketch", p)
+        }
         Kind::PathPattern { count, spacing, start, start_fraction, fraction } => {
             need(0, "objects")?;
             need(1, "the path")?;
@@ -16471,6 +16540,32 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     }
                     d
                 }
+                PatternKind::SketchDriven { sketch, reference, excluded, .. } => {
+                    let mut d = start("solid.pattern.sketch")?;
+                    let point = |key: &u64| {
+                        st.sketch(sketch.0)?
+                            .sketch
+                            .points
+                            .iter()
+                            .find(|p| p.placement == Some(*key))
+                            .map(|p| Sel::ExternalSketchPoint { sketch: sketch.0, id: p.id.clone() })
+                    };
+                    if let Some(input) = d.inputs.get_mut(1) {
+                        input.items = vec![Sel::Feature { id: sketch.0 }];
+                    }
+                    if let Some(input) = d.inputs.get_mut(2) {
+                        // A missing reference must be cleared or replaced explicitly. An empty
+                        // selection would silently switch the pattern to the first seed origin.
+                        input.items = reference
+                            .iter()
+                            .map(|key| point(key).unwrap_or_else(|| Sel::SketchPoint { id: tr!("pick a point in the driving sketch").into() }))
+                            .collect();
+                    }
+                    if let Some(input) = d.inputs.get_mut(3) {
+                        input.items = excluded.iter().filter_map(point).collect();
+                    }
+                    d
+                }
                 PatternKind::Path {
                     path_sketch,
                     path,
@@ -16541,7 +16636,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     inp.items = ids.iter().map(|id| Sel::Feature { id: *id }).collect();
                 } else if !component_sels.is_empty() {
                     // Same accept as Align of components: bodies/occurrences resolve to placements.
-                    inp.accept = BODIES;
+                    inp.accept = if matches!(pattern, PatternKind::SketchDriven { .. }) { selection::OCCURRENCES } else { BODIES };
                     inp.label = "Components";
                     inp.items = component_sels;
                 } else {
