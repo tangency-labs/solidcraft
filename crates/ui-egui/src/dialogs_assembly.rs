@@ -76,7 +76,9 @@ const TYPE_LABELS: [&str; 13] = [
 ];
 /// A joint type's label, as the Type box lists it ("Pin-slot", "Point on plane").
 pub(crate) fn kind_label(kind: JointKind) -> &'static str {
-    TYPES.iter().position(|t| JointKind::parse(t) == Some(kind)).and_then(|i| TYPE_LABELS.get(i)).copied().unwrap_or("")
+    // The Browser also needs these labels, once per visible joint. Parse the command spellings once.
+    static KINDS: std::sync::LazyLock<[Option<JointKind>; TYPES.len()]> = std::sync::LazyLock::new(|| TYPES.map(JointKind::parse));
+    KINDS.iter().position(|k| *k == Some(kind)).and_then(|i| TYPE_LABELS.get(i)).copied().unwrap_or("")
 }
 
 /// What a joint type does, in the language of the UI. The id matches `TYPES`.
@@ -200,11 +202,10 @@ pub enum Asm {
         clearance: String,
         /// Compute's check under way (its reply lands here).
         check: Option<Check>,
-        /// The listed pair chosen to mark intended or unmark (#32248), and why, as typed.
-        pick: usize,
-        reason: String,
+        /// The listed pair selected to decide on (#32248, #39281), and why, as typed.
+        decide: crate::dialogs_clash::Decide,
         /// The design the result is for: a result for a design since changed (undo, a script)
-        /// is dropped, so its Mark intended and Unmark never act on pairs it no longer lists.
+        /// is dropped, so its Accept and Unmark never act on pairs it no longer lists.
         design: std::sync::Weak<solidcraft_engine::doc::Document>,
     },
     /// Socket Reach (#21884): a socket's space about a picked circular edge, and the parts in it.
@@ -237,6 +238,8 @@ pub struct Check {
     design: std::sync::Weak<solidcraft_engine::doc::Document>,
     of: Vec<Sel>,
     started: f64,
+    /// The clearance it checks with (mm).
+    clearance: f64,
 }
 
 /// The snap under the cursor, remembered for the selection it was found for.
@@ -328,6 +331,8 @@ pub struct JointForm {
     pub show_position: bool,
     /// Edit Joint Limits: open the Limits section when the dialog first draws.
     pub show_limits: bool,
+    /// First frame of this opening, independent of other dialogs and their notes.
+    pub limits_first_frame: Option<u64>,
     /// Per joint value: effort, velocity, damping, friction, as typed (empty: not set). Shown
     /// when editing: a joint being created has no id to set them on yet.
     pub dynamics: Vec<[String; 4]>,
@@ -410,6 +415,7 @@ impl JointForm {
             searched: None,
             show_position: false,
             show_limits: false,
+            limits_first_frame: None,
             dynamics: Vec::new(),
             animate: false,
             phase: 0.0,
@@ -635,10 +641,9 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
                 result: None,
                 overlaps: Vec::new(),
                 of: Vec::new(),
-                clearance: "0".into(),
+                clearance: crate::dialogs_clash::first_clearance(&s.doc),
                 check: None,
-                pick: 0,
-                reason: String::new(),
+                decide: Default::default(),
                 design: std::sync::Weak::new(),
             },
             vec![SelInput::new("Bodies (all if none)", BODIES, true)],
@@ -1215,7 +1220,19 @@ pub fn edit_joint(app: &SolveApp, id: u64) -> Option<Dialog> {
     Some(dialog)
 }
 
-/// Edit Joint with its Limits section open (the browser's Edit Joint Limits).
+/// The joints Joint Limits can open: those that move, by id, named as the joint lists name them.
+/// A suppressed joint moves nothing, so it is one of them only while it is picked.
+pub(crate) fn limit_choices(app: &SolveApp) -> Vec<(u64, String)> {
+    let joints = app.session.doc.assembly.joints.iter().filter(|j| j.kind != JointKind::Rigid);
+    joints.filter(|j| !j.suppressed || app.tree.picked_joints.contains(&j.id)).map(|j| (j.id, joint_choice(&j.name, j.kind))).collect()
+}
+
+/// Whether a joint lets a part move, so that Reach Point has something to drag.
+pub(crate) fn any_joint_moves(app: &SolveApp) -> bool {
+    app.session.doc.assembly.joints.iter().any(|j| !j.suppressed && j.kind != JointKind::Rigid)
+}
+
+/// Edit Joint with its Limits section open (Joint Limits and the browser's Edit Joint Limits).
 pub fn edit_joint_limits(app: &SolveApp, id: u64) -> Option<Dialog> {
     let mut d = edit_joint(app, id)?;
     if let Kind::Assembly(Asm::Joint(f)) = &mut d.kind {
@@ -1489,7 +1506,7 @@ pub(crate) fn placement_of_body(s: &Session, body: &str) -> Option<Vec<u64>> {
 
 /// The placement a joint origin's part is at: its occurrence's first placement, then the
 /// occurrences it is inside.
-fn origin_placement(s: &Session, o: &JointOrigin) -> Option<Vec<u64>> {
+pub(crate) fn origin_placement(s: &Session, o: &JointOrigin) -> Option<Vec<u64>> {
     if o.occurrence == 0 {
         return Some(Vec::new());
     }
@@ -2340,7 +2357,10 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                         limits.push(Field::hint("limit_result", note));
                     }
                 }
-                enter |= host.show([Field::section("joint_limits", "Limits", false, limits).reveal(std::mem::take(&mut f.show_limits))]);
+                let reveal = std::mem::take(&mut f.show_limits);
+                let limits = [Field::section("joint_limits", "Limits", false, limits).reveal(reveal)];
+                enter |=
+                    if reveal || f.limits_first_frame.is_some() { host.show_in_view(limits, &mut f.limits_first_frame) } else { host.show(limits) };
                 if search_action && let Some(id) = f.editing {
                     if searching {
                         f.search = None;
@@ -2362,6 +2382,8 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                     enter |= host.show([Field::section("joint_dynamics", "Dynamics", false, fields)]);
                 }
             } else {
+                f.show_limits = false;
+                f.limits_first_frame = None;
                 f.animate = false;
             }
             if f.animate {
@@ -2527,7 +2549,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
         Asm::Coupling(f) => enter |= crate::dialogs_coupling::rows(app, host, f, inputs),
         Asm::Cam(f) => enter |= crate::dialogs_coupling::cam::rows(app, host, f, inputs),
         Asm::Constrain(f) => enter |= crate::dialogs_constrain::rows(app, host, f, inputs, active),
-        Asm::Interference { result, overlaps, of, clearance, check, pick, reason, design } => {
+        Asm::Interference { result, overlaps, of, clearance, check, decide, design } => {
             let picked: Vec<Sel> = inputs.first().map(|i| i.items.clone()).unwrap_or_default();
             if let Some(c) = check.take() {
                 match c.reply.lock().map(|mut r| r.take()).map_err(|_| ()) {
@@ -2540,6 +2562,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                     Ok(Some((r, o))) => {
                         if c.design.upgrade().is_some_and(|d| std::sync::Arc::ptr_eq(&d, &app.session.doc)) {
                             (*result, *overlaps, *of, *design) = (Some(r), o, c.of, c.design);
+                            decide.clearance = c.clearance;
                         }
                         host.request_frame_after(std::time::Duration::ZERO);
                     }
@@ -2575,7 +2598,10 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
             if check.is_none()
                 && let Some(r) = result.as_ref()
             {
-                interference_rows(app, host, r);
+                let pairs = crate::dialogs_clash::pairs(r, crate::dialogs_clash::kept(app));
+                interference_rows(app, host, r, &pairs, decide);
+                // Decide on the selected pair, or save the check (#39281).
+                let ran = r["error"].is_null() && decide.show(app, host, &pairs, of.is_empty());
                 if let Some(text) = interference_csv(r) {
                     let mut copy = false;
                     host.show([Field::action("interference_copy", tr!("dialog.interference_copy_csv"), true, &mut copy)]);
@@ -2584,8 +2610,8 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                         app.set_status(tr!("dialog.interference_csv_copied"), false);
                     }
                 }
-                // Mark a listed pair intended, or unmark one (#32248); the check runs again.
-                if intended_controls(app, host, r, pick, reason) {
+                // The design is another one now: the check runs again.
+                if ran {
                     (*result, *overlaps) = (None, Vec::new());
                     *check = Some(interference(app, &picked, clearance));
                     host.request_frame_after(std::time::Duration::ZERO);
@@ -2655,7 +2681,8 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
 /// Socket Reach's check for the picked edge, off the window thread as Interference's.
 fn socket_reach(app: &SolveApp, inputs: &[SelInput], diameter: &str, length: &str, flip: bool) -> Check {
     let picked: Vec<Sel> = inputs.iter().flat_map(|i| i.items.clone()).collect();
-    let check = Check { reply: Default::default(), design: std::sync::Arc::downgrade(&app.session.doc), of: picked, started: crate::now_ms() };
+    let design = std::sync::Arc::downgrade(&app.session.doc);
+    let check = Check { reply: Default::default(), design, of: picked, started: crate::now_ms(), clearance: 0.0 };
     let edge = inputs.first().and_then(|i| i.items.first()).and_then(|sel| match sel {
         Sel::Edge { point, .. } => Some(*point),
         _ => None,
@@ -2925,13 +2952,19 @@ fn fill_limits(doc: &solidcraft_engine::doc::Document, f: &mut JointForm, reply:
 /// thread, on a kernel thread, when the app runs commands there: a slow pair froze the window
 /// until the app was closed (#11483). Else at once.
 fn interference(app: &SolveApp, picked: &[Sel], clearance: &str) -> Check {
-    let check =
-        Check { reply: Default::default(), design: std::sync::Arc::downgrade(&app.session.doc), of: picked.to_vec(), started: crate::now_ms() };
-    let names: Vec<String> = picked.body_names();
     let (scale, _) = crate::prefs::unit_scale(&app.session.doc.units);
-    let reply = match crate::prefs::parse_length_mm(clearance, scale) {
-        Some(v) if v >= 0.0 => {
-            let mut p = json!({ "clearance": v, "nearest": 1 });
+    let clearance = crate::prefs::parse_length_mm(clearance, scale).filter(|v| *v >= 0.0);
+    let check = Check {
+        reply: Default::default(),
+        design: std::sync::Arc::downgrade(&app.session.doc),
+        of: picked.to_vec(),
+        started: crate::now_ms(),
+        clearance: clearance.unwrap_or(0.0),
+    };
+    let names: Vec<String> = picked.body_names();
+    let reply = match clearance {
+        Some(v) => {
+            let mut p = json!({ "clearance": v, "nearest": 1, "review": true });
             if !names.is_empty() {
                 p["bodies"] = json!(names);
             }
@@ -2973,13 +3006,15 @@ fn check_now(ahead: solidcraft_engine::Ahead, world: &solidcraft_engine::doc::Mo
     }
 }
 
-/// The volume each pair in an `inspect.clearance` reply's `overlaps` shares, meshed in world
-/// placement. Each pair runs on a kernel worker with the kernel's stack, whatever thread asks
-/// (the window thread's is 1 MiB on Windows).
+/// The volume each pair in an `inspect.clearance` reply's `overlaps` shares, and each accepted pair
+/// that is another clash now (#39281), meshed in world placement. Each pair runs on a kernel worker
+/// with the kernel's stack, whatever thread asks (the window thread's is 1 MiB on Windows).
 fn overlap_meshes(st: &solidcraft_engine::doc::ModelState, r: &Value) -> Vec<Mesh> {
     use solidcraft_engine::kernel;
+    let rows = |key: &str| r[key].as_array().into_iter().flatten();
+    let changed = rows("intended").filter(|hit| hit["review"]["state"] == "changed" && hit["volume_mm3"].is_number());
     let pairs: Vec<_> =
-        r["overlaps"].as_array().into_iter().flatten().filter_map(|hit| Some((st.body(hit["a"].as_str()?)?, st.body(hit["b"].as_str()?)?))).collect();
+        rows("overlaps").chain(changed).filter_map(|hit| Some((st.body(hit["a"].as_str()?)?, st.body(hit["b"].as_str()?)?))).collect();
     kernel::map_with_local_pools(&pairs, usize::MAX, |&(a, b)| {
         // SMLib's check of the shared part runs here, as the interference check that found it ran it.
         let Some(o) = kernel::validating(kernel::Validation::EachStep, || kernel::boolean(&a.body, &b.body, kernel::BoolOp::Intersect)).0? else {
@@ -3024,118 +3059,15 @@ fn interference_csv(r: &Value) -> Option<String> {
     (rows > 0).then_some(out)
 }
 
-/// The most pairs the Pair choice offers: a check of many close bodies can list a great many,
-/// and the choice is read every frame.
-const MAX_PAIR_CHOICES: usize = 200;
-
-/// What a listed pair is to the Pair choice.
-enum Listed {
-    /// A clash or a near miss: it can be marked intended.
-    Clash,
-    /// Intended, with why, the saved contact's sides to unmark it by (`None`: declared for this
-    /// session only, which is not saved and has nothing to unmark), and whether the session
-    /// declares it too (it then stays intended after Unmark until the session ends).
-    Intended { reason: String, saved: Option<(Value, Value)>, session: bool },
-}
-
-/// The pairs an `inspect.clearance` reply lists that can be marked intended (`overlaps` and
-/// `near`) or unmarked (`intended`), each once, in the reply's order: at most
-/// [`MAX_PAIR_CHOICES`] clashes and as many intended pairs, so a check with a great many
-/// clashes still offers every intended pair it can to unmark.
-fn listed_pairs(r: &Value) -> Vec<(String, String, Listed)> {
-    let text = |v: &Value, k: &str| v[k].as_str().unwrap_or_default().to_string();
-    // A saved side as `assembly.intended_contact.remove` takes it: the body's name or the occurrence's id.
-    let side = |v: &Value| v.get("body").or_else(|| v.get("occurrence")).or_else(|| v.get("gone_body")).cloned();
-    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
-    let mut pairs = Vec::new();
-    for keys in [&["overlaps", "near"][..], &["intended"][..]] {
-        let mut taken = 0;
-        for hit in keys.iter().flat_map(|key| r[*key].as_array().into_iter().flatten().map(move |hit| (*key, hit))) {
-            if taken >= MAX_PAIR_CHOICES {
-                break;
-            }
-            let (key, hit) = hit;
-            let (a, b) = (text(hit, "a"), text(hit, "b"));
-            if !seen.insert((a.clone(), b.clone())) {
-                continue;
-            }
-            let listed = if key == "intended" {
-                let saved = hit.get("saved").and_then(|s| Some((side(&s["a"])?, side(&s["b"])?)));
-                Listed::Intended { reason: text(hit, "reason"), saved, session: hit["session"].as_bool().unwrap_or(false) }
-            } else {
-                Listed::Clash
-            };
-            pairs.push((a, b, listed));
-            taken += 1;
-        }
-    }
-    pairs
-}
-
-/// The controls that mark a listed pair intended, with why, or unmark a saved one, through
-/// `assembly.intended_contact.add` and `.remove` (one undo step each). True when one ran.
-fn intended_controls(app: &mut SolveApp, host: &mut impl ToolBody, r: &Value, pick: &mut usize, reason: &mut String) -> bool {
-    let pairs = listed_pairs(r);
-    let Some(last) = pairs.len().checked_sub(1) else { return false };
-    let labels: Vec<String> = pairs.iter().map(|(a, b, _)| format!("{a} · {b}")).collect();
-    let options: Vec<&str> = labels.iter().map(String::as_str).collect();
-    *pick = (*pick).min(last);
-    let label = tr!("dialog.intended_pair");
-    host.show([Field::choice("intended_pair", label, pick, &options)]);
-    let Some((a, b, listed)) = pairs.get(*pick) else { return false };
-    let mut clicked = false;
-    let (command, params) = match listed {
-        Listed::Intended { reason: why, saved, session } => {
-            host.show([Field::value("intended_saved_reason", tr!("dialog.intended_reason"), why)]);
-            let Some((sa, sb)) = saved else {
-                // Declared for this session by `inspect.interference`: nothing saved to unmark.
-                host.show([Field::hint("intended_session", tr!("dialog.intended_session"))]);
-                return false;
-            };
-            if *session {
-                // Saved, and declared for this session too: Unmark removes the saved contact only.
-                host.show([Field::hint("intended_session_too", tr!("dialog.intended_session_too"))]);
-            }
-            // A saved side that is an occurrence means every body under it: Unmark removes the
-            // whole contact, so say which, before it is pressed.
-            if sa.is_u64() || sb.is_u64() {
-                let name = |v: &Value| match v.as_u64() {
-                    Some(id) => app.session.doc.occurrences.iter().find(|o| o.id == id).map_or_else(|| id.to_string(), |o| o.name.clone()),
-                    None => v.as_str().unwrap_or_default().to_string(),
-                };
-                let contact = format!("{} · {}", name(sa), name(sb));
-                host.show([Field::hint("intended_unmark_scope", &tr!("dialog.intended_unmark_scope", contact = &contact))]);
-            }
-            host.show([Field::action("intended_unmark", tr!("dialog.intended_unmark"), true, &mut clicked)]);
-            ("assembly.intended_contact.remove", json!({ "a": sa, "b": sb }))
-        }
-        Listed::Clash => {
-            let (field, hint) = (tr!("dialog.intended_reason"), tr!("dialog.intended_reason_hint"));
-            host.show([Field::text("intended_reason", field, reason, hint)]);
-            let ready = !reason.trim().is_empty();
-            host.show([Field::action("intended_mark", tr!("dialog.intended_mark"), ready, &mut clicked)]);
-            ("assembly.intended_contact.add", json!({ "a": a, "b": b, "reason": reason.trim() }))
-        }
-    };
-    if !clicked {
-        return false;
-    }
-    match app.run(command, params) {
-        Ok(_) => {
-            if matches!(listed, Listed::Clash) {
-                app.set_status(tr!("dialog.intended_marked", pair = &format!("{a} · {b}")), false);
-                reason.clear();
-            }
-            true
-        }
-        Err(e) => {
-            app.set_status(e.to_string(), true);
-            false
-        }
-    }
-}
-
-fn interference_rows(app: &SolveApp, host: &mut impl ToolBody, r: &Value) {
+/// What Compute found. A row picks its pair's place in `pairs` ([`crate::dialogs_clash::pairs`]).
+fn interference_rows(
+    app: &SolveApp,
+    host: &mut impl ToolBody,
+    r: &Value,
+    pairs: &[crate::dialogs_clash::Pair<'_>],
+    decide: &mut crate::dialogs_clash::Decide,
+) {
+    use crate::dialogs_clash;
     use solidcraft_ui_intent::form::{ResultGroup, ResultRow, ResultSeverity};
     if let Some(e) = r.get("error").and_then(Value::as_str) {
         host.show([Field::error_status("interference_error", e)]);
@@ -3144,21 +3076,34 @@ fn interference_rows(app: &SolveApp, host: &mut impl ToolBody, r: &Value) {
     host.show([Field::value("checked", "Checked", &tr!("dialog.bodies_count", count = &r["bodies"].as_u64().unwrap_or(0).to_string()))]);
     let list = |key: &str| r[key].as_array().map_or(&[][..], Vec::as_slice);
     let (hits, unchecked, near, intended) = (list("overlaps"), list("unchecked"), list("near"), list("intended"));
-    if hits.is_empty() && unchecked.is_empty() {
+    // A design that keeps decisions has its pairs grouped by what became of them (#39281).
+    let kept = dialogs_clash::kept(app);
+    if kept {
+        dialogs_clash::compared_with(app, host, r);
+    }
+    if hits.is_empty() && unchecked.is_empty() && !pairs.iter().any(|p| p.changed()) {
         host.show([Field::hint("no_interference", solidcraft_ui_text::tr_label("no interference"))]);
     }
-    if hits.is_empty() && unchecked.is_empty() && near.is_empty() && intended.is_empty() && r["nearest"].as_object().is_none_or(|map| map.is_empty())
-    {
+    if unchecked.is_empty() && pairs.is_empty() && r["nearest"].as_object().is_none_or(|map| map.is_empty()) {
         return;
     }
-    let mut groups = Vec::new();
+    let mut groups = if kept { dialogs_clash::groups(app, pairs) } else { Vec::new() };
     for (key, heading, metric, field, power, severity) in [
         ("near", "Too close", "Distance", "distance_mm", 1, ResultSeverity::Warning),
         ("nearest", "Nearest", "Distance", "distance_mm", 1, ResultSeverity::Normal),
         ("overlaps", "Interferes", "Volume", "volume_mm3", 3, ResultSeverity::Error),
         ("unchecked", "dialog.could_not_be_checked", "", "", 0, ResultSeverity::Warning),
     ] {
-        let pairs: Vec<_> = if key == "nearest" {
+        if kept && key != "nearest" {
+            continue;
+        }
+        // Where the list's first pair is in `pairs`; the others only say something.
+        let first = match key {
+            "overlaps" => Some(0),
+            "near" => Some(hits.len()),
+            _ => None,
+        };
+        let listed: Vec<_> = if key == "nearest" {
             r[key]
                 .as_object()
                 .into_iter()
@@ -3171,7 +3116,7 @@ fn interference_rows(app: &SolveApp, host: &mut impl ToolBody, r: &Value) {
         } else {
             list(key).iter().map(|h| (format!("{} · {}", h["a"].as_str().unwrap_or(""), h["b"].as_str().unwrap_or("")), h)).collect()
         };
-        if pairs.is_empty() {
+        if listed.is_empty() {
             continue;
         }
         let heading = if metric.is_empty() {
@@ -3179,44 +3124,51 @@ fn interference_rows(app: &SolveApp, host: &mut impl ToolBody, r: &Value) {
         } else {
             format!("{} · {}", solidcraft_ui_text::tr_label(heading), solidcraft_ui_text::tr_label(metric))
         };
-        let rows = pairs
+        let rows = listed
             .into_iter()
-            .map(|(label, hit)| {
+            .enumerate()
+            .map(|(i, (label, hit))| {
                 let value = if power == 0 {
                     tr!("dialog.could_not_be_checked").to_owned()
                 } else {
                     crate::prefs::show_mm(app, hit[field].as_f64().unwrap_or(0.0), power)
                 };
                 let help = hit["reason"].as_str().unwrap_or(&value).to_owned();
-                ResultRow { label, value, help }
+                ResultRow { label, value, help, pick: first.map(|first| first + i), ..Default::default() }
             })
             .collect();
-        groups.push(ResultGroup { key: key.to_owned(), label: heading, severity, rows });
+        groups.push(ResultGroup { key: key.to_owned(), label: heading, severity, rows, ..Default::default() });
     }
-    // Declared intended: listed with why, apart from the clashes (#32248).
-    if !intended.is_empty() {
+    // Declared intended, for the session: listed with why, apart from the clashes (#32248).
+    if !kept && !intended.is_empty() {
         let rows = intended
             .iter()
-            .map(|h| {
+            .enumerate()
+            .map(|(i, h)| {
                 let reason = h["reason"].as_str().unwrap_or_default().to_owned();
                 ResultRow {
                     label: format!("{} · {}", h["a"].as_str().unwrap_or(""), h["b"].as_str().unwrap_or("")),
                     value: reason.clone(),
                     help: reason,
+                    pick: Some(hits.len() + near.len() + i),
+                    ..Default::default()
                 }
             })
             .collect();
-        groups.push(ResultGroup {
-            key: "intended".to_owned(),
-            label: tr!("dialog.intended_heading").to_owned(),
-            severity: ResultSeverity::Normal,
-            rows,
-        });
+        groups.push(ResultGroup { key: "intended".to_owned(), label: tr!("dialog.intended_heading").to_owned(), rows, ..Default::default() });
     }
+    let mut picked = decide.picked(pairs);
+    let before = picked;
+    let columns = [tr!("ui.bodies"), solidcraft_ui_text::tr_label("Value")];
     host.show([Field::control(
         "interference_results",
-        Control::Results { id: "interference_results", columns: [tr!("ui.bodies"), solidcraft_ui_text::tr_label("Value")], groups },
+        Control::Results { id: "interference_results", columns, groups, picked: Some(&mut picked), reveal: Some(&mut decide.reveal) },
     )]);
+    if picked != before
+        && let Some(pair) = picked.and_then(|i| pairs.get(i))
+    {
+        decide.pick(pair);
+    }
 }
 
 // ---- commands ----
@@ -4211,7 +4163,7 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
                     let mut p = json!({"joint": id, "index": i});
                     for (key, text) in ["effort", "velocity", "damping", "friction"].into_iter().zip(row) {
                         if !text.trim().is_empty() {
-                            let x = text.trim().parse::<f64>().ok().filter(|x| x.is_finite());
+                            let x = crate::ui_kit::parse_number(text);
                             let x = x.ok_or_else(|| format!("{}: {text}", solidcraft_ui_text::tr_label("Not a number")))?;
                             p[key] = json!(x);
                         }
@@ -4842,12 +4794,35 @@ pub(crate) fn snap_name(k: SnapKind) -> &'static str {
 
 // ---- timeline and browser ----
 
+/// Translate only an automatic name of this row's actual kind. Tree rows put their names in
+/// display order themselves, so supply reading order even for right-to-left languages.
+pub(crate) fn browser_joint_name(name: &str, kind: JointKind, rule: Option<Constraint>) -> Option<String> {
+    let locale = solidcraft_ui_text::locale();
+    if matches!(locale.catalog().id, "en" | "en-GB") {
+        return None;
+    }
+    let number = solidcraft_engine::cmd::automatic_joint_suffix(name, kind, rule)?;
+    let title = if let Some(c) = rule {
+        let rule = locale.reading(&format!("constrain.rule_{}", c.name()))?;
+        locale.reading("constrain.browser_name")?.replace("{rule}", rule)
+    } else {
+        let label = match kind {
+            JointKind::Parallel => "ui.parallel",
+            JointKind::Perpendicular => "ui.perpendicular",
+            JointKind::Angle => "ui.angle",
+            _ => kind_label(kind),
+        };
+        locale.reading("joint.browser_name")?.replace("{kind}", locale.reading(label)?)
+    };
+    Some(title.replace("{number}", number))
+}
+
 /// How a joint row shows a joint: its icon and tooltip. A constraint shows its rule's own icon and
 /// "Mate constraint" (the rule, not the joint kind it is kept as); any other joint, its kind.
 pub(crate) fn joint_look(kind: JointKind, constraint: Option<Constraint>) -> (&'static str, String) {
     match constraint {
         Some(c) => (crate::dialogs_constrain::rule_icon(c), tr!("constrain.row_tip", rule = crate::dialogs_constrain::label(c))),
-        None => ("joint", format!("{kind:?} joint")),
+        None => ("joint", tr!("joint.row_tip", kind = solidcraft_ui_text::locale().label(kind_label(kind)))),
     }
 }
 
@@ -4899,7 +4874,11 @@ pub(crate) fn worst_joint_status(app: &SolveApp, ids: &[u64]) -> (Option<crate::
         .filter_map(|j| joint_status(app, j.id, j.suppressed).map(|status| (status, j)))
         .reduce(|a, b| if b.0 > a.0 { b } else { a });
     match worst {
-        Some((status, j)) => (Some(status), joint_status_tip(app, j.id, &j.name, &joint_look(j.kind, j.constraint).1, "")),
+        Some((status, j)) => {
+            let display = browser_joint_name(&j.name, j.kind, j.constraint);
+            let name = display.as_deref().unwrap_or(&j.name);
+            (Some(status), joint_status_tip(app, j.id, name, &joint_look(j.kind, j.constraint).1, ""))
+        }
         None => (None, None),
     }
 }
@@ -5465,9 +5444,21 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
         let visible = app.session.joint_visible(id);
         let selected = app.tree.picked_joints.contains(&id);
         let joint_key = format!("joint:{id}");
-        let emphasis = app.tree.search.hits().and_then(|h| h.span(&name));
+        app.tree.name_row(&joint_key);
+        let display = browser_joint_name(&name, kind, constraint);
+        let hits = app.tree.search.hits();
+        let mut label = display.as_deref().unwrap_or(&name);
+        let mut emphasis = hits.and_then(|h| h.span(label));
+        // Search matches the stored name. Keep the translation when it can show the match too.
+        if display.is_some()
+            && emphasis.is_none()
+            && let Some(span) = hits.and_then(|h| h.span(&name))
+        {
+            label = &name;
+            emphasis = Some(span);
+        }
         let (icon, tip) = joint_look(kind, constraint);
-        let status_tip = joint_status_tip(app, id, &name, &tip, "");
+        let status_tip = joint_status_tip(app, id, label, &tip, "");
         // The two placements it joins, as the placements' own folders name them.
         let joined = joined_names(&app.session.doc, id);
         let r = node_row(
@@ -5477,7 +5468,8 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
                 depth: depth + 1,
                 eye: Some(visible),
                 icon,
-                label: &name,
+                label,
+                handle: Some(&name),
                 secondary: &joined,
                 name: true,
                 rename: true,
@@ -5502,11 +5494,7 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
             let _ = app.run("browser.visibility", json!({ "joints": [id], "visible": !visible }));
         // The slower second click on the only selected joint renames it and keeps it selected.
         } else if r.clicked && !(r.slow_rename && app.tree.picked_joints == [id]) {
-            if r.keyed {
-                pick_joint_by_key(app, id);
-            } else {
-                pick_joint(app, id, rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl));
-            }
+            pick_joint_row(app, id, r.how.as_ref(), r.keyed);
         }
         if r.slow_rename {
             crate::browser::start_inline_rename(app, crate::context_menu::RenameWhat::Joint(id), r.name_at());
@@ -5673,7 +5661,35 @@ pub fn pick_joint(app: &mut SolveApp, id: u64, add: bool) {
     }
 }
 
-/// An arrow key moving onto a joint's Browser row: the joint becomes the pick, alone (a motion link
+/// A click or arrow key on joint `id`'s Browser row, as the Browser tells it (`how`): it alone,
+/// Ctrl adds or takes it out, Shift the joints from the anchor's row to it, as for every item row
+/// (#38098). A joint listed twice, in the design's folder and a placement's, is picked once.
+fn pick_joint_row(app: &mut SolveApp, id: u64, how: Option<&crate::ui_kit::browser::How>, keyed: bool) {
+    use crate::ui_kit::browser::How;
+    match how {
+        Some(How::Range(rows) | How::RangeAdd(rows)) => {
+            let mut ids = crate::browser::joints_of_rows(app, rows);
+            ids.retain(|id| app.session.doc.assembly.joints.iter().any(|j| j.id == *id));
+            if matches!(how, Some(How::Range(_))) {
+                // Whatever else was picked lets go, as for a plain click.
+                pick_joint_by_key(app, id);
+                app.tree.picked_joints.clear();
+            }
+            app.tree.picked_timeline_groups.clear();
+            app.tree.timeline_anchor = None;
+            for joint in ids {
+                if !app.tree.picked_joints.contains(&joint) {
+                    app.tree.picked_joints.push(joint);
+                }
+            }
+        }
+        Some(How::Toggle) => pick_joint(app, id, true),
+        Some(How::Only) | None if keyed => pick_joint_by_key(app, id),
+        Some(How::Only) | None => pick_joint(app, id, false),
+    }
+}
+
+/// An arrow key without Shift moving onto a joint's Browser row: the joint becomes the pick, alone (a motion link
 /// picked before is let go too). Unlike a plain click, it never unpicks the joint already picked
 /// alone.
 pub fn pick_joint_by_key(app: &mut SolveApp, id: u64) {
@@ -5788,8 +5804,11 @@ fn joint_group(
         let visible = app.session.joint_visible(id);
         let selected = app.tree.picked_joints.contains(&id);
         let joint_key = format!("{key}/joint:{id}");
+        app.tree.name_row(&joint_key);
         let (icon, tip) = joint_look(j.kind, j.constraint);
-        let status_tip = joint_status_tip(app, id, &j.name, &tip, "");
+        let display = browser_joint_name(&j.name, j.kind, j.constraint);
+        let label = display.as_deref().unwrap_or(&j.name);
+        let status_tip = joint_status_tip(app, id, label, &tip, "");
         let r = node_row(
             rows,
             Spec { key: &joint_key, item: true, class: crate::browser::class::JOINT, ..Default::default() },
@@ -5797,7 +5816,8 @@ fn joint_group(
                 depth: depth + 1,
                 eye: Some(visible),
                 icon,
-                label: &j.name,
+                label,
+                handle: Some(&j.name),
                 secondary: &j.other,
                 name: true,
                 rename: true,
@@ -5820,11 +5840,7 @@ fn joint_group(
             let _ = app.run("browser.visibility", json!({ "joints": [id], "visible": !visible }));
         // The slower second click on the only selected joint renames it and keeps it selected.
         } else if r.clicked && !(r.slow_rename && app.tree.picked_joints == [id]) {
-            if r.keyed {
-                pick_joint_by_key(app, id);
-            } else {
-                pick_joint(app, id, rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl));
-            }
+            pick_joint_row(app, id, r.how.as_ref(), r.keyed);
         }
         if r.slow_rename {
             crate::browser::start_inline_rename(app, crate::context_menu::RenameWhat::Joint(id), r.name_at());

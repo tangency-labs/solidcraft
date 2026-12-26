@@ -1432,10 +1432,23 @@ fn detach(s: &mut Session, p: &Value) -> Result<Value> {
     // chain may have moved since. A sheet that does not build keeps the saved cage, so a broken
     // attachment can still be detached.
     // The cage the sheet is built from, thin bands' lines included, so the shape is kept exactly.
-    let definition = build(s, cmd, &f, &f.definition, &f.attached)
-        .and_then(|made| f.definition.fitted(made.banded).map_err(|e| bad(cmd, e.to_string())))
-        .unwrap_or_else(|_| f.definition.clone());
-    let attached: Vec<Attachment> = f.attached.iter().filter(|a| !(a.side == side && a.chart == chart)).cloned().collect();
+    // Only the detached side's band is kept in the cage so: a band is a fraction of the first cell,
+    // so a side that stays attached would measure its own from its saved lines, and be narrower. It
+    // is built at Touch, as a saved cage has a thin side, and gets its band back with its order.
+    let detached = |a: &Attachment| a.side == side && a.chart == chart;
+    let at_touch: Vec<Attachment> = f
+        .attached
+        .iter()
+        .map(|a| match a.band {
+            Some(ts::Band::Thin(_)) if !detached(a) => Attachment { order: Continuity::G0, band: None, edge_orders: Vec::new(), ..a.clone() },
+            _ => a.clone(),
+        })
+        .collect();
+    let kept = |s: &mut Session, attached: &[Attachment]| {
+        build(s, cmd, &f, &f.definition, attached).and_then(|made| f.definition.fitted(made.banded).map_err(|e| bad(cmd, e.to_string())))
+    };
+    let definition = kept(s, &at_touch).or_else(|_| kept(s, &f.attached)).unwrap_or_else(|_| f.definition.clone());
+    let attached: Vec<Attachment> = f.attached.iter().filter(|a| !detached(a)).cloned().collect();
     write_fitted(s, cmd, &f, definition, &attached, true, &Besides::default().on(chart, side))
 }
 

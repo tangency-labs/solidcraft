@@ -340,7 +340,19 @@ Combine takes both bodies, a screw sits in its tapped hole, or the pair was decl
 
 **Reviewing clashes over time.** An assembly is checked many times while it is being designed. The
 design can keep what you decided about each clash, so the next check only has to show what is
-different. There is no window for this yet; it works from commands, scripts and agents.
+different. In the Interference window, select a pair in the list, give a short reason and choose:
+
+- **Accept**: the two are meant to meet, such as a press fit. This needs a reason.
+- **To fix**: this one has to change.
+- **Open**: not settled yet.
+
+**Save check** saves what the check of the whole design found, for later checks to compare with.
+From the first decision or saved check on, the list is grouped by what became of each pair, and
+accepted pairs are folded away. A changed pair says what changed and what was decided before, such as
+*Moved by 5.00 mm · Accepted: press fit*. **Unmark** takes an accepted pair's decision out again.
+Every decision and every saved check is one undo step.
+
+The same works from commands, scripts and agents:
 
 ```json
 {"command": "assembly.clash_review.set", "params": {"a": "Clash", "b": "Plate", "state": "accepted", "reason": "press fit"}}
@@ -348,11 +360,10 @@ different. There is no window for this yet; it works from commands, scripts and 
 {"command": "inspect.clearance", "params": {"review": true}}
 ```
 
-`set` decides on a pair: `accepted` (the two are meant to meet), `to_fix` or `open`. Accepted is the
-same as **Mark intended**, so contacts marked before are accepted ones. As there, each side is a body
-or an occurrence, which means every body in it; a decision for the two bodies counts over one for an
-occurrence they are in. `save_check` checks the whole design and saves what it finds. With
-`review: true` the check says of each pair what became of it since:
+`set` decides on a pair: `accepted`, `to_fix` or `open`. Contacts marked as intended before are
+accepted ones. Each side is a body or an occurrence, which means every body in it; a decision for
+the two bodies counts over one for an occurrence they are in. `save_check` checks the whole design
+and saves what it finds. With `review: true` the check says of each pair what became of it since:
 
 | State | Meaning |
 |---|---|
@@ -365,9 +376,10 @@ occurrence they are in. `save_check` checks the whole design and saves what it f
 A pair is changed when the volume or gap differs by more than 1 % (and by more than the check's
 `min_volume` or `tolerance`), when the overlap is at another place of one of the bodies, or when the
 bodies moved against each other, both by more than 0.1 mm. So a cube that slides 5 mm along a plate
-is changed although it shares the same volume, while two parts that move together, or a shaft that
-turns in its bearing, are not. A changed pair keeps its decision and reason in view, and stays
-changed, also when the check is saved again, until you decide on it again.
+is changed although it shares the same volume, and so is a bar turned in its frame until it hits the
+other two sides, while two parts that move together, or a shaft that turns in its bearing, are not.
+A changed pair keeps its decision and reason in view, and stays changed, also when the check is
+saved again, until you decide on it again.
 
 The check only reads. `set` and `save_check` are one undo step each. A renamed body keeps its
 decision, and so does each copy of a part. A body that is suppressed or whose feature fails, a
@@ -640,6 +652,12 @@ its bearing, stands as it started: it is not measured, and the pair is listed in
 bolt threaded into a horn of another part, never stops it: only those two bodies are left out, and
 the pair is listed in `intended` with its reason. The sweep runs on a copy (closed loops follow, contact sets don't stop it) and
 leaves the design as it was unless `apply` is true.
+
+**Assemble > Joints > Joint Limits** opens **Edit Joint** at **Limits** for the non-rigid joint
+selected in the browser or history, also a suppressed one. With nothing selected, the only joint
+that can move opens directly. If you select a rigid joint alone, or several non-rigid ones, choose
+from the list. **Reach Point** explains how to drag a part in the view.
+Finish the current edit first and make sure **Drag** on the navigation bar is not set to **Nothing**.
 
 **Find Limits.** In **Edit Joint**, the **Limits** section's **Find Limits** button fills in each
 value's Minimum and Maximum from where the parts the joint moves first touch another part,

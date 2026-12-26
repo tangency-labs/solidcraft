@@ -7,9 +7,11 @@
 //! engine's part (`cmd/clash_review.rs`).
 
 use cad_geom::rigid::Rigid3;
+use cad_geom::spread::Spread;
 use cad_values::Vec3;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 
+use crate::format::MAX_REAL;
 use crate::motion::ContactSide;
 
 /// Most decisions, and most findings of the saved check, a design keeps.
@@ -23,9 +25,25 @@ pub const VALUE_SHARE: f64 = 0.01;
 /// the bodies, or the bodies did against each other (mm).
 pub const PLACE_TOLERANCE: f64 = 0.1;
 
-/// Two volumes of a body within this share of each other are taken for the same shape: far below
-/// any edit, and above what the measuring of one shape at two places differs by.
+/// Two volumes and two spreads of a body within this share of each other are taken for the same
+/// shape: far below any edit, and above what the measuring of one shape at two places differs by.
 const SAME_SHAPE: f64 = 1e-6;
+
+/// The largest volume a review holds (mm³): a cubic kilometre. A larger one is held as this.
+const MAX_VOLUME: f64 = 1e18;
+
+/// `x` as a design file can hold it: its number check takes none past `most`, and none that is none.
+fn held(x: f64, most: f64) -> f64 {
+    if x.is_nan() { 0.0 } else { x.clamp(-most, most) }
+}
+
+/// A volume in a design file. The file's number check takes a number with a fraction only up to
+/// [`MAX_REAL`], which a body of a cubic metre passes, and any whole number. So a larger volume is
+/// written to the mm³: the design opens again, and an older build, whose check is the same, does
+/// not leave out the assembly with its joints. A volume past [`MAX_VOLUME`] stays refused.
+fn write_volume<S: Serializer>(volume: &f64, s: S) -> Result<S::Ok, S::Error> {
+    if (MAX_REAL..=MAX_VOLUME).contains(volume) { s.serialize_u64(volume.round() as u64) } else { s.serialize_f64(*volume) }
+}
 
 /// The x and y axis of the world.
 const WORLD_AXES: [[f64; 3]; 2] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
@@ -119,10 +137,36 @@ pub struct SavedFinding {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Found {
-    /// They share `volume` (mm³) around `center`.
-    Overlap { volume: f64, center: [f64; 3] },
+    /// They share `volume` (mm³) around `center`, spread round it as [`Spread::lengths`] says it.
+    Overlap {
+        #[serde(serialize_with = "write_volume")]
+        volume: f64,
+        center: [f64; 3],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spread: Option<[f64; 6]>,
+    },
     /// They are this far apart (mm; 0 in contact).
     Gap(f64),
+}
+
+impl Found {
+    /// The overlap of `volume` around `center`, with its inertia tensor about it at unit density
+    /// where that is known, in numbers a design file can hold.
+    pub fn overlap(volume: f64, center: [f64; 3], inertia: Option<[[f64; 3]; 3]>) -> Self {
+        let spread = inertia.and_then(|i| Spread::of_inertia(volume, i)).map(|s| s.lengths());
+        Found::Overlap {
+            volume: held(volume, MAX_VOLUME),
+            center: center.map(|x| held(x, MAX_REAL)),
+            spread: spread.filter(|s| s.iter().all(|l| l.abs() <= MAX_REAL)),
+        }
+    }
+
+    fn spread(&self) -> Option<Spread> {
+        match self {
+            Found::Overlap { spread, .. } => spread.and_then(Spread::from_lengths),
+            Found::Gap(_) => None,
+        }
+    }
 }
 
 /// One body of a finding: what finds it again in the model, and where it stood.
@@ -150,11 +194,15 @@ fn is_zero(n: &u64) -> bool {
     *n == 0
 }
 
-/// Where a body stood, and its volume, which tells the same body moved from another shape.
+/// Where a body stood, and its volume and radii, which tell the same body moved from another shape.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Stands {
     /// Its volume (mm³).
+    #[serde(serialize_with = "write_volume")]
     pub volume: f64,
+    /// How far its material lies from its principal planes ([`Spread::radii`]); `None`: not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radii: Option<[f64; 3]>,
     /// Its centre of mass, in the world.
     pub center: [f64; 3],
     /// The origin of its own frame, in the world.
@@ -165,15 +213,17 @@ pub struct Stands {
 }
 
 impl Stands {
-    /// A body of `volume` with its centre of mass at `center`, whose own frame is at `frame`.
-    /// `None` when that is no frame.
-    pub fn new(volume: f64, center: [f64; 3], frame: &crate::Mat) -> Option<Self> {
+    /// A body of `volume` and `radii` with its centre of mass at `center`, whose own frame is at
+    /// `frame`. `None` when that is no frame, or for numbers a design file cannot hold.
+    pub fn new(volume: f64, radii: Option<[f64; 3]>, center: [f64; 3], frame: &crate::Mat) -> Option<Self> {
         let [x, y, _, o] = frame.map(|[x, y, z, _]| [x, y, z]);
         // Placements read from other files are square only to their own digits.
         let [x, y, _] = cad_geom::frame::frame(x, y)?;
         let axes = [x, y];
-        (volume.is_finite() && Vec3::from(center).is_finite() && Vec3::from(o).is_finite()).then_some(Stands {
+        let fits = |numbers: &[f64]| numbers.iter().all(|x| x.abs() <= MAX_REAL);
+        (volume.abs() <= MAX_VOLUME && fits(&center) && fits(&o)).then_some(Stands {
             volume,
+            radii: radii.filter(|r| fits(r)),
             center,
             origin: o,
             axes: (axes != WORLD_AXES).then_some(axes),
@@ -181,7 +231,16 @@ impl Stands {
     }
 
     fn same_shape(&self, other: &Stands) -> bool {
-        (self.volume - other.volume).abs() <= SAME_SHAPE * self.volume.abs().max(other.volume.abs())
+        let same = |a: f64, b: f64, size: f64| (a - b).abs() <= SAME_SHAPE * size;
+        let radii = match (self.radii, other.radii) {
+            (Some(was), Some(is)) => {
+                let size = was.iter().chain(&is).fold(0.0, |most: f64, r| most.max(r.abs()));
+                was.iter().zip(&is).all(|(a, b)| same(*a, *b, size))
+            }
+            // Nothing against it.
+            _ => true,
+        };
+        radii && same(self.volume, other.volume, self.volume.abs().max(other.volume.abs()))
     }
 
     fn frame_at(&self, at: [f64; 3]) -> Option<Rigid3> {
@@ -223,12 +282,16 @@ impl SavedFinding {
         (value || moved.is_some()).then_some(Change { value, moved })
     }
 
-    /// How far the shared volume's centre moved as seen from the body that saw it move farther, or
-    /// the two bodies against each other when that is more. `None` when that is not known.
+    /// How far the shared volume moved as seen from the body that saw it move farther, or the two
+    /// bodies against each other when that is more. `None` when that is not known.
     ///
     /// It is 0 for two bodies that moved together, and for a shaft that turned in its bearing: the
     /// bearing goes round as seen from the shaft, but the shaft stands still as seen from the
     /// bearing. So the bodies moved against each other as far as both saw the other one move.
+    ///
+    /// The shared volume moved as far as its centre did, or as its material must have round a centre
+    /// that stayed: a bar turned about the middle of its frame clashes with other sides of it. What
+    /// is shared alike at three or more places round an axis can turn about it unseen.
     ///
     /// A body is where its centre of mass is, so a body moved by its dimensions counts as much as
     /// one moved by a Move or a joint. That says nothing about a body that got another shape: there
@@ -252,8 +315,15 @@ impl SavedFinding {
         let seen = |from: &(Rigid3, Rigid3), was: Vec3, is: Vec3| from.0.seen_apart(was, &from.1, is);
         let (of_a, of_b) = (seen(&b, a.0.shift, a.1.shift), seen(&a, b.0.shift, b.1.shift));
         let center = centers.map_or(0.0, |(was, is)| seen(&a, was, is).max(seen(&b, was, is)));
+        let round = match (self.value.spread(), now.value.spread()) {
+            (Some(was), Some(is)) => {
+                let way = |from: &(Rigid3, Rigid3)| was.seen_from(&from.0).apart(&is.seen_from(&from.1));
+                way(&a)?.max(way(&b)?)
+            }
+            _ => 0.0,
+        };
         // Before the smaller and the larger are taken, which would drop a number that is none.
-        [of_a, of_b, center].iter().all(|d| d.is_finite()).then(|| of_a.min(of_b).max(center))
+        [of_a, of_b, center, round].iter().all(|d| d.is_finite()).then(|| of_a.min(of_b).max(center).max(round))
     }
 
     /// Why a check with the settings `check` that finds the pair clear says nothing about this
@@ -361,7 +431,19 @@ mod tests {
     }
 
     fn body(name: &str, volume: f64, center: [f64; 3], frame: &crate::Mat) -> SeenBody {
-        SeenBody { body: name.into(), source: None, feature: 1, path: Vec::new(), gone: false, stands: Stands::new(volume, center, frame) }
+        SeenBody { body: name.into(), source: None, feature: 1, path: Vec::new(), gone: false, stands: Stands::new(volume, None, center, frame) }
+    }
+
+    /// `body`, a block with `sides`.
+    fn block(name: &str, sides: [f64; 3], center: [f64; 3], frame: &crate::Mat) -> SeenBody {
+        let mut radii = sides.map(|side| side / 12f64.sqrt());
+        radii.sort_by(f64::total_cmp);
+        let stands = Stands::new(sides.iter().product(), Some(radii), center, frame);
+        SeenBody { stands, ..body(name, 1.0, center, frame) }
+    }
+
+    fn overlap(volume: f64, center: [f64; 3]) -> Found {
+        Found::overlap(volume, center, None)
     }
 
     /// The issue's plate, 60 × 40 × 10 with a corner at the origin.
@@ -376,7 +458,7 @@ mod tests {
     /// The 10 mm cube with its corner at `x`, 5 mm deep in the plate, moved there from x = 50.
     fn clash(x: f64) -> SavedFinding {
         let cube = body("Clash", 1_000.0, [x + 5.0, 35.0, 10.0], &shifted([x - 50.0, 0.0, 0.0]));
-        finding(cube, plate(), Found::Overlap { volume: 500.0, center: [x + 5.0, 35.0, 7.5] })
+        finding(cube, plate(), overlap(500.0, [x + 5.0, 35.0, 7.5]))
     }
 
     fn check() -> ClashCheck {
@@ -407,13 +489,13 @@ mod tests {
     fn a_body_moved_by_its_dimensions_moved_as_far() {
         let by_size = |x: f64| {
             let cube = body("Clash", 1_000.0, [x + 5.0, 35.0, 10.0], &WORLD);
-            finding(cube, plate(), Found::Overlap { volume: 500.0, center: [x + 5.0, 35.0, 7.5] })
+            finding(cube, plate(), overlap(500.0, [x + 5.0, 35.0, 7.5]))
         };
         assert_eq!(by_size(50.0).change(&by_size(45.0), &check()), Some(Change { value: false, moved: Some(5.0) }));
         // A rod pushed 5 mm through the plate: neither the shared volume nor its centre moves.
         let rod = |z: f64| {
             let rod = body("Rod", 300.0, [30.0, 20.0, z], &WORLD);
-            finding(rod, plate(), Found::Overlap { volume: 100.0, center: [30.0, 20.0, 5.0] })
+            finding(rod, plate(), overlap(100.0, [30.0, 20.0, 5.0]))
         };
         assert_eq!(rod(5.0).change(&rod(10.0), &check()), Some(Change { value: false, moved: Some(5.0) }));
     }
@@ -424,19 +506,19 @@ mod tests {
         // A quarter turn about z, then 100 along x: (x, y, z) goes to (100 - y, x, z).
         let quarter = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], WORLD[2], [100.0, 0.0, 0.0, 1.0]];
         let cube = body("Clash", 1_000.0, [65.0, 55.0, 10.0], &quarter);
-        let turned = finding(cube, body("Plate", 24_000.0, [80.0, 30.0, 5.0], &quarter), Found::Overlap { volume: 500.0, center: [65.0, 55.0, 7.5] });
+        let turned = finding(cube, body("Plate", 24_000.0, [80.0, 30.0, 5.0], &quarter), overlap(500.0, [65.0, 55.0, 7.5]));
         assert_eq!(clash(50.0).change(&turned, &check()), None);
 
         let shaft = |frame: &crate::Mat| {
             let shaft = body("Shaft", 300.0, [0.0, 0.0, 5.0], frame);
-            finding(shaft, plate(), Found::Overlap { volume: 100.0, center: [0.0, 0.0, 5.0] })
+            finding(shaft, plate(), overlap(100.0, [0.0, 0.0, 5.0]))
         };
         let spun = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], WORLD[2], WORLD[3]];
         assert_eq!(shaft(&WORLD).change(&shaft(&spun), &check()), None);
         assert_eq!(shaft(&WORLD).swapped().change(&shaft(&spun).swapped(), &check()), None);
         // The same turn with the shared volume 4 off the axis: it is at another place of the shaft,
         // a quarter turn round, 4√2 away.
-        let keyed = |frame: &crate::Mat| SavedFinding { value: Found::Overlap { volume: 100.0, center: [4.0, 0.0, 5.0] }, ..shaft(frame) };
+        let keyed = |frame: &crate::Mat| SavedFinding { value: overlap(100.0, [4.0, 0.0, 5.0]), ..shaft(frame) };
         let moved = keyed(&WORLD).change(&keyed(&spun), &check()).and_then(|c| c.moved).unwrap();
         assert!((moved - 32f64.sqrt()).abs() < 1e-12, "{moved}");
     }
@@ -451,6 +533,75 @@ mod tests {
         let mut both = clash(45.0);
         both.b = longer.b;
         assert_eq!(clash(50.0).change(&both, &check()), Some(Change { value: false, moved: Some(5.0) }));
+    }
+
+    /// The plate made 80 x 30 x 10 has its volume, and its centre 11 mm away.
+    #[test]
+    fn the_same_volume_is_not_the_same_shape() {
+        let on = |plate: SeenBody| SavedFinding { b: plate, ..clash(50.0) };
+        let was = on(block("Plate", [60.0, 40.0, 10.0], [30.0, 20.0, 5.0], &WORLD));
+        assert_eq!(was.change(&on(block("Plate", [80.0, 30.0, 10.0], [40.0, 15.0, 5.0], &WORLD)), &check()), None);
+        // The same plate there has moved, on its side or not.
+        for sides in [[60.0, 40.0, 10.0], [40.0, 10.0, 60.0]] {
+            let moved = was.change(&on(block("Plate", sides, [40.0, 15.0, 5.0], &WORLD)), &check()).and_then(|c| c.moved);
+            assert!(moved.is_some_and(|by| (by - 125f64.sqrt()).abs() < 1e-9), "{sides:?}: {moved:?}");
+        }
+    }
+
+    /// A bar across a frame shares 300 mm³ with each of two sides, 22.5 from the middle.
+    #[test]
+    fn a_shared_volume_that_turned_about_its_centre_moved() {
+        let quarter = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], WORLD[2], WORLD[3]];
+        // ∫x², ∫y² and ∫z² of the two ends of 5 x 6 x 10.
+        let (long, across, high) = (600.0 * (22.5 * 22.5 + 25.0 / 12.0), 600.0 * 3.0, 600.0 * 100.0 / 12.0);
+        let bar = |frame: &crate::Mat, [xx, yy]: [f64; 2]| {
+            let inertia = [[yy + high, 0.0, 0.0], [0.0, xx + high, 0.0], [0.0, 0.0, xx + yy]];
+            let value = Found::overlap(600.0, [0.0, 0.0, 5.0], Some(inertia));
+            finding(body("Bar", 3_000.0, [0.0, 0.0, 5.0], frame), body("Frame", 20_000.0, [0.0, 0.0, 5.0], &WORLD), value)
+        };
+        let was = bar(&WORLD, [long, across]);
+        assert_eq!(was.change(&was, &check()), None);
+        let turned = was.change(&bar(&quarter, [across, long]), &check()).unwrap();
+        assert!(!turned.value && turned.moved.is_some_and(|by| (by - 29.4).abs() < 0.1), "{turned:?}");
+        // Remade by its dimensions, its frame stays: the frame's sides tell.
+        assert_eq!(was.change(&bar(&WORLD, [across, long]), &check()), Some(turned));
+        // The frame turned with it.
+        let mut both = bar(&quarter, [across, long]);
+        both.b = body("Frame", 20_000.0, [0.0, 0.0, 5.0], &quarter);
+        assert_eq!(was.change(&both, &check()), None);
+    }
+
+    /// A design file's own check takes numbers with a fraction up to 1e9, and so does that of the
+    /// builds before: a larger volume is a whole number in the file, up to a cubic kilometre.
+    #[test]
+    fn volumes_of_more_than_a_cubic_metre_open_again() {
+        let read = |d: &crate::Document| crate::format::read(&d.to_json());
+        let mut large = clash(50.0);
+        large.value = overlap(2.0e9 + 0.25, [55.0, 35.0, 7.5]);
+        large.a.stands = Stands::new(8e9, None, [1000.0; 3], &WORLD);
+        large.b.stands = Stands::new(f64::MAX, None, [1000.0; 3], &WORLD);
+        assert_eq!(large.b.stands, None);
+        let mut d = crate::Document::new("Large");
+        d.assembly.clash_review.findings = vec![large.clone()];
+        let text = d.to_json();
+        assert!(text.contains("2000000000") && text.contains("8000000000") && !text.contains("000000."), "{text}");
+        let opened = read(&d).unwrap();
+        large.value = overlap(2.0e9, [55.0, 35.0, 7.5]);
+        assert_eq!(opened.assembly.clash_review.findings, [large.clone()]);
+        assert_eq!(opened.to_json(), text);
+
+        // Whatever is measured can be written: one past the limits, and one that is no number.
+        for value in [
+            overlap(f64::INFINITY, [f64::NAN, 1e300, -1e300]),
+            Found::overlap(1e30, [0.0; 3], Some([[1e60, 0.0, 0.0], [0.0, 1e60, 0.0], [0.0, 0.0, 1e60]])),
+        ] {
+            d.assembly.clash_review.findings = vec![SavedFinding { value, ..large.clone() }];
+            assert_eq!(read(&d).unwrap().assembly.clash_review.findings[0].value, value);
+        }
+        // A file that says more is damaged.
+        for volume in ["2000000000000000001000", "2000000000000000000", "2000000000.0", "-2000000000"] {
+            assert!(crate::format::read(&text.replace("2000000000", volume)).is_err(), "{volume}");
+        }
     }
 
     #[test]
@@ -487,11 +638,20 @@ mod tests {
         };
         assert_eq!(bare(50.0).change(&bare(45.0), &check()), Some(Change { value: false, moved: Some(5.0) }));
         assert_eq!(with_volume(clash(50.0), f64::NAN).change(&clash(50.0), &check()), Some(Change { value: true, moved: None }));
-        assert_eq!(Stands::new(1.0, [0.0; 3], &[[0.0; 4]; 4]), None);
-        assert_eq!(Stands::new(f64::INFINITY, [0.0; 3], &WORLD), None);
+        assert_eq!(Stands::new(1.0, None, [0.0; 3], &[[0.0; 4]; 4]), None);
+        for (volume, center) in [(f64::INFINITY, 0.0), (f64::NAN, 0.0), (2e18, 0.0), (1.0, f64::NAN), (1.0, 1.1e9)] {
+            assert_eq!(Stands::new(volume, None, [center, 0.0, 0.0], &WORLD), None, "{volume} {center}");
+        }
         let mut skewed = clash(50.0);
-        skewed.a.stands = Some(Stands { volume: 1.0, center: [f64::MAX; 3], origin: [f64::MAX; 3], axes: Some([[9.0; 3]; 2]) });
+        skewed.a.stands =
+            Some(Stands { volume: 1.0, radii: Some([f64::MAX; 3]), center: [f64::MAX; 3], origin: [f64::MAX; 3], axes: Some([[9.0; 3]; 2]) });
         assert_eq!(skewed.change(&clash(50.0), &check()), None, "the shared volume is where it was");
+        let mut odd = clash(50.0);
+        if let Found::Overlap { spread, .. } = &mut odd.value {
+            *spread = Some([f64::MAX; 6]);
+        }
+        assert_eq!(odd.change(&odd, &check()), None);
+        assert_eq!(odd.change(&clash(45.0), &check()).and_then(|c| c.moved), Some(5.0));
     }
 
     #[test]
@@ -542,6 +702,8 @@ mod tests {
         let mut second = finding(body("KB (K:2)", 1.0, [0.1; 3], &turned), plate(), Found::Gap(0.1));
         second.a.source = Some("KB".into());
         second.a.path = vec![2, 7];
+        let mut round = SavedFinding { a: block("Rod", [0.1, 0.3, 7.0], [0.1; 3], &turned), ..clash(50.0) };
+        round.value = Found::overlap(1.0 / 3.0, [0.1; 3], Some([[0.3, -0.01, 0.0], [-0.01, 0.2, 0.02], [0.0, 0.02, 0.4]]));
         let review = ClashReview {
             decisions: vec![ClashDecision {
                 a: ContactSide::Body("Clash".into()),
@@ -550,11 +712,12 @@ mod tests {
                 reason: Some("too tight".into()),
             }],
             check: Some(check()),
-            findings: vec![clash(50.0), second],
+            findings: vec![clash(50.0), second, round],
         };
         let text = serde_json::to_string(&review).unwrap();
         assert_eq!(serde_json::from_str::<ClashReview>(&text).unwrap(), review, "{text}");
         assert!(!text.contains("cleared") && !text.contains("gone") && !text.contains("configuration"), "{text}");
+        assert_eq!((text.matches("radii").count(), text.matches("spread").count()), (1, 1), "{text}");
         assert_eq!(serde_json::to_string(&ClashReview::default()).unwrap(), "{}");
     }
 }

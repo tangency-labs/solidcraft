@@ -492,7 +492,7 @@ table. Panel/Window/Confirm compositions also have dedicated geometry and intera
 | `footer`, `footer_with_left`, `Footer`, `Action`, `HeaderActions` | OK/Cancel with optional Apply, compute status or selected action; `footer_with_left` reserves a clipped left slot where `icon_label_button` truncates to fit beside the normal actions; `HeaderActions` puts the same buttons in a header row | `form_footer/button_height`, `dialog_footer/rule`, `control_*`, `accent`, spacing |
 | `keyboard` | Esc cancels, unowned Enter submits when valid | none |
 | `action_menu`, `command_menu_button` | Nested dense action menu or ribbon overflow action retaining its icon, shortcut and enabled state | form control/font tokens, `space_16`, icon palette |
-| table: `table_custom`, `Column`, `Table::headers`, `Table::compact`, `Table::density`, `Table::group`, `Table::row`, `TableRow::cell`, `Table::add_prompt` | Left-aligned headers/cells, horizontal overflow, selected/hover rows and empty state. `table_custom` supplies header actions through `headers`; `Table::compact` (or `Table::density(TableDensity::Compact)`) opts into denser rows (`compact_table_row_height`, matching cell padding and inline editors/dropdowns/groups/add row) without changing regular tables; `group` adds a collapsing section band beneath that shared header (configuration previews group appearances, rule traces and effective parameters). `Column::flex` shares remaining width by weight, freezing columns at their control minimums before redistributing the remaining space; `Column::icon_only` hides the heading while retaining its automation identity. `add_prompt` is the final slim button line (normal fill, solid control border, body ink, plus icon, hover highlight) and requests a regular draft row from its owner; `Column::new(label, width)` uses label-column multiples, `min_content_width(points)` reserves measured control content; `ContentWidth::name` measures strong configuration names | label-column tokens, `control_height`, `dialog_rule/footer`, `selected_bg`, spacing |
+| table: `table_custom`, `Column`, `Table::headers`, `Table::compact`, `Table::density`, `Table::group`, `Table::row`, `Table::note`, `TableRow::cell`, `TableRow::span`, `Table::add_prompt` | Left-aligned headers/cells, horizontal overflow, selected/hover rows and empty state. `table_custom` supplies header actions through `headers`; `Table::compact` (or `Table::density(TableDensity::Compact)`) opts into denser rows (`compact_table_row_height`, matching cell padding and inline editors/dropdowns/groups/add row) without changing regular tables; `group` adds a collapsing section band beneath that shared header (configuration previews group appearances, rule traces and effective parameters). `Column::flex` shares remaining width by weight, freezing columns at their control minimums before redistributing the remaining space; `Column::icon_only` hides the heading while retaining its automation identity. `add_prompt` is the final slim button line (normal fill, solid control border, body ink, plus icon, hover highlight) and requests a regular draft row from its owner; `Column::new(label, width)` uses label-column multiples, `min_content_width(points)` reserves measured control content; `ContentWidth::name` measures strong configuration names | label-column tokens, `control_height`, `dialog_rule/footer`, `selected_bg`, spacing |
 | `name_list`, `NameList::row`, `NameRow::name`, `NameRow::cell` | A list of named rows on the table grid (the web app's stored files): the name column takes the width the other columns leave; the other columns are as wide as their widest cell, measured as drawn (a changed measurement discards the frame). A name is cut with an ellipsis, and given its full text on hover, only when it does not fit; `dialog:name:NAME:cut` reports it | `form_label_width`, `font_label`, `form_ink`, `space_8`, `table_row_height` |
 | `removable_header`, `add_column_button`, `bin_button`, `active_pill` | Hover-only column removal, labelled "+ Add column" button above the table that opens the Add Column menu, icon-only immediate deletion and active-row status. Bins preserve `dialog:button:Actions:Delete` and `:×`; header removal preserves `dialog:button:LABEL:×`. | `control_*`, `form_*`, `selected_bg`, spacing |
 | `compact_button` | Borderless stars and chevrons with enabled/selected states. | `form_close_size`, `control_*`, `form_*`, typography and spacing |
@@ -665,7 +665,12 @@ The `form_ink`, `form_dim`, `form_primary`, `form_error` and `form_error_fill`
 colour keys match the approved light cards. Dark values follow existing text,
 accent and error palette roles; every role is exported by theme files and measured
 by the colour-vision checks. Invalid fields include both error text and a tinted
-surface. Long variable-height lists can use `Window::placed` with a top-left pivot to
+surface. Text on that surface takes `Tokens::error_ink()`, which moves a theme's
+`form_error` toward its text colour where the red alone reads below 4.5:1.
+Error reports and values without a box use `error_report_ink()` on the dialog body.
+Expanded cell editors are painted on `control_fill` composited over the dialog body, and
+pass that colour to `error_ink_over` for their text and `error_report_ink_over` for the note.
+Long variable-height lists can use `Window::placed` with a top-left pivot to
 keep their painted controls and scenario targets aligned as they grow.
 Completion lists use the approved 230 pt minimum width (derived from card and
 spacing tokens), show kind labels on the right, selected details beneath
@@ -702,7 +707,10 @@ Add forms and column-removal band have been removed.
 Read-only reports use `report_list(ui, key, height, columns, empty, |ui, table| …)`,
 a thin bounded viewport over `table_custom` with one shared header band. Add comparable
 results with `Table::row` and `TableRow::cell`; `Table::group` supplies optional folding
-sections. Interference pairs, contact collision depths and unconstrained sketch entities
+sections. `Table::note` adds a line that belongs to the row above it, one cell across the columns
+with `TableRow::span`; give it the row's selection and act on a click on either. In a dialog form
+the report is `Control::Results`: a row with a `pick` can be selected, `note` is its extra line, and
+a `folded` group starts closed. Interference pairs, contact collision depths and unconstrained sketch entities
 use this path, with flexible columns and the table's horizontal overflow in narrow windows.
 `report_header(ui, table, key, title, actions)` is a summary/action row on that same grid.
 Measurement item descriptions wrap above the table so complete coordinate triples stay visible.

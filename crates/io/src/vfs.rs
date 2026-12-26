@@ -16,6 +16,11 @@ pub struct FileStat {
     pub stamp: Option<(std::time::SystemTime, u64)>,
 }
 
+/// Preserve the measured length for callers that know which limit applies.
+#[derive(Debug, thiserror::Error)]
+#[error("file too large")]
+pub(crate) struct FileTooLarge(pub u64);
+
 /// A file opened for reading at any position: what [`with_reader`] lends.
 pub trait ReadSeek: std::io::Read + std::io::Seek {}
 impl<T: std::io::Read + std::io::Seek> ReadSeek for T {}
@@ -37,17 +42,19 @@ mod imp {
             return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
         }
         if meta.len() > max as u64 {
-            return Err(Error::new(ErrorKind::InvalidData, "file too large"));
+            return Err(Error::new(ErrorKind::InvalidData, FileTooLarge(meta.len())));
         }
-        let f = std::fs::File::open(path)?;
+        let mut f = std::fs::File::open(path)?;
         // The path may have been swapped between the two calls; the handle decides.
         if !f.metadata()?.is_file() {
             return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
         }
         let mut out = Vec::with_capacity(meta.len().min(16 << 20) as usize);
-        std::io::Read::read_to_end(&mut std::io::Read::take(f, max as u64 + 1), &mut out)?;
+        std::io::Read::read_to_end(&mut std::io::Read::take(&mut f, max as u64 + 1), &mut out)?;
         if out.len() > max {
-            return Err(Error::new(ErrorKind::InvalidData, "file too large"));
+            // The file grew or was replaced. The buffer only holds max + 1 bytes.
+            let size = f.metadata()?.len().max(out.len() as u64);
+            return Err(Error::new(ErrorKind::InvalidData, FileTooLarge(size)));
         }
         Ok(out)
     }
@@ -218,9 +225,16 @@ mod imp {
     thread_local! {
         static FILES: RefCell<BTreeMap<String, Rc<Vec<u8>>>> = const { RefCell::new(BTreeMap::new()) };
         static WRITES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        static WRITE_REFUSAL: std::cell::Cell<fn(&str) -> Option<String>> = const { std::cell::Cell::new(|_| None) };
         /// How often a file was put in or removed, and at which of these each file was put in.
         static CHANGES: Cell<u64> = const { Cell::new(0) };
         static ARRIVED: RefCell<BTreeMap<String, u64>> = const { RefCell::new(BTreeMap::new()) };
+    }
+
+    /// Let the host refuse a [`write`] to the files it keeps for itself: `refusal` says why the
+    /// path may not be written, if so. The host's own [`insert`]s are not asked about.
+    pub fn set_write_refusal(refusal: fn(&str) -> Option<String>) {
+        WRITE_REFUSAL.with(|r| r.set(refusal));
     }
 
     /// Goes up whenever a file is put in, replaced or removed.
@@ -254,11 +268,14 @@ mod imp {
     pub fn read(path: &str, max: usize) -> Result<Vec<u8>> {
         let bytes = FILES.with(|f| f.borrow().get(path).cloned()).ok_or_else(|| missing(path))?;
         if bytes.len() > max {
-            return Err(Error::new(ErrorKind::InvalidData, "file too large"));
+            return Err(Error::new(ErrorKind::InvalidData, FileTooLarge(bytes.len() as u64)));
         }
         Ok(bytes.as_ref().clone())
     }
     pub fn write(path: &str, bytes: &[u8]) -> Result<()> {
+        if let Some(why) = WRITE_REFUSAL.with(std::cell::Cell::get)(path) {
+            return Err(Error::new(ErrorKind::PermissionDenied, why));
+        }
         insert(path, bytes.to_vec());
         WRITES.with(|w| {
             let mut w = w.borrow_mut();
@@ -1901,7 +1918,8 @@ mod tests {
         assert_eq!(super::len(&p).unwrap(), 5);
         assert_eq!(super::read_to_string(&p, 16).unwrap(), "hello");
         // The cap is the caller's, not the file's.
-        assert!(super::read(&p, 4).is_err());
+        let error = super::read_design_path(&p, None, 4).unwrap_err();
+        assert_eq!(error.get_ref().unwrap().downcast_ref::<super::FileTooLarge>().unwrap().0, 5);
         assert_eq!(super::read(&p, 5).unwrap(), b"hello");
         super::remove(&p).unwrap();
         assert!(!super::exists(&p));

@@ -130,8 +130,9 @@ impl From<State> for ClashState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ClashChange {
-    /// The overlap is at another place of one of the bodies, or the bodies moved against each
-    /// other, by more than 0.1 mm (`moved_mm`). The overlap or gap may be another one as well.
+    /// The overlap is at another place of one of the bodies, also round a centre that stayed, or
+    /// the bodies moved against each other, by more than 0.1 mm (`moved_mm`). The overlap or gap
+    /// may be another one as well.
     Moved,
     /// The shared volume or the gap differs by more than 1 % and by more than the check's
     /// `min_volume` or `tolerance`.
@@ -155,7 +156,7 @@ pub struct ClashValue {
 impl From<Found> for ClashValue {
     fn from(f: Found) -> Self {
         match f {
-            Found::Overlap { volume, center } => ClashValue { volume_mm3: Some(volume), center: Some(center), distance_mm: None },
+            Found::Overlap { volume, center, .. } => ClashValue { volume_mm3: Some(volume), center: Some(center), distance_mm: None },
             Found::Gap(d) => ClashValue { distance_mm: Some(d), ..ClashValue::default() },
         }
     }

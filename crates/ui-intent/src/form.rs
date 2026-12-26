@@ -1,6 +1,7 @@
 //! Semantic tool forms. Hosts read stable field identities and edit only their bound draft
 //! values. A button records an intent. The tool controller handles that intent after rendering.
 //! Sections contain ordinary fields, including when a host elects to collapse the section.
+pub mod registration;
 pub mod weld;
 
 use std::ops::RangeInclusive;
@@ -403,6 +404,15 @@ pub struct PickOutcome {
     /// A row's own turn set, in degrees.
     pub turned: Option<(usize, f64)>,
 }
+/// Which typeface-preview set a searchable font dropdown renders for its rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FontPreview {
+    /// Sketch text and plugin font fields (`Liberation Sans` built-in + installed families).
+    Sketch,
+    /// Weld symbol look (`Default`, `Proportional`, `Monospace` + installed families).
+    Weld,
+}
+
 pub enum Accessory<'a> {
     TextAction {
         label: &'a str,
@@ -433,6 +443,7 @@ pub enum Accessory<'a> {
         placeholder: &'a str,
         options: Vec<(&'a str, &'a str)>,
         pending: Option<&'a str>,
+        font_preview: Option<FontPreview>,
     },
     Scroll {
         visible_rows: usize,
@@ -707,19 +718,30 @@ pub struct SymbolOption {
 }
 
 /// A grouped two-column result table with explanations for individual values.
+#[derive(Default)]
 pub struct ResultGroup {
     pub key: String,
     pub label: String,
     pub severity: ResultSeverity,
     pub rows: Vec<ResultRow>,
+    /// Closed until it is opened: rows that need no attention.
+    pub folded: bool,
 }
+#[derive(Default)]
 pub struct ResultRow {
     pub label: String,
     pub value: String,
     pub help: String,
+    /// What the two cells do not say, on a line of its own under them.
+    pub note: Option<String>,
+    /// The severity of this row, where it is not its group's.
+    pub severity: Option<ResultSeverity>,
+    /// What a click on the row picks ([`Control::Results`]); `None`: the row can't be picked.
+    pub pick: Option<usize>,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ResultSeverity {
+    #[default]
     Normal,
     Warning,
     Error,
@@ -785,6 +807,10 @@ pub enum Control<'a> {
         id: &'a str,
         columns: [&'a str; 2],
         groups: Vec<ResultGroup>,
+        /// The row picked, by its [`ResultRow::pick`]; `None`: a list to read only.
+        picked: Option<&'a mut Option<usize>>,
+        /// Whether to scroll to the picked row, as one picked for the user; off once it is seen.
+        reveal: Option<&'a mut bool>,
     },
     FocusedExpression {
         id: &'a str,
@@ -835,6 +861,7 @@ pub enum Control<'a> {
         options: Vec<(&'a str, &'a str, Option<&'a str>)>,
         custom: Option<&'a str>,
         pending: Option<&'a str>,
+        font_preview: Option<FontPreview>,
         chosen: &'a mut Option<String>,
     },
     Emphasis {

@@ -110,35 +110,62 @@ pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>
                 }
             });
         }
-        Control::Results { id, columns: [first, second], groups } => {
+        Control::Results { id, columns: [first, second], groups, mut picked, mut reveal } => {
             use solidcraft_ui_intent::form::ResultSeverity;
             let t = solidcraft_theme::Tokens::get();
             let columns = [ui_kit::Column::new(first, 1.5).flex(), ui_kit::Column::new(second, 1.0).flex()];
             ui_kit::report_list(ui, id, ui_kit::table_row_height() * 10.0, &columns, "", |ui, table| {
                 for group in groups {
                     let fold = ui.make_persistent_id((id, &group.key));
-                    let mut open = ui.data(|data| data.get_temp(fold)).unwrap_or(true);
+                    let mut open = ui.data(|data| data.get_temp(fold)).unwrap_or(!group.folded);
                     table.group(ui, &group.key, &group.label, group.rows.len(), &mut open);
                     ui.data_mut(|data| data.insert_temp(fold, open));
                     if !open {
                         continue;
                     }
-                    let ink = match group.severity {
+                    let ink = |severity| match severity {
                         ResultSeverity::Normal => t.text,
                         ResultSeverity::Warning => t.warning,
                         ResultSeverity::Error => t.error,
                     };
                     for row in group.rows {
                         let key = format!("{}:{}", group.key, row.label);
-                        let response = table.row(ui, &key, false, |cells| {
+                        let selected = row.pick.is_some() && picked.as_deref().is_some_and(|p| *p == row.pick);
+                        let value_ink = ink(row.severity.unwrap_or(group.severity));
+                        // The text of a cell can be marked, so it takes the click itself.
+                        let mut clicked = false;
+                        let response = table.row_visible(ui, &key, selected, false, |cells| {
                             let label = cells.cell(|ui| ui_kit::text(ui, &row.label, ui_kit::Text::Cell));
                             let value = cells.cell(|ui| {
-                                ui.add(egui::Label::new(egui::RichText::new(&row.value).color(ink)).truncate()).backing_on_hover_text(&row.help)
+                                ui.add(egui::Label::new(egui::RichText::new(&row.value).color(value_ink)).truncate()).backing_on_hover_text(&row.help)
                             });
+                            clicked |= label.clicked() || value.clicked();
                             crate::scenario::publish_rect(&format!("dialog:label:{}", row.label), label.rect);
                             crate::scenario::publish_rect(&format!("dialog:control:{}", row.label), value.rect);
                         });
                         crate::scenario::publish_target(&format!("dialog:row:{}", row.label), response.rect);
+                        clicked |= response.clicked();
+                        let mut lines = response.rect;
+                        if let Some(note) = &row.note {
+                            let line = table.note(ui, &format!("{key}:note"), selected, |cells| {
+                                let text = egui::Label::new(egui::RichText::new(note).color(t.form_dim)).truncate();
+                                clicked |= cells.span(|ui| ui.add(text).backing_on_hover_text(note)).clicked();
+                            });
+                            clicked |= line.clicked();
+                            lines = lines.union(line.rect);
+                        }
+                        // Until it is seen, not once: the first pass can be laid out in a card that is
+                        // not as high yet.
+                        if selected && let Some(reveal) = reveal.as_deref_mut().filter(|reveal| **reveal) {
+                            if ui.clip_rect().contains(response.rect.center()) {
+                                *reveal = false;
+                            } else {
+                                table.reveal_row(lines);
+                            }
+                        }
+                        if clicked && let (Some(_), Some(picked)) = (row.pick, picked.as_deref_mut()) {
+                            *picked = row.pick;
+                        }
                     }
                 }
             });
@@ -212,9 +239,19 @@ pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>
             }
             return enter;
         }
-        Control::Search { id, label, current, filter, options, custom, pending, chosen } => {
+        Control::Search { id, label, current, filter, options, custom, pending, font_preview, chosen } => {
             let options: Vec<_> = options.into_iter().map(|(value, label, handle)| ui_kit::SearchOption { value, label, handle }).collect();
-            *chosen = ui_kit::row(ui, label, |ui| ui_kit::searchable_dropdown(ui, id, current, filter, &options, custom, pending));
+            *chosen = ui_kit::row(ui, label, |ui| match font_preview {
+                Some(kind) => {
+                    let builtin = match kind {
+                        solidcraft_ui_intent::form::FontPreview::Sketch => crate::font_preview::BuiltinFont::Sketch,
+                        solidcraft_ui_intent::form::FontPreview::Weld => crate::font_preview::BuiltinFont::Weld,
+                    };
+                    let mut preview = crate::font_preview::FontDropdownPreview::new(ui.ctx(), builtin);
+                    ui_kit::searchable_dropdown_with_painter(ui, id, current, filter, &options, custom, pending, &mut preview)
+                }
+                None => ui_kit::searchable_dropdown(ui, id, current, filter, &options, custom, pending),
+            });
         }
         Control::Emphasis { label, bold, italic, bold_enabled, names: [bold_name, italic_name, no_bold] } => {
             let names = ui_kit::EmphasisLabels { bold: bold_name, italic: italic_name, no_bold };
