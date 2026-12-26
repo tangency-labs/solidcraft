@@ -1136,6 +1136,103 @@ pub fn beyond_surface(
     }
 }
 
+/// (tangency-labs/solidcraft#40939) As [`beyond_surface`], for a face on `own`, a cone or
+/// cylinder about the axis of `surface`, also one: `boundary` holds points whose convex hull
+/// holds the face's edges. Both radii are linear along the axis, so the face lies past the
+/// surface when it does at the lowest and the highest of those points, however wide it is.
+///
+/// The box [`beyond_surface`] reads has corners outside a round face: a hole's chamfer of
+/// radius 7 has them at 9.9 from the axis, and the hole drafted to 8 there was not shown to
+/// pass it. How far `own`'s axis is from `surface`'s over the face is added to `tolerance`, so
+/// a face about another axis is not shown past unless it lies clear by that much.
+///
+/// # Errors
+///
+/// Those of the surfaces' exact class.
+pub fn coaxial_face_beyond(
+    k: &Kernel,
+    surface: &Surface,
+    at: Vec3,
+    outward: Vec3,
+    own: &Surface,
+    boundary: &[(Vec3, f64)],
+    tolerance: f64,
+) -> Result<bool> {
+    let (
+        Some(Exact::Quadric(Implicit::Cone {
+            origin,
+            axis,
+            radius,
+            tan_angle,
+        })),
+        Some(Exact::Quadric(Implicit::Cone {
+            origin: own_origin,
+            axis: own_axis,
+            radius: own_radius,
+            tan_angle: own_tan,
+        })),
+    ) = (
+        exact_class(k, surface, tolerance)?,
+        exact_class(k, own, tolerance)?,
+    )
+    else {
+        return Ok(false);
+    };
+    // the side away from the material: +1 off the axis, -1 toward it
+    let from_axis = (at - origin) - axis * (at - origin).dot(axis);
+    let lengths = from_axis.length() * outward.length();
+    if lengths.is_nan() || lengths <= EFF_ZERO {
+        return Ok(false);
+    }
+    let cosine = from_axis.dot(outward) / lengths;
+    if cosine.is_nan() || cosine.abs() < 0.5 {
+        return Ok(false);
+    }
+    // the face's heights along the axis, from `origin`, and how far it reaches from `own_origin`
+    let (mut low, mut high, mut reach) = (f64::INFINITY, f64::NEG_INFINITY, 0.0_f64);
+    for &(p, error) in boundary {
+        let height = (p - origin).dot(axis);
+        let slack = 2.0 * error + tolerance;
+        low = low.min(height - slack);
+        high = high.max(height + slack);
+        reach = reach.max((p - own_origin).length() + slack);
+    }
+    let held = low <= high && reach.is_finite();
+    if !held {
+        return Ok(false);
+    }
+    let along = own_axis.dot(axis);
+    let own_height = (own_origin - origin).dot(axis);
+    let beside = ((own_origin - origin) - axis * own_height).length();
+    let turned = own_axis.cross(axis).length();
+    if along.is_nan() || along.abs() < 0.5 {
+        return Ok(false);
+    }
+    let own_tan = if along < 0.0 { -own_tan } else { own_tan };
+    // how far a point of the face is from the same cone put on the axis of `surface`, and the
+    // rounding of the lengths above
+    let rounding = 64.0 * f64::EPSILON * (reach + (own_origin - origin).length() + radius.abs());
+    let off = beside + 2.0 * turned * reach + tolerance + rounding;
+    // moving a point by `off` changes its distance from the axis less the surface's radius
+    // at its height by at most this
+    let margin = off * (1.0 + tan_angle.abs());
+    for h in [low, high] {
+        let h = Ivl::from(h);
+        let new = Ivl::from(radius) + Ivl::from(tan_angle) * h;
+        let old = Ivl::from(own_radius) + Ivl::from(own_tan) * (h - Ivl::from(own_height));
+        // both on their own nappes, and the face clear of the surface on the outward side
+        let clear = if cosine > 0.0 {
+            new.lo >= 0.0 && (old - new).lo > margin
+        } else {
+            old.lo >= -margin && (new - old).lo > margin
+        };
+        if !clear {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Whether the plane `flat` touches the torus `ring` along a circle: square to its axis within
 /// `tangent_sine`, and at its tube's top or bottom, where the tube's circle meets the plane at
 /// an angle of sine at most `2 tangent_sine` (its cosine is `h / r`, for the plane's height
