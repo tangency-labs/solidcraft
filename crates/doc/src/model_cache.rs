@@ -1817,6 +1817,13 @@ impl SavedModel {
         self.records.get("unchecked").and_then(Json::as_bool) == Some(true)
     }
 
+    /// Whether this model holds the design's final state: false for one that had no room for it
+    /// ([`Self::thinned_to`]). Such a model shows nothing by itself: only the build that computed
+    /// it can work out the rest.
+    pub fn keeps_final_state(&self) -> bool {
+        records_keep_final_state(&self.records)
+    }
+
     /// The features this model built when it was saved: neither skipped nor failed.
     pub fn built_features(&self) -> std::collections::BTreeSet<u64> {
         let features = self.records.get("features").and_then(Json::as_array);
@@ -1908,6 +1915,17 @@ impl SavedModel {
     /// it is what the design shows and is kept whatever it costs, so there is nothing sound left
     /// to keep.
     pub fn thinned_without(&self, pieces: &[Vec<(usize, usize)>], budget: usize, unusable: &[bool]) -> Option<(SavedModel, Vec<usize>, usize)> {
+        let thin = self.thinned_to(pieces, &SavedModelRoom { bytes: budget, records: usize::MAX, unusable, final_state: true })?;
+        Some((thin.model, thin.kept, thin.bytes))
+    }
+
+    /// [`Self::thinned_without`] with room for so many bytes of records too (they go into a part of
+    /// the file with a limit of its own), and, when `room.final_state` is false, without the final
+    /// state (#33879): the slowest of the other features' states that fit. Opening then evaluates
+    /// the design's last features from the last state kept, as it does any feature left without a
+    /// state, so what it shows is always this build's evaluation. `None` when no state is kept.
+    pub fn thinned_to(&self, pieces: &[Vec<(usize, usize)>], room: &SavedModelRoom) -> Option<ThinnedModel> {
+        let unusable = room.unusable;
         let list = |key: &str| self.records.get(key).and_then(Json::as_array);
         let (features, states, model_bodies) = (list("features")?, list("states")?, list("model_bodies")?);
         let (names, sketches) = (list("names")?, list("sketches")?);
@@ -1983,7 +2001,8 @@ impl SavedModel {
         let any_unusable = unusable.contains(&true);
         let bad: Vec<bool> =
             if any_unusable { body_of.iter().map(|&k| with_before(k).iter().any(|b| unusable.get(*b) == Some(&true))).collect() } else { Vec::new() };
-        for s in std::iter::once(last).chain(order) {
+        let mut used_records = used;
+        for s in room.final_state.then_some(last).into_iter().chain(order) {
             // A state holding a body the cache cannot store exactly is not kept (see above).
             if any_unusable && state_bodies.get(s)?.iter().any(|&m| bad.get(m) == Some(&true)) {
                 if s == last {
@@ -2015,10 +2034,12 @@ impl SavedModel {
                 }
             }
             let total = adds.values().fold(used.saturating_add(records), |t, b| t.saturating_add(*b));
-            if total > budget && s != last {
+            let total_records = used_records.saturating_add(records);
+            if (total > room.bytes || total_records > room.records) && s != last {
                 continue;
             }
             used = total;
+            used_records = total_records;
             stored.extend(adds.into_keys());
             for &m in state_bodies.get(s)? {
                 *kept_bodies.get_mut(m)? = true;
@@ -2030,6 +2051,9 @@ impl SavedModel {
                 *sketches_used.get_mut(k)? = true;
             }
             *keep.get_mut(s)? = true;
+        }
+        if !keep.contains(&true) {
+            return None;
         }
         // What the states kept refer to, numbered again in the order it had.
         let mut kernel_used = vec![false; self.bodies.len()];
@@ -2143,10 +2167,41 @@ impl SavedModel {
         if self.is_unchecked() {
             records["unchecked"] = json!(true);
         }
+        if !room.final_state {
+            records["final_state_left_out"] = json!(1);
+        }
         let kept: Vec<usize> = (0..self.bodies.len()).filter(|i| kernel_used.get(*i) == Some(&true)).collect();
         let bodies = kept.iter().filter_map(|i| self.bodies.get(*i).cloned()).collect();
-        Some((SavedModel { records, bodies }, kept, used))
+        Some(ThinnedModel { model: SavedModel { records, bodies }, kept, bytes: used, records: used_records })
     }
+}
+
+/// What [`SavedModel::thinned_to`] may keep.
+pub struct SavedModelRoom<'a> {
+    /// Bytes for the records and bodies together.
+    pub bytes: usize,
+    /// Bytes for the records alone.
+    pub records: usize,
+    /// The bodies that cannot be stored ([`SavedModel::thinned_without`]).
+    pub unusable: &'a [bool],
+    /// Whether the final state is kept, whatever it costs; otherwise it is left out.
+    pub final_state: bool,
+}
+
+/// A model with fewer states ([`SavedModel::thinned_to`]).
+pub struct ThinnedModel {
+    pub model: SavedModel,
+    /// The index in the whole model of each body kept.
+    pub kept: Vec<usize>,
+    /// The bytes counted, of records and bodies.
+    pub bytes: usize,
+    /// The bytes counted, of records alone.
+    pub records: usize,
+}
+
+/// [`SavedModel::keeps_final_state`] of a saved model's records.
+pub fn records_keep_final_state(records: &Json) -> bool {
+    records.get("final_state_left_out").is_none()
 }
 
 impl Model {
@@ -4062,6 +4117,37 @@ mod tests {
             let vb = b.body.volume_at(1e-3).unwrap_or(0.0);
             assert!((va - vb).abs() < 1e-6, "volume mismatch: {va} vs {vb}");
         }
+    }
+
+    /// #33879: a model without room for its final state keeps the others. Adopting it evaluates the
+    /// last feature alone and gives the bodies the whole evaluation gave.
+    #[test]
+    fn a_model_without_its_final_state_evaluates_only_the_last_feature() {
+        let doc = thinned_test_doc();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let saved = model.saved(&doc).expect("saved model");
+        assert!(saved.keeps_final_state());
+        let pieces: Vec<Vec<(usize, usize)>> = (0..saved.bodies.len()).map(|i| vec![(i, 1 << 20)]).collect();
+        let room = SavedModelRoom { bytes: usize::MAX, records: usize::MAX, unusable: &[], final_state: false };
+        let thin = saved.thinned_to(&pieces, &room).expect("the other states").model;
+        assert!(!thin.keeps_final_state() && thin.final_state().is_err());
+
+        for adopted in [Model::adopt(&doc, &thin), Model::adopt_final_only(&doc, &thin)] {
+            let adopted = adopted.expect("adopted");
+            assert_eq!(adopted.last_recomputed, 1, "the last fillet, not the six features before it");
+            assert!(!adopted.has_unkept() && adopted.is_current(&doc));
+            let volumes = |m: &Model| {
+                m.state().bodies.iter().map(|b| (b.name.clone(), b.body.face_count(), b.body.volume_at(1e-3).unwrap_or(f64::NAN))).collect::<Vec<_>>()
+            };
+            let (got, want) = (volumes(&adopted), volumes(&model));
+            assert_eq!(got.len(), want.len());
+            for (a, b) in got.iter().zip(&want) {
+                assert!(a.0 == b.0 && a.1 == b.1 && (a.2 - b.2).abs() < 1e-6, "{a:?} vs {b:?}");
+            }
+        }
+        // Without room for any state there is nothing to keep.
+        assert!(saved.thinned_to(&pieces, &SavedModelRoom { bytes: 0, ..room }).is_none());
     }
 
     #[test]

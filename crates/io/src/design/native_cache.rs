@@ -4,21 +4,41 @@
 //! cache to the exact document, and to the source, platform and geometry kernel that computed it
 //! (docs/design-container.md).
 use super::*;
-use solidcraft_doc::{ModelState, SavedModel};
+use solidcraft_doc::{ModelState, SavedModel, SavedModelRoom};
 use solidcraft_format::container::sha256;
 
 const FORMAT: &str = "solidcraft-model-cache/10";
 // Only caches with drafted or separate walls need a reader that understands them. A reader
 // that sees the old format could turn the difference into permanent base features. A design
 // with both names both, so a reader that knows only one of them evaluates it again.
-fn model_format(records: &Value) -> &'static str {
+// A cache without its final state (#33879) says so too: a reader that takes another build's cache
+// to show it would build the rest of it on that build's states.
+fn model_format(records: &Value) -> String {
     let has = |key: &str| records.get(key).and_then(Value::as_u64) == Some(1);
-    match (has("rib_draft_records"), has("rib_new_body_records")) {
-        (true, true) => "solidcraft-model-cache/10+rib-draft+rib-new-body",
-        (true, false) => "solidcraft-model-cache/10+rib-draft",
-        (false, true) => "solidcraft-model-cache/10+rib-new-body",
-        (false, false) => FORMAT,
+    let mut format = FORMAT.to_string();
+    if has("rib_draft_records") {
+        format.push_str("+rib-draft");
     }
+    if has("rib_new_body_records") {
+        format.push_str("+rib-new-body");
+    }
+    if !solidcraft_doc::records_keep_final_state(records) {
+        format.push_str(NO_FINAL_STATE);
+    }
+    format
+}
+
+/// How the format of a cache without its final state ends ([`model_format`]).
+const NO_FINAL_STATE: &str = "+no-final-state";
+
+/// Whether a cache whose manifest is `manifest` holds the design's final state, so that taking it
+/// evaluates nothing the design shows. Reads the format alone, not the records.
+pub(super) fn holds_final_state(manifest: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Head {
+        format: String,
+    }
+    serde_json::from_slice::<Head>(manifest).is_ok_and(|head| !head.format.ends_with(NO_FINAL_STATE))
 }
 
 const PRODUCER: &str = "solidcraft-truck-adapter/4";
@@ -194,6 +214,8 @@ pub(super) fn encode_model(model: &SavedModel, document: &[u8], space: usize) ->
 /// drop the whole cache: the states that hold it are left out (a state lists all its bodies), the
 /// note of what was left out is [`take_last_cache_partial`], and an error naming the body, its
 /// feature and why ([`take_last_cache_refusal`]) only when the final state holds it (#21610).
+/// When the final state alone does not fit, the slowest features' states that do are kept without
+/// it (#33879), which [`take_last_cache_partial`] says too: opening evaluates the rest from them.
 pub(super) fn encode_model_with_budget(model: &SavedModel, document: &[u8], file_space: usize, expanded_space: usize) -> Result<(Vec<u8>, Vec<u8>)> {
     if solidcraft_kernel::persistent_cache_backend().is_none() {
         return Err(invalid("model cache disabled after an explicit kernel override"));
@@ -202,14 +224,16 @@ pub(super) fn encode_model_with_budget(model: &SavedModel, document: &[u8], file
     let total = encoded.slices.iter().fold(0usize, |n, s| n.saturating_add(s.len()));
     let max_payload = max_design();
     let cap = max_manifest().min(max_payload);
+    // What is over a limit is rounded up: 32.4 MB is not "32 MB, over the 32 MB allowed".
+    let over = |len: usize| len.div_ceil(1 << 20);
     let describe = |err: &FitError| match err {
-        FitError::Manifest(len) => format!("its manifest is {} MB, over the {} MB allowed", len >> 20, cap >> 20),
-        FitError::Payload(len) => format!("its bodies are {} MB, over the {} MB allowed", len >> 20, max_payload >> 20),
+        FitError::Manifest(len) => format!("its manifest is {} MB, over the {} MB allowed", over(*len), cap >> 20),
+        FitError::Payload(len) => format!("its bodies are {} MB, over the {} MB allowed", over(*len), max_payload >> 20),
         FitError::Expanded(raw) => {
-            format!("unpacked manifest and bodies are {} MB, over the {} MB unpacked room in the file", raw >> 20, expanded_space >> 20)
+            format!("unpacked manifest and bodies are {} MB, over the {} MB unpacked room in the file", over(*raw), expanded_space >> 20)
         }
         FitError::Compressed(compressed) => {
-            format!("compressed manifest and bodies are {} MB, over the {} MB room in the file", compressed >> 20, file_space >> 20)
+            format!("compressed manifest and bodies are {} MB, over the {} MB room in the file", over(*compressed), file_space >> 20)
         }
     };
     // Check unpacked reader limits first (manifest cap, payload part limit, and expanded-package
@@ -238,7 +262,8 @@ pub(super) fn encode_model_with_budget(model: &SavedModel, document: &[u8], file
         Ok(Ok(()))
     };
     let next_budget = |current: usize, err: &FitError| match err {
-        FitError::Manifest(len) => current.saturating_sub(len.saturating_sub(cap)).saturating_sub(1),
+        // The records have a limit of their own (`record_room` below).
+        FitError::Manifest(_) => current,
         FitError::Payload(len) => current.saturating_sub(len.saturating_sub(max_payload)).saturating_sub(1),
         FitError::Expanded(raw) => current.saturating_sub(raw.saturating_sub(expanded_space)).saturating_sub(1),
         FitError::Compressed(compressed) => {
@@ -272,7 +297,7 @@ pub(super) fn encode_model_with_budget(model: &SavedModel, document: &[u8], file
         }
     } else {
         why =
-            Some(format!("unpacked bodies are {} MB, over the {} MB unpacked room in the file", total >> 20, expanded_space.min(max_payload) >> 20));
+            Some(format!("unpacked bodies are {} MB, over the {} MB unpacked room in the file", over(total), expanded_space.min(max_payload) >> 20));
     }
     // Fewer states. The bodies are encoded already: a state costs the slices it adds.
     let size = |s: &usize| encoded.slices.get(*s).map_or(0, Vec::len);
@@ -281,59 +306,93 @@ pub(super) fn encode_model_with_budget(model: &SavedModel, document: &[u8], file
         .iter()
         .map(|(s, placed)| std::iter::once(s).chain(placed.as_ref().and_then(|(part, _)| encoded.parts.get(*part))).map(|s| (*s, size(s))).collect())
         .collect();
-    for _ in 0..16 {
-        let Some((thin, kept, counted)) = model.thinned_without(&pieces, budget, &encoded.unusable) else { break };
-        // Only the final state, which is kept whatever it costs: nothing smaller is left to try.
-        // Break early only when its unpacked bytes already exceed the unpacked budget; a final
-        // state larger than `file_space` uncompressed may still fit once Deflate-compressed.
-        let smallest = counted > budget;
-        if smallest && counted > max_raw {
-            // With bodies left out the whole model was never tried: say the size too, so the
-            // refusal does not blame those bodies alone.
-            if why.is_none() {
-                why =
-                    Some(format!("its final state alone is {} MB unpacked, over the {} MB unpacked room in the file", counted >> 20, max_raw >> 20));
-            }
-            break;
-        }
-        let Ok((manifest, data)) = encoded.cache(&thin.records, &kept, document) else {
-            why = Some("it could not be encoded within the record and body limits".into());
-            if smallest {
+    // How many of the model's states a cache of the model with `records` leaves out.
+    let left_out = |records: &Value| {
+        let with_state =
+            |records: &Value| records.get("features").and_then(Value::as_array).map_or(0, |l| l.iter().filter(|f| f.get("state").is_some()).count());
+        with_state(&model.records).saturating_sub(with_state(records))
+    };
+    for final_state in [true, false] {
+        // The final state alone is too big: the states before it that fit (#33879). Not when a body
+        // cannot be stored, which has its own answer below, nor for a model saved while its checks
+        // ran, which is only ever shown.
+        if !final_state {
+            if failing || model.is_unchecked() {
                 break;
             }
-            budget = counted / 2;
-            continue;
-        };
-        match check_fits(&manifest, &data)? {
-            Ok(()) => {
-                let features = thin.records.get("features").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
-                if failing {
-                    let with_state = |records: &Value| {
-                        records.get("features").and_then(Value::as_array).map_or(0, |l| l.iter().filter(|f| f.get("state").is_some()).count())
-                    };
-                    let left_out = with_state(&model.records).saturating_sub(with_state(&thin.records));
-                    let note = partial_note(&encoded.failures, left_out);
-                    log::info!("the model cache is partial: {note}");
-                    set_last_cache_partial(note);
-                    return Ok((manifest, data));
+            budget = max_raw.min(max_payload);
+        }
+        let mut record_room = cap;
+        for _ in 0..16 {
+            let room = SavedModelRoom { bytes: budget, records: record_room, unusable: &encoded.unusable, final_state };
+            let Some(thin) = model.thinned_to(&pieces, &room) else { break };
+            let counted = thin.bytes;
+            // Only the final state, which is kept whatever it costs: nothing smaller is left to try.
+            // Break early only when its unpacked bytes already exceed the unpacked budget; a final
+            // state larger than `file_space` uncompressed may still fit once Deflate-compressed.
+            let smallest = final_state && (counted > budget || thin.records > record_room);
+            if smallest && counted > max_raw {
+                // With bodies left out the whole model was never tried: say the size too, so the
+                // refusal does not blame those bodies alone.
+                if why.is_none() {
+                    why = Some(format!(
+                        "its final state alone is {} MB unpacked, over the {} MB unpacked room in the file",
+                        over(counted),
+                        max_raw >> 20
+                    ));
                 }
-                log::info!(
-                    "the model cache ({} MB) does not fit the design file: saved the states of {} of {} features ({} MB), opening evaluates the others again",
-                    total >> 20,
-                    features.iter().filter(|f| f.get("state").is_some()).count(),
-                    features.len(),
-                    manifest.len().saturating_add(data.len()) >> 20
-                );
-                return Ok((manifest, data));
+                break;
             }
-            Err(err) => {
-                why = Some(describe(&err));
+            let Ok((manifest, data)) = encoded.cache(&thin.model.records, &thin.kept, document) else {
+                if final_state {
+                    why = Some("it could not be encoded within the record and body limits".into());
+                }
                 if smallest {
                     break;
                 }
-                // What the choice did not count (the bodies' table, the slices) or compression
-                // ratio took the room: choose again within less than it counted, so each try keeps less.
-                budget = next_budget(counted, &err);
+                budget = counted / 2;
+                continue;
+            };
+            match check_fits(&manifest, &data)? {
+                Ok(()) => {
+                    let left_out = left_out(&thin.model.records);
+                    if failing {
+                        let note = partial_note(&encoded.failures, left_out);
+                        log::info!("the model cache is partial: {note}");
+                        set_last_cache_partial(note);
+                        return Ok((manifest, data));
+                    }
+                    if !final_state {
+                        let why = why.unwrap_or_else(|| "its final state does not fit the design file budget".into());
+                        let note = partial_note(&[why], left_out);
+                        log::info!("the model cache is kept without its final state: {note}");
+                        set_last_cache_partial(note);
+                        return Ok((manifest, data));
+                    }
+                    log::info!(
+                        "the model cache ({} MB) does not fit the design file: saved without the states of {left_out} features ({} MB), opening evaluates those again",
+                        total >> 20,
+                        manifest.len().saturating_add(data.len()) >> 20
+                    );
+                    return Ok((manifest, data));
+                }
+                Err(err) => {
+                    if final_state {
+                        why = Some(describe(&err));
+                    }
+                    if smallest {
+                        break;
+                    }
+                    // What the choice did not count (the bodies' table, the slices) or compression
+                    // ratio took the room: choose again within less than it counted, so each try keeps
+                    // less.
+                    match err {
+                        FitError::Manifest(len) => {
+                            record_room = record_room.min(thin.records).saturating_sub(len.saturating_sub(cap)).saturating_sub(1);
+                        }
+                        _ => budget = next_budget(counted, &err),
+                    }
+                }
             }
         }
     }
@@ -360,7 +419,8 @@ pub(super) fn encode_model_with_budget(model: &SavedModel, document: &[u8], file
 
 /// What the save says of a cache kept around bodies it could not store exactly (#21610): each
 /// body with its feature and the reason (as [`Encoded::of`] words it), and how many features were
-/// left without a cached state, which opening evaluates again.
+/// left without a cached state, which opening evaluates again. Of a cache without its final state
+/// (#33879) the one reason is the limit that state is over.
 fn partial_note(failures: &[String], left_out: usize) -> String {
     const SHOWN: usize = 5;
     let mut named = failures.iter().take(SHOWN).map(String::as_str).collect::<Vec<_>>().join("; ");
@@ -819,7 +879,7 @@ struct Manifest<'a> {
     build: String,
     document: String,
     evaluation: String,
-    format: &'a str,
+    format: String,
     kernel: &'a str,
     #[serde(serialize_with = "write_records")]
     model: &'a Value,
@@ -900,7 +960,10 @@ pub enum CacheStanding {
 fn standing(manifest: &Value, document: &[u8]) -> Option<CacheStanding> {
     let kernel = solidcraft_kernel::persistent_cache_kernel()?;
     let is = |key: &str, value: &str| manifest.get(key).and_then(Value::as_str) == Some(value);
-    if !(is("format", model_format(manifest.get("model")?)) && is("producer", PRODUCER) && is("kernel", &kernel) && is("document", &digest(document)))
+    if !(is("format", &model_format(manifest.get("model")?))
+        && is("producer", PRODUCER)
+        && is("kernel", &kernel)
+        && is("document", &digest(document)))
     {
         return None;
     }
@@ -1135,6 +1198,12 @@ pub(super) fn read_manifest<R: Read + Seek>(reader: &mut PackageReader<R>, docum
 /// The model `manifest` ([`read_manifest`]) describes, its bodies decoded from `reader`'s
 /// payload.
 pub(super) fn decode_geometry<R: Read + Seek>(reader: &mut PackageReader<R>, mut manifest: Value) -> Result<SavedModel> {
+    // Another build's model is only ever shown as that build left it, so one without the state the
+    // design shows is no use: the rest would be this build's features on that build's bodies.
+    let current = manifest.get("evaluation").and_then(Value::as_str) == Some(evaluation().as_str());
+    if !current && !manifest.get("model").is_some_and(solidcraft_doc::records_keep_final_state) {
+        return Err(invalid("another build's model cache without its final state"));
+    }
     let data = reader.limited_part(PAYLOAD, max_design())?;
     if manifest.get("payload").and_then(Value::as_str) != Some(digest(&data).as_str()) {
         return Err(invalid("model cache payload key"));
