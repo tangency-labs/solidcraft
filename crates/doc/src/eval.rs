@@ -2356,6 +2356,10 @@ pub struct ModelState {
     /// grid, not kept as the feature's warning: a grid the user is content with has nothing to put
     /// right (#32143).
     slow_cuts: BTreeMap<u64, usize>,
+    /// What each blind Hole deeper than its body said when this evaluation cut it (by feature id), absent for
+    /// any other hole ([`hole_past_body_note`]). Said by the command that made the hole and in the Hole window,
+    /// not kept as the feature's warning: a depth typed well past the part is often meant.
+    past_holes: BTreeMap<u64, String>,
     /// Each sheet-metal Fold that ran, as it resolved against its sheet (by feature id): the sheet
     /// body name, bend-line endpoints `(a, b)` in the sheet's component frame, and the three
     /// orientation markers `(mid, moving_side, bend_direction)` used by Pattern and Mirror (#25429).
@@ -2538,6 +2542,7 @@ impl ModelState {
             hole_start_moved,
             cut_splits,
             slow_cuts,
+            past_holes,
             dogbones,
             feature_bodies,
             parting_drafts,
@@ -2584,6 +2589,7 @@ impl ModelState {
             hole_start_moved: hole_start_moved.clone(),
             cut_splits: cut_splits.clone(),
             slow_cuts: slow_cuts.clone(),
+            past_holes: past_holes.clone(),
             dogbones: dogbones.clone(),
             feature_bodies: feature_bodies.clone(),
             parting_drafts: parting_drafts.clone(),
@@ -4947,6 +4953,16 @@ impl FeatureResult {
         Some(format!("{cells} cells: cutting more than {} takes a while", cell_grid::SLOW_CUT_CELLS))
     }
 
+    /// What the Hole window and the command that made a blind Hole say when its depth runs past the far side of
+    /// the body: it is a through hole, and is built as one. Not the feature's warning, which stays on its
+    /// timeline row: nothing is wrong with such a hole.
+    pub fn hole_past_body_note(&self) -> Option<&str> {
+        if self.skipped || self.error.is_some() {
+            return None;
+        }
+        self.state.past_holes.get(&self.id).map(String::as_str)
+    }
+
     /// Informational message for a Parting Draft that left holes or inside rounds as drawn
     /// where the parting plane cuts them through their axis: they may need a core
     /// ([`crate::parting_draft::core_note`]).
@@ -6954,10 +6970,6 @@ fn chain_fingerprint(
         _ => false,
     };
     let fp = if !rolled_back && !f.suppressed && exact_pick { fp ^ exact_face_lookup_salt() } else { fp };
-    // A tapped hole's wall probe now finds a wall that is only part of a cylinder (#34820), so a
-    // saved tapped Hole and a saved Pattern or Mirror of one, whose copies may have been left
-    // unthreaded with a warning, rebuild once.
-    let fp = if !rolled_back && !f.suppressed && threads_a_tapped_hole(doc, f) { fp ^ tapped_wall_probe_salt() } else { fp };
     // An edge flange on a sheet with a cut across a joint rebuilds once (#25042).
     let fp =
         if !rolled_back && !f.suppressed && st.is_some_and(|st| more::edge_flange_on_cut_sheet(f, st)) { fp ^ edge_flange_cut_salt() } else { fp };
@@ -6978,26 +6990,6 @@ pub fn exact_face_lookup_salt() -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     "exact-face-lookup-33041".hash(&mut h);
     h.finish()
-}
-
-/// The salt a tapped Hole, and a Pattern or Mirror that copies one, adds to its fingerprint (a
-/// saved model's old fingerprint is the new one XOR this; a test of a saved design reads it).
-#[doc(hidden)]
-pub fn tapped_wall_probe_salt() -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    "tapped-wall-probe-34820".hash(&mut h);
-    h.finish()
-}
-
-/// Whether `f` is a Hole with a thread, or a Pattern or Mirror of features one of whose replayed
-/// sources is (over-salting only costs one rebuild).
-fn threads_a_tapped_hole(doc: &Document, f: &Feature) -> bool {
-    let tapped = |g: &Feature| matches!(g.kind, FeatureKind::Hole { thread: Some(_), .. });
-    match &f.kind {
-        FeatureKind::Hole { .. } => tapped(f),
-        FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } => replayed_sources(doc, features).into_iter().any(tapped),
-        _ => false,
-    }
 }
 
 /// Whether `f` is a Thread whose chamfered ends are cut by their cone: the only threads the
@@ -9123,6 +9115,7 @@ struct ModelChange {
     split_off: Option<Vec<String>>,
     /// The cell count of a Cell Grid large enough to take a while.
     slow_cut: Option<usize>,
+    past_hole: Option<String>,
     /// A Delete Face's faces deleted beyond its pick.
     grown: Option<GrownFaces>,
     /// A Tab and Slot's joints and tool faces.
@@ -9653,6 +9646,7 @@ impl ModelState {
             && others_same(&self.split_off, &before.split_off, feature)
             && others_same(&self.cut_splits, &before.cut_splits, feature)
             && others_same(&self.slow_cuts, &before.slow_cuts, feature)
+            && others_same(&self.past_holes, &before.past_holes, feature)
             && others_same(&self.grown_pick, &before.grown_pick, feature)
             && others_same(&self.tab_slots, &before.tab_slots, feature)
             && others_same(&self.living_hinges, &before.living_hinges, feature)
@@ -9729,6 +9723,7 @@ impl ModelState {
             kept_separate: self.kept_separate.get(&feature).copied(),
             split_off: self.split_off.get(&feature).cloned(),
             slow_cut: self.slow_cuts.get(&feature).copied(),
+            past_hole: self.past_holes.get(&feature).cloned(),
             grown: self.grown_pick.get(&feature).cloned(),
             tab_slot: self.tab_slots.get(&feature).cloned(),
             living_hinge: self.living_hinges.get(&feature).cloned(),
@@ -9880,6 +9875,10 @@ impl ModelState {
         next.slow_cuts.remove(&feature);
         if let Some(cells) = change.slow_cut {
             next.slow_cuts.insert(feature, cells);
+        }
+        next.past_holes.remove(&feature);
+        if let Some(note) = &change.past_hole {
+            next.past_holes.insert(feature, note.clone());
         }
         next.grown_pick.remove(&feature);
         if let Some(g) = &change.grown {
@@ -22058,27 +22057,12 @@ fn parallel_tapped_wall(st: &ModelState, entry: Vec3, inward: Vec3, radius: f64,
             // One piece of wall made of several faces (a cylinder split at its seams) is one.
             let mid = (lo + hi) * 0.5;
             if hi > lo + 1e-9 && lo < reach - 1e-6 && !walls.iter().any(|(l, h, _)| (*l..=*h).contains(&mid)) {
-                walls.push((lo, hi, wall_probe(body, face, entry + inward * mid + inward.any_perp() * radius, radius, tol)));
+                walls.push((lo, hi, entry + inward * mid + inward.any_perp() * radius));
             }
         }
     }
     walls.sort_by(|a, b| a.0.total_cmp(&b.0));
     walls
-}
-
-/// A point on wall face `face` of `body` by which the thread finds that face: `guess`, a point
-/// at the wall's middle on one fixed side of the hole, when it lies on the face. A wall that is
-/// only part of a cylinder, as where a Through All hole runs out across the edge of a body
-/// further along, may have no material on that side: the face's own point nearest `guess`, clear
-/// of its edges, is taken instead (#34820).
-fn wall_probe(body: &ModelBody, face: usize, guess: Vec3, radius: f64, tol: f64) -> Vec3 {
-    if matches!(body.body.point_lies_on_face(face, guess, tol), Ok(Some(_))) {
-        return guess;
-    }
-    match body.body.face_point_clear_of_edges(face, guess, (radius * 0.05).max(tol)) {
-        Ok(Some(p)) => p,
-        _ => guess,
-    }
 }
 
 /// One of a hole feature's tools and the information the sheet metal builder needs to rebuild it.
@@ -30192,6 +30176,86 @@ fn cut_left_bodies_unchanged(before: &[Body], st: &ModelState) -> bool {
                     || same_volume(old, &b.body)))
     })
 }
+
+/// What a blind hole says when its depth runs past the far side of the body it cuts: it is a
+/// through hole, and is built as one. Decided on the exact body as it is before the cut, from the
+/// spots drilled in the model's own frame, by the farthest face the axis meets ([`hole_axis_end`]);
+/// the cut itself is not changed. A depth equal to the thickness is a through
+/// hole typed as one, and says nothing. The bodies are the ones the cut takes material from
+/// ([`hole_cut_names`]), and a depth measured from the hole's position is counted from the face it
+/// enters, as the cut counts it. Silent where it cannot be told (a mesh, a body of another
+/// component, a hole To an object, from its position, mirrored or with a far seat).
+fn hole_past_body_note(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    f: &Feature,
+    spots: &[HoleSpot<'_>],
+    dir: Vec3,
+) -> Option<String> {
+    let FeatureKind::Hole { depth: Some(depth), to: None, far: None, mirror_outward: false, from_position: false, .. } = &f.kind else {
+        return None;
+    };
+    let cut = hole_cut_names(doc, st, f, &[]);
+    let targets: Vec<&ModelBody> = st.bodies.iter().filter(|b| cut.contains(&b.name)).collect();
+    if targets.is_empty() || spots.is_empty() || targets.iter().any(|b| b.component != f.component || b.body.is_mesh()) {
+        return None;
+    }
+    let d = val(vals, depth, Kind::Length).ok().filter(|d| d.is_finite() && *d > 0.0)?;
+    let named = if let [only] = targets.as_slice() { format!("`{}`", only.name) } else { "the body".to_string() };
+    let shifts = hole_measure_shifts(doc, vals, st, f, spots, dir).ok()?;
+    // Each spot that runs past its body: how deep it is cut from the face it enters, and where the body ends.
+    let mut past: Vec<(f64, f64)> = Vec::new();
+    for (i, spot) in spots.iter().enumerate().take(HOLE_OPENING_SPOTS) {
+        let cut_depth = d - shifts.get(i).copied().unwrap_or(0.0);
+        if let Some(end) = hole_axis_end(&targets, &spot.at, dir)
+            && cut_depth - end > 1e-6 * (1.0 + end)
+        {
+            past.push((cut_depth, end));
+        }
+    }
+    let (d, end) = *past.first()?;
+    // Spots beyond the ones looked at are not counted: the count is then a lower bound.
+    let at_least = if spots.len() > HOLE_OPENING_SPOTS { "at least " } else { "" };
+    Some(if spots.len() <= 1 {
+        format!(
+            "the hole is {} mm deep but {named} ends {} mm from where it starts: it goes right through, as a through hole does",
+            show_mm(d),
+            show_mm(end)
+        )
+    } else {
+        format!(
+            "{at_least}{} of {} holes are {} mm deep but {named} ends {} mm from where the first starts: they go right through, as through holes do",
+            past.len(),
+            spots.len(),
+            show_mm(d),
+            show_mm(end)
+        )
+    })
+}
+
+/// How far along `dir` from `at` the farthest face of `bodies` the axis meets lies, `None` when it
+/// meets none (or a body's faces cannot be read). The faces' own surfaces are met by the ray, so
+/// no mesh and no point is classified; a face the axis only grazes can only make it farther.
+fn hole_axis_end(bodies: &[&ModelBody], at: &Vec3, dir: Vec3) -> Option<f64> {
+    let mut end: Option<f64> = None;
+    for b in bodies {
+        // Each body's own size sets how near the start a face is no exit: another body of the model, however large, does not.
+        let eps = b.body.size() * 1e-6;
+        if !b.body.ray_meets_exact_bounds(*at, dir) {
+            continue;
+        }
+        let hits = b.body.face_hits_by_ray([at.x, at.y, at.z], [dir.x, dir.y, dir.z]).ok()?;
+        for h in hits.into_iter().filter(|h| h.distance > eps) {
+            end = Some(end.map_or(h.distance, |e| e.max(h.distance)));
+        }
+    }
+    end
+}
+
+/// The most spots of one hole feature whose openings are looked at (a pattern of thousands is not
+/// walked spot by spot for a note).
+const HOLE_OPENING_SPOTS: usize = 200;
 
 /// Whether hole tool `tool` is clear of every body the hole cuts, by their exact boxes (#10701).
 /// Boxes only: a probe boolean for every hole of a large hole pattern would double its work. A
@@ -38515,6 +38579,10 @@ fn eval_feature_kind(
                 let total = tools.len();
                 let targets: Vec<String> = hole_targets(st, f).iter().map(|b| b.name.clone()).collect();
                 let before: Vec<Body> = st.bodies.iter().map(|b| b.body.clone()).collect();
+                // Whether the depth runs past the body, read before the cut, from the exact body as it is.
+                st.past_holes.remove(&f.id);
+                let past_body =
+                    if missed == 0 && spotted && !*position_in_component { hole_past_body_note(doc, vals, st, f, &spots, dir) } else { None };
                 let mesh = mesh_left_alone(st, f, &[], &tools);
                 apply_traced_slotted(doc, st, f, tools, Operation::Cut, &[], &[], cut_slots)?;
                 removed_nothing = cut_left_bodies_unchanged(&before, st);
@@ -38539,6 +38607,8 @@ fn eval_feature_kind(
                 let gone: Vec<&str> = targets.iter().map(String::as_str).filter(|n| st.body(n).is_none()).collect();
                 if !gone.is_empty() {
                     append_warning(warning, format!("the hole removes all of {}", gone.join(", ")));
+                } else if let Some(note) = past_body.filter(|_| !removed_nothing) {
+                    st.past_holes.insert(f.id, note);
                 }
             } else {
                 apply_beside_sheet_cut(doc, st, f, tools, Operation::Cut, &[], &handled)?;
