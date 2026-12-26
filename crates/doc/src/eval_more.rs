@@ -9,10 +9,54 @@ use crate::sheet;
 use cad_geom::det::DetMath;
 use cad_geom::extrude::WallSection;
 use cad_geom::plane_geom::FaceOntoPlane;
+use cad_geom::profile::Region2Geom;
 use cad_values::{Loop2, Seg2};
 use solidcraft_feature_sheet_metal::Rigid3;
 use solidcraft_geom::{Aabb3, ArcMap, Ring};
 use solidcraft_kernel::history::FaceOrigin;
+
+/// Which profiles of `ss` the regions `off` are, for a message: each text they belong to, by its
+/// words and where it stands, and for any other profile where its centre is, in the sketch's own
+/// coordinates. `drawn` are the profiles as the sketch has them and `placed` the same ones where
+/// the emboss puts them, which `off` are among, or are joined from where profiles share an edge.
+fn profiles_named(ss: &SolvedSketch, drawn: &[Region2], placed: &[Region2], off: &[&Region2]) -> String {
+    const NAMED: usize = 4;
+    const LETTERS: usize = 40;
+    let point = |p: Vec2| format!("({}, {})", show_coordinate(p.x), show_coordinate(p.y));
+    let text_of = |region: &Region2| {
+        let curve = ss.profiles.iter().find(|p| p.region.outer == region.outer)?.outer_curves.first()?;
+        let link = ss.sketch.curves.iter().find(|c| c.id == *curve)?.link.as_deref()?;
+        match &ss.sketch.links.iter().find(|l| l.id == link)?.source {
+            solidcraft_sketch::LinkSource::Text { text, at, .. } => {
+                let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                let short: String = line.chars().take(LETTERS).collect();
+                let more = if short.len() < line.len() { "..." } else { "" };
+                Some(format!("text \"{short}{more}\" at {}", point(*at)))
+            }
+            _ => None,
+        }
+    };
+    let mut names: Vec<String> = Vec::new();
+    for region in off {
+        let bounds = region.bounds();
+        let same = placed.iter().position(|p| p == *region);
+        let from = drawn.iter().zip(placed).enumerate().filter(|(i, (_, p))| match same {
+            Some(s) => s == *i,
+            // Joined from several: those inside its box.
+            None => bounds.union(&p.bounds()).size().dist(bounds.size()) <= 1e-6,
+        });
+        for (_, (profile, _)) in from {
+            let name = text_of(profile).unwrap_or_else(|| format!("a profile at {}", point(profile.centroid())));
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    let more = names.len().saturating_sub(NAMED);
+    names.truncate(NAMED);
+    let said = names.join(", ");
+    if more > 0 { format!("{said} and {more} more") } else { said }
+}
 
 pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
     match &f.kind {
@@ -22,7 +66,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // projection and the plain emboss all get the offsets and the angle the same way.
             let given = |e: &Option<crate::Expr>, kind: Kind| e.as_deref().map_or(Ok(0.0), |e| val(vals, e, kind));
             let shift = Vec2::new(given(offset_x, Kind::Length)?, given(offset_y, Kind::Length)?);
-            let regions = emboss_placement(select_profiles(ss, profiles)?, shift, given(angle, Kind::Angle)?)?;
+            let drawn = select_profiles(ss, profiles)?;
+            let regions = emboss_placement(drawn.clone(), shift, given(angle, Kind::Angle)?)?;
             let d = val(vals, depth, Kind::Length)?;
             if !(d > 0.0) {
                 return Err(DocError::Invalid("the emboss depth must be positive".into()));
@@ -69,7 +114,10 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     }
                     _ => {
                         let at = solidcraft_feature_plastic::emboss::emboss_anchor(&mb.body, hit.face, hit.point)?;
-                        let pieces = solidcraft_feature_plastic::emboss::emboss_project_pieces(&mb.body, hit.face, at, &plane, &regions, signed)?;
+                        let pieces =
+                            solidcraft_feature_plastic::emboss::emboss_project_pieces(&mb.body, hit.face, at, &plane, &regions, signed, &|off| {
+                                profiles_named(ss, &drawn, &regions, off)
+                            })?;
                         // Each piece is what the slab between the face's offsets kept of a
                         // prism: its faces from the slab (operand 1) are its floor.
                         let floors: Option<Vec<Vec<bool>>> = if *deboss {

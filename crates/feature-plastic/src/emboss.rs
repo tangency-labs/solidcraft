@@ -83,6 +83,25 @@ const REFUSED: &str = "emboss: ";
 fn refuse(s: &str) -> KernelError {
     KernelError::Invalid(format!("{REFUSED}{s}"))
 }
+/// The refusal of an emboss whose profiles `missed` (by index in `regions`) lie off the picked
+/// face. `place` says where they are, for the message; it may give nothing.
+fn not_fitting(missed: &[usize], regions: &[Region2], place: Place) -> KernelError {
+    let numbers: Vec<String> = missed.iter().map(|i| (i + 1).to_string()).collect();
+    let which = match numbers.split_last() {
+        Some((last, [])) => format!("profile {last} of {} lies", regions.len()),
+        Some((last, rest)) => format!("profiles {} and {last} of {} lie", rest.join(", "), regions.len()),
+        None => return refuse(NOT_FITTING),
+    };
+    let off: Vec<&Region2> = missed.iter().filter_map(|i| regions.get(*i)).collect();
+    let at = match place(&off) {
+        at if at.is_empty() => at,
+        at => format!(": {at}"),
+    };
+    refuse(&format!("{NOT_FITTING} ({which} off it{at})"))
+}
+/// Says where profiles of an emboss are, in words its user knows: the texts they belong to, or
+/// their places in the sketch.
+pub type Place<'a> = &'a dyn Fn(&[&Region2]) -> String;
 /// Whether `error`, an error's text, is an emboss refused by the face picked for it ([`refuse`]):
 /// the sketch is not fitting it, or does not meet it. A cylinder wrap's refusal is not one.
 /// A freeform face's pole and two-sides refusals count too.
@@ -225,8 +244,9 @@ pub fn emboss_anchor(body: &Body, face: usize, at: Vec3) -> Result<Vec3> {
 }
 
 /// Build the solid pieces that [`emboss_project_face`] joins to or cuts from `body`, without
-/// applying the final boolean so callers can track each boolean step's kernel lineage.
-pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, regions: &[Region2], depth: f64) -> Result<Vec<Body>> {
+/// applying the final boolean so callers can track each boolean step's kernel lineage. `place`
+/// says in a refusal where the profiles off the face are.
+pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, regions: &[Region2], depth: f64, place: Place) -> Result<Vec<Body>> {
     body.require_brep("emboss")?;
     if !depth.is_finite() || depth.abs() < 1e-6 || depth.abs() > 1e6 || regions.is_empty() || regions.len() > 4096 {
         return Err(refuse("needs finite nonzero depth and 1..4096 profiles"));
@@ -317,7 +337,8 @@ pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, 
                 })
             };
             let mut prisms = Vec::new();
-            for reg in regions {
+            let mut missed = Vec::new();
+            for (i, reg) in regions.iter().enumerate() {
                 let c = reg.centroid();
                 let (theta, height) = laid(c);
                 // The whole region must lie on the wall, not just its centre: the corners of its
@@ -342,7 +363,8 @@ pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, 
                     if !too_wide && height_off_wall && cad_geom::cylinder::plane_is_transverse(plane.normal().into(), a.into()) {
                         return Err(refuse("the sketch plane must face the selected wall: parallel to the axis and outside it"));
                     }
-                    return Err(refuse(NOT_FITTING));
+                    missed.push(i);
+                    continue;
                 }
                 let radial = radial0 * theta.det_cos() + tangent0 * theta.det_sin();
                 let tangent = tangent0 * theta.det_cos() - radial0 * theta.det_sin();
@@ -356,14 +378,17 @@ pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, 
                 let pad = cad_geom::cylinder::ring_pad(r, r_in, w, d + overlap, overlap);
                 prisms.extend(solidcraft_kernel::extrude(&local, std::slice::from_ref(reg), -pad, pad)?);
             }
-            return fitted_pieces(body, face, at, plane, &prisms, None, &slab);
+            if !missed.is_empty() {
+                return Err(not_fitting(&missed, regions, place));
+            }
+            return fitted_pieces(body, face, at, plane, regions, &prisms, None, &slab, place);
         }
         // Any other face takes the profiles projected along the sketch normal.
         let projected = |slab: Body| {
             let (h0, h1) = span(slab.exact_bounds()?, plane.origin, plane.normal());
             let (start, end) = (h0 - d - 1.0, h1 + d + 1.0);
             let prisms = solidcraft_kernel::extrude(plane, regions, start, end)?;
-            fitted_pieces(body, face, at, plane, &prisms, Some((start, end)), &slab)
+            fitted_pieces(body, face, at, plane, regions, &prisms, Some((start, end)), &slab, place)
         };
         let whole = || {
             let sheet = solidcraft_kernel::surfaces::offset_faces(body, &[face], lo, (body.size() * 1e-7).max(1e-7))?;
@@ -396,24 +421,27 @@ pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, 
     })
 }
 
-/// The part of each of `prisms` that `slab`, between offsets of face `face`, keeps: every profile
-/// must reach the face. `prism_heights` are the ends along the sketch normal of prisms projected
+/// The part of each of `prisms`, one for each of `regions`, that `slab`, between offsets of face
+/// `face`, keeps: every profile must reach the face. `prism_heights` are the ends along the sketch normal of prisms projected
 /// onto the face; `None` for prisms laid on a cylinder.
+#[allow(clippy::too_many_arguments)]
 fn fitted_pieces(
     body: &Body,
     face: usize,
     at: Vec3,
     plane: &Plane,
+    regions: &[Region2],
     prisms: &[Body],
     prism_heights: Option<(f64, f64)>,
     slab: &Body,
+    place: Place,
 ) -> Result<Vec<Body>> {
     // Every region must reach the face: one that misses it would leave its letter out.
     let mut pieces = Vec::new();
     let mut missed = Vec::new();
     for (i, prism) in prisms.iter().enumerate() {
         let Some(mut piece) = solidcraft_kernel::boolean(prism, slab, solidcraft_kernel::BoolOp::Intersect)? else {
-            missed.push((i + 1).to_string());
+            missed.push(i);
             continue;
         };
         if let Some((start, end)) = prism_heights {
@@ -433,7 +461,7 @@ fn fitted_pieces(
                 let whole_slab_fits = solidcraft_kernel::boolean(prism, slab, solidcraft_kernel::BoolOp::Cut)
                     .map(|rest| rest.is_some_and(|rest| rest.lumps().is_ok_and(|parts| parts.len() == 2)))?;
                 if !whole_slab_fits {
-                    missed.push((i + 1).to_string());
+                    missed.push(i);
                     continue;
                 }
             }
@@ -441,12 +469,7 @@ fn fitted_pieces(
         pieces.push(piece);
     }
     if !missed.is_empty() {
-        let which = match missed.split_last() {
-            Some((last, [])) => format!("profile {last} of {} lies", prisms.len()),
-            Some((last, rest)) => format!("profiles {} and {last} of {} lie", rest.join(", "), prisms.len()),
-            None => String::new(),
-        };
-        return Err(refuse(&format!("{NOT_FITTING} ({which} off it)")));
+        return Err(not_fitting(&missed, regions, place));
     }
     if pieces.is_empty() {
         return Err(refuse("the profile does not meet the selected face"));
@@ -460,7 +483,7 @@ fn fitted_pieces(
 /// (either side) each region is laid on the wall at its centroid's arc length from the sketch;
 /// on any other face it is projected along the sketch normal.
 pub fn emboss_project_face(body: &Body, face: usize, at: Vec3, plane: &Plane, regions: &[Region2], depth: f64) -> Result<Body> {
-    let pieces = emboss_project_pieces(body, face, at, plane, regions, depth)?;
+    let pieces = emboss_project_pieces(body, face, at, plane, regions, depth, &|_| String::new())?;
     guard("emboss", || apply_pieces(body, pieces, depth))
 }
 
