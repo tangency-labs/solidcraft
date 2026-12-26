@@ -1275,9 +1275,16 @@ impl DialogComputation {
         })
     }
 
-    fn compute(self) -> Result<solidcraft_engine::ComputedCommands, String> {
+    fn compute(mut self) -> Result<solidcraft_engine::ComputedCommands, String> {
         match self.editing {
-            Some(state) => self.session.compute_editor_commands(&self.cmds, &state.source, state.original),
+            Some(state) => {
+                for (command, params) in &mut self.cmds {
+                    if command == "timeline.redefine" {
+                        carry_revolve_axis(&self.session, &state.original, params);
+                    }
+                }
+                self.session.compute_editor_commands(&self.cmds, &state.source, state.original)
+            }
             None => self.session.compute_commands(&self.cmds, self.marker),
         }
         .map_err(|e| e.to_string())
@@ -6309,6 +6316,15 @@ pub(crate) fn line_axis_value(s: &Session, frame: &solidcraft_engine::doc::Mat, 
     }
 }
 
+fn world_axis_direction(name: &str) -> Option<Vec3> {
+    match name {
+        "X" => Some(Vec3::X),
+        "Y" => Some(Vec3::Y),
+        "Z" => Some(Vec3::Z),
+        _ => None,
+    }
+}
+
 /// The line, in world coordinates, a revolve saved about X, Y or Z turns about when its component
 /// is placed elsewhere (`frame`): the component's own axis, which a pick of the world's X, Y or Z
 /// would not be (#37646). `None` where the two are the same, and for every other axis.
@@ -6317,33 +6333,39 @@ pub(crate) fn placed_world_axis(frame: &solidcraft_engine::doc::Mat, axis: &Axis
     if solidcraft_engine::doc::is_identity(frame) {
         return None;
     }
-    let dir = match axis.to_ascii_uppercase().as_str() {
-        "X" => Vec3::X,
-        "Y" => Vec3::Y,
-        "Z" => Vec3::Z,
-        _ => return None,
-    };
+    let dir = world_axis_direction(&axis.to_ascii_uppercase())?;
     Some(json!({"origin": pt(solidcraft_engine::doc::apply_point(frame, Vec3::ZERO)), "dir": pt(solidcraft_engine::doc::apply_vector(frame, dir))}))
 }
 
 /// The axis of the revolve `id` as it is saved, `{type: world, axis}`, its component's own X, Y or Z,
-/// where the window `d` shows that one. The window is rolled back to the revolve, while OK runs on
-/// the whole design: a move captured after the revolve has the component elsewhere there, and the
-/// line or letter shown here would name another axis (#37646).
+/// where the window `d` leaves that one alone (#37646).
 fn revolve_axis_as_saved(s: &Session, d: &Dialog, id: u64) -> Option<Value> {
-    let feature = s.doc.feature(id)?;
-    let (FeatureKind::Revolve { axis, .. } | FeatureKind::SurfaceRevolve { axis, .. }) = &feature.kind else { return None };
-    let letter = match (sels(d, 1).first(), axis) {
-        (None, AxisRef::World { axis }) => axis.to_ascii_uppercase(),
-        // Where the component is shown in place, the world's axes are its own.
-        (Some(Sel::Axis { name, feature: None }), _)
-            if matches!(name.as_str(), "X" | "Y" | "Z") && solidcraft_engine::doc::is_identity(&feature_frame(s, feature.component)) =>
-        {
-            name.clone()
-        }
-        _ => return None,
-    };
-    Some(json!({"type": "world", "axis": letter}))
+    let (FeatureKind::Revolve { axis, .. } | FeatureKind::SurfaceRevolve { axis, .. }) = &s.doc.feature(id)?.kind else { return None };
+    let AxisRef::World { axis } = axis else { return None };
+    sels(d, 1).is_empty().then(|| json!({"type": "world", "axis": axis.to_ascii_uppercase()}))
+}
+
+/// Edit Feature shows the design as it was at the feature (`shown`), while OK runs on all of it
+/// (`whole`). Where a move captured after a revolve has its component elsewhere there, the axis line
+/// or the world's X, Y or Z that the window sends goes along with the component, so the revolve
+/// turns about the line that was shown (#37646).
+fn carry_revolve_axis(shown: &Session, whole: &Session, redefine: &mut Value) {
+    use solidcraft_engine::doc::{apply_point, apply_vector, is_identity, mat_inverse, mat_mul};
+    if !matches!(redefine.get("command").and_then(Value::as_str), Some("solid.revolve" | "surface.revolve")) {
+        return;
+    }
+    let Some(component) = redefine.get("feature").and_then(Value::as_u64).and_then(|id| whole.doc.feature(id)).map(|f| f.component) else { return };
+    let (from, to) = (feature_frame(shown, component), feature_frame(whole, component));
+    let Some(axis) = redefine.pointer_mut("/params/axis").filter(|_| from != to) else { return };
+    if let Some((name, dir)) = axis.as_str().and_then(|name| Some((name.to_string(), world_axis_direction(name)?))) {
+        // Shown in place, the world's axes are the component's own, saved by name.
+        *axis = if is_identity(&from) { json!({"type": "world", "axis": name}) } else { json!({"origin": [0, 0, 0], "dir": pt(dir)}) };
+    }
+    let part = |key: &str| axis.get(key).and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).map(|[x, y, z]| Vec3::new(x, y, z));
+    if let (Some(origin), Some(dir), Some(back)) = (part("origin"), part("dir"), mat_inverse(&from)) {
+        let moved = mat_mul(&to, &back);
+        *axis = json!({"origin": pt(apply_point(&moved, origin)), "dir": pt(apply_vector(&moved, dir))});
+    }
 }
 
 /// A Coil's saved axis line in world coordinates, its origin still written as the expressions it
