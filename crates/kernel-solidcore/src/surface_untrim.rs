@@ -49,7 +49,7 @@ pub fn untrim(body: &Body, face: usize, holes: UntrimHoles, outer: impl Into<Unt
             return Err(KernelError::Invalid("a hole point is not finite".into()));
         }
     }
-    let record = crate::native::brep_record(body)?;
+    let record = crate::native::shared_brep_record(body)?;
     let f = record.faces.get(face).ok_or_else(|| KernelError::Invalid(format!("the body has no face {face}")))?;
     let inner = f.loops.len().saturating_sub(1);
     let removes = match holes {

@@ -1954,6 +1954,118 @@ fn a_round_builds_at_the_crossing_of_spherical_valleys() {
     assert_eq!(corner_faces, 2);
 }
 
+/// SolidCraft #35578: on a 30 × 25 × 15 mm box with a 2 mm chamfer along `(0, y, 0)`, filleting
+/// the two edges that meet that chamfer at the origin corner — `(0, 0, z)` and `(x, 0, 0)` — at
+/// radius 2 mm (equal to the chamfer distance) puts each blend's rail right along the other's
+/// end section (`x = 2` and `z = 2` on `y = 0`). Nearby radii (1.9, 1.99, 2.01, 2.1) were
+/// refused with `BandsOverlap`, while `r = 2.0` slipped between the interior-band and past-end
+/// checks and built an open body. At `r = 1.0` both bands meet cleanly and close.
+#[test]
+fn rounds_meeting_chamfer_of_equal_size_do_not_build_open_body() {
+    all_fixes();
+    let base = make_box([0.0, 0.0, 0.0], [30.0, 25.0, 15.0]).unwrap();
+    let chamfer_edge = edge_at(&base, [0.0, 12.5, 0.0]);
+    blend(
+        &base,
+        Blend::Chamfer,
+        &[chamfer_edge],
+        &[2.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert!(base.check(CheckLevel::All).unwrap().is_valid());
+
+    let upright = edge_at(&base, [0.0, 0.0, 8.5]);
+    let bottom = edge_at(&base, [16.0, 0.0, 0.0]);
+
+    // Radius 1 fits cleanly and builds a closed valid solid.
+    let small = base.copy().unwrap();
+    blend(
+        &small,
+        Blend::Round,
+        &[upright, bottom],
+        &[1.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert_eq!(small.solid_count().unwrap(), 1);
+    assert!(small.check(CheckLevel::All).unwrap().is_valid());
+
+    // Either edge filleted alone at radius 2 still builds a valid closed solid.
+    for edge in [upright, bottom] {
+        let single = base.copy().unwrap();
+        blend(&single, Blend::Round, &[edge], &[2.0], &[], Corners::Filled).unwrap();
+        assert_eq!(single.solid_count().unwrap(), 1);
+        assert!(single.check(CheckLevel::All).unwrap().is_valid());
+    }
+
+    // Both edges together at radius 2.0 (equal to the 2 mm chamfer) now enter `crossing_in_turns`
+    // and build a valid closed mitred solid rather than failing with `Err(NotSolid)`.
+    // Exact analytical volume:
+    //   box - chamfer = 30*25*15 - 2*25 = 11200
+    //   straight edges (13 + 28 = 41 mm of r = 2 quarter-round) = 41 * 4 * (1 - pi/4)
+    //   corner triangle {0<=x,z<=2, x+z>=2} mitred on x=z (u = 2-x, v = 2-z, u+v <= 2,
+    //   depth = 2 - sqrt(4 - max(u,v)^2)):
+    //     2 * (int_0^1 v*(2 - sqrt(4-v^2)) dv + int_1^2 (2-v)*(2 - sqrt(4-v^2)) dv)
+    //     = 6*sqrt(3) - 4/3 - 8*pi/3
+    let exact_r2 = 11200.0
+        - 164.0 * (1.0 - std::f64::consts::FRAC_PI_4)
+        - (6.0 * det::sqrt(3.0) - 4.0 / 3.0 - 8.0 * std::f64::consts::PI / 3.0);
+    let at_two = base.copy().unwrap();
+    let made = blend(
+        &at_two,
+        Blend::Round,
+        &[upright, bottom],
+        &[2.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert_eq!(made.dropped, vec![false, false]);
+    assert_eq!(at_two.solid_count().unwrap(), 1);
+    assert!(at_two.check(CheckLevel::All).unwrap().is_valid());
+    let vol = at_two.volume(1e-7).unwrap();
+    assert!(
+        (vol - exact_r2).abs() < 1e-4,
+        "r=2.0 volume {vol} vs exact {exact_r2}"
+    );
+
+    // Nearby radii (including within solver tolerance on either side of 2.0) either build a
+    // valid closed solid or refuse cleanly with `BandsOverlap`, never failing with `NotSolid`.
+    for r in [1.9, 1.99, 2.0 - 1e-6, 2.0 + 1e-6, 2.01, 2.1] {
+        let copy = base.copy().unwrap();
+        match blend(
+            &copy,
+            Blend::Round,
+            &[upright, bottom],
+            &[r],
+            &[],
+            Corners::Filled,
+        ) {
+            Ok(_) => {
+                assert_eq!(
+                    copy.solid_count().unwrap(),
+                    1,
+                    "r={r}: expected 1 closed solid"
+                );
+                assert!(
+                    copy.check(CheckLevel::All).unwrap().is_valid(),
+                    "r={r}: built body must be valid"
+                );
+            }
+            Err(Error::TooLarge {
+                why: Some(RoomReason::BandsOverlap),
+                ..
+            }) => {}
+            other => {
+                panic!("r={r}: expected valid closed solid or BandsOverlap refusal, got {other:?}")
+            }
+        }
+    }
+}
+
 /// The radii and picks of #33159 that #33593 left out, on the caps of
 /// [`a_round_builds_at_the_crossing_of_spherical_valleys`]: all eight pieces at r 0.5 and
 /// r 4 meet in one ball on the shared offset centre, the issue's partial pick builds (the
@@ -2237,6 +2349,327 @@ fn near_ring_foot_and_bar_round_alone_keep_their_volumes() {
     }
 }
 
+/// The ring's foot and the bar's edge again, with a 3 mm hole through the bar at (10, 4). A round
+/// of the edge wider than 2.5 runs across it, and the two were refused together (a contact line
+/// leaves the face it rolls on) where one after the other built. The hole takes pi*1.5^2*10, less
+/// what the round has already taken there: chord 2*sqrt(1.5^2-(y-4)^2) times the height
+/// r-sqrt(r^2-(r-y)^2) over y = 2.5..r.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn near_ring_foot_and_bar_round_across_a_hole_in_both_pick_orders() {
+    all_fixes();
+    let hole = built(|k| create_cylinder(k, Vec3::new(10.0, 4.0, -8.0), 1.5, 16.0));
+    let part = boolean(bar_with_near_ring_foot(), hole, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let a = (25.0_f64 * 25.0 - 25.0).sqrt() - 23.5;
+    let picks = [
+        edge_at(&part, [25.0, 0.0, 5.0]),
+        edge_at(&part, [56.0, a, 5.0]),
+    ];
+    for r in [2.4, 2.6, 3.0, 3.5] {
+        let (base, cove, removed) = near_ring_round_volumes(r);
+        // y = 2.5 + t^2 takes the square root's end out of the integral; Simpson's rule in t
+        let (n, end) = (4096, (r - 2.5).max(0.0).sqrt());
+        let step = end / f64::from(n);
+        let shared = |t: f64| {
+            let u = t * t;
+            let left = r - 2.5 - u;
+            4.0 * u * (3.0 - u).sqrt() * (r - (r * r - left * left).sqrt())
+        };
+        let inner: f64 = (1..n)
+            .map(|i| if i % 2 == 0 { 2.0 } else { 4.0 } * shared(f64::from(i) * step))
+            .sum();
+        let shared = (shared(0.0) + inner + shared(end)) * step / 3.0;
+        let want = base + cove - removed - std::f64::consts::PI * 22.5 + shared;
+        for edges in [picks, [picks[1], picks[0]]] {
+            let out = part.copy().unwrap();
+            blend(&out, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+            assert!(out.check(CheckLevel::All).unwrap().is_valid(), "r={r}");
+            let got = volume(&out);
+            assert!(rel(got, want) < 1e-7, "r={r}: {got} (want {want})");
+        }
+    }
+}
+
+/// Exact closed-form volume of a straight low step (`L x W x H0` base with a step from `y0` to
+/// `W` of height `h`) rounded on both long edges (`r`, with `h < 2 r`) convex-first then concave,
+/// minus a vertical through-hole of radius `hole_r` at `y = hole_y` (evaluated by Simpson's rule
+/// over the disk).
+///
+/// The top convex cylinder centre sits at `(y0 + r, H0 + h - r)` and the foot concave cylinder
+/// rolls onto it at `(y0 + r - dy, H0 + r)` where `dy = sqrt((2 r)^2 - (2 r - h)^2)`. Because the
+/// S-curve is point-symmetric about its inflection point at `y_mid = y0 + r - dy / 2`, the net
+/// section change without the hole is `-h * (r - dy / 2)`. Concave-first instead shifts the
+/// inflection point to `y0 - r + dy / 2`, adding `+2 * L * h * (r - dy / 2)` too much volume.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops computing geometry
+fn low_step_s_curve_volume(
+    l: f64,
+    w: f64,
+    h0: f64,
+    y0: f64,
+    h: f64,
+    r: f64,
+    hole_y: f64,
+    hole_r: f64,
+) -> f64 {
+    let dz = 2.0 * r - h;
+    let dy = (4.0 * r * r - dz * dz).sqrt();
+    let base_vol = l * (w * h0 + (w - y0) * h);
+    let vol_no_hole = base_vol - l * h * (r - 0.5 * dy);
+    let y_top_c = y0 + r;
+    let y_bot_c = y_top_c - dy;
+    let y_tan = 0.5 * (y_top_c + y_bot_c);
+    let z_of = |y: f64| -> f64 {
+        if y <= y_bot_c {
+            h0
+        } else if y <= y_tan {
+            (h0 + r) - (r * r - (y - y_bot_c) * (y - y_bot_c)).max(0.0).sqrt()
+        } else if y <= y_top_c {
+            (h0 + h - r) + (r * r - (y - y_top_c) * (y - y_top_c)).max(0.0).sqrt()
+        } else {
+            h0 + h
+        }
+    };
+    let n = 4096_u32;
+    let mut hole_vol = 0.0;
+    for i in 0..n {
+        let t = -1.0 + 2.0 * (f64::from(i) + 0.5) / f64::from(n);
+        let y = hole_y + hole_r * t;
+        let chord = 2.0 * hole_r * (1.0 - t * t).max(0.0).sqrt();
+        hole_vol += chord * z_of(y) * (2.0 * hole_r / f64::from(n));
+    }
+    vol_no_hole - hole_vol
+}
+
+/// #40031: rounding both long edges of a low step beside a hole in one Fillet must build the
+/// outside (convex) round first and the foot (concave) round on it — matching two separate
+/// Fillets and the closed-form S-curve volume — rather than running concave-first and silently
+/// shifting the step outward.
+#[test]
+fn low_step_beside_a_hole_rounds_convex_first_in_both_pick_orders() {
+    all_fixes();
+    let cases = [
+        // Issue #40031: hole in upper step beside top round (`8164.684 mm³`, not `8317.328`)
+        (
+            6.141_f64, 5.402_f64, 4.767_f64, 17.0_f64, 10.59_f64, 0.321_f64,
+        ),
+        // Issue #40031 comment: hole in lower floor beside foot round (`7958.071 mm³`, not `+3.437`)
+        (8.0, 5.5, 3.0, 15.0, 5.4, 0.8),
+    ];
+    for (y0, h, r, hx, hy, hr) in cases {
+        let base = make_box([0.0, 0.0, 0.0], [30.0, 20.0, 10.0]).unwrap();
+        let step = make_box([0.0, y0, 10.0], [30.0, 20.0 - y0, h]).unwrap();
+        let stepped = boolean(base, step, BooleanOp::Union).unwrap().unwrap();
+        let hole = built(|k| create_cylinder(k, Vec3::new(hx, hy, -20.0), hr, 60.0));
+        let part = boolean(stepped, hole, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let foot = edge_at(&part, [5.0, y0, 10.0]);
+        let top = edge_at(&part, [5.0, y0, 10.0 + h]);
+        let want = low_step_s_curve_volume(30.0, 20.0, 10.0, y0, h, r, hy, hr);
+
+        let mut vols = Vec::new();
+        for edges in [[foot, top], [top, foot]] {
+            let out = part.copy().unwrap();
+            blend(&out, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+            assert!(
+                out.check(CheckLevel::All).unwrap().is_valid(),
+                "y0={y0} r={r}"
+            );
+            let got = volume(&out);
+            assert!(
+                rel(got, want) < 1e-6,
+                "y0={y0} r={r}: got {got:.6} vs want {want:.6}"
+            );
+            vols.push(got);
+        }
+        assert!(rel(vols[0], vols[1]) < 1e-10, "y0={y0} r={r}: {vols:?}");
+
+        // A radius taller than the step (`r > h`) must be refused as too large, never silently
+        // built concave-first or with lone-edge `KeepEdges` overflow.
+        let too_big = part.copy().unwrap();
+        let refused = blend(
+            &too_big,
+            Blend::Round,
+            &[foot, top],
+            &[h + 0.5],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(refused, Error::TooLarge { .. }),
+            "y0={y0}: {refused:?}"
+        );
+        assert!(rel(volume(&too_big), volume(&part)) < 1e-12);
+    }
+}
+
+/// #40038: rounding a low step's top edge and foot together when a small boss stands on the riser
+/// wall across the foot's rail (`h = 6.161`, `r = 5.399`, `2 r > h`). The foot's rail crashes into
+/// the boss (`concave_crash`), which must still report `BandsOverlap` before `overflow_first`
+/// splits the edges so the convex top edge rounds before the concave foot, matching rounding the
+/// step first and joining the boss after.
+///
+/// Closed-form volume of the rounded step without the boss (length `L = 30`, base `20 x 10`, step
+/// width `12.148`, height `h = 6.161`, radius `r = 5.399`):
+/// - base + step: `30 * (20 * 10 + 12.148 * h)`
+/// - convex top round removes `30 * (1 - pi/4) * r^2`
+/// - concave foot round rolling onto the top round (`dz = 2 r - h`, `dy = sqrt((2 r)^2 - dz^2)`,
+///   `theta = asin(dz / (2 r))`) adds `30 * (dy * h / 2 - r * (h - r) - r^2 * pi / 4)`.
+///
+/// The small boss protrudes from `y = 6.992` into the step at `z = 15.151`, adding a small
+/// positive protrusion bounded by `pi * 0.28^2 * (7.852 - 6.992)` beyond the unbossed rounded step.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form test expectation, not kernel geometry
+fn low_step_with_boss_on_wall_rounds_convex_first_in_both_pick_orders() {
+    all_fixes();
+    let make_step = || {
+        let base = make_box([0.0, 0.0, 0.0], [30.0, 20.0, 10.0]).unwrap();
+        let step = make_box([0.0, 7.852, 10.0], [30.0, 20.0 - 7.852, 6.161]).unwrap();
+        boolean(base, step, BooleanOp::Union).unwrap().unwrap()
+    };
+    let make_boss = || {
+        built(|k| {
+            let mut c = create_cylinder(k, Vec3::ZERO, 0.28, 4.86)?;
+            api_rotate(
+                k,
+                Some(TransformObject::Brep(&mut c)),
+                Vec3::ZERO,
+                Vec3::new(1.0, 0.0, 0.0),
+                -90.0,
+            )?;
+            api_translate(
+                k,
+                Some(TransformObject::Brep(&mut c)),
+                Vec3::new(19.701, 6.992, 15.151),
+            )?;
+            Ok(c)
+        })
+    };
+
+    let (l, h, r) = (30.0_f64, 6.161_f64, 5.399_f64);
+    let pi = std::f64::consts::PI;
+    let dz = 2.0 * r - h;
+    let dy = ((2.0 * r) * (2.0 * r) - dz * dz).sqrt();
+    let step_base = l * (20.0 * 10.0 + (20.0 - 7.852) * h);
+    let top_off = l * (1.0 - pi / 4.0) * r * r;
+    let foot_add = l * (0.5 * dy * h - r * (h - r) - 0.25 * pi * r * r);
+    let rounded_step_closed_form = step_base - top_off + foot_add;
+
+    // Reference: round the unbossed step first (checking the closed form), then join the boss.
+    let ref_step = make_step();
+    let r_top = edge_at(&ref_step, [3.0, 7.852, 16.161]);
+    let r_foot = edge_at(&ref_step, [3.0, 7.852, 10.0]);
+    blend(
+        &ref_step,
+        Blend::Round,
+        &[r_top, r_foot],
+        &[r],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert!(
+        rel(volume(&ref_step), rounded_step_closed_form) < 1e-7,
+        "unbossed rounded step {} vs closed form {}",
+        volume(&ref_step),
+        rounded_step_closed_form
+    );
+    let ref_with_boss = boolean(ref_step, make_boss(), BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let want_vol = volume(&ref_with_boss);
+    let want_area = ref_with_boss.area(1e-9).unwrap();
+
+    // Actual: boss joined first, then both edges rounded together in either pick order.
+    let part = boolean(make_step(), make_boss(), BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let top = edge_at(&part, [3.0, 7.852, 16.161]);
+    let foot = edge_at(&part, [3.0, 7.852, 10.0]);
+    for edges in [[top, foot], [foot, top]] {
+        let out = part.copy().unwrap();
+        blend(&out, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+        assert!(out.check(CheckLevel::All).unwrap().is_valid());
+        assert!(
+            rel(volume(&out), want_vol) < 1e-7,
+            "edges {edges:?}: vol {} vs expected {want_vol}",
+            volume(&out)
+        );
+        let got_area = out.area(1e-9).unwrap();
+        assert!(
+            rel(got_area, want_area) < 1e-6,
+            "edges {edges:?}: area {got_area} vs expected {want_area}"
+        );
+    }
+}
+
+/// Control for #40038: when the riser wall is tall enough that the top and foot bands do not
+/// overlap (`h = 20`, `r = 5.399`, `2 r < h`), the concave crash on the boss still splits via
+/// `overflow_first` and both edges round cleanly to the exact volume.
+#[test]
+fn tall_step_with_boss_on_wall_rounds_both_edges_when_bands_clear() {
+    all_fixes();
+    let make_step = || {
+        let base = make_box([0.0, 0.0, 0.0], [30.0, 20.0, 10.0]).unwrap();
+        let step = make_box([0.0, 7.852, 10.0], [30.0, 20.0 - 7.852, 20.0]).unwrap();
+        boolean(base, step, BooleanOp::Union).unwrap().unwrap()
+    };
+    let make_boss = || {
+        built(|k| {
+            let mut c = create_cylinder(k, Vec3::ZERO, 0.28, 4.86)?;
+            api_rotate(
+                k,
+                Some(TransformObject::Brep(&mut c)),
+                Vec3::ZERO,
+                Vec3::new(1.0, 0.0, 0.0),
+                -90.0,
+            )?;
+            api_translate(
+                k,
+                Some(TransformObject::Brep(&mut c)),
+                Vec3::new(19.701, 6.992, 15.151),
+            )?;
+            Ok(c)
+        })
+    };
+
+    let ref_step = make_step();
+    let r_top = edge_at(&ref_step, [3.0, 7.852, 30.0]);
+    let r_foot = edge_at(&ref_step, [3.0, 7.852, 10.0]);
+    blend(
+        &ref_step,
+        Blend::Round,
+        &[r_top, r_foot],
+        &[5.399],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let ref_with_boss = boolean(ref_step, make_boss(), BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let want_vol = volume(&ref_with_boss);
+
+    let part = boolean(make_step(), make_boss(), BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let top = edge_at(&part, [3.0, 7.852, 30.0]);
+    let foot = edge_at(&part, [3.0, 7.852, 10.0]);
+    for edges in [[top, foot], [foot, top]] {
+        let out = part.copy().unwrap();
+        blend(&out, Blend::Round, &edges, &[5.399], &[], Corners::Filled).unwrap();
+        assert!(out.check(CheckLevel::All).unwrap().is_valid());
+        assert!(
+            rel(volume(&out), want_vol) < 1e-7,
+            "edges {edges:?}: vol {} vs expected {want_vol}",
+            volume(&out)
+        );
+    }
+}
+
 /// A 60 x 60 x 5 plate with a round boss of radius 12 standing 1 high on it.
 fn plate_with_low_boss() -> Body {
     built(|k| {
@@ -2461,5 +2894,69 @@ fn a_slot_boss_with_a_pin_beside_its_foot_is_not_rounded_in_part() {
         let pin = std::f64::consts::PI * 0.3 * 0.3 * 4.0;
         assert!(out.check(CheckLevel::All).unwrap().is_valid());
         assert!(got > whole - 1e-3 && got < whole + pin + 1e-3, "{got}");
+    }
+}
+
+/// #40031: a low step whose top slopes along it, with a hole through the band of its top round.
+/// Neither order builds its two rounds in one blend: the top round first is refused, and the foot
+/// round first moves the step (the fifth: 17.3 mm³ too much of 11443.659, integrated over the
+/// section without the kernel). It is refused, the part left as it was.
+#[test]
+fn a_sloped_low_step_beside_a_hole_is_refused_not_built_foot_first() {
+    all_fixes();
+    // step width, wall height at y = 0 and y = 30, round radius, hole x, y and radius
+    let cases = [
+        (2.459, 6.35, 6.754, 5.623, 5.15, 17.49, 0.488),
+        (0.781, 2.134, 2.548, 1.647, 1.704, 12.372, 0.331),
+        (2.092, 2.803, 4.394, 2.364, 2.019, 23.465, 0.468),
+        (1.467, 2.946, 3.787, 2.005, 1.909, 17.996, 0.248),
+        (3.532, 7.229, 7.593, 5.216, 4.975, 4.16, 0.45),
+        (0.736, 2.333, 3.018, 1.836, 1.59, 7.925, 0.349),
+        (3.853, 5.853, 8.082, 4.766, 4.601, 7.989, 0.442),
+    ];
+    for (w, h0, h1, r, x, y, hole) in cases {
+        let base = make_box([-w, 0.0, 0.0], [20.0 + w, 30.0, 10.0]).unwrap();
+        let corners = [
+            [0.0, 10.0],
+            [30.0, 10.0],
+            [30.0, 10.0 + h1],
+            [0.0, 10.0 + h0],
+        ];
+        let sides: Vec<Curve> = (0..4)
+            .map(|i| {
+                let at = |i: usize| [0.0, corners[i % 4][0], corners[i % 4][1]];
+                Curve::Line {
+                    start: at(i),
+                    end: at(i + 1),
+                }
+            })
+            .collect();
+        let step = extrude(
+            &sides,
+            [1.0, 0.0, 0.0],
+            20.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let stepped = boolean(base, step, BooleanOp::Union).unwrap().unwrap();
+        let bore = make_cylinder([x, y, -20.0], hole, 60.0).unwrap();
+        let part = boolean(stepped, bore, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let foot = edge_at(&part, [0.0, 5.0, 10.0]);
+        let top = edge_at(&part, [0.0, 5.0, 10.0 + h0 + (h1 - h0) / 6.0]);
+        for edges in [[foot, top], [top, foot]] {
+            let out = part.copy().unwrap();
+            let built = blend(&out, Blend::Round, &edges, &[r], &[], Corners::Filled);
+            assert!(
+                built.is_err(),
+                "w={w} r={r}: {} from {}",
+                volume(&out),
+                volume(&part)
+            );
+            assert!(rel(volume(&out), volume(&part)) < 1e-12, "w={w} r={r}");
+        }
     }
 }

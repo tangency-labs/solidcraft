@@ -11,6 +11,10 @@ use crate::SolveApp;
 use crate::tool_modifiers::{Audit, Binding, Match, ModAction, ModifierCombo, Scope, ToolModifiers, Trigger};
 use crate::viewport::{Hit, Proj, pick_for_tool as pick, sketch_point_at};
 
+/// Every command added after the viewport inventory needs a checked form
+/// definition for its modes or a reason why it never starts a tool.
+pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition] = &[];
+
 const DRAW_SCOPES: &[Scope] = &[Scope::SketchDraw, Scope::SketchDrag];
 
 /// Rectangles: Shift forces a square (`SquareRectangle`). Shift does not snap to a midpoint here
@@ -533,6 +537,8 @@ pub(crate) fn center_arc_sweep(t: &Tool, end: Vec2) -> f64 {
 
 pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
     crate::sketch_tools::with_clicked_tool(app, |app| click(app, proj, pos, shift));
+    // Its point took the held snap: the next one starts afresh.
+    crate::snap_cycle::release(app);
 }
 
 fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
@@ -705,12 +711,7 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                     })
                     .map(|r| r.to_string())
             };
-            let three_d = takes_plane_pick(tool.cmd)
-                && active.is_some_and(|sid| {
-                    crate::open_meshing::session_world(&app.session)
-                        .sketch(sid)
-                        .is_some_and(|ss| ss.sketch.view.three_d || tool.picks.iter().any(|p| ss.sketch.wire_index(p).is_some()))
-                });
+            let three_d = plane_pick_open(app, &tool);
             let plane_pick = || {
                 if !three_d {
                     return None;
@@ -1226,6 +1227,18 @@ pub(crate) fn takes_drawn_3d_curve(cmd: &str, sketch: Option<&solidcraft_engine:
 /// Whether `cmd` accepts a plane or planar face as one of its picks in a 3D sketch.
 pub(crate) fn takes_plane_pick(cmd: &str) -> bool {
     matches!(cmd, "sketch.constraint.parallel" | "sketch.constraint.perpendicular" | "sketch.constraint.tangent")
+}
+
+/// Whether a click with `tool` can take a plane or a planar face now: one of the tools of
+/// [`takes_plane_pick`], in a 3D sketch or with a drawn 3D curve already among its picks. The
+/// click and the highlight under the pointer ask the same question (`pick_policy::lights`).
+pub(crate) fn plane_pick_open(app: &SolveApp, tool: &Tool) -> bool {
+    takes_plane_pick(tool.cmd)
+        && app.session.active_sketch.is_some_and(|sid| {
+            crate::open_meshing::session_world(&app.session)
+                .sketch(sid)
+                .is_some_and(|ss| ss.sketch.view.three_d || tool.picks.iter().any(|p| ss.sketch.wire_index(p).is_some()))
+        })
 }
 
 /// Whether the constraint tool takes a node of a drawn 3D curve as a point operand.
