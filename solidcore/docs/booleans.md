@@ -1297,7 +1297,8 @@ What the port does today:
   outside the other wall. The union kept both faces and was refused (#40612). So two plane faces
   facing each other, with every edge of each related to an edge of the other, all lines, and every
   corner within the intersection tolerance of the other's plane, are coincident, and both are
-  decided at once (`touching_strip`; `solidcore-ops` `boolean.rs`,
+  decided at once (`touching_strip`). The same holds for two such faces facing the same way, whose edges
+  relate one to one: a union and an intersection keep one of the two, a difference neither (`solidcore-ops` `boolean.rs`,
   `a_wall_with_a_corner_a_hair_inside_the_wall_it_stands_on`).
   Two more sites read the same contact where a surface intersection meets such a lens. The
   surface intersection of a curved face with a wall standing on the other face's flat (a
