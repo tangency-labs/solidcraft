@@ -325,6 +325,13 @@ SolidCraft changes:
   to `MonitorFromRect(&params.rgrc[0], MONITOR_DEFAULTTONEAREST)` instead of skipping the work-area
   clamp and leaving the `WS_THICKFRAME` overhang in the client area. Test:
   `maximized_nccalcsize_monitor_falls_back_when_rect_misses_all_monitors`.
+- `src/platform_impl/windows/event_loop.rs` (`WM_IME_COMPOSITION`), `window_state.rs`
+  (`ImeState::composing`): an empty composition string, or a cancelled composition (`lparam` 0),
+  leaves the input method enabled instead of composing. winit took it for a preedit, so when an
+  input method emptied its composition string after committing its result, the end of the
+  composition committed that result a second time (#33841). The state change is the one proposed in
+  rust-windowing/winit#4870 (winit 0.31, open); its empty commits are still sent, which egui
+  ignores. Test: `only_text_still_being_composed_is_committed_when_the_composition_ends` (Windows).
 
 ## occt-capi (MIT OR Apache-2.0; Open CASCADE itself LGPL-2.1-only WITH OCCT-exception-1.0)
 

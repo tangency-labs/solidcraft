@@ -543,6 +543,28 @@ fn note_tool_places_text_on_the_active_sheet() {
     assert_eq!(note.content.0, vec![solidcraft_engine::geom::cell::Part::Text("Deburr all edges".to_owned())]);
 }
 
+/// Each character committed by a Chinese input method goes into the note once (#33841): its pinyin
+/// and the chosen character are shown while composing, and the commit takes their place.
+#[test]
+fn a_note_typed_with_an_input_method_has_each_character_once() {
+    let (mut h, _) = plate_sheet();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.note"));
+    h.frames(4);
+    let field = crate::scenario::rect_of("drawing:note:text").unwrap().center();
+    h.step(&json!({"click": [field.x, field.y]})).unwrap();
+    let preedit = |text: &str| egui::Event::Ime(egui::ImeEvent::Preedit { text: text.into(), active_range_chars: None });
+    for (pinyin, character) in [("biao", "表"), ("mian", "面"), ("guang", "光"), ("hua", "滑")] {
+        h.frame_with(vec![preedit(pinyin)]);
+        h.frame_with(vec![preedit(character)]);
+        // The order egui-winit documents for Microsoft Pinyin on Windows 11.
+        h.frame_with(vec![preedit(""), egui::Event::Ime(egui::ImeEvent::Commit(character.into()))]);
+    }
+    let paper = crate::scenario::rect_of("sheet:paper").unwrap().center();
+    h.step(&json!({"click": [paper.x, paper.y]})).unwrap();
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+    assert_eq!(drawing.notes[0].content.0, vec![solidcraft_engine::geom::cell::Part::Text("表面光滑".to_owned())]);
+}
+
 #[test]
 fn drawing_canvas_places_and_moves_views_and_notes_outside_the_sheet() {
     let (mut h, _) = plate_sheet();
