@@ -391,6 +391,42 @@ fn delete_face_grew(locale: Locale, text: &str) -> Option<String> {
     changed.then_some(out)
 }
 
+/// Each Boundary Surface note of a side that turns back over itself (`doc::boundary_notice`) in
+/// `text`, wherever it stands: one side of a surface can have one and the next another.
+fn boundary_turns_back(locale: Locale, text: &str) -> Option<String> {
+    const EASED: &str = "Boundary Surface: the tangent across ";
+    const TURNS: &str = "Boundary Surface: the surface turns back over itself near ";
+    // The note `from` starts with, translated, and the text after it.
+    let note = |from: &str| -> Option<(usize, String)> {
+        let (id, side, strength) = if let Some(after) = from.strip_prefix(EASED) {
+            let (side, after) = after.split_once(" is shortened to strength ")?;
+            ("diagnostic.boundary_side_eased", side, after.split_once(", ")?.0)
+        } else {
+            let (side, _) = from.strip_prefix(TURNS)?.split_once(", ")?;
+            ("diagnostic.boundary_side_turns_back", side, "")
+        };
+        let args = [("side", side), ("strength", strength)];
+        let english = Locale::new(&ENGLISH).format(id, &args);
+        from.starts_with(english.as_str()).then(|| (english.len(), locale.format(id, &args)))
+    };
+    const START: &str = "Boundary Surface: the ";
+    let (mut out, mut rest, mut changed) = (String::new(), text, false);
+    while let Some(at) = rest.find(START) {
+        let (before, from) = rest.split_at(at);
+        out.push_str(before);
+        if let Some((len, translated)) = note(from) {
+            out.push_str(&translated);
+            rest = from.get(len..).unwrap_or_default();
+            changed = true;
+        } else {
+            out.push_str(START);
+            rest = from.strip_prefix(START).unwrap_or_default();
+        }
+    }
+    out.push_str(rest);
+    changed.then_some(out)
+}
+
 /// The curve-pick errors refuse a cut or extrude when its saved curves no longer name exactly
 /// one profile. The engine has no catalog; translate them where they are shown. Generated
 /// sketch names follow the interface language, curve ids stay as the engine wrote them.
@@ -675,6 +711,9 @@ impl LocaleNames for Locale {
             return message;
         }
         if let Some(message) = sheet_recognition_refusal(self, text) {
+            return message;
+        }
+        if let Some(message) = boundary_turns_back(self, text) {
             return message;
         }
         if let Some(message) = curve_pick_error(self, text) {
@@ -1623,6 +1662,32 @@ mod tests {
                 assert!(!translated.contains("also removed") && translated.contains('3'), "{language}: {translated}");
             }
         }
+    }
+
+    #[test]
+    fn boundary_side_notes_are_translated_with_their_side_and_strength() {
+        install();
+        use solidcraft_engine::doc::boundary_notice;
+        use solidcraft_engine::kernel::BoundaryNote;
+        // 0.75^5 = 0.2373
+        let eased = boundary_notice(&BoundaryNote::Eased { label: "U2".into(), strength: 0.237_304_687_5 });
+        let turns = boundary_notice(&BoundaryNote::TurnsBack { label: "V1".into() });
+        let message = format!("{eased}; {turns}");
+        assert_eq!(Locale::for_language("en").diagnostic(&message), message);
+        for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
+            let locale = Locale::for_language(language);
+            let expected = format!(
+                "{}; {}",
+                locale.format("diagnostic.boundary_side_eased", &[("side", "U2"), ("strength", "0.2373")]),
+                locale.format("diagnostic.boundary_side_turns_back", &[("side", "V1")])
+            );
+            let translated = locale.diagnostic(&message);
+            assert_eq!(translated, expected, "{language}");
+            assert!(!translated.contains("turn back") && translated.contains("0.2373"), "{language}: {translated}");
+        }
+        // a look-alike stays as it is
+        let other = "Boundary Surface: the tangent across U2 is long";
+        assert_eq!(Locale::for_language("de").diagnostic(other), other);
     }
 
     #[test]

@@ -2113,19 +2113,19 @@ fn numbers_as_expressions(mut set: Value, before: &Value) -> Value {
 }
 
 /// The stored form of a curve pick given without its `type`, as it is copied from
-/// timeline.inspect or the design file (`{"loops": [["c1", "c2"]], "sides": [...]}`): the type its
+/// timeline.inspect or the design file (`{"loops": [["c1", "c2"]], "sides": [...], "holes": [...]}`): the type its
 /// loops spell, `curves` for loops of curve ids and `sided_curves` for loops of `{curve, side}`.
 /// `None` for anything else, which is read as the feature commands read it.
 fn untyped_stored_profiles(pv: &Value) -> Option<&'static str> {
     let o = pv.as_object()?;
-    if o.contains_key("type") || o.keys().any(|k| k != "loops" && k != "sides") {
+    if o.contains_key("type") || o.keys().any(|k| k != "loops" && k != "sides" && k != "holes") {
         return None;
     }
     let loops = o.get("loops")?.as_array().filter(|loops| !loops.is_empty() && loops.iter().all(Value::is_array))?;
     let mut entries = loops.iter().filter_map(Value::as_array).flatten();
     if entries.clone().all(Value::is_string) {
         Some("curves")
-    } else if !o.contains_key("sides") && entries.all(Value::is_object) {
+    } else if !o.contains_key("sides") && !o.contains_key("holes") && entries.all(Value::is_object) {
         Some("sided_curves")
     } else {
         None
@@ -3114,7 +3114,13 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(picks_past_marker(cmd, &f.name, "reference edges"));
             } else {
                 s.flush_deferred_edits();
-                nf.edge_names = solidcraft_doc::hole_reference::reference_edge_names(&s.model.state_before(id), position.0, &edges(a));
+                nf.edge_names = solidcraft_doc::hole_reference::resent_reference_edge_names(
+                    &s.model.state_before(id),
+                    position.0,
+                    &edges(a),
+                    &edges(b),
+                    &f.edge_names,
+                );
             }
         }
     }
@@ -3131,7 +3137,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(picks_past_marker(cmd, &f.name, "reference edges"));
             } else {
                 s.flush_deferred_edits();
-                nf.edge_names = solidcraft_doc::hole_reference::cylinder_edge_names(&s.model.state_before(id), base, a);
+                let at = solidcraft_doc::hole_reference::base_point(base);
+                nf.edge_names =
+                    solidcraft_doc::hole_reference::resent_reference_edge_names(&s.model.state_before(id), at, &edges(a), &edges(b), &f.edge_names);
             }
         }
     }
@@ -5580,15 +5588,20 @@ fn keep_rails_leaning_for_the_same_loft(before: &Feature, after: &mut Feature) -
 /// keeps the spacing it was made with, whatever a redefine changes, its sections and rails too, so
 /// an edit moves only what it changes. Making the loft again gives it the new spacing.
 /// The speeds its ends above g0 leave circles at (`measured_ends`, #38055) are kept the same way.
+/// So is which of two equally long curves it cuts (`steady_halves`, #38790).
 pub(super) fn keep_loft_spacing(before: &FeatureKind, after: &mut FeatureKind) {
     match (before, after) {
-        (FeatureKind::Loft { measured_spacing: spacing, measured_ends: ends, .. }, FeatureKind::Loft { measured_spacing, measured_ends, .. })
-        | (
-            FeatureKind::SurfaceLoft { measured_spacing: spacing, measured_ends: ends, .. },
-            FeatureKind::SurfaceLoft { measured_spacing, measured_ends, .. },
+        (FeatureKind::Loft { measured_spacing: spacing, measured_ends: ends, .. }, FeatureKind::Loft { measured_spacing, measured_ends, .. }) => {
+            *measured_spacing = *spacing;
+            *measured_ends = *ends;
+        }
+        (
+            FeatureKind::SurfaceLoft { measured_spacing: spacing, measured_ends: ends, steady_halves: steady, .. },
+            FeatureKind::SurfaceLoft { measured_spacing, measured_ends, steady_halves, .. },
         ) => {
             *measured_spacing = *spacing;
             *measured_ends = *ends;
+            *steady_halves = *steady;
         }
         _ => {}
     }

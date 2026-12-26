@@ -1,6 +1,7 @@
 //! The Drawing workspace's Dimension tool, as the sketch's: pick one edge of a view for its length,
 //! or a circle's or an arc's radius or diameter; pick a second for the distance between the two, or
-//! the angle between two lines that aren't parallel. A curved face seen side on shows no circle: one
+//! the angle between two lines that aren't parallel. A slot's round end gives its arc's centre, or the
+//! slot's own with the panel's option. A curved face seen side on shows no circle: one
 //! of its two outline lines, or both, gives a cylinder's diameter, a cone's included angle or a
 //! sphere's SØ or SR, by the surface the face lies on in the model. The outline of only part of a
 //! cylinder, such as a rounded corner, has no diameter: picked with another outline it gives the
@@ -21,15 +22,18 @@
 //! through the workspace's own Esc.
 use cad_geom::det::DetMath;
 use cad_geom::sketch::{along, line_direction};
-use cad_values::{Seg2, Vec2};
+use cad_values::{Seg2, Vec2, Vec3};
 use serde_json::{Value, json};
 use solidcraft_engine::sketch::{LinearAxis, in_sector, linear_axis};
 use solidcraft_engine::{
     doc::{
-        drawing::{dimension::RoundFace, flat_ref::FlatRef},
+        drawing::{
+            dimension::{EdgePick, RoundFace},
+            flat_ref::FlatRef,
+        },
         ids,
     },
-    geom::{Seg2Geom, Vec2Geom},
+    geom::{PlaneGeom, Seg2Geom, Vec2Geom, Vec3Geom},
 };
 use solidcraft_theme::Tokens;
 
@@ -57,6 +61,9 @@ pub(super) struct Draft {
     /// A straight edge picked alone makes the body's overall width or height, rounded corners
     /// included, not the edge's own length: set by a double-click on the edge or the panel's option.
     overall: bool,
+    /// A slot's round end measures from the slot's centre, halfway between its two ends, not from
+    /// the end's own (#38838): the panel's option.
+    slot_centres: bool,
     /// Where the dimension ends on a picked circle or arc, set by the panel's choice.
     round_end: RoundEnd,
     preview: Option<Preview>,
@@ -152,6 +159,66 @@ impl Draft {
             self.preview = None;
         }
     }
+}
+
+/// The centre of the end and the slot's, in the design's frame, when `picked` is a slot's round end.
+fn slot_end(app: &SolveApp, picked: &Picked) -> Option<[Vec3; 2]> {
+    let (Of::Edge(index), Shape::Round(_)) = (&picked.of, picked.shape) else { return None };
+    app.session.doc.slot_centre(&app.session.model, &EdgePick::Index { body: picked.body.clone(), index: *index }, &picked.path)
+}
+
+/// Whether the open draft's picks can measure from a slot's centre ([`has_slot_centre`]).
+fn offers_slot_centres(app: &SolveApp) -> bool {
+    app.drawing_workspace.dimension.as_ref().is_some_and(|draft| has_slot_centre(app, &draft.picks))
+}
+
+/// Whether two picks can measure from a slot's centre: at least one is a slot's round end, and they
+/// aren't the two ends of one slot, whose centre is one point.
+fn has_slot_centre(app: &SolveApp, picks: &[Picked]) -> bool {
+    let [first, second] = picks else { return false };
+    match (slot_end(app, first), slot_end(app, second)) {
+        (Some([_, a]), Some([_, b])) => a.dist(b) > 1e-6,
+        (a, b) => a.is_some() || b.is_some(),
+    }
+}
+
+/// Measures the open draft's slot ends from their slots' centres, or from their own again, as the
+/// panel's checkbox does. Whether the draft offers it.
+pub(crate) fn set_slot_centres(app: &mut SolveApp, on: bool) -> bool {
+    let offers = offers_slot_centres(app);
+    if offers && let Some(draft) = app.drawing_workspace.dimension.as_mut() {
+        draft.slot_centres = on;
+        draft.preview = None;
+    }
+    offers
+}
+
+/// The picks' dimension with each slot's round end measured from the slot's centre: as [`kind_for`]
+/// makes it of those picks, their circles moved to the slots' centres on paper.
+fn slot_centre_kind(app: &SolveApp, draft: &Draft, at: Vec2) -> Option<Value> {
+    if !draft.slot_centres || !has_slot_centre(app, &draft.picks) {
+        return None;
+    }
+    let view = app.session.drawing(COMMAND).ok()?.resolve_view(draft.view).ok()?;
+    let moved = |picked: &Picked| -> Picked {
+        let mut picked = picked.clone();
+        if let (Shape::Round(centre), Some([end, slot])) = (picked.shape, slot_end(app, &picked)) {
+            let along = (view.basis.to_local(slot) - view.basis.to_local(end)) * view.scale.value.factor();
+            picked.shape = Shape::Round(centre + picked.turn.on(along));
+        }
+        picked
+    };
+    let picks: Vec<Picked> = draft.picks.iter().map(moved).collect();
+    let mut kind = kind_for(app, draft.view, &picks, at)?;
+    let linear = kind.get_mut("linear")?;
+    for picked in picks.iter().filter(|picked| slot_end(app, picked).is_some()) {
+        for end in ["a", "b"] {
+            if linear[end] == picked.centre() {
+                linear[end] = json!({"slot_centre": picked.centre()["centre"], "path": picked.path});
+            }
+        }
+    }
+    Some(kind)
 }
 
 /// Sets the open draft's overall size option, as the panel's checkbox does. Whether the draft offers it.
@@ -459,12 +526,19 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
     // The option is for a lone straight edge: what it picks stays the edge's own length without it.
     let straight = app.drawing_workspace.dimension.as_ref().is_some_and(Draft::offers_overall);
     let mut overall = app.drawing_workspace.dimension.as_ref().is_some_and(|draft| draft.overall);
-    let round_end = app.drawing_workspace.dimension.as_ref().filter(|draft| draft.offers_round_end(app)).map(|draft| draft.round_end);
+    // So is this one for two picks with a slot's round end among them (#38838).
+    let slots = offers_slot_centres(app);
+    let mut slot_centres = app.drawing_workspace.dimension.as_ref().is_some_and(|draft| draft.slot_centres);
+    let round_end =
+        app.drawing_workspace.dimension.as_ref().filter(|draft| !(slots && slot_centres) && draft.offers_round_end(app)).map(|draft| draft.round_end);
     let close = super::inset(ui, |ui| {
         ui_kit::text(ui, &text, ui_kit::Text::Note(key));
         ui_kit::checkbox(ui, tr!("ui.drawing_dimension_tool.prefer_hidden"), &mut app.drawing_workspace.prefer_hidden_dimension);
         if straight && ui_kit::checkbox(ui, tr!("ui.drawing_dimension_tool.overall"), &mut overall).changed() {
             set_overall(app, overall);
+        }
+        if slots && ui_kit::checkbox(ui, tr!("ui.drawing_dimension_tool.slot_centre"), &mut slot_centres).changed() {
+            set_slot_centres(app, slot_centres);
         }
         if let Some(end) = round_end {
             let labels = [
@@ -540,7 +614,8 @@ pub(crate) fn overall_direction(a: Vec2, b: Vec2) -> Option<&'static str> {
 /// What `drawing.dimension.add` takes for the picks with the text at `at`, or `None` when they make
 /// no dimension.
 fn params_for(app: &SolveApp, draft: &Draft, at: Vec2) -> Option<Value> {
-    let kind = overall_kind(draft).or_else(|| made_kind(app, draft.view, &draft.picks, at, draft.round_end))?;
+    let kind =
+        overall_kind(draft).or_else(|| slot_centre_kind(app, draft, at)).or_else(|| made_kind(app, draft.view, &draft.picks, at, draft.round_end))?;
     // A radius's or a sphere's text goes where the pointer is, its leader turned to it; the others'
     // line or arc passes through the pointer, their text on it, as a sketch dimension's line does.
     let drag = if kind.get("radial").is_some() || kind.get("flat_radial").is_some() || kind.get("sphere").is_some() {
@@ -679,7 +754,17 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
             // A first pick, or another edge of the same view as the first.
             (None, Some((view, picked))) => {
                 let round_end = RoundEnd::Centre;
-                draft = Some(Draft { sheet, revision, view, picks: vec![picked], overall: false, round_end, preview: None, snap: None })
+                draft = Some(Draft {
+                    sheet,
+                    revision,
+                    view,
+                    picks: vec![picked],
+                    overall: false,
+                    slot_centres: false,
+                    round_end,
+                    preview: None,
+                    snap: None,
+                })
             }
             (Some(d), Some((view, picked))) if view == d.view && !d.picks.iter().any(|p| p.same(&picked)) => {
                 // A second pick that makes no dimension with the first is refused with a reason,
@@ -1162,6 +1247,7 @@ mod tests {
                     view: id,
                     picks,
                     overall: false,
+                    slot_centres: false,
                     round_end: RoundEnd::Centre,
                     preview: None,
                     snap: None,
@@ -1207,8 +1293,17 @@ mod tests {
             assert_eq!(kind_for(&app, 0, std::slice::from_ref(corner), Vec2::new(200.0, 120.0)), None, "one corner alone measures nothing");
         }
         assert!(!boss.is_part_of_cylinder(), "the boss is a whole cylinder: {boss:?}");
-        let draft =
-            Draft { sheet, revision: 0, view: 0, picks: vec![left.clone()], overall: false, round_end: RoundEnd::Centre, preview: None, snap: None };
+        let draft = Draft {
+            sheet,
+            revision: 0,
+            view: 0,
+            picks: vec![left.clone()],
+            overall: false,
+            slot_centres: false,
+            round_end: RoundEnd::Centre,
+            preview: None,
+            snap: None,
+        };
         assert!(draft.waits_for_second());
         assert!(!Draft { overall: true, ..draft }.waits_for_second(), "the overall size measures one corner's line");
 
@@ -1254,8 +1349,17 @@ mod tests {
         let past = kind_for(&app, 0, std::slice::from_ref(&boss), Vec2::new(178.0, 175.0)).unwrap_or_else(|| panic!("no kind past the boss's end"));
         assert!(past.get("cylinder").is_some(), "past its end, the boss's Ø: {past}");
         // A lone corner's line waits for a second line only where it shows no length.
-        let draft =
-            Draft { sheet, revision: 0, view: 0, picks: vec![corner], overall: false, round_end: RoundEnd::Centre, preview: None, snap: None };
+        let draft = Draft {
+            sheet,
+            revision: 0,
+            view: 0,
+            picks: vec![corner],
+            overall: false,
+            slot_centres: false,
+            round_end: RoundEnd::Centre,
+            preview: None,
+            snap: None,
+        };
         assert!(draft.waits_for_second());
         let beside = Preview { at: Vec2::new(150.0, 143.0), marks: None, refused: None };
         assert!(!Draft { preview: Some(beside), ..draft }.waits_for_second(), "beside it, its length shows");

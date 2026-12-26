@@ -125,7 +125,7 @@ and segments, or **CAD diagnostics** to run a CAD check.
    stays through those, lasts for the session and is not saved in the design.
 4. Use Insert Edge, Insert Point or Refine Selected Faces for local detail.
    In Insert Point, use Undo or Backspace to take back the last pick and continue the chain.
-   Insert Point needs symmetry off; on a symmetric Form its card has a button for that.
+   Insert Point needs circular symmetry off; on a circular Form its card has a button for that.
    The panel shows the active insertion tool's options until you cancel it.
    Tools with an Apply/Cancel preview stage their result before accepting it.
    Delete faces, Delete edges, Delete points and Dissolve edge act immediately and can be undone.
@@ -595,6 +595,56 @@ it off.
 Both tools work on an unrefined Form without Match or Form Surface, and Apply is
 one Undo step.
 
+With symmetry on, the tools that change the layout take the copies of what is
+picked along, in the same Undo step, or say why they cannot:
+
+- **Insert Point**, with mirror symmetry, inserts the mirrored chain too. Where
+  the chain and its mirror image cut the same edge, the point goes midway
+  between the two places, as two moved partners meet midway: on an edge that
+  crosses the mirror plane that is its middle, wherever it was picked. A chain
+  that is its own mirror image, as one along the mirror plane, is inserted once.
+  Circular symmetry refuses Insert Point.
+- **Bridge** between two boundaries on one side of the mirror plane also bridges
+  their mirror images, and between two boundaries of one sector those of every
+  sector. A boundary and its own mirror image are joined across the plane, each
+  point to its partner. Two boundaries on different sides of the plane that are
+  not each other's image are refused: the bridge and its image would cross in
+  the plane. Two boundaries that each are their own copy, as two openings
+  across the mirror plane or around the axis, get the shortest bridge that is
+  its own copy; when no such bridge exists, as between a square and one turned
+  by 45 degrees, Bridge is refused. So is a bridge from a boundary that is its
+  own copy to one that is not. Around an axis the copies of a bridge are not
+  tested against each other: between boundaries far apart around the axis they
+  can cross, so pick two of one sector.
+
+  Segments, Blend, Twist and different point counts work with symmetry on.
+  The picked pair is bridged as it is without symmetry, and every copy gets
+  the copy of that bridge: its rings at the mirrored or turned places, and
+  with a mirror its twist the other way round. So with a twist the side on
+  which the two boundaries are picked matters. A bridge that is its own copy
+  keeps its ring points in pairs of partners; a ring point that is its own
+  partner lies in the mirror plane or on the axis, as the middle ring of a
+  bridge from a boundary to its mirror image does. There a twist turns the
+  shortest bridge that is its own copy, and one that leaves no such bridge
+  is refused with the twists that keep the symmetry: between two openings
+  across the mirror plane that is no twist and, where half a turn is a whole
+  number of points, half a turn; around an axis every twist. Where two such
+  openings differ in point count, both are turned until the faces that take
+  two edges of the larger one lie where their copies lie, and of those
+  bridges the one with the shortest edges between the openings is made. Ring
+  points that would lie in one place, as those of two rows twisted by half a
+  turn that cross in the middle, are refused, since partners are found by
+  position.
+- **Collapse points** on an unrefined Form welds the copies of the selected
+  points too, each group at the mirrored or turned place. Points that meet their
+  own copies (a point and its partner, or a point on the plane or the axis with
+  one beside it) are welded with all those copies into one point on the plane or
+  the axis. Points on both sides of the mirror plane that are not partners are
+  refused, as their weld and its image would cross in the plane; around an axis
+  that is not tested. A weld that would put a point where another point of the
+  Form lies is refused, since partners are found by position; so is, around an
+  axis, one that would leave several welded points in one place on it.
+
 With symmetry on, **Weld** of another Form keeps it when the joined cage still
 has it, as when the other Form continues both sides alike. **Unweld** keeps it
 when the seam leaves two separate Forms that each have it, as a ring around a
@@ -838,13 +888,14 @@ an active Form for export does not finish or mutate the live editor.
 
 ## Known gaps and review boundaries
 
-- With symmetry on, Insert Point, Bridge, refined Unweld, the `unweld` tool of
+- With symmetry on, refined Unweld, the `unweld` tool of
   `form.prototype.topology` (it detaches faces, for scripts), refined Erase and
-  Fill, Collapse, New cap, derived caps, trim walls and Form Surface stay
-  unavailable. Circular symmetry also refuses Match and refined Insert Loop, and
-  does not keep a mirror inside each sector. With as many sectors as faces
-  around the axis, a side face touches its own copies, so it extrudes along the
-  axis only. Make symmetric and Make circular do not add or remove points.
+  Fill, refined Collapse, New cap, derived caps, trim walls and Form Surface
+  stay unavailable. Circular symmetry also refuses Match, Insert Point and
+  refined Insert Loop, and does not keep a mirror inside each sector. With as
+  many sectors as faces around the axis, a side face touches its own copies, so
+  it extrudes along the axis only. Make symmetric and Make circular do not add
+  or remove points.
 - Pull is a one-off edit: the Form keeps no reference to the target, so it
   does not follow when the body changes; pull again. Whether the Form keeps the
   offset between the points is told only for a Form evaluated straight from its
