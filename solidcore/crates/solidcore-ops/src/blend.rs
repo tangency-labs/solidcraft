@@ -5102,7 +5102,7 @@ fn in_square_ends<T>(state: SquareEnds, run: impl FnOnce() -> T) -> (T, SquareEn
 /// round of the upright edge above the kink ends on the leaning wall below it, carried on up, and
 /// from some radius that wall passes over the top of the spoke before the round has left it. Only
 /// a refused blend comes to it (not one refused because the round passes over the face it ends on,
-/// [`crate::RoomReason::EndPassesOverEndFace`]), its result passes the checks every blend's does, and where it does
+/// [`RoomReason::EndPassesOverEndFace`]), its result passes the checks every blend's does, and where it does
 /// not build the first refusal stands. A blend inside a blend is part of its try.
 fn or_with_square_ends<T>(run: impl Fn() -> Result<T>) -> Result<T> {
     if square_ends() != SquareEnds::Outside {
@@ -5117,7 +5117,7 @@ fn or_with_square_ends<T>(run: impl Fn() -> Result<T>) -> Result<T> {
         (
             Err(
                 e @ Error::TooLarge {
-                    why: Some(crate::RoomReason::EndPassesOverEndFace),
+                    why: Some(RoomReason::EndPassesOverEndFace),
                     ..
                 },
             ),

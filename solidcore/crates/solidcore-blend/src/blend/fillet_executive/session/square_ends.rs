@@ -130,7 +130,7 @@ fn past_edge(
     let across = the_face_across(target, w, sides)?;
     // the fit margin, as a part of the edge's length
     let length = curve.length(k, &ivl, EFF_ZERO)?;
-    if !(length > 0.0) {
+    if length.is_nan() || length <= 0.0 {
         return Ok(false);
     }
     let margin = 1000.0 * edge::tolerance(target, e)? / length;
@@ -145,7 +145,7 @@ fn past_edge(
         let Some(here) = along.taken_by(leaning, near, far)? else {
             continue;
         };
-        if !(here > 0.0) {
+        if here <= 0.0 {
             continue;
         }
         let there = match across {
@@ -198,9 +198,9 @@ fn leaning_end_face(
             continue;
         }
         let faces = edge::faces(target, e, None)?;
-        let end = match faces.as_slice() {
-            &[f, g] if sides.contains(&f) && !sides.contains(&g) => g,
-            &[f, g] if sides.contains(&g) && !sides.contains(&f) => f,
+        let end = match *faces.as_slice() {
+            [f, g] if sides.contains(&f) && !sides.contains(&g) => g,
+            [f, g] if sides.contains(&g) && !sides.contains(&f) => f,
             _ => continue,
         };
         let Some(leaves) = leaving_vertex(k, target, e, v)? else {

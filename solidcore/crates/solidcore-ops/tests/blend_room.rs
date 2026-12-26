@@ -5727,20 +5727,18 @@ fn spoke_on_a_kinked_wall(wall: Wall) -> Body {
             end: at(section[(i + 1) % section.len()]),
         })
         .collect();
-    let body = match wall {
-        Wall::Flat => {
-            extrude(&sides, [0.0, 1.0, 0.0], 80.0, 0.0, DraftCorner::Round, true).unwrap()
-        }
-        _ => {
-            let turn = std::f64::consts::TAU;
-            revolve(&sides, [0.0; 3], [0.0, 0.0, 1.0], turn, true).unwrap()
-        }
+    let body = if matches!(wall, Wall::Flat) {
+        extrude(&sides, [0.0, 1.0, 0.0], 80.0, 0.0, DraftCorner::Round, true).unwrap()
+    } else {
+        let turn = std::f64::consts::TAU;
+        revolve(&sides, [0.0; 3], [0.0, 0.0, 1.0], turn, true).unwrap()
     };
-    let (from, to) = match wall {
-        Wall::Hub => (0.0, 120.0),
-        _ => (0.0, 90.0),
+    let length = if matches!(wall, Wall::Hub) {
+        120.0
+    } else {
+        90.0
     };
-    let spoke = make_box([from, -8.0, 4.0], [to - from, 16.0, 12.0]).unwrap();
+    let spoke = make_box([0.0, -8.0, 4.0], [length, 16.0, 12.0]).unwrap();
     with_tool(body, spoke, BooleanOp::Union)
 }
 
@@ -5749,6 +5747,7 @@ fn spoke_on_a_kinked_wall(wall: Wall) -> Body {
 /// centre circle at q = 89 - r (rim) or 89 + r (hub) from the axis, at height 8 + r: the
 /// quadrilateral of the corner, the two contacts and the centre, less the round's sector, with
 /// the wall's segment between corner and contact added (rim) or taken off (hub).
+#[allow(clippy::disallowed_methods)] // the expected value's own arithmetic, not ops geometry
 fn spoke_round_section(wall: Wall, r: f64) -> f64 {
     let (big, w) = (89.0_f64, 8.0_f64);
     let (q, side) = match wall {
@@ -5774,12 +5773,14 @@ fn spoke_round_section(wall: Wall, r: f64) -> f64 {
 
 /// tangency-labs/solidcraft#40916: the spoke's upright edge against the wall, from the kink
 /// z = 8 up to its top z = 16, rounded at `r`: what the round adds.
+#[allow(clippy::disallowed_methods)] // where the edge stands, not ops geometry
 fn spoke_round_adds(wall: Wall, y: f64, r: f64) -> f64 {
     let b = spoke_on_a_kinked_wall(wall);
     let before = b.volume(1e-12).unwrap();
-    let x = match wall {
-        Wall::Flat => 89.0,
-        _ => (89.0_f64 * 89.0 - 64.0).sqrt(),
+    let x = if matches!(wall, Wall::Flat) {
+        89.0
+    } else {
+        (89.0_f64 * 89.0 - 64.0).sqrt()
     };
     let e = edge_at(&b, [x, y, 12.0]);
     blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
