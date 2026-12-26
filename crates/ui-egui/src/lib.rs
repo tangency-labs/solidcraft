@@ -509,6 +509,7 @@ pub(crate) mod small_window;
 pub mod smart_extrude;
 #[cfg(test)]
 mod smart_extrude_ui_tests;
+mod snap_cycle;
 pub mod snap_wake;
 pub mod space_mouse;
 pub mod space_mouse_calibration;
@@ -2928,6 +2929,7 @@ impl SolveApp {
                 }
                 "view.fit" | "view.home" => self.frame_view(id == "view.home"),
                 "view.level" => crate::navigation::level(self),
+                "sketch.snap.next" | "sketch.snap.previous" => crate::snap_cycle::step(self, if id == "sketch.snap.next" { 1 } else { -1 }),
                 "view.tool" => {
                     self.viewport.nav = match v.get("tool").and_then(Value::as_str) {
                         Some("orbit") => Some(viewport::NavMode::Orbit),
@@ -4020,6 +4022,8 @@ impl SolveApp {
                 | "view.review"
                 | "view.next_tab"
                 | "view.previous_tab"
+                | "sketch.snap.next"
+                | "sketch.snap.previous"
                 | "tab.view.open"
                 | "tab.view.reopen"
                 | "browser.expand_all"
