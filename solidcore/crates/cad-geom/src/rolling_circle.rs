@@ -2,6 +2,8 @@
 //! from the point it touches: a roller follower riding one flank of a cam lobe narrower than
 //! itself cuts into the other flank, and the cam's profile crosses itself.
 
+use crate::least::narrowed;
+
 /// Golden-section steps that narrow a bracket: 0.618^40 is 4e-9 of it, and a distance at its
 /// least changes with the square of a step off it, so the distance found is the least to a
 /// double's resolution.
@@ -140,7 +142,14 @@ pub fn rolling_circle_cut(
                 continue;
             }
             let (lo, hi) = bracket(i)?;
-            let nearest = |q: [f64; 2]| narrowed(&|s| centre(s).map(|c| distance(q, c)), lo, hi);
+            let nearest = |q: [f64; 2]| {
+                narrowed(
+                    &|s| centre(s).map(|c| distance(q, c)),
+                    lo,
+                    hi,
+                    NARROWING_STEPS,
+                )
+            };
             let (s, clearance) = nearest(p)?;
             keep(RollingCut {
                 centre_at: s,
@@ -154,6 +163,7 @@ pub fn rolling_circle_cut(
                 &|t| contact(t).and_then(|q| nearest(q).map(|(_, d)| d)),
                 t_lo,
                 t_hi,
+                NARROWING_STEPS,
             )?;
             let (s, clearance) = nearest(contact(t)?)?;
             keep(RollingCut {
@@ -164,28 +174,6 @@ pub fn rolling_circle_cut(
         }
     }
     deepest
-}
-
-/// The parameter in `[lo, hi]` where `f` is least, and its value there, by golden-section search:
-/// a minimum of `f` in the bracket, the least where it has only one. `None` where `f` gives none.
-fn narrowed(f: &dyn Fn(f64) -> Option<f64>, mut lo: f64, mut hi: f64) -> Option<(f64, f64)> {
-    let g = (5.0_f64.sqrt() - 1.0) / 2.0;
-    let (mut a, mut b) = (hi - g * (hi - lo), lo + g * (hi - lo));
-    let (mut fa, mut fb) = (f(a)?, f(b)?);
-    for _ in 0..NARROWING_STEPS {
-        if fa <= fb {
-            hi = b;
-            (b, fb) = (a, fa);
-            a = hi - g * (hi - lo);
-            fa = f(a)?;
-        } else {
-            lo = a;
-            (a, fa) = (b, fb);
-            b = lo + g * (hi - lo);
-            fb = f(b)?;
-        }
-    }
-    Some(if fa <= fb { (a, fa) } else { (b, fb) })
 }
 
 fn squared(a: [f64; 2], b: [f64; 2]) -> f64 {
