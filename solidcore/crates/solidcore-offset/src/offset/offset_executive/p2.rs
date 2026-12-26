@@ -6142,7 +6142,7 @@ pub fn shell_brep_simple_reporting(
     kernel.parted_edges.set_rounded(true);
     let again = shell_trying_splits(kernel, original, options, faces);
     kernel.parted_edges.set_rounded(false);
-    whole_or_refused(kernel, original, options, faces, again, refused, faces)
+    whole_or_refused(kernel, original, options, faces, again, refused)
 }
 
 /// [`shell_brep_simple_reporting`]'s inward shell, with a face through the end of a ball's zone
@@ -6163,12 +6163,11 @@ fn shell_cutting_zone_ends(
     kernel.zone_crossings.set_cut(true);
     let again = shell_leaving_short_walls(kernel, original, options, faces);
     kernel.zone_crossings.set_cut(false);
-    whole_or_refused(kernel, original, options, faces, again, refused, &[])
+    whole_or_refused(kernel, original, options, faces, again, refused)
 }
 
 /// The shell `again`, a second try at one that was `refused`, where it lost no hollow and its
-/// wall is nowhere thinner than asked, `cut` as [`crate::offset::wall_room::wall_kept_but_at`]'s;
-/// else that refusal.
+/// wall is nowhere thinner than asked; else that refusal.
 ///
 /// # Errors
 ///
@@ -6180,14 +6179,13 @@ fn whole_or_refused(
     faces: &[FaceId],
     again: Result<SimpleShell>,
     refused: SolidError,
-    cut: &[FaceId],
 ) -> Result<SimpleShell> {
     use crate::offset::wall_room;
     let wall = -options.offset.distance;
     let kept = again.and_then(|made| {
         let shell = &made.shell;
         let whole = !wall_room::opening_lost(kernel, original, shell, faces, wall)?
-            && wall_room::wall_kept_but_at(kernel, original, shell, faces, wall, cut)?;
+            && wall_room::wall_kept(kernel, original, shell, faces, wall)?;
         Ok(whole.then_some(made))
     });
     match kept {
@@ -6215,7 +6213,7 @@ fn shell_leaving_short_walls(
     kernel.short_walls.leave_alone(true);
     let again = shell_trying_splits(kernel, original, options, faces);
     kernel.short_walls.leave_alone(false);
-    whole_or_refused(kernel, original, options, faces, again, refused, &[])
+    whole_or_refused(kernel, original, options, faces, again, refused)
 }
 
 /// [`shell_brep_simple_reporting`]'s inward shell, with the short walls of its inset taken as the

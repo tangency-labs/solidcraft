@@ -25703,7 +25703,8 @@ fn a_balls_hollow_stays_unless_a_face_moves_over_it() {
 /// by the ball of the wall's radius about the edge, so each point of the hollow is the wall or more
 /// from the outside. With the disc's faces 12 from the middle the rim's inset ends above that round;
 /// at 10 with a wall of 2 it comes to nothing between the round and the inset of the disc's face,
-/// which lies level with the edge; at 9 and 8.5 that inset lies lower and ends on the round.
+/// which lies level with the edge; at 9 and 8.5 that inset lies lower and ends on the round. With
+/// the disc's face below open as well, the hollow of the disc runs on through its floor.
 ///
 /// Volumes: everything turns about the disc's axis, and both open ends hold it, so each part is
 /// `80 degrees * the integral of r z dr` over its section, and
@@ -25726,16 +25727,20 @@ fn a_pipe_bent_along_a_discs_rim_shells_with_a_wall_past_half_its_reach() {
     };
     let flat = |a: f64, b: f64| (b * b - a * a) / 2.0;
     let mut misses = Vec::new();
-    for (wall, below, above) in [
-        (1.9, 12.0, 12.0),
-        (2.0, 12.0, 12.0),
-        (2.5, 12.0, 12.0),
-        (3.0, 12.0, 12.0),
-        (2.0, 12.0, 10.0),
-        (2.0, 12.0, 9.0),
-        (2.5, 8.5, 9.0),
+    for (wall, below, above, under) in [
+        (1.9, 12.0, 12.0, false),
+        (2.0, 12.0, 12.0, false),
+        (2.5, 12.0, 12.0, false),
+        (3.0, 12.0, 12.0, false),
+        (2.0, 12.0, 10.0, false),
+        (2.0, 12.0, 9.0, false),
+        (2.5, 8.5, 9.0, false),
+        (2.0, 12.0, 12.0, true),
+        (2.5, 12.0, 12.0, true),
+        (2.0, 12.0, 9.0, true),
     ] {
-        let label = format!("wall {wall}, disc {below} below and {above} above");
+        let label =
+            format!("wall {wall}, disc {below} below and {above} above, under open {under}");
         let circle = Curve::Arc {
             center: [56.0, 0.0, 0.0],
             axis: [0.0, -1.0, 0.0],
@@ -25770,12 +25775,13 @@ fn a_pipe_bent_along_a_discs_rim_shells_with_a_wall_past_half_its_reach() {
                 + arc(56.0 + tube, 56.0, tube)
                 - arc(touch, 56.0, tube)
         };
-        let hollow = PI * rim * rim * (below + above - 2.0 * wall)
+        let floors = if under { wall } else { 2.0 * wall };
+        let hollow = PI * rim * rim * (below + above - floors)
             + turn * (beyond(below - wall) + beyond(above - wall));
 
         let o = order(&b);
         let far = [56.0 * turn.cos(), 56.0 * turn.sin()];
-        let ends: Vec<usize> = [[56.0, 0.0], far]
+        let mut ends: Vec<usize> = [[56.0, 0.0], far]
             .iter()
             .map(|c| {
                 face(&b, &o, |bx| {
@@ -25787,6 +25793,9 @@ fn a_pipe_bent_along_a_discs_rim_shells_with_a_wall_past_half_its_reach() {
                 })
             })
             .collect();
+        if under {
+            ends.push(face(&b, &o, |bx| bx.max().z < 0.1 - below));
+        }
         // every case is tried before the test fails
         if let Err(e) = shell(&b, &o, &ends, -wall) {
             misses.push(format!("{label}: {e}"));

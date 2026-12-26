@@ -308,6 +308,7 @@ use crate::nurbs::nurbs_crv::is_clamped;
 use crate::query::brep::BrepFaceServices;
 use crate::query::distance_bound::bspline_curve_distance_lower_bound;
 use crate::query::edge::ClosestPoint;
+use crate::query::seam_bound::{curve_b_spline, seam_angle_enclosure};
 use crate::surface::implicit::{AnalyticSupport, Implicit};
 use crate::surface::offset_surface::{OffsetSurface, SS_UNKNOWN as OFFSET_SS_UNKNOWN};
 use crate::surface::surface::p1::{SurfaceIntersectContext, SurfaceSolveContext};
@@ -699,23 +700,22 @@ fn mating_result<T>(r: Result<T>) -> Result<Option<T>> {
     }
 }
 
-/// Not upstream (solidcraft#39735): whether `surfaces` are tangent, within `tangency` radians, at
-/// parameter `at` of a curve they have in common, whose curves in their parameters are `uvs`.
-fn touch_at(
+/// Not upstream (solidcraft#39735): whether `surfaces` are proved tangent, within `tangency`
+/// radians, all along `curve` over `over`, which they have in common. `false` where it is not proved, so for
+/// surfaces that cross anywhere along it.
+fn touch_along(
     k: &Kernel,
+    curve: &Curve,
+    over: Extent1d,
     surfaces: [&Surface; 2],
-    uvs: [&Curve; 2],
-    at: f64,
     tangency: f64,
 ) -> Result<bool> {
-    let mut normals = [Vec3::ZERO; 2];
-    for ((normal, surface), uv) in normals.iter_mut().zip(surfaces).zip(uvs) {
-        let p = uv.evaluate_point(k, at)?;
-        let p = Point2::new(p.x, p.y);
-        *normal = surface.evaluate_normal(k, p, Side::Right, Side::Right)?;
-    }
-    let [n1, n2] = normals;
-    Ok(n1.cross(n2).length() < det::sin(tangency.abs().min(PI / 2.0)))
+    let Some(spline) = curve_b_spline(curve) else {
+        return Ok(false);
+    };
+    let limit = tangency.abs().min(PI / 2.0);
+    let angle = seam_angle_enclosure(k, spline, over, surfaces, limit)?;
+    Ok(angle.is_some_and(|angle| angle.upper <= limit))
 }
 
 /// Whether `e` is the refusal of an end beside a crossing tangent edge
@@ -10565,15 +10565,9 @@ impl OffsetGeometryCreation {
 
         // (not upstream, solidcraft#39735) where the insets of an inside edge's faces only touch
         // along the curve chosen, a shell refused with it is tried with the edge round
-        if let (false, Some((_, uv1, uv2))) = (k.parted_edges.rounded(), &min_curve) {
-            let at = trim_ivl.evaluate(0.5);
-            if touch_at(
-                k,
-                [&s1, other],
-                [curve_of(brep, *uv1)?, curve_of(brep, *uv2)?],
-                at,
-                tangency,
-            )? && Self::closes_with_round(k, brep, executive, edgeuse, Some(other_edgeuse))?
+        if let (false, Some((c3, _, _))) = (k.parted_edges.rounded(), &min_curve) {
+            if Self::closes_with_round(k, brep, executive, edgeuse, Some(other_edgeuse))?
+                && touch_along(k, curve_of(brep, *c3)?, trim_ivl, [&s1, other], tangency)?
             {
                 k.parted_edges.note();
             }
@@ -11193,7 +11187,7 @@ impl OffsetGeometryCreation {
 
     /// Not upstream (solidcraft#39735): whether the two faces' insets part along the edge of
     /// `original` (its edge use on each face): the inset surfaces, carried on as far as a mate
-    /// carries them, have no curve in common, or touch along every one they have. The mitre has
+    /// carries them, have no curve in common, or are proved to touch all along every one they have. The mitre has
     /// no edge there. `offset` are the edge uses' offsets.
     ///
     /// # Errors
@@ -11247,16 +11241,12 @@ impl OffsetGeometryCreation {
         let Some(ssi) = ignore_soft(made)? else {
             return Ok(false);
         };
-        let uvs = ssi.surface1_uv_curves.iter().zip(&ssi.surface2_uv_curves);
-        for (curve, (uv1, uv2)) in ssi.curves_3d.iter().zip(uvs) {
+        for curve in &ssi.curves_3d {
             if curve.is_degenerate(k, EFF_ZERO, None)? {
                 continue;
             }
-            let (Some(uv1), Some(uv2)) = (uv1, uv2) else {
-                return Ok(false);
-            };
-            let at = curve.natural_interval().evaluate(0.5);
-            if !touch_at(k, [&s1, &s2], [uv1, uv2], at, self.tangency_tol_radians())? {
+            let over = curve.natural_interval();
+            if !touch_along(k, curve, over, [&s1, &s2], self.tangency_tol_radians())? {
                 return Ok(false);
             }
         }

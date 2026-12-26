@@ -284,19 +284,6 @@ impl FaceSet {
         h: f64,
         first: usize,
     ) -> Result<bool> {
-        self.clear_of_but(k, live, p, h, first, &|_| false)
-    }
-
-    /// [`FaceSet::clear_of`], a face whose nearest point is one `past` tells of passed over.
-    fn clear_of_but(
-        &self,
-        k: &Kernel,
-        live: &LiveBrepObjects<'_, '_>,
-        p: Point3,
-        h: f64,
-        first: usize,
-        past: &dyn Fn(Point3) -> bool,
-    ) -> Result<bool> {
         let mut near: Vec<(f64, usize)> = self
             .boxes
             .iter()
@@ -323,7 +310,7 @@ impl FaceSet {
                 Err(e) => return Err(e),
             };
             if c.distance.is_finite() {
-                if c.distance < h && !past(c.point) {
+                if c.distance < h {
                     return Ok(false);
                 }
                 answered = true;
@@ -911,60 +898,6 @@ pub(crate) fn wall_kept(
     open: &[FaceId],
     wall: f64,
 ) -> Result<bool> {
-    wall_kept_but_at(k, b, made, open, wall, &[])
-}
-
-/// The plane of an opened flat face, on which the hollow of a shell is cut square.
-struct Cut {
-    at: Point3,
-    normal: Vec3,
-    /// The box of the face.
-    bounds: (Point3, Point3),
-}
-
-impl Cut {
-    /// The cut at face `f` of `b`; `None` for a face that is not flat.
-    fn of(k: &mut Kernel, b: &Brep, f: FaceId) -> Result<Option<Self>> {
-        let Some(SurfaceKind::Plane(p)) = b.face(f)?.surface.as_ref().map(Surface::kind) else {
-            return Ok(None);
-        };
-        let (at, normal) = (p.position().origin(), p.evaluate_normal().unitize()?);
-        let bx = face_bounding_box(k, b, f, false)?;
-        Ok(Some(Self {
-            at,
-            normal,
-            bounds: (bx.min(), bx.max()),
-        }))
-    }
-
-    /// How far `p` is from the plane, on the side of its normal.
-    fn height(&self, p: Point3) -> f64 {
-        (p - self.at).dot(self.normal)
-    }
-
-    /// Whether `p` is within `reach` of the face's box: the end of a wall the plane cuts is
-    /// no farther from the face than the wall is thick.
-    fn is_near(&self, p: Point3, reach: f64) -> bool {
-        box_distance(&self.bounds, p) <= reach
-    }
-}
-
-/// [`wall_kept`], measured on each side of the planes of the flat faces `cut` of `b` alone
-/// (solidcraft#39735): where an open face ends at an inside edge, its plane runs on into the
-/// solid behind that edge's other wall, and the hollow is cut square there, across the end of
-/// that wall. The end of a wall reaches its outside, as the one round an opening does, and past
-/// it the outside is nearer than the wall to the hollow beside the cut.
-///
-/// # Errors
-/// Those of [`wall_kept`].
-pub(crate) fn wall_kept_but_at(
-    k: &mut Kernel,
-    b: &Brep,
-    made: &Brep,
-    open: &[FaceId],
-    wall: f64,
-    cut: &[FaceId],
-) -> Result<bool> {
     let (mut all, mut walls) = (FaceSet::new(), FaceSet::new());
     for f in brep_p1::faces(b, None)? {
         if !all.add(k, b, f)? || !open.contains(&f) && !walls.add(k, b, f)? {
@@ -982,22 +915,6 @@ pub(crate) fn wall_kept_but_at(
     let objects = LiveBrepObjects::new(&mut read, &identity, None)?;
     let mut result = made.clone_standing_for_self_keeping_definitions()?;
     let on = RESOLUTION * made.tolerance().max(b.tolerance());
-    let mut cuts = Vec::new();
-    for &f in cut {
-        if let Some(cut) = Cut::of(k, b, f)? {
-            cuts.push(cut);
-        }
-    }
-    let on_a_cut = |p: Point3| {
-        cuts.iter()
-            .any(|cut| cut.is_near(p, wall) && cut.height(p).abs() <= on)
-    };
-    let past_a_cut = |p: Point3, q: Point3| {
-        cuts.iter().any(|cut| {
-            let (one, other) = (cut.height(p), cut.height(q));
-            cut.is_near(p, wall) && if one > 0.0 { other <= on } else { other >= -on }
-        })
-    };
     let mut hollow = FaceSet::new();
     for f in brep_p1::faces(made, None)? {
         k.check_cancelled(OP)?;
@@ -1011,13 +928,8 @@ pub(crate) fn wall_kept_but_at(
         }
         let mut points = edge_points(k, made, f)?;
         points.push(inside);
-        points.retain(|&p| !on_a_cut(p));
-        if points.is_empty() {
-            continue;
-        }
         for p in points {
-            let past = |q: Point3| past_a_cut(p, q);
-            if walls.clear_of_but(k, &objects, p, wall - on, usize::MAX, &past)? {
+            if walls.clear_of(k, &objects, p, wall - on, usize::MAX)? {
                 continue;
             }
             if !walls.thin_out(k, b, &objects, p, wall - on, &rims, on)? {
@@ -1037,12 +949,8 @@ pub(crate) fn wall_kept_but_at(
     for &f in &walls.faces {
         for p in edge_points(k, b, f)? {
             k.check_cancelled(OP)?;
-            if on_a_cut(p) {
-                continue;
-            }
             // (a point of an edge the opening shares is a point of the wall like any other)
-            let past = |q: Point3| past_a_cut(p, q);
-            if hollow.clear_of_but(k, &result_objects, p, wall - on, usize::MAX, &past)? {
+            if hollow.clear_of(k, &result_objects, p, wall - on, usize::MAX)? {
                 continue;
             }
             let near = hollow.nearer_than(k, &result_objects, p, wall - on)?;

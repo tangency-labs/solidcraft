@@ -1214,10 +1214,11 @@ until it ends on the round (`extend_walls_across`, `offset_executive/crossing_lo
 Where the two fall on one line, nothing is left of the rim's inset between them, and both edges
 go (`SharedRun::closed`).
 
-The result stands only where it keeps its openings and the wall (`wall_room::wall_kept_but_at`).
-An opened flat face that ends at an inside edge cuts the hollow square on its plane, across the
-end of the wall behind the edge, as every shell's opening does. There the wall is measured on
-each side of that plane alone. Tests: `a_pipe_bent_along_a_discs_rim_shells_with_a_wall_past_half_its_reach`,
+The result stands only where it keeps its openings and the wall (`wall_room::opening_lost`,
+`wall_room::wall_kept`), as any second try's does. A touch counts only where it is proved
+along the whole curve (`query::seam_bound::seam_angle_enclosure`); an edge whose insets are not
+shown to part keeps its mitre.
+Tests: `a_pipe_bent_along_a_discs_rim_shells_with_a_wall_past_half_its_reach`,
 `two_cylinders_side_by_side_shell_with_a_wall_past_half_their_overlap`
 (`solidcore-ops/src/offset/tests.rs`). Not built: a disc's face that lies below the edge, within
 the pipe, beside a closed end of the pipe. That is refused at thinner walls too.
