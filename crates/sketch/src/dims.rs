@@ -608,8 +608,11 @@ fn nearest_on(s: (Vec2, Vec2), q: Vec2) -> Vec2 {
 /// Signed distance along the unit ray `(vertex, u)` to the point of segment `s` nearest to
 /// `vertex + u * r`, or `None` when `s` does not lie on the ray's line (as when two lines are
 /// parallel and have no vertex to meet at) or the projection is not finite.
+///
+/// The segment is shifted relative to `vertex` before projecting so a vertex far from the origin
+/// does not lose precision in `vertex + u * r` and falsely trigger an extension line.
 fn ray_reach(vertex: Vec2, u: Vec2, r: f64, s: (Vec2, Vec2)) -> Option<f64> {
-    let d = nearest_on(s, vertex + u * r) - vertex;
+    let d = nearest_on((s.0 - vertex, s.1 - vertex), u * r);
     let along = d.dot(u);
     if !along.is_finite() || (d - u * along).len() > 1e-6 * (1.0 + along.abs()) {
         return None;
@@ -1120,6 +1123,14 @@ mod tests {
             "{:?}",
             lay_behind.lines[0]
         );
+
+        // Far from the origin, projecting relative to the vertex preserves precision so an arc
+        // landing directly on the segment still omits the extension line.
+        let far_v = Vec2::new(1e8, 0.0);
+        let far_frame = DimFrame::Angular { vertex: far_v, d0: Vec2::X, sweep: std::f64::consts::FRAC_PI_2 };
+        let far_reach = [Some((far_v, far_v + Vec2::new(10.0, 0.0))), Some((far_v, far_v + Vec2::new(0.0, 10.0)))];
+        let far_lay = dim_layout_reaching(&far_frame, None, px, Vec2::ZERO, far_reach);
+        assert_eq!(far_lay.extensions, 0, "no spurious extension far from origin: {far_lay:?}");
 
         // LineAngle supplies its line segment on the matching ray and None on the horizontal reference.
         let pos = dim_reach(&sk, &ConstraintKind::LineAngle { l: b, value: std::f64::consts::FRAC_PI_2 });
