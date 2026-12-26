@@ -4435,12 +4435,18 @@ pub(super) fn tools_inside(mb: &ModelBody, reach: &[Option<Aabb3>]) -> bool {
 /// through a wall of a rounded spline body reaches out of its mesh box ([`tools_inside`]), and
 /// measuring that body's exact box took the kernel over a minute for each of its holes.
 pub(super) fn tools_meet_vertices(mb: &ModelBody, reach: &[Option<Aabb3>]) -> bool {
-    let b: Aabb3 = (0..mb.body.topology().vertex_count()).filter_map(|v| mb.body.vertex_point(v)).collect();
+    let b = vertex_box(&mb.body);
     if b.is_empty() || !b.min.is_finite() || !b.max.is_finite() {
         return false;
     }
     let b = b.inflated(2.0 * mb.body.tolerance() + 1e-6);
     reach.iter().flatten().any(|tool| b.meets(tool))
+}
+
+/// The box of `body`'s vertices: it lies inside the exact box, and reading it measures nothing.
+/// Empty for a body without vertices.
+pub(super) fn vertex_box(body: &Body) -> Aabb3 {
+    (0..body.topology().vertex_count()).filter_map(|v| body.vertex_point(v)).collect()
 }
 
 /// Whether the line through `at` along `dir` is known to pass farther than `reach` from the
