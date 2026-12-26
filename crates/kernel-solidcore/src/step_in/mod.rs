@@ -9,6 +9,7 @@
 
 mod checks;
 mod free_curves;
+mod not_used;
 pub mod p21;
 mod parallel;
 mod pmi;
@@ -31,7 +32,7 @@ pub use pmi::{ReadPmi, step_read_pmi};
 /// What an import brought in and its warnings, as values: kernel-api's, so a build without
 /// solidcore names them too.
 pub use solidcraft_kernel_api::import::{
-    ImportCheckProgress, ImportCheckStage, ImportCheckWait, ImportIssue, IssueKind, LeftOut, StepMetadata, StepNode,
+    ImportCheckProgress, ImportCheckStage, ImportCheckWait, ImportIssue, IssueKind, LeftOut, NotUsed, NotUsedKind, StepMetadata, StepNode,
 };
 pub use store::{ImportStore, finish_kept_imports, set_import_store, wait_for_kept_imports, with_import_store};
 
@@ -2906,11 +2907,19 @@ impl LiveReading {
             }));
         }
         let bodies = std::mem::take(&mut rd.bodies);
+        // The rest of a file one body is read of is left out on purpose.
+        let not_used = if self.body_index.is_some() {
+            Vec::new()
+        } else {
+            let watch = self.rd.watch.as_ref();
+            not_used::find(&ex, &|| watch.is_some_and(|w| w.cancelled())).ok_or_else(|| crate::watch::cancelled_error("STEP import"))?
+        };
         Ok(StepImport {
             bodies,
             tree,
             warnings,
             report,
+            not_used,
             schema: ex.schemas.join(", "),
             system: ex.originating_system.clone(),
             preprocessor: ex.preprocessor.clone(),

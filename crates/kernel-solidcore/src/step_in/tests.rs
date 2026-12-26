@@ -16,6 +16,7 @@ fn recent_step_lookups_survive_more_than_four_live_imports() {
             tree: Vec::new(),
             warnings: Vec::new(),
             report: ImportReport::default(),
+            not_used: Vec::new(),
             schema: String::new(),
             system: String::new(),
             preprocessor: String::new(),
@@ -11924,6 +11925,7 @@ fn a_mapped_item_placed_by_an_operator_with_skew_axes_is_placed_on_their_orthono
         let placed = &boxes[2];
         assert!(placed.min.dist(Vec3::new(60.0, 0.0, 0.0)) < 1e-6, "{op}: {placed:?}");
         assert!(placed.max.dist(Vec3::new(60.0 + size[0], size[1], size[2])) < 1e-6, "{op}: {placed:?}");
+        assert_eq!(imp.not_used, [], "{op}: it placed the cube");
     }
 }
 
@@ -14081,7 +14083,7 @@ fn a_kept_import_reuses_exact_mass_properties_bounds_and_step_reading_across_val
     {
         let mut entries = store.entries.lock().unwrap();
         for bytes in entries.values_mut() {
-            *bytes = b"SCSTEPI4corrupt".to_vec();
+            *bytes = b"SCSTEPI5corrupt".to_vec();
         }
     }
     let recovered = super::with_import_store(store.clone(), || step_import_shared(&text)).unwrap();

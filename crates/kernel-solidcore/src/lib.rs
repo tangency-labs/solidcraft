@@ -741,6 +741,8 @@ pub use step_in::LeftOut;
 pub use step_in::MAX_ASSEMBLY_DEPTH as IMPORT_MAX_DEPTH;
 pub use step_in::MAX_BODIES as IMPORT_MAX_BODIES;
 pub use step_in::MAX_VISITS as IMPORT_MAX_VISITS;
+pub use step_in::NotUsed;
+pub use step_in::NotUsedKind;
 pub use step_in::ReadPmi;
 pub use step_in::StepImport;
 pub use step_in::StepMetadata;
