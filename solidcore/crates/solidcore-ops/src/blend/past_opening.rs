@@ -51,8 +51,9 @@ fn v2(q: [f64; 2]) -> Vec2 {
     Vec2::new(q[0], q[1])
 }
 
-/// The opening's column: its floor's outline extruded along the walls' direction.
-fn column(p: &PastOpening) -> Result<Body> {
+/// The opening's column: its floor's outline extruded along the walls' direction, trimmed to the
+/// void side of the floor when [`PastOpening::floor_bound`] is set.
+fn column(p: &PastOpening) -> Result<Option<Body>> {
     let seg = |piece: &Piece| match *piece {
         Piece::Line { a, b } => Seg2::Line { a: v2(a), b: v2(b) },
         Piece::Arc {
@@ -78,7 +79,7 @@ fn column(p: &PastOpening) -> Result<Body> {
         holes: loops.collect(),
     };
     let [origin, x, y] = p.frame;
-    crate::prism::extrude_planar_regions(
+    let col = crate::prism::extrude_planar_regions(
         &Plane {
             origin: r3(origin),
             x: r3(x),
@@ -87,7 +88,29 @@ fn column(p: &PastOpening) -> Result<Body> {
         &[region],
         p.levels[0],
         p.levels[1],
-    )
+    )?;
+    match p.floor_bound {
+        Some(bound) => within(&col, bound),
+        None => Ok(Some(col)),
+    }
+}
+
+/// The connected solid of `tool` that holds `beyond`, when `tool` has more than one lump: an
+/// opening's cut-back never removes a disconnected pocket of space on the far side of a thin
+/// wall or past another flange of the part.
+fn opening_lump(tool: Body, beyond: [f64; 3]) -> Result<Option<Body>> {
+    if tool.solid_count()? <= 1 {
+        return Ok(Some(tool));
+    }
+    let (record, _) = tool.to_record()?;
+    for r in record.material_regions() {
+        let part = record.part(&[r]).map_err(|_| Error::Exception)?;
+        let (lump, _) = Body::from_record(&part.brep, false)?;
+        if lump.classify_point(beyond)? == PointClass::Inside {
+            return Ok(Some(lump));
+        }
+    }
+    Ok(None)
 }
 
 /// The material of one of the round's faces carried on, within `column`: `None` where a
@@ -226,7 +249,9 @@ pub(super) fn round_past_opening(
     let mut columns = Vec::with_capacity(plans.len());
     let mut tools = Vec::with_capacity(plans.len());
     for p in &plans {
-        let col = column(p)?;
+        let Some(col) = column(p)? else {
+            return Ok(None);
+        };
         // the end lies on the opening's wall: a step past it is in the opening; (T-7369) an end
         // the plan reads as an opening's that is none (a closed corner of the part, the step
         // past it in the part) is left to the round as it is
@@ -256,6 +281,9 @@ pub(super) fn round_past_opening(
         let Some(tool) =
             crate::boolean::boolean(col.copy()?, snapshot.copy()?, BooleanOp::Subtract)?
         else {
+            return Ok(None);
+        };
+        let Some(tool) = opening_lump(tool, a3(p.beyond))? else {
             return Ok(None);
         };
         columns.push(col);
