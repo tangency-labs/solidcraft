@@ -3431,3 +3431,46 @@ fn overlapping_holes_inside_a_wide_bend_never_take_the_whole_bend() {
     run(&mut old, "edit.undo", json!({}));
     assert!((exact_volume(&old) - rebuilt).abs() < 0.05, "rebuilt: {} against {rebuilt}", exact_volume(&old));
 }
+
+/// #39922. A plate 100 x 60 x 2 with a flange along x = 20 to 80 of its edge at y = 0, and a cut
+/// from the flange's own start at x = 20 to `to`, which ends on the line of that edge: its end wall
+/// is one face with the plate's edge beside the flange. It takes the flange and its bend as far as
+/// it reaches and nothing of the plate, so what stays of the flange is its share by length.
+/// `sheet-cut-on-the-plates-edge-0.70.0.sc` is the cut to x = 50 saved by the 0.70.0 release, which
+/// lost the plate: it opens as saved, says that it came out differently, and Undo shows it right.
+#[test]
+fn a_cut_that_ends_on_the_line_of_the_plates_edge_takes_the_bend() {
+    let mut rebuilt = Vec::new();
+    for (to, left) in [(50.0, 0.5), (35.0, 0.75)] {
+        let mut s = session();
+        rule(&mut s, "Test", 2.0, 0.44, 2.0, 0.5);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "Base", "body_name": "Plate"}));
+        let plate = 100.0 * 60.0 * 2.0;
+        assert!((exact_volume(&s) - plate).abs() < 1e-6 * plate);
+        let edge = json!({"type": "edge", "edges": [[50, 0, 2]], "height": 20, "position": "bend_outside", "start_setback": 20,
+            "end_setback": 20, "bend_relief_shape": "tear", "name": "Flange"});
+        run(&mut s, "sheet.flange", edge);
+        let flange = exact_volume(&s) - plate;
+        assert!(flange > 1000.0, "{flange}");
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Notch"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, -60], "p1": [to, 0]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Notch", "operation": "cut", "distance": 300, "direction": "symmetric", "name": "Cut"}));
+        let (got, want) = (exact_volume(&s), plate + left * flange);
+        assert!((got - want).abs() < 1e-6 * want, "to {to}: {got}, not {want}");
+        rebuilt.push(got);
+    }
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-cut-on-the-plates-edge-0.70.0.sc");
+    let mut old = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut old, "doc.open", json!({"path": path}));
+    let saved = 1242.74334;
+    assert!((exact_volume(&old) - saved).abs() < 1e-3, "opened as saved: {}", exact_volume(&old));
+    let said = old.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    assert!((exact_volume(&old) - saved).abs() < 1e-3, "kept as saved: {}", exact_volume(&old));
+    run(&mut old, "edit.undo", json!({}));
+    assert!((exact_volume(&old) - rebuilt[0]).abs() < 1e-3, "rebuilt: {} against {}", exact_volume(&old), rebuilt[0]);
+}
