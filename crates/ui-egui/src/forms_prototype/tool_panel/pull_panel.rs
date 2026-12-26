@@ -106,18 +106,10 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     let r = crate::ui_kit::checkbox(ui, tr!(app, "forms.pull.clearance"), &mut inputs.clearance);
     crate::scenario::publish_handle("forms_pull_clearance", r.rect.center());
     ui.add(egui::Label::new(tr!(app, "forms.pull.help")).wrap());
-    if let Some(report) = shown(state) {
-        for (line, good) in lines(app, report) {
-            let tokens = Tokens::get();
-            let color = if good { tokens.text } else { tokens.warning };
-            ui.add(egui::Label::new(egui::RichText::new(line).color(color)).wrap());
-        }
+    if let Some(report) = shown_report(state) {
+        show_lines(ui, lines(app, report));
     }
     state.pull = Some(inputs);
-}
-/// The report of the preview on screen; none while its inputs are not the panel's.
-pub(super) fn shown(state: &State) -> Option<&serde_json::Value> {
-    state.report.as_ref().filter(|_| state.desired.is_some() && state.desired == state.applied && state.error.is_none())
 }
 /// The pull's result in words, and whether each line is good news.
 pub(super) fn lines(app: &SolveApp, report: &serde_json::Value) -> Vec<(String, bool)> {
@@ -178,7 +170,7 @@ pub(super) fn marks(report: &serde_json::Value) -> Vec<Vec3> {
 /// the target), outline the hovered and the picked faces, and mark where the preview misses its
 /// offset.
 pub(super) fn pointer(app: &SolveApp, ui: &egui::Ui, proj: &Proj, input: &crate::navigation::CameraInput, state: &mut State) {
-    for at in shown(state).map(marks).unwrap_or_default().into_iter().filter_map(|at| proj.to_screen(at)) {
+    for at in shown_report(state).map(marks).unwrap_or_default().into_iter().filter_map(|at| proj.to_screen(at)) {
         ui.painter().circle_stroke(at, 7.0, Stroke::new(2.5, Tokens::get().warning));
         ui.painter().circle_filled(at, 2.5, Tokens::get().warning);
     }

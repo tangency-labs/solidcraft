@@ -1158,6 +1158,12 @@ pub struct DriveJointParams {
     /// stops it at the last placement checked clear (`stopped_by_budget`). Default: false.
     #[serde(default)]
     pub stop_at_budget: Option<bool>,
+    /// Joints that keep the values they have now while the rest of a closed loop follows: the
+    /// second axis of a universal joint, say, while the first is driven. The drive stops where the
+    /// loop cannot close with them there. Not the driven joint, nor one a motion link sets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "JointKeyList")]
+    pub keep: Option<JointKeyList>,
 }
 
 fn drive_required(schema: &mut Schema) {
@@ -1197,6 +1203,7 @@ impl<'de> Deserialize<'de> for DriveJointParams {
             quiet: flag(&m, "quiet")?,
             continuous: flag(&m, "continuous")?,
             stop_at_budget: flag(&m, "stop_at_budget")?,
+            keep: listed(&m, "keep", |v| JointKeyList::read(v).map_err(|e| e.replace("`joints`", "`keep`")))?,
         })
     }
 }
@@ -1578,6 +1585,12 @@ pub struct ListedJoint {
     pub angle: f64,
     /// Whether the joint is suppressed (it places nothing).
     pub suppressed: bool,
+    /// Whether the joint places nothing now though it isn't suppressed itself: a part it joins is
+    /// not placed (the active configuration suppresses it, the pattern that placed it is
+    /// suppressed or rolled back, or nothing places the component it is in), or the position marker it is held from is rolled back. Left
+    /// out when it isn't.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inactive: bool,
     /// Whether the joint is shown in the viewport.
     pub visible: bool,
     /// The direction in the world along which `offset` is measured (a's frame z), `null` when a's
@@ -1748,8 +1761,8 @@ pub struct ListJointsParams {
     /// `component.unlock` removes them). Rigid joints between top-level parts stay. Default: false.
     #[serde(default)]
     pub exclude_rigid_groups: Option<bool>,
-    /// Keep only joints that let something move: leave out rigid joints and suppressed joints (a
-    /// suppressed joint places nothing). Default: false.
+    /// Keep only joints that let something move: leave out rigid joints, suppressed joints and
+    /// `inactive` ones (they place nothing). Default: false.
     #[serde(default)]
     pub moving_only: Option<bool>,
     /// Keep only joints with an end at one of these occurrences (by id or name) or at an
@@ -1801,7 +1814,7 @@ pub struct InspectJointParams {
     /// Not used with `joint`.
     #[serde(default)]
     pub exclude_rigid_groups: Option<bool>,
-    /// As `joint.list`'s: leave out rigid and suppressed joints. Not used with `joint`.
+    /// As `joint.list`'s: leave out rigid, suppressed and inactive joints. Not used with `joint`.
     #[serde(default)]
     pub moving_only: Option<bool>,
     /// As `joint.list`'s: only joints with an end at (or inside) one of these occurrences. Not
@@ -2018,6 +2031,10 @@ pub struct InspectedJoint {
     pub kind: JointKind,
     /// Whether the joint is suppressed.
     pub suppressed: bool,
+    /// As in `joint.list`: the joint places nothing now though it isn't suppressed itself. Left
+    /// out when it isn't so.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inactive: bool,
     /// Whether the joint is shown in the viewport.
     pub visible: bool,
     /// Whether b's z lies along a's.
@@ -2087,6 +2104,23 @@ pub struct HeldValue {
     pub why: String,
 }
 
+/// Another joint's value that a drive changed: the joint is in a closed loop with the driven one.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FollowedValue {
+    /// The joint, by id.
+    pub joint: u64,
+    /// The joint's name.
+    pub joint_name: String,
+    /// The coordinate's name.
+    pub name: String,
+    /// The value it had before the drive, in `unit`.
+    pub from: f64,
+    /// The value it has now, in `unit`.
+    pub to: f64,
+    /// `deg` or `mm`.
+    pub unit: ValueUnit,
+}
+
 /// Where contact stopped a drive.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ContactStop {
@@ -2143,8 +2177,17 @@ pub struct DriveJointResult {
     /// Each driven value that ended up elsewhere than asked, and why. Left out when there is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<Vec<HeldValue>>,
+    /// The values of other joints the drive changed, because a closed loop joins them to the driven
+    /// one, at most 100. A value a motion link sets is not listed. Left out when there is none, and
+    /// for a `continuous` call. `keep` holds a joint where it is instead.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub followed: Vec<FollowedValue>,
+    /// How many more there are than `followed` lists. Left out when it lists them all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub followed_omitted: Option<usize>,
     /// Why the joint can move nothing: it is suppressed, its origins are lost, its chain joins
-    /// nothing grounded, or, when nothing moved, the first held value's reason.
+    /// nothing grounded, the position marker it is held from is rolled back, or, when nothing
+    /// moved, the first held value's reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// The occurrence joined to nothing grounded, when that is the reason.

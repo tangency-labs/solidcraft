@@ -3,7 +3,8 @@
 //! the inputs (`solidcraft_kernel_solidcore::checks`), and has the adapter adopt what it made;
 //! else solidcore runs it.
 //!
-//! Faces taken out or away: [`copy_faces`], [`unstitch`], [`remove_faces`], [`reverse_faces`].
+//! Faces taken out or away: [`copy_faces`], [`unstitch`], [`unstitch_edges`], [`remove_faces`],
+//! [`reverse_faces`].
 //! Faces added or grown: [`patch_edges`], [`patch_edges_on_face`], [`extend`],
 //! [`extend_surface`], [`extend_surface_growing_target`], [`blend_between`].
 //! Bodies joined or reshaped: [`stitch`], [`morph_surface`].
@@ -164,6 +165,17 @@ pub fn unstitch(body: &Body, at: &[Vec3]) -> Result<(Vec<Body>, Option<Body>)> {
     crate::held_kernel::reran("unstitch", || adapter::unstitch(body, at))
 }
 
+/// A body opened along the picked edges: each picked edge an open edge of each face it bounded,
+/// and each set of faces the cuts separate off a surface body of its own; the faces left, one body
+/// ([`adapter::unstitch_edges`]). Solidcore runs it: no kernel interface takes it yet.
+///
+/// # Errors
+/// The kernel's refusal (a point near no edge, an edge open already, a solid with a cavity).
+pub fn unstitch_edges(body: &Body, at: &[Vec3]) -> Result<(Vec<Body>, Option<Body>)> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Split);
+    crate::held_kernel::reran("unstitch edges", || adapter::unstitch_edges(body, at))
+}
+
 /// A surface body with the picked faces turned over ([`adapter::reverse_faces`]).
 ///
 /// # Errors
@@ -204,6 +216,28 @@ pub fn stitch(bodies: &[&Body], tol: f64) -> Result<Body> {
     crate::held_kernel::reran("stitch", || adapter::stitch(bodies, tol))
 }
 
+/// [`stitch`], the faces numbered by the `rank` of the body each came from
+/// ([`adapter::surfaces::stitch_ranked`]).
+///
+/// # Errors
+/// [`stitch`]'s.
+pub fn stitch_ranked(bodies: &[&Body], tol: f64, rank: &[usize]) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
+    checks::stitch(bodies.len())?;
+    crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_ranked(bodies, tol, rank))
+}
+
+/// The body each face of `bodies` sewn as [`stitch`] sews them comes from, in face order
+/// ([`adapter::surfaces::stitch_order`]).
+///
+/// # Errors
+/// The kernel's refusal (no bodies, or ones it cannot sew).
+pub fn stitch_order(bodies: &[&Body], tol: f64) -> Result<Option<Vec<usize>>> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
+    checks::stitch(bodies.len())?;
+    crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_order(bodies, tol))
+}
+
 /// Sew for the explicit Sew command at its requested gap limit.
 ///
 /// # Errors
@@ -212,6 +246,18 @@ pub fn stitch_at_requested_tolerance(bodies: &[&Body], tol: f64) -> Result<Body>
     let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
     checks::stitch(bodies.len())?;
     crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_at_requested_tolerance(bodies, tol))
+}
+
+/// Surface bodies sewn as [`stitch`] sews them (with `requested`, as
+/// [`stitch_at_requested_tolerance`]), a result whose shells close staying a surface with nothing
+/// inside ([`adapter::surfaces::stitch_as_surface`]).
+///
+/// # Errors
+/// The kernel's refusal when the bodies cannot be sewn.
+pub fn stitch_as_surface(bodies: &[&Body], tol: f64, requested: bool) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
+    checks::stitch(bodies.len())?;
+    crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_as_surface(bodies, tol, requested))
 }
 
 /// A planar surface's picked straight edges moved outward by `distance` ([`adapter::extend`]).
@@ -262,6 +308,15 @@ pub fn extend_surface_growing_target(body: &Body, at: &[Vec3], opts: &adapter::E
 pub fn extend_surface_noted(body: &Body, at: &[Vec3], opts: &adapter::ExtendOptions<'_>) -> Result<(Body, Vec<crate::ExtendNote>)> {
     crate::result_versions::mark_family(crate::result_versions::Family::Offset);
     adapter::extend_surface_noted(body, at, opts)
+}
+
+/// Where the sheet `out`, extended from `body`, now runs through another of its own faces
+/// ([`adapter::extension_crossings`]): a point for each pair of faces that did not cross before.
+///
+/// # Errors
+/// The work was stopped.
+pub fn extension_crossings(body: &Body, out: &Body) -> Result<Vec<Vec3>> {
+    adapter::extension_crossings(body, out)
 }
 
 /// A blend surface between edge chains of two bodies, sewn to them when `stitch` says, with the
