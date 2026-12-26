@@ -55,8 +55,8 @@ pub struct Contact {
 pub struct Plan {
     /// The profile frame in author coordinates.
     pub plane: Plane,
-    /// Plate outline.
-    pub profile: Region2,
+    /// Plate outline, or why these sizes leave none: the contacts are known all the same.
+    pub profile: Result<Region2>,
     /// Lower extrusion level.
     pub start: f64,
     /// Upper extrusion level.
@@ -381,22 +381,18 @@ fn contact(face: &Face, origin: Vec3, leg: Vec3, direction: Vec3, along: [f64; 2
     })
 }
 
-/// Where a gusset stands on its two faces: the joint's origin and direction, each leg's direction,
-/// the plate's sides along the joint, and the exact contact strips.
-struct Stand {
-    origin: Vec3,
-    direction: Vec3,
-    legs: [Vec3; 2],
-    sides: [f64; 2],
-    contacts: [Contact; 2],
+/// The plate's outline through `points`, clockwise.
+fn outline(mut points: Vec<Vec2>) -> Result<Region2> {
+    points.reverse();
+    let outer = counter_clockwise(polygon(&points))?;
+    if loop_signed_area(&outer)? < 1e-6 {
+        return Err(invalid("gusset profile has no usable area"));
+    }
+    Ok(Region2 { outer, holes: Vec::new() })
 }
 
-/// The exact contact strips alone, also for sizes whose outline [`plan`] refuses.
-pub fn contacts(faces: [&Face; 2], d: Dimensions, placement: Placement) -> Result<[Contact; 2]> {
-    stand(faces, d, placement).map(|s| s.contacts)
-}
-
-fn stand([a, b]: [&Face; 2], d: Dimensions, placement: Placement) -> Result<Stand> {
+/// Construct the profile and exact contact strips; ops checks each strip's remaining area.
+pub fn plan([a, b]: [&Face; 2], d: Dimensions, placement: Placement) -> Result<Plan> {
     let Dimensions { leg1: l1, leg2: l2, thickness: t, relief: r, clip: c, offset } = d;
     for (value, positive) in [(l1, true), (l2, true), (t, true), (r, false), (c, false), (offset, false)] {
         if !value.is_finite() || value.abs() > 1e6 || (positive && value < 0.01) {
@@ -433,13 +429,6 @@ fn stand([a, b]: [&Face; 2], d: Dimensions, placement: Placement) -> Result<Stan
         Placement::Negative => (-t, 0.0),
     };
     let contacts = [contact(a, origin, u, direction, [r, l1 - c], [start, end])?, contact(b, origin, v, direction, [r, l2 - c], [start, end])?];
-    Ok(Stand { origin, direction, legs: [u, v], sides: [start, end], contacts })
-}
-
-/// Construct the profile and exact contact strips; ops checks each strip's remaining area.
-pub fn plan(faces: [&Face; 2], d: Dimensions, placement: Placement) -> Result<Plan> {
-    let Dimensions { leg1: l1, leg2: l2, relief: r, clip: c, .. } = d;
-    let Stand { origin, direction, legs: [u, v], sides: [start, end], contacts } = stand(faces, d, placement)?;
     let x = u.normalized().ok_or_else(|| invalid("gusset plane is degenerate"))?;
     let n = x.cross(direction.cross(u)).normalized().ok_or_else(|| invalid("gusset plane is degenerate"))?;
     let y = n.cross(x).normalized().ok_or_else(|| invalid("gusset plane is degenerate"))?;
@@ -447,9 +436,6 @@ pub fn plan(faces: [&Face; 2], d: Dimensions, placement: Placement) -> Result<Pl
     let (p1, p2) = (u * l1, v * l2);
     let diagonal = p2 - p1;
     let distance = diagonal.length();
-    if distance <= 2.0 * c {
-        return Err(invalid("outer clipping consumes the gusset diagonal"));
-    }
     let mut points = vec![u * r];
     if c > 0.0 {
         points.extend([p1 - u * c, p1 + diagonal * (c / distance), p2 - diagonal * (c / distance), p2 - v * c]);
@@ -459,13 +445,9 @@ pub fn plan(faces: [&Face; 2], d: Dimensions, placement: Placement) -> Result<Pl
     if r > 0.0 {
         points.push(v * r);
     }
-    let mut points: Vec<_> = points.into_iter().map(|p| Vec2::new(p.dot(x), p.dot(y))).collect();
-    points.reverse();
-    let outer = counter_clockwise(polygon(&points))?;
-    if loop_signed_area(&outer)? < 1e-6 {
-        return Err(invalid("gusset profile has no usable area"));
-    }
-    Ok(Plan { plane, profile: Region2 { outer, holes: Vec::new() }, start, end, contacts })
+    let points = points.into_iter().map(|p| Vec2::new(p.dot(x), p.dot(y))).collect();
+    let profile = if distance <= 2.0 * c { Err(invalid("outer clipping consumes the gusset diagonal")) } else { outline(points) };
+    Ok(Plan { plane, profile, start, end, contacts })
 }
 
 #[cfg(test)]

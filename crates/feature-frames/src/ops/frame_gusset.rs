@@ -128,6 +128,7 @@ pub fn support(frames: &SupportFrames, faces: &[Vec<Vec<Seg2>>]) -> Result<Suppo
 /// underlying planar Boolean's error. No document state is modified.
 pub fn prepare(supports: [&Support; 2], dimensions: Dimensions, placement: Placement) -> Result<Prepared> {
     let plan = geometry::plan(supports.map(|s| &s.0), dimensions, placement)?;
+    let profile = plan.profile?;
     for (support, contact) in supports.into_iter().zip(&plan.contacts) {
         if !covered(support, contact)? {
             let fits =
@@ -135,7 +136,7 @@ pub fn prepare(supports: [&Support; 2], dimensions: Dimensions, placement: Place
             return Err(GussetFailure::Refused(format!("gusset contact must fit entirely on both selected faces; {fits}")));
         }
     }
-    Ok(Prepared { plane: plan.plane, profile: plan.profile, start: plan.start, end: plan.end })
+    Ok(Prepared { plane: plan.plane, profile, start: plan.start, end: plan.end })
 }
 
 /// Whether the support's material covers the whole contact strip.
@@ -166,7 +167,7 @@ fn largest_fit(supports: [&Support; 2], wanted: Dimensions, placement: Placement
     };
     // Only the contact strips are searched: two short legs whose outline a large clipping would use
     // up are no reason to stop.
-    let fits = |side: usize, d: Dimensions| geometry::contacts(faces, d, placement).is_ok_and(|contacts| lies(side, &contacts));
+    let fits = |side: usize, d: Dimensions| geometry::plan(faces, d, placement).is_ok_and(|plan| lies(side, &plan.contacts));
     let with_leg = |side: usize, d: Dimensions, leg: f64| if side == 0 { Dimensions { leg1: leg, ..d } } else { Dimensions { leg2: leg, ..d } };
     // The thickness first, at the shortest legs: a plate thicker than the face fits with no leg.
     let mut best = wanted;
@@ -178,7 +179,7 @@ fn largest_fit(supports: [&Support; 2], wanted: Dimensions, placement: Placement
     best.leg2 = largest(shortest, wanted.leg2, |leg| fits(1, with_leg(1, legs, leg)))?;
     // Only what builds together is suggested.
     let plan = geometry::plan(faces, best, placement).ok()?;
-    if ![0, 1].into_iter().all(|side| lies(side, &plan.contacts)) {
+    if plan.profile.is_err() || ![0, 1].into_iter().all(|side| lies(side, &plan.contacts)) {
         return None;
     }
     let sizes: Vec<String> =
