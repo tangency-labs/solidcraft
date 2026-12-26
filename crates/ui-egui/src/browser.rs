@@ -699,6 +699,11 @@ impl TreeState {
 
     fn remember(&mut self, key: &str) {
         self.content.current_mut().remember(key);
+        self.name_row(key);
+    }
+
+    /// Note a row's key by its identity in the panel, for a Shift range that names it.
+    pub(crate) fn name_row(&mut self, key: &str) {
         self.node_keys.entry(node_id(key)).or_insert_with(|| key.to_owned());
     }
 }
@@ -1014,6 +1019,17 @@ fn paste_item(app: &SolveApp, component: u64, scope: &str, folder: &str, group: 
 pub fn group_items(app: &SolveApp, id: ObjectId, scope: &str) -> Vec<Item> {
     let Some(g) = find_group(app, id) else { return Vec::new() };
     let mut v = Vec::new();
+    // One index of the design's names serves Move/Copy, the contents label and Isolate below.
+    let path = scope_path(scope);
+    let state = app.session.model.state();
+    let names = (!path.is_empty()).then(|| solidcraft_engine::doc::WorldNames::new(&app.session.doc, &state));
+    let placed = names.as_ref().map(|names| (names, path.as_slice()));
+    let bodies = group_bodies(app, &state, id, placed);
+    // First, as in a body's menu: every body in the group and the groups inside it (#36443).
+    if g.folder == "bodies" {
+        let free = !bodies.is_empty() && !bodies.iter().any(|b| app.session.visibility.locked_bodies.contains(b));
+        v.extend([Item::action("ui.moveBodies", "Move/Copy", "move").with(json!({ "bodies": bodies, "only": true })).on(free), Item::sep()]);
+    }
     // Paste beside Rename, as the clipboard sits beside Delete and Rename in every menu.
     if g.folder == "bodies" || g.folder == "sketches" {
         v.push(paste_item(app, g.component, scope, &g.folder, Some(id)));
@@ -1038,11 +1054,6 @@ pub fn group_items(app: &SolveApp, id: ObjectId, scope: &str) -> Vec<Item> {
         // The group itself: its items keep their own state.
         Item::action("ui.folderVisible", "Show/Hide", "eye").key("V").with(json!({ "key": format!("{scope}/g{id}") })),
     ]);
-    // One index of the design's names serves both the label and Isolate below.
-    let path = scope_path(scope);
-    let state = app.session.model.state();
-    let names = (!path.is_empty()).then(|| solidcraft_engine::doc::WorldNames::new(&app.session.doc, &state));
-    let placed = names.as_ref().map(|names| (names, path.as_slice()));
     // Everything in the group at once; Alt-click on the group's eye does the same (#26012).
     let label =
         if group_contents_shown_placed(app, id, scope, placed) { tr!("browser.group_contents_hide") } else { tr!("browser.group_contents_show") };
@@ -1050,7 +1061,7 @@ pub fn group_items(app: &SolveApp, id: ObjectId, scope: &str) -> Vec<Item> {
     contents.tip = Some(tr!("browser.group_contents_tip").into());
     v.push(contents);
     if g.folder == "bodies" {
-        v.push(isolate_bodies_item(app, &group_bodies(app, &state, id, placed)));
+        v.push(isolate_bodies_item(app, &bodies));
     } else if g.folder == "components" {
         let paths = crate::browser_search::component_group_paths(&app.session, id, &path);
         if let Some(first) = paths.first() {
@@ -1613,7 +1624,7 @@ pub(crate) fn present(
         .shrink(shrink)
         .events_per_row(true)
         // Not while the app's own name editor is open: it needs Enter, F2 and the arrows itself.
-        .keyboard(app.preferences.browser_arrow_keys && app.menu.rename.is_none())
+        .keyboard(app.preferences.navigation.browser_arrow_keys && app.menu.rename.is_none())
         // With a form open (Redefine Sketch Plane's too), Enter is its OK, as after a pick in the
         // view: a row clicked into it is not opened, which would drop the form. The arrows still
         // move through the rows.
@@ -1691,6 +1702,13 @@ fn click_select(app: &mut SolveApp, how: Option<&How>, sel: Option<Sel>) -> bool
         }
     }
     true
+}
+
+/// The joints whose rows these are, in the rows' order: the design's Joints folder keys a row
+/// `joint:<id>`, a placement's `<folder>/joint:<id>` ([`TreeState::name_row`]).
+pub(crate) fn joints_of_rows(app: &SolveApp, rows: &[NodeId]) -> Vec<u64> {
+    let key = |row: &NodeId| app.tree.node_keys.get(row);
+    rows.iter().filter_map(key).filter_map(|k| k.rsplit('/').next()?.strip_prefix("joint:")?.parse().ok()).collect()
 }
 
 fn sel_of_key(k: &str) -> Option<Sel> {
@@ -2038,7 +2056,7 @@ impl Lit {
                 // A picked face, edge or vertex lights the feature it belongs to (see
                 // `browser::features`), not the whole body as if the body were selected; its body
                 // keeps a faint bar. The origin's vertex belongs to no body.
-                Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => {
+                Sel::Face { body, .. } | Sel::CutFace { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => {
                     if !body.is_empty() {
                         holding.insert(Thing::Body(body.clone()));
                     }
@@ -2075,7 +2093,9 @@ impl Lit {
             selected.insert(thing);
         }
         let hovered = match &app.viewport.hover {
-            Some(Hit::Face { body, .. } | Hit::Edge { body, .. } | Hit::Vertex { body, .. }) => Some(Thing::Body(body.clone())),
+            Some(Hit::Face { body, .. } | Hit::CutFace { body, .. } | Hit::Edge { body, .. } | Hit::Vertex { body, .. }) => {
+                Some(Thing::Body(body.clone()))
+            }
             Some(
                 Hit::SketchPoint { sketch, .. }
                 | Hit::PlacedSketchPoint { sketch, .. }
@@ -3384,6 +3404,7 @@ fn occurrence_rows_inner(
         d.takes_components() || crate::dialogs_align::frames::picking(d) && matches!(d.kind, crate::dialogs::Kind::Align { components: true, .. })
     });
     let params = json!({"component": placement.component, "occurrence": placement.occurrence, "path": path});
+    let takes_components = takes_components || app.dialog.as_ref().is_some_and(crate::dialogs_align::cumulative::picking_frame);
     if r.radio {
         let _ = app.run("component.activate", params);
     } else if r.double && !takes_components && !app.session.doc.parts.contains_key(&placement.component) {
@@ -3817,6 +3838,12 @@ pub(crate) fn joint_origin_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: 
         {
             d.pick(&app.session, sel);
         } else if r.clicked || (r.secondary.is_some() && !selected) {
+            if r.clicked
+                && let Some(d) = app.dialog.as_mut().filter(|d| crate::dialogs_align::cumulative::picking_frame(d))
+            {
+                d.pick(&app.session, sel);
+                continue;
+            }
             if !matches!(r.how, Some(How::Toggle | How::RangeAdd(_))) {
                 app.tree.picked_canvases.clear();
                 app.tree.picked_joints.clear();
@@ -4801,6 +4828,18 @@ fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &m
     for name in saved {
         let shown = saved_section_shown(app, &name);
         let key = format!("saved_section:{name}");
+        let stale = app
+            .session
+            .doc
+            .saved_sections
+            .iter()
+            .find(|s| s.name == name)
+            .and_then(|s| s.planes.iter().filter_map(|p| p.attachment.as_ref()).find(|a| a.stale))
+            .map(|a| crate::ui_kit::StatusTip {
+                head: app.session.section_support_label(&a.support),
+                warning: Some(tr!("section.stale").into()),
+                ..Default::default()
+            });
         let r = node_row(
             rows,
             Spec { key: &key, ..Default::default() },
@@ -4812,6 +4851,8 @@ fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &m
                 name: true,
                 rename: true,
                 dim: !shown || !folder_shown,
+                status: stale.as_ref().map(|_| Status::Warning),
+                status_tip: stale.as_ref(),
                 ..Default::default()
             },
         );
@@ -5343,7 +5384,8 @@ struct Entry {
     target: Option<Target>,
     /// Bodies lit when the row is hovered.
     bodies: Vec<String>,
-    /// A body whose import found flaws in its part: the row's warning mark says what they are.
+    /// A body whose import found flaws in its part: the row's tooltip says what they are, and its
+    /// warning mark that some remain.
     defect: Option<crate::ui_kit::StatusTip>,
 }
 
@@ -6082,7 +6124,7 @@ fn entry_row(
             badges,
             mark,
             emphasis,
-            status: e.defect.as_ref().map(|_| Status::Warning),
+            status: e.defect.as_ref().and_then(|tip| tip.warning.as_ref()).map(|_| Status::Warning),
             status_tip: e.defect.as_ref(),
             ..Default::default()
         },
@@ -6646,12 +6688,24 @@ pub fn save_as_question(name: &str, extension: &str) -> String {
 /// commands that add no undo step still ask: some end a mode that moved parts (Finish Assemble)
 /// or write the shown model out (Save, the exports).
 pub fn needs_capture(app: &SolveApp, what: &str) -> bool {
+    app.session.has_uncaptured_positions() && changes_or_writes(what) && app.tree.capture_prompt.is_none()
+}
+
+/// [`needs_capture`] with a dragged part's release still computing applied first: the design does
+/// not have its move yet, and a file saved without the question would not hold it.
+pub(crate) fn asks_capture(app: &mut SolveApp, what: &str) -> bool {
+    if changes_or_writes(what) {
+        crate::joint_drag::land(app);
+    }
+    needs_capture(app, what)
+}
+
+fn changes_or_writes(what: &str) -> bool {
     let reads = solidcraft_engine_app::find_command(what).is_some_and(|spec| {
         spec.effect == solidcraft_engine::plugin::Effect::Read
             || (!spec.undoable && (spec.id.starts_with("inspect.") || matches!(spec.id, "component.properties" | "contact.check")))
     });
-    app.session.has_uncaptured_positions()
-        && !reads
+    !reads
         && !matches!(
             what,
             "component.capture_position"
@@ -6675,7 +6729,6 @@ pub fn needs_capture(app: &SolveApp, what: &str) -> bool {
                 | "edit.undo"
                 | "edit.redo"
         )
-        && app.tree.capture_prompt.is_none()
 }
 
 /// Answer the Capture Position question: `capture`, `revert` or `cancel`. The waiting command

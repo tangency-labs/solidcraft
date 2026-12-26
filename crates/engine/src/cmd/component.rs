@@ -77,7 +77,7 @@ pub(super) mod placing;
 #[path = "component_properties.rs"]
 pub(super) mod properties;
 #[path = "component_reparent.rs"]
-mod reparent;
+pub(super) mod reparent;
 #[path = "component_reparent_items.rs"]
 mod reparent_items;
 #[path = "component_sketches_to_parts.rs"]
@@ -229,7 +229,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&DELETE_CONTRACT)
         .output(output_schema_for::<DeleteResult>)
         .params(
-            "component: deletes it, its subcomponents, their placements and features, the joints and motion records on those \
+            "component: id or name, or components: [ids or names] (deleted together: the design is computed once, not once for \
+             each); deletes it, its subcomponents, their placements and features, the joints and motion records on those \
              placements, and the components' images and decals; a part that a component outside it still places stays. Timeline \
              folders it empties go too, and the design becomes active when the active component went. Refused for the design \
              itself, for a component a linked design keeps, and for one that supplies a body transfer recorded outside it → \
@@ -934,16 +935,24 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
     reply(RenameResult { component: id, name: name.to_string(), param_warnings: Vec::new() })
 }
 
-/// `component.delete`: removes a component with its subcomponents, occurrences and features.
-/// The design becomes the active component when the active one was among them.
+/// `component.delete`: removes a component, or each of a list, with its subcomponents, occurrences
+/// and features. The design becomes the active component when the active one was among them.
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.delete";
-    let id = component(s, p, "component", cmd)?;
+    // A list is resolved whole against the design as it is, before anything goes.
+    let ids = match (p.get("component"), p.get("components")) {
+        (Some(_), Some(_)) => return Err(bad(cmd, "give `component` or `components`, not both")),
+        (None, Some(Value::Array(list))) if !list.is_empty() && list.len() <= 10_000 => {
+            list.iter().map(|c| component(s, &json!({"component": c}), "component", cmd)).collect::<Result<Vec<_>>>()?
+        }
+        (None, Some(_)) => return Err(bad(cmd, "`components` must be a list of component ids or names")),
+        (_, None) => vec![component(s, p, "component", cmd)?],
+    };
     // What built before and fails now is named in the reply, as `timeline.delete` names it: a plane
     // made on the component's origin, and what was built on that plane, are left failing.
     let worked = super::working_features(s);
     let rolled_back = s.doc.marker.is_some().then(|| (s.doc.clone(), s.model.clone()));
-    let mut deleted = delete_components(s, &[id], cmd)?;
+    let mut deleted = delete_components(s, &ids, cmd)?;
     s.refresh();
     let failing = match &rolled_back {
         Some((before_doc, before)) => super::newly_failing_in_history(s, before_doc, before),
@@ -1022,19 +1031,21 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
         if removed.features.contains(feat) {
             d.materials.remove(body);
             d.appearances.bodies.remove(body);
+            d.identification.bodies.remove(body);
             d.appearances.faces.retain(|face| face.body != *body);
         }
     }
     for (feature, made, skipped) in imported {
-        // A body an outside Import keeps building only drops its material and appearances when it
-        // is one of the skipped (deleted) parts; a surviving feature's body keeps what it was
-        // assigned.
+        // A body an outside Import keeps building only drops its material, appearances and
+        // identification colour when it is one of the skipped (deleted) parts; a surviving
+        // feature's body keeps what it was assigned.
         if let Some(f) = d.feature(feature) {
             let slots = f.body_name_slots(made.len());
             for (slot, name) in slots.iter().zip(&made) {
                 if skipped.contains(&(*slot as u64)) {
                     d.materials.remove(name);
                     d.appearances.bodies.remove(name);
+                    d.identification.bodies.remove(name);
                     d.appearances.faces.retain(|face| face.body != *name);
                 }
             }
@@ -1374,13 +1385,15 @@ pub(super) fn copy_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
     let id = s.doc_mut().add_occurrence(comp, parent, m)?;
     // A copy of a flexible occurrence of a linked subassembly is flexible too, in the same pose.
     super::component_link::copied_occurrence(s, src.id, id)?;
+    let from = source_path.unwrap_or_else(|| [s.doc.first_path(src.parent), vec![src.id]].concat());
+    let to = [s.doc.first_path(parent), vec![id]].concat();
+    // The parts and folders hidden inside the source placement are hidden in the copy (#37526).
+    s.hide_copied_placements((&from, &to), true, Some);
     // What marks the source placement's bodies (hidden, locked, see-through), marks the copy's
     // (#25107). Naming every placed body is only worth it when something is marked; otherwise
     // every copy paid for the whole design.
     let marks = crate::occurrences::BodyMarks::of(&s.visibility);
     if !marks.is_empty() {
-        let from = source_path.unwrap_or_else(|| [s.doc.first_path(src.parent), vec![src.id]].concat());
-        let to = [s.doc.first_path(parent), vec![id]].concat();
         let before = s.placed_body_names();
         s.mark_copied_bodies(&before, &marks, (&from, &to), |b| Some(b.to_string()), Some);
     }
@@ -2619,6 +2632,9 @@ fn set_color(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let c = s.doc_mut().components.iter_mut().find(|c| c.id == id).ok_or_else(|| bad(cmd, "choose a component below the design root"))?;
     c.identification_color = color;
+    if color.is_none() {
+        s.doc_mut().identification.assemblies.remove(&id);
+    }
     reply(SetColorResult { component: id, color: s.doc.component_identification_color(id), own: color.is_some(), param_warnings: Vec::new() })
 }
 

@@ -2517,9 +2517,10 @@ EOF
     #[test]
     fn a_drawing_only_readable_thinned_is_read_thinned() {
         let _turn = SKETCH_LIMIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let ctrl: Vec<(f64, f64)> = (0..1200).map(|i| (f64::from(i), f64::from(i % 7) * 3.0)).collect();
+        // A long spline in few copies: past the reader's limit whole, and little to draw once thinned.
+        let ctrl: Vec<(f64, f64)> = (0..12_000).map(|i| (f64::from(i), f64::from(i % 7) * 3.0)).collect();
         let dxf = format!(
-            "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nB\n10\n0\n20\n0\n{}0\nENDBLK\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nINSERT\n2\nB\n10\n0\n20\n0\n70\n2000\n71\n1\n44\n0\n45\n0\n0\nENDSEC\n0\nEOF\n",
+            "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nB\n10\n0\n20\n0\n{}0\nENDBLK\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nINSERT\n2\nB\n10\n0\n20\n0\n70\n200\n71\n1\n44\n0\n45\n0\n0\nENDSEC\n0\nEOF\n",
             spline_dxf(8, 3, &ctrl, &[], &[])
         );
         assert!(solidcraft_io::read_dxf(&dxf).is_err() && solidcraft_io::read_dxf_thinned(&dxf).is_ok(), "the case this test is about");
@@ -4574,6 +4575,6 @@ EOF
     fn a_bulge_whose_arc_centre_is_out_of_reach_names_the_range() {
         let dxf = "0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n90\n2\n70\n0\n10\n0\n20\n0\n42\n1e-9\n10\n10\n20\n0\n0\nENDSEC\n0\nEOF\n";
         let e = Session::default().execute("sketch.insert_dxf", &json!({"text": dxf})).unwrap_err().to_string();
-        assert!(e.contains("[5.0, 2500000000.0]") && e.contains("outside the range of a sketch (+-1000000000 mm)"), "{e}");
+        assert!(e.contains("[5.0, 2500000000.0]") && e.contains("outside the range of a sketch (±1000000000 mm)"), "{e}");
     }
 }
