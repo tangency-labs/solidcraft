@@ -6041,10 +6041,12 @@ mod tests {
         settle(h);
     }
 
-    /// Section Analysis starts while a Form is open. Its dialog takes the view's clicks (a design
-    /// face for its plane) and Escape, and the cage and its selection stay as they were.
+    /// Section Analysis starts while a Form is open. Its dialog takes the view's clicks (an origin
+    /// plane and a point of the design) and Escape, and the cage and its selection stay as they were.
     #[test]
     fn section_analysis_opens_over_a_form_and_its_dialog_has_the_pointer_and_escape() {
+        use solidcraft_engine::Sel;
+
         let mut h = crate::scenario::Harness::new();
         h.call("ui.resize", json!({"width":1280,"height":720}));
         h.app.run("solid.box", json!({"corner":[30,-10,-10],"length":20,"width":20,"height":20,"body_name":"Reference"})).unwrap();
@@ -6065,7 +6067,8 @@ mod tests {
         assert_eq!(h.app.forms_prototype.elements, BTreeSet::from([Element::Face(0)]), "the click was the dialog's, not the cage's");
         view_click(&mut h, reference);
         let items = &h.app.dialog.as_ref().unwrap().inputs[0].items;
-        assert!(matches!(items.as_slice(), [solidcraft_engine::Sel::Face { body, .. }] if body == "Reference"), "{items:?}");
+        // The origin's XZ plane, through the Form, then the point in the middle of the design's face.
+        assert!(matches!(items.as_slice(), [Sel::Plane { name, .. }, Sel::Vertex { body, .. }] if name == "XZ" && body == "Reference"), "{items:?}");
         assert!(!cage_is_filled(&mut h.app, &proj), "the dialog's cut opens the cage");
         h.frame_with(crate::test_support::key(egui::Key::Delete));
         h.frame_with(crate::test_support::key(egui::Key::Escape));
