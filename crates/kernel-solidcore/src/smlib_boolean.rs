@@ -9,7 +9,7 @@
 
 pub(crate) use smlib::{boolean as smlib_boolean, cut_in_turn, stopped, union_all as smlib_union_all};
 #[cfg(test)]
-pub(crate) use smlib::{boolean_as_read, refuse_ahead, tries};
+pub(crate) use smlib::{boolean_as_read, possible, refuse_ahead, tries};
 
 mod smlib {
     use solidcraft_smlib::{BooleanOp, CheckLevel};
@@ -179,9 +179,15 @@ mod smlib {
         let attempt = || solidcore_ops::session::settling_poles(contacts, integrates);
         if op == BoolOp::Cut && [a, b].into_iter().any(has_ball_face) && AHEAD.with(|h| h.borrow().is_some()) {
             // judged later, beside the cuts after it ([`cut_in_turn`]); a cut that fails is tried
-            // the second way now
-            let made = attempt();
+            // the second way now, as is one that met a tube and a ball nearly tangent all round and
+            // measures what no cut can ([`settled_on_tilted_tubes`])
+            let met = std::cell::Cell::new(false);
+            let made = solidcore_ops::session::settling_tilted_tubes(attempt, attempt, |_| {
+                met.set(true);
+                true
+            });
             match &made {
+                Ok(left) if met.get() && !possible(op, left.as_ref(), &[a, b]) => {}
                 Ok(Some(body)) => {
                     let unjudged = Unjudged { operands: [a.clone(), b.clone()], made: body.clone() };
                     AHEAD.with(|h| {
@@ -237,8 +243,11 @@ mod smlib {
     /// Whether `made` (`None`: nothing is left) measures what `op` of `operands` can: a union holds
     /// its largest piece and at most all of them, a cut leaves at most the first and takes off at
     /// most the second, and what two bodies share is in the smaller. `true` where a volume cannot
-    /// be told.
-    fn possible(op: BoolOp, made: Option<&Body>, operands: &[&Body]) -> bool {
+    /// be told, and where one of them is a sheet, which has none.
+    pub(crate) fn possible(op: BoolOp, made: Option<&Body>, operands: &[&Body]) -> bool {
+        if operands.iter().copied().chain(made).any(|b| b.material_region_count() == 0) {
+            return true;
+        }
         let volumes: Option<Vec<f64>> = operands.iter().map(|b| b.measured_volume().ok()).collect();
         let (Some(volumes), Ok(volume)) = (volumes, made.map_or(Ok(0.0), Body::measured_volume)) else { return true };
         let all: f64 = volumes.iter().sum();
@@ -250,7 +259,8 @@ mod smlib {
             BoolOp::Cut => (2.0 * first - all, first),
             BoolOp::Intersect => (0.0, smallest),
         };
-        let slack = LOST * smallest;
+        // (the volumes of the large bodies are only integrated to a share of theirs)
+        let slack = LOST * smallest + MEASURED * all;
         volume >= least - slack && volume <= most + slack
     }
 
@@ -258,6 +268,10 @@ mod smlib {
     /// hold it: far above what the volumes are integrated to (1e-8) and what an edge moved within
     /// the bodies' tolerances takes away, far below a face or a piece gone missing.
     const LOST: f64 = 1e-4;
+
+    /// How closely the volumes [`possible`] compares are known, as a share of all of them: ten times
+    /// what they are integrated to.
+    const MEASURED: f64 = 1e-7;
 
     /// How far (as a share of its volume) a union must stand clear of every piece by the rough
     /// volumes to hold it without a closer look: ten times what those are measured to.
