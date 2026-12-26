@@ -168,6 +168,78 @@ pub fn lost_manifold(
     Ok(Some(crate::error::offset::Unsoundness::NotManifoldSolid))
 }
 
+/// Whether a body an operation built has a face whose parameter domain has no area (a point,
+/// or no width in u or v) or an edge whose parameter interval is empty: the domains and
+/// intervals the body's record carries as they are ([`crate::topology::face::p2::uv_domain`],
+/// [`crate::topology::edge::interval`]), which no valid record has (its validation asks each
+/// to be an interval with `min < max`, `cad_values::brep::check_interval`; a plane's domain is
+/// written with its ends in order, so only ends that coincide are empty there). Such a body
+/// can be closed and manifold and still have no valid record: the check a shell's final gate
+/// makes (`offset::offset_executive::p2`, solidcraft#35746), one pass over the faces and edges
+/// that evaluates no geometry. The first face found is named by its surface kind; `None` when
+/// every face and edge has its extent.
+///
+/// # Errors
+///
+/// [`crate::error::SolidError::NotFound`] for a dangling id.
+pub fn empty_parameters(b: &Brep) -> Result<Option<crate::error::offset::Unsoundness>> {
+    use crate::error::offset::Unsoundness;
+    use crate::surface::surface::SurfaceKind;
+    use crate::topology::face::p2 as face2;
+    use std::cmp::Ordering;
+    // not `lo < hi` (a NaN end included), as the record's validation asks
+    let empty = |lo: f64, hi: f64| lo.partial_cmp(&hi) != Some(Ordering::Less);
+    // a plane's domain goes to the record scaled and its ends put in order
+    // (`surface::face_surface::record_face`): only ends that coincide (or a NaN) are empty
+    let flat = |lo: f64, hi: f64| lo.partial_cmp(&hi).is_none_or(Ordering::is_eq);
+    for f in crate::topology::brep::p1::faces(b, None)? {
+        // a face without a surface has no record at all: the export says so
+        let Some(s) = face2::surface(b, f)? else {
+            continue;
+        };
+        let d = face2::uv_domain(b, f)?;
+        let no_area = if matches!(s.kind(), SurfaceKind::Plane(_)) {
+            flat(d.u_min(), d.u_max()) || flat(d.v_min(), d.v_max())
+        } else {
+            empty(d.u_min(), d.u_max()) || empty(d.v_min(), d.v_max())
+        };
+        if no_area {
+            let surface = surface_noun(s);
+            return Ok(Some(Unsoundness::FaceWithoutArea { surface }));
+        }
+    }
+    for e in crate::topology::brep::p1::edges(b, None)? {
+        let i = crate::topology::edge::interval(b, e)?;
+        if empty(i.min(), i.max()) {
+            return Ok(Some(Unsoundness::EdgeWithoutInterval));
+        }
+    }
+    Ok(None)
+}
+
+/// A surface's kind in words, as a refusal names a face by it ([`empty_parameters`]).
+fn surface_noun(s: &crate::surface::surface::Surface) -> &'static str {
+    use crate::surface::surface::SurfaceKind;
+    if s.procedural_blend().is_some() {
+        return "round";
+    }
+    match s.kind() {
+        SurfaceKind::Plane(_) => "plane",
+        SurfaceKind::Cone(c) if c.is_cylinder_class() => "cylinder",
+        SurfaceKind::Cone(_) => "cone",
+        SurfaceKind::Sphere(_) | SurfaceKind::BallPatch(_) => "sphere",
+        SurfaceKind::Torus(_) => "torus",
+        SurfaceKind::SurfOfRevolution(_) => "surface of revolution",
+        SurfaceKind::SurfOfExtrusion(_) => "surface of extrusion",
+        SurfaceKind::OffsetSurface(_) => "offset surface",
+        SurfaceKind::ProceduralBlend(_) => "round",
+        SurfaceKind::BSpline(_)
+        | SurfaceKind::CurveBounded(_)
+        | SurfaceKind::Step(_)
+        | SurfaceKind::SrfInVolume(_) => "spline surface",
+    }
+}
+
 /// The sign of the manifold solid `b`'s volume, from its certified enclosure
 /// ([`crate::mass::enclosure::volume_sign`]): positive or negative where the enclosure
 /// proves it, undecided where it still holds 0 after its budget. A face whose net is
@@ -179,4 +251,50 @@ pub fn lost_manifold(
 /// Those of [`crate::mass::enclosure::volume_sign`].
 pub fn volume_sign(k: &Kernel, b: &mut Brep) -> Result<VolumeSign> {
     crate::mass::enclosure::volume_sign(k, b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::empty_parameters;
+    use crate::error::offset::Unsoundness;
+    use crate::geom::extent1d::Extent1d;
+    use crate::geom::extent2d::Extent2d;
+    use crate::kernel::Kernel;
+    use crate::primitive::api_primitives::create_box;
+    use crate::topology::face::p2 as face2;
+    use crate::Point3;
+
+    /// A 10 mm box built by the kernel: every face and edge has its extent.
+    fn unit_box() -> crate::topology::Brep {
+        let mut k = Kernel::default();
+        create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap()
+    }
+
+    /// solidcraft#35746/#35926: the shell's final gate passes a sound box, names a face whose
+    /// domain has shrunk to a point (by its surface's kind) and an edge whose interval is empty.
+    #[test]
+    fn empty_parameters_names_a_face_of_no_area_and_an_edge_without_interval() {
+        let b = unit_box();
+        assert_eq!(empty_parameters(&b).unwrap(), None);
+
+        let mut b = unit_box();
+        let f = crate::topology::brep::p1::faces(&b, None).unwrap()[0];
+        let d = face2::uv_domain(&b, f).unwrap();
+        let point = Extent2d::from_bounds(d.u_min(), d.v_min(), d.u_min(), d.v_min());
+        face2::set_uv_domain(&mut b, f, &point).unwrap();
+        assert_eq!(
+            empty_parameters(&b).unwrap(),
+            Some(Unsoundness::FaceWithoutArea { surface: "plane" })
+        );
+
+        let mut b = unit_box();
+        let e = crate::topology::brep::p1::edges(&b, None).unwrap()[0];
+        let i = crate::topology::edge::interval(&b, e).unwrap();
+        crate::topology::edge::set_interval(&mut b, e, &Extent1d::from_min_max(i.min(), i.min()))
+            .unwrap();
+        assert_eq!(
+            empty_parameters(&b).unwrap(),
+            Some(Unsoundness::EdgeWithoutInterval)
+        );
+    }
 }

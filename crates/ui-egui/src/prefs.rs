@@ -2512,7 +2512,8 @@ fn ui_font_row(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     let options: Vec<_> = values.iter().map(|(value, label, handle)| ui_kit::SearchOption { value, label, handle: Some(handle) }).collect();
     let chosen = ui_kit::named_control(ui, app.tr_label("Interface font"), |ui| {
-        ui_kit::searchable_dropdown(
+        let mut preview = crate::font_preview::FontDropdownPreview::new(ui.ctx(), crate::font_preview::BuiltinFont::Interface);
+        ui_kit::searchable_dropdown_with_painter(
             ui,
             "pref_ui_font",
             &current,
@@ -2520,6 +2521,7 @@ fn ui_font_row(app: &mut SolveApp, ui: &mut egui::Ui) {
             &options,
             None,
             families.is_none().then(|| solidcraft_ui_text::tr_label("Listing the installed fonts…")),
+            &mut preview,
         )
     });
     if let Some(rect) = crate::scenario::rect_of(&format!("dialog:widget:{}", solidcraft_ui_text::tr_label("Interface font"))) {
@@ -17505,6 +17507,9 @@ mod settings_search_tests {
                     (_, Some(row)) => row,
                 };
                 assert!(role != Role::CheckBox || node.label().is_none(), "page {page}: the checkbox \"{name}\" has no tooltip");
+                // The reselect-modifier drop-down is named by its choice, and a Mac names that choice
+                // "Cmd + modifiers": the same control as the listed "Ctrl + modifiers".
+                let name = if name == "Cmd + modifiers" { "Ctrl + modifiers" } else { name };
                 missing.insert((page, name.to_owned()));
             }
             // A build without usage statistics has only a note on the Privacy page.
