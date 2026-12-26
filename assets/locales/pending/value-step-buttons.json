@@ -1,0 +1,50 @@
+{
+  "ar": {
+    "prefs.step_arrows": "إظهار أزرار الأسهم في حقول القيم",
+    "prefs.step_arrows_tip": "مرّر المؤشر فوق عدد أو ركّز عليه لإظهار زرين على اليمين إذا توفرت مساحة. يغيّر مفتاحا الأعلى والأسفل العدد أيضًا. في الحقول القابلة للسحب يظل المفتاحان يعملان حتى عند تعطيل الخيار.",
+    "prefs.step_wheel": "تغيير القيم بعجلة الفأرة",
+    "prefs.step_wheel_tip": "أدر العجلة فوق الرقم لتغييره بمقدار 1 أو 10 مع Shift أو 0.1 مع Alt. عطّل الخيار للتمرير دون تغيير القيم."
+  },
+  "de": {
+    "prefs.step_arrows": "Pfeilschaltflächen in Wertefeldern anzeigen",
+    "prefs.step_arrows_tip": "Zeige auf eine Zahl oder aktiviere das Feld. Bei genügend Platz erscheinen rechts Pfeile. Auch die Pfeiltasten ↑ und ↓ ändern die Zahl. In Feldern mit Ziehfunktion wirken diese Tasten auch bei ausgeschalteter Option.",
+    "prefs.step_wheel": "Werte mit dem Mausrad ändern",
+    "prefs.step_wheel_tip": "Drehe das Mausrad über einer Zahl, um sie um 1 zu ändern, mit Umschalt um 10 und mit Alt um 0,1. Zum Scrollen ohne Wertänderung ausschalten."
+  },
+  "en": {
+    "prefs.step_arrows": "Show arrow buttons in value fields",
+    "prefs.step_arrows_tip": "Hover over or focus a plain number to show buttons on the right where space allows. Up/Down also steps the number. In fields you can drag, Up/Down still works with this option off.",
+    "prefs.step_wheel": "Change values with the mouse wheel",
+    "prefs.step_wheel_tip": "Turn the wheel over a number to change it by 1. Hold Shift for 10 or Alt for 0.1. Turn this off to scroll without changing values."
+  },
+  "he": {
+    "prefs.step_arrows": "הצגת לחצני חצים בשדות ערך",
+    "prefs.step_arrows_tip": "בריחוף מעל מספר או במיקוד בו יופיעו לחצנים מימין אם יש מקום. גם מקשי מעלה ומטה משנים את המספר. בשדות שניתן לגרור המקשים פועלים גם כשהאפשרות כבויה.",
+    "prefs.step_wheel": "שינוי ערכים בגלגלת העכבר",
+    "prefs.step_wheel_tip": "גלילה מעל מספר משנה אותו ב־1, עם Shift ב־10 ועם Alt ב־0.1. יש לכבות כדי לגלול בלי לשנות ערכים."
+  },
+  "ja": {
+    "prefs.step_arrows": "数値欄に矢印ボタンを表示",
+    "prefs.step_arrows_tip": "数値にポインターを合わせるかフォーカスすると、空きがあれば右側にボタンが表示されます。上下キーでも値を変更できます。ドラッグで値を変更できる欄では、オフでも上下キーが使えます。",
+    "prefs.step_wheel": "マウスホイールで値を変更する",
+    "prefs.step_wheel_tip": "数値の上でホイールを回すと 1、Shift で 10、Alt で 0.1 ずつ変わります。値を変えずにスクロールするにはオフにします。"
+  },
+  "ko": {
+    "prefs.step_arrows": "값 입력란에 화살표 버튼 표시",
+    "prefs.step_arrows_tip": "숫자에 포인터를 올리거나 포커스를 두면 공간이 있을 때 오른쪽에 버튼이 나타납니다. 위아래 방향키로도 값을 바꿀 수 있습니다. 드래그로 값을 조절할 수 있는 입력란에서는 이 옵션을 꺼도 방향키가 작동합니다.",
+    "prefs.step_wheel": "마우스 휠로 값 변경",
+    "prefs.step_wheel_tip": "숫자 위에서 휠을 돌리면 1씩, Shift를 누르면 10씩, Alt를 누르면 0.1씩 바뀝니다. 값을 변경하지 않고 스크롤하려면 끄세요."
+  },
+  "vi": {
+    "prefs.step_arrows": "Hiện nút mũi tên trong ô giá trị",
+    "prefs.step_arrows_tip": "Trỏ vào hoặc chọn một số để hiện các nút bên phải nếu đủ chỗ. Phím lên/xuống cũng thay đổi số. Với ô có thể kéo để đổi giá trị, hai phím này vẫn hoạt động khi tắt tùy chọn.",
+    "prefs.step_wheel": "Đổi giá trị bằng con lăn chuột",
+    "prefs.step_wheel_tip": "Lăn trên số để thay đổi 1 đơn vị, giữ Shift để đổi 10 hoặc Alt để đổi 0,1. Tắt để cuộn mà không đổi giá trị."
+  },
+  "zh": {
+    "prefs.step_arrows": "在数值框中显示箭头按钮",
+    "prefs.step_arrows_tip": "将指针悬停在数字上或将焦点移入框内，空间足够时右侧会显示按钮。也可用上下方向键更改数值。对于可拖动调节的数值框，关闭此选项后上下方向键仍然有效。",
+    "prefs.step_wheel": "用鼠标滚轮更改数值",
+    "prefs.step_wheel_tip": "在数字上滚动滚轮，每次更改 1。按住 Shift 为 10，按住 Alt 为 0.1。关闭后可滚动而不改变数值。"
+  }
+}

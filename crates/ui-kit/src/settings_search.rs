@@ -588,7 +588,15 @@ fn text_matches(query: &str, text: &str) -> bool {
     setting_score(query, text) > 0
         || setting_score(&solidcraft_ui_text::bidi::visual(query), text) > 0
         || english_hit(query, text)
-        || keywords(text).iter().any(|word| setting_score(query, word) > 0)
+        || keywords(text).iter().any(|word| keyword_matches(query, word))
+}
+
+fn keyword_matches(query: &str, keyword: &str) -> bool {
+    // Keep "Box" searches for placed features from matching the end of "spinbox".
+    if keyword == "spinbox" {
+        return query.chars().count() >= 2 && keyword.starts_with(&fold(query));
+    }
+    setting_score(query, keyword) > 0
 }
 
 /// Prefix, the start of a word, or a run of at least three characters. Scattered letters are not
@@ -665,7 +673,25 @@ fn keywords(text: &str) -> &'static [&'static str] {
         ],
         "file size limits: design" => &["largest file to open", "largest file to open: design"],
         "design" => &["design defaults"],
-        "step values with arrows and wheel" => &["step values with the arrow keys and the wheel"],
+        "show arrow buttons in value fields" => &[
+            "use arrow buttons and up/down keys",
+            "pfeiltasten",
+            "step values with arrows and wheel",
+            "step values with the arrow keys and the wheel",
+            "spinbox",
+            "spinner",
+            "arrow keys",
+            "stepper",
+            "increment",
+            "decrement",
+            "number field",
+            "numeric input",
+            "arrows",
+            "pfeile",
+            "inkrement",
+            "zahlenfeld",
+        ],
+        "change values with the mouse wheel" => &["mausrad", "wheel stepping"],
         "show values beside their handles" => &["show values beside their handles in the view"],
         "files from unknown programs" => &["for files from unknown programs"],
         "origin visibility" => &["hide origin by default", "hide the origin folder in new designs"],
@@ -792,7 +818,7 @@ fn english_hit(query: &str, shown: &str) -> bool {
             lines.iter().any(|english| {
                 setting_score(query, english) > 0
                     || keywords(english).iter().any(|word| {
-                        setting_score(query, word) > 0
+                        keyword_matches(query, word)
                             // The old label of a renamed setting, as the language wrote it.
                             || translated.get(&word.to_lowercase()).is_some_and(|legacy| legacy.iter().any(|text| setting_score(query, text) > 0))
                     })
@@ -964,6 +990,14 @@ mod tests {
             assert!(matches_text(query, &[import]) && !matches_text(query, &[design]), "{query}");
         }
         assert!(matches_text("largest file to open: design", &[design]));
+    }
+
+    #[test]
+    fn spinbox_alias_matches_prefixes_but_not_box() {
+        let labels = &["Show arrow buttons in value fields"];
+        assert!(matches_text("Spinb", labels));
+        assert!(matches_text("Spinbox", labels));
+        assert!(!matches_text("Box", labels));
     }
 
     /// A renamed setting is still found by its old label in the user's language, not only in English.

@@ -6,23 +6,35 @@
 //! Up/Down move its text cursor as before. Every expression field gets this through
 //! `params_dialog::complete`, after its completions: while the completion list is open it keeps
 //! the arrows (`expression_complete::begin_frame` takes them before the field sees them).
-//! It is a preference (Preferences › Design, `step_values`), off by default: off, the fields
-//! behave as before.
+//! Preferences › Design has a setting for the arrows (`step_values`: buttons in the field, and
+//! Up/Down in expression fields) and one for the wheel (`step_values_wheel`, with
+//! `wheel_focused_only` for its reach), both off by default. With the arrows off, a focused
+//! DragValue field still handles unmodified Up/Down itself.
 
 use egui::{Event, Key, Modifiers, MouseWheelUnit};
 
+/// Which value fields the mouse wheel steps.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Stepping {
+enum Wheel {
     #[default]
     Off,
     OnHover,
     FocusedOnly,
 }
 
-impl Stepping {
-    fn accepts_wheel(self, focused: bool) -> bool {
+impl Wheel {
+    /// Whether the wheel steps a field under the pointer.
+    fn steps(self, focused: bool) -> bool {
         self == Self::OnHover || (self == Self::FocusedOnly && focused)
     }
+}
+
+/// How value fields step this frame. The default steps nothing.
+#[derive(Clone, Copy, Default)]
+struct Stepping {
+    /// The arrow buttons, and Up/Down in the focused field.
+    arrows: bool,
+    wheel: Wheel,
 }
 
 fn focused_field(ctx: &egui::Context) -> Option<egui::Id> {
@@ -33,31 +45,34 @@ fn settings_id() -> egui::Id {
     egui::Id::unique("value_step_enabled")
 }
 
-pub(crate) fn configure(ctx: &egui::Context, enabled: bool, focused_only: bool) {
-    let mode = match (enabled, focused_only) {
-        (false, _) => Stepping::Off,
-        (true, false) => Stepping::OnHover,
-        (true, true) => Stepping::FocusedOnly,
+/// Set this frame's stepping from the preferences (the app calls this every frame).
+/// `focused_only` narrows the wheel and means nothing while `wheel` is off.
+pub(crate) fn configure(ctx: &egui::Context, arrows: bool, wheel: bool, focused_only: bool) {
+    let wheel = match (wheel, focused_only) {
+        (false, _) => Wheel::Off,
+        (true, false) => Wheel::OnHover,
+        (true, true) => Wheel::FocusedOnly,
     };
-    ctx.data_mut(|d| d.insert_temp(settings_id(), mode));
+    ctx.data_mut(|d| d.insert_temp(settings_id(), Stepping { arrows, wheel }));
 }
 
 fn stepping(ctx: &egui::Context) -> Stepping {
     ctx.data(|d| d.get_temp(settings_id()).unwrap_or_default())
 }
 
-/// Whether value fields step this frame, by the keys and the arrows if not by the wheel.
+/// Whether SolidCraft adds arrow buttons and handles Up/Down this frame.
 pub(crate) fn enabled(ctx: &egui::Context) -> bool {
-    stepping(ctx) != Stepping::Off
+    stepping(ctx).arrows
 }
 
+/// Whether the wheel steps only the field with the keyboard this frame.
 pub(crate) fn focused_only(ctx: &egui::Context) -> bool {
-    stepping(ctx) == Stepping::FocusedOnly
+    stepping(ctx).wheel == Wheel::FocusedOnly
 }
 
 /// Keep a floating field under the pointer only while the wheel can step it.
 pub(crate) fn holds_box(ctx: &egui::Context, id: egui::Id) -> bool {
-    stepping(ctx).accepts_wheel(focused_field(ctx) == Some(id))
+    stepping(ctx).wheel.steps(focused_field(ctx) == Some(id))
 }
 
 /// Most wheel notches one frame may add, so a runaway or hostile delta can't fling the value.
@@ -92,13 +107,13 @@ pub(crate) fn note_wheel_target(ctx: &egui::Context, id: egui::Id, rect: egui::R
 /// (so canvas navigation does not steal wheel input over steppable fields, while labels and
 /// non-literal expressions still allow navigation).
 pub(crate) fn covers_wheel_target(ctx: &egui::Context, pos: egui::Pos2) -> bool {
-    let mode = stepping(ctx);
-    if mode == Stepping::Off {
+    let wheel = stepping(ctx).wheel;
+    if wheel == Wheel::Off {
         return false;
     }
     // Navigation can run before the field is drawn. Check current focus even for the previous frame's rect.
     let focused = focused_field(ctx);
-    let covers = |(id, rect): &(egui::Id, egui::Rect)| rect.contains(pos) && mode.accepts_wheel(Some(*id) == focused);
+    let covers = |(id, rect): &(egui::Id, egui::Rect)| rect.contains(pos) && wheel.steps(Some(*id) == focused);
     let frame = ctx.cumulative_frame_nr();
     ctx.data(|d| {
         let Some(targets) = d.get_temp::<WheelTargets>(wheel_targets_id()) else { return false };
@@ -110,9 +125,9 @@ pub(crate) fn covers_wheel_target(ctx: &egui::Context, pos: egui::Pos2) -> bool 
 
 fn consume_tenths(ui: &egui::Ui, id: egui::Id, mode: Stepping, focused: bool, hovered: bool) -> i64 {
     let wheel_key = id.with("value_step_wheel");
-    let allow_keys = mode != Stepping::Off && focused;
+    let allow_keys = mode.arrows && focused;
     let mut tenths = if allow_keys { ui.input(key_tenths) } else { 0 };
-    if hovered && mode.accepts_wheel(focused) {
+    if hovered && mode.wheel.steps(focused) {
         tenths = tenths.saturating_add(wheel_tenths(ui, wheel_key));
         crate::navigation::claim_wheel(ui.ctx());
     } else {
@@ -130,11 +145,11 @@ fn consume_tenths(ui: &egui::Ui, id: egui::Id, mode: Stepping, focused: bool, ho
 }
 
 /// Step the number in `text` for this frame's Up/Down presses (while focused) and wheel input
-/// over the field according to the Design preferences. Returns whether the text
+/// over the field, each as its own Design preference says. Returns whether the text
 /// changed; when focused, the whole new text is selected, so typing replaces it, as after a pick.
 pub(crate) fn step(ui: &egui::Ui, resp: &egui::Response, text: &mut String) -> bool {
-    let mode = if ui.is_enabled() && plain(text).is_some() { stepping(ui.ctx()) } else { Stepping::Off };
-    if mode != Stepping::Off {
+    let mode = if ui.is_enabled() && plain(text).is_some() { stepping(ui.ctx()) } else { Stepping::default() };
+    if mode.wheel != Wheel::Off {
         note_wheel_target(ui.ctx(), resp.id, resp.rect);
     }
     let focused = resp.has_focus();
@@ -155,15 +170,14 @@ pub(crate) fn step(ui: &egui::Ui, resp: &egui::Response, text: &mut String) -> b
     true
 }
 
-/// Up and down arrows at the right edge of a value field holding a plain number, while stepping
-/// is on (#6477): a click steps the number as Up or Down does, ten with Shift, a tenth with Alt,
-/// keeping its unit and decimal mark. They show only while the pointer is over the field or the
-/// field has the focus, so a dialog at rest looks as before. An expression, an empty field, a
-/// disabled one, one too narrow to spare the column or one whose editor did not keep the
-/// column clear of its text (a table cell, a value typed on the canvas) shows none. The arrows
-/// take no keyboard focus: Up and Down in the field step it. Each field's arrows take ids
-/// under the field's own id, so two fields of one row never share them. Returns whether the
-/// text changed.
+/// Up and down arrows at the right edge of a value field holding a plain number, while their
+/// setting is on (#6477): a click steps the number as Up or Down does, ten with Shift, a tenth with
+/// Alt, keeping its unit and decimal mark. They show only while the pointer is over the field or
+/// the field has the focus, so a dialog at rest looks as before. An expression, an empty field, a
+/// disabled one, one too narrow to spare the column or one whose editor did not keep the column
+/// clear of its text (a table cell, a value typed on the canvas) shows none. The arrows take no
+/// keyboard focus: Up and Down in the field step it. Each field's arrows take ids under the field's
+/// own id, so two fields of one row never share them. Returns whether the text changed.
 pub(crate) fn arrows(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String) -> bool {
     let width = column_width();
     if !enabled(ui.ctx())
@@ -204,17 +218,18 @@ pub(crate) fn arrows(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String
     true
 }
 
-/// The width of the arrows' column, which a value field keeps clear while stepping is on.
+/// The width of the arrows' column, which a value field keeps clear while they are on.
 pub(crate) fn column_width() -> f32 {
     (solidcraft_theme::Tokens::get().control_height * 0.75).round()
 }
 
 /// This frame's step count (one per press/notch, ten with Shift, a tenth with Alt) for a
-/// drag-or-type number field (`DragValue`) when `step_values` is on, covering focused arrow/wheel
-/// stepping and hovered wheel stepping. Handled arrow events are consumed so `DragValue` does not
-/// also apply its own drag speed, and the wheel is claimed so nothing under the field moves.
+/// drag-or-type number field (`DragValue`): Up/Down while it has the keyboard and the wheel over
+/// it, each as its own Design preference says. Handled arrow events are consumed so `DragValue`
+/// does not also apply its own drag speed, and the wheel is claimed so nothing under the field
+/// moves.
 pub(crate) fn numeric_delta(ui: &egui::Ui, id: egui::Id, hovered: bool) -> f64 {
-    let mode = if ui.is_enabled() { stepping(ui.ctx()) } else { Stepping::Off };
+    let mode = if ui.is_enabled() { stepping(ui.ctx()) } else { Stepping::default() };
     let focused = focused_field(ui.ctx()) == Some(id);
     let tenths = consume_tenths(ui, id, mode, focused, hovered);
     if tenths == 0 {

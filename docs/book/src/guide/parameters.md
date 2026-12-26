@@ -117,15 +117,19 @@ applies what you typed, and **Up/Down** picks one of them first. A unit right af
 (`10 mm`) is left alone; anywhere else a unit is a prefix like any other, so `rad` followed by
 **Enter** gives `radius`.
 
-Turn on **Preferences › Design › Step values with arrows and wheel** to adjust plain numbers.
-Use **Up/Down** in the field you are editing. For the mouse wheel, choose **On hover** to step
-the number under the pointer, or **Focused only** to require a click or **Tab** into that field first.
-With **Focused only**, scrolling over another field leaves its value alone.
+In **Preferences › Design**, turn on **Show arrow buttons in value fields**. Hover over or
+focus a field containing a plain number to see buttons on the right when space allows.
+**Up/Down** also step the number when no suggestions are open. In fields you can drag
+to change the value, **Up/Down** still work with this option off.
 
-In an expression field, each step changes the number by 1 in its written unit. For example,
+Turn on **Change values with the mouse wheel** separately, with or without the buttons. Then choose
+**On hover** to step the number under the pointer, or **Focused only** to require a click or
+**Tab** into that field first. With **Focused only**, scrolling over another field leaves its value
+alone. Both settings start off.
+
+In an expression field, each step changes a plain number by 1 in its written unit. For example,
 `20 mm` becomes `21 mm`. Hold **Shift** for 10 or **Alt/Option** for 0.1. The preview follows
-each step. An expression such as `width / 2` stays as typed. When suggestions are open, the
-arrow keys move through the list.
+each step. An expression such as `width / 2` stays as typed.
 
 Expressions are unit-aware: `2 * width + 5 mm`, `angle / 2`, `sqrt(area)`, `1 in + 3 mm`, using
 `+ - * / ^ %`, parentheses, `sin cos tan asin acos atan atan2 sinh cosh tanh asinh acosh atanh sqrt

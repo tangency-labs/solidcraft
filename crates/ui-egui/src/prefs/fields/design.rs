@@ -152,8 +152,11 @@ macro_rules! design_preferences {
             /// occurrence names (the default). Off omits the trailing `:n` suffix so downstream
             /// CAE/EM tools see clean base names (#31153).
             step_export_instance_suffix: bool = true, PAGE_DESIGN => check_id_help("ui.step_export_instance_suffix", "ui.step_export_instance_suffix_help");
-            /// Up/Down step the focused number. The wheel steps the number under the pointer.
-            step_values: bool = false, PAGE_DESIGN => check_id("ui.step_values");
+            /// Add buttons and Up/Down stepping to plain numbers in expression fields.
+            step_values: bool = false, PAGE_DESIGN => check_id("prefs.step_arrows");
+            /// The wheel steps the number under the pointer. Old settings have no separate wheel
+            /// choice and follow step_values.
+            step_values_wheel: Option<bool> = None, PAGE_DESIGN;
             /// Default modelling orientation: `z` (Z up) or `y` (Y up) (#3).
             up_axis: String = "z".into(), PAGE_DESIGN;
             /// A design coming back to its tab reads again the linked designs whose files changed since
@@ -169,7 +172,7 @@ macro_rules! design_preferences {
             value_boxes_in_view: bool = true, PAGE_DESIGN => check_id("prefs.value_boxes_in_view");
             /// Convention for new Weld graphics; existing weld settings keep their convention.
             weld_symbol_standard: String = "iso2553_2019_a".into(), PAGE_DESIGN;
-            /// With value stepping on, require keyboard focus as well as hover for the wheel.
+            /// With wheel stepping on, require keyboard focus as well as hover.
             wheel_focused_only: bool = false, PAGE_DESIGN;
         }
     };

@@ -434,7 +434,7 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                     by += ui.input(crate::value_step::key_tenths) as f64 / 10.0;
                 }
                 let wheel = id.with("dimwin_wheel");
-                // The dimension window also steps independently of the general stepping switch.
+                // The dimension window also steps while the wheel setting is off.
                 let wheel_over = if crate::value_step::focused_only(ctx) {
                     crate::value_step::note_wheel_target(ctx, r.id, r.rect);
                     r.has_focus() && r.hovered()
