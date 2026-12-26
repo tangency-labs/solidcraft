@@ -108,8 +108,8 @@ is done on each, and the results are put side by side; solids clear of the other
 they are. A union joins only solids that meet a solid of the other operand
 (`solidcore-ops/src/boolean/touching.rs`). If a step is refused, or a solid is itself several joined
 at an edge, only the boolean of the bodies as they are is left. That one is done in any case, and
-its body is the one kept where it is closed and holds as much, so later features and saved designs
-find the same faces and the same order of solids.
+its body is the one kept where it is closed, holds as much and passes the check once read back from
+its record, so later features and saved designs find the same faces and the same order of solids.
 
 **Operands that touch themselves.** Before step 1, each operand that touches itself along a line
 has the copies of that line glued into one edge of four faces, the form the merge handles
