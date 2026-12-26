@@ -3357,6 +3357,47 @@ fn a_diameter_on_a_deleted_placement_is_lost_and_gives_no_datum_axis() {
     assert_eq!(listed["items"][0]["status"], "lost", "{listed}");
 }
 
+/// #36555: what was picked on a placement that is deleted doesn't come back with the hole's step, so it is
+/// lost, also while that step is suppressed: a size, a wall and a rim. Before the placement went they
+/// waited for the step, as the same on the other placement still do.
+#[test]
+fn what_is_on_a_deleted_placement_is_lost_while_its_step_is_suppressed() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 80, "width": 50, "height": 12, "body_name": "Plate"}));
+    let hole = json!({"base": [40, 25, -1], "axis": "Z", "radius": 8, "height": 14, "operation": "cut", "targets": ["Plate"], "name": "Hole"});
+    run(&mut s, "solid.cylinder", hole);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let first = part["occurrence"].clone();
+    let copy = run(&mut s, "occurrence.copy", json!({"occurrence": first, "translate": [200, 0, 0]}))["occurrence"].clone();
+    let mut of = Vec::new();
+    for (x, place) in [(48, &first), (248, &copy)] {
+        let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "top"}}))["plane"].as_u64().unwrap();
+        let rim = json!({"edge": [x, 25, 12], "body": "Plate", "path": [place]});
+        run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": [rim], "type": "diameter", "text_at": [300, 60]}));
+        let mut own = vec![format!("dimension/{plane}/k1")];
+        let wall = json!({"face": {"point": [x, 25, 6], "path": [place]}});
+        let edge = json!({"edge": {"edge": {"point": [x, 25, 12], "path": [place]}}});
+        for controls in [wall, edge] {
+            let datum = run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": controls, "at": [0, -10]}));
+            own.push(format!("datum/{}", datum["id"]));
+        }
+        of.push(own);
+    }
+    let stand = |s: &mut Session, wanted: [&[String]; 2], when: &str| {
+        for (word, wanted) in ["suppressed", "lost"].into_iter().zip(wanted) {
+            let found = run(s, "annotation.query", json!({"status": word}));
+            assert_eq!(ids(&found), wanted, "{when}, {word}: {found}");
+        }
+    };
+    run(&mut s, "timeline.suppress", json!({"feature": "Hole", "suppressed": true}));
+    stand(&mut s, [&of.concat(), &[]], "with the copy");
+    run(&mut s, "selection.delete", json!({"occurrences": [copy]}));
+    stand(&mut s, [&of[0], &of[1]], "without the copy");
+    run(&mut s, "timeline.suppress", json!({"feature": "Hole", "suppressed": false}));
+    stand(&mut s, [&[], &of[1]], "with the step again");
+}
+
 /// #36558: a frozen link isn't found again on the model: its circle stays, and the diameter on it is
 /// never lost, when the hole goes or the placement it was picked on does. It gives an axis that a
 /// runout is judged by only while the model has that rim there.

@@ -935,7 +935,7 @@ pub fn plane_now(s: &Session, plane: &AnnotationPlane) -> PlaneNow {
     // A name that says no step, as past the naming depth, leaves the one that made the link's body.
     let stands = |link: &solidcraft_sketch::Link, name: &str| {
         let maker = link.source.bodies().into_iter().find_map(|body| body_maker(s, body));
-        missing(&s.model, name, maker, GONE.into())
+        missing(&s.doc, &s.model, name, link_path(link), maker, GONE.into())
     };
     let mut links: BTreeMap<String, Status> = lost.iter().filter_map(|l| Some((l.link.clone(), stands(sketch.link(&l.link)?, &l.name)))).collect();
     // A link that can't be read for another reason than its name, such as the placed part it was

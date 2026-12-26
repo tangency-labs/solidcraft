@@ -234,10 +234,10 @@ pub fn annotated_face(b: &crate::ModelBody, name: &str) -> Option<usize> {
 /// How the face, edge or corner called `name` stands on `model` when it isn't found: suppressed when
 /// a feature its name holds, or `maker` (the one that made its body), is suppressed or rolled back,
 /// failed when one failed, else lost, because `lost`. A suppressed one comes back with its feature,
-/// so there is nothing to pick again. What a deleted feature made doesn't, and is lost whatever else is
-/// suppressed.
-pub fn missing(model: &Model, name: &str, maker: Option<u64>, lost: String) -> Status {
-    if is_deleted(model, name) {
+/// so there is nothing to pick again. What a deleted feature made doesn't, nor what was picked on the
+/// deleted placement `path` of its part, and is lost whatever else is suppressed.
+pub fn missing(doc: &Document, model: &Model, name: &str, path: &[u64], maker: Option<u64>, lost: String) -> Status {
+    if is_deleted(model, name) || is_unplaced(doc, path) {
         return Status::lost(lost);
     }
     let makers: Vec<FeatureId> = features_named(name).into_iter().chain(maker).map(FeatureId).collect();
@@ -248,6 +248,13 @@ pub fn missing(model: &Model, name: &str, maker: Option<u64>, lost: String) -> S
 /// Those that made the faces around a piece don't count: the piece is found without them.
 fn is_deleted(model: &Model, name: &str) -> bool {
     features_named(&strip_edge_piece(name)).iter().any(|id| model.results.iter().all(|r| r.id != *id))
+}
+
+/// Whether the placement `path`, its occurrences from the top, is no longer in the design. One that a
+/// pattern leaves out for now still is.
+fn is_unplaced(doc: &Document, path: &[u64]) -> bool {
+    let placed = |parent: u64, id: &u64| doc.occurrences.iter().find(|o| o.id == *id && o.parent == parent).map(|o| o.component);
+    path.iter().try_fold(0, placed).is_none()
 }
 
 /// The features the face, edge or corner name `name` holds, each once in order: what made it, and
@@ -482,7 +489,7 @@ impl Document {
         if self.finds_one(model, Reference::Face(face)) {
             return Status::Ok;
         }
-        missing(model, &face.name, Some(face.origin_feature), format!("face `{}` is not found as one face", face.name))
+        missing(self, model, &face.name, &face.path, Some(face.origin_feature), format!("face `{}` is not found as one face", face.name))
     }
 
     /// Annotation plane `plane`'s plane now, in the design's frame: what it lies on, resolved
@@ -506,7 +513,7 @@ impl Document {
         match controls {
             ModelControls::Edge { edge, along } => match self.edge_along(model, edge, *along) {
                 // As a face is ([`missing`]).
-                (Status::Suppressed | Status::Failed(_), _) if is_deleted(model, &edge.name) => {
+                (Status::Suppressed | Status::Failed(_), _) if is_deleted(model, &edge.name) || is_unplaced(self, &edge.path) => {
                     (Status::lost(format!("edge `{}` no longer exists", edge.name)), None)
                 }
                 found => found,
