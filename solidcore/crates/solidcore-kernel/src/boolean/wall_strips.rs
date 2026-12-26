@@ -617,7 +617,7 @@ pub(crate) fn touching_strip(
         };
         // at an angle the sector does not decide at the edge
         let same_side = own.dot(normal) > 0.0;
-        if own.cross(normal).length() > SECTOR_CLEAR_ANGLE.sin() {
+        if own.cross(normal).length() > det::sin(SECTOR_CLEAR_ANGLE) {
             continue;
         }
         let theirs = face4::edges(opposite, g, None, false, None)?;
