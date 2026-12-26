@@ -217,3 +217,22 @@ fn a_steeply_crowned_three_sided_patch_stitches_into_its_floor() {
     let whole = area(&s, "Whole");
     assert!((whole - sheets).abs() < 1e-6 * sheets, "{whole} against {sheets}");
 }
+
+/// A round hole of radius 18.288 in a sheet along an arc, filled G2 with a crown of -0.1. The fill
+/// weighed another way has an edge 0.0012 off one of its faces, more than the stitch allows, so the
+/// plain fill stays, which sews to the sheet.
+#[test]
+fn a_crowned_fill_made_another_way_that_does_not_sew_is_not_taken() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": -50, "name": "P"}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [-50, -2.587333848], "through": [0, 0], "end": [50, -2.587333848]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "P", "curves": ["a1"], "distance": 100, "body_name": "Sheet"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cut"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [-23.991631309, 1.666806271], "radius": 18.28771207}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.trim", json!({"body": "Sheet", "curves": {"sketch": "Cut"}, "keep": [[-46, -46, 2.189016987]]}));
+    let edge = [-7.9426541, 10.43440248, 0.06511958];
+    run(&mut s, "surface.patch", json!({"body": "Sheet", "edges": [edge], "continuity": "g2", "crown": -0.1, "body_name": "Fill"}));
+    run(&mut s, "surface.stitch", json!({"bodies": ["Sheet", "Fill"], "body_name": "Whole"}));
+}
