@@ -32,6 +32,102 @@ pub(crate) const HEADER: f32 = 28.0;
 /// Corner radius of a card.
 const CARD_RADIUS: u8 = 8;
 
+/// A read-only model card. It owns its camera, gestures and GPU picture independently of
+/// all editable views, including views whose cameras are linked. The first frame uploads
+/// the geometry once. Orbit, pan and zoom only update the camera.
+pub(crate) struct SelectionPreview {
+    pub(crate) slot: u64,
+    window: solidcraft_views::WindowId,
+    design: u64,
+    revision: u64,
+    camera: solidcraft_viewport::Camera,
+    viewport: crate::viewport::ViewportState,
+    scene: solidcraft_viewport::Scene,
+    upload: crate::gpu::SceneSlot,
+}
+
+impl SelectionPreview {
+    pub(crate) fn new(app: &SolveApp, bodies: &[String]) -> Result<Box<Self>, String> {
+        let mut camera = app.cam;
+        camera.fov = 0.0;
+        let palette = crate::viewport::scene_palette(app.viewport_dark(), app.preferences.color_vision);
+        let mut scene = solidcraft_engine::view::selection_scene(&app.session, &mut camera, bodies, &palette).map_err(|e| e.to_string())?;
+        let geometry = solidcraft_viewport_gpu::capture::scene_geometry(&scene);
+        // Keep only the frame parameters after the model has been packed for upload.
+        scene.meshes = Vec::new();
+        scene.lines = Vec::new();
+        let mut viewport = crate::viewport::ViewportState::default();
+        viewport.card = true;
+        viewport.selection_preview_centre = Some(camera.target);
+        Ok(Box::new(Self {
+            slot: crate::viewport::next_picture_slot(),
+            window: app.view_windows.current_window(),
+            design: app.session.uid,
+            revision: app.session.model_revision(),
+            camera,
+            viewport,
+            scene,
+            upload: std::sync::Arc::new(std::sync::Mutex::new(Some(geometry))),
+        }))
+    }
+
+    fn draw(&mut self, app: &mut SolveApp, ui: &mut egui::Ui) {
+        let size = ui.available_width().min(ui.ctx().content_rect().height() * 0.55);
+        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), size), Sense::click_and_drag());
+        if !rect.is_positive() || !rect.is_finite() {
+            return;
+        }
+        std::mem::swap(&mut self.viewport, &mut app.viewport);
+        app.viewport.rect = Some(rect);
+        crate::navigation::with_camera(app, &mut self.camera, |app| {
+            crate::navigation::handle(app, ui, rect, &response, crate::navigation::NavCaps { orbit: true, pick: false });
+        });
+        std::mem::swap(&mut self.viewport, &mut app.viewport);
+        let painter = ui.painter_at(rect);
+        let t = Tokens::get();
+        solidcraft_viewport_egui::paint_background(&painter, rect, t.viewport_top, t.viewport_middle, t.viewport_bottom);
+        if app.viewport.gpu.is_some() {
+            let pixels = rect.size() * ui.ctx().pixels_per_point();
+            let size = [pixels.x.round() as u32, pixels.y.round() as u32];
+            let frame = solidcraft_viewport_gpu::capture::frame_with_slot(&self.scene, &self.camera, size, self.slot, self.upload.clone(), None);
+            painter.add(solidcraft_viewport_egui::paint_callback(rect, solidcraft_viewport_egui::TileCallback(self.slot, frame)));
+        } else if let Some(note) = crate::modules::viewport_overlay::gpu_note(app) {
+            crate::ui_kit::present::viewport_overlay::note(&painter, rect, &note);
+        }
+    }
+}
+
+pub(crate) fn show_selection_preview(app: &mut SolveApp, ctx: &egui::Context) {
+    let Some(mut preview) = app.docs.selection_preview.take() else { return };
+    if preview.window != app.view_windows.current_window() {
+        // A child host temporarily borrows just its own strip. Only the root can
+        // tell whether the window owning the card is still open.
+        if app.view_windows.is_child() || app.docs.views.views_of(preview.window).is_some() {
+            app.docs.selection_preview = Some(preview);
+        }
+        return;
+    }
+    if preview.design != app.session.uid || preview.revision != app.session.model_revision() {
+        return;
+    }
+    let (_, ground) = layout_bounds(app, ctx.content_rect());
+    let title = tr!(app, "cmd.tab.view.preview_selection");
+    let closed = crate::ui_kit::Window::new(egui::Id::unique("selection_preview"), "inspect", title)
+        .placed(egui::Align2::RIGHT_TOP, ground.right_top() + vec2(-MARGIN, MARGIN))
+        .show_body(ctx, |ui| preview.draw(app, ui));
+    if !closed {
+        app.docs.selection_preview = Some(preview);
+    }
+}
+
+/// A preview and a redrawn main view share GPU camera buffers. Submit both as tiles so
+/// the preview cannot overwrite the main camera before its draw runs. Keep the main
+/// picture in slot zero, including when opening or closing the preview.
+pub(crate) fn paint_slot(app: &mut SolveApp) -> Option<u64> {
+    let preview = app.docs.selection_preview.as_ref().is_some_and(|p| p.window == app.view_windows.current_window());
+    app.viewport.scene_slot().or(preview.then_some(0))
+}
+
 /// The window shows more than one view of the design.
 pub(crate) fn shown(app: &SolveApp) -> bool {
     app.docs.views.is_tiled()
@@ -352,7 +448,23 @@ pub(crate) fn focus_pressed(app: &mut SolveApp) -> bool {
 }
 
 pub(crate) fn cancel_placement_on_escape(app: &mut SolveApp, ctx: &egui::Context) -> bool {
-    ctx.input(|i| i.key_pressed(egui::Key::Escape)) && app.docs.view_placement.take().is_some()
+    if !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        return false;
+    }
+    if app.docs.view_placement.take().is_some() {
+        return true;
+    }
+    if app.docs.selection_preview.as_ref().is_some_and(|p| p.window == app.view_windows.current_window())
+        && !egui::Popup::is_any_open(ctx)
+        && !crate::ui_kit::Menu::any_open(ctx)
+        && !ctx.text_edit_focused()
+        && app.dialog.is_none()
+        && app.escape_owner.is_none()
+    {
+        app.docs.selection_preview = None;
+        return true;
+    }
+    false
 }
 
 /// A candidate shared by pointer, keyboard and the explicit Place in layout controls.
@@ -1243,6 +1355,107 @@ mod tests {
         assert_eq!(empty.placement, Placement::Empty(1));
         assert!(!empty.blocked);
         assert_eq!(empty.rect, from_tile(cells.last().unwrap().1));
+    }
+
+    #[test]
+    fn selection_preview_refreshes_a_deferred_model_before_reading_bodies() {
+        let mut s = solidcraft_engine::Session::default();
+        // Editing a sketch rolls the timeline back to it. Preview a body that still exists there.
+        s.execute("solid.box", &json!({"length":5,"width":5,"height":5,"body_name":"Box"})).unwrap();
+        let sketch = s.execute("sketch.create", &json!({"plane":"XY"})).unwrap()["sketch"].clone();
+        let line = s.execute("sketch.line", &json!({"points":[[0,0],[40,0]]})).unwrap()["curves"][0].as_str().unwrap().to_owned();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("sketch.edit", &json!({"sketch":sketch})).unwrap();
+        s.execute("sketch.drag", &json!({"entity":format!("{line}.end"),"from":[40,0],"to":[45,3],"live":true})).unwrap();
+        assert!(s.model.is_stale());
+        s.execute("tab.view.preview_selection", &json!({"bodies":["Box"]})).unwrap();
+        assert!(!s.model.is_stale());
+    }
+
+    #[test]
+    fn selection_preview_keeps_its_projection_and_twist_centre_until_device_loss() {
+        use solidcraft_viewport::vec::Vec3Ops as _;
+        let mut h = crate::scenario::Harness::new();
+        let app = &mut h.app;
+        for (name, x) in [("A", 0), ("B", 80)] {
+            app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"body_name":name,"operation":"new_body"})).unwrap();
+        }
+        app.run("select.set", json!({"items":[{"type":"body","name":"A"}]})).unwrap();
+        app.preferences.orbit_around_selection = true;
+        app.ui.auto_ortho_faces = true;
+        app.cam.pitch = 0.6;
+        app.cam.yaw = 0.4;
+        assert!(app.perspective_view());
+        app.run("tab.view.preview_selection", json!({"bodies":["B"]})).unwrap();
+        let mut card = app.docs.selection_preview.take().unwrap();
+        let centre = card.camera.target;
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(300.0, 300.0));
+        std::mem::swap(&mut card.viewport, &mut app.viewport);
+        crate::navigation::with_camera(app, &mut card.camera, |app| {
+            assert_eq!(crate::viewport::drawn_camera(app).fov, 0.0);
+            assert!(crate::navigation::selection_pivot(app).unwrap().dist(centre) > 70.0);
+            crate::navigation::twist_turn(app, rect, 0.5, None);
+            assert!(app.cam.target.dist(centre) < 1e-8, "twist must keep B centred");
+        });
+        std::mem::swap(&mut card.viewport, &mut app.viewport);
+        assert!(app.perspective_view() && app.ui.auto_ortho_faces);
+        assert!(card.upload.lock().unwrap().take().is_some());
+        app.docs.selection_preview = Some(card);
+        app.device_replaced();
+        assert!(app.docs.selection_preview.is_none());
+    }
+
+    #[test]
+    fn selection_preview_owns_its_camera_and_leaves_isolation_and_undo_intact() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.nav = "fusion".into();
+        for (name, x) in [("A", 0), ("B", 80)] {
+            h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"body_name":name,"operation":"new_body"})).unwrap();
+        }
+        h.app.run("browser.visibility", json!({"items":["A"],"visible":true,"isolate":true})).unwrap();
+        h.settle();
+        let cmd = "tab.view.preview_selection";
+        let camera = h.app.cam;
+        let visibility = h.app.session.visibility.clone();
+        let undo = h.app.session.undo.len();
+        let views = h.app.docs.views.views().len();
+        assert!(visibility.before_isolate.is_some() && !h.app.session.body_visible("B"));
+        assert_eq!(paint_slot(&mut h.app), None);
+        h.app.run(cmd, json!({"bodies":["B"]})).unwrap();
+        h.frames(5);
+        assert_eq!(paint_slot(&mut h.app), Some(0));
+        let card = h.app.docs.selection_preview.as_ref().unwrap();
+        let slot = card.slot;
+        assert_ne!(slot, 0);
+        let at = card.viewport.rect.unwrap().center();
+        let fit = card.camera;
+        assert!((fit.target.x - 85.0).abs() < 1e-6);
+        assert!(crate::documents::live_view_picture_slots(&mut h.app).contains(&slot));
+        h.call("ui.scroll", json!({"x":at.x,"y":at.y,"delta":120}));
+        h.settle();
+        let zoom = h.app.docs.selection_preview.as_ref().unwrap().camera;
+        assert_ne!(zoom.distance, fit.distance);
+        let drag = |h: &mut crate::scenario::Harness, shift| {
+            h.call("ui.drag", json!({"x0":at.x,"y0":at.y,"x1":at.x+60.0,"y1":at.y+20.0,"button":"middle","shift":shift,"steps":6}));
+            h.settle();
+            h.app.docs.selection_preview.as_ref().unwrap().camera
+        };
+        let pan = drag(&mut h, false);
+        assert_ne!(pan.target, zoom.target);
+        let orbit = drag(&mut h, true);
+        assert_ne!(orbit.back(), pan.back());
+        assert!(h.app.run(cmd, json!({"bodies":["missing"]})).is_err());
+        assert!(h.app.run(cmd, json!({"close":true,"bodies":["A"]})).is_err());
+        assert_eq!(h.app.docs.selection_preview.as_ref().unwrap().slot, slot);
+        h.call("ui.key", json!({"key":"Escape"}));
+        assert!(h.app.docs.selection_preview.is_none());
+        assert_eq!(paint_slot(&mut h.app), None);
+        assert!(!crate::documents::live_view_picture_slots(&mut h.app).contains(&slot));
+        assert_eq!(h.app.docs.views.views().len(), views);
+        assert_eq!(h.app.cam, camera);
+        assert_eq!(h.app.session.visibility, visibility);
+        assert_eq!(h.app.session.undo.len(), undo);
     }
 
     #[test]

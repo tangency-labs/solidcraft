@@ -331,6 +331,16 @@ mod tests {
     }
 
     #[test]
+    fn selection_preview_shows_tapped_hole_markings() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":20,"width":20,"height":10,"body_name":"Part"}));
+        run(&mut s, "solid.hole", json!({"position":[10,10,10],"direction":[0,0,-1],"thread":"M6"}));
+        let mut cam = solidcraft_viewport::Camera::default();
+        let scene = crate::view::selection_scene(&s, &mut cam, &["Part".into()], &crate::view::Palette::DEFAULT).unwrap();
+        assert!(scene.lines.iter().any(|l| l.width == 0.85 && !l.on_top));
+    }
+
+    #[test]
     fn downstream_enlargement_is_not_mistaken_for_the_threaded_wall() {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length":20,"width":20,"height":10}));

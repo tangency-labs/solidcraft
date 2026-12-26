@@ -2102,6 +2102,8 @@ impl SolveApp {
     /// views uploaded went with the old device, so their scenes are built again now and wait in
     /// their upload slots until the new pipelines take them ([`Self::adopt_wgpu`]).
     pub fn device_replaced(&mut self) {
+        // The temporary card has no source geometry left once its upload is consumed.
+        self.docs.selection_preview = None;
         // Its pictures were drawn on the old device: the sheet paints its meshes until the new one.
         self.mesh_pictures = None;
         documents::forget_view_uploads(self);
@@ -4083,6 +4085,7 @@ impl SolveApp {
                 | "sketch.snap.next"
                 | "sketch.snap.previous"
                 | "tab.view.open"
+                | "tab.view.preview_selection"
                 | "tab.view.reopen"
                 | "browser.expand_all"
                 | "browser.expand_visible"
@@ -5582,8 +5585,9 @@ impl SolveApp {
     /// open (always orthographic) or when the #2682 mode is on: then the view is orthographic
     /// exactly when the camera faces a standard axis view, and perspective otherwise.
     pub fn perspective_view(&self) -> bool {
-        // Only the view that edits the sketch is orthographic: another tile keeps its projection.
-        if crate::sketch_view::active_sketch(self).is_some() {
+        // A preview always navigates in its own orthographic projection. Other tiles
+        // keep their projection even while a sketch is open in the editing view.
+        if self.viewport.selection_preview_centre.is_some() || crate::sketch_view::active_sketch(self).is_some() {
             return false;
         }
         if self.ui.auto_ortho_faces {
@@ -7399,6 +7403,7 @@ impl SolveApp {
         }
         crate::sketch_view::show_notice(self, ui);
         view_tiles::placement_overlay(self, ui.ctx());
+        view_tiles::show_selection_preview(self, ui.ctx());
         self.resolve_fit(ui.ctx());
         panel_runtime::finish_app_host(self, ui);
         if view_tiles::focus_pressed(self) {

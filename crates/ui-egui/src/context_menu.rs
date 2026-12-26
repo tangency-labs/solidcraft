@@ -718,10 +718,10 @@ fn add_unisolate(app: &SolveApp, v: &mut Vec<Item>) {
     }
 }
 
-/// Whether Isolate entry `item` would change nothing: its bodies are exactly the ones shown.
-fn isolates_nothing(app: &SolveApp, item: &Item) -> bool {
+/// The exact placed bodies a Browser row would keep for isolation.
+fn isolation_bodies(app: &SolveApp, item: &Item) -> Vec<String> {
     let params = item.params.as_ref();
-    let bodies: Vec<String> = match item.id.as_str() {
+    match item.id.as_str() {
         "ui.isolate" => params
             .and_then(|p| p.get("bodies"))
             .and_then(Value::as_array)
@@ -745,8 +745,13 @@ fn isolates_nothing(app: &SolveApp, item: &Item) -> bool {
                 app.session.occurrence_bodies(&path, true).unwrap_or_default()
             }
         }
-        _ => return false,
-    };
+        _ => Vec::new(),
+    }
+}
+
+/// Whether Isolate entry `item` would change nothing: its bodies are exactly the ones shown.
+fn isolates_nothing(app: &SolveApp, item: &Item) -> bool {
+    let bodies = isolation_bodies(app, item);
     let Ok(world) = app.session.world_state() else { return false };
     let shown: std::collections::BTreeSet<&str> =
         world.bodies.iter().map(|body| body.name.as_str()).filter(|name| app.session.body_visible(name)).collect();
@@ -1092,6 +1097,26 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         && let Target::Body { name } = target
     {
         v.push(crate::render_workspace::assign::menu(app, name));
+    }
+    // A selected body stays a single body here even when Isolate would expand it
+    // to the whole placement. A Browser row outside the selection stands alone.
+    if matches!(target, Target::Viewport | Target::Body { .. } | Target::Component { .. } | Target::Occurrence { .. })
+        && let Some(at) = v.iter().position(|item| matches!(item.id.as_str(), "ui.isolate" | "ui.isolateOccurrence"))
+    {
+        let bodies = match target {
+            Target::Viewport if app.session.all_bodies_selected() => sel_bodies(app),
+            Target::Viewport => selected_viewport_bodies(app),
+            Target::Body { name } if app.session.selection.iter().any(|s| matches!(s, Sel::Body { name: picked } if name == picked)) => {
+                selected_viewport_bodies(app)
+            }
+            Target::Occurrence { path } if app.session.selection.iter().any(|s| matches!(s, Sel::Occurrence { path: picked } if path == picked)) => {
+                selected_viewport_bodies(app)
+            }
+            _ => isolation_bodies(app, &v[at]),
+        };
+        if !bodies.is_empty() {
+            v.insert(at, cmd(app, "tab.view.preview_selection", "Preview Selection").with(json!({ "bodies": bodies })));
+        }
     }
     add_unisolate(app, &mut v);
     // Several items of the folder selected: they can be grouped.
@@ -6522,6 +6547,53 @@ mod tests {
                 .unwrap();
         }
         h
+    }
+
+    #[test]
+    fn selection_preview_in_the_viewport_and_browser_keeps_the_picked_bodies() {
+        let mut h = three_root_boxes();
+        select_bodies(&mut h, &["BoxA", "BoxC"]);
+        for (target, names) in [
+            (Target::Viewport, json!(["BoxA", "BoxC"])),
+            (Target::Body { name: "BoxC".into() }, json!(["BoxA", "BoxC"])),
+            (Target::Body { name: "BoxB".into() }, json!(["BoxB"])),
+        ] {
+            let item = items(&h.app, &target).into_iter().find(|i| i.id == "tab.view.preview_selection").unwrap();
+            assert!(item.enabled);
+            assert_eq!(item.params, Some(json!({"bodies": names})));
+            run_item(&mut h.app, &item, Pos2::ZERO);
+            assert!(h.app.docs.selection_preview.is_some());
+            h.app.run("tab.view.preview_selection", json!({"close":true})).unwrap();
+        }
+    }
+
+    #[test]
+    fn selection_preview_resolves_only_the_chosen_copy_of_a_component() {
+        let (mut h, [first, second, _]) = three_component_assembly();
+        let copy = h.app.run("occurrence.copy", json!({"occurrence": first, "translate": [120,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
+        let placed = h.app.session.occurrence_bodies(&[copy], true).unwrap();
+        assert_eq!(placed.len(), 2);
+        let target = Target::Occurrence { path: vec![copy] };
+        let row = items(&h.app, &target).into_iter().find(|i| i.id == "tab.view.preview_selection").unwrap();
+        assert_eq!(row.params, Some(json!({"bodies": placed})));
+        let occurrence = |id| Sel::Occurrence { path: vec![id] };
+        h.app.session.selection = vec![occurrence(copy), occurrence(second)];
+        let mut expected = placed;
+        expected.extend(h.app.session.occurrence_bodies(&[second], true).unwrap());
+        expected.sort();
+        for target in [target, Target::Viewport] {
+            let row = items(&h.app, &target).into_iter().find(|i| i.id == "tab.view.preview_selection").unwrap();
+            let reply = h.app.run(&row.id, row.params.unwrap()).unwrap();
+            assert_eq!(reply["bodies"], json!(expected));
+        }
+        let reply = h.app.run("tab.view.preview_selection", json!({})).unwrap();
+        assert_eq!(reply["bodies"], json!(expected));
+        let mut camera = h.app.cam;
+        let scene =
+            solidcraft_engine::view::selection_scene(&h.app.session, &mut camera, &expected, &solidcraft_engine::view::Palette::DEFAULT).unwrap();
+        assert_eq!(scene.meshes.len(), 4);
+        assert!(scene.grid.is_empty());
+        assert!((camera.target.x - 85.0).abs() < 1e-6, "fit spans the selected placements at x=40..130");
     }
 
     #[test]

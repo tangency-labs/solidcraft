@@ -847,6 +847,7 @@ tab.view.move                     reorders the design's views: no geometry, test
 tab.view.move_to_window           moves a view to a design window; no geometry, tested in the engine's tab_views tests and the UI's window tests
 tab.view.open                     opens a view of the design: no geometry, tested in the engine's tab_views tests and the UI's documents tests
 tab.view.pop_out                  moves a presentation of the same design to another window; no geometry
+tab.view.preview_selection        read-only view of selected bodies, tested by selection_preview_* in crates/ui-egui/src/view_tiles.rs
 tab.view.rename                   renames a view of the design: no geometry, tested in the engine's tab_views tests and the UI's documents tests
 tab.view.reopen                   brings back the view closed last: no geometry, tested in the engine's tab_views tests and the UI's documents tests
 tab.view.reset_cameras            fits visible view cameras; no geometry, tested in the engine

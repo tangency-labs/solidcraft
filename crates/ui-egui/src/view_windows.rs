@@ -1640,6 +1640,7 @@ fn window_content(app: &mut SolveApp, ui: &mut Ui, id: WindowId, chrome: Chrome,
     crate::view_tiles::focus_pressed(app);
     crate::sketch_view::show_notice(app, ui);
     crate::view_tiles::placement_overlay(app, ui.ctx());
+    crate::view_tiles::show_selection_preview(app, ui.ctx());
     app.resolve_fit(ui.ctx());
     documents::sync_linked_active(app);
     crate::shortcut_box::show(app, ui.ctx());

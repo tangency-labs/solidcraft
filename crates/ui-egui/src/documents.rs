@@ -322,6 +322,8 @@ impl LayoutFill {
 pub struct Documents {
     /// What the places of a layout without a view show ([`LayoutFill`]).
     pub(crate) layout_fill: LayoutFill,
+    /// A temporary picture, never part of a design's saved layout.
+    pub(crate) selection_preview: Option<Box<crate::view_tiles::SelectionPreview>>,
     slots: Vec<Option<DocSlot>>,
     pub active: usize,
     /// A tab waiting for the answer to "save changes?".
@@ -2159,6 +2161,9 @@ pub(crate) fn live_view_picture_slots(app: &mut SolveApp) -> Vec<u64> {
         }
     }
     let mut slots = vec![0];
+    if let Some(preview) = &app.docs.selection_preview {
+        slots.push(preview.slot);
+    }
     collect(&app.docs.views, &mut app.docs.navigation, &mut slots);
     for slot in app.docs.slots.iter_mut().flatten() {
         collect(&slot.views, &mut slot.navigation, &mut slots);
@@ -2225,6 +2230,12 @@ fn view_command_local(app: &mut SolveApp, command: &str, mut v: Value) -> Result
     let asked = v.get("id").and_then(Value::as_u64).unwrap_or(active);
     let place = |key: &str| v.get(key).and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
     let id = match command {
+        "tab.view.preview_selection" => {
+            let request: solidcraft_engine::schema::tab_views::TabViewPreviewParams =
+                serde_json::from_value(v.clone()).map_err(|error| error.to_string())?;
+            app.docs.selection_preview = request.bodies.map(|names| crate::view_tiles::SelectionPreview::new(app, &names)).transpose()?;
+            return Ok(v);
+        }
         "tab.view.open" => {
             let kind = v.get("kind").and_then(Value::as_str).and_then(ViewKind::from_key).unwrap_or(app.docs.views.active().kind);
             let mut subject = v.get("subject").and_then(Value::as_str).map(str::to_owned);

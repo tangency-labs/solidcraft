@@ -376,7 +376,7 @@ fn twist_turn_styled(app: &mut SolveApp, rect: Rect, radians: f64, hover: Option
     if !radians.is_finite() {
         return;
     }
-    let selected = selection_pivot(app);
+    let selected = app.viewport.selection_preview_centre.or_else(|| selection_pivot(app));
     let pivot = match app.preferences.orbit_around {
         _ if selected.is_some() => selected,
         OrbitAround::ViewCentre => None,
@@ -561,7 +561,10 @@ fn zoom_point(app: &mut SolveApp, rect: Rect, point: Option<Pos2>, surface: bool
         // Toward the model's surface under the cursor, else the target's depth.
         // Only the faces are asked for: the pick behind them also searches edges, vertices and
         // sketches, and its cache never holds from one notch to the next.
-        if surface && let Some(q) = crate::viewport::surface_under(app, &proj, p) {
+        if surface
+            && app.viewport.selection_preview_centre.is_none()
+            && let Some(q) = crate::viewport::surface_under(app, &proj, p)
+        {
             return q;
         }
         let (o, d) = proj.ray(p);
@@ -888,7 +891,9 @@ pub(crate) struct CameraInput {
 /// selectable, so a press that would start a selection navigates as on empty space; with
 /// `caps.orbit` off, orbit is suppressed. A drawing sheet uses the middle orbit drag to pan.
 pub(crate) fn handle(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::Response, canvas: impl Into<NavCanvas>) -> CameraInput {
-    remember_selection_pivot(app);
+    if app.viewport.selection_preview_centre.is_none() {
+        remember_selection_pivot(app);
+    }
     consume_middle_paste(app, ui, rect, resp);
     let input = handle_input(app, ui, rect, resp, canvas.into());
     hold_perspective_distance(app);
@@ -1075,7 +1080,8 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     // A framed Render image and its gray letterbox share input ownership, but
     // camera deltas and anchors use the exact image projection's pixel scale.
     let input_rect = rect;
-    let rect = crate::render_workspace::camera_rect(app, rect);
+    let preview = app.viewport.selection_preview_centre.is_some();
+    let rect = if preview { rect } else { crate::render_workspace::camera_rect(app, rect) };
     let picking = caps.pick;
     let (hover, scroll, mods, middle, secondary_raw, primary_down, primary_pressed, primary_released, delta) = ui.input(|i| {
         (
@@ -1095,7 +1101,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     // Pan, Orbit and Zoom Mode follow the pointer over the toolbars and panels around the view
     // too, as their key still turns them off there; only the view's own input stops at them.
     let toggled_hover = hover.filter(|_| app.viewport.nav_toggle.is_some());
-    let hover = hover.filter(|p| !crate::shell::covered(app, *p));
+    let hover = hover.filter(|p| preview || !crate::shell::covered(app, *p));
     let release = crate::prefs::nav_chord_release(app).filter(|_| middle);
     let (middle_press, tapped) = if release.is_some() { ui.input(|i| middle_chord_start(app, i)) } else { (None, false) };
     // A drag that starts this frame starts where its button went down: the pointer's motion before
@@ -1113,9 +1119,9 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     // The right button belongs to the marking menu while it is open.
     let secondary_down = secondary_raw && app.viewport.context_menu.is_none();
     // The axis view handles its own clicks; the model underneath must not see them.
-    let axes = if caps.orbit { axis_rect(app, input_rect) } else { Rect::NOTHING };
+    let axes = if caps.orbit && !preview { axis_rect(app, input_rect) } else { Rect::NOTHING };
     // So is the View angles readout under it (#6032).
-    let readout = crate::view_angles::readout_rect(ui.ctx(), input_rect).filter(|_| caps.orbit && app.preferences.show_view_angles);
+    let readout = crate::view_angles::readout_rect(ui.ctx(), input_rect).filter(|_| caps.orbit && !preview && app.preferences.show_view_angles);
     let nav_bar = app.viewport.layout.as_ref().filter(|layout| layout.viewport == input_rect).map_or(Rect::NOTHING, |layout| layout.navigation);
     let on_control = |p| axes.contains(p) || nav_bar.contains(p) || readout.is_some_and(|r| r.contains(p));
     // Floating windows and menus own input over the model, including wheel navigation. egui's
@@ -1151,10 +1157,10 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     });
     app.viewport.nav_pointer = drag_pointer;
     // Sketch snap suppression is set once in `viewport::show` from preferences.
-    let middle_double = middle_double_click(app, ui, rect, inside, hover);
+    let middle_double = middle_double_click(app, ui, rect, inside && !preview, hover);
     // CATIA's middle click: the point under the pointer comes to the middle of the view, which is
     // also what the next orbit turns about. A double-click (Home or Fit) keeps its own meaning.
-    middle_click_recentre(app, ui, inside, rect, middle_double);
+    middle_click_recentre(app, ui, inside && !preview, rect, middle_double);
     // A release and a new press can share a frame. Only retire the old chord once its
     // release has been classified, then arm the fresh press for a click or a drag.
     if let Some(at) = middle_press {
@@ -1496,7 +1502,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     // A camera drag that started in free space keeps its capture when it crosses a panel.
     let press_in_view = middle_press
         .or_else(|| ui.input(|input| input.pointer.press_origin()))
-        .is_some_and(|at| input_rect.contains(at) && !on_control(at) && !crate::shell::covered(app, at));
+        .is_some_and(|at| input_rect.contains(at) && !on_control(at) && (preview || !crate::shell::covered(app, at)));
     // A second button held during a middle drag switches it to the preset's chord while it is held
     // (NX: middle + right pans, middle + left zooms, #22063); letting go goes back to the middle
     // drag's own mode.
@@ -2144,7 +2150,9 @@ fn orbit_drag_styled(app: &mut SolveApp, rect: Rect, dx: f64, dy: f64, press: Op
     } else {
         orbit_camera_styled(app, dx, dy, free_style);
     }
-    let pivot = if around_cursor {
+    let pivot = if let Some(centre) = app.viewport.selection_preview_centre {
+        Some(centre)
+    } else if around_cursor {
         match app.preferences.orbit_around {
             // A CATIA middle click's point overrides the origin, for the snap as for the turn.
             crate::prefs::OrbitAround::Origin if centred_pivot(app).is_none() && selection_pivot(app).is_none() => Some(Vec3::ZERO),
@@ -2481,6 +2489,10 @@ pub(crate) fn selection_pivot(app: &SolveApp) -> Option<Vec3> {
 /// function for the drag orbit and continuous orbit (which starts at the middle of the view), so both turn about
 /// the same point.
 fn orbit_pivot(app: &SolveApp, rect: Rect, kept: KeptPivot, at: Pos2) -> (Option<Vec3>, KeptPivot) {
+    // Read-only previews have no pickable surfaces. Never use a point from the model behind them.
+    if let Some(centre) = app.viewport.selection_preview_centre {
+        return (Some(centre), (Some(centre), None));
+    }
     // A CATIA middle click chose the point to turn about (#14589).
     if let Some(p) = centred_pivot(app) {
         return (Some(p), (Some(p), None));
@@ -2617,6 +2629,9 @@ pub(crate) fn axis_orbit_begins(app: &mut SolveApp, rect: Rect) {
 /// [`find_lost_view_middle`] for an orbit by Orbit around: only around the view's centre, with no
 /// chosen or selected point to turn about.
 fn find_lost_view_centre(app: &mut SolveApp, rect: Rect, kept_at: Option<Pos2>) {
+    if app.viewport.selection_preview_centre.is_some() {
+        return;
+    }
     if app.preferences.orbit_around == OrbitAround::ViewCentre && centred_pivot(app).is_none() && selection_pivot(app).is_none() {
         find_lost_view_middle(app, rect, kept_at);
     }
