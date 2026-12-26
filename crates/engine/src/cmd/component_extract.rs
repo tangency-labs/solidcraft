@@ -1654,7 +1654,7 @@ fn swap_for_link(s: &mut Session, sc: &Scope, file: &Path) -> Result<Swapped> {
     let source_names = sf.body_names.clone();
     if let Some(f) = d.feature_mut(id) {
         f.body_names = if solids.len() == sf.body_names.len() { solids } else { sf.body_names };
-        f.link_faces = faces;
+        f.link_faces = faces.into();
     }
     let path = stored(s.path.as_deref(), file);
     s.doc_mut().links.insert(comp, DesignLink { path: file.to_string_lossy().into_owned(), feature: id, source_names, ..Default::default() });
@@ -3049,6 +3049,84 @@ mod tests {
         run(&mut s, "parameters.change", json!({"name": "gap_x_2", "expression": "10 mm"}));
         assert!((total_volume(&s) - 1000.0).abs() < 1e-6, "{}", total_volume(&s));
         assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The joints and motion studies a linked design brings follow its parameters, not this
+    /// design's parameters of the same names.
+    #[test]
+    fn break_link_brings_the_parameters_its_joints_and_motion_studies_follow() {
+        use solidcraft_doc::joints::Size;
+        let dir = folder("break-joint-parameters");
+        let part = dir.join("part.sc");
+        let mut p = Session::default();
+        run(&mut p, "parameters.add", json!({"name": "Gap", "expression": "10 mm"}));
+        run(&mut p, "parameters.add", json!({"name": "Reach", "expression": "4 mm"}));
+        // A name the renamed `Gap` takes, and one only a study that does not come along reads.
+        run(&mut p, "parameters.add", json!({"name": "Gap_2", "expression": "2 mm"}));
+        run(&mut p, "parameters.add", json!({"name": "Spare", "expression": "1 mm"}));
+        let fixed = run(&mut p, "component.create", json!({"name": "Support"}))["occurrence"].as_u64().unwrap();
+        run(&mut p, "solid.box", json!({"length": 2, "width": 2, "height": 2, "body_name": "SupportBox"}));
+        run(&mut p, "occurrence.ground", json!({"occurrence": fixed, "grounded": true}));
+        run(&mut p, "component.activate", json!({"component": 0}));
+        let moving = run(&mut p, "component.create", json!({"name": "Slide"}))["occurrence"].as_u64().unwrap();
+        run(&mut p, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [0, 0, 5], "body_name": "SlideBox"}));
+        run(&mut p, "component.activate", json!({"component": 0}));
+        let rail = run(&mut p, "joint.as_built", json!({"type": "slider", "a": fixed, "b": moving, "name": "Rail"}))["joint"].as_u64().unwrap();
+        run(&mut p, "joint.edit", json!({"joint": rail, "offset": "Gap"}));
+        let mut wheel = |name: &str, x: i32| {
+            let made = run(&mut p, "component.create", json!({"name": name}))["occurrence"].as_u64().unwrap();
+            run(&mut p, "solid.box", json!({"length": 2, "width": 2, "height": "Gap_2", "corner": [x, 0, 0], "body_name": name}));
+            run(&mut p, "component.activate", json!({"component": 0}));
+            run(&mut p, "joint.as_built", json!({"type": "revolute", "a": fixed, "b": made}))["joint"].as_u64().unwrap()
+        };
+        let (driver, driven) = (wheel("Driver", 20), wheel("Driven", 40));
+        run(&mut p, "joint.gear", json!({"a": driver, "b": driven, "ra": "Gap", "rb": "Reach"}));
+        run(
+            &mut p,
+            "motion.study",
+            json!({"name": "Travel", "steps": 10, "keys": [{"joint": rail, "points": [[0, 0], [10, "Reach"]], "curves": ["Reach * t"]}],
+                "params": [{"step": 0, "name": "Gap", "value": "Reach + 6 mm"}]}),
+        );
+        run(&mut p, "motion.study", json!({"name": "Only", "steps": 2, "params": [{"step": 0, "name": "Spare", "value": "2 mm"}]}));
+        run(&mut p, "component.capture_position", json!({"joints": [{"joint": rail, "values": [10], "exprs": ["Gap"]}]}));
+        run(&mut p, "file.save", json!({"path": part}));
+        let read = |s: &Session| {
+            let a = &s.doc.assembly;
+            let study = &a.studies[0];
+            let mut out = vec![a.joints[0].exprs.offset.clone().unwrap(), study.keys[0].exprs[1].clone().unwrap()];
+            out.extend(study.keys[0].curves.iter().flatten().cloned());
+            out.extend(study.params.iter().flat_map(|k| [k.name.clone(), k.value.clone()]));
+            for size in a.links[0].coupling.as_ref().unwrap().sizes() {
+                if let Size::Expr(e) = size {
+                    out.push(e.clone());
+                }
+            }
+            out
+        };
+        // This design has a `Gap` of its own, or none.
+        for (own, gap) in [(Some("100 mm"), "Gap_2"), (None, "Gap")] {
+            let mut s = Session::default();
+            if let Some(own) = own {
+                run(&mut s, "parameters.add", json!({"name": "Gap", "expression": own}));
+                run(&mut s, "parameters.add", json!({"name": "Reach", "expression": own}));
+            }
+            run(&mut s, "file.save", json!({"path": dir.join("host.sc")}));
+            let inserted = run(&mut s, "component.insert_design", json!({"path": part}));
+            let shown = centroids(&s);
+            let r = run(&mut s, "component.break_link", json!({"component": inserted["component"]}));
+            assert_eq!((&r["history"], &r["warnings"]), (&json!(true), &json!([])), "{own:?}: {r}");
+            assert_eq!(centroids(&s), shown, "{own:?}");
+            let reach = gap.replace("Gap", "Reach");
+            let expected = [gap, &reach, &format!("{reach} * t"), gap, &format!("{reach} + 6 mm"), gap, &reach].map(str::to_string);
+            assert_eq!(read(&s), expected, "{own:?}");
+            let captured = s.doc.features.iter().find_map(|f| match &f.kind {
+                FeatureKind::CapturePosition { joints, .. } => joints.first().and_then(|j| j.exprs.first().cloned().flatten()),
+                _ => None,
+            });
+            assert_eq!(captured.as_deref(), Some(gap), "{own:?}");
+            assert!(s.doc.params.iter().all(|p| p.name != "Spare"), "{own:?}: {r}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -43,6 +43,7 @@ use std::collections::{HashMap, HashSet};
 
 use solidcore_record::Vec3;
 use solidcore_record::brep as b;
+use solidcore_record::brep::blend::BlendDefinition;
 
 use crate::core::MAX_VALUE;
 use crate::flat::{self, *};
@@ -205,7 +206,7 @@ impl Brep {
     fn with_definitions(&self, record: &mut b::Brep, order: &Order) -> Res<()> {
         let definitions = crate::core::definition::definitions(self.core()).map_err(ExportError::Smlib)?;
         for (i, definition) in definitions.into_iter().enumerate() {
-            let Some(definition) = definition else { continue };
+            let Some(mut definition) = definition else { continue };
             let at = if order.faces.is_empty() { i } else { *order.faces.get(i).ok_or_else(|| invalid("a face the order does not place"))? };
             let face = record.faces.get_mut(at).ok_or_else(|| invalid("a face the record does not have"))?;
             let net = face.nurbs.as_ref().unwrap_or(&face.surface);
@@ -213,6 +214,10 @@ impl Brep {
                 continue;
             }
             let net = face.nurbs.take().unwrap_or_else(|| face.surface.clone());
+            if let BlendDefinition::Offset(offset) = &mut definition {
+                offset.bound = crate::core::call::ops("offset bound", || solidcore_ops::blend_definition::offset_bound_as_read(offset, &net))
+                    .map_err(ExportError::Smlib)?;
+            }
             face.surface = b::Surface::Blend { definition: Box::new(definition) };
             face.nurbs = Some(net);
         }
