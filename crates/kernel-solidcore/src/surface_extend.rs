@@ -776,7 +776,7 @@ fn ended_on(body: &Body, long: &Body, grown: &GrownPast) -> Result<BTreeMap<usiz
             let p = at(r, v)?;
             let mut apart = true;
             for o in &old {
-                apart &= solidcore_ops::measure::point_distance(p, *o).map_err(|e| failed("cut back", e.to_string()))?.value > same;
+                apart &= solidcore_ops::measure::point_distance(p, *o).map_err(|e| crate::body::ops_failure("cut back", e))?.value > same;
             }
             if apart && !body.faces_within(Vec3::new(p[0], p[1], p[2]), on)?.is_empty() {
                 out.insert(e, side.clone());
@@ -1884,7 +1884,7 @@ fn still_there(body: &Body, now: &solidcraft_smlib::Brep, order: Option<&solidcr
     }
     // The pieces of a side can be joined to one edge, which comes from one of them only (#34349):
     // the picked edge is there where the whole of it lies on one edge of `now`.
-    if let Some(middle) = on_one_edge(record_edge(body.record(), edge)?, now.record(), body.size() * 1e-7 + 1e-9) {
+    if let Some(middle) = on_one_edge(record_edge(body.record(), edge)?, now.record(), body.size() * 1e-7 + 1e-9)? {
         return Ok(middle);
     }
     Err(KernelError::Invalid(format!(
@@ -1896,9 +1896,20 @@ fn still_there(body: &Body, now: &solidcraft_smlib::Brep, order: Option<&solidcr
 /// ([`solidcore_ops::curve::runs_along`]); none where it does not. Read at points, not proved: the proof
 /// of [`solidcore_ops::Body::curve_on_edges`] is not found for every rim that was in two pieces (one
 /// that ends a rounding off the closed edge's seam, a spline within a ten-millionth of the size).
-fn on_one_edge(edge: &brep::Edge, now: &brep::Brep, slack: f64) -> Option<Vec3> {
-    let along = |e: &brep::Edge| solidcore_ops::curve::runs_along(edge.parameters(), edge.interval, e.parameters(), e.interval, slack);
-    now.edges.iter().find_map(|e| along(e).ok().flatten()).map(|[x, y, z]| Vec3::new(x, y, z))
+/// A failure to read is not a "no": stopped work is passed on at once, any other failure where no
+/// other edge of `now` answers.
+fn on_one_edge(edge: &brep::Edge, now: &brep::Brep, slack: f64) -> Result<Option<Vec3>> {
+    let mut unread = None;
+    for e in &now.edges {
+        match solidcore_ops::curve::runs_along(edge.parameters(), edge.interval, e.parameters(), e.interval, slack) {
+            Ok(Some([x, y, z])) => return Ok(Some(Vec3::new(x, y, z))),
+            // not along this one, or a curve that can't be asked
+            Ok(None) | Err(solidcore_ops::Error::Argument) => {}
+            Err(e) if crate::body::ops_stopped(&e) => return Err(crate::body::ops_failure("reading where a picked edge went", e)),
+            Err(e) => unread = unread.or(Some(e)),
+        }
+    }
+    unread.map_or(Ok(None), |e| Err(crate::body::ops_failure("reading where a picked edge went", e)))
 }
 
 /// solidcore-ops' note on the extension of the edge picked at `at`, as the adapter says it.
@@ -3804,6 +3815,23 @@ mod tests {
             })
         });
         assert_eq!((got, calls), (Err(stopped), 4));
+    }
+
+    /// Reading whether a picked edge lies on one edge of the sheet as it is now: its middle where it
+    /// does, none on a sheet without it, and stopped work is passed on as a stop, not as "none".
+    #[test]
+    fn a_stop_while_a_joined_edge_is_looked_for_is_not_a_gone_edge() {
+        let s = square();
+        let edge = &s.record().edges[0];
+        assert!(on_one_edge(edge, s.record(), 1e-6).unwrap().is_some());
+        let mut others = s.record().clone();
+        others.edges.remove(0);
+        assert_eq!(on_one_edge(edge, &others, 1e-6), Ok(None));
+        let stop = solidcraft_smlib::stop::Stop::new();
+        stop.stop();
+        let token = stop.within(solidcraft_smlib::stop::token).unwrap();
+        let got = solidcore_ops::cancel::within(&token, || on_one_edge(edge, &others, 1e-6));
+        assert!(matches!(got, Err(KernelError::Stopped(_))), "{got:?}");
     }
 
     fn rel(a: f64, b: f64) -> f64 {
