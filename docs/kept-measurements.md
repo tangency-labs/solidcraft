@@ -6,7 +6,7 @@ A distance, a diameter or another figure that the design remembers and measures 
 
 Every result in **Measure** that a design can keep has a **Keep** button: a pair's distance, centre distance, closest and farthest distance and angle, and each picked item's own diameter, radius, length, area or arc angle. A click keeps that value under a default name, such as `Distance 1`.
 
-The button is off where the design has no lasting way back to what was picked, and says why: a point, sketch geometry, a plane, an axis, a construction point, or a face or edge of a mesh body. Offsets in X, Y and Z, perimeters, slot sizes and positions are no kept values and have no button.
+The button is off where the design has no lasting way back to what was picked, and says why: a point, sketch geometry, a plane, an axis, a construction point, or a face or edge of a mesh body. Offsets in X, Y and Z, perimeters, slot sizes, second moments of area and positions are no kept values and have no button.
 
 Under the results, **Kept** lists every kept measurement of the design with its value in the design's units:
 
