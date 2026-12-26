@@ -3751,16 +3751,16 @@ pub fn toggle_visibility(app: &mut SolveApp) {
 }
 
 /// Rename what is selected (F2): one body, sketch or feature, construction plane, component,
-/// canvas or joint picked in the browser, or a group or saved view whose Browser row was clicked.
+/// canvas or joint picked in the browser, or a group, saved view, named selection or saved section whose Browser row was clicked.
 pub fn rename_selection(app: &mut SolveApp, at: Pos2) -> bool {
-    // A clicked group or saved view row takes precedence, as it does for V: they have no
-    // selection of their own.
+    // A clicked group, saved view, named selection or saved section row takes precedence, as it
+    // does for V: they have no selection of their own.
     if let Some(g) = crate::browser::picked_group(app) {
         start_rename(app, RenameWhat::Group(g), at);
         return true;
     }
-    if let Some(v) = crate::browser::picked_view(app) {
-        start_rename(app, RenameWhat::View(v), at);
+    if let Some(what) = crate::browser::picked_named(app) {
+        start_rename(app, what, at);
         return true;
     }
     // A clicked History folder too, as a double-click on it does: folders are not in the
@@ -3863,12 +3863,24 @@ pub(crate) fn commit_rename(app: &mut SolveApp, r: &Rename) -> Result<(), String
         RenameWhat::View(v) => {
             let renamed = app.run("view.rename", json!({ "view": v, "name": name })).map(|_| ());
             if renamed.is_ok() {
-                crate::browser::follow_renamed_view(app, v, &name);
+                crate::browser::follow_renamed_row(app, &r.what, RenameWhat::View(name.clone()));
             }
             renamed
         }
-        RenameWhat::Selection(v) => app.run("named_selection.rename", json!({ "selection": v, "name": name })).map(|_| ()),
-        RenameWhat::SavedSection(s) => app.run("inspect.section.rename", json!({ "section": s, "name": name })).map(|_| ()),
+        RenameWhat::Selection(v) => {
+            let renamed = app.run("named_selection.rename", json!({ "selection": v, "name": name })).map(|_| ());
+            if renamed.is_ok() {
+                crate::browser::follow_renamed_row(app, &r.what, RenameWhat::Selection(name.clone()));
+            }
+            renamed
+        }
+        RenameWhat::SavedSection(s) => {
+            let renamed = app.run("inspect.section.rename", json!({ "section": s, "name": name })).map(|_| ());
+            if renamed.is_ok() {
+                crate::browser::follow_renamed_row(app, &r.what, RenameWhat::SavedSection(name.clone()));
+            }
+            renamed
+        }
         RenameWhat::Joint(j) => app.run("joint.edit", json!({ "joint": j, "name": name })).map(|_| ()),
     };
     // The command's own status line explains a refusal; the caller decides whether to keep the

@@ -467,8 +467,9 @@ pub struct TreeState {
     pub picked_components: Vec<u64>,
     /// The last folder label clicked, for V; independent of the geometry selection.
     picked_folder: Option<FolderPick>,
-    /// The saved view whose row was clicked last, for F2; it lasts as a folder pick does.
-    picked_view: Option<String>,
+    /// The saved view, named selection or saved section whose row was clicked last, for F2; it
+    /// lasts as a folder pick does.
+    picked_named: Option<crate::context_menu::RenameWhat>,
     /// Canvases picked in the tree.
     pub picked_canvases: Vec<ObjectId>,
     /// Joints picked in the tree (a hidden one shows highlighted while it is picked).
@@ -675,7 +676,7 @@ impl TreeState {
 
     pub(crate) fn clear_folder_pick(&mut self) {
         self.picked_folder = None;
-        self.picked_view = None;
+        self.picked_named = None;
     }
 
     /// Open a row. A placement's row is noted open in `expanded` as well, because it starts
@@ -1281,18 +1282,26 @@ pub(crate) fn picked_group(app: &SolveApp) -> Option<ObjectId> {
     find_group(app, ObjectId::numbered(id)).map(|g| g.id)
 }
 
-/// The saved view whose row was clicked last, while that pick holds and the view exists: F2
-/// renames it.
-pub(crate) fn picked_view(app: &SolveApp) -> Option<String> {
-    let name = app.tree.picked_view.as_ref()?;
-    app.session.doc.named_views.iter().any(|v| v.name == *name).then(|| name.clone())
+/// The saved view, named selection or saved section whose row was clicked last, while that pick
+/// holds and it exists: F2 renames it.
+pub(crate) fn picked_named(app: &SolveApp) -> Option<crate::context_menu::RenameWhat> {
+    use crate::context_menu::RenameWhat;
+    let what = app.tree.picked_named.as_ref()?;
+    let doc = &app.session.doc;
+    let exists = match what {
+        RenameWhat::View(name) => doc.named_views.iter().any(|v| v.name == *name),
+        RenameWhat::Selection(name) => doc.named_selections.iter().any(|s| s.name == *name),
+        RenameWhat::SavedSection(name) => doc.saved_sections.iter().any(|s| s.name == *name),
+        _ => false,
+    };
+    exists.then(|| what.clone())
 }
 
-/// A saved view picked for F2 that was renamed from `old` to `new` stays picked under its new
-/// name, so F2 still renames it.
-pub(crate) fn follow_renamed_view(app: &mut SolveApp, old: &str, new: &str) {
-    if let Some(pick) = app.tree.picked_view.as_mut().filter(|pick| pick.as_str() == old) {
-        *pick = new.to_owned();
+/// A row picked for F2 that was renamed from `old` to `new` stays picked under its new name, so
+/// F2 still renames it.
+pub(crate) fn follow_renamed_row(app: &mut SolveApp, old: &crate::context_menu::RenameWhat, new: crate::context_menu::RenameWhat) {
+    if app.tree.picked_named.as_ref() == Some(old) {
+        app.tree.picked_named = Some(new);
     }
 }
 
@@ -3905,7 +3914,7 @@ fn named_view_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: 
         } else if r.double {
             restore_view(app, &name);
         } else if r.clicked {
-            app.tree.picked_view = Some(name.clone());
+            app.tree.picked_named = Some(crate::context_menu::RenameWhat::View(name.clone()));
         }
         inline_rename(app, rows.ui(), r.name_at(), &name);
         if let Some(p) = r.secondary {
@@ -3955,6 +3964,9 @@ fn named_selection_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, a
             let _ = app.run("named_selection.update", json!({ "selection": name }));
         } else if r.slow_rename {
             start_inline_rename(app, crate::context_menu::RenameWhat::Selection(name.clone()), r.name_at());
+        }
+        if r.clicked {
+            app.tree.picked_named = Some(crate::context_menu::RenameWhat::Selection(name.clone()));
         }
         inline_rename(app, rows.ui(), r.name_at(), &name);
         if let Some(p) = r.secondary {
@@ -4125,7 +4137,7 @@ pub fn named_selection_items(app: &SolveApp, name: &str) -> Vec<Item> {
             .with(json!({ "selection": name }))
             .on_if(something),
         Item::sep(),
-        Item::action("ui.rename", "Rename", "rename").with(json!({ "selection": name })),
+        Item::action("ui.rename", "Rename", "rename").key("F2").with(json!({ "selection": name })),
         Item::action("named_selection.delete", "Delete", "delete").with(json!({ "selection": name })),
     ]
 }
@@ -4847,6 +4859,9 @@ fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &m
         } else if r.double {
             crate::dialogs::edit_saved_section(app, &name);
         }
+        if r.clicked {
+            app.tree.picked_named = Some(crate::context_menu::RenameWhat::SavedSection(name.clone()));
+        }
         inline_rename(app, rows.ui(), r.name_at(), &name);
         if let Some(p) = r.secondary {
             acts.menu = Some((p, Target::SavedSection { name }));
@@ -4921,7 +4936,7 @@ pub fn saved_section_items(app: &SolveApp, name: &str) -> Vec<Item> {
     vec![
         Item::action("ui.editSavedSection", "Edit Section Analysis", "section").with(json!({ "section": name })),
         Item::sep(),
-        Item::action("ui.rename", "Rename", "rename").with(json!({ "section": name })),
+        Item::action("ui.rename", "Rename", "rename").key("F2").with(json!({ "section": name })),
         Item::action("ui.deleteSavedSection", "Delete", "delete").with(json!({ "section": name })),
         Item::sep(),
         Item::action("ui.savedSectionVisible", "Show/Hide", "eye").key("V").with(json!({ "section": name, "visible": !shown })),
