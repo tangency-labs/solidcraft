@@ -7585,8 +7585,17 @@ mod tests {
             let (mut b, face, s, at) = make(&mut k);
             b.add_attribute(EntityRef::Face(face), Attribute::long(7, 1, Behavior::Copy))
                 .unwrap();
-            // validate a standing copy with private face cache slots
-            validation::soundness(&mut k, &mut b.clone_standing_for_self().unwrap()).unwrap();
+            // populate caches on `b`'s surfaces before capturing `before`
+            validation::soundness(&mut k, &mut b).unwrap();
+            assert!(
+                bp1::faces(&b, None).unwrap().into_iter().any(|f| b
+                    .face(f)
+                    .unwrap()
+                    .surface
+                    .as_ref()
+                    .is_some_and(Surface::has_trim_cache)),
+                "{name}: expected at least one populated surface trim cache before refusal"
+            );
             let before = format!("{b:?}");
             let (r, stores) = with_notifications(&mut b, |b, notes| {
                 let h = notes
