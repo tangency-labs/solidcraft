@@ -331,9 +331,12 @@ pub struct WeldPanelState {
     /// saved with the weld.
     pub corners_at: Vec<solidcraft_engine::doc::weld::CornerAt>,
     /// The path's corners as the preview's builder tells them: each one's point, how it turns
-    /// (mitred, rounded or wrapped), and whether it can turn another way. Drawn in the view to be
-    /// clicked.
-    pub preview_corners: Vec<([f64; 3], &'static str, bool)>,
+    /// (mitred, rounded or wrapped), whether it can turn another way, and whether rounded is one
+    /// of its ways. Drawn in the view to be clicked.
+    pub preview_corners: Vec<([f64; 3], &'static str, bool, bool)>,
+    /// The bead previewed turns no corner (a straight run, a pipe, a box section's rounded
+    /// corners): Corners is not offered (W116).
+    pub no_corners: bool,
     pub merge_crossing: bool,
     pub different_halves: bool,
     pub field_weld: bool,
@@ -348,8 +351,11 @@ pub struct WeldPanelState {
     /// carries (ISO 2553:2019 5.13). None for any other weld, or no width yet.
     pub stake_size: Option<f64>,
     /// Why the parts give this weld no other side, as read from them (a fillet with no corner
-    /// behind its standing part, an edge weld all around): Other side and Both are greyed with it.
+    /// behind its standing part, an edge weld all around): the side is not offered then (W116).
     pub no_other_side: Option<&'static str>,
+    /// All around would lay nothing past the joint picked, as read from the parts: not offered
+    /// (W116) unless it is on.
+    pub no_way_around: bool,
     /// A butt weld joins a T whose stem is cut from one face only, as read from the parts: its
     /// side is offered (the bead stays in the cut, the other side is where the arrow points), and
     /// Both is greyed (that is a K).
@@ -509,6 +515,7 @@ impl Default for WeldPanelState {
             fillet_corners: 0,
             corners_at: Vec::new(),
             preview_corners: Vec::new(),
+            no_corners: false,
             merge_crossing: true,
             different_halves: false,
             field_weld: false,
@@ -517,6 +524,7 @@ impl Default for WeldPanelState {
             stake: false,
             stake_size: None,
             no_other_side: None,
+            no_way_around: false,
             t_one_face: false,
             sketch_points: false,
             process: "135".into(),
@@ -726,10 +734,10 @@ impl WeldPanelState {
     }
 
     /// How a click turns a corner that turns `now` (pg2 W2): a fillet's swaps between mitred and
-    /// wrapped, an edge weld's goes on through mitred, rounded and wrapped.
-    pub fn corner_next(&self, now: &str) -> &'static str {
+    /// wrapped, an edge weld's goes on through mitred, rounded (where it `rounds`) and wrapped.
+    pub fn corner_next(&self, now: &str, rounds: bool) -> &'static str {
         let shapes = solidcraft_engine::doc::weld::CORNERS;
-        if self.weld_type == WeldType::Edge {
+        if self.weld_type == WeldType::Edge && rounds {
             let k = shapes.iter().position(|c| *c == now).unwrap_or(0);
             shapes.get((k + 1) % shapes.len()).copied().unwrap_or("mitred")
         } else if now == "mitred" {
@@ -741,11 +749,11 @@ impl WeldPanelState {
 
     /// A click on the corner at `at`, which turns `now`: it turns the next way from then on. A
     /// corner turned back to the Corners choice is no longer kept on its own.
-    pub fn turn_corner(&mut self, at: [f64; 3], now: &str) {
+    pub fn turn_corner(&mut self, at: [f64; 3], now: &str, rounds: bool) {
         let same = |c: &solidcraft_engine::doc::weld::CornerAt| {
             (0..3).all(|k| (c.at[k] - at[k]).abs() <= solidcraft_engine::doc::weld_build::CORNER_SAME_MM)
         };
-        let next = self.corner_next(now);
+        let next = self.corner_next(now, rounds);
         self.corners_at.retain(|c| !same(c));
         if next != self.corner_default() {
             self.corners_at.push(solidcraft_engine::doc::weld::CornerAt { at, corners: next.to_owned() });

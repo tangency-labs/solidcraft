@@ -216,6 +216,28 @@ pub fn stitch(bodies: &[&Body], tol: f64) -> Result<Body> {
     crate::held_kernel::reran("stitch", || adapter::stitch(bodies, tol))
 }
 
+/// [`stitch`], the faces numbered by the `rank` of the body each came from
+/// ([`adapter::surfaces::stitch_ranked`]).
+///
+/// # Errors
+/// [`stitch`]'s.
+pub fn stitch_ranked(bodies: &[&Body], tol: f64, rank: &[usize]) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
+    checks::stitch(bodies.len())?;
+    crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_ranked(bodies, tol, rank))
+}
+
+/// The body each face of `bodies` sewn as [`stitch`] sews them comes from, in face order
+/// ([`adapter::surfaces::stitch_order`]).
+///
+/// # Errors
+/// The kernel's refusal (no bodies, or ones it cannot sew).
+pub fn stitch_order(bodies: &[&Body], tol: f64) -> Result<Option<Vec<usize>>> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
+    checks::stitch(bodies.len())?;
+    crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_order(bodies, tol))
+}
+
 /// Sew for the explicit Sew command at its requested gap limit.
 ///
 /// # Errors

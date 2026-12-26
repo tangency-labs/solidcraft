@@ -148,8 +148,9 @@ pub enum StepStructureParam {
     Products,
 }
 
-/// Export bodies as a STEP file. By default a design with components and no `bodies` selection
-/// exports as an assembly, otherwise as one product. The file is STEP whatever the path's extension.
+/// Export bodies as a STEP file. By default a design with components exports as an assembly, with
+/// `bodies` only of the components those are in, and a design without as one product. The file is
+/// STEP whatever the path's extension.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ExportStepParams {
@@ -676,8 +677,9 @@ pub struct ExportParams {
     /// complete design, so they refuse a list.
     #[serde(default)]
     pub bodies: Option<StringList>,
-    /// True writes only the bodies the view shows, leaving hidden bodies out; when a body is
-    /// hidden, a design with components is written flat, as with `bodies`. Refused with a
+    /// True writes only the bodies the view shows, leaving hidden bodies out. When a body is
+    /// hidden, STEP by SolidCraft's own writer keeps the components of the bodies shown, and the
+    /// other formats write those bodies as they write a list of `bodies`. Refused with a
     /// non-empty `bodies`, when no body is visible, for an exporter plugin, and for design JSON,
     /// URDF, MJCF and SDF. Default: false, every body.
     #[serde(default)]

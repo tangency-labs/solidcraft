@@ -2,6 +2,41 @@
 #![cfg(feature = "cadir")]
 use super::*;
 
+#[test]
+fn only_a_retained_byte_budget_refusal_identifies_the_import_memory_limit() {
+    use cadmpeg_core::decode::{ResourceDimension, ResourceFailure, ResourceLimit};
+    let bytes = vec![0; 1024 * 1024];
+    let policy = decode::policy(DEFAULT_MAX_BYTES);
+    let failure = |dimension, reason| {
+        let limit = ResourceLimit::new(dimension, reason, 536_870_912, 259_805_351, 360_854_798, "read");
+        decode::decode_error("part.FCStd", "fcstd", cadmpeg_core::CodecError::ResourceLimit(limit), &bytes, &policy)
+    };
+    let error = failure(ResourceDimension::RetainedBytes, ResourceFailure::BudgetExceeded);
+    assert!(matches!(error, ExchangeError::ImportMemory { required: 620_660_149, .. }));
+    assert!(error.to_string().contains("RetainedBytes: BudgetExceeded"));
+    assert!(matches!(failure(ResourceDimension::RetainedBytes, ResourceFailure::AllocationFailed), ExchangeError::Unreadable(_)));
+    assert!(matches!(failure(ResourceDimension::RecursionDepth, ResourceFailure::BudgetExceeded), ExchangeError::Unreadable(_)));
+}
+
+#[test]
+fn raising_the_import_limit_must_cover_the_request_within_the_input_allowance() {
+    use cadmpeg_core::decode::{DecodeArena, DecodeContext};
+    let policy = decode::policy(DEFAULT_MAX_BYTES);
+    let refuse = |input, required| {
+        let bytes = vec![0; input];
+        let arena = DecodeArena::new();
+        let (ctx, _) = DecodeContext::from_root_bytes(&bytes, &arena, &policy).unwrap();
+        // Charge the real budget without allocating the requested output.
+        let error = ctx.retain_bytes(required, "read").unwrap_err();
+        decode::decode_error("part.FCStd", "fcstd", error, &bytes, &policy)
+    };
+    // A 256 KiB input permits 16 MiB + 1000 times its length, below the 512 MiB policy.
+    assert!(matches!(refuse(256 << 10, (266 << 20) + 1), ExchangeError::Unreadable(_)));
+    // A 512 KiB input permits 516 MiB. Raising the policy helps only up to that boundary.
+    assert!(matches!(refuse(512 << 10, 516 << 20), ExchangeError::ImportMemory { .. }));
+    assert!(matches!(refuse(512 << 10, (516 << 20) + 1), ExchangeError::Unreadable(_)));
+}
+
 /// A 10 × 20 × 30 mm box called "Block", saved by FreeCAD 1.1.4 (`fixtures/make_block_fcstd.py`).
 const BLOCK_FCSTD: &[u8] = include_bytes!("fixtures/block.FCStd");
 /// The same box as a Rhino 7 file, its object named "Block" (`fixtures/make_block_3dm.py`).
