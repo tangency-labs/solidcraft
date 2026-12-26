@@ -1810,6 +1810,7 @@ fn an_annotation_on_the_outline_is_dimmed_only_behind_a_body_that_rises_past_it(
 /// front with a hole of 5.9 mm reaches past every facet, and hides the wall.
 #[test]
 fn an_annotation_on_a_holes_wall_is_dimmed_only_behind_a_smaller_hole() {
+    use cad_geom::det::DetMath;
     let mut h = no_timeline();
     h.app.run("parameters.add", json!({"name": "opening", "expression": "7", "unit": "mm"})).unwrap();
     h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 30, "body_name": "Block"})).unwrap();
@@ -1825,7 +1826,7 @@ fn an_annotation_on_a_holes_wall_is_dimmed_only_behind_a_smaller_hole() {
         .into_iter()
         .enumerate()
         .map(|(i, degrees)| {
-            let (sin, cos) = degrees.to_radians().sin_cos();
+            let (sin, cos) = degrees.to_radians().det_sin_cos();
             let (end, at) = ([20.0 + 6.0 * cos, 10.0, 15.0 + 6.0 * sin], [20.0 + 40.0 * cos, 15.0 + 40.0 * sin]);
             let on = json!({"plane": plane, "controls": {"face": end}, "at": at});
             if i % 2 == 0 {
