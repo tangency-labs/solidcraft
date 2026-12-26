@@ -153,6 +153,18 @@ fn lies_along(whole: &Seg2, part: &Seg2) -> bool {
     line(part) && whole.start().dist(whole.end()) > 1e-6 && on(part.start()) && on(part.end())
 }
 
+/// Half the shorter side of the box round `region`. No point of it lies further than this from its
+/// outline, so with every side moved further into the material nothing of it is left. 0 for a
+/// region without an outline.
+pub fn half_width(region: &Region2) -> f64 {
+    let bounds = region.bounds();
+    if bounds.is_empty() {
+        return 0.0;
+    }
+    let size = bounds.max - bounds.min;
+    0.5 * size.x.min(size.y)
+}
+
 /// Whether the loops `holes` all lie inside `outer`, more than `gap` from it and from each other,
 /// so together they are the outline of one region as they stand. False when unsure.
 pub fn apart_inside(outer: &Loop2, holes: &[Loop2], gap: f64) -> bool {
@@ -180,6 +192,8 @@ pub fn apart_inside(outer: &Loop2, holes: &[Loop2], gap: f64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::f64::consts::PI;
+
     use super::*;
 
     fn line(a: [f64; 2], b: [f64; 2]) -> Seg2 {
@@ -270,6 +284,42 @@ mod tests {
         assert_eq!(of(0.3, -0.3), [drawn[0]]);
         assert!(of(-0.3, -0.3).is_empty());
         assert!(of(-0.4, 0.3).is_empty());
+    }
+
+    /// The box is taken round the curves, not round their ends or controls, and its shorter side
+    /// counts whichever way it runs: 3 for a 20 x 6 plate, lying or standing and far from the
+    /// origin, with a hole or without; the radius for a circle; and half the height for a disc cut
+    /// off by a chord, whose arc bulges past its ends.
+    #[test]
+    fn half_a_width_is_of_the_shorter_side_of_the_curves() {
+        let of = |outer: Loop2, holes: Vec<Loop2>| half_width(&Region2 { outer, holes });
+        let plate = |x: f64, y: f64, w: f64, h: f64| {
+            let corners = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)];
+            Loop2::polygon(&corners.map(|(x, y)| Vec2::new(x, y)))
+        };
+        let near = |got: f64, want: f64| assert!((got - want).abs() < 1e-9, "{got} for {want}");
+        near(of(plate(0.0, 0.0, 20.0, 6.0), Vec::new()), 3.0);
+        near(of(plate(-900.0, 5000.0, 6.0, 20.0), Vec::new()), 3.0);
+        let hole = Loop2::circle(Vec2::new(10.0, 3.0), 1.0).reversed();
+        near(of(plate(0.0, 0.0, 20.0, 6.0), vec![hole]), 3.0);
+        let round = Loop2::circle(Vec2::new(7.0, -2.0), 5.0);
+        near(of(round, Vec::new()), 5.0);
+        // The part of a circle of radius 5 above the line 3 below its centre: 10 wide, 8 high.
+        let below = crate::det::asin(0.6);
+        let (from, sweep) = (-below, PI + 2.0 * below);
+        let cap = Seg2::Arc {
+            center: Vec2::new(0.0, 0.0),
+            radius: 5.0,
+            start: from,
+            sweep,
+        };
+        let chord = Seg2::Line {
+            a: cap.end(),
+            b: cap.start(),
+        };
+        let segs = vec![cap, chord];
+        near(of(Loop2 { segs }, Vec::new()), 4.0);
+        near(of(Loop2::default(), Vec::new()), 0.0);
     }
 
     /// Holes inside the outline and clear of each other pass; one that crosses the outline, lies

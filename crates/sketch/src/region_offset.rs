@@ -10,7 +10,7 @@
 //! other; loops that meet (a hole grown into the outline, two regions grown together) are laid out
 //! as a sketch, whose profiles are kept where the material is, and merged.
 
-use cad_geom::moved_profile::{DrawnPieces, apart_inside};
+use cad_geom::moved_profile::{DrawnPieces, apart_inside, half_width};
 use cad_values::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::regions_apart;
@@ -34,7 +34,8 @@ pub struct OffsetRegions {
     pub regions: Vec<Region2>,
     /// Pieces of the regions' outlines, each with the piece of the drawn profile it was moved from
     /// (once for each, where it was moved from several drawn in one line), so its wall keeps the
-    /// names theirs have. A line that cuts off a corner has none.
+    /// names theirs have. A line that cuts off a corner has none, nor have the two short ones that
+    /// close a corner of a free-form side, which can't run on past its end.
     pub drawn: Vec<(Seg2, Seg2)>,
     /// The holes the move filled in.
     pub filled_holes: usize,
@@ -152,9 +153,7 @@ fn most_shrink(region: &Region2, asked: f64) -> f64 {
     // No region outlasts half its own width, however much more was asked: searched for from there, the
     // most it can shrink is found to the same thousandth. Pinned by
     // `how_far_a_profile_can_shrink_does_not_depend_on_what_was_asked`.
-    let bounds = region.outer.segs.iter().map(|s| s.bounds()).reduce(|a, b| a.union(&b));
-    let half = bounds.map_or(asked, |b| 0.5 * (b.max.x - b.min.x).min(b.max.y - b.min.y) + FIT_WITHIN);
-    let (mut most, mut too_much) = (0.0, asked.min(half));
+    let (mut most, mut too_much) = (0.0, asked.min(half_width(region) + FIT_WITHIN));
     for _ in 0..FIT_STEPS {
         if too_much - most <= FIT_WITHIN {
             break;

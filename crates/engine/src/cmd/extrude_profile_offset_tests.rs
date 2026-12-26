@@ -46,7 +46,7 @@ fn warning(s: &Session, feature: &str) -> Option<String> {
     s.model.result(id).and_then(|r| r.warning.clone())
 }
 
-/// The names of `body`'s faces, less the numbers of pieces: what a later pick finds them by.
+/// The names of `body`'s faces: what a later pick finds them by.
 fn faces(s: &Session, body: &str) -> BTreeSet<String> {
     let st = s.model.state();
     let names = solidcraft_doc::naming::face_names(st.body(body).unwrap());
@@ -119,6 +119,8 @@ fn one_circle_makes_a_pin_and_the_hole_it_fits() {
 /// New Body, Join, Cut and Intersect each take their own offset, outward and into the material,
 /// over a plate with a hole: the outline 40 x 30 moves out by d and the Ø10 hole in by d, so the
 /// area is (40 + 2d)(30 + 2d) - pi (5 - d)^2. Both ways from the sketch the depth stays the total.
+/// The cut starts in the middle of the block and ends inside it, so it says that it leaves a closed
+/// cavity, of the moved profile's volume; nothing else is noted.
 #[test]
 fn every_operation_moves_the_outline_out_and_its_hole_in() {
     for (d, direction) in [(0.5, "positive"), (-0.75, "symmetric"), (2.0, "negative")] {
@@ -146,7 +148,15 @@ fn every_operation_moves_the_outline_out_and_its_hole_in() {
                 // Symmetric, 24 in all stands 2 out of the block either side; one way, 14 on one.
                 _ => close(volume(&s, "Block"), block + area * if direction == "symmetric" { 4.0 } else { 14.0 }, &what),
             }
-            no_trouble(&s);
+            if operation == "cut" {
+                assert!(s.model.results.iter().all(|r| r.error.is_none()), "{what}");
+                let said = warning(&s, "Moved").unwrap_or_default();
+                let sealed = said.strip_prefix("the cut leaves a closed cavity inside `Block` that opens on no face, taking ");
+                let taken = sealed.and_then(|r| r.split(' ').next()).and_then(|v| v.parse::<f64>().ok());
+                assert!(taken.is_some_and(|v| (v - area * 8.0).abs() < 0.006), "{what}: {said:?} for {}", area * 8.0);
+            } else {
+                no_trouble(&s);
+            }
         }
     }
 }
@@ -237,6 +247,13 @@ fn a_moved_profile_stands_the_offset_away_all_round() {
 /// changed or taken away the body's faces keep their names, whether a line, an arc or a spline
 /// made them, extruded one way, both ways with a taper, or up to the next body. So a round, a
 /// hole and a sketch made on the body stay on it through the edit.
+///
+/// Growing opens the corner where the arc meets the spline, at (20, 22). A spline can't run on past
+/// its end, so two short straight pieces close it, as a thin wall outside this outline has them.
+/// They are nobody's side and have a number for a name, as there: with a side's name they would be
+/// a second face of it, and a pick on that side would find two. A taper closes each corner of the
+/// drawn profile so too, and cuts the spline's side in pieces (`#...`). Only at a corner may a face
+/// be without a side's name.
 #[test]
 fn what_is_built_on_the_walls_follows_a_changed_offset() {
     let outline = |s: &mut Session| {
@@ -245,6 +262,25 @@ fn what_is_built_on_the_walls_follows_a_changed_offset() {
         run(s, "sketch.spline.fit_point", json!({"points": [[20, 22], [12, 19], [6, 23], [0, 18]]}));
         run(s, "sketch.line", json!({"points": [[0, 18], [0, 0]]}));
         run(s, "sketch.circle.center", json!({"center": [10, 9], "radius": 3}));
+    };
+    // The names of the sides and caps, whole whatever pieces they are in, and how many faces close
+    // the corners: those named by a number, each at one of the outline's.
+    let sides = |s: &mut Session, d: f64| -> (BTreeSet<String>, usize) {
+        let faces = run(s, "model.faces", json!({"body": "Made"}));
+        let (mut named, mut closing) = (BTreeSet::new(), 0);
+        for f in faces["faces"].as_array().unwrap() {
+            let name = f["name"].as_str().unwrap();
+            if name.contains(":face:") {
+                let (x, y) = (f["centroid"][0].as_f64().unwrap(), f["centroid"][1].as_f64().unwrap());
+                let corners = [[0.0, 0.0], [30.0, 0.0], [30.0, 12.0], [20.0, 22.0], [0.0, 18.0]];
+                let off = corners.iter().map(|[cx, cy]| (x - cx).det_hypot(y - cy)).fold(f64::INFINITY, f64::min);
+                assert!(off < 0.7 + d.abs(), "{name} at ({x}, {y}) is {off} mm from any corner");
+                closing += 1;
+            } else {
+                named.insert(name.split('#').next().unwrap().to_string());
+            }
+        }
+        (named, closing)
     };
     // Each with the height of its top and how far its sides lean out up there.
     let lean = |top: f64, deg: f64| top * deg.to_radians().det_tan();
@@ -260,7 +296,8 @@ fn what_is_built_on_the_walls_follows_a_changed_offset() {
         let mut p = json!({"sketch": "Outline", "profiles": [{"point": [25, 5]}], "operation": "new", "name": "Body", "body_name": "Made"});
         p.as_object_mut().unwrap().extend(extent.as_object().unwrap().clone());
         run(&mut s, "solid.extrude", p.clone());
-        let drawn = faces(&s, "Made");
+        let (drawn, _) = sides(&mut s, 0.0);
+        assert!(["a1", "c1", "l1", "l2", "l3", "s1"].iter().all(|c| drawn.contains(&format!("F3:side:{c}"))), "{drawn:?}");
         run(&mut s, "solid.fillet", json!({"edges": [[15, -out, top]], "radius": 1, "name": "Round"}));
         let hole = json!({"position": [30.0 + out / 2.0, 6, top / 2.0], "diameter": 2, "depth": 4, "targets": ["Made"], "name": "Drilled"});
         run(&mut s, "solid.hole", hole);
@@ -283,7 +320,11 @@ fn what_is_built_on_the_walls_follows_a_changed_offset() {
             }
             let mut bare = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
             run(&mut bare, "timeline.delete", json!({"features": ["Drilled", "Round"]}));
-            assert_eq!(faces(&bare, "Made"), drawn, "{extent} {d}");
+            let (sides, closing) = sides(&mut bare, d.as_f64().unwrap_or(0.0));
+            assert_eq!(sides, drawn, "{extent} {d}");
+            if extent.get("taper").is_none() {
+                assert_eq!(closing, if d.as_f64().is_some_and(|d| d > 0.0) { 2 } else { 0 }, "{extent} {d}: faces that close a corner");
+            }
         }
     }
 }
@@ -393,6 +434,59 @@ fn a_cut_through_sheet_keeps_its_names_and_its_letters() {
             let ((letters, slot), ..) = cut(Some(&offset), &reach, true);
             assert!(letters > 10 && slot == 4, "{what}: {letters} on TEXT, {slot} on CUT");
         }
+    }
+}
+
+/// A slot cut across a bend in the unfolded sheet with a Profile Offset: refolded, its walls keep
+/// the names of the lines they were drawn as, whatever the offset, and a pad drawn on the wall that
+/// ends the slot in the flange stands on it as the offset changes.
+///
+/// Both ends of the slot move by the offset d, so per mm of its width it takes 2 d more of the
+/// 2.5 mm sheet than the slot as drawn, whose 20 mm become 20 + 2 d; the wall in the flange, which
+/// stands up, rises by d.
+#[test]
+fn a_slot_across_a_bend_keeps_its_names_and_what_stands_on_it() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "0 mm"}));
+    sketch(&mut s, "Base", |s| {
+        run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+    });
+    run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2.5]], "height": 20}));
+    let sheet = s.model.state().bodies[0].name.clone();
+    let whole = volume(&s, &sheet);
+    run(&mut s, "sheet.unfold", json!({}));
+    sketch(&mut s, "Slot", |s| {
+        run(s, "sketch.rectangle.two_point", json!({"p0": [40, -8], "p1": [60, 10]}));
+    });
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Slot", "through_all": true, "direction": "symmetric", "operation": "cut", "profile_offset": "gap", "name": "Cut"}),
+    );
+    run(&mut s, "sheet.refold", json!({}));
+    let cut = s.doc.find_feature("Cut").unwrap().id;
+    let names = faces(&s, &sheet);
+    for line in ["l1", "l2", "l3", "l4"] {
+        assert!(names.iter().any(|n| n.starts_with(&format!("F{cut}:side:{line}"))), "{line}: {names:?}");
+    }
+    let taken = (whole - volume(&s, &sheet)) / 20.0;
+    // The wall the line at y = -8 leaves in the flange, 12.345 mm up, looking down.
+    let wall = Vec3::new(50.0, 1.25, 12.345_133);
+    run(&mut s, "sketch.create", json!({"plane": {"face": [wall.x, wall.y, wall.z]}, "name": "On the wall"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [45, 0.5], "p1": [55, 2]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "On the wall", "distance": 3, "operation": "new", "body_name": "Pad"}));
+    let top = |s: &Session| s.model.state().body("Pad").unwrap().mesh().bounds().max.z;
+    assert!((top(&s) - wall.z).abs() < 1e-5, "{}", top(&s));
+    let start = top(&s);
+    for d in [0.5, 1.5, -0.75, 0.0] {
+        run(&mut s, "parameters.change", json!({"name": "gap", "expression": format!("{d} mm")}));
+        no_trouble(&s);
+        assert_eq!(faces(&s, &sheet), names, "{d}");
+        close(whole - volume(&s, &sheet), (20.0 + 2.0 * d) * (taken + 2.0 * d * 2.5), "the slot");
+        assert!((top(&s) - start - d).abs() < 1e-6, "{d}: {} for {start}", top(&s));
+        close(volume(&s, "Pad"), 10.0 * 1.5 * 3.0, "the pad");
     }
 }
 
