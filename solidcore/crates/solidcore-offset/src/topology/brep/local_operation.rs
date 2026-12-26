@@ -37,6 +37,8 @@
 //! middle, which for a full cylinder given to a round lies across the axis. (not
 //! upstream, #32076) Two analytic cylinders compare whether each normal points away from
 //! its own axis instead: a bore moved more than its radius has the old middle across it.
+//! (not upstream, solidcraft#39008) So does any surface moved as a whole ([`MovedSupport`]), at the
+//! same parameters.
 //! (not upstream) The static API contracts a complete cylindrical or conical draft by
 //! subtracting its closed radial sweep (`contract_complete_cone`), intersecting intervening
 //! walls through their interiors. Exact trim predicates, and the two supports' one axis and
@@ -1880,6 +1882,8 @@ pub(crate) struct Moves {
     pub rounded_seam_joined: bool,
     /// [`MovedSupport::turned_over`] of one of them.
     pub turned_over: bool,
+    /// Each is its face's own support moved as a whole ([`MovedSupport`]).
+    pub rigid: bool,
 }
 
 /// [`local_operation`], and whether it moved a skin of the body over another whole
@@ -2234,7 +2238,15 @@ fn local_operation_on(
                 ),
                 _ => (None, None),
             };
-            let opposed = if let (Some(o), Some(n)) = sides {
+            let opposed = if how.rigid && !how.turned_over {
+                // (not upstream, solidcraft#39008) the face's own surface moved as a whole and
+                // tilted by less than a right angle faces the way it did, as its normals at the
+                // same parameters tell. Nearest the old middle does not: a ball or a ring moved
+                // further than its radius has its far side there
+                let old_normal = old.evaluate_normal(k, old_uv, Side::Left, Side::Left)?;
+                let new_normal = new.evaluate_normal(k, old_uv, Side::Left, Side::Left)?;
+                old_normal.dot(new_normal) < 0.0
+            } else if let (Some(o), Some(n)) = sides {
                 o != n
             } else {
                 // (not upstream, which takes the middle of the new surface's domain)
@@ -4180,8 +4192,8 @@ enum SeamEnd {
 /// A seam use's UV trim curve read exactly ([`uv_line`]): its control points (Euclidean
 /// UV) and its two ends.
 struct UvLine {
-    points: Vec<crate::geom::vector2d::Point2>,
-    ends: [crate::geom::vector2d::Point2; 2],
+    points: Vec<Point2>,
+    ends: [Point2; 2],
     // A clamped linear spline with two Euclidean controls spans exactly their segment.
     exact_segment: bool,
 }
@@ -4196,7 +4208,7 @@ fn uv_rounding(scale: f64) -> f64 {
 }
 
 /// The coordinate of `p` in the seam's direction (`in_u`), or across it (`!in_u`).
-fn coordinate(p: crate::geom::vector2d::Point2, in_u: bool) -> f64 {
+fn coordinate(p: Point2, in_u: bool) -> f64 {
     if in_u {
         p.x
     } else {
@@ -4437,11 +4449,11 @@ fn seam_gap(
 
 /// The sweep coordinate `t` and the height `h` of a cone or cylinder as a UV point, the sweep
 /// in u when `in_u`.
-fn swept(in_u: bool, t: f64, h: f64) -> crate::geom::vector2d::Point2 {
+fn swept(in_u: bool, t: f64, h: f64) -> Point2 {
     if in_u {
-        crate::geom::vector2d::Point2::new(t, h)
+        Point2::new(t, h)
     } else {
-        crate::geom::vector2d::Point2::new(h, t)
+        Point2::new(h, t)
     }
 }
 
@@ -4461,8 +4473,8 @@ fn cone_points_apart(
     k: &Kernel,
     surface: &Surface,
     cone: &crate::surface::cone::Cone,
-    a: crate::geom::vector2d::Point2,
-    b: crate::geom::vector2d::Point2,
+    a: Point2,
+    b: Point2,
 ) -> Result<crate::geom::certified::Bounded> {
     use crate::geom::certified::{distance, gamma, Bounded};
     let origin = cone.rev().position().origin();
@@ -6722,7 +6734,7 @@ mod tests {
             assert!((t * b.x - b.y - 2.0).abs() <= 8.0 * f64::EPSILON, "{b:?}");
         }
         for [u, v] in [[0.0, 0.0], [0.25, 0.75], [0.5, 0.5], [1.0, 1.0]] {
-            let uv = crate::math::Point2::new(u, v);
+            let uv = Point2::new(u, v);
             let a = own.evaluate_point(&k, uv).unwrap();
             let b = moved.evaluate_point(&k, uv).unwrap();
             assert!((b - (a + translation)).length() <= 8.0 * f64::EPSILON);

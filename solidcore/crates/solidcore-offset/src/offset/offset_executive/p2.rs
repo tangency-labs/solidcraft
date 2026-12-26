@@ -5873,6 +5873,7 @@ pub fn local_operation_moved(
 ) -> Result<()> {
     let how = Moves {
         turned_over: onto.turned_over,
+        rigid: true,
         ..Moves::default()
     };
     local_operation_simple_for_thread(kernel, b, &[face], vec![onto.surface], how).map(drop)

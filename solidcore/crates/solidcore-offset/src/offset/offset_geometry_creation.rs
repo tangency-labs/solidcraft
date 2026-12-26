@@ -8006,11 +8006,15 @@ impl OffsetGeometryCreation {
             // Not upstream (#39008): an end no other face comes to (a sphere's pole, where its seam
             // ends) stays where it is on its own surface, whose parameters the move keeps. Nearest
             // the old point the curve has the other pole, once the sphere has moved past its radius.
+            // The seam meets itself there, smoothly: it is no neighbour of its own.
+            let mut alone = off_adj_eus.is_empty();
+            for &eu in &tan_eus {
+                alone &= brep.edgeuse_edge(eu)? == Some(base_edge);
+            }
             if solutions.is_empty()
+                && alone
                 && executive.tells_directions()
                 && collapsed_across.is_empty()
-                && off_adj_eus.is_empty()
-                && tan_eus.is_empty()
             {
                 if let Some(t) = Self::own_end(
                     k,
