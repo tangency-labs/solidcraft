@@ -978,8 +978,11 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
 
     fn face_sheet(&self, c: &solidcore_ops::CarriedFace) -> Result<(Body, solidcore_ops::Raised)> {
         let (rec, picked) = self.faces.ok_or_else(|| KernelError::Invalid("no faces to take a sheet of".into()))?;
+        // Nothing else keeps a tube's hole open that ends on the floor or just below it under a chamfer.
+        // A round's finished body is read for it (`keeps_features`), which decides where the round ends too.
+        let chamfer = self.beside.is_none();
         let raised = match self.body.ops_body() {
-            Some(form) => solidcore_ops::raised_ordered(&form.0, &form.1, c, picked),
+            Some(form) => solidcore_ops::raised_ordered(&form.0, &form.1, c, picked, chamfer),
             None => Ok(solidcore_ops::Raised::default()),
         };
         let raised = match raised {
