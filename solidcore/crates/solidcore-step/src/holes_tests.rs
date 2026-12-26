@@ -242,6 +242,14 @@ fn a_definition_written_as_a_complex_entity_reads_the_same() {
     );
     assert!(complex.contains("SHAPE_ASPECT_OCCURRENCE(#100)"));
     assert_eq!(one(&simple), one(&complex));
+    // A spotface's occurrence, whose record has another kind of name, is one hole too.
+    let spotface = |occurrence: &str| {
+        let hole = "SPOTFACE_HOLE_DEFINITION('','',#120,(#140),#110,$,#111,$,.F.)";
+        let text = stepped("SPOTFACE_OCCURRENCE", hole).replace("#101=SPOTFACE_OCCURRENCE('','',#13,.T.,#100)", occurrence);
+        one(&format!("{text}#140=SPOTFACE_DEFINITION('','',#111,$,#113,$,#120,#112,$);\n"))
+    };
+    let written_apart = "#101=( SHAPE_ASPECT('','',#13,.T.) SHAPE_ASPECT_OCCURRENCE(#100) SPOTFACE_OCCURRENCE() )";
+    assert_eq!(spotface("#101=SPOTFACE_OCCURRENCE('','',#13,.T.,#100)"), spotface(written_apart));
     // The general record of an occurrence puts the hole on the part as well.
     assert_eq!(one(&simple), one(&simple.replace("COUNTERBORE_HOLE_OCCURRENCE", "SHAPE_ASPECT_OCCURRENCE")));
 }
@@ -293,10 +301,12 @@ fn a_length_in_inches_is_read_as_one() {
 
 #[test]
 fn a_size_without_a_unit_is_left_out_and_said() {
-    // No unit, one that is missing, an angle's, and a length unit of no stated size.
-    for unit in ["$", "#999", "#2", "#170"] {
+    // No unit, one that is missing, an angle's, a length unit of no stated size, and metres with
+    // a prefix that is none.
+    for unit in ["$", "#999", "#2", "#170", "#171"] {
         let hole = one(&format!(
-            "{}#170=( CONTEXT_DEPENDENT_UNIT('block') LENGTH_UNIT() NAMED_UNIT(#6) );\n",
+            "{}#170=( CONTEXT_DEPENDENT_UNIT('block') LENGTH_UNIT() NAMED_UNIT(#6) );\n\
+             #171=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILI.,.METRE.) );\n",
             blind("").replace("POSITIVE_LENGTH_MEASURE(6.0),#1", &format!("POSITIVE_LENGTH_MEASURE(6.0),{unit}"))
         ));
         assert_eq!((hole.diameter.as_ref(), hole.depth.as_ref()), (None, length(20.0).as_ref()), "{unit}");
@@ -332,6 +342,14 @@ fn faces_are_read_by_each_way_the_standard_has() {
     // A shell or a turned face is the faces it holds.
     let shell = "#131=OPEN_SHELL('',(#74,#132));\n#132=ORIENTED_FACE('',*,#75,.F.);\n";
     assert_eq!(by(&format!("{}{shell}", usage(130, 101, "#131"))), of(&[74, 75]));
+    // So is a set of turned shells, however the records are nested.
+    let turned = "#133=ORIENTED_OPEN_SHELL('',*,#131,.F.);\n";
+    let set = usage(130, 101, "SET_REPRESENTATION_ITEM((#133,#76))");
+    assert_eq!(by(&format!("{set}{shell}{turned}")), of(&[74, 75, 76]));
+    // Records that hold one another deeper than any shell does: what is left out is said.
+    let nested: String = (300..320).map(|i| format!("#{i}=ORIENTED_FACE('',*,#{},.F.);\n", i + 1)).collect();
+    let (faces, findings) = by(&format!("{}{nested}#320=ORIENTED_FACE('',*,#77,.F.);\n", usage(130, 101, "SET_REPRESENTATION_ITEM((#300,#76))")));
+    assert_eq!((faces, findings.iter().map(|f| f.kind).collect::<Vec<_>>()), (vec![76], vec![HoleFindingKind::NotRead]));
     // The hole's own shape representation lists them.
     let shape =
         "#131=PROPERTY_DEFINITION('','',#101);\n#132=SHAPE_DEFINITION_REPRESENTATION(#131,#133);\n#133=SHAPE_REPRESENTATION('',(#76,#77),#5);\n";
@@ -373,6 +391,17 @@ fn a_face_of_two_holes_is_said_on_both() {
         assert_eq!(kinds(hole), [HoleFindingKind::SharedFace]);
         assert!(hole.findings[0].detail.contains("#70") && hole.findings[0].detail.contains(other), "{}", hole.findings[0].detail);
     }
+}
+
+/// Two parts with one shape each have their own holes on it.
+#[test]
+fn a_face_of_two_parts_is_shared_by_none_of_their_holes() {
+    let second = "#14=PRODUCT_DEFINITION('design','',#11,$);\n#15=PRODUCT_DEFINITION_SHAPE('','',#14);\n\
+                  #16=SHAPE_DEFINITION_REPRESENTATION(#15,#30);\n#201=BASIC_ROUND_HOLE_OCCURRENCE('A2','',#15,.T.,#200);\n\
+                  #200=BASIC_ROUND_HOLE('','',#110,$,#111,$,#120,.F.);\n";
+    let read = read(&file(&format!("{}{second}{}", blind(""), usage(131, 201, "#70"))), &mut |_| vec![5]);
+    let of: Vec<_> = read.holes.iter().map(|(part, hole)| (*part, hole.id, hole.faces.clone(), kinds(hole))).collect();
+    assert_eq!(of, [(12, 101, vec![70], vec![]), (14, 201, vec![70], vec![])]);
 }
 
 /// One definition for two holes: each keeps its sizes, and the definition's one position is
@@ -418,6 +447,9 @@ fn a_diameter_that_is_not_the_cylinders_is_said() {
         + "#190=TOLERANCE_VALUE(#191,#192);\n#191=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.1),#1);\n#192=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.3),#1);\n";
     assert_eq!(with(&toleranced, 3.1).findings, vec![]);
     assert_eq!(kinds(&with(&toleranced, 3.2)), [HoleFindingKind::DiameterDiffers]);
+    // One between the nominal 6 and the 6.1 to 6.3 it may be is neither.
+    assert_eq!(kinds(&with(&toleranced, 3.025)), [HoleFindingKind::DiameterDiffers]);
+    assert_eq!(with(&toleranced, 3.0).findings, vec![]);
     // Any of a counterbored hole's diameters is one of its cylinders'.
     let bore = format!(
         "{}#140=EXPLICIT_ROUND_HOLE('','',#111,$,#113,$,#120);\n",
@@ -454,6 +486,20 @@ fn what_is_not_read_is_named() {
     for (line, start) in read.not_read.iter().zip(expected) {
         assert!(line.starts_with(start), "{line}");
     }
+}
+
+/// Many occurrences of what is no hole are gone through once each: this file took over a minute
+/// when each was looked up among all of them.
+#[test]
+fn many_occurrences_without_a_definition_are_read_at_once() {
+    let n = 200_000u64;
+    let many: String = (0..n).map(|i| format!("#{}=BASIC_ROUND_HOLE_OCCURRENCE('','',#13,.T.,#13);\n", 1000 + i)).collect();
+    let ex = file(&many);
+    let start = std::time::Instant::now();
+    let read = read(&ex, &mut |_| vec![5]);
+    assert_eq!((read.holes.len(), read.not_read.len()), (0, MAX_NOTES + 1));
+    assert!(read.not_read[MAX_NOTES].contains(&format!("{} more", n as usize - MAX_NOTES)));
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
 }
 
 #[test]
