@@ -174,11 +174,12 @@ pub fn stop_at_bodies(
 /// extended across, cut where it first runs into `body`: the body's faces exactly as they are,
 /// bounded where they end and never extended (the kernel's imprint). `original` is the surface
 /// before it was extended, and `inside` points inside its faces: the pieces kept are those
-/// joined to them without crossing an edge the body cut.
+/// joined to them without crossing an edge the body cut. `moved` are the edges of `long` (by its
+/// record order) the caller knows to be edges of `original` moved out, none where it can't tell.
 ///
 /// `None` when part of the extension never meets the body: its far end (a boundary edge of
-/// `long` that continues none of `original`'s) is joined to the surface, or the body cuts
-/// nothing.
+/// `long` that continues none of `original`'s, or one of `moved`) is joined to the surface, or the
+/// body cuts nothing.
 ///
 /// Each kept piece must lie on the surface's side of every cut edge bounding it: the kernel's
 /// binormal of the edge use, into the piece, never leads away from the original surface's point
@@ -197,6 +198,7 @@ pub fn stop_at_bodies(
 pub fn stop_extension(
     long: &Body,
     order: &Order,
+    moved: &BTreeSet<usize>,
     original: &Body,
     inside: &[[f64; 3]],
     body: &Body,
@@ -215,7 +217,11 @@ pub fn stop_extension(
     );
     provenance::take::<Piece>()?;
     let (cur, mapped) = long.copy_with_order(order)?;
-    let far = far_edges(&cur, original, &before, &border, accept)?;
+    let moved = moved
+        .iter()
+        .map(|&e| order::edge(&mapped, e))
+        .collect::<Result<Vec<_>>>()?;
+    let far = far_edges(&cur, &moved, original, &before, &border, accept)?;
     tag(&cur, &mapped, &far)?;
     let Some(cur) = imprinted(cur, &[body])? else {
         return Ok(None);
@@ -300,7 +306,7 @@ pub fn faces_met_first(
     );
     provenance::take::<Piece>()?;
     let (cur, mapped) = long.copy_with_order(order)?;
-    let far = far_edges(&cur, original, &before, &border, accept)?;
+    let far = far_edges(&cur, &[], original, &before, &border, accept)?;
     tag(&cur, &mapped, &far)?;
     let Some(cur) = imprinted_by(cur, &[body], imprint_edges)? else {
         return Ok(Vec::new());
@@ -426,8 +432,12 @@ fn listed(flags: &[bool], want: bool) -> Vec<usize> {
 /// far, through no middle and no corner. Elsewhere it stays far: the far meridian of a sphere's
 /// lune runs from pole to pole, and a cone patch's far ruling leaves its apex for the continued
 /// rim, which holds a middle.
+///
+/// An edge the caller knows was moved out (`moved`) is plainly far whatever it runs through: a side
+/// that ends on the side beside it can end on that side's middle, or at its other corner.
 fn far_edges(
     long: &Body,
+    moved: &[EdgeId],
     original: &Body,
     before: &Record,
     border: &Order,
@@ -457,10 +467,16 @@ fn far_edges(
         }
         Ok(false)
     };
-    // The boundary edges holding no middle, each with whether it passes through a corner.
+    // The boundary edges moved or holding no middle, each with whether it may be a side for passing
+    // through a corner.
     let mut open = Vec::new();
     for (i, e) in record.edges.iter().enumerate() {
-        if e.uses.len() == 1 && !on(i, &middles)? {
+        if e.uses.len() != 1 {
+            continue;
+        }
+        if moved.contains(&order::edge(&order, i)?) {
+            open.push((i, e.vertices, false));
+        } else if !on(i, &middles)? {
             open.push((i, e.vertices, on(i, &corners)?));
         }
     }
@@ -1386,7 +1402,7 @@ mod tests {
         let (_, order) = long.to_record().unwrap();
         let inside = [[5.0 * 0.6, 5.0 * 0.8, 1.0]];
         let roof = folded(&[[-20.0, 10.0], [0.0, 20.0], [20.0, 10.0]], 20.0);
-        let s = stop_extension(&long, &order, &short, &inside, &roof)
+        let s = stop_extension(&long, &order, &BTreeSet::new(), &short, &inside, &roof)
             .unwrap()
             .unwrap();
         let (area, top) = area_and_top(&s);
@@ -1397,13 +1413,15 @@ mod tests {
         let half = folded(&[[-20.0, 10.0], [0.0, 20.0]], 20.0);
         let aside = folded(&[[40.0, 10.0], [60.0, 20.0]], 20.0);
         for body in [&half, &aside] {
-            assert!(stop_extension(&long, &order, &short, &inside, body)
-                .unwrap()
-                .is_none());
+            assert!(
+                stop_extension(&long, &order, &BTreeSet::new(), &short, &inside, body)
+                    .unwrap()
+                    .is_none()
+            );
         }
         // A roof through the ring itself.
         let low = folded(&[[-20.0, 1.0], [20.0, 1.0]], 20.0);
-        let e = stop_extension(&long, &order, &short, &inside, &low).unwrap_err();
+        let e = stop_extension(&long, &order, &BTreeSet::new(), &short, &inside, &low).unwrap_err();
         assert!(matches!(e, Error::Unsupported(_)), "{e}");
         // The bodies are unchanged.
         assert_eq!(roof.counts().unwrap()[0], 2);
@@ -1432,7 +1450,7 @@ mod tests {
         let (_, order) = long.to_record().unwrap();
         let inside = [[5.0, 5.0, 0.0]];
         let wall = make_box([30.0, -50.0, -5.0], [10.0, 100.0, 10.0]).unwrap();
-        let s = stop_extension(&long, &order, &short, &inside, &wall)
+        let s = stop_extension(&long, &order, &BTreeSet::new(), &short, &inside, &wall)
             .unwrap()
             .unwrap();
         let (b, _) = Body::from_record(&s.record, true).unwrap();
@@ -1441,9 +1459,11 @@ mod tests {
         assert!((area - want).abs() < 1e-6 * want, "{area} vs {want}");
         assert!((b.bounds().unwrap().1[0] - 30.0).abs() < 1e-6);
         let part = make_box([30.0, 0.0, -5.0], [10.0, 5.0, 10.0]).unwrap();
-        assert!(stop_extension(&long, &order, &short, &inside, &part)
-            .unwrap()
-            .is_none());
+        assert!(
+            stop_extension(&long, &order, &BTreeSet::new(), &short, &inside, &part)
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// An edge through corners of the surface is the far end where nothing plainly far meets it:
@@ -1471,11 +1491,16 @@ mod tests {
         let long = crate::stitch::sew(&[&short, &piece], 1e-6).unwrap().body;
         let (_, order) = long.to_record().unwrap();
         let wall = make_box([15.0, -1.0, -5.0], [10.0, 5.0, 10.0]).unwrap();
-        assert!(
-            stop_extension(&long, &order, &short, &[[5.0, 5.0, 0.0]], &wall)
-                .unwrap()
-                .is_none()
-        );
+        assert!(stop_extension(
+            &long,
+            &order,
+            &BTreeSet::new(),
+            &short,
+            &[[5.0, 5.0, 0.0]],
+            &wall
+        )
+        .unwrap()
+        .is_none());
     }
 
     /// A wall 10 wide and 2 high, extended under a stair (5 of it at z = 20, 5 at z = 30) is
@@ -1490,19 +1515,21 @@ mod tests {
         let (_, order) = long.to_record().unwrap();
         let inside = [[3.0, 0.0, 1.0]];
         let stair = folded(&[[-1.0, 20.0], [5.0, 20.0], [5.0, 30.0], [11.0, 30.0]], 1.0);
-        let s = stop_extension(&long, &order, &short, &inside, &stair)
+        let s = stop_extension(&long, &order, &BTreeSet::new(), &short, &inside, &stair)
             .unwrap()
             .unwrap();
         let (area, top) = area_and_top(&s);
         assert!((area - 250.0).abs() < 1e-6, "{area}");
         assert!((top - 30.0).abs() < 1e-6, "{top}");
         let lean = folded(&[[-1.0, 20.0], [6.0, 20.0], [3.0, 30.0], [11.0, 30.0]], 1.0);
-        let e = stop_extension(&long, &order, &short, &inside, &lean).unwrap_err();
+        let e =
+            stop_extension(&long, &order, &BTreeSet::new(), &short, &inside, &lean).unwrap_err();
         assert!(matches!(e, Error::Unsupported(_)), "{e}");
         // Hostile points.
         for inside in [&[][..], &[[f64::NAN, 0.0, 1.0]][..]] {
             assert_eq!(
-                stop_extension(&long, &order, &short, inside, &stair).unwrap_err(),
+                stop_extension(&long, &order, &BTreeSet::new(), &short, inside, &stair)
+                    .unwrap_err(),
                 Error::Argument
             );
         }
@@ -1525,9 +1552,11 @@ mod tests {
         let faces = |m: &[MetFirst]| m.iter().map(|m| m.face).collect::<Vec<_>>();
         let stop = make_box([30.0, 5.0, -2.0], [4.0, 6.0, 4.0]).unwrap();
         let (_, stop_order) = stop.to_record().unwrap();
-        assert!(stop_extension(&long, &order, &short, &inside, &stop)
-            .unwrap()
-            .is_none());
+        assert!(
+            stop_extension(&long, &order, &BTreeSet::new(), &short, &inside, &stop)
+                .unwrap()
+                .is_none()
+        );
         let near = stop
             .face_at(&stop_order, [30.0, 8.0, 0.0], 1e-6)
             .unwrap()

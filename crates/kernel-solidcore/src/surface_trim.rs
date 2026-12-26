@@ -321,9 +321,16 @@ pub fn stop_at_bodies(walls: &Body, bodies: &[&Body], starts: &[Vec3], along: Ve
 /// `long`, the surface body `original` extended past some of its edges, cut where it first runs
 /// into `target`, as solidcore-ops does it ([`solidcore_ops::stop::stop_extension`]): the target's
 /// faces exactly as they are, never extended. The pieces kept are those joined to `inside`, points
-/// inside the original's faces. An extension part of which never meets the target, or that runs on
+/// inside the original's faces, and `moved` the edges of `long` known to be edges of the original
+/// moved out, far wherever they lie. An extension part of which never meets the target, or that runs on
 /// past a side of it, is refused. The history is over `[long]`, as [`stop_at_bodies`]'s.
-pub(crate) fn stop_extension(long: &Body, original: &Body, inside: &[Vec3], target: &Body) -> Result<Body> {
+pub(crate) fn stop_extension(
+    long: &Body,
+    moved: &std::collections::BTreeSet<usize>,
+    original: &Body,
+    inside: &[Vec3],
+    target: &Body,
+) -> Result<Body> {
     const NAME: &str = "the imprint of the body the surface extends up to";
     let _span = solidcraft_profile::span("kernel", "stop_extension");
     if target.is_mesh() {
@@ -337,7 +344,7 @@ pub(crate) fn stop_extension(long: &Body, original: &Body, inside: &[Vec3], targ
     let (form, before, tool) =
         (long.ops_body().ok_or_else(no_form)?, original.ops_body().ok_or_else(no_form)?, target.ops_body().ok_or_else(no_form)?);
     let inside: Vec<[f64; 3]> = inside.iter().map(|p| [p.x, p.y, p.z]).collect();
-    let stopped = stopped(NAME, || solidcore_ops::stop::stop_extension(&form.0, &form.1, &before.0, &inside, &tool.0))?;
+    let stopped = stopped(NAME, || solidcore_ops::stop::stop_extension(&form.0, &form.1, moved, &before.0, &inside, &tool.0))?;
     pieces(stopped.ok_or_else(missed)?, long)
 }
 
