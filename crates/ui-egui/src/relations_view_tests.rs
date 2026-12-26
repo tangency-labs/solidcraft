@@ -358,7 +358,7 @@ fn the_wheel_zooms_the_graph_and_leaves_the_model_view() {
 #[test]
 fn catia_pan_and_zoom_over_the_graph_leave_the_model_view() {
     let (mut h, plate, _, _) = plate();
-    crate::prefs::choose_nav_preset(&mut h.app.preferences, crate::prefs::nav_preset("catia"));
+    h.app.preferences.navigation.choose_preset(crate::prefs::nav_preset("catia"));
     pick(&mut h, &Target::Timeline { feature: plate }, "ui.relations");
     // The design's own fit has ended: the model view stands still from here.
     h.settle();
@@ -387,7 +387,7 @@ fn catia_pan_and_zoom_over_the_graph_leave_the_model_view() {
 #[test]
 fn catia_pan_and_zoom_on_the_model_view_leave_the_graph() {
     let (mut h, plate, _, _) = plate();
-    crate::prefs::choose_nav_preset(&mut h.app.preferences, crate::prefs::nav_preset("catia"));
+    h.app.preferences.navigation.choose_preset(crate::prefs::nav_preset("catia"));
     pick(&mut h, &Target::Timeline { feature: plate }, "ui.relations");
     h.settle();
     h.frames(30);
