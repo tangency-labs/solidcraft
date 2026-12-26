@@ -6698,6 +6698,7 @@ fn interference_window_copies_its_results() {
 /// points as their picks. Ruled, Match, Fair, Morph and Surface Sweep went the same way, and
 /// Ruled and Morph also keep a direction, which is stored in the component's frame. So did the stored points the form shows no pick for: a Blend's seam and
 /// align points, a Patch's point off the faces and an Extend's up-to point off its target.
+/// Surface Loft and Boundary Surface on edges were refused, or went to another edge (#40102).
 #[test]
 fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
     fn sketch(h: &mut crate::scenario::Harness, name: &str, plane: Value, p0: [i32; 2], p1: [i32; 2]) {
@@ -6828,6 +6829,22 @@ fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
                     .unwrap()["feature"]
                     .as_u64()
                     .unwrap()
+            }),
+        ),
+        (
+            "surface.loft",
+            Box::new(move |h| {
+                block(h);
+                let side = |z: i32| json!({"body": "PB", "edges": [[30, 0, z]]});
+                run("surface.loft", json!({"sections": [side(20), side(0)]}))(h)
+            }),
+        ),
+        (
+            "surface.boundary",
+            Box::new(move |h| {
+                block(h);
+                let side = |z: i32| json!({"body": "PB", "edges": [[30, 0, z]]});
+                run("surface.boundary", json!({"u": [side(20), side(0)]}))(h)
             }),
         ),
         (
@@ -7064,6 +7081,28 @@ fn edit_surface_fillet_saved_by_0_70_0_on_a_moved_part_opens_and_rounds_the_corn
         };
         assert!(*picks_on_bodies, "{file}: the points are kept on their bodies");
     }
+}
+
+/// Edit Feature of a two-distance Surface Chamfer saved by 0.70.0 in a part tilted 90 degrees, 3 mm
+/// along the wall and 1.5 along the floor (#38421): OK on the unchanged form leaves them there, the
+/// floor 40 by 13.5 with a bevel 40 long, 3 down.
+#[test]
+fn edit_surface_chamfer_saved_by_0_70_0_in_a_tilted_part_keeps_its_sides() {
+    use solidcraft_engine::doc::FeatureKind;
+    let mut h = crate::scenario::Harness::new();
+    let file = "../engine/src/tests/fixtures/surface-chamfer-tilted-part-0.70.0.sc";
+    h.app.run("doc.open", json!({ "path": std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file) })).unwrap();
+    h.app.session.settle_recheck(true);
+    let id = h.app.session.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::SurfaceChamfer { .. })).unwrap().id;
+    h.app.edit_feature(id);
+    let d = h.app.dialog.take().expect("no dialog");
+    crate::dialogs::run_dialog(&mut h.app, &d).unwrap();
+    let FeatureKind::SurfaceChamfer { picks_on_bodies, up, .. } = &h.app.session.doc.feature(id).unwrap().kind else { panic!() };
+    assert!(*picks_on_bodies && up.is_none(), "edited, its rule kept: {up:?}");
+    let state = h.app.session.world_state().unwrap();
+    let floor = state.bodies.iter().find(|b| b.name == "Floor").unwrap();
+    let m = solidcraft_engine::kernel::measure(&floor.body).unwrap();
+    assert!((m.area - (540.0 + 40.0 * 11.25_f64.sqrt())).abs() < 1e-3 && (m.bbox.min.z + 3.0).abs() < 1e-3, "{} {:?}", m.area, m.bbox);
 }
 
 /// Edit Feature of a pattern or a mirror of bodies made before its part was placed: OK on an
