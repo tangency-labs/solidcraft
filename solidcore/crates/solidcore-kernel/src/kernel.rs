@@ -36,7 +36,7 @@
 //! chosen for each point), so a result never depends on the calls before it.
 
 use core::cell::{Cell, RefCell};
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::error::SolidError;
@@ -167,6 +167,59 @@ pub enum NodeEnds {
     Paired,
 }
 
+/// What [`ContactReadings`] can have noted, each by a bit of its own. Two notes with one number do
+/// not compile, nor does a number that is not a single bit ([`Note::ALL`]). Notes last as long as
+/// one operation and are saved nowhere.
+///
+/// Changes under way have taken numbers up to `1 << 20`: a new note takes `1 << 21` or above.
+#[derive(Clone, Copy, Debug)]
+#[repr(u32)]
+enum Note {
+    /// A contact was measured as a region where the surfaces coincide.
+    Coincident = 1 << 0,
+    /// A contact was measured as a line along which the surfaces touch.
+    Touching = 1 << 1,
+    /// A contact was given its exact helix ([`ContactReading::Exact`]).
+    Exact = 1 << 2,
+    /// An end was drawn straight that [`NodeEnds::Paired`] leaves as traced.
+    PairTurned = 1 << 3,
+    /// An edge was split at a vertex exactly the tolerance off it
+    /// ([`ContactReadings::strict`]).
+    SplitAtTolerance = 1 << 7,
+    /// The two [`HookTurns`] turned an end differently.
+    HookInDoubt = 1 << 8,
+    /// A step onto a point where two branches nearly cross was refused ([`NearCrossings`]).
+    KeptApart = 1 << 19,
+    /// Such a step was taken.
+    SteppedThrough = 1 << 20,
+}
+
+impl Note {
+    /// Every note, for the check below: a new one is listed here too.
+    const ALL: [Self; 8] = [
+        Self::Coincident,
+        Self::Touching,
+        Self::Exact,
+        Self::PairTurned,
+        Self::SplitAtTolerance,
+        Self::HookInDoubt,
+        Self::KeptApart,
+        Self::SteppedThrough,
+    ];
+}
+
+const _: () = {
+    let mut rest: &[Note] = &Note::ALL;
+    let mut taken = 0;
+    while let [note, others @ ..] = rest {
+        let bit = *note as u32;
+        assert!(bit.is_power_of_two(), "a note is a single bit");
+        assert!(taken & bit == 0, "two notes share a bit");
+        taken |= bit;
+        rest = others;
+    }
+};
+
 /// Whether a trace that stops just short of the boundary point it was to end on is closed onto
 /// it (not upstream, tangency-labs/solidcraft#36057), and whether one was left short that could
 /// be. A clone notes into the same record, so what an operation's worker threads trace is known
@@ -210,7 +263,7 @@ pub struct ContactReadings {
     reading: ContactReading,
     node_ends: NodeEnds,
     hook_turns: HookTurns,
-    given: Arc<AtomicU16>,
+    given: Arc<AtomicU32>,
     /// Whether an edge is split only at a vertex strictly within the tolerance of it
     /// ([`Self::strict`]).
     strict: bool,
@@ -292,12 +345,6 @@ impl AddedCrossings {
 }
 
 impl ContactReadings {
-    const COINCIDENT: u16 = 1;
-    const TOUCHING: u16 = 2;
-    const EXACT: u16 = 4;
-    const PAIR_TURNED: u16 = 8;
-    const HOOK_IN_DOUBT: u16 = 16;
-
     /// Readings by `reading`, with none given yet.
     #[must_use]
     pub fn by(reading: ContactReading) -> Self {
@@ -357,19 +404,29 @@ impl ContactReadings {
 
     /// Notes that the two [`HookTurns`] turn an end differently.
     pub(crate) fn note_hook_in_doubt(&self) {
-        self.given.fetch_or(Self::HOOK_IN_DOUBT, Ordering::Relaxed);
+        self.keep(Note::HookInDoubt);
     }
 
     /// Whether the two [`HookTurns`] turned some end differently, so an operation that failed
     /// with these may succeed with the other.
     #[must_use]
     pub fn hook_in_doubt(&self) -> bool {
-        self.given.load(Ordering::Relaxed) & Self::HOOK_IN_DOUBT != 0
+        self.has(Note::HookInDoubt)
     }
 
     /// Notes that an end was drawn straight that [`NodeEnds::Paired`] leaves as traced.
     pub(crate) fn note_pair_turned(&self) {
-        self.given.fetch_or(Self::PAIR_TURNED, Ordering::Relaxed);
+        self.keep(Note::PairTurned);
+    }
+
+    /// Keeps `note`.
+    fn keep(&self, note: Note) {
+        self.given.fetch_or(note as u32, Ordering::Relaxed);
+    }
+
+    /// Whether `note` was kept.
+    fn has(&self, note: Note) -> bool {
+        self.given.load(Ordering::Relaxed) & note as u32 != 0
     }
 
     /// How contacts are read.
@@ -380,12 +437,11 @@ impl ContactReadings {
 
     /// Notes that a contact was measured as a touching line (`touching`) or a coincident region.
     pub(crate) fn note(&self, touching: bool) {
-        let given = if touching {
-            Self::TOUCHING
+        self.keep(if touching {
+            Note::Touching
         } else {
-            Self::COINCIDENT
-        };
-        self.given.fetch_or(given, Ordering::Relaxed);
+            Note::Coincident
+        });
     }
 
     /// Whether a screw-swept wall that only touches a cylinder is to be given its exact helix.
@@ -395,33 +451,32 @@ impl ContactReadings {
 
     /// Notes that a contact was given its exact helix ([`ContactReading::Exact`]).
     pub(crate) fn note_exact(&self) {
-        self.given.fetch_or(Self::EXACT, Ordering::Relaxed);
+        self.keep(Note::Exact);
     }
 
     /// Whether some contact was given its exact helix ([`ContactReading::Exact`]).
     #[must_use]
     pub fn gave_exact(&self) -> bool {
-        self.given.load(Ordering::Relaxed) & Self::EXACT != 0
+        self.has(Note::Exact)
     }
 
     /// The readings that would have read some contact otherwise than it was measured: none where
     /// no contact was in doubt.
     pub fn others(&self) -> impl Iterator<Item = ContactReading> {
-        let given = self.given.load(Ordering::Relaxed);
         [
-            (Self::TOUCHING, ContactReading::Coincident),
-            (Self::COINCIDENT, ContactReading::Touching),
+            (Note::Touching, ContactReading::Coincident),
+            (Note::Coincident, ContactReading::Touching),
         ]
+        .map(|(note, other)| self.has(note).then_some(other))
         .into_iter()
-        .filter(move |(bit, _)| given & bit != 0)
-        .map(|(_, other)| other)
+        .flatten()
     }
 
     /// Whether an end was drawn straight that [`NodeEnds::Paired`] leaves as traced, so an
     /// operation that failed with these may succeed with that drawing.
     #[must_use]
     pub fn turned_a_pair(&self) -> bool {
-        self.given.load(Ordering::Relaxed) & Self::PAIR_TURNED != 0
+        self.has(Note::PairTurned)
     }
 }
 
@@ -447,9 +502,6 @@ pub enum NearCrossings {
 
 /// How such steps are taken ([`NearCrossings`]), and whether one was taken or refused.
 impl ContactReadings {
-    const KEPT_APART: u16 = 1 << 8;
-    const STEPPED_THROUGH: u16 = 1 << 9;
-
     /// These readings with such steps taken as `near` says. They note into the same record.
     #[must_use]
     pub fn with_near_crossings(&self, near: NearCrossings) -> Self {
@@ -482,34 +534,29 @@ impl ContactReadings {
 
     /// Notes that such a step was taken (`through`) or refused.
     pub fn note_near_crossing(&self, through: bool) {
-        let given = if through {
-            Self::STEPPED_THROUGH
+        self.keep(if through {
+            Note::SteppedThrough
         } else {
-            Self::KEPT_APART
-        };
-        self.given.fetch_or(given, Ordering::Relaxed);
+            Note::KeptApart
+        });
     }
 
     /// The ways that would have taken some such step otherwise than [`NearCrossings::ByGap`] did,
     /// in the order to try them: none where there was no such step.
     pub fn other_near_crossings(&self) -> impl Iterator<Item = NearCrossings> {
-        let given = self.given.load(Ordering::Relaxed);
         [
-            (Self::STEPPED_THROUGH, NearCrossings::Apart),
-            (Self::KEPT_APART, NearCrossings::Through),
+            (Note::SteppedThrough, NearCrossings::Apart),
+            (Note::KeptApart, NearCrossings::Through),
         ]
+        .map(|(note, near)| self.has(note).then_some(near))
         .into_iter()
-        .filter(move |(bit, _)| given & bit != 0)
-        .map(|(_, near)| near)
+        .flatten()
     }
 }
 
 /// Whether a vertex of one body exactly the tolerance off an edge of the other may split that
 /// edge (not upstream, tangency-labs/solidcraft#27209), and whether one did.
 impl ContactReadings {
-    /// (the top bit of the record, clear of the contacts' and nodes' above)
-    const SPLIT_AT_TOLERANCE: u16 = 1 << 7;
-
     /// These readings with an edge split only at a vertex of the other body strictly within
     /// the tolerance of it, never at one exactly the tolerance off. They note into the same
     /// record.
@@ -531,14 +578,13 @@ impl ContactReadings {
     /// Notes that an edge was split at a vertex exactly the tolerance off it, which
     /// [`Self::strict`] readings would have left whole.
     pub(crate) fn note_split_at_tolerance(&self) {
-        self.given
-            .fetch_or(Self::SPLIT_AT_TOLERANCE, Ordering::Relaxed);
+        self.keep(Note::SplitAtTolerance);
     }
 
     /// Whether an edge was split at a vertex exactly the tolerance off it.
     #[must_use]
     pub fn split_at_tolerance(&self) -> bool {
-        self.given.load(Ordering::Relaxed) & Self::SPLIT_AT_TOLERANCE != 0
+        self.has(Note::SplitAtTolerance)
     }
 }
 
@@ -3174,7 +3220,7 @@ pub struct Kernel {
     /// `Relaxed`: a kernel runs on one thread at a time (it is `Send`, not shared), so the
     /// count orders nothing between threads; a copy of the kernel (`cache_kernel`) takes its
     /// own count, never this one.
-    pub blend_operation_scopes: Arc<core::sync::atomic::AtomicU32>,
+    pub blend_operation_scopes: Arc<AtomicU32>,
     /// Not upstream (the SolidCraft fork's `SmWorkCounters`): counts of the work done by
     /// the steps of a boolean or a blend whose cost once grew with the square of the body's
     /// size, for tests and profiling. They change no result.
@@ -3397,7 +3443,7 @@ impl Kernel {
             // returns, so the certificates the parent finished serve the copy's workers too)
             certificates: Arc::clone(&k.certificates),
             // (inside the caller's operation: a scope opened on the copy keeps its memo)
-            blend_operation_scopes: Arc::new(core::sync::atomic::AtomicU32::new(
+            blend_operation_scopes: Arc::new(AtomicU32::new(
                 k.blend_operation_scopes.load(Ordering::Relaxed),
             )),
             // (building cache trees does none of the counted work)
@@ -3835,27 +3881,6 @@ impl Kernel {
 mod tests {
     use super::*;
 
-    /// What one reading notes is not read as another's: each note has a bit of its own.
-    #[test]
-    fn each_thing_noted_of_the_readings_has_a_bit_of_its_own() {
-        let bits = [
-            ContactReadings::COINCIDENT,
-            ContactReadings::TOUCHING,
-            ContactReadings::EXACT,
-            ContactReadings::PAIR_TURNED,
-            ContactReadings::HOOK_IN_DOUBT,
-            ContactReadings::SPLIT_AT_TOLERANCE,
-            ContactReadings::KEPT_APART,
-            ContactReadings::STEPPED_THROUGH,
-        ];
-        assert_eq!(bits.iter().fold(0, |all, bit| all | bit).count_ones(), 8);
-        assert!(bits.iter().all(|bit| bit.count_ones() == 1));
-        let readings = ContactReadings::default();
-        readings.note_near_crossing(false);
-        readings.note_near_crossing(true);
-        assert!(!readings.hook_in_doubt() && !readings.turned_a_pair());
-    }
-
     #[test]
     fn all_turns_every_flag_on_and_default_none() {
         assert!(UpstreamFixes::all().flags().all(|(_, on)| on));
@@ -3864,6 +3889,46 @@ mod tests {
             UpstreamFixes::all().flags().count(),
             UpstreamFixes::NAMES.len()
         );
+    }
+
+    /// Each note is read back as itself alone, and a clone keeps into the same record.
+    #[test]
+    fn a_note_is_read_as_no_other() {
+        type Take = fn(&ContactReadings);
+        let read = |take: Take| {
+            let readings = ContactReadings::default();
+            take(&readings.clone());
+            (
+                readings.others().collect::<Vec<_>>(),
+                [
+                    readings.gave_exact(),
+                    readings.turned_a_pair(),
+                    readings.hook_in_doubt(),
+                    readings.split_at_tolerance(),
+                ],
+            )
+        };
+        let none = [false; 4];
+        assert_eq!(read(|_| ()), (vec![], none));
+        assert_eq!(
+            read(|r| r.note(true)),
+            (vec![ContactReading::Coincident], none)
+        );
+        assert_eq!(
+            read(|r| r.note(false)),
+            (vec![ContactReading::Touching], none)
+        );
+        let taken: [Take; 4] = [
+            ContactReadings::note_exact,
+            ContactReadings::note_pair_turned,
+            ContactReadings::note_hook_in_doubt,
+            ContactReadings::note_split_at_tolerance,
+        ];
+        for (at, take) in taken.into_iter().enumerate() {
+            let mut alone = none;
+            alone[at] = true;
+            assert_eq!(read(take), (vec![], alone));
+        }
     }
 
     #[test]
