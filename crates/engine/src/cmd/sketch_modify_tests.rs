@@ -187,6 +187,26 @@ fn offset_keeps_a_picked_construction_line_that_ends_on_a_corner_of_a_closed_sha
     assert_eq!(chains, [(4, true), (1, false)], "{r}");
 }
 
+#[test]
+fn offset_chain_follows_construction_lines_but_skips_unpicked_tangent_handles() {
+    let mut s = new_sketch();
+    let points = json!([[12.5, -3.25], [22.5, 0], [32.5, -3.25]]);
+    run(&mut s, "sketch.spline.fit_point", json!({"points": points, "construction": true}));
+    run(&mut s, "sketch.spline.handles", json!({"curve": "s1"}));
+    let offset = |s: &Session, chain: bool| {
+        let mut trial = s.scratch();
+        run(&mut trial, "sketch.offset", json!({"curves": ["s1"], "distance": 0.5, "chain": chain}));
+        sketch(&trial)
+    };
+    assert_eq!(offset(&s, true), offset(&s, false));
+    // Picking the first handle explicitly still asks for a chain that reverses at p1.
+    let error = s.execute("sketch.offset", &json!({"curves": ["s1", "h1"], "distance": 0.5})).unwrap_err();
+    assert!(error.to_string().contains("turns back on itself"), "{error}");
+
+    run(&mut s, "sketch.line", json!({"points": ["p3", [42.5, -6.5]], "construction": true, "ids": ["tail"], "infer": false}));
+    assert_eq!(offset(&s, true).freeform_chain_offsets[0].sources, [("s1".to_string(), true), ("tail".to_string(), true)]);
+}
+
 /// #37106: Chain passes over a construction line that ends where the picked construction spline ends
 /// and also crosses it. Picked too, the line is part of the chain as before. A construction line
 /// that only goes on from the spline's end is still taken along.
@@ -3644,6 +3664,33 @@ fn transform_turns_scales_and_moves_a_text_as_a_unit() {
     assert_eq!(s.doc.to_json(), before, "one undo restores the text");
 }
 
+/// Transform's `factor` scales a text's letter spacing with its height, so the scaled text is the
+/// original drawn larger, not one with the old gaps between bigger letters.
+#[test]
+fn transform_scales_a_texts_letter_spacing_with_its_letters() {
+    for spacing in [json!(3), json!("gap")] {
+        let mut s = new_sketch();
+        run(&mut s, "parameters.add", json!({"name": "gap", "expression": "3 mm"}));
+        let r = run(&mut s, "sketch.text", json!({"text": "II", "at": [10, 4], "height": 10, "letter_spacing": spacing}));
+        let link = r["link"].as_str().unwrap().to_string();
+        let curves = ids(&r["curves"]);
+        let (lo, hi) = bounds(&sketch(&s), &curves);
+        // A move that does not scale leaves the spacing, and an expression behind it, alone.
+        run(&mut s, "sketch.transform", json!({"entities": curves, "translate": [1, 0]}));
+        let Some(LinkSource::Text { exprs, .. }) = sketch(&s).link(&link).map(|l| l.source.clone()) else { panic!("the text keeps its link") };
+        assert_eq!(exprs.letter_spacing.as_deref(), spacing.as_str());
+        run(&mut s, "sketch.transform", json!({"entities": curves, "translate": [-1, 0]}));
+        let out = run(&mut s, "sketch.transform", json!({"entities": curves, "factor": 2, "center": [0, 0]}));
+        let scaled = ids(&out["curves"]);
+        assert!(box_is(&sketch(&s), &scaled, [2.0 * lo.x, 2.0 * lo.y], [2.0 * hi.x, 2.0 * hi.y]), "{spacing}: {:?}", bounds(&sketch(&s), &scaled));
+        let Some(LinkSource::Text { height, style, exprs, .. }) = sketch(&s).link(&link).map(|l| l.source.clone()) else {
+            panic!("the text keeps its link");
+        };
+        assert!(close(height, 20.0) && close(style.letter_spacing, 6.0), "{spacing}: {height} {}", style.letter_spacing);
+        assert_eq!(exprs.letter_spacing, None, "a scaled spacing is a number, as the height is");
+    }
+}
+
 /// `scale_x` and `scale_y` stretch width and height apart, along the sketch's axes: a rectangle
 /// keeps its right angles, a circle becomes an ellipse, an arc the exact rational spline on the
 /// stretched circle, and an ellipse turns its major axis when the stretch makes it taller.
@@ -4575,8 +4622,7 @@ fn a_letter_the_kernel_takes_as_drawn_gets_no_corners() {
     }
 }
 
-/// At 3 and 5 mm the kernel refused M as drawn before it cut curves that turn sharply beside an
-/// end (#15301). The diagonal dips past the foot of the letter and
+/// At 3 and 5 mm the kernel refuses M as drawn. The diagonal dips past the foot of the letter and
 /// hooks back across the foot's own line, with its tightest spot past the crossing: a corner
 /// there leaves the crossing in, so the cut has to start before it. The letter is one body.
 #[test]
@@ -4600,8 +4646,20 @@ fn a_letter_with_a_hook_past_its_foot_extrudes_as_one_body() {
 /// them, with the same faces.
 #[test]
 fn letters_saved_by_0_69_0_with_tight_curves_open_with_the_same_faces() {
+    let s = reopened_with_font("text-tight-curves-0.69.0.sc", "/tmp/sc-fonts/tight.otf", 2, &tight_font());
+    assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()));
+    let got = faces_and_volumes(&s);
+    assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), [15, 8], "{got:?}");
+    for ((_, volume), want) in got.iter().zip([tight_volume(TIGHT_M, 19.05), tight_volume(TIGHT_J, 5.0)]) {
+        assert!((volume - want).abs() < 1e-6 * want, "{volume} (want {want})");
+    }
+}
+
+/// The saved design `name`, opened without its saved bodies and with its `count` texts pointed
+/// from the font file `from` at `font`, so its sketches and bodies are made again.
+fn reopened_with_font(name: &str, from: &str, count: usize, font: &std::path::Path) -> Session {
     use std::io::{Read as _, Write as _};
-    let saved = std::fs::read(tight_font().with_file_name("text-tight-curves-0.69.0.sc")).unwrap();
+    let saved = std::fs::read(tight_font().with_file_name(name)).unwrap();
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&saved)).unwrap();
     let mut out = std::io::Cursor::new(Vec::new());
     let mut zip = zip::ZipWriter::new(&mut out);
@@ -4615,24 +4673,90 @@ fn letters_saved_by_0_69_0_with_tight_curves_open_with_the_same_faces() {
         entry.read_to_end(&mut data).unwrap();
         if name == "document.json" {
             let text = String::from_utf8(data).unwrap();
-            assert_eq!(text.matches(r#""/tmp/sc-fonts/tight.otf""#).count(), 2);
-            data = text.replace(r#""/tmp/sc-fonts/tight.otf""#, &json!(tight_font()).to_string()).into_bytes();
+            let from = json!(from).to_string();
+            assert_eq!(text.matches(&from).count(), count);
+            data = text.replace(&from, &json!(font).to_string()).into_bytes();
         }
         zip.start_file(name, zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated)).unwrap();
         zip.write_all(&data).unwrap();
     }
     zip.finish().unwrap();
-    let path = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-tight-text-{}.sc", std::process::id()));
+    let path = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-{}-{name}", std::process::id()));
     std::fs::write(&path, out.into_inner()).unwrap();
     let mut s = Session::default();
     run(&mut s, "doc.open", json!({"path": path}));
     let _ = std::fs::remove_file(&path);
+    s
+}
+
+/// Two letters of `text-turned-curves.otf`, whose capitals are 720 units high, by Green's theorem
+/// over the outlines they were drawn with: A is one arch, and B an arch of 155649.6 with a loose
+/// bar of 59.31 by 60.6 beside its top.
+const TURNED_A: f64 = 177_408.0;
+const TURNED_B: f64 = 155_649.6 + 59.31 * 60.6;
+
+fn turned_font() -> std::path::PathBuf {
+    tight_font().with_file_name("text-turned-curves.otf")
+}
+
+/// The volume of `area` units of `text-turned-curves.otf`, `height` mm high and 3 mm deep.
+fn turned_volume(area: f64, height: f64) -> f64 {
+    area * (height / 720.0).det_powi(2) * 3.0
+}
+
+/// A letter's direction has no part in whether it extrudes (#39242). The smallest radius the kernel
+/// takes grows with a curve's box along the world's axes: A's curve passes upright and failed
+/// turned, or on a slanted sketch plane. B got its corner upright only.
+#[test]
+fn a_letter_with_a_tight_curve_extrudes_whatever_way_it_faces() {
+    // a plane whose normal leans the same way from all three axes
+    let (a, b, c) = (0.5_f64.sqrt(), 1.0 / 6.0_f64.sqrt(), 2.0 / 6.0_f64.sqrt());
+    let slanted = json!({"origin": [0, 0, 0], "x_dir": [a, -a, 0.0], "y_dir": [b, b, -c]});
+    for (letter, area, bodies) in [("A", TURNED_A, 1), ("B", TURNED_B, 2)] {
+        for (plane, angles) in [(json!("XY"), &[0, 5, 15, 30, 45, 60, 75, 90, 135, 200][..]), (slanted.clone(), &[0, 20, 45, 90][..])] {
+            for angle in angles {
+                let mut s = Session::default();
+                run(&mut s, "sketch.create", json!({"plane": plane}));
+                run(&mut s, "sketch.text", json!({"text": letter, "at": [0, 0], "height": 12, "angle": angle, "font": turned_font()}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "solid.extrude", json!({"distance": 3, "operation": "new"}));
+                let got = faces_and_volumes(&s);
+                assert_eq!(got.len(), bodies, "{letter} at {angle} on {plane}: {got:?}");
+                let (volume, want) = (got.iter().map(|g| g.1).sum::<f64>(), turned_volume(area, 12.0));
+                assert!((volume - want).abs() < 1e-3 * want, "{letter} at {angle} on {plane}: {volume} (want {want})");
+            }
+        }
+    }
+}
+
+/// J and M are taken as drawn whatever way they face: no corner, and every face the font gives them.
+#[test]
+fn a_letter_taken_as_drawn_keeps_its_faces_when_it_is_turned() {
+    for (letter, height, area, faces) in [("J", 5.0, TIGHT_J, 8), ("M", 19.05, TIGHT_M, 15)] {
+        for angle in [15, 45, 100] {
+            let mut s = new_sketch();
+            run(&mut s, "sketch.text", json!({"text": letter, "at": [0, 0], "height": height, "angle": angle, "font": tight_font()}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"distance": 3, "operation": "new"}));
+            let got = faces_and_volumes(&s);
+            assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), [faces], "{letter} at {angle}");
+            let want = tight_volume(area, height);
+            assert!((got[0].1 - want).abs() < 1e-6 * want, "{letter} at {angle}: {} (want {want})", got[0].1);
+        }
+    }
+}
+
+/// `text-turned-curves-0.71.0.sc` was saved by SolidCraft 0.71.0: 12 mm letters of
+/// `text-turned-curves.otf`, extruded 3 mm. A stands upright and built; an A and a B at 45 degrees
+/// were refused. All of them build now.
+#[test]
+fn turned_letters_0_71_0_refused_build_when_the_design_is_opened() {
+    let s = reopened_with_font("text-turned-curves-0.71.0.sc", "/tmp/sc-fonts/turned.otf", 3, &turned_font());
     assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()));
     let got = faces_and_volumes(&s);
-    assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), [15, 8], "{got:?}");
-    for ((_, volume), want) in got.iter().zip([tight_volume(TIGHT_M, 19.05), tight_volume(TIGHT_J, 5.0)]) {
-        assert!((volume - want).abs() < 1e-6 * want, "{volume} (want {want})");
-    }
+    assert_eq!(got.len(), 4, "{got:?}");
+    let (volume, want) = (got.iter().map(|g| g.1).sum::<f64>(), turned_volume(2.0 * TURNED_A + TURNED_B, 12.0));
+    assert!((volume - want).abs() < 1e-3 * want, "{volume} (want {want})");
 }
 
 #[test]
@@ -4990,6 +5114,36 @@ fn ellipse_radii_dimensions() {
     assert!((a - std::f64::consts::PI * 60.0).abs() < 1e-6, "{a}");
 }
 
+/// A circle given a `radius` and a `diameter` that name different sizes is refused: the radius used
+/// to win and the diameter was dropped without a word. Two that agree are one circle.
+#[test]
+fn a_circle_given_a_radius_and_a_diameter_that_disagree_is_refused() {
+    let mut s = new_sketch();
+    for (cmd, shape) in [("sketch.circle.center", json!({"center": [0, 0]})), ("sketch.polygon.inscribed", json!({"center": [0, 0], "sides": 6}))] {
+        let with = |radius: Value, diameter: Value| {
+            let mut p = shape.clone();
+            p["radius"] = radius;
+            p["diameter"] = diameter;
+            p
+        };
+        let err = s.execute(cmd, &with(json!(5), json!(20))).unwrap_err().to_string();
+        assert!(err.contains("`radius` 5 is a diameter of 10") && err.contains("`diameter` 20"), "{cmd}: {err}");
+        assert!(profiles(&s).is_empty(), "{cmd}: nothing was drawn");
+    }
+    let err = s.execute("sketch.circle.center", &json!({"center": [0, 0], "radius": "5 mm", "diameter": "20 mm"})).unwrap_err().to_string();
+    assert!(err.contains("diameter of 10") && err.contains("`diameter` 20"), "{err}");
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5, "diameter": 10}));
+    run(&mut s, "sketch.circle.center", json!({"center": [40, 0], "radius": "5 mm", "diameter": "10 mm"}));
+    assert_eq!(profiles(&s).len(), 2);
+    // A diameter rounded to everyday precision agrees: radius 5 with 10.0001 (a number, and an
+    // expression) draws; one 0.1 % off (10.01) is refused.
+    run(&mut s, "sketch.circle.center", json!({"center": [80, 0], "radius": 5, "diameter": 10.0001}));
+    run(&mut s, "sketch.circle.center", json!({"center": [120, 0], "radius": "5 mm", "diameter": "10.0001 mm"}));
+    assert_eq!(profiles(&s).len(), 4);
+    let err = s.execute("sketch.circle.center", &json!({"center": [160, 0], "radius": 5, "diameter": 10.01})).unwrap_err().to_string();
+    assert!(err.contains("`diameter` 10.01"), "{err}");
+}
+
 /// A centre-point arc given a `sweep` ended where the sweep says and dropped an `end` that lies
 /// elsewhere, or a `clockwise` against the sweep's sign, without a word. They are refused now; an
 /// `end` on the sweep's ray, a negative sweep with `clockwise`, and either one alone still draw.
@@ -5273,6 +5427,99 @@ fn a_fillet_refusal_names_the_construction_lines_it_left_out() {
     run(&mut s, "sketch.line", json!({"points": ["a.end", [80, 30]], "construction": true, "ids": ["c2"]}));
     let e = s.execute("sketch.fillet", &json!({"point": "a.end", "radius": 3})).unwrap_err().to_string();
     assert!(e.contains("exactly two lines") && e.contains("`c1`") && e.contains("`c2`") && e.contains("construction"), "{e}");
+}
+
+/// A refusal says which lines meet at the corner, and which of them lies on another and can't be
+/// seen (#37206). With several corners picked it names the refused one. Nothing changes, and
+/// without the hidden line the corner rounds. Chamfer says the same.
+#[test]
+fn a_fillet_refusal_names_the_lines_at_the_corner_and_the_hidden_one() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0], [30, 20]], "ids": ["l1", "side"]}));
+    run(&mut s, "sketch.line", json!({"points": ["l1.start", [0, 20]], "ids": ["l2"]}));
+    run(&mut s, "sketch.line", json!({"points": ["l1.start", [12, 0]], "ids": ["l3"]}));
+    let k = sketch(&s);
+    let corner = k.points[k.resolve_point("l1.start").unwrap()].id.clone();
+    let before = s.doc.to_json();
+    for (cmd, p) in [
+        ("sketch.fillet", json!({"points": ["l1.start"], "radius": 2})),
+        ("sketch.fillet", json!({"points": ["l1.end", "l1.start"], "radius": 2})),
+        ("sketch.chamfer.equal_distance", json!({"point": "l1.start", "distance": 2})),
+    ] {
+        let e = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(e.contains("exactly two lines"), "{cmd} {p}: {e}");
+        assert!(e.contains(&format!("3 lines meet at `{corner}`: `l1`, `l2`, `l3`; `l3` lies on `l1`")), "{cmd} {p}: {e}");
+        assert_eq!(s.doc.to_json(), before, "{cmd} {p}");
+    }
+    run(&mut s, "sketch.delete", json!({"entities": ["l3"]}));
+    run(&mut s, "sketch.fillet", json!({"points": ["l1.start"], "radius": 2}));
+
+    // Three lines that all show: none is said to lie on another.
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [50, 0], [50, 30]], "ids": ["a", "b"]}));
+    run(&mut s, "sketch.line", json!({"points": ["a.end", [80, 0]], "ids": ["c"]}));
+    let e = s.execute("sketch.fillet", &json!({"point": "a.end", "radius": 2})).unwrap_err().to_string();
+    assert!(e.contains("3 lines meet at") && !e.contains("lies on"), "{e}");
+}
+
+/// Two ends at one place that aren't tied: the refusal says that only one line ends at the corner,
+/// names the other and what to use, and after Tie Loose Ends the corner rounds (#37206).
+#[test]
+fn a_fillet_refusal_names_the_end_that_is_not_tied_to_the_corner() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": ["origin", [0, -20]], "ids": ["l1"]}));
+    run(&mut s, "sketch.line.midpoint", json!({"mid": "l1.end", "end": [15, -20]}));
+    run(&mut s, "sketch.line", json!({"points": ["l2.end", [8, 10]], "infer": false}));
+    run(&mut s, "sketch.mirror", json!({"entities": ["l3"], "line": "l1"}));
+    let k = sketch(&s);
+    let q = k.resolve_point("l2.start").unwrap();
+    let at = k.point(q).unwrap();
+    let copy = k
+        .curves
+        .iter()
+        .find(|c| c.id != "l2" && c.kind.ends().is_some_and(|(a, b)| [a, b].into_iter().any(|e| e != q && k.point(e).unwrap().dist(at) < 1e-9)));
+    let copy = copy.expect("the mirrored line ends there").id.clone();
+    let e = s.execute("sketch.fillet", &json!({"points": ["l2.start"], "radius": 2})).unwrap_err().to_string();
+    let corner = k.points[q].id.clone();
+    assert!(
+        e.contains(&format!("only `l2` ends at `{corner}`: `{copy}` ends at the same place but isn't tied to it (use Tie Loose Ends first)")),
+        "{e}"
+    );
+    run(&mut s, "sketch.loose_ends.tie", json!({}));
+    run(&mut s, "sketch.fillet", json!({"points": ["l2.start"], "radius": 2}));
+}
+
+/// Lines drawn from the origin are tied to each other through it: there is nothing for Tie Loose
+/// Ends to tie, so the refusal says what does round the corner, and it does.
+#[test]
+fn a_fillet_refusal_at_the_origin_says_to_give_the_two_lines() {
+    let refused = |s: &mut Session, cmd: &str, p: Value| s.execute(cmd, &p).unwrap_err().to_string();
+    // A closed triangle from the origin.
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0], [30, 20], [0, 0]], "ids": ["l1", "l2", "l3"]}));
+    let k = sketch(&s);
+    let corner = k.points[k.resolve_point("l1.start").unwrap()].id.clone();
+    assert_ne!(corner, "origin", "the line has a start of its own, tied to the origin");
+    let e = refused(&mut s, "sketch.fillet", json!({"points": ["l1.start"], "radius": 2}));
+    let says = format!("only `l1` ends at `{corner}`: `l3` ends at the same place, tied through `origin` (give the two lines as `a` and `b`)");
+    assert!(e.contains(&says) && !e.contains("Tie Loose Ends"), "{e}");
+    let e = refused(&mut s, "sketch.chamfer.equal_distance", json!({"points": ["l1.start"], "distance": 2}));
+    assert!(e.contains(&says), "{e}");
+    run(&mut s, "sketch.fillet", json!({"a": "l1", "b": "l3", "radius": 2}));
+
+    // Three lines of their own from the origin, and one that only touches them there.
+    let mut s = new_sketch();
+    for (id, to) in [("l1", [20, 0]), ("l2", [0, 20]), ("l3", [-20, -5])] {
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], to], "ids": [id]}));
+    }
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [5, -20]], "ids": ["l4"], "infer": false}));
+    let k = sketch(&s);
+    let e = refused(&mut s, "sketch.fillet", json!({"points": ["l1.start"], "radius": 2}));
+    assert!(e.contains("`l2`, `l3`") && e.contains("tied through `origin` (give the two lines as `a` and `b`)"), "{e}");
+    let start = k.resolve_point("l4.start").unwrap();
+    let loose = solidcraft_sketch::loose_ends(&k).untied.iter().any(|u| u.point == start);
+    assert_eq!(e.contains("`l4` ends at the same place but isn't tied to it (use Tie Loose Ends first)"), loose, "{e}");
+    run(&mut s, "sketch.fillet", json!({"a": "l1", "b": "l2", "radius": 2}));
 }
 
 #[test]
@@ -10795,27 +11042,37 @@ fn closed_control_point_spline_draws_and_extrudes_to_one_profile() {
 /// 4 x 3 x 2 plate (z = -1 to 1) and an outline on z = 0 extruded 2 up and joined to it (`Letter`).
 /// The outline is the 2 x 1 rectangle with the cubic x = 3t - t^3, y = h t^3 for its lower side.
 /// It was drawn with h = 0.5, which builds, and its last control point then moved to h = 0.01,
-/// where the cubic turns tightest just inside its end and 0.69.0 refused the extrude.
-///
-/// Under the cubic lies h/4, so the outline holds 2 - h/4, and the join adds the 1 mm of it above
-/// the plate's 24 mm^3. The design opens as saved, the note says that the plate came out
-/// differently, and Undo shows it with the letter. The bound is the 1e-6 mm modelling tolerance
-/// over the body's area (under 60 mm^2), far below the h/4 taken off.
+/// where the cubic turns tightest just inside its end and 0.69.0 refused the extrude. It is refused
+/// today too: the design opens with its plate and its error as they were saved, and nothing changes.
 #[test]
-fn an_outline_turning_sharply_beside_its_end_refused_by_0_69_0_extrudes_when_opened() {
-    let (plate, joined) = (24.0, 24.0 + 2.0 - 0.01 / 4.0);
+fn an_outline_turning_sharply_beside_its_end_refused_by_0_69_0_opens_as_saved() {
+    let plate = 24.0;
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extrude-sharp-beside-an-end-refused-0.69.0.sc");
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let refused = |s: &Session| s.model.results.iter().any(|r| r.name == "Letter" && r.error.is_some());
     run(&mut opened, "doc.open", json!({"path": path}));
-    assert!((volume(&mut opened) - plate).abs() < 1e-9, "shown as 0.69.0 saved it: {}", volume(&mut opened));
-    assert!(opened.model.results.iter().any(|r| r.name == "Letter" && r.error.is_some()), "0.69.0 refused the extrude");
+    assert!((volume(&mut opened) - plate).abs() < 1e-9 && refused(&opened), "shown as 0.69.0 saved it: {}", volume(&mut opened));
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Plate came out differently"), "{said}");
-    assert!((volume(&mut opened) - plate).abs() < 1e-9, "kept as saved: {}", volume(&mut opened));
-    run(&mut opened, "edit.undo", json!({}));
-    assert!((volume(&mut opened) - joined).abs() < 6e-5, "rebuilt: {} vs {joined}", volume(&mut opened));
-    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    assert!(!said.contains("came out differently"), "{said}");
+    assert!((volume(&mut opened) - plate).abs() < 1e-9 && refused(&opened), "made again the same: {}", volume(&mut opened));
+}
+
+/// `extrude-sharp-beside-an-end-built-after-0.72.0.sc` was saved by a development build after 0.72.0
+/// that cut such a curve in two (#36745), which is taken out again (#39440): the outline of the test
+/// above, with h = 0.01, extruded 2 mm. It holds 2 (2 - h/4) mm^3. The extrude is refused now; the
+/// design opens with its saved body, says that it is no longer built and keeps the body.
+#[test]
+fn an_outline_turning_sharply_beside_its_end_saved_built_keeps_its_body() {
+    let want = 2.0 * (2.0 - 0.01 / 4.0);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extrude-sharp-beside-an-end-built-after-0.72.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((volume(&mut opened) - want).abs() < 1.7e-5, "shown as saved: {}", volume(&mut opened));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Letter came out differently") && said.contains("no longer built"), "{said}");
+    assert!((volume(&mut opened) - want).abs() < 1.7e-5, "kept as saved: {}", volume(&mut opened));
 }
 
 /// #18075: a fillet reaches the corner symmetric to the one it rounds. Two corners tied by a
@@ -13042,6 +13299,100 @@ fn text_expression_parameter_change_to_missing_glyph_surfaces_model_warning() {
 }
 
 #[test]
+fn text_font_parameter_updates_linked_labels_and_keeps_heights() {
+    const CHILD: &str = "SOLIDCRAFT_TEST_FONT_PARAM_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let font_dir = concat!(env!("OUT_DIR"), "/package-inputs/assets/fonts/biz-udp-gothic");
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "cmd::sketch_modify::tests::text_font_parameter_updates_linked_labels_and_keeps_heights", "--nocapture"])
+            .env("SOLIDCRAFT_FONT_DIRS", font_dir)
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success() && out.contains("1 passed"), "{out}{}", String::from_utf8_lossy(&child.stderr));
+        return;
+    }
+
+    // Repository-owned BIZ UDPGothic ("I" is 17.6385 mm² at 10 mm; Liberation Sans "I" is 13.5557 mm²).
+    const OTHER_FONT: &str = "BIZ UDPGothic";
+
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "LabelFont", "unit": "text", "expression": solidcraft_sketch::DEFAULT_FONT_FAMILY}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let sketch_id = s.active_sketch.unwrap();
+
+    let first = run(&mut s, "sketch.text", json!({"text": "I", "at": [0, 0], "height": 11, "font": "=LabelFont"}));
+    let second = run(&mut s, "sketch.text", json!({"text": "I", "at": [0, 20], "height": 8, "font": "=LabelFont"}));
+    assert_eq!(first["exprs"]["font"], json!("LabelFont"));
+    assert_eq!(second["exprs"]["font"], json!("LabelFont"));
+    let first_link = first["link"].as_str().unwrap().to_string();
+    let second_link = second["link"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+
+    let snapshot = |s: &Session, link_id: &str| {
+        let state = s.model.state();
+        let solved = state.sketch(sketch_id).unwrap();
+        let sk = &solved.sketch;
+        let link = sk.link(link_id).expect("text link");
+        let (font, expr_font, height) = match &link.source {
+            LinkSource::Text { font, height, exprs, .. } => (font.clone(), exprs.font.clone(), *height),
+            other => panic!("expected text link, got {other:?}"),
+        };
+        let curves: Vec<Vec<Vec2>> = sk.link_curves(link_id).into_iter().map(|ci| sk.polyline(ci)).collect();
+        assert!(!curves.is_empty(), "link {link_id} should have outlines");
+        let link_curve_ids: std::collections::HashSet<&str> = sk.link_curves(link_id).into_iter().map(|ci| sk.curves[ci].id.as_str()).collect();
+        let area: f64 = solved
+            .profiles
+            .iter()
+            .filter(|profile| profile.curve_ids().iter().all(|id| link_curve_ids.contains(id.as_str())))
+            .map(|profile| profile.area)
+            .sum();
+        (font, expr_font, height, curves, area)
+    };
+
+    let (first_font_before, first_expr_before, first_height_before, first_outlines_before, first_area_before) = snapshot(&s, &first_link);
+    let (second_font_before, second_expr_before, second_height_before, second_outlines_before, second_area_before) = snapshot(&s, &second_link);
+    assert_eq!(first_font_before.as_deref(), Some(solidcraft_sketch::DEFAULT_FONT_FAMILY));
+    assert_eq!(second_font_before.as_deref(), Some(solidcraft_sketch::DEFAULT_FONT_FAMILY));
+    assert_eq!(first_expr_before.as_deref(), Some("LabelFont"));
+    assert_eq!(second_expr_before.as_deref(), Some("LabelFont"));
+    assert!((first_height_before - 11.0).abs() < 1e-9);
+    assert!((second_height_before - 8.0).abs() < 1e-9);
+    assert!((first_area_before - 13.5557 * 1.1 * 1.1).abs() < 2e-3, "{first_area_before}");
+    assert!((second_area_before - 13.5557 * 0.8 * 0.8).abs() < 2e-3, "{second_area_before}");
+
+    run(&mut s, "parameters.change", json!({"name": "LabelFont", "expression": OTHER_FONT}));
+    assert_eq!(s.model.result(sketch_id).and_then(|res| res.error.as_deref()), None);
+    assert_eq!(s.model.result(sketch_id).and_then(|res| res.warning.as_deref()), None);
+
+    let (first_font_after, first_expr_after, first_height_after, first_outlines_after, first_area_after) = snapshot(&s, &first_link);
+    let (second_font_after, second_expr_after, second_height_after, second_outlines_after, second_area_after) = snapshot(&s, &second_link);
+    assert_eq!(first_font_after.as_deref(), Some(OTHER_FONT));
+    assert_eq!(second_font_after.as_deref(), Some(OTHER_FONT));
+    assert_eq!(first_expr_after.as_deref(), Some("LabelFont"));
+    assert_eq!(second_expr_after.as_deref(), Some("LabelFont"));
+    assert!((first_height_after - 11.0).abs() < 1e-9);
+    assert!((second_height_after - 8.0).abs() < 1e-9);
+    assert_ne!(first_outlines_after, first_outlines_before, "first label outlines should follow the new font");
+    assert_ne!(second_outlines_after, second_outlines_before, "second label outlines should follow the new font");
+    assert!((first_area_after - 17.6385 * 1.1 * 1.1).abs() < 2e-3, "{first_area_after}");
+    assert!((second_area_after - 17.6385 * 0.8 * 0.8).abs() < 2e-3, "{second_area_after}");
+
+    // Choosing a literal font on one label unlinks only that label.
+    run(&mut s, "sketch.edit", json!({"sketch": sketch_id}));
+    run(&mut s, "sketch.edit_text", json!({"link": second_link, "font": OTHER_FONT}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.change", json!({"name": "LabelFont", "expression": solidcraft_sketch::DEFAULT_FONT_FAMILY}));
+    let (first_font_final, first_expr_final, _, _, _) = snapshot(&s, &first_link);
+    let (second_font_final, second_expr_final, _, _, _) = snapshot(&s, &second_link);
+    assert_eq!(first_font_final.as_deref(), Some(solidcraft_sketch::DEFAULT_FONT_FAMILY));
+    assert_eq!(first_expr_final.as_deref(), Some("LabelFont"));
+    assert_eq!(second_font_final.as_deref(), Some(OTHER_FONT));
+    assert_eq!(second_expr_final, None);
+}
+
+#[test]
 fn only_missing_glyphs_path_text_and_whitespace_font_warn_once_through_roundtrip() {
     let mut s = Session::default();
     run(&mut s, "parameters.add", json!({"name": "px", "unit": "mm", "expression": "80 mm"}));
@@ -13075,38 +13426,6 @@ fn only_missing_glyphs_path_text_and_whitespace_font_warn_once_through_roundtrip
     let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     let reopened_warn = reopened.model.result(sketch_id).and_then(|res| res.warning.as_deref()).unwrap_or_default();
     assert_eq!(reopened_warn, warn);
-}
-
-/// #15301: a letter traced from an SVG was refused ("Bad CurveCusp") for a cubic whose last
-/// handle is very short: it turns tightest just inside its end. That is no cusp or
-/// self-intersection, and the outline extrudes exactly, whichever way the cubic was drawn.
-#[test]
-fn control_cubic_turning_sharply_beside_its_end_extrudes_to_derived_volume() {
-    // x(t) = 3t - t^3, y(t) = h t^3 on [0, 1]: x only grows, so the outline never meets itself.
-    // The radius of curvature is 1.5 ((1 - t^2)^2 + h^2 t^4)^1.5 / (h t), smallest near
-    // 1 - t = 5 h^2 / 12, inside the curve, where it is 1.5 h^2: 1.5e-4 mm for h = 0.01 and
-    // 1.5e-6 mm for h = 0.001, below the 2e-4 mm (the curve's 2 mm over 1e4) the check asks.
-    for (h, reversed) in [(0.01, false), (0.01, true), (0.001, false), (0.001, true)] {
-        let mut s = new_sketch();
-        let mut cubic = json!([[0, 0], [1, 0], [2, 0], [2, h]]);
-        if reversed {
-            cubic.as_array_mut().unwrap().reverse();
-        }
-        run(&mut s, "sketch.spline.control_point", json!({ "points": cubic }));
-        run(&mut s, "sketch.line", json!({"points": [[2, h], [2, 1], [0, 1], [0, 0]]}));
-        run(&mut s, "sketch.finish", json!({}));
-        run(&mut s, "solid.extrude", json!({"distance": 2, "operation": "new"}));
-        let measured = run(&mut s, "inspect.measure", json!({}));
-        let bodies = measured["bodies"].as_array().unwrap();
-        assert_eq!(bodies.len(), 1, "h {h}, reversed {reversed}: {measured}");
-        assert_eq!(bodies[0]["closed"], true, "h {h}, reversed {reversed}: {measured}");
-        // Under the cubic: the integral of y dx = h t^3 (3 - 3t^2) dt = h (3/4 - 3/6) = h/4.
-        // The outline holds the 2 x 1 rectangle less that, 2 mm high. The bound is the 1e-6 mm
-        // modelling tolerance over the solid's area (under 17 mm^2), far below the h/2 taken off.
-        let expected = 2.0 * (2.0 - h / 4.0);
-        let volume = bodies[0]["volume_mm3"].as_f64().unwrap();
-        assert!((volume - expected).abs() < 1.7e-5, "h {h}, reversed {reversed}: {volume} vs {expected} mm^3");
-    }
 }
 
 /// A coordinate of 1e12 is the right shape for a point, so the refusal names its size, not its
@@ -13196,4 +13515,45 @@ fn offset_names_owning_sketch_when_given_curve_ids_from_another_sketch() {
     let both = s.execute("sketch.offset", &json!({"curves": ["l1"], "distance": "2"})).unwrap_err().to_string();
     assert!(both.contains("unknown curve `l1`"), "{both}");
     assert!(both.contains("BaseSketch") && both.contains("EmptySketch"), "{both}");
+}
+
+/// #39672: deleting one copy of a sketch pattern turns the others into ordinary geometry; the reply
+/// names the pattern, from the Delete key's command too. Deleting every copy, the whole pattern or
+/// something outside it releases nothing.
+#[test]
+fn deleting_part_of_a_pattern_names_the_pattern_it_releases() {
+    let drawn = || {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 3}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 40], [10, 40]], "ids": ["apart"]}));
+        let made = run(&mut s, "sketch.pattern.rectangular", json!({"entities": ["c1"], "count": 4, "spacing": 10}));
+        let id = made["pattern"].as_str().unwrap().to_string();
+        let sketch = s.doc.sketch(s.active_sketch.unwrap()).unwrap();
+        let copies: Vec<String> = sketch.patterns[0].instances.iter().flat_map(|i| i.curves.clone()).filter(|c| c != "c1").collect();
+        assert_eq!(copies.len(), 3);
+        (s, id, copies)
+    };
+    let (_, _, copies) = drawn();
+    let everything: Vec<String> = copies.iter().cloned().chain(["c1".to_string()]).collect();
+    for (gone, releases) in [
+        (vec![copies[1].clone()], true),
+        (vec!["c1".to_string()], true),
+        (copies.clone(), false),
+        (everything, false),
+        (vec!["apart".to_string()], false),
+    ] {
+        let items: Vec<Value> = gone.iter().map(|id| json!({"type": "sketch_curve", "id": id})).collect();
+        for (command, params) in [("sketch.delete", json!({"entities": gone})), ("selection.delete", json!({"items": items}))] {
+            let (mut s, id, _) = drawn();
+            let reply = run(&mut s, command, params);
+            let named = reply.get("released_patterns").cloned();
+            assert_eq!(named, releases.then(|| json!([id])), "{command} {gone:?}: {reply}");
+        }
+    }
+    // The sketch goes in the same delete, and the copies left with it: nothing is released.
+    let (mut s, _, copies) = drawn();
+    let items = json!([{"type": "sketch_curve", "id": copies[1]}, {"type": "feature", "id": s.active_sketch.unwrap()}]);
+    let reply = run(&mut s, "selection.delete", json!({"items": items}));
+    assert!(s.active_sketch.is_none() && reply.get("released_patterns").is_none(), "{reply}");
 }

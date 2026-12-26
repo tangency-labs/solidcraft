@@ -611,6 +611,41 @@ fn a_face_moved_over_a_flush_piece_in_a_closed_hollow_builds() {
     r.history().unwrap().check(&r, &[&b]).unwrap();
 }
 
+/// #37519 with #38507: a round beside a face moved over a separate piece. In the hollow of the test
+/// above, the post has an edge along the move rounded by 1, away from the flush piece: the kernel's
+/// move refuses, the swept space makes the body, and no round is told of. A block with an edge
+/// rounded by 2, its side moved past a bar that sticks out: the kernel moves it, the swept space
+/// makes the body again, and the round the kernel extended is still told of.
+#[test]
+fn a_round_beside_a_face_moved_over_a_piece_goes_along() {
+    let block = |lo: [f64; 3], size: [f64; 3]| {
+        let lo = Vec3::from(lo);
+        box_solid(lo, lo + Vec3::from(size)).unwrap()
+    };
+    let with = |a: &Body, b: &Body| boolean(a, b, BoolOp::Union).unwrap().unwrap();
+    // what a round of radius 1 takes off an edge, for each mm of it
+    let off = 1.0 - std::f64::consts::FRAC_PI_4;
+    let walls = boolean(&block([-20.0; 3], [40.0; 3]), &block([-15.0; 3], [30.0; 3]), BoolOp::Cut).unwrap().unwrap();
+    let post = crate::fillet(&block([-9.0, -5.0, -7.0], [6.0, 8.0, 13.5]), &[Vec3::new(-6.0, 3.0, 6.5)], 1.0).unwrap();
+    let refused = with(&with(&walls, &post), &block([-1.0, -5.0, 5.5], [4.0, 6.0, 1.0]));
+    let bar = crate::fillet(&block([-30.0, 0.0, 0.0], [30.0, 25.0, 25.0]), &[Vec3::new(-15.0, 0.0, 0.0)], 2.0).unwrap();
+    let settled = with(&bar, &block([-60.0, 5.0, 10.0], [5.0, 25.0, 10.0]));
+    for (what, b, at, by, want, told) in [
+        ("the kernel refuses", refused, [-3.0, -1.0, 0.0], 18.0, 64_000.0 - 27_000.0 + 24.0 * (8.0 * 13.5 - off), 0),
+        ("the kernel moves it", settled, [-30.0, 9.0, 11.0], 35.0, 65.0 * (625.0 - 4.0 * off) + 250.0, 1),
+    ] {
+        let at = Vec3::from(at);
+        let face = b.face_within(at, 1e-6).unwrap().unwrap();
+        let (sb, order) = crate::native::smlib_operand_ordered(&b).unwrap();
+        let index = order.filter(|o| !o.faces.is_empty()).map_or(face, |o| o.faces.iter().position(|&f| f == face).unwrap());
+        assert_eq!(sb.tagged(0).unwrap().offset_faces_by_index(&[index], by).is_err(), told == 0, "{what}");
+        let r = crate::offset_faces(&b, &[at], by).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!((r.measured_volume().unwrap() - want).abs() < 1e-6, "{what}: {} not {want}", r.measured_volume().unwrap());
+        assert_eq!(crate::extended_rounds(&r).len(), told, "{what}");
+        r.history().unwrap().check(&r, &[&b]).unwrap();
+    }
+}
+
 /// #38490: a face moved partly over a separate piece of its body, over one that is flush with its
 /// walls, or along another piece adds the space there was. Beside a 30 x 25 x 25 block: a bar the
 /// face passes that sticks out of the block's wall by 5; a post its walls are flush with. Above
@@ -640,6 +675,82 @@ fn a_face_moved_partly_over_or_along_a_separate_piece_leaves_that_piece() {
         let r = crate::offset_faces(&b, &[Vec3::from(at)], by).unwrap_or_else(|e| panic!("{what}: {e}"));
         assert!((r.measured_volume().unwrap() - want).abs() < 1e-6, "{what}: {} not {want}", r.measured_volume().unwrap());
         r.history().unwrap().check(&r, &[&b]).unwrap();
+    }
+}
+
+/// #39890: a 9.356 chamfer round the top of a block opens its box-shaped cavity, at the front just
+/// above the floor, and leaves what was over the cavity as a separate piece. The floor moved up ends
+/// on the chamfer: past the front wall's end, at 0.062 up, the space over it is outside the part.
+/// The space the whole floor swept, joined to the body, filled that too: 0.338^2 / 2 for each mm.
+///
+/// By hand: at each height the block's section less what of the cavity's is in it, both rectangles
+/// with sides straight in the height, so Simpson's rule on each piece between the heights where the
+/// chamfer passes a wall is exact.
+#[test]
+fn a_cavitys_floor_moved_up_past_a_chamfers_edge_ends_on_the_chamfer() {
+    let (size, lo) = (Vec3::new(36.078, 33.949, 25.895), Vec3::new(1.693, 0.928, 17.405));
+    let hi = lo + Vec3::new(32.06, 31.719, 7.396);
+    let d = 9.356;
+    let block = boolean(&box_solid(Vec3::ZERO, size).unwrap(), &box_solid(lo, hi).unwrap(), BoolOp::Cut).unwrap().unwrap();
+    let (x, y, z) = (size.x, size.y, size.z);
+    let rim = [Vec3::new(x, y / 2.0, z), Vec3::new(x / 2.0, 0.0, z), Vec3::new(0.0, y / 2.0, z), Vec3::new(x / 2.0, y, z)];
+    let b = crate::chamfer(&block, &rim, d).unwrap();
+    assert_eq!(b.shell_count(), 2);
+    for by in [0.0, -0.4, 0.05, 0.4, 3.0] {
+        let floor = Vec3::new(17.723, 16.7875, lo.z);
+        let r = if by == 0.0 { b.clone() } else { crate::offset_faces(&b, &[floor], by).unwrap() };
+        let (from, start) = (lo.z + by, z - d);
+        let area = |h: f64| {
+            let i = f64::max(h - start, 0.0);
+            let open = |lo: f64, hi: f64, size: f64| f64::max(hi.min(size - i) - lo.max(i), 0.0);
+            let cavity = if h > from && h < hi.z { open(lo.x, hi.x, x) * open(lo.y, hi.y, y) } else { 0.0 };
+            (x - 2.0 * i) * (y - 2.0 * i) - cavity
+        };
+        let mut heights = vec![0.0, start, from, hi.z, z];
+        heights.extend([lo.x, lo.y, x - hi.x, y - hi.y].map(|wall| start + wall));
+        heights.sort_by(f64::total_cmp);
+        let mut want = 0.0;
+        for piece in heights.windows(2) {
+            // just inside the ends, where the section jumps
+            let (p, q) = (piece[0] + 1e-12, piece[1] - 1e-12);
+            want += (piece[1] - piece[0]) / 6.0 * (area(p) + 4.0 * area(p.midpoint(q)) + area(q));
+        }
+        let got = r.measured_volume().unwrap();
+        assert!((got - want).abs() < 1e-6, "{by}: {got} not {want}");
+        if by != 0.0 {
+            r.history().unwrap().check(&r, &[&b]).unwrap();
+        }
+    }
+}
+
+/// #39890: a round cavity beside a corner where two chamfers meet, opened by both. The edge the
+/// chamfers cut on its wall is lowest between its ends, so its floor can pass that place and still
+/// be under both ends and the middle. The floor moved short of the edge is the block drawn with the
+/// higher floor; moved past its lowest point it is that too, or refused, with no wedge left outside
+/// the chamfers.
+#[test]
+fn a_round_cavitys_floor_moved_past_the_lowest_point_of_its_edge_leaves_no_wedge() {
+    let (x, y, z) = (53.679, 28.6171, 30.4274);
+    let (axis, r, floor) = (Vec3::new(4.9337, 4.8723, 0.0), 4.5848, 22.3589);
+    let rim = [Vec3::new(x / 2.0, 0.0, z), Vec3::new(0.0, y / 2.0, z), Vec3::new(x / 2.0, y, z), Vec3::new(x, y / 2.0, z)];
+    let block = crate::chamfer(&box_solid(Vec3::ZERO, Vec3::new(x, y, z)).unwrap(), &rim, 7.0351).unwrap();
+    let hollow = box_solid(Vec3::new(32.2074, 17.1703, 1.5), Vec3::new(36.2074, 21.1703, 4.5)).unwrap();
+    let block = boolean(&block, &hollow, BoolOp::Cut).unwrap().unwrap();
+    let drawn = |from: f64| {
+        let cavity = crate::cylinder(axis + Vec3::Z * from, Vec3::Z, r, 31.4274 - from).unwrap();
+        boolean(&block, &cavity, BoolOp::Cut).unwrap().unwrap()
+    };
+    let volume = |b: &Body| b.measured_volume().unwrap();
+    let b = drawn(floor);
+    assert_eq!(b.shell_count(), 2);
+    let moved = |by: f64| crate::offset_faces(&b, &[Vec3::new(6.9969, 7.1647, floor)], by);
+    let short = volume(&moved(1.0).unwrap());
+    assert!((short - volume(&drawn(floor + 1.0))).abs() < 1e-6, "{short}");
+    let want = volume(&drawn(floor + 1.8209));
+    assert!((want - 42903.3181).abs() < 1e-3, "{want}");
+    match moved(1.8209) {
+        Ok(past) => assert!((volume(&past) - want).abs() < 1e-6, "{} not {want}", volume(&past)),
+        Err(e) => assert!(e.to_string().contains("the face can't be moved by this amount"), "{e}"),
     }
 }
 
@@ -1126,9 +1237,9 @@ fn thicken_offsets_the_surface() {
 }
 
 /// tangency-labs/solidcraft#37149: a floor and a wall whose seam is not square to their side
-/// edges, thickened into the corner, is built from the moved sheet. Its two sides and its walls
-/// are named from the sheet as a square corner's are: the faces on the sheet are its own, the
-/// faces 3 off it their offsets, and a side wall stands on its edge.
+/// edges, thickened into the corner. Its two sides and its walls are named from the sheet as a
+/// square corner's are: the faces on the sheet are its own, the faces 3 off it their offsets, and
+/// a side wall stands on its edge.
 #[test]
 fn thicken_a_skewed_corner_keeps_the_sides_of_the_sheet() {
     let outer = Loop2::polygon(&[Vec2::ZERO, Vec2::new(100.0, 0.0), Vec2::new(100.0, 50.0), Vec2::new(0.0, 40.0)]);
