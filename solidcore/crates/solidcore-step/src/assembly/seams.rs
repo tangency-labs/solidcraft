@@ -58,6 +58,22 @@ use solidcore::math::det;
 
 /// Samples per edge when following a loop around the axis.
 const SAMPLES: usize = 16;
+
+/// Samples of an edge whose angle about a periodic surface is followed from one sample to the
+/// next: [`SAMPLES`], and two in each piece of a spline that has many. A step is taken the
+/// shorter way round, so it must stay under half a period: a helix of 24 turns sampled 16 times
+/// stepped a turn and a half each time and was counted as winding the other way.
+fn angle_samples(curve: &BCurve, [lo, hi]: [f64; 2]) -> usize {
+    let spans = match curve {
+        BCurve::Spline { knots, .. } | BCurve::RationalSpline { knots, .. } => {
+            1 + knots.windows(2).filter(|k| matches!(k, [a, b] if a < b && *b > lo && *b < hi)).count()
+        }
+        BCurve::Polyline { .. } => (hi - lo).abs().ceil() as usize,
+        BCurve::SurfaceIntersection { leader, .. } => return angle_samples(leader, [lo, hi]),
+        BCurve::Line { .. } | BCurve::Circle { .. } | BCurve::Ellipse { .. } => 0,
+    };
+    SAMPLES.max(2 * spans)
+}
 /// How often a Bézier piece that reaches half a turn about an axis is halved for its parts'
 /// arcs before its edge is taken to reach every angle.
 const MAX_HALVINGS: u32 = 4;
@@ -569,8 +585,9 @@ impl Assembly<'_> {
                     let edge = self.edges.get(e as usize).ok_or("edge reference")?;
                     let c = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
                     let [a, b] = edge.interval;
-                    for k in 0..=SAMPLES {
-                        let t = a + (b - a) * k as f64 / SAMPLES as f64;
+                    let n = angle_samples(&edge.curve, edge.interval);
+                    for k in 0..=n {
+                        let t = a + (b - a) * k as f64 / n as f64;
                         let Some(q) = c.point(t).and_then(|p| eval.project(p, None, f64::INFINITY)) else { continue };
                         let u = last.map_or(q[0], |x| x + wrap_by(q[0] - x, period));
                         (lo, hi) = (lo.min(u), hi.max(u));
@@ -1140,8 +1157,9 @@ impl Assembly<'_> {
                     let c = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
                     let [a, b] = edge.interval;
                     let reach = self.tol.max(edge.tolerance);
-                    for k in 0..=SAMPLES {
-                        let s = k as f64 / SAMPLES as f64;
+                    let n = angle_samples(&edge.curve, edge.interval);
+                    for k in 0..=n {
+                        let s = k as f64 / n as f64;
                         let t = if forward { a + (b - a) * s } else { b - (b - a) * s };
                         let p = c.point(t).ok_or("edge point")?;
                         if poles.iter().any(|q| p.dist(*q) <= reach) {
@@ -1289,9 +1307,10 @@ impl Assembly<'_> {
             let c = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
             let [lo, hi] = edge.interval;
             let reach = self.tol.max(edge.tolerance);
-            for k in 0..=SAMPLES {
-                let end = (i == 0 && k == 0) || (i + 1 == es.len() && k == SAMPLES);
-                let s = k as f64 / SAMPLES as f64;
+            let n = angle_samples(&edge.curve, edge.interval);
+            for k in 0..=n {
+                let end = (i == 0 && k == 0) || (i + 1 == es.len() && k == n);
+                let s = k as f64 / n as f64;
                 let t = if forward { lo + (hi - lo) * s } else { hi - (hi - lo) * s };
                 let p = c.point(t).ok_or("edge point")?;
                 if poles.iter().any(|q| p.dist(*q) <= reach) {
@@ -1797,8 +1816,9 @@ impl Assembly<'_> {
                     let edge = self.edges.get(e as usize).ok_or("edge reference")?;
                     let c = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
                     let [lo, hi] = edge.interval;
-                    for k in 0..SAMPLES {
-                        let s = k as f64 / SAMPLES as f64;
+                    let n = angle_samples(&edge.curve, edge.interval);
+                    for k in 0..n {
+                        let s = k as f64 / n as f64;
                         let t = if forward { lo + (hi - lo) * s } else { hi - (hi - lo) * s };
                         let q = angles(c.point(t).ok_or("edge point")?);
                         samples.push(q);
@@ -2931,8 +2951,9 @@ impl Assembly<'_> {
             for pole in [o + z * radius, o - z * radius] {
                 through_pole = through_pole || self.at(self.start((e, forward))?, pole)? || self.through_at(e, pole)?.is_some();
             }
-            for k in 0..SAMPLES {
-                let s = k as f64 / SAMPLES as f64;
+            let n = angle_samples(&edge.curve, edge.interval);
+            for k in 0..n {
+                let s = k as f64 / n as f64;
                 let t = if forward { lo + (hi - lo) * s } else { hi - (hi - lo) * s };
                 let p = c.point(t).ok_or("edge point")?;
                 points.push(p);

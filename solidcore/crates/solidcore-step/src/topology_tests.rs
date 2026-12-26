@@ -2846,6 +2846,42 @@ fn a_cylinder_face_that_winds_is_written_as_its_cylinder() {
     }
 }
 
+/// A cylinder strip between two helices of 24 turns, the lower one in edges of 7 and 17 turns.
+/// Sixteen samples of an edge stepped 7/16, 17/16 and 24/16 of a turn, so the edges' turns were
+/// counted as 7, 1 and -8 and the loop, which winds no times, was "winding around a surface more
+/// than once".
+#[test]
+fn a_long_wound_face_whose_helices_are_cut_unevenly_is_read() {
+    let mut w = W::default();
+    let (radius, rise) = (5.0, 1.0 / 4.0);
+    let (first_curve, [start_point, cut_point]) = rising_quarters(&mut w, radius, 0.0, 0.0, rise, 28);
+    // 28 quarters are seven whole turns: the rest starts at angle 0 again.
+    let (rest_curve, [_, end_point]) = rising_quarters(&mut w, radius, 0.0, 28.0 * rise, rise, 68);
+    let (high_curve, [high_start, high_end]) = rising_quarters(&mut w, radius, 0.0, 0.5, rise, 96);
+    let (ls, lm, le) = (w.vertex(start_point), w.vertex(cut_point), w.vertex(end_point));
+    let (hs, he) = (w.vertex(high_start), w.vertex(high_end));
+    let first = w.add(format!("EDGE_CURVE('',#{ls},#{lm},#{first_curve},.T.)"));
+    let rest = w.add(format!("EDGE_CURVE('',#{lm},#{le},#{rest_curve},.T.)"));
+    let high = w.add(format!("EDGE_CURVE('',#{hs},#{he},#{high_curve},.T.)"));
+    let start = w.line_edge((ls, start_point), (hs, high_start), true, 1.0);
+    let end = w.line_edge((le, end_point), (he, high_end), true, 1.0);
+    let axis = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let cylinder = w.add(format!("CYLINDRICAL_SURFACE('',#{axis},{})", real(radius)));
+    let uses = [(first, true), (rest, true), (end, true), (high, false), (start, false)].map(|(e, forward)| w.oe(e, forward));
+    let bound = w.bound(&uses, true, true);
+    let face = w.face(&[bound], cylinder, true);
+    let shell = w.add(format!("OPEN_SHELL('',(#{face}))"));
+    let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('wound strip',(#{shell}))"));
+    // one_solid asserts that import has no refusals and validates the complete record.
+    let s = one_solid(&w.file(&[model]));
+    assert_eq!(s.brep.faces.len(), 1);
+    // The strip is 0.5 high along 24 turns: 0.5 * radius * 48 pi.
+    let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+    let area = 0.5 * radius * 48.0 * PI;
+    let mass = body.mass_properties(1e-6).unwrap();
+    assert!((mass.area - area).abs() < 1e-3 * area, "area {} for {area}", mass.area);
+}
+
 fn rational_spline_cylinder(w: &mut W, r: f64, z0: f64, z1: f64, quarters: usize, u_circ: bool) -> u64 {
     use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_4, SQRT_2};
     let n_circ = 2 * quarters + 1;

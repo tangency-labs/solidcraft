@@ -1,0 +1,1 @@
+exchange: a STEP face bounded by edges of many turns is imported instead of refused as winding more than once
