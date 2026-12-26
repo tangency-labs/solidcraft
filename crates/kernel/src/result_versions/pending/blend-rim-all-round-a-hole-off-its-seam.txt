@@ -1,0 +1,1 @@
+blend: a round or chamfer on a rim that goes all the way round a hole puts the hole's seam away from the rim's corners, where it was put on one (#39364)

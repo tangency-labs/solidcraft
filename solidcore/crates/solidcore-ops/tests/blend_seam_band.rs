@@ -1469,3 +1469,80 @@ fn a_round_ending_beside_a_seam_sliver_equals_its_twin() {
         );
     }
 }
+
+/// The 40 x 40 x 20 block of solidcraft#39364, its bottom edge at y = 0 rounded 10, with a hole
+/// r 2.5 down through it at (20, `y`), the hole's seam at `seam` degrees from +X.
+fn hole_across_a_round(y: f64, seam: f64) -> Body {
+    let block = make_box([0.0; 3], [40.0, 40.0, 20.0]).unwrap();
+    let edge = edge_at(&block, [20.0, 0.0, 0.0]);
+    blend(&block, Blend::Round, &[edge], &[10.0], &[], Corners::Filled).unwrap();
+    let hole = seam_at(make_cylinder([0.0; 3], 2.5, 22.0).unwrap(), seam);
+    hole.transform(&translation([20.0, y, -1.0]).unwrap())
+        .unwrap();
+    boolean(block, hole, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// solidcraft#39364: the lower rim of a hole that comes out partly on the flat bottom and partly
+/// on the round beside it is an arc on each, meeting on the line y = 10, and the hole's seam
+/// cuts one of them. With the piece between the seam and that line within the blend's reach, the
+/// seam is taken off the rim. The rim goes all the way round the hole and leaves the seam no
+/// gap, but the angles where two of its arcs meet are rounded, and the turn less the arcs was
+/// some 1e-13 degrees at one of the three vertices, by the order the edges are given in: the seam
+/// was put on that vertex, and the blend was refused. A seam is the surface's parameterisation,
+/// so in every order the blend is the one the same part gives with the hole's seam at -90
+/// degrees, in the middle of the arc on the round.
+#[test]
+fn a_hole_s_rim_across_a_round_blends_wherever_the_seam_cuts_it() {
+    all_fixes();
+    let mut failed = Vec::new();
+    // the hole's centre and its seam: 35.129 degrees is where the app's hole has it
+    for (y, seam) in [
+        (7.6, 35.129),
+        (8.3, 35.129),
+        (9.0, 35.129),
+        (9.7, 0.0),
+        (10.3, 0.0),
+    ] {
+        // the rim's angles on the line y = 10, and the middles of its three pieces
+        let line = ((10.0 - y) / 2.5_f64).asin().to_degrees();
+        let mut ends = [line, 180.0 - line, seam].map(|a| a.rem_euclid(360.0));
+        ends.sort_by(f64::total_cmp);
+        let [a, b, c] = ends;
+        let middles = [(a + b) / 2.0, (b + c) / 2.0, (c + a + 360.0) / 2.0];
+        let on_rim = |degrees: f64| {
+            let (sin, cos) = degrees.to_radians().sin_cos();
+            let at = y + 2.5 * sin;
+            let up = if at < 10.0 {
+                10.0 - (100.0 - (10.0 - at).powi(2)).sqrt()
+            } else {
+                0.0
+            };
+            [20.0 + 2.5 * cos, at, up]
+        };
+        for kind in [Blend::Chamfer, Blend::Round] {
+            let twin = hole_across_a_round(y, -90.0);
+            let pieces = [90.0, (line - 90.0) / 2.0, (450.0 - line) / 2.0]
+                .map(|at| edge_within(&twin, on_rim(at), 1e-4));
+            let (reference, _) = blended_counts(&twin, kind, 0.6, &pieces)
+                .unwrap_or_else(|e| panic!("y {y}, {kind:?}: the twin builds: {e}"));
+            for order in [
+                [0, 1, 2],
+                [0, 2, 1],
+                [1, 0, 2],
+                [1, 2, 0],
+                [2, 0, 1],
+                [2, 1, 0],
+            ] {
+                let part = hole_across_a_round(y, seam);
+                let picks = order.map(|i: usize| edge_within(&part, on_rim(middles[i]), 1e-4));
+                match blended_counts(&part, kind, 0.6, &picks) {
+                    Ok((got, _)) if rel(got, reference) < 1e-7 => {}
+                    got => failed.push(format!(
+                        "y {y}, {kind:?}, order {order:?}: {got:?}, not {reference}"
+                    )),
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
