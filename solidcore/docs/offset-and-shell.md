@@ -565,7 +565,13 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   another is cut there is no offset of the edge (a piece of the intersection that a periodic
   face's chart seam split off past the neighbours' offsets, nearer the edge's middle than the
   whole curve's). A marched piece lying on an exact line or conic of the two surfaces is replaced
-  by that curve.
+  by that curve. Beside a plane that a local operation keeps, a curved face moved along its
+  normal carries their edge across the plane one way only, so a curve on the other side of the old
+  edge is no candidate, however near (`way_across_kept_plane`): a plane meets a wall with a groove
+  beside it on both sides of the groove. A loop that runs round to the side the edge goes to, as a
+  cone's on a slanted plane, is one (`lies_the_other_way`). Where only a curve on the other side is
+  found, the move is refused
+  (`OffsetFailure::FacesApart`).
 - **An edge ending where its two faces touch** (`run_through_contacts`,
   `offset_geometry_creation/contact_branches.rs`; only in a shell's second try, "The rules for a
   touching wall" below): the faces cross along the edge but are tangent

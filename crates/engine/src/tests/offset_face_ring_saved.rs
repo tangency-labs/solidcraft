@@ -408,3 +408,135 @@ fn a_part_0_69_0_cut_the_lip_off_has_it_when_opened() {
     assert!(rel(volume(&mut s), want) < 1e-9, "the rebuild: {} against {want}", volume(&mut s));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
+
+/// The profile's wall of #40027, a spline by its control points: from the flat end's edge at radius 10
+/// it falls 0.016 and rises again to a crest 1.27 past the end, a shallow groove beside it.
+const GROOVED: [[f64; 2]; 4] = [[10.0, 0.0], [13.0, -0.4], [13.5, 7.0], [18.0, -10.0]];
+
+/// `wall` closed to `x` at both ends, sketched on `plane` and made a solid by `command`.
+fn beside_a_flat_end(plane: &str, wall: [[f64; 2]; 4], x: f64, command: &str, params: Value) -> Session {
+    let [start, _, _, end] = wall;
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": plane, "name": "S"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": wall, "connect": false}));
+    for line in [[end, [x, end[1]]], [[x, end[1]], [x, start[1]]], [[x, start[1]], start]] {
+        run(&mut s, "sketch.line", json!({"points": line}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, command, params);
+    s
+}
+
+/// [`beside_a_flat_end`] turned a whole turn about the axis.
+fn turned(wall: [[f64; 2]; 4], x: f64) -> Session {
+    beside_a_flat_end("XZ", wall, x, "solid.revolve", json!({"sketch": "S", "axis": "Z", "angle": "360 deg"}))
+}
+
+/// #40027: a wall moved in beside a groove ends on the groove's inner side, where the end's plane
+/// meets it on the way from the old edge. From 0.15 on the far side is nearer that edge, and Offset
+/// Face took it: the groove was filled, 8532.933, 8129.042 and 7642.432 for the last three.
+///
+/// By hand: pi times the integral of the radius squared along the spline's normal offset, run on
+/// straight at its ends, from where it meets the end's plane on the inner side.
+#[test]
+fn a_wall_moved_in_beside_a_groove_keeps_the_groove() {
+    for (d, want) in [(-0.1, 8667.970), (-0.2, 8511.726), (-0.5, 8032.803), (-0.9, 7383.539)] {
+        let mut s = turned(GROOVED, 0.0);
+        run(&mut s, "solid.offset_face", json!({"faces": [[-15.970, 0, 3.144]], "distance": d}));
+        let v = volume(&mut s);
+        assert!((v - want).abs() < 5e-3, "{d}: {v} against {want}");
+    }
+    // twice 0.1 is 0.2
+    let mut s = turned(GROOVED, 0.0);
+    for at in [[-15.970, 0.0, 3.144], [-15.876, 0.0, 3.177]] {
+        run(&mut s, "solid.offset_face", json!({"faces": [at], "distance": -0.1}));
+    }
+    let v = volume(&mut s);
+    assert!((v - 8511.726).abs() < 5e-3, "0.1 twice: {v}");
+}
+
+/// #40027: the same groove at the other end, in a bore and beside the side of an extruded part, by
+/// 0.2. Filled, they were 8532.933, 22561.139 and 824.796.
+#[test]
+fn a_groove_is_kept_at_either_end_in_a_bore_and_in_an_extruded_part() {
+    let [a, b, c, d] = GROOVED;
+    let other_end = [d, c, b, a].map(|[r, y]| [r, -10.0 - y]);
+    let bore = GROOVED.map(|[r, y]| [30.0 - r, y]);
+    let extruded = beside_a_flat_end("XY", GROOVED, 0.0, "solid.extrude", json!({"sketch": "S", "distance": 5}));
+    let parts = [
+        ("other end", turned(other_end, 0.0), [-15.970, 0.0, 6.856], 8511.726),
+        ("bore", turned(bore, 30.0), [-14.030, 0.0, 3.144], 22518.867),
+        ("extruded", extruded, [15.970, -3.144, 2.5], 823.112),
+    ];
+    for (part, mut s, at, want) in parts {
+        run(&mut s, "solid.offset_face", json!({"faces": [at], "distance": -0.2}));
+        let v = volume(&mut s);
+        assert!((v - want).abs() < 5e-3, "{part}: {v} against {want}");
+    }
+}
+
+/// Walls that end where they did before #40027: the groove away from the end, a groove whose inner
+/// side stays the nearer one, and a wall moved out into its groove. 0.72.0 gives the same volumes.
+#[test]
+fn a_wall_moved_beside_another_groove_ends_where_it_did() {
+    let away = [[10.0, 0.0], [13.0, -6.0], [11.0, -2.0], [18.0, -10.0]];
+    let steep = [[12.0, 0.0], [13.0, -0.6], [14.0, 8.0], [18.0, -10.0]];
+    let deep = [[11.39, 0.0], [13.98, -1.15], [14.71, 5.58], [16.54, -10.0]];
+    for (wall, at, d, want) in
+        [(away, [-15.077, 0.0, 6.785], -0.5, 5414.850), (steep, [-16.160, 0.0, 2.802], -0.2, 8746.918), (deep, [-15.664, 0.0, 3.708], 0.1, 8025.449)]
+    {
+        let mut s = turned(wall, 0.0);
+        run(&mut s, "solid.offset_face", json!({"faces": [at], "distance": d}));
+        let v = volume(&mut s);
+        assert!((v - want).abs() < 5e-3, "{wall:?} by {d}: {v} against {want}");
+    }
+}
+
+/// #40027: a cone cut by a slanted plane near its tip. Moved out by twice its radius there, the edge
+/// goes far on the cone's shallow side, and its steep side, on the other side of the old edge, is
+/// then nearer the old edge's middle. It is still the edge's: one loop round both.
+///
+/// By hand: the discs of radius `10 - z/2 + 1.79 √1.25` cut off at `x = (z - 18) / 1.2`, summed.
+/// Either way the plane slants, the middle is on the shallow side in one of the two. 0.72.0 gives
+/// the same volumes.
+#[test]
+fn a_cone_moved_out_far_under_a_slanted_plane_keeps_its_edge() {
+    for slope in [1.2, -1.2] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+        for line in [[[0.0, 0.0], [10.0, 0.0]], [[10.0, 0.0], [0.2, -19.6]], [[0.2, -19.6], [0.0, -19.6]], [[0.0, -19.6], [0.0, 0.0]]] {
+            run(&mut s, "sketch.line", json!({"points": line}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "angle": "360 deg"}));
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "T"}));
+        let [left, right] = [-60.0, 60.0].map(|x| [x, -(18.0 + x * slope)]);
+        for line in [[left, right], [right, [60.0, -200.0]], [[60.0, -200.0], [-60.0, -200.0]], [[-60.0, -200.0], left]] {
+            run(&mut s, "sketch.line", json!({"points": line}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "T", "distance": 120, "direction": "symmetric", "operation": "cut"}));
+        run(&mut s, "solid.offset_face", json!({"faces": [[0, 9.5, 1]], "distance": 1.79}));
+        let v = volume(&mut s);
+        assert!((v - 3509.6856).abs() < 5e-3, "{slope}: {v}");
+    }
+}
+
+/// `offset-face-groove-0.72.0.sc`, saved by SolidCraft 0.72.0 (`solidcraft-cli run --save`): the part
+/// of #40027 with its wall moved in by 0.2. 0.72.0 filled the groove and saved 8532.932, with no
+/// error. Opened, it is shown as saved; the rebuild keeps the groove, says it came out differently
+/// and keeps the saved one, and Undo shows the groove.
+#[test]
+fn a_part_0_72_0_filled_the_groove_of_has_it_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-face-groove-0.72.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let v = volume(&mut s);
+    assert!((v - 8532.932).abs() < 5e-3, "shown as 0.72.0 saved it: {v}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo"), "{said}");
+    run(&mut s, "edit.undo", json!({}));
+    let v = volume(&mut s);
+    assert!((v - 8511.726).abs() < 5e-3, "the rebuild: {v}");
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}
