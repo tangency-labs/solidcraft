@@ -497,8 +497,7 @@
     "drawing.paper.material.polycarbonate": "Poliwęglan",
     "drawing.paper.material.stainless_steel": "Stal nierdzewna",
     "drawing.paper.material.steel": "Stal",
-    "drawing.paper.material.titanium": "Tytan",
-    "ui.finish.common.galvanized": "Ocynkowane ogniowo"
+    "drawing.paper.material.titanium": "Tytan"
   },
   "pt-BR": {
     "drawing.paper.material.abs": "Plástico ABS",

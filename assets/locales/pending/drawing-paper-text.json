@@ -1650,8 +1650,7 @@
     "drawing.paper.template.part_type": "Rysunek części",
     "drawing.paper.view_label.detail": "SZCZEGÓŁ",
     "drawing.paper.view_label.scale": "PODZIAŁKA",
-    "drawing.paper.view_label.view": "WIDOK",
-    "revision.first_issue": "Wydanie pierwsze"
+    "drawing.paper.view_label.view": "WIDOK"
   },
   "pt-BR": {
     "drawing.paper.bend.down": "PARA BAIXO",

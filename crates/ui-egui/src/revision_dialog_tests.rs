@@ -343,7 +343,7 @@ fn the_first_rows_words_are_in_the_drawings_language() {
 #[test]
 fn today_in_the_calendar_picks_todays_date_from_another_month() {
     let mut h = drawing();
-    open_on(&mut h.app, Date { year: 2024, month: 2, day: 10 });
+    open_on(&mut h.app, Day { year: 2024, month: 2, day: 10 });
     h.frames(3);
     let at = crate::scenario::handles("").into_iter().find(|(name, _)| name.contains("Date")).map(|(_, at)| at).expect("the Date field");
     h.step(&json!({"click": [at.x, at.y]})).unwrap();
@@ -353,7 +353,7 @@ fn today_in_the_calendar_picks_todays_date_from_another_month() {
     assert!(crate::scenario::handle_at("calendar:revision_date:day:31").is_some(), "stepped on to March 2024");
     h.step(&json!({"click": {"handle": "calendar:revision_date:today"}})).unwrap();
     h.frames(3);
-    assert_eq!(h.app.revision_dialog.as_ref().map(|w| w.date.clone()), Some(today_text()));
+    assert_eq!(h.app.revision_dialog.as_ref().map(|w| w.date.clone()), Some(today_text(&h.app)));
     assert!(crate::scenario::handle_at("calendar:revision_date:today").is_none(), "the pick closes the calendar");
 }
 
