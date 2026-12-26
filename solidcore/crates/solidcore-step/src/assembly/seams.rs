@@ -285,6 +285,69 @@ struct Axis {
     period: f64,
 }
 
+/// How far (mm) beside a seam's line a vertex may lie and still be on it.
+const ON_SEAM: f64 = 1e-10;
+
+/// A seam [`Assembly::add_seams`] drew between two rims of a face, or from a rim to a pole
+/// ([`Assembly::drawn_seams`]).
+struct DrawnSeam {
+    edge: u32,
+    /// Its ends in the order [`Assembly::seam_edge`] takes them, a pole's vertex second.
+    ends: [u32; 2],
+    pole: Option<Vec3>,
+    ax: Axis,
+    eval: SurfaceEval,
+}
+
+impl DrawnSeam {
+    /// The rims' vertices it ends at: both its ends, or the one that is not at a pole.
+    fn rims(&self) -> impl Iterator<Item = u32> {
+        self.ends.iter().copied().take(if self.pole.is_some() { 1 } else { 2 })
+    }
+
+    /// How far (mm) `p` lies beside the seam's line at `angle`, along the surface at `p`'s own height.
+    fn beside(&self, p: Vec3, angle: f64) -> Option<f64> {
+        let q = self.eval.project(p, None, f64::INFINITY)?;
+        let mut on = q;
+        let slot = on.get_mut(self.ax.kind.winds_in())?;
+        *slot += wrap(angle - *slot);
+        Some(self.eval.point(on)?.dist(self.eval.point(q)?))
+    }
+
+    /// The angle of `p`, in the parameter the face's rims wind in.
+    fn angle(&self, p: Vec3) -> Option<f64> {
+        self.eval.project(p, None, f64::INFINITY)?.get(self.ax.kind.winds_in()).copied()
+    }
+}
+
+/// Edge `e` of `face` as the seam [`Assembly::seam_edge`] draws there; `None` on a surface whose
+/// seam runs on a fixed line of its own.
+fn drawn_seam(face: &super::FaceB, e: u32, edge: &EdgeB) -> Option<DrawnSeam> {
+    let mut ax = axis(&face.surface)?;
+    let ([a, b], [lo, hi]) = (edge.vertices, edge.interval);
+    let tube = match (&ax.kind, &edge.curve) {
+        (Kind::Ruled | Kind::Sphere(_), _) => false,
+        // A circle about the torus's axis joins rims round its tube; one round the tube, rims
+        // about the axis.
+        (Kind::Torus { .. }, BCurve::Circle { frame, .. }) => Vec3::from(frame.x_axis).cross(Vec3::from(frame.y_axis)).dot(ax.z).abs() > 0.5,
+        _ => return None,
+    };
+    if tube {
+        ax.kind = Kind::TorusTube;
+    }
+    let curve = CurveEval::new(&edge.curve).ok()?;
+    let pole_at = |p: Vec3| ax.poles.iter().flatten().copied().find(|q| q.dist(p) <= ON_SEAM);
+    let (ends, pole) = match (pole_at(curve.point(lo)?), pole_at(curve.point(hi)?)) {
+        (Some(p), None) => ([b, a], Some(p)),
+        (None, Some(p)) => ([a, b], Some(p)),
+        // A seam about the axis runs back from its second vertex to its first (`round_the_axis`).
+        _ if tube => ([b, a], None),
+        _ => ([a, b], None),
+    };
+    let eval = SurfaceEval::new(&face.surface).ok()?;
+    Some(DrawnSeam { edge: e, ends, pole, ax, eval })
+}
+
 /// How an edge of a seam-only loop sits on a pole-closed surface of revolution.
 enum SeamEdgeKind {
     /// Runs monotonically in `v` along a meridian at longitude `u` (measured at its sample
@@ -845,6 +908,7 @@ impl Assembly<'_> {
     /// [`Self::add_seams`], going on past each face with one bound around an open surface: its
     /// file face is added to `unclosed`.
     fn seam_faces(&mut self, shells: &mut [Vec<(u32, bool)>], unclosed: &mut Vec<u64>) -> R<(usize, usize)> {
+        let first = self.edges.len();
         let mut added = 0;
         let mut split_faces = 0;
         let mut splits = 0;
@@ -970,7 +1034,164 @@ impl Assembly<'_> {
             added += 1;
             fi += 1;
         }
+        if added > 0 {
+            self.settle_seams(first)?;
+        }
         Ok((added, split_faces))
+    }
+
+    /// Put the seams of bands that share rims on one line, where a ring's or a ball's band has a
+    /// start vertex beside its seam. [`Self::band_seam`] seats one vertex of a band on the seam
+    /// through the other as it comes to each face, which leaves a band none to move once both the
+    /// faces beside it have their seams. A cylinder's or cone's band moves one all the same, which may
+    /// be a ring's, off its seam. Whether that happens hangs on the order the file lists its faces in.
+    /// Here every seam is known: from one vertex of the chain, which stays, each seam's other vertex
+    /// is put on the line through the one before it, and the chain's seams are drawn again between
+    /// the vertices where they now are, in the edges they have. A vertex within [`ON_SEAM`] of the
+    /// line is put on it too: left there, such gaps add up along the chain, and where it closes on
+    /// itself (a torus of bands) its last seam misses.
+    ///
+    /// The vertex that stays is one that a seam not drawn here ends at (the file's own, or a
+    /// revolution's or spline's on its fixed line), else the nearest a quarter line. A chain that
+    /// this cannot put on one line, held at two angles or needing a vertex moved by more than the
+    /// tolerance, is left as it was, and so is a chain of cylinders, cones and caps alone: a ruling
+    /// a hair beside its end's vertex passes the check. `first` is the first edge the seams added.
+    fn settle_seams(&mut self, first: usize) -> R<()> {
+        if !self.faces.iter().any(|f| matches!(f.surface, BSurface::Sphere { .. } | BSurface::Torus { .. })) {
+            return Ok(());
+        }
+        let (seams, held) = self.drawn_seams(first);
+        let mut at: HashMap<u32, Vec<&DrawnSeam>> = HashMap::new();
+        for seam in &seams {
+            for v in seam.rims() {
+                at.entry(v).or_default().push(seam);
+            }
+        }
+        let mut done = HashSet::new();
+        for seam in &seams {
+            let [start, _] = seam.ends;
+            if seam.pole.is_some() || seam.ax.kind == Kind::Ruled || done.contains(&start) || !self.misses_a_vertex(seam) {
+                continue;
+            }
+            // The rims' vertices the chain's seams join, and those seams, each once.
+            let (mut chain, mut drawn, mut edges) = (vec![start], Vec::new(), HashSet::new());
+            done.insert(start);
+            let mut next = 0;
+            while let Some(v) = chain.get(next).copied() {
+                next += 1;
+                for &s in at.get(&v).into_iter().flatten() {
+                    if edges.insert(s.edge) {
+                        drawn.push(s);
+                    }
+                    chain.extend(s.rims().filter(|&w| done.insert(w)));
+                }
+            }
+            let touched: Vec<u32> = chain.iter().copied().chain(drawn.iter().filter(|s| s.pole.is_some()).map(|s| s.ends[1])).collect();
+            let before: Vec<Option<Vertex>> = touched.iter().map(|&v| self.vertices.get(v as usize).cloned()).collect();
+            if let Some(redrawn) = self.on_one_line(&chain, &drawn, &at, &held)? {
+                for (seam, edge) in drawn.iter().zip(redrawn) {
+                    *self.edges.get_mut(seam.edge as usize).ok_or("edge reference")? = edge;
+                }
+            } else {
+                for (v, old) in touched.into_iter().zip(before) {
+                    if let (Some(x), Some(old)) = (self.vertices.get_mut(v as usize), old) {
+                        *x = old;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Move the vertices of `chain` onto one line ([`Self::settle_seams`]) and draw its seams
+    /// `drawn` again, given back in that order for their edges; `None` where a vertex is still
+    /// beside its seam, the vertices then moved in part.
+    fn on_one_line(&mut self, chain: &[u32], drawn: &[&DrawnSeam], at: &HashMap<u32, Vec<&DrawnSeam>>, held: &HashSet<u32>) -> R<Option<Vec<EdgeB>>> {
+        // The first of the vertices that rank lowest: held ones, then by how far off a quarter line.
+        let mut stays: Option<((bool, f64), u32)> = None;
+        for &v in chain {
+            let p = self.vpoint(v)?;
+            let off_quarter = |u: f64| (u - (u / FRAC_PI_2).round() * FRAC_PI_2).abs();
+            let off = at.get(&v).into_iter().flatten().filter_map(|s| s.angle(p)).map(off_quarter).fold(f64::INFINITY, f64::min);
+            let rank = (!held.contains(&v), off);
+            if stays.is_none_or(|(least, _)| rank < least) {
+                stays = Some((rank, v));
+            }
+        }
+        let Some((_, stays)) = stays else { return Ok(None) };
+        let (mut placed, mut seen) = (vec![stays], HashSet::from([stays]));
+        let mut next = 0;
+        while let Some(v) = placed.get(next).copied() {
+            next += 1;
+            for s in at.get(&v).into_iter().flatten() {
+                for w in s.rims() {
+                    if seen.insert(w) {
+                        if !held.contains(&w) {
+                            self.seat_on_ruling(v, w, s.ax.kind.winds_in(), &s.eval, 0.0)?;
+                        }
+                        placed.push(w);
+                    }
+                }
+            }
+        }
+        let mut redrawn = Vec::with_capacity(drawn.len());
+        for s in drawn {
+            let [a, b] = s.ends;
+            if s.pole.is_none() {
+                let (pa, pb) = (self.vpoint(a)?, self.vpoint(b)?);
+                let on = s.angle(pa).and_then(|angle| s.beside(pb, angle)).is_some_and(|gap| gap <= ON_SEAM);
+                if !on {
+                    return Ok(None);
+                }
+            }
+            if self.seam_edge(a, b, &s.ax, &s.eval, s.pole.is_none(), s.pole).is_err() {
+                return Ok(None);
+            }
+            // Drawn as a new edge, the last one, to take the old one's place.
+            let Some(edge) = self.edges.pop() else { return Ok(None) };
+            if self.edges.get(s.edge as usize).is_none_or(|old| old.vertices != edge.vertices) {
+                return Ok(None);
+            }
+            redrawn.push(edge);
+        }
+        Ok(Some(redrawn))
+    }
+
+    /// Whether a vertex `seam` ends at lies beside the line the seam is drawn on.
+    fn misses_a_vertex(&self, seam: &DrawnSeam) -> bool {
+        let middle = self.edges.get(seam.edge as usize).and_then(|e| {
+            let [lo, hi] = e.interval;
+            CurveEval::new(&e.curve).ok()?.point(0.5 * (lo + hi))
+        });
+        let Some(angle) = middle.and_then(|m| seam.angle(m)) else { return false };
+        seam.rims().any(|v| self.vpoint(v).ok().and_then(|p| seam.beside(p, angle)).is_some_and(|gap| gap > ON_SEAM))
+    }
+
+    /// The seams drawn on cylinders, cones, spheres and tori since edge `first`, in face order,
+    /// and the vertices that every other seam ends at: an edge some loop uses twice, the file's
+    /// own or one drawn on a revolution's or spline's fixed line.
+    fn drawn_seams(&self, first: usize) -> (Vec<DrawnSeam>, HashSet<u32>) {
+        let (mut seams, mut held) = (Vec::new(), HashSet::new());
+        for face in &self.faces {
+            for l in &face.loops {
+                let Bound::Edges(es) = l else { continue };
+                let mut used = HashSet::new();
+                for &(e, _) in es {
+                    if used.insert(e) {
+                        continue;
+                    }
+                    let Some(edge) = self.edges.get(e as usize) else { continue };
+                    let new = e as usize >= first && edge.origin.is_none();
+                    let seam = new.then(|| drawn_seam(face, e, edge)).flatten();
+                    if let Some(seam) = seam {
+                        seams.push(seam);
+                    } else {
+                        held.extend(edge.vertices);
+                    }
+                }
+            }
+        }
+        (seams, held)
     }
 
     /// The rims of the one band that two loops winding alike can bound, the one at the lower
@@ -4010,11 +4231,14 @@ impl Assembly<'_> {
     /// with a vertex at each end. Left as the line between the two points, it slants across the
     /// surface's seam by that hair, so the vertex that is off the seam line is a vertex "near the
     /// seam" to SMLib's check ("Face Near missing Seam"), which the isoline's end vertices are
-    /// not. The vertex's tolerance is raised to cover its move and the ends of the edges that
+    /// not. The same holds of a seam that is an arc: a sphere's or a torus's meridian is drawn
+    /// through one of the two vertices and leaves the other beside it by the hair, and so is a
+    /// torus's circle about its axis (`d` = 1, between rims round its tube).
+    /// The vertex's tolerance is raised to cover its move and the ends of the edges that
     /// already meet it, as a new edge's covers its gap.
-    /// A vertex already on the ruling (to 1e-10 mm), or one the surface cannot place there, stays as it is,
+    /// A vertex already on the ruling (to `least` mm), or one the surface cannot place there, stays as it is,
     /// and so does one whose move would put an end of an edge at it over [`super::MAX_TOLERANCE`] away.
-    fn seat_on_ruling(&mut self, va: u32, vb: u32, d: usize, eval: &SurfaceEval) -> R<()> {
+    fn seat_on_ruling(&mut self, va: u32, vb: u32, d: usize, eval: &SurfaceEval, least: f64) -> R<()> {
         let (pa, pb) = (self.vpoint(va)?, self.vpoint(vb)?);
         let Some(qa) = eval.project(pa, None, f64::INFINITY) else { return Ok(()) };
         let Some(mut q) = eval.project(pb, Some(qa), f64::INFINITY) else { return Ok(()) };
@@ -4024,7 +4248,7 @@ impl Assembly<'_> {
         *slot += wrap(ua - *slot);
         let Some(on) = eval.point(q) else { return Ok(()) };
         let gap = on.dist(pb);
-        if !(gap > 1e-10 && gap <= self.tol) {
+        if !(gap > least && gap <= self.tol) {
             return Ok(());
         }
         // The edges already ending at the vertex keep their ends where they were: its tolerance
@@ -4048,6 +4272,17 @@ impl Assembly<'_> {
         Ok(())
     }
 
+    /// Whether a seam ends at vertex `v`: an edge some loop uses twice, the file's own or one made
+    /// for a face before. Moving `v` would leave that seam beside its vertex.
+    fn ends_a_seam(&self, v: u32) -> bool {
+        self.faces.iter().flat_map(|f| f.loops.iter()).any(|l| {
+            let Bound::Edges(es) = l else { return false };
+            es.iter().enumerate().any(|(i, &(e, _))| {
+                self.edges.get(e as usize).is_some_and(|x| x.vertices.contains(&v)) && es.iter().skip(i + 1).any(|&(other, _)| other == e)
+            })
+        })
+    }
+
     /// Join loops `la` (running +u) and `lb` (running −u) of face `fi` by a seam.
     fn band_seam(&mut self, fi: usize, la: usize, lb: usize, ax: &Axis, eval: &SurfaceEval, splits: &mut usize) -> R<()> {
         // The parameter the loops wind in: u, or v round a torus's tube.
@@ -4062,8 +4297,8 @@ impl Assembly<'_> {
             return Err("loop reference".into());
         };
         let (a_es, b_es) = (a_es.clone(), b_es.clone());
-        // Angles agree within the tolerance at the radius they are at.
-        let close = |s: &Self, va: u32, vb: u32| -> R<bool> {
+        // How far apart two vertices are in angle, at the radius they are at.
+        let apart = |s: &Self, va: u32, vb: u32| -> R<f64> {
             let (ua, ub) = (angle(s, va)?, angle(s, vb)?);
             let r = match &ax.kind {
                 // Round the tube the angle is the tube's, at the tube's radius at most.
@@ -4076,8 +4311,10 @@ impl Assembly<'_> {
                     (p - ax.z * p.dot(ax.z)).len()
                 }
             };
-            Ok(wrap(ua - ub).abs() * r <= s.tol)
+            Ok(wrap(ua - ub).abs() * r)
         };
+        // Angles agree within the tolerance.
+        let close = |s: &Self, va: u32, vb: u32| -> R<bool> { Ok(apart(s, va, vb)? <= s.tol) };
         // A face that winds round its axis more than a turn (a thread's crest between its two
         // helices, run on into the plain cylinder past the thread's end): one of its loops,
         // followed from its start, goes round more than once, so it reaches every angle more than
@@ -4167,13 +4404,26 @@ impl Assembly<'_> {
             }
         }
         if let Some((i, j)) = pair {
-            if ax.kind == Kind::Ruled {
-                let (va, vb) = (self.start(*a_es.get(i).ok_or("loop reference")?)?, self.start(*b_es.get(j).ok_or("loop reference")?)?);
+            // The seam runs through both vertices only where they are at one angle: one of them is
+            // moved to the other's. The one nearer a quarter line stays, unless a seam of another
+            // face ends at one of them alone: that one stays, or its seam would be left beside it.
+            let (va, vb) = (self.start(*a_es.get(i).ok_or("loop reference")?)?, self.start(*b_es.get(j).ok_or("loop reference")?)?);
+            let ruled = ax.kind == Kind::Ruled;
+            let hair = apart(self, va, vb)? > ON_SEAM;
+            if ruled || hair {
                 let off_quarter = |u: f64| (u - (u / FRAC_PI_2).round() * FRAC_PI_2).abs();
-                if off_quarter(angle(self, vb)?) < off_quarter(angle(self, va)?) {
-                    self.seat_on_ruling(vb, va, d, eval)?;
-                } else {
-                    self.seat_on_ruling(va, vb, d, eval)?;
+                let nearer = if off_quarter(angle(self, vb)?) < off_quarter(angle(self, va)?) { (vb, va) } else { (va, vb) };
+                let held = if hair { (self.ends_a_seam(va), self.ends_a_seam(vb)) } else { (false, false) };
+                let seat = match held {
+                    (true, false) => Some((va, vb)),
+                    (false, true) => Some((vb, va)),
+                    // Moved either way, one seam gains what another loses; an arc then stays as
+                    // the file has it until every seam is drawn ([`Self::settle_seams`]).
+                    (true, true) if !ruled => None,
+                    _ => Some(nearer),
+                };
+                if let Some((stays, moved)) = seat {
+                    self.seat_on_ruling(stays, moved, d, eval, ON_SEAM)?;
                 }
             }
             return self.join_by_seam(fi, la, lb, i, j, ax, eval);
