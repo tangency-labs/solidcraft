@@ -1246,6 +1246,28 @@ fn a_reconstruct_0_70_0_saved_as_the_small_part_says_so_when_opened() {
     assert!((got - 3159.47).abs() < 0.01, "rebuilt: {got}");
 }
 
+/// `reconstruct-ball-and-round-0.73.0.sc`, saved by SolidCraft 0.73.0 (`solidcraft-cli run --save`): the STL of the shaft
+/// with a ball's zone and a round that
+/// `the_edge_of_a_ball_and_a_round_is_on_the_right_one_of_their_two_circles` (mesh fit) describes, converted with
+/// Reconstruct at 0.05 mm. By hand it has 11032.89 mm³. 0.73.0 put the edge between ball and round on the smaller of the
+/// two circles they meet in, 1.28 % too little (#35873). Opened, it is shown as saved and said to come out differently;
+/// undo shows the rebuild, with the edge where the mesh has it.
+#[test]
+fn a_reconstruct_0_73_0_saved_with_the_edge_on_the_smaller_circle_says_so_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/reconstruct-ball-and-round-0.73.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let got = volume(&mut s);
+    assert!((got - 10891.465).abs() < 0.01, "as saved: {got}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Shaft") && said.contains("came out differently"), "{said}");
+    let got = volume(&mut s);
+    assert!((got - 10891.465).abs() < 0.01, "kept: {got}");
+    run(&mut s, "edit.undo", json!({}));
+    let got = volume(&mut s);
+    assert!((got - 11035.131).abs() < 0.01, "rebuilt: {got}");
+}
+
 /// The mesh body "Mesh" of `parts`, each a body's mesh or, where `true`, that mesh turned round: a
 /// hollow of its shape. The parts are written one after another, as an STL of a whole plate is.
 #[cfg(feature = "mesh-convert")]

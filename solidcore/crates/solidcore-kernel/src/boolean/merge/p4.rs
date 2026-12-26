@@ -77,7 +77,7 @@ use crate::math::det;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 use super::p1::{self, MergeOptions};
-use crate::boolean::wall_strips::strip_witness;
+use crate::boolean::wall_strips::{is_cylinder_wall, outside_sliver, strip_witness};
 use crate::error::boolean::{BooleanFailure, BooleanStage};
 use crate::error::{Failure, Result, SolidError};
 use crate::geom::a_object::BooleanOperation;
@@ -1800,6 +1800,109 @@ fn remate_edges_beside(
     Ok(())
 }
 
+/// Not upstream (#37662): where the source face lies just outside a cylinder wall of the other
+/// operand that crosses its own by a hair, and a face of that wall lies on it within the tolerance
+/// and has the same edges ([`outside_sliver`], each of the other), classifies the two as the
+/// coincident pair they are: at most the primary's is kept ([`coincident_keep`]). The radial sector
+/// at either of their long edges, stepped off within the tolerance of both walls, reads either
+/// side, and could keep one of the two where the other was deleted. A cut reads the pair right by
+/// its sectors, and is left to them. Returns whether it did.
+fn classify_outside_slivers(
+    kernels: &BooleanKernels<'_>,
+    primary: &mut Brep,
+    other: &mut Brep,
+    state: &mut ManifoldState,
+    operation: BooleanOperation,
+    marks: (MarkType, MarkType),
+    (edge_id, other_edge): (EdgeId, EdgeId),
+    (source_face, reverse): (FaceId, bool),
+    faces: &mut Faces,
+) -> Result<bool> {
+    if !matches!(
+        operation,
+        BooleanOperation::Union | BooleanOperation::Intersection
+    ) || !is_cylinder_wall(if reverse { &*other } else { &*primary }, source_face)?
+    {
+        return Ok(false);
+    }
+    let candidates = if reverse {
+        edge::faces(primary, edge_id, None)?
+    } else {
+        edge::faces(other, other_edge, None)?
+    };
+    for partner in candidates {
+        let (pf, of) = if reverse {
+            (partner, source_face)
+        } else {
+            (source_face, partner)
+        };
+        if state
+            .primary_marks
+            .is_marked(kernels.primary, Entity::Face(pf), marks.0)
+            || state
+                .other_marks
+                .is_marked(kernels.other(), Entity::Face(of), marks.1)
+            || !outside_sliver(kernels.primary, primary, pf, other, of)?
+            || !outside_sliver(kernels.other(), other, of, primary, pf)?
+        {
+            continue;
+        }
+        // each edge of the one is an edge of the other
+        let own: BTreeSet<_> = traverser::face_edges(primary, pf)?.into_iter().collect();
+        let its: BTreeSet<_> = traverser::face_edges(other, of)?.into_iter().collect();
+        let (mut mated, mut other_mated) = (BTreeSet::new(), BTreeSet::new());
+        for (&e, &oe) in state.edges.iter().zip(&state.other_edges) {
+            if own.contains(&e) && its.contains(&oe) {
+                mated.insert(e);
+                other_mated.insert(oe);
+            }
+        }
+        if mated != own || other_mated != its {
+            continue;
+        }
+        let Some((a, an)) = material_side(kernels.primary, primary, pf)? else {
+            continue;
+        };
+        let Some((b, bn)) = material_side(kernels.other(), other, of)? else {
+            continue;
+        };
+        let same_side = (a == b) == (an.dot(bn) > 0.0);
+        let Some(keep) = coincident_keep(operation, same_side, false, None) else {
+            continue;
+        };
+        state
+            .primary_marks
+            .mark(kernels.primary, Entity::Face(pf), marks.0);
+        state
+            .other_marks
+            .mark(kernels.other(), Entity::Face(of), marks.1);
+        if keep {
+            faces.keep.push(pf);
+        } else {
+            faces.delete.push(pf);
+        }
+        faces.other_delete.push(of);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Whether the region on the side the first normal of [`interior_face_sides`] tells of holds the
+/// material, and that normal, for a face with material on one side of it; `None` for another
+/// face, or where a query does not answer.
+fn material_side(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Option<(bool, Vec3)>> {
+    let Some(point) = ignored(face::calculate_an_internal_point_snapshot(k, b, f))? else {
+        return Ok(None);
+    };
+    let Some(((first, second), normal)) = ignored(interior_face_sides(k, b, f, point))? else {
+        return Ok(None);
+    };
+    let (Some(first), Some(second)) = (decided_void(b, first)?, decided_void(b, second)?) else {
+        return Ok(None);
+    };
+    Ok((first != second).then_some((!first, normal)))
+}
+
 // One direction of the common-edge face classification. Coincidence is always
 // recorded primary-to-other, including when reached from an other edge use.
 fn classify_edge_faces(
@@ -1905,6 +2008,21 @@ fn classify_edge_faces(
                 (true, Some(false)) => faces.other_delete.extend(collected),
                 (_, None) => {}
             }
+            continue;
+        }
+        if !source_marked
+            && classify_outside_slivers(
+                kernels,
+                primary,
+                other,
+                state,
+                operation,
+                marks,
+                (edge_id, other_edge),
+                (source_face, reverse),
+                faces,
+            )?
+        {
             continue;
         }
         let sector = if reverse {
