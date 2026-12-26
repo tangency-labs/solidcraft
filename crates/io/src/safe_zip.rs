@@ -78,7 +78,7 @@ pub fn checked_path(name: &str) -> Result<String, &'static str> {
 // Keep directory components once, rather than storing a full path for every prefix.
 // This bounds memory by the names in the archive, including deeply nested paths.
 #[derive(Default)]
-struct Names(BTreeMap<String, Name>);
+pub(crate) struct Names(BTreeMap<String, Name>);
 struct Name {
     spelling: String,
     directory: bool,
@@ -86,7 +86,7 @@ struct Name {
     children: BTreeMap<String, Name>,
 }
 impl Names {
-    fn insert(&mut self, path: &str, directory: bool) -> Result<(), &'static str> {
+    pub(crate) fn insert(&mut self, path: &str, directory: bool) -> Result<(), &'static str> {
         let mut names = &mut self.0;
         let mut parts = path.split('/').peekable();
         while let Some(part) = parts.next() {

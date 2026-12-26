@@ -5008,6 +5008,111 @@ ENDSEC;END-ISO",
         assert_eq!(assembly.branch(0).unwrap(), 0..3);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn linked_step_multi_selection_keeps_missing_references_on_save() {
+        use step_links::{Geometry, Limits, inspect};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        std::fs::create_dir(dir.path().join("parts")).unwrap();
+        let pin = frame_step();
+        std::fs::write(dir.path().join("parts/pin.step"), &pin).unwrap();
+        let parent = std::str::from_utf8(LINKED_STEP).unwrap().replace(
+            "ENDSEC;END-ISO",
+            "#11=PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS('spare','',#5,$,(#12));
+#12=DOCUMENT_FILE('parts/missing.step','',$,#8,'',$);
+#13=NEXT_ASSEMBLY_USAGE_OCCURRENCE('S','Spare','',#3,#11,$);
+ENDSEC;END-ISO",
+        );
+        let assembly = inspect(parent.as_bytes(), Limits { bytes: parent.len() + pin.len(), ..Default::default() }).unwrap();
+        let selection = assembly.load_branches(root, &[3, 1, 1], None).unwrap();
+        assert_eq!(selection.usage().member_reads, 1);
+        assert_eq!(selection.usage().definitions_loaded, 1);
+        assert_eq!(selection.usage().expanded_bytes, parent.len() + pin.len());
+        assert!(matches!(selection.geometry(2, 7), Some(Geometry::Pending)));
+        assert!(matches!(selection.geometry(3, 12), Some(Geometry::Missing)));
+        let destination = dir.path().join("selection");
+        selection.save(&destination).unwrap();
+        assert!(selection.save(&destination).is_err());
+        let saved = std::fs::read(destination.join("assembly.step")).unwrap();
+        assert_eq!(saved, parent.as_bytes());
+        assert_eq!(std::fs::read(destination.join("parts/pin.step")).unwrap(), pin.as_bytes());
+        assert!(!destination.join("parts/missing.step").exists());
+        let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(destination.join("selection.json")).unwrap()).unwrap();
+        assert_eq!(manifest["excluded_rows"], serde_json::json!([0, 2]));
+        assert_eq!(manifest["documents"][1]["state"], "missing");
+        let reopened = inspect(&saved, Limits::default()).unwrap();
+        assert_eq!(reopened.instances(), assembly.instances());
+        assert_eq!(reopened.documents(2).next().unwrap().path, "parts/missing.step");
+        let complete = reopened.load_branches(destination.to_str().unwrap(), &[1, 0, 2], None).unwrap();
+        assert_eq!(complete.usage().definitions_loaded, 1);
+        assert_eq!(complete.excluded().count(), 0);
+        assert!(matches!(complete.geometry(3, 12), Some(Geometry::Missing)));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn linked_step_shares_reads_but_separates_revisions_representations_and_units() {
+        use step_links::{Geometry, Limits, inspect};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        std::fs::create_dir(dir.path().join("parts")).unwrap();
+        std::fs::write(dir.path().join("parts/pin.step"), frame_step()).unwrap();
+        let parent = std::str::from_utf8(LINKED_STEP).unwrap().replace(
+            "ENDSEC;END-ISO",
+            "#11=PRODUCT_DEFINITION_FORMATION('C','',#4);
+#12=PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS('design','',#11,$,(#7));
+#13=PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS('design','',#5,$,(#14,#15));
+#14=DOCUMENT_FILE('./parts/pin.step','',$,#8,'',$);
+#15=DOCUMENT_FILE('parts/alternative.step','',$,#8,'',$);
+#16=PRODUCT_DEFINITION_SHAPE('','',#13);
+#17=SHAPE_DEFINITION_REPRESENTATION(#16,#18);
+#18=SHAPE_REPRESENTATION('alternate',(),#19);
+#19=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNIT_ASSIGNED_CONTEXT((#20))REPRESENTATION_CONTEXT('',''));
+#20=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.CENTI.,.METRE.));
+ENDSEC;END-ISO",
+        );
+        let assembly = inspect(parent.as_bytes(), Limits::default()).unwrap();
+        assert_eq!(assembly.revision(2), Some("C"));
+        let selected = assembly.load_branches(root, &[1, 2, 3, 4], Some(&[7, 14])).unwrap();
+        assert_eq!(selected.usage().member_reads, 1, "one resolved file");
+        assert_eq!(selected.usage().definitions_loaded, 3);
+        assert!(matches!(selected.geometry(4, 15), Some(Geometry::Pending)));
+        assert!(assembly.load_branches(root, &[1], Some(&[15])).is_err());
+        assert!(assembly.load_branches(root, &[1, usize::MAX], None).is_err());
+        let feature = |row, id| match selected.geometry(row, id) {
+            Some(Geometry::Loaded(feature)) => feature,
+            _ => panic!("missing selected pin"),
+        };
+        let left = feature(1, 7);
+        assert!(std::sync::Arc::ptr_eq(&left, &feature(2, 7)));
+        assert!(!std::sync::Arc::ptr_eq(&left, &feature(3, 7)));
+        assert!(!std::sync::Arc::ptr_eq(&left, &feature(4, 14)));
+    }
+
+    #[test]
+    fn cancelling_the_step_tree_walk_stops_before_geometry() {
+        use solidcraft_kernel::watch;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        struct Stop(AtomicBool);
+        impl watch::Watch for Stop {
+            fn cancelled(&self) -> bool {
+                self.0.load(Ordering::Relaxed)
+            }
+            fn progress(&self, stage: &'static str, _: usize, _: usize) {
+                if stage == "expanding STEP assembly" {
+                    self.0.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        let result = watch::watching(Arc::new(Stop(AtomicBool::new(false))), || step_links::inspect(LINKED_STEP, Default::default()));
+        assert!(matches!(result, Err(e) if e.to_string().contains("cancelled")));
+        assert_eq!(step_links::inspect(LINKED_STEP, Default::default()).unwrap().instances().len(), 3);
+    }
+
     /// A frame holding a plate and two posts, whose solids carry the names of the last feature
     /// that made them, as some CAD systems write them; as STEP text.
     fn frame_step() -> String {

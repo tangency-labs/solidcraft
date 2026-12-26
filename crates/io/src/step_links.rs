@@ -3,7 +3,7 @@
 //! Keep one definition per product version and one row per occurrence, even
 //! when two branches use the same subassembly.
 
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -76,7 +76,11 @@ pub struct Document {
 }
 
 #[derive(Debug)]
-pub struct Assembly {
+pub struct Assembly<'a> {
+    // Preserve the complete parent, including unsupported data and dangling
+    // references. Serializing only the resolved tree would silently lose both.
+    source: &'a [u8],
+    limits: Limits,
     structure: ProductStructure,
     instances: Vec<Instance>,
     depths: Vec<usize>,
@@ -86,7 +90,12 @@ pub struct Assembly {
     by_definition: BTreeMap<u64, Vec<u64>>,
 }
 
-impl Assembly {
+impl Assembly<'_> {
+    /// The unmodified parent with all document references and occurrence overrides.
+    pub fn source(&self) -> &[u8] {
+        self.source
+    }
+
     /// Products, definitions, roots, representations and per-occurrence placements.
     pub fn structure(&self) -> &ProductStructure {
         &self.structure
@@ -118,24 +127,22 @@ impl Assembly {
 }
 
 /// Read only the parent. No file names in its contents are resolved at this stage.
-pub fn inspect(bytes: &[u8], mut budget: Limits) -> Result<Assembly> {
+pub fn inspect(bytes: &[u8], limits: Limits) -> Result<Assembly<'_>> {
+    let mut budget = limits;
+    budget.depth = budget.depth.min(product::MAX_ASSEMBLY_DEPTH);
     checkpoint()?;
     design::check_step_importable_bytes(bytes.len())?;
     spend(&mut budget.bytes, bytes.len(), "expanded bytes")?;
     let text = step_text(bytes);
     design::check_step_importable(&text)?;
     spend(&mut budget.bytes, text.len().saturating_sub(bytes.len()), "expanded bytes")?;
-    let ex = parse(&text)?;
-    spend(&mut budget.entities, ex.entities.len(), "entities")?;
-    let (structure, instances) = guard("STEP assembly", || {
-        let structure = product::read(&ex).map_err(KernelError::Invalid)?;
-        let instances = structure.instances().map_err(KernelError::Invalid)?;
-        Ok((structure, instances))
-    })?;
-    spend(&mut budget.references, instances.len(), "references")?;
-    budget.depth = budget.depth.min(product::MAX_ASSEMBLY_DEPTH);
-    let depths = depths(&instances, budget.depth)?;
+    let ex = parse(&text, &mut budget)?.map_err(IoError::Invalid)?;
+    let structure = guard("STEP assembly", || product::read(&ex).map_err(KernelError::Invalid))?;
+    let mut depths = Vec::new();
+    let instances = expand(&structure, 0, &mut budget, |depth| depths.push(depth))?;
     let mut assembly = Assembly {
+        source: bytes,
+        limits,
         structure,
         instances,
         depths,
@@ -169,30 +176,48 @@ pub fn inspect(bytes: &[u8], mut budget: Limits) -> Result<Assembly> {
     Ok(assembly)
 }
 
-fn parse(text: &str) -> Result<Exchange> {
-    let ex = guard("STEP records", || {
-        p21::parse_with_max_bytes(text, Some(&Progress), limits::max_step_bytes()).map_err(|e| KernelError::Invalid(e.to_string()))
-    })?;
-    if let Some(id) = ex.duplicates.first() {
-        return Err(IoError::Invalid(format!("duplicate STEP entity #{id}")));
+// A syntax error belongs to the individual document. Cancellation and
+// exhaustion of the shared budget must instead stop the entire selection.
+fn parse(text: &str, budget: &mut Limits) -> Result<std::result::Result<Exchange, String>> {
+    checkpoint()?;
+    let parsed = guard("STEP records", || Ok(p21::parse_counted(text, Some(&Progress), limits::max_step_bytes(), &mut budget.entities)))?;
+    checkpoint()?;
+    match parsed {
+        Err(p21::Error::TooManyEntities { .. }) if budget.entities == 0 => {
+            Err(IoError::Invalid("STEP assembly exceeds the limit for entities".into()))
+        }
+        Err(e) => Ok(Err(e.to_string())),
+        Ok(ex) => match ex.duplicates.first() {
+            Some(id) => Ok(Err(format!("duplicate STEP entity #{id}"))),
+            None => Ok(Ok(ex)),
+        },
     }
-    Ok(ex)
 }
 
-fn depths(instances: &[Instance], limit: usize) -> Result<Vec<usize>> {
-    let mut out: Vec<usize> = Vec::new();
-    for instance in instances {
-        checkpoint()?;
-        let depth = match instance.parent {
-            None => 0,
-            Some(i) => out.get(i).copied().ok_or_else(|| IoError::Invalid("missing STEP parent".into()))? + 1,
-        };
-        if depth > limit {
-            return Err(IoError::Invalid("STEP assembly exceeds the depth limit".into()));
-        }
-        out.push(depth);
-    }
-    Ok(out)
+fn expand(structure: &ProductStructure, base: usize, budget: &mut Limits, mut record: impl FnMut(usize)) -> Result<Vec<Instance>> {
+    let total = budget.references;
+    let watch = watch::current();
+    Ok(guard("STEP expansion", || {
+        structure
+            .instances_with(|depth| {
+                let done = total - budget.references;
+                if let Some(w) = &watch {
+                    if done.is_multiple_of(256) {
+                        w.progress("expanding STEP assembly", done, total);
+                    }
+                    if w.cancelled() {
+                        return Err("STEP import cancelled".into());
+                    }
+                }
+                if base.saturating_add(depth) > budget.depth {
+                    return Err("STEP assembly exceeds the depth limit".into());
+                }
+                budget.references = budget.references.checked_sub(1).ok_or("STEP assembly exceeds the limit for references")?;
+                record(depth);
+                Ok(())
+            })
+            .map_err(KernelError::Invalid)
+    })?)
 }
 
 /// Geometry stays in the member's local coordinates. Placements and styles
@@ -205,67 +230,222 @@ pub enum Geometry {
     Loaded(Arc<StepFeature>),
 }
 
+/// Counts for one job, including the parent in the byte and record totals.
+/// No extrapolation to physical disk traffic or process memory.
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+pub struct Usage {
+    pub member_reads: usize,
+    pub definitions_loaded: usize,
+    pub expanded_bytes: usize,
+    pub entities: usize,
+    pub references: usize,
+    pub geometry_bytes: usize,
+}
+
 /// A completed selection. Callers can keep the original inventory on failure.
 pub struct Selection<'a> {
-    assembly: &'a Assembly,
-    rows: Range<usize>,
+    assembly: &'a Assembly<'a>,
+    rows: Vec<bool>,
     members: BTreeMap<(usize, u64), Geometry>,
+    usage: Usage,
 }
 
 impl Selection<'_> {
-    /// State of a row's document. Even if a sibling shares the definition, an
-    /// occurrence outside the selected branch has no geometry in this result.
-    pub fn geometry(&self, row: usize, document: u64) -> Option<Geometry> {
-        let definition = self.assembly.instances.get(row)?.definition;
-        if !self.rows.contains(&row) {
-            return self.assembly.documents(definition).any(|d| d.entity == document).then_some(Geometry::Pending);
-        }
-        self.members.get(&(definition, document)).cloned()
+    pub fn usage(&self) -> Usage {
+        self.usage
     }
 
-    /// Rows a consumer must leave out when exporting just this selection.
+    /// The selection belongs to an occurrence, even when the underlying
+    /// definition or the selected document is shared by other branches.
+    pub fn geometry(&self, row: usize, document: u64) -> Option<Geometry> {
+        let definition = self.assembly.instances.get(row)?.definition;
+        if self.rows.get(row).copied()?
+            && let Some(state) = self.members.get(&(definition, document))
+        {
+            return Some(state.clone());
+        }
+        self.assembly.documents(definition).any(|d| d.entity == document).then_some(Geometry::Pending)
+    }
+
+    /// Save a filtered delivery into a new directory. Keep the parent intact:
+    /// removing an occurrence from a shared definition would change its siblings.
+    /// The sidecar names the exclusions, and an unavailable document stays a
+    /// reference in the parent. Never reopen paths from the original delivery.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn save(&self, destination: &Path) -> Result<()> {
+        use crate::safe_zip::{File, Names};
+        use solidcraft_doc::FeatureKind;
+
+        checkpoint()?;
+        let io = |e: std::io::Error| IoError::Invalid(e.to_string());
+        let target = destination.to_str().ok_or_else(|| IoError::Invalid("invalid STEP destination".into()))?;
+        vfs::check_new(target).map_err(io)?;
+        if destination.try_exists().map_err(io)? {
+            return Err(IoError::Invalid("save the linked assembly to a new folder".into()));
+        }
+        let mut files = vec![File { path: "assembly.step".into(), bytes: self.assembly.source.to_vec() }];
+        let mut names = Names::default();
+        for name in ["assembly.step", "selection.json"] {
+            names.insert(name, false).map_err(|e| IoError::Invalid(e.into()))?;
+        }
+        let mut saved = BTreeSet::new();
+        let mut documents = Vec::new();
+        let mut remaining = self.assembly.limits.bytes.saturating_sub(self.assembly.source.len());
+        // One entry per definition/document, not the Cartesian product of
+        // repeated placements and long document names.
+        for (&definition, ids) in &self.assembly.by_definition {
+            let Ok(index) = self.assembly.structure.definitions.binary_search_by_key(&definition, |d| d.entity) else { continue };
+            for &id in ids {
+                checkpoint()?;
+                let state = match self.members.get(&(index, id)) {
+                    None | Some(Geometry::Pending) => "pending",
+                    Some(Geometry::Missing) => "missing",
+                    Some(Geometry::Unreadable(_)) => "unreadable",
+                    Some(Geometry::Loaded(feature)) => {
+                        let doc = self.assembly.documents.get(&id).ok_or_else(|| IoError::Invalid("missing STEP document".into()))?;
+                        let path = relative_path(&doc.path).map_err(io)?;
+                        if saved.insert(path.clone()) {
+                            names.insert(&path, false).map_err(|e| IoError::Invalid(e.into()))?;
+                            let FeatureKind::Import { step, .. } = &feature.kind else {
+                                return Err(IoError::Invalid("the STEP member has no source text".into()));
+                            };
+                            spend(&mut remaining, step.len(), "exported bytes")?;
+                            files.push(File { path, bytes: step.as_bytes().to_vec() });
+                        }
+                        "loaded"
+                    }
+                };
+                documents.push(serde_json::json!({"definition": definition, "document": id, "state": state}));
+            }
+        }
+        let manifest = serde_json::json!({
+            "parent": "assembly.step",
+            "excluded_rows": self.excluded().collect::<Vec<_>>(),
+            "documents": documents,
+        });
+        let bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| IoError::Invalid(e.to_string()))?;
+        files.push(File { path: "selection.json".into(), bytes });
+        checkpoint()?;
+        crate::safe_write::write_files_atomic(destination, &files, false).map_err(io)
+    }
+
+    /// Rows outside the selected branches, in tree order.
     pub fn excluded(&self) -> impl Iterator<Item = usize> + '_ {
-        (0..self.assembly.instances.len()).filter(|row| !self.rows.contains(row))
+        self.rows.iter().enumerate().filter_map(|(row, selected)| (!selected).then_some(row))
     }
 }
 
-impl Assembly {
-    /// Load only the direct STEP documents in a branch, relative to a folder
+/// Scoped to one parent. Formation ids identify product revisions and each
+/// representation index identifies both the shape and its own unit context.
+/// A placement or a style on a usage must never enter this key.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Context<'a> {
+    formation: u64,
+    representations: &'a [usize],
+}
+
+#[derive(Default)]
+struct Plan<'a> {
+    depth: usize,
+    contexts: BTreeMap<Context<'a>, Vec<(usize, u64)>>,
+}
+
+impl Assembly<'_> {
+    /// Load the direct STEP documents in a branch relative to a folder
     /// supplied by the caller. Never follow further external links implicitly.
-    /// No design is touched. A cancellation or a spent budget drops the result.
     pub fn load_branch(&self, folder: &str, row: usize) -> Result<Selection<'_>> {
+        self.load_branches(folder, &[row], None)
+    }
+
+    /// Union of the requested roots or branches in one job. Pass document
+    /// entity ids to choose particular representations, or None for all.
+    /// No design is touched. A cancellation or a spent budget drops the result.
+    pub fn load_branches(&self, folder: &str, branches: &[usize], documents: Option<&[u64]>) -> Result<Selection<'_>> {
         checkpoint()?;
-        let rows = self.branch(row)?;
-        let mut budget = self.remaining;
-        // A shared definition must fit even at its deepest selected use.
-        let mut selected = BTreeMap::<usize, usize>::new();
-        for (instance, depth) in self.instances.iter().zip(&self.depths).skip(rows.start).take(rows.len()) {
-            checkpoint()?;
-            let max = selected.entry(instance.definition).or_default();
-            *max = (*max).max(*depth);
+        if branches.is_empty() || branches.len() > product::MAX_VISITS || documents.is_some_and(|ids| ids.len() > self.limits.references) {
+            return Err(IoError::Invalid("invalid STEP selection size".into()));
         }
+        let mut rows = vec![false; self.instances.len()];
+        for &row in branches {
+            *rows.get_mut(row).ok_or_else(|| IoError::Invalid(format!("no STEP assembly row {row}")))? = true;
+        }
+        let mut budget = self.remaining;
+        // Preorder guarantees that a parent has already been seen. Overlapping
+        // branches cost a single pass even when every row is selected.
+        let mut selected = BTreeMap::<usize, usize>::new();
+        for (row, (instance, depth)) in self.instances.iter().zip(&self.depths).enumerate() {
+            checkpoint()?;
+            let parent = instance.parent.and_then(|i| rows.get(i)).copied().unwrap_or(false);
+            if let Some(include) = rows.get_mut(row) {
+                *include |= parent;
+                if *include {
+                    let max = selected.entry(instance.definition).or_default();
+                    *max = (*max).max(*depth);
+                }
+            }
+        }
+        let wanted = documents.map(|ids| ids.iter().copied().collect::<BTreeSet<_>>());
+        let mut found = BTreeSet::new();
         let mut members = BTreeMap::new();
+        let mut plans = BTreeMap::<String, Plan<'_>>::new();
         for (definition, depth) in selected {
-            // The definition index fixes its formation, representations and unit
-            // contexts in this inventory. Never reuse a result across versions.
-            let mut files: BTreeMap<String, Geometry> = BTreeMap::new();
+            let Some(d) = self.structure.definitions.get(definition) else { continue };
             for doc in self.documents(definition) {
                 checkpoint()?;
-                let state = match member_path(folder, &doc.path) {
-                    Err(e) => file_error(e),
-                    Ok(path) => match files.entry(path) {
-                        Entry::Occupied(entry) => entry.get().clone(),
-                        Entry::Vacant(entry) => {
-                            let state = load_member(entry.key(), depth, &mut budget)?;
-                            entry.insert(state).clone()
+                if wanted.as_ref().is_some_and(|ids| !ids.contains(&doc.entity)) {
+                    continue;
+                }
+                found.insert(doc.entity);
+                let key = (definition, doc.entity);
+                match member_path(folder, &doc.path) {
+                    Err(e) => {
+                        members.insert(key, file_error(e));
+                    }
+                    Ok(path) => {
+                        let plan = plans.entry(path).or_default();
+                        plan.depth = plan.depth.max(depth);
+                        let context = Context { formation: d.formation, representations: &d.shapes };
+                        plan.contexts.entry(context).or_default().push(key);
+                    }
+                }
+            }
+        }
+        if wanted.is_some_and(|ids| ids != found) {
+            return Err(IoError::Invalid("unknown STEP document in the selected branches".into()));
+        }
+        let mut usage = Usage::default();
+        let total = plans.values().map(|plan| plan.contexts.len()).sum();
+        for (path, plan) in plans {
+            checkpoint()?;
+            let source = read_member(&path, plan.depth, &mut budget, &mut usage)?;
+            for (i, keys) in plan.contexts.into_values().enumerate() {
+                checkpoint()?;
+                let state = match &source {
+                    Ok((bytes, text)) => {
+                        // Each distinct interpretation keeps its own import text.
+                        if i > 0 {
+                            spend(&mut budget.bytes, text.len(), "expanded bytes")?;
                         }
-                    },
+                        build_member(&path, bytes, text, &mut budget, &mut usage)?
+                    }
+                    Err(state) => state.clone(),
                 };
-                members.insert((definition, doc.entity), state);
+                if matches!(&state, Geometry::Loaded(_))
+                    && let Some(watch) = watch::current()
+                {
+                    watch.progress("loaded STEP definition", usage.definitions_loaded, total);
+                }
+                for key in keys {
+                    members.insert(key, state.clone());
+                }
             }
         }
         checkpoint()?;
-        Ok(Selection { assembly: self, rows, members })
+        usage.expanded_bytes = self.limits.bytes - budget.bytes;
+        usage.entities = self.limits.entities - budget.entities;
+        usage.references = self.limits.references - budget.references;
+        usage.geometry_bytes = self.limits.geometry_bytes - budget.geometry_bytes;
+        Ok(Selection { assembly: self, rows, members, usage })
     }
 }
 
@@ -275,23 +455,29 @@ fn file_error(error: std::io::Error) -> Geometry {
 
 /// Only ordinary local names below the supplied folder. Check both kinds of
 /// separator on every host and reject links before following any component.
-fn member_path(folder: &str, name: &str) -> std::io::Result<String> {
+fn relative_path(name: &str) -> std::io::Result<String> {
     let refused = || std::io::Error::new(std::io::ErrorKind::PermissionDenied, "expected a local STEP part inside the assembly folder");
-    if folder.is_empty()
-        || name.len() > 4096
-        || name.contains(':')
+    if name.len() > 4096
         || vfs::windows_refusal(name).is_some()
-        || vfs::remote(folder).is_some()
         || !Path::new(name).extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("step") || s.eq_ignore_ascii_case("stp"))
     {
         return Err(refused());
     }
     let parts = name.split(['/', '\\']).filter(|p| *p != ".");
-    if parts.clone().any(|part| part.is_empty() || part.starts_with('.') || part.ends_with([' ', '.']) || part.chars().any(char::is_control)) {
+    if parts.clone().any(|part| part.starts_with('.')) {
         return Err(refused());
     }
+    crate::safe_zip::checked_path(&parts.collect::<Vec<_>>().join("/")).map_err(|_| refused())
+}
+
+fn member_path(folder: &str, name: &str) -> std::io::Result<String> {
+    let refused = || std::io::Error::new(std::io::ErrorKind::PermissionDenied, "expected a local STEP part inside the assembly folder");
+    if folder.is_empty() || vfs::remote(folder).is_some() {
+        return Err(refused());
+    }
+    let relative = relative_path(name)?;
     let mut path = PathBuf::from(folder);
-    for part in parts {
+    for part in relative.split('/') {
         path.push(part);
         vfs::check(path.to_str().ok_or_else(refused)?)?;
         #[cfg(not(target_arch = "wasm32"))]
@@ -315,10 +501,12 @@ fn member_path(folder: &str, name: &str) -> std::io::Result<String> {
     Ok(path.to_owned())
 }
 
-fn load_member(path: &str, depth: usize, budget: &mut Limits) -> Result<Geometry> {
+type MemberSource = std::result::Result<(Vec<u8>, String), Geometry>;
+
+fn read_member(path: &str, depth: usize, budget: &mut Limits, usage: &mut Usage) -> Result<MemberSource> {
     let size = match vfs::len(path) {
         Ok(size) => size,
-        Err(e) => return Ok(file_error(e)),
+        Err(e) => return Ok(Err(file_error(e))),
     };
     limits::check(limits::Kind::Step, size).map_err(IoError::Invalid)?;
     if size > budget.bytes as u64 {
@@ -326,6 +514,7 @@ fn load_member(path: &str, depth: usize, budget: &mut Limits) -> Result<Geometry
     }
     let mut bytes = Vec::new();
     let read = vfs::with_reader(path, |file| -> Result<Option<std::io::Error>> {
+        usage.member_reads += 1;
         let mut block = [0; 16 * 1024];
         loop {
             checkpoint()?;
@@ -344,34 +533,31 @@ fn load_member(path: &str, depth: usize, budget: &mut Limits) -> Result<Geometry
         }
     });
     match read {
-        Err(e) | Ok(Ok(Some(e))) => return Ok(file_error(e)),
+        Err(e) | Ok(Ok(Some(e))) => return Ok(Err(file_error(e))),
         Ok(Err(e)) => return Err(e),
         Ok(Ok(None)) => {}
     }
     let text = step_text(&bytes);
     design::check_step_importable(&text)?;
     spend(&mut budget.bytes, text.len().saturating_sub(bytes.len()), "expanded bytes")?;
-    // Check the shared limits before the ordinary importer starts building any
-    // body. Release the temporary exchange before it allocates the geometry.
-    {
-        let ex = match parse(&text) {
-            Ok(ex) => ex,
-            Err(e) => return Ok(Geometry::Unreadable(e.to_string())),
-        };
-        spend(&mut budget.entities, ex.entities.len(), "entities")?;
-        let instances = guard("STEP member", || product::read(&ex).and_then(|s| s.instances()).map_err(KernelError::Invalid));
-        let instances = match instances {
-            Ok(rows) => rows,
-            Err(e) => return Ok(Geometry::Unreadable(e.to_string())),
-        };
-        spend(&mut budget.references, instances.len(), "references")?;
-        depths(&instances, budget.depth.saturating_sub(depth))?;
-    }
-    checkpoint()?;
+    let ex = match parse(&text, budget)? {
+        Ok(ex) => ex,
+        Err(reason) => return Ok(Err(Geometry::Unreadable(reason))),
+    };
+    let structure = match guard("STEP member", || product::read(&ex).map_err(KernelError::Invalid)) {
+        Ok(s) => s,
+        Err(e) => return Ok(Err(Geometry::Unreadable(e.to_string()))),
+    };
+    expand(&structure, depth, budget, |_| {})?;
+    Ok(Ok((bytes, text)))
+}
+
+// The temporary record index has been dropped before geometry allocation.
+fn build_member(path: &str, bytes: &[u8], text: &str, budget: &mut Limits, usage: &mut Usage) -> Result<Geometry> {
     if budget.geometry_bytes == 0 {
         return Err(IoError::Invalid("STEP assembly exceeds the limit for resident geometry".into()));
     }
-    let feature = match crate::restated_import_feature(text, Vec::new(), &bytes, path, Default::default(), None) {
+    let feature = match crate::restated_import_feature(text.to_owned(), Vec::new(), bytes, path, Default::default(), None) {
         Ok(feature) => feature,
         Err(e) => return Ok(Geometry::Unreadable(e.to_string())),
     };
@@ -380,5 +566,6 @@ fn load_member(path: &str, depth: usize, budget: &mut Limits) -> Result<Geometry
         let retained = guard("STEP body size", || Ok(body.body.retained_bytes()))?;
         spend(&mut budget.geometry_bytes, retained, "resident geometry")?;
     }
+    usage.definitions_loaded += 1;
     Ok(Geometry::Loaded(Arc::new(feature)))
 }
