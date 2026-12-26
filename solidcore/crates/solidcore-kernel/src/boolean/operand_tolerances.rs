@@ -331,11 +331,109 @@ fn distinct_circular_rims(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
 }
 
 fn resolve_distinct_corner_feet(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
+    let clearance = distinct_clearance(k, a, b)?;
+    tighten_for_clearance(k, a, b, clearance)
+}
+
+/// The narrowest feature between corner feet or parallel planes of the two operands.
+fn distinct_clearance(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
     let zone = a.tolerance().min(b.tolerance());
     let first = distinct_corner_feet(k, a, &Balls::of(b)?, zone)?;
     let second = distinct_corner_feet(k, b, &Balls::of(a)?, zone)?;
     let planes = distinct_parallel_planes(k, a, b)?;
-    tighten_for_clearance(k, a, b, first.min(second).min(planes))
+    Ok(first.min(second).min(planes))
+}
+
+/// Whether a corner of `body` wider than `need` stands beside a straight edge of `other`: no
+/// nearer than half of `clearance` and within twice the two tolerances. An edge of the corner
+/// that crosses the other one there takes the corner for the crossing, whatever the body's own
+/// tolerance resolves.
+fn grown_corner_beside_an_edge(
+    k: &Kernel,
+    body: &Brep,
+    other: &Brep,
+    need: f64,
+    clearance: f64,
+) -> Result<bool> {
+    let mut grown = Balls::of(body)?.by_x;
+    grown.retain(|&(_, zone)| zone > need);
+    if grown.is_empty() {
+        return Ok(false);
+    }
+    let mut straight = Vec::new();
+    let mut widest = 0.0f64;
+    for id in other.edges().ids() {
+        k.check_cancelled("boolean::operand_tolerances::grown_corner_beside_an_edge")?;
+        let e = other.edge(id)?;
+        let Some(curve) = e
+            .curve
+            .as_ref()
+            .filter(|c| matches!(c.kind(), CurveKind::Line(_)))
+        else {
+            continue;
+        };
+        let start = curve.evaluate_point(k, e.interval.min())?;
+        let end = curve.evaluate_point(k, e.interval.max())?;
+        widest = widest.max(e.tolerance);
+        straight.push((start, end, e.tolerance));
+    }
+    let index = SpatialIndex::new(
+        straight
+            .iter()
+            .map(|&(p, q, _)| Some(Extent3d::from_points(p, q))),
+    );
+    let beside = |p: Point3, zone: f64, &(start, end, e_zone): &(Point3, Point3, f64)| {
+        let line = end - start;
+        let along = ((p - start).dot(line) / line.dot(line)).clamp(0.0, 1.0);
+        let apart = p.distance(start + along * line);
+        apart >= 0.5 * clearance && apart <= 2.0 * (zone + e_zone)
+    };
+    Ok(grown.into_iter().any(|(p, zone)| {
+        let near = index.near_point(p, 2.0 * (zone + widest));
+        near.into_iter()
+            .filter_map(|i| straight.get(i))
+            .any(|edge| beside(p, zone, edge))
+    }))
+}
+
+/// Whether [`tighten_grown_corners`] may change `a` or `b`: a corner of one, wider than its
+/// body's tolerance, stands beside a straight edge of the other.
+///
+/// # Errors
+/// Those of the topology walks and the curve evaluations; a cancellation.
+pub(super) fn has_grown_corner(k: &Kernel, a: &Brep, b: &Brep) -> Result<bool> {
+    Ok(grown_corner_beside_an_edge(k, a, b, a.tolerance(), 0.0)?
+        || grown_corner_beside_an_edge(k, b, a, b.tolerance(), 0.0)?)
+}
+
+/// Tightens each operand that has a corner wider than the narrowest feature between the two
+/// needs, beside a straight edge of the other ([`grown_corner_beside_an_edge`]), where both pass
+/// the check so tightened. [`tighten_for_clearance`] compares the bodies' tolerances alone and
+/// leaves such a corner wide. Returns whether an operand was tightened.
+///
+/// # Errors
+/// Those of the clearance measurement, the copies and the tolerance updates; a cancellation.
+pub(super) fn tighten_grown_corners(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<bool> {
+    let clearance = distinct_clearance(k, a, b)?;
+    let need = zone_tolerance(FEATURE_MARGIN * clearance);
+    if !(need > 0.0 && need.is_finite()) {
+        return Ok(false);
+    }
+    let grown_a = grown_corner_beside_an_edge(k, a, b, need, clearance)?;
+    let grown_b = grown_corner_beside_an_edge(k, b, a, need, clearance)?;
+    if !(grown_a || grown_b)
+        || !valid_when_tightened(k, a, grown_a.then_some(need))?
+        || !valid_when_tightened(k, b, grown_b.then_some(need))?
+    {
+        return Ok(false);
+    }
+    if grown_a {
+        tightened(k, a, need)?;
+    }
+    if grown_b {
+        tightened(k, b, need)?;
+    }
+    Ok(true)
 }
 
 /// Both operands must validate at their resulting zones before either is changed.
@@ -360,8 +458,12 @@ fn tighten_for_clearance(k: &mut Kernel, a: &mut Brep, b: &mut Brep, clearance: 
 }
 
 fn valid_at_zone(k: &mut Kernel, body: &Brep, zone: f64) -> Result<bool> {
+    valid_when_tightened(k, body, (zone < body.tolerance()).then_some(zone))
+}
+
+fn valid_when_tightened(k: &mut Kernel, body: &Brep, zone: Option<f64>) -> Result<bool> {
     let mut trial = brep_copy(k, body)?;
-    if zone < trial.tolerance() {
+    if let Some(zone) = zone {
         tightened(k, &mut trial, zone)?;
     }
     match check_brep(k, &mut trial, CheckLevel::Level2) {
@@ -915,6 +1017,39 @@ mod tests {
                 matched_tolerances(&mut k, &mut a, &mut b).unwrap();
                 assert_eq!((a.tolerance(), b.tolerance()), before);
             }
+        }
+    }
+
+    /// Two blocks whose faces stand 2e-4 apart, one with a corner grown to 1.6e-4: the matching
+    /// before a boolean leaves the corner, the bodies' tolerances resolving the gap, and
+    /// [`tighten_grown_corners`] tightens it. Where the other block ends short of the corner,
+    /// nothing changes.
+    #[test]
+    fn a_grown_corner_is_tightened_only_beside_an_edge_of_the_other_operand() {
+        use crate::primitive::api_primitives::create_box;
+
+        let gap = 2e-4;
+        let need = zone_tolerance(FEATURE_MARGIN * gap);
+        for (width, beside) in [(0.4, true), (0.2, false)] {
+            let mut k = Kernel::default();
+            let mut a = create_box(&mut k, Point3::ZERO, 0.6, 0.4, 0.25).unwrap();
+            let mut b = create_box(&mut k, Point3::new(gap, 0.0, 0.0), 0.6, width, 0.25).unwrap();
+            assert!(!has_grown_corner(&k, &a, &b).unwrap());
+            let v = {
+                let far = |v: &crate::topology::VertexId| a.vertex(*v).unwrap().point.y > 0.3;
+                a.vertices().ids().find(far).unwrap()
+            };
+            vertex::set_tolerance(&mut a, v, 1.6e-4, true, true).unwrap();
+            assert!(a.tolerance() < need, "{}", a.tolerance());
+            matched_tolerances(&mut k, &mut a, &mut b).unwrap();
+            let grown = |a: &Brep| a.vertex(v).unwrap().tolerance;
+            assert!((grown(&a) - 1.6e-4).abs() < 1e-12, "{}", grown(&a));
+            assert_eq!(has_grown_corner(&k, &a, &b).unwrap(), beside);
+            assert_eq!(
+                tighten_grown_corners(&mut k, &mut a, &mut b).unwrap(),
+                beside
+            );
+            assert_eq!(grown(&a) <= need, beside, "{} for {need}", grown(&a));
         }
     }
 

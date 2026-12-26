@@ -22410,3 +22410,56 @@ fn a_chamfered_bar_flush_with_a_slabs_rounded_edge_joins() {
         }
     }
 }
+
+/// A post with rounded corners and a chamfered rim, its front a few 1e-4 past a slab's rounded
+/// wall. Each blend widens the corners it touches, past the gap between the two fronts.
+#[test]
+fn a_post_whose_corners_reach_past_its_shift_off_a_wall_joins() {
+    all_fixes();
+    let (top, r, rim) = (59.0, 10.0, 2.5);
+    let pair = |gap: f64| {
+        let slab = make_box([-60.0, 0.0, 0.0], [60.0, 80.0, top]).unwrap();
+        blended(
+            &slab,
+            Blend::Round,
+            r,
+            &[[0.0, 40.0, top], [0.0, 40.0, 0.0]],
+        );
+        let post = make_box([-40.0, 20.0, -12.0], [40.0, 34.0, top + 12.0]).unwrap();
+        blended(
+            &post,
+            Blend::Round,
+            r,
+            &[[0.0, 20.0, 23.5], [0.0, 54.0, 23.5]],
+        );
+        let q = r * std::f64::consts::FRAC_1_SQRT_2;
+        blended(
+            &post,
+            Blend::Chamfer,
+            rim,
+            &[
+                [0.0, 37.0, top],
+                [q - r, 20.0 + r - q, top],
+                [q - r, 54.0 - r + q, top],
+                [-25.0, 20.0, top],
+                [-25.0, 54.0, top],
+            ],
+        );
+        moved(&post, [gap, 0.0, 0.0]);
+        (slab, post)
+    };
+    for gap in [3.25e-4, 3.4e-4, 3.55e-4] {
+        let (slab, post) = pair(gap);
+        let both = volume(&slab) + volume(&post);
+        let joined = boolean(slab, post, BooleanOp::Union)
+            .unwrap_or_else(|e| panic!("{gap:e}: {e}"))
+            .unwrap();
+        let report = joined.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{gap:e}: {}", report.text);
+        let (slab, post) = pair(gap);
+        let shared = boolean(slab, post, BooleanOp::Intersect).unwrap().unwrap();
+        let (got, want) = (volume(&joined), both - volume(&shared));
+        assert!((got - want).abs() < 1e-3, "{gap:e}: {got} for {want}");
+        assert_eq!(joined.counts().unwrap(), [21, 57, 38], "{gap:e}");
+    }
+}

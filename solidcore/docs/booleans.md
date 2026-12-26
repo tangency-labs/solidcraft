@@ -847,6 +847,19 @@ whose ends lie apart along both edges still splits: a boss's arc that crosses a 
 2.8e-3 apart, keeps the sliver between the crossings
 (`a_boss_overhanging_a_block_edge_by_the_tolerance_sum_is_valid`).
 
+A corner whose own tolerance is wider than the gap beside it takes the other operand's edge for its
+own. Each blend widens the corners it touches: a post's corner stands at 3.2e-4 once a round and a
+chamfer have both ended there, while the body's tolerance is still 1e-5. Its front 3.4e-4 past a
+slab's wall, the post's edges cross the slab's edge beside that corner, the crossing takes the
+corner for its vertex, and the merge refuses the vertex for both (`MergedVertexReaches`). Before a
+boolean, operands are tightened for the narrowest feature between them (`tighten_for_clearance`,
+`boolean/operand_tolerances.rs`), but by the bodies' tolerances alone. So after such a refusal, the
+last try tightens an operand that has a corner wider than the feature needs beside a line edge of the
+other, no farther than twice the two tolerances and no nearer than half the feature
+(`tighten_grown_corners`; `a_post_whose_corners_reach_past_its_shift_off_a_wall_joins`). It is a
+retry, not a step before the first try: tightened first, joins of such posts that build as they are
+were refused (`LoopLeftOpen`). A refusal of the last try leaves the first error.
+
 Two points stay two before there are proto vertices, too. A face pair's interval whose ends are two
 points (farther apart than any of their tolerances reaches, `interval_ends_are_two_points`,
 `intersect/curve_class/p3.rs`) is a curve of its own even when it is shorter than the intersector's
