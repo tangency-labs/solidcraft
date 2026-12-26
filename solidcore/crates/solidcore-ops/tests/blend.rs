@@ -44779,3 +44779,81 @@ fn a_shell_whose_end_wall_holds_the_last_piece_of_a_round_builds() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+#[test]
+fn ordinary_unequal_three_edge_corner_keeps_setback_fill_beside_distant_overflow() {
+    all_fixes();
+    let base = make_box([0.0, 0.0, 0.0], [20.0, 40.0, 40.0]).unwrap();
+    let e_x = edge_at(&base, [10.0, 0.0, 0.0]);
+    let e_y = edge_at(&base, [0.0, 20.0, 0.0]);
+    let e_z = edge_at(&base, [0.0, 0.0, 20.0]);
+    let e_far = edge_at(&base, [20.0, 40.0, 20.0]);
+
+    // The ordinary unequal 3-edge corner alone uses a certified setback fill, never prism cuts.
+    let corner_only = base.copy().unwrap();
+    blend(
+        &corner_only,
+        Blend::Round,
+        &[e_x, e_y, e_z],
+        &[1.0, 2.0, 3.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let corner_removed = 20.0 * 40.0 * 40.0 - volume(&corner_only);
+    let corner_faces = corner_only.counts().unwrap()[0];
+    // A sharp triple-point prism cut has only 6 + 3 = 9 faces; the setback corner adds its fill faces.
+    assert!(
+        corner_faces > 9,
+        "expected setback fill faces on [1, 2, 3] corner, got {corner_faces}"
+    );
+
+    let setback_faces = |body: &Body| {
+        body.to_record()
+            .unwrap()
+            .0
+            .faces
+            .iter()
+            .filter(|f| {
+                matches!(
+                    f.surface,
+                    solidcore_record::brep::Surface::Spline { .. }
+                        | solidcore_record::brep::Surface::RationalSpline { .. }
+                )
+            })
+            .count()
+    };
+    let corner_setbacks = setback_faces(&corner_only);
+    assert!(
+        corner_setbacks >= 1,
+        "expected spline setback fill patch on [1, 2, 3] corner"
+    );
+
+    // Adding a distant overflowing upright (r = 21 at x=20, y=40) must NOT strip the
+    // certified setback fill from the fitting [1, 2, 3] origin corner via plan_overlapping_rounds.
+    let with_far = base.copy().unwrap();
+    let built = blend(
+        &with_far,
+        Blend::Round,
+        &[e_x, e_y, e_z, e_far],
+        &[1.0, 2.0, 3.0, 21.0],
+        &[],
+        Corners::Filled,
+    );
+    match built {
+        Ok(_) => {
+            let check = with_far.check(CheckLevel::All).unwrap();
+            assert!(check.is_valid(), "{}", check.text);
+            // If it builds, the origin corner must still have its setback fill face (not a sharp triple point).
+            assert!(
+                setback_faces(&with_far) >= corner_setbacks,
+                "origin [1, 2, 3] corner lost its setback fill patch"
+            );
+            assert!(volume(&with_far) < 20.0 * 40.0 * 40.0 - corner_removed);
+        }
+        Err(_) => {
+            // A clean refusal leaving the body untouched is also acceptable, never a silent sharp-corner swap.
+            assert!((volume(&with_far) - 20.0 * 40.0 * 40.0).abs() < 1e-9);
+        }
+    }
+}

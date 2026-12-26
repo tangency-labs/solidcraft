@@ -1015,30 +1015,54 @@ pub fn plan_overlapping_rounds(
         return Ok(None);
     };
     let zone = brep_zone_tol_3d(k, b, SmallTopoType::default()).max(tolerance);
-    let mut ends = std::collections::BTreeMap::<VertexId, Vec<f64>>::new();
+    let mut ends = std::collections::BTreeMap::<VertexId, Vec<usize>>::new();
     let mut rounds = Vec::new();
-    for ((w, p), &r) in wedges.iter().zip(&plans).zip(each) {
+    for (idx, ((w, p), &r)) in wedges.iter().zip(&plans).zip(each).enumerate() {
         for v in w.vertices {
-            ends.entry(v).or_default().push(r);
+            ends.entry(v).or_default().push(idx);
         }
         let Some(missed) = ends_square(k, b, w, p.reach, [tolerance, zone])? else {
             return Ok(None);
         };
-        rounds.push((w, p.reach, missed));
+        rounds.push((w, p.reach, missed, r));
     }
     // A common ball must be clipped as a sphere, even when it extends
     // beyond an end face. Intersecting cylinders would leave a sharp tip.
+    // An ordinary unequal three-edge corner whose own rounds still fit must
+    // also keep its certified setback fill instead of being cut as prisms
+    // just because a distant edge overflows.
     for at in ends.values() {
         match at.as_slice() {
             [] | [_] | [_, _] => {}
-            [a, c, d] if (a - c).abs() > tolerance || (a - d).abs() > tolerance => {}
+            [i, j, l] => {
+                let (Some(&(_, _, _, ri)), Some(&(_, _, _, rj)), Some(&(_, _, _, rl))) =
+                    (rounds.get(*i), rounds.get(*j), rounds.get(*l))
+                else {
+                    return Ok(None);
+                };
+                let equal = (ri - rj).abs() <= tolerance && (ri - rl).abs() <= tolerance;
+                let swallows = at.iter().any(|&a| {
+                    rounds.get(a).is_some_and(|&(_, ra, missed, _)| {
+                        missed
+                            || at.iter().any(|&c| {
+                                c != a
+                                    && rounds.get(c).is_some_and(|&(wc, _, _, _)| {
+                                        ra + tolerance >= (wc.end - wc.start).length()
+                                    })
+                            })
+                    })
+                });
+                if equal || !swallows {
+                    return Ok(None);
+                }
+            }
             _ => return Ok(None),
         }
     }
     let mut overlap = false;
-    for (i, &(a, ra, first)) in rounds.iter().enumerate() {
+    for (i, &(a, ra, first, _)) in rounds.iter().enumerate() {
         k.check_cancelled("blend::run_out::plan_overlapping_rounds")?;
-        for &(c, rc, second) in rounds.iter().skip(i + 1) {
+        for &(c, rc, second, _) in rounds.iter().skip(i + 1) {
             if a.vertices.iter().any(|v| c.vertices.contains(v)) {
                 // At a mitre the original edges already meet. A rail that
                 // reaches the far end leaves no edge for the second pass.
