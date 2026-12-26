@@ -5416,6 +5416,13 @@ pub enum ExtendTo {
     /// each face continued until it reaches the other's surface, both cut where they meet and
     /// sewn there (saved as `"each_other"`; natural, tangent or curvature).
     EachOther,
+    /// A point (#34040): the plane through it square to the direction the extension leaves the
+    /// picked edge nearest it in, so the new edge passes through it. Kept in the sheet's frame, as
+    /// a plane given by its place is.
+    Point(Position),
+    /// A vertex of a body (#34040), found again by its name as the body is now, where it is shown
+    /// from the sheet; then as [`ExtendTo::Point`].
+    Vertex(VertexAt),
 }
 
 /// How a fillet's size is given.
@@ -5557,6 +5564,59 @@ impl SplitSheet {
 pub struct FaceAt {
     pub body: BodyName,
     pub point: Position,
+}
+
+/// A vertex picked by a point at it, on a named body: the one named `name` (after the faces that
+/// meet at it, [`crate::naming::vertex_names`]), so it is that vertex however the body changes;
+/// where that names several (the corners of a one-face sheet) or the body's faces have no names,
+/// the one still at the point. Never the nearest: a vertex that is gone is refused, not swapped
+/// for another.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct VertexAt {
+    pub body: BodyName,
+    /// Where the vertex lay when it was picked, in the body's own frame.
+    pub point: Position,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl VertexAt {
+    /// The vertex of the body `b` at `point`, within a vertex pick's reach, saved at its own point.
+    /// `None` where there is none.
+    pub fn picked(b: &crate::ModelBody, point: cad_values::Vec3) -> Option<Self> {
+        let i = crate::naming::vertex_index_at(b, point)?;
+        let name = crate::naming::vertex_names(b).into_iter().nth(i).filter(|n| !n.is_empty());
+        Some(Self { body: BodyName(b.name.clone()), point: Position(b.body.vertex_point(i)?), name })
+    }
+
+    /// Where the vertex is on `b`, the body this names, as it is now, in the body's own frame,
+    /// with what to say when it was found by geometry rather than by exact history; `point` is
+    /// its saved point there.
+    ///
+    /// # Errors
+    /// The vertex is gone, or is no longer one vertex.
+    pub fn find(&self, b: &crate::ModelBody, point: cad_values::Vec3) -> crate::Result<(cad_values::Vec3, Option<String>)> {
+        let gone = |why: String| crate::DocError::Invalid(format!("the vertex of `{}` to extend up to: {why}: pick it again", self.body));
+        match &self.name {
+            Some(name) => {
+                // A name with a number is one of several vertices between the same faces, told
+                // apart by where they lay: as the body changes the numbers can pass from one to
+                // another, so this vertex is the one of them still at its point, whatever its
+                // number is now.
+                if crate::piece_names::strip_edge_number(name).len() != name.len() {
+                    return crate::name_lookup::numbered_vertex_in_place(b, name, point)
+                        .map(|at| (at, None))
+                        .ok_or_else(|| gone("it was one of several between the same faces and has moved, so which it is now is not known".into()));
+                }
+                let hit = crate::naming::locate_vertex(b, name, point).map_err(gone)?;
+                Ok((hit.point, hit.note(name)))
+            }
+            None => crate::naming::vertex_index_at(b, point)
+                .and_then(|i| b.body.vertex_point(i))
+                .map(|at| (at, None))
+                .ok_or_else(|| gone("no vertex is at its saved point any more".into())),
+        }
+    }
 }
 
 /// One end of a blend: a body and the points that pick the edges of its boundary chain. With two

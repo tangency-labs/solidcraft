@@ -1234,8 +1234,9 @@ impl Mapper<'_> {
             );
             return None;
         }
-        if o.get("point").is_some_and(|p| !p.is_null()) {
-            // A pick on the target's face: into the target's frame, its name the component's own.
+        if ["point", "vertex"].iter().any(|k| o.get(*k).is_some_and(|p| !p.is_null())) {
+            // A pick on the target's face or at its vertex: into the target's frame, its name the
+            // component's own.
             return self.picks(v, Some(&target));
         }
         let own = self.own_name(&target)?;

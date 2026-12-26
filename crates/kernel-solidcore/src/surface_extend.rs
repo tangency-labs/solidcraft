@@ -116,6 +116,9 @@ const FIRST_REACH: f64 = 0.1;
 
 pub use solidcraft_kernel_api::op_values::{ExtendMode, ExtendNote};
 
+mod point;
+pub use point::extend_up_to_point;
+
 /// The largest law-extension angle (radians, either way) short of a right angle: at 90° the
 /// strip would stand along the surface's normal, no longer an extension of it
 /// ([`solidcore_ops::ruled_strip::ANGLE_LIMIT`]).

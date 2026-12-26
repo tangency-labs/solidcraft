@@ -310,6 +310,26 @@ pub fn extend_surface_noted(body: &Body, at: &[Vec3], opts: &adapter::ExtendOpti
     adapter::extend_surface_noted(body, at, opts)
 }
 
+/// [`extend_surface_noted`] up to a point ([`adapter::extend_up_to_point`]): up to the plane
+/// through it square to the direction the extension leaves the picked edge nearest it in (an Angle
+/// strip's ruling, at `angle` radians), saying how far the new edge passes from the point where a
+/// curved extension does not pass through it.
+///
+/// # Errors
+/// Those of [`extend_surface`], a point behind the edge or on it, and a point on the surface that
+/// the extension would stop short of.
+pub fn extend_up_to_point(
+    body: &Body,
+    at: &[Vec3],
+    point: Vec3,
+    mode: crate::ExtendMode,
+    neighbours: bool,
+    angle: f64,
+) -> Result<(Body, Vec<crate::ExtendNote>)> {
+    crate::result_versions::mark_family(crate::result_versions::Family::Offset);
+    adapter::extend_up_to_point(body, at, point, mode, neighbours, angle)
+}
+
 /// A blend surface between edge chains of two bodies, sewn to them when `stitch` says, with the
 /// largest gap left at its boundaries ([`adapter::blend_between`]).
 ///

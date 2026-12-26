@@ -7,6 +7,7 @@ use solidcore_record::{
     Vec3,
 };
 
+pub use solidcore::eval::leaving::Ruling;
 pub use solidcore::eval::normal_section::SectionJet;
 pub use solidcore::eval::{
     Domain, EvalError, MatchSide, MatchSideError, Starts, MAX_PARTIAL_ORDER,
@@ -228,6 +229,31 @@ impl ExactSurface {
     pub fn straight_square_to(&self, p: Vec3, along: Vec3, accept: f64, tilt: f64) -> bool {
         self.project(p, None, accept)
             .is_some_and(|[u, v]| self.0.straight_square_to(u, v, vec3(along), tilt))
+    }
+
+    /// The unit direction a face of the surface is left in at `p`, a point of an edge of its
+    /// outer loop, `along` the edge's tangent the way the loop runs it: across the surface away
+    /// from the face, or a `ruling`'s ([`SurfaceEval::leaving_direction`]).
+    pub fn leaving_direction(&self, p: Vec3, along: Vec3, ruling: Option<Ruling>) -> Option<Vec3> {
+        self.0
+            .leaving_direction(vec3(p), vec3(along), ruling)
+            .map(record_vec3)
+    }
+
+    /// Where the surface, a cylinder, cone, sphere or torus followed on in itself from `from`
+    /// toward `to`, meets the plane through `to` square to `normal` before it gets to `to`: a
+    /// point just before the meeting ([`SurfaceEval::meets_plane_before`]). `None` where it does
+    /// not.
+    pub fn meets_plane_before(
+        &self,
+        from: Vec3,
+        to: Vec3,
+        normal: Vec3,
+        within: f64,
+    ) -> Option<Vec3> {
+        self.0
+            .meets_plane_before(vec3(from), vec3(to), vec3(normal), within)
+            .map(record_vec3)
     }
 
     /// Whether moving along each direction at `uv` leaves the point where it is (a pole).

@@ -279,6 +279,12 @@ pub enum ExtendNote {
     /// (flat strips off the picked edges would not meet), so the trim grew along the surface
     /// instead and the extension bends with it.
     TangentFollowsSurface,
+    /// A curved extension up to a point (#34040) stops level with the point, where it meets the
+    /// plane through it, and does not pass through it: the point lies off the extension.
+    PassesPointBy {
+        /// How far the point lies from the extended surface.
+        distance: f64,
+    },
 }
 
 // Copied as references are, whatever `B` is (a derive would ask `B: Copy`).

@@ -11008,7 +11008,11 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         // again (one in it is read in its own frame, wherever the component goes).
         FeatureKind::SurfaceExtend { body, up_to, picks_on_bodies, .. } => {
             let target = match up_to {
-                Some(crate::ExtendTo::Body(t) | crate::ExtendTo::Face(crate::FaceAt { body: t, .. })) => Some(t),
+                Some(
+                    crate::ExtendTo::Body(t)
+                    | crate::ExtendTo::Face(crate::FaceAt { body: t, .. })
+                    | crate::ExtendTo::Vertex(crate::VertexAt { body: t, .. }),
+                ) => Some(t),
                 _ => None,
             };
             let named_plane = matches!(up_to, Some(crate::ExtendTo::Plane(p)) if p.found_in_component());

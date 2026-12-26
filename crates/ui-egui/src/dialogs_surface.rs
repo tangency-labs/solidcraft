@@ -57,7 +57,7 @@ crate::dialog_descriptor::dialog_descriptors! {
         Extend("surface.extend", "EXTEND", [("Edges", EDGES, true)],
             FeatureKind::SurfaceExtend { distance, up_to, mode, angle, .. }) {
             distance: String = "10 mm".into() => distance.to_string(),
-            to_object: bool = false => matches!(up_to, Some(ExtendTo::Plane(_) | ExtendTo::Face(_) | ExtendTo::Body(_))),
+            to_object: bool = false => matches!(up_to, Some(ExtendTo::Plane(_) | ExtendTo::Face(_) | ExtendTo::Body(_) | ExtendTo::Point(_) | ExtendTo::Vertex(_))),
             each_other: bool = false => matches!(up_to, Some(ExtendTo::EachOther)),
             mode: usize = 0 => extend_mode_index(*mode, angle.as_ref().map(ToString::to_string).as_deref()),
             angle: String = EXTEND_ANGLE.into() => angle.as_ref().map_or_else(|| EXTEND_ANGLE.to_string(), ToString::to_string),
@@ -2603,6 +2603,16 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 Some(ExtendTo::Plane(PlaneRef::Construction { feature, .. })) => {
                     let shown = s.doc.feature(feature.0).map(|f| json!(f.name)).unwrap_or_else(|| json!(feature.0));
                     extra.insert("up_to".into(), shown);
+                }
+                // A point or a vertex (#34040) has no pick here: kept as stored, in world coordinates
+                // as a new Extend gives them.
+                Some(ExtendTo::Point(p)) => {
+                    let at = solidcraft_engine::doc::apply_point(&saved(body.as_ref()), p.0);
+                    extra.insert("up_to".into(), json!({"point": pt(at)}));
+                }
+                Some(ExtendTo::Vertex(t)) => {
+                    let at = solidcraft_engine::doc::apply_point(&saved(t.body.as_ref()), t.point.0);
+                    extra.insert("up_to".into(), json!({"body": t.body, "vertex": pt(at)}));
                 }
                 _ => {}
             }

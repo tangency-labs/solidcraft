@@ -851,6 +851,17 @@ impl FeatureKind {
                     t.point.0 = apply_point(&d, t.point.0);
                 }
             }
+            Some(crate::ExtendTo::Vertex(t)) => {
+                if let Some(d) = moved(&t.body) {
+                    t.point.0 = apply_point(&d, t.point.0);
+                }
+            }
+            // A point given by its place is kept in the sheet's frame, as such a plane is.
+            Some(crate::ExtendTo::Point(p)) => {
+                if let Some(d) = sheet {
+                    p.0 = apply_point(&d, p.0);
+                }
+            }
             Some(crate::ExtendTo::Plane(p)) if p.found_in_component() => map_plane_ref(m, p),
             Some(crate::ExtendTo::Plane(p)) => {
                 if let Some(d) = sheet {

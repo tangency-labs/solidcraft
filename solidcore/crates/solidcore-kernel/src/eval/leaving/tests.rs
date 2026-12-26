@@ -1,0 +1,94 @@
+use super::*;
+use crate::eval::geometry::{Frame, Surface};
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_3, PI};
+
+/// The frame of the world axes at the origin.
+fn world() -> Frame {
+    Frame {
+        origin: [0.0; 3],
+        x_axis: [1.0, 0.0, 0.0],
+        y_axis: [0.0, 1.0, 0.0],
+    }
+}
+
+/// The cylinder of radius 10 about +z.
+fn cylinder() -> SurfaceEval {
+    SurfaceEval::new(&Surface::Cylinder {
+        frame: world(),
+        radius: 10.0,
+    })
+    .unwrap()
+}
+
+/// The point of [`cylinder`] at angle `u` and height `z`.
+fn on(u: f64, z: f64) -> Vec3 {
+    let (s, c) = det::sin_cos(u);
+    Vec3::new(10.0 * c, 10.0 * s, z)
+}
+
+/// A strip of the cylinder from 0 to 90° has its normal outward and its outer loop anticlockwise
+/// about it, so up (+z) the edge at 90°: it is left along −x there, the way angles grow. Its edge
+/// at 0°, run down, is left along −y. A ruling 90° from the normal is that same way; 60° from
+/// it, cos 60° of the normal (+y at 90°) and sin 60° of the way out; on a face against its
+/// surface the normal's part turns over.
+#[test]
+fn a_face_is_left_away_from_itself_square_to_its_edge() {
+    let c = cylinder();
+    let near = |a: Option<Vec3>, b: Vec3| assert!(a.unwrap().dist(b) < 1e-12, "{a:?} {b:?}");
+    let up = Vec3::new(0.0, 0.0, 3.0);
+    let end = on(FRAC_PI_2, 5.0);
+    near(
+        c.leaving_direction(end, up, None),
+        Vec3::new(-1.0, 0.0, 0.0),
+    );
+    near(
+        c.leaving_direction(on(0.0, 5.0), up * -1.0, None),
+        Vec3::new(0.0, -1.0, 0.0),
+    );
+    let ruling = |from_normal: f64, forward: bool| {
+        c.leaving_direction(
+            end,
+            up,
+            Some(Ruling {
+                from_normal,
+                forward,
+            }),
+        )
+    };
+    let half_root_3 = 0.75_f64.sqrt();
+    near(ruling(FRAC_PI_2, true), Vec3::new(-1.0, 0.0, 0.0));
+    near(ruling(FRAC_PI_3, true), Vec3::new(-half_root_3, 0.5, 0.0));
+    near(ruling(FRAC_PI_3, false), Vec3::new(-half_root_3, -0.5, 0.0));
+    assert_eq!(c.leaving_direction(end, Vec3::ZERO, None), None);
+}
+
+/// From 90° on the cylinder toward an angle past it, the plane through that point square to −x is
+/// met first there up to 180°, where the surface turns back: 170° is reached. 200° is not: its
+/// plane is met at 160°, and the last of 64 places before that is 90° + 110° · 40/64 = 158.75°.
+/// Just past the turn, at 180.5°, the meeting at 179.5° lies between the last place read and the
+/// point, and the way the surface comes to the point tells it. A point off the cylinder, or a
+/// plane surface, gives none.
+#[test]
+fn a_cylinder_turns_back_through_the_plane_past_a_quarter_turn() {
+    let c = cylinder();
+    let deg = PI / 180.0;
+    let (from, normal) = (on(90.0 * deg, 5.0), Vec3::new(-1.0, 0.0, 0.0));
+    let met = |to: Vec3| c.meets_plane_before(from, to, normal, 1e-6);
+    assert_eq!(met(on(120.0 * deg, 5.0)), None);
+    assert_eq!(met(on(170.0 * deg, 12.0)), None);
+    let before = met(on(200.0 * deg, 5.0)).unwrap();
+    assert!(before.dist(on(158.75 * deg, 5.0)) < 1e-9, "{before:?}");
+    assert!(met(on(180.5 * deg, 5.0)).is_some());
+    assert_eq!(met(on(200.0 * deg, 5.0) * 1.01), None, "off the cylinder");
+    let flat = SurfaceEval::new(&Surface::Plane {
+        origin: [0.0; 3],
+        u_axis: [1.0, 0.0, 0.0],
+        v_axis: [0.0, 1.0, 0.0],
+    })
+    .unwrap();
+    let ahead = Vec3::new(-7.0, 0.0, 0.0);
+    assert_eq!(
+        flat.meets_plane_before(Vec3::ZERO, ahead, normal, 1e-6),
+        None
+    );
+}
