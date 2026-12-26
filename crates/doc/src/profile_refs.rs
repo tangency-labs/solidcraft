@@ -1402,7 +1402,7 @@ fn set_construction(sketch: &mut solidcraft_sketch::Sketch, at: &[usize], constr
 
 /// `pieces` without those inside a hole the picked profile had (`holes`, the curves of each), and
 /// the holes that had a piece. A hole counts while its curves are all drawn: it is every region
-/// they alone bound that has all of them on its outline (holes that overlap bound several). All
+/// they alone bound (holes that overlap bound several, and stay holes when they move apart). All
 /// the pieces are kept when the holes would leave none.
 fn without_holes<'a>(ss: &SolvedSketch, pieces: Vec<usize>, holes: &[&'a Vec<String>]) -> (Vec<usize>, Vec<&'a Vec<String>>) {
     use std::collections::BTreeMap;
@@ -1434,9 +1434,8 @@ fn without_holes<'a>(ss: &SolvedSketch, pieces: Vec<usize>, holes: &[&'a Vec<Str
         set_construction(&mut alone, &at, false);
         let loops = solidcraft_sketch::find_profiles(&alone);
         set_construction(&mut alone, &at, true);
-        let want: BTreeSet<&str> = hole.iter().map(String::as_str).collect();
         let before = inside.len();
-        for found in loops.iter().filter(|found| found.outer_curves.iter().map(String::as_str).collect::<BTreeSet<_>>() == want) {
+        for found in &loops {
             let ring = found.region.outer.polyline(1e-3);
             let bounds = ring.bounds();
             inside.extend(probes.iter().filter(|(_, probe)| bounds.contains(*probe) && ring.contains(*probe)).map(|(index, _)| *index));

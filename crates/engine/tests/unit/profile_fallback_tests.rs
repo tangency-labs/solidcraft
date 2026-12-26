@@ -910,27 +910,33 @@ fn a_saved_hole_on_the_loops_own_outline_is_left_unused() {
 }
 
 /// A hole made of two circles that overlap bounds three regions when picked, each with both
-/// circles around it: all of them stay out when the two move over the edge together.
+/// circles around it: all of them stay out when the two move over the edge together, and both
+/// circles do when only one moves there and they no longer overlap.
 #[test]
 fn a_hole_of_two_overlapping_circles_stays_out_over_the_edge() {
     let mut s = crate::session();
     run(&mut s, "parameters.change", json!({"name": "X", "expression": "30 mm"}));
+    run(&mut s, "parameters.change", json!({"name": "X2", "expression": "30 mm"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
     run(&mut s, "sketch.circle.center", json!({"center": [30, 7], "radius": 5}));
     run(&mut s, "sketch.circle.center", json!({"center": [30, 13], "radius": 5}));
-    for (circle, y) in [("c1.center", "7 mm"), ("c2.center", "13 mm")] {
-        run(&mut s, "sketch.dimension", json!({"entities": ["origin", circle], "type": "distance_x", "value": "X"}));
+    for (circle, x, y) in [("c1.center", "X", "7 mm"), ("c2.center", "X2", "13 mm")] {
+        run(&mut s, "sketch.dimension", json!({"entities": ["origin", circle], "type": "distance_x", "value": x}));
         run(&mut s, "sketch.dimension", json!({"entities": ["origin", circle], "type": "distance_y", "value": y}));
     }
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"distance": "10 mm", "profiles": [{"point": [10, 10]}], "name": "E1"}));
     let saved = serde_json::to_value(&s.doc.find_feature("E1").unwrap().kind).unwrap().to_string();
     assert!(saved.contains(r#""holes":[[["c1","c2"]]]"#), "{saved}");
-    // The centres on the edge: half of both discs less their lens is on the plate. Two radius 5
-    // discs 6 apart share 50 acos(0.6) - 24.
     move_hole(&mut s, 40.0);
-    let half = 25.0 * std::f64::consts::PI - (50.0 * 0.6f64.det_acos() - 24.0) / 2.0;
+    // The first circle alone on the edge: its half disc and the whole second disc are out.
+    let apart = 800.0 - 37.5 * std::f64::consts::PI;
     let says = "using the 1 pieces inside it (islands inside it stay holes); the hole of `c1`, `c2` stays out";
+    assert_survives(&s, "E1", apart * 10.0, says);
+    run(&mut s, "parameters.change", json!({"name": "X2", "expression": "40 mm"}));
+    // Both centres on the edge: half of both discs less their lens is on the plate. Two radius 5
+    // discs 6 apart share 50 acos(0.6) - 24.
+    let half = 25.0 * std::f64::consts::PI - (50.0 * 0.6f64.det_acos() - 24.0) / 2.0;
     assert_survives(&s, "E1", (800.0 - half) * 10.0, says);
 }
