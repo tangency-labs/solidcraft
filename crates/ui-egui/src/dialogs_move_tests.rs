@@ -5267,3 +5267,125 @@ fn clearing_a_following_turns_pivot_follows_the_centre() {
     let b = st.bodies.iter().find(|b| b.name != "Body1").expect("the copy").mesh().bounds();
     assert!((b.min.x - 180.0).abs() < 1e-6 && (b.max.x - 220.0).abs() < 1e-6, "{b:?}");
 }
+
+#[test]
+fn zero_fields_keeps_the_preview_until_done_or_cancel() {
+    for cancel in [false, true] {
+        let mut h = translated_box();
+        let mut d = h.app.dialog.take().unwrap();
+        switch_type(&h.app, &mut d, FREE);
+        if let Kind::Move { x, y, .. } = &mut d.kind {
+            x.clear();
+            *y = "12 mm".into();
+        }
+        let count = h.app.session.doc.features.len();
+        let bottom = |h: &crate::scenario::Harness| h.app.session.world_state().unwrap().body("Body1").unwrap().body.exact_bounds().unwrap().min.y;
+        let start = bottom(&h);
+        let center = triad(&h.app, &d).unwrap().center;
+        h.app.dialog = Some(d);
+        h.settle();
+        h.step(&json!({"click":{"handle":"dialog:action:zero_fields"}})).unwrap();
+        h.settle();
+        let mut d = h.app.dialog.take().unwrap();
+        assert_eq!(h.app.session.doc.features.len(), count);
+        assert_eq!(bottom(&h), start);
+        assert_eq!(items(&d, 0), &[body("Body1")]);
+        assert!(triad(&h.app, &d).unwrap().center.dist(center) < 1e-9);
+        assert_eq!(params(&h.app, &d).unwrap()["translate"], json!(["0 mm", "12 mm", "0 mm"]));
+        assert_shown_where_ok_puts_it(&mut h.app, &d);
+        let Kind::Move { x, y, z, rx, ry, rz, .. } = &d.kind else { panic!() };
+        assert!([x, y, z].into_iter().all(|v| len(&h.app, v).unwrap() == 0.0));
+        assert!([rx, ry, rz].into_iter().all(|v| ang(&h.app, v).unwrap() == 0.0));
+        if let Kind::Move { y, .. } = &mut d.kind {
+            *y = "3 mm".into();
+        }
+        h.app.dialog = Some(d);
+        if cancel {
+            h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+            h.settle();
+        } else {
+            press_ok(&mut h);
+            assert_eq!(h.app.session.doc.features.len(), count + 1);
+            assert!((bottom(&h) - start - 15.0).abs() < 1e-6);
+            h.app.run("edit.undo", json!({})).unwrap();
+        }
+        assert!(h.app.dialog.is_none());
+        assert_eq!(h.app.session.doc.features.len(), count);
+        assert!((bottom(&h) - start).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn zero_fields_keeps_a_picked_pivot_and_turns_in_order() {
+    let mut h = translated_box();
+    let mut d = h.app.dialog.take().unwrap();
+    switch_type(&h.app, &mut d, FREE);
+    let at = Vec3::new(2.0, 3.0, 4.0);
+    d.inputs[1].items = vec![Sel::Vertex { body: String::new(), point: at }];
+    let shown = at + Vec3::new(10.0, 0.0, 0.0);
+    for first in [true, false] {
+        let Kind::Move { rx, rz, .. } = &mut d.kind else { panic!() };
+        let angle = if first { rz } else { rx };
+        *angle = "90 deg".into();
+        let total = numeric_increment(&h.app, &d).unwrap();
+        keep_increment(&h.app, &mut d, total);
+        assert!(triad(&h.app, &d).unwrap().center.dist(shown) < 1e-9);
+        assert_shown_where_ok_puts_it(&mut h.app, &d);
+    }
+    // Z turns X into Y, then X turns Y into Z, both about the displayed point.
+    let m = transform(&h.app, &params(&h.app, &d).unwrap()).unwrap();
+    assert!(apply_point(&m, at).dist(shown) < 1e-6);
+    assert!(apply_point(&m, at + Vec3::X).dist(shown + Vec3::Z) < 1e-6);
+}
+
+#[test]
+fn zero_fields_never_bakes_a_parameter_into_the_move() {
+    let mut h = translated_box();
+    let mut d = h.app.dialog.take().unwrap();
+    h.app.run("parameters.change", json!({"name":"gap", "expression":"12 mm"})).unwrap();
+    h.app.run("parameters.change", json!({"name":"tilt", "expression":"30 deg"})).unwrap();
+    assert!(numeric_increment(&h.app, &d).is_none());
+    switch_type(&h.app, &mut d, FREE);
+    for value in ["gap", "new_gap = 2 mm", "1 mm +"] {
+        if let Kind::Move { x, .. } = &mut d.kind {
+            *x = value.into();
+        }
+        assert!(numeric_increment(&h.app, &d).is_none(), "{value}");
+    }
+    if let Kind::Move { x, rx, ry, .. } = &mut d.kind {
+        *x = "10 mm".into();
+        *rx = "tilt".into();
+        *ry = "20 deg".into();
+    }
+    assert!(numeric_increment(&h.app, &d).is_none());
+    assert!(chain(&d).is_none());
+    if let Kind::Move { rx, .. } = &mut d.kind {
+        rx.clear();
+    }
+    let total = numeric_increment(&h.app, &d).unwrap();
+    keep_increment(&h.app, &mut d, total);
+    if let Kind::Move { y, .. } = &mut d.kind {
+        *y = "gap / 2".into();
+    }
+    assert!(crate::dialogs::apply_commands(&h.app, &d).is_err());
+    switch_type(&h.app, &mut d, ROTATE);
+    assert!(matches!(&d.kind, Kind::Move { mode: FREE, y, .. } if y == "gap / 2"));
+}
+
+#[test]
+fn zero_fields_is_absent_for_joint_drives_and_feature_edits() {
+    let (mut h, _, part, _) = jointed_pair_harness("slider", [1.0, 0.0, 0.0]);
+    open_on_occurrence(&mut h.app, vec![part], false);
+    h.frames(2);
+    assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::Move { mode: FREE, .. }));
+    assert!(crate::scenario::rect_of("dialog:action:zero_fields").is_none());
+
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20})).unwrap();
+    let p = json!({"bodies":["Body1"], "translate":["1 mm", "0 mm", "0 mm"], "axis":[0, 0, 1], "angle":"30 deg"});
+    let id = h.app.run("solid.move", p).unwrap()["feature"].as_u64().unwrap();
+    h.app.edit_feature(id);
+    h.frames(2);
+    assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::Move { mode: FREE, .. }));
+    assert!(crate::scenario::rect_of("dialog:action:zero_fields").is_none());
+}
