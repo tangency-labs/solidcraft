@@ -870,7 +870,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         app.dialog = Some(d);
         return;
     }
-    // Box, Cylinder and Sphere: an arrow for each size (#41195).
+    // A base shape: an arrow for each size (#41195).
     let size_arrows = size_arrows::show(app, ui, painter, proj, &mut d, grid_ctx);
     // A cylinder's (or a cone's) distances from its reference edges (#6380) are shown and typed on
     // the canvas, as a hole's, then its placement handles drawn.
@@ -3622,6 +3622,7 @@ struct ArrowLine {
 #[derive(Clone, Copy, Debug)]
 struct Wall {
     share: f64,
+    range: crate::place_gizmo::primitive::sizes::Range,
     /// The name the arrow is published under ([`crate::scenario::publish_handle`]).
     handle: &'static str,
     /// Esc took the pull back: the value stays until the button comes up.
@@ -3796,8 +3797,12 @@ fn drag_arrow_to(
             None if free => v,
             None => (v / step).round() * step,
         };
-        if !signed {
-            v = v.max(if free { 1e-3 } else { step });
+        let least = if free { 1e-3 } else { step };
+        let mut held = false;
+        if let Some(wall) = wall {
+            (v, held) = wall.range.hold(v, least);
+        } else if !signed {
+            v = v.max(least);
         }
         // A blend's size stops at the largest that fits, exactly: a pointer far past it (off the
         // window) would otherwise ask for a radius of metres (#18722).
@@ -3806,7 +3811,7 @@ fn drag_arrow_to(
             v = m;
         }
         // A stop on a face keeps its exact depth, not a rounded one.
-        *value = if free || stopped.is_some() || capped.is_some() { format_len(doc, v) } else { format_len_drag(doc, v, step, decimals) };
+        *value = if free || held || stopped.is_some() || capped.is_some() { format_len(doc, v) } else { format_len_drag(doc, v, step, decimals) };
         (tail, ts) = ends(v)?;
     }
     // Paint the value just read from this frame's pointer, including the value box anchor.

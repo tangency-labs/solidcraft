@@ -1,8 +1,8 @@
-//! A Box's, Cylinder's or Sphere's sizes as arrows in the model (#41195): one on each wall a size
+//! A base shape's sizes as arrows in the model (#41195): one on each wall a size
 //! moves, while the window is open, for a new shape and in Edit Feature. An arrow and its field
 //! are one value: a pull writes the field, and typing moves the arrow. They are the drag arrows
 //! every tool has (`drag_arrow_to`), standing on the wall; which wall moves, and what stays in
-//! place, is `place_gizmo::primitive::sizes`' to say.
+//! place, is `place_gizmo::primitive::sizes`' to say, for every shape alike.
 //!
 //! The arrow pulled last has its value beside it, in the canvas value box, to read while it is
 //! pulled and to type over afterwards. A parameter's name or a formula is never replaced by a
@@ -16,18 +16,18 @@ use solidcraft_theme::Tokens;
 use super::{ArrowLine, ArrowLook, BoxPlace, Wall};
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
-use crate::place_gizmo::primitive::{Size, sizes};
+use crate::place_gizmo::primitive::sizes::{Size, sizes, text_mut};
 use crate::viewport::Proj;
 
 /// An arrow shorter than this on screen (logical points) points at the viewer, or nearly.
 const SHORTEST: f32 = 10.0;
 
-/// The size whose arrow was pulled last, by its place in the fields, in the window opened as
-/// `opened`; `held` while that pull lasts.
+/// The size whose arrow ([`arrow_id`]) was pulled last, in the window opened as `opened`; `held`
+/// while that pull lasts.
 #[derive(Clone, Copy, Debug)]
 struct Pulled {
     opened: u64,
-    field: usize,
+    arrow: Id,
     held: bool,
 }
 
@@ -35,29 +35,33 @@ fn pulled_id() -> Id {
     Id::unique("sc_size_pulled")
 }
 
-fn arrow_id(field: usize) -> Id {
-    Id::unique("sc_size_arrow").with(field)
+/// The fields that can have an arrow, and the name it is published under for scenarios and the
+/// control channel.
+const HANDLES: [(&str, &str); 5] =
+    [("length", "size:length"), ("width", "size:width"), ("height", "size:height"), ("diameter", "size:diameter"), ("radius", "size:radius")];
+
+fn handle_name(key: &str) -> &'static str {
+    HANDLES.iter().find(|(k, _)| *k == key).map_or("size", |(_, name)| name)
+}
+
+/// The arrow of the field `key`: one for a diameter and its radius, which are one size.
+fn arrow_id(key: &str) -> Id {
+    Id::unique("sc_size_arrow").with(match key {
+        "radius" => "diameter",
+        key => key,
+    })
 }
 
 /// A click on an arrow is the view's (`view` is its response), which picks what lies under it: only
 /// a pull is the arrow's. egui gives no click to what is under a widget that takes drags.
 pub(crate) fn pass_click(app: &SolveApp, view: &mut egui::Response) {
-    let Some(Kind::Primitive { fields, .. }) = app.dialog.as_ref().map(|d| &d.kind) else { return };
+    if !matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Primitive { .. })) {
+        return;
+    }
     let Some(id) = view.ctx.drag_stopped_id() else { return };
-    let ours = (0..fields.len()).any(|field| arrow_id(field) == id);
+    let ours = HANDLES.iter().any(|(key, _)| arrow_id(key) == id);
     if ours && view.contains_pointer() && view.ctx.input(|i| i.pointer.primary_clicked()) {
         view.flags.insert(egui::response::Flags::CLICKED);
-    }
-}
-
-/// The name an arrow is published under for scenarios and the control channel.
-fn handle_name(key: &str) -> &'static str {
-    match key {
-        "length" => "size:length",
-        "width" => "size:width",
-        "height" => "size:height",
-        "radius" => "size:radius",
-        _ => "size:diameter",
     }
 }
 
@@ -97,15 +101,15 @@ pub(super) fn show(
         if let Some(line) = drawn {
             covered.push(super::arrow_grab(line.0, line.1));
         }
-        let id = arrow_id(size.field);
+        let id = arrow_id(size.key);
         // Only once it moves: a press alone is a click, and picks what is under it.
         let moved = ctx.data(|m| m.get_temp::<bool>(id.with("stem moved"))).unwrap_or(false);
         if moved && !d.drag_undo.rests() && crate::motion::primary_dragging(&ctx, id) {
             d.drag_undo.pulls();
-            pulled = Some(Pulled { opened: d.opened, field: size.field, held: true });
+            pulled = Some(Pulled { opened: d.opened, arrow: id, held: true });
             hangs = None;
         }
-        if pulled.is_some_and(|p| p.field == size.field) {
+        if pulled.is_some_and(|p| p.arrow == id) {
             hangs = drawn.or_else(|| proj.to_screen(wall(size, size.mm)).map(|at| (at, at))).map(|line| (*size, line));
         }
     }
@@ -130,9 +134,7 @@ pub(super) fn show(
     let place = BoxPlace { handles: Some(super::arrow_grab(tail, tip)), handle_obstacles: &obstacles, ..super::box_place(app, proj) };
     let rect = super::keep_in_view(super::past_arrow(tail, tip, super::box_size(ui, area, label, None)), place.view);
     let at = crate::place_gizmo::yield_box(ui, tip, super::clear_of_dialog(rect, place).min);
-    if let Kind::Primitive { fields, .. } = &mut d.kind
-        && let Some((_, text)) = fields.get_mut(size.field)
-    {
+    if let Some(text) = text_mut(d, size.key) {
         super::value_box_with(ui, label, text, at, pulled.held, false, BoxPlace { dialog: None, ..place });
     }
     if super::boxes_shown(&ctx)
@@ -160,7 +162,7 @@ fn pull(
     grid_ctx: solidcraft_engine::view::GridDrawContext,
 ) -> Option<(Pos2, Pos2)> {
     let l = size.mm.filter(|_| size.plain)?;
-    let id = arrow_id(size.field);
+    let id = arrow_id(size.key);
     let half_height = app.cam.half_height();
     let at = wall(size, Some(l));
     let tail = proj.to_screen(at)?;
@@ -171,8 +173,7 @@ fn pull(
     // On a small shape the wall is at the placement marker: the arrow starts past it.
     let clear_px = if crate::place_gizmo::drawn_at(tail) { crate::place_gizmo::arrow_clearance(app, d) } else { 0.0 };
     let rests = d.drag_undo.rests();
-    let Kind::Primitive { fields, .. } = &mut d.kind else { return None };
-    let (_, text) = fields.get_mut(size.field)?;
+    let text = text_mut(d, size.key)?;
     let t = Tokens::get();
     let line = ArrowLine {
         base: size.base,
@@ -186,7 +187,7 @@ fn pull(
         head_on_value: false,
         give_way: None,
         base_dot: false,
-        wall: Some(Wall { share: size.share, handle: handle_name(size.key), rests }),
+        wall: Some(Wall { share: size.share, range: size.range, handle: handle_name(size.key), rests }),
     };
     let decimals = app.preferences.length_decimals;
     let ink = [t.manipulator, t.accent];

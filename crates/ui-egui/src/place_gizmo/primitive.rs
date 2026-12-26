@@ -27,7 +27,6 @@ use std::sync::{Arc, Weak};
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
-use solidcraft_engine::doc::{FeatureKind, Mat, apply_vector};
 use solidcraft_engine::geom::prelude::*;
 
 use solidcraft_engine::Sel;
@@ -36,6 +35,8 @@ use super::{PlaceSource, Spec, circle, face_pick, rect};
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
 use crate::viewport::Hit;
+
+pub(crate) mod sizes;
 
 pub(super) static SPEC: Spec = Spec {
     name: "primitive",
@@ -246,146 +247,6 @@ fn frame(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
         "solid.cylinder" | "solid.coil" | "solid.cone" => Some((d.extra.get("base").and_then(|v| expr_point(app, v)).unwrap_or(Vec3::ZERO), axis())),
         _ => Some((d.extra.get("center").and_then(|v| expr_point(app, v)).unwrap_or(Vec3::ZERO), Vec3::Z)),
     }
-}
-
-/// A size of a Box, Cylinder or Sphere where its arrow in the model stands (#41195): the wall it
-/// moves is `share` of the size from `base` along `dir` (unit), so a pull by the pointer moves the
-/// wall by as much and the size by `1 / share` of it.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Size {
-    /// Its place in the dialog's fields, and its key there.
-    pub field: usize,
-    pub key: &'static str,
-    pub base: Vec3,
-    pub dir: Vec3,
-    pub share: f64,
-    /// The size (mm); `None` while the field holds none.
-    pub mm: Option<f64>,
-    /// The field is a plain number, which a pull may replace: a parameter's name or a formula
-    /// stays as written.
-    pub plain: bool,
-}
-
-/// The direction the arrow of a round size takes, for the point it stands at and the axis it is
-/// square to (a sphere has none).
-pub(crate) type Side<'a> = &'a dyn Fn(Vec3, Option<Vec3>) -> Option<Vec3>;
-
-/// The sizes of the open Box, Cylinder or Sphere dialog, for their arrows; none for any other
-/// dialog, or while its place is not known. What stays in place as a size changes is the box's
-/// corner (its centre, or the side on its face, when that places it), the cylinder's axis and
-/// bottom, and the sphere's centre.
-pub(crate) fn sizes(app: &SolveApp, d: &Dialog, side: Side<'_>) -> Vec<Size> {
-    let Kind::Primitive { cmd, fields, at, .. } = &d.kind else { return Vec::new() };
-    let found = match *cmd {
-        "solid.box" => box_walls(app, d, *at),
-        "solid.cylinder" => cylinder_walls(app, d, *at, side),
-        "solid.sphere" => sphere_wall(app, d, *at, side),
-        _ => None,
-    };
-    let of = |key: &str| match key {
-        "length" => Some(0),
-        "width" => Some(1),
-        "height" => Some(2),
-        "diameter" => Some(3),
-        "radius" => Some(4),
-        _ => None,
-    };
-    let Some(walls) = found else { return Vec::new() };
-    let size = |(field, (key, text)): (usize, &(&'static str, String))| {
-        let (base, dir, share) = (*walls.get(of(key)?)?)?;
-        let mm = crate::length_input::eval(&app.session.doc, text, ValueKind::Length).ok().filter(|v| v.is_finite() && *v >= 0.0);
-        Some(Size { field, key, base, dir, share, mm, plain: mm.is_some() && solidcraft_engine::doc::expr::is_literal(text) })
-    };
-    fields.iter().enumerate().filter_map(size).collect()
-}
-
-/// Where each size's wall moves, as [`Size`]'s `base`, `dir` and `share`, by length, width,
-/// height, diameter and radius.
-type Walls = [Option<(Vec3, Vec3, f64)>; 5];
-
-/// The placement stored under `key`, in the world. Edit Feature gives it as saved, in its
-/// component's frame, until it is changed (#2926): then `frame` takes it there.
-fn placed_point(app: &SolveApp, d: &Dialog, key: &str, saved: Option<&solidcraft_engine::doc::PointExpr>, frame: &Mat) -> Option<Vec3> {
-    let Some(v) = d.extra.get(key) else { return Some(Vec3::ZERO) };
-    let p = expr_point(app, v)?;
-    Some(if saved.is_some_and(|s| *v == crate::dialogs::pt_expr(s)) { solidcraft_engine::doc::apply_point(frame, p) } else { p })
-}
-
-/// The feature Edit Feature has open and the frame of its component; no feature for a new one.
-fn edited<'a>(app: &'a SolveApp, d: &Dialog) -> (Option<&'a FeatureKind>, Mat) {
-    let s = &app.session;
-    match d.editing.and_then(|(id, _)| s.doc.feature(id)) {
-        Some(f) if f.component != 0 && solidcraft_engine::frames::placed(s) => (Some(&f.kind), crate::dialogs::feature_frame(s, f.component)),
-        f => (f.map(|f| &f.kind), solidcraft_engine::doc::IDENTITY),
-    }
-}
-
-fn box_walls(app: &SolveApp, d: &Dialog, at: Option<(Vec3, Option<Vec3>)>) -> Option<Walls> {
-    const WORLD: [Vec3; 3] = [Vec3::X, Vec3::Y, Vec3::Z];
-    // A new box is square to the world, an edited one to its component, or turned in it.
-    let (kind, frame) = edited(app, d);
-    let (saved, turn) = match kind {
-        Some(FeatureKind::Box { corner, turn, .. }) => (Some(corner), *turn),
-        _ => (None, None),
-    };
-    let axes = WORLD.map(|a| apply_vector(&frame, turn.map_or(a, |t| apply_vector(&t, a))));
-    // How much of each size lies behind the point that stays in place.
-    let (point, behind) = match at {
-        // A picked place measures along the world's axes: a turned box has no arrows on it.
-        Some(_) if axes.iter().zip(WORLD).any(|(a, w)| a.dist(w) > 1e-9) => return None,
-        Some((p, n)) => (p, WORLD.map(|a| crate::dialogs::box_behind(n, a))),
-        None if d.extra.contains_key("center") => (placed_point(app, d, "center", saved, &frame)?, [0.5; 3]),
-        None => (placed_point(app, d, "corner", saved, &frame)?, [0.0; 3]),
-    };
-    let sizes = ["length", "width", "height"].map(|k| size(app, d, k));
-    // The way from that point to the middle of the box, along each axis.
-    let middle: [Vec3; 3] = std::array::from_fn(|i| axes[i] * (sizes[i] * (0.5 - behind[i])));
-    let wall = |i: usize| {
-        let base = (0..3).filter(|j| *j != i).fold(point, |p, j| p + middle[j]);
-        let (dir, share) = match behind[i] {
-            0.5 => (axes[i], 0.5),
-            1.0 => (-axes[i], 1.0),
-            _ => (axes[i], 1.0),
-        };
-        Some((base, dir, share))
-    };
-    Some([wall(0), wall(1), wall(2), None, None])
-}
-
-fn cylinder_walls(app: &SolveApp, d: &Dialog, at: Option<(Vec3, Option<Vec3>)>, side: Side<'_>) -> Option<Walls> {
-    let (kind, frame) = edited(app, d);
-    let (saved, saved_axis) = match kind {
-        Some(FeatureKind::Cylinder { base, axis, .. }) => (Some(base), Some(axis)),
-        _ => (None, None),
-    };
-    let axis = || {
-        let Some(v) = d.extra.get("axis") else { return Some(Vec3::Z) };
-        let axis = crate::dialogs::axis_now(&app.session, v)
-            .or_else(|| serde_json::from_value::<solidcraft_engine::schema::AxisDir>(v.clone()).ok().map(|a| a.0))?;
-        Some(if saved_axis.is_some_and(|s| *v == crate::dialogs::pt_expr(s)) { apply_vector(&frame, axis) } else { axis })
-    };
-    let (base, axis) = match at {
-        Some((p, Some(n))) => (p, n),
-        Some((p, None)) => (p, axis()?),
-        None => (placed_point(app, d, "base", saved, &frame)?, axis()?),
-    };
-    let middle = base + axis * (size(app, d, "height") * 0.5);
-    let round = |share: f64| Some((middle, side(middle, Some(axis))?, share));
-    Some([None, None, Some((base, axis, 1.0)), round(0.5), round(1.0)])
-}
-
-fn sphere_wall(app: &SolveApp, d: &Dialog, at: Option<(Vec3, Option<Vec3>)>, side: Side<'_>) -> Option<Walls> {
-    let (kind, frame) = edited(app, d);
-    let saved = match kind {
-        Some(FeatureKind::Sphere { center, .. }) => Some(center),
-        _ => None,
-    };
-    let centre = match at {
-        Some((p, _)) => p,
-        None => placed_point(app, d, "center", saved, &frame)?,
-    };
-    let dir = side(centre, None)?;
-    Some([None, None, None, Some((centre, dir, 0.5)), Some((centre, dir, 1.0))])
 }
 
 /// Stand the primitive on the face under the pointer, as a pre-selected face places it: through
