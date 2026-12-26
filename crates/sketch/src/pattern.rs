@@ -536,6 +536,7 @@ impl Sketch {
                 // Ends of the copy's own (a fillet or chamfer at its corner, #34813) move with
                 // its recorded points. Left behind, the solve would bend the original to them.
                 let own = self.instance_own_points(pattern, instance);
+                let corners = self.own_corners(instance, &own);
                 let before: Vec<_> = if own.is_empty() {
                     Vec::new()
                 } else {
@@ -578,9 +579,19 @@ impl Sketch {
                 }
                 let moved: Vec<_> = before.iter().filter_map(|(i, from)| Some((*from, self.point(*i)?))).collect();
                 if let Some(motion) = rigid_motion(&moved) {
-                    for i in own {
-                        if let Some(point) = self.points.get_mut(i) {
-                            point.pos = motion(point.pos);
+                    // A round keeps its size when the copy is scaled, so its points keep their
+                    // place at their corner: turned with the copy, and shifted as the corner is.
+                    let shifts: Vec<_> = corners
+                        .iter()
+                        .filter_map(|corner| {
+                            let from = before.iter().find(|(i, _)| Some(*i) == *corner)?.1;
+                            Some((*corner, self.point((*corner)?)? - motion(from)))
+                        })
+                        .collect();
+                    for (i, corner) in own.iter().zip(&corners) {
+                        let shift = shifts.iter().find(|(c, _)| c == corner).map_or(Vec2::ZERO, |(_, shift)| *shift);
+                        if let Some(point) = self.points.get_mut(*i) {
+                            point.pos = motion(point.pos) + shift;
                         }
                     }
                 }
@@ -588,6 +599,61 @@ impl Sketch {
         }
         self.refresh_pattern_shapes();
     }
+
+    /// After a scale or stretch of pattern originals: fit each copy's own rounds and bevels
+    /// (#34813) to the copy's new shape, with everything else held. Their sizes and tangencies
+    /// then hold before the solve, which would otherwise bend the original to restore them.
+    /// Refused when one no longer fits its copy's curves.
+    pub fn settle_pattern_rounds(&mut self) -> Result<(), SketchError> {
+        let mut own = std::collections::BTreeSet::new();
+        for pattern in &self.patterns {
+            for instance in &pattern.instances {
+                own.extend(self.instance_own_points(pattern, instance));
+            }
+        }
+        let own: Vec<usize> = own.into_iter().filter(|i| self.points.get(*i).is_some_and(|p| !p.fixed && p.link.is_none())).collect();
+        if own.is_empty() {
+            return Ok(());
+        }
+        let free: std::collections::HashSet<usize> = own.iter().copied().collect();
+        let mut held = self.clone();
+        held.patterns.clear();
+        held.constraints.retain(|k| !k.driven && self.constraint_points(&k.kind).iter().any(|p| free.contains(p)));
+        let off = (0..held.constraints.len()).any(|i| crate::constraint_residual(&held, i).is_some_and(|r| r > 1e-9));
+        if !off {
+            return Ok(());
+        }
+        for (i, point) in held.points.iter_mut().enumerate() {
+            point.fixed = !free.contains(&i);
+        }
+        let fits = crate::solve(&mut held).ok();
+        for instance in self.patterns.iter().flat_map(|p| &p.instances) {
+            let cs: Vec<usize> = instance.curves.iter().filter_map(|id| self.curve_index(id)).collect();
+            let ends = self.kept_corners(&cs, &self.recorded_copies(instance));
+            for line in &cs {
+                let Some(CurveKind::Line { a, b }) = self.curves.get(*line).map(|c| &c.kind) else { continue };
+                let sharp = |end: usize| ends.iter().find(|(l, e, _)| l == line && *e == end).map_or(end, |(_, _, corner)| *corner);
+                if sharp(*a) == *a && sharp(*b) == *b {
+                    continue;
+                }
+                let (Some(a0), Some(b0), Some(a1), Some(b1)) = (held.point(sharp(*a)), held.point(sharp(*b)), held.point(*a), held.point(*b)) else {
+                    continue;
+                };
+                if (b1 - a1).dot(b0 - a0) <= 0.0 {
+                    return Err(SketchError::Invalid("a fillet or chamfer of a pattern copy does not fit the copy at this size".into()));
+                }
+            }
+        }
+        if fits {
+            for i in own {
+                if let (Some(point), Some(at)) = (self.points.get_mut(i), held.point(i)) {
+                    point.pos = at;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// A trim or break that opens circle `ci` into arcs leaves it no radius of its own for a
     /// pattern radius relation to follow, so the relations naming it go, and with them their
     /// patterns' association, as a trimmed line copy's removed end breaks it (#27474). The
@@ -646,6 +712,17 @@ impl Sketch {
         } else {
             pattern.instances.iter().flat_map(|i| &i.points).filter_map(|(seed, _)| self.resolve_point(seed)).collect()
         };
+        for (_, end, corner) in self.kept_corners(cs, &recorded) {
+            trimmed.push((end, corner));
+        }
+        trimmed
+    }
+
+    /// The ends of the curves `cs` that a fillet or chamfer cut, as (curve, end, corner): the end
+    /// is not among the `recorded` points, and the corner is the one of them kept on that curve
+    /// as a virtual sharp corner, on that end's side.
+    fn kept_corners(&self, cs: &[usize], recorded: &std::collections::HashSet<usize>) -> Vec<(usize, usize, usize)> {
+        let mut trimmed = Vec::new();
         for c in cs {
             let Some((a, b)) = self.curves.get(*c).and_then(|c| c.kind.ends()) else { continue };
             for (end, other) in [(a, b), (b, a)] {
@@ -664,25 +741,83 @@ impl Sketch {
                     .filter(|(_, side)| *side < 0.0)
                     .min_by(|x, y| x.1.total_cmp(&y.1));
                 if let Some((corner, _)) = corner {
-                    trimmed.push((end, corner));
+                    trimmed.push((*c, end, corner));
                 }
             }
         }
         trimmed
     }
 
+    /// The recorded points of copy `instance`.
+    fn recorded_copies(&self, instance: &PatternInstance) -> std::collections::HashSet<usize> {
+        instance.points.iter().filter_map(|(_, id)| self.resolve_point(id)).collect()
+    }
+
+    /// For each of copy `instance`'s `own` points, the copy's corner it was cut from: a round's
+    /// centre goes with the corner of the round's ends.
+    fn own_corners(&self, instance: &PatternInstance, own: &[usize]) -> Vec<Option<usize>> {
+        if own.is_empty() {
+            return Vec::new();
+        }
+        let cs: Vec<usize> = instance.curves.iter().filter_map(|id| self.curve_index(id)).collect();
+        let ends = self.kept_corners(&cs, &self.recorded_copies(instance));
+        let at = |p: usize| ends.iter().find(|(_, end, _)| *end == p).map(|(_, _, corner)| *corner);
+        let rounds: Vec<Vec<usize>> = self
+            .curves
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !cs.contains(i))
+            .map(|(_, c)| c.kind.point_ids())
+            .filter(|ps| ps.iter().any(|p| at(*p).is_some()))
+            .collect();
+        own.iter().map(|p| at(*p).or_else(|| rounds.iter().find(|ps| ps.contains(p))?.iter().find_map(|q| at(*q)))).collect()
+    }
+
+    /// The rounds and bevels at the corners of `trimmed` (each end with its corner), as (curve,
+    /// corner): a curve that joins the two ends of one corner.
+    fn corner_rounds(&self, trimmed: &[(usize, usize)]) -> Vec<(usize, usize)> {
+        let at = |p: usize| trimmed.iter().find(|(end, _)| *end == p).map(|(_, corner)| *corner);
+        let joins = |c: &Curve| {
+            let (a, b) = c.kind.ends()?;
+            at(a).filter(|corner| a != b && at(b) == Some(*corner))
+        };
+        self.curves.iter().enumerate().filter_map(|(i, c)| Some((i, joins(c)?))).collect()
+    }
+
+    /// The rounds and bevels of patterns' originals that go with the curves `cs`, and are not
+    /// among them: both curves such a round joins are. Left behind when they move, it would bend
+    /// the original and every copy of it (#34813).
+    pub fn pattern_rounds_of(&self, cs: &[usize]) -> Vec<usize> {
+        let mut rounds = Vec::new();
+        for pattern in &self.patterns {
+            let seeds: Vec<usize> = pattern.entities.iter().filter_map(|id| self.curve_index(id)).collect();
+            for (round, _) in self.corner_rounds(&self.trimmed_ends(&seeds, pattern)) {
+                let Some(kind) = self.curves.get(round).map(|c| &c.kind) else { continue };
+                let Some((a, b)) = kind.ends() else { continue };
+                let whole = seeds.iter().all(|s| cs.contains(s) || !self.curves.get(*s).is_some_and(|c| c.kind.uses(a) || c.kind.uses(b)));
+                let free = kind.point_ids().iter().all(|p| self.points.get(*p).is_some_and(|p| !p.fixed && p.link.is_none()));
+                if whole && free && !cs.contains(&round) && !rounds.contains(&round) {
+                    rounds.push(round);
+                }
+            }
+        }
+        rounds
+    }
+
     /// The virtual sharp corners of patterns' originals that go with the curves `cs`: every
-    /// curve such a corner was cut from is one of them (#34813).
+    /// curve such a corner was cut from is one of them, and so is its round or bevel (#34813).
     pub fn pattern_corners_of(&self, cs: &[usize]) -> Vec<usize> {
         let mut corners = Vec::new();
         for pattern in &self.patterns {
             let seeds: Vec<usize> = pattern.entities.iter().filter_map(|id| self.curve_index(id)).collect();
-            for (_, corner) in self.trimmed_ends(&seeds, pattern) {
+            let trimmed = self.trimmed_ends(&seeds, pattern);
+            let rounds = self.corner_rounds(&trimmed);
+            for (_, corner) in trimmed {
                 let free = self.points.get(corner).is_some_and(|p| !p.fixed && p.link.is_none());
                 let whole = self.constraints.iter().all(|k| match k.kind {
                     ConstraintKind::PointOnCurve { p, c } => p != corner || cs.contains(&c),
                     _ => true,
-                });
+                }) && rounds.iter().all(|(round, at)| *at != corner || cs.contains(round));
                 if free && whole && !corners.contains(&corner) {
                     corners.push(corner);
                 }

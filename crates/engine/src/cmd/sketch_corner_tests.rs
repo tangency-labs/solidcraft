@@ -2245,3 +2245,76 @@ fn moving_the_original_keeps_its_shape_when_a_copy_is_rounded() {
     let arc = sketch.curve_index(&fillet).unwrap();
     assert!((sketch.radius(arc).unwrap() - 4.0).abs() < 1e-6);
 }
+
+/// The point of line `id` at each end.
+fn line_ends(sketch: &solidcraft_sketch::Sketch, id: &str) -> [Vec2; 2] {
+    let Some(CurveKind::Line { a, b }) = sketch.curve_index(id).and_then(|i| sketch.curves.get(i)).map(|c| c.kind.clone()) else { panic!("{id}") };
+    [sketch.point(a).unwrap(), sketch.point(b).unwrap()]
+}
+
+/// Scaling a pattern's original gives it exactly the size asked for while a copy has a fillet
+/// or chamfer, and the copies follow. The round keeps its own size, as the dimension it has. A
+/// scale the round has no room for is refused and changes nothing.
+#[test]
+fn scaling_the_original_is_exact_when_a_copy_is_rounded() {
+    let (tip, half) = (24.866f64, 11.159f64);
+    // Half the angle at the tip, and what a cut takes off there.
+    let angle = (half / tip).atan();
+    let fillet = 1.94f64.powi(2) * (1.0 / angle.tan() - (std::f64::consts::FRAC_PI_2 - angle));
+    let chamfer = 1.94f64.powi(2) * (2.0 * angle).sin() / 2.0;
+    let cuts = [
+        ("sketch.fillet", json!({"points":["p2"],"radius":1.94}), fillet),
+        ("sketch.chamfer.equal_distance", json!({"points":["p2"],"distance":1.94}), chamfer),
+    ];
+    for (cmd, params, cut) in cuts {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points":[[60,-half],[60.0 + tip,0],[60,half],[60,-half]],"ids":["al0","al1","al2"]}));
+        run(&mut s, "sketch.pattern.rectangular", json!({"entities":["al0","al1","al2"],"count":3,"spacing":"100 mm","dir":[1,0]}));
+        run(&mut s, cmd, params);
+        let scale = |k: f64| json!({"entities":["al0","al1","al2"],"base":[60,0],"factor":k});
+        let before = sk(&s);
+        assert!(s.execute("sketch.scale", &scale(0.05)).is_err(), "{cmd}: no room for the cut");
+        assert!(sk(&s) == before, "{cmd}: a refused scale changes nothing");
+        run(&mut s, "sketch.scale", scale(0.8));
+        assert!(solved(&s));
+        let sketch = sk(&s);
+        assert_eq!(sketch.patterns.len(), 1, "the pattern is kept");
+        closed_outlines(&sketch);
+        let (a, b, c) = (Vec2::new(60.0, -0.8 * half), Vec2::new(60.0 + 0.8 * tip, 0.0), Vec2::new(60.0, 0.8 * half));
+        for (id, ends) in [("al0", [a, b]), ("al1", [b, c]), ("al2", [c, a])] {
+            for (p, q) in line_ends(&sketch, id).into_iter().zip(ends) {
+                assert!(p.dist(q) < 1e-6, "{cmd}: {id} ends at ({}, {}), not ({}, {})", p.x, p.y, q.x, q.y);
+            }
+        }
+        let expected = 3.0 * half * tip * 0.64 - cut;
+        assert!((area(&s) - expected).abs() < 1e-5, "{cmd}: {} is not {expected}", area(&s));
+    }
+}
+
+/// Moving only the lines of a rounded original takes its round along: the original and every
+/// copy keep their shape, with closed outlines. Left behind, the round would bend them all.
+#[test]
+fn moving_only_the_lines_of_a_rounded_original_takes_its_round_along() {
+    for (cmd, params) in [
+        ("sketch.fillet", json!({"points":["al0.end"],"radius":2.423})),
+        ("sketch.chamfer.equal_distance", json!({"points":["al0.end"],"distance":2.423})),
+    ] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points":[[60,-6.697],[91.139,0],[60,6.697],[60,-6.697]],"ids":["al0","al1","al2"]}));
+        run(&mut s, "sketch.pattern.rectangular", json!({"entities":["al0","al1","al2"],"count":5,"spacing":"100 mm","dir":[1,0]}));
+        run(&mut s, cmd, params);
+        let (before, was) = (sk(&s), area(&s));
+        run(&mut s, "sketch.move", json!({"entities":["al0","al1","al2"],"translate":[-2.091,0.799]}));
+        assert!(solved(&s));
+        let sketch = sk(&s);
+        closed_outlines(&sketch);
+        assert!((area(&s) - was).abs() < 1e-6, "{cmd}: {} is not {was}", area(&s));
+        let by = Vec2::new(-2.091, 0.799);
+        for c in &before.curves {
+            let CurveKind::Line { .. } = c.kind else { continue };
+            for (p, q) in line_ends(&sketch, &c.id).into_iter().zip(line_ends(&before, &c.id)) {
+                assert!(p.dist(q + by) < 1e-6, "{cmd}: {} ends at ({}, {})", c.id, p.x, p.y);
+            }
+        }
+    }
+}

@@ -7309,6 +7309,9 @@ fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
         let point_ids = |sk: &Sketch, qs: &[usize]| qs.iter().filter_map(|q| sk.points.get(*q).map(|x| x.id.clone())).collect::<Vec<_>>();
         // A pick of a group member moves the whole group once. A copy of a whole group is a new
         // group of its own, with an axis of its own; a copy of part of one is plain geometry.
+        if !copy && z == 0.0 {
+            cs.extend(sk.pattern_rounds_of(&cs));
+        }
         let groups = if copy { whole_groups(sk, &mut cs, &links) } else { with_groups(sk, &mut cs, &ps, true) };
         if copy {
             let mut seen = std::collections::BTreeSet::new();
@@ -7478,6 +7481,9 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
         if stretched && !links.is_empty() {
             return Err(bad(cmd, "a different width and height cannot keep a text; scale it evenly with `factor`"));
         }
+        if !stretched {
+            cs.extend(sk.pattern_rounds_of(&cs));
+        }
         let mut groups = with_groups(sk, &mut cs, &ps, true);
         with_ellipse_axes(sk, &mut cs);
         groups.extend(with_groups(sk, &mut cs, &ps, true));
@@ -7510,6 +7516,7 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
         sk.hold_added(&groups, &before);
         scale_dimensions(sk, doc, &cs, &moved, k)?;
         released.extend(release_broken(sk, &held));
+        sk.settle_pattern_rounds().map_err(|e| bad(cmd, e.to_string()))?;
         // An arc's centre or a fit spline's inner point that nothing uses any more goes with the
         // curve it was part of.
         if !centres.is_empty() {
@@ -7807,6 +7814,7 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
         // A text scales from its source, as Transform scales it, instead of its outline points
         // being refused as projected.
         let (links, text_points) = take_texts(sk, &string_list(cmd, p, "entities")?, &mut cs, &mut ps);
+        cs.extend(sk.pattern_rounds_of(&cs));
         let mut groups = with_groups(sk, &mut cs, &ps, true);
         with_ellipse_axes(sk, &mut cs);
         groups.extend(with_groups(sk, &mut cs, &ps, true));
@@ -7828,6 +7836,7 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
         let moved = [involved_points(sk, &cs, &ps), text_points].concat();
         scale_dimensions(sk, doc, &cs, &moved, k)?;
         release_broken(sk, &held);
+        sk.settle_pattern_rounds().map_err(|e| bad(cmd, e.to_string()))?;
         cs.extend(text_curves);
         Ok(ids_of(sk, &cs))
     })?;
