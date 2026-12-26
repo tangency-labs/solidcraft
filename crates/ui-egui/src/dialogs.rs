@@ -14749,7 +14749,7 @@ fn blend_edge_refill(
         .bodies
         .iter()
         .filter(|b| body.is_none_or(|name| b.name == name))
-        .filter_map(|b| solidcraft_engine::doc::blend_edge_by_name(b, f, edges, i).map(|hit| (b, hit)))
+        .filter_map(|b| solidcraft_engine::doc::blend_edge_by_name(&s.doc, b, f, edges, i).map(|hit| (b, hit)))
         .min_by(|(_, a), (_, b)| a.point.dist(point).total_cmp(&b.point.dist(point)))?;
     world_sel(s, &st, b, hit.edge, hit.point, true)
 }

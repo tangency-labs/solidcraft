@@ -275,7 +275,7 @@ fn record_refs(out: &mut Vec<(String, bool)>, s: &Session, f: &Feature) {
         // took the lost edge's place is still reported as gone.
         let as_blended = |b: &ModelBody, k: usize| match &f.kind {
             FeatureKind::Fillet { edges, .. } | FeatureKind::Chamfer { edges, .. } => {
-                solidcraft_engine::doc::blend_edge_by_name(b, f, edges, k).filter(|hit| hit.on_point)
+                solidcraft_engine::doc::blend_edge_by_name(doc, b, f, edges, k).filter(|hit| hit.on_point)
             }
             _ => None,
         };
