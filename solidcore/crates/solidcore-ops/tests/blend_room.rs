@@ -5909,3 +5909,56 @@ fn a_blend_ending_on_a_notch_s_round_wall_follows_it_below_the_notch_s_floor() {
         }
     }
 }
+
+/// SolidCraft #36046: beside a second notch narrower than the blend, the blend follows no wall and
+/// ends flat at both notches, instead of running on past the narrow one along an edge nobody
+/// picked. A 60 x 20 x 20 bar with a wide shallow notch of radius 6.65 about (12, 0) and a narrow
+/// one about (48, 0), the front top edge between them blended at 5.44. The section of the blend,
+/// `(1 - pi / 4) r^2` for a round and `r^2 / 2` for a chamfer, runs between the notches' openings
+/// in the front, at `x = 18.65` and at 48 less the narrow notch's radius at the top. The narrow
+/// notch is deeper or shallower than the blend, with a round or a conical wall.
+#[test]
+fn a_blend_beside_a_notch_narrower_than_itself_does_not_run_on_past_it() {
+    all_fixes();
+    let r = 5.44;
+    for (kind, section) in [
+        (Blend::Round, (1.0 - std::f64::consts::FRAC_PI_4) * r * r),
+        (Blend::Chamfer, r * r / 2.0),
+    ] {
+        for (radius, depth, taper) in [
+            (3.53, 5.49, 0.0),
+            (2.0, 8.0, 0.0),
+            (3.53, 4.0, 0.0),
+            (3.53, 4.0, 1.0),
+            (2.0, 5.49, 1.0),
+        ] {
+            let label = format!("{kind:?}, narrow notch {radius} by {depth}, taper {taper}");
+            let height = depth + 5.0;
+            let wide = make_cylinder([12.0, 0.0, 17.39], 6.65, 7.61).unwrap();
+            let at = [48.0, 0.0, 20.0 - depth];
+            let narrow = if taper > 0.0 {
+                make_cone(at, radius, radius + taper, height).unwrap()
+            } else {
+                make_cylinder(at, radius, height).unwrap()
+            };
+            let mut b = make_box([0.0; 3], [60.0, 20.0, 20.0]).unwrap();
+            for notch in [wide, narrow] {
+                b = boolean::boolean(b, notch, BooleanOp::Subtract)
+                    .unwrap()
+                    .unwrap();
+            }
+            let before = b.volume(1e-12).unwrap();
+            let e = edge_at(&b, [30.0, 0.0, 20.0]);
+            blend(&b, kind, &[e], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{label}: {report}");
+            let got = before - b.volume(1e-12).unwrap();
+            let want = section * (48.0 - radius - taper * depth / height - 18.65);
+            assert!(
+                (got - want).abs() < 1e-6 * want,
+                "{label}: took off {got}, not {want}"
+            );
+        }
+    }
+}

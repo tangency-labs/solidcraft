@@ -2256,6 +2256,61 @@ fn returns_to_its_face(
     Ok(false)
 }
 
+/// Whether the sheet runs on past an end of a blended edge and along an edge of `target` nobody
+/// picked: one between the same two faces as the blended edge, beyond a gap such as a notch
+/// narrower than the blend, with a rail of the sheet beside its middle on both faces. A rail
+/// further off than twice the blended edge's own is not beside it: the faces meet again there.
+/// `on_faces` are the faces of `target` each of `lamina_edges` lies on.
+fn runs_along_an_unpicked_edge(
+    k: &Kernel,
+    target: &Brep,
+    sheet: &Brep,
+    lamina_edges: &[EdgeId],
+    on_faces: &[Vec<FaceId>],
+    blended_edges: &[EdgeId],
+) -> Result<bool> {
+    // the distance from the middle of `e` to the nearest rail on `f` that passes beside it
+    let beside = |e: EdgeId, f: FaceId| -> Result<Option<f64>> {
+        let mid = edge_curve(k, target, e)?
+            .evaluate_point(k, edge::interval(target, e)?.evaluate(0.5))?;
+        let mut nearest: Option<f64> = None;
+        for (&rail, on) in lamina_edges.iter().zip(on_faces) {
+            if !on.contains(&f) {
+                continue;
+            }
+            let (c, ivl) = (edge_curve(k, sheet, rail)?, edge::interval(sheet, rail)?);
+            let Some((t, d)) = drop_on(k, &c, &ivl, mid)? else {
+                continue;
+            };
+            if t > ivl.min() && t < ivl.max() && nearest.is_none_or(|n| d < n) {
+                nearest = Some(d);
+            }
+        }
+        Ok(nearest)
+    };
+    let edges = crate::topology::brep::p1::edges(target, None)?;
+    for &blended in blended_edges {
+        let own = edge::faces(target, blended, None)?;
+        for &e in edges.iter().filter(|e| !blended_edges.contains(e)) {
+            let sides = edge::faces(target, e, None)?;
+            if sides.len() != 2 || !sides.iter().all(|f| own.contains(f)) {
+                continue;
+            }
+            let mut along = true;
+            for &f in &sides {
+                along &= match (beside(e, f)?, beside(blended, f)?) {
+                    (Some(d), Some(own)) => d <= 2.0 * own,
+                    _ => false,
+                };
+            }
+            if along {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Whether edge `e` of `sheet`, on `wall`, runs past the end of face `f`'s own surface: at one
 /// of the five points [`edge_on_surface`] looks at, farther from that surface than from the wall
 /// continued by more than `tol`.
@@ -4183,6 +4238,20 @@ impl FilletSession<'_> {
                 }
             }
             on_faces.push(on);
+        }
+        // a sheet that runs on past an end of its blended edge (past a notch narrower than the
+        // blend there) takes off an edge nobody picked: such a blend follows no wall
+        if !end_walls.is_empty()
+            && runs_along_an_unpicked_edge(
+                k,
+                self.objects.target,
+                &sheet,
+                &lamina_edges,
+                &on_faces,
+                blended_edges,
+            )?
+        {
+            end_walls.clear();
         }
         // such lines that an extension of the wall runs along whole: the extension ends the wall
         // there. Imprinted on the wall, one this near its rim would cut the rim in pieces.
