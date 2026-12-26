@@ -13,8 +13,8 @@ use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
 use crate::params::{
-    UNKNOWN_COMMAND, bad, bool_, direction3, expr, expr_problem, opt_vec3, pattern_skip, req_expr, str_, string_list, string_list_or_default, vec2,
-    vec3,
+    UNKNOWN_COMMAND, bad, bool_, direction3, expr, expr_problem, name_or_id_values, opt_vec3, pattern_skip, req_expr, str_, string_list,
+    string_list_or_default, vec2, vec3,
 };
 use crate::schema::face_edits::{DeleteFaceParams, OffsetFaceParams, TransformFaceParams};
 use crate::schema::features::SweepParams;
@@ -307,7 +307,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&PATTERN_RECTANGULAR_CONTRACT)
         .output(output_schema_for::<PatternResult>)
         .params(concat!(
-            "features: [names] | bodies: [names] | components: [names] | faces: [[x,y,z] | face names] (body?: the faces of a pocket, hole or boss, ",
+            "features: [names or ids] | bodies: [names] | components: [names] | faces: [[x,y,z] | face names] (body?: the faces of a pocket, hole or boss, ",
             "which is copied and cut from or joined to their body); ",
             "body_name_start?: integer >= 0 (default 1); body_name_template?: string template (body or feature copies, join false; {i} starts at body_name_start (default 1); {j} required for multiple new bodies per feature copy; original unchanged); ",
             "dir1: [x,y,z]; ",
@@ -337,7 +337,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&PATTERN_CIRCULAR_CONTRACT)
         .output(output_schema_for::<PatternResult>)
         .params(concat!(
-            "features: [names] | bodies: [names] | components: [names] | faces: [[x,y,z] | face names] (body?: the faces of a pocket, hole or boss, ",
+            "features: [names or ids] | bodies: [names] | components: [names] | faces: [[x,y,z] | face names] (body?: the faces of a pocket, hole or boss, ",
             "which is copied and cut from or joined to their body); ",
             "body_name_start?: integer >= 0 (default 1); body_name_template?: string template (body or feature copies, join false; {i} starts at body_name_start (default 1); {j} required for multiple new bodies per feature copy; original unchanged); ",
             "axis: X|Y|Z | construction axis name (followed when edited) | {origin, dir} (origin coordinates may be length expressions; the pattern follows them) | {edge|face: [x,y,z]} (a straight or circular edge, or a cylinder, cone or torus face: about its axis, followed as the model changes) | {sketch, curve} (a line of a sketch, followed as the sketch changes); ",
@@ -355,7 +355,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&PATTERN_PATH_CONTRACT)
         .output(output_schema_for::<PatternResult>)
         .params(concat!(
-            "features: [names] | bodies: [names]; ",
+            "features: [names or ids] | bodies: [names]; ",
             "body_name_start?: integer >= 0 (default 1); body_name_template?: string template (body or feature copies, join false; {i} starts at body_name_start (default 1); {j} required for multiple new bodies per feature copy; original unchanged); ",
             "path_sketch: sketch; ",
             "path: [curve ids in order]; ",
@@ -375,7 +375,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&MIRROR_CONTRACT)
         .output(output_schema_for::<MirrorResult>)
         .params(concat!(
-            "features: [names] | bodies: [names] (combine?: join with the original; placements?: [[occurrence ids]] one per body to pick exact placements); ",
+            "features: [names or ids] | bodies: [names] (combine?: join with the original; placements?: [[occurrence ids]] one per body to pick exact placements); ",
             "plane: XY|XZ|YZ|construction plane name or id|{face, body?, index?, path?, fixed?}|{origin, normal}|{origin, x_dir, y_dir} (follows a picked face, a construction plane or length expressions in an explicit origin) | ",
             "components: [component or occurrence names] places whole components again as their mirror image (as?: instance|opposite_hand; symmetry?: auto|X|Y|Z; follow?: bool; see component.mirror)",
             feature_common_doc!(),
@@ -5897,15 +5897,20 @@ pub(super) fn copy_keeps_appearance_for(
 }
 
 fn source_features(s: &Session, p: &Value, cmd: &str) -> Result<Vec<solidcraft_doc::FeatureId>> {
-    let names = string_list(cmd, p, "features")?;
-    if names.is_empty() {
+    let keys = name_or_id_values(cmd, p, "features")?;
+    if keys.is_empty() {
         return Err(bad(cmd, "`features` must list features to copy"));
     }
     // Names stay input only: the feature stores its seeds by id (#1134), resolved the way
     // evaluation used to resolve them (a shared sketch name does not win over the geometry).
     // The seed is found in the component that asks for it, since a name belongs to the
-    // component that holds the feature (#11258).
-    names.iter().map(|n| s.doc.seed_feature_in(n, s.active_component).map(|f| f.id.into()).map_err(|e| bad(cmd, e.to_string()))).collect()
+    // component that holds the feature (#11258). A number is an id, as in the timeline's commands.
+    keys.iter()
+        .map(|key| match key.as_str() {
+            Some(name) => s.doc.seed_feature_in(name, s.active_component).map(|f| f.id.into()).map_err(|e| bad(cmd, e.to_string())),
+            None => super::edit::feature_id(s, Some(key), cmd).map(Into::into),
+        })
+        .collect()
 }
 
 /// An axis line from its parameter, with what it follows: an edge or round face of the model
@@ -6528,7 +6533,7 @@ fn pattern_sources(s: &Session, p: &Value, cmd: &str) -> Result<(Vec<solidcraft_
         if cmd == PATH_PATTERN {
             return Err(bad(cmd, "Pattern on Path copies features, bodies or components: for faces use Rectangular or Circular Pattern"));
         }
-        if !string_list(cmd, p, "features")?.is_empty()
+        if !name_or_id_values(cmd, p, "features")?.is_empty()
             || !string_list(cmd, p, "bodies")?.is_empty()
             || !string_list(cmd, p, "components")?.is_empty()
             || !pattern_occurrences(p, cmd)?.is_empty()

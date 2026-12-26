@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use super::check::whole;
 use super::component::{MirrorAsSchema, MirrorComponentsResult, MirrorSymmetrySchema, mirror_as, mirror_symmetry};
-use super::config::NameList;
+use super::config::{NameList, NameOrIdList};
 use super::motion::require;
 use super::types::{
     AngleExpr, AxisDirExpr, ChamferCornerParam, ChamferOverflowParam, CombineOperation, ConventionParam, Direction3, DirectionParam,
@@ -1401,9 +1401,9 @@ pub struct PlaneAtAngleParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MirrorParams {
-    /// The features to mirror, by name. Read when `bodies` lists none.
+    /// The features to mirror, by name or id. Read when `bodies` lists none.
     #[serde(default)]
-    pub features: Option<NameList>,
+    pub features: Option<NameOrIdList>,
     /// The bodies to mirror, by name as the viewport shows them (or explicitly qualified as
     /// `NAME (Occ:1)`): a further instance's copy goes where that instance is.
     #[serde(default)]
@@ -1752,9 +1752,9 @@ pub struct PatternCircularParams {
     /// First copy index for {i}, default 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_name_start: Option<u64>,
-    /// The features to copy, by name. Used when `bodies` and `components` are left out or empty.
+    /// The features to copy, by name or id. Used when `bodies` and `components` are left out or empty.
     #[serde(default)]
-    pub features: Option<NameList>,
+    pub features: Option<NameOrIdList>,
     /// The bodies to copy, by name. Used when `components` is left out or empty.
     #[serde(default)]
     pub bodies: Option<NameList>,
@@ -2044,9 +2044,9 @@ pub struct PatternRectangularParams {
     /// First copy index for {i}, default 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_name_start: Option<u64>,
-    /// The features to copy, by name. Used when `bodies` and `components` are left out or empty.
+    /// The features to copy, by name or id. Used when `bodies` and `components` are left out or empty.
     #[serde(default)]
-    pub features: Option<NameList>,
+    pub features: Option<NameOrIdList>,
     /// The bodies to copy, by name. Used when `components` is left out or empty.
     #[serde(default)]
     pub bodies: Option<NameList>,
@@ -2331,9 +2331,9 @@ pub struct PatternPathParams {
     /// First copy index for {i}, default 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_name_start: Option<u64>,
-    /// The features to copy, by name. Used when `bodies` and `components` are left out or empty.
+    /// The features to copy, by name or id. Used when `bodies` and `components` are left out or empty.
     #[serde(default)]
-    pub features: Option<NameList>,
+    pub features: Option<NameOrIdList>,
     /// The bodies to copy, by name. Used when `components` is left out or empty.
     #[serde(default)]
     pub bodies: Option<NameList>,
