@@ -941,7 +941,11 @@ fn closed_from<'a>(b: &Brep, m: &Moved<'_>, sides: &[&'a RimEdge]) -> Result<Opt
             let Some((chain, onward)) = rest.split_at_checked(len) else {
                 break;
             };
-            let Some(q) = onward.first().or(sides.first()).filter(|q| q.straight) else {
+            let Some(q) = onward
+                .first()
+                .or_else(|| sides.first())
+                .filter(|q| q.straight)
+            else {
                 continue;
             };
             if let Some(lines) = closing(b, m, p, chain, q, sides)? {
