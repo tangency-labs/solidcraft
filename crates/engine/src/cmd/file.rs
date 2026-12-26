@@ -3764,7 +3764,7 @@ fn temp_folder_save_warning(temp: &std::path::Path) -> String {
 fn save_limit_warning(bytes: usize, over_expanded_limit: bool) -> Option<String> {
     let limit = solidcraft_io::limits::max_design_bytes();
     let reason = if bytes > limit {
-        format!("Saved, but the design is {} MB, over the {} MB \"Largest file to open\" limit:", bytes >> 20, limit >> 20)
+        format!("Saved, but the design is {} MB, over the {} MB design file limit.", bytes >> 20, limit >> 20)
     } else if over_expanded_limit {
         "Design saved. Reopening it requires a higher file-size limit for its unpacked contents.".to_owned()
     } else {
@@ -5493,6 +5493,12 @@ fn write_export_reply(
 /// authorized as a new destination ([`solidcraft_io::vfs::create_new_dir_all`]), so a folder
 /// outside the folders an agent may use is refused, as a file there is.
 fn make_export_folder(path: &str) -> Result<()> {
+    // A file that is already there, and a destination the scope allows (a link to an allowed file
+    // included, which the writer replaces in place), has its folder: that folder is not one
+    // the export has to make or authorize.
+    if solidcraft_io::vfs::check_new(path).is_ok() && std::fs::symlink_metadata(path).is_ok() {
+        return Ok(());
+    }
     let Some(folder) = std::path::Path::new(path).parent().filter(|folder| !folder.as_os_str().is_empty()) else {
         return Ok(());
     };
@@ -6382,7 +6388,8 @@ fn export_obj(s: &Session, path: &str, bodies: &[String], quality: solidcraft_io
 /// gives an image texture is refused: the file has no place for it, and writing the body without
 /// it would show it wrongly.
 fn export_glb(s: &Session, cmd: &str, path: &str, bodies: &[String], quality: solidcraft_io::MeshOptions, hierarchy: bool) -> Result<Value> {
-    solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    // As a destination whose folder may be missing: `write_export_file` makes it.
+    solidcraft_io::vfs::check_new(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     let world = s.world_state()?;
     let textured = super::render::textured_bodies(s, cmd)?;
@@ -6421,7 +6428,7 @@ fn export_glb(s: &Session, cmd: &str, path: &str, bodies: &[String], quality: so
         &name,
         &solidcraft_io::GlbOptions { quality: quality.quality, hierarchy, glass },
     )?;
-    solidcraft_io::write_atomic(std::path::Path::new(path), &bytes, false).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    write_export_file(path, &bytes)?;
     Ok(json!({"path": path, "bytes": bytes.len(), "format": format!("{:?}", Format::GLB)}))
 }
 
@@ -6790,7 +6797,8 @@ fn export_cadmpeg(
     choices: CadmpegChoices<'_>,
 ) -> Result<Value> {
     let CadmpegChoices { physics, setup, images, meshes_only, viewer, omit_instance_suffix } = choices;
-    solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    // As a destination whose folder may be missing: `write_export_file` makes it.
+    solidcraft_io::vfs::check_new(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     let world = s.world_state()?;
     // The placements the world has, uncaptured moves included, so the assembly is written where
     // the design shows it, as chosen bodies are; with physics written, as URDF has them, a
@@ -6836,7 +6844,7 @@ fn export_cadmpeg(
             }
         }
     }
-    solidcraft_io::write_atomic(std::path::Path::new(path), &bytes, false).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    write_export_file(path, &bytes)?;
     let reply = ExportResult { path: path.to_string(), bytes: bytes.len(), format: format!("{format:?}"), warnings, ..ExportResult::default() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
@@ -7507,15 +7515,95 @@ mod tests {
         let mut s = Session::default();
         s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"})).unwrap();
         s.execute("appearance.assign", &json!({"bodies": ["Box"], "color": "#ff0000", "opacity": 1.0})).unwrap();
-        for (cmd, path) in
-            [("file.export", at("one/two/part.step")), ("file.export_stl", at("three/four/part.stl")), ("file.export_obj", at("five/six/part.obj"))]
-        {
+        let mut failed = Vec::new();
+        for (cmd, path) in [
+            ("file.export", at("one/two/part.step")),
+            ("file.export_stl", at("three/four/part.stl")),
+            ("file.export_obj", at("five/six/part.obj")),
+            ("file.export", at("seven/part.glb")),
+            ("file.export", at("eight/part.usda")),
+            ("file.export", at("nine/part.3dm")),
+        ] {
             let folder = std::path::Path::new(&path).parent().unwrap();
             assert!(!folder.exists(), "{cmd}: the folder is not there yet");
-            let reply = s.execute(cmd, &json!({"path": path})).unwrap();
-            assert!(folder.is_dir() && std::path::Path::new(&path).is_file(), "{cmd} makes the folder and writes the file: {reply}");
+            match s.execute(cmd, &json!({"path": path})) {
+                Ok(reply) if folder.is_dir() && std::path::Path::new(&path).is_file() => drop(reply),
+                other => failed.push(format!("{path}: {other:?}")),
+            }
         }
+        assert!(failed.is_empty(), "each export makes the folder and writes the file: {failed:#?}");
         assert!(std::path::Path::new(&at("five/six/part.mtl")).is_file(), "the OBJ's material library is beside it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An agent confined to a folder still gets the folder an export needs made inside it, for the
+    /// formats that check their file first (GLB, OpenUSD, Rhino), and an export to a link in a
+    /// folder it cannot reach, which points at a file it can, still replaces that file and keeps
+    /// the link.
+    #[cfg(unix)]
+    #[test]
+    fn a_confined_export_makes_its_folder_and_writes_through_an_allowed_link() {
+        use solidcraft_io::vfs::{PathScope, scoped};
+        let base = std::env::temp_dir().join(format!("solidcraft-export-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (allowed, aliases) = (base.join("allowed"), base.join("aliases"));
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&aliases).unwrap();
+        let scope = PathScope::new([allowed.clone()]);
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let mut failed = Vec::new();
+        scoped(Some(scope), || {
+            for name in ["new/part.glb", "newer/part.usda", "newest/part.3dm", "newer_still/part.step"] {
+                let path = allowed.join(name).to_string_lossy().to_string();
+                match s.execute("file.export", &json!({"path": path})) {
+                    Ok(_) if std::path::Path::new(&path).is_file() => {}
+                    other => failed.push(format!("{name}: {other:?}")),
+                }
+            }
+            for name in ["part.glb", "part.step"] {
+                let target = allowed.join(name);
+                std::fs::write(&target, b"old").unwrap();
+                let link = aliases.join(name);
+                std::os::unix::fs::symlink(&target, &link).unwrap();
+                let path = link.to_string_lossy().to_string();
+                let linked = std::fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink());
+                match s.execute("file.export", &json!({"path": path})) {
+                    Ok(_)
+                        if linked
+                            && std::fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink())
+                            && std::fs::read(&target).unwrap() != b"old" => {}
+                    other => failed.push(format!("{name} through a link: {other:?}")),
+                }
+            }
+        });
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// A GLB or Rhino export that the folder refuses names the file once, as the other formats do.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_glb_export_names_its_file_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("solidcraft-export-denied-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let mut twice = Vec::new();
+        for name in ["part.glb", "part.3dm", "part.step"] {
+            let path = dir.join(name).to_string_lossy().to_string();
+            match s.execute("file.export", &json!({"path": path})) {
+                Err(e) if e.to_string().matches(&path).count() != 1 => twice.push(format!("{name}: {e}")),
+                Err(_) => {}
+                // a user that may write there anyway (root): nothing to refuse
+                Ok(_) => assert!(std::fs::metadata(&path).is_ok()),
+            }
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(twice.is_empty(), "{twice:#?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -12702,7 +12790,7 @@ Shape { geometry Box { size 2 2 2 } }",
             "{expanded}"
         );
         let on_disk = save_limit_warning(limit + 1, false).unwrap();
-        assert!(on_disk.contains("Largest file to open") && on_disk.contains(solidcraft_io::limits::how_to_raise()), "{on_disk}");
+        assert!(on_disk.contains("File size limits") && on_disk.contains(solidcraft_io::limits::how_to_raise()), "{on_disk}");
     }
 
     #[test]

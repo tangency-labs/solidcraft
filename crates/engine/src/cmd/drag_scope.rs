@@ -17,7 +17,7 @@ const DRAG_SCOPE_CONTRACT: TypedContract<DragScopeParams> = TypedContract::new()
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new(DRAG_SCOPE, "Drag Scope", crate::checked!("assembly.drag_scope", drag_scope))
         .icon("drag_scope_assembly").noundo().doc_only().contract(&DRAG_SCOPE_CONTRACT).output(output_schema_for::<DragScopeResult>)
-        .params("scope: assembly|subassembly|joint|none → scope. What a left drag on a part does, in any workspace: assembly moves every joint on its chain (the default); subassembly only the joints inside the subassembly it sits in, which stays put; joint only its own joint; none moves no part, and the drag selects with a rectangle. The Navigation Bar's Drag menu; kept by the window for the session; the design doesn't change."),
+        .params("scope: assembly|subassembly|joint|none → scope. What a left drag on a part does: assembly moves every joint on its chain (the default); subassembly only the joints inside the subassembly it sits in, which stays put; joint only its own joint; none moves no part, and the drag selects with a rectangle. The Navigation Bar's Drag menu; kept by the window for the session; the design doesn't change. A part that no joint, rigid group or ground holds is only dragged in Assemble mode."),
 ];
 
 fn drag_scope(_s: &mut Session, p: &Value) -> Result<Value> {

@@ -385,19 +385,27 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             };
             round_seam_where_shown(doc, st, f, [a, b], *picks_on_bodies, *trim, *extend, &round)
         }
-        FeatureKind::SurfaceChamfer { a, b, distance, distance2, angle, flip, trim, extend, picks_on_bodies, up } => {
+        FeatureKind::SurfaceChamfer { a, b, distance, distance2, angle, reference, flip, trim, extend, picks_on_bodies, up } => {
             let d = val(vals, distance, Kind::Length)?;
             if !(d.is_finite() && d > 0.0) {
                 return Err(DocError::Invalid("Surface Chamfer: the distance must be positive".into()));
             }
-            let two_sided = distance2.is_some() || angle.is_some();
-            if two_sided && up.is_some_and(|up| !crate::is_direction(up)) {
+            let by_up = f.kind.chamfers_by_up();
+            if by_up && up.is_some_and(|up| !crate::is_direction(up)) {
                 return Err(DocError::Invalid("Surface Chamfer: the up saved with it is not a direction: pick one of its surfaces again".into()));
             }
-            // In the frame the two are cut in, as the sewn body is.
-            let first = kernel::FirstFace { along: up.map(|[x, y, z]| Vec3::new(x, y, z)), flip: *flip };
+            // A surface is sewn before a solid's faces ([`round_to_faces`]), otherwise `a` before `b`
+            // ([`mutual_trim`]).
+            let place_of_a = usize::from(!st.body(&a.body).is_some_and(|m| m.body.is_surface()));
+            let sewn_from = match reference {
+                crate::ChamferReference::Upward => None,
+                crate::ChamferReference::First => Some(place_of_a),
+                crate::ChamferReference::Second => Some(1 - place_of_a),
+            };
+            // `up` is in the frame the two are cut in, as the sewn body is.
+            let first = kernel::FirstFace { along: up.map(|[x, y, z]| Vec3::new(x, y, z)), flip: *flip, sewn_from };
             let bevel = |body: &kernel::Body, seams: &[Vec<Vec3>], whole: bool| {
-                if two_sided && whole {
+                if by_up && whole {
                     one_reference_along_each_seam(body, seams, first)?;
                 }
                 super::chamfer_with(vals, body, &seams.concat(), d, distance2, angle, first)
@@ -2698,14 +2706,15 @@ fn seam_point(p: Vec3) -> String {
 }
 
 /// A two-sided Surface Chamfer (`distance` along the reference surface, `distance2` or `angle` on
-/// the other) of the seams of `sewn` (each its edges' middles), refused where the reference
-/// surface would change partway along a seam. The reference is chosen at each edge by `first` (the
+/// the other) whose `reference` is upward, of the seams of `sewn` (each its edges' middles),
+/// refused where the reference surface would change partway along a seam. The reference is chosen at each edge by `first` (the
 /// face whose normal there points most upward, the design's +Z when the chamfer was made, most
 /// downward with `flip`, as the chamfer builds it: [`kernel::sewn_seam_changing_chamfer_side`]);
 /// along a seam that crosses faces leaning in turn more and less than the other surface's, it
 /// would be one surface at some edges and the other at the rest, the two distances swapping sides
 /// partway along. Which way a sewn face points is the stitch's choice, so such a swap is no result
-/// to build: the seam is refused, naming it, and an equal bevel (`distance` alone) builds it.
+/// to build: the seam is refused, naming it, and an equal bevel (`distance` alone) builds it, as
+/// does a `reference` that names the surface.
 fn one_reference_along_each_seam(sewn: &kernel::Body, seams: &[Vec<Vec3>], first: kernel::FirstFace) -> Result<()> {
     let Some(k) = kernel::sewn_seam_changing_chamfer_side(sewn, seams, first)? else { return Ok(()) };
     let at = seams.get(k).and_then(|seam| seam.first()).map(|p| seam_point(*p)).unwrap_or_default();
@@ -2713,7 +2722,7 @@ fn one_reference_along_each_seam(sewn: &kernel::Body, seams: &[Vec<Vec3>], first
     Err(DocError::Invalid(format!(
         "Surface Chamfer: along the seam through {at} mm the reference surface (the one whose normal points most {way}, chosen at each \
          edge of the seam) is one surface at some edges and the other at the rest, so the two distances would swap sides partway along \
-         the seam: give `distance` alone for an equal bevel, which builds it"
+         the seam: give `distance` alone for an equal bevel, which builds it, or set `reference` to first or second"
     )))
 }
 
