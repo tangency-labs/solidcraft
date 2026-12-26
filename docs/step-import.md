@@ -55,7 +55,7 @@ A STEP file can also give one part in several states: a sheet metal part folded 
 - An assembly keeps every part it places: where it places both states, both come in. Where it only places another state than the main one, that one comes in, and a warning says so.
 - Where the file marks no main state, the one the assembly places comes in. Without an assembly it is the one with the lowest number (`#20` before `#40`), and a warning says so.
 - Two views of a part number come in as two parts where neither the mark nor `process state relationship` says that they are states. So does a further view, such as a fixture, beside the states that `process state relationship` names.
-- Where no body can be made of the main state, the next state comes in instead, and a warning says so.
+- Where no body can be made of the state that would come in, the next state comes in instead, at every place an assembly has the part, and a warning says so. A design keeps that state, also once the other one can be read.
 - Another part whose shape is linked to that of a state left out keeps its body.
 - `body_index` still counts the bodies of every state, so a state left out can be read by its number.
 - An assembly given in two views, such as assembled and exploded, still comes in as two assemblies.

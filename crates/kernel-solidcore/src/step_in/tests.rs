@@ -5035,6 +5035,47 @@ fn another_state_stands_in_for_one_that_cannot_be_read() {
     assert_eq!(read, [101, 102, 770]);
 }
 
+/// A state that stands in for the one an assembly places comes in at each place of that one, and a
+/// design keeps it there once the placed one can be read.
+#[test]
+fn another_state_stands_in_at_each_place_of_the_part() {
+    let marks = [&cast_state(CENTIMETRES), CAST_IS_ALTERNATIVE, CAST_FIRST, CAST_MESH, BOX_FACES].concat();
+    let usages = two_instance_assembly().replace("REPRESENTATION('',(#101,#65)", "REPRESENTATION('machined',(#101,#65)");
+    let twice = mapping(60).replace("(#77)", "(#77,#170)")
+        + "#170=MAPPED_ITEM('',#78,#171);\n#171=AXIS2_PLACEMENT_3D('',#172,$,$);\n#172=CARTESIAN_POINT('',(9.,0.,0.));\n";
+    let mapped = block_in_two_states(&[&twice]).replace(&cast_state(INCHES), "");
+    let unread = |text: &str, name: &str| text.replace(&format!("'{name}',#100"), &format!("'{name}',#103"));
+    for (text, nodes) in [(usages, 2), (mapped, 1)] {
+        let text = text.replace(TAIL, &(marks.clone() + "#103=CLOSED_SHELL('',());\n" + TAIL));
+        let (cast, mesh) = (unread(&text, "Cube"), unread(&unread(&text, "Cube"), "Raw"));
+        assert!(cast != text && mesh != cast);
+        let items = |imp: &StepImport| -> Vec<u64> { solidcraft_kernel_api::import::nodes(&imp.tree).iter().flat_map(|n| n.items.clone()).collect() };
+        for (unread, item) in [(&text, 101), (&cast, 102), (&mesh, 770)] {
+            for workers in [1, 8] {
+                let imp = step_import_with_workers(unread, workers).unwrap();
+                assert_eq!((imp.tree.len(), items(&imp)), (1, vec![item, item]), "{:?}", imp.warnings);
+                let with_bodies = solidcraft_kernel_api::import::nodes(&imp.tree).iter().filter(|n| !n.bodies.is_empty()).count();
+                assert_eq!(with_bodies, nodes);
+                let at: Vec<Vec3> = imp.bodies.iter().map(|b| measure(&b.body).unwrap().bbox.min).collect();
+                // The assembly turns the second one, and the mesh is 20 mm deep.
+                let second = if (item, nodes) == (770, 2) { 80.0 } else { 90.0 };
+                assert!(at[0].dist(Vec3::ZERO) < 1e-6 && at[1].dist(Vec3::new(second, 0.0, 0.0)) < 1e-6, "{at:?}");
+                let instead = "part 'Block': its state 'machined' could not be read, so 'cast' was imported instead".to_string();
+                assert_eq!(imp.warnings.contains(&instead), item != 101, "{:?}", imp.warnings);
+                // The same design opened again, also once every state can be read.
+                for text in [unread, &text] {
+                    let kept = step_import_of_design(text, Some(workers), None, true, &imp.tree).unwrap();
+                    assert_eq!((kept.tree.len(), items(&kept)), (1, vec![item, item]), "{:?}", kept.warnings);
+                }
+            }
+        }
+        // A design from before the reader knew states has the casting beside the assembly.
+        let then = step_import(&text.replace(CAST_IS_ALTERNATIVE, "").replace(CAST_FIRST, "")).unwrap();
+        assert_eq!(items(&then).len(), 3, "{:?}", then.warnings);
+        assert_eq!(step_import_of_design(&text, None, None, true, &then.tree).unwrap().tree, then.tree);
+    }
+}
+
 /// A design made when each state came in as a part of its own is read again with both, one made now
 /// with one, and one that holds another state than the main one with that state.
 #[test]

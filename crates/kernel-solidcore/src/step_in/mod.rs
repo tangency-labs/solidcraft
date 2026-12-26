@@ -471,7 +471,7 @@ struct Reader {
     states: Vec<state::States>,
     /// Where each of these states is in `states`: the part, and its place there.
     state_at: HashMap<u64, (usize, usize)>,
-    /// The states left out.
+    /// The states with no place of their own: they are read where the part's others are.
     unplaced: HashSet<u64>,
     /// The representations the file gives those states: no link leads from one state into another
     /// ([`Reader::rep_closure`]).
@@ -1471,6 +1471,14 @@ impl Reader {
         Some(Within { part: state.formation, shapes: bit(at), states: true, placed: false })
     }
 
+    /// The states that can stand in for the state `pd` of a part, where that one has its place: those
+    /// with no place of their own.
+    fn other_states(&self, pd: u64) -> Vec<u64> {
+        let states = self.state_at.get(&pd).filter(|_| self.within_state(pd).is_some()).and_then(|(part, _)| self.states.get(*part));
+        let others = states.into_iter().flatten().filter(|s| !s.apart).map(|s| s.definition);
+        others.filter(|other| *other != pd && self.unplaced.contains(other)).collect()
+    }
+
     /// The shapes `#rep` is of the part `pd`, where the file gives that several.
     fn shapes_of(&self, pd: u64, rep: u64) -> u64 {
         self.shape_of.get(&(pd, rep)).copied().unwrap_or_default()
@@ -1483,8 +1491,8 @@ impl Reader {
     }
 
     /// What a mapping of `#rep`, the own shape of the parts `owners`, places: `own` (it and those
-    /// linked to it) and, only for the case that they give no body, the other shapes that can
-    /// stand in for it, each with the part it is of, where it is one of these, and what it is
+    /// linked to it) and, only for the case that they give no body, the other shapes and states that
+    /// can stand in for it, each with the part it is of, where it is one of these, and what it is
     /// within. The part's other main shapes are no stand-ins: they have places of their own.
     fn mapped_as(&self, rep: u64, own: Vec<u64>, owners: &[u64]) -> Vec<(u64, Option<u64>, Vec<Within>)> {
         // A link to a shape in use makes it one mapping of the part: the shape in use comes in.
@@ -1518,6 +1526,10 @@ impl Reader {
             let spare = free & shapes_that(self.shapes(part), |s| !s.used);
             let others = self.shapes(part).iter().flat_map(|s| &s.representations).filter(|rep| self.shapes_of(part, **rep) & spare != 0);
             out.extend(others.filter(|rep| seen.insert(**rep)).map(|rep| (*rep, Some(part), within(self.shapes_of(part, *rep) & spare))));
+        }
+        for other in self.other_states(part).into_iter().filter(|_| !alone) {
+            let reps = self.pd_reps.get(&other).map(|reps| self.rep_closure(reps)).unwrap_or_default();
+            out.extend(reps.into_iter().map(|rep| (rep, Some(other), self.within_part(other, rep).collect())));
         }
         out
     }
@@ -1862,6 +1874,8 @@ impl Reader {
         // A template has no place of its own: its items are where it is mapped.
         let mapped: (HashSet<u64>, HashSet<u64>) =
             (mapped.into_iter().filter(|(_, n)| *n > 0).map(|(item, _)| item).collect(), nodes.iter().flat_map(|n| again(n)).collect());
+        let instead = self.states_instead(|pd| held.get(&pd).map_or(&mapped.0, |(items, _)| items));
+        self.in_use.extend(instead);
         for part in &self.alternatives {
             let here = held.get(&part.definition).filter(|(held, _)| part.shapes.iter().flat_map(|s| &s.items).any(|item| held.contains(item)));
             let (held, twice) = here.unwrap_or(&mapped);
@@ -1876,6 +1890,24 @@ impl Reader {
                 self.in_use.insert(part.definition, shapes_that(&part.shapes, |s| holds(s) || (main && s.used)));
             }
         }
+    }
+
+    /// The state each part has in a design, where that is not one with a place of its own but one that
+    /// stands in for it there. `at`: the items the design has at the place of a product.
+    fn states_instead<'a>(&self, at: impl Fn(u64) -> &'a HashSet<u64>) -> Vec<(u64, u64)> {
+        let mut out = Vec::new();
+        for states in &self.states {
+            let (placed, others): (Vec<_>, Vec<_>) =
+                states.iter().enumerate().filter(|(_, s)| !s.apart).partition(|(_, s)| !self.unplaced.contains(&s.definition));
+            let here: Vec<&HashSet<u64>> = placed.iter().map(|(_, s)| at(s.definition)).collect();
+            let has = |s: &state::State| s.shapes.iter().flat_map(|x| &x.items).any(|item| here.iter().any(|items| items.contains(item)));
+            if !placed.iter().any(|(_, s)| has(s))
+                && let Some((i, s)) = others.iter().find(|(_, s)| has(s))
+            {
+                out.push((s.formation, bit(*i)));
+            }
+        }
+        out
     }
 
     /// The items of `pd`'s own representations, without those of the parts it maps.
@@ -2676,16 +2708,23 @@ impl Reader {
         let children = self.children.get(&pd).cloned().unwrap_or_default();
         self.node_items.clear();
         self.node_placed.clear();
-        let reps = self.pd_reps.get(&pd).map(|reps| self.rep_closure(reps)).unwrap_or_default();
-        self.walk_owner = Some(pd);
-        for r in reps {
-            self.within = self.within_part(pd, r).collect();
-            self.rep_bodies(r, &world, &path, &name, instance, &mut node.bodies, 0);
+        // The other states of the part are read at the place of this one, only for the case that it
+        // gives no body.
+        let others = self.other_states(pd);
+        for state in std::iter::once(pd).chain(others) {
+            let reps = self.pd_reps.get(&state).map(|reps| self.rep_closure(reps)).unwrap_or_default();
+            let mut bodies = Vec::new();
+            (self.walk_owner, self.walk_spare) = (Some(state), state != pd);
+            for r in reps {
+                self.within = self.within_part(state, r).collect();
+                self.rep_bodies(r, &world, &path, &name, instance, &mut bodies, 0);
+            }
+            if !self.stated.is_empty() && (state == pd || !bodies.is_empty()) {
+                self.read_parts.push((state, !children.is_empty(), world, bodies.clone()));
+            }
+            node.bodies.append(&mut bodies);
         }
-        (self.walk_owner, self.within) = (None, Arc::from([]));
-        if !self.stated.is_empty() {
-            self.read_parts.push((pd, !children.is_empty(), world, node.bodies.clone()));
-        }
+        (self.walk_owner, self.walk_spare, self.within) = (None, false, Arc::from([]));
         for nauo in children {
             let Some(child) = self.ex.get(nauo).and_then(|e| e.params().get(4)).and_then(Param::as_ref_id) else { continue };
             let child_own = self.pd_reps.get(&child).cloned().unwrap_or_default();
@@ -3417,8 +3456,7 @@ impl LiveReading {
         rd.read_owners();
         let identity = IDENTITY;
         let mut tree = Vec::new();
-        roots.retain(|pd| !templates.contains(pd) && (!left_out.contains_key(pd) || rd.state_at.contains_key(pd)));
-        for pd in roots {
+        for pd in roots.into_iter().filter(|pd| !templates.contains(pd) && !left_out.contains_key(pd)) {
             tree.push(rd.node(pd, identity, identity, &[], None, 0, &mut Vec::new()));
         }
         // The alternatives of a template left out above stay out with it, and so does a state left out.
