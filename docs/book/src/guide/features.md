@@ -249,13 +249,26 @@ stops at neither. **Extrude arrow stops at faces** (Preferences › Tools, on by
 the face stops off; the arrow then moves in round steps only, as before. The distance stays a number; to follow the face when the model changes, use
 **To Object** or **Through All**.
 
-While the window of a **Box**, **Cylinder** or **Sphere** is open, for a new shape or in Edit
-Feature, an arrow stands on each wall a size moves: Length, Width and Height of a box, Diameter (or
-Radius) and Height of a cylinder, Diameter of a sphere. Pull it and the wall follows the pointer in
-the same round steps; Ctrl (Cmd on a Mac) or Alt pulls freely. The box's corner (or its center, when that places
-it), the cylinder's axis and bottom and the sphere's center stay where they are. The value shows
-beside the arrow, where you can type it too, and Esc during a pull puts it back. A size that holds
-a parameter's name or a formula has no arrow, so a pull never replaces it.
+While the window of a **Box**, **Cylinder**, **Sphere**, **Torus**, **Cone**, **Wedge** or **Coil**
+is open, for a new shape or in Edit Feature, an arrow stands on each wall a size moves. Pull it and
+the wall follows the pointer in the same round steps; Ctrl (Cmd on a Mac) or Alt pulls freely.
+
+| Shape | Arrows | What stays |
+| --- | --- | --- |
+| Box | Length, Width, Height | The corner, or the center when that places the box |
+| Cylinder | Diameter or Radius, Height | The axis and the bottom |
+| Sphere | Diameter or Radius | The center |
+| Cone | Both diameters or radii, Height | The axis and the bottom |
+| Torus | Major radius, Minor radius | The center |
+| Wedge | Length, Width, Height, and the four sides of the small face | The corner |
+| Coil | Diameter, and Pitch or Height, as **Size by** says | The axis, the start and the revolutions |
+
+A coil sized by height and pitch keeps its pitch and changes its revolutions. A coil with a sketch
+profile has only the arrow for its pitch or height. Revolutions and Section size are typed.
+
+The value shows beside the arrow, where you can type it too, and Esc during a pull puts it back. A
+size that holds a parameter's name or a formula has no arrow, so a pull never replaces it. An arrow
+that would lie on another one stands a little further out.
 
 A positive extrude taper slopes the side walls outward, so the profile grows along the
 extrusion direction and the far end is larger; a negative taper slopes them inward, making
