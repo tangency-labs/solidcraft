@@ -313,8 +313,6 @@ impl eframe::App for App {
         #[cfg(unix)]
         if system_quit::requested() {
             self.solve.force_close();
-            // Nor about the background programs still at work (update::at_quit).
-            solidcraft_ui_egui::update::at_quit::system_quit(&mut self.solve);
         }
         #[cfg(target_os = "windows")]
         self.reconcile_gl_titlebar(ctx);

@@ -755,7 +755,6 @@ impl SurfaceSheet {
         let (old_a, old_b) = rip.lap.cuts(turn, self.sheet.thickness);
         let (new_a, new_b) = lap.cuts(turn, self.sheet.thickness);
         let mut next_origins = self.panel_origin_seeds();
-        let rips = self.rip_origin_seeds();
         let mut history_work = crate::sheet::FlatWork::new();
         let mut next = self.sheet.clone();
         for (panel, edge, old_cut, new_cut) in [(a.panel, &rip.edges.0, old_a, new_a), (b.panel, &rip.edges.1, old_b, new_b)] {
@@ -813,7 +812,6 @@ impl SurfaceSheet {
         for (i, source) in next_origins.into_iter().enumerate() {
             candidate.remember_panel_origins(i, source);
         }
-        candidate.remember_rip_origins(&rips);
         let dev = candidate.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
         self.check_corner_neighbours(&candidate, &dev, [a.panel, b.panel])?;
         *self = candidate;
@@ -2027,13 +2025,11 @@ impl SurfaceSheet {
         let butt =
             move |joint: usize, at_end: bool| crate::sheet_surface_convert::butts(&junctions, joint, at_end) || kept.contains(&(joint, at_end));
         let sources = self.panel_origin_seeds();
-        let rips = self.rip_origin_seeds();
         let (open, sources) = close_corners_on(&mut self.sheet, &sources, &places, self.reliefs.gap, j, None, &butt)?;
         let mut sources = sources.into_iter();
         for i in 0..self.sheet.panels.len() {
             self.remember_panel_origins(i, sources.next().unwrap_or_default());
         }
-        self.remember_rip_origins(&rips);
         Ok(open)
     }
 
@@ -3237,7 +3233,6 @@ impl SurfaceSheet {
     fn apply_fold(&mut self, f: &FoldSetup, plan: FoldPlan) -> usize {
         let i = f.i;
         let FoldPlan { n, u, s0, ba, stays, stays_origin, moves, cuts, anchors, rips, moved_cuts, recesses, countersinks, loose, beads } = plan;
-        let mut rip_origins = self.rip_origin_seeds();
         for (k, on_a, p) in anchors {
             if let Some(joint) = self.sheet.joints.get_mut(k) {
                 if on_a {
@@ -3289,7 +3284,6 @@ impl SurfaceSheet {
             self.sheet.panels.push(Panel { name: format!("fold.{k}"), surface: Surface::Plane, region: m.region });
             self.remember_panel_origins(first + k, m.origins);
             self.places.push(None);
-            rip_origins.push(None);
             self.sheet.joints.push(Joint {
                 a: Anchor { panel: i, origin: n * s0 + u * m.start, dir: u },
                 b: Anchor { panel: m.panel, origin: n * (s0 + ba) + u * m.start, dir: u },
@@ -3299,10 +3293,7 @@ impl SurfaceSheet {
         let moved_all: Vec<usize> = (first..self.sheet.panels.len()).collect();
         let made: Vec<usize> = (j..self.sheet.joints.len()).collect();
         // A rip's stretch beyond the zone goes with the piece it lies on.
-        let moved_origins: Vec<_> = rips.iter().map(|(k, _, _)| rip_origins.get(*k).copied().flatten()).collect();
         self.sheet.joints.extend(rips.into_iter().map(|(_, _, moved)| moved));
-        rip_origins.extend(moved_origins);
-        self.remember_rip_origins(&rip_origins);
         // Every panel joined beyond the moving side follows the fold: by bends and seams, as a rip
         // holds nothing (the panel beyond a mitre stays where its own bend holds it).
         let mut reached: std::collections::BTreeSet<usize> = moved_all.iter().copied().collect();
@@ -3397,7 +3388,6 @@ impl SurfaceSheet {
         let seg =
             |s: &Seg2| crate::sheet_surface_convert::rigid_region(&Region2 { outer: Loop2 { segs: vec![*s] }, holes: Vec::new() }, f).outer.segs;
         let sources = self.panel_origin_seeds();
-        let rips = self.rip_origin_seeds();
         let mut work = crate::sheet::FlatWork::new();
         for (i, mut source) in sources.into_iter().enumerate() {
             if let Some(p) = self.sheet.panels.get_mut(i) {
@@ -3454,7 +3444,6 @@ impl SurfaceSheet {
                 }
             }
         }
-        self.remember_rip_origins(&rips);
         // Each bend runs from its other end: the one that ended at a junction of a split edge now
         // starts there, and the one that started there ends there.
         for pair in &mut self.junctions {
@@ -4821,6 +4810,7 @@ pub(crate) fn close_corners_on(
                 curves: (vec![Seg2::Line { a: f0, b: f1 }], vec![Seg2::Line { a: w0, b: w1 }]),
                 turns: vec![turn, turn],
                 lap: Lap::Miter { gap },
+                source: None,
             }),
         });
     }
@@ -5224,7 +5214,7 @@ fn part_rip(
         }
         let edges = (ea.to_vec(), eb.to_vec());
         let curves = (line(ea, &rip.curves.0), line(eb, &rip.curves.1));
-        Joint { a, b, kind: JointKind::Rip(Rip { edges, curves, turns: rip.turns.clone(), lap: rip.lap }) }
+        Joint { a, b, kind: JointKind::Rip(Rip { edges, curves, turns: rip.turns.clone(), lap: rip.lap, source: rip.source }) }
     };
     // The panel's cut edge: its edge moved into its material, on the left of the rip's way on its
     // `a` panel and on the right on its `b` one.
@@ -6253,6 +6243,7 @@ mod tests {
                         curves: (vec![first_edge], vec![second_edge]),
                         turns: vec![std::f64::consts::FRAC_PI_2; 2],
                         lap: Lap::Miter { gap: 0.5 },
+                        source: None,
                     }),
                 },
             ],
@@ -6502,6 +6493,7 @@ mod tests {
                 curves: (Vec::new(), Vec::new()),
                 turns: vec![0.0; 2],
                 lap: Lap::Cut(0.0, 0.0),
+                source: None,
             }),
         };
         second.sheet.joints.push(extra);

@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
+use crate::cut_face::SECTION_JOIN;
 use crate::params::{bad, bool_, expr, expr_problem, str_, string_list};
 use crate::schema::{TypedContract, output_schema_for, section as contract};
 use crate::view::MAX_SECTION_PLANES;
@@ -484,9 +485,6 @@ fn moved_plane(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Option<
     };
     Ok((origin - normal * offset, normal, axis))
 }
-
-/// How closely a section's curves must meet to close a loop (mm).
-const SECTION_JOIN: f64 = 1e-6;
 
 /// `inspect.section.measure`: the area, perimeter and centroid of each region where a plane cuts
 /// each body, on the exact faces. Reads only: the section on show stays as it is.
