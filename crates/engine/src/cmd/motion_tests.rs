@@ -6767,6 +6767,31 @@ fn a_route_keeps_the_rounded_guide_its_cable_was_installed_against() {
         .unwrap_err()
         .to_string();
     assert!(e.contains("carries its own rounded guide"), "{e}");
+    // Clearing the guide returns the route to the free semantics: no wall is asked or read.
+    run(&mut s, "route.edit", json!({"route": "Fixed cut", "guide": null}));
+    let cleared = run(&mut s, "route.check", json!({"route": "Fixed cut", "od": 4, "current_pose": true}));
+    assert!(cleared["shape"]["wall"].is_null(), "{cleared}");
+}
+
+/// Across the whole swing the saved guide's solve stays honest: it settles far around the
+/// corner (+120°), and where the arm has swung the far eye behind the support's material
+/// (−120°, the eye 49.6 mm inside the wall) it refuses with the anchor's name — never a
+/// shape that passes through either.
+#[test]
+fn the_saved_guide_stays_honest_across_the_whole_swing() {
+    let mut s = fixed_cut_hinge(12.0);
+    run(
+        &mut s,
+        "route.edit",
+        json!({"route": "Fixed cut", "guide": {"occurrence": "A:1", "point": [0, 0, 12], "along": [1, 0, 0], "normal": [0, 1, 0], "radius": 8}}),
+    );
+    run(&mut s, "joint.drive", json!({"joint": "Turn", "value": 120}));
+    let checked = run(&mut s, "route.check", json!({"route": "Fixed cut", "od": 4, "current_pose": true}));
+    assert_eq!(checked["shape"]["samples"][0]["result"], "solved", "{checked}");
+    run(&mut s, "joint.drive", json!({"joint": "Turn", "value": -120}));
+    let refused = run(&mut s, "route.check", json!({"route": "Fixed cut", "od": 4, "current_pose": true}));
+    assert_eq!(refused["shape"]["samples"][0]["result"], "wall_refused", "{refused}");
+    assert!(refused["shape"]["samples"][0]["reason"].as_str().unwrap_or_default().contains("anchor"), "{refused}");
 }
 
 /// The accepted installation and the Cable body are solved against the route's own guide:
