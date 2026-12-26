@@ -1422,6 +1422,7 @@ fn live_corner_vert_geom(
             &SessionEdgeLookup {
                 solvers,
                 extended_surfaces,
+                straight_side: None,
             },
             target,
         ),
@@ -1433,6 +1434,7 @@ fn live_corner_vert_geom(
                 &SessionEdgeLookup {
                     solvers,
                     extended_surfaces,
+                    straight_side: None,
                 },
                 target,
             ),
@@ -1443,6 +1445,7 @@ fn live_corner_vert_geom(
             &SessionEdgeLookup {
                 solvers,
                 extended_surfaces,
+                straight_side: None,
             },
             target,
         ),
@@ -2130,6 +2133,10 @@ type CornerNote<'n> = &'n mut dyn FnMut(&FilletCorner);
 struct SessionEdgeLookup<'a> {
     solvers: &'a mut [Option<SolverObject>],
     extended_surfaces: &'a BTreeMap<FaceId, Surface>,
+    /// Not upstream (#39736): the side face of a mitre's gap continued straight, taken in
+    /// place of its surface in `extended_surfaces` where [`FilletCorner::straight_gap_side`]
+    /// says so.
+    straight_side: Option<(FaceId, Surface)>,
 }
 
 impl FilletEdgeContext for SessionEdgeLookup<'_> {
@@ -2141,7 +2148,10 @@ impl FilletEdgeContext for SessionEdgeLookup<'_> {
             .ok_or_else(|| invalid("solver is not live in this session"))
     }
     fn extended_surface(&self, _corner: &FilletCorner, face: FaceId) -> Result<Option<&Surface>> {
-        Ok(self.extended_surfaces.get(&face))
+        Ok(match &self.straight_side {
+            Some((side, surface)) if *side == face => Some(surface),
+            _ => self.extended_surfaces.get(&face),
+        })
     }
     fn solver_pair_ops_mut(
         &mut self,
@@ -5339,6 +5349,7 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
             lookup: SessionEdgeLookup {
                 solvers,
                 extended_surfaces,
+                straight_side: None,
             },
             corner: id,
             do_global_merge: executive.options.global_merge,
@@ -5356,6 +5367,23 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                 // the corner code notes into its own identities, replayed into the
                 // executive's record.
                 let mut note = ErrorInfo::default();
+                // Not upstream (#39736): a gap between two mitred rounds is cut, and then
+                // patched, on its side face carried on straight where the mitre's end lies on
+                // that and off the surface held for the face. Under a global merge the side cut is left as it was.
+                if !context.do_global_merge {
+                    match corner.straight_gap_side(
+                        context.k,
+                        context.target,
+                        context.pseudo,
+                        edge,
+                        &context.lookup,
+                    ) {
+                        Ok(Some(side)) => context.lookup.straight_side = Some(side),
+                        Err(e) if e.is_cancelled() => return Err(e),
+                        // the cut goes on by the held surface, and says itself what is wrong
+                        Ok(None) | Err(_) => {}
+                    }
+                }
                 let result = context
                     .pseudo
                     .calc_corner_edge_geom_with_context_and_error_info(
@@ -5373,6 +5401,10 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
             |context| &mut *context.pseudo,
             |context, edge| context.pseudo.delete_wire_fillet_edge(context.k, edge),
         );
+        // the gap's patch is made on the surface its side cut was
+        if let Some((face, surface)) = context.lookup.straight_side.take() {
+            extended_surfaces.insert(face, surface);
+        }
         match built {
             // an End whose contact line passes over its end face is refused as too large,
             // naming the radius that fits (noted, so the executive keeps it)
@@ -11229,6 +11261,7 @@ impl SessionObjects<'_> {
             let mut lookup = SessionEdgeLookup {
                 solvers,
                 extended_surfaces,
+                straight_side: None,
             };
             let corner_lookup = CornerLookup {
                 table: None,
