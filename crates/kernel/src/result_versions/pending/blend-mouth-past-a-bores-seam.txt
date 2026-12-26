@@ -1,0 +1,1 @@
+blend: a round or chamfer past the seam of a bore it opens into builds, and the chamfer has the size asked all the way round (#40888)
