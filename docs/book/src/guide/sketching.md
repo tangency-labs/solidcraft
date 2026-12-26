@@ -122,6 +122,21 @@ ending the sketch clears the references. **Center and midpoint alignment guides*
 guides off, which also leaves the cursor unmoved; the configured snap-suppression modifier
 does the same for that gesture.
 
+### Choosing the snap
+
+Where several curves and points lie close together, a drawing tool snaps to one of them by
+itself. To choose another, press `]`: the snap moves to the next element near the cursor, going
+outwards from the nearest, and lights it up. `[` goes back. The elements are the sketch's points,
+the crossings of two curves, the midpoints of lines and the curves themselves.
+
+The snap you stop at is held. On a line, circle, arc or spline, the point slides along that curve
+as you move, and nothing else takes it. On a point, crossing or midpoint it stays there. Click to
+place the point with the usual constraint. Esc lets go of the snap and keeps the tool, and so does
+moving well away. The keys work in every 2D sketch tool that places points, also while the value
+boxes show, until you type a value: then the box takes them as typing. They are **Next Snap** and **Previous Snap** in Preferences › Keyboard Shortcuts, where
+you can give them other keys: on some keyboard layouts the brackets need AltGr. A letter, a digit,
+`.`, `,` or `-` types into a value box that has the keyboard, so there it doesn't step the snap.
+
 ## Geometry
 
 **Point** is available directly on the default Sketch **CREATE** toolbar. Click it, then
@@ -288,6 +303,16 @@ that names no parameter is the number it comes to. The same two commands refuse 
 not two numbers or expressions, a `height` or `angle` that is neither (or a `height` that is not positive) and an
 expression that cannot be worked out with a message, instead of drawing the text with a default; left out, they
 keep their defaults.
+
+To share a font across labels, create a text parameter called `LabelFont` and set its value to
+an installed font family such as `Liberation Sans`. Choose `=LabelFont` in **Edit Text** under
+**Font** for each label, or use `"font": "=LabelFont"` in `sketch.text` or `sketch.edit_text`.
+Changing the parameter updates the linked labels and keeps their individual sizes and styles.
+Choosing an unavailable family or a file path gives an error; rebuilding a design on a
+computer without that family keeps the outlines with a warning, while an empty value, a file
+path or a missing parameter gives an error. Choose a font directly to stop following the
+parameter. A name such as `=Fonts.ttf` refers to a parameter in the `Fonts` group. Use
+`./=Fonts.ttf` for a file with that name.
 
 Right-click a letter's filled interior or outline and choose **Edit Text**. You can also
 start **Edit Text** first and click the letter. All outlines belonging to that text are
