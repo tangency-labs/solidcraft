@@ -32,7 +32,7 @@ use solidcraft_geom::bspline::{CurveN, HPoint, NurbsSurface};
 
 use crate::body::Body;
 use crate::history::FaceOrigin;
-use crate::surfaces::{Parts, picked_chain, picked_face, sheet_of, spline_curve, spline_surface, uv_line};
+use crate::surfaces::{Parts, nearest_face, picked_chain, sheet_of, spline_curve, spline_surface, uv_line};
 use crate::{KernelError, Result, record};
 
 /// Samples along an edge when classifying its strip.
@@ -224,7 +224,7 @@ fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], f
         RuledMode::Direction(v) => RuledMode::Direction(unit(v, "direction")?),
         m => m,
     };
-    let picked_face = r.face.map(|p| picked_face(body, p)).transpose()?;
+    let picked_face = r.face.map(|p| nearest_face(body, p)).transpose()?;
     if handles.len() > 10_000 || handles.iter().flatten().any(|h| h.len() > 100_000 || h.iter().any(|p| !p.is_finite())) {
         return Err(KernelError::Invalid("a ruled surface's far-curve handles must be finite points, a list per edge".into()));
     }

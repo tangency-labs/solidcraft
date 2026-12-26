@@ -2731,15 +2731,7 @@ fn round_to_solid_face(
         Some(m) => Traced::step(kernel::transform_matrix(&solid_body.body, m)?, &[&solid_body.traced()]),
         None => solid_body.traced(),
     };
-    // Unstitch reads the pick by exact distance; `copy_faces` keeps the reading surfacing welds are
-    // saved with. A body of one face has no other to take.
-    let face = if solid_shown.body.face_count() > 1 {
-        let (mut picked, _) = kernel::unstitch(&solid_shown.body, &[solid.point.0])?;
-        picked.pop().ok_or_else(|| DocError::Invalid("no face there".into()))?
-    } else {
-        kernel::copy_faces(&solid_shown.body, &[solid.point.0])?
-    };
-    let face = Traced::step(face, &[&solid_shown]);
+    let face = Traced::step(kernel::copy_faces(&solid_shown.body, &[solid.point.0])?, &[&solid_shown]);
     let one_face = match round_to_faces(st, f, i, &sb, sheet, solid, &face, trim, extend, false, round) {
         Ok(true) => return Ok(()),
         Ok(false) => None,
