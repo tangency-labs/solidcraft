@@ -387,6 +387,7 @@ pub struct AddedCrossings {
     every_dip: bool,
     added: Arc<AtomicBool>,
     dips: Arc<Mutex<Vec<Dip>>>,
+    walls: Arc<AtomicBool>,
 }
 
 /// A place where a curve of one body that goes through a plane of the other, by a crossing that was
@@ -448,6 +449,19 @@ impl AddedCrossings {
     #[must_use]
     pub fn any(&self) -> bool {
         self.added.load(Ordering::Relaxed)
+    }
+
+    /// Notes that some crossing was added to where a wall and a plane meet, not to where a curve
+    /// meets one (tangency-labs/solidcraft#38047).
+    pub fn note_wall(&self) {
+        self.note();
+        self.walls.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether some crossing was added to where a wall and a plane meet.
+    #[must_use]
+    pub fn of_a_wall(&self) -> bool {
+        self.walls.load(Ordering::Relaxed)
     }
 
     /// Notes where the curves a crossing was added to are farthest from the plane.
@@ -1005,6 +1019,7 @@ pub struct WorkCounters {
     containment_edge_drops: Cell<u64>,
     loop_walks: Cell<u64>,
     loop_walk_edge_uses: Cell<u64>,
+    loop_walk_candidates: Cell<u64>,
     target_record_seedings: Cell<u64>,
     classification_snapshots: Cell<u64>,
     orient_boxes: Cell<u64>,
@@ -1269,6 +1284,15 @@ impl WorkCounters {
     #[must_use]
     pub fn loop_walk_edge_uses(&self) -> u64 {
         self.loop_walk_edge_uses.get()
+    }
+
+    /// Edge uses the loop walks ([`Self::loop_walks`]) look at: each is asked whether its
+    /// edge curve's box reaches the point and whether its trim lies off the point's axes,
+    /// and only the few that do not pass are dropped onto or stepped along. Not the
+    /// fork's.
+    #[must_use]
+    pub fn loop_walk_candidates(&self) -> u64 {
+        self.loop_walk_candidates.get()
     }
 
     /// Seedings of a fillet session's notification records over every entity of its target
@@ -1920,6 +1944,7 @@ impl WorkCounters {
         self.containment_edge_drops.set(0);
         self.loop_walks.set(0);
         self.loop_walk_edge_uses.set(0);
+        self.loop_walk_candidates.set(0);
         self.target_record_seedings.set(0);
         self.classification_snapshots.set(0);
         self.orient_boxes.set(0);
@@ -2455,6 +2480,7 @@ impl WorkCounters {
             containment_edge_drops,
             loop_walks,
             loop_walk_edge_uses,
+            loop_walk_candidates,
             target_record_seedings,
             classification_snapshots,
             orient_boxes,
@@ -2556,6 +2582,7 @@ impl WorkCounters {
             containment_edge_drops,
             loop_walks,
             loop_walk_edge_uses,
+            loop_walk_candidates,
             target_record_seedings,
             classification_snapshots,
             orient_boxes,
@@ -2687,6 +2714,12 @@ impl WorkCounters {
     pub(crate) fn add_loop_walk_edge_use(&self) {
         self.loop_walk_edge_uses
             .set(self.loop_walk_edge_uses.get().saturating_add(1));
+    }
+
+    /// Counts one edge use a loop walk looks at.
+    pub(crate) fn add_loop_walk_candidate(&self) {
+        self.loop_walk_candidates
+            .set(self.loop_walk_candidates.get().saturating_add(1));
     }
 
     /// Counts one seeding of a fillet session's records over its whole target.
@@ -3297,6 +3330,10 @@ pub struct Kernel {
     /// when it is read back (docs/definitions-and-certificates.md §4.7). A caller sets it per
     /// call; the kernel never changes it.
     pub certify_geometry: bool,
+    /// Not upstream: this call only tries whether a size builds, and what it builds is thrown
+    /// away (`false` by default). A chamfer's distance and angle held at every station, proved
+    /// whatever [`Self::certify_geometry`], is sampled then. A caller sets it per call.
+    pub trying_size: bool,
     /// Opt-in fixes of upstream defects (all off: upstream behaviour).
     pub fixes: UpstreamFixes,
     /// Optional cooperative cancellation token polled at outer solver, trace, cache,
@@ -3587,6 +3624,7 @@ impl Kernel {
             upstream_ub_passed: Vec::new(),
             memoize_curve_caches: k.memoize_curve_caches,
             certify_geometry: k.certify_geometry,
+            trying_size: k.trying_size,
             fixes: k.fixes,
             cancel: k.cancel.clone(),
             notify_records: crate::topology::topology::NotifyRecords::new(),
@@ -3745,6 +3783,7 @@ impl Kernel {
             upstream_ub_passed: Vec::new(),
             memoize_curve_caches: true,
             certify_geometry: true,
+            trying_size: false,
             fixes: UpstreamFixes::default(),
             cancel: None,
             notify_records: crate::topology::topology::NotifyRecords::new(),

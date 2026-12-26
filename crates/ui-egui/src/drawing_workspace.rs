@@ -4166,6 +4166,45 @@ mod tests {
         assert_eq!(edges(&h), Some(TangentEdges::Hide));
     }
 
+    /// The notes "From the parent view" and "Overridden" are plain text: their panels write no
+    /// character that only a face loaded on demand has (#40335).
+    #[test]
+    fn the_panels_notes_need_no_face_that_is_loaded_on_demand() {
+        use serde_json::json;
+        use solidcraft_engine::doc::ids;
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width": 1280, "height": 1600}));
+        drawing_with_a_view(&mut h).unwrap();
+        let view = ids::encode(h.app.session.drawing("test").unwrap().views[0].id);
+        // Only a list the parent has of its own is said to be the parent's, not the drawing's default.
+        h.app.run("drawing.view.edit", json!({"view": view, "set": {"shows": "design", "hide_bodies": []}})).unwrap();
+        let made = h.app.run("drawing.view.projected", json!({"parent": view, "side": "above"})).unwrap();
+        let kind = json!({"length": {"edge": [20, 0, 3]}});
+        h.app.run("drawing.dimension.add", json!({"view": view, "kind": kind, "override_text": "SEE NOTE"})).unwrap();
+        let dimension = h.app.session.drawing("test").unwrap().dimensions[0].id;
+        h.settle();
+        edit_object(&mut h.app, "view", ids::decode(made["view"].as_str().unwrap()).unwrap());
+        h.frames(4);
+
+        let screen = egui::RawInput { screen_rect: Some(h.ctx.content_rect()), focused: true, ..Default::default() };
+        let written = |output: egui::FullOutput| -> Vec<String> {
+            let texts = crate::test_support::text_shapes(&output).map(|text| text.galley.text().to_owned()).collect();
+            let mut output = output;
+            output.textures_delta.clear();
+            texts
+        };
+        let edit_view = written(h.ctx.run_ui(screen.clone(), |ui| {
+            h.app.logic(ui.ctx());
+            h.app.ui(ui);
+        }));
+        let dimensions = written(h.ctx.run_ui(screen, |ui| panels::tool_body(&h.app, ui, Tool::Dimension(Some(dimension)))));
+        for (panel, note) in [(edit_view, "From the parent view"), (dimensions, "SEE NOTE · Overridden")] {
+            assert!(panel.iter().any(|text| text == note), "the panel says {note}: {panel:?}");
+            let missing = crate::fonts::missing_from_bundled_faces(&panel.concat());
+            assert!(missing.is_empty(), "beside {note}: {missing:?} in {panel:?}");
+        }
+    }
+
     /// A drawing in `units` with one length dimension of `tolerance`, its options panel open: its id.
     fn toleranced_dimension_open(h: &mut Harness, units: &str, tolerance: serde_json::Value) -> u64 {
         use serde_json::json;
