@@ -366,7 +366,8 @@ pub struct OffsetExecutive {
     /// The source identifies all the patches left after cutting the loop.
     pub(super) grazing_spheres: BTreeSet<FaceuseId>,
     /// Not upstream (solidcraft#37404): `resolve_crossing_loops` cut the outer loop of a face
-    /// with inner loops where it crosses itself. Such a body was refused or lost its hollow
+    /// with inner loops where it crosses itself, or all its loops where one of them does
+    /// (solidcraft#34146). Such a body was refused or lost its hollow
     /// before, so the merged inset is checked for lost pockets under its openings too
     /// (`cavity::points_under_openings`).
     pub(super) outer_loop_cut: bool,
