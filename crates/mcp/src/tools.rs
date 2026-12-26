@@ -474,7 +474,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                         "Standard view (iso, home, front, back, top, bottom, left, right, fit) or the name of a saved named view (default: keep the current one; headless starts at iso)"
                     ),
                     "camera": screenshot_camera_schema(),
-                    "fit": {"type": "boolean", "description": "true: frame the whole model, keeping the direction (after `camera`, a saved view or home; as view \"fit\"). A standard view already frames it, and a headless render starts framed"},
+                    "fit": {"type": "boolean", "description": "true: frame the whole model, or with `isolate` or `hide` the bodies this picture shows, keeping the direction (after `camera`, a saved view or home; as view \"fit\"). A standard view already frames it, and a headless render starts framed"},
                     "path": string("Also keep the PNG at this path"),
                     "width": {"type": "integer", "description": "Render width in pixels (model renders; default 960)"},
                     "height": {"type": "integer", "description": "Render height in pixels (model renders; default 600)"},
@@ -5059,6 +5059,10 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
         }
         for (k, v) in &shown {
             params[*k] = v.clone();
+        }
+        // The view was fitted to the design; this picture shows other bodies than it does.
+        if !shown.is_empty() && (a.get("fit").and_then(Value::as_bool) == Some(true) || str_arg(a, "view") == Some("fit")) {
+            params["fit"] = json!(true);
         }
         b.call("ui.render", params)
     };

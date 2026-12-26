@@ -2416,7 +2416,7 @@ struct ModelRender {
 }
 
 impl ModelRender {
-    fn draw(self, session: &solidcraft_engine::Session) -> Outcome {
+    fn draw(mut self, session: &solidcraft_engine::Session) -> Outcome {
         // A path outside the request's folders is refused before anything is drawn.
         if let Some(Err(e)) = self.q.path.as_deref().map(vfs::check) {
             return err(e);
@@ -2428,6 +2428,12 @@ impl ModelRender {
             Err(e) => return err(e.to_string()),
         };
         let session = shown.as_ref().unwrap_or(session);
+        if self.q.fit == Some(true) {
+            match solidcraft_engine::view::picture_fit(session, self.cam) {
+                Ok(cam) => self.cam = cam,
+                Err(e) => return err(e.to_string()),
+            }
+        }
         let scene = match self.look.scene(session, &self.cam) {
             Ok(scene) => scene,
             Err(e) => return err(e),
@@ -5887,6 +5893,41 @@ pub(crate) mod tests {
             Outcome::Screenshot { .. } | Outcome::Deferred => panic!("ui.render took a screenshot"),
         }
         std::fs::read(path).unwrap()
+    }
+
+    /// `ui.render`'s `fit` frames what the picture shows, with `isolate` that body alone: the same
+    /// picture as a fitted one of a design that shows nothing else. The window's view stays.
+    #[test]
+    fn a_fitted_model_render_frames_the_bodies_it_shows() {
+        if !crate::gpu::test_picture_renderer() {
+            return;
+        }
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20, "body_name": "Near"})).unwrap();
+        let far = json!({"length": 10, "width": 10, "height": 10, "corner": [900, 0, 0], "operation": "new", "body_name": "Far"});
+        s.execute("solid.box", &far).unwrap();
+        let mut app = SolveApp::new(s, Services::default());
+        app.fit_view();
+        let dir = std::env::temp_dir().join(format!("solidcraft-render-fit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fit.png");
+        let picture = |app: &mut SolveApp, extra: Value| {
+            let mut p = json!({"path": path.to_string_lossy(), "width": 200, "height": 140, "grid": false, "axes": false});
+            p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let (req, _rx) = ControlRequest::new("ui.render", p);
+            match handle(app, &crate::fonts::test_context(), &req) {
+                Outcome::Done(v) => assert_eq!(v["ok"], true, "{v}"),
+                Outcome::Screenshot { .. } | Outcome::Deferred => panic!("ui.render took a screenshot"),
+            }
+            std::fs::read(&path).unwrap()
+        };
+        let view = json!(app.cam);
+        let fitted = picture(&mut app, json!({"isolate": ["Far"], "fit": true}));
+        assert_eq!(json!(app.cam), view, "the window's view stays");
+        assert_ne!(fitted, picture(&mut app, json!({"isolate": ["Far"]})), "unfitted, it is a speck in the design's view");
+        app.session.execute("browser.visibility", &json!({"visible": true, "isolate": true, "items": ["Far"]})).unwrap();
+        assert_eq!(fitted, picture(&mut app, json!({"fit": true})), "as if the design showed nothing else");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `ui.render` draws in the window's theme (#974): its background is the viewport's, light

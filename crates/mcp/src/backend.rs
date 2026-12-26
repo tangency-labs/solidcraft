@@ -399,6 +399,10 @@ impl Headless {
                 let shown = solidcraft_engine::view::picture_shown(s, &p).map_err(|e| e.to_string())?;
                 let section = s.section.clone();
                 let s = shown.as_ref().unwrap_or(s);
+                let cam = match p.get("fit").and_then(Value::as_bool) {
+                    Some(true) => solidcraft_engine::view::picture_fit(s, cam).map_err(|e| e.to_string())?,
+                    _ => cam,
+                };
                 let mut scene = solidcraft_engine::view::scene_with_guides(s, &cam, &section, guides).map_err(|e| e.to_string())?;
                 // Drawn on the GPU by the renderer the host installed (`solidcraft-cli mcp`).
                 use solidcraft_engine::capture;

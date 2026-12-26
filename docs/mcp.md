@@ -1019,6 +1019,8 @@ design and are undo steps. To change what one picture shows without changing the
 - `opacity`: a list of `browser.opacity` parameter sets, such as
   `[{"percent": 25, "bodies": ["Shell"]}]`, applied last.
 
+With `fit: true` the picture frames the bodies it shows, not the whole design.
+
 To look at parts inside a housing: `screenshot {"source": "model", "hide": ["Housing"]}`, or
 `{"opacity": [{"percent": 25, "bodies": ["Housing"]}]}` to keep its outline. The picture is
 drawn from a copy: the design, what it shows and its undo history stay as they are. A name

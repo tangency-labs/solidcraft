@@ -4085,6 +4085,14 @@ fn headless_screenshot_hides_isolates_and_fades_bodies_for_one_picture() {
     assert_ne!(picture, plain);
     let (_, labelled, hidden) = shoot(&mut s, json!({"isolate": ["Rear"]}));
     assert_eq!((labelled, hidden), (vec![json!("Rear")], json!([])));
+    // `fit` frames the body isolated, not the design: it is as large as alone in a design.
+    let (fitted, labelled, _) = shoot(&mut s, json!({"isolate": ["Rear"], "fit": true}));
+    assert_eq!(labelled, [json!("Rear")]);
+    let (whole, _, _) = shoot(&mut s, json!({"isolate": ["Rear"]}));
+    assert_ne!(fitted, whole);
+    tool(&mut s, "execute", json!({"command": "browser.visibility", "params": {"visible": true, "isolate": true, "items": ["Rear"]}}));
+    assert_eq!(shoot(&mut s, json!({})).0, fitted, "as a picture of a design that shows only that body");
+    tool(&mut s, "undo", json!({}));
     let (faded, _, _) = shoot(&mut s, json!({"opacity": [{"percent": 25, "bodies": ["Front"]}]}));
     assert!(faded != plain && faded != picture, "a faded cover is neither drawn solid nor left out");
     // The design shows both, as before, and the last undo step is still the second box.
@@ -4124,6 +4132,7 @@ fn bridged_screenshots_with_guides_or_labels_are_model_renders() {
                     }
                     Ok(reply)
                 }
+                "ui.view" => Ok(json!({})),
                 other => Err(format!("unknown method `{other}`")),
             }
         }
@@ -4161,6 +4170,20 @@ fn bridged_screenshots_with_guides_or_labels_are_model_renders() {
     assert!(r["isError"] != json!(true), "{r}");
     let render = json!({"path": path, "width": 64, "height": 48, "hide": ["Shell"], "isolate": [[4]], "opacity": opacity});
     assert_eq!(calls, [("ui.render".to_string(), render)]);
+    // Fitted, the picture frames what it shows: the app is asked to, as its view shows the design.
+    for ask in [json!({"fit": true}), json!({"view": "fit"}), json!({"view": "top", "fit": true})] {
+        let mut args = json!({"isolate": ["Shell"]});
+        args.as_object_mut().unwrap().extend(ask.as_object().unwrap().clone());
+        let (calls, r) = shoot(args, true);
+        assert!(r["isError"] != json!(true), "{r}");
+        let render = json!({"path": path, "width": 64, "height": 48, "isolate": ["Shell"], "fit": true});
+        assert_eq!(calls.last(), Some(&("ui.render".to_string(), render)), "{ask}");
+    }
+    // Not asked to, or with every body shown, the view is the design's as before.
+    for args in [json!({"isolate": ["Shell"], "view": "top"}), json!({"grid": false, "fit": true})] {
+        let (calls, _) = shoot(args.clone(), true);
+        assert_eq!(calls.last().map(|(_, p)| p.get("fit").is_some()), Some(false), "{args}");
+    }
     // The window shows what it shows: nothing is called, and the error says what to ask for.
     for args in [
         json!({"source": "window", "grid": false, "view": "top"}),
