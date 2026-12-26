@@ -215,6 +215,8 @@ pub(crate) struct Layout {
     pub(crate) collapsible: bool,
     /// Whether a collapsible section starts folded when the dialog opens.
     pub(crate) section_folded: bool,
+    /// How deep a collapsible section sits: 1 at the top, deeper ones fold with it.
+    pub(crate) section_level: u64,
     /// The choice field whose current value is this field's unit.
     pub(crate) unit_from: Option<String>,
     /// The field's own unit, drawn while that choice has nothing chosen.
@@ -224,13 +226,14 @@ pub(crate) struct Layout {
 }
 impl Layout {
     fn read(property: &Value, collapsible: bool) -> Self {
-        use craft_plugin::layout::{HELP, SECTION, SECTION_OPEN, UNIT_FROM, help_url};
+        use craft_plugin::layout::{HELP, SECTION, SECTION_LEVEL, SECTION_OPEN, UNIT_FROM, help_url};
         let text = |key: &str| property.get(key).and_then(Value::as_str).map(str::trim).map(str::to_owned);
         let section = text(SECTION);
         let collapsible = collapsible && section.as_ref().is_some_and(|s| !s.is_empty());
         Self {
             collapsible,
             section_folded: collapsible && property.get(SECTION_OPEN).and_then(Value::as_bool) == Some(false),
+            section_level: if collapsible { property.get(SECTION_LEVEL).and_then(Value::as_u64).unwrap_or(1).max(1) } else { 1 },
             section,
             // A property name, matched exactly as the manifest check matched it.
             unit_from: property.get(UNIT_FROM).and_then(Value::as_str).map(str::to_owned),
@@ -325,6 +328,28 @@ pub(crate) enum Problem {
     Invalid(String),
 }
 
+/// Draws `add` set in for a section `depth` levels deep (1 is a top section, drawn as it is), with
+/// a thin rule down the left of each deeper section it is in, so a sub-section's heading and
+/// fields read as one block inside its parent's.
+fn in_section<R>(ui: &mut egui::Ui, depth: u64, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    if depth <= 1 {
+        return add(ui);
+    }
+    let t = solidcraft_theme::Tokens::get();
+    let mut rect = ui.available_rect_before_wrap();
+    let left = rect.min.x;
+    rect.min.x = (left + (depth - 1) as f32 * t.space_12).min(rect.max.x);
+    let inner = ui.scope_builder(egui::UiBuilder::new().max_rect(rect), add);
+    let drawn = inner.response.rect;
+    // The rules run through the gaps between rows, so a section's rule is one unbroken line.
+    let gap = ui.spacing().item_spacing.y / 2.0;
+    for level in 2..=depth {
+        let x = left + (level - 1) as f32 * t.space_12 - t.space_12 / 2.0;
+        ui.painter().vline(x, (drawn.top() - gap)..=(drawn.bottom() + gap), egui::Stroke::new(1.0, t.dialog_rule));
+    }
+    inner.inner
+}
+
 /// The fields of an input schema, each with its default, or `None` when the schema has parts this
 /// dialog does not draw (the entry is then run from the agent or the CLI).
 pub(crate) fn form(schema: &Value) -> Option<Vec<(Field, Input)>> {
@@ -404,6 +429,7 @@ fn field(key: &str, property: &Value, required: bool) -> Option<(Field, Input)> 
         "x-solidcraft-grant",
         craft_plugin::layout::SECTION,
         craft_plugin::layout::SECTION_OPEN,
+        craft_plugin::layout::SECTION_LEVEL,
         craft_plugin::layout::UNIT_FROM,
         craft_plugin::layout::HELP,
     ];
@@ -567,6 +593,7 @@ fn selection_field(key: &str, p: &Map<String, Value>, required: bool) -> Option<
         "x-solidcraft-enabled-when",
         craft_plugin::layout::SECTION,
         craft_plugin::layout::SECTION_OPEN,
+        craft_plugin::layout::SECTION_LEVEL,
         craft_plugin::layout::HELP,
     ];
     if p.keys().any(|k| !KEYWORDS.contains(&k.as_str())) {
@@ -3979,93 +4006,133 @@ fn body(
             follow_units(fields);
             follow_length_units(fields, &app.session.doc.units);
             ui.add_enabled_ui(editable, |ui| {
-                let mut picks = 0;
-                // Whether the fields under the last collapsible heading are folded away.
-                let mut folded = false;
-                for (field, input) in fields.iter_mut() {
-                    let pick_index = picks;
-                    // A heading ends the previous section even while a condition hides it.
-                    if let Some(title) = field.layout.section.as_deref() {
-                        folded = false;
-                        // The heading itself hides with its field.
-                        if field.visible && title.is_empty() {
-                            render(ui, [ToolField::content(&format!("plugin_dialog:{}", field.key), Content::Divider)]);
-                        } else if field.visible && field.layout.collapsible {
-                            let default_open = !field.layout.section_folded;
-                            let mut open = default_open;
-                            render(
-                                ui,
-                                [ToolField::content(
-                                    &format!("section:{}", field.key),
-                                    Content::Disclosure { label: title, default_open, expanded: &mut open },
-                                )],
-                            );
-                            folded = !open;
-                        } else if field.visible {
-                            render(ui, [ToolField::content(&format!("section:{}", field.key), Content::Heading(title))]);
+                // A field Run would refuse is drawn even when it is folded away, so its problem is never hidden.
+                let refused =
+                    |field: &Field, input: &Input| field_errors.contains_key(&field.key) || params(&[(field.clone(), input.clone())]).is_err();
+                // The headings of the sections a refused field is in, drawn even under a folded parent
+                // so the field shows under its own heading.
+                let mut shown = std::collections::BTreeSet::new();
+                let mut sections: Vec<(u64, usize)> = Vec::new();
+                for (index, (field, input)) in fields.iter().enumerate() {
+                    match field.layout.section.as_deref() {
+                        Some(title) if field.layout.collapsible && !title.is_empty() => {
+                            let level = field.layout.section_level;
+                            sections.retain(|&(outer, _)| outer < level);
+                            sections.push((level, index));
                         }
+                        Some(_) => sections.clear(),
+                        None => {}
                     }
-                    // A folded field that Run would refuse is still drawn, so its problem is never hidden.
-                    let refused = || field_errors.contains_key(&field.key) || params(&[(field.clone(), input.clone())]).is_err();
-                    if !field.visible || (folded && !refused()) {
+                    // A refused heading field shows under its own heading too.
+                    if field.visible && refused(field, input) {
+                        shown.extend(sections.iter().map(|&(_, heading)| heading));
+                    }
+                }
+                let mut picks = 0;
+                // The level of the folded section the fields are in: its deeper sections fold with it.
+                let mut folded: Option<u64> = None;
+                // The level of the section the fields are in, which sets them in with its heading.
+                let mut depth = 1;
+                for (index, (field, input)) in fields.iter_mut().enumerate() {
+                    let pick_index = picks;
+                    // A divider or a fixed heading ends every section.
+                    let level = if field.layout.collapsible { field.layout.section_level } else { 1 };
+                    // A heading ends the sections of its level and deeper, even while a condition
+                    // hides it; one deeper than a folded section is folded away with it.
+                    if field.layout.section.is_some() && folded.is_none_or(|f| level <= f) {
+                        folded = None;
+                    }
+                    if let Some(title) = field.layout.section.as_deref() {
+                        depth = if title.is_empty() { 1 } else { level };
+                    }
+                    // The heading itself hides with its field.
+                    if let Some(title) = field.layout.section.as_deref()
+                        && (folded.is_none() || shown.contains(&index))
+                        && field.visible
+                    {
+                        // A deeper section's heading is set in under its parent's.
+                        in_section(ui, depth, |ui| {
+                            if title.is_empty() {
+                                render(ui, [ToolField::content(&format!("plugin_dialog:{}", field.key), Content::Divider)]);
+                            } else if field.layout.collapsible {
+                                let default_open = !field.layout.section_folded;
+                                let mut open = default_open;
+                                render(
+                                    ui,
+                                    [ToolField::content(
+                                        &format!("section:{}", field.key),
+                                        Content::Disclosure { label: title, default_open, expanded: &mut open },
+                                    )],
+                                );
+                                // A heading drawn under a folded parent leaves its fields folded with it.
+                                folded = folded.or((!open).then_some(level));
+                            } else {
+                                render(ui, [ToolField::content(&format!("section:{}", field.key), Content::Heading(title))]);
+                            }
+                        });
+                    }
+                    if !field.visible || (folded.is_some() && !refused(field, input)) {
                         if matches!(input, Input::Selection(_)) {
                             picks += 1;
                         }
                         continue;
                     }
-                    let before = input.clone();
-                    let mut row_edited = false;
-                    // A preview error can appear above the row during an edit. Keep its widget
-                    // identity tied to the dialog and schema key throughout the edit or drag.
-                    let scope = egui::UiBuilder::new().scope_id(egui::Id::unique(("plugin_dialog_field", id, &field.key)));
-                    ui.scope_builder(scope, |ui| {
-                        if !field.enabled {
-                            ui.disable();
+                    // The row and the lines under it are set in with their section's heading.
+                    in_section(ui, depth, |ui| {
+                        let before = input.clone();
+                        let mut row_edited = false;
+                        // A preview error can appear above the row during an edit. Keep its widget
+                        // identity tied to the dialog and schema key throughout the edit or drag.
+                        let scope = egui::UiBuilder::new().scope_id(egui::Id::unique(("plugin_dialog_field", id, &field.key)));
+                        ui.scope_builder(scope, |ui| {
+                            if !field.enabled {
+                                ui.disable();
+                            }
+                            if let Input::Selection(items) = input {
+                                let slot = picker.as_ref().and_then(|_| dialog.picker_fields.iter().position(|key| key == &field.key));
+                                let mut idle = None;
+                                let (index, target) = if let Some(index) = slot { (index, &mut *picker) } else { (pick_index, &mut idle) };
+                                selection_row(app, ui, id, index, field, items, target, claim);
+                            } else {
+                                let (browsed, edited, highlighted) = form_fields::field_row(app, ui, plugin, field, input);
+                                if let Some(font) = highlighted {
+                                    dialog.font_preview = Some((field.key.clone(), font));
+                                }
+                                row_edited |= edited;
+                                if browsed {
+                                    browse = Some(field.key.clone());
+                                }
+                            }
+                        });
+                        field.edited |= row_edited || *input != before;
+                        field.folder_chosen |= row_edited || *input != before;
+                        if matches!(input, Input::Selection(_)) {
+                            picks += 1;
                         }
-                        if let Input::Selection(items) = input {
-                            let slot = picker.as_ref().and_then(|_| dialog.picker_fields.iter().position(|key| key == &field.key));
-                            let mut idle = None;
-                            let (index, target) = if let Some(index) = slot { (index, &mut *picker) } else { (pick_index, &mut idle) };
-                            selection_row(app, ui, id, index, field, items, target, claim);
-                        } else {
-                            let (browsed, edited, highlighted) = form_fields::field_row(app, ui, plugin, field, input);
-                            if let Some(font) = highlighted {
-                                dialog.font_preview = Some((field.key.clone(), font));
-                            }
-                            row_edited |= edited;
-                            if browsed {
-                                browse = Some(field.key.clone());
-                            }
+                        if let Some(hint) = &field.hint {
+                            render(ui, [ToolField::status(&format!("hint:{}", field.key), hint)]);
+                        }
+                        if let Some((message, error)) = field_errors.get(&field.key) {
+                            let row = format!("error:{}", field.key);
+                            render(ui, [if *error { ToolField::error_status(&row, message) } else { ToolField::status(&row, message) }]);
+                        }
+                        if field.grant_read {
+                            render(
+                                ui,
+                                [ToolField::content(
+                                    &format!("folder_read_once:{}", field.key),
+                                    Content::Note(tr!(app, "ui.plugin_dialog_folder_read_once")),
+                                )],
+                            );
+                        }
+                        if let Some(url) = field.layout.help.as_deref() {
+                            render(
+                                ui,
+                                [ToolField::content(&format!("help:{}", field.key), Content::Link { label: tr!(app, "ui.plugin_dialog_help"), url })
+                                    .target(&format!("plugin_dialog:help:{}", field.key))],
+                            );
                         }
                     });
-                    field.edited |= row_edited || *input != before;
-                    field.folder_chosen |= row_edited || *input != before;
-                    if matches!(input, Input::Selection(_)) {
-                        picks += 1;
-                    }
-                    if let Some(hint) = &field.hint {
-                        render(ui, [ToolField::status(&format!("hint:{}", field.key), hint)]);
-                    }
-                    if let Some((message, error)) = field_errors.get(&field.key) {
-                        let row = format!("error:{}", field.key);
-                        render(ui, [if *error { ToolField::error_status(&row, message) } else { ToolField::status(&row, message) }]);
-                    }
-                    if field.grant_read {
-                        render(
-                            ui,
-                            [ToolField::content(
-                                &format!("folder_read_once:{}", field.key),
-                                Content::Note(tr!(app, "ui.plugin_dialog_folder_read_once")),
-                            )],
-                        );
-                    }
-                    if let Some(url) = field.layout.help.as_deref() {
-                        render(
-                            ui,
-                            [ToolField::content(&format!("help:{}", field.key), Content::Link { label: tr!(app, "ui.plugin_dialog_help"), url })
-                                .target(&format!("plugin_dialog:help:{}", field.key))],
-                        );
-                    }
                 }
             });
             refresh_conditions(fields);

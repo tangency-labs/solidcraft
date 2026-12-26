@@ -835,7 +835,7 @@ themselves; to show words instead, list the options as `oneOf`, each `{"const": 
 
 ### Headings, folding sections, units and help links
 
-A long dialog can be grouped and explained with five annotations. They change only how the dialog
+A long dialog can be grouped and explained with six annotations. They change only how the dialog
 is drawn: input checks, tool schemas and the values the plugin receives stay the same.
 
 ```json
@@ -845,7 +845,10 @@ is drawn: input checks, tool schemas and the values the plugin receives stay the
     "width": {"type": "number", "title": "Width", "default": 600, "x-solidcraft-unit-from": "units",
               "x-solidcraft-help": "https://example.com/woodwork/width"},
     "drawers": {"type": "integer", "title": "Drawers", "default": 2, "x-solidcraft-section": "Drawers",
-                "x-solidcraft-section-open": false}
+                "x-solidcraft-section-open": false},
+    "plinth_height": {"type": "number", "title": "Height", "default": 80, "x-solidcraft-section": "Plinth"},
+    "plinth_feet": {"type": "integer", "title": "Feet", "default": 4, "x-solidcraft-section": "Feet",
+                    "x-solidcraft-section-level": 2}
   }}
 ```
 
@@ -859,6 +862,13 @@ is drawn: input checks, tool schemas and the values the plugin receives stay the
 - `x-solidcraft-section-open` on a field with a non-empty `x-solidcraft-section` when
   `"x-solidcraft-sections": "collapsible"` is set controls whether that section starts open (`true`,
   the default) or folded (`false`) each time the dialog opens.
+- `x-solidcraft-section-level` on a field with a non-empty `x-solidcraft-section` when
+  `"x-solidcraft-sections": "collapsible"` is set nests its section: a whole number from 1 (the
+  default, a top section) to 4. A section holds the deeper sections after it, down to the next
+  heading of its level or above (or a divider, which ends every section); folding it folds
+  them away, headings and all. A deeper section, its heading and its fields, is set in under
+  its parent's with a thin rule down its left, and folds on its own; give it its own title, not its
+  parent's again. A folded field with an error is drawn under the headings of the sections it is in.
 - `x-solidcraft-unit-from` on a number field names a string choice in the same schema. The
   choice's current value (for example `mm` or `in`) is drawn after the number instead of `unit`.
 - A number field whose `unit` is `"mm"` (without `x-solidcraft-unit-from`) is a length, drawn as
@@ -871,6 +881,7 @@ is drawn: input checks, tool schemas and the values the plugin receives stay the
 The manifest is refused when a heading is not text or is longer than 80 characters, when
 `x-solidcraft-sections` is anything but `"collapsible"`, when `x-solidcraft-section-open` is not a
 boolean or is not on a non-empty `x-solidcraft-section` field of a collapsible schema, when
+`x-solidcraft-section-level` is not a whole number from 1 to 4 on such a field, when
 `x-solidcraft-unit-from` is not on a number field naming another field that is a string choice, or
 when a help link is not an https URL with a domain name.
 

@@ -1236,6 +1236,75 @@ fn collapsible_section_can_start_folded_keep_values_and_show_errors() {
 }
 
 #[test]
+fn a_deeper_section_folds_with_the_section_it_is_in() {
+    let schema = json!({"type":"object","x-solidcraft-sections":"collapsible","properties":{
+        "a_lamps":{"type":"integer","title":"Lamps","default":2,"x-solidcraft-section":"Lights"},
+        "b_count":{"type":"integer","title":"Count","default":3},
+        "c_beam":{"type":"number","title":"Beam","default":30,"x-solidcraft-section":"Beam","x-solidcraft-section-level":2,"x-solidcraft-section-open":false},
+        "d_angle":{"type":"number","title":"Angle","default":10},
+        "e_colour":{"type":"string","title":"Colour","default":"white","x-solidcraft-section":"Colour","x-solidcraft-section-level":2},
+        "f_motor":{"type":"number","title":"Motor","default":5,"x-solidcraft-section":"Motor"}
+    }});
+    let fields = form(&schema).expect("x-solidcraft-section-level keeps the fields drawable");
+    assert_eq!(fields.iter().map(|(f, _)| f.layout.section_level).collect::<Vec<_>>(), [1, 1, 2, 1, 2, 1]);
+
+    let mut h = crate::scenario::Harness::new();
+    let mut command = entry("lamp", "edit", json!([]));
+    command.input_schema = schema;
+    h.app.plugin_menu.listed = vec![listed("lamps", vec![command])];
+    h.app.plugin_menu.loaded = true;
+    h.app.home.open = false;
+    open_entry(&mut h.app, 0, 0);
+    h.app.plugin_menu.dialogs.last_mut().unwrap().preview = false;
+    h.frames(4);
+
+    // Lights is open: its sub-sections are drawn under it, set in, each folding on its own.
+    let left = |name: &str| crate::scenario::rect_of(&format!("dialog:section:{name}")).map(|r| r.left());
+    assert!(left("Beam").unwrap() > left("Lights").unwrap(), "a sub-section's heading is set in");
+    assert_eq!(left("Motor"), left("Lights"), "a top section is not");
+    // Its fields are set in with it, so they read as part of it.
+    let row = |label: &str| crate::scenario::rect_of(&format!("dialog:row:{label}")).map(|r| r.left());
+    assert!(row("Colour").unwrap() > row("Count").unwrap(), "a sub-section's fields are set in");
+    assert_eq!(row("Motor"), row("Count"), "a top section's fields are not");
+    assert!(crate::scenario::handle_at("plugin_dialog:field:b_count").is_some());
+    assert!(crate::scenario::handle_at("plugin_dialog:field:d_angle").is_none(), "a folded sub-section hides its fields");
+    assert!(crate::scenario::handle_at("plugin_dialog:field:e_colour").is_some(), "the next sub-section ends it");
+
+    // Folded, Lights folds away its sub-sections, headings and all, down to the next top section.
+    h.step(&json!({"click":{"handle":"dialog:section:Lights"}})).unwrap();
+    h.frames(3);
+    for gone in
+        ["dialog:section:Beam", "dialog:section:Colour", "plugin_dialog:field:a_lamps", "plugin_dialog:field:b_count", "plugin_dialog:field:e_colour"]
+    {
+        assert!(crate::scenario::handle_at(gone).is_none(), "{gone} folds with Lights");
+    }
+    assert!(crate::scenario::handle_at("dialog:section:Motor").is_some(), "a top section ends Lights");
+    assert!(crate::scenario::handle_at("plugin_dialog:field:f_motor").is_some());
+
+    // A folded field Run refuses is drawn under the heading of the sub-section it is in.
+    let set_angle = |h: &mut crate::scenario::Harness, value: Input| {
+        let fields = h.app.plugin_menu.dialogs.last_mut().unwrap().fields.as_mut().unwrap();
+        fields.iter_mut().find(|(f, _)| f.key == "d_angle").unwrap().1 = value;
+        h.frames(3);
+    };
+    set_angle(&mut h, Input::Typed("steep".into()));
+    assert!(crate::scenario::handle_at("plugin_dialog:field:d_angle").is_some(), "a refused field is still drawn");
+    assert!(crate::scenario::handle_at("dialog:section:Beam").is_some(), "with its own heading");
+    assert!(crate::scenario::handle_at("dialog:section:Colour").is_none(), "other sub-sections stay folded away");
+    assert!(crate::scenario::handle_at("plugin_dialog:field:b_count").is_none(), "and so do the parent's fields");
+    set_angle(&mut h, Input::Number(10.0));
+    assert!(crate::scenario::handle_at("dialog:section:Beam").is_none(), "fixing it folds the heading away again");
+
+    // So is a refused field that is a sub-section's heading field.
+    let fields = h.app.plugin_menu.dialogs.last_mut().unwrap().fields.as_mut().unwrap();
+    fields.iter_mut().find(|(f, _)| f.key == "c_beam").unwrap().1 = Input::Typed("wide".into());
+    h.frames(3);
+    assert!(crate::scenario::handle_at("plugin_dialog:field:c_beam").is_some(), "a refused heading field is still drawn");
+    assert!(crate::scenario::handle_at("dialog:section:Beam").is_some(), "under its own heading");
+    assert!(crate::scenario::handle_at("plugin_dialog:field:d_angle").is_none(), "its section's other fields stay folded");
+}
+
+#[test]
 fn described_field_labels_and_values_show_the_same_tooltip() {
     for mut property in [
         json!({"type":"number","default":2}),
