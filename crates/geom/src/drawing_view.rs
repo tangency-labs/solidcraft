@@ -85,6 +85,14 @@ impl NamedView {
         NamedView::IsoBackLeft,
     ];
 
+    /// Whether this named view is one of the four isometric views.
+    ///
+    /// Why: isometric base views share the same axonometric dimension defaults (true length/angle
+    /// readings and oblique extension lines) as pictorial views projected from a parent.
+    pub fn is_isometric(self) -> bool {
+        matches!(self, NamedView::IsoFrontRight | NamedView::IsoFrontLeft | NamedView::IsoBackRight | NamedView::IsoBackLeft)
+    }
+
     /// The view's basis, through the world origin. The principal views' axes are exact unit
     /// vectors, with no -0 to write out, each the front view folded about the edge it shares with
     /// it: the top and bottom views keep paper x along +X (the bottom's y is -Y), and the back and

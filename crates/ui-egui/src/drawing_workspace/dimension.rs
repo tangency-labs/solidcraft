@@ -349,6 +349,14 @@ fn smaller_angle(a: [Vec2; 2], b: [Vec2; 2]) -> Option<(Vec2, Vec2, f64)> {
     Some((vertex, d0, cross.abs().det_atan2(from_a.dot(from_b))))
 }
 
+/// Whether `view` in the open drawing is a pictorial or isometric view.
+///
+/// Why: on pictorial and isometric views, the Dimension tool keeps edges and centre-to-centre
+/// picks aligned to the projected geometry instead of snapping to paper horizontal/vertical axes.
+fn is_pictorial_view(app: &SolveApp, view: u64) -> bool {
+    app.session.drawing("drawing.inspect").ok().is_some_and(|drawing| drawing.is_pictorial_view(view))
+}
+
 /// The `kind` of `drawing.dimension.add` the picks make with the pointer at `at`, as the sketch's
 /// Dimension tool reads the same picks: one line its length, one circle or arc its size, two lines
 /// the angle between them or, parallel, the distance across them, a line and a circle from the line
@@ -367,9 +375,11 @@ pub(crate) fn kind_for(app: &SolveApp, view: u64, picks: &[Picked], at: Vec2) ->
     if picks.iter().any(|p| matches!(p.of, Of::Flat(_))) {
         return flat_kind(picks, at);
     }
+    let pictorial = is_pictorial_view(app, view);
+    let linear_dir = |a: Vec2, b: Vec2| if pictorial { LinearAxis::Aligned } else { linear_axis(a, b, at) };
     Some(match picks {
         [one] => match one.on_view() {
-            Shape::Straight([a, b]) => json!({"length": {"edge": one.edge(), "direction": axis_name(linear_axis(a, b, at))}}),
+            Shape::Straight([a, b]) => json!({"length": {"edge": one.edge(), "direction": axis_name(linear_dir(a, b))}}),
             Shape::Round(_) => json!({"radial": {"edge": one.edge()}}),
             Shape::Other => return None,
         },
@@ -392,7 +402,7 @@ pub(crate) fn kind_for(app: &SolveApp, view: u64, picks: &[Picked], at: Vec2) ->
                 json!({"linear": {"a": first.centre(), "b": second.end(app, view)?, "direction": across((q - p).normalized()?)}})
             }
             (Shape::Round(c), Shape::Round(d)) if first.has_centre(app, Some(view)) && second.has_centre(app, Some(view)) => {
-                json!({"linear": {"a": first.centre(), "b": second.centre(), "direction": axis_name(linear_axis(c, d, at))}})
+                json!({"linear": {"a": first.centre(), "b": second.centre(), "direction": axis_name(linear_dir(c, d))}})
             }
             _ => return None,
         },
@@ -1467,6 +1477,42 @@ mod tests {
         let piece = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
         let pieces = [piece((0.0, 0.0), (2.0, 0.0)), piece((5.0, 0.0), (10.0, 0.0))];
         assert_eq!(shape_of(&pieces), Shape::Straight([Vec2::ZERO, Vec2::new(10.0, 0.0)]));
+    }
+
+    /// On an isometric view, pulling the pointer past an edge's end keeps the dimension aligned
+    /// with the isometric edge instead of snapping to orthogonal paper horizontal/vertical axes.
+    #[test]
+    fn isometric_view_stays_aligned_instead_of_snapping_to_orthogonal_axes() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length": 50, "width": 40, "height": 30, "body_name": "Block", "operation": "new"})).unwrap();
+        s.execute("drawing.create", &json!({})).unwrap();
+        let front = s.execute("drawing.view.base", &json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [100, 120]})).unwrap()
+            ["view"]
+            .clone();
+        let iso =
+            s.execute("drawing.view.projected", &json!({"parent": front, "side": "above_right", "place": {"at": [260, 180]}})).unwrap()["view"].clone();
+        let app = SolveApp::new(s, crate::Services::default());
+        let front_id = ids::decode(front.as_str().unwrap()).unwrap();
+        let iso_id = ids::decode(iso.as_str().unwrap()).unwrap();
+        let index = edge_of(&app, |p| p.y.abs() < 1e-9 && p.z.abs() < 1e-9);
+        // Slanted 30° stroke (as an X-edge appears in an isometric view) with pointer pulled past its end.
+        let picked = Picked {
+            body: "Block".into(),
+            of: Of::Edge(index),
+            path: Vec::new(),
+            shape: Shape::Straight([Vec2::new(0.0, 0.0), Vec2::new(34.64, -20.0)]),
+            stroke: Vec::new(),
+            turn: Turn::default(),
+            outline: None,
+            round: None,
+            ends: None,
+        };
+        // Pulled clearly past the (34.64, -20) end with |pull.y| > |pull.x| so `linear_axis` snaps to horizontal.
+        let past_end = Vec2::new(45.0, -50.0);
+        let iso_kind = kind_for(&app, iso_id, std::slice::from_ref(&picked), past_end).unwrap();
+        assert_eq!(iso_kind["length"]["direction"], "aligned", "isometric view stays aligned: {iso_kind}");
+        let front_kind = kind_for(&app, front_id, std::slice::from_ref(&picked), past_end).unwrap();
+        assert_eq!(front_kind["length"]["direction"], "horizontal", "orthographic view still snaps: {front_kind}");
     }
 
     /// A stroke the engine reads as round has its centre on paper from its start, a point in its

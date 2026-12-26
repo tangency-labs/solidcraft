@@ -1165,6 +1165,28 @@ impl Drawing {
         require(matches!(view.place, ViewPlace::At(_)), || format!("{what} is placed at a point: it has no parent to line up with"))
     }
 
+    /// Whether view `id` is a pictorial (isometric, dimetric or trimetric) view, an isometric base
+    /// view (including rotated `Looking` views matching an isometric [`NamedView`]), or a detail
+    /// view of one.
+    ///
+    /// Why: pictorial and isometric views foreshorten all three principal axes, so newly created
+    /// aligned linear/length and angle dimensions default to true model readings rather than
+    /// foreshortened projected readings, and the Dimension tool stays aligned to isometric axes.
+    pub fn is_pictorial_view(&self, id: u64) -> bool {
+        let Ok(chain) = self.chain_of(id) else { return false };
+        for view in chain {
+            match &view.kind {
+                ViewKind::Detail { .. } => continue,
+                ViewKind::Pictorial { .. } => return true,
+                ViewKind::Base { view: direction, .. } => {
+                    return direction.named_and_angle().is_some_and(|(named, _)| named.is_isometric());
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// View `id` as it draws: its base view's source, its basis turned down its chain of parents
     /// ([`Beside::basis`] and [`auxiliary_basis`], in the drawing's projection; [`CuttingLine::basis`]
     /// at a section view), and each setting from the nearest view of the chain that sets it, then the

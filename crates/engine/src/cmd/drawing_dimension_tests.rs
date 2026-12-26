@@ -8966,3 +8966,55 @@ fn an_arc_across_a_gap_doesnt_lend_its_far_side() {
         assert!(far(edge).unwrap().dist(Vec3::new(20.0, 0.0, 50.0)) < 1e-9, "edge {edge}, left of the slot");
     }
 }
+
+/// Pictorial and isometric base views default to true (real) model readings for aligned linear,
+/// length, and angle dimensions, while orthographic views keep projected readings and explicit
+/// `reading: "projected"` or non-aligned directions continue to read projected.
+#[test]
+fn pictorial_and_isometric_views_default_to_true_readings() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 50, "width": 40, "height": 30, "corner": [0, 0, 0], "body_name": "Block", "operation": "new"}));
+    run(&mut s, "drawing.create", json!({}));
+    let front = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [100, 100]}))["view"]
+        .clone();
+    let right = run(&mut s, "drawing.view.projected", json!({"parent": front, "side": "right", "place": {"at": [220, 100]}}))["view"].clone();
+    let pictorial =
+        run(&mut s, "drawing.view.projected", json!({"parent": front, "side": "above_right", "place": {"at": [220, 200]}}))["view"].clone();
+    let iso_base =
+        run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "iso_front_right", "scale": "1:1", "position_mm": [340, 200]}))["view"]
+            .clone();
+
+    let x_edge = json!([25, 0, 0]);
+    let z_edge = json!([0, 0, 15]);
+    // Both pictorial and isometric base views default to Reading::True for aligned length, linear, and angle.
+    for iso_view in [&pictorial, &iso_base] {
+        let len = run(&mut s, ADD, json!({"view": iso_view, "kind": {"length": {"edge": x_edge}}}));
+        assert_eq!(len["record"]["kind"]["length"]["reading"], "true");
+        reads(&len, 50.0, "50.00");
+
+        let lin = run(&mut s, ADD, json!({"view": iso_view, "kind": {"linear": {"a": [0, 0, 0], "b": [50, 0, 0]}}}));
+        assert_eq!(lin["record"]["kind"]["linear"]["reading"], "true");
+        reads(&lin, 50.0, "50.00");
+
+        let ang = run(&mut s, ADD, json!({"view": iso_view, "kind": {"angle": {"a": x_edge, "b": z_edge}}}));
+        assert_eq!(ang["record"]["kind"]["angle"]["reading"], "true");
+        reads(&ang, 90.0, "90.00°");
+
+        // Explicit `reading: "projected"` is still honoured on isometric views.
+        let proj = run(&mut s, ADD, json!({"view": iso_view, "kind": {"length": {"edge": x_edge, "reading": "projected"}}}));
+        assert_eq!(proj["record"]["kind"]["length"]["reading"], "projected");
+        let foreshortened = 50.0 * (2.0_f64 / 3.0).sqrt();
+        assert!((proj["value"].as_f64().unwrap() - foreshortened).abs() < 1e-6, "{proj}");
+
+        // Non-aligned direction on an isometric view defaults to projected (true requires aligned).
+        let horiz = run(&mut s, ADD, json!({"view": iso_view, "kind": {"length": {"edge": x_edge, "direction": "horizontal"}}}));
+        assert_eq!(horiz["record"]["kind"]["length"]["reading"], "projected");
+    }
+
+    // Orthographic base and projected views keep Reading::Projected by default.
+    for ortho_view in [&front, &right] {
+        let len = run(&mut s, ADD, json!({"view": ortho_view, "kind": {"length": {"edge": z_edge}}}));
+        assert_eq!(len["record"]["kind"]["length"]["reading"], "projected");
+        reads(&len, 30.0, "30.00");
+    }
+}

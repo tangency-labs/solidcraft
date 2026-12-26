@@ -5,7 +5,7 @@
 //! lines a table asks for, how wide) and pass them in.
 
 use crate::det::DetMath;
-use cad_values::Vec2;
+use cad_values::{Plane, Vec2};
 
 /// Two lengths closer than this are the same edge of a table.
 const NEAR: f64 = 1e-6;
@@ -351,6 +351,145 @@ pub fn dimension_lines(
     Some(lines)
 }
 
+/// Minimum projected length of each world axis on a view plane for the view to be treated as
+/// axonometric (all three principal axes visibly foreshortened and distinct).
+const AXONOMETRIC_MIN_AXIS: f64 = 0.1;
+/// Minimum sine of the angle between any two projected world axes in an axonometric view,
+/// rejecting orthographic and single-fold auxiliary/section views where two axes collapse.
+const AXONOMETRIC_MIN_CROSS: f64 = 0.1;
+/// Minimum sine of the angle between a dimension line and an oblique extension axis so the
+/// extension lines never run nearly parallel to the dimension line.
+const OBLIQUE_MIN_SIN: f64 = 0.25;
+/// Tie-break tolerance when comparing two candidate projected world axes by their perpendicularity
+/// to the dimension line.
+const OBLIQUE_TIE_EPS: f64 = 1e-3;
+/// Minimum determinant `ext · n` accepted before falling back to orthogonal extension lines.
+const OBLIQUE_MIN_DET: f64 = 1e-6;
+
+/// Unit vector of `v` using deterministic hypot, or `None` if zero or non-finite.
+fn unit2(v: Vec2) -> Option<Vec2> {
+    if !v.x.is_finite() || !v.y.is_finite() {
+        return None;
+    }
+    let len = v.x.det_hypot(v.y);
+    (len > NEAR && len.is_finite()).then(|| v * (1.0 / len))
+}
+
+/// The oblique extension-line unit direction for a linear dimension running along `dir` on a view
+/// with orthonormal 3D `basis`, when the view is axonometric (isometric, dimetric, or trimetric).
+///
+/// Why: in ISO 129-1 isometric/axonometric drawings, a dimension's extension lines run parallel to
+/// one of the other projected world axes rather than perpendicular to the dimension line on paper,
+/// so the dimension lies visually in one of the model's principal planes.
+///
+/// Returns `None` for orthographic, single-fold auxiliary, or orthogonal section views (where at
+/// least one world axis projects to zero or two projected axes are collinear), or if `dir` or
+/// `basis` is degenerate/non-finite. The returned unit vector is oriented so `ext · dir.perp() > 0`.
+pub fn axonometric_extension_axis(basis: &Plane, dir: Vec2) -> Option<Vec2> {
+    let dir = unit2(dir)?;
+    let raw = [
+        Vec2::new(basis.x.x, basis.y.x),
+        Vec2::new(basis.x.y, basis.y.y),
+        Vec2::new(basis.x.z, basis.y.z),
+    ];
+    let mut axes = [Vec2::ZERO; 3];
+    for (slot, v) in axes.iter_mut().zip(raw) {
+        if !v.x.is_finite() || !v.y.is_finite() {
+            return None;
+        }
+        let len = v.x.det_hypot(v.y);
+        if len <= AXONOMETRIC_MIN_AXIS || !len.is_finite() {
+            return None;
+        }
+        *slot = v * (1.0 / len);
+    }
+    // Reject single-fold auxiliary or section views where two projected world axes are collinear.
+    let [ax, ay, az] = axes;
+    for (a, b) in [(ax, ay), (ax, az), (ay, az)] {
+        let cross = a.x * b.y - a.y * b.x;
+        if cross.abs() <= AXONOMETRIC_MIN_CROSS {
+            return None;
+        }
+    }
+    let n = Vec2::new(-dir.y, dir.x);
+    let mut best: Option<(Vec2, f64)> = None;
+    for axis in axes {
+        let sin = (axis.x * n.x + axis.y * n.y).abs();
+        if sin < OBLIQUE_MIN_SIN {
+            continue;
+        }
+        let better = match best {
+            None => true,
+            Some((prev, prev_sin)) => {
+                if sin > prev_sin + OBLIQUE_TIE_EPS {
+                    true
+                } else if (sin - prev_sin).abs() <= OBLIQUE_TIE_EPS {
+                    // Prefer the more vertical projected axis (e.g. world Z for X/Y edges in standard
+                    // isometric views) so extension lines stand vertically whenever equally oblique.
+                    axis.y.abs() > prev.y.abs() + OBLIQUE_TIE_EPS
+                } else {
+                    false
+                }
+            }
+        };
+        if better {
+            best = Some((axis, sin));
+        }
+    }
+    let (axis, _) = best?;
+    let dot = axis.x * n.x + axis.y * n.y;
+    Some(if dot < 0.0 { -axis } else { axis })
+}
+
+/// Dimension-line endpoints `(q0, q1)` and midpoint `mid` for a linear dimension from `p0` to `p1`
+/// along unit direction `dir`, offset by signed perpendicular distance `h` from `(p0 + p1) / 2`.
+///
+/// Why: when `ext` is `Some(u)`, extension lines run obliquely along `u` instead of `dir.perp()`,
+/// shifting the dimension line's midpoint along `dir` by `h * (u · dir) / (u · n)`. When `ext` is
+/// `None` or nearly parallel to `dir`, falls back to orthogonal `dir.perp()` identically to the
+/// standard orthogonal layout.
+pub fn oblique_line_ends(
+    p0: Vec2,
+    p1: Vec2,
+    dir: Vec2,
+    ext: Option<Vec2>,
+    h: f64,
+) -> (Vec2, Vec2, Vec2) {
+    let n = Vec2::new(-dir.y, dir.x);
+    let m = (p0 + p1) * 0.5;
+    let d0 = (p0.x - m.x) * n.x + (p0.y - m.y) * n.y;
+    let d1 = (p1.x - m.x) * n.x + (p1.y - m.y) * n.y;
+    if let Some(u) = ext {
+        let det = u.x * n.x + u.y * n.y;
+        if det.is_finite() && det.abs() > OBLIQUE_MIN_DET {
+            let q0 = p0 + u * ((h - d0) / det);
+            let q1 = p1 + u * ((h - d1) / det);
+            let mid = (q0 + q1) * 0.5;
+            return (q0, q1, mid);
+        }
+    }
+    let q0 = p0 + n * (h - d0);
+    let q1 = p1 + n * (h - d1);
+    (q0, q1, m + n * h)
+}
+
+/// Along-line text offset `s` for a text centred at `at` on a linear dimension at signed
+/// perpendicular offset `h` with optional oblique extension direction `ext`.
+///
+/// Why: recovers `s` relative to the obliquely shifted dimension-line midpoint at `h`, so dragging
+/// text (which is lifted perpendicular to `dir`) does not introduce shear drift along `dir`.
+pub fn oblique_along_offset(
+    p0: Vec2,
+    p1: Vec2,
+    dir: Vec2,
+    ext: Option<Vec2>,
+    at: Vec2,
+    h: f64,
+) -> f64 {
+    let (_, _, mid) = oblique_line_ends(p0, p1, dir, ext, h);
+    (at.x - mid.x) * dir.x + (at.y - mid.y) * dir.y
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -518,5 +657,78 @@ mod tests {
                 vec![Vec2::new(0.0, -2.0), Vec2::new(0.0, 2.0)]
             ]
         );
+    }
+
+    /// Standard front-right isometric basis looking from (+1, -1, +1) toward the origin.
+    fn iso_front_right_basis() -> Plane {
+        use cad_values::Vec3;
+        let toward = Vec3::new(-1.0, 1.0, -1.0) * (1.0 / 3.0_f64.sqrt());
+        let x = Vec3::new(1.0, 1.0, 0.0) * (1.0 / 2.0_f64.sqrt());
+        let y = Vec3::new(
+            x.y * toward.z - x.z * toward.y,
+            x.z * toward.x - x.x * toward.z,
+            x.x * toward.y - x.y * toward.x,
+        );
+        Plane {
+            origin: Vec3::ZERO,
+            x,
+            y,
+        }
+    }
+
+    #[test]
+    fn axonometric_extension_axis_selects_isometric_axes_and_skips_orthographic() {
+        use cad_values::Vec3;
+        let front = Plane {
+            origin: Vec3::ZERO,
+            x: Vec3::X,
+            y: Vec3::Z,
+        };
+        assert_eq!(axonometric_extension_axis(&front, Vec2::X), None);
+        // Single-fold auxiliary view looking along (1, 1, 0)/sqrt(2): X and Y are collinear.
+        let aux = Plane {
+            origin: Vec3::ZERO,
+            x: Vec3::new(-1.0, 1.0, 0.0) * (1.0 / 2.0_f64.sqrt()),
+            y: Vec3::Z,
+        };
+        assert_eq!(axonometric_extension_axis(&aux, Vec2::X), None);
+
+        let iso = iso_front_right_basis();
+        let px = unit2(Vec2::new(iso.x.x, iso.y.x)).unwrap();
+        let py = unit2(Vec2::new(iso.x.y, iso.y.y)).unwrap();
+        let pz = unit2(Vec2::new(iso.x.z, iso.y.z)).unwrap();
+
+        // X and Y edges prefer vertical Z extension lines.
+        let ext_x = axonometric_extension_axis(&iso, px).unwrap();
+        assert!((ext_x.x - pz.x).abs() < 1e-9 && (ext_x.y - pz.y).abs() < 1e-9, "{ext_x:?}");
+        let ext_y = axonometric_extension_axis(&iso, py).unwrap();
+        assert!((ext_y.x - pz.x).abs() < 1e-9 && (ext_y.y - pz.y).abs() < 1e-9, "{ext_y:?}");
+        // Vertical Z edge uses an oblique X extension line oriented with ext · n > 0.
+        let ext_z = axonometric_extension_axis(&iso, pz).unwrap();
+        let n_z = Vec2::new(-pz.y, pz.x);
+        assert!(ext_z.x * n_z.x + ext_z.y * n_z.y > 0.5, "{ext_z:?}");
+        assert!((ext_z.x.abs() - px.x.abs()).abs() < 1e-9 && (ext_z.y.abs() - px.y.abs()).abs() < 1e-9, "{ext_z:?}");
+    }
+
+    #[test]
+    fn oblique_line_ends_and_along_offset_preserve_dimension_length_and_round_trip() {
+        let iso = iso_front_right_basis();
+        let dir = unit2(Vec2::new(iso.x.x, iso.y.x)).unwrap();
+        let ext = axonometric_extension_axis(&iso, dir).unwrap();
+        let p0 = Vec2::ZERO;
+        let p1 = dir * 40.0;
+        let h = 10.0;
+        let (q0, q1, mid) = oblique_line_ends(p0, p1, dir, Some(ext), h);
+        // Dimension line keeps the exact projected length and direction.
+        let diff = q1 - q0;
+        assert!((diff.x - (p1.x - p0.x)).abs() < 1e-9 && (diff.y - (p1.y - p0.y)).abs() < 1e-9);
+        // Extension lines run strictly along `ext`.
+        let e0 = unit2(q0 - p0).unwrap();
+        assert!((e0.x - ext.x).abs() < 1e-9 && (e0.y - ext.y).abs() < 1e-9);
+        // Lifting text perpendicular to `dir` preserves along-line offset `s`.
+        let n = Vec2::new(-dir.y, dir.x);
+        let at = mid + dir * 7.5 + n * 2.75;
+        let s = oblique_along_offset(p0, p1, dir, Some(ext), at, h);
+        assert!((s - 7.5).abs() < 1e-9, "got {s}");
     }
 }

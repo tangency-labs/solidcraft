@@ -83,7 +83,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<DimensionResult>)
         .params(
             "view: a saved view's id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); kind: {linear: {a, b: corners, direction?: aligned (default), horizontal, vertical or {along: [x, y]}, \
-             reading?: projected (default) or true}}, {length: {edge, direction?, reading?}}, {angle: {a, b: lines, each an edge \
+             reading?: projected (default on orthographic views) or true (default on pictorial and isometric views when aligned)}}, {length: {edge, direction?, reading?}}, {angle: {a, b: lines, each an edge \
              (straight, or round and seen edge-on; also as {edge: an edge}) or {axis: a cylinder or cone face} for its axis; reading?, other_side?}}, \
              {radial: {edge: a circle or an arc the view sees face on, diameter?: by default for a whole circle or \
              half a turn or more}}, {cylinder: {face: a face of a whole cylinder the view doesn't see end-on, read as ⌀ between its \
@@ -263,20 +263,23 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
     // The flat a flat pattern dimension names its places on: its view's body's, read only for one.
     let flat_kind = matches!(request.kind, KindParam::FlatDistance { .. } | KindParam::FlatLength { .. } | KindParam::FlatRadial { .. });
     let flat = if flat_kind { flat_of_view(s, &record, view) } else { Err(bad(ADD, "not a flat pattern dimension")) };
+    // Pictorial and isometric views foreshorten every principal axis, so aligned linear/length
+    // and angle dimensions default to true model readings unless the caller asks for projected.
+    let pictorial = record.is_pictorial_view(view);
+    let default_linear_reading =
+        |direction: LinearDirection| if pictorial && direction == LinearDirection::Aligned { Reading::True } else { Reading::Projected };
+    let default_angle_reading = if pictorial { Reading::True } else { Reading::Projected };
     let kind = match request.kind {
-        KindParam::Linear { a, b, direction, reading } => DimensionKind::Linear {
-            a: corner(&a)?,
-            b: corner(&b)?,
-            direction: direction.unwrap_or(LinearDirection::Aligned),
-            reading: reading.unwrap_or(Reading::Projected),
-        },
-        KindParam::Length { edge: e, direction, reading } => DimensionKind::Length {
-            edge: edge(&e)?,
-            direction: direction.unwrap_or(LinearDirection::Aligned),
-            reading: reading.unwrap_or(Reading::Projected),
-        },
+        KindParam::Linear { a, b, direction, reading } => {
+            let direction = direction.unwrap_or(LinearDirection::Aligned);
+            DimensionKind::Linear { a: corner(&a)?, b: corner(&b)?, direction, reading: reading.unwrap_or_else(|| default_linear_reading(direction)) }
+        }
+        KindParam::Length { edge: e, direction, reading } => {
+            let direction = direction.unwrap_or(LinearDirection::Aligned);
+            DimensionKind::Length { edge: edge(&e)?, direction, reading: reading.unwrap_or_else(|| default_linear_reading(direction)) }
+        }
         KindParam::Angle { a, b, reading, other_side } => {
-            DimensionKind::Angle { a: arm(&a)?, b: arm(&b)?, reading: reading.unwrap_or(Reading::Projected), other_side }
+            DimensionKind::Angle { a: arm(&a)?, b: arm(&b)?, reading: reading.unwrap_or(default_angle_reading), other_side }
         }
         KindParam::Radial { edge: e, diameter } => DimensionKind::Radial { edge: edge(&e)?, diameter: diameter.unwrap_or(false) },
         KindParam::Cylinder { face: f } => DimensionKind::Cylinder { face: face(&f)? },

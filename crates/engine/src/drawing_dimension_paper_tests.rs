@@ -2687,3 +2687,87 @@ fn linear_extension_lines_start_past_hole_centre_mark_ends() {
     assert!(close(exts[0][0].y, SIZES.gap), "non-centre corner stays at gap: {:?}", exts[0][0]);
     assert!(close(exts[1][0].y, 8.0 + SIZES.gap), "centre endpoint clears mark: {:?}", exts[1][0]);
 }
+
+/// On an isometric view, linear/length dimensions draw oblique extension lines along the other
+/// projected isometric axes rather than perpendicular to the dimension line, and text/line drags
+/// round-trip cleanly under both ISO aligned and ASME unidirectional text styles.
+#[test]
+fn isometric_dimensions_draw_oblique_extension_lines_and_drag_round_trip() {
+    let scale: Scale = "1:1".parse().unwrap();
+    let iso = ViewFrame::new(NamedView::IsoFrontRight.basis(), scale, Vec2::ZERO, Vec2::ZERO).unwrap();
+    let basis = iso.basis();
+    let proj_axis = |v: Vec3| Vec2::new(v.dot(basis.x), v.dot(basis.y)).normalized().unwrap();
+    let (px, py, pz) = (proj_axis(Vec3::X), proj_axis(Vec3::Y), proj_axis(Vec3::Z));
+    let fonts = PaperFonts::new("", "en", true);
+
+    let resolved_edge = |a: Vec3, b: Vec3, label: &str| Resolved {
+        status: Status::Ok,
+        measured: None,
+        text: Some(label.into()),
+        number: None,
+        label: None,
+        tolerance: None,
+        warnings: Vec::new(),
+        members: Vec::new(),
+        exact: true,
+        points: vec![a, b],
+        reach: [Vec::new(), Vec::new()],
+    };
+
+    // X-edge and Y-edge get vertical (Z) extension lines; Z-edge gets oblique (X) extension lines.
+    let cases = [
+        (Vec3::ZERO, Vec3::new(50.0, 0.0, 0.0), px, pz, "50.00"),
+        (Vec3::ZERO, Vec3::new(0.0, 40.0, 0.0), py, pz, "40.00"),
+        (Vec3::ZERO, Vec3::new(0.0, 0.0, 30.0), pz, px, "30.00"),
+    ];
+    for (a, b, edge_dir, want_ext, label) in cases {
+        let d = dimension(DimensionKind::Length { edge: edge(), direction: LinearDirection::Aligned, reading: Reading::True }, 12.0, TextPlace::Centred);
+        let r = resolved_edge(a, b, label);
+        let on = paper_group(
+            &d,
+            &r,
+            &iso,
+            0.0,
+            None,
+            LineGroup::DEFAULT,
+            [EndStyle::default(); 2],
+            TextDirection::Aligned,
+            &fonts,
+            ViewShape::default(),
+            TEXT_MM,
+        )
+        .unwrap();
+        let exts: Vec<&Vec<Vec2>> = on.layout.lines.iter().filter(|(role, _)| *role == LineRole::Extension).map(|(_, l)| l).collect();
+        assert_eq!(exts.len(), 2, "two extension lines for {label}");
+        for ext_line in &exts {
+            let u = (ext_line[1] - ext_line[0]).normalized().unwrap();
+            assert!((u.dot(want_ext).abs() - 1.0).abs() < 1e-6, "{label}: ext {u:?} vs {want_ext:?}");
+            // Must NOT be perpendicular to the edge (isometric axes meet at 60°, so |u · edge_dir| = 0.5).
+            assert!((u.dot(edge_dir).abs() - 0.5).abs() < 1e-6, "{label}: ext {u:?} should be at 60 deg to {edge_dir:?}");
+        }
+        // Drag::Text round-trips the text centre to the dragged point for both text directions.
+        for text_dir in [TextDirection::Aligned, TextDirection::Unidirectional] {
+            let target = Vec2::new(15.0, 18.0);
+            let (offset, place) =
+                dragged(&d, &r, &iso, 0.0, None, text_dir, &fonts, ViewShape::default(), Drag::Text(target), TEXT_MM).unwrap();
+            let moved = dimension(d.kind.clone(), offset, place);
+            let laid = paper_group(
+                &moved,
+                &r,
+                &iso,
+                0.0,
+                None,
+                LineGroup::DEFAULT,
+                [EndStyle::default(); 2],
+                text_dir,
+                &fonts,
+                ViewShape::default(),
+                TEXT_MM,
+            )
+            .unwrap();
+            let box_corners = laid.layout.text_boxes[0];
+            let centre = (box_corners[0] + box_corners[2]) * 0.5;
+            assert!(centre.dist(target) < 1e-5, "{label} {text_dir:?}: text centre {centre:?} vs {target:?}");
+        }
+    }
+}
