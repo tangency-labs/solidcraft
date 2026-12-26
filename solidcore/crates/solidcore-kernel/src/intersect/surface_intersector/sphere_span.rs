@@ -971,7 +971,9 @@ fn derivative(q: &[Iv3]) -> Vec<Iv3> {
 fn blossom(q: &[Iv3], ts: &[f64]) -> Option<Iv3> {
     let mut held = [[Ivl::from(0.0); 3]; 4];
     let work = held.get_mut(..q.len())?;
-    work.copy_from_slice(q);
+    for (slot, point) in work.iter_mut().zip(q) {
+        *slot = *point;
+    }
     for level in 1..work.len() {
         let t = Ivl::from(*ts.get(level - 1)?);
         let s = Ivl::from(1.0) - t;
