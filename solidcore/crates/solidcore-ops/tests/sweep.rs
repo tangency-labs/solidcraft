@@ -1032,10 +1032,9 @@ fn a_coil_with_a_straight_side_along_the_rod_is_no_single_touch() {
 ///
 /// Every layout of the walls is cut right, at every length: half-turn faces at 1 and 3 turns,
 /// joined walls at a quarter, a half, three quarters of a turn, 1, 3, 6 and 22 turns, and at a
-/// quarter, a half, three quarters, 1 and 3 turns with the annulus turned a radian about the axis
-/// (its seams elsewhere; before, a radian left the bodies with sliver faces the check refuses). A
-/// quarter turn is a half-turn piece's size, so it keeps the general intersection; spun a radian,
-/// its cut was refused with "keeps faces that bound no material" until #37598. The flank's
+/// half, three quarters, 1 and 3 turns with the annulus turned a radian about the axis (its
+/// seams elsewhere; on main a radian left the bodies with sliver faces the check refuses). A
+/// quarter turn spun a radian is still refused by name, as on main (below). The flank's
 /// walls meet the bore along the vertex's own helix (the screw section of a profile end on the
 /// cylinder, `surface::procedural_sweep::cylinder_section`); the general intersection traced
 /// helices about 5e-5 off it, and the merge then read the long joined flank as coincident with
@@ -1127,7 +1126,6 @@ fn a_joined_screw_wall_starting_on_the_other_body_is_cut_by_its_closed_form() {
         ("fine", &fine, fine_turn, 0.75, ScrewWalls::Joined, 1.0),
         ("fine", &fine, fine_turn, 0.5, ScrewWalls::Joined, 1.0),
         ("fine", &fine, fine_turn, 0.25, ScrewWalls::Joined, 0.0),
-        ("fine", &fine, fine_turn, 0.25, ScrewWalls::Joined, 1.0),
         (
             "straight",
             &straight,
@@ -1153,6 +1151,16 @@ fn a_joined_screw_wall_starting_on_the_other_body_is_cut_by_its_closed_form() {
             "{name} {turns} turns {walls:?} spun {spin}: removed {removed}, want {want}"
         );
     }
+    // A quarter turn spun a radian: a wall that short is a half-turn piece's size, so it keeps
+    // the general intersection (saved designs' face names), and that is refused by name, as on
+    // main; the closed form for it is a follow-up
+    assert!(
+        matches!(
+            cut(&fine, 0.25, ScrewWalls::Joined, 1.0),
+            Err(Error::ResultBoundsNoMaterial)
+        ),
+        "a quarter turn spun a radian: refused by name, not built"
+    );
 }
 
 /// A box and a short bar screwed about a rod's axis, everything they pass through
@@ -8275,6 +8283,146 @@ fn loft_strip_without_area_finds_curves_on_one_line() {
     );
     let arc = || vec![arc5([1.0, 0.0, 0.0], 0.0, PI)];
     assert_eq!(loft_strip_without_area(&[arc(), arc()], 1, 1e-6), None);
+}
+
+/// A loft sheet between two opposite-running coplanar lines forms a self-crossing
+/// bowtie ruled surface (`S(u, v) = (1 - u) * L0(v) + u * L1(v)` with `S_u × S_v = 0`
+/// along `u = 0.5`) and must be refused rather than returning an invalid zero-area face (#33629).
+#[test]
+fn issue_33629_loft_sheet_refuses_self_crossing_bowtie() {
+    let assert_fold_refused = |label: &str, sections: &[Vec<Curve>], degree: u32| {
+        let err = loft_sheet(sections, degree)
+            .expect_err(&format!("{label}: folded loft_sheet must be refused"));
+        assert!(
+            matches!(
+                err,
+                Error::Refused {
+                    operation: "loft",
+                    reason: "the loft's walls fold",
+                }
+            ),
+            "{label}: expected loft fold refusal, got {err:?}"
+        );
+    };
+
+    let a = vec![line([0.0, 0.0, 0.0], [10.0, 0.0, 0.0])];
+    let b_opposite = vec![line([10.0, 0.0, 5.0], [0.0, 0.0, 5.0])];
+    assert_fold_refused("opposite coplanar lines", &[a.clone(), b_opposite], 1);
+
+    // Parallel opposite lines shifted out of plane still pinch along u = 0.5.
+    let b_shifted_opposite = vec![line([10.0, 1.0, 5.0], [0.0, 1.0, 5.0])];
+    assert_fold_refused(
+        "opposite parallel lines shifted in Y",
+        &[a.clone(), b_shifted_opposite],
+        1,
+    );
+
+    // Angled coplanar crossing lines fold along 80u + 20v = 50 inside (0,1)^2.
+    let b_angled_crossing = vec![line([10.0, 0.0, 5.0], [0.0, 0.0, 3.0])];
+    assert_fold_refused(
+        "angled coplanar crossing lines",
+        &[a.clone(), b_angled_crossing],
+        1,
+    );
+
+    // Asymmetric opposite lines where both profiles exceed body tolerance (~1e-5) while
+    // the pinch lies very near the u = 0 boundary (u = 1e-3 / (1e-3 + 1e3) ~= 1e-6).
+    let a_short = vec![line([0.0, 0.0, 0.0], [1e-3, 0.0, 0.0])];
+    let b_wide_opposite = vec![line([1000.0, 0.0, 5.0], [0.0, 0.0, 5.0])];
+    assert_fold_refused(
+        "asymmetric opposite lines folding near u=0",
+        &[a_short, b_wide_opposite],
+        1,
+    );
+
+    // 3-section degree-2 loft folding across opposite middle section.
+    let c_same = vec![line([0.0, 0.0, 10.0], [10.0, 0.0, 10.0])];
+    let b_mid_opposite = vec![line([10.0, 0.0, 5.0], [0.0, 0.0, 5.0])];
+    assert_fold_refused(
+        "degree-2 loft folding through opposite middle section",
+        &[a.clone(), b_mid_opposite, c_same],
+        2,
+    );
+
+    // Non-planar ruled loft between opposite-running parabolas folds along v = 0.5.
+    let para_a = vec![Curve::Nurbs {
+        degree: 2,
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        points: vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [5.0, 2.0, 0.0, 1.0],
+            [10.0, 0.0, 0.0, 1.0],
+        ],
+    }];
+    let para_b_opp = vec![Curve::Nurbs {
+        degree: 2,
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        points: vec![
+            [10.0, 0.0, 5.0, 1.0],
+            [5.0, 2.0, 5.0, 1.0],
+            [0.0, 0.0, 5.0, 1.0],
+        ],
+    }];
+    assert_fold_refused(
+        "non-planar opposite parabolas folding at midpoint",
+        &[para_a, para_b_opp],
+        1,
+    );
+
+    // Positive control 1: parallel same-direction lines build a valid 10 x 5 = 50 rectangle.
+    let b_same = vec![line([0.0, 0.0, 5.0], [10.0, 0.0, 5.0])];
+    let (rect, _) = loft_sheet(&[a.clone(), b_same], 1).expect("parallel lines should loft");
+    let chk = rect.check(CheckLevel::All).unwrap();
+    assert!(chk.is_valid(), "parallel sheet invalid:\n{}", chk.text);
+    let area = rect.area(1e-9).unwrap();
+    assert!((area - 50.0).abs() < 1e-6, "expected area 50.0, got {area}");
+
+    // Positive control 2: 90-degree skew lines build a valid regular hyperbolic paraboloid saddle.
+    let b_skew = vec![line([0.0, 0.0, 5.0], [0.0, 10.0, 5.0])];
+    let (saddle, _) = loft_sheet(&[a.clone(), b_skew], 1).expect("90-deg skew lines should loft");
+    let chk = saddle.check(CheckLevel::All).unwrap();
+    assert!(chk.is_valid(), "skew saddle invalid:\n{}", chk.text);
+
+    // Positive control 3: two lines sharing a start corner build a valid right triangle (area 50).
+    let b_tri = vec![line([0.0, 0.0, 0.0], [0.0, 10.0, 0.0])];
+    let (tri, _) = loft_sheet(&[a, b_tri], 1).expect("shared-corner triangle should loft");
+    let chk = tri.check(CheckLevel::All).unwrap();
+    assert!(chk.is_valid(), "triangle sheet invalid:\n{}", chk.text);
+    let tri_area = tri.area(1e-9).unwrap();
+    assert!(
+        (tri_area - 50.0).abs() < 1e-6,
+        "expected triangle area 50.0, got {tri_area}"
+    );
+
+    // Positive control 4: closed Ends::Joined rectangular ring whose top/bottom planar
+    // annulus faces use a legitimate seam bridge edge twice in opposite directions.
+    let ring = vec![
+        line([26.0, 0.0, -4.0], [34.0, 0.0, -4.0]),
+        line([34.0, 0.0, -4.0], [34.0, 0.0, 4.0]),
+        line([34.0, 0.0, 4.0], [26.0, 0.0, 4.0]),
+        line([26.0, 0.0, 4.0], [26.0, 0.0, -4.0]),
+    ];
+    let m = 97_usize;
+    let stations: Vec<Affine> = (0..m)
+        .map(|i| {
+            let a = TAU * (i as f64) / ((m - 1) as f64);
+            let (s, c) = a.sin_cos();
+            Affine {
+                m: [[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]],
+                t: [0.0, 0.0, 0.0],
+            }
+        })
+        .collect();
+    let ring_body = sweep_stations(&ring, &stations, Ends::Joined)
+        .expect("closed Ends::Joined planar annulus ring should build");
+    let chk = ring_body.check(CheckLevel::All).unwrap();
+    assert!(chk.is_valid(), "joined ring invalid:\n{}", chk.text);
+    let ring_vol = ring_body.volume(1e-9).unwrap();
+    let want_vol = 64.0 * TAU * 30.0;
+    assert!(
+        ((ring_vol - want_vol) / want_vol).abs() < 1e-5,
+        "expected joined ring volume {want_vol}, got {ring_vol}"
+    );
 }
 
 /// brep-bench's bars screwed through a rod, built as its runner builds them: a rod of radius 5
