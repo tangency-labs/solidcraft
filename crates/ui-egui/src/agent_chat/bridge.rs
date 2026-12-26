@@ -413,16 +413,14 @@ fn read_snapshot(
     include_model_summary: bool,
 ) -> Value {
     let mut out = info(chat, session, tab, shared, own);
-    let first = chat.evicted_items;
-    let total = chat_total(chat);
-    let truncated = since.is_some_and(|s| s < first);
-    let start_seq = since.map_or_else(|| total.saturating_sub(limit as u64).max(first), |s| s.clamp(first, total));
-    let end_seq = start_seq.saturating_add(limit as u64).min(total);
-    let from_seq = since.map_or(first, |s| s.clamp(first, total));
-    let start = usize::try_from(start_seq - first).unwrap_or(chat.items.len());
-    let end = usize::try_from(end_seq - first).unwrap_or(chat.items.len());
-    let from = usize::try_from(from_seq - first).unwrap_or(chat.items.len());
-    let seq = |offset: usize| first.saturating_add(offset as u64);
+    let (total, count) = (chat_total(chat), chat.items.len());
+    let slots: Vec<u64> = (0..=count).map(|at| chat.slot(at)).collect();
+    let seq = |at: usize| slots.get(at).copied().unwrap_or(total);
+    let place = |index: u64| slots.partition_point(|slot| *slot < index).min(count);
+    let from = since.map_or(0, place);
+    let start = if since.is_some() { from } else { count.saturating_sub(limit) };
+    let end = start.saturating_add(limit).min(count);
+    let truncated = since.is_some_and(|since| total.saturating_sub(since) > (count - from) as u64);
     let document_id = session.document_id.clone();
     let revision = session.design_revision();
     let items: Vec<Value> = if summary_only {
@@ -446,9 +444,9 @@ fn read_snapshot(
     let failures: Vec<Value> =
         chat.items.iter().enumerate().skip(from).filter_map(|(n, i)| failure_json(seq(n), i, &document_id, revision)).collect();
     put(&mut out, "total", json!(total));
-    put(&mut out, "since", json!(start_seq));
-    put(&mut out, "next", json!(end_seq));
-    put(&mut out, "has_more", json!(end_seq < total));
+    put(&mut out, "since", json!(seq(start)));
+    put(&mut out, "next", json!(seq(end)));
+    put(&mut out, "has_more", json!(end < count));
     put(&mut out, "truncated", json!(truncated));
     if summary_only {
         put(&mut out, "summary_only", json!(true));
@@ -1927,6 +1925,31 @@ mod tests {
         assert_eq!(waited["truncated"], true, "{waited}");
         assert_eq!(waited["since"], dropped, "{waited}");
         assert_eq!(waited["next"], dropped + 2, "{waited}");
+    }
+
+    /// An old picture dropped from between other items changes no other item's index: a cursor
+    /// before it gets each of them once, and is told that something is gone (#23593).
+    #[test]
+    fn a_cursor_before_a_dropped_picture_gets_each_item_once() {
+        let (mut app, _probe, _ctx) = fixture();
+        let note = |n: u32| Item::Notice { text: format!("item-{n}"), error: false };
+        let pictures = |n: usize| Item::Pictures((0..n).map(|_| super::super::Picture::new(Vec::new(), "")).collect());
+        for item in [note(0), note(1), pictures(1), note(3)] {
+            app.agent_chat.push(item);
+        }
+        assert_eq!(read_with(&mut app, Some(0), Some(1))["next"], 1);
+        app.agent_chat.push(pictures(super::super::MAX_AGENT_PICTURES));
+        app.agent_chat.drop_old_pictures();
+        assert_eq!(app.agent_chat.items.len(), 4, "the old picture's place is gone");
+
+        let mut page = |since: u64, limit: usize| {
+            let read = read_with(&mut app, Some(since), Some(limit));
+            let indexes: Vec<_> = read["items"].as_array().into_iter().flatten().filter_map(|item| item["index"].as_u64()).collect();
+            (indexes, read["next"].as_u64(), read["truncated"].as_bool(), read["total"].as_u64())
+        };
+        assert_eq!(page(1, 10), (vec![1, 3, 4], Some(5), Some(true), Some(5)));
+        assert_eq!(page(1, 1), (vec![1], Some(3), Some(true), Some(5)), "the next page starts after the gap");
+        assert_eq!(page(3, 10), (vec![3, 4], Some(5), Some(false), Some(5)));
     }
 
     /// `assistant.wait` rejects invalid parameter combinations and refuses when the Assistant is

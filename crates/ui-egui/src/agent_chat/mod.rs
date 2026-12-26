@@ -666,9 +666,9 @@ pub struct AgentChat {
     /// parked background conversation rather than the visible tab's `AgentChat`.
     pub(crate) active_tool_turn: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub items: Vec<Item>,
-    /// Transcript items evicted from the front of [`Self::items`] when it passed [`MAX_ITEMS`], so
-    /// external cursors (`assistant.read` / `assistant.wait`) keep monotonic indices and detect
-    /// dropped items.
+    /// Transcript items evicted from [`Self::items`] when it passed [`MAX_ITEMS`] or
+    /// [`MAX_AGENT_PICTURES`], so external cursors (`assistant.read` / `assistant.wait`) keep
+    /// monotonic indices and detect dropped items.
     pub(crate) evicted_items: u64,
     /// When each item came in, beside it (`times[n]` is `items[n]`'s); shorter when items were
     /// added without one, which then show no time.
@@ -1320,8 +1320,7 @@ impl AgentChat {
             }
         }
     }
-    /// Take the item at `at` out as one the limits dropped: the later items keep their numbers, which
-    /// `assistant.read` has given out.
+    /// Take the item at `at` out as one the limits dropped: the others keep their [`Self::slot`].
     fn evict_item(&mut self, at: usize) {
         #[cfg(not(target_arch = "wasm32"))]
         self.transcript_cache.leave_out(self.evicted_items, at);
@@ -1337,10 +1336,17 @@ impl AgentChat {
             *place -= usize::from(*place > at);
         }
     }
-    /// The number the panel knows the item at `at` by: it keeps it while other items go.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// The number the panel and `assistant.read` know the item at `at` by: it keeps it while the
+    /// limits drop others.
     fn slot(&self, at: usize) -> u64 {
-        self.transcript_cache.slot(self.evicted_items, at)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.transcript_cache.slot(self.evicted_items, at)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.evicted_items.saturating_add(at as u64)
+        }
     }
     /// Start reading the pictures that are to come; a new reading of a file that differs takes the
     /// place of the earlier one.
