@@ -1642,7 +1642,7 @@ fn annotation_compare_sees_another_side_of_a_face_and_corners_that_moved() {
     // The top's corners at x 0 and at x 40: its left and its right side, 40 long both.
     let corners = |s: &Session, x: f64| -> Vec<String> {
         let points = &s.doc.annotations.planes[0].sketch.points;
-        points.iter().filter(|p| (p.pos.x - x).abs() < 1e-6).map(|p| p.id.clone()).collect()
+        points.iter().filter(|p| p.link.is_some() && (p.pos.x - x).abs() < 1e-6).map(|p| p.id.clone()).collect()
     };
     let (left, right) = (corners(&s, 0.0), corners(&s, 40.0));
     assert_eq!((left.len(), right.len()), (2, 2), "{:?}", s.doc.annotations.planes[0].sketch.points);

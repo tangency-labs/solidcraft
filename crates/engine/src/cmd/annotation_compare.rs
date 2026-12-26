@@ -19,7 +19,7 @@ use solidcraft_doc::drawing::dimension::Status;
 use solidcraft_doc::persistent_name::{self, EdgeName};
 use solidcraft_geom::gdt::{DatumReference, MaterialModifier};
 use solidcraft_kernel::api::record::{Plane, Vec3};
-use solidcraft_sketch::{Constraint, DimensionTolerance, Link, LinkGeom, LinkSource, Sketch};
+use solidcraft_sketch::{Constraint, DimensionTolerance, Link, LinkGeom, LinkPlacement, LinkSource, Sketch};
 
 use super::CommandSpec;
 use super::annotation::{dimension_links, dimension_text, has_component, plane_now};
@@ -140,6 +140,9 @@ fn not_rebuilt(s: &Session, whose: &str) -> Option<String> {
     (!failed.is_empty()).then(|| format!("features of {whose} that don't rebuild: {named}{rest}"))
 }
 
+/// The bodies the planes' links read: each one's component and the first placement of that.
+type PlacedFirst<'a> = HashMap<&'a str, (u64, Vec<u64>)>;
+
 /// One face, edge or corner a requirement is on.
 #[derive(Clone, Debug)]
 struct Ref {
@@ -170,8 +173,9 @@ impl Ref {
         Some(Ref { kind, body: body.clone(), now: renamed.now(body), origin: Some(origin), name, path: path.clone(), from: Vec::new(), source: None })
     }
 
-    /// What a plane's link projects.
-    fn of_link(link: &Link, renamed: &Renamed) -> Ref {
+    /// What a link of a plane of component `reader` projects. One that records no placement reads the
+    /// plane's own part, or another part where it is placed first.
+    fn of_link(link: &Link, renamed: &Renamed, reader: u64, placed_first: &PlacedFirst) -> Ref {
         let text = |n: &Option<String>| n.clone().unwrap_or_default();
         let (kind, body, name) = match &link.source {
             LinkSource::Face { body, .. } => ("face", body.clone(), persistent_name::written_now(&text(&link.face_name)).into_owned()),
@@ -191,7 +195,8 @@ impl Ref {
             LinkSource::SketchPoint { sketch, point } => ("point", String::new(), format!("F{sketch}:{point}")),
             _ => ("other", String::new(), String::new()),
         };
-        let placed = link.placement.clone().unwrap_or_default();
+        let first = || placed_first.get(body.as_str()).filter(|(part, _)| *part != reader).map(|(_, path)| path.clone());
+        let placed = link.placement.clone().unwrap_or_else(|| LinkPlacement { source: first().unwrap_or_default(), ..Default::default() });
         Ref { kind, now: renamed.now(&body), body, origin: None, name, path: placed.source, from: placed.author, source: Some(link.source.clone()) }
     }
 
@@ -511,6 +516,9 @@ fn version<'a>(s: &'a Session, component: Option<u64>, scale: f64, renamed: &Ren
         ));
     }
     let (values, state) = (s.doc.evaluation_values(), s.model.state());
+    let read: HashSet<&str> = planes.iter().flat_map(|p| &p.sketch.links).flat_map(|l| l.source.bodies()).collect();
+    let part = |body: &str| state.body(body).map(|b| s.doc.model_body_component(b));
+    let placed_first: PlacedFirst = read.into_iter().filter_map(|b| part(b).map(|c| (b, (c, s.doc.first_placed_path(c))))).collect();
     let mut found = Version { s, items: Vec::with_capacity(count), planes: HashMap::new(), datums: HashMap::new() };
     for plane in planes {
         if super::caller_cancelled() {
@@ -527,7 +535,7 @@ fn version<'a>(s: &'a Session, component: Option<u64>, scale: f64, renamed: &Ren
         }
         let measured = |id: &str| -> (Vec<Ref>, Vec<Part>) {
             let Some((now, c)) = now.as_ref().zip(by_id.get(id)) else { return Default::default() };
-            let refs = dimension_links(&now.sketch, c).into_iter().map(|l| Ref::of_link(l, renamed)).collect();
+            let refs = dimension_links(&now.sketch, c).into_iter().map(|l| Ref::of_link(l, renamed, plane.component, &placed_first)).collect();
             (refs, parts(&now.sketch, c, &curves))
         };
         let value = |c: &Constraint| now.as_ref().and_then(|n| solidcraft_sketch::measure_dimension(&n.sketch, &c.kind));
