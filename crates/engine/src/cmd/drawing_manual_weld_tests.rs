@@ -466,7 +466,7 @@ fn the_check_names_weld_symbols_that_differ_from_the_designs_standard() {
     let (mut s, view, top, _) = fixture();
     let weld = run(&mut s, MANUAL_WELD_ADD, json!({"view": view, "controls": edge(top), "at": [10, 25], "weld": fillet(5.0)}))["weld"].clone();
     let schema = output_schema_for::<crate::schema::drawing_check::CheckResult>();
-    let mut mismatches = |s: &mut Session| -> Vec<String> {
+    let mismatches = |s: &mut Session| -> Vec<String> {
         let (doc, steps) = (s.doc.clone(), s.undo.len());
         let reply = run(s, "drawing.check", json!({}));
         assert!(crate::schema::tests::conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
