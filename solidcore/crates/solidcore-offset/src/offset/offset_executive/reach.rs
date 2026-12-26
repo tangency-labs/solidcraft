@@ -4296,14 +4296,25 @@ fn quadric_pair_edge_again(
 /// edge pass the new, smaller meeting by, and that stretch was undecided however far it was
 /// halved. Here such a section is apart, as a plane's is beside a quadric it passes.
 ///
+/// A piece the planes leave undecided is the certificate's, and then a short piece's from a
+/// proved end, as in the second pass ([`quadric_pair_piece`], [`quadric_pair_short_piece`]).
+/// Where the two ellipses cross (the crest of two crossing rounds) the edge runs square to
+/// the other ellipse's plane, so its normal section there is that plane, which has no trace
+/// line in it: the piece that holds that point is undecided on the planes however short.
+/// The certificate cannot prove it either (the two gradients are parallel there), but it
+/// proves the sections beside it, and the short piece is bounded from one. An edge that
+/// runs through a stretch apart and on to such a point needs both, piece by piece (MEASURED
+/// on the draft's run: the one quarter of the old ellipse that is a single edge had no
+/// bound from the planes, 41 pieces deep at the crest, nor from the second pass).
+///
 /// Not marked as crossing: the slabs hold the meeting, they do not prove an angle. `None`
-/// for any other pair, and for an edge still not bounded (a section along one of the planes,
-/// which has no trace in it).
+/// for any other pair, and for an edge still not bounded.
 ///
 /// # Errors
 ///
-/// Those of `edge`.
+/// Those of `edge`; a cancel.
 fn crossing_cylinders_edge(
+    k: &Kernel,
     a: &Implicit,
     b: &Implicit,
     tolerance: f64,
@@ -4313,7 +4324,15 @@ fn crossing_cylinders_edge(
         return Ok(None);
     };
     let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| -> Result<PieceBound> {
-        Ok(match radical_piece(over, mid, dt, &planes, tolerance) {
+        let bound = match radical_piece(over, mid, dt, &planes, tolerance) {
+            // a section along one of the planes: the certificate, then a short piece
+            PieceBound::Unknown => match quadric_pair_piece(k, over, mid, dt, a, b)? {
+                PieceBound::Unknown => quadric_pair_short_piece(k, over, mid, dt, a, b, tolerance)?,
+                bound => bound,
+            },
+            bound => bound,
+        };
+        Ok(match bound {
             PieceBound::Value { upper, lower, .. } => PieceBound::Value {
                 upper,
                 lower,
@@ -6497,7 +6516,7 @@ pub fn local_extension_reach_across(
                                         // recorded
                                         let bound = match again {
                                             None => {
-                                                crossing_cylinders_edge(q, r, tolerance, &|f| {
+                                                crossing_cylinders_edge(k, q, r, tolerance, &|f| {
                                                     let unrecorded = &mut EdgeBounds::default();
                                                     edge_interval_maximum(
                                                         k, b, e, f, tolerance, unrecorded, pair,
@@ -12821,10 +12840,100 @@ mod tests {
             PieceBound::Apart
         );
 
-        let found = crossing_cylinders_edge(&own, &other, tolerance, &|piece| {
+        let found = crossing_cylinders_edge(&k, &own, &other, tolerance, &|piece| {
             interval_maximum(&k, &edge, interval, piece, tolerance, Slack::Tolerance)
         })
         .unwrap();
+        let Some((reach, _, false)) = found else {
+            panic!("{found:?}")
+        };
+        let (r, down) = (2.3374271096921224_f64, 31.662572890307878 - 30.0);
+        let want = sqrt(2.0 * (r * r - down * down) + 32.0);
+        assert!(
+            want - 1e-9 <= reach && reach < want + 1e-4,
+            "{reach} against {want}"
+        );
+    }
+
+    /// (solidcraft#35366: crossing ribs) The whole quarter of [`crossing_tops`]' old ellipse in the
+    /// plane x + y = 22 on the other side of the crossing, from (4, 18, 30) up to the crest (0, 22,
+    /// 34), where the two old ellipses cross: a rational quadratic over 0 to 1. On the drafted part
+    /// it is one edge (MEASURED on the draft's run), where the other three quarters are each two,
+    /// split at a top's seam.
+    fn crossing_tops_quarter() -> NurbsCurve {
+        // (4 X, 22 − 4 X, 30 + 4 Y) of the unit circle's quarter from (1, 0) to (0, 1): its
+        // middle control point (1, 1), weight cos 45°
+        let on = |x: f64, y: f64| Vec3::new(4.0 * x, 22.0 - 4.0 * x, 30.0 + 4.0 * y);
+        let (from, middle, to) = (on(1.0, 0.0), on(1.0, 1.0), on(0.0, 1.0));
+        let weight = sqrt(0.5);
+        NurbsCurve {
+            p: 2,
+            n: 3,
+            u: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            pw: vec![
+                from.x,
+                from.y,
+                from.z,
+                1.0,
+                middle.x * weight,
+                middle.y * weight,
+                middle.z * weight,
+                weight,
+                to.x,
+                to.y,
+                to.z,
+                1.0,
+            ],
+        }
+    }
+
+    /// (solidcraft#35366: crossing ribs) An edge that runs through the stretch apart and on to the
+    /// crest ([`crossing_tops_quarter`]) had no bound from either proof alone. At the crest the
+    /// edge runs along (1, −1, 0), square to the plane across x − y, so its normal section there is
+    /// that plane: no trace line, and the piece that holds the crest is undecided on the planes
+    /// however short. The certificate's second pass bounds that piece from its proved end, but
+    /// leaves the stretch apart, as on the other quarter's lower edge.
+    ///
+    /// With a piece the planes leave given to the certificate and the short piece, the edge
+    /// is bounded. Its lower part is the other quarter's lower edge turned half round about
+    /// the upright line through the axes' meeting point, which keeps both cylinders, so the
+    /// start's section gives √(2 h² + 32) = 6.115 again. From there the larger of the two
+    /// planes' nearest meetings falls (5.92 a twentieth of the way round), the stretch apart
+    /// follows (from about a sixth to a third of the way), and past it only the edge's own
+    /// plane holds a meeting, 2.3 away falling to none at the crest (worked from the two
+    /// ellipses): the start's bound is the edge's.
+    #[test]
+    fn a_crossing_edge_through_a_stretch_apart_to_the_crest_is_bounded_by_both_proofs() {
+        let k = Kernel::default();
+        let tolerance = 1e-5;
+        let (own, other, _) = crossing_tops();
+        let edge = crossing_tops_quarter();
+        let interval = crate::geom::extent1d::Extent1d::from_raw(0.0, 1.0);
+        let bound = |piece: &PieceFn<'_>| -> Result<Option<(f64, bool, bool)>> {
+            interval_maximum(&k, &edge, interval, piece, tolerance, Slack::Tolerance)
+        };
+
+        // the planes alone: the piece that holds the crest has no trace of the plane across
+        // x − y
+        let planes = quadric::Radical::crossing_cylinders(&own, &other, tolerance).unwrap();
+        let on_planes = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| -> Result<PieceBound> {
+            Ok(radical_piece(over, mid, dt, &planes, tolerance))
+        };
+        assert_eq!(bound(&on_planes).unwrap(), None);
+        let (over, mid, dt) = piece_of(&edge, 1.0 - 1e-9, 1.0);
+        assert_eq!(
+            radical_piece(over, mid, dt, &planes, tolerance),
+            PieceBound::Unknown
+        );
+
+        // the certificate's second pass alone: the stretch apart
+        assert_eq!(
+            quadric_pair_edge_again(&k, &own, &other, tolerance, &bound).unwrap(),
+            None
+        );
+
+        // both, piece by piece
+        let found = crossing_cylinders_edge(&k, &own, &other, tolerance, &bound).unwrap();
         let Some((reach, _, false)) = found else {
             panic!("{found:?}")
         };
@@ -12841,6 +12950,7 @@ mod tests {
     /// cylinders 0.003 apart in radius are on no two planes; the edge's pieces are not asked for.
     #[test]
     fn only_two_cylinders_of_one_radius_whose_axes_meet_are_bounded_on_two_planes() {
+        let k = Kernel::default();
         let tolerance = 1e-5;
         let asked = std::cell::Cell::new(false);
         let edge = |_: &PieceFn<'_>| -> Result<Option<(f64, bool, bool)>> {
@@ -12849,7 +12959,7 @@ mod tests {
         };
         let (housing, round, ..) = pillow_seam_edge();
         assert_eq!(
-            crossing_cylinders_edge(&housing, &round, tolerance, &edge).unwrap(),
+            crossing_cylinders_edge(&k, &housing, &round, tolerance, &edge).unwrap(),
             None
         );
         let (own, other, _) = crossing_tops();
@@ -12858,13 +12968,13 @@ mod tests {
         };
         let wider = cone_of(origin, axis, 2.34, 0.0);
         assert_eq!(
-            crossing_cylinders_edge(&own, &wider, tolerance, &edge).unwrap(),
+            crossing_cylinders_edge(&k, &own, &wider, tolerance, &edge).unwrap(),
             None
         );
         assert!(!asked.get());
         // where it is taken, the edge's bound is not marked as crossing
         assert_eq!(
-            crossing_cylinders_edge(&own, &other, tolerance, &edge).unwrap(),
+            crossing_cylinders_edge(&k, &own, &other, tolerance, &edge).unwrap(),
             Some((1.0, false, false))
         );
         assert!(asked.get());
