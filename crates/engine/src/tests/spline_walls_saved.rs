@@ -136,12 +136,12 @@ fn a_wall_revolved_from_a_spline_is_moved_by_offset_face() {
         for sample in 0..samples {
             let t = f64::from(sample) / f64::from(samples);
             let at = [
-                (1.0 - t).powi(3) / 6.0,
-                (3.0 * t.powi(3) - 6.0 * t * t + 4.0) / 6.0,
-                (-3.0 * t.powi(3) + 3.0 * t * t + 3.0 * t + 1.0) / 6.0,
-                t.powi(3) / 6.0,
+                (1.0 - t) * (1.0 - t) * (1.0 - t) / 6.0,
+                (3.0 * t * t * t - 6.0 * t * t + 4.0) / 6.0,
+                (-3.0 * t * t * t + 3.0 * t * t + 3.0 * t + 1.0) / 6.0,
+                t * t * t / 6.0,
             ];
-            let along = [-(1.0 - t).powi(2) / 2.0, (3.0 * t * t - 4.0 * t) / 2.0, (-3.0 * t * t + 2.0 * t + 1.0) / 2.0, t * t / 2.0];
+            let along = [-(1.0 - t) * (1.0 - t) / 2.0, (3.0 * t * t - 4.0 * t) / 2.0, (-3.0 * t * t + 2.0 * t + 1.0) / 2.0, t * t / 2.0];
             let sum = |weights: [f64; 4], axis: usize| -> f64 { (0..4).map(|i| weights[i] * points[(span + i) % points.len()][axis]).sum() };
             let (dx, dy) = (sum(along, 0), sum(along, 1));
             let length = (dx * dx + dy * dy).sqrt();
