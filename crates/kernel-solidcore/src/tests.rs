@@ -1991,6 +1991,33 @@ fn a_box_corner_the_tolerance_off_a_balls_axis_meets_the_ball() {
     }
 }
 
+/// #41206: an imported block whose edges bow, and a ball with its seam over two of them. Where no
+/// answer stands, the intersection is also made with the vertex beside the seam left on its loose
+/// edge, once: not again with each of the three other ways to read the ball.
+#[test]
+fn the_other_readings_of_a_ball_do_not_try_its_loose_edges_again() {
+    use solidcore_ops::session::{settling_latitudes, settling_splits};
+    let text = include_str!("../../engine/src/tests/fixtures/block-bowed-edges-ball-over-two-edges.step");
+    let block = step_import(text).unwrap().bodies.remove(0).body;
+    let ball = sphere(Vec3::new(18.249822003604955, 28.3672, 45.07997488788512), 18.8868).unwrap();
+    let runs = std::cell::RefCell::new(Vec::new());
+    let _ = settling_latitudes(
+        || {
+            runs.borrow_mut().push(0);
+            settling_splits(
+                || {
+                    *runs.borrow_mut().last_mut().unwrap() += 1;
+                    crate::smlib_boolean::boolean_as_read(&block, &ball, BoolOp::Intersect).is_ok()
+                },
+                |_| false,
+                |_| true,
+            )
+        },
+        |_| false,
+    );
+    assert_eq!(runs.take(), [2, 1, 1, 1]);
+}
+
 #[test]
 fn similar_spheres_meet() {
     // bherbruck/solidcraft#232: the contact test compared every pair of nearby triangles of the
