@@ -378,8 +378,8 @@ fn a_ring_a_tolerance_wide_keeps_its_volume() {
 /// The tip is `pi d^3 sin^2(a) cos(a) / (3 K^(3/2))`, `K = cos^2(lean) - sin^2(a)`, with
 /// `sin(a) = 5/13`, `cos(a) = 12/13`, `cos(lean) = 4/5` and `d = 2 s`; the rest is the cone,
 /// `pi r^2 h / 3`, less the tip. The tip has the side and the flat (2 faces), the rest the base
-/// too. The ellipse is one edge where it starts on the seam and two where it does not, with a
-/// vertex more; the seam and the base's circle are one edge each.
+/// too. The ellipse crosses the cone's seam beside its own start, so it is two edges; the seam and
+/// the base's circle are one each. The vertices are the ellipse's two and the apex, or the base's.
 #[test]
 #[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn a_large_leaning_cone_is_cut_flat_at_every_size() {
@@ -442,10 +442,7 @@ fn a_large_leaning_cone_is_cut_flat_at_every_size() {
                     (v - exact).abs() <= 1e-9 * exact,
                     "{case}: volume {v} where it is {exact}"
                 );
-                let on_seam = [faces, faces, 2];
-                let beside = [faces, faces + 1, 3];
-                let counts = cut.counts().unwrap();
-                assert!(counts == on_seam || counts == beside, "{case}: {counts:?}");
+                assert_eq!(cut.counts().unwrap(), [faces, faces + 1, 3], "{case}");
                 let (record, _) = cut.to_record().unwrap();
                 assert_eq!(record.shells.len(), 1, "{case}");
                 let cones = (record.faces.iter())
