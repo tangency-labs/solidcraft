@@ -15256,6 +15256,48 @@ fn a_body_transfer_is_built_again_only_when_a_body_it_moves_changes() {
     edit_and_undo(&mut model, &doc, "a transfer of the edited body", 2, longer("18"));
 }
 
+/// A body moved to another component without turning it stays there when a design is opened and
+/// then edited. The saved model's transfer looked like it had changed nothing (the same solid
+/// under the same key), so the first edit after opening put the body back into the component it
+/// came from, and built again what came after it.
+#[test]
+fn a_body_moved_to_a_component_stays_there_after_opening_and_an_edit() {
+    let mut doc = Document::new("transfer, opened and edited");
+    let part = doc.add_component(Some("Part"), 0).unwrap();
+    let make_box = |doc: &mut Document, x: f64, name: &str| {
+        let kind = FeatureKind::Box {
+            corner: point_expr(Vec3::new(x, 0.0, 0.0)),
+            length: "10".into(),
+            width: "10".into(),
+            height: "10".into(),
+            operation: Operation::NewBody,
+            centred: false,
+            turn: None,
+        };
+        let id = doc.add_feature(kind, Some(name)).unwrap();
+        doc.feature_mut(id).unwrap().body_names = vec![name.into()];
+        id
+    };
+    let edited = make_box(&mut doc, 0.0, "Edited");
+    make_box(&mut doc, 30.0, "Moved");
+    let transfer = FeatureKind::BodyTransfer { bodies: vec![crate::BodyName("Moved".into())], from: 0, to: part, transform: crate::IDENTITY };
+    let transfer = doc.add_feature(transfer, None).unwrap();
+    doc.feature_mut(transfer).unwrap().component = part;
+
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let saved = model.saved(&doc).expect("the model is saved");
+    let mut opened = Model::adopt(&doc, &saved).expect("the saved model is adopted");
+    let owner = |model: &Model| model.state().body("Moved").map(|b| (b.component, b.transferred));
+    assert_eq!(owner(&opened), Some((part, true)), "as saved");
+
+    let FeatureKind::Box { length, .. } = &mut doc.feature_mut(edited).unwrap().kind else { panic!("box") };
+    *length = "14".into();
+    opened.evaluate(&doc);
+    assert_eq!(owner(&opened), Some((part, true)), "the moved body went back to the component it came from");
+    assert_as_fresh(&opened, &doc, "an edit after opening");
+}
+
 /// #33250 review: a Body Transfer's metadata step moves the moved bodies' own threads and sheets,
 /// and counts every thread and sheet of the design against a budget. So a transfer whose body has
 /// a thread, or one past that budget, says it reads everything (`None`) and is built again as
