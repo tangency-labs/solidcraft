@@ -588,6 +588,7 @@ fn surface_loft_contract_and_reply() {
             "keep_between",
             "leave",
             "name",
+            "omit_construction",
             "participants",
             "rail_fit",
             "rails",
