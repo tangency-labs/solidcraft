@@ -2437,7 +2437,8 @@ fn locate_face_with(st: &ModelState, name: &str, p: Vec3, round: bool) -> Option
             .or_else(|| replaced_side_line(st, name, p))
             .or_else(|| numbered_sheet_face(st, name, p))
             .or_else(|| numbered_rib_face(st, name, p, false))
-            .or_else(|| recover_positional_face(st, name, p)),
+            .or_else(|| recover_positional_face(st, name, p))
+            .or_else(|| face_of_combine(st, name, p)),
         Err(Miss::Several) => None,
     }
 }
@@ -2639,6 +2640,75 @@ fn numbered_rib_face(st: &ModelState, name: &str, p: Vec3, exact: bool) -> Optio
         }
     }
     found
+}
+
+/// The faces of body `b` that Combine `fid` left on it: all but those a later feature made. `None`
+/// when `fid` is no Combine that `b` came from, or still numbers a face of `b`.
+fn faces_after_combine(b: &ModelBody, names: &Names, fid: u64) -> Option<Vec<usize>> {
+    let mut later = Vec::new();
+    let mut origin = b.names.origin.as_deref();
+    loop {
+        let o = origin?;
+        if o.feature.id == fid {
+            if !matches!(o.feature.kind, FeatureKind::Combine { .. }) {
+                return None;
+            }
+            break;
+        }
+        later.push(o.feature.id);
+        origin = o.before.body(&b.name).and_then(|before| before.names.origin.as_deref());
+    }
+    if names.faces.iter().any(|own| numbered_face_feature(own) == Some(fid)) {
+        return None;
+    }
+    let made_later = |own: &str| crate::persistent_name::made_by(own).is_some_and(|maker| later.contains(&maker));
+    Some((0..names.faces.len()).filter(|&face| names.faces.get(face).is_some_and(|own| !made_later(own))).collect())
+}
+
+/// A face a Combine made of several (the level tops of the bodies it joined), saved under a name it
+/// no longer has (#40981). Up to 0.30.1 such a face was named from geometry: by its number among
+/// the Combine's faces (`F8:face:5`), or after the largest of the faces it was made of (`F2:top`).
+/// It is named after the first of them now, and the others are aliases, which [`locate_in`] doesn't
+/// read. A number answers to any face the Combine left, a name to a face it is an alias of. The
+/// saved point says which: the one such face, on all bodies, that it lies on. On none or on several,
+/// the face is to be picked again.
+fn face_of_combine(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> {
+    if !p.is_finite() {
+        return None;
+    }
+    let combine = numbered_face_feature(name.split_once('#').map_or(name, |(whole, _)| whole));
+    let mut found: Option<FaceHit> = None;
+    for (bi, b) in st.bodies.iter().enumerate() {
+        if b.body.is_mesh() || b.body.face_count() > MAX_PROJECTION_RECOVERY_FACES {
+            continue;
+        }
+        let names = naming::names(b);
+        let faces = match combine {
+            Some(fid) => faces_after_combine(b, &names, fid).unwrap_or_default(),
+            None if history_combines(b) => (0..names.faces.len()).filter(|&f| crate::history_names::merged_from(&names, f, name)).collect(),
+            None => continue,
+        };
+        for face in faces {
+            let Some(point) = b.body.point_lies_on_face(face, p, saved_point_tolerance(b)).ok().flatten() else { continue };
+            if found.is_some() {
+                return None;
+            }
+            found = Some(FaceHit { body: bi, face, point, verified: false, on_point: true });
+        }
+    }
+    found
+}
+
+/// Whether a Combine is among the features body `b` came from.
+fn history_combines(b: &ModelBody) -> bool {
+    let mut origin = b.names.origin.as_deref();
+    while let Some(o) = origin {
+        if matches!(o.feature.kind, FeatureKind::Combine { .. }) {
+            return true;
+        }
+        origin = o.before.body(&b.name).and_then(|before| before.names.origin.as_deref());
+    }
+    false
 }
 
 /// The face that stands for a rib's numbered name whose face `hit` no longer holds the saved
@@ -3046,7 +3116,7 @@ fn differs_in_shape(a: &ModelBody, fa: usize, b: &ModelBody, fb: usize) -> bool 
 /// between such faces that the saved point lies on, as [`recover_positional_edge`] finds one. A
 /// sheet feature's faces saved by their numbers (`F3:face:7|F3:face:8`, as builds before #6748
 /// named them, see [`numbered_sheet_face`]) answer the same way, unless the feature still numbers
-/// a face of the body.
+/// a face of the body; so do the faces a Combine numbered ([`face_of_combine`]), at the exact point.
 fn recover_numbered_rib_edge(b: &ModelBody, name: &str, near: Vec3) -> Option<EdgeHit> {
     if b.body.is_mesh() || !near.is_finite() || b.body.face_count() > MAX_PROJECTION_RECOVERY_FACES {
         return None;
@@ -3056,7 +3126,8 @@ fn recover_numbered_rib_edge(b: &ModelBody, name: &str, near: Vec3) -> Option<Ed
     let names = naming::names(b);
     let numbers = |fid: u64| names.faces.iter().any(|own| numbered_face_feature(own) == Some(fid));
     let of_rib = |fid: u64| !rib_face_makers(b, fid).is_empty();
-    let renamed = |fid: u64| of_rib(fid) || (feature_is_sheet(b, fid) && !numbers(fid));
+    let combined = |fid: u64| faces_after_combine(b, &names, fid);
+    let renamed = |fid: u64| of_rib(fid) || (feature_is_sheet(b, fid) && !numbers(fid)) || combined(fid).is_some();
     let rib = |part: &str| numbered_face_feature(part).filter(|fid| renamed(*fid) && !names.faces.iter().any(|own| own == part));
     if rib(fa).is_none() && rib(fb).is_none() {
         return None;
@@ -3064,6 +3135,9 @@ fn recover_numbered_rib_edge(b: &ModelBody, name: &str, near: Vec3) -> Option<Ed
     let side = |part: &str| -> Vec<usize> {
         match rib(part) {
             Some(fid) => {
+                if let Some(faces) = combined(fid) {
+                    return faces;
+                }
                 let makers = rib_face_makers(b, fid);
                 // A sheet's feature reaches no rib: its own faces stand for the number.
                 rib_faces(&names, if makers.is_empty() { std::slice::from_ref(&fid) } else { &makers }).collect()
@@ -3079,11 +3153,11 @@ fn recover_numbered_rib_edge(b: &ModelBody, name: &str, near: Vec3) -> Option<Ed
         }
     };
     let (sa, sb) = (side(fa), side(fb));
-    // A pattern's or mirror's numbers are new to this recovery: their point is exact. A plain
+    // A pattern's, mirror's or Combine's numbers are new to this recovery: their point is exact. A plain
     // rib's and a sheet's keep the reach they had.
     let copied = |fid: u64| {
         let makers = rib_face_makers(b, fid);
-        !makers.is_empty() && makers != [fid]
+        (!makers.is_empty() && makers != [fid]) || combined(fid).is_some()
     };
     let reach = if [fa, fb].iter().any(|part| rib(part).is_some_and(copied)) { saved_point_tolerance(b) } else { pick_reach(b) };
     edge_at_saved_pick(b, &sa, &sb, near, reach)
