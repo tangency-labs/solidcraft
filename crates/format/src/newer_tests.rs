@@ -128,6 +128,33 @@ fn elements_with_text_ids_keep_their_fields_through_edits() {
     assert_eq!(saved_after(&file, &known, written), (saved, vec![]));
 }
 
+/// A sketch's equation records, found by the curve each places, keep their fields when they are
+/// edited, moved, deleted and added to. Another list's `curve` is a setting and tells nothing apart.
+#[test]
+fn equation_records_keep_their_fields_by_their_curves() {
+    let record = |curve: &str, y: &str, later: Option<&str>| {
+        let mut record = json!({"degrees": {"curve": curve, "y": y}});
+        if let Some(later) = later {
+            record["degrees"]["later"] = json!(later);
+        }
+        record
+    };
+    let file = json!({"equations": [record("w1", "t", Some("a")), record("w2", "t", Some("b")), record("w3", "t", None)]});
+    let known = json!({"equations": [record("w1", "t", None), record("w2", "t", None), record("w3", "t", None)]});
+    // `w1` edited and so moved to the end, `w3` deleted, `w4` made.
+    let written = json!({"equations": [record("w2", "t", None), record("w4", "t", None), record("w1", "2 * t", None)]});
+    let saved = json!({"equations": [record("w2", "t", Some("b")), record("w4", "t", None), record("w1", "2 * t", Some("a"))]});
+    assert_eq!(saved_after(&file, &known, written), (saved, vec![]));
+    // Two records of one curve can't be told apart by it, and `w1` was deleted, its field with it.
+    let written = json!({"equations": [record("w2", "t", None), record("w2", "3 * t", None)]});
+    assert_eq!(saved_after(&file, &known, written.clone()), (written, vec!["unread fields of element w2 of `equations`".into()]));
+
+    let file = json!({"stops": [{"curve": "w1", "at": 1, "later": "a"}, {"curve": "w2", "at": 2}]});
+    let known = json!({"stops": [{"curve": "w1", "at": 1}, {"curve": "w2", "at": 2}]});
+    let written = json!({"stops": [{"curve": "w2", "at": 1}, {"curve": "w1", "at": 2}]});
+    assert_eq!(saved_after(&file, &known, written.clone()), (written, vec!["unread fields of element 0 of `stops`".into()]));
+}
+
 /// The fields of an element known only by its place go back while it is as it was read there. One
 /// edited, replaced, moved or shifted since can't be told for certain: its fields are named, and no
 /// other element gets them.
@@ -457,6 +484,21 @@ fn left_out_elements_go_back_as_a_search_of_the_list_did() {
     assert!(back > 0 && clashed > 0, "{back} {clashed}");
 }
 
+/// Records of a list told apart by id go back beside others of their name, and stay out, named,
+/// when their id is taken. Their places in the file say which records were read.
+#[test]
+fn left_out_records_go_back_by_their_id() {
+    let mut said = NewerFile::new("App", &newer());
+    said.keep_record("scans", 0, json!({"id": 1, "name": "Scan", "x": 1}), "scan 1".into());
+    said.keep_record("scans", 2, json!({"id": 3, "name": "Scan", "x": 3}), "scan 3".into());
+    assert_eq!(said.not_understood, ["scan 1", "scan 3"]);
+    assert_eq!(said.left_out("scans"), BTreeSet::from([0, 2]));
+    assert!(said.left_out("params").is_empty());
+    let mut saved = json!({"scans": [{"id": 2, "name": "Scan"}, {"id": 3, "name": "New"}]});
+    assert_eq!(said.restore_into(&mut saved), ["`scans` element Scan, replaced by what was made here"]);
+    assert_eq!(saved, json!({"scans": [{"id": 2, "name": "Scan"}, {"id": 3, "name": "New"}, {"id": 1, "name": "Scan", "x": 1}]}));
+}
+
 /// Each path is named whole, however long the names and keys in it, while the lines that name
 /// fields fit in [`NAMED_BYTES`] together. The rest are counted in one more line, when comparing
 /// and when saving, and so are elements that can't go back.
@@ -514,4 +556,11 @@ fn paths_are_named_whole_until_the_lines_fill_16_mib_then_counted() {
     assert!(expected.iter().map(String::len).sum::<usize>() + expected[1].len() > NAMED_BYTES);
     expected.push("5 more fields or elements".into());
     assert_eq!(said.restore_into(&mut saved), expected);
+}
+
+#[test]
+fn an_equation_records_own_curve_comes_before_a_degrees_field() {
+    let flat = serde_json::json!({"curve": "w1", "degrees": {"curve": "w2"}});
+    assert_eq!(curve_of(&flat), Some("w1"));
+    assert_eq!(curve_of(&serde_json::json!({"degrees": {"curve": "w2"}})), Some("w2"));
 }

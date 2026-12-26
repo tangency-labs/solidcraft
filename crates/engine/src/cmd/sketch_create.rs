@@ -642,10 +642,12 @@ pub(super) fn text_link<'a>(sk: &'a Sketch, entity: &str) -> Option<&'a str> {
 
 pub(super) enum TextTarget {
     InPlace,
-    /// A new text, with its new path ID when its path is also copied.
+    /// A new text, with its new path ID when its path is also copied, and its new group's frame
+    /// (`(origin, angle)`) when copied as part of a whole group.
     Copy {
         path: Option<String>,
         grouped: bool,
+        frame: Option<(Vec2, f64)>,
     },
 }
 
@@ -675,14 +677,27 @@ pub(super) fn transform_text(
         return Err(bad(cmd, "the selected source is not text"));
     };
     let copy = matches!(target, TextTarget::Copy { .. });
-    if let TextTarget::Copy { path: Some(path), grouped } = target {
-        if grouped && sk.text_path_swaps_ends(&path, rotation) {
-            style.reverse = !style.reverse;
+    let frame = match target {
+        TextTarget::Copy { path: Some(path), grouped, frame } => {
+            if grouped && sk.text_path_swaps_ends(&path, rotation) {
+                style.reverse = !style.reverse;
+            }
+            style.path = Some(path);
+            frame
         }
-        style.path = Some(path);
-    } else if style.path.is_some() {
-        return Err(bad(cmd, "a text on a path follows its curve: move the curve, or take the text off it"));
-    }
+        TextTarget::Copy { path: None, frame, .. } => {
+            if style.path.is_some() {
+                return Err(bad(cmd, "a text on a path follows its curve: move the curve, or take the text off it"));
+            }
+            frame
+        }
+        TextTarget::InPlace => {
+            if style.path.is_some() {
+                return Err(bad(cmd, "a text on a path follows its curve: move the curve, or take the text off it"));
+            }
+            None
+        }
+    };
     let moved = place(at);
     // What the move changes is a number now, not the expression it was; the rest stays.
     if (moved.x - at.x).abs() > 1e-12 {
@@ -704,7 +719,7 @@ pub(super) fn transform_text(
     }
     let (at, height, angle) = (moved, height * factor, angle + rotation);
     let source = LinkSource::Text { text, at, height, angle, font, color, style, exprs };
-    let geom = sk.text_source_geometry(&source)?;
+    let geom = sk.text_source_geometry_in_frame(&source, frame)?;
     let link = if copy {
         sk.add_link(LinkKind::Text, source, &geom)?
     } else {
@@ -810,7 +825,7 @@ fn apply_text_edit(sk: &mut Sketch, doc: &solidcraft_doc::Document, design: Opti
             format!("`{path_id}` is outside group {}, which is open for editing its contents: close the group first", open.label()),
         ));
     }
-    let (geom, missing) = sk.text_source_geometry_with_missing(&src).map_err(|e| bad(cmd, e.to_string()))?;
+    let (geom, missing) = sk.text_source_geometry_with_missing_for(&l, &src).map_err(|e| bad(cmd, e.to_string()))?;
     if geom.is_empty() {
         return Err(bad(cmd, "the text makes no outline"));
     }
@@ -1187,10 +1202,15 @@ fn spline(s: &mut Session, p: &Value, cmd: &str, control: bool, degree: u8, nurb
             pts.push(*pts.first().ok_or_else(|| bad(cmd, "missing first point"))?);
         }
         // A spline given its own knots refuses them as bad parameters, naming what does not fit.
-        let knotted = nurbs.is_some();
-        let c = sk
-            .add_curve(CurveKind::Spline { pts, control, degree, periodic, nurbs: nurbs.clone(), handles: Vec::new() }, None)
-            .map_err(|e| if knotted { bad(cmd, e.to_string()) } else { EngineError::from(e) })?;
+        let points = pts.len();
+        let c = sk.add_curve(CurveKind::Spline { pts, control, degree, periodic, nurbs: nurbs.clone(), handles: Vec::new() }, None).map_err(|e| {
+            match &nurbs {
+                // Only a refusal of the values themselves is put in the knots' words; a full sketch
+                // or a taken id is not about them.
+                Some(nurbs) if matches!(e, solidcraft_sketch::SketchError::Invalid(_)) => knots_refused(cmd, &e.to_string(), degree, points, nurbs),
+                _ => EngineError::from(e),
+            }
+        })?;
         mark_construction(sk, &[c], p);
         if control && p.get("control_polygon").and_then(Value::as_bool) == Some(true) {
             sk.add_spline_control_polygon(c)?;
@@ -1282,6 +1302,57 @@ fn number_list(p: &Value, key: &str, cmd: &str) -> Result<Vec<f64>> {
         .iter()
         .map(|x| x.as_f64().ok_or_else(|| bad(cmd, format!("`{key}` must be a list of numbers"))))
         .collect()
+}
+
+/// A refusal of the knots or weights of a spline given its own, in the command's words: the
+/// parameter, what it holds, and what the points and degree need. The check that refuses them is
+/// solidcore's, and its text (an operation's name, then a reason) is not shown as it is; a reason
+/// that is not one of the known ones is shown after the parameters it is about.
+fn knots_refused(cmd: &str, refusal: &str, degree: u8, points: usize, nurbs: &solidcraft_sketch::Nurbs) -> EngineError {
+    let (d, n) = (usize::from(degree), points);
+    let (knots, weights) = (&nurbs.knots, &nurbs.weights);
+    let known = |reason: &str| refusal.contains(reason);
+    let msg = if known("more controls than its degree") {
+        format!(
+            "`points` must hold more than `degree` ({d}) points and at most {} for a spline with its own knots; {n} were given",
+            solidcraft_sketch::MAX_SPLINE_POINTS
+        )
+    } else if known("invalid clamped knot count or order") {
+        let wanted = n.saturating_add(d).saturating_add(1);
+        match knots.windows(2).find_map(|w| match w {
+            [a, b] if b < a => Some((*a, *b)),
+            _ => None,
+        }) {
+            _ if knots.len() != wanted => {
+                format!("`knots` has {} values, but {n} points at degree {d} need {wanted} (points + degree + 1)", knots.len())
+            }
+            Some((a, b)) => format!("`knots` must not decrease, but {b} follows {a}"),
+            None => format!("`knots` ({} values) do not fit {n} points at degree {d}", knots.len()),
+        }
+    } else if known("must clamp a finite nonempty domain") {
+        let k = d + 1;
+        let start: Vec<f64> = knots.iter().copied().take(k).collect();
+        let end: Vec<f64> = knots.iter().rev().copied().take(k).rev().collect();
+        format!(
+            "`knots` must start with {k} equal values and end with {k} equal values, the last larger than the first; it starts {start:?} and ends {end:?}"
+        )
+    } else if known("an interior knot repeats too often") {
+        format!("`knots` has an inner value that repeats more than `degree` ({d}) times, or equals the first or last value")
+    } else if known("one finite positive weight is needed per control") {
+        match weights.iter().position(|w| !(w.is_finite() && *w > 0.0)) {
+            Some(i) if weights.len() == n => {
+                format!("`weights` must all be above zero, but `weights[{i}]` is {}", weights.get(i).copied().unwrap_or(0.0))
+            }
+            _ => format!("`weights` has {} values, but one for each of the {n} points is needed", weights.len()),
+        }
+    } else if known("the control weights differ too much") {
+        let (min, max) = weights.iter().fold((f64::INFINITY, 0.0_f64), |(a, b), w| (a.min(*w), b.max(*w)));
+        format!("`weights` differ too much: the largest ({max}) is more than 1e12 times the smallest ({min})")
+    } else {
+        let reason = refusal.rsplit(": ").next().unwrap_or(refusal);
+        format!("`knots` ({} values) and `weights` ({} values) do not fit {n} points at degree {d}: {reason}", knots.len(), weights.len())
+    };
+    bad(cmd, msg)
 }
 
 /// `sketch.spline.control_knots`: a control spline of the degree, knots and weights it is given.

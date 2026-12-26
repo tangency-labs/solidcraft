@@ -67,6 +67,78 @@ fn between_faces_saves_only_the_common_edge() {
     }
 }
 
+/// #36419. At each section one square less a quarter disc is removed
+/// from the original box. The bevel has gone, so its area is not subtracted.
+#[test]
+fn between_faces_replaces_only_a_named_straight_chamfer() {
+    fn check(s: &mut Session, radius: f64) {
+        let expected = 40. * 30. * 10. - 40. * radius * radius * (1. - std::f64::consts::PI / 4.);
+        assert!((volume(s) - expected).abs() < 1e-6);
+        let state = s.model.state();
+        let body = state.body("Block").unwrap();
+        assert_eq!(body.body.face_count(), 7);
+        let names = solidcraft_doc::naming::face_names(body);
+        let id = s.doc.features.last().unwrap().id;
+        let round = format!("F{id}:blend(F1:+z|F1:-y)");
+        for name in ["F1:+z", "F1:-y", &round] {
+            let face = names.iter().position(|n| n == name).unwrap_or_else(|| panic!("{name} missing from {names:?}"));
+            assert!(solidcraft_doc::naming::face_name_exact(body, face));
+        }
+    }
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Block"}));
+    run(&mut s, "solid.chamfer", json!({"edges":[[20,0,10]],"distance":1,"name":"Bevel"}));
+    run(&mut s, "solid.fillet", json!({"between_faces":[[20,15,10],[20,0,5]],"radius":2,"name":"Round"}));
+    let f = s.doc.features.last().unwrap();
+    let FeatureKind::Fillet { style, edges, faces, .. } = &f.kind else { panic!() };
+    assert_eq!(*style, solidcraft_doc::FilletStyle::AcrossChamfer);
+    assert!(edges.is_empty() && faces.len() == 3);
+    assert_eq!(f.face_names, ["F1:+z", "F1:-y", "F2:blend(F1:+z|F1:-y)"]);
+    check(&mut s, 2.);
+    run(&mut s, "edit.undo", json!({}));
+    assert!((volume(&mut s) - (12000. - 40. * 0.5)).abs() < 1e-6);
+    run(&mut s, "edit.redo", json!({}));
+    check(&mut s, 2.);
+    run(&mut s, "timeline.edit", json!({"feature":"Bevel","set":{"distance":"1.5 mm"}}));
+    check(&mut s, 2.);
+    run(&mut s, "timeline.edit", json!({"feature":"Round","set":{"radius":"3 mm"}}));
+    check(&mut s, 3.);
+    let bytes = crate::io::write_design_container(&s.doc).unwrap();
+    let mut reopened = Session::new(crate::io::read_design(&bytes).unwrap());
+    check(&mut reopened, 3.);
+}
+
+/// The two end faces also touch the strip on opposite edges, but they
+/// did not make the chamfer. A radius of 10 mm would consume the front face.
+#[test]
+fn between_faces_rejects_wrong_supports_and_overflow_without_losing_the_bevel() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Block"}));
+    run(&mut s, "solid.chamfer", json!({"edges":[[20,0,10]],"distance":1}));
+    let before = s.doc.to_json();
+    let undo = s.undo.len();
+    for args in [
+        json!({"between_faces":["F1:-x","F1:+x"],"radius":2}),
+        json!({"between_faces":["F1:+z","F1:-y"],"radius":2,"type":"chord"}),
+        json!({"between_faces":["F1:+z","F1:-y"],"radius":2,"fit":"reduce"}),
+        json!({"between_faces":["F1:+z","F1:-y"],"radius":0}),
+        json!({"between_faces":["F1:+z","F1:-y"],"radius":10}),
+        json!({"between_faces":["F1:+z","F1:-y"],"radius":10.1,"overflow":"roll_past"}),
+        json!({"between_faces":["F1:+z","F1:-y"],"radius":1000}),
+    ] {
+        assert!(s.execute("solid.fillet", &args).is_err(), "{args}");
+        assert_eq!(s.doc.to_json(), before);
+        assert_eq!(s.undo.len(), undo);
+    }
+    let picks = json!({"between_faces":["F1:-y","F1:+z"],"radius":2});
+    run(&mut s, "solid.fillet", picks.clone());
+    // The new round is a named blend too, but is no longer a chamfer.
+    let rounded = s.doc.to_json();
+    assert!(s.execute("solid.fillet", &picks).is_err());
+    assert_eq!(s.doc.to_json(), rounded);
+}
+
 #[test]
 fn between_faces_refuses_invalid_pairs_without_changing_the_design() {
     let mut s = Session::default();
@@ -1024,7 +1096,7 @@ fn edge_points_before(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks> {
         out.push(hit.q);
     }
     if given.is_some() {
-        return Ok(EdgePicks { points: out, body: given.map(str::to_string) });
+        return Ok(EdgePicks { points: out, body: given.map(str::to_string), moved: Vec::new() });
     }
     let mut bodies: Vec<(usize, String)> = Vec::new();
     for (i, name, ..) in &found {
@@ -1076,7 +1148,7 @@ fn edge_points_before(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks> {
             None
         }
     };
-    Ok(EdgePicks { points: out, body })
+    Ok(EdgePicks { points: out, body, moved: Vec::new() })
 }
 
 /// A block with one upright edge rounded, and a cylinder apart from it.
@@ -2642,4 +2714,77 @@ fn a_variable_fillet_of_one_radius_along_a_twice_notched_rim_is_the_constant_fil
     let variable = volume_with(json!({"edges": edges, "type": "variable", "radius": 2, "radius2": 2, "start": rim}));
     println!("constant {constant}, variable {variable}");
     assert!((variable - constant).abs() < 1e-6 * constant, "{variable}, constant {constant}");
+}
+
+/// A disc with two round notches centred on its rim, the notches chamfered 2.045, then a
+/// curvature-continuous round of `radius` on what is left of the rim, with the tangent chain or
+/// without it (#38216).
+fn g2_round_past_two_notches(radius: f64, tangent_chain: bool) -> f64 {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 19.349, "height": 20.024, "operation": "new", "body_name": "Block"}));
+    for at in [[-19.279712845018, 1.6359931581910523], [-14.193378920294496, -13.15035344866973]] {
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [at[0], at[1], -1], "radius": 4.463, "height": 22.024, "operation": "cut", "targets": ["Block"]}),
+        );
+    }
+    let notches = [[-14.832694475731973, 1.2586383871431084, 20.024], [-10.919563729779515, -10.117120338875269, 20.024]];
+    run(&mut s, "solid.chamfer", json!({"edges": notches, "distance": 2.045}));
+    let rim = [[18.296747786883156, 6.293871735520702, 20.024], [-18.296747786883152, -6.293871735520704, 20.024]];
+    run(&mut s, "solid.fillet", json!({"edges": rim, "radius": radius, "type": "curvature", "tangent_chain": tangent_chain}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{radius}, chain {tangent_chain}: {:?}", s.model.results);
+    volume(&mut s)
+}
+
+/// #38216: the round's rail on the disc's side is deeper than the notches' chamfers, so it runs
+/// past them into the notches' walls. With the tangent chain, the default, the disc's seam splits
+/// the round into two, and it was refused ("larger than the faces beside its edges allow"); without
+/// the chain it built. The volume has no closed form (the G2 section is a spline): it is the one
+/// 0.69.0 and 0.70.0 build, which cross-sections of the part integrated on their own match within
+/// 0.003. The chain adds no edge that the picks do not blend already, so both ways give one part.
+#[test]
+fn a_g2_round_wider_than_the_chamfers_of_two_notches_builds() {
+    for tangent_chain in [true, false] {
+        let v = g2_round_past_two_notches(3.389, tangent_chain);
+        assert!((v - 22_065.206_3).abs() < 3e-3, "chain {tangent_chain}: {v}");
+    }
+    for radius in [2.37, 3.0] {
+        let (chain, picks) = (g2_round_past_two_notches(radius, true), g2_round_past_two_notches(radius, false));
+        assert!((chain - picks).abs() < 3e-3, "{radius}: {chain}, without the chain {picks}");
+    }
+}
+
+/// #38216: a round wider than the chamfer of a notch, on a spline side. Released versions build it,
+/// and the first fix for the two notches above refused it, as it read the angle between round and
+/// side on the whole spline surface. The volume is the one the 0.71.0 release builds.
+#[test]
+fn a_round_wider_than_a_notchs_chamfer_on_a_spline_side_builds() {
+    solidcraft_kernel::rigor::following_designs(|| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        let points = [
+            [12.6259, 6.9078],
+            [3.6906, 14.6041],
+            [-7.258, 12.4832],
+            [-12.0064, 4.1692],
+            [-10.6503, -7.2201],
+            [-4.1401, -14.3346],
+            [6.2512, -12.0032],
+            [11.8559, -3.4105],
+        ];
+        run(&mut s, "sketch.spline.fit_point", json!({"points": points, "periodic": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 23.676, "operation": "new", "body_name": "Block"}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [11.8559, -3.4105, -1], "axis": [0, 0, 1], "radius": 1.746, "height": 25.676, "operation": "cut", "targets": ["Block"]}),
+        );
+        run(&mut s, "solid.chamfer", json!({"edges": [[10.177945502737284, -2.9278151078438164, 23.676]], "distance": 0.433}));
+        run(&mut s, "solid.fillet", json!({"radius": 0.6216, "edges": [[12.6259, 6.9078, 23.676]], "tangent_chain": false}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        let v = volume(&mut s);
+        assert!((v - 13_968.616_885).abs() < 1e-4, "{v}");
+    });
 }

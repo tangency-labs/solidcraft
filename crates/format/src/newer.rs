@@ -3,16 +3,16 @@
 //! A newer format number, or a change the file names that this build doesn't have, says a newer
 //! build saved the file ([`crate::Family::newer`]). It may use nothing this build lacks, so the app
 //! reads it as usual. When part of it can't be read, that part stays out of the way and the rest
-//! opens: the app reads the elements of its lists it can ([`NewerFile::keep_element`]), then any
-//! other top-level section it can't read is left out whole ([`leave_out_unreadable`],
-//! [`read_around`]), and a field it doesn't know, which typed reading would drop, is noticed by
-//! comparing the file with what was read ([`NewerFile::compare`]).
+//! opens: the app reads the elements of its lists it can ([`NewerFile::keep_element`],
+//! [`NewerFile::keep_record`]), then any other top-level section it can't read is left out whole
+//! ([`leave_out_unreadable`], [`read_around`]), and a field it doesn't know, which typed reading
+//! would drop, is noticed by comparing the file with what was read ([`NewerFile::compare`]).
 //!
 //! All of these are named in [`NewerFile::not_understood`] and go back into the file when it is
 //! saved ([`NewerFile::restore_into`]), as they came. What can't be put back because the file was
 //! changed around it is what `restore_into` returns.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
@@ -54,6 +54,8 @@ pub struct NewerFile {
     sections: Vec<Section>,
     /// Elements left out of a top-level list: its key and the element.
     elements: Vec<(String, Value)>,
+    /// Records left out of a top-level list that tells its records apart by `id`.
+    records: Vec<Record>,
     /// The parts of a container this build has no use for: name and bytes. A blob only one of the
     /// kept pieces refers to is one of them.
     pub parts: Vec<(String, Arc<[u8]>)>,
@@ -68,6 +70,15 @@ struct Section {
     /// This build's record of the section, without the file's: while it is unchanged, the file's
     /// goes back.
     empty: Option<Value>,
+}
+
+/// A record left out of a top-level list.
+#[derive(Clone, Debug, PartialEq)]
+struct Record {
+    key: String,
+    /// Its place in the file's list.
+    at: usize,
+    value: Value,
 }
 
 /// The fields of a record that typed reading dropped.
@@ -101,13 +112,15 @@ enum Tag {
     /// An id that is text, as a sketch's curves have.
     TextId(String),
     Name(String),
+    /// The curve a sketch's equation record places: it has no id or name of its own.
+    Curve(String),
 }
 
 impl fmt::Display for Anchor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Anchor::Tag(Tag::Id(id)) => write!(f, "{id}"),
-            Anchor::Tag(Tag::TextId(text) | Tag::Name(text)) => f.write_str(text),
+            Anchor::Tag(Tag::TextId(text) | Tag::Name(text) | Tag::Curve(text)) => f.write_str(text),
             Anchor::Place(at) => write!(f, "{at}"),
         }
     }
@@ -159,6 +172,19 @@ impl NewerFile {
         !self.parts.is_empty()
     }
 
+    /// Non-default fields preserved under a top-level key, even if the list of notices
+    /// was truncated. A newer format number alone says nothing about unread inputs.
+    pub fn any_unread_field_in(&self, key: &str, test: impl Fn(&Value) -> bool) -> bool {
+        fn unread(kept: &Kept, test: &impl Fn(&Value) -> bool) -> bool {
+            match kept {
+                Kept::Field(value) => !looks_default(value) && test(value),
+                Kept::Fields(fields) => fields.values().any(|k| unread(k, test)),
+                Kept::Items(items) => items.kept.iter().any(|(_, k)| unread(k, test)),
+            }
+        }
+        matches!(&self.kept, Some(Kept::Fields(fields)) if fields.get(key).is_some_and(|k| unread(k, &test)))
+    }
+
     /// Give `found` every string anything kept back holds, at any depth (a blob's name in a
     /// container is one). One walk answers for every name at once.
     pub fn strings(&self, found: &mut impl FnMut(&str)) {
@@ -174,6 +200,7 @@ impl NewerFile {
         }
         self.sections.iter().for_each(|s| strings_in(&s.value, found));
         self.elements.iter().for_each(|(_, v)| strings_in(v, found));
+        self.records.iter().for_each(|r| strings_in(&r.value, found));
     }
 
     /// Say that a section the reader couldn't finish reading is left out. `empty` is what the
@@ -188,6 +215,19 @@ impl NewerFile {
     pub fn keep_element(&mut self, key: &str, element: Value, note: String) {
         self.not_understood.push(note);
         self.elements.push((key.into(), element));
+    }
+
+    /// [`NewerFile::keep_element`] for a list whose records are told apart by `id` and may share a
+    /// name. `at` is the record's place in the file's list ([`NewerFile::left_out`]).
+    pub fn keep_record(&mut self, key: &str, at: usize, record: Value, note: String) {
+        self.not_understood.push(note);
+        self.records.push(Record { key: key.into(), at, value: record });
+    }
+
+    /// The places in the file's list `key` of the records left out of it
+    /// ([`NewerFile::keep_record`]): what was read of the list is the others, in order.
+    pub fn left_out(&self, key: &str) -> BTreeSet<usize> {
+        self.records.iter().filter(|r| r.key == key).map(|r| r.at).collect()
     }
 
     /// Compare the file as it reads (`file`, after the same upgrade as what was read) with what was
@@ -222,16 +262,19 @@ impl NewerFile {
                     put.named.add(format_args!("section `{}`, replaced by what was edited here", section.key));
                 }
             }
-            // The names in each list that elements go back into, made the first time and grown with
-            // each element put back, so the list isn't looked through again for each element.
-            let mut names: HashMap<&str, HashSet<Value>> = HashMap::new();
-            for (key, element) in &self.elements {
+            // What tells the elements of each list apart (`name`, or `id` for a record), for each
+            // list that elements go back into, made the first time and grown with each element put
+            // back, so the list isn't looked through again for each element.
+            let mut tags: HashMap<(&str, &str), HashSet<Value>> = HashMap::new();
+            let elements = self.elements.iter().map(|(key, element)| (key, element, "name"));
+            for (key, element, by) in elements.chain(self.records.iter().map(|r| (&r.key, &r.value, "id"))) {
                 let name = element.get("name");
+                let tag = element.get(by);
                 let back = match top.entry(key.clone()).or_insert_with(|| json!([])) {
                     Value::Array(list) => {
-                        let taken = names.entry(key.as_str()).or_insert_with(|| list.iter().filter_map(|x| x.get("name")).cloned().collect());
-                        // One whose name the list has already stays out.
-                        let free = name.is_none_or(|name| taken.insert(name.clone()));
+                        let taken = tags.entry((key.as_str(), by)).or_insert_with(|| list.iter().filter_map(|x| x.get(by)).cloned().collect());
+                        // One whose name (or id) the list has already stays out.
+                        let free = tag.is_none_or(|tag| taken.insert(tag.clone()));
                         if free {
                             list.push(element.clone());
                         }
@@ -389,7 +432,8 @@ fn vanished(raw: &Value, known: &Value, path: &Path<'_>, walk: &mut Compare<'_>)
             if raw.is_empty() || known.is_empty() {
                 return None;
             }
-            let mut pairs = Pairs { raw: Tagged::of(raw), known: Tagged::of(known) };
+            let by_curve = path.is_equations();
+            let mut pairs = Pairs { raw: Tagged::of(raw, by_curve), known: Tagged::of(known, by_curve) };
             let mut items: Vec<(Anchor, Kept)> = Vec::new();
             for (at, element) in raw.iter().enumerate() {
                 let Some((place, partner)) = pairs.partner(at, element) else { continue };
@@ -407,15 +451,23 @@ fn vanished(raw: &Value, known: &Value, path: &Path<'_>, walk: &mut Compare<'_>)
     }
 }
 
-/// The tags `element` has, the one that tells most first.
-fn tags(element: &Value) -> impl Iterator<Item = Tag> {
+/// The curve an equation record places: in the record, or in its `degrees` wrapper. The record's
+/// own comes first: on a record without the wrapper, a `degrees` field is a newer build's.
+fn curve_of(element: &Value) -> Option<&str> {
+    element.get("curve").or_else(|| element.get("degrees")?.get("curve")).and_then(Value::as_str)
+}
+
+/// The tags `element` has, the one that tells most first. `by_curve`: it is an equation record
+/// ([`Path::is_equations`]), so the curve it places tells it apart too.
+fn tags(element: &Value, by_curve: bool) -> impl Iterator<Item = Tag> {
     let id = match element.get("id") {
         Some(Value::String(text)) => Some(Tag::TextId(text.clone())),
         Some(id) => id.as_u64().map(Tag::Id),
         None => None,
     };
     let name = element.get("name").and_then(Value::as_str).map(|name| Tag::Name(name.to_string()));
-    [id, name].into_iter().flatten()
+    let curve = curve_of(element).filter(|_| by_curve).map(|curve| Tag::Curve(curve.to_string()));
+    [id, name, curve].into_iter().flatten()
 }
 
 /// Where an element is in a list.
@@ -432,20 +484,22 @@ enum Found {
 /// through again for each element.
 struct Tagged<'l> {
     list: &'l [Value],
+    /// Whether it is a sketch's list of equation records.
+    by_curve: bool,
     places: Option<HashMap<Tag, Found>>,
 }
 
 impl<'l> Tagged<'l> {
-    fn of(list: &'l [Value]) -> Tagged<'l> {
-        Tagged { list, places: None }
+    fn of(list: &'l [Value], by_curve: bool) -> Tagged<'l> {
+        Tagged { list, by_curve, places: None }
     }
 
     fn find(&mut self, tag: &Tag) -> Found {
-        let list = self.list;
+        let (list, by_curve) = (self.list, self.by_curve);
         let places = self.places.get_or_insert_with(|| {
             let mut places = HashMap::new();
             for (at, element) in list.iter().enumerate() {
-                for tag in tags(element) {
+                for tag in tags(element, by_curve) {
                     places.entry(tag).and_modify(|found| *found = Found::Unsure).or_insert(Found::At(at));
                 }
             }
@@ -456,7 +510,7 @@ impl<'l> Tagged<'l> {
 
     /// How to find `element`, at `at` in this list, in the list when it is written again.
     fn anchor(&mut self, at: usize, element: &Value) -> Anchor {
-        tags(element).find(|tag| self.find(tag) == Found::At(at)).map_or(Anchor::Place(at), Anchor::Tag)
+        tags(element, self.by_curve).find(|tag| self.find(tag) == Found::At(at)).map_or(Anchor::Place(at), Anchor::Tag)
     }
 }
 
@@ -473,14 +527,15 @@ impl<'l> Pairs<'l> {
     /// know that such an element has an id.
     fn partner(&mut self, at: usize, element: &Value) -> Option<(usize, &'l Value)> {
         let read = self.known.list;
+        let by_curve = self.raw.by_curve;
         let beside = read.get(at).filter(|_| read.len() == self.raw.list.len());
-        if let Some(partner) = beside.filter(|partner| goes_by_the_same(element, partner)) {
+        if let Some(partner) = beside.filter(|partner| goes_by_the_same(element, partner, by_curve)) {
             return Some((at, partner));
         }
-        for tag in tags(element) {
+        for tag in tags(element, by_curve) {
             if self.raw.find(&tag) == Found::At(at)
                 && let Found::At(place) = self.known.find(&tag)
-                && let Some(partner) = read.get(place).filter(|partner| goes_by_the_same(element, partner))
+                && let Some(partner) = read.get(place).filter(|partner| goes_by_the_same(element, partner, by_curve))
             {
                 return Some((place, partner));
             }
@@ -489,12 +544,14 @@ impl<'l> Pairs<'l> {
     }
 }
 
-/// Whether two elements have the same id or, unless both have one, no different names.
-fn goes_by_the_same(a: &Value, b: &Value) -> bool {
+/// Whether two elements have the same id or, unless both have one, no different names. Two equation
+/// records (`by_curve`) without either must not place different curves.
+fn goes_by_the_same(a: &Value, b: &Value, by_curve: bool) -> bool {
     match (a.get("id"), b.get("id")) {
         (Some(a), Some(b)) => a == b,
         _ => match (a.get("name"), b.get("name")) {
             (Some(a), Some(b)) => a == b,
+            _ if by_curve => curve_of(a).zip(curve_of(b)).is_none_or(|(a, b)| a == b),
             _ => true,
         },
     }
@@ -625,6 +682,12 @@ impl<'a> Step<'a> {
 impl<'a> Path<'a> {
     fn then(&'a self, step: Step<'a>) -> Path<'a> {
         Path { last: Some((self, step)), blank: self.blank && matches!(step, Step::Key("")) }
+    }
+
+    /// Whether it leads to a sketch's equation records. Editing a 3D equation curve moves its record
+    /// to the end of that list.
+    fn is_equations(&self) -> bool {
+        matches!(self.last, Some((_, Step::Key("equations"))))
     }
 }
 
@@ -764,7 +827,7 @@ fn apply(kept: &Kept, value: &mut Value, path: &Path<'_>, put: &mut Restore<'_>)
             // All found before any field goes back, which can give an element an id or a name.
             let gained_a_name = items.read.gained_a_name(list);
             let unmoved = items.read.unmoved(list, put.container_only);
-            let mut tagged = Tagged::of(list);
+            let mut tagged = Tagged::of(list, path.is_equations());
             let mut place = |anchor: &Anchor| match anchor {
                 Anchor::Tag(tag) => match tagged.find(tag) {
                     Found::Nowhere if gained_a_name && matches!(tag, Tag::Name(_)) => Found::Unsure,
