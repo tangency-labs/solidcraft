@@ -600,16 +600,19 @@ fn an_edge_flange_on_a_tab_tip_stays_on_the_tab_when_the_tab_moves() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
     run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[100, 200, 0]], "height": 60}));
-    let tab_plane = json!({"origin": [0, 200, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
-    run(&mut s, "sketch.create", json!({"plane": tab_plane, "name": "Tab"}));
-    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [85, -87.5], "p1": [115, -102.5]}));
-    run(&mut s, "sketch.finish", json!({}));
+    let b = bbox(&mut s);
+    let (y0, top) = (b["min"][1].as_f64().unwrap_or(f64::NAN), b["max"][2].as_f64().unwrap_or(f64::NAN));
+    // 30 mm wide, 15 mm long on the wall's outer face over its free edge (issue #40861).
+    face_rectangle(&mut s, "Tab", [100.0, y0, top - 7.5], [85.0, y0, top], [115.0, y0, top + 15.0]);
     run(&mut s, "sheet.tab", json!({"sketch": "Tab"}));
-    run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[100, 200, -102.5]], "height": 15}));
+    run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[100.0, y0, top + 15.0]], "height": 15}));
     let before = volume(&mut s);
+    let tip_z = top + 15.0 + 7.0;
+    assert!(contains(&s, [100.0, y0 + 1.0, tip_z]), "tip flange should stand on the tab, not the wall");
     run(&mut s, "sketch.edit", json!({"sketch": "Tab"}));
     run(&mut s, "sketch.move", json!({"entities": ["l1", "l2", "l3", "l4"], "translate": [-60, 0]}));
     run(&mut s, "sketch.finish", json!({}));
     let after = volume(&mut s);
     assert!((after - before).abs() < 0.1, "moving the tab must not jump the tip flange onto the wall: before {before} mm³, after {after} mm³");
+    assert!(contains(&s, [40.0, y0 + 1.0, tip_z]), "after the tab moves −60 mm in X the tip flange should follow the tab");
 }

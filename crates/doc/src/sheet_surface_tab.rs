@@ -119,8 +119,7 @@ impl SurfaceSheet {
             let q = back.point(sketch_plane.to_world(p));
             Vec2::new(q.x, q.y)
         };
-        self.sketch_curves
-            .retain(|(p, id, _, _)| p != &panel_key || !tab_sketch_curve_owned(tab_feature, id));
+        self.sketch_curves.retain(|(p, id, _, _)| p != &panel_key || !tab_sketch_curve_owned(tab_feature, id));
         for (ci, curve) in sketch.curves.iter().enumerate() {
             for seg in sketch.segs(ci) {
                 if let Seg2::Line { a, b } = seg {
