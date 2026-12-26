@@ -687,3 +687,71 @@ fn a_plane_through_a_point_keeps_its_frame() {
         Err(Error::Argument)
     );
 }
+
+/// The box edge along X at y 30, z 20 runs from x 0 to x 40. Beside (43, 30.5, 20) it runs along
+/// X, 0.5 across and 3 past its end; the farther end is the root of 43² + 0.5² away. The rim of
+/// the cylinder of radius 5 about (60, 0) runs along Y beside (66, 0, 10), 1 across, and closed.
+#[test]
+fn an_edge_runs_beside_a_point_past_its_end() {
+    let body = make_box([0.0, 0.0, 0.0], [40.0, 30.0, 20.0]).unwrap();
+    let (record, order) = body.to_record().unwrap();
+    let edge = box_edge_at_y30_z20(&record);
+    let b = edge_beside(&body, &order, &record, edge, [43.0, 30.5, 20.0])
+        .unwrap()
+        .unwrap();
+    assert_along(b.direction, X, 1e-12);
+    assert!((b.across - 0.5).abs() < 1e-9 && (b.past - 3.0).abs() < 1e-9);
+    assert!((b.to_end.unwrap() - 1849.25_f64.sqrt()).abs() < 1e-9);
+
+    let body = make_cylinder([60.0, 0.0, 0.0], 5.0, 10.0).unwrap();
+    let (record, order) = body.to_record().unwrap();
+    let rim = edge_where(
+        &record,
+        |c| matches!(c, Curve::Circle { frame, .. } if frame.origin[2] == 10.0),
+    );
+    let b = edge_beside(&body, &order, &record, rim, [66.0, 0.0, 10.0])
+        .unwrap()
+        .unwrap();
+    assert_along(b.direction, Y, 1e-9);
+    assert!((b.across - 1.0).abs() < 1e-9 && b.past < 1e-4);
+    assert_eq!(b.to_end, None);
+    assert_eq!(
+        edge_beside(&body, &order, &record, 99, ORIGIN),
+        Err(Error::Argument)
+    );
+}
+
+/// A cubic whose first two control points are one has no first derivative at its start. An edge on
+/// it, from (0, 0) by (6, 4) to (10, 0), still runs towards (6, 4) beside a point off that end,
+/// and along the leg from (6, 4) to (10, 0) beside one off its other end. A derivative of no
+/// length gives no direction.
+#[test]
+fn an_edge_with_no_derivative_at_its_end_runs_the_way_it_leaves_it() {
+    use crate::sweep::{extrude, Curve as Section, DraftCorner};
+    let points = [[0.0, 0.0], [0.0, 0.0], [6.0, 4.0], [10.0, 0.0]];
+    let profile = [
+        Section::Nurbs {
+            degree: 3,
+            points: points.iter().map(|&[x, y]| [x, y, 0.0, 1.0]).collect(),
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        },
+        Section::Line {
+            start: [10.0, 0.0, 0.0],
+            end: ORIGIN,
+        },
+    ];
+    let body = extrude(&profile, Z, 5.0, 0.0, DraftCorner::Tangent, true).unwrap();
+    let (record, order) = body.to_record().unwrap();
+    let edge = edge_where(
+        &record,
+        |c| matches!(c, Curve::Spline { points, .. } if points.iter().all(|p| p[2] == 0.0)),
+    );
+    let beside = |p: Point| edge_beside(&body, &order, &record, edge, p).unwrap();
+    let b = beside([-3.0, -1.0, 0.0]).unwrap();
+    let out = 52.0_f64.sqrt();
+    assert_along(b.direction, [6.0 / out, 4.0 / out, 0.0], 1e-6);
+    let b = beside([12.0, -2.0, 0.0]).unwrap();
+    let leg = std::f64::consts::FRAC_1_SQRT_2;
+    assert_along(b.direction, [leg, -leg, 0.0], 1e-9);
+    assert_eq!(cad_geom::vector::unit(ORIGIN), None);
+}
