@@ -2102,7 +2102,7 @@ pub(crate) fn frame_ghosted(app: &SolveApp, body: &solidcraft_engine::doc::Model
 }
 
 /// A weld's bead: drawn after the bodies but not one of them (`Session::drawn_world_state`), so a
-/// click on it is not a pick of a body no command knows; it goes through to what is behind.
+/// `view.pick` of it is not a pick of a body no command knows; it goes through to what is behind.
 /// Welds and features take their ids from one counter, so a bead's `feature` (its weld's id)
 /// is no feature's; a hand-edited design where a weld shares a feature's id keeps that feature's
 /// bodies pickable.
@@ -2111,9 +2111,9 @@ pub(crate) fn weld_bead(app: &SolveApp, body: &solidcraft_engine::doc::ModelBody
     doc.welds.iter().any(|w| w.id == body.feature) && doc.feature(body.feature).is_none()
 }
 
-/// Whether a click (and `view.pick`) goes through this body to what is behind it: for now every
-/// weld bead does. The marquee calls [`weld_bead`] itself and always skips beads; only the click
-/// rule may come to depend on the Weld panel.
+/// Whether `view.pick` (and the profile plane behind a cover) goes through this body to what is
+/// behind it: every weld bead. A mouse click takes the bead's face, which selects its weld (T297);
+/// the marquee calls [`weld_bead`] itself and always skips beads.
 pub(crate) fn bead_passes_click(app: &SolveApp, body: &solidcraft_engine::doc::ModelBody) -> bool {
     weld_bead(app, body)
 }
@@ -2181,7 +2181,24 @@ fn body_outside_work(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, acti
 /// With a component active, bodies outside it are drawn faded. A body a shown sketch sits on
 /// stays lit ([`outside_work`]).
 pub(crate) fn body_faded(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, active_bodies: &Option<ActiveBodyNames>) -> bool {
-    outside_work(app, WorkItem::Body(b, active_bodies))
+    outside_work(app, WorkItem::Body(b, active_bodies)) && !bead_in_work(app, b, active_bodies)
+}
+
+/// Whether `b` is a weld's bead on a part you are working in, or the open Weld panel's preview. A
+/// bead is in no component, so each was drawn see-through once a component was active, the parts
+/// it lies on lit (W131): it fades only with every part its weld was picked on.
+fn bead_in_work(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, active_bodies: &Option<ActiveBodyNames>) -> bool {
+    if b.feature == 0 && crate::dialogs_weld::is_preview(app, &b.name) {
+        return true;
+    }
+    if !weld_bead(app, b) {
+        return false;
+    }
+    let weld = app.session.doc.welds.iter().find(|w| w.id == b.feature);
+    let (Some(weld), Ok(world)) = (weld, app.session.world_state()) else { return false };
+    let mut parts = weld.settings.picks.values().flatten().filter_map(|p| p.body.as_deref()).peekable();
+    // (a weld along a sketch is on no part)
+    parts.peek().is_none() || parts.any(|name| world.body(name).is_some_and(|part| !body_outside_work(app, part, active_bodies)))
 }
 
 /// Whether a click or a drag-box treats `b` as outside the part you are working in. Keeping that
@@ -4838,7 +4855,7 @@ fn body_scene(
                 // A mesh body set to show its triangle edges (`body.triangle_edges`) takes a slot of
                 // its own for them; no other body takes one.
                 let triangle_edge =
-                    if b.body.is_mesh() && s.doc.triangle_edge_bodies.contains(&b.name) { arena.triangle_edge(&b.name) } else { None };
+                    if b.body.is_mesh() && s.doc.triangle_edge_bodies.contains(b.definition_name()) { arena.triangle_edge(&b.name) } else { None };
                 let resolved = match appearance.bodies.get(&b.name) {
                     Some((key, resolved)) if *key == identity => resolved.clone(),
                     _ => {
@@ -5063,7 +5080,7 @@ fn body_scene(
         // A weld uses the selected viewport style. Filter only joins
         // between the patches of its face when shaded edges are enabled.
         let shaded_bead = shaded && (crate::dialogs_weld::is_preview(app, &b.name) || app.session.weld_of_body(&b.name).is_some());
-        let no_edges = !wire && s.doc.edgeless_bodies.contains(&b.name);
+        let no_edges = !wire && s.doc.edgeless_bodies.contains(b.definition_name());
         let instanced = if on_gpu || wire || no_edges || shaded_bead || thickness.is_some() || bead.is_some() {
             None
         } else if face_looks.is_empty() {
@@ -6761,7 +6778,7 @@ fn construction_axes_where(shown: &ShownSession<'_>, keep: impl Fn(u64, &str) ->
 
 /// How far an axis through `o` along `d` is drawn: across the model's box `bb` where it passes
 /// it (a little past it either side), at least the origin axes' length around `o`.
-fn axis_span(app: &SolveApp, bb: &solidcraft_engine::geom::Aabb3, o: Vec3, d: Vec3) -> (Vec3, Vec3) {
+pub(crate) fn axis_span(app: &SolveApp, bb: &solidcraft_engine::geom::Aabb3, o: Vec3, d: Vec3) -> (Vec3, Vec3) {
     let h = origin_size(app.cam.half_height()) * AXIS_LEN;
     let (mut lo, mut hi) = (-h, h);
     if !bb.is_empty() {
@@ -8871,9 +8888,9 @@ pub fn section_preview(app: &SolveApp, d: &crate::dialogs::Dialog) -> Vec<Sectio
 
 /// The section a Section Analysis dialog `d` would leave if OK were pressed now.
 fn section_preview_state(app: &SolveApp, d: &crate::dialogs::Dialog) -> solidcraft_engine::SectionState {
-    // A section joins those on show, or moves the one opened: until its plane is picked (or
-    // while it cannot be made) the planes on show stay as they are.
-    let Some((_, mut p)) = crate::dialogs::apply_commands(app, d).ok().and_then(|cmds| cmds.into_iter().next()) else {
+    // A replacement may preview its last complete plane while waiting for a valid pick.
+    // Without a preview the planes already on show stay as they are.
+    let Some((_, mut p)) = crate::dialogs::preview_commands(app, d).ok().and_then(|cmds| cmds.into_iter().next()) else {
         return app.session.section_state();
     };
     // Save also keeps the cut as a saved section of the design, which copies the whole design
@@ -8893,12 +8910,7 @@ fn section_preview_state(app: &SolveApp, d: &crate::dialogs::Dialog) -> solidcra
     }
     #[cfg(test)]
     app.viewport.section_previews.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut scratch = app.session.scratch();
-    scratch.set_section_state(on_show.clone());
-    let state = match scratch.execute("inspect.section", &p) {
-        Ok(_) => scratch.section_state(),
-        Err(_) => on_show.clone(),
-    };
+    let state = app.session.section_preview(on_show.clone(), &p);
     if let Ok(mut kept) = app.viewport.section_preview.lock() {
         *kept = Some(SectionPreview::new(app, p, on_show, state.clone()));
     }
@@ -9093,7 +9105,10 @@ struct MoveRigid<'a> {
 /// `rotate_about` reference).
 fn move_feature_rigid<'a>(doc: &'a solidcraft_engine::doc::Document, kind: &'a solidcraft_engine::doc::FeatureKind) -> Option<MoveRigid<'a>> {
     use solidcraft_engine::doc::{FeatureKind, expr::Kind};
-    let FeatureKind::Move { bodies, body_features, translate, rotate_axis, rotate_about: None, origin, angle, copy: false, .. } = kind else {
+    let FeatureKind::Move {
+        bodies, body_features, translate, rotate_axis, rotate_about: None, origin, angle, copy: false, follows_bodies: None, ..
+    } = kind
+    else {
         return None;
     };
     let translate = Vec3::new(
@@ -10151,6 +10166,20 @@ fn candidate_with_profile_behind(app: &SolveApp, hits: &[Hit], asked: For) -> (O
                 .map(|s| (h.clone(), crate::dialogs_assembly::woken_pick(app, snaps, crate::dialogs_move::component_pick(app, h, s))))
         };
         let first = hits.iter().filter(|h| snap_allowed(app, snaps, h)).find_map(take);
+        // The origin axes have a wider hit area than their strokes. A first
+        // section click can already define a cut on a plane under that area.
+        // Select Other keeps all candidates, including the axis.
+        if matches!(&first, Some((Hit::Axis { feature: None, name }, _)) if matches!(name.as_str(), "X" | "Y" | "Z"))
+            && matches!(&d.kind, crate::dialogs::Kind::Section { placement, .. } if placement.target == 0)
+            && d.inputs.first().is_some_and(|input| input.items.is_empty())
+            && !d.extra.contains_key("plane")
+            && let Some(support) =
+                hits.iter().filter(|h| matches!(h, Hit::Plane { .. } | Hit::Face { .. }) && snap_allowed(app, snaps, h)).filter_map(take).find(
+                    |(_, sel)| matches!(crate::dialogs::section::reference(&app.session, sel), Some(crate::dialogs::section::Reference::Support(_))),
+                )
+        {
+            return (Some(support), false);
+        }
         // A profile a body's face hides is still the profiles input's pick (`Dialog::profile_behind`),
         // when its fill is shown: a profile with Show Profile off is not taken through the face.
         let shown_profile = |h: &Hit| matches!(h, Hit::Profile { sketch, .. } if profile_fill_shown(app, *sketch));
@@ -10385,6 +10414,7 @@ pub(crate) fn dialog_pick(app: &mut SolveApp, hit: &Hit, sel: Sel) {
             d.refuse(app, why.to_string());
         }
     }
+    crate::dialogs::section::note_point(app, &mut d, hit, &sel);
     if let Some(input) = d.inputs.get_mut(target) {
         input.from_face.retain(|(x, ..)| x != &sel && input.items.contains(x));
         if let Some((kind, from)) = from_face.filter(|_| input.items.contains(&sel)) {
@@ -14394,7 +14424,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                         {
                             d.prepare_add_pick(&app.session, &sel);
                         }
+                        let before = crate::dialogs_move::before_model_pick(app);
+                        let point = before.as_ref().and_then(|_| crate::dialogs_move::snapped_point(app, &hit, &proj, p));
                         dialog_pick(app, &hit, sel);
+                        crate::dialogs_move::after_model_pick(app, point, before);
                     }
                 } else if body_row_click(app, add && allow_toggle) {
                     // A member or plate with a row in the list: the row is marked, or taken out.
@@ -14740,6 +14773,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                     crate::context_menu::open_for(app, p, crate::context_menu::Target::Joint { id });
                 } else if !pen_wheel {
                     crate::context_menu::open(app, p, held_mods);
+                    app.menu.move_point =
+                        app.viewport.hover.as_ref().and_then(|hit| crate::dialogs_move::snapped_point(app, hit, &proj, p)).map(|v| [v.x, v.y, v.z]);
                 }
             } else if crate::dialogs_frame::open_menu(app, p) {
                 // A centreline of the Frame Member being made: its Remove Tube menu (#15705).
@@ -16153,10 +16188,6 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
                 && r.is_finite()
                 && !r.intersects(bx.rect)
             {
-                continue;
-            }
-            // A bead is drawn like a body but is none: a marquee takes no body, face or edge of it.
-            if app.session.weld_of_body(&b.name).is_some() {
                 continue;
             }
             let m = b.mesh();
@@ -17637,7 +17668,10 @@ pub(crate) fn refresh_layout(app: &mut SolveApp, ctx: &egui::Context) {
                 crate::viewport_layout::Layout::host_with_axis_at(rect, &usable, style, position, crate::view_confirm::size(app), navigation, axis)
             };
             let layout = if position == crate::prefs::NavigatorPosition::TopRight {
-                let beside = crate::shell::navigator_clears(app).into_iter().reduce(|a, b| if b.left() < a.left() { b } else { a });
+                let beside = crate::shell::navigator_clears(app)
+                    .into_iter()
+                    .chain(crate::shell::collapsed_in_corner(app, rect, axis_view_size(style)))
+                    .reduce(|a, b| if b.left() < a.left() { b } else { a });
                 layout.axis_left_of(beside)
             } else {
                 layout
@@ -23176,6 +23210,13 @@ mod tests {
         app.session.doc_mut().edgeless_bodies = names.iter().cloned().collect();
         let scene = build_scene(&app).merged();
         assert_eq!(scene.lines.len(), triangle_lines * crate::gpu::LINE_SIZE, "edge lines hidden: only the triangles");
+        // Set as the commands set it, by the part's own body, both draw on every placement.
+        let own: std::collections::BTreeSet<String> = world.bodies.iter().map(|b| b.definition_name().to_string()).collect();
+        assert_eq!(own.len(), 1, "two placements of one body");
+        app.session.doc_mut().edgeless_bodies = own.clone();
+        app.session.doc_mut().triangle_edge_bodies = own;
+        let scene = build_scene(&app).merged();
+        assert_eq!(scene.lines.len(), triangle_lines * crate::gpu::LINE_SIZE, "both placed boxes: edge lines hidden, triangles shown");
         app.session.doc_mut().edgeless_bodies.clear();
         app.session.doc_mut().triangle_edge_bodies.clear();
         let proj = projection(&app, Rect::from_min_size(Pos2::ZERO, vec2(800., 600.)));
