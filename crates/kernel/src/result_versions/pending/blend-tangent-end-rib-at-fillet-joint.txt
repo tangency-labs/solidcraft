@@ -1,0 +1,1 @@
+blend: a round along two edges that run on into each other and end tangent on a wall is certified where the end rib crosses the joint of the straight edge and the corner (#41420)

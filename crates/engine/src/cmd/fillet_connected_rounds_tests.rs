@@ -2008,6 +2008,45 @@ fn issue3180_redefine_captures_verified_edge_points_outside_body_box() {
     assert!((volume(&mut reopened) - expected).abs() < 1e-3);
 }
 
+/// #41420: a 1 mm round along a tangent chain that runs straight, around an inside corner, and
+/// ends tangent on a wall is certified at the fillet joint on the sloped cut.
+#[test]
+fn a_tangent_chain_round_on_a_sloped_cut_builds_at_one_millimetre() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(
+        &mut s,
+        "sketch.line",
+        json!({"points": [[0, 0], [80, 0], [80, 30], [40, 30], [40, 20], [0, 20]], "closed": true}),
+    );
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "S", "distance": 20, "operation": "new_body", "body_name": "Block"}),
+    );
+    run(&mut s, "solid.fillet", json!({"edges": [[40, 20, 10]], "radius": 3}));
+    run(
+        &mut s,
+        "sketch.create",
+        json!({"plane": {"origin": [-5, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "C"}),
+    );
+    run(
+        &mut s,
+        "sketch.line",
+        json!({"points": [[15, 20], [40, 5.56624327025936], [40, 25], [15, 25]], "closed": true}),
+    );
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "C", "distance": 45, "operation": "cut"}));
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"edges": [[15, 20, 17.113248654051873]], "radius": 1, "tangent_chain": true}),
+    );
+    // Closed form from the issue repro (fillet removes 2.3405 mm^3 from 39743.6304 mm^3).
+    assert!((volume(&mut s) - 39_741.2899).abs() < 1e-4);
+}
+
 #[test]
 fn in_bounds_curve_picks_keep_main_points_exactly() {
     let s = two_bodies();

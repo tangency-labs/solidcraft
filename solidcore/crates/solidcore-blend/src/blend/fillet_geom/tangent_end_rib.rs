@@ -19,7 +19,10 @@
 //! at most one more pass of the same loop. Not upstream: a round's rib at a tangent end the
 //! end surface crosses at a small angle has a knee there ([`TransverseStart`]); its spans are
 //! halved where they are off the rib, on enclosed faces and on others alike, and the knee's
-//! end is returned with the rib ([`TangentEndRib::knee`]).
+//! end is returned with the rib ([`TangentEndRib::knee`]). Not upstream: a rib whose fillet
+//! surface is joined at a joint (an interior knot of multiplicity its degree) takes a
+//! station at that joint, so a span does not straddle the kink where the sections change
+//! speed (#41420).
 //!
 //! Failures (#15034): no check here decides a refusal. A step that fails through the
 //! kernel's fault (a contact order of a generator the kernel does not build, a rib end, or
@@ -997,6 +1000,231 @@ fn rib_of(
 /// `None` where its solve stops.
 type RibSolve<'a> = dyn Fn(f64, f64, Point2) -> Result<Option<(f64, Point2, Point3)>> + 'a;
 
+/// Interior knots of `fillet` in `param` of multiplicity its degree or more, strictly
+/// between `lo` and `hi`: where the net is joined C0.
+fn fillet_c0_joints(
+    k: &Kernel,
+    fillet: &Surface,
+    param: SurfParamType,
+    lo: f64,
+    hi: f64,
+    tol: f64,
+) -> Result<Vec<f64>> {
+    let degree = fillet.degree_with_nurb(k, param)?;
+    if degree == 0 {
+        return Ok(Vec::new());
+    }
+    let (knots, multiplicities) = fillet.knots_with_nurb(k, param, None)?;
+    let last = knots.len().saturating_sub(1);
+    let (a, b) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+    let mut out = Vec::new();
+    for (i, (&knot, &m)) in knots.iter().zip(&multiplicities).enumerate() {
+        if i == 0 || i == last || m < degree {
+            continue;
+        }
+        if knot > a + tol && knot < b - tol {
+            out.push(knot);
+        }
+    }
+    out.sort_by(f64::total_cmp);
+    out.dedup_by(|x, y| (*x - *y).abs() <= tol);
+    Ok(out)
+}
+
+/// The rib's curve parameter `t` where the fillet rail reaches `sigma` ([`sigma_at`]).
+fn t_at_sigma(sigma: f64, sigma0: f64, sigma1: f64, odd: bool, sigma_lin: f64) -> Option<f64> {
+    let d = sigma1 - sigma0;
+    if d.abs() <= EFF_ZERO_SQRT * smax(1.0, sigma0.abs()) {
+        return None;
+    }
+    let u = (sigma - sigma0) / d;
+    if !u.is_finite() || u <= 0.0 || u >= 1.0 {
+        return None;
+    }
+    let t = if odd {
+        if sigma_lin > 0.0 {
+            let a = 1.0 - sigma_lin;
+            if a.abs() <= EFF_ZERO_SQRT {
+                u
+            } else {
+                let b = sigma_lin;
+                let c = -u;
+                let disc = b * b - 4.0 * a * c;
+                if disc < 0.0 {
+                    return None;
+                }
+                let rt = disc.sqrt();
+                [-b + rt, -b - rt]
+                    .into_iter()
+                    .map(|x| x / (2.0 * a))
+                    .find(|t| t.is_finite() && *t > 0.0 && *t < 1.0)?
+            }
+        } else {
+            u.sqrt()
+        }
+    } else {
+        u
+    };
+    Some(t)
+}
+
+/// Uniform stations `j / spans` plus any fillet joint parameters between the rib ends.
+fn station_times_with_fillet_joints(
+    spans: usize,
+    joint_sigmas: &[f64],
+    sigma0: f64,
+    sigma1: f64,
+    odd: bool,
+    sigma_lin: f64,
+    tol: f64,
+) -> Vec<f64> {
+    let mut ts: Vec<f64> = (0..=spans)
+        .map(|jj| {
+            #[allow(clippy::cast_precision_loss)] // at most 1024
+            {
+                jj as f64 / spans as f64
+            }
+        })
+        .collect();
+    for &sigma in joint_sigmas {
+        if let Some(t) = t_at_sigma(sigma, sigma0, sigma1, odd, sigma_lin) {
+            ts.push(t);
+        }
+    }
+    ts.sort_by(f64::total_cmp);
+    ts.dedup_by(|a, b| (*a - *b).abs() <= tol);
+    ts
+}
+
+/// The rib station whose along-parameter is `joint`, found by bisection on `t` in
+/// `(t_lo, t_hi)` from the stations already solved at those ends.
+#[allow(clippy::too_many_arguments)]
+fn station_on_along_joint(
+    k: &Kernel,
+    joint: f64,
+    t_lo: f64,
+    t_hi: f64,
+    a_lo: f64,
+    e_lo: Point2,
+    e_hi: Point2,
+    alpha_tol: f64,
+    solve: &dyn Fn(f64, f64, Point2) -> Result<Option<(f64, Point2, Point3)>>,
+) -> Result<Option<(f64, f64, Point2, Point3)>> {
+    let mut lo = t_lo;
+    let mut hi = t_hi;
+    let mut a_at_lo = a_lo;
+    let mut best: Option<(f64, f64, Point2, Point3)> = None;
+    for _ in 0..40 {
+        k.check_cancelled(OP_RIB)?;
+        let t = 0.5 * (lo + hi);
+        let w = if t_hi > t_lo {
+            (t - t_lo) / (t_hi - t_lo)
+        } else {
+            0.5
+        };
+        let guess_a = a_lo + (joint - a_lo) * w;
+        let guess_uv = Point2::new(
+            e_lo.x + (e_hi.x - e_lo.x) * w,
+            e_lo.y + (e_hi.y - e_lo.y) * w,
+        );
+        let Some((a, e, x)) = solve(t, guess_a, guess_uv)? else {
+            return Ok(None);
+        };
+        best = Some((t, a, e, x));
+        if (a - joint).abs() <= alpha_tol {
+            return Ok(best);
+        }
+        if (a - joint) * (a_at_lo - joint) > 0.0 {
+            lo = t;
+            a_at_lo = a;
+        } else {
+            hi = t;
+        }
+    }
+    Ok(best.filter(|&(_, a, _, _)| (a - joint).abs() <= alpha_tol))
+}
+
+/// Insert a station wherever the solved rib crosses an along-parameter joint of the
+/// fillet surface. `false` when a crossing's exact point is not found.
+#[allow(clippy::too_many_arguments)]
+fn insert_along_joint_stations(
+    k: &Kernel,
+    joints: &[f64],
+    ts: &mut Vec<f64>,
+    alphas: &mut Vec<f64>,
+    es: &mut Vec<Point2>,
+    xs: &mut Vec<Point3>,
+    t_tol: f64,
+    alpha_tol: f64,
+    solve: &dyn Fn(f64, f64, Point2) -> Result<Option<(f64, Point2, Point3)>>,
+) -> Result<bool> {
+    if joints.is_empty() || ts.len() < 2 {
+        return Ok(true);
+    }
+    let mut extras = Vec::new();
+    for &joint in joints {
+        let n = ts.len().saturating_sub(1);
+        for i in 0..n {
+            let (Some(&t0), Some(&t1), Some(&a0), Some(&a1), Some(&e0), Some(&e1)) = (
+                ts.get(i),
+                ts.get(i + 1),
+                alphas.get(i),
+                alphas.get(i + 1),
+                es.get(i),
+                es.get(i + 1),
+            ) else {
+                return Err(defect(OP_RIB, SPAN_ENDS_GONE));
+            };
+            if (a0 - joint).abs() <= alpha_tol || (a1 - joint).abs() <= alpha_tol {
+                continue;
+            }
+            if (a0 - joint) * (a1 - joint) > 0.0 {
+                continue;
+            }
+            let Some(station) =
+                station_on_along_joint(k, joint, t0, t1, a0, e0, e1, alpha_tol, solve)?
+            else {
+                return Ok(false);
+            };
+            extras.push(station);
+        }
+    }
+    if extras.is_empty() {
+        return Ok(true);
+    }
+    let mut rows: Vec<(f64, f64, Point2, Point3, bool)> = ts
+        .iter()
+        .copied()
+        .zip(alphas.iter().copied())
+        .zip(es.iter().copied())
+        .zip(xs.iter().copied())
+        .map(|(((t, a), e), x)| (t, a, e, x, false))
+        .collect();
+    rows.extend(extras.into_iter().map(|(t, a, e, x)| (t, a, e, x, true)));
+    rows.sort_by(|p, q| p.0.total_cmp(&q.0));
+    rows.dedup_by(|later, earlier| {
+        if (later.0 - earlier.0).abs() <= t_tol {
+            if later.4 && !earlier.4 {
+                *earlier = *later;
+            }
+            true
+        } else {
+            false
+        }
+    });
+    ts.clear();
+    alphas.clear();
+    es.clear();
+    xs.clear();
+    for (t, a, e, x, _) in rows {
+        ts.push(t);
+        alphas.push(a);
+        es.push(e);
+        xs.push(x);
+    }
+    Ok(true)
+}
+
 /// How [`tangent_end_rib_with`] takes each exact rib point: given the routine's own solve and
 /// the point's `(t, alpha, end uv)`.
 type RibSolveWith<'a> =
@@ -1200,6 +1428,23 @@ fn tangent_end_rib_with(
         };
         sigma0 + (sigma1 - sigma0) * s
     };
+    let tol_sigma = if section == 0 { tol_u } else { tol_v };
+    let (sigma_param, alpha_param) = if section == 0 {
+        (SurfParamType::U, SurfParamType::V)
+    } else {
+        (SurfParamType::V, SurfParamType::U)
+    };
+    let rail_joint_sigmas = fillet_c0_joints(k, fillet, sigma_param, sigma0, sigma1, tol_sigma)?;
+    let alpha_ivl = if section == 0 { v_ivl } else { u_ivl };
+    let tol_alpha = if section == 0 { tol_v } else { tol_u };
+    let along_joints = fillet_c0_joints(
+        k,
+        fillet,
+        alpha_param,
+        alpha_ivl.min(),
+        alpha_ivl.max(),
+        tol_alpha,
+    )?;
     let adaptive = zero_speed || transverse.adaptive;
     let (d2_x, d2_fil, d2_end) = if zero_speed {
         let (_, f_u, f_v) = first_derivs(k, fillet, fil0)?;
@@ -1328,6 +1573,7 @@ fn tangent_end_rib_with(
     let mut es: Vec<Point2> = Vec::new();
     let mut xs: Vec<Point3> = Vec::new();
     let max_spans: usize = 1024;
+    let t_station_tol = EFF_ZERO_SQRT;
     let mut spans: usize = 8;
     let mut stations = false;
     let mut halvings = 0;
@@ -1350,13 +1596,21 @@ fn tangent_end_rib_with(
             alphas.push(alpha0);
             es.push(end0);
             xs.push(tangent_end);
+            let target_ts = station_times_with_fillet_joints(
+                spans,
+                &rail_joint_sigmas,
+                sigma0,
+                sigma1,
+                odd,
+                sigma_lin,
+                t_station_tol,
+            );
+            let n = target_ts.len().saturating_sub(1);
             let mut all = true;
-            for jj in 1..=spans {
-                #[allow(clippy::cast_precision_loss)] // at most 1024
-                let t = jj as f64 / spans as f64;
+            for (idx, &t) in target_ts.iter().enumerate().skip(1) {
                 // guess: the chord to the other end first, then the last two points
                 // carried on
-                let (mut alpha, mut uv) = if jj == 1 {
+                let (mut alpha, mut uv) = if idx == 1 {
                     (
                         alpha0 + (alpha1 - alpha0) * t,
                         Point2::new(
@@ -1366,10 +1620,10 @@ fn tangent_end_rib_with(
                     )
                 } else {
                     let (Some(&a1), Some(&a2), Some(&e1), Some(&e2)) = (
-                        alphas.get(jj - 1),
-                        alphas.get(jj - 2),
-                        es.get(jj - 1),
-                        es.get(jj - 2),
+                        alphas.get(idx - 1),
+                        alphas.get(idx - 2),
+                        es.get(idx - 1),
+                        es.get(idx - 2),
                     ) else {
                         return Err(defect(OP_RIB, GUESS_STATIONS_GONE));
                     };
@@ -1378,7 +1632,7 @@ fn tangent_end_rib_with(
                         Point2::new(2.0 * e1.x - e2.x, 2.0 * e1.y - e2.y),
                     )
                 };
-                if jj == spans {
+                if idx == n {
                     alpha = alpha1;
                     uv = end1;
                 }
@@ -1397,9 +1651,26 @@ fn tangent_end_rib_with(
                 spans *= 2;
                 continue;
             }
+            if !insert_along_joint_stations(
+                k,
+                &along_joints,
+                &mut ts,
+                &mut alphas,
+                &mut es,
+                &mut xs,
+                t_station_tol,
+                tol_alpha,
+                &solve,
+            )? {
+                stations_stopped = true;
+                spans *= 2;
+                continue;
+            }
             stations_stopped = false;
+            let n = ts.len().saturating_sub(1);
+            spans = n;
             let last = xs
-                .get_mut(spans)
+                .get_mut(n)
                 .ok_or_else(|| defect(OP_RIB, LAST_STATION_GONE))?;
             if last.distance(last_point) > approx_tol {
                 // the rib does not reach its other end
