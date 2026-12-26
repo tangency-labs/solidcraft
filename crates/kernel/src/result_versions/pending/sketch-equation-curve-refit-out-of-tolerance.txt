@@ -1,1 +1,0 @@
-sketch: a 3D equation curve a parameter change takes out of its tolerance is fitted again with as many points as a new one gets, unless a 3D constraint or a feature names one of its fit points by index (#29376)
