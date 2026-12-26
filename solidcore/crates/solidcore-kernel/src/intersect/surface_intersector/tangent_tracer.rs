@@ -1020,6 +1020,8 @@ impl<'a> TangentTracer<'a> {
         let mut travel = 0.0;
         let mut node_passes = 0;
         let mut cur_is_node = p0.ang < deg2rad(0.01);
+        // whether a step has left its branch for the one beside it ([`crossing_way`])
+        let mut beside = false;
         let mut iter = 0;
         while iter < 20000 && pts.len() < 5000 {
             k.check_cancelled(OP)?;
@@ -1145,7 +1147,8 @@ impl<'a> TangentTracer<'a> {
                 }
             }
             // Not the fork's (solidcraft#38652): a crossing curve's direction is known, and a step
-            // that left its branch for the one beside it is seen by it.
+            // that left its branch for the one beside it is seen by it. The march goes on by it
+            // only from the first such step: elsewhere its points stay the fork's.
             let mut heading = tn;
             if let (false, Some(way)) = (self.tangent, crossing_way(&nxt)) {
                 let side = |way: Vec3, t: Vec3| if way.dot(t) < 0.0 { -1.0 } else { 1.0 };
@@ -1153,9 +1156,12 @@ impl<'a> TangentTracer<'a> {
                 let came = crossing_way(&cur).filter(|_| !cur_is_node);
                 if h > h_min && came.is_some_and(|w| side(w, t) * ahead < 0.0) {
                     h *= 0.5;
+                    beside = true;
                     continue;
                 }
-                heading = way * ahead;
+                if beside {
+                    heading = way * ahead;
+                }
             }
             // closing back onto the start point
             if res == 1 && pts.len() >= 3 && travel > 4.0 * h {
