@@ -5654,6 +5654,171 @@ mod tests {
         }
     }
 
+    /// solidcraft#33592: a piece of a revolved ring with a spline bore offsets inwards twice, on
+    /// either side of the axis. The second offset starts from a bore trimmed to the piece, a
+    /// sweep that starts at 193 degrees on the far side; its offset was flipped to the near
+    /// side and the solid refused. The volumes are the integral over z of the slice `x, y >= g`,
+    /// `b(z) <= r <= R` (`g` from 0.5, `R` from 5, the height from 6, each moved by the offset,
+    /// `b` the bore's profile moved along its normal), by Simpson's rule. At each step the bore
+    /// alone also offsets by 0.1 as a valid sheet.
+    #[test]
+    fn a_ring_piece_offsets_alike_on_either_side_of_the_axis() {
+        let line = |start: [f64; 3], end: [f64; 3]| Curve::Line { start, end };
+        let profile = [
+            Curve::Nurbs {
+                degree: 3,
+                points: vec![
+                    [2.0, 0.0, -3.0, 1.0],
+                    [2.3, 0.0, -1.0, 1.0],
+                    [2.1, 0.0, 1.0, 1.0],
+                    [2.5, 0.0, 3.0, 1.0],
+                ],
+                knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            },
+            line([2.5, 0.0, 3.0], [5.0, 0.0, 3.0]),
+            line([5.0, 0.0, 3.0], [5.0, 0.0, -3.0]),
+            line([5.0, 0.0, -3.0], [2.0, 0.0, -3.0]),
+        ];
+        for side in [1.0, -1.0] {
+            let ring = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).unwrap();
+            let p = [[0.5, 0.5], [6.0, 0.5], [6.0, 6.0], [0.5, 6.0]]
+                .map(|[x, y]| [side * x, side * y, -4.0]);
+            let square: Vec<Curve> = (0..4).map(|i| line(p[i], p[(i + 1) % 4])).collect();
+            let up = [0.0, 0.0, 1.0];
+            let tool = extrude(&square, up, 8.0, 0.0, DraftCorner::default(), true).unwrap();
+            let piece = crate::boolean::boolean(ring, tool, crate::boolean::BooleanOp::Intersect)
+                .unwrap()
+                .unwrap();
+            for (offsets, volume) in [(0, 77.704_636_612), (1, 66.682_791_27), (2, 56.682_902_68)] {
+                if offsets > 0 {
+                    crate::offset::offset_solid(&piece, -0.1, false)
+                        .unwrap_or_else(|e| panic!("side {side}, offset {offsets}: {e}"));
+                }
+                let report = piece.check(crate::CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "side {side}, offset {offsets}: {report}");
+                let made = piece.volume(1.0e-6).unwrap();
+                assert!(
+                    (made - volume).abs() <= 1.0e-5,
+                    "side {side}, offset {offsets}: {made}"
+                );
+                // the bore alone offset as a sheet (case 1, row 4: refused after the first offset
+                // on the -x -y side); at mid height the bore lies at radius 2.2125, the middle of
+                // its profile, moved outwards by each offset
+                let order = piece.to_record().unwrap().1;
+                let r = (2.2125 + 0.1 * f64::from(offsets)) * std::f64::consts::FRAC_1_SQRT_2;
+                let bore = piece
+                    .face_at(&order, [side * r, side * r, 0.0], 0.3)
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("side {side}, offset {offsets}: no bore"));
+                let (sheet, _) =
+                    crate::offset::offset_surface(&piece, &order, &[bore], 0.1, 1.0e-5)
+                        .unwrap_or_else(|e| {
+                            panic!("side {side}, offset {offsets}, the bore's sheet: {e}")
+                        });
+                let report = sheet.check(crate::CheckLevel::All).unwrap();
+                assert!(
+                    report.is_valid(),
+                    "side {side}, offset {offsets}, the bore's sheet: {report}"
+                );
+            }
+        }
+    }
+
+    /// solidcraft#33592: a turned ring whose bore is a spline of degree 11, past the degree the
+    /// side test's spans take, shells closed at 0.3 drawn on either side of the axis. The bore
+    /// is the Bezier with the controls `x_i = 2 + 0.3 sin(1.3 i)`, `z_i = -3 + 6 i / 11` (`x`
+    /// from 1.95 to 2.30, curvature under 1, so its offset by 0.3 has no fold), the outer wall
+    /// at radius 5, the ends at z = -3 and 3; drawn on the side of -x, the profile is the same
+    /// mirrored. Its side is read from its control points; the shell was refused. The volume is
+    /// that of the ring, `pi` times the integral over z of `5^2 - b(z)^2`, less the cavity's,
+    /// the same with the radius 4.7, the ends at -2.7 and 2.7 and the bore moved 0.3 along its
+    /// normal, each by Simpson's rule: 393.350296916 - 283.306736326. The cavity's bore is a
+    /// net within the body's tolerance of the exact offset, so the volume is right to that
+    /// tolerance times its area (under 100).
+    #[test]
+    fn a_ring_with_a_bore_of_degree_eleven_shells_closed_on_either_side_of_the_axis() {
+        // `2 + 0.3 sin(1.3 i)` for i from 0 to 11
+        const BORE: [f64; 12] = [
+            2.0,
+            2.289067455625158,
+            2.1546504115464393,
+            1.7936701522448077,
+            1.734963603283954,
+            2.0645359964263448,
+            2.2995630036123815,
+            2.095729508704806,
+            1.751652059274304,
+            1.7714049248242905,
+            2.1260501110479924,
+            2.296031589282384,
+        ];
+        let line = |start: [f64; 3], end: [f64; 3]| Curve::Line { start, end };
+        for side in [1.0, -1.0] {
+            let points = BORE
+                .iter()
+                .zip(0..12)
+                .map(|(x, i)| [side * x, 0.0, -3.0 + 6.0 * f64::from(i) / 11.0, 1.0])
+                .collect::<Vec<_>>();
+            let (low, high) = (points[0], points[11]);
+            let profile = [
+                Curve::Nurbs {
+                    degree: 11,
+                    points,
+                    knots: [[0.0; 12], [1.0; 12]].concat(),
+                },
+                line([high[0], 0.0, 3.0], [side * 5.0, 0.0, 3.0]),
+                line([side * 5.0, 0.0, 3.0], [side * 5.0, 0.0, -3.0]),
+                line([side * 5.0, 0.0, -3.0], [low[0], 0.0, -3.0]),
+            ];
+            let ring = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).unwrap();
+            let order = ring.to_record().unwrap().1;
+            crate::offset::shell(&ring, &order, &[], -0.3)
+                .unwrap_or_else(|e| panic!("side {side}: {e}"));
+            let report = ring.check(crate::CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "side {side}: {report}");
+            let made = ring.volume(1.0e-6).unwrap();
+            let allowed = 100.0 * ring.lock().tolerance();
+            let want = 393.350_296_916 - 283.306_736_326;
+            assert!(
+                (made - want).abs() <= allowed,
+                "side {side}: {made}, not {want}"
+            );
+        }
+    }
+
+    /// solidcraft#33592: a band revolved from a spline beside the axis thickens along its own
+    /// normals. The volume is that of `S + s N`, `s` from 0 to the thickness: `2 pi` times the
+    /// integral over the profile and `s` of `(r + s n_r) l (1 - s k)`, with `r` the distance from
+    /// the axis, `l` the length element and `k` the curvature of the meridian `(r, z)`, and
+    /// `n_r` the radial part of its normal, by Simpson's rule. The offset sheet is stored as a net
+    /// within the body's tolerance of the exact offset, so the volume is right to that tolerance
+    /// times the area of the new faces (118 for the offset sheet, under 5 for the two side walls).
+    #[test]
+    fn a_band_beside_the_axis_thickens_along_its_normals() {
+        for start in [0.0, -1.0] {
+            let profile = [Curve::Nurbs {
+                degree: 3,
+                points: vec![
+                    [2.0, -3.0, -3.0, 1.0],
+                    [2.0, -1.0, -1.0, 1.0],
+                    [2.5, 1.0, 1.0, 1.0],
+                    [2.0, 3.0, 3.0, 1.0],
+                ],
+                knots: vec![start, start, start, start, 1.0, 1.0, 1.0, 1.0],
+            }];
+            for (d, volume) in [(0.1, 11.710_233_768), (-0.1, 11.535_492_230)] {
+                let name = format!("knots from {start}, by {d}");
+                let band = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, false).unwrap();
+                crate::offset::thicken(&band, d, false).unwrap_or_else(|e| panic!("{name}: {e}"));
+                let report = band.check(crate::CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{name}: {report}");
+                let made = band.volume(1.0e-6).unwrap();
+                let allowed = 123.0 * band.lock().tolerance();
+                assert!((made - volume).abs() <= allowed, "{name}: {made}");
+            }
+        }
+    }
+
     /// A whole circle touching the revolve axis must not depend on the position of its seam.
     #[test]
     fn full_tangent_circle_revolve_is_independent_of_profile_seam() {
