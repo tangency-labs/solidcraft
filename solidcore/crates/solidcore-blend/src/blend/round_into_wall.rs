@@ -1787,15 +1787,15 @@ fn ends_at_a_wall(b: &mut Brep, f: FaceId, picked: &[EdgeId], feet: &[EdgeId]) -
 /// How finely a wall's foot is followed ([`within_setback`]), in the chamfer's setback.
 const FOLLOWED: f64 = 0.01;
 
-/// The pieces of the foot `g` that lie within `setback` of the edge `q`, each by the parameters on
-/// `q` nearest its two ends.
+/// The pieces of the foot `g` that are proved to lie within `setback` of the edge `q`, each by the
+/// parameters on `q` nearest its two ends.
 ///
-/// The distance to `q` changes by no more than the way along the foot. So on a piece `way` long
-/// with its ends `d` and `e` from `q`, no point is farther than `(d + e + way) / 2`: where that is
-/// within the setback the whole piece is. Any other piece is halved, down to [`FOLLOWED`] of the setback, and is within it there where
-/// both ends are: such a piece leaves the setback by at most half of that. The way is bounded by
-/// the curve's own data ([`Curve::speed_bound`]); for a kind of curve without such a bound it is
-/// taken as twice the chord.
+/// The distance to `q` changes by no more than the way along the foot. So on a piece at most `way`
+/// long with its ends `d` and `e` from `q`, no point is farther than `(d + e + way) / 2`: where that
+/// is within the setback the whole piece is. Any other piece is halved, down to [`FOLLOWED`] of the
+/// setback, and one still not proved then is left out: a foot that comes closer to the setback than
+/// half of that counts as leaving it there. The way is bounded by the curve's own data
+/// ([`Curve::speed_bound`]); on a kind of curve without such a bound nothing is proved so.
 ///
 /// Two kinds of piece need no halving. One with both ends past the setback covers nothing at its
 /// ends, and is left out whole. And between two lines the distance is convex, between two circles
@@ -1819,10 +1819,10 @@ fn within_setback(
     };
     // on rings the nearest points run on with the foot, but for a jump over an open edge's gap
     let half = 0.5 * b.edge(q)?.interval.length();
-    let sample = |s: f64| -> Result<(f64, Point3, f64, f64)> {
+    let sample = |s: f64| -> Result<(f64, f64, f64)> {
         let p = edge_point(k, b, g, s)?;
         let near = edge_closest_point(k, b, q, p)?;
-        Ok((s, p, near.closest.distance, near.parameter))
+        Ok((s, near.closest.distance, near.parameter))
     };
     let mut pieces = Vec::new();
     let mut last = sample(0.0)?;
@@ -1830,19 +1830,19 @@ fn within_setback(
         // the pieces still to look at, the first of them on top
         let mut ahead = vec![sample(f64::from(i) / f64::from(SAMPLES))?];
         while let Some(&next) = ahead.last() {
-            let ((s, p, d, t), (r, z, e, u)) = (last, next);
+            let ((s, d, t), (r, e, u)) = (last, next);
             let (starts, ends) = (d <= setback, e <= setback);
             let span = Extent1d::from_min_max(interval.evaluate(s), interval.evaluate(r));
-            let way = foot
-                .speed_bound(&span)
-                .map_or_else(|| 2.0 * (z - p).length(), |v| v * span.length());
-            let settled = !(starts || ends)
-                || (starts && ends && (lines || (rings && (u - t).abs() < half)))
-                || 0.5 * (d + e + way) <= setback
-                || way <= FOLLOWED * setback;
+            let way = foot.speed_bound(&span).map(|v| v * span.length());
+            let by_its_ends = lines || (rings && (u - t).abs() < half);
+            let within = starts
+                && ends
+                && (by_its_ends || way.is_some_and(|way| 0.5 * (d + e + way) <= setback));
+            let settled =
+                within || !(starts || ends) || way.is_none_or(|way| way <= FOLLOWED * setback);
             let middle = 0.5 * (s + r);
             if settled || !(s < middle && middle < r) {
-                if starts && ends {
+                if within {
                     pieces.push((t, u));
                 }
                 last = next;
@@ -2464,4 +2464,101 @@ pub fn on_feet(k: &Kernel, b: &mut Brep, wall: &SphereWall, points: &[Point3]) -
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::curve::line::Line;
+    use crate::curve::offset_curve::OffsetCurve;
+    use crate::nurbs::b_spline_curve::BSplineCurve;
+    use crate::nurbs::crv_basic::Curve as NurbCurve;
+    use crate::nurbs::math::{CPoint, NOW};
+    use crate::primitive::api_primitives::create_box;
+
+    /// Whether a foot with the curve `foot`, from (0, 3, 1) to (20, 3, 1), runs within 4 of the
+    /// whole edge y = 0 of the top of a box 20 x 3 x 1.
+    fn along(foot: Curve) -> bool {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 20.0, 3.0, 1.0).unwrap();
+        let top_edge = |b: &Brep, y: f64| {
+            let middle = Point3::new(10.0, y, 1.0);
+            let mut all = b.edge_list().iter().copied();
+            all.find(|&e| (edge_point(&k, b, e, 0.5).unwrap() - middle).length() < 1e-9)
+                .unwrap()
+        };
+        let (picked, far) = (top_edge(&b, 0.0), top_edge(&b, 3.0));
+        let on = |b: &mut Brep, e: EdgeId| edge::faces(b, e, None).unwrap();
+        let sides = on(&mut b, far);
+        let top = on(&mut b, picked)
+            .into_iter()
+            .find(|f| sides.contains(f))
+            .unwrap();
+        b.edge_mut(far).unwrap().interval = foot.natural_interval();
+        b.edge_mut(far).unwrap().curve = Some(foot);
+        walled_along(&k, &mut b, top, &[picked], &[far], 4.0).unwrap()
+    }
+
+    /// Review of #41415: a foot that leaves the reach of 4 by 0.00001, on a piece far shorter than
+    /// a hundredth of it, runs along the edge only up to there. The middle control point of a
+    /// uniform cubic counts 2/3 at its peak, so the bay's peak is where it says. One that stays
+    /// within the reach by a tenth is along the whole edge.
+    #[test]
+    fn a_foot_that_leaves_the_reach_for_a_hairs_breadth_is_not_along_the_whole_edge() {
+        let bay = |peak: f64| {
+            let ys = [
+                3.0,
+                3.0,
+                3.0,
+                3.0,
+                3.0,
+                1.5 * peak - 1.5,
+                3.0,
+                3.0,
+                3.0,
+                3.0,
+                3.0,
+            ];
+            let xs = [
+                0.0, 5.0, 10.1, 10.4, 10.7, 11.0, 11.3, 11.6, 11.9, 15.0, 20.0,
+            ];
+            let controls = xs
+                .into_iter()
+                .zip(ys)
+                .map(|(x, y)| CPoint::new(x, y, 1.0, NOW));
+            let knots = [
+                0.0, 0.0, 0.0, 0.0, 0.506, 0.514, 0.522, 0.53, 0.538, 0.546, 0.554, 1.0, 1.0, 1.0,
+                1.0,
+            ];
+            let spline = NurbCurve::new(controls.collect(), 3, knots.to_vec()).unwrap();
+            Curve::from(BSplineCurve::from_nurb(spline, 3, false))
+        };
+        assert!(along(bay(3.9)));
+        assert!(!along(bay(4.00001)));
+    }
+
+    /// Review of #41415: of an offset curve the kernel has no bound on the speed, so it is not
+    /// known to be along the edge, though this one is the line 3 from it that is.
+    #[test]
+    fn a_foot_without_a_speed_bound_is_not_known_to_be_along_the_edge() {
+        let line = |y: f64| {
+            let (from, to) = (Point3::new(0.0, y, 1.0), Point3::new(20.0, y, 1.0));
+            Curve::from(Line::from_points(from, to, 3))
+        };
+        assert!(along(line(3.0)));
+        let base = line(2.0);
+        let whole = base.natural_interval();
+        let offset = [1.0, -1.0].map(|by| {
+            OffsetCurve::new(3, line(2.0), whole, Vec3::new(0.0, 0.0, 1.0), by, true).unwrap()
+        });
+        let offset = offset.into_iter().map(Curve::from).find(|c| {
+            let at = c
+                .evaluate_point(&Kernel::default(), whole.evaluate(0.5))
+                .unwrap();
+            (at.y - 3.0).abs() < 1e-9
+        });
+        let offset = offset.unwrap();
+        assert!(offset.speed_bound(&whole).is_none());
+        assert!(!along(offset));
+    }
 }
