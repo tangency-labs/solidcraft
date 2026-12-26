@@ -73,6 +73,7 @@ pub use scene::SEE_THROUGH;
 pub use scene::Scene;
 pub use scene::SceneLine;
 pub use scene::SceneMesh;
+pub use scene::Turn;
 pub use scene::glass_alpha;
 pub use scene::png;
 pub use scene::section_hatch;

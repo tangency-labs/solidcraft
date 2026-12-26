@@ -2530,7 +2530,6 @@ crates/ui-egui/src/viewport.rs:seg_dist distance=1,dot=1
 crates/ui-egui/src/viewport.rs:shadow_radii components=2
 crates/ui-egui/src/viewport.rs:show_view components=1,distance=3,tangent_chain=1
 crates/ui-egui/src/viewport.rs:signed_axis_view dot=1
-crates/ui-egui/src/viewport.rs:turn_axis dot=1
 crates/ui-egui/src/viewport.rs:warm_shared_tris triangles=1
 crates/ui-egui/src/viewport_layout.rs:centre_host_camera components=1
 crates/ui-egui/src/viewport_layout.rs:fit_bounds_sized components=1,dot=3
