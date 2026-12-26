@@ -38,12 +38,13 @@ fn profiles_named(ss: &SolvedSketch, drawn: &[Region2], placed: &[Region2], off:
     };
     let mut names: Vec<String> = Vec::new();
     for region in off {
-        let bounds = region.bounds();
         let same = placed.iter().position(|p| p == *region);
+        let joined = region.prepared();
         let from = drawn.iter().zip(placed).enumerate().filter(|(i, (_, p))| match same {
             Some(s) => s == *i,
-            // Joined from several: those inside its box.
-            None => bounds.union(&p.bounds()).size().dist(bounds.size()) <= 1e-6,
+            // Joined from several: those that lie in it. A point inside the profile tells, not its
+            // centre, which a ring or an L has outside itself.
+            None => joined.contains(p.interior_point()),
         });
         for (_, (profile, _)) in from {
             let name = text_of(profile).unwrap_or_else(|| format!("a profile at {}", point(profile.centroid())));
