@@ -1733,6 +1733,24 @@ fn a_new_rib_starts_with_extend_ends_off() {
     }
 }
 #[test]
+fn normal_rib_and_web_offer_extend_ends() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut h = fixture();
+        let mut d = representative(&h, command);
+        if let Kind::Rib { normal, extend, .. } = &mut d.kind {
+            *normal = true;
+            *extend = true;
+        }
+        draw_form(&mut h, &mut d, command);
+        let p = apply_commands(&h.app, &d).unwrap()[0].1.clone();
+        let nodes = &h.output.accesskit_update.as_ref().unwrap().nodes;
+        assert!(nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::CheckBox && n.label() == Some("Extend ends")));
+        assert_eq!(p["direction"], "normal");
+        assert_eq!(p["extend"], true);
+    }
+}
+
+#[test]
 fn rib_and_web_default_to_join_and_can_keep_a_new_body() {
     let h = Harness::new();
     for command in ["solid.rib", "solid.web"] {

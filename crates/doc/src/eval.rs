@@ -24651,7 +24651,7 @@ fn feature_tools_with_constructor(
                     } else {
                         Vec::new()
                     };
-                    Some(crate::lineage::ThinWallRoles { curves: thin.curves.clone(), distances: [inside, outside], owners })
+                    Some(crate::lineage::ThinWallRoles { curves: thin.curves.clone(), distances: [inside, outside], extensions: Vec::new(), owners })
                 }
                 None => None,
             };

@@ -39,11 +39,12 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             }
             fields
         }
-        Kind::Rib { new_body, thickness, depth, draft, pull, flip, normal, extend, symmetric, .. } => {
-            let mut options = vec![Field::toggle("flip", "Flip", flip), Field::toggle("symmetric", "ui.symmetric", symmetric)];
-            if !*normal {
-                options.push(Field::toggle("extend", "ui.rib_extend_ends", extend));
-            }
+        Kind::Rib { new_body, draft, pull, thickness, depth, flip, normal, extend, symmetric, .. } => {
+            let options = vec![
+                Field::toggle("flip", "Flip", flip),
+                Field::toggle("symmetric", "ui.symmetric", symmetric),
+                Field::toggle("extend", "ui.rib_extend_ends", extend),
+            ];
             let has_draft = !draft.trim().is_empty();
             vec![
                 Field::binary("direction", "Direction", normal, ["In plane", "Normal"]),

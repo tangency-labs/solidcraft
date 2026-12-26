@@ -18,7 +18,7 @@ Add a grid of thin walls from several open sketch lines at once, each filled out
 | Draft angle | Tilt both sides of each wall. A positive angle narrows the wall along the pull direction. Leave it empty for parallel walls. | With a 2° draft and a 10 mm wall growing down from the sketch, the base is about 0.7 mm thicker than the top. |
 | Pull direction | Leave it empty to pull back toward the sketch. To set a direction parallel to the wall faces, enter X, Y, Z or a vector such as `[0, 0, -1]`. | Enter Z for a mold that opens upward. With Symmetric on, the same pull applies across the full wall. |
 | Flip | Fill toward the other side of the sketch. | Turn it on if the preview grows away from the part. |
-| Extend ends (In plane only) | Off: each wall ends where its line ends. On: each line's open ends run on to the next face of the part, so a wall can reach the side even when its line stops short of it. A thin side can be skipped, so check the preview. It isn't shown when Direction is Normal. | Turn it on for In plane walls that meet a curved side. |
+| Extend ends | Continue open ends to the part in the sketch plane. With Normal, the ends extend along the curve tangents while the wall grows perpendicular to the sketch. An end with no face in its path stays where drawn. | Draw a short line inside a tray and extend it to both sides. |
 
 #### Try it: divide a tray into four
 

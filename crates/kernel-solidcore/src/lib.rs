@@ -375,6 +375,7 @@ pub use body::Unshaped;
 pub use body::colour_name;
 pub use body::display_tolerance;
 pub use body::leaves_support_edge;
+pub use body::open_end_extension;
 pub use body::open_stretches_among;
 pub use body::placed_mesh;
 pub use body::record_curve_heap_bytes;

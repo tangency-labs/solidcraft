@@ -1166,6 +1166,128 @@ fn rib_finds_a_tray_floor_whatever_the_tray_length() {
     }
 }
 
+/// A normal rib on a tray reaches both side walls only when asked (#36131).
+/// The open span is 56 mm, and the floor is at z = 2.
+#[test]
+fn normal_rib_and_web_extend_the_open_ends_to_the_first_wall() {
+    for command in ["solid.rib", "solid.web"] {
+        for (z, depth, height) in [(20, None, 18.0), (25, Some(5), 5.0)] {
+            for extend in [false, true] {
+                let mut s = Session::default();
+                run(&mut s, "solid.box", json!({"length":60,"width":40,"height":25,"corner":[-30,-20,0]}));
+                run(&mut s, "solid.shell", json!({"thickness":2,"faces":[[0,0,25]]}));
+                run(&mut s, "sketch.create", json!({"plane":"XY","offset":z,"name":"R"}));
+                run(&mut s, "sketch.line", json!({"points":[[-10,8],[10,8]],"ids":["l1"]}));
+                run(&mut s, "sketch.finish", json!({}));
+                let before = volume(&mut s);
+                let mut params = json!({"sketch":"R","curves":["l1"],"direction":"normal","thickness":1.5,"extend":extend});
+                if let Some(depth) = depth {
+                    params["depth"] = json!(depth);
+                }
+                run(&mut s, command, params);
+                let added = volume(&mut s) - before;
+                let length = if extend { 56.0 } else { 20.0 };
+                assert!(rel(added, length * 1.5 * height) < 1e-6, "{command} {z} {extend}: {added}");
+                if extend {
+                    assert_eq!(measure(&mut s)["body_count"], 1);
+                }
+            }
+        }
+    }
+}
+
+/// Draft leans both sides of an extended wall over its whole length: a short line run on to the
+/// tray's sides gives the wall of the line drawn to them, 56 mm long.
+#[test]
+fn normal_rib_and_web_draft_their_extensions() {
+    let tray = |s: &mut Session| {
+        run(s, "solid.box", json!({"length":60,"width":40,"height":25,"corner":[-30,-20,0],"body_name":"Tray"}));
+        run(s, "solid.shell", json!({"thickness":2,"faces":[[0,0,25]]}));
+    };
+    for command in ["solid.rib", "solid.web"] {
+        let added = |x: i32, extend: bool, draft: f64| {
+            let mut s = Session::default();
+            tray(&mut s);
+            run(&mut s, "sketch.create", json!({"plane":"XY","offset":20,"name":"R"}));
+            run(&mut s, "sketch.line", json!({"points":[[-x,8],[x,8]],"ids":["l1"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let before = volume(&mut s);
+            run(&mut s, command, json!({"sketch":"R","curves":["l1"],"direction":"normal","thickness":1.5,"extend":extend,"draft":draft}));
+            volume(&mut s) - before
+        };
+        let (short, whole) = (added(10, true, 2.0), added(28, false, 2.0));
+        assert!(rel(short, whole) < 1e-9, "{command}: {short}, drawn whole {whole}");
+        // Each side leans by 18 tan 2° over the wall's 18 mm.
+        let lean = 56.0 * 18.0 * 18.0 * 2.0_f64.to_radians().det_tan();
+        assert!(rel((short - 56.0 * 1.5 * 18.0).abs(), lean) < 1e-6, "{command}: {short}");
+    }
+}
+
+/// An older editor can add a wall with a stale in-plane flag to a design that
+/// already carries the Normal extension change. Only the authored wall grows.
+#[test]
+fn normal_rib_extensions_are_saved_per_wall_in_a_mixed_design() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":60,"width":40,"height":25,"corner":[-30,-20,0]}));
+    run(&mut s, "solid.shell", json!({"thickness":2,"faces":[[0,0,25]]}));
+    let tray = volume(&mut s);
+    for (command, name, sketch, y, extend) in [("solid.rib", "Long", "R", -8, true), ("solid.web", "Short", "W", 8, false)] {
+        run(&mut s, "sketch.create", json!({"plane":"XY","offset":20,"name":sketch}));
+        run(&mut s, "sketch.line", json!({"points":[[-10,y],[10,y]],"ids":["l1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, command, json!({"name":name,"sketch":sketch,"curves":["l1"],"direction":"normal","thickness":1.5,"extend":extend}));
+    }
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let walls = saved["features"].as_array_mut().unwrap();
+    let long = walls.iter().find(|f| f["name"] == "Long").unwrap();
+    assert_eq!(long["normal_extend"], true);
+    assert!(long.get("extend").is_none());
+    let short = walls.iter_mut().find(|f| f["name"] == "Short").unwrap();
+    assert!(short.get("normal_extend").is_none());
+    short["extend"] = json!(true);
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    // Both walls are 1.5 mm thick and run 18 mm from their sketch to the floor.
+    assert!(rel(volume(&mut reopened) - tray, (56. + 20.) * 1.5 * 18.) < 1e-6);
+    run(
+        &mut reopened,
+        "timeline.redefine",
+        json!({"feature":"Short","command":"solid.web","params":{"sketch":"W","curves":["l1"],"direction":"normal","thickness":1.5,"extend":true}}),
+    );
+    let mut edited = Session::new(solidcraft_doc::Document::from_json(&reopened.doc.to_json()).unwrap());
+    assert!(rel(volume(&mut edited) - tray, 2. * 56. * 1.5 * 18.) < 1e-6);
+}
+
+/// The first and last control polygon edges set horizontal tangents. The
+/// extensions of this curved web reach the two sides at distinct heights in XY.
+#[test]
+fn normal_web_extends_a_spline_on_the_rim_along_both_tangents() {
+    use solidcraft_kernel::PointClass::{Inside, Outside};
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":60,"width":40,"height":25,"corner":[-30,-20,0],"body_name":"Tray"}));
+    run(&mut s, "solid.shell", json!({"thickness":2,"faces":[[0,0,25]]}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","offset":25,"name":"R"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points":[[-10,-3],[-5,-3],[5,3],[10,3]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.web",
+        json!({"sketch":"R","curves":["s1"],"direction":"normal","thickness":2,"depth":5,"extend":true,"flip":true,"symmetric":true}),
+    );
+    let state = s.model.state();
+    let tray = &state.body("Tray").unwrap().body;
+    assert!(tray.validity().is_empty());
+    for (x, y) in [(-24.0, -3.0), (24.0, 3.0)] {
+        let probes = [Vec3::new(x, y, 23.0), Vec3::new(x, y, 27.0), Vec3::new(x, y + 1.5, 23.0)];
+        assert_eq!(tray.classify_points(&probes).unwrap(), [Inside, Inside, Outside]);
+    }
+    // Both ends stand above the tray rim, where the end faces remain exposed.
+    let tips = [Vec3::new(-28.0, -3.0, 27.0), Vec3::new(28.0, 3.0, 27.0)];
+    let names = solidcraft_doc::naming::face_names_at(&state, &tips);
+    assert!(names[0].ends_with(":wall:s1:start"), "{names:?}");
+    assert!(names[1].ends_with(":wall:s1:end"), "{names:?}");
+}
+
 /// A rib meets a face that curves across its thickness along both of its faces, not only on its
 /// mid plane (#18261). A tube (outside radius 10, bore 7) stands on a plate; a rib 12 thick on
 /// XZ runs from a line at x = 25 to the tube. On the mid plane the tube is at x = 10, at the

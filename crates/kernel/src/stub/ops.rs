@@ -17,6 +17,14 @@ use super::body::{Body, SplitTool, refused};
 use super::unanswered;
 use crate::{PathSeg, PointPath, PointPiece, RegionWithHistory, Result, SweepOptions};
 
+/// A free sketch end's straight extension to the first solid face along its tangent.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn open_end_extension<'a>(_solids: impl IntoIterator<Item = &'a Body>, _ray: cad_geom::sketch::OpenEndRay) -> Result<Option<Seg2>> {
+    refused("open end extension")
+}
+
 /// Whether a run supported just inside a curve leaves the part at its tip.
 ///
 /// # Errors

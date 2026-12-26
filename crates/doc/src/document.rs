@@ -3087,6 +3087,10 @@ pub enum FeatureKind {
         /// where their curves end (#13019).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         extend: bool,
+        /// Explicitly extend a wall along the sketch normal. Older tools could leave
+        /// `extend` set when switching to Normal, where it had no effect (#36131).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        normal_extend: bool,
         /// The wall's side along its curves follows them exactly, one face per spline or
         /// ellipse, as Extrude's walls do; with a depth that the body does not cut short, so
         /// does the far side. A rib along the normal: both its sides are the curves' exact

@@ -526,6 +526,68 @@ pub fn plane_dir_to_world(p: &Plane, d: Vec2) -> Vec3 {
     p.x * d.x + p.y * d.y
 }
 
+/// The outward tangent of an open sketch chain and the nearest hit along it.
+/// The chain can walk the end curve in either direction.
+pub struct OpenEndRay {
+    /// Origin and direction in space, for intersecting the ray with a solid.
+    pub origin: Vec3,
+    /// True at the curve's drawn start, even when the chain traverses it backwards.
+    pub at_start: bool,
+    /// The direction leading away from the original chain.
+    pub direction: Vec3,
+    plane: Plane,
+    tip: Vec2,
+    nearest: Option<(f64, Vec3)>,
+}
+
+impl OpenEndRay {
+    /// The ray from `tip` along the end of `curve` closest to it. Within the sketch
+    /// join tolerance the two ends are a closed chain and neither can be extended.
+    pub fn new(plane: Plane, tip: Vec2, other: Vec2, curve: &[Seg2]) -> Option<Self> {
+        if !tip.is_finite() || !other.is_finite() || len2d(tip - other) <= 1e-6 {
+            return None;
+        }
+        let (head, tail) = (curve.first()?, curve.last()?);
+        let at_start = len2d(seg_start(head) - tip) < len2d(seg_end(tail) - tip);
+        let tangent = if at_start {
+            seg_end_tangent(&seg_reversed(head))
+        } else {
+            seg_end_tangent(tail)
+        };
+        let origin = plane_to_world(&plane, tip);
+        let direction = plane_dir_to_world(&plane, tangent);
+        (origin.is_finite() && direction.is_finite()).then_some(Self {
+            origin,
+            at_start,
+            direction,
+            plane,
+            tip,
+            nearest: None,
+        })
+    }
+
+    /// Keep the nearest forward hit, ignoring contact at the origin.
+    pub fn consider(&mut self, distance: f64, point: Vec3) {
+        if distance.is_finite()
+            && distance > 1e-7
+            && point.is_finite()
+            && self.nearest.is_none_or(|(d, _)| distance < d)
+        {
+            self.nearest = Some((distance, point));
+        }
+    }
+
+    /// The straight run from the sketch end to the first face, in sketch coordinates.
+    pub fn extension(self) -> Option<Seg2> {
+        use crate::plane_geom::PlaneGeom as _;
+        let (_, point) = self.nearest?;
+        Some(Seg2::Line {
+            a: self.tip,
+            b: self.plane.to_local(point),
+        })
+    }
+}
+
 /// The sketch point `q` in space as a homogeneous point of weight `w`: `[x·w, y·w, z·w, w]`, the
 /// form a rational spline's control points take.
 pub fn plane_to_world_weighted(p: &Plane, q: Vec2, w: f64) -> [f64; 4] {
@@ -1225,6 +1287,34 @@ pub fn points_over(lo: Vec2, hi: Vec2, (along, across): (u32, u32)) -> Vec<Vec2>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_end_ray_follows_the_drawn_start_backwards_to_the_first_hit() {
+        let plane = Plane {
+            origin: Vec3::new(0., 4., 1.),
+            x: Vec3::Z,
+            y: Vec3::X,
+        };
+        let a = Vec2::new(1., 2.);
+        let b = Vec2::new(6., 2.);
+        let curve = [Seg2::Line { a, b }];
+        assert!(OpenEndRay::new(plane, a, a, &curve).is_none());
+        let mut ray = OpenEndRay::new(plane, a, b, &curve).unwrap();
+        assert!(ray.at_start);
+        assert!(!OpenEndRay::new(plane, b, a, &curve).unwrap().at_start);
+        assert_eq!(ray.origin, Vec3::new(2., 4., 2.));
+        assert_eq!(ray.direction, -Vec3::Z);
+        for d in [5., 0., -1., 3., 4.] {
+            ray.consider(d, ray.origin + ray.direction * d);
+        }
+        assert_eq!(
+            ray.extension(),
+            Some(Seg2::Line {
+                a,
+                b: Vec2::new(-2., 2.)
+            })
+        );
+    }
 
     /// A line 5 from a circle's centre touches a circle of radius 5 at the centre's foot, also
     /// with the radius a rounding error off, and misses or cuts one of radius 4.9 or 5.1.

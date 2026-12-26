@@ -565,6 +565,29 @@ pub struct EdgeRayPoint {
     pub distance: f64,
 }
 
+/// Extend a free sketch end to the first face along its tangent. Contact at the
+/// origin with *any* solid keeps the end where it is, even after a hit farther
+/// along the ray on another solid. Both queries use the kernel holding the solid.
+///
+/// # Errors
+/// Propagates a failed classification or ray query.
+pub fn open_end_extension<B: Copy, E, H: IntoIterator<Item = (f64, [f64; 3])>>(
+    solids: impl IntoIterator<Item = B>,
+    mut ray: cad_geom::sketch::OpenEndRay,
+    outside: impl Fn(B, solidcore_record::Vec3) -> std::result::Result<bool, E>,
+    hits: impl Fn(B, [f64; 3], [f64; 3]) -> std::result::Result<H, E>,
+) -> std::result::Result<Option<solidcore_record::Seg2>, E> {
+    for solid in solids {
+        if !outside(solid, ray.origin)? {
+            return Ok(None);
+        }
+        for (distance, point) in hits(solid, ray.origin.into(), ray.direction.into())? {
+            ray.consider(distance, point.into());
+        }
+    }
+    Ok(ray.extension())
+}
+
 /// A point where a ray meets a face ([`Body::face_hits_by_ray`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FaceHit {
@@ -4995,6 +5018,43 @@ pub(crate) mod tests {
             edges: k.edge_list().to_vec(),
             vertices: k.vertex_list().to_vec(),
         }
+    }
+
+    #[test]
+    fn open_end_extension_stops_at_the_first_face_unless_the_tip_already_touches() {
+        use cad_geom::sketch::OpenEndRay;
+        use solidcore_record::{Plane, Seg2, Vec2, Vec3 as Point};
+
+        let wall = |x| make_box([x, -1., -1.], [1., 2., 2.]).unwrap();
+        let (near, far, touching) = (wall(3.), wall(6.), wall(0.));
+        let extend = |solids| {
+            let chain = [Seg2::Line {
+                a: -Vec2::X,
+                b: Vec2::ZERO,
+            }];
+            let ray = OpenEndRay::new(Plane::XY, Vec2::ZERO, -Vec2::X, &chain).unwrap();
+            open_end_extension(
+                solids,
+                ray,
+                |body: &Body, p: Point| {
+                    body.classify_point(p.into())
+                        .map(|class| class == PointClass::Outside)
+                },
+                |body, origin, direction| {
+                    body.face_hits_by_ray(&kernel_order(body), origin, direction)
+                        .map(|hits| hits.into_iter().map(|hit| (hit.distance, hit.point)))
+                },
+            )
+            .unwrap()
+        };
+        let expected = Some(Seg2::Line {
+            a: Vec2::ZERO,
+            b: Vec2::new(3., 0.),
+        });
+        assert_eq!(extend([&near, &far]), expected);
+        assert_eq!(extend([&far, &near]), expected);
+        assert_eq!(extend([&far, &touching]), None);
+        assert_eq!(extend([&touching, &far]), None);
     }
 
     #[test]

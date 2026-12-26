@@ -19,7 +19,7 @@ Add a thin wall along an open sketch line, filled out to the faces of the part: 
 | Pull direction | Leave it empty to pull back toward the sketch. To set a direction parallel to the wall faces, enter X, Y, Z or a vector such as `[0, 0, -1]`. | Enter Z for a mold that opens upward. With Symmetric on, the same pull applies across the full wall. |
 | Flip | Fill toward the other side of the line. | Turn it on if the preview fills away from the corner. |
 | Symmetric | Off: the rib fills to one side of the line (or, with Direction on Normal, one side of the sketch plane). On: it fills to both sides, each to the next face of the part or to Depth, so the line is the rib's middle. A side that meets no part gets no rib. Flip does nothing while it is on. | Turn it on for a web between two walls, with the line drawn midway between them. |
-| Extend ends (In plane only) | Off: the rib ends where the line ends. On: the line's open ends run on to the next face of the part, so the rib can reach the wall even when the line stops short of it. A thin wall can be skipped, so check the preview. It isn't shown when Direction is Normal. | Turn it on for a rib that meets a curved wall, where it's hard to end the line exactly on the face. |
+| Extend ends | Continue open ends to the part in the sketch plane. With Normal, the ends extend along the curve tangents while the wall grows perpendicular to the sketch. An end with no face in its path stays where drawn. | Draw a short line inside a tray and extend it to both sides. |
 
 #### Try it: put a gusset in an L-bracket
 

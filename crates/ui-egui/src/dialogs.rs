@@ -17623,7 +17623,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::Rib { new_body, sketch, curves, thickness, depth, draft, pull, flip, web, normal, extend, symmetric, .. } => {
+        FeatureKind::Rib { new_body, draft, pull, sketch, curves, thickness, depth, flip, web, normal, extend, normal_extend, symmetric, .. } => {
             let mut d = start(if *web { "solid.web" } else { "solid.rib" })?;
             d.kind = Kind::Rib {
                 new_body: *new_body,
@@ -17634,7 +17634,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 pull: pull.map(|d| pt3(solidcraft_engine::doc::apply_vector(&feature_frame(s, f.component), d.0)).to_string()).unwrap_or_default(),
                 flip: *flip,
                 normal: *normal,
-                extend: *extend,
+                extend: if *normal { *normal_extend } else { *extend },
                 symmetric: *symmetric,
             };
             if let Some(inp) = d.inputs.first_mut() {
