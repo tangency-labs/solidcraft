@@ -6,7 +6,7 @@
 //!   feature drills, and only where no later feature changed, covered or removed it.
 //! - A hole of a Pattern or Mirror, or the piece of a hole in another body it goes through, is
 //!   listed when its faces are those of an own hole again ([`super::is_alike`], what the callout
-//!   counts by) and nothing closes its ends.
+//!   counts by), nothing closes its ends and no later feature put material in it.
 //! - Everything else is said in [`FeatureHoles::not_read`]: a tapped hole, a far seat, press-in
 //!   hardware, a printing bridge or a head clearance (a diameter, a depth and one recess do not say
 //!   all of such a hole), a hole in sheet metal (its faces are not named after the hole), a hole a
@@ -125,7 +125,7 @@ fn more_than_a_hole(vals: &BTreeMap<String, Value>, f: &Feature) -> Result<Optio
 
 /// An own hole as its callout describes it, with its faces.
 struct Lead<'h> {
-    point: &'h str,
+    on: &'h HoleOn,
     callout: HoleCallout,
     read: &'h HoleRead,
     /// `1.0` where its direction is that of its wall's axis, `-1.0` where it is against it.
@@ -175,7 +175,7 @@ fn holes_of(drilled: &Drilled, there: &[HoleOn]) -> std::result::Result<(Vec<Fea
                 let (start, direction) = (Vec3::from(callout.start), Vec3::from(callout.direction));
                 holes.push(listed(f, h.body, read, &callout, start, direction));
                 let sense = if cosine(read.seen.dir, direction) < 0.0 { -1.0 } else { 1.0 };
-                leads.push(Lead { point: &h.point, callout, read, sense });
+                leads.push(Lead { on: h, callout, read, sense });
             }
             Err(why) => {
                 for i in own {
@@ -190,7 +190,7 @@ fn holes_of(drilled: &Drilled, there: &[HoleOn]) -> std::result::Result<(Vec<Fea
     for (h, _) in there.iter().zip(&said).filter(|(_, said)| !**said) {
         let Some(b) = drilled.after.bodies.get(h.body) else { continue };
         // Its own point's hole first: a feature can drill one hole through and another blind.
-        let lead = leads.iter().find(|l| l.point == h.point).or_else(|| leads.first());
+        let lead = leads.iter().find(|l| l.on.point == h.point).or_else(|| leads.first());
         let placed = h.read.as_ref().map_err(Clone::clone).and_then(|read| {
             let what = if h.copy { "a copy of a pattern or mirror".to_owned() } else { format!("its piece in body `{}`", b.name) };
             let lead = lead.ok_or_else(|| format!("{what} has no hole of the feature itself to be compared with"))?;
@@ -198,7 +198,10 @@ fn holes_of(drilled: &Drilled, there: &[HoleOn]) -> std::result::Result<(Vec<Fea
                 return Err(format!("{what} reads otherwise than the feature's own hole"));
             }
             let (start, direction) = open_ends(b, h, read, lead).map_err(|e| format!("{what}: {e}"))?;
-            Ok((read, lead, start, direction))
+            match drilled.filled(h, read, lead, (start, direction)) {
+                Some(filled) => Err(format!("{what}: {}", filled.reason())),
+                None => Ok((read, lead, start, direction)),
+            }
         });
         match placed {
             Ok((read, lead, start, direction)) => holes.push(listed(f, h.body, read, &lead.callout, start, direction)),
@@ -220,6 +223,53 @@ impl Drilled<'_> {
         }
         Ok(spots.iter().map(|spot| spot.point.map_or_else(String::new, |p| format!("{}:", crate::eval::hole_point_role(p)))).collect())
     }
+
+    /// Material a later feature put in the hole `h`, alike the hole `lead`, which starts at `line`
+    /// and goes along it: what [`filled_since`] is for an own hole. There is no model with the
+    /// hole and without that material, so `lead`'s space, which has none, stands for it.
+    fn filled(&self, h: &HoleOn, read: &HoleRead, lead: &Lead, line: (Vec3, Vec3)) -> Option<Filled> {
+        let (r, form) = (lead.callout.diameter / 2.0, &lead.callout.form);
+        let wide = match form {
+            Form::Counterbore { diameter, .. } | Form::Countersink { diameter, .. } => diameter / 2.0,
+            Form::Simple | Form::Drilled { .. } => 0.0,
+        }
+        .max(r);
+        let hair = 1e-3 * (1.0 + wide);
+        if !self.adds_near(line.0, line.1, wide + 2.0 * hair) {
+            return None;
+        }
+        // How deep the hole goes, and its space: past the exit of a through hole by a hair.
+        let space = |h: &HoleOn, read: &HoleRead, line: (Vec3, Vec3)| {
+            let b = self.after.bodies.get(h.body)?;
+            let (deep, past) = match &read.seen.reach {
+                Reach::Blind(blind) => ((blind.start - blind.floor).len(), 0.0),
+                _ => (exit_level(b, h, read, line)?, 2.0 * hair),
+            };
+            let lumps = self.after.bodies.iter().filter(|b| self.lumps.contains(&b.name));
+            Some((deep, Space { bodies: std::iter::once(b).chain(lumps).collect(), line, run: deep + past }))
+        };
+        let own = (Vec3::from(lead.callout.start), Vec3::from(lead.callout.direction));
+        let (Some((deep, now)), Some((_, was))) = (space(h, read, line), space(lead.on, lead.read, own)) else {
+            return Some(Filled::Unread);
+        };
+        let exit = |_: f64| Some(deep);
+        more_inside(&was, &now, r, form, false, matches!(read.seen.reach, Reach::Through).then_some(&exit))
+    }
+}
+
+/// How deep the farthest point of the exit of the through hole `h` of the body `b` is below its
+/// start, along `line`: where its axis leaves the body, or the end of its wall where that is
+/// farther.
+fn exit_level(b: &crate::ModelBody, h: &HoleOn, read: &HoleRead, (start, direction): (Vec3, Vec3)) -> Option<f64> {
+    let seen = &read.seen;
+    let wall = seen.walls.first()?;
+    let [low, high] = wall.span?;
+    let up = if cosine(seen.dir, direction) < 0.0 { 1.0 } else { -1.0 };
+    let from = level(seen.on, seen.dir, start);
+    let deep = |t: f64| (from - t) * up;
+    let end = deep(if up > 0.0 { low } else { high });
+    let beside = start_level(b, &read.faces, &h.bores, seen.on, seen.dir, wall.radius, (low + high) / 2.0, -up).map(deep);
+    Some(beside.map_or(end, |t| t.max(end))).filter(|t| t.is_finite() && *t > 0.0)
 }
 
 /// `read` as a hole of the list.

@@ -47,7 +47,7 @@ Each is named in `not_written`:
 
 - tapped holes, mounting holes of press-in hardware, and holes with a seat on the far side, a head clearance or bridge layers: a diameter, a depth and one recess do not say all of them;
 - holes in sheet metal, whose faces are not named after the hole;
-- a hole that a later feature changed, closed or removed, and a copy whose faces read otherwise than the feature's own hole;
+- a hole that a later feature changed, closed, put material in or removed, a copy of a pattern or mirror that a later feature closed or put material in, and one whose faces read otherwise than the feature's own hole;
 - a hole that the file's edition has no record for.
 
 Suppressed Hole features, and those after the end of the timeline, have no holes in the model and are not mentioned.

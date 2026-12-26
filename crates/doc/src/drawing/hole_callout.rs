@@ -356,15 +356,18 @@ impl<'a> Drilled<'a> {
         let motion = |body: &str| later_motion(doc, model, &self.vals, f.id, body);
         let copied = |body: &str| counted && later_body_copy(doc, model, f.id, body);
         let copying = counted && later_feature_copy(doc, model, f.id);
-        // Only a later feature that can have put material within `reach` of the hole's line (through
-        // `start` along `direction`, in the model as it is now) can have put any in its space.
-        let adds_near = |start: Vec3, direction: Vec3, reach: f64| {
-            self.may_add
-                && later_may_add(doc, model, f.id, &|now, was| {
-                    now.added_since(was).is_none_or(|boxes| boxes.iter().any(|b| line_meets_box(start, direction, reach, b)))
-                })
-        };
+        let adds_near = |start: Vec3, direction: Vec3, reach: f64| self.adds_near(start, direction, reach);
         measure(doc, &self.vals, &self.before, &self.own, &self.after, f, index, &motion, &copied, &adds_near, copying, &self.lumps)
+    }
+
+    /// Whether a later feature may have put material within `reach` of a hole's line (through
+    /// `start` along `direction`, in the model as it is now): only such a one can have put any in
+    /// its space.
+    fn adds_near(&self, start: Vec3, direction: Vec3, reach: f64) -> bool {
+        self.may_add
+            && later_may_add(self.doc, self.model, self.f.id, &|now, was| {
+                now.added_since(was).is_none_or(|boxes| boxes.iter().any(|b| line_meets_box(start, direction, reach, b)))
+            })
     }
 }
 
@@ -1035,6 +1038,15 @@ fn exit_depth(own: &[&crate::ModelBody], at: Vec3, dir: Vec3, r: f64, w: f64, re
         .reduce(f64::max)
 }
 
+/// The space of a hole in some bodies.
+struct Space<'b> {
+    bodies: Vec<&'b crate::ModelBody>,
+    /// Its start, and its direction into the material.
+    line: (Vec3, Vec3),
+    /// How far along it the space is followed.
+    run: f64,
+}
+
 /// Whether `after` (the model as it is now, the hole at `to`, moved with its body) has more
 /// material in the hole's space than `own` (the model just after the hole feature, the hole at
 /// `from`) had, and where it sits. The space runs to the hole's depth, or for a hole with none
@@ -1059,17 +1071,27 @@ fn filled_since(
         (a, b) => a.or(b),
     };
     let run = depth.or_else(reach)?;
-    if prefilter_enabled() && space_clear(&now_bodies, to, r, form, run, through) {
+    let exit = |w: f64| exit_depth(&was_bodies, from.0, from.1, r, w, run);
+    let was = Space { bodies: was_bodies.clone(), line: from, run };
+    more_inside(&was, &Space { bodies: now_bodies, line: to, run }, r, form, through, through.then_some(&exit))
+}
+
+/// Where in the space `now` of a hole there is material that its space `was` has none of, if
+/// there is. `mouth_open`: that the hole's mouth is open is known. `exit`: how deep the farthest
+/// point of a through hole's exit is, given a hair's width; `None` for a blind one.
+fn more_inside(was: &Space, now: &Space, r: f64, form: &Form, mouth_open: bool, exit: Option<&dyn Fn(f64) -> Option<f64>>) -> Option<Filled> {
+    if prefilter_enabled() && space_clear(&now.bodies, now.line, r, form, now.run, mouth_open) {
         return None;
     }
-    let (tools, e) = hole_space(to.0, to.1, r, form, run);
-    let (now, pieces) = common(&now_bodies, &tools);
+    let to = now.line;
+    let (tools, e) = hole_space(to.0, to.1, r, form, now.run);
+    let (now, pieces) = common(&now.bodies, &tools);
     let least = 1e-6 * (1.0 + r * r);
     if now <= least {
         return None;
     }
-    let (was_tools, _) = hole_space(from.0, from.1, r, form, run);
-    let (was, _) = common(&was_bodies, &was_tools);
+    let (was_tools, _) = hole_space(was.line.0, was.line.1, r, form, was.run);
+    let (was, _) = common(&was.bodies, &was_tools);
     if now <= was + least {
         return None;
     }
@@ -1084,10 +1106,8 @@ fn filled_since(
     if low <= 2.0 * e {
         return Some(Filled::Start);
     }
-    if !through {
-        return Some(Filled::Inside);
-    }
-    let Some(exit) = exit_depth(&was_bodies, from.0, from.1, r, 4.0 * e, run) else { return Some(Filled::Unread) };
+    let Some(exit) = exit else { return Some(Filled::Inside) };
+    let Some(exit) = exit(4.0 * e) else { return Some(Filled::Unread) };
     Some(if low > exit + 2.0 * e {
         Filled::PastExit
     } else if high >= exit - 2.0 * e {

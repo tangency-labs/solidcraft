@@ -2099,6 +2099,48 @@ fn copied_holes_are_written_where_they_start() {
     assert_eq!(places, [(json!([15.0, 20.0, 15.0]), down.clone()), (json!([45.0, 20.0, 15.0]), down)]);
 }
 
+/// A copy of a pattern with material inside that touches none of its walls is not a through hole:
+/// it is named with the reason its feature's own hole would be, and the others are written. A body
+/// of its own in it is no material of the plate.
+#[test]
+fn a_copy_with_material_inside_is_named_not_written() {
+    let inside = "a later feature puts material inside the hole";
+    // The holes are 6 mm wide at x = 15, 30 and 45, y = 20: a cube on the axis of the middle one,
+    // one beside its axis, and one in the space of its counterbore, 10 mm wide and 4 deep.
+    let bored = json!({"type": "counterbore", "cb_diameter": 10, "cb_depth": 4});
+    for (corner, size, more, joined, why) in [
+        ([29.0, 19.0, 4.0], 2.0, json!({}), true, Some(inside)),
+        ([31.0, 19.5, 4.0], 1.0, json!({}), true, Some(inside)),
+        ([31.0, 19.5, 4.0], 1.0, json!({"depth": 8}), true, Some(inside)),
+        ([33.3, 19.5, 7.5], 1.0, bored, true, Some(inside)),
+        ([31.0, 19.5, 9.5], 1.0, json!({}), true, Some("a later feature closes part of the hole's start")),
+        ([31.0, 19.5, -0.5], 1.0, json!({}), true, Some("a later feature closes part of the hole's exit")),
+        ([31.0, 19.5, 4.0], 1.0, json!({}), false, None),
+        ([31.0, 19.5, 12.0], 1.0, json!({}), true, None),
+    ] {
+        let mut s = crate::session();
+        plate(&mut s);
+        let mut hole = json!({"position": [15, 20, 10], "diameter": 6, "name": "Row"});
+        hole.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        run(&mut s, "solid.hole", hole);
+        run(&mut s, "solid.pattern.rectangular", json!({"features": ["Row"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 15}));
+        let mut cube = json!({"corner": corner, "length": size, "width": size, "height": size});
+        cube["operation"] = json!(if joined { "join" } else { "new" });
+        run(&mut s, "solid.box", cube);
+        let (reply, _, mut read) = written(&mut s, "inside", json!({"ap242_edition": 4}));
+        let case = format!("{corner:?} {more}: {reply}");
+        let back: Vec<Value> = read_back(&mut read).iter().map(|h| h["center"][0].clone()).collect();
+        match why {
+            Some(why) => {
+                let named = format!("Row: 1 of its 3 holes: a copy of a pattern or mirror: {why}");
+                assert_eq!(reply["holes"], json!({"written": 2, "not_written": [named]}), "{case}");
+                assert_eq!(back, [json!(15.0), json!(45.0)], "{case}");
+            }
+            None => assert_eq!((&reply["holes"], back.len()), (&json!({"written": 3}), 3), "{case}"),
+        }
+    }
+}
+
 /// Tapped holes alike in all but how far they are threaded are different holes in a hole table.
 /// The thread starts below a counterbore, so the depth it covers is the feature's `thread_depth`.
 #[test]
