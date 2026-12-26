@@ -1253,6 +1253,57 @@ fn an_operation_refused_with_an_added_crossing_is_done_again_without() {
     ));
 }
 
+/// #38047, review: with a crossing added to where a wall and a plane meet, the answer without it is
+/// taken where it is not wrong at a dip deeper than 30 tolerances, and else the one with it. Where
+/// both are wrong the refusal is as before, and where nothing tells whether an answer is wrong the
+/// one with it is taken.
+#[test]
+fn an_answer_without_a_walls_added_crossing_comes_first() {
+    use solidcore::kernel::Dip;
+    let note = |ran: u8, tolerances: f64| {
+        CONTACTS.with(|c| {
+            let c = c.borrow();
+            if ran == 1 {
+                c.crossings().note_wall();
+                c.crossings().note_dips(&[Dip {
+                    at: [0.0; 3],
+                    middle: [0.0; 3],
+                    tolerances,
+                }]);
+            }
+        });
+    };
+    let run = |tolerances: f64, wrong: &[u8], refused: &[u8]| {
+        let mut ran = 0_u8;
+        settling_contacts_held(
+            || {
+                ran += 1;
+                note(ran, tolerances);
+                ran
+            },
+            |r| !refused.contains(r),
+            |r, dips| (!dips.is_empty() && wrong.contains(r)).then_some(100 + r),
+        )
+    };
+    assert_eq!(run(5000.0, &[], &[]), 2);
+    assert_eq!(run(5000.0, &[2], &[]), 1);
+    assert_eq!(run(50.0, &[2], &[]), 1);
+    assert_eq!(run(20.0, &[2], &[]), 2);
+    assert_eq!(run(5000.0, &[], &[2]), 1);
+    assert_eq!(run(5000.0, &[], &[1]), 2);
+    assert_eq!(run(5000.0, &[1, 2], &[]), 102);
+    let mut ran = 0_u8;
+    let plain = settling_contacts(
+        || {
+            ran += 1;
+            note(ran, 5000.0);
+            ran
+        },
+        |_| true,
+    );
+    assert_eq!(plain, 1);
+}
+
 /// #36862: an answer that stands but is wrong at a dip beside an added crossing is made again
 /// without, and refused where that one is wrong at a dip far from thin. A dip within 100 tolerances
 /// is held against neither.
@@ -1424,6 +1475,40 @@ fn a_cut_wrong_at_a_dip_with_and_without_the_crossing_is_made_without_the_split(
     let split = settling_splits(cut, Result::is_ok, |_| true);
     assert!(!valid(&split.unwrap().unwrap()));
     assert_eq!(runs.take(), [false]);
+}
+
+/// tangency-labs/solidcraft#40550: a refused operation on balls is done again with faces that may
+/// reach a pole only by a latitude with which some face was kept short of one: by the other it
+/// would do the same again. An answer that stands ends it, and one inside another tells it.
+#[test]
+fn balls_are_not_read_again_where_that_changes_nothing() {
+    let usual = BallReading::USUAL;
+    let [axis, poles, both] = BallReading::OTHERS;
+    // which latitudes keep a face short, and what runs then
+    for (short, stands_by, ran) in [
+        (vec![], None, vec![usual, axis]),
+        (vec![usual], None, vec![usual, axis, poles]),
+        (vec![axis], None, vec![usual, axis, both]),
+        (vec![usual, axis], None, vec![usual, axis, poles, both]),
+        (vec![usual, axis], Some(poles), vec![usual, axis, poles]),
+        (vec![usual], Some(usual), vec![usual]),
+    ] {
+        let runs = std::cell::RefCell::new(Vec::new());
+        let attempt = || {
+            let reading = ball_reading();
+            runs.borrow_mut().push(reading);
+            if short.contains(&reading) {
+                CONTACTS.with(|c| c.borrow().kept_short().note());
+            }
+            Some(reading) == stands_by
+        };
+        let own = KeptShort::default();
+        let readings = ContactReadings::default().with_kept_short(own.clone());
+        let stood = with_readings(readings, || settling_latitudes(attempt, |r| *r));
+        assert_eq!(runs.take(), ran, "{short:?}");
+        assert_eq!(stood, stands_by.is_some());
+        assert_eq!(own.any(), !short.is_empty());
+    }
 }
 
 /// A ball met again turned about its centre (tangency-labs/solidcraft#32271) is the same ball

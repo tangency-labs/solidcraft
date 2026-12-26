@@ -55,7 +55,7 @@ use solidcore::{Brep, EntityRef, SolidError};
 use crate::body::{finish_under, finish_under_or_keep, Body, Contract, Expect, Outward, Proof};
 use crate::measure::{locate_points_with_tolerances, Located};
 use crate::session::{read_locked, run_on, run_taking, BallReading};
-use crate::{Error, Order, PointLocation, Result};
+use crate::{Error, OpenLoop, Order, PointLocation, Result};
 
 /// Which boolean.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -377,8 +377,12 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
             primary_orig_slots,
             coarser,
         )
-        .and_then(|d| held.refute(k, d))
-        .and_then(|d| match held.operands.as_slice() {
+        .and_then(|d| held.refute(k, d));
+        let done = match op {
+            BooleanOp::Union => misplaced_as_refusal(done),
+            _ => done,
+        };
+        let done = done.and_then(|d| match held.operands.as_slice() {
             [a, b] => other_order(k, d, a, b, expect),
             _ => Ok(d),
         });
@@ -610,9 +614,11 @@ fn union_pair(
     matched_tolerances(k, &mut a, &mut b)?;
     let held = Held::of(k, &[&a, &b], expect)?;
     let coarser = CoarserTolerance::of([&a, &b]);
-    let mut r = sm::boolean_union(k, a, b)?;
-    after_boolean(k, &mut r, coarser)?;
-    let done = finished(k, r, expect, contract)?;
+    let done = sm::boolean_union(k, a, b).and_then(|mut r| {
+        after_boolean(k, &mut r, coarser)?;
+        finished(k, r, expect, contract)
+    });
+    let done = misplaced_as_refusal(done)?;
     held.refute(k, done)
 }
 
@@ -627,15 +633,45 @@ fn union_pair_constrained(
     matched_tolerances(k, &mut a, &mut b)?;
     let held = Held::of(k, &[&a, &b], expect)?;
     let coarser = CoarserTolerance::of([&a, &b]);
-    let mut r = sm::boolean_union_constrained(k, a, b)?;
-    after_boolean(k, &mut r, coarser)?;
-    let done = finished(k, r, expect, contract)?;
+    let done = sm::boolean_union_constrained(k, a, b).and_then(|mut r| {
+        after_boolean(k, &mut r, coarser)?;
+        finished(k, r, expect, contract)
+    });
+    let done = misplaced_as_refusal(done)?;
     held.refute(k, done)
 }
 
-/// Whether a union was refused as one that lost an operand's material.
+/// Whether a union was refused as one that lost an operand's material: one of its vertices, or a
+/// separate piece put on the wrong side of the other operand ([`misplaced_as_refusal`]).
 fn lost_material(done: &Done) -> bool {
-    matches!(done, Done::Refused(Error::UnionLostMaterial { .. }))
+    matches!(
+        done,
+        Done::Refused(
+            Error::UnionLostMaterial { .. } | Error::LoopLeftOpen(OpenLoop::PieceMisplaced { .. })
+        )
+    )
+}
+
+/// `done`, a union, with the kernel's error that the result has a separate piece on the wrong side
+/// (tangency-labs/solidcraft#39067) made the refusal it is, so that the union is tried the other
+/// ways one that lost material is ([`other_order`], [`one_at_a_time`]): beside the flat end of a
+/// ring the merge drops a sliver in one order and keeps it in the other
+/// (tangency-labs/solidcraft#38669).
+fn misplaced_as_refusal(done: KernelResult<Done>) -> KernelResult<Done> {
+    match done {
+        Err(e) => match e.boolean_failure() {
+            Some(&BooleanFailure::LoopLeftOpenAcrossCut {
+                misplaced: Some(at),
+                ..
+            }) => Ok(Done::Refused(Error::LoopLeftOpen(
+                OpenLoop::PieceMisplaced {
+                    at: [at.x, at.y, at.z],
+                },
+            ))),
+            _ => Err(e),
+        },
+        done => done,
+    }
 }
 
 /// `first`, the union of `a` with `b`. Where it was refused for losing an operand's material,
@@ -1297,12 +1333,17 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
         }
         let kept = Held::of(k, &breps.iter().collect::<Vec<_>>(), expect)?;
         let booleans = AtomicBool::new(false);
-        let done = match sm::union_all_breps_with(k, breps, |kernel, pairs| {
+        let united = sm::union_all_breps_with(k, breps, |kernel, pairs| {
             crate::session::run_parallel(kernel, pairs, |wk, (a, b)| {
                 union_step(wk, a, b, &booleans)
             })
-        })? {
-            Some(mut r) => {
+        });
+        let done = match united {
+            Err(e) => match misplaced_as_refusal(Err(e))? {
+                done @ Done::Refused(_) => one_at_a_time(k, done, &kept, expect),
+                done => Ok(done),
+            },
+            Ok(Some(mut r)) => {
                 // a pairwise boolean can build geometry the check refuses (#26689), which the
                 // topology tests of `Contract::Closed` let through
                 if contract == Contract::Closed
@@ -1327,7 +1368,7 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
                     Ok(done)
                 }
             }
-            None => Ok(Done::Empty),
+            Ok(None) => Ok(Done::Empty),
         }?;
         if balls != BallReading::USUAL {
             return balls_put_back(done);

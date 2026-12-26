@@ -609,7 +609,9 @@ mod smlib {
         };
         // Each operand may be its body's own form, shared (`crate::native::smlib_operand_ordered`).
         let checks: Vec<_> = operands.iter().map(|s| crate::validation::operand_check(crate::validation::Judged::Open(s), &detail)).collect();
-        if crate::validation::accepts_inherited(Some(body), &detail, &checks, bodies) {
+        if crate::validation::accepts_inherited(Some(body), &detail, &checks, bodies)
+            || cut.is_some() && crate::validation::cut_keeps_untouched_fold(body, &detail, &checks)
+        {
             return Ok(());
         }
         let face = cut.and_then(|(a, b)| {
