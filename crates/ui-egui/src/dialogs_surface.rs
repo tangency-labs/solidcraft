@@ -11,7 +11,8 @@ use serde_json::{Map, Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::{
-    AxisRef, Direction, ExtendTo, FaceAt, FeatureKind, Mat, PlaneRef, Position, ProfileSel, RuledCorners, RuledMode, SurfaceFilletType,
+    AxisRef, ChamferReference, Direction, ExtendTo, FaceAt, FeatureKind, Mat, PlaneRef, Position, ProfileSel, RuledCorners, RuledMode,
+    SurfaceFilletType,
 };
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::kernel::{Builds as _, Construction, Continuity};
@@ -120,11 +121,12 @@ crate::dialog_descriptor::dialog_descriptors! {
         // `ctype`: an index into [`crate::dialogs::CHAMFER_TYPES`]; `distance2` and `angle` are
         // sent for their type only.
         Chamfer("surface.chamfer", "cmd.surface_chamfer", [("ui.surface_fillet_first", FACES, false), ("ui.surface_fillet_second", FACES, false)],
-            FeatureKind::SurfaceChamfer { distance, distance2, angle, flip, trim, extend, .. }) {
+            FeatureKind::SurfaceChamfer { distance, distance2, angle, reference, flip, trim, extend, .. }) {
             distance: String = "2 mm".into() => distance.to_string(),
             ctype: usize = 0 => if distance2.is_some() { 1 } else { usize::from(angle.is_some()) * 2 },
             distance2: String = "2 mm".into() => distance2.as_ref().map_or_else(|| "2 mm".into(), |d| d.to_string()),
             angle: String = "45 deg".into() => angle.as_ref().map_or_else(|| "45 deg".into(), |a| a.to_string()),
+            reference: usize = 0 => CHAMFER_REFERENCES.iter().position(|(_, _, r)| r == reference).unwrap_or(0),
             flip: bool = false => *flip,
             trim: usize = 0 => trim_index(trim),
             extend: bool = false => *extend,
@@ -137,6 +139,9 @@ crate::dialog_descriptor::dialog_descriptors! {
             }
             if *ctype > 0 {
                 p["flip"] = json!(flip);
+                if let Some((_, word, _)) = CHAMFER_REFERENCES.get(*reference).filter(|_| *reference > 0) {
+                    p["reference"] = json!(word);
+                }
             }
             trim_params(p, *trim)
         };
@@ -532,6 +537,14 @@ fn trim_index(trim: &solidcraft_engine::doc::FilletTrim) -> usize {
     }
 }
 
+/// The surfaces a two-sided Surface Chamfer's first distance can be along (#32436), each with its
+/// word in the command.
+const CHAMFER_REFERENCES: [(&str, &str, ChamferReference); 3] = [
+    ("ui.surface_chamfer_reference_up", "upward", ChamferReference::Upward),
+    ("ui.surface_fillet_first", "first", ChamferReference::First),
+    ("ui.surface_fillet_second", "second", ChamferReference::Second),
+];
+
 /// The cross-sections Surface Fillet's Type row offers, as Fillet names them (#32435).
 const SURFACE_FILLET_TYPES: [(&str, SurfaceFilletType); 3] = [
     ("Constant radius", SurfaceFilletType::Constant),
@@ -793,7 +806,7 @@ pub(crate) fn rows(
             enter |= render(host, [Field::positive("radius", if chord { "Chord length" } else { "Radius" }, radius, "")]);
             enter |= fillet_trim_rows(host, trim, extend);
         }
-        Surf::Chamfer { distance, ctype, distance2, angle, flip, trim, extend } => {
+        Surf::Chamfer { distance, ctype, distance2, angle, reference, flip, trim, extend } => {
             render(host, [Field::choice("ch_type", "Chamfer Type", ctype, &crate::dialogs::CHAMFER_TYPES)]);
             enter |= render(host, [Field::positive("distance", if *ctype == 0 { "Distance" } else { "Distance 1" }, distance, "")]);
             match *ctype {
@@ -802,6 +815,8 @@ pub(crate) fn rows(
                 _ => {}
             }
             if *ctype > 0 {
+                let labels = CHAMFER_REFERENCES.map(|(label, ..)| label);
+                render(host, [Field::choice("ch_reference", "ui.surface_chamfer_reference", reference, &labels)]);
                 render(host, [Field::toggle("flip", "Flip", flip)]);
             }
             enter |= fillet_trim_rows(host, trim, extend);
@@ -2316,7 +2331,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             }
             return Some((Kind::Surface(k), ins, extra));
         }
-        FeatureKind::SurfaceNetwork { u, v, operation } => {
+        FeatureKind::SurfaceNetwork { u, v, operation, .. } => {
             // A network with a point for a side has nothing to pick it with here.
             if u.iter().chain(v).any(|c| c.point.is_some()) {
                 return None;

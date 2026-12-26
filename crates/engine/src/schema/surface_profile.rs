@@ -89,6 +89,10 @@ pub struct SurfaceExtrudeParams {
     /// walls are. False: a wall per span, as surface extrudes saved before it keep.
     #[serde(default)]
     pub whole_curves: Option<bool>,
+    /// Default true: a construction curve is not swept into a wall. False sweeps one, as surface
+    /// extrudes saved before it keep.
+    #[serde(default)]
+    pub omit_construction: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -146,6 +150,10 @@ pub struct SurfaceRevolveParams {
     /// are. False: a wall per span, as surface revolves saved before it keep.
     #[serde(default)]
     pub whole_curves: Option<bool>,
+    /// Default true: a construction curve is not turned into a wall. False turns one, as surface
+    /// revolves saved before it keep.
+    #[serde(default)]
+    pub omit_construction: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
