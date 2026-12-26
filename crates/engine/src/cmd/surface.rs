@@ -9557,6 +9557,34 @@ mod tests {
         }
     }
 
+    /// #40002, donmahallem's sheet: a band of the ball r 50 turned all the way round, from the
+    /// equator to height 40 (area 2π · 50 · 40), its opening of radius 30 extended in Tangent mode.
+    /// It switched with the distance: on the ball at 10, 14, 16 and 21 mm, flat with a warning at
+    /// 15, 17 and 30, so 21 mm added less than 20. It is flat at every one: the tangent leans in by
+    /// 4/5 and up by 3/5 a mm, so the strip is a cone's, π · (30 + 30 − 0.8 d) · d, up to height
+    /// 40 + 0.6 d.
+    #[test]
+    fn a_tangent_extension_of_a_balls_opening_is_flat_at_every_distance() {
+        let mut before = 0.0;
+        for d in [10.0, 14.0, 15.0, 16.0, 17.0, 21.0, 30.0] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "P"}));
+            run(&mut s, "sketch.arc.three_point", json!({"start": [30, -40], "end": [50, 0], "through": [44.72135955, -22.360679775]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.revolve", json!({"sketch": "P", "curves": ["a1"], "axis": "Z", "body_name": "S"}));
+            let got = run(&mut s, "surface.extend", json!({"body": "S", "edges": [[-30, 0, 40]], "distance": d, "mode": "tangent"}));
+            assert!(got.get("warning").is_none_or(|w| w.is_null()), "{d} mm: {got}");
+            let want = std::f64::consts::PI * (4000.0 + (60.0 - 0.8 * d) * d);
+            let a = area(&s, "S");
+            assert!((a - want).abs() < 1e-5, "{d} mm: {a} vs {want}");
+            assert!(a > before, "{d} mm: {a} after {before}");
+            before = a;
+            let top = bbox(&s, "S").max.z;
+            assert!((top - 40.0 - 0.6 * d).abs() < 1e-6, "{d} mm: up to {top}");
+            assert_eq!(s.world_state().unwrap().body("S").unwrap().body.face_count(), 2, "{d} mm: the band and its flat strip");
+        }
+    }
+
     /// Where no strip can be built off a whole side, Tangent still runs off flat, 3 mm at the
     /// side's middle, and says so, as it did: the ball r 30 from latitude 0.2 to its pole, a
     /// quarter turn, area 900 · π/2 · (1 − sin 0.2), its side ending at the pole. Each row across
