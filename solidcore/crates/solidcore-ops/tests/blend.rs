@@ -43376,6 +43376,152 @@ fn a_closed_rim_of_one_edge_keeps_its_chamfer_setbacks_everywhere() {
     }
 }
 
+/// #39541: as [`a_closed_rim_of_one_edge_keeps_its_chamfer_setbacks_everywhere`], with distances so
+/// far apart that where the rim's wedge is sharpest, 60 degrees, one offset of the chamfer is
+/// negative (`0.3 < cos 60`): the normals at the two feet meet behind the larger setback's face.
+/// The chamfer was then held by one pair of offsets for the whole rim, which fits one wedge.
+#[test]
+fn a_closed_rim_keeps_two_chamfer_setbacks_far_apart_in_a_sharp_wedge() {
+    for (top_setback, wall_setback) in [(1.0, 0.3), (0.3, 1.0)] {
+        let (top, wall) = leaning_rim_setbacks(0.0, |body, rim| {
+            chamfer_sides_facing(
+                body,
+                &[rim],
+                top_setback,
+                ChamferSecond::Distance(wall_setback),
+                [0.0, 0.0, 1.0],
+            )
+            .unwrap_or_else(|e| panic!("the chamfer does not build: {e:?}"));
+        });
+        // the cylinder's second-order bend over the wall's setback, at most `1 / 2R`
+        let bend = 1.0 / (2.0 * 8.0);
+        for (what, [low, high], want) in [("top", top, top_setback), ("wall", wall, wall_setback)] {
+            assert!(
+                (low - want).abs() < bend && (high - want).abs() < bend,
+                "setback on the {what} {low} to {high}, {want} asked"
+            );
+        }
+    }
+}
+
+/// The volume a chamfer of setbacks `flat` and `wall` takes off the rim where a cylinder of radius
+/// `r` (a hole's wall, or a post's) meets a flat leaning `slope` degrees, the material under the
+/// flat. The cylinder's axis is z, the flat `z = x tan slope`. At the turn `a` about the axis both
+/// inward normals are known, `n0` on the flat and `n1` on the wall, so with their dot `p` the
+/// offsets are `r0 = (wall + p flat) / sqrt(1 - p^2)` and `r1 = (flat + p wall) / sqrt(1 - p^2)`
+/// (each setback in its face's tangent plane). The foot on the wall is `W = (r cos a, r sin a, z)`
+/// and the one on the flat `F = W + r1 n1 - r0 n0`, which lies on the flat for one `z`. The solid
+/// taken off is bounded by the strips swept by the section's three sides, rim to `W`, `W` to `F`
+/// and `F` to rim, all ruled: a third of the flux of the position through them. The sum over the
+/// whole turn converges geometrically (a periodic, smooth integrand), and three Gauss points are
+/// exact across a strip.
+fn slanted_rim_chamfer_volume(r: f64, slope: f64, hole: bool, [flat, wall]: [f64; 2]) -> f64 {
+    let (lean_sin, lean_cos) = det::sin_cos(slope.to_radians());
+    let into = if hole { 1.0 } else { -1.0 };
+    let section = |a: f64| -> [Vec3; 3] {
+        let (s, c) = det::sin_cos(a);
+        let n0 = Vec3::new(lean_sin, 0.0, -lean_cos);
+        let n1 = Vec3::new(into * c, into * s, 0.0);
+        let p = n0.dot(n1);
+        let root = (1.0 - p * p).sqrt();
+        let (r0, r1) = ((wall + p * flat) / root, (flat + p * wall) / root);
+        let (x, y) = (r * c, r * s);
+        let on_wall = Vec3::new(x, y, (lean_sin * x + r1 * p - r0) / lean_cos);
+        let on_flat = on_wall + n1 * r1 - n0 * r0;
+        [Vec3::new(x, y, x * lean_sin / lean_cos), on_wall, on_flat]
+    };
+    let turns = 720_u32;
+    let step = 2.0 * PI / f64::from(turns);
+    let h = 1e-5;
+    let off = 0.15_f64.sqrt();
+    let gauss = [
+        (0.5 - off, 5.0 / 18.0),
+        (0.5, 8.0 / 18.0),
+        (0.5 + off, 5.0 / 18.0),
+    ];
+    let mut flux = 0.0;
+    for i in 0..turns {
+        let a = f64::from(i) * step;
+        let (at, after, before) = (section(a), section(a + h), section(a - h));
+        for (j, k) in [(0, 1), (1, 2), (2, 0)] {
+            let across = at[k] - at[j];
+            for (t, weight) in gauss {
+                let on = |s: &[Vec3; 3]| s[j] * (1.0 - t) + s[k] * t;
+                let along = (on(&after) - on(&before)) * (0.5 / h);
+                flux += weight * step * on(&at).dot(along.cross(across));
+            }
+        }
+    }
+    (flux / 3.0).abs()
+}
+
+/// #39541: a chamfer by two distances on the rim of a hole through a steep face, or of a post cut
+/// steeply, takes off what its two setbacks bound ([`slanted_rim_chamfer_volume`]). At a slope of
+/// 50 degrees and more the faces meet in 40 degrees or less at the rim's sharpest, whose cosine is
+/// more than 0.3 / 0.4, so one offset is negative there. One pair of offsets was then kept for the
+/// whole rim: at 63 degrees the hole's 0.3 x 0.4 took off 6.95 mm3 where 1.09 is right. At 30
+/// degrees 0.3 x 0.6 has an offset of 0 there, to rounding (cos 60 = 0.3 / 0.6): the post's took
+/// off 1.461 mm3 where 1.056 is right, the hole's was refused. The body read back by a new kernel
+/// is the same.
+#[test]
+fn a_chamfer_by_two_distances_on_a_steep_rim_takes_off_its_own_volume() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+
+    all_fixes();
+    // the integral at a slope where both offsets stay positive, worked out apart
+    let shallow = slanted_rim_chamfer_volume(2.0, 45.0, true, [0.3, 0.4]);
+    assert!((shallow - 0.856_744).abs() < 1e-6, "{shallow}");
+    for (slope, small, large) in [
+        (30.0, 0.3, 0.6),
+        (45.0, 0.3, 0.4),
+        (50.0, 0.3, 0.4),
+        (63.0, 0.3, 0.4),
+    ] {
+        for hole in [true, false] {
+            for sizes in [[small, large], [large, small]] {
+                let what = format!("slope {slope}, hole {hole}, {sizes:?}");
+                // turned so that the flat is the plate's top, z = 0
+                let plate = make_box([-10.0, -4.0, -2.0], [16.0, 8.0, 2.0]).unwrap();
+                let round = make_cylinder([0.0, 0.0, -30.0], 2.0, 60.0).unwrap();
+                round.transform(&turn_about(1, slope)).unwrap();
+                let op = if hole {
+                    BooleanOp::Subtract
+                } else {
+                    BooleanOp::Intersect
+                };
+                let body = boolean(plate, round, op).unwrap().unwrap();
+                let before = body.volume(1e-10).unwrap();
+                let rim = edge_at(&body, [0.0, 2.0, 0.0]);
+                chamfer_sides_facing(
+                    &body,
+                    &[rim],
+                    sizes[0],
+                    ChamferSecond::Distance(sizes[1]),
+                    [0.0, 0.0, 1.0],
+                )
+                .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                let (record, _) = body.to_record().unwrap();
+                let reopened = built(|fresh| {
+                    Ok(solidcore_convert::brep::to_kernel(fresh, &record, true)
+                        .unwrap()
+                        .0)
+                });
+                let want = slanted_rim_chamfer_volume(2.0, slope, hole, sizes);
+                for made in [&body, &reopened] {
+                    let report = made.check(CheckLevel::All).unwrap();
+                    assert!(report.is_valid(), "{what}: {report}");
+                    let taken = before - made.volume(1e-10).unwrap();
+                    assert!(
+                        (taken - want).abs() < 1e-5,
+                        "{what}: {taken} taken off, not {want}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// A cancel while the chamfer through a bore is cut stands: the chamfer returns `Cancelled` and
 /// nothing polls the token after the poll that cancelled it (the executives are not run after
 /// the cone's cut was cancelled). The poll to cancel at is half of those the whole chamfer

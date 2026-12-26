@@ -1534,18 +1534,16 @@ impl ConstantDistanceFs {
             let c_vg = -dv_g - radius * w1 * unit_n_g_dv + turn * n_f.dot(unit_n_g_dv);
             let c_r = w0 * n_f - w1 * n_g;
             // the first offset point `F + w0 R nF`, beyond its motion at a fixed offset
-            self.solver.station_rates = unequal
-                .filter(|size| matches!(size, StationSize::Angle(_)))
-                .map(|_| {
-                    let turned = |dp: f64| radius * dw0 * dp * n_f;
-                    [
-                        (surf1_off, turned(n_g.dot(unit_n_f_du))),
-                        (s1, turned(n_g.dot(unit_n_f_dv))),
-                        (surf2_off, turned(n_f.dot(unit_n_g_du))),
-                        (s2, turned(n_f.dot(unit_n_g_dv))),
-                        (last_column, w0 * n_f),
-                    ]
-                });
+            self.solver.station_rates = unequal.map(|_| {
+                let turned = |dp: f64| radius * dw0 * dp * n_f;
+                [
+                    (surf1_off, turned(n_g.dot(unit_n_f_du))),
+                    (s1, turned(n_g.dot(unit_n_f_dv))),
+                    (surf2_off, turned(n_f.dot(unit_n_g_du))),
+                    (s2, turned(n_f.dot(unit_n_g_dv))),
+                    (last_column, w0 * n_f),
+                ]
+            });
             for (a, b, c, d, e) in [
                 (c_uf.x, c_vf.x, c_ug.x, c_vg.x, c_r.x),
                 (c_uf.y, c_vf.y, c_ug.y, c_vg.y, c_r.y),
@@ -4666,8 +4664,9 @@ mod tests {
     }
 
     /// Every derivative the section's Newton step uses, against central differences of the same
-    /// equations, where a distance and an angle are held on a curved wall. The section plane's
-    /// row left out how the first offset turns with the wedge, so the step converged linearly.
+    /// equations, where a distance and an angle, or two setbacks that differ, are held on a
+    /// curved wall. The section plane's row left out how the first offset turns with the wedge,
+    /// so the step converged linearly.
     #[test]
     fn a_held_angle_s_section_has_the_derivatives_of_its_equations() {
         use crate::blend::fillet_solver::p1::FilletSphereSolveEnfo;
@@ -4693,16 +4692,18 @@ mod tests {
             Vec2::new(1.0, 1.0),
             &domain,
         ));
-        for (second, angle) in [(false, 0.3), (true, 0.3), (false, 0.8), (true, 0.8)] {
+        let held = |size| ChamferDefinition::new(size, 2.0).unwrap();
+        let by_angle = [(false, 0.3), (true, 0.3), (false, 0.8), (true, 0.8)].map(|(second, a)| {
+            let size = ChamferSize::DistanceAngle {
+                distance: 0.1,
+                angle: a,
+            };
+            held(size).angle_at_every_station(second).unwrap()
+        });
+        let by_setbacks = [[0.1, 0.07], [0.07, 0.1], [0.1, 0.01], [0.01, 0.1]]
+            .map(|d| held(ChamferSize::Distances(d)).at_every_station().unwrap());
+        for chamfer in by_angle.into_iter().chain(by_setbacks) {
             for wall_first in [true, false] {
-                let size = ChamferSize::DistanceAngle {
-                    distance: 0.1,
-                    angle,
-                };
-                let chamfer = ChamferDefinition::new(size, 2.0)
-                    .unwrap()
-                    .angle_at_every_station(second)
-                    .unwrap();
                 let mut solver = FilletSolver::new(1e-7, 0.35, 0.175);
                 solver.chamfer = Some(chamfer);
                 solver.orientations = if wall_first { [-1.0, 1.0] } else { [1.0, -1.0] };
@@ -4750,7 +4751,7 @@ mod tests {
                         assert!(
                             (ours - slope).abs() < 1e-8 * (1.0 + slope.abs()),
                             "row {row} column {column}: {ours} for {slope} \
-                             (angle {angle}, second {second}, wall first {wall_first})"
+                             ({chamfer:?}, wall first {wall_first})"
                         );
                     }
                 }

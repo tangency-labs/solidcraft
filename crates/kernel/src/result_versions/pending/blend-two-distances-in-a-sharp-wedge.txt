@@ -1,0 +1,1 @@
+blend: a chamfer by two distances holds both where the faces meet so sharply that one of its offsets is 0 or negative, as on the rim of a hole through a steep face, where it took off several times too much (#39541)

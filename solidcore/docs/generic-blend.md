@@ -84,6 +84,13 @@ or a law r(t).
   at each pair of support feet. The local tangent planes give the radius from their wedge and
   the requested distance. As the normals approach those of an adjacent planar strip, both
   constructions give the same radius and the same end chord.
+  Two setbacks d1, d2 that differ hold the same way, with an offset for each support: with q the dot
+  product of the normals towards the centre and s = sqrt(1 - q^2), (d2 + q d1) / s on support 1 and
+  (d1 + q d2) / s on support 2. The smaller setback's is positive at every wedge. The larger one's
+  is 0 where -q is the smaller over the larger, and negative in a sharper wedge: the normals at the
+  feet meet behind that face, and the chord between the feet is the same chamfer. The solver's
+  radius is therefore the smaller setback's offset, and each rail's offset a signed multiple of it
+  (`StationSize::scale`).
   A distance and an angle hold the same way (`HeldAngle`): the distance d along one support and
   the angle a from it. With q the dot product of the normals towards the centre and
   s = sqrt(1 - q^2), D = s cos a - q sin a, the offsets are d (s sin a + q cos a) / D on that
