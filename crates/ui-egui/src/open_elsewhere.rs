@@ -45,7 +45,7 @@ enum Job {
     /// Remove this app's lock on the design at the path; another app's lock stays.
     Remove(String),
     /// Answer once every job before this one is done.
-    #[cfg(test)]
+    #[cfg(any(target_os = "macos", test))]
     Settled(std::sync::mpsc::Sender<()>),
 }
 
@@ -60,7 +60,7 @@ impl Job {
                 }
             }
             Job::Remove(path) => design_lock::remove(std::path::Path::new(&path)),
-            #[cfg(test)]
+            #[cfg(any(target_os = "macos", test))]
             Job::Settled(done) => {
                 let _ = done.send(());
             }
@@ -72,6 +72,10 @@ impl Locks {
     /// Hand `job` to the lock thread, starting it the first time. Where no thread can be started,
     /// or it has gone, the job is done here, as before.
     fn send(&mut self, job: Job) {
+        self.enqueue(job, false);
+    }
+
+    fn enqueue(&mut self, job: Job, closing: bool) {
         if self.writer.is_none() {
             let (jobs, queue) = std::sync::mpsc::channel::<Job>();
             match std::thread::Builder::new().name("design-locks".into()).spawn(move || queue.into_iter().for_each(Job::run)) {
@@ -86,14 +90,31 @@ impl Locks {
             },
             None => job,
         };
-        job.run();
+        if closing && cfg!(target_os = "macos") {
+            // A missing or disconnected worker must not move a stalled removal to the
+            // window thread. An advisory lock left behind expires on its own.
+            log::warn!("design locks: no worker to remove a lock at quit");
+        } else {
+            job.run();
+        }
     }
 
-    /// Wait for every job handed over so far, then end the thread.
+    /// End the thread after the queued removals. On macOS a lock on an unresponsive volume
+    /// must not hold up quit. The locks expire even if the volume never comes back.
     fn finish(&mut self) {
         if let Some(Writer { jobs, thread }) = self.writer.take() {
-            drop(jobs);
-            let _ = thread.join();
+            #[cfg(target_os = "macos")]
+            {
+                drop(thread);
+                if !drain(jobs, std::time::Duration::from_secs(2)) {
+                    log::warn!("design locks: still waiting for the folder at quit");
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                drop(jobs);
+                let _ = thread.join();
+            }
         }
     }
 
@@ -104,6 +125,15 @@ impl Locks {
         self.send(Job::Settled(done));
         let _ = wait.recv();
     }
+}
+
+/// Wait for the last removal, without joining a thread that may still be in the filesystem.
+#[cfg(any(target_os = "macos", test))]
+fn drain(jobs: std::sync::mpsc::Sender<Job>, wait: std::time::Duration) -> bool {
+    let (done, settled) = std::sync::mpsc::channel();
+    let _ = jobs.send(Job::Settled(done));
+    drop(jobs);
+    settled.recv_timeout(wait).is_ok()
 }
 
 /// An Open waiting for the answer to "open elsewhere".
@@ -173,7 +203,7 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
 pub fn close(app: &mut SolveApp) {
     if let Some(mut locks) = app.locks.take() {
         for path in std::mem::take(&mut locks.held).into_keys() {
-            locks.send(Job::Remove(path));
+            locks.enqueue(Job::Remove(path), true);
         }
         locks.finish();
     }
@@ -339,6 +369,17 @@ mod tests {
     use super::*;
     use solidcraft_engine::Session;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_stalled_lock_writer_can_finish_in_order_after_the_wait_expires() {
+        let (jobs, queue) = std::sync::mpsc::channel();
+        let (done, settled) = std::sync::mpsc::channel();
+        jobs.send(Job::Settled(done)).unwrap();
+        assert!(!drain(jobs, std::time::Duration::ZERO));
+        assert!(settled.try_recv().is_err());
+        queue.into_iter().for_each(Job::run);
+        settled.try_recv().unwrap();
+    }
 
     /// A folder of its own for one test, and the design files in it (never created: a lock is
     /// written next to its design whether the file is there or not).

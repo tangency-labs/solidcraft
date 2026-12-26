@@ -7391,7 +7391,8 @@ fn recover(s: &mut Session, p: &Value) -> Result<Value> {
     let dir = recovery_dir(p, cmd)?;
     let id = str_(p, "id").ok_or_else(|| bad(cmd, "`id` is required (see doc.recovery_list)"))?;
     let which = super::component_link::LinkedRead::read(p, cmd)?;
-    let (bytes, entry) = crate::recovery::load_package(&dir, id)?;
+    let (bytes, record) = crate::recovery::load_record(&dir, id)?;
+    let entry = &record.entry;
     let (mut doc, draft) = solidcraft_io::read_recovery_container(&bytes)?;
     if let Some(stem) = entry.path.as_deref().and_then(|path| default_name_for(&doc.name, path)) {
         doc.name = stem;
@@ -7402,15 +7403,16 @@ fn recover(s: &mut Session, p: &Value) -> Result<Value> {
     let mut recovered = crate::recovery::restore_draft(opened, draft.as_deref())?;
     // The file as the app that made the copy knew it, not as it is now: Save asks before it
     // replaces work written since, and a design opened read-only stays so.
-    let saving = crate::recovery::saving(&dir, id);
+    let saving = record.saving;
     recovered.disk = saving.disk;
     recovered.read_only = saving.read_only;
     // Where each drawing kept in a file of its own is, so a save writes it there again.
-    recovered.drawing_files = crate::recovery::drawing_files(&dir, id, &recovered.doc);
+    recovered.drawing_files = crate::recovery::drawing_files(&dir, &record, &recovered.doc);
     if bool_(p, "discard").unwrap_or(false) {
         crate::recovery::remove(&dir, id)?;
     }
     s.replace_design(recovered);
+    let entry = record.entry;
     let errors = s.model.results.iter().filter(|r| r.error.is_some()).count();
     let reply = RecoverResult {
         id: id.to_string(),
