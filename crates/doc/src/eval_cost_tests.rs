@@ -68,6 +68,8 @@ pub(crate) struct Counts {
     /// Faces measured one by one for a point near them (`faces_near`).
     pub faces_measured: usize,
     pub flats: usize,
+    /// The planar booleans a sheet's flat ran ([`crate::sheet_surface::planar_boolean`]).
+    pub flat_booleans: usize,
     pub joined_apart: usize,
     pub kept_checks: usize,
     pub detached_checks: usize,
@@ -128,6 +130,8 @@ pub(crate) struct Counts {
     /// Edges whose sampled points a blend's edge picks were measured against to find their
     /// edges on the body (`resolve_edges`).
     pub pick_edge_measures: usize,
+    /// Faces measured from a point in a kernel call of their own ([`crate::hole_reference::exact_face_distances`]).
+    pub faces_alone: usize,
 }
 
 thread_local! {
@@ -158,6 +162,7 @@ thread_local! {
             surfaces: 0,
             faces_measured: 0,
             flats: 0,
+            flat_booleans: 0,
             joined_apart: 0,
             kept_checks: 0,
             detached_checks: 0,
@@ -190,6 +195,7 @@ thread_local! {
             pick_samplings: 0,
             surface_compares: 0,
             pick_edge_measures: 0,
+            faces_alone: 0,
         })
     };
 }
@@ -312,6 +318,11 @@ pub(crate) fn count_flat() {
     count(|c| c.flats += 1);
 }
 
+/// A planar boolean run on this thread for a sheet's flat.
+pub(crate) fn count_flat_boolean() {
+    count(|c| c.flat_booleans += 1);
+}
+
 /// The searches `f` makes on this thread through all features or all bodies.
 fn searched(f: impl FnOnce()) -> usize {
     let n = counted(f);
@@ -387,6 +398,7 @@ pub(crate) fn add(delta: Counts) {
         surfaces,
         faces_measured,
         flats,
+        flat_booleans,
         joined_apart,
         kept_checks,
         detached_checks,
@@ -419,6 +431,7 @@ pub(crate) fn add(delta: Counts) {
         pick_samplings,
         surface_compares,
         pick_edge_measures,
+        faces_alone,
     } = delta;
     count(|c| {
         c.moved += moved;
@@ -446,6 +459,7 @@ pub(crate) fn add(delta: Counts) {
         c.surfaces += surfaces;
         c.faces_measured += faces_measured;
         c.flats += flats;
+        c.flat_booleans += flat_booleans;
         c.joined_apart += joined_apart;
         c.kept_checks += kept_checks;
         c.detached_checks += detached_checks;
@@ -478,6 +492,7 @@ pub(crate) fn add(delta: Counts) {
         c.pick_samplings += pick_samplings;
         c.surface_compares += surface_compares;
         c.pick_edge_measures += pick_edge_measures;
+        c.faces_alone += faces_alone;
     });
 }
 
@@ -1549,7 +1564,17 @@ fn a_boundary_surface_keeps_its_result_when_another_sketch_changes() {
     let loop_sketch = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: square }, None).unwrap();
     let other = doc.add_feature(line_sketch(PlaneRef::Origin { name: "XZ".into() }, Vec2::new(10.0, 1.0)), None).unwrap();
     let patch = doc
-        .add_feature(FeatureKind::SurfaceBoundary { sketch: loop_sketch.into(), curves, orders: Vec::new(), crown: 0.0, samples: 25 }, None)
+        .add_feature(
+            FeatureKind::SurfaceBoundary {
+                sketch: loop_sketch.into(),
+                curves,
+                orders: Vec::new(),
+                crown: 0.0,
+                samples: 25,
+                omit_construction: false,
+            },
+            None,
+        )
         .unwrap();
     let mut model = Model::new();
     model.evaluate(&doc);
@@ -2129,7 +2154,7 @@ fn deleting_an_early_import_keeps_later_independent_imports() {
     let (_comp_d, feat_d) = add_imported_part(&mut doc, "PartD", "BlockD", 60.0, 10.0);
     let (_comp_e, _feat_e) = add_imported_part(&mut doc, "PartE", "BlockE", 80.0, 10.0);
 
-    doc.feature_mut(feat_c).unwrap().link_faces = vec![vec!["F1:top".into(), "F1:bottom".into()]];
+    doc.feature_mut(feat_c).unwrap().link_faces = vec![vec!["F1:top".into(), "F1:bottom".into()]].into();
     doc.feature_mut(feat_d).unwrap().link_threads = vec![vec![ThreadInfo {
         feature: 0,
         body: String::new(),
@@ -3971,6 +3996,70 @@ fn a_cut_compares_a_face_it_kept_with_its_own_face_first() {
     let plate = (10.0 * n as f64 + 20.0) * 10.0 * 2.0;
     let holes = (n + 1) as f64 * std::f64::consts::PI * 4.0 * 2.0;
     assert!((volume(&model, "A") - (plate - holes)).abs() < 1e-3 * plate, "{}", volume(&model, "A"));
+}
+
+/// The check stops at the first face on a new surface, and looks at the tool's faces first: a
+/// hole cut into a plate with 30 holes compares each of the plate's 6 flat faces with its own
+/// face, then the new wall with each of the plate's faces, and no kept hole's wall (#35894).
+#[test]
+fn a_cut_stops_comparing_at_the_first_new_face() {
+    let n = 30;
+    let mut doc = Document::new("holes");
+    block(&mut doc, "A", Vec3::ZERO, [10.0 * n as f64 + 20.0, 10.0, 2.0]);
+    for k in 0..n {
+        doc.add_feature(cutter(Vec3::new(10.0 * k as f64 + 10.0, 5.0, 0.0), 2.0, 2.0), Some("Hole")).unwrap();
+    }
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let before = model.state().body("A").unwrap().body.face_count();
+    assert_eq!(before, 6 + n);
+    let last = doc.add_feature(cutter(Vec3::new(10.0 * n as f64 + 10.0, 5.0, 0.0), 2.0, 2.0), Some("Hole")).unwrap();
+    let work = counted(|| model.evaluate(&doc));
+    let result = model.result(last).unwrap();
+    assert!(result.error.is_none() && result.warning.is_none(), "{:?} {:?}", result.error, result.warning);
+    assert!(work.surface_compares > 0 && work.surface_compares <= 6 + before, "{} compares for {before} faces", work.surface_compares);
+}
+
+/// Slots through a plate that share their walls' planes with earlier slots leave no face on a new
+/// surface, and still say nothing when they take material; a tool that only touches the plate,
+/// or lies in a slot already cut, takes none and says so (#35894).
+#[test]
+fn slots_on_shared_planes_warn_only_when_they_take_nothing() {
+    let slot = |doc: &mut Document, x: f64, y: f64, z: f64| {
+        let kind = FeatureKind::Box {
+            corner: point_expr(Vec3::new(x, y, z)),
+            length: "3".into(),
+            width: "5".into(),
+            height: "12".into(),
+            operation: Operation::Cut,
+            centred: false,
+            turn: None,
+        };
+        doc.add_feature(kind, Some("Slot")).unwrap()
+    };
+    let mut doc = Document::new("slots");
+    block(&mut doc, "A", Vec3::ZERO, [40.0, 20.0, 10.0]);
+    // Two by two: the last slot's walls lie on the x planes of the second and the y planes of the
+    // third.
+    let mut cuts = Vec::new();
+    for (x, y) in [(5.0, 3.0), (20.0, 3.0), (5.0, 12.0), (20.0, 12.0)] {
+        cuts.push(slot(&mut doc, x, y, -1.0));
+    }
+    // The last slot again, through air only; and a tool standing on the top face.
+    let empty = [slot(&mut doc, 20.0, 12.0, -1.0), slot(&mut doc, 30.0, 3.0, 10.0)];
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    for id in cuts {
+        let result = model.result(id).unwrap();
+        assert!(result.error.is_none() && result.warning.is_none(), "{:?} {:?}", result.error, result.warning);
+    }
+    for id in empty {
+        let result = model.result(id).unwrap();
+        assert!(result.error.is_none(), "{:?}", result.error);
+        assert!(result.warning.as_deref().is_some_and(|w| w.contains("the cut removes no material")), "{:?}", result.warning);
+    }
+    // 40 x 20 x 10 less four slots of 3 x 5 through the 10 mm.
+    assert!((volume(&model, "A") - (8000.0 - 4.0 * 150.0)).abs() < 1e-6, "{}", volume(&model, "A"));
 }
 
 /// `comps` parts, each with `bodies` boxes, `sketches` sketches and `taps` taps, placed `copies`
@@ -6325,6 +6414,33 @@ fn tools_in_any_kind_of_contact_leave_what_cuts_one_by_one_leave() {
     }
 }
 
+/// Only the boxes outside the crossing group can be cut together (#40521).
+#[test]
+fn split_apart_stops_when_crossing_tools_cannot_be_grouped() {
+    let piece = |x: f64| kernel::box_solid(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 30.0, 4.0, 4.0)).unwrap();
+    let tools: Vec<_> = (0..24).map(|i| piece(f64::from(i))).collect();
+    // Four unions settle all eight crossing tools, even beside two isolated tools.
+    let (split, small) = measure(|| super::split_apart(&tools[..8]));
+    assert!(split.is_none());
+    assert_eq!(small.apart_unions, 4);
+    let mut mixed = tools[..8].to_vec();
+    mixed.extend([piece(100.0), piece(200.0)]);
+    let (split, work) = measure(|| super::split_apart(&mixed));
+    let (apart, meeting) = split.unwrap();
+    assert_eq!(apart, [8, 9]);
+    assert_eq!(meeting, (0..8).collect::<Vec<_>>());
+    assert_eq!(work.apart_unions, 4);
+    // An odd group needs a deferred pair to identify the last crossing tool.
+    mixed.remove(0);
+    let (split, odd) = measure(|| super::split_apart(&mixed));
+    assert_eq!(split.unwrap().0, [7, 8]);
+    assert_eq!(odd.apart_unions, 4);
+    // For 24 tools the boxes alone exceed the budget (276 pairs against a limit of 192).
+    let (split, dense) = measure(|| super::split_apart(&tools));
+    assert!(split.is_none());
+    assert_eq!(dense.apart_unions, 0);
+}
+
 /// A tool of two pieces whose second piece crosses another tool is not apart from it, though
 /// their union also comes out in two pieces: the apart tests count the tools' pieces, both the
 /// pair test and the union of a whole group. Apart from every other tool, a tool of two pieces
@@ -7574,6 +7690,32 @@ fn multi_target_join_keeps_a_target_when_contact_is_undecided() {
     assert_eq!((body.lumps().unwrap().len(), body.face_count(), body.edge_count()), (2, 12, 24));
     assert!((kernel::measure(body).unwrap().volume - 72.0).abs() < 1e-9);
     assert_eq!(state.body("Distant").unwrap().body.face_count(), 6);
+}
+
+/// Contact proved for one target and undecided for another: the tool goes into the proved one,
+/// and the other stays its own body, whichever comes first (#35653).
+#[test]
+fn multi_target_join_merges_no_target_over_an_undecided_contact() {
+    let size = Vec3::new(2.0, 3.0, 6.0);
+    let block_at = |x: f64| {
+        let corner = Vec3::new(x, 0.0, 0.0);
+        kernel::box_solid(corner, corner + size).unwrap()
+    };
+    // As above, the gap from `near` to the tool equals the contact reach to rounding.
+    let (near, proved, tool) = (block_at(0.0), block_at(3.0), block_at(2.0014));
+    assert!(near.meets(&tool).unwrap_err().to_string().contains("is undecided"));
+    assert!(proved.meets(&tool).unwrap());
+
+    let mut state = ModelState::default();
+    state.bodies.push(ModelBody::new("Near".into(), near, 1));
+    state.bodies.push(ModelBody::new("Proved".into(), proved, 2));
+    let joined = super::join(&mut state, vec![crate::lineage::Traced::unnamed(tool)], &[0, 1]).unwrap();
+    assert_eq!(joined.names, ["Proved"]);
+    assert_eq!(state.bodies.len(), 2);
+    assert_eq!(state.body("Near").unwrap().body.face_count(), 6);
+    // x from 2.0014 to 5: the tool and the block it overlaps.
+    let volume = kernel::measure(&state.body("Proved").unwrap().body).unwrap().volume;
+    assert!((volume - 2.9986 * 18.0).abs() < 1e-9, "{volume}");
 }
 
 /// A tool that touches only a newly joined bridge must meet the remade target. This checks
@@ -12133,6 +12275,7 @@ fn capture_position_flushes_joints_for_foreign_revolve_axis_in_adopt() {
                 faced: true,
                 stays_surface: true,
                 whole_curves: false,
+                omit_construction: false,
             },
             Some("SurfRevRoot"),
         )
@@ -13679,6 +13822,7 @@ fn planar_surface_sweep_rail_in_moved_component_recomputes_and_matches_fresh() {
                 spline_as_samples: false,
                 stays_surface: true,
                 whole_curves: false,
+                omit_construction: false,
                 edge_path_stays: false,
             },
             None,
@@ -13734,7 +13878,9 @@ fn planar_surface_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
                 keep_between: None,
                 rails_leaning: false,
                 measured_spacing: true,
+                omit_construction: false,
                 measured_ends: true,
+                steady_halves: true,
             },
             None,
         )
@@ -13779,7 +13925,15 @@ fn planar_surface_network_in_moved_component_recomputes_and_matches_fresh() {
         strength: None,
     };
     let net = doc
-        .add_feature(FeatureKind::SurfaceNetwork { u: vec![nc("u0"), nc("u1")], v: vec![nc("v0"), nc("v1")], operation: Operation::NewBody }, None)
+        .add_feature(
+            FeatureKind::SurfaceNetwork {
+                u: vec![nc("u0"), nc("u1")],
+                v: vec![nc("v0"), nc("v1")],
+                operation: Operation::NewBody,
+                omit_construction: false,
+            },
+            None,
+        )
         .unwrap();
     doc.feature_mut(net).unwrap().component = c1;
     doc.feature_mut(net).unwrap().body_names = vec!["NetPatch".into()];
@@ -14471,6 +14625,86 @@ fn an_edge_flange_on_a_sheet_with_a_cut_across_a_bend_is_salted_and_one_before_t
     assert!(Model::adopt(&doc, &saved).is_ok(), "a result saved with the salt is kept");
     saved.records["features"].as_array_mut().unwrap().last_mut().unwrap()["fingerprint"] = serde_json::json!(format!("{old:016x}"));
     assert!(Model::adopt(&doc, &saved).is_err(), "an edge flange saved under the old fingerprint is evaluated again");
+}
+
+/// The rectangle removes a corner of the base and crosses its bend. Only its bottom
+/// and left sides (l1 and l4) meet sheet material; the other two lie beyond the sheet.
+fn refolded_notch_curve_names(zero_taper: bool, other_component: bool) {
+    let mut doc = Document::new("notch wall names");
+    doc.set_param("zero_taper", "5 deg - 5 deg", None, None).unwrap();
+    flat_sheet(&mut doc, Vec2::ZERO, 200.0, 100.0);
+    doc.add_feature(edge_flange(Vec3::new(100.0, 100.0, 2.5), "30 mm"), None).unwrap();
+    doc.add_feature(FeatureKind::SheetUnfold { body: None, refold: false, fixed: None }, None).unwrap();
+    let owner = if other_component {
+        let component = doc.add_component(Some("Cut sketch owner"), 0).unwrap();
+        place(&mut doc, component, rigid(Vec3::new(20.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+        component
+    } else {
+        0
+    };
+    let offset = if other_component { 20.0 } else { 0.0 };
+    let mut sketch_id = None;
+    let mut cut_id = None;
+    for left in [150.0, 140.0, 150.0] {
+        let mut sketch = Sketch::new();
+        let points =
+            [Vec2::new(left - offset, 80.0), Vec2::new(201.0 - offset, 80.0), Vec2::new(201.0 - offset, 160.0), Vec2::new(left - offset, 160.0)]
+                .map(|p| sketch.add_point(p, None).unwrap());
+        for i in 0..4 {
+            sketch.add_line_pts(points[i], points[(i + 1) % 4], None).unwrap();
+        }
+        let kind = FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch };
+        if let Some(id) = sketch_id {
+            doc.feature_mut(id).unwrap().kind = kind;
+        } else {
+            let id = doc.add_feature(kind, None).unwrap();
+            doc.feature_mut(id).unwrap().component = owner;
+            sketch_id = Some(id);
+            cut_id = Some(
+                doc.add_feature(
+                    FeatureKind::Extrude {
+                        sketch: SketchId(id),
+                        profiles: ProfileSel::All,
+                        thin: None,
+                        extent: serde_json::from_value(serde_json::json!({
+                            "distance": "5 mm", "distance2": "5 mm",
+                            "taper": if zero_taper { Some("zero_taper") } else { None },
+                            "taper2": if zero_taper { Some("0 deg") } else { None }
+                        }))
+                        .unwrap(),
+                        operation: Operation::Cut,
+                        targets: Vec::new(),
+                        target_features: Vec::new(),
+                    },
+                    None,
+                )
+                .unwrap(),
+            );
+            doc.add_feature(FeatureKind::SheetUnfold { body: None, refold: true, fixed: None }, None).unwrap();
+        }
+        let model = built(&doc);
+        let sheet = &model.state().surface_sheets[0];
+        assert!(!sheet.unfolded);
+        assert!(!sheet.sheet.cuts.is_empty(), "the notch crosses the bend");
+        let curves: std::collections::BTreeSet<_> = sheet
+            .holes
+            .iter()
+            .filter(|h| Some(h.feature) == cut_id)
+            .flat_map(|h| h.segs.iter().map(|(_, curve, _)| curve.as_str()))
+            .filter(|curve| !curve.is_empty())
+            .collect();
+        assert_eq!(curves, std::collections::BTreeSet::from(["l1", "l4"]));
+    }
+}
+
+#[test]
+fn a_zero_taper_notch_keeps_curve_names_across_width_changes() {
+    refolded_notch_curve_names(true, false);
+}
+
+#[test]
+fn a_notch_sketched_in_another_component_keeps_curve_names() {
+    refolded_notch_curve_names(false, true);
 }
 
 /// #35449: a Refold on a sheet with flat cuts is salted so a saved design rebuilds once and keeps

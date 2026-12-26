@@ -3829,6 +3829,122 @@ fn both_pieces_of_an_edge_cut_by_a_slanted_slot_are_blended() {
     }
 }
 
+/// A block cut to a boss that leans 30 degrees, its rounded rectangle's edge chamfered by a
+/// distance and 30 degrees, too large: refused naming the largest distance that fits. The search
+/// for it samples the sizes it tries (each proved, it took up to 84 s), so the size named is
+/// built again and proved: it builds, and one 6% above is refused.
+#[test]
+fn a_distance_angle_chamfer_too_large_for_a_leaning_boss_names_one_that_builds() {
+    let mut s = Session::default();
+    let (sin, cos) = (0.5, 0.75_f64.sqrt());
+    run(&mut s, "solid.box", json!({"corner": [-30, -30, 0], "length": 60, "width": 60, "height": 14, "operation": "new", "body_name": "B"}));
+    let plane = json!({"origin": [0.0, -15.0 * sin, -15.0 * cos], "x_dir": [1, 0, 0], "y_dir": [0.0, cos, -sin]});
+    run(&mut s, "sketch.create", json!({"plane": plane, "name": "S"}));
+    run(&mut s, "sketch.rectangle.rounded", json!({"p0": [-7, -6], "p1": [7, 6], "radius": 2.5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 60, "operation": "intersect", "targets": ["B"]}));
+    let before = volume(&mut s);
+    let chamfer = |d: f64| json!({"edges": [[7, 0, 0]], "distance": d, "angle": "30 deg"});
+    let e = s.execute("solid.chamfer", &chamfer(1.5)).unwrap_err().to_string();
+    let named: f64 = e
+        .split_once("the largest distance that fits is ")
+        .and_then(|(_, rest)| rest.split_once(" mm"))
+        .and_then(|(n, _)| n.parse().ok())
+        .unwrap_or_else(|| panic!("no distance named: {e}"));
+    assert!(named > 0.0 && named < 1.5, "{e}");
+    assert!(s.execute("solid.chamfer", &chamfer(1.06 * named)).is_err(), "{named} is the largest");
+    run(&mut s, "solid.chamfer", chamfer(named));
+    assert!(volume(&mut s) < before, "the chamfer of {named} takes from the boss");
+}
+
+/// A rounded rectangle's prism leaning 30 degrees towards 200 degrees, cut square to a boss 10
+/// high or standing on a slab as a post; one of its walls' edges at the height 10 is chamfered.
+fn leaning_prism(half: [f64; 2], corner: f64, post: bool) -> Session {
+    let mut s = Session::default();
+    let slab = |operation: &str| {
+        let mut slab = json!({"corner": [-60, -60, 0], "length": 120, "width": 120, "height": 10, "operation": operation});
+        if operation == "new" {
+            slab["body_name"] = json!("B");
+        }
+        slab
+    };
+    if post {
+        run(&mut s, "solid.box", slab("new"));
+    }
+    let plane = json!({
+        "origin": [18.793852415718167, 6.840402866513372, -34.64101615137755],
+        "x_dir": [0.878973312975219, 0.0, 0.4768709627114736],
+        "y_dir": [-0.08154973750721388, 0.9852692806486317, 0.15031328924161108],
+    });
+    run(&mut s, "sketch.create", json!({"plane": plane, "name": "S"}));
+    let [x, y] = half;
+    run(&mut s, "sketch.rectangle.rounded", json!({"p0": [-x, -y], "p1": [x, y], "radius": corner}));
+    run(&mut s, "sketch.finish", json!({}));
+    if post {
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 70, "operation": "join", "targets": ["B"]}));
+    } else {
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 120, "operation": "new", "body_name": "B"}));
+        run(&mut s, "solid.box", slab("intersect"));
+    }
+    s
+}
+
+/// The kernel's estimate of the largest distance by an angle was named without building it: 0.737
+/// here, which is refused. The distance named builds.
+#[test]
+fn a_distance_angle_chamfer_refused_by_an_estimate_names_a_distance_that_builds() {
+    let mut s = leaning_prism([8.135399825651906, 9.079344604011641], 1.0, false);
+    let chamfer = |d: f64| json!({"edges": [[-5.42531787566249, 7.240435283078837, 10.0]], "distance": d, "angle": "45 deg"});
+    let e = s.execute("solid.chamfer", &chamfer(0.8)).unwrap_err().to_string();
+    let named: f64 = e
+        .split_once("the largest distance that fits is ")
+        .and_then(|(_, rest)| rest.split_once(" mm"))
+        .and_then(|(n, _)| n.parse().ok())
+        .unwrap_or_else(|| panic!("no distance named: {e}"));
+    assert!(named > 0.0 && named < 0.8, "{e}");
+    run(&mut s, "solid.chamfer", chamfer(named));
+}
+
+/// A boss leaning 17.7 degrees, its edge chamfered 0.59 at 70 degrees from the wall. The kernel's
+/// estimate, 0.5811, does not build; the largest distance tried that does is 0.1746 (0.296 of the
+/// size asked). 1 and 2% below it the proof ran for minutes on two cores and failed. The distance
+/// named lies 5 to 6% below it, and builds.
+#[test]
+fn a_distance_angle_chamfer_refused_near_its_limit_names_a_distance_a_little_below() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-30, -30, 0], "length": 60, "width": 60, "height": 14, "operation": "new", "body_name": "B"}));
+    let plane =
+        json!({"origin": [0, -4.566802803982754, -14.2879078996729], "x_dir": [1, 0, 0], "y_dir": [0, 0.9525271933115267, -0.3044535202655169]});
+    run(&mut s, "sketch.create", json!({"plane": plane, "name": "P"}));
+    run(&mut s, "sketch.rectangle.rounded", json!({"p0": [-7, -6], "p1": [7, 6], "radius": 1.5125907908354883}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "P", "distance": 60, "operation": "intersect", "targets": ["B"]}));
+    let chamfer = |d: f64| json!({"edges": [[7, 0, 0]], "distance": d, "angle": "70 deg", "flip": true});
+    let e = s.execute("solid.chamfer", &chamfer(0.5899104084258404)).unwrap_err().to_string();
+    let named: f64 = e
+        .split_once("the largest distance that fits is ")
+        .and_then(|(_, rest)| rest.split_once(" mm"))
+        .and_then(|(n, _)| n.parse().ok())
+        .unwrap_or_else(|| panic!("no distance named: {e}"));
+    assert!(named > 0.94 * 0.1746 && named < 0.1746, "{e}");
+    run(&mut s, "solid.chamfer", chamfer(named));
+}
+
+/// At the foot of a post leaning 30 degrees the wedge reaches 120 degrees on a round, though it is
+/// narrower on every flat wall: 60 degrees leaves no room there, and 59.9 a section longer than
+/// the slab. Both are refused for the angle (it took minutes to refuse them for the distance); 57
+/// builds.
+#[test]
+fn a_chamfer_angle_past_the_other_face_only_on_a_round_is_refused_for_the_angle() {
+    let mut s = leaning_prism([6.979380892335488, 4.727409559127796], 3.0, true);
+    let chamfer = |angle: &str| json!({"edges": [[-5.425317875662491, 2.8234346413671245, 10.0]], "distance": 0.4, "angle": angle, "flip": true});
+    for angle in ["60 deg", "59.9 deg"] {
+        let e = s.execute("solid.chamfer", &chamfer(angle)).unwrap_err().to_string();
+        assert!(e.contains("runs past the other face: below 59.8"), "{angle}: {e}");
+    }
+    run(&mut s, "solid.chamfer", chamfer("57 deg"));
+}
+
 /// A pocket cut in a block, its four upright edges rounded a hair wider than its floor (#38397).
 struct KnifeEdgePocket {
     /// The pocket's low corner, its size and the block's wall beside and below it.
@@ -4437,4 +4553,119 @@ fn tapering_disjoint_edges_rolls_past_on_the_constant_edge() {
         volume(&mut s)
     };
     assert_eq!(tapered("keep_edges"), tapered("roll_past"));
+}
+
+/// A rod revolved about `axis` (in the XZ plane), `size[0]` wide at its foot and `size[1]` high, its
+/// wall widening by `wall` per mm and its sketch plane turned by `tilt` off square to the axis, the
+/// rim at its top blended by 1 mm with `command`: its volume, or the refusal.
+fn blended_rod(size: [f64; 2], wall: f64, axis: [f64; 2], tilt: f64, command: &str) -> Result<f64, String> {
+    let ([foot, height], [a, c]) = (size, axis);
+    let top = foot + height * wall;
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"name": "S", "plane": {"origin": [0, 0, 0], "x_dir": [a * tilt, -1, c * tilt], "y_dir": [a, 0, c]}}));
+    run(&mut s, "sketch.line", json!({"points": [[foot, 0], [top, height], [0, height], [0, 0]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": {"origin": [0, 0, 0], "dir": [a, 0, c]}, "name": "Rod"}));
+    let mut params = json!({"edges": [[a * height, top, c * height]]});
+    params[if command == "solid.fillet" { "radius" } else { "distance" }] = json!(1);
+    s.execute(command, &params).map_err(|e| e.to_string())?;
+    Ok(volume(&mut s))
+}
+
+/// The volume of that rod, square to its axis, in closed form: the cone's frustum less the rim's
+/// section turned round the axis (2 pi times its first moment). With the wall leaning out by `lean`,
+/// a chamfer takes the triangle of the rim and the two points 1 mm from it; a round the figure of the
+/// rim, its two feet and its centre, less the ball's sector between the feet.
+fn blended_rod_volume(size: [f64; 2], wall: f64, command: &str) -> f64 {
+    let [foot, height] = size;
+    let top = foot + height * wall;
+    let lean = wall.det_atan();
+    let (sin, cos) = (lean.det_sin(), lean.det_cos());
+    let (section, sector) = if command == "solid.fillet" {
+        let centre = [top - (1.0 + sin) / cos, -1.0];
+        let turn = PI / 2.0 + lean;
+        let half = turn / 2.0;
+        // the sector's area, and how far out from the axis its centroid lies
+        let out = centre[0] + (PI / 2.0 - half).det_cos() * 4.0 * half.det_sin() / (3.0 * turn);
+        (vec![[top, 0.0], [centre[0], 0.0], centre, [centre[0] + cos, centre[1] - sin]], turn / 2.0 * out)
+    } else {
+        (vec![[top, 0.0], [top - 1.0, 0.0], [top - sin, -cos]], 0.0)
+    };
+    let moment: f64 = (0..section.len())
+        .map(|i| (section[i], section[(i + 1) % section.len()]))
+        .map(|([x0, y0], [x1, y1])| (x0 + x1) * (x0 * y1 - x1 * y0) / 6.0)
+        .sum();
+    PI * height / 3.0 * (foot * foot + foot * top + top * top) - 2.0 * PI * (moment.abs() - sector)
+}
+
+/// #39425: a revolved rod whose wall leans by about 1e-9, a sketch's rounding, is a cone with its
+/// apex 2.5e10 mm away. The blend of its rim judged from there whether the end is square to the
+/// wall, and rounding decided it: of nine such rods five were built. All are, upright, slanted and
+/// 2 m long, to the closed form's volume; and so are real cones, of 1e-6 to 20 degrees.
+#[test]
+fn a_revolved_rods_rim_is_blended_whatever_its_wall_leans_by() {
+    const UP: [f64; 2] = [0.0, 1.0];
+    const SLANTED: [f64; 2] = [0.6, 0.8];
+    let rod = [25.0, 90.0];
+    let mut cases: Vec<([f64; 2], f64, [f64; 2], f64)> = Vec::new();
+    for wall in [1.1e-9, 1.2e-9, 1.3e-9, 1.4e-9, 1.5e-9, 1.6e-9, -1.2e-9, -1.4e-9, 5e-9] {
+        cases.push((rod, wall, UP, 0.0));
+    }
+    // the report's: the sketch plane off square to the slanted axis, so that wall and end lean
+    for tilt in [0.0, -1e-9, -3e-9, 3e-9, -4e-9, -1e-8, 3e-8] {
+        cases.push((rod, 0.0, SLANTED, tilt));
+    }
+    for wall in [1e-6, 1e-4, 1.0_f64.to_radians().det_tan(), -5.0_f64.to_radians().det_tan(), 20.0_f64.to_radians().det_tan()] {
+        cases.push((rod, wall, UP, 0.0));
+    }
+    for wall in [1e-10, 2e-9, 1e-5] {
+        for axis in [UP, SLANTED] {
+            cases.push(([5.0, 2000.0], wall, axis, 0.0));
+        }
+    }
+    let mut wrong = Vec::new();
+    for (size, wall, axis, tilt) in cases {
+        for command in ["solid.fillet", "solid.chamfer"] {
+            let want = blended_rod_volume(size, wall, command);
+            // the wall's part of the volume at a tilt, and the revolve's own reading of a cylinder
+            // where the wall moves by less than 1e-9 of the rod's size
+            let [foot, height] = size;
+            let within = PI * foot * height * (1.1 * height * tilt.abs() + 2e-9 * (1.0 + height)) + 1e-6;
+            match blended_rod(size, wall, axis, tilt, command) {
+                Ok(v) if (v - want).abs() <= within => {}
+                got => wrong.push(format!("{command}, {size:?}, wall {wall:e}, axis {axis:?}, tilt {tilt:e}: {got:?} for {want}")),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// #39425: `rod-hair-lean-conic-round-0.72.0.sc` was saved by the SolidCraft 0.72.0 release CLI with
+/// "Certify geometry" on: a rod 25 in radius and 90 high whose wall leans by 4.2e-9 and whose end lies
+/// 3e-9 off square, its rim rounded 1. 0.72.0 built and saved the round as the conic of a slanted end;
+/// this build makes the circle's. The saved conic is still one of its faces: the design opens, its
+/// round is proved again, and the rebuild has the same volume.
+#[test]
+fn a_rods_round_saved_by_0_72_0_as_a_conic_opens_the_same() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/rod-hair-lean-conic-round-0.72.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(s.doc.certify_geometry);
+    let body = |s: &Session| s.model.state().bodies[0].body.clone();
+    // the kernel's own form of the body: every face's definition read and proved
+    assert!(body(&s).is_manifold_solid().unwrap());
+    let want = blended_rod_volume([25.0, 90.0], 4.2e-9, "solid.fillet");
+    // (the end off square takes less than 2e-4 mm³)
+    let saved = volume(&mut s);
+    assert!((saved - want).abs() < 1e-3, "{saved} for {want}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("failed") && !said.contains("refused"), "{said}");
+    // where the rebuild came out differently, Undo shows it
+    if said.contains("came out differently") {
+        run(&mut s, "edit.undo", json!({}));
+    }
+    assert_eq!(feature_error(&s, "Fillet1"), None);
+    let rebuilt = volume(&mut s);
+    assert!((rebuilt - want).abs() < 1e-3, "{rebuilt} for {want}");
+    assert!(body(&s).is_manifold_solid().unwrap());
 }

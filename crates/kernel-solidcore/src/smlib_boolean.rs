@@ -9,7 +9,7 @@
 
 pub(crate) use smlib::{boolean as smlib_boolean, cut_in_turn, stopped, union_all as smlib_union_all};
 #[cfg(test)]
-pub(crate) use smlib::{refuse_ahead, tries};
+pub(crate) use smlib::{boolean_as_read, refuse_ahead, tries};
 
 mod smlib {
     use solidcraft_smlib::{BooleanOp, CheckLevel};
@@ -366,7 +366,7 @@ mod smlib {
     }
 
     /// [`boolean`] with the contacts read as this thread's calls read them.
-    fn boolean_as_read(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
+    pub(crate) fn boolean_as_read(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         #[cfg(test)]
         TRIES.set(TRIES.get() + 1);
         a.require_brep("a boolean")?;
@@ -576,7 +576,9 @@ mod smlib {
         };
         // Each operand may be its body's own form, shared (`crate::native::smlib_operand_ordered`).
         let checks: Vec<_> = operands.iter().map(|s| crate::validation::operand_check(crate::validation::Judged::Open(s), &detail)).collect();
-        if crate::validation::accepts_inherited(Some(body), &detail, &checks, bodies) {
+        if crate::validation::accepts_inherited(Some(body), &detail, &checks, bodies)
+            || cut.is_some() && crate::validation::cut_keeps_untouched_fold(body, &detail, &checks)
+        {
             return Ok(());
         }
         let face = cut.and_then(|(a, b)| {

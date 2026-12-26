@@ -291,7 +291,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&SELECT_SET_CONTRACT)
         .output(output_schema_for::<SelectSetResult>)
-        .params("items: [{type: body|edge|face|feature|sketch_curve|sketch_point|profile, …} or {type: joint_origin, name} or {type: drawing, drawing, object: ids of the drawing open and of a selectable object (including a placed image or a revision tag) of it}], add?: bool; face/edge: body plus point [x,y,z] in world mm or index (both also accepted); a point uses Measure's pick tolerance, an index supplies a point on the item; invalid partial picks leave the selection unchanged"),
+        .params("items: [{type: body|edge|face|feature|sketch_curve|sketch_point|profile, …} or {type: joint_origin, name} or {type: cut_face, body, plane: id of a plane of the section on show, point} or {type: drawing, drawing, object: ids of the drawing open and of a selectable object (including a placed image or a revision tag) of it}], add?: bool; face/edge: body plus point [x,y,z] in world mm or index (both also accepted); a point uses Measure's pick tolerance, an index supplies a point on the item; invalid partial picks leave the selection unchanged"),
     CommandSpec::new("select.filter", "Selection filter", crate::checked!("select.filter", select_filter)).icon("select").noundo().doc_only()
         .contract(&SELECT_FILTER_CONTRACT).output(output_schema_for::<SelectFilterResult>)
         .params("mode: body|face|component → validated UI pick granularity; headless echo only, no document edits or undo"),
@@ -2113,19 +2113,19 @@ fn numbers_as_expressions(mut set: Value, before: &Value) -> Value {
 }
 
 /// The stored form of a curve pick given without its `type`, as it is copied from
-/// timeline.inspect or the design file (`{"loops": [["c1", "c2"]], "sides": [...]}`): the type its
+/// timeline.inspect or the design file (`{"loops": [["c1", "c2"]], "sides": [...], "holes": [...]}`): the type its
 /// loops spell, `curves` for loops of curve ids and `sided_curves` for loops of `{curve, side}`.
 /// `None` for anything else, which is read as the feature commands read it.
 fn untyped_stored_profiles(pv: &Value) -> Option<&'static str> {
     let o = pv.as_object()?;
-    if o.contains_key("type") || o.keys().any(|k| k != "loops" && k != "sides") {
+    if o.contains_key("type") || o.keys().any(|k| k != "loops" && k != "sides" && k != "holes") {
         return None;
     }
     let loops = o.get("loops")?.as_array().filter(|loops| !loops.is_empty() && loops.iter().all(Value::is_array))?;
     let mut entries = loops.iter().filter_map(Value::as_array).flatten();
     if entries.clone().all(Value::is_string) {
         Some("curves")
-    } else if !o.contains_key("sides") && entries.all(Value::is_object) {
+    } else if !o.contains_key("sides") && !o.contains_key("holes") && entries.all(Value::is_object) {
         Some("sided_curves")
     } else {
         None
@@ -3050,6 +3050,19 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             nf.edge_names = names;
         }
     }
+    // A hem's or a path flange's edges picked anew: their names now, or the old edge's name would
+    // go on deciding where they are built.
+    if let (Some((now, body)), Some((was, was_body))) = (sheet_edge_picks(&nf.kind), sheet_edge_picks(&f.kind))
+        && (now != was || body != was_body)
+    {
+        if unbuilt_before {
+            return Err(picks_past_marker(cmd, &f.name, "picked edges"));
+        }
+        s.flush_deferred_edits();
+        let points = solidcraft_doc::plain(&now);
+        let fresh = solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &s.model.state_before(id), body, nf.component, &points);
+        nf.edge_names = sheet_pick_names(&f, &nf.kind, fresh);
+    }
     // A hole's `direction: null` (#24113): back to the way a hole made without a `direction` drills, against the
     // outward normal of the face its position lies on, kept as numbers like any direction.
     if clear_direction && let FeatureKind::Hole { position, at, direction, .. } = &mut nf.kind {
@@ -3101,7 +3114,13 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(picks_past_marker(cmd, &f.name, "reference edges"));
             } else {
                 s.flush_deferred_edits();
-                nf.edge_names = solidcraft_doc::hole_reference::reference_edge_names(&s.model.state_before(id), position.0, &edges(a));
+                nf.edge_names = solidcraft_doc::hole_reference::resent_reference_edge_names(
+                    &s.model.state_before(id),
+                    position.0,
+                    &edges(a),
+                    &edges(b),
+                    &f.edge_names,
+                );
             }
         }
     }
@@ -3118,7 +3137,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(picks_past_marker(cmd, &f.name, "reference edges"));
             } else {
                 s.flush_deferred_edits();
-                nf.edge_names = solidcraft_doc::hole_reference::cylinder_edge_names(&s.model.state_before(id), base, a);
+                let at = solidcraft_doc::hole_reference::base_point(base);
+                nf.edge_names =
+                    solidcraft_doc::hole_reference::resent_reference_edge_names(&s.model.state_before(id), at, &edges(a), &edges(b), &f.edge_names);
             }
         }
     }
@@ -3231,7 +3252,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             nf.face_names = solidcraft_doc::face_point_names(&s.doc, &before, &nf.kind, nf.component)?;
             nf.sheet_walls = solidcraft_doc::sheet_walls(&s.doc, &before, &nf.kind, &nf.face_names, nf.component);
             nf.plain_face_names = false;
-            nf.piece_face_names = false;
+            nf.piece_face_names = solidcraft_doc::offset_face_names_one_piece(&before, &nf.kind, &nf.face_names);
         }
     }
     // Hole edits refuse out-of-range drill tip angles (#9088), matching `solid.hole` while leaving
@@ -3494,6 +3515,7 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
             }
             let (distance2, flip) = match style {
                 FilletStyle::Constant => (None, false),
+                FilletStyle::AcrossChamfer => return Err("remove this fillet to restore the earlier chamfer".into()),
                 FilletStyle::FullRound => return Err("cannot convert a full round to a chamfer".into()),
                 FilletStyle::TwoDistance { distance2, flip } => (Some(distance2.clone()), *flip),
                 FilletStyle::Chord => return Err("cannot convert a chord-length fillet to a chamfer".into()),
@@ -3708,6 +3730,8 @@ pub(super) fn select_set(s: &mut Session, p: &Value) -> Result<Value> {
     let world: std::cell::OnceCell<Arc<solidcraft_doc::ModelState>> = std::cell::OnceCell::new();
     let names: std::cell::OnceCell<std::collections::HashSet<&str>> = std::cell::OnceCell::new();
     let origins: std::cell::OnceCell<std::collections::HashSet<&str>> = std::cell::OnceCell::new();
+    let add = bool_(p, "add").unwrap_or(false);
+    let mut cuts = Vec::new();
     for it in items {
         let one = selection_item(s, it)?;
         match &one {
@@ -3740,6 +3764,14 @@ pub(super) fn select_set(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
         }
+        if matches!(one, Sel::CutFace { .. }) {
+            let face = s.cut_face(&one).map_err(|e| bad("select.set", format!("no cut face there: {e}")))?;
+            // Another point of a cut face that is listed is the same one.
+            if cuts.iter().any(|x| Arc::ptr_eq(x, &face)) || add && s.selection.iter().any(|x| s.same_cut_face(x, &one)) {
+                continue;
+            }
+            cuts.push(face);
+        }
         if let Sel::Drawing { drawing, object } = &one
             && !s.selectable_in_drawing(*drawing, *object)
         {
@@ -3748,7 +3780,7 @@ pub(super) fn select_set(s: &mut Session, p: &Value) -> Result<Value> {
         }
         sel.push(one);
     }
-    if bool_(p, "add").unwrap_or(false) {
+    if add {
         if s.all_bodies_selected() {
             // Adding shown bodies to a whole-body selection changes nothing: the scope stays,
             // without listing its bodies. Anything else is added to the bodies it covers.
@@ -3813,6 +3845,10 @@ fn sel_hash(x: &Sel) -> u64 {
         }
         Sel::PointCloudPoint { cloud, index, point: p } => {
             (cloud, index).hash(&mut h);
+            point(p, &mut h);
+        }
+        Sel::CutFace { body, plane, point: p } => {
+            (body, plane).hash(&mut h);
             point(p, &mut h);
         }
         Sel::Feature { id } => id.hash(&mut h),
@@ -4960,6 +4996,34 @@ fn surface_edge_picks(kind: &FeatureKind) -> Option<SurfaceEdgePicks> {
     }
 }
 
+/// The sheet edges a hem or a path flange is picked on, and its body. `None` for every other kind.
+type SheetEdgePicks<'a> = (Vec<solidcraft_doc::Position>, &'a Option<solidcraft_doc::BodyName>);
+
+fn sheet_edge_picks(kind: &FeatureKind) -> Option<SheetEdgePicks<'_>> {
+    match kind {
+        FeatureKind::SheetHem { edges, body, .. } => Some((edges.clone(), body)),
+        FeatureKind::SheetPath { edge, body, .. } => Some((vec![*edge], body)),
+        _ => None,
+    }
+}
+
+/// The names a hem's or a path flange's picks have once `old` is edited into `kind`: `old`'s own
+/// for a pick left where it was on its sheet, else the one in `fresh`. An edit window sends the
+/// saved points back, where another edge may lie by now.
+pub(super) fn sheet_pick_names(old: &Feature, kind: &FeatureKind, fresh: Vec<String>) -> Vec<String> {
+    let (Some((now, body)), Some((was, was_body))) = (sheet_edge_picks(kind), sheet_edge_picks(&old.kind)) else { return fresh };
+    let same_sheet = body.is_none() || was_body.is_none() || body == was_body;
+    let names: Vec<String> = now
+        .iter()
+        .enumerate()
+        .map(|(k, point)| {
+            let kept = was.iter().position(|w| same_sheet && w.0.dist(point.0) < 1e-9).and_then(|k| old.edge_names.get(k));
+            kept.filter(|n| !n.is_empty()).or_else(|| fresh.get(k)).cloned().unwrap_or_default()
+        })
+        .collect();
+    if names.iter().all(String::is_empty) { Vec::new() } else { names }
+}
+
 /// The edge a `sheet.flange` input's key names: the persistent name of the edge its pick stored
 /// (`Feature::edge_names`, `<face A>|<face B>`, #7990), length-prefixed so the key reads back
 /// without parsing the name; or, for an edge with no name, its pick point exactly, the only key
@@ -5072,6 +5136,7 @@ fn input_keys(kind: &FeatureKind, edge_names: &[String]) -> Vec<(String, solidcr
                 }
             }
             solidcraft_doc::FilletStyle::Constant
+            | solidcraft_doc::FilletStyle::AcrossChamfer
             | solidcraft_doc::FilletStyle::FullRound
             | solidcraft_doc::FilletStyle::Chord
             | solidcraft_doc::FilletStyle::Curvature => {}
@@ -5548,17 +5613,35 @@ fn keep_rails_leaning_for_the_same_loft(before: &Feature, after: &mut Feature) -
 /// keeps the spacing it was made with, whatever a redefine changes, its sections and rails too, so
 /// an edit moves only what it changes. Making the loft again gives it the new spacing.
 /// The speeds its ends above g0 leave circles at (`measured_ends`, #38055) are kept the same way.
+/// So is which of two equally long curves it cuts (`steady_halves`, #38790).
 pub(super) fn keep_loft_spacing(before: &FeatureKind, after: &mut FeatureKind) {
     match (before, after) {
-        (FeatureKind::Loft { measured_spacing: spacing, measured_ends: ends, .. }, FeatureKind::Loft { measured_spacing, measured_ends, .. })
-        | (
-            FeatureKind::SurfaceLoft { measured_spacing: spacing, measured_ends: ends, .. },
-            FeatureKind::SurfaceLoft { measured_spacing, measured_ends, .. },
-        ) => {
+        (FeatureKind::Loft { measured_spacing: spacing, measured_ends: ends, .. }, FeatureKind::Loft { measured_spacing, measured_ends, .. }) => {
             *measured_spacing = *spacing;
             *measured_ends = *ends;
         }
+        (
+            FeatureKind::SurfaceLoft { measured_spacing: spacing, measured_ends: ends, steady_halves: steady, .. },
+            FeatureKind::SurfaceLoft { measured_spacing, measured_ends, steady_halves, .. },
+        ) => {
+            *measured_spacing = *spacing;
+            *measured_ends = *ends;
+            *steady_halves = *steady;
+        }
         _ => {}
+    }
+}
+
+/// A surface loft keeps whether it builds construction curves while its editing handles are drawn,
+/// when `params` leave that choice out. An explicit true or false wins. A new loft has no stored
+/// feature, so it keeps the default, which leaves construction curves out.
+pub(super) fn keep_edited_omit_construction(before: &FeatureKind, params: &Value, after: &mut FeatureKind) {
+    if params.get("omit_construction").is_some_and(|v| !v.is_null()) {
+        return;
+    }
+    let FeatureKind::SurfaceLoft { omit_construction: was, .. } = before else { return };
+    if let FeatureKind::SurfaceLoft { omit_construction, .. } = after {
+        *omit_construction = *was;
     }
 }
 
@@ -5893,11 +5976,12 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
         parameters.entry("copies_keep_side").or_insert_with(|| json!(copies_keep_side));
     }
-    if let FeatureKind::SurfaceExtrude { whole_curves, .. } = &old.kind
+    if let FeatureKind::SurfaceExtrude { whole_curves, omit_construction, .. } = &old.kind
         && cid == "surface.extrude"
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
+        parameters.entry("omit_construction").or_insert_with(|| json!(omit_construction));
     }
     if let FeatureKind::Split { whole_curves, sketch: Some(_), .. } = &old.kind
         && cid == "solid.split_body"
@@ -5945,25 +6029,34 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             swapped_revolve_to = true;
         }
     }
-    if let FeatureKind::SurfaceRevolve { faced, stays_surface, whole_curves, .. } = &old.kind
+    if let FeatureKind::SurfaceRevolve { faced, stays_surface, whole_curves, omit_construction, .. } = &old.kind
         && cid == "surface.revolve"
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("faced").or_insert_with(|| json!(faced));
         parameters.entry("stays_surface").or_insert_with(|| json!(stays_surface));
         parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
+        parameters.entry("omit_construction").or_insert_with(|| json!(omit_construction));
     }
-    if let FeatureKind::SurfaceSweep { whole_curves, .. } = &old.kind
+    if let FeatureKind::SurfaceSweep { whole_curves, omit_construction, .. } = &old.kind
         && cid == "surface.sweep"
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
+        parameters.entry("omit_construction").or_insert_with(|| json!(omit_construction));
     }
-    if let FeatureKind::SurfaceLoft { faced, .. } = &old.kind
+    if let FeatureKind::SurfaceLoft { faced, omit_construction, .. } = &old.kind
         && cid == "surface.loft"
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("faced").or_insert_with(|| json!(faced));
+        parameters.entry("omit_construction").or_insert_with(|| json!(omit_construction));
+    }
+    if let FeatureKind::SurfaceBoundary { omit_construction, .. } | FeatureKind::SurfaceNetwork { omit_construction, .. } = &old.kind
+        && cid == "surface.boundary"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("omit_construction").or_insert_with(|| json!(omit_construction));
     }
     // A redefine that names no end continuity keeps the stored one (#20545): it does not depend on
     // the sections, so it carries over whatever they become.

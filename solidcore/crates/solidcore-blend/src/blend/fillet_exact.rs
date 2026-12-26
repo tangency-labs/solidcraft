@@ -91,8 +91,9 @@
 //!   a deeper one is a surface of no kind.
 
 use crate::blend::fillet_exact::class::{
-    across, circle_offset_meridian, classify_faces, coaxial, curve_crosses_quadric, curves_cross,
-    inscribed_radius, lines_meet, meet, meridians_cross, pair_plane_form, point_and_normal, OP,
+    across, circle_offset_meridian, classify_faces, coaxial, coaxial_reach, curve_crosses_quadric,
+    curves_cross, inscribed_radius, lines_meet, meet, meridians_cross, pair_plane_form,
+    point_and_normal, OP,
 };
 pub use crate::blend::fillet_exact::class::{
     arc_section_implicit, chord_implicit, circle_chord_feet, circle_chord_implicit,
@@ -1776,9 +1777,15 @@ fn meridian_line(
         QuadricKind::Line => Some(([off.abs(), 0.0], [0.0, 1.0])),
         QuadricKind::Cone => {
             let s = if q.dir.dot(axis) < 0.0 { -1.0 } else { 1.0 };
+            let along = [det::sin(q.angle), s * det::cos(q.angle)];
+            // through its radius level with where it was read (#39425), else from its apex
+            if let Some((at, r)) = q.level {
+                let r = r + q.side * off / det::cos(q.angle);
+                return Some(([r, (at - axis_point).dot(axis)], along));
+            }
             let h = (q.point - axis_point).dot(axis)
                 - q.dir.dot(axis) * (q.side * off / det::sin(q.angle));
-            Some(([0.0, h], [det::sin(q.angle), s * det::cos(q.angle)]))
+            Some(([0.0, h], along))
         }
         _ => None,
     }
@@ -1920,10 +1927,8 @@ pub fn rail_below_resolution(
     }
 
     // the common axis, and the meridian half-plane through the edge's middle
-    let reach = tol
-        .max(d)
-        .max(mid.distance(fa.point))
-        .max(mid.distance(fb.point));
+    // (a plane's point is the foot of `mid`, on it)
+    let reach = coaxial_reach(&fa, &fb, mid, d, tol);
     let Some((axis_point, axis)) = coaxial(&fa, &fb, tol, reach) else {
         return Ok(None);
     };
@@ -2953,6 +2958,127 @@ mod tests {
         let n = Vec3::new(1.0, 0.0, 1.0).unitize().unwrap();
         let e = classify(plane(Point3::ZERO, n), c, 1.0, Point3::new(3.0, 0.0, -3.0));
         assert_eq!(e.spine, BlendSpine::Conic);
+    }
+
+    /// The class of a round of radius 1 between the wall of a rod, `foot` wide at its foot and 90
+    /// high along `axis`, leaning out by `lean`, and its top, off square by `off`, read from the two
+    /// surfaces; and the ball's centre and circle for a square top, in closed form: the centre
+    /// `1` under the top and `(1 + sin a) / cos a` in from the rim.
+    fn rod_rim(foot: f64, axis: Vec3, lean: f64, off: f64) -> (ExactBlend, Point3, f64) {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::surface::cone::Cone;
+        use crate::surface::plane::Plane;
+        let k = Kernel::default();
+        let (height, ball, tol) = (90.0, 1.0, 1e-5);
+        let x = Vec3::new(0.0, 1.0, 0.0);
+        let y = axis.cross(x);
+        let wall = Surface::from(
+            Cone::create_canonical_with_semi_angle(
+                &k,
+                &Axis2Placement::new(Point3::ZERO, x, y),
+                foot,
+                lean.to_degrees(),
+                Some(height),
+                false,
+                false,
+            )
+            .unwrap(),
+        );
+        let up = (axis + x * off).unitize().unwrap();
+        let across = y.cross(up).unitize().unwrap();
+        let top = Surface::from(
+            Plane::create_canonical(&Axis2Placement::new(
+                axis * height,
+                across,
+                up.cross(across),
+            ))
+            .unwrap(),
+        );
+        let uv = [&top, &wall].map(|s| s.natural_uv_domain_with_nurb(&k).unwrap().mid());
+        let faces = [
+            BlendQuadric::from_surface(&k, &top, uv[0], tol).unwrap(),
+            BlendQuadric::from_surface(&k, &wall, uv[1], tol).unwrap(),
+        ];
+        assert_eq!(faces[0].kind, QuadricKind::Plane);
+        assert_eq!(faces[1].kind, QuadricKind::Cone, "lean {lean:e}");
+        let (sin, cos) = det::sin_cos(lean);
+        let major = foot + height * sin / cos - ball * (1.0 + sin) / cos;
+        let middle = axis * (height - ball);
+        let inputs = ClassInputs {
+            uv,
+            offsets: [
+                -ball * faces[0].dir.dot(axis).signum(),
+                -ball * faces[1].side,
+            ],
+            centre: middle + x * major,
+            tol,
+            ball_on_collapsed: true,
+            radii_can_change: false,
+        };
+        (classify_faces(faces, &inputs), middle, major)
+    }
+
+    /// #39425: a revolved rod's wall that leans by 1e-9 is a cone whose apex is 2.5e10 mm away.
+    /// Whether its flat end is square to it was judged over that distance, where the tolerance is
+    /// less than the rounding of two directions, and the circle's torus was worked out from that
+    /// apex. Judged over the round, it is a circle's, its torus the closed form's to rounding,
+    /// or as far off as the end leans over the rim. An end leaning past the tolerance is not, and
+    /// a wider cone is judged as before.
+    #[test]
+    fn a_wall_leaning_a_hair_has_a_circle_at_its_square_end() {
+        use crate::blend::fillet_exact::class::circle_as_conic;
+        use crate::surface::implicit::{ClassSurface, Implicit, LeaderMap};
+        for axis in [Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.6, 0.0, 0.8)] {
+            for lean in [1.1e-9, 1.4e-9, 5e-9, 3e-8, 1.5e-7] {
+                for off in [0.0, 5e-16, 3e-9, 1.5e-7] {
+                    let (blend, middle, want) = rod_rim(25.0, axis, lean, off);
+                    let what = format!("axis {axis:?}, lean {lean:e}, end off {off:e}");
+                    assert_eq!(blend.spine, BlendSpine::Circle, "{what}");
+                    let Some(ClassSurface::Implicit(Implicit::Torus { centre, major, .. })) =
+                        class_surface(&blend, None, &LeaderMap::default())
+                    else {
+                        panic!("{what}: no torus");
+                    };
+                    assert!((major - want).abs() < 1e-9, "{what}: {major} for {want}");
+                    let apart = centre.distance(middle);
+                    assert!(apart < 1e-9 + 30.0 * off, "{what}: {apart:e} off");
+                    // the same faces hold a conic built and saved before
+                    assert_eq!(circle_as_conic(blend).spine, BlendSpine::Conic, "{what}");
+                }
+                let (blend, ..) = rod_rim(25.0, axis, lean, 1e-6);
+                assert_eq!(blend.spine, BlendSpine::Conic, "{axis:?}, lean {lean:e}");
+            }
+            for lean in [1e-4, 0.0175, 0.35] {
+                let (blend, ..) = rod_rim(25.0, axis, lean, 0.0);
+                assert_eq!(blend.spine, BlendSpine::Circle, "{axis:?}, lean {lean:e}");
+                // the tolerance over the way to the apex, (24 + 90 lean) / sin(lean)
+                let from_apex = 1e-5 * lean / (25.0 + 90.0 * lean);
+                let (blend, ..) = rod_rim(25.0, axis, lean, 2.0 * from_apex);
+                assert_eq!(blend.spine, BlendSpine::Conic, "{axis:?}, lean {lean:e}");
+            }
+            // a disc 1 m in radius: its wall leans by more than the tolerance over the round, and
+            // over the way to its apex the tolerance is less than two directions round to
+            for lean in [1.2e-8, 3e-8, 1e-7] {
+                for off in [0.0, 5e-16] {
+                    let (blend, middle, want) = rod_rim(1000.0, axis, lean, off);
+                    let what = format!("disc, axis {axis:?}, lean {lean:e}, end off {off:e}");
+                    assert_eq!(blend.spine, BlendSpine::Circle, "{what}");
+                    let Some(ClassSurface::Implicit(Implicit::Torus { centre, major, .. })) =
+                        class_surface(&blend, None, &LeaderMap::default())
+                    else {
+                        panic!("{what}: no torus");
+                    };
+                    assert!((major - want).abs() < 1e-9, "{what}: {major} for {want}");
+                    assert!(centre.distance(middle) < 1e-9, "{what}");
+                }
+                let (blend, ..) = rod_rim(1000.0, axis, lean, 1e-12);
+                assert_eq!(
+                    blend.spine,
+                    BlendSpine::Conic,
+                    "disc, {axis:?}, lean {lean:e}"
+                );
+            }
+        }
     }
 
     #[test]
