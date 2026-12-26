@@ -928,6 +928,7 @@ impl Document {
     fn old_cap_plane(
         &self,
         anchor: &FaceAnchor,
+        author: u64,
         name: Option<&str>,
         at: cad_values::Vec3,
         saved: &Plane,
@@ -944,7 +945,7 @@ impl Document {
         ) {
             return None;
         }
-        if !anchor.path.is_empty() || !anchor.author_path.is_empty() || anchor.placement.is_some() {
+        if anchor.component != author || anchor.path != anchor.author_path || anchor.placement.is_some() {
             return None;
         }
         let name = name.filter(|n| crate::persistent_name::made_by(crate::naming::strip_piece(n)) == Some(target.origin_feature))?;
@@ -955,6 +956,10 @@ impl Document {
         if self.model_body_component(body) != anchor.component {
             return None;
         }
+        // Resolve both paths to reject deleted or reparented occurrences. The equal
+        // component and paths above establish the same definition frame without requiring
+        // inverse(frame) * frame to round to exact identity for rotated occurrences.
+        anchor.source_to_author(self, author, body).ok()?;
         // The feature the certificate names is still of the kind that makes such a face.
         let solid = self.feature(target.origin_feature).is_some_and(|f| match certificate {
             crate::config::FaceCertificate::Box { .. } => {
@@ -1031,7 +1036,7 @@ impl Document {
                 PlaneRef::Face { anchor: Some(anchor), name, at, plane: saved, centred } => {
                     let found = match doc.resolve_face_anchor_saved(anchor, author, state, Some(saved)) {
                         Ok(found) => found,
-                        Err(error) => doc.old_cap_plane(anchor, name.as_deref(), *at, saved, state).ok_or(error)?,
+                        Err(error) => doc.old_cap_plane(anchor, author, name.as_deref(), *at, saved, state).ok_or(error)?,
                     };
                     let (mut resolved, note) = found;
                     // The middle of the face as it is now, on the face's plane.
