@@ -459,14 +459,18 @@ fn loop_area(k: &Kernel, b: &Brep, centre: Vec3, radius: f64, inside: Vec3, n: u
 ///   face's UV trims bound (Green's theorem in UV) is the row to 1e-12.
 ///
 /// The plane face's row is 25, the area of its square of side 5, as main's committed row.
+///
+/// With a trim piece taking the 15-point rule before it is halved (#3058) the four rows moved
+/// by 6 ulps (8.5e-16 relative): the rounding of another sum of the same integral, which the
+/// enclosure and the Green cross-check below hold as they held the old rows.
 #[test]
 fn ss_plane_sph_area_is_the_area_its_edges_bound() {
     let mut rows = Vec::new();
     for (name, row) in [
-        ("ss_plane_sph1.smp", 25.144_566_963_011_13),
-        ("ss_plane_sph2.smp", 25.144_566_963_011_123),
-        ("ss_plane_sph3.smp", 25.144_566_963_011_123),
-        ("ss_plane_sph4.smp", 25.144_566_963_011_13),
+        ("ss_plane_sph1.smp", 25.144_566_963_011_11),
+        ("ss_plane_sph2.smp", 25.144_566_963_011_1),
+        ("ss_plane_sph3.smp", 25.144_566_963_011_1),
+        ("ss_plane_sph4.smp", 25.144_566_963_011_11),
     ] {
         let mut k = Kernel::default();
         let mut breps = read_part(&mut k, name);
@@ -581,7 +585,8 @@ fn plane_polygon_area(b: &Brep) -> f64 {
 /// (h = 4.98097..., the height of the file's two vertices on the sphere) less its cap beyond the plane x = -4, plus
 /// the disk of radius 3 in that plane. The committed row moved from main's 309.8222156047131
 /// (1.4e-5 off the closed form; its round trip's 309.8221903199704, 1.2e-5 off) to
-/// 309.8222012093527 (6.4e-7 off, the round trip's alike).
+/// 309.8222012093527 (6.4e-7 off, the round trip's alike), and by 2 ulps to
+/// 309.82220120935284 with the 15-point rule on a piece before it is halved (#3058).
 #[test]
 fn sphere_plane_area_is_closed_form() {
     use std::f64::consts::PI;
@@ -598,7 +603,7 @@ fn sphere_plane_area_is_closed_form() {
             "no vertex on the sphere at z = {z}"
         );
     }
-    let row = 309.822_201_209_352_7;
+    let row = 309.822_201_209_352_84;
     let area = parity_area(&mut k, &mut b);
     assert_eq!(area.to_bits(), f64::to_bits(row), "area {area}");
     for old in [309.822_215_604_713_1, 309.822_190_319_970_4] {
@@ -1197,7 +1202,8 @@ fn box_w_slot_volume_and_mass_are_those_their_trims_bound() {
     // Pzx and Pxy (the goldens' `fillet_executive_p3` row `source-file-box_w_slot-all-edges`).
     // The reference checks below hold it as they held main's. With the planar faces' straight
     // trims integrated by one exact 3-point Gauss piece a level (tangency-labs/solidcore#3325)
-    // in place of adaptive rules that were exact on them too, Pyz moved by 1 ulp.)
+    // in place of adaptive rules that were exact on them too, Pyz moved by 1 ulp.
+    // With the 15-point rule on a piece before it is halved (#3058), Pxy moved by 1 ulp.)
     let new_row = [
         5.9143900085495815,
         0.6807481066067114,
@@ -1210,7 +1216,7 @@ fn box_w_slot_volume_and_mass_are_those_their_trims_bound() {
         3.0415735197486984,
         -0.029630896962770825,
         0.2699966591720852,
-        -0.2988359495457321,
+        -0.29883594954573217,
     ];
     let old_row = [
         5.9143899129759,

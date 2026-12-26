@@ -1038,7 +1038,8 @@ fn half_a_ball_costs_few_evaluations_round_its_pole() {
         "{}",
         p.volume
     );
-    assert!(evaluations <= 8_000, "{evaluations} iso evaluations");
+    // 14 160 (the 7-point rule alone took 119 220)
+    assert!(evaluations <= 20_000, "{evaluations} iso evaluations");
 }
 
 /// A tetrahedron stitched from the four planar triangles of `v`.
