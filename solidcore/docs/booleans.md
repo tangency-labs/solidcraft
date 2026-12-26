@@ -113,6 +113,14 @@ union leaves such a copy apart. Left as copies, the other operand's edge along t
 to one copy only, the face sets flood across the other, and a union filling a notch beside the line
 lost a solid to the outside (refused by the leak check of §8).
 
+One face can run along a copy in both directions, so gluing it before the imprint would
+make a crack on a shared edge. The imprint can split that face in two. When a coincident
+face pair takes an edge mate from another matched face, `fix_face_coincidence` checks the
+two copies again with the same whole-curve and distinct-face tests. If they can now share
+an edge, both pairs keep their match. Otherwise, at a rib tangent to a boss, the rib and
+the boss took the wedge's tip edge from each other on successive passes
+(`a_rib_extended_to_the_boss_it_touches_joins_both_wedges` in `solidcore-ops/tests/boolean.rs`).
+
 **The region of a copied face.** `make_faceuse` builds a face only in a region that every edge
 it already shares with A borders. In a difference, where the region found for an unmated face of B
 is none of those (`region_cannot_take_face`, `merge/p1.rs`), it was read wrong at a single edge,

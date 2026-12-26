@@ -1055,23 +1055,23 @@ fn copy_of(k: &Kernel, b: &Brep, e: EdgeId, cracks: Cracks) -> Result<Option<Tou
     }))
 }
 
-/// [`glue_self_touching_edges`] of the copies that share their two vertices: the pairs glued,
-/// `(surviving, deleted)`, all of them or none ([`glue_all_or_none`]).
-fn glue_copies_sharing_ends(
-    k: &mut Kernel,
-    b: &mut Brep,
+/// The copies in a set of edges that can share one edge without making a crack.
+/// A face split by the imprint can leave copies eligible that were cracks before it.
+pub(super) fn copies_sharing_ends(
+    k: &Kernel,
+    b: &Brep,
+    edges: &[EdgeId],
     cracks: Cracks,
-) -> Result<Vec<(EdgeId, EdgeId)>> {
+) -> Result<Vec<GluePair>> {
     use std::collections::BTreeMap;
 
-    use crate::topology::brep::p7::glue_edges_general;
     use crate::topology::edge;
 
     let tol = b.tolerance();
     // Every edge with a curve and two vertices, by vertex pair.
     let mut touches: Vec<TouchingEdge> = Vec::new();
     let mut buckets: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
-    for &e in b.edge_list() {
+    for &e in edges {
         let data = b.edge(e)?;
         if data.curve.is_none() {
             continue;
@@ -1120,25 +1120,18 @@ fn glue_copies_sharing_ends(
         // written so that a NaN bound or tolerance refuses
         Ok(coincidence_bound(cx, &dx.interval, cy, &dy.interval).is_some_and(|d| d <= tol))
     };
-    let pairs = copy_pairs(&touches, &crowded, |x, y| coincide(b, x, y))?;
-    let glued = glue_all_or_none(
-        k,
-        b,
-        &pairs,
-        |k, b, &(surviving, to_delete, orientation), env| {
-            glue_edges_general(
-                k,
-                b,
-                Some(surviving),
-                orientation,
-                0.0,
-                true,
-                Some(to_delete),
-                None,
-                env,
-            )
-        },
-    )?;
+    copy_pairs(&touches, &crowded, |x, y| coincide(b, x, y))
+}
+
+/// [`glue_self_touching_edges`] of the copies that share their two vertices: the pairs glued,
+/// `(surviving, deleted)`, all of them or none ([`glue_all_or_none`]).
+fn glue_copies_sharing_ends(
+    k: &mut Kernel,
+    b: &mut Brep,
+    cracks: Cracks,
+) -> Result<Vec<(EdgeId, EdgeId)>> {
+    let pairs = copies_sharing_ends(k, b, b.edge_list(), cracks)?;
+    let glued = glue_all_or_none(k, b, &pairs, glue_pair)?;
     // all or none: every pair, or none when a pair failed
     Ok(if glued == pairs.len() {
         pairs
@@ -1156,6 +1149,26 @@ type GluePair = (
     EdgeId,
     crate::nurbs::b_spline_surface_n_lib::p2::OrientType,
 );
+
+/// Unite a pair certified by [`copies_sharing_ends`] in the caller's notification scope.
+pub(super) fn glue_pair(
+    k: &mut Kernel,
+    b: &mut Brep,
+    &(surviving, to_delete, orientation): &GluePair,
+    env: &mut crate::topology::edge::NotifyEnv<'_>,
+) -> Result<()> {
+    crate::topology::brep::p7::glue_edges_general(
+        k,
+        b,
+        Some(surviving),
+        orientation,
+        0.0,
+        true,
+        Some(to_delete),
+        None,
+        env,
+    )
+}
 
 /// Runs `glue` on every pair, all or nothing ([`glue_self_touching_edges`]'s errors): the
 /// operand and `k.upstream_ub_passed` are saved first, and when a pair fails they

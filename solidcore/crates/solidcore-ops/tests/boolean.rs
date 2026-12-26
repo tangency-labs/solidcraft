@@ -22353,3 +22353,49 @@ fn a_split_arc_ending_a_hair_off_a_knot_keeps_its_trims_on_its_interval() {
         cut.to_record().unwrap();
     }
 }
+
+/// #40229: the flat end of a rib touches the boss along a generator. Extending it to
+/// the cylinder fills the rectangle less the integral of sqrt(r² - x²) over [-6, 6].
+#[test]
+fn a_rib_extended_to_the_boss_it_touches_joins_both_wedges() {
+    all_fixes();
+    let slab = make_box([-40.0, -40.0, 0.0], [80.0, 120.0, 10.0]).unwrap();
+    let boss = solidcore_ops::make_cylinder([0.0, 0.0, 10.0], 26.0, 32.0).unwrap();
+    let rib = make_box([-6.0, 26.0, 10.0], [12.0, 40.0, 26.0]).unwrap();
+    let base = union_all(vec![slab, boss.copy().unwrap()]).unwrap();
+    let part = union_all(vec![base, rib]).unwrap();
+    // As in the document, the contact line has separate edge uses on the rib and
+    // the boss. The cylindrical face runs down its copy and back up it.
+    let part = Body::from_record(&part.to_record().unwrap().0, true)
+        .unwrap()
+        .0;
+    let prism = make_box([-6.0, 0.0, 10.0], [12.0, 26.0, 26.0]).unwrap();
+    let wedges = boolean(prism, boss, BooleanOp::Subtract).unwrap().unwrap();
+    let before = 80.0 * 120.0 * 10.0 + PI * 676.0 * 32.0 + 12.0 * 40.0 * 26.0;
+    #[allow(clippy::disallowed_methods)] // closed-form test expectation for the two wedges
+    let added = 26.0 * (312.0 - 6.0 * det::sqrt(640.0) - 676.0 * det::asin(6.0 / 26.0));
+    assert!(near(volume(&part), before));
+    assert!(near(volume(&wedges), added));
+    // To Object supplies each solid separately. Joining both as one tool would
+    // hide the conflict at the tip of the first wedge.
+    let record = wedges.to_record().unwrap().0;
+    let mut operands = vec![part];
+    for region in record.material_regions() {
+        operands.push(
+            Body::from_record(&record.part(&[region]).unwrap().brep, true)
+                .unwrap()
+                .0,
+        );
+    }
+    assert_eq!(operands.len(), 3);
+    let mut reversed: Vec<_> = operands.iter().map(|b| b.copy().unwrap()).collect();
+    reversed.swap(0, 1);
+    for tools in [operands, reversed] {
+        let joined = union_all(tools).unwrap();
+        let report = joined.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{}", report.text);
+        assert_eq!(joined.solid_count().unwrap(), 1);
+        let got = volume(&joined);
+        assert!((got - (before + added)).abs() < 1e-6, "{got}");
+    }
+}
