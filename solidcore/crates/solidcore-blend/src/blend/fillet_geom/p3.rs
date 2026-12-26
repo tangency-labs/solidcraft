@@ -107,6 +107,7 @@ use crate::error::blend::{BlendFailure, FilletSetUp};
 use crate::error::{ignored, EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::geom_utility::p1::line_closest_point;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
+use crate::geom::vector2d::Point2;
 use crate::intersect::surface_intersector::p1::{IntersectionPointType, SrfIndex, TsectPnt};
 use crate::intersect::surface_intersector::p4::PointIntersectionOptions;
 use crate::kernel::Kernel;
@@ -149,6 +150,18 @@ const fn srf(i: usize) -> SrfIndex {
     } else {
         SrfIndex::Second
     }
+}
+
+/// The ends of a curve in the parameters that is one straight piece.
+fn uv_line_ends(uv: &Curve) -> Option<[Point2; 2]> {
+    let CurveKind::BSpline(line) = uv.kind() else {
+        return None;
+    };
+    let (points, _) = line.control_polygon().ok()?;
+    let [start, end] = points.as_slice() else {
+        return None;
+    };
+    Some([Point2::new(start.x, start.y), Point2::new(end.x, end.y)])
 }
 
 /// `smos_Min(a, b)`: `a < b ? a : b`.
@@ -739,7 +752,38 @@ impl FilletBrep {
         let Some(uv) = drawn.uv_curve1 else {
             return Ok(None);
         };
-        let curve = if let Some(curve) = drawn.curve_3d {
+        let surfaces = [on, across];
+        if drawn.curve_3d.is_none() {
+            // not upstream (solidcraft#40416): a line straight in the parameters turns where
+            // the surface changes its scale, and past what an edge's curve may turn there the
+            // line that keeps its heading is the edge, where it is proved too
+            let steady = match uv_line_ends(&uv) {
+                Some(ends) => ignored(super::steady_line::steady_line(k, on, ends))?.flatten(),
+                None => None,
+            };
+            if let Some(steady) = steady {
+                let found = self.edge_along(k, [start, end], surfaces, steady, None, tol);
+                if let Some(Some(found)) = ignored(found)? {
+                    return Ok(Some(found));
+                }
+            }
+        }
+        self.edge_along(k, [start, end], surfaces, uv, drawn.curve_3d, tol)
+    }
+
+    /// [`Self::line_on_one_fillet`] along the curve `uv` in the parameters of `on`: `curve`, or
+    /// `uv` lifted to space, that trim and the one proved on `across`. `None` where the curve
+    /// does not run from `start` to `end`.
+    fn edge_along(
+        &self,
+        k: &Kernel,
+        [start, end]: [VertexId; 2],
+        [on, across]: [&Surface; 2],
+        uv: Curve,
+        curve: Option<Curve>,
+        tol: f64,
+    ) -> Result<Option<(Curve, Curve, Curve)>> {
+        let curve = if let Some(curve) = curve {
             curve
         } else {
             let domain = on.natural_uv_domain_with_nurb(k)?;
