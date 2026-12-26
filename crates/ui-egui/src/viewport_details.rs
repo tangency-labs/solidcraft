@@ -75,6 +75,7 @@ pub(crate) fn primary(effect: &StatusItem) -> &'static str {
         StatusSetting::Accessibility { .. } => "direction",
         StatusSetting::Curvature { .. } => "radius",
         StatusSetting::Thickness { .. } => "min",
+        StatusSetting::Distance { .. } => "high",
         StatusSetting::Section { .. } => "offset",
         StatusSetting::Continuity { .. } => "record",
         StatusSetting::Isolate { .. } => "show",
@@ -198,6 +199,7 @@ pub(crate) fn description(app: &SolveApp, effect: &StatusItem) -> Details {
                 details.actions.push(("section_edit".into(), tr(msg!("ui.edit_section_analysis"))));
             }
         }
+        StatusSetting::Distance { .. } => crate::distance_map::describe(app, &effect.setting, &mut details),
         StatusSetting::Continuity { .. } => continuity_description(app, &mut details),
         StatusSetting::Isolate { .. } => {
             let shows = crate::viewport::ISOLATE_SHOWS;
@@ -451,6 +453,7 @@ pub(crate) fn edit_params(app: &SolveApp, effect: &StatusItem, id: &str, value: 
                 "angle_tolerance_deg":if id=="angle"{scalar(value)?}else{row.angle_tolerance_deg},
                 "curvature_tolerance_per_mm":if id=="curvature"{scalar(value)?*scale}else{row.curvature_tolerance_per_mm}}))
         }
+        StatusSetting::Distance { .. } => crate::distance_map::edit_params(app, &effect.setting, id, value),
         StatusSetting::Environment | StatusSetting::Isolate { .. } | StatusSetting::ControlNet { .. } => None,
     }
 }

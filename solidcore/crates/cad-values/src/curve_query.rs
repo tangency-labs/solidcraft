@@ -1,8 +1,9 @@
 //! Curve queries as data: where a curve is nearest a point or a ray ([`CurvePoint`],
 //! [`CurveRayPoint`]), where two curves cross ([`Crossing`]), where a curve meets a plane
-//! ([`PlaneSection`], [`PlanePart`]), what an imported cubic Bézier stands as ([`CubicStanding`],
-//! [`CubicPiece`]) and what a fit spline's bounds certify ([`FitSplineBounds`]). Plain data: the
-//! queries themselves are the kernel's, through solidcore-ops' `curve` and `curve_fit`.
+//! ([`PlaneSection`], [`PlanePart`]), how far a curve lies from another all along it
+//! ([`CurvesApart`]), what an imported cubic Bézier stands as ([`CubicStanding`], [`CubicPiece`]) and
+//! what a fit spline's bounds certify ([`FitSplineBounds`]). Plain data: the queries themselves are
+//! the kernel's, through solidcore-ops' `curve`, `curves_apart` and `curve_fit`.
 use serde::{Deserialize, Serialize};
 
 use crate::{Vec2, Vec3};
@@ -72,6 +73,55 @@ pub struct PlanePart {
     pub interval: [f64; 2],
     /// The curve's points at the two ends of `interval`.
     pub ends: [Vec3; 2],
+}
+
+/// What a measurement of one curve against another is asked, in mm ([`CurvesApart`]).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ApartAsked {
+    /// The most length of the first curve between two stations; less for a curve that would have
+    /// fewer than 64 steps, more for one that would have more than 10 000.
+    pub spacing: f64,
+    /// How far past an end of the second curve a point still counts as opposite it.
+    pub past: f64,
+    /// The farthest a point may lie from the second curve to be compared with it.
+    pub within: Option<f64>,
+}
+
+/// A station of the first of two curves and the nearest point of the second.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ApartStation {
+    /// The piece of the first curve the station is on.
+    pub piece: usize,
+    /// The length of that piece from the station before it; 0 at the piece's first.
+    pub step: f64,
+    /// The station.
+    pub point: Vec3,
+    /// The nearest point of the second curve.
+    pub foot: Vec3,
+    /// How far apart they are: no sign, a curve in space has no side. Past an end of the second
+    /// curve, by no more than asked, the distance across the end's direction.
+    pub distance: f64,
+    /// Whether the two are compared here: not past an end of the second curve by more than asked,
+    /// nor farther from it than asked.
+    pub compared: bool,
+}
+
+/// How far one curve lies from another, all along it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CurvesApart {
+    /// The stations, piece by piece and in order along each: one at each end of a stretch
+    /// compared, and one at the largest distance.
+    pub stations: Vec<ApartStation>,
+    /// Which of them has the largest distance compared; `None` where nothing is.
+    pub largest: Option<usize>,
+    /// The mean distance over the length compared; `None` where nothing is.
+    pub mean: Option<f64>,
+    /// The first curve's length.
+    pub length: f64,
+    /// How much of that length is compared.
+    pub compared: f64,
+    /// The spacing measured at.
+    pub spacing: f64,
 }
 
 /// What a cubic Bézier curve on `[0, 1]`, the curve a profile cubic is built as, stands as in
