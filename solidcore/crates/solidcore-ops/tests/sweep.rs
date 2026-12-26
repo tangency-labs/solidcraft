@@ -8285,6 +8285,178 @@ fn loft_strip_without_area_finds_curves_on_one_line() {
     assert_eq!(loft_strip_without_area(&[arc(), arc()], 1, 1e-6), None);
 }
 
+/// A sheet loft whose section slides along one of its own straight lines
+/// (tangency-labs/solidcraft#32998): the strip between that line's two copies is a line, so it
+/// gets no face, and the strips beside it are made and traced as they are without it. It failed
+/// with a bare status 1001. An L slid by `d` along its first leg leaves the 10 by `d` strip of the
+/// second (also where the legs differ in length: 10 by 8), at degree 2 through three of them the
+/// 10 by 20 one; a staircase slid along its treads leaves its two risers' strips, 5 by 4 and 7 by
+/// 4, and a U slid along its middle its two sides', apart. Two squares hinged on their common
+/// side leave two triangles of 50 and the far side, 10 by 10 sqrt 2. Two sections on one line
+/// have no strip with an area, and are still refused.
+#[test]
+fn a_loft_sheet_leaves_out_a_strip_on_a_line() {
+    // the sections, the degree, the area and the columns that make a face
+    type Case = (&'static str, Vec<Vec<Curve>>, u32, f64, Vec<usize>);
+    rig_fixes();
+    let chain = |pts: &[[f64; 2]], d: f64| -> Vec<Curve> {
+        pts.windows(2)
+            .map(|w| line([w[0][0] + d, w[0][1], 0.0], [w[1][0] + d, w[1][1], 0.0]))
+            .collect()
+    };
+    let ell = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]];
+    let short = [[0.0, 0.0], [8.0, 0.0], [8.0, 10.0]];
+    let stairs = [
+        [0.0, 0.0],
+        [10.0, 0.0],
+        [10.0, 5.0],
+        [20.0, 5.0],
+        [20.0, 12.0],
+    ];
+    let u = [[0.0, 10.0], [0.0, 0.0], [10.0, 0.0], [10.0, 10.0]];
+    let base = polygon(&[
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.0, 10.0, 0.0],
+        [0.0, 10.0, 0.0],
+    ]);
+    let up = polygon(&[
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.0, 0.0, 10.0],
+        [0.0, 0.0, 10.0],
+    ]);
+    let cases: Vec<Case> = vec![
+        (
+            "an L by its leg",
+            vec![chain(&ell, 0.0), chain(&ell, 10.0)],
+            1,
+            100.0,
+            vec![1],
+        ),
+        (
+            "an L by less",
+            vec![chain(&ell, 0.0), chain(&ell, 3.0)],
+            1,
+            30.0,
+            vec![1],
+        ),
+        (
+            "an L back over its leg",
+            vec![chain(&ell, 0.0), chain(&ell, -4.0)],
+            1,
+            40.0,
+            vec![1],
+        ),
+        (
+            "legs of two lengths",
+            vec![chain(&ell, 0.0), chain(&short, 10.0)],
+            1,
+            80.0,
+            vec![1],
+        ),
+        (
+            "three Ls",
+            vec![chain(&ell, 0.0), chain(&ell, 10.0), chain(&ell, 20.0)],
+            2,
+            200.0,
+            vec![1],
+        ),
+        (
+            "stairs",
+            vec![chain(&stairs, 0.0), chain(&stairs, 4.0)],
+            1,
+            48.0,
+            vec![1, 3],
+        ),
+        (
+            "a U by its middle",
+            vec![chain(&u, 0.0), chain(&u, 3.0)],
+            1,
+            60.0,
+            vec![0, 2],
+        ),
+        (
+            "a hinge",
+            vec![base, up],
+            1,
+            100.0 + 100.0 * 2f64.sqrt(),
+            vec![1, 2, 3],
+        ),
+    ];
+    for (case, sections, degree, area, columns) in cases {
+        let n = sections[0].len();
+        let (b, sources) = loft_sheet(&sections, degree).unwrap_or_else(|e| panic!("{case}: {e}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{case}: {}", report.text);
+        assert!(rel(b.area(1e-9).unwrap(), area) < 1e-9, "{case}");
+        let mut made: Vec<usize> = Vec::new();
+        for curves in sources.unwrap_or_else(|| panic!("{case}: not traced")) {
+            let k = curves[0];
+            let column: Vec<usize> = (0..sections.len()).map(|s| s * n + k).collect();
+            assert_eq!(curves, column, "{case}");
+            made.push(k);
+        }
+        made.sort_unstable();
+        assert_eq!(made, columns, "{case}: the strips with an area");
+    }
+    let on_x = |d: f64| vec![line([d, 0.0, 0.0], [d + 10.0, 0.0, 0.0])];
+    assert!(loft_sheet(&[on_x(0.0), on_x(10.0)], 1).is_err());
+}
+
+/// Where a strip on a line is left out and one wall is left, that wall is the loft's only one, so
+/// the check for a loft that folds (tangency-labs/solidcraft#33629) judges it. An L whose second
+/// leg runs down where the first section's runs up: every ruling between the two legs passes the
+/// line of the first ones, and the loft is refused as folding. Two half discs of radius 5 hinged
+/// on their straight side: the wall between the arcs narrows to a point at both ends without
+/// folding, and builds. It is `(5 cos t, 5 (1 - u) sin t, 5 u sin t)`, so its area is 25 times the
+/// integral of `sqrt(2 - x^2)` over x from -1 to 1, 25 (1 + pi / 2). Two lines on one line have no
+/// strip with an area. Run the other way, or centred on the first, the second one can still get a
+/// face (where a direction of the surface vanishes, the kernel does not take it for a curve): then
+/// the full check, which a caller asks for, refuses the sheet.
+#[test]
+fn a_loft_sheet_left_with_one_wall_is_refused_only_where_that_wall_folds() {
+    rig_fixes();
+    let ell = |x: f64, leg: f64| {
+        vec![
+            line([x, 0.0, 0.0], [x + 10.0, 0.0, 0.0]),
+            line([x + 10.0, 0.0, 0.0], [x + 10.0, leg, 0.0]),
+        ]
+    };
+    assert_eq!(
+        loft_sheet(&[ell(0.0, 10.0), ell(10.0, -4.0)], 1).err(),
+        Some(Error::Refused {
+            operation: "loft",
+            reason: "the loft's walls fold",
+        })
+    );
+    let half = |axis: [f64; 3]| {
+        vec![
+            line([-5.0, 0.0, 0.0], [5.0, 0.0, 0.0]),
+            Curve::Arc {
+                center: [0.0; 3],
+                axis,
+                reference: [1.0, 0.0, 0.0],
+                radius: 5.0,
+                start: 0.0,
+                end: PI,
+            },
+        ]
+    };
+    let (b, sources) = loft_sheet(&[half(Z), half([0.0, -1.0, 0.0])], 1).unwrap();
+    assert_eq!(sources, Some(vec![vec![1, 3]]));
+    assert!(rel(b.area(1e-9).unwrap(), 25.0 * (1.0 + FRAC_PI_2)) < 1e-6);
+    let on_x = |a: f64, b: f64| vec![line([a, 0.0, 0.0], [b, 0.0, 0.0])];
+    for second in [on_x(10.0, 0.0), on_x(20.0, 10.0), on_x(2.0, 8.0)] {
+        if let Ok((b, _)) = loft_sheet(&[on_x(0.0, 10.0), second.clone()], 1) {
+            let sound = b
+                .check(CheckLevel::All)
+                .is_ok_and(|report| report.is_valid());
+            assert!(!sound, "a sheet on one line, to {second:?}");
+        }
+    }
+}
+
 /// A loft sheet between two opposite-running coplanar lines forms a self-crossing
 /// bowtie ruled surface (`S(u, v) = (1 - u) * L0(v) + u * L1(v)` with `S_u × S_v = 0`
 /// along `u = 0.5`) and must be refused rather than returning an invalid zero-area face (#33629).

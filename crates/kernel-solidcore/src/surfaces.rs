@@ -3603,8 +3603,8 @@ pub use solidcraft_kernel_api::op_values::{SpaceLoftPoint, SpaceLoftSection};
 /// # Errors
 /// [`KernelError::TooLarge`] for a section of more than 4096 pieces, or more curves in all the
 /// sections and stations than the skin takes (`solidcore_ops::sweep::MAX_CURVES`);
-/// [`KernelError::DegenerateStrip`] for two curves of next sections on one straight line (a strip
-/// with no area), without rails; invalid input
+/// [`KernelError::DegenerateStrip`] for two curves of next open sections on one straight line (a
+/// strip with no area), without rails; invalid input for sections with such strips only, and
 /// for fewer than 2 or more than 50 sections, an empty one, open and closed sections together,
 /// or a closed one with no area; not supported yet ([`KernelError::Failed`]): closed sections
 /// with rails, and a closed 3D section with a curve square to its mean plane or a rational
@@ -3853,10 +3853,10 @@ fn lofted_sheet_space(
         )));
     }
     // A strip whose two curves lie on one line (a section moved along its own straight piece) has
-    // no area: refused by its kind before skinning, which would fail on it without saying why.
-    // Without rails the rows are the sections; with them (stations between) the skin's own
-    // refusal stands, as it always did. The skin leaving such a strip out is #32998.
+    // no area, and the skin leaves it out (#32998). Open sections without rails are refused by
+    // its kind instead: a caller blends those, and designs keep that blend (#32055).
     if rails.is_empty()
+        && !all_closed
         && let Some((section, curve, column)) = imp::strip_without_area(&lofted)?
     {
         return Err(KernelError::DegenerateStrip { section, curve, column });
@@ -5012,9 +5012,6 @@ pub fn loft_sheet_space_connected(
             solidcore_ops::sweep::MAX_CURVES
         )));
     }
-    if let Some((section, curve, column)) = imp::strip_without_area(&lofted)? {
-        return Err(KernelError::DegenerateStrip { section, curve, column });
-    }
     let (r, sources) = imp::lofted(&lofted, [Default::default(); 2], false, homogeneous_spacing)?;
     // A first section on a plane says which side the walls face, as without connectors
     // ([`faced_at_section`]): the match keeps the way it runs.
@@ -6028,7 +6025,8 @@ mod imp {
     /// from (curve k of section s as s n + k), when the kernel traced them. SMLib's own check
     /// accepts it. `leaves` say how it leaves its first row and arrives at its last (#16528; both
     /// at their default, the sheet without them); `reversed` says the rows run from the section
-    /// given last, so a refusal names the end as given.
+    /// given last, so a refusal names the end as given. A strip between curves on one straight
+    /// line has no area and is left out; sections with no other strip are refused, saying so.
     /// [`lofted`] with square `ends` (#20545; at least one), in the order of the rows:
     /// solidcore's skin with those ends (`solidcore_ops::sweep::loft_sheet_with_ends`), checked as
     /// [`lofted`] checks its sheet.
@@ -6071,10 +6069,29 @@ mod imp {
         homogeneous_spacing: bool,
     ) -> Result<(Brep, Option<Vec<Vec<usize>>>)> {
         let build = |homogeneous| lofted_spaced(sections, leaves, reversed, homogeneous);
-        if homogeneous_spacing || !spacing_matters(sections) {
-            return build(homogeneous_spacing);
+        let made = if homogeneous_spacing || !spacing_matters(sections) {
+            build(homogeneous_spacing)
+        } else {
+            crate::smlib_sweeps::first_sound(build, |_| Ok(true), |_| Ok(true))
+        };
+        match made {
+            Err(e) if !matches!(e, KernelError::Stopped(_)) && no_strip_with_area(sections)? => Err(invalid(
+                "the loft has no area: every curve of its sections lies on one straight line with the curve it runs to in the next section; move or turn a section off that line",
+            )),
+            made => made,
         }
-        crate::smlib_sweeps::first_sound(build, |_| Ok(true), |_| Ok(true))
+    }
+
+    /// Whether every strip of the sheet [`lofted`] skins through its rows `sections` has no area
+    /// ([`strip_without_area`]).
+    fn no_strip_with_area(sections: &[Vec<solidcraft_geom::bspline::CurveN<4>>]) -> Result<bool> {
+        for k in 0..sections.first().map_or(0, Vec::len) {
+            let column: Vec<_> = sections.iter().map(|s| s.get(k).cloned().into_iter().collect()).collect();
+            if strip_without_area(&column)?.is_none() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// [`lofted`] with its rows spaced as `homogeneous_spacing` says.

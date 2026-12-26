@@ -1020,6 +1020,7 @@ impl PrimitiveCreation {
             degree,
             [SkinEnd::Free; 2],
             SkinStarts::default(),
+            false,
             new_faces,
             None,
         )
@@ -1042,6 +1043,10 @@ impl PrimitiveCreation {
     /// cyclic shift nearest the section before it (`align_section_loop`). Either would undo the
     /// match's pairing: the match winds by the planes' normals, not by that step.
     ///
+    /// With `leave_out_lines` a wall between curves on one straight line, which has no area, is
+    /// left out, and the walls beside it are made (tangency-labs/solidcraft#32998): for a skin
+    /// without caps, whose walls need not close. Where all of them lie on lines, none is left out.
+    ///
     /// # Errors
     ///
     /// Those of [`PrimitiveCreation::create_skin_from_faces`]; for a square end, those of
@@ -1059,6 +1064,7 @@ impl PrimitiveCreation {
         degree: usize,
         ends: [SkinEnd; 2],
         starts: SkinStarts,
+        leave_out_lines: bool,
         new_faces: &mut Vec<FaceId>,
         mut trace: Option<&mut SkinTrace>,
     ) -> Result<()> {
@@ -1496,7 +1502,12 @@ impl PrimitiveCreation {
                         .filter_map(move |&b| map.as_ref()?.get(b))
                 })
                 .collect();
-            a.skin_faces(brep, surface, domain, &vertices, &mut made)?;
+            let lines = if leave_out_lines {
+                Some(a.brep(brep)?.tolerance())
+            } else {
+                None
+            };
+            a.skin_faces(brep, surface, domain, &vertices, lines, &mut made)?;
             new_faces.extend_from_slice(&made);
             if trace.is_some() && untraced.is_none() {
                 let sections: Vec<&LoopSpans> = loop_spans
