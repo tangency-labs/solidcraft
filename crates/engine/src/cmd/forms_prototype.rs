@@ -759,9 +759,12 @@ fn project(s: &mut Session, p: &Value) -> Result<Value> {
         .into_iter()
         .map(|p| [p.x, p.y, p.z])
         .collect();
+    // Frozen points stay; they only help place the plane or line. Left in, a projection that moves
+    // every point by one map would place the whole Form, frozen points included.
+    let (vertices, positions) = form.without_frozen(&args.vertices, &positions)?;
     edit_with_derived_fit(form, tolerance, |form| match args.points {
-        params::ProjectionPoints::Control => form.set(&args.vertices, &positions, true),
-        params::ProjectionPoints::Surface => form.set_surface(&args.vertices, &positions, true),
+        params::ProjectionPoints::Control => form.set(&vertices, &positions, true),
+        params::ProjectionPoints::Surface => form.set_surface(&vertices, &positions, true),
     })?;
     Ok(form.inspect())
 }
@@ -790,14 +793,16 @@ fn smooth(s: &mut Session, p: &Value) -> Result<Value> {
             moving.extend([(id, shared), (partner, shared)]);
         }
     }
+    // Frozen points stay like the rim of a Form Surface, also between iterations. Left in, a smooth
+    // that moves every point by one map (a box shrinks) would place the whole Form with them.
     let fixed = form.profile.as_ref().map(|profile| profile.boundary()).unwrap_or_default();
-    let moving: Vec<_> = moving.into_iter().filter(|(id, _)| !fixed.contains(id)).collect();
+    let moving: Vec<_> = moving.into_iter().filter(|(id, _)| !fixed.contains(id) && !form.frozen.contains(id)).collect();
     let mode = if args.mode == params::SmoothMode::EvenOut { Smoothing::EvenOut } else { Smoothing::Smooth };
     let moved = smooth_points(&form.cage, form.hierarchy.as_ref(), &points, &moving, mode, args.strength, args.iterations)
         .map_err(|e| EngineError::Other(e.to_string()))?;
     if moved.is_empty() {
         return Err(EngineError::Other(
-            "nothing moves: the points are already in place or are held; the corners of a rim, sharp points, crease ends and the rim of a Form Surface always stay".into(),
+            "nothing moves: the points are already in place or are held; frozen points, the corners of a rim, sharp points, crease ends and the rim of a Form Surface always stay".into(),
         ));
     }
     let (ids, positions): (Vec<_>, Vec<_>) = moved.into_iter().map(|(id, p)| (id, [p.x, p.y, p.z])).unzip();
@@ -8755,7 +8760,7 @@ mod tests {
         let p = s.forms_prototype.as_ref().unwrap().control_positions()[id];
         [p.x, p.y, p.z].map(|v| (v * 1e9).round() / 1e9 + 0.0)
     }
-    const SMOOTH_NOTHING: &str = "nothing moves: the points are already in place or are held; the corners of a rim, sharp points, crease ends and the rim of a Form Surface always stay";
+    const SMOOTH_NOTHING: &str = "nothing moves: the points are already in place or are held; frozen points, the corners of a rim, sharp points, crease ends and the rim of a Form Surface always stay";
     #[test]
     fn smooth_steps_points_toward_their_neighbours_in_one_undo_step() {
         let mut s = smooth_sheet();

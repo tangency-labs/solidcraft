@@ -793,20 +793,23 @@ fn a_round_wider_than_its_faces_overflows_onto_its_tangent_sides() {
 
 /// A corner's rounds with a radius per edge, one wider than its faces: R21 with R5 on the other
 /// two edges at the corner. The R21 overflows, so it goes first; it takes both faces beside its
-/// edge, and with them the R5 edges, which lie on them and are gone: the body is R21's alone
-/// ([`a_round_wider_than_its_faces_overflows_onto_its_tangent_sides`]). (The same corner at one
+/// edge, and with them the R5 edges, which lie on them. Their own rounds still take off material
+/// the R21 leaves, and are built too (tangency-labs/solidcraft#33887): the body is R21's alone
+/// ([`a_round_wider_than_its_faces_overflows_onto_its_tangent_sides`]) less, for each, the integral
+/// over 0 < y < 5 of c (20 - z), c = 5 - √(25 - (5 - y)²) and z = 21 - √(441 - (y - 21)²), which is
+/// 27.203329 (the two don't meet: z(5) = 7.4 > 5). (The same corner at one
 /// radius as wide as the faces, and its fit, are the rig's
 /// fillets/477-fillet-cube-corner-rounds-as-wide-as-faces-* cases; no command takes a radius per
 /// edge.)
 #[test]
-fn a_corner_round_wider_than_its_faces_overflows_and_takes_the_corners_other_edges() {
+fn a_corner_round_wider_than_its_faces_overflows_beside_the_corners_other_rounds() {
     let b = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 20.0)).unwrap();
     let corner = [Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 10.0, 0.0), Vec3::new(0.0, 0.0, 10.0)];
     let sel: Vec<(Vec3, f64)> = corner.iter().copied().zip([21.0, 5.0, 5.0]).collect();
     let out = crate::blend_corner::fillet_radii(&b, &sel).unwrap();
     assert!(out.validity().is_empty(), "{:?}", out.validity());
-    let want = round_wider_than_its_faces();
-    assert!(rel(measure(&out).unwrap().volume, want) < 1e-9, "{} vs {want}", measure(&out).unwrap().volume);
+    let want = round_wider_than_its_faces() - 2.0 * 27.203_328_908;
+    assert!(rel(measure(&out).unwrap().volume, want) < 1e-7, "{} vs {want}", measure(&out).unwrap().volume);
 }
 
 #[test]
@@ -1944,6 +1947,48 @@ fn sphere_booleans() {
     // The box's 6 faces and the sphere's; its 12 edges, the rim circle and the sphere's seam down
     // to its pole; its 8 corners, the rim's vertex and the pole.
     assert_eq!((m.merged.faces, m.merged.edges, m.merged.vertices), (7, 14, 10));
+}
+
+/// The corner of a box within 0.0001 mm of a ball's axis in x and in y (#29854). The quarter it
+/// keeps built before a point beside a pole was read as off it, and must go on building: read so,
+/// the whole-face check misses a seam, and the boolean runs again as before. The other corner cuts
+/// the ball only with the point read as off the pole; it once came out 19,142 mm³ short.
+#[test]
+fn a_box_corner_beside_a_balls_poles_builds() {
+    let r = 1000.0_f64;
+    let ball = sphere(Vec3::ZERO, r).unwrap();
+    let whole = 4.0 / 3.0 * PI * r * r * r;
+    let slab = |h: f64| PI * (r * r * h - h * h * h / 3.0);
+    let wedge = |x: f64, y: f64| whole / 4.0 - (slab(x) + slab(y)) / 2.0 + 2.0 * r * x * y;
+    for (x, y, op, want) in [(5e-5, 5e-5, BoolOp::Intersect, wedge(5e-5, 5e-5)), (1e-4, -2e-5, BoolOp::Cut, whole - wedge(1e-4, -2e-5))] {
+        let tool = box_solid(Vec3::new(x, y, -2.0 * r), Vec3::new(2.0 * r, 2.0 * r, 2.0 * r)).unwrap();
+        // (checked at the end of the feature, as the app does)
+        let made = validating(Validation::EachFeature, || {
+            let made = boolean(&ball, &tool, op)?.unwrap();
+            check_kept(&made).map(|()| made)
+        });
+        let got = made.0.unwrap().volume_at(1e-7).unwrap();
+        assert!(rel(got, want) < 1e-10, "corner ({x}, {y}): {got} against {want}");
+    }
+}
+
+/// #29854: a box whose upright edge passes exactly the tolerance, 0.00002, beside a ball's axis, on
+/// a side that goes through it. The intersection built before a pole that far off an edge was kept
+/// from splitting it, and must go on building: refused so, it is done again with the split.
+#[test]
+fn a_box_corner_the_tolerance_off_a_balls_axis_meets_the_ball() {
+    for r in [5.0_f64, 10.0, 25.0] {
+        let ball = sphere(Vec3::ZERO, r).unwrap();
+        let h = 2e-5;
+        let want = PI * r * r * r / 3.0 + PI * (r * r * h - h * h * h / 3.0) / 2.0;
+        let tool = box_solid(Vec3::new(-h, 0.0, -2.0 * r), Vec3::new(2.0 * r, 2.0 * r, 2.0 * r)).unwrap();
+        let made = validating(Validation::EachFeature, || {
+            let made = boolean(&ball, &tool, BoolOp::Intersect)?.unwrap();
+            check_kept(&made).map(|()| made)
+        });
+        let got = made.0.unwrap().volume_at(1e-7).unwrap();
+        assert!(rel(got, want) < 1e-10, "radius {r}: {got} against {want}");
+    }
 }
 
 #[test]

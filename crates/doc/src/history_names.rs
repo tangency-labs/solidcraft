@@ -15,7 +15,8 @@
 //! the order of what they came from when that differs (exact), else by place (unverified). A face
 //! made of several (a
 //! coplanar join) takes one name and keeps the others as aliases: a reference to one of them is
-//! to a face that is no longer as it was picked, and finds nothing. A face a feature built from
+//! to a face that is no longer as it was picked, and finds nothing, but for a face a Combine left
+//! under the saved point (`name_lookup`, #40981). A face a feature built from
 //! several of its own roles (a side drawn in collinear pieces) has each of them as a name
 //! (synonyms): each names that very face. So does the name of a face that was pushed (Press Pull,
 //! an Extrude from a face into or out of its own body) name the face the push left, the extrude's
@@ -49,7 +50,8 @@ pub struct Names {
 pub(crate) struct FaceInfo {
     /// Names of the other faces merged into it. A reference to one of them is to a face that is
     /// not this one as it was picked: a feature's reference by one finds nothing, but for a
-    /// fillet's or chamfer's edge that can only be one edge of this face (`name_lookup`, #37119).
+    /// fillet's or chamfer's edge that can only be one edge of this face (`name_lookup`, #37119),
+    /// and a face of a body a Combine joined that the saved point lies on (#40981).
     pub aliases: Vec<String>,
     /// Other names of this very face: the roles besides its first of a face the feature that
     /// built it made from several (a side drawn in collinear pieces is one face, made by each).

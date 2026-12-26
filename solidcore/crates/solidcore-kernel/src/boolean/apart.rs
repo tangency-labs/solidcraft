@@ -35,6 +35,7 @@
 //!
 //! Deviations: not upstream.
 
+use crate::boolean::api_brep::{glue_self_touching_edges, Cracks};
 use crate::error::Result;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::tol::{brep_xsect_tol_3d, SmallTopoType};
@@ -76,8 +77,8 @@ pub enum Apart {
 /// gives [`Apart::NotProved`].
 pub fn union_if_apart(k: &mut Kernel, mut a: Brep, mut b: Brep) -> Result<Apart> {
     k.check_cancelled(OP)?;
-    crate::boolean::api_brep::glue_self_touching_edges(k, &mut a)?;
-    crate::boolean::api_brep::glue_self_touching_edges(k, &mut b)?;
+    glue_self_touching_edges(k, &mut a, Cracks::Left)?;
+    glue_self_touching_edges(k, &mut b, Cracks::Left)?;
     if !proved_apart(k, &a, &b)? {
         return Ok(Apart::NotProved(Box::new(a), Box::new(b)));
     }
@@ -390,7 +391,7 @@ fn faces_touch(k: &Kernel, b: &Brep, f: FaceId, g: FaceId) -> Result<bool> {
 /// other, satisfying [`proved_apart`]'s geometric separation proof.
 pub(crate) fn certified_union_box(k: &mut Kernel, b: &mut Brep) -> Result<Option<Extent3d>> {
     k.check_cancelled(OP)?;
-    crate::boolean::api_brep::glue_self_touching_edges(k, b)?;
+    glue_self_touching_edges(k, b, Cracks::Left)?;
     if probe(crate::topology::brep::p2::is_manifold_solid(b))? != Some(true) {
         return Ok(None);
     }
