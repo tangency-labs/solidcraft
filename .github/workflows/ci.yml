@@ -41,10 +41,9 @@
 # One full run per pull request, after its review. What starts what on a pull request:
 # - no `approved-for-ci` label (not cleared yet): Select checks, the format and repository checks and a
 #   quick compile;
-# - with it, every push: the format and repository checks and Clippy (SolidCore's too when solidcore/
-#   changes), nothing else;
-# - `full-ci`, added once the review of the head is done: everything a pull request tests, once, for that
-#   very head. The event of adding it starts the run, so a label left on from an older head does nothing
+# - with it, every push: the format and repository checks, nothing else;
+# - `full-ci`, added once the review of the head is done: everything a pull request tests, Clippy first, once, for
+#   that very head. The event of adding it starts the run, so a label left on from an older head does nothing
 #   after a push; remove it and add it again for the new head. A failed run is repeated with "Re-run failed
 #   jobs", which keeps the event. It counts only when bherbruck or jyviko adds it: from anyone else it
 #   starts no more than approved-for-ci does, and full-ci-label.yml takes it off again.
@@ -200,8 +199,6 @@ jobs:
       quick: ${{ steps.paths.outputs.quick }}
       # A pull request's one full run (the full-ci label was just added); true for nothing else.
       full_run: ${{ steps.paths.outputs.full_run }}
-      # An approved pull request's push: Clippy only, beside the format and repository checks.
-      lint: ${{ steps.paths.outputs.lint }}
       packages: ${{ steps.paths.outputs.packages }}
       oracle: ${{ steps.paths.outputs.oracle }}
       # The Python client's tests: approved pull requests and merge groups that touch the client, its
@@ -210,6 +207,11 @@ jobs:
       # alone), in Reference tests.
       python: ${{ steps.paths.outputs.python }}
       typescript: ${{ steps.paths.outputs.typescript }}
+      # The naming corpus test, otherwise nightly, in Native Linux tests: on every design
+      # (naming_corpus: a merge batch that changes an example design, or a change of the test), or on
+      # the designs a pull request changes (naming_designs).
+      naming_corpus: ${{ steps.paths.outputs.naming_corpus }}
+      naming_designs: ${{ steps.paths.outputs.naming_designs }}
       # A pull request that touches STEP code or STEP test files: Native Linux tests also runs the
       # STEP export byte test, which other pull requests leave to the merge queue.
       step_export: ${{ steps.paths.outputs.step_export }}
@@ -280,13 +282,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           native=false
-          lint=false
           full_run=false
           windows=false
           deps=false
           wasm=false
           solidcore=false
-          solidcore_lint=false
           python=false
           typescript=false
           full=true
@@ -369,6 +369,25 @@ jobs:
           # command schemas its bindings are generated from.
           typescript_paths() {
             if grep -qzE '^(typescript/|xtask/src/(typescript|python)\.rs$|scripts/ci/typescript-client\.sh$|crates/engine/src/schema/)' "$1"; then typescript=true; fi
+          }
+          # For a merge group: whether the NUL-separated paths in $1 reach the naming corpus test
+          # through its largest set of designs, the example designs, or change the test itself
+          # (naming_corpus). It then runs on every design.
+          naming_corpus_paths() {
+            if grep -qzE '^(examples/((acceptance|regressions|demo)/)?[^/]+\.json|apps/solidcraft-cli/tests/naming_corpus\.rs)$' "$1"; then naming_corpus=true; fi
+          }
+          # For a pull request: which of the NUL-separated paths in $1 are designs the naming corpus
+          # test reads (naming_designs, separated by spaces; the folders are those of `designs()` in
+          # apps/solidcraft-cli/tests/naming_corpus.rs). It then runs on those designs only. It runs
+          # on every design (naming_corpus) when the test itself changes, and when a design's path
+          # has a character that could not stand in that list.
+          naming_design_paths() {
+            local designs='^(apps/solidcraft-cli/tests/corpus/[^/]+\.solidcraft|examples/((acceptance|regressions|demo)/)?[^/]+\.json|tests/action_matrix/designs/[^/]+\.(json|sc)|crates/engine/src/tests/fixtures/[^/]+\.sc|tests/(hole_matrix/old-0\.9|taper/before-1014|projection/before-1508)/[^/]+\.json|tests/oracle/[^/]+/recipe\.json)$'
+            if grep -qzxF 'apps/solidcraft-cli/tests/naming_corpus.rs' "$1" || grep -zE "$designs" "$1" | grep -qzvE '^[A-Za-z0-9._/-]+$'; then
+              naming_corpus=true
+            else
+              naming_designs=$(grep -zE "$designs" "$1" | tr '\0' ' ') || naming_designs=
+            fi
           }
           # Whether the NUL-separated paths in $1 reach the STEP export byte test (step_export): the
           # STEP reader and writer in solidcore/ and in the kernel crates, the STEP files and saved
@@ -503,6 +522,7 @@ jobs:
               solidcore_paths "$RUNNER_TEMP/ci-paths"
               python_paths "$RUNNER_TEMP/ci-paths"
               typescript_paths "$RUNNER_TEMP/ci-paths"
+              naming_corpus_paths "$RUNNER_TEMP/ci-paths"
               # The native checks test what the group's diff reaches, as on a pull request
               # (scripts/ci/affected.py): the packages it changes and every package that depends on
               # them, or the whole workspace for anything that can reach every package (Cargo.toml,
@@ -590,6 +610,7 @@ jobs:
             python_paths "$RUNNER_TEMP/ci-paths"
             typescript_paths "$RUNNER_TEMP/ci-paths"
             step_export_paths "$RUNNER_TEMP/ci-paths"
+            naming_design_paths "$RUNNER_TEMP/ci-paths"
             # Pull requests build and test the touched packages and their dependents; nothing
             # selected means no code changed.
             select_packages "$RUNNER_TEMP/ci-paths"
@@ -663,21 +684,11 @@ jobs:
               python=false
               typescript=false
             elif [ "$full_run" != true ]; then
-              # Approved, not reviewed at this head yet: the fast checks. approved-for-ci added again,
-              # or full-ci from an account that may not start it, on a head whose Clippy passed has nothing
-              # to do.
-              echo "Fast checks only: the full run starts when full-ci is added to the reviewed head."
-              echo "The full tests run once, after review." >> "$GITHUB_STEP_SUMMARY"
-              lint=$native
-              solidcore_lint=$solidcore
-              if [ "$ADDED_LABEL" = approved-for-ci ] || [ "$ADDED_LABEL" = full-ci ]; then
-                linted=$(merge_state --linted | sed -n 's/^linted=//p')
-                if [ -n "$linted" ]; then
-                  echo "Clippy already passed on this head in $linted."
-                  lint=false
-                  solidcore_lint=false
-                fi
-              fi
+              # Approved, not reviewed at this head yet: the format and repository checks only. Clippy is the
+              # first step of the full run, whose tests wait for it. The merge tooling reads the notice.
+              echo "Repository checks only: the full run starts when full-ci is added to the reviewed head."
+              echo "Clippy runs with the full tests: once, after review." | tee -a "$GITHUB_STEP_SUMMARY"
+              echo "::notice title=Checks::Clippy runs with the full tests: once, after review."
               native=false
               solidcore=false
               python=false
@@ -697,11 +708,9 @@ jobs:
             if [ -n "$release_pr" ]; then
               echo "Release $release_pr version PR: repository checks only; its merge batch runs the full suite."
               native=false
-              lint=false
               full_run=false
               quick=false
               solidcore=false
-              solidcore_lint=false
               python=false
               typescript=false
               deps=false
@@ -780,7 +789,7 @@ jobs:
           fi
           # SolidCore checks: all of them wherever the batch, main or a hand-started run tests SolidCore.
           # A pull request's full run leaves the wasm compile, cargo-deny and the publish dry run (like
-          # the doctests and the build on its own, below) to its batch; its pushes run the lint alone.
+          # the doctests and the build on its own, below) to its batch.
           # Except cargo-deny when it changes SolidCore's dependencies or their rules: the workspace's
           # check never sees those, and a licence or a source is for the review, not the batch.
           solidcore_checks=
@@ -791,12 +800,9 @@ jobs:
             fi
           elif [ "$solidcore" = true ]; then
             solidcore_checks='["fmt and clippy", "kernel rig", "wasm", "deny", "publish dry run"]'
-          elif [ "$solidcore_lint" = true ]; then
-            solidcore_checks='["fmt and clippy"]'
           fi
           {
             echo "native=$native"
-            echo "lint=$lint"
             echo "full_run=$full_run"
             echo "solidcore_checks=$solidcore_checks"
             echo "loopback=$loopback"
@@ -805,6 +811,8 @@ jobs:
             echo "oracle=$oracle"
             echo "python=$python"
             echo "typescript=$typescript"
+            echo "naming_corpus=${naming_corpus:-false}"
+            echo "naming_designs=${naming_designs:-}"
             echo "step_export=${step_export:-false}"
             echo "doctests=$doctests"
             echo "deps=$deps"
@@ -933,6 +941,8 @@ jobs:
         run: python3 -I scripts/ci/test_warm_target.py
       - name: Merge-of-main detection self-test
         run: python3 -I scripts/ci/test_main_merge.py
+      - name: SolidCore result check self-test
+        run: python3 -I scripts/ci/test_solidcore_result.py
       - name: Early start of the tests
         run: python3 -I scripts/ci/test_early_tests.py
       - name: Release version PR detection self-test
@@ -1006,7 +1016,7 @@ jobs:
   clippy:
     name: Native Linux Clippy
     needs: changes
-    if: github.event_name == 'pull_request' && (needs.changes.outputs.native == 'true' || needs.changes.outputs.lint == 'true')
+    if: github.event_name == 'pull_request' && needs.changes.outputs.native == 'true'
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}
     timeout-minutes: ${{ vars.CI_RUNNER && 90 || 40 }}
     steps: &clippy-steps
@@ -1057,10 +1067,12 @@ jobs:
       # cargo pass in this job, on the same warm target/ disk (main's run seals the stub build's
       # artifacts
       # with the rest). About 2 minutes warm; about 9 more on a cold disk, which the job's timeout
-      # (40, was 30) allows for.
+      # (40, was 30) allows for. A pull request runs only the last pass, which compiles both roots and
+      # every test: `cargo xtask kernel-stub` runs in the batch that lands it (every batch that reaches
+      # code runs this job), on main and in the nightly.
       - name: Stub kernel build
         run: |
-          cargo xtask kernel-stub
+          if [ "$GITHUB_EVENT_NAME" != pull_request ]; then cargo xtask kernel-stub; fi
           cargo check -p solidcraft-kernel -p solidcraft-exchange -p solidcraft-cli -p solidcraft -p solidcraft-engine \
             -p solidcraft-doc -p solidcraft-io -p solidcraft-ui-egui \
             --no-default-features --features solidcraft-cli/kernel-stub,solidcraft/kernel-stub --tests --locked
@@ -1348,6 +1360,9 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           FULL: ${{ needs.changes.outputs.full }}
           PACKAGES: ${{ needs.changes.outputs.packages }}
+          NAMING_CORPUS: ${{ needs.changes.outputs.naming_corpus }}
+          # Read by the naming corpus test too: the designs it checks, or all of them when empty.
+          NAMING_CORPUS_DESIGNS: ${{ needs.changes.outputs.naming_designs }}
           STEP_EXPORT: ${{ needs.changes.outputs.step_export }}
           WARM_DISK: ${{ steps.target.outputs.warm }}
         run: |
@@ -1391,6 +1406,13 @@ jobs:
             scope=(); for p in $PACKAGES; do scope+=(-p "$p"); done
             read -ra pkgs <<< "$PACKAGES"
             flags=$(python3 -I scripts/ci/affected.py --test-targets "${pkgs[@]}"); read -ra kinds <<< "$flags"
+          fi
+          # A batch that changes an example design runs the whole naming corpus too (nightly otherwise):
+          # a design it cannot load or name then fails its batch, not the next nightly run. A pull
+          # request that adds or changes a design of the corpus runs it on those designs
+          # (NAMING_CORPUS_DESIGNS), so such a design fails there and not in a batch.
+          if { [ "$EVENT_NAME" = pull_request ] || [ "$profile" = ci-merge ]; } && { [ "$NAMING_CORPUS" = true ] || [ -n "$NAMING_CORPUS_DESIGNS" ]; }; then
+            base="($base) | (package(=solidcraft-cli) & binary(=naming_corpus))"
           fi
           # A pull request that touches STEP code or STEP test files also runs the STEP export byte
           # test (1 to 2.5 minutes), one of the heavy tests `default()` leaves out: a changed digest then
@@ -2183,7 +2205,6 @@ jobs:
           QUEUE_TESTED: ${{ needs.changes.outputs.queue_tested }}
           RELEASE_BATCH: ${{ needs.changes.outputs.release_batch }}
           NATIVE: ${{ needs.changes.outputs.native }}
-          LINT: ${{ needs.changes.outputs.lint }}
           SOLIDCORE_CHECKS: ${{ needs.changes.outputs.solidcore_checks }}
           QUICK: ${{ needs.changes.outputs.quick }}
           QUICK_COMPILE: ${{ needs.quick-compile.result }}
@@ -2239,10 +2260,6 @@ jobs:
           # An unapproved pull request: the heavy jobs are skipped on purpose.
           if [ "$QUICK" = true ]; then
             test "$QUICK_COMPILE" = success
-          fi
-          # An approved pull request's push: the fast checks.
-          if [ "$LINT" = true ]; then
-            test "$CLIPPY" = success
           fi
           if [ -n "$SOLIDCORE_CHECKS" ]; then
             test "$SOLIDCORE" = success

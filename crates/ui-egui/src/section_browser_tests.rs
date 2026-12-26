@@ -201,6 +201,24 @@ fn edit_starts_from_the_section_as_it_was_left() {
     assert!(plane.is_empty());
 }
 
+/// An emptied Distance or Slice thickness field is zero, as it was before the command refused
+/// an empty text.
+#[test]
+fn an_emptied_distance_or_thickness_field_saves_as_zero() {
+    for sliced in [false, true] {
+        let mut h = harness();
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+        h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "XZ".into(), feature: None }];
+        h.app.start("inspect.section");
+        if let Some(crate::dialogs::Kind::Section { offset, slice, thickness, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            (*offset, *slice, *thickness) = (String::new(), sliced, " ".into());
+        }
+        ok(&mut h);
+        let cut = only_cut(&h);
+        assert!(cut.0.len() < 1e-9, "sliced {sliced}: {cut:?}");
+    }
+}
+
 /// A construction plane sets a fixed cut position when the section is saved.
 #[test]
 fn section_explains_when_it_copies_a_construction_plane() {

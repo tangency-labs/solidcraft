@@ -4602,8 +4602,7 @@ fn a_letter_the_kernel_takes_as_drawn_gets_no_corners() {
     }
 }
 
-/// At 3 and 5 mm the kernel refused M as drawn before it cut curves that turn sharply beside an
-/// end (#15301). The diagonal dips past the foot of the letter and
+/// At 3 and 5 mm the kernel refuses M as drawn. The diagonal dips past the foot of the letter and
 /// hooks back across the foot's own line, with its tightest spot past the crossing: a corner
 /// there leaves the crossing in, so the cut has to start before it. The letter is one body.
 #[test]
@@ -11023,27 +11022,37 @@ fn closed_control_point_spline_draws_and_extrudes_to_one_profile() {
 /// 4 x 3 x 2 plate (z = -1 to 1) and an outline on z = 0 extruded 2 up and joined to it (`Letter`).
 /// The outline is the 2 x 1 rectangle with the cubic x = 3t - t^3, y = h t^3 for its lower side.
 /// It was drawn with h = 0.5, which builds, and its last control point then moved to h = 0.01,
-/// where the cubic turns tightest just inside its end and 0.69.0 refused the extrude.
-///
-/// Under the cubic lies h/4, so the outline holds 2 - h/4, and the join adds the 1 mm of it above
-/// the plate's 24 mm^3. The design opens as saved, the note says that the plate came out
-/// differently, and Undo shows it with the letter. The bound is the 1e-6 mm modelling tolerance
-/// over the body's area (under 60 mm^2), far below the h/4 taken off.
+/// where the cubic turns tightest just inside its end and 0.69.0 refused the extrude. It is refused
+/// today too: the design opens with its plate and its error as they were saved, and nothing changes.
 #[test]
-fn an_outline_turning_sharply_beside_its_end_refused_by_0_69_0_extrudes_when_opened() {
-    let (plate, joined) = (24.0, 24.0 + 2.0 - 0.01 / 4.0);
+fn an_outline_turning_sharply_beside_its_end_refused_by_0_69_0_opens_as_saved() {
+    let plate = 24.0;
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extrude-sharp-beside-an-end-refused-0.69.0.sc");
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let refused = |s: &Session| s.model.results.iter().any(|r| r.name == "Letter" && r.error.is_some());
     run(&mut opened, "doc.open", json!({"path": path}));
-    assert!((volume(&mut opened) - plate).abs() < 1e-9, "shown as 0.69.0 saved it: {}", volume(&mut opened));
-    assert!(opened.model.results.iter().any(|r| r.name == "Letter" && r.error.is_some()), "0.69.0 refused the extrude");
+    assert!((volume(&mut opened) - plate).abs() < 1e-9 && refused(&opened), "shown as 0.69.0 saved it: {}", volume(&mut opened));
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Plate came out differently"), "{said}");
-    assert!((volume(&mut opened) - plate).abs() < 1e-9, "kept as saved: {}", volume(&mut opened));
-    run(&mut opened, "edit.undo", json!({}));
-    assert!((volume(&mut opened) - joined).abs() < 6e-5, "rebuilt: {} vs {joined}", volume(&mut opened));
-    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    assert!(!said.contains("came out differently"), "{said}");
+    assert!((volume(&mut opened) - plate).abs() < 1e-9 && refused(&opened), "made again the same: {}", volume(&mut opened));
+}
+
+/// `extrude-sharp-beside-an-end-built-after-0.72.0.sc` was saved by a development build after 0.72.0
+/// that cut such a curve in two (#36745), which is taken out again (#39440): the outline of the test
+/// above, with h = 0.01, extruded 2 mm. It holds 2 (2 - h/4) mm^3. The extrude is refused now; the
+/// design opens with its saved body, says that it is no longer built and keeps the body.
+#[test]
+fn an_outline_turning_sharply_beside_its_end_saved_built_keeps_its_body() {
+    let want = 2.0 * (2.0 - 0.01 / 4.0);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extrude-sharp-beside-an-end-built-after-0.72.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((volume(&mut opened) - want).abs() < 1.7e-5, "shown as saved: {}", volume(&mut opened));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Letter came out differently") && said.contains("no longer built"), "{said}");
+    assert!((volume(&mut opened) - want).abs() < 1.7e-5, "kept as saved: {}", volume(&mut opened));
 }
 
 /// #18075: a fillet reaches the corner symmetric to the one it rounds. Two corners tied by a
@@ -13399,38 +13408,6 @@ fn only_missing_glyphs_path_text_and_whitespace_font_warn_once_through_roundtrip
     assert_eq!(reopened_warn, warn);
 }
 
-/// #15301: a letter traced from an SVG was refused ("Bad CurveCusp") for a cubic whose last
-/// handle is very short: it turns tightest just inside its end. That is no cusp or
-/// self-intersection, and the outline extrudes exactly, whichever way the cubic was drawn.
-#[test]
-fn control_cubic_turning_sharply_beside_its_end_extrudes_to_derived_volume() {
-    // x(t) = 3t - t^3, y(t) = h t^3 on [0, 1]: x only grows, so the outline never meets itself.
-    // The radius of curvature is 1.5 ((1 - t^2)^2 + h^2 t^4)^1.5 / (h t), smallest near
-    // 1 - t = 5 h^2 / 12, inside the curve, where it is 1.5 h^2: 1.5e-4 mm for h = 0.01 and
-    // 1.5e-6 mm for h = 0.001, below the 2e-4 mm (the curve's 2 mm over 1e4) the check asks.
-    for (h, reversed) in [(0.01, false), (0.01, true), (0.001, false), (0.001, true)] {
-        let mut s = new_sketch();
-        let mut cubic = json!([[0, 0], [1, 0], [2, 0], [2, h]]);
-        if reversed {
-            cubic.as_array_mut().unwrap().reverse();
-        }
-        run(&mut s, "sketch.spline.control_point", json!({ "points": cubic }));
-        run(&mut s, "sketch.line", json!({"points": [[2, h], [2, 1], [0, 1], [0, 0]]}));
-        run(&mut s, "sketch.finish", json!({}));
-        run(&mut s, "solid.extrude", json!({"distance": 2, "operation": "new"}));
-        let measured = run(&mut s, "inspect.measure", json!({}));
-        let bodies = measured["bodies"].as_array().unwrap();
-        assert_eq!(bodies.len(), 1, "h {h}, reversed {reversed}: {measured}");
-        assert_eq!(bodies[0]["closed"], true, "h {h}, reversed {reversed}: {measured}");
-        // Under the cubic: the integral of y dx = h t^3 (3 - 3t^2) dt = h (3/4 - 3/6) = h/4.
-        // The outline holds the 2 x 1 rectangle less that, 2 mm high. The bound is the 1e-6 mm
-        // modelling tolerance over the solid's area (under 17 mm^2), far below the h/2 taken off.
-        let expected = 2.0 * (2.0 - h / 4.0);
-        let volume = bodies[0]["volume_mm3"].as_f64().unwrap();
-        assert!((volume - expected).abs() < 1.7e-5, "h {h}, reversed {reversed}: {volume} vs {expected} mm^3");
-    }
-}
-
 /// A coordinate of 1e12 is the right shape for a point, so the refusal names its size, not its
 /// shape. A scale factor outside 1e-9..1e6 is positive, so the refusal names the limits.
 #[test]
@@ -13518,4 +13495,45 @@ fn offset_names_owning_sketch_when_given_curve_ids_from_another_sketch() {
     let both = s.execute("sketch.offset", &json!({"curves": ["l1"], "distance": "2"})).unwrap_err().to_string();
     assert!(both.contains("unknown curve `l1`"), "{both}");
     assert!(both.contains("BaseSketch") && both.contains("EmptySketch"), "{both}");
+}
+
+/// #39672: deleting one copy of a sketch pattern turns the others into ordinary geometry; the reply
+/// names the pattern, from the Delete key's command too. Deleting every copy, the whole pattern or
+/// something outside it releases nothing.
+#[test]
+fn deleting_part_of_a_pattern_names_the_pattern_it_releases() {
+    let drawn = || {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 3}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 40], [10, 40]], "ids": ["apart"]}));
+        let made = run(&mut s, "sketch.pattern.rectangular", json!({"entities": ["c1"], "count": 4, "spacing": 10}));
+        let id = made["pattern"].as_str().unwrap().to_string();
+        let sketch = s.doc.sketch(s.active_sketch.unwrap()).unwrap();
+        let copies: Vec<String> = sketch.patterns[0].instances.iter().flat_map(|i| i.curves.clone()).filter(|c| c != "c1").collect();
+        assert_eq!(copies.len(), 3);
+        (s, id, copies)
+    };
+    let (_, _, copies) = drawn();
+    let everything: Vec<String> = copies.iter().cloned().chain(["c1".to_string()]).collect();
+    for (gone, releases) in [
+        (vec![copies[1].clone()], true),
+        (vec!["c1".to_string()], true),
+        (copies.clone(), false),
+        (everything, false),
+        (vec!["apart".to_string()], false),
+    ] {
+        let items: Vec<Value> = gone.iter().map(|id| json!({"type": "sketch_curve", "id": id})).collect();
+        for (command, params) in [("sketch.delete", json!({"entities": gone})), ("selection.delete", json!({"items": items}))] {
+            let (mut s, id, _) = drawn();
+            let reply = run(&mut s, command, params);
+            let named = reply.get("released_patterns").cloned();
+            assert_eq!(named, releases.then(|| json!([id])), "{command} {gone:?}: {reply}");
+        }
+    }
+    // The sketch goes in the same delete, and the copies left with it: nothing is released.
+    let (mut s, _, copies) = drawn();
+    let items = json!([{"type": "sketch_curve", "id": copies[1]}, {"type": "feature", "id": s.active_sketch.unwrap()}]);
+    let reply = run(&mut s, "selection.delete", json!({"items": items}));
+    assert!(s.active_sketch.is_none() && reply.get("released_patterns").is_none(), "{reply}");
 }

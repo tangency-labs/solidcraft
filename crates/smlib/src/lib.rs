@@ -362,7 +362,7 @@ impl std::fmt::Display for Error {
                 let at = format!("({:.4}, {:.4}, {:.4})", at[0], at[1], at[2]);
                 match why {
                     sweeps::CornerRefusal::Apart => write!(f, "the draft's continued curves do not meet at the corner at {at}"),
-                    sweeps::CornerRefusal::WallCloses => write!(f, "the draft closes the wall at {at} before the far end"),
+                    sweeps::CornerRefusal::WallCloses => write!(f, "the draft closes a wall at {at}, before or at the far end"),
                     sweeps::CornerRefusal::NotExact => {
                         write!(f, "the draft cannot continue the walls exactly: the curve from {at} is neither a line nor an arc")
                     }
