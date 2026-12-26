@@ -1,0 +1,386 @@
+//! Where two round things come nearest to each other and where they lie farthest apart: a whole
+//! circle or a whole cylinder's wall ([`Round`]) against another about a parallel axis, against a
+//! point, a straight line's nearest point or a plane.
+//!
+//! Each answer is a pair of points ([`Reach`]), one on either thing, and the distance is the
+//! distance between them, so a measured length, its two ends and its components along the axes
+//! are all of one geometry.
+
+use cad_values::Vec3;
+
+use crate::det;
+use crate::vec_geom::{Vec3Geom, EPS};
+
+/// A whole circle, or a whole cylinder's wall: radius `radius` about the axis through `center`
+/// along the unit direction `axis`, from `lo` to `hi` along it (both 0 for a circle).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Round {
+    /// The centre, a point of the axis.
+    pub center: Vec3,
+    /// The unit direction of the axis.
+    pub axis: Vec3,
+    /// The radius.
+    pub radius: f64,
+    /// Where it starts along the axis, from `center`.
+    pub lo: f64,
+    /// Where it ends along the axis, from `center`.
+    pub hi: f64,
+}
+
+/// Two points, one on each of two things, that lie nearest or farthest from each other.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Reach {
+    /// The point on the first thing.
+    pub from: Vec3,
+    /// The point on the second.
+    pub to: Vec3,
+    /// The unit direction both may be moved along together with the distance unchanged, and how
+    /// far back (not positive) and on (not negative): a cylinder's line nearest a plane along its
+    /// axis.
+    pub run: Option<(Vec3, [f64; 2])>,
+}
+
+impl Reach {
+    fn new(from: Vec3, to: Vec3) -> Reach {
+        Reach {
+            from,
+            to,
+            run: None,
+        }
+    }
+
+    /// The distance between the two points.
+    #[must_use]
+    pub fn distance(&self) -> f64 {
+        self.from.dist(self.to)
+    }
+
+    /// The same distance measured from the second thing to the first.
+    #[must_use]
+    pub fn swapped(self) -> Reach {
+        Reach {
+            from: self.to,
+            to: self.from,
+            ..self
+        }
+    }
+
+    /// The two points moved along [`Reach::run`] to be level with `p`, as far as it goes.
+    #[must_use]
+    pub fn level_with(self, p: Vec3) -> Reach {
+        let Some((way, [back, on])) = self.run else {
+            return self;
+        };
+        let by = (p - self.from).dot(way).max(back).min(on);
+        Reach {
+            from: self.from + way * by,
+            to: self.to + way * by,
+            run: Some((way, [back - by, on - by])),
+        }
+    }
+}
+
+impl Round {
+    /// The same round thing with its axis the other way.
+    fn turned(self) -> Round {
+        Round {
+            axis: self.axis * -1.0,
+            lo: -self.hi,
+            hi: -self.lo,
+            ..self
+        }
+    }
+
+    /// The point `level` along the axis from the centre that `way` points to from the axis
+    /// (any direction square to the axis where `way` runs along it).
+    fn point(&self, way: Vec3, level: f64) -> Vec3 {
+        let out = (way - self.axis * way.dot(self.axis))
+            .normalized()
+            .unwrap_or_else(|| self.axis.any_perp());
+        self.center + self.axis * level + out * self.radius
+    }
+
+    /// The nearest and the farthest points of a circle from the point `p`. From a point on its
+    /// axis every point of the circle is as far: one of them is given.
+    #[must_use]
+    pub fn to_point(&self, p: Vec3) -> [Reach; 2] {
+        let way = p - self.center;
+        [way, way * -1.0].map(|way| Reach::new(self.point(way, 0.0), p))
+    }
+
+    /// The point of this round thing nearest `to`, a point outside it, level with `on_axis` on its
+    /// axis: the nearest point of a line square to the axis, say, and the axis's nearest to it.
+    #[must_use]
+    pub fn towards(&self, on_axis: Vec3, to: Vec3) -> Reach {
+        let level = (on_axis - self.center).dot(self.axis);
+        Reach::new(self.point(to - on_axis, level), to)
+    }
+
+    /// The nearest and the farthest points of this round thing from the plane through `on_plane`
+    /// square to the unit direction `normal`, which its axis runs along, and the points of the
+    /// plane straight across from them. The nearest is of a plane that doesn't cut it.
+    #[must_use]
+    pub fn to_plane(&self, on_plane: Vec3, normal: Vec3) -> [Reach; 2] {
+        let height = (self.center - on_plane).dot(normal);
+        let down = if height >= 0.0 { normal * -1.0 } else { normal };
+        [down, down * -1.0].map(|way| {
+            let from = self.point(way, 0.0);
+            let to = from - normal * (from - on_plane).dot(normal);
+            Reach {
+                run: Some((self.axis, [self.lo, self.hi])),
+                ..Reach::new(from, to)
+            }
+        })
+    }
+}
+
+/// `v` or its reverse: the one whose first component that isn't 0 is positive.
+fn one_way(v: Vec3) -> Vec3 {
+    let first = [v.x, v.y, v.z].into_iter().find(|c| c.abs() > EPS);
+    if first.is_some_and(|c| c < 0.0) {
+        v * -1.0
+    } else {
+        v
+    }
+}
+
+/// Where two round things about parallel axes come nearest and where they lie farthest apart.
+///
+/// Across the axes the two are circles with their centres `d` apart. The farthest points lie on
+/// the line through the centres, on the far sides. The nearest lie on it too, on the facing sides
+/// of circles side by side (`d - ra - rb`) or on the same side of one circle within the other
+/// (`|ra - rb| - d`); circles that cross are nearest at a crossing. Along the axes the nearest
+/// points are level where the two reach the same level, and the farthest at the ends farthest
+/// apart.
+///
+/// Circles about one axis have no line through their centres and are as near all the way round:
+/// one direction is taken for both points. Of the two crossings one is taken. Either choice is the
+/// same whichever thing comes first, so exchanging the two exchanges the points.
+#[must_use]
+pub fn between_rounds(a: Round, b: Round) -> [Reach; 2] {
+    let a = if one_way(a.axis) == a.axis {
+        a
+    } else {
+        a.turned()
+    };
+    let b = if a.axis.dot(b.axis) >= 0.0 {
+        b
+    } else {
+        b.turned()
+    };
+    let (ra, rb) = (a.radius, b.radius);
+    let apart = b.center - a.center;
+    let along = apart.dot(a.axis);
+    let across = apart - a.axis * along;
+    let first = if ra == rb { along > 0.0 } else { ra < rb };
+    let (d, way) = match across.normalized() {
+        Some(way) => (across.len(), way),
+        None => {
+            let way = a.axis.any_perp();
+            (0.0, if first { way } else { way * -1.0 })
+        }
+    };
+
+    // Levels along the axis from `a`'s centre.
+    let (b_lo, b_hi) = (along + b.lo, along + b.hi);
+    let between = (a.lo.max(b_lo) + a.hi.min(b_hi)) * 0.5;
+    let near = (between.max(a.lo).min(a.hi), between.max(b_lo).min(b_hi));
+    let (up, down) = (b_hi - a.lo, a.hi - b_lo);
+    let ends_tie = (up - down).abs() <= EPS;
+    let far = if (up > down && !ends_tie) || (ends_tie && first) {
+        (a.lo, b_hi)
+    } else {
+        (a.hi, b_lo)
+    };
+    let pair = |out_a: Vec3, out_b: Vec3, (level_a, level_b): (f64, f64)| {
+        Reach::new(a.point(out_a, level_a), b.point(out_b, level_b - along))
+    };
+
+    let back = way * -1.0;
+    let nearest = if d >= ra + rb {
+        pair(way, back, near)
+    } else if d <= ra - rb {
+        pair(way, way, near)
+    } else if d <= rb - ra {
+        pair(back, back, near)
+    } else {
+        // Where the circles cross: `x` along the line through the centres and `y` off it.
+        let x = (d * d + (ra - rb) * (ra + rb)) / (2.0 * d);
+        let y = det::sqrt(((ra - x) * (ra + x)).max(0.0));
+        let side = one_way(a.axis.cross(way)) * y;
+        pair(way * x + side, way * (x - d) + side, near)
+    };
+    // Where the two meet it is one point, not two a rounding apart.
+    let rounding = 8.0 * f64::EPSILON * (a.center.len() + b.center.len() + ra + rb);
+    let nearest = if nearest.distance() <= rounding {
+        Reach::new(nearest.from, nearest.from)
+    } else {
+        nearest
+    };
+    [nearest, pair(back, way, far)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn circle(center: [f64; 3], radius: f64) -> Round {
+        let [x, y, z] = center;
+        Round {
+            center: Vec3::new(x, y, z),
+            axis: Vec3::Z,
+            radius,
+            lo: 0.0,
+            hi: 0.0,
+        }
+    }
+
+    fn at(p: Vec3, want: [f64; 3]) -> bool {
+        p.dist(Vec3::new(want[0], want[1], want[2])) < 1e-12
+    }
+
+    /// Whether `p` lies on `r`.
+    fn on(r: &Round, p: Vec3) -> bool {
+        let level = (p - r.center).dot(r.axis);
+        let out = (p - r.center - r.axis * level).len();
+        (out - r.radius).abs() < 1e-9 && level > r.lo - 1e-9 && level < r.hi + 1e-9
+    }
+
+    /// Both answers, checked to have their ends on the two things, and exchanged with them.
+    fn checked(a: Round, b: Round) -> [Reach; 2] {
+        let found = between_rounds(a, b);
+        for (one, two) in found.iter().zip(between_rounds(b, a)) {
+            assert!(on(&a, one.from) && on(&b, one.to), "{a:?} {b:?}: {one:?}");
+            let two = two.swapped();
+            assert!(
+                one.from.dist(two.from) < 1e-7 && one.to.dist(two.to) < 1e-7,
+                "{a:?} {b:?}: {one:?}, the other way {two:?}"
+            );
+        }
+        found
+    }
+
+    /// Centres 50 apart on the direction (0.6, 0.8), radii 3 and 5 (#41441): nearest from
+    /// (1.8, 2.4) to (27, 36), 42 apart by (25.2, 33.6); farthest from (-1.8, -2.4) to (33, 44),
+    /// 58 apart by (34.8, 46.4).
+    #[test]
+    fn circles_side_by_side_reach_along_the_line_through_their_centres() {
+        let [near, far] = checked(circle([0.0, 0.0, 0.0], 3.0), circle([30.0, 40.0, 0.0], 5.0));
+        assert!(at(near.from, [1.8, 2.4, 0.0]) && at(near.to, [27.0, 36.0, 0.0]));
+        assert!(at(far.from, [-1.8, -2.4, 0.0]) && at(far.to, [33.0, 44.0, 0.0]));
+        assert!((near.distance() - 42.0).abs() < 1e-12 && (far.distance() - 58.0).abs() < 1e-12);
+    }
+
+    /// Centres (3, 4) apart, 5: the circle of radius 5 inside the one of radius 20 comes nearest
+    /// on the side it leans to, 20 - 5 - 5 = 10, and lies farthest 20 + 5 + 5 = 30.
+    #[test]
+    fn a_circle_inside_another_is_nearest_on_the_side_it_leans_to() {
+        let (large, small) = (circle([0.0, 0.0, 0.0], 20.0), circle([3.0, 4.0, 0.0], 5.0));
+        let [near, far] = checked(large, small);
+        assert!(at(near.from, [12.0, 16.0, 0.0]) && at(near.to, [6.0, 8.0, 0.0]));
+        assert!(at(far.from, [-12.0, -16.0, 0.0]) && at(far.to, [6.0, 8.0, 0.0]));
+    }
+
+    /// Radii 10 and 17, centres 21 apart: they cross at x = (21² + 10² - 17²) / 42 = 6,
+    /// y = ±8. At heights 12 apart the crossings lie straight above each other.
+    #[test]
+    fn circles_that_cross_are_nearest_at_a_crossing() {
+        for height in [0.0, 12.0] {
+            let [near, far] = checked(circle([0.0; 3], 10.0), circle([21.0, 0.0, height], 17.0));
+            let y = near.from.y.signum() * 8.0;
+            assert!(
+                at(near.from, [6.0, y, 0.0]) && at(near.to, [6.0, y, height]),
+                "{near:?}"
+            );
+            assert!(at(far.from, [-10.0, 0.0, 0.0]) && at(far.to, [38.0, 0.0, height]));
+            assert!(height > 0.0 || near.from == near.to, "{near:?}");
+        }
+    }
+
+    /// About one axis every direction is as near: 8 - 3 = 5 across, and 11 the far way, with
+    /// both points on one line through the axis.
+    #[test]
+    fn circles_about_one_axis_take_one_direction() {
+        for (r, height, near_far) in [
+            (8.0, 0.0, [5.0, 11.0]),
+            (8.0, 12.0, [13.0, det::sqrt(121.0 + 144.0)]),
+            (3.0, 8.0, [8.0, 10.0]),
+        ] {
+            let found = checked(circle([5.0, 7.0, 0.0], 3.0), circle([5.0, 7.0, height], r));
+            for (reach, want) in found.iter().zip(near_far) {
+                assert!(
+                    (reach.distance() - want).abs() < 1e-12,
+                    "{r} {height}: {reach:?}"
+                );
+            }
+        }
+    }
+
+    /// Two cylinders, 0..10 and 4..30 high, the second's axis the other way, 50 apart, radii 3
+    /// and 5: nearest 42 at a level both reach, farthest √(58² + 30²) from the floor of the first
+    /// to the top of the second. One 20..30 high starts 10 above the first: √(42² + 10²).
+    #[test]
+    fn cylinders_reach_along_their_axes_too() {
+        let wall = |x: f64, axis: Vec3, lo: f64, hi: f64, radius: f64| Round {
+            center: Vec3::new(x, 0.0, 0.5 * (lo + hi)),
+            axis,
+            radius,
+            lo: -0.5 * (hi - lo),
+            hi: 0.5 * (hi - lo),
+        };
+        let a = wall(0.0, Vec3::Z, 0.0, 10.0, 3.0);
+        let [near, far] = checked(a, wall(50.0, Vec3::Z * -1.0, 4.0, 30.0, 5.0));
+        assert!(
+            (near.distance() - 42.0).abs() < 1e-12 && near.from.z >= 4.0 && near.from.z <= 10.0
+        );
+        assert!(at(far.from, [-3.0, 0.0, 0.0]) && at(far.to, [55.0, 0.0, 30.0]));
+        let [near, _] = checked(a, wall(50.0, Vec3::Z, 20.0, 30.0, 5.0));
+        assert!(at(near.from, [3.0, 0.0, 10.0]) && at(near.to, [45.0, 0.0, 20.0]));
+    }
+
+    /// A circle of radius 3 from (7, 24, 0), 25 off its centre: 22 and 28; from 60 above that
+    /// point √(22² + 60²) and √(28² + 60²); from its own centre 3 all the way round.
+    #[test]
+    fn a_circle_reaches_to_a_point() {
+        let c = circle([0.0; 3], 3.0);
+        for height in [0.0, 60.0] {
+            let [near, far] = c.to_point(Vec3::new(7.0, 24.0, height));
+            assert!(at(near.from, [0.84, 2.88, 0.0]) && at(far.from, [-0.84, -2.88, 0.0]));
+            assert!((near.distance() - det::hypot(22.0, height)).abs() < 1e-12);
+            assert!((far.distance() - det::hypot(28.0, height)).abs() < 1e-12);
+        }
+        for reach in c.to_point(Vec3::ZERO) {
+            assert!(on(&c, reach.from) && (reach.distance() - 3.0).abs() < 1e-12);
+        }
+    }
+
+    /// A cylinder of radius 2.5 whose axis runs 10 above a plane: 7.5 and 12.5 straight across,
+    /// at any level of the cylinder and no further.
+    #[test]
+    fn a_cylinder_reaches_straight_across_to_a_plane_beside_it() {
+        let c = Round {
+            center: Vec3::new(10.0, 15.0, 5.0),
+            axis: Vec3::Z,
+            radius: 2.5,
+            lo: -5.0,
+            hi: 5.0,
+        };
+        for normal in [Vec3::X, Vec3::X * -1.0] {
+            let [near, far] = c.to_plane(Vec3::ZERO, normal);
+            assert!(at(near.from, [7.5, 15.0, 5.0]) && at(near.to, [0.0, 15.0, 5.0]));
+            assert!(at(far.from, [12.5, 15.0, 5.0]) && at(far.to, [0.0, 15.0, 5.0]));
+            let low = near.level_with(Vec3::new(7.0, 14.0, 2.0));
+            assert!(at(low.from, [7.5, 15.0, 2.0]) && at(low.to, [0.0, 15.0, 2.0]));
+            let end = low.level_with(Vec3::new(7.0, 14.0, 40.0));
+            assert!(at(end.from, [7.5, 15.0, 10.0]) && at(end.to, [0.0, 15.0, 10.0]));
+        }
+    }
+
+    /// From a line whose nearest point to the axis is (0, 13, 4), 13 off it: 10 off the wall.
+    #[test]
+    fn a_round_thing_reaches_towards_a_point_level_with_its_axis() {
+        let c = circle([0.0; 3], 3.0);
+        let reach = c.towards(Vec3::new(0.0, 0.0, 4.0), Vec3::new(0.0, 13.0, 4.0));
+        assert!(at(reach.from, [0.0, 3.0, 4.0]) && at(reach.to, [0.0, 13.0, 4.0]));
+    }
+}

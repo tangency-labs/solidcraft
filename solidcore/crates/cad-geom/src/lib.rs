@@ -104,6 +104,7 @@ pub mod rigid;
 pub mod rigid_match;
 pub mod ring;
 pub mod rolling_circle;
+pub mod round_reach;
 pub mod round_step;
 pub mod run;
 pub mod sheet_crossing;

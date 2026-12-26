@@ -19,6 +19,7 @@ use crate::schema::inspect::{
     SpacingPattern,
 };
 use crate::{Result, Sel, Session};
+use cad_geom::round_reach::Reach;
 use solidcraft_kernel::api::record::brep::{Curve, Frame};
 use solidcraft_kernel::curves::{EllipseClosest, EllipseTarget};
 
@@ -1314,21 +1315,20 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
         // within its chord error (a bounded face can end before the exact value's point).
         let radii = [a.shape, b.shape].iter().map(|x| if let Shape::Round { radius, .. } = x { *radius } else { 0.0 }).sum::<f64>();
         let slack = radii * 0.05 + 1e-6;
-        let mut min = near.map(|(p, q)| p.dist(q));
-        if let (Some(exact), Some(m)) = (c.and_then(|c| c.min), min)
-            && (m - exact).abs() <= slack
-        {
-            min = Some(exact);
+        // Its points come with it: the mesh's lie beside them on its chords, and their distances
+        // along the axes would not be those of the length shown (#41441).
+        let settled = |mesh: Option<(Vec3, Vec3)>, exact: Option<Reach>| match (mesh, exact) {
+            (Some((p, q)), Some(exact)) if (p.dist(q) - exact.distance()).abs() <= slack => {
+                let exact = exact.level_with(p);
+                Some((exact.from, exact.to))
+            }
+            _ => mesh,
+        };
+        if let Some((p, q)) = settled(near, c.and_then(|c| c.min)) {
+            out.set_closest(p.dist(q), p, q);
         }
-        let mut max = far.map(|(p, q)| p.dist(q));
-        if let (Some(exact), Some(m)) = (c.and_then(|c| c.max), max)
-            && (m - exact).abs() <= slack
-        {
-            max = Some(exact);
-        }
-        if let (Some((p, q)), Some(d)) = (near, min) {
-            out.set_closest(d, p, q);
-        }
+        let far = settled(far, c.and_then(|c| c.max));
+        let max = far.map(|(p, q)| p.dist(q));
         // Edges, faces and vertices of B-rep bodies come nearest where their exact curves and
         // surfaces do, not where the display mesh's chords and triangles do (#17823). Where the
         // kernel's solve can't answer for face pairs, measurement fails; existing edge paths

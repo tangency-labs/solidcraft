@@ -230,7 +230,15 @@ fn measurement_axis_distances_follow_the_upstream_centre_min_and_max_choices() {
     h.call("ui.view", json!({"view":"fit"}));
     let measured = result(&h).clone();
     assert!((measured["center_distance"].as_f64().unwrap() - 50.).abs() < 1e-8);
-    assert!(measured["distance_mm"].as_f64().unwrap() < 50. && measured["max"].as_f64().unwrap() > 50.);
+    // 50 - 3 - 5 and 50 + 3 + 5 along the line through the centres, (0.6, 0.8): the components shown
+    // are those of the length shown (#41441).
+    for (distance, from, to, length) in [("distance_mm", "from", "to", 42.), ("max", "max_from", "max_to", 58.)] {
+        assert!((measured[distance].as_f64().unwrap() - length).abs() < 1e-8);
+        for (index, part) in [(0, 0.6), (1, 0.8), (2, 0.)] {
+            let delta = measured[to][index].as_f64().unwrap() - measured[from][index].as_f64().unwrap();
+            assert!((delta - length * part).abs() < 1e-8, "{distance}: {measured}");
+        }
+    }
 
     for (label, distance, from, to) in [
         ("Center to center", "center_distance", "center_from", "center_to"),

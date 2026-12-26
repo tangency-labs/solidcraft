@@ -73,6 +73,12 @@ fn edge(s: &Session, on: impl Fn(Vec3) -> bool) -> Value {
     json!({"type": "edge", "body": b.name, "index": i, "point": e[e.len() / 2]})
 }
 
+/// The point a result has under `key`.
+fn at(r: &Value, key: &str) -> Vec3 {
+    let k = |i: usize| r[key][i].as_f64().unwrap_or(f64::NAN);
+    Vec3::new(k(0), k(1), k(2))
+}
+
 fn measure(s: &mut Session, items: Vec<Value>) -> Value {
     run(s, "inspect.measure", json!({ "items": items }))
 }
@@ -275,6 +281,106 @@ fn two_holes_measure_centre_to_centre_with_min_and_max() {
     // Its length is its circumference, not the length of the polyline drawn for it (#9086).
     assert!(close(&r["items"][0]["length_mm"], TAU * 3.0, 1e-9), "{r}");
     assert_eq!(r["items"][0]["round"], "circle", "{r}");
+}
+
+/// A measured pair's length, ends and components along the axes are of one geometry (#41441), also
+/// with the two exchanged. Circles of radius 3 and 5 with their centres (30, 40), 50, apart: the
+/// nearest points (1.8, 2.4) and (27, 36), 42 apart, the farthest (-1.8, -2.4) and (33, 44), 58.
+/// Radii 4 and 6, centres (20, 21), 29, apart: 19 and 39 along the same line. Radius 20 round
+/// radius 5, centres (3, 4), 5, apart: 10 and 30. A point (7, 24), 25 from the centre of radius 3:
+/// 22 and 28.
+#[test]
+fn circles_measure_from_the_points_their_distances_are_between() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let mut circle = |center: [f64; 2], radius: f64| {
+        let made = run(&mut s, "sketch.circle.center", json!({"center": center, "radius": radius}));
+        json!({"type": "sketch_curve", "id": made["curves"][0]})
+    };
+    let (origin, away) = (circle([0.0, 0.0], 3.0), circle([30.0, 40.0], 5.0));
+    let (left, right) = (circle([100.0, 0.0], 4.0), circle([120.0, 21.0], 6.0));
+    let (round, inside) = (circle([0.0, 200.0], 20.0), circle([3.0, 204.0], 5.0));
+    let made = run(&mut s, "sketch.point", json!({"point": [7, 24]}));
+    let point = json!({"type": "sketch_point", "id": made["created"]["points"][0]});
+    let along = |start: [f64; 2], way: [f64; 2], by: f64| [start[0] + way[0] * by, start[1] + way[1] * by];
+    let (steep, flat, up) = ([0.6, 0.8], [20.0 / 29.0, 21.0 / 29.0], [0.28, 0.96]);
+    let cases = [
+        // (the two, near: from, to, length; far: from, to, length)
+        (&origin, &away, ([1.8, 2.4], [27.0, 36.0], 42.0), ([-1.8, -2.4], [33.0, 44.0], 58.0)),
+        (
+            &left,
+            &right,
+            (along([100.0, 0.0], flat, 4.0), along([120.0, 21.0], flat, -6.0), 19.0),
+            (along([100.0, 0.0], flat, -4.0), along([120.0, 21.0], flat, 6.0), 39.0),
+        ),
+        (
+            &round,
+            &inside,
+            (along([0.0, 200.0], steep, 20.0), along([3.0, 204.0], steep, 5.0), 10.0),
+            (along([0.0, 200.0], steep, -20.0), along([3.0, 204.0], steep, 5.0), 30.0),
+        ),
+        (&origin, &point, (along([0.0, 0.0], up, 3.0), [7.0, 24.0], 22.0), (along([0.0, 0.0], up, -3.0), [7.0, 24.0], 28.0)),
+    ];
+    for (a, b, near, far) in cases {
+        let (one, other) = (measure(&mut s, vec![a.clone(), b.clone()]), measure(&mut s, vec![b.clone(), a.clone()]));
+        let sides = [(near, ["min", "from", "to", "delta"]), (far, ["max", "max_from", "max_to", "max_delta"])];
+        for ((from, to, length), [value, start, end, delta]) in sides {
+            for (r, from, to) in [(&one, from, to), (&other, to, from)] {
+                assert!(close(&r[value], length, 1e-9), "{value}: {r}");
+                for (k, (x, y)) in from.into_iter().zip(to).chain([(0.0, 0.0)]).enumerate() {
+                    assert!(close(&r[start][k], x, 1e-9) && close(&r[end][k], y, 1e-9), "{value}: {r}");
+                    assert!(close(&r[delta][k], y - x, 1e-9), "{value}: {r}");
+                }
+            }
+        }
+        assert_eq!(one["distance_mm"], one["min"]);
+    }
+}
+
+/// Circles with no single nearest place: about one axis (radii 3 and 8: 5 and 11), crossing
+/// (radii 10 and 17, centres 21 apart: they meet at (6, ±8), and reach 48), and touching (3 and
+/// 7, centres (6, 8) apart: they meet at (1.8, 2.4)). Whichever place is named lies on both
+/// circles, and exchanging the two exchanges it.
+#[test]
+fn circles_nearest_in_many_places_name_one_of_them() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let cases = [
+        ([5.0, 7.0], 3.0, [5.0, 7.0], 8.0, 5.0, 11.0),
+        ([0.0, 0.0], 10.0, [21.0, 0.0], 17.0, 0.0, 48.0),
+        ([0.0, 0.0], 3.0, [6.0, 8.0], 7.0, 0.0, 20.0),
+    ];
+    for (ca, ra, cb, rb, min, max) in cases {
+        let [a, b] = [(ca, ra), (cb, rb)].map(|(center, radius)| {
+            let made = run(&mut s, "sketch.circle.center", json!({"center": center, "radius": radius}));
+            json!({"type": "sketch_curve", "id": made["curves"][0]})
+        });
+        let (one, other) = (measure(&mut s, vec![a.clone(), b.clone()]), measure(&mut s, vec![b, a]));
+        for (length, value, start, end) in [(min, "min", "from", "to"), (max, "max", "max_from", "max_to")] {
+            let (from, to) = (at(&one, start), at(&one, end));
+            assert!(close(&one[value], length, 1e-9) && (from.dist(to) - length).abs() < 1e-9, "{one}");
+            let off = |p: Vec3, c: [f64; 2], r: f64| (p.dist(Vec3::new(c[0], c[1], 0.0)) - r).abs();
+            assert!(off(from, ca, ra) < 1e-9 && off(to, cb, rb) < 1e-9, "{one}");
+            assert!(from.dist(at(&other, end)) < 1e-7 && to.dist(at(&other, start)) < 1e-7, "{one}\n{other}");
+        }
+    }
+}
+
+/// An arc that ends before the places where its whole circle would be nearest and farthest is
+/// measured where it is: of radius 5 about (30, 40) from 90° to 150°, against the circle of
+/// radius 3 about the origin. Both places are its ends: (30 - 5 cos 30°, 42.5) and (30, 45).
+#[test]
+fn an_arc_measures_from_its_ends_where_its_circle_would_reach_further() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let circle = run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 3}))["curves"][0].clone();
+    let arc = run(&mut s, "sketch.arc.center_point", json!({"center": [30, 40], "start": [30, 45], "sweep": 60}))["curves"][0].clone();
+    let r = measure(&mut s, vec![json!({"type": "sketch_curve", "id": circle}), json!({"type": "sketch_curve", "id": arc})]);
+    let (near, far) = (Vec3::new(30.0 - 5.0 * 30f64.to_radians().det_cos(), 42.5, 0.0), Vec3::new(30.0, 45.0, 0.0));
+    assert!(at(&r, "to").dist(near) < 1e-9 && at(&r, "max_to").dist(far) < 1e-9, "{r}");
+    // The circle is drawn with 128 chords, each at most 3 (1 - cos(π / 128)) < 0.001 inside it.
+    assert!(close(&r["min"], near.len() - 3.0, 1e-3) && close(&r["max"], far.len() + 3.0, 1e-3), "{r}");
+    assert!(close(&r["min"], at(&r, "from").dist(near), 1e-9) && close(&r["max"], at(&r, "max_from").dist(far), 1e-9), "{r}");
 }
 
 #[test]
@@ -1547,10 +1653,6 @@ fn a_body_or_a_curved_face_measures_to_the_datum_plane_not_to_its_origin() {
     let r = run(&mut s, "inspect.measure", json!({"items": [{"type": "plane", "name": "XY"}, body("Above")]}));
     assert!((r["distance_mm"].as_f64().unwrap_or(f64::NAN) - 5.0).abs() < 1e-9, "{r}");
     assert!(r["from"][2].as_f64().unwrap_or(f64::NAN).abs() < 1e-9 && (r["to"][2].as_f64().unwrap_or(f64::NAN) - 5.0).abs() < 1e-9, "{r}");
-    let at = |r: &Value, key: &str| {
-        let k = |i: usize| r[key][i].as_f64().unwrap_or(f64::NAN);
-        Vec3::new(k(0), k(1), k(2))
-    };
     // The ball (centre 20 above XY): its lowest point is 15 above XY, on its exact surface.
     let (d, r) = to(&mut s, body("Ball"), "XY");
     assert!((d - 15.0).abs() < 1e-6 && r["closest_exact"].is_null(), "{r}");
@@ -1603,10 +1705,6 @@ fn the_farthest_distance_to_a_datum_plane_is_the_height_above_it() {
     let measure = |s: &mut Session, a: Value, b: Value| run(s, "inspect.measure", json!({"items": [a, b]}));
     let body = |name: &str| json!({"type": "body", "name": name});
     let plane = |name: &str| json!({"type": "plane", "name": name});
-    let at = |r: &Value, key: &str| {
-        let k = |i: usize| r[key][i].as_f64().unwrap_or(f64::NAN);
-        Vec3::new(k(0), k(1), k(2))
-    };
     let max = |r: &Value| r["max"].as_f64().unwrap_or(f64::NAN);
     let (sin, cos) = 17.3_f64.to_radians().det_sin_cos();
     for (name, on, want) in [("Above", "XY", 15.0), ("Below", "XY", 18.0), ("Turned", "XY", 20.0 * cos - 40.0 * sin + 5.0), ("Pin", "XZ", 43.0)] {
