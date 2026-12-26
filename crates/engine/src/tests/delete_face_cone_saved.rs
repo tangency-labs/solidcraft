@@ -65,3 +65,31 @@ fn a_blind_holes_cone_0_69_0_ran_through_the_underside_is_trimmed_when_opened() 
     assert!(rel(volume(&mut s), trimmed) < 1e-6, "the rebuild: {} vs {trimmed}", volume(&mut s));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
+
+/// `delete-face-sloping-end-round-refused-0.69.0.sc`, saved by SolidCraft 0.69.0
+/// (`solidcraft-cli run --allow-errors --save`): a 100 x 80 x 10 plate (`Plate`), a block of
+/// 60 x 30 x 20 on it (`Block`), its two 30 wide ends drafted about the plate's top to slope in
+/// by 15 over its height (`Slope`), its whole foot rounded 5 (`Foot`) and a Delete Face on the
+/// round under the end at +x (`Unround`), which 0.69.0 refused with "status 1001" (#38553).
+/// The block is the one of `one_round_under_a_sloping_end_of_a_block_comes_off`, whose comment
+/// derives the volumes: 109687.5 - 656.25π with the two long rounds alone, and
+/// 1925/3 - 656.25 atan(4/3) more for each end's round. Opened, the four rounds are shown as
+/// saved with the refusal on `Unround`; the rebuild takes the one round off, says the part came
+/// out differently and keeps the saved one, and Undo shows the rebuild.
+#[test]
+fn a_round_under_a_sloping_end_0_69_0_refused_to_delete_comes_off_when_opened() {
+    let end = 1_925.0 / 3.0 - 656.25 * cad_geom::det::atan(4.0 / 3.0);
+    let healed = 109_687.5 - 656.25 * std::f64::consts::PI + end;
+    let rounded = healed + end;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/delete-face-sloping-end-round-refused-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(error_of(&s, "Unround").is_some_and(|e| e.contains("status 1001")), "0.69.0 refused it: {:?}", error_of(&s, "Unround"));
+    assert!(rel(volume(&mut s), rounded) < 1e-8, "shown as 0.69.0 saved it: {} vs {rounded}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("P came out differently"), "{said}");
+    assert!(rel(volume(&mut s), rounded) < 1e-8, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(error_of(&s, "Unround"), None);
+    assert!(rel(volume(&mut s), healed) < 1e-8, "the rebuild: {} vs {healed}", volume(&mut s));
+}

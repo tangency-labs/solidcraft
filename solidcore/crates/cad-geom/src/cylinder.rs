@@ -1,7 +1,7 @@
 //! Points on a cylinder's wall, and the frame it was built on, on `[x, y, z]` points.
 
 use crate::det::DetMath;
-use crate::vector::{add, cross, dot, length_and_unit, length_squared, scaled, sub, unit};
+use crate::vector::{add, cross, dot, length, length_and_unit, length_squared, scaled, sub, unit};
 
 /// Whether a plane is transverse to the unit cylinder axis. Its two in-plane directions
 /// then have no axial extent, so a profile cannot be laid out on the wall. The plane's
@@ -139,6 +139,24 @@ pub fn circle_extreme(
     let square = sub(along, scaled(axis, dot(along, axis)));
     let way = unit(square)?;
     Some(add(centre, scaled(way, radius)))
+}
+
+/// How far apart the ends of two unit axes may be for circles round them to be one circle.
+const SAME_CIRCLE_AXIS: f64 = 1e-5;
+
+/// Whether two circles, each its centre, its unit axis and its radius, are one: centres and radii
+/// within `tol`, and one axis, whichever way each runs. The pieces of a round edge a body splits
+/// lie on one circle so. `false` where a number isn't finite.
+#[must_use]
+pub fn circles_coincide(
+    (centre_a, axis_a, radius_a): ([f64; 3], [f64; 3], f64),
+    (centre_b, axis_b, radius_b): ([f64; 3], [f64; 3], f64),
+    tol: f64,
+) -> bool {
+    length(sub(centre_a, centre_b)) <= tol
+        && (radius_a - radius_b).abs() <= tol
+        && (length(sub(axis_a, axis_b)) <= SAME_CIRCLE_AXIS
+            || length(add(axis_a, axis_b)) <= SAME_CIRCLE_AXIS)
 }
 
 /// The vector from `point` square towards the line through `origin` along unit `axis`.
@@ -316,7 +334,6 @@ pub(crate) fn on_turn_about(a: f64, near: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vector::length;
 
     const Z: [f64; 3] = [0.0, 0.0, 1.0];
 
@@ -396,6 +413,42 @@ mod tests {
             circle_extreme(centre, Z, f64::INFINITY, [1.0, 0.0, 0.0]),
             None
         );
+    }
+
+    #[test]
+    fn two_circles_are_one_with_one_centre_radius_and_axis_whichever_way_it_runs() {
+        let (centre, tol) = ([10.0, 0.0, 5.0], 1e-6);
+        let circle = (centre, Z, 50.0);
+        assert!(circles_coincide(circle, circle, tol));
+        assert!(circles_coincide(
+            circle,
+            (centre, [0.0, 0.0, -1.0], 50.0),
+            tol
+        ));
+        assert!(circles_coincide(
+            circle,
+            ([10.0, 0.0, 5.0 + 5e-7], Z, 50.0 - 5e-7),
+            tol
+        ));
+        // Another radius, a centre moved across the axis or along it, and another axis.
+        assert!(!circles_coincide(circle, (centre, Z, 50.0 + 2e-6), tol));
+        assert!(!circles_coincide(
+            circle,
+            ([10.0 + 2e-6, 0.0, 5.0], Z, 50.0),
+            tol
+        ));
+        assert!(!circles_coincide(circle, ([10.0, 0.0, 6.0], Z, 50.0), tol));
+        assert!(!circles_coincide(
+            circle,
+            (centre, [1.0, 0.0, 0.0], 50.0),
+            tol
+        ));
+        assert!(!circles_coincide(circle, (centre, Z, f64::NAN), tol));
+        assert!(!circles_coincide(
+            circle,
+            ([f64::NAN, 0.0, 5.0], Z, 50.0),
+            tol
+        ));
     }
 
     #[test]

@@ -8,10 +8,10 @@ use solidcraft_feature_fabrication::tab_slot_body::{self as kernel_ts, Layout, P
 use solidcraft_kernel::Body;
 
 use super::{ModelState, append_warning, val};
-use crate::ModelBody;
 use crate::expr::{Kind, Value};
 use crate::lineage::Traced;
 use crate::{DocError, FeatureKind, PlatePick, Result};
+use crate::{Document, Mat, ModelBody};
 
 /// The least land of a slot plate beside a slot, and between two openings (design 0 row 43, 8.4):
 /// a floor the layout keeps, not a strength rule.
@@ -199,6 +199,31 @@ pub(crate) fn bad_plate_key(tab_plates: &[PlatePick], slot_plates: &[PlatePick])
         }
     }
     None
+}
+
+/// The plates placed differently from the first plate (`tab_plates`, then `slot_plates`, the
+/// first with a body in `st`), each with the matrix from its own frame into that plate's
+/// (#33756): the joints are found and cut with every plate where the assembly shows it, so a plate
+/// in a part turned and moved into place meets the others there, not where its part's own frame
+/// has it. Empty when every plate is placed alike (no component moved, or all in one): the plates
+/// are then cut in their own frames, unmoved.
+pub(crate) fn plate_frames(doc: &Document, st: &ModelState, tab_plates: &[PlatePick], slot_plates: &[PlatePick]) -> Result<BTreeMap<String, Mat>> {
+    let mut frames = BTreeMap::new();
+    if doc.occurrences.is_empty() && doc.body_offsets.is_empty() {
+        return Ok(frames);
+    }
+    let mut plates = tab_plates.iter().chain(slot_plates).filter_map(|p| st.body(p.body.as_ref()));
+    let Some(first) = plates.next() else { return Ok(frames) };
+    let first_world = super::body_world(doc, first);
+    let back =
+        crate::mat_inverse(&first_world).ok_or_else(|| DocError::Invalid(format!("tab and slot: {}'s placement cannot be inverted", first.name)))?;
+    for b in plates {
+        let world = super::body_world(doc, b);
+        if world != first_world {
+            frames.insert(b.name.clone(), crate::mat_mul(&back, &world));
+        }
+    }
+    Ok(frames)
 }
 
 /// The tolerance of the joints' contacts and plans.
@@ -452,16 +477,26 @@ pub struct TabSlotReport {
 /// history of the booleans that made it, so a face the feature only notches keeps its name.
 /// Without it (a Tab and Slot saved before then) a changed plate's faces are named from geometry,
 /// as older builds named them.
+///
+/// `frames` ([`plate_frames`]): each plate placed differently is moved into the first plate's
+/// frame for the joints, with its `near` point, and its result moved back into its own.
+///
+/// It writes nothing: the made feature is written to `st` and `warning` by [`TabSlotMade::commit`],
+/// so the caller can try it with other `frames` and keep the better result.
 pub(crate) fn apply(
     vals: &BTreeMap<String, Value>,
     k: &FeatureKind,
     face_history: bool,
-    st: &mut ModelState,
-    warning: &mut Option<String>,
-) -> Result<TabSlotReport> {
+    frames: &BTreeMap<String, Mat>,
+    st: &ModelState,
+    warning: &Option<String>,
+) -> Result<TabSlotMade> {
     let FeatureKind::TabSlot { tab_plates, slot_plates, sheet_picks, .. } = k else {
         return Err(DocError::Invalid("not a tab and slot".into()));
     };
+    // What the feature says, written by `commit`.
+    let mut said = warning.clone();
+    let warning = &mut said;
     if let Some(bad) = bad_plate_key(tab_plates, slot_plates) {
         return Err(DocError::Invalid(format!("tab and slot: {bad}")));
     }
@@ -475,7 +510,16 @@ pub(crate) fn apply(
         }
     }
     let index = |n: &str| names.iter().position(|m| m == n).unwrap_or(0);
-    let mut plates: Vec<Body> = names.iter().filter_map(|n| st.body(n)).map(|b| b.body.clone()).collect();
+    // Each plate where the first plate's frame has it (#33756), as the joints are found and cut.
+    let mut plates: Vec<Body> = Vec::with_capacity(names.len());
+    for n in &names {
+        let Some(b) = st.body(n) else { continue };
+        plates.push(match frames.get(n) {
+            Some(m) => solidcraft_kernel::transform_matrix(&b.body, *m)?,
+            None => b.body.clone(),
+        });
+    }
+    let placed = plates.clone();
     // The pairs with a joint, in pick order, with their settings.
     let mut list: Vec<(usize, usize, Plane)> = Vec::new();
     let mut specs: Vec<TabSlotSpec> = Vec::new();
@@ -516,7 +560,14 @@ pub(crate) fn apply(
                 });
                 continue;
             }
-            let near = s.near.or(t.near).map(Into::into);
+            // A near point lies in the frame of the plate it is given on (`frames.rs`).
+            let near_of = |p: &PlatePick, n: &str| {
+                p.near.map(|v| {
+                    let v = v.into();
+                    frames.get(n).map_or(v, |m| crate::apply_point(m, v))
+                })
+            };
+            let near = near_of(s, &sn).or_else(|| near_of(t, &tn));
             let Some((tab, slot)) = plates.get(ti).zip(plates.get(si)) else { continue };
             let (p, joint) = match kernel_ts::joint_plane(tab, slot, near, JOINT_TOL)? {
                 Ok(found) => found,
@@ -570,7 +621,15 @@ pub(crate) fn apply(
                 Ok(c) => {
                     (tabs, left_out) = left_out_of(&c.plan);
                     if face_history {
-                        let so_far = |i: usize| traced.get(i).cloned().flatten().or_else(|| st.body(&names[i]).map(ModelBody::traced));
+                        let so_far = |i: usize| {
+                            traced.get(i).cloned().flatten().or_else(|| {
+                                let own = st.body(&names[i]).map(ModelBody::traced)?;
+                                Some(match (frames.contains_key(&names[i]), placed.get(i)) {
+                                    (true, Some(moved)) => Traced::step(moved.clone(), &[&own]),
+                                    _ => own,
+                                })
+                            })
+                        };
                         let (tab_from, slot_from) = (so_far(*ti), so_far(*si));
                         if let Some(t) = traced.get_mut(*ti) {
                             *t = tab_from.map(|from| tab_plate_traced(from, &c.steps, &c.tab_plate));
@@ -604,19 +663,60 @@ pub(crate) fn apply(
     if let Some(note) = skipped_note(&report.joints) {
         append_warning(warning, note);
     }
-    for ((name, made), traced) in names.iter().zip(plates).zip(traced) {
-        if let Some(mb) = st.bodies.iter_mut().find(|b| &b.name == name)
-            && !mb.body.same(&made)
-        {
-            // A plate whose history could not be followed is named from geometry, as before.
-            let made = match traced {
-                Some(t) if t.lineage.is_some() && t.body.same(&made) => t,
-                _ => Traced::unnamed(made),
-            };
-            *mb = mb.remade(made);
+    // Each changed plate in its own frame, all of them before any is written.
+    let mut changed: Vec<(String, Body, Option<Traced>)> = Vec::new();
+    for (((name, made), traced), start) in names.iter().zip(plates).zip(traced).zip(&placed) {
+        if made.same(start) {
+            continue;
         }
+        // A plate moved for the joints goes back into its own frame.
+        let (made, traced) = match frames.get(name) {
+            Some(m) => {
+                let back = crate::mat_inverse(m).ok_or_else(|| DocError::Invalid(format!("tab and slot: {name}'s placement cannot be inverted")))?;
+                let own = solidcraft_kernel::transform_matrix(&made, back)?;
+                let traced = traced.map(|t| Traced::step(own.clone(), &[&t]));
+                (own, traced)
+            }
+            None => (made, traced),
+        };
+        changed.push((name.clone(), made, traced));
     }
-    Ok(report)
+    Ok(TabSlotMade { report, changed, said })
+}
+
+/// A Tab and Slot feature [`apply`] made, not yet written to the state.
+pub(crate) struct TabSlotMade {
+    report: TabSlotReport,
+    /// Each changed plate in its own frame, with its faces' history.
+    changed: Vec<(String, Body, Option<Traced>)>,
+    /// The feature's warning.
+    said: Option<String>,
+}
+
+impl TabSlotMade {
+    /// The plate pairs it cuts (`made`) and skips (`skipped`, named in the report).
+    pub(crate) fn pairs(&self) -> (usize, usize) {
+        let made = self.report.joints.iter().filter(|j| j.reason.is_none()).count();
+        (made, self.report.joints.len() - made)
+    }
+
+    /// Writes the changed plates to `st` and the feature's warning to `warning`.
+    pub(crate) fn commit(self, st: &mut ModelState, warning: &mut Option<String>) -> TabSlotReport {
+        for (name, made, traced) in self.changed {
+            if let Some(mb) = st.bodies.iter_mut().find(|b| b.name == name)
+                && !mb.body.same(&made)
+            {
+                // A plate whose history could not be followed is named from geometry, as before.
+                let made = match traced {
+                    Some(t) if t.lineage.is_some() && t.body.same(&made) => t,
+                    _ => Traced::unnamed(made),
+                };
+                *mb = mb.remade(made);
+            }
+        }
+        *warning = self.said;
+        self.report
+    }
 }
 
 /// The tab plate `made` from `from` (T as the joints before this one left it) through the cut's
@@ -648,6 +748,18 @@ fn slot_plate_traced(from: Traced, steps: &kernel_ts::TabSlotSteps, made: &Body)
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// [`apply`] and its commit, as the eval runs it.
+    fn apply_now(
+        vals: &BTreeMap<String, Value>,
+        k: &FeatureKind,
+        face_history: bool,
+        frames: &BTreeMap<String, Mat>,
+        st: &mut ModelState,
+        warning: &mut Option<String>,
+    ) -> Result<TabSlotReport> {
+        Ok(apply(vals, k, face_history, frames, st, warning)?.commit(st, warning))
+    }
 
     fn kind(v: serde_json::Value) -> FeatureKind {
         let mut v = v;
@@ -778,7 +890,7 @@ mod tests {
         st.bodies.push(super::super::ModelBody::new("Wall".into(), wall, 0));
         let k = kind(serde_json::json!({"clearance": "0.1", "count": "3", "tab_width": "20", "end_distance": "10"}));
         let mut warning = None;
-        apply(&BTreeMap::new(), &k, true, &mut st, &mut warning).unwrap();
+        apply_now(&BTreeMap::new(), &k, true, &BTreeMap::new(), &mut st, &mut warning).unwrap();
         assert!(warning.is_none(), "{warning:?}");
         let volume = |n: &str| kernel::measure_mass(&st.body(n).unwrap().body).unwrap().volume;
         assert!((volume("Wall") - 45_360.0).abs() < 1e-6, "{}", volume("Wall"));
@@ -801,7 +913,7 @@ mod tests {
             "clearance": "0.1", "count": "3", "tab_width": "20", "end_distance": "10", "relief": "dogbone", "bit_diameter": "3"
         }));
         let mut warning = None;
-        apply(&BTreeMap::new(), &k, true, &mut st, &mut warning).unwrap();
+        apply_now(&BTreeMap::new(), &k, true, &BTreeMap::new(), &mut st, &mut warning).unwrap();
         assert!(warning.is_none(), "{warning:?}");
         let volume = |n: &str| kernel::measure_mass(&st.body(n).unwrap().body).unwrap().volume;
         let corner = std::f64::consts::FRAC_PI_2 - 1.0;
@@ -818,7 +930,7 @@ mod tests {
         assert_eq!((kept(&st, "Wall"), kept(&st, "Bottom")), (9, 6));
         // A Tab and Slot saved before then names its changed plates from geometry, as it did.
         let mut older = before(fixture_f_with(&[]));
-        apply(&BTreeMap::new(), &k, false, &mut older, &mut warning).unwrap();
+        apply_now(&BTreeMap::new(), &k, false, &BTreeMap::new(), &mut older, &mut warning).unwrap();
         assert_eq!((kept(&older, "Wall"), kept(&older, "Bottom")), (0, 0));
         assert!((kernel::measure_mass(&older.body("Wall").unwrap().body).unwrap().volume - volume("Wall")).abs() < 1e-9);
     }
@@ -853,7 +965,7 @@ mod tests {
         st.bodies.push(super::super::ModelBody::new("Wall".into(), wall, 0));
         let k = kind(serde_json::json!({"clearance": "0.1", "count": "3", "tab_width": "20", "end_distance": "10"}));
         let mut warning = None;
-        let report = apply(&BTreeMap::new(), &k, true, &mut st, &mut warning).unwrap();
+        let report = apply_now(&BTreeMap::new(), &k, true, &BTreeMap::new(), &mut st, &mut warning).unwrap();
         assert_eq!(report.joints.len(), 1, "{report:?}");
         let joint = &report.joints[0];
         assert_eq!((joint.tab.as_str(), joint.slot.as_str(), joint.skipped.as_deref()), ("Wall", "Bottom", None));
@@ -922,7 +1034,7 @@ mod tests {
         }))
         .unwrap();
         let mut warning = None;
-        let report = apply(&BTreeMap::new(), &k, true, &mut st, &mut warning).unwrap();
+        let report = apply_now(&BTreeMap::new(), &k, true, &BTreeMap::new(), &mut st, &mut warning).unwrap();
         assert!(warning.is_none(), "{warning:?}");
         assert_eq!(report.joints.len(), 2, "{report:?}");
         assert!(report.joints.iter().all(|j| j.skipped.is_none() && j.reason.is_none()), "{report:?}");
@@ -987,7 +1099,7 @@ mod tests {
         .unwrap();
         let mut warning = None;
         // Its only joint skipped, the feature fails `no_plate_joint` naming it (design v2 11.2).
-        let err = apply(&BTreeMap::new(), &k, true, &mut st, &mut warning).unwrap_err().to_string();
+        let err = apply_now(&BTreeMap::new(), &k, true, &BTreeMap::new(), &mut st, &mut warning).unwrap_err().to_string();
         assert!(err.contains("Thick → Bottom made no tab: the stretch from") && err.contains("too short"), "{err}");
         assert!(err.ends_with("(no_plate_joint)"), "{err}");
         let volume = |n: &str| kernel::measure_mass(&st.body(n).unwrap().body).unwrap().volume;
@@ -1020,7 +1132,9 @@ mod tests {
         let (sheet, _) = crate::SurfaceSheet::base("Bottom", "Steel (mm)", &rule, cad_values::Plane::XY, region, &[], 1).unwrap();
         st.surface_sheets.push(sheet);
         let mut warning = None;
-        let err = apply(&BTreeMap::new(), &kind(serde_json::json!({"clearance": "0.1"})), true, &mut st, &mut warning).unwrap_err().to_string();
+        let err = apply_now(&BTreeMap::new(), &kind(serde_json::json!({"clearance": "0.1"})), true, &BTreeMap::new(), &mut st, &mut warning)
+            .unwrap_err()
+            .to_string();
         assert_eq!(
             err,
             "tab and slot: no plate joint to make (Wall → Bottom needs the sheet metal route, not built yet: Bottom is sheet metal) (no_plate_joint)"
@@ -1050,7 +1164,7 @@ mod tests {
         want["next_plate_key"] = 0.into();
         assert_eq!(back, want);
         let (mut st, mut warning) = (ModelState::default(), None);
-        let err = apply(&BTreeMap::new(), &k, true, &mut st, &mut warning).unwrap_err().to_string();
+        let err = apply_now(&BTreeMap::new(), &k, true, &BTreeMap::new(), &mut st, &mut warning).unwrap_err().to_string();
         assert_eq!(err, "tab and slot: 1 sheet metal joint skipped: the sheet metal route is not built yet (sheet_route_not_built)");
     }
 
@@ -1094,7 +1208,8 @@ mod tests {
         use solidcraft_kernel as kernel;
         let mut st = fixture_f_with(&[]);
         let mut warning = None;
-        let report = apply(&BTreeMap::new(), &tab_slot_of(&["Wall", "Ghost"], &["Bottom"]), true, &mut st, &mut warning).unwrap();
+        let report =
+            apply_now(&BTreeMap::new(), &tab_slot_of(&["Wall", "Ghost"], &["Bottom"]), true, &BTreeMap::new(), &mut st, &mut warning).unwrap();
         assert_eq!(report.joints.len(), 2, "{report:?}");
         let gone = report.joints.iter().find(|j| j.tab == "Ghost").unwrap();
         assert_eq!((gone.tabs, gone.reason.as_deref(), gone.skipped.as_deref()), (0, Some("plate_missing"), Some("cannot be cut: Ghost is gone")));
@@ -1114,9 +1229,13 @@ mod tests {
         use solidcraft_kernel as kernel;
         let mut st = fixture_f_with(&[("Far", [20.0, 60.0, 10.0], [140.0, 66.0, 70.0])]);
         let mut warning = None;
-        let err = apply(&BTreeMap::new(), &tab_slot_of(&["Ghost"], &["Bottom"]), true, &mut st, &mut warning).unwrap_err().to_string();
+        let err = apply_now(&BTreeMap::new(), &tab_slot_of(&["Ghost"], &["Bottom"]), true, &BTreeMap::new(), &mut st, &mut warning)
+            .unwrap_err()
+            .to_string();
         assert_eq!(err, "tab and slot: no plate joint to make (Ghost → Bottom cannot be cut: Ghost is gone) (no_plate_joint)");
-        let err = apply(&BTreeMap::new(), &tab_slot_of(&["Far", "Ghost"], &["Bottom"]), true, &mut st, &mut warning).unwrap_err().to_string();
+        let err = apply_now(&BTreeMap::new(), &tab_slot_of(&["Far", "Ghost"], &["Bottom"]), true, &BTreeMap::new(), &mut st, &mut warning)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("Ghost → Bottom cannot be cut: Ghost is gone") && err.contains("Far → Bottom "), "{err}");
         assert!(err.ends_with("(no_plate_joint)"), "{err}");
         let volume = |n: &str| kernel::measure_mass(&st.body(n).unwrap().body).unwrap().volume;

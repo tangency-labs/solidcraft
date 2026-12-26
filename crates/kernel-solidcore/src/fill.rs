@@ -31,6 +31,7 @@ use crate::body::Body;
 use crate::bridge::Continuity;
 use crate::history::{Change, EdgeOrigin, EdgeProv, FaceProv, History};
 use crate::sew::{PartEdge, PartFace, PartUse, Parts, assemble};
+use crate::surfaces::nearest_record_edge;
 use crate::{KernelError, Result};
 use solidcore_nurbs::loop_dome::dome_loop;
 pub use solidcraft_kernel_api::op_values::{PatchReport, PatchSpec};
@@ -152,12 +153,11 @@ pub fn patch_edges_with(body: &Body, at: &[Vec3], spec: &PatchSpec) -> Result<Bo
 /// made by separate blends, #23659). `bodies[0]` is the body the patch names; the others are the
 /// surfaces a pick may also lie on. When some pick lies on an edge of another surface and not of
 /// the first, those surfaces and the first are sewn together (tolerance 0) and the loop is filled
-/// on that; otherwise, or with per-edge continuity (whose edges are the first body's), on the first.
+/// on that, each edge with a continuity of its own found on the sewn surfaces (#36444); otherwise
+/// on the first.
 pub fn patch_edges_across(bodies: &[&Body], at: &[Vec3], spec: &PatchSpec) -> Result<Body> {
     let first = *bodies.first().ok_or_else(|| KernelError::Invalid("a patch needs a body".into()))?;
-    if spec.edges.is_empty()
-        && let Some(owners) = loop_owners(bodies, at)
-    {
+    if let Some(owners) = loop_owners(bodies, at) {
         let parts: Vec<&Body> = owners.iter().filter_map(|k| bodies.get(*k).copied()).collect();
         let joined = crate::surfaces::stitch(&parts, 0.0)?;
         return patch_edges_with(&joined, at, spec);
@@ -220,11 +220,11 @@ pub fn patch_edges_report(body: &Body, at: &[Vec3], spec: &PatchSpec) -> Result<
         return patch_edges_crowned(body, at, spec.crown).map(|b| (b, PatchReport::default()));
     }
     body.require_brep("patch")?;
-    let record = crate::native::brep_record(body)?;
+    let record = crate::native::shared_brep_record(body)?;
     let chain = picked_loop(&record, at, pick_reach(body))?;
     let mut orders = vec![spec.continuity; chain.len()];
     for (p, g) in &spec.edges {
-        let e = nearest_edge(&record, *p, pick_reach(body)).ok_or_else(|| KernelError::Invalid(format!("no edge at {p}")))?;
+        let (_, e) = nearest_record_edge(&record, *p, pick_reach(body)).ok_or_else(|| KernelError::Invalid(format!("no edge at {p}")))?;
         let k = chain.iter().position(|c| c.0 == e).ok_or_else(|| KernelError::Invalid("a continuity pick is not on an edge of the loop".into()))?;
         if let Some(slot) = orders.get_mut(k) {
             *slot = *g;
@@ -340,7 +340,7 @@ pub(crate) fn matched_patch(body: &Body, chain: &[(usize, bool)], curvature_tol:
     if chain.len() < 2 {
         return Err(KernelError::Invalid("a patch needs a loop of two or more edges".into()));
     }
-    let record = crate::native::brep_record(body)?;
+    let record = crate::native::shared_brep_record(body)?;
     let size = body.size().max(solidcraft_geom::LINEAR_TOL);
     let mut sides = Vec::with_capacity(chain.len());
     let mut beside = Vec::with_capacity(chain.len());
@@ -657,7 +657,7 @@ pub fn patch_edges_crowned(body: &Body, at: &[Vec3], crown: f64) -> Result<Body>
 /// certainly planar (within [`planarity_tolerance`]), else the height field crowned by `crown`.
 /// What `crate::patch_edges` makes with `crown` 0.
 pub(crate) fn patch_loop(body: &Body, at: &[Vec3], crown: f64) -> Result<Body> {
-    let record = crate::native::brep_record(body)?;
+    let record = crate::native::shared_brep_record(body)?;
     let chain = picked_loop(&record, at, pick_reach(body))?;
     fill_chain(body, &record, &chain, crown, None)
 }
@@ -731,14 +731,37 @@ fn fill_chain(body: &Body, record: &b::Brep, chain: &[(usize, bool)], crown: f64
         None => {
             let tol = face_tolerance(body);
             let mut point = |k: usize, t: f64| sides.get_mut(k).and_then(|s| s.point(t));
-            let dome = sheet.and_then(|s| dome_loop(chain.len(), &mut point, tol, crown, s.contact).ok());
+            let mut dome = sheet.and_then(|s| dome_loop(chain.len(), &mut point, tol, crown, s.contact).ok());
+            let mut fill = match dome {
+                Some(_) => None,
+                None => Some(solidcraft_geom::fill::fill_loop(chain.len(), &mut point, tol, crown)),
+            };
+            if let (Some(Err(_)), Some(s)) = (&fill, sheet) {
+                // The dome is fitted from the loop's first side on, so a loop it just misses is often
+                // followed from another start or the other way round: those are tried before the loop
+                // is refused.
+                let n = chain.len();
+                dome = (1..2 * n).find_map(|turn| {
+                    let (start, back) = (turn / 2, turn % 2 == 1);
+                    let mut turned = |k: usize, t: f64| match back {
+                        false => point((start + k) % n, t),
+                        true => point((start + n - 1 - k) % n, 1.0 - t),
+                    };
+                    let mut dome = dome_loop(n, &mut turned, tol, crown, s.contact).ok()?;
+                    dome.counter_clockwise ^= back;
+                    Some(dome)
+                });
+                if dome.is_some() {
+                    fill = None;
+                }
+            }
             if let Some(dome) = dome {
                 let projection = Projection { origin: dome.origin, axes: dome.axes };
                 let facing = Facing { ccw: dome.counter_clockwise, sheet: sheet.map(|s| s.forward) };
                 let surface = crate::surfaces::spline_surface(&dome.surface);
                 return patch_body(body, record, chain, &[chain.len()], surface, facing, &Pcurves::Projected(&projection), tol);
             }
-            let fill = match solidcraft_geom::fill::fill_loop(chain.len(), &mut point, tol, crown) {
+            let fill = match fill.unwrap_or_else(|| solidcraft_geom::fill::fill_loop(chain.len(), &mut point, tol, crown)) {
                 Ok(fill) => fill,
                 // Not a height field over its plane: the general fill, when no crown asks for the
                 // height field's bump.
@@ -768,7 +791,7 @@ fn picked_loop(record: &b::Brep, at: &[Vec3], reach: f64) -> Result<Vec<(usize, 
         if !p.is_finite() {
             return Err(KernelError::Invalid(format!("no edge at {p}")));
         }
-        let e = nearest_edge(record, *p, reach).ok_or_else(|| KernelError::Invalid(format!("no edge at {p}")))?;
+        let (_, e) = nearest_record_edge(record, *p, reach).ok_or_else(|| KernelError::Invalid(format!("no edge at {p}")))?;
         if !picked.contains(&e) {
             picked.push(e);
         }
@@ -809,23 +832,6 @@ fn closed_chain(record: &b::Brep, mut picked: Vec<usize>) -> Result<Vec<(usize, 
     Ok(chain)
 }
 
-/// The record edge whose curve comes nearest `p` (by samples along each), within `reach`.
-fn nearest_edge(record: &b::Brep, p: Vec3, reach: f64) -> Option<usize> {
-    let mut best: Option<(f64, usize)> = None;
-    for (i, e) in record.edges.iter().enumerate() {
-        let Ok(c) = ExactCurve::read(e.parameters()) else { continue };
-        let [t0, t1] = e.interval;
-        for k in 0..=32 {
-            let Some(q) = c.point(t0 + (t1 - t0) * k as f64 / 32.0) else { continue };
-            let d = q.dist(p);
-            if best.is_none_or(|(bd, _)| d < bd) {
-                best = Some((d, i));
-            }
-        }
-    }
-    best.filter(|(d, _)| *d <= reach).map(|(_, e)| e)
-}
-
 /// One edge of the loop as the fill samples it: `t` from 0 at the loop's start of the edge to 1 at
 /// its end, the start being the edge's own vertex (an imported edge's curve may end a little off
 /// it).
@@ -862,6 +868,14 @@ impl Side {
         let (_, d) = self.curve.derivs(if self.forward { a + (z - a) * s } else { z - (z - a) * s })?;
         (if self.forward { d } else { d * -1.0 }).normalized()
     }
+}
+
+/// Repair finds connected edges in no particular order. Walk them head to tail
+/// before checking the boundary curves against the plane as Patch does.
+pub(crate) fn planar_boundary(record: &b::Brep, edges: &[u32], tol: f64) -> bool {
+    let Ok(chain) = closed_chain(record, edges.iter().map(|&e| e as usize).collect()) else { return false };
+    let Ok(mut sides) = chain.iter().map(|&(e, forward)| Side::new(record, e, forward)).collect::<Result<Vec<_>>>() else { return false };
+    flat_loop(record, &chain, &mut sides, tol).is_some()
 }
 
 /// The plane of the loop when its edges certainly lie in one within `tol`, `None` otherwise
@@ -1134,12 +1148,14 @@ fn quilt_body(body: &Body, record: &b::Brep, chain: &[Piece], fill: &IsoFill, to
     for patch in &fill.patches {
         let mut uses = Vec::with_capacity(patch.sides.len());
         for side in &patch.sides {
-            let line = |interval: [f64; 2], at: [[f64; 2]; 2]| Curve2::Spline {
-                knots: vec![interval[0], interval[0], interval[1], interval[1]],
-                points: at.to_vec(),
+            // A polyline in (u, v), its points at their curve parameters, in order.
+            let line = |at: &[(f64, [f64; 2])]| {
+                let mut knots: Vec<f64> = at.iter().take(1).chain(at).map(|(t, _)| *t).collect();
+                knots.extend(at.last().map(|(t, _)| *t));
+                Curve2::Spline { knots, points: at.iter().map(|(_, p)| *p).collect() }
             };
             match *side {
-                IsoSide::Edge { edge: k, from, to, uv } => {
+                IsoSide::Edge { edge: k, from, to, uv, ref via } => {
                     let &Piece { edge: e, forward, interval: [plo, phi] } = chain.get(k).ok_or_else(|| fail("side"))?;
                     let edge = record.edges.get(e).ok_or_else(|| fail("edge reference"))?;
                     let [a, z] = edge.interval;
@@ -1165,8 +1181,14 @@ fn quilt_body(body: &Body, record: &b::Brep, chain: &[Piece], fill: &IsoFill, to
                             id
                         }
                     };
-                    let at = if along { uv } else { [uv[1], uv[0]] };
-                    uses.push(PartUse { edge: id, forward: along, given: Some(line([lo, hi], at)) });
+                    let [start, end] = uv;
+                    let mut at = vec![(tf, start)];
+                    at.extend(via.iter().map(|&(t, p)| (tau(t), p)));
+                    at.push((tt, end));
+                    if !along {
+                        at.reverse();
+                    }
+                    uses.push(PartUse { edge: id, forward: along, given: Some(line(&at)) });
                 }
                 IsoSide::Spoke { spoke, forward, uv } => {
                     let id = match spoke_of.get(&spoke) {
@@ -1207,7 +1229,8 @@ fn quilt_body(body: &Body, record: &b::Brep, chain: &[Piece], fill: &IsoFill, to
                         }
                     };
                     let at = if forward { uv } else { [uv[1], uv[0]] };
-                    uses.push(PartUse { edge: id, forward, given: Some(line([0.0, 1.0], at)) });
+                    let [start, end] = at;
+                    uses.push(PartUse { edge: id, forward, given: Some(line(&[(0.0, start), (1.0, end)])) });
                 }
             }
         }
@@ -2157,6 +2180,45 @@ mod tests {
             seen.push(was.signum());
         }
         assert_ne!(seen[0], seen[1], "the two loops make flat faces facing opposite ways");
+    }
+
+    /// A narrow loop with an inward corner that the dome just misses when it is fitted from the
+    /// loop's first side on (#38273): it is followed from another start or the other way round, so
+    /// the crown is made whichever side is drawn first and whichever way the loop runs. The crowned
+    /// face is larger than the loop's plan (the shoelace formula) and less than 1% apart between
+    /// the ways it is drawn, bounded by the flat face's own edges, and faces as the flat one.
+    #[test]
+    fn a_crowned_loop_with_an_inward_corner_is_made_from_any_start() {
+        let corners = [[-39.2359, 10.1738], [-25.7733, -18.5895], [-30.8206, -20.0581], [-5.7546, -48.1091]];
+        let next = corners.iter().cycle().skip(1);
+        let plan = corners.iter().zip(next).map(|(a, b)| a[0] * b[1] - b[0] * a[1]).sum::<f64>().abs() / 2.0;
+        // The straight edges by their ends: these corners are not round numbers, so a line's own
+        // numbers differ in their last bits.
+        let ends = |body: &Body| {
+            let edge = |e: &b::Edge| e.interval.map(|t| ExactCurve::read(e.parameters()).unwrap().point(t).unwrap());
+            record(body).edges.iter().map(edge).collect::<Vec<[Vec3; 2]>>()
+        };
+        let mut areas = Vec::new();
+        for start in 0..4 {
+            for back in [false, true] {
+                let mut p = corners;
+                p.rotate_left(start);
+                if back {
+                    p.reverse();
+                }
+                let flat = flat_loop(&p);
+                assert!((measure(&flat).unwrap().area - plan).abs() < 1e-6 * plan, "start {start}, back {back}: the flat face");
+                let full = super::crown_loop_sheet(&flat, -0.1, &[]).unwrap_or_else(|e| panic!("start {start}, back {back}: {e}"));
+                let (was, is) = (ends(&flat), ends(&full));
+                let kept = is.iter().all(|e| was.iter().any(|w| w[0].dist(e[0]) < 1e-9 && w[1].dist(e[1]) < 1e-9));
+                assert!(is.len() == 4 && was.len() == 4 && kept, "start {start}, back {back}: {is:?} on {was:?}");
+                assert!(edges_off_surface(&full) <= super::face_tolerance(&flat), "start {start}, back {back}");
+                assert_eq!(facing_z(&flat).signum(), facing_z(&full).signum(), "start {start}, back {back}: the side it faces");
+                areas.push(measure(&full).unwrap().area);
+            }
+        }
+        let (least, most) = areas.iter().fold((f64::INFINITY, 0.0f64), |(l, m), a| (l.min(*a), m.max(*a)));
+        assert!(least > plan && most < 1.01 * least, "over a plan of {plan}: {areas:?}");
     }
 
     /// Four quarter arcs of radius 50 meeting tangent (#37200): the crowned sheet is the surface of

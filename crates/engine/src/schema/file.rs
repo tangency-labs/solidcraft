@@ -13,6 +13,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use solidcraft_doc::point_cloud::{MAX_POINTS, UNITS};
 use solidcraft_io::Format;
+use solidcraft_kernel::Ap242Edition;
 
 use super::check::whole;
 use super::sketch_import::{AngleDegrees, DrawingAlign};
@@ -83,7 +84,8 @@ pub enum UsdPurpose {
     /// For another CAD program: each body's exact shape beside its mesh (the default).
     #[default]
     Interchange,
-    /// For a viewer, a game engine or a store: meshes only, with the pictures shown on the model.
+    /// For a viewer (an iPhone's AR Quick Look among them), a game engine or a store: meshes only,
+    /// with the pictures shown on the model, and Y up (Z up when `physics` is written).
     Distribution,
 }
 
@@ -130,8 +132,9 @@ pub enum StepStructureParam {
     Products,
 }
 
-/// Export bodies as a STEP file. By default a design with components and no `bodies` selection
-/// exports as an assembly, otherwise as one product. The file is STEP whatever the path's extension.
+/// Export bodies as a STEP file. By default a design with components exports as an assembly, with
+/// `bodies` only of the components those are in, and a design without as one product. The file is
+/// STEP whatever the path's extension.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ExportStepParams {
@@ -176,6 +179,47 @@ pub struct ExportStepParams {
     /// `false` strips the trailing `:n` suffix to preserve clean base names (#31153). Default: true.
     #[serde(default)]
     pub instance_suffix: Option<bool>,
+    /// The edition of AP242 the file declares, for a receiver that asks for a later one. The model
+    /// and PMI records are the same in each. Default: 1.
+    #[serde(default)]
+    pub ap242_edition: Option<StepEditionParam>,
+}
+
+/// The AP242 edition a STEP export declares, by its number.
+#[derive(Clone, Copy, Debug)]
+pub struct StepEditionParam(pub Ap242Edition);
+
+impl<'de> Deserialize<'de> for StepEditionParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let edition = step_edition(Some(&Value::deserialize(d)?)).map_err(refuse::<D::Error>)?;
+        Ok(StepEditionParam(edition.unwrap_or_default()))
+    }
+}
+
+impl JsonSchema for StepEditionParam {
+    fn schema_name() -> Cow<'static, str> {
+        "StepEditionParam".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "1 (ISO 10303-242:2014, the default), 3 (2022) or 4 (2025)",
+            "type": "integer",
+            "enum": [1, 3, 4]
+        })
+    }
+}
+
+/// `ap242_edition` as `file.export_step` reads it: `None` when left out (Edition 1).
+pub(crate) fn step_edition(value: Option<&Value>) -> Result<Option<Ap242Edition>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_u64() {
+            Some(1) => Ok(Some(Ap242Edition::First)),
+            Some(3) => Ok(Some(Ap242Edition::Third)),
+            Some(4) => Ok(Some(Ap242Edition::Fourth)),
+            _ => Err(format!("`ap242_edition` must be 1, 3 or 4, not {v}")),
+        },
+    }
 }
 
 /// What `file.export_step` with `pmi: true` wrote as semantic PMI.
@@ -388,6 +432,20 @@ pub enum RobotPose {
     Reference,
 }
 
+/// How an SDF model names its meshes and images (`mesh_uris`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MeshUrisParam {
+    /// Relative to `model.sdf`: `meshes/part.stl`.
+    Relative,
+    /// `model://<folder>/meshes/part.stl`, which Gazebo finds through its resource path.
+    Model,
+    /// `file://` and the model folder's full path, which RViz reads.
+    File,
+    /// `model.sdf` with `model://`, and `model_file_uris.sdf` beside it with `file://`.
+    Both,
+}
+
 /// What a robot export (URDF, MJCF, SDF with its kinematics) did with the design's joints and
 /// linked designs.
 #[derive(Debug, Default, Serialize, JsonSchema)]
@@ -490,10 +548,23 @@ pub struct ExportSdfParams {
     /// every link under gravity, as before.
     #[serde(default)]
     pub gravity: Option<bool>,
-    /// True names each file as `model://<name>/meshes/<file>` (or `textures/`); false relative to
-    /// `model.sdf`. Default: false.
+    /// How `model.sdf` names its meshes and images: `relative` to itself; `model`, as
+    /// `model://<folder>/meshes/<file>` (or `textures/`), which Gazebo finds through its resource
+    /// path; `file`, as `file://` and the model folder's full path, which RViz reads; `both`,
+    /// `model.sdf` with `model://` and `model_file_uris.sdf` beside it with `file://`. Default:
+    /// relative.
+    #[serde(default)]
+    pub mesh_uris: Option<MeshUrisParam>,
+    /// Older: true is `mesh_uris: model`, false `relative`; refused when it says otherwise than a
+    /// given `mesh_uris`. Default: false.
     #[serde(default)]
     pub model_uris: Option<bool>,
+    /// With `kinematics`: each closed body whose collision shape is Automatic collides as the
+    /// box, cylinder or sphere of least volume round it, fitted along its principal axes or its
+    /// component's axes, which a simulator computes much faster than a mesh. A body given a shape
+    /// keeps it. Default: false, each closed body collides as its mesh.
+    #[serde(default)]
+    pub simple_collisions: Option<bool>,
     /// The bodies to export, by name. Default: every body.
     #[serde(default)]
     pub bodies: Option<StringList>,
@@ -561,7 +632,7 @@ fn tendons_schema(_: &mut SchemaGenerator) -> Schema {
 /// Export bodies, or the whole design, to a file. `format` names the format; without it the
 /// path's extension does. STL, OBJ and 3MF take `quality` or `chord` (and 3MF `objects`); URDF takes
 /// `mesh_prefix`, `effort`, `velocity`, `mimic`, `place_meshes`, `images`, `quality` and `chord` and, as MJCF does, exports the whole
-/// assembly; SDF takes `name`, `static`, `model_uris`, `quality` and `chord` and writes a model folder;
+/// assembly; SDF takes `name`, `static`, `gravity`, `mesh_uris`, `model_uris`, `simple_collisions`, `quality` and `chord` and writes a model folder;
 /// URDF, MJCF and SDF also take `expand_linked` (the linked designs' own links and joints) and
 /// `pose` (`current` or `reference`), and SDF `kinematics` (every link and joint instead of one
 /// link); with any of them the reply carries `report`; design JSON the complete document.
@@ -590,8 +661,9 @@ pub struct ExportParams {
     /// complete design, so they refuse a list.
     #[serde(default)]
     pub bodies: Option<StringList>,
-    /// True writes only the bodies the view shows, leaving hidden bodies out; when a body is
-    /// hidden, a design with components is written flat, as with `bodies`. Refused with a
+    /// True writes only the bodies the view shows, leaving hidden bodies out. When a body is
+    /// hidden, STEP by SolidCraft's own writer keeps the components of the bodies shown, and the
+    /// other formats write those bodies as they write a list of `bodies`. Refused with a
     /// non-empty `bodies`, when no body is visible, for an exporter plugin, and for design JSON,
     /// URDF, MJCF and SDF. Default: false, every body.
     #[serde(default)]
@@ -663,9 +735,10 @@ pub struct ExportParams {
     #[serde(default)]
     pub physics: Option<bool>,
     /// OpenUSD only: what the file is for. `interchange` (for another CAD program: each body's
-    /// exact shape beside its mesh) or `distribution` (for a viewer or a game engine: meshes only,
-    /// with the pictures shown on the model). `exact_brep` and `images` override it. Default:
-    /// interchange.
+    /// exact shape beside its mesh, Z up) or `distribution` (for a viewer, such as AR Quick Look on
+    /// an iPhone, or a game engine: meshes only, with the pictures shown on the model, a grey
+    /// material on each body with no colour, Y up unless `physics` is written). `exact_brep` and
+    /// `images` override what it holds. Default: interchange.
     #[serde(default)]
     pub purpose: Option<UsdPurpose>,
     /// OpenUSD only: write each body's exact shape (B-rep) beside its mesh. Default: from
@@ -691,9 +764,19 @@ pub struct ExportParams {
     /// SDF only: false writes `<gravity>false</gravity>` on every link. Default: true.
     #[serde(default)]
     pub gravity: Option<bool>,
-    /// SDF only: true names each file as `model://<name>/<file>`. Default: false.
+    /// SDF only: how `model.sdf` names its meshes and images, `relative`, `model` (`model://`),
+    /// `file` (`file://` and the model folder's full path) or `both` (`model.sdf` with `model://`
+    /// and `model_file_uris.sdf` with `file://`). Default: relative.
+    #[serde(default)]
+    pub mesh_uris: Option<MeshUrisParam>,
+    /// SDF only, older: true is `mesh_uris: model`, false `relative`; refused when it says
+    /// otherwise than a given `mesh_uris`. Default: false.
     #[serde(default)]
     pub model_uris: Option<bool>,
+    /// SDF with `kinematics` only: each closed body whose collision shape is Automatic collides as
+    /// the box, cylinder or sphere that fits it best. Default: false, as its mesh.
+    #[serde(default)]
+    pub simple_collisions: Option<bool>,
     /// SDF only: write every link and joint of the assembly, not the one link the bodies make.
     /// Default: false.
     #[serde(default)]
@@ -926,7 +1009,9 @@ impl<'de> Deserialize<'de> for ExportParams {
             name: None,
             is_static: None,
             gravity: None,
+            mesh_uris: None,
             model_uris: None,
+            simple_collisions: None,
             mimic: None,
             place_meshes: None,
             kinematics: None,
@@ -1063,7 +1148,16 @@ impl<'de> Deserialize<'de> for ExportParams {
             out.name = text::<D::Error>(&m, "name")?;
             out.is_static = flag::<D::Error>(&m, "static")?;
             out.gravity = flag::<D::Error>(&m, "gravity")?;
+            out.mesh_uris = match m.get("mesh_uris") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(v)) if v == "relative" => Some(MeshUrisParam::Relative),
+                Some(Value::String(v)) if v == "model" => Some(MeshUrisParam::Model),
+                Some(Value::String(v)) if v == "file" => Some(MeshUrisParam::File),
+                Some(Value::String(v)) if v == "both" => Some(MeshUrisParam::Both),
+                Some(v) => return Err(refuse::<D::Error>(format!("`mesh_uris` must be relative, model, file or both, not {v}"))),
+            };
             out.model_uris = flag::<D::Error>(&m, "model_uris")?;
+            out.simple_collisions = flag::<D::Error>(&m, "simple_collisions")?;
             out.kinematics = flag::<D::Error>(&m, "kinematics")?;
             (out.expand_linked, out.pose) = robot_keys::<D::Error>(&m)?;
             return Ok(out);
@@ -1145,6 +1239,9 @@ pub struct ExportResult {
     /// STEP with `stamp: true`: the provenance stamp its header carries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stamp: Option<super::export_stamp::StampReport>,
+    /// STEP with `ap242_edition`: the edition the file declares.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ap242_edition: Option<u8>,
     /// STEP with `pmi: true`: the semantic PMI written and what was not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pmi: Option<PmiWritten>,
@@ -1432,7 +1529,7 @@ fn linked_bodies_schema(_: &mut SchemaGenerator) -> Schema {
 /// The names of the KiCad board options `doc.open` takes (for a `.kicad_pcb` or `.kicad_pro`
 /// file), in the order [`kicad_open_properties`] lists them.
 pub const KICAD_OPEN_OPTIONS: &[&str] =
-    &["thickness", "components", "copper", "silkscreen", "holes", "color", "representation", "component_bodies", "solder_mask"];
+    &["thickness", "components", "copper", "silkscreen", "stackup", "holes", "color", "representation", "component_bodies", "solder_mask"];
 
 /// The KiCad board options of `doc.open` as JSON Schema properties. `OpenParams` publishes these
 /// and the MCP `open` tool lists the same ones, so the two cannot name or describe them apart.
@@ -1450,6 +1547,7 @@ pub fn kicad_open_properties() -> Map<String, Value> {
             "description": "KiCad board only: none (default) or mesh (front and back solder mask with pad, via and graphic openings)",
         },
         "silkscreen": {"type": "boolean", "description": "KiCad board only: the silkscreen shapes and text (default true)"},
+        "stackup": {"type": "string", "enum": ["off", "exact"], "description": "KiCad board only: exact uses complete setup stackup dimensions; off preserves general thickness (default). Invalid stackups warn and fall back. Explicit thickness overrides the body span."},
         "component_bodies": {"type": "string", "enum": ["mesh", "solid"], "description": "KiCad STEP component models: mesh (default) or exact solid bodies; VRML stays mesh"},
         "holes": {
             "type": "string",
@@ -1488,6 +1586,9 @@ fn kicad_solder_mask_schema(_: &mut SchemaGenerator) -> Schema {
 }
 fn kicad_silkscreen_schema(_: &mut SchemaGenerator) -> Schema {
     kicad_option_schema("silkscreen")
+}
+fn kicad_stackup_schema(_: &mut SchemaGenerator) -> Schema {
+    kicad_option_schema("stackup")
 }
 fn kicad_component_bodies_schema(_: &mut SchemaGenerator) -> Schema {
     kicad_option_schema("component_bodies")
@@ -1650,6 +1751,10 @@ pub struct OpenParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "kicad_holes_schema")]
     pub holes: Option<String>,
+    /// For a KiCad board: off (default) or exact stackup dimensions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "kicad_stackup_schema")]
+    pub stackup: Option<String>,
     /// For a KiCad board only: mesh (default) or solid STEP component models.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "kicad_component_bodies_schema")]
@@ -1936,7 +2041,8 @@ pub struct OpenedFile {
     pub errors: usize,
     /// The bodies the file made, by name.
     pub bodies: Vec<String>,
-    /// What the reading could not carry over.
+    /// What the reading could not carry over, then each part SMLib's check of the parts finds
+    /// needs repair (when the session waits for that check).
     pub warnings: Vec<String>,
     /// The component made for the file (its id); it is the one being worked in.
     pub component: u64,

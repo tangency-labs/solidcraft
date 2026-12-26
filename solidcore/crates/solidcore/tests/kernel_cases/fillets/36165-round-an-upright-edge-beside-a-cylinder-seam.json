@@ -1,0 +1,225 @@
+{
+  "area": "fillets",
+  "bodies": {
+    "b17": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b20": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b22": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b16"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 30.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "end": 6.896285307179586,
+              "radius": 10.0,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": 0.6131
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b19"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 12.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "line": {
+              "end": [
+                20.0,
+                6.0,
+                18.0
+              ],
+              "start": [
+                -20.0,
+                6.0,
+                18.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                20.0,
+                16.0,
+                18.0
+              ],
+              "start": [
+                20.0,
+                6.0,
+                18.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -20.0,
+                16.0,
+                18.0
+              ],
+              "start": [
+                20.0,
+                16.0,
+                18.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -20.0,
+                6.0,
+                18.0
+              ],
+              "start": [
+                -20.0,
+                16.0,
+                18.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b17",
+        "b20"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b21"
+      ],
+      "params": {
+        "op": "subtract"
+      }
+    },
+    {
+      "inputs": [
+        "b22"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b24"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b24"
+      ],
+      "op": "blend_dropping",
+      "outputs": [
+        "b27"
+      ],
+      "params": {
+        "edges": {
+          "kind": "edge",
+          "picked": [
+            {
+              "at": [],
+              "index": 2
+            }
+          ]
+        },
+        "kind": "round",
+        "sizes": [
+          1.0
+        ],
+        "turn": "mitre_first"
+      }
+    }
+  ],
+  "case": "36165-round-an-upright-edge-beside-a-cylinder-seam",
+  "expected": {
+    "body_count": 1,
+    "method": "The shaft R10 x 30 less the flat y >= 6 over its top 12 mm: 3000 pi - 12 (100 acos(0.6) - 48) = 8888.023699. The ball of radius 1 touches the flat at (sqrt(56), 6) and the wall on the ray through its centre (sqrt(56), 5), 10/9 as far out. The round takes off the corner between those feet, less the ball's sector and with the wall's circular segment, 0.0410225 mm2, over the edge's 12 mm: 0.492271.",
+    "shells": 1,
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#36165"
+    ],
+    "tolerance": {
+      "rel": 1e-09
+    },
+    "valid": true,
+    "volume_mm3": 8887.531428649721,
+    "what": "a shaft with a flat over its top 12 mm, one upright edge of the flat rounded 1 mm, the cylinder's seam 1.74 degrees outside that edge: the shaft below the flat must stay"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "records": "36165-round-an-upright-edge-beside-a-cylinder-seam.bodies.json.gz",
+  "result": [
+    {
+      "body": "Body1",
+      "made": "b27"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcraft#36165"
+  ],
+  "traced_ops": [
+    "extrude",
+    "extrude",
+    "boolean_tagged",
+    "tagged",
+    "blend_dropping"
+  ],
+  "ungraded": [],
+  "what": "a shaft with a flat over its top 12 mm, one upright edge of the flat rounded 1 mm, the cylinder's seam 1.74 degrees outside that edge: the shaft below the flat must stay",
+  "why_not": []
+}

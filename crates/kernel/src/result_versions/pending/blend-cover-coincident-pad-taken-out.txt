@@ -1,1 +1,0 @@
-blend: coincident faces whose 2% margin runs into a fold of their surface stay apart, as in 0.70.0; dropping that margin is taken out (#35230)

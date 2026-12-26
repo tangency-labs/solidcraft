@@ -136,7 +136,7 @@ use crate::geom::geom_utility::p2::ContinuityType;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::object::ObjectRef;
 use crate::geom::solution_array::{SolutionArray, SolutionObject, SolutionType};
-use crate::geom::tol::{self, SmallTopoType};
+use crate::geom::tol::{self, skin_reach_3d, SmallTopoType};
 use crate::geom::vector2d::Point2;
 use crate::heal::face_props::{FaceProps, HealerOpType, LoopObject, PropStage, Tri};
 use crate::intersect::curve_class::p1::{CrvDirOnFaceType, CurveClassification, CurveInterval};
@@ -163,17 +163,22 @@ use crate::surface::surface::Surface;
 use crate::surface::surface_cache::SurfaceCache;
 use crate::surface::trim_srf_cache::TrimSrfCache;
 use crate::surface::volume::Volume;
+use crate::topology::brep::p1::HealLoopHandle;
 use crate::topology::edge;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3::{self as eu3, BinormalOptions};
 use crate::topology::face::p1::SeamProblem;
 use crate::topology::face::p2::{
-    review_start_and_stop_on_seam_crv_classifies, UvLineHandle, UvLineObjects,
+    face_side_regions, review_start_and_stop_on_seam_crv_classifies, UvLineHandle, UvLineObjects,
 };
 use crate::topology::loopuse::{self, AttributeFilter};
 use crate::topology::vertex;
 use crate::topology::vertexuse;
-use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, LoopId, LoopuseId, VertexId, VertexuseId};
+use std::collections::BTreeSet;
+
+use crate::topology::{
+    Brep, EdgeId, EdgeuseId, FaceId, LoopId, LoopuseId, LoopuseStart, VertexId, VertexuseId,
+};
 
 const OP: &str = "topology::face::p4";
 
@@ -229,6 +234,199 @@ fn selected_loopuses(
     }
 }
 
+/// Visits the loop uses of the upward face use selected as [`eu1::faceuse_loopuses`]
+/// selects them without cloning `fu.loopuses` in the common all-loops / outer-loop cases.
+fn for_each_selected_loopuse(
+    b: &Brep,
+    f: FaceId,
+    tgt_loops_only: bool,
+    tgt_loops: Option<&[LoopId]>,
+    mut visit: impl FnMut(LoopuseId) -> Result<()>,
+) -> Result<()> {
+    let Some(fu) = b.face(f)?.faceuse else {
+        return Ok(());
+    };
+    if !tgt_loops_only {
+        for &lu in &b.faceuse(fu)?.loopuses {
+            visit(lu)?;
+        }
+        return Ok(());
+    }
+    match tgt_loops {
+        Some(l) if !l.is_empty() => {
+            for lu in eu1::faceuse_loopuses(b, fu, true, Some(l))? {
+                visit(lu)?;
+            }
+            Ok(())
+        }
+        _ => {
+            if let Some(&first) = b.faceuse(fu)?.loopuses.first() {
+                visit(first)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Appends the distinct edges of `lu` in CCW order directly into `out` without per-loop
+/// `Vec` / `BTreeSet` allocations on valid loops of at most 16 edges; falls back to
+/// [`loopuse::edges`] on a null edge so error precedence matches upstream exactly.
+pub(crate) fn append_loopuse_edges(
+    b: &Brep,
+    lu: LoopuseId,
+    attribute: Option<AttributeFilter<'_>>,
+    out: &mut Vec<EdgeId>,
+    seen_overflow: &mut BTreeSet<EdgeId>,
+) -> Result<()> {
+    if attribute.is_some() {
+        for e in loopuse::edges(b, lu, attribute)? {
+            out.push(e.ok_or_else(|| null("GetEdges: edge use without edge"))?);
+        }
+        return Ok(());
+    }
+    let LoopuseStart::Edgeuse(Some(start)) = b.loopuse(lu)?.start else {
+        return Ok(());
+    };
+    let loop_start = out.len();
+    let max_steps = b.edgeuses().len();
+    let mut steps = 0usize;
+    let mut eu = Some(start);
+    let mut use_set = false;
+    while let Some(cur) = eu {
+        if steps > max_steps {
+            return Err(SolidError::invalid_input(
+                "topology::loopuse",
+                "loop use CCW chain does not close",
+            ));
+        }
+        steps += 1;
+        let rec = b.edgeuse(cur)?;
+        let Some(e) = rec.edge else {
+            out.truncate(loop_start);
+            for e in loopuse::edges(b, lu, None)? {
+                out.push(e.ok_or_else(|| null("GetEdges: edge use without edge"))?);
+            }
+            return Ok(());
+        };
+        let is_new = if use_set {
+            seen_overflow.insert(e)
+        } else {
+            let slice = out.get(loop_start..).unwrap_or_default();
+            if slice.contains(&e) {
+                false
+            } else {
+                if slice.len() >= 16 {
+                    seen_overflow.clear();
+                    seen_overflow.extend(slice.iter().copied());
+                    seen_overflow.insert(e);
+                    use_set = true;
+                }
+                true
+            }
+        };
+        if is_new {
+            out.push(e);
+        }
+        eu = rec.ccw;
+        if eu == Some(start) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Appends the distinct vertices of `lu` in CCW order directly into `out` without per-loop
+/// `Vec` / `BTreeSet` allocations on valid loops of at most 16 vertices; falls back to
+/// [`loopuse::vertices`] on a null vertex use or vertex so error precedence matches upstream.
+pub(crate) fn append_loopuse_vertices(
+    b: &Brep,
+    lu: LoopuseId,
+    attribute: Option<AttributeFilter<'_>>,
+    out: &mut Vec<VertexId>,
+    seen_overflow: &mut BTreeSet<VertexId>,
+) -> Result<()> {
+    if attribute.is_some() {
+        for v in loopuse::vertices(b, lu, attribute)? {
+            out.push(v.ok_or_else(|| null("GetVertices: vertex use without vertex"))?);
+        }
+        return Ok(());
+    }
+    match b.loopuse(lu)?.start {
+        LoopuseStart::Vertexuse(Some(vu)) => {
+            let Some(v) = b.vertexuse(vu)?.vertex else {
+                for v in loopuse::vertices(b, lu, None)? {
+                    out.push(v.ok_or_else(|| null("GetVertices: vertex use without vertex"))?);
+                }
+                return Ok(());
+            };
+            out.push(v);
+            return Ok(());
+        }
+        LoopuseStart::Vertexuse(None) => {
+            for v in loopuse::vertices(b, lu, None)? {
+                out.push(v.ok_or_else(|| null("GetVertices: vertex use without vertex"))?);
+            }
+            return Ok(());
+        }
+        LoopuseStart::Unknown | LoopuseStart::Edgeuse(None) => return Ok(()),
+        LoopuseStart::Edgeuse(Some(start)) => {
+            let loop_start = out.len();
+            let max_steps = b.edgeuses().len();
+            let mut steps = 0usize;
+            let mut eu = Some(start);
+            let mut use_set = false;
+            while let Some(cur) = eu {
+                if steps > max_steps {
+                    return Err(SolidError::invalid_input(
+                        "topology::loopuse",
+                        "loop use CCW chain does not close",
+                    ));
+                }
+                steps += 1;
+                let rec = b.edgeuse(cur)?;
+                let Some(vu) = rec.vertexuse else {
+                    out.truncate(loop_start);
+                    for v in loopuse::vertices(b, lu, None)? {
+                        out.push(v.ok_or_else(|| null("GetVertices: vertex use without vertex"))?);
+                    }
+                    return Ok(());
+                };
+                let Some(v) = b.vertexuse(vu)?.vertex else {
+                    out.truncate(loop_start);
+                    for v in loopuse::vertices(b, lu, None)? {
+                        out.push(v.ok_or_else(|| null("GetVertices: vertex use without vertex"))?);
+                    }
+                    return Ok(());
+                };
+                let is_new = if use_set {
+                    seen_overflow.insert(v)
+                } else {
+                    let slice = out.get(loop_start..).unwrap_or_default();
+                    if slice.contains(&v) {
+                        false
+                    } else {
+                        if slice.len() >= 16 {
+                            seen_overflow.clear();
+                            seen_overflow.extend(slice.iter().copied());
+                            seen_overflow.insert(v);
+                            use_set = true;
+                        }
+                        true
+                    }
+                };
+                if is_new {
+                    out.push(v);
+                }
+                eu = rec.ccw;
+                if eu == Some(start) {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `GetEdges`: the edges of each selected loop use ([`loopuse::edges`]: distinct within
 /// the loop, in CCW order) appended loop by loop, so an edge two loops share is listed
 /// twice; with `attribute` only those holding the attribute. None without face use.
@@ -246,15 +444,43 @@ pub fn edges(
 ) -> Result<Vec<EdgeId>> {
     // init output
     let mut out = Vec::new();
+    let mut seen_overflow = BTreeSet::new();
 
     // for every UpwardFaceuse->Loopuse
-    for lu in selected_loopuses(b, f, tgt_loops_only, tgt_loops)? {
-        // accumulate edges
-        for e in loopuse::edges(b, lu, attribute)? {
-            out.push(e.ok_or_else(|| null("GetEdges: edge use without edge"))?);
+    for_each_selected_loopuse(b, f, tgt_loops_only, tgt_loops, |lu| {
+        append_loopuse_edges(b, lu, attribute, &mut out, &mut seen_overflow)
+    })?;
+    Ok(out)
+}
+
+/// Not upstream (tangency-labs/solidcraft#39048): those of `points`, each with its 3D zone
+/// tolerance, that lie at a vertex of a face of `b` between two different void regions, within a
+/// skin ([`skin_reach_3d`]) of the larger tolerance. Every face of a solid has material on one side,
+/// so such a face bounds a piece whose region is marked as void. A body with no such face costs one
+/// pass over its faces.
+///
+/// # Errors
+///
+/// Those of [`face_side_regions`] and [`vertices`]; [`SolidError::NotFound`] for a dangling id.
+pub fn at_faces_between_voids(b: &Brep, points: &[(Point3, f64)]) -> Result<Vec<(Point3, f64)>> {
+    let mut corners = Vec::new();
+    for f in b.faces().ids() {
+        let [Some(x), Some(y)] = face_side_regions(b, f)? else {
+            continue;
+        };
+        if x != y && b.region(x)?.is_void() == 1 && b.region(y)?.is_void() == 1 {
+            for v in vertices(b, f, None, false, None)? {
+                let v = b.vertex(v)?;
+                corners.push((v.point, v.tolerance));
+            }
         }
     }
-    Ok(out)
+    let at_corner = |&(p, tol): &(Point3, f64)| {
+        corners
+            .iter()
+            .any(|&(q, zone)| p.distance(q) <= skin_reach_3d(tol.max(zone)))
+    };
+    Ok(points.iter().copied().filter(at_corner).collect())
 }
 
 /// `GetVertices`: the vertices of each selected loop use ([`loopuse::vertices`]: the
@@ -275,14 +501,12 @@ pub fn vertices(
 ) -> Result<Vec<VertexId>> {
     // init output
     let mut out = Vec::new();
+    let mut seen_overflow = BTreeSet::new();
 
     // for every UpwardLoopuse
-    for lu in selected_loopuses(b, f, tgt_loops_only, tgt_loops)? {
-        // accumulate vertices
-        for v in loopuse::vertices(b, lu, attribute)? {
-            out.push(v.ok_or_else(|| null("GetVertices: vertex use without vertex"))?);
-        }
-    }
+    for_each_selected_loopuse(b, f, tgt_loops_only, tgt_loops, |lu| {
+        append_loopuse_vertices(b, lu, attribute, &mut out, &mut seen_overflow)
+    })?;
     Ok(out)
 }
 
@@ -332,14 +556,48 @@ pub fn upward_vertexuses(
 ) -> Result<Vec<VertexuseId>> {
     // init output
     let mut out = Vec::new();
+    let max_steps = b.edgeuses().len();
 
     // for every upwardFaceuse->Loopuse
-    for lu in selected_loopuses(b, f, tgt_loops_only, tgt_loops)? {
-        // accumulate vertices
-        for vu in loopuse::vertexuses(b, lu, None)? {
-            out.push(vu.ok_or_else(|| null("GetUpwardVertexuses: edge use without vertex use"))?);
+    for_each_selected_loopuse(b, f, tgt_loops_only, tgt_loops, |lu| {
+        match b.loopuse(lu)?.start {
+            LoopuseStart::Vertexuse(Some(vu)) => out.push(vu),
+            LoopuseStart::Vertexuse(None) => {
+                return Err(null("GetUpwardVertexuses: edge use without vertex use"));
+            }
+            LoopuseStart::Unknown | LoopuseStart::Edgeuse(None) => {}
+            LoopuseStart::Edgeuse(Some(start)) => {
+                let loop_start = out.len();
+                let mut steps = 0usize;
+                let mut eu = Some(start);
+                while let Some(cur) = eu {
+                    if steps > max_steps {
+                        return Err(SolidError::invalid_input(
+                            "topology::loopuse",
+                            "loop use CCW chain does not close",
+                        ));
+                    }
+                    steps += 1;
+                    let rec = b.edgeuse(cur)?;
+                    let Some(vu) = rec.vertexuse else {
+                        out.truncate(loop_start);
+                        for vu in loopuse::vertexuses(b, lu, None)? {
+                            out.push(vu.ok_or_else(|| {
+                                null("GetUpwardVertexuses: edge use without vertex use")
+                            })?);
+                        }
+                        return Ok(());
+                    };
+                    out.push(vu);
+                    eu = rec.ccw;
+                    if eu == Some(start) {
+                        break;
+                    }
+                }
+            }
         }
-    }
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -357,12 +615,31 @@ pub fn upward_edgeuses(
 ) -> Result<Vec<EdgeuseId>> {
     // init output
     let mut out = Vec::new();
+    let max_steps = b.edgeuses().len();
 
     // for every upwardFaceuse->Loopuse
-    for lu in selected_loopuses(b, f, tgt_loops_only, tgt_loops)? {
-        // accumulate edgeuses
-        out.extend(loopuse::edgeuses(b, lu, None, None)?);
-    }
+    for_each_selected_loopuse(b, f, tgt_loops_only, tgt_loops, |lu| {
+        let LoopuseStart::Edgeuse(Some(start)) = b.loopuse(lu)?.start else {
+            return Ok(());
+        };
+        let mut steps = 0usize;
+        let mut eu = Some(start);
+        while let Some(cur) = eu {
+            if steps > max_steps {
+                return Err(SolidError::invalid_input(
+                    "topology::loopuse",
+                    "loop use CCW chain does not close",
+                ));
+            }
+            steps += 1;
+            out.push(cur);
+            eu = b.edgeuse(cur)?.ccw;
+            if eu == Some(start) {
+                break;
+            }
+        }
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -676,7 +953,105 @@ impl<'a> TrimmedFace<'a> {
         }
         Ok(points)
     }
+
+    /// How long the face's parameter box is on the surface across u and across v: the largest
+    /// length of the surface's first derivative in each parameter over a grid of
+    /// [`LENGTH_GRID`] × [`LENGTH_GRID`] points of the box, times the box's width in that
+    /// parameter. An estimate from samples, not a bound: [`TrimmedFace::area_samples`] takes it
+    /// to choose how finely to cut the box, never to decide whether a point is on the face.
+    ///
+    /// # Errors
+    /// Failure to evaluate the surface.
+    pub fn parameter_lengths(&self) -> Result<[f64; 2]> {
+        let [[u0, u1], [v0, v1]] = self.uv_bounds();
+        let surface = super::p2::surface(self.brep, self.face)?
+            .ok_or_else(|| null("the face has no surface"))?;
+        let _exact = crate::surface::procedural_blend::NetScope::exact(self.kernel);
+        let flags = EvaluateFlags {
+            u_side: Side::Left,
+            v_side: Side::Left,
+            only_upper_half: true,
+            non_zero_tangents: false,
+        };
+        let mut most = [0.0f64; 2];
+        let step = 1.0 / f64::from(LENGTH_GRID - 1);
+        for i in 0..LENGTH_GRID {
+            self.kernel.check_cancelled(OP)?;
+            let u = u0 + f64::from(i) * step * (u1 - u0);
+            for j in 0..LENGTH_GRID {
+                let v = v0 + f64::from(j) * step * (v1 - v0);
+                let mut derivatives = [Vec3::UNDEF; 4];
+                let uv = self.natural.clamp_point(Point2::new(u, v));
+                surface.evaluate_into(self.kernel, uv, 1, 1, flags, &mut derivatives)?;
+                let [_, dv, du, _] = derivatives;
+                most[0] = most[0].max(du.length());
+                most[1] = most[1].max(dv.length());
+            }
+        }
+        let lengths = [most[0] * (u1 - u0), most[1] * (v1 - v0)];
+        if !lengths.into_iter().all(f64::is_finite) {
+            return Err(null("the face's parameter lengths are not finite"));
+        }
+        Ok(lengths)
+    }
+
+    /// Points of the trimmed face, each with the area of the face it stands for, by the midpoint
+    /// rule: the parameter box is cut into `counts[0]` equal strips across u; the middle iso-u
+    /// line of each strip is cut, span by span inside the trims ([`TrimmedFace::v_spans`]), into
+    /// equal pieces no longer than the box's height in v over `counts[1]` (at least one a span);
+    /// the point at the middle of each piece stands for the strip's width times the piece's
+    /// length times the area element there ([`FaceSurfaceSample::jacobian`]). The areas sum to
+    /// the midpoint rule's value of the face's area, which tends to it as the counts grow. Then
+    /// the points of its trims, standing for no area ([`TrimmedFace::boundary_samples`], each
+    /// curve at twice the larger count plus one points, from 2 to 257, its ends among them,
+    /// evaluated at their parameters clamped to the surface's domain):
+    /// the middles of the pieces keep half a piece from the edges, where two faces meet, and the
+    /// vertices.
+    ///
+    /// # Errors
+    /// Counts of zero, or failure to classify a line, sample a trim or evaluate the surface.
+    pub fn area_samples(&mut self, counts: [u32; 2]) -> Result<Vec<(Point3, f64)>> {
+        let [nu, nv] = counts;
+        if nu == 0 || nv == 0 {
+            return Err(null("cut the face into at least one piece each way"));
+        }
+        let [[u0, u1], [v0, v1]] = self.uv_bounds();
+        let du = (u1 - u0) / f64::from(nu);
+        let longest = (v1 - v0) / f64::from(nv);
+        let mut out = Vec::new();
+        for i in 0..nu {
+            let u = u0 + (f64::from(i) + 0.5) * du;
+            for [a, b] in self.v_spans(u)? {
+                let pieces = ((b - a) / longest).ceil().max(1.0).min(f64::from(nv));
+                let dv = (b - a) / pieces;
+                for j in (0..nv).map(f64::from).take_while(|j| *j < pieces) {
+                    self.kernel.check_cancelled(OP)?;
+                    let s = self.sample([u, a + (j + 0.5) * dv])?;
+                    out.push((s.point, s.jacobian * du * dv));
+                }
+            }
+        }
+        let along = nu.max(nv).saturating_mul(2).saturating_add(1).clamp(2, 257);
+        let along = u16::try_from(along).unwrap_or(257);
+        let trims = self.boundary_samples(along)?;
+        // Only the point of a trim's sample is wanted: its normal may be undefined (an apex),
+        // and a trim's parameters may stray from the surface's domain by a rounding.
+        let surface = super::p2::surface(self.brep, self.face)?
+            .ok_or_else(|| null("the face has no surface"))?;
+        let _exact = crate::surface::procedural_blend::NetScope::exact(self.kernel);
+        for [u, v] in trims {
+            self.kernel.check_cancelled(OP)?;
+            let uv = self.natural.clamp_point(Point2::new(u, v));
+            out.push((surface.evaluate_point(self.kernel, uv)?, 0.0));
+        }
+        Ok(out)
+    }
 }
+
+/// Points a side of [`TrimmedFace::parameter_lengths`]' grid has: the corners and middle of
+/// the box and the quarters between, so a surface whose derivative peaks inside the box (a
+/// bulge in a spline) is read there too.
+const LENGTH_GRID: u32 = 9;
 
 /// The class of the UV point `uv` of face `f` (`SmFace::PointClassify(uv, tol, true,
 /// true, pc)` into a classification of tolerance `tol`, status ignored).
@@ -1427,9 +1802,7 @@ pub fn find_vertex_sector(
         };
         let has_uv_trim_curve = eu1::uv_trim_curve(b, eu1)?.0.is_some();
         let mut on_singularity = false;
-        let on_seam;
-        let mut missing_seam_u = false;
-        let mut missing_seam_v = false;
+        let mut missing_seam: Option<vertexuse::MissingSeam> = None;
         let mut sing_dir = SurfParamType::Unknown;
         let mut dist_uv = 0.0;
         let mut eu1_uv = Point2::new(0.0, 0.0);
@@ -1491,11 +1864,12 @@ pub fn find_vertex_sector(
                 out.problem = ClassifyProblem::VertexOnSingularity;
             }
 
-            // look for broken Brep condition - sector includes a missing Seam
-            let m = vertexuse::is_sector_missing_seam(k, b, vu, uv_space_okay)?;
-            on_seam = m.missing;
-            missing_seam_u = m.u;
-            missing_seam_v = m.v;
+            // look for broken Brep condition - sector includes a missing Seam; defer when
+            // provably side-effect- and error-free so non-seam/in-tolerance sectors avoid
+            // `compute_uv_sector`.
+            if !can_defer_missing_seam(k, b, f, v, eu1, e1, eu1_param, uv_space_okay) {
+                missing_seam = Some(vertexuse::is_sector_missing_seam(k, b, vu, uv_space_okay)?);
+            }
         } else {
             // just find bIsOnSingularity and bIsOnSeam with 3d checks
             let mut min_pole_dist_sq = BIG_DOUBLE;
@@ -1552,8 +1926,7 @@ pub fn find_vertex_sector(
             if c.closed_v {
                 dist_v = seam_distance(k, c.seam_v.as_ref(), vertex_point, xsect_tol_3d, dist_v)?;
             }
-            on_seam =
-                (c.closed_u && dist_u < xsect_tol_3d) || (c.closed_v && dist_v < xsect_tol_3d);
+            let _ = (dist_u, dist_v);
         } // end find bIsOnSingularity with 3d checks
 
         // get this loop's Edgeuse->neighbor and its param for this vertex
@@ -1592,9 +1965,14 @@ pub fn find_vertex_sector(
                         && (vertex_uv.x - eu1_uv.x).abs() > 100.0 * EFF_ZERO_SQRT)
                     || (sing_dir == SurfParamType::U
                         && (vertex_uv.y - eu1_uv.y).abs() > 100.0 * EFF_ZERO_SQRT))
-                && (!on_seam || (!missing_seam_u && !missing_seam_v))
             {
-                continue;
+                let m = match missing_seam {
+                    Some(m) => m,
+                    None => vertexuse::is_sector_missing_seam(k, b, vu, uv_space_okay)?,
+                };
+                if !m.missing || (!m.u && !m.v) {
+                    continue;
+                }
             }
         } else if test_vu.len() > 1 {
             // skip vertex uses whose edgeuse normalXbinormal planes do not contain the
@@ -1683,6 +2061,105 @@ pub fn find_vertex_sector(
 
     // If make it to here no valid sector found.
     Ok(out)
+}
+
+/// Whether `curve.evaluate(k, t, 1, true, true)` is proven to succeed without returning an
+/// error (such as a missing NURB, degenerate knot vector, or cancellation).
+fn curve_tangent_evaluable(k: &Kernel, curve: &Curve, t: f64) -> bool {
+    match curve.kind() {
+        crate::curve::curve::CurveKind::Line(_) => k.check_cancelled(OP).is_ok(),
+        crate::curve::curve::CurveKind::BSpline(_) | crate::curve::curve::CurveKind::Ellipse(_) => {
+            let mut out = [Vec3::UNDEF; 2];
+            curve.evaluate_into(k, t, true, true, &mut out).is_ok()
+        }
+        _ => false,
+    }
+}
+
+/// Whether `vertexuse::is_sector_missing_seam` in [`find_vertex_sector`] can be deferred
+/// until its result is actually read at the boundary-skip guard without omitting any error
+/// (such as a missing NURB during 3D tangent evaluation before a strut return) or lazy UV
+/// trim / surface-cache creation.
+#[allow(clippy::too_many_arguments)]
+fn can_defer_missing_seam(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    v: VertexId,
+    eu1: EdgeuseId,
+    e1: EdgeId,
+    eu1_param: f64,
+    uv_space_okay: bool,
+) -> bool {
+    let Ok(eu1_rec) = b.edgeuse(eu1) else {
+        return false;
+    };
+    if !matches!(
+        eu1_rec.owner,
+        crate::topology::EdgeuseOwner::Loopuse(Some(_))
+    ) {
+        return false;
+    }
+    let Some(eu_cw) = eu1_rec.cw else {
+        return false;
+    };
+    // Never defer at a strut corner, which returns before the deferred seam check runs.
+    if eu1::radial(b, eu1).ok().flatten() == Some(eu_cw) {
+        return false;
+    }
+    if eu1::corner_mate_edgeuse(b, eu1, Some(v)).ok().flatten() != Some(eu_cw) {
+        return false;
+    }
+    // Restrict deferral to planar faces: planes have no seams, poles, or flat corners and
+    // project points in closed form without mutating a surface cache.
+    if !b
+        .face(f)
+        .ok()
+        .and_then(|fr| fr.surface.as_ref())
+        .is_some_and(|s| matches!(s.kind(), crate::surface::surface::SurfaceKind::Plane(_)))
+    {
+        return false;
+    }
+    let Ok(cw_rec) = b.edgeuse(eu_cw) else {
+        return false;
+    };
+    let Some(e_cw) = cw_rec.edge else {
+        return false;
+    };
+    let (Ok(e1_rec), Ok(e_cw_rec)) = (b.edge(e1), b.edge(e_cw)) else {
+        return false;
+    };
+    let (Some(c1), Some(c_cw)) = (e1_rec.curve.as_ref(), e_cw_rec.curve.as_ref()) else {
+        return false;
+    };
+    let eu_cw_param = if cw_rec.orientation == OrientType::Same {
+        e_cw_rec.interval.max()
+    } else {
+        e_cw_rec.interval.min()
+    };
+    if !curve_tangent_evaluable(k, c1, eu1_param) || !curve_tangent_evaluable(k, c_cw, eu_cw_param)
+    {
+        return false;
+    }
+    let Ok(Some(cw_mate)) = eu1::mate(b, eu_cw) else {
+        return false;
+    };
+    let Ok(cw_mate_rec) = b.edgeuse(cw_mate) else {
+        return false;
+    };
+    if cw_mate_rec.vertexuse.is_none() {
+        return false;
+    }
+    if !uv_space_okay {
+        return true;
+    }
+    let trim_ok = |eu: EdgeuseId| {
+        eu3::existing_uv_trim_curve(b, eu, false)
+            .ok()
+            .flatten()
+            .is_some_and(|f| f.status.is_ok())
+    };
+    trim_ok(eu1) && trim_ok(eu_cw) && cw_mate_rec.cw.is_some_and(trim_ok)
 }
 
 // ---- seam check ------------------------------------------------------------------------
@@ -1784,6 +2261,9 @@ where
     }
     fn loop_id(&self, tgt_loop: O) -> Option<LoopId> {
         self.inner.loop_id(tgt_loop)
+    }
+    fn direct_brep_boundary(&self) -> bool {
+        self.inner.direct_brep_boundary()
     }
 }
 
@@ -3086,6 +3566,16 @@ impl<O: LoopObject, B: FaceBrep> CurveOnClassifyObjects<O> for BrepSeamObjects<'
     fn loop_id(&self, tgt_loop: O) -> Option<LoopId> {
         tgt_loop.as_loop()
     }
+
+    fn direct_brep_boundary(&self) -> bool {
+        let v0 = EntityRef::Vertex(VertexId::from_index(0));
+        let e0 = EdgeId::from_index(0);
+        let v_ok =
+            O::from_topology(v0).is_some_and(|h| h != self.face && h.as_topology() == Some(v0));
+        let e_ok =
+            O::from_edge_curve(e0).is_some_and(|h| h != self.face && h.as_edge_curve() == Some(e0));
+        v_ok && e_ok
+    }
 }
 
 /// `pFace->HasSeamProblem(..)` for a caller holding [`LoopObject`] handles only:
@@ -3240,6 +3730,29 @@ pub(crate) fn has_seam_problem_in_brep_cached<O: LoopObject>(
 ) -> Result<SeamCheck<O>> {
     let objects = BrepSeamObjects::new(k, b, f)?;
     has_seam_problem_cached(k, b, f, &objects, opts, cache)
+}
+
+/// The seam problem of face `f` as the face's own check reads it (its tests 29, 31 and 36):
+/// with the default options, and none where the classification fails.
+///
+/// # Errors
+///
+/// An unported call, a cancellation or a required preparation.
+pub fn face_seam_problem(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<SeamProblem> {
+    let check = crate::error::ignored(has_seam_problem_in_brep_mut::<HealLoopHandle>(
+        k,
+        b,
+        f,
+        HasSeamProblemOptions::default(),
+    ))?;
+    Ok(check.map_or(
+        SeamProblem {
+            crossed: SurfParamType::Neither,
+            missing: SurfParamType::Neither,
+            near_miss: SurfParamType::Neither,
+        },
+        |c| c.problem,
+    ))
 }
 
 // ---- AssertValid helpers (sm_GetLoopSampleUVPoint, sm_AssertTestFace37) -------------------
@@ -4271,6 +4784,202 @@ mod tests {
             "a near-axial line through a cylinder seam is a point:\n{}",
             report.join("\n")
         );
+    }
+
+    #[test]
+    fn zero_alloc_getters_match_loopuse_walks_for_large_and_multi_loop_faces() {
+        use crate::primitive::api_curves::create_line_segment;
+        use crate::primitive::api_trim_ops::create_planar_faces;
+
+        let mut k = Kernel::default();
+        // 24-gon outer loop (>16 edges -> exercises BTreeSet dedup switch) plus 2 square holes.
+        let mut curves = Vec::new();
+        let n = 24usize;
+        for i in 0..n {
+            let a0 = 2.0 * core::f64::consts::PI * (i as f64) / (n as f64);
+            let a1 = 2.0 * core::f64::consts::PI * (((i + 1) % n) as f64) / (n as f64);
+            let (s0, c0) = det::sin_cos(a0);
+            let (s1, c1) = det::sin_cos(a1);
+            curves.push(Curve::from(
+                create_line_segment(
+                    Point3::new(50.0 * c0, 50.0 * s0, 0.0),
+                    Point3::new(50.0 * c1, 50.0 * s1, 0.0),
+                )
+                .unwrap(),
+            ));
+        }
+        for (cx, cy) in [(-15.0, 0.0), (15.0, 0.0)] {
+            let pts = [
+                Point3::new(cx - 3.0, cy - 3.0, 0.0),
+                Point3::new(cx + 3.0, cy - 3.0, 0.0),
+                Point3::new(cx + 3.0, cy + 3.0, 0.0),
+                Point3::new(cx - 3.0, cy + 3.0, 0.0),
+                Point3::new(cx - 3.0, cy - 3.0, 0.0),
+            ];
+            for w in pts.windows(2) {
+                curves.push(Curve::from(create_line_segment(w[0], w[1]).unwrap()));
+            }
+        }
+        let b = create_planar_faces(&mut k, &curves).unwrap();
+        let f = b.face_list()[0];
+        let lus = upward_loopuses(&b, f, false, None).unwrap();
+        assert_eq!(lus.len(), 3);
+
+        let expected_edges: Vec<EdgeId> = lus
+            .iter()
+            .flat_map(|&lu| loopuse::edges(&b, lu, None).unwrap())
+            .map(Option::unwrap)
+            .collect();
+        let expected_verts: Vec<VertexId> = lus
+            .iter()
+            .flat_map(|&lu| loopuse::vertices(&b, lu, None).unwrap())
+            .map(Option::unwrap)
+            .collect();
+        let expected_eus: Vec<EdgeuseId> = lus
+            .iter()
+            .flat_map(|&lu| loopuse::edgeuses(&b, lu, None, None).unwrap())
+            .collect();
+        let expected_vus: Vec<VertexuseId> = lus
+            .iter()
+            .flat_map(|&lu| loopuse::vertexuses(&b, lu, None).unwrap())
+            .map(Option::unwrap)
+            .collect();
+
+        assert_eq!(edges(&b, f, None, false, None).unwrap(), expected_edges);
+        assert_eq!(vertices(&b, f, None, false, None).unwrap(), expected_verts);
+        assert_eq!(upward_edgeuses(&b, f, false, None).unwrap(), expected_eus);
+        assert_eq!(upward_vertexuses(&b, f, false, None).unwrap(), expected_vus);
+    }
+
+    #[test]
+    fn filtered_getters_match_loopuse_filter_calls_on_corrupt_loops() {
+        use crate::primitive::api_curves::create_line_segment;
+        use crate::primitive::api_trim_ops::create_planar_faces;
+        use core::cell::Cell;
+
+        let mut k = Kernel::default();
+        let pts = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(10.0, 0.0, 0.0),
+            Point3::new(10.0, 10.0, 0.0),
+            Point3::new(0.0, 10.0, 0.0),
+            Point3::new(0.0, 0.0, 0.0),
+        ];
+        let curves: Vec<Curve> = pts
+            .windows(2)
+            .map(|w| Curve::from(create_line_segment(w[0], w[1]).unwrap()))
+            .collect();
+        let b = create_planar_faces(&mut k, &curves).unwrap();
+        let f = b.face_list()[0];
+        let lu = upward_loopuses(&b, f, false, None).unwrap()[0];
+        let eus = loopuse::edgeuses(&b, lu, None, None).unwrap();
+
+        // Missing edge on the 2nd edgeuse: filter must only run once per valid edge, never
+        // twice via a fallback restart.
+        let mut b_missing_edge = b.clone_standing_for_self().unwrap();
+        b_missing_edge.edgeuse_mut(eus[1]).unwrap().edge = None;
+        let face_calls = Cell::new(0usize);
+        let lu_calls = Cell::new(0usize);
+        let _ = edges(
+            &b_missing_edge,
+            f,
+            Some(&|_| {
+                face_calls.set(face_calls.get() + 1);
+                true
+            }),
+            false,
+            None,
+        );
+        let _ = loopuse::edges(
+            &b_missing_edge,
+            lu,
+            Some(&|_| {
+                lu_calls.set(lu_calls.get() + 1);
+                true
+            }),
+        );
+        assert_eq!(face_calls.get(), lu_calls.get());
+
+        // Broken CCW chain: filter must never be invoked before chain validation fails.
+        let mut b_open = b.clone_standing_for_self().unwrap();
+        b_open.edgeuse_mut(eus[1]).unwrap().ccw = Some(eus[1]);
+        let face_v_calls = Cell::new(0usize);
+        let lu_v_calls = Cell::new(0usize);
+        assert!(vertices(
+            &b_open,
+            f,
+            Some(&|_| {
+                face_v_calls.set(face_v_calls.get() + 1);
+                true
+            }),
+            false,
+            None,
+        )
+        .is_err());
+        assert!(loopuse::vertices(
+            &b_open,
+            lu,
+            Some(&|_| {
+                lu_v_calls.set(lu_v_calls.get() + 1);
+                true
+            }),
+        )
+        .is_err());
+        assert_eq!(face_v_calls.get(), 0);
+        assert_eq!(face_v_calls.get(), lu_v_calls.get());
+    }
+
+    #[test]
+    fn can_defer_missing_seam_rejects_missing_nurb_bspline_and_struts() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::primitive::api_curves::create_line_segment;
+        use crate::primitive::api_trim_ops::create_planar_faces;
+
+        let mut k = Kernel::default();
+        let pts = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(10.0, 0.0, 0.0),
+            Point3::new(10.0, 10.0, 0.0),
+            Point3::new(0.0, 10.0, 0.0),
+            Point3::new(0.0, 0.0, 0.0),
+        ];
+        let curves: Vec<Curve> = pts
+            .windows(2)
+            .map(|w| Curve::from(create_line_segment(w[0], w[1]).unwrap()))
+            .collect();
+        let mut b = create_planar_faces(&mut k, &curves).unwrap();
+        let f = b.face_list()[0];
+        crate::topology::face::p3::create_uv_trim_curves(&k, &mut b, f, false, None).unwrap();
+        let lu = upward_loopuses(&b, f, false, None).unwrap()[0];
+        let eus = loopuse::edgeuses(&b, lu, None, None).unwrap();
+        let eu1 = eus[0];
+        let e1 = b.edgeuse(eu1).unwrap().edge.unwrap();
+        let vu = b.edgeuse(eu1).unwrap().vertexuse.unwrap();
+        let v = b.vertexuse(vu).unwrap().vertex.unwrap();
+        let eu1_param = b.edge(e1).unwrap().interval.min();
+
+        // Clean planar corner with linear edges and cached trims can defer.
+        assert!(can_defer_missing_seam(
+            &k, &b, f, v, eu1, e1, eu1_param, true
+        ));
+
+        // Replacing edge 1's 3D curve with a NURB-less B-spline must disable deferral so the
+        // eager seam check propagates the missing-NURB tangent evaluation error.
+        let mut b_no_nurb = b.clone_standing_for_self().unwrap();
+        b_no_nurb.edge_mut(e1).unwrap().curve = Some(Curve::from(BSplineCurve::new(3)));
+        assert!(!can_defer_missing_seam(
+            &k, &b_no_nurb, f, v, eu1, e1, eu1_param, true
+        ));
+
+        // Strut corner (`radial(eu1) == Some(eu_cw)`) must also disable deferral.
+        let mut b_strut = b.clone_standing_for_self().unwrap();
+        let eu_cw = b_strut.edgeuse(eu1).unwrap().cw.unwrap();
+        b_strut.edgeuse_mut(eu_cw).unwrap().edge = Some(e1);
+        b_strut.edge_mut(e1).unwrap().edgeuses = vec![eu1, eu_cw];
+        assert_eq!(eu1::radial(&b_strut, eu1).unwrap(), Some(eu_cw));
+        assert!(!can_defer_missing_seam(
+            &k, &b_strut, f, v, eu1, e1, eu1_param, true
+        ));
     }
 
     #[test]
