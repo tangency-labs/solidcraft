@@ -179,6 +179,7 @@ fn made(file: &str, paper: Sheet, sketch: Sketch, texts: Vec<Words>) -> Result<(
             wrap_mm: None,
             align: Some(HAlign::Left),
             branches: Vec::new(),
+            leaders: Vec::new(),
             hardware: None,
             format: true,
         }));

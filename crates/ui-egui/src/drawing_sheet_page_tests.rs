@@ -11426,3 +11426,278 @@ fn dimension_tool_measures_to_the_far_side_of_a_round_top() {
     }
     assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), 2);
 }
+
+/// A drawing of a bar 80 x 16 x 10 mm centred on the origin, its front view at 1:1 at (210, 148.5), and a
+/// note with a leader on the bar's front edge at (0, -8, 5), at the top of the view, placed 50 right of
+/// and 30 above the view's centre (#37703). The note is selected.
+fn noted_bar() -> (Harness, u64) {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 80, "width": 16, "height": 10, "corner": [-40, -8, -5], "body_name": "Bar"})).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    let view = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [210, 148.5]})).unwrap();
+    let anchor = json!({"edge": {"view": view["view"], "edge": [0, -8, 5]}});
+    let added = h.app.run("drawing.note.add", json!({"anchor": anchor, "at": [50, 30], "content": "Deburr"})).unwrap();
+    let note = solidcraft_engine::doc::ids::decode(added["note"].as_str().unwrap()).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    select_drawing_objects(&mut h, &[note]);
+    settle(&mut h);
+    (h, note)
+}
+
+/// How leader 0 of note `id` runs, and where the note is.
+fn leader_of(h: &Harness, id: u64) -> (solidcraft_engine::doc::drawing::note::LeaderRun, [f64; 2]) {
+    let note = h.app.session.drawing("drawing.inspect").unwrap().notes.by_id(id).unwrap().clone();
+    (note.run(0), note.at)
+}
+
+/// Where a grip of the selected note is on screen, when it is drawn.
+fn grip(name: &str) -> Option<egui::Pos2> {
+    solidcraft_ui_registry::handle_at(name)
+}
+
+/// A selected note's leader bends on the sheet (#37703). Dragging the middle of its line adds a bend where
+/// the pointer lets go, dragging a bend moves it, and each is one undo step made on release: until
+/// then the leader only shows where it goes, and Esc leaves it as it was. The note's text and the
+/// arrow's tip stay. A click on a grip keeps the note selected, though a view is under it. A note not
+/// selected has no grips, and a drag there is what it was.
+#[test]
+fn a_selected_notes_leader_bends_by_its_grips() {
+    let (mut h, note) = noted_bar();
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap().id;
+    let tip = |h: &mut Harness| {
+        h.app.run("drawing.note.inspect", json!({"note": solidcraft_engine::doc::ids::encode(note)})).unwrap()["layout"]["arrows"][0]["tip"].clone()
+    };
+    let paper = |h: &Harness, at: egui::Pos2| h.app.drawing_workspace.page.drawn_at.unwrap().1.paper(at);
+    let place = Vec2::new(260.0, 178.5);
+    // Points on screen are single precision, some 1e-5 mm of the paper here.
+    let near = |a: [f64; 2], b: Vec2| (Vec2::from(a) - b).len() < 1e-3;
+    let (before, at) = leader_of(&h, note);
+    assert!(before.bends.is_empty() && at == [50.0, 30.0]);
+    let (old_tip, saved, undo) = (tip(&mut h), h.app.session.doc.to_json(), h.app.session.undo.len());
+
+    // The middle of its one piece, dragged up and left: nothing is saved until the pointer lets go.
+    let (from, by) = (grip("note_add_bend_0_0").expect("a grip adds a bend"), egui::vec2(-60.0, -50.0));
+    drag_in_frames(&mut h, from, by, 10);
+    assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), (saved.clone(), undo), "nothing runs before release");
+    assert!(grip("note_add_bend_0_0").unwrap().distance(from + by) < 0.1, "the grip goes with the pointer");
+    release(&mut h, from + by);
+    settle(&mut h);
+    let (run, at) = leader_of(&h, note);
+    let want = paper(&h, from + by) - place;
+    assert!(run.bends.len() == 1 && near(run.bends[0], want) && at == [50.0, 30.0], "{run:?} {want:?} {at:?}");
+    assert_eq!((h.app.session.undo.len(), tip(&mut h)), (undo + 1, old_tip.clone()), "one undo step, and the arrow's tip stays");
+
+    // The bend has a grip of its own, and each piece one to add the next.
+    let bend = grip("note_bend_0_0").expect("the bend has a grip");
+    assert!(grip("note_add_bend_0_0").is_some() && grip("note_add_bend_0_1").is_some());
+    let one = h.app.session.doc.to_json();
+    let esc = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    drag_in_frames(&mut h, bend, egui::vec2(30.0, 40.0), 6);
+    h.frame_with(vec![esc.clone()]);
+    release(&mut h, bend + egui::vec2(30.0, 40.0));
+    assert_eq!((h.app.session.doc.to_json(), view_tools::selected(&h.app, drawing)), (one.clone(), vec![note]), "Esc leaves it as it was");
+    // With the note's editor opened by hand Esc ends the drag too, at once, and the editor stays open for
+    // the next Esc.
+    crate::drawing_workspace::close_panel(&mut h.app);
+    crate::drawing_workspace::edit_object(&mut h.app, "note", note);
+    settle(&mut h);
+    let editor = || crate::scenario::rect_of("drawing:note:text").is_some();
+    let bend = grip("note_bend_0_0").unwrap();
+    drag_in_frames(&mut h, bend, egui::vec2(30.0, 40.0), 6);
+    assert_eq!(view_tools::bending(&h.app), Some(note));
+    h.frame_with(vec![esc.clone()]);
+    assert_eq!(view_tools::bending(&h.app), None, "Esc ends the drag before the button is let go");
+    release(&mut h, bend + egui::vec2(30.0, 40.0));
+    settle(&mut h);
+    assert_eq!((h.app.session.doc.to_json(), view_tools::selected(&h.app, drawing)), (one.clone(), vec![note]), "Esc leaves it as it was");
+    assert!(editor(), "the editor stays open");
+    // And with the keyboard in the editor's text, which a drag on the sheet leaves there.
+    let text = crate::scenario::rect_of("drawing:note:text").unwrap().center();
+    h.step(&json!({"click": [text.x, text.y]})).unwrap();
+    drag_in_frames(&mut h, bend, egui::vec2(30.0, 40.0), 6);
+    assert!(h.ctx.egui_wants_keyboard_input(), "the text still has the keyboard");
+    h.frame_with(vec![esc.clone()]);
+    assert_eq!(view_tools::bending(&h.app), None, "Esc ends the drag with the keyboard in the text");
+    release(&mut h, bend + egui::vec2(30.0, 40.0));
+    settle(&mut h);
+    assert_eq!(h.app.session.doc.to_json(), one, "Esc leaves it as it was");
+    assert!(editor(), "the editor stays open");
+    h.frame_with(vec![esc]);
+    settle(&mut h);
+    assert!(!editor() && view_tools::selected(&h.app, drawing) == [note], "the next Esc closes it");
+    // Moved into the bar, where the view is under it.
+    let into = on_screen(200.0, 146.0);
+    h.step(&json!({"drag": [{"handle": "note_bend_0_0"}, into], "steps": 6})).unwrap();
+    settle(&mut h);
+    let (run, at) = leader_of(&h, note);
+    assert!(run.bends.len() == 1 && (Vec2::from(run.bends[0]) - (Vec2::new(200.0, 146.0) - place)).len() < 0.1 && at == [50.0, 30.0], "{run:?}");
+    assert_eq!((h.app.session.undo.len(), tip(&mut h)), (undo + 2, old_tip));
+    h.step(&json!({"click": {"handle": "note_bend_0_0"}})).unwrap();
+    h.frames(2);
+    assert_eq!(view_tools::selected(&h.app, drawing), [note], "a click on a grip keeps the note");
+
+    // Not selected, it has no grips: a drag where one was is the view's.
+    let at = grip("note_bend_0_0").unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    settle(&mut h);
+    assert!(grip("note_bend_0_0").is_none() && grip("note_add_bend_0_0").is_none());
+    let kept = leader_of(&h, note);
+    h.step(&json!({"drag": [[at.x, at.y], [at.x + 30.0, at.y]], "steps": 6})).unwrap();
+    settle(&mut h);
+    assert_eq!(leader_of(&h, note), kept);
+    let view = h.app.session.drawing("drawing.inspect").unwrap().views[0].id;
+    assert_ne!(h.app.session.drawing("drawing.inspect").unwrap().view_centre(view).unwrap(), Vec2::new(210.0, 148.5), "the view moved");
+}
+
+/// The sheet's menu on a selected note's leader: a bend added where it was clicked, the bend under the
+/// pointer taken out, and the leader made a curve or straight again, each one undo step. With four
+/// bends the leader takes no more: its middles have no grips, and Add Bend says why. Off the leader
+/// the note's menu has none of them.
+#[test]
+fn the_menu_on_a_notes_leader_adds_and_removes_bends_and_curves_it() {
+    use solidcraft_engine::doc::drawing::note::LeaderShape;
+    let (mut h, note) = noted_bar();
+    let menu = |h: &mut Harness, at: Value| {
+        h.step(&json!({"click": at, "button": "right"})).unwrap();
+        h.frames(3);
+        menu_labels(h)
+    };
+    let pick = |h: &mut Harness, label: &str| {
+        let undo = h.app.session.undo.len();
+        crate::context_menu::pick(&mut h.app, label).unwrap();
+        settle(h);
+        assert_eq!(h.app.session.undo.len(), undo + 1, "{label} is one undo step");
+    };
+    // A quarter along the leader's piece, away from its grip.
+    let quarter = |h: &mut Harness| {
+        let read = h.app.run("drawing.note.inspect", json!({"note": solidcraft_engine::doc::ids::encode(note)})).unwrap();
+        let points: Vec<[f64; 2]> = serde_json::from_value(read["layout"]["leaders"][0].clone()).unwrap();
+        Vec2::from(points[0]) * 0.25 + Vec2::from(points[1]) * 0.75
+    };
+    let spot = quarter(&mut h);
+    let rows = menu(&mut h, json!(on_screen(spot.x, spot.y)));
+    assert_eq!(&rows[..4], ["Edit Note", "Add Bend", "Curved Leader", "Delete"], "{rows:?}");
+    pick(&mut h, "Add Bend");
+    let bend = Vec2::from(leader_of(&h, note).0.bends[0]) + Vec2::new(260.0, 178.5);
+    assert!((bend - spot).len() < 0.1, "{bend:?} {spot:?}");
+    let rows = menu(&mut h, json!({"handle": "note_bend_0_0"}));
+    assert_eq!(&rows[..4], ["Edit Note", "Remove Bend", "Curved Leader", "Delete"], "{rows:?}");
+    pick(&mut h, "Curved Leader");
+    let run = leader_of(&h, note).0;
+    assert_eq!((run.bends.len(), run.shape), (1, LeaderShape::Curve));
+    menu(&mut h, json!({"handle": "note_bend_0_0"}));
+    let shape =
+        |h: &Harness| crate::context_menu::describe(&h.app)["items"].as_array().unwrap().iter().find(|row| row["label"] == "Curved Leader").cloned();
+    assert_eq!(shape(&h).unwrap()["checked"], json!(true), "{:?}", shape(&h));
+    pick(&mut h, "Remove Bend");
+    let run = leader_of(&h, note).0;
+    assert!(run.bends.is_empty() && run.shape == LeaderShape::Curve, "{run:?}");
+    menu(&mut h, json!({"handle": "note_add_bend_0_0"}));
+    pick(&mut h, "Curved Leader");
+    assert_eq!(leader_of(&h, note).0, Default::default(), "straight, with no bend");
+
+    let four = json!([[-60, 5], [-45, 12], [-30, 5], [-15, 10]]);
+    let set = json!({"note": solidcraft_engine::doc::ids::encode(note), "set": {"leaders": [{"bends": four}]}});
+    h.app.run("drawing.note.edit", set).unwrap();
+    settle(&mut h);
+    assert!(grip("note_bend_0_3").is_some() && (0..5).all(|bend| grip(&format!("note_add_bend_0_{bend}")).is_none()));
+    let rows = menu(&mut h, json!(on_screen(260.0 - 52.5, 178.5 + 8.5)));
+    assert_eq!(rows[1], "Add Bend");
+    assert!(crate::context_menu::pick(&mut h.app, "Add Bend").is_err(), "a fifth bend is refused");
+    h.call("ui.menu", json!({"close": true}));
+    let rows = menu(&mut h, json!(on_screen(264.0, 178.5)));
+    assert!(rows[0] == "Edit Note" && !rows.iter().any(|row| row.contains("Bend") || row == "Curved Leader"), "{rows:?}");
+}
+
+/// [`noted_bar`], its note with a second leader: the first runs to the middle of the bar's top edge, the
+/// second to that edge's left end. And, on paper, where the two meet at the text, and their tips.
+fn noted_bar_with_two_leaders() -> (Harness, u64, Vec2, [Vec2; 2]) {
+    let (mut h, note) = noted_bar();
+    let id = json!(solidcraft_engine::doc::ids::encode(note));
+    h.app.run("drawing.note.edit", json!({"note": id, "set": {"branches": {"add": [{"corner": [-40, -8, 5]}]}}})).unwrap();
+    settle(&mut h);
+    let read = h.app.run("drawing.note.inspect", json!({"note": id})).unwrap();
+    let lines: Vec<Vec<[f64; 2]>> = serde_json::from_value(read["layout"]["leaders"].clone()).unwrap();
+    let ([first, meet, ..], [second, end, ..]) = (&lines[0][..], &lines[1][..]) else { panic!("two leaders: {lines:?}") };
+    assert_eq!(meet, end, "they meet at the text");
+    (h, note, Vec2::from(*meet), [Vec2::from(*first), Vec2::from(*second)])
+}
+
+/// The bends of the two leaders of note `id`.
+fn bends_of_two(h: &Harness, id: u64) -> [Vec<[f64; 2]>; 2] {
+    let note = h.app.session.drawing("drawing.inspect").unwrap().notes.by_id(id).unwrap().clone();
+    [0, 1].map(|leader| note.run(leader).bends)
+}
+
+/// Where two leaders of a note run close together the sheet's menu changes the one nearest the pointer,
+/// not the first in the note (#37703).
+#[test]
+fn the_menu_takes_the_nearest_of_two_near_leaders() {
+    let (mut h, note, meet, tips) = noted_bar_with_two_leaders();
+    let [first, second] = tips.map(|tip| (tip - meet).normalized().unwrap());
+    let scale = h.app.drawing_workspace.page.drawn_at.unwrap().1.scale;
+    for (on, want) in [(second, [0, 1]), (first, [1, 0])] {
+        // On one of them and 3 points on screen from the other, half of how far a leader is taken from.
+        let at = meet + on * (3.0 / scale / first.cross(second).abs());
+        h.step(&json!({"click": on_screen(at.x, at.y), "button": "right"})).unwrap();
+        h.frames(3);
+        crate::context_menu::pick(&mut h.app, "Add Bend").unwrap();
+        settle(&mut h);
+        assert_eq!(bends_of_two(&h, note).map(|bends| bends.len()), want, "the bends of each leader");
+        // Undo leaves nothing selected.
+        h.app.run("edit.undo", json!({})).unwrap();
+        select_drawing_objects(&mut h, &[note]);
+        settle(&mut h);
+    }
+}
+
+/// A drag takes the nearest grip of two near leaders: the middle of the second's line, though a bend of
+/// the first is in reach too, 5 points on screen away (#37703).
+#[test]
+fn a_drag_takes_the_nearest_grip_of_two_near_leaders() {
+    let (mut h, note, ..) = noted_bar_with_two_leaders();
+    let above = grip("note_add_bend_1_0").unwrap() - egui::vec2(0.0, 5.0);
+    let beside = h.app.drawing_workspace.page.drawn_at.unwrap().1.paper(above) - Vec2::new(260.0, 178.5);
+    let set = json!({"leaders": [{"leader": 0, "bends": [[beside.x, beside.y]]}]});
+    h.app.run("drawing.note.edit", json!({"note": solidcraft_engine::doc::ids::encode(note), "set": set})).unwrap();
+    settle(&mut h);
+    let [first, second] = bends_of_two(&h, note);
+    assert_eq!((first.len(), second.len()), (1, 0));
+    let (from, by) = (grip("note_add_bend_1_0").unwrap(), egui::vec2(0.0, 40.0));
+    let apart = grip("note_bend_0_0").unwrap().distance(from);
+    assert!((apart - 5.0).abs() < 0.1, "both grips are in reach: {apart}");
+    drag_in_frames(&mut h, from, by, 6);
+    release(&mut h, from + by);
+    settle(&mut h);
+    let [kept, added] = bends_of_two(&h, note);
+    assert_eq!((kept, added.len()), (first, 1), "the second leader has the new bend");
+}
+
+/// The note's options say how its leaders run: Straight or Curve for a note with leaders, saved by OK in
+/// the edit's one undo step, and no such choice for a note on the sheet, which has none.
+#[test]
+fn a_notes_options_make_its_leaders_a_curve() {
+    use solidcraft_engine::doc::drawing::note::LeaderShape;
+    let (mut h, note) = noted_bar();
+    let free = h.app.run("drawing.note.add", json!({"anchor": {"sheet": "Sheet 1"}, "at": [40, 40], "content": "Free"})).unwrap();
+    let free = solidcraft_engine::doc::ids::decode(free["note"].as_str().unwrap()).unwrap();
+    let open = |h: &mut Harness, id: u64| {
+        crate::drawing_workspace::edit_object(&mut h.app, "note", id);
+        settle(h);
+        h.frames(3);
+    };
+    let click = |h: &mut Harness, name: &str| {
+        let at = crate::scenario::rect_of(name).unwrap_or_else(|| panic!("{name} is drawn")).center();
+        h.step(&json!({"click": [at.x, at.y]})).unwrap();
+        h.frames(3);
+    };
+    open(&mut h, free);
+    assert!(crate::scenario::rect_of("drawing:note:align:left").is_some() && crate::scenario::rect_of("drawing:note:leader:curve").is_none());
+    crate::drawing_workspace::close_panel(&mut h.app);
+    open(&mut h, note);
+    let undo = h.app.session.undo.len();
+    click(&mut h, "drawing:note:leader:curve");
+    assert_eq!(leader_of(&h, note).0.shape, LeaderShape::Straight, "OK saves it");
+    click(&mut h, "dialog:button::OK");
+    assert_eq!((leader_of(&h, note).0.shape, h.app.session.undo.len()), (LeaderShape::Curve, undo + 1));
+}

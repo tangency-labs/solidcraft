@@ -17,14 +17,20 @@ fn note(at: [f64; 2], cap_mm: Option<f64>) -> Note {
         wrap_mm: None,
         align: None,
         branches: Vec::new(),
+        leaders: Vec::new(),
         hardware: None,
         format: false,
     }
 }
 
+/// `tips` as the ends of a note's first leaders, in order.
+fn numbered(tips: &[Vec2]) -> Vec<Tip> {
+    tips.iter().enumerate().map(|(leader, at)| Tip { leader, at: *at }).collect()
+}
+
 /// `note` reading `text`, in the built-in font, in English.
 fn drawn(note: &Note, text: &str, tip: Option<Vec2>) -> OnPaper {
-    note_group(note, text, tip.as_slice(), LINE_MM, EndStyle::default(), &PaperFonts::new("", "en", true))
+    note_group(note, text, &numbered(tip.as_slice()), LINE_MM, EndStyle::default(), &PaperFonts::new("", "en", true))
 }
 
 fn runs(group: &Group) -> Vec<&TextRun> {
@@ -186,7 +192,7 @@ fn leaders_from_one_side_meet_at_its_landing() {
     let half = width("ROUND", TEXT_MM) / 2.0 + GAP_MM;
     let landing = LANDING_PER_LINE_WIDTH * LINE_MM;
     let tips = [Vec2::new(-40.0, -30.0), Vec2::new(-50.0, 10.0), Vec2::new(60.0, 25.0)];
-    let on = note_group(&note([0.0, 0.0], None), "ROUND", &tips, LINE_MM, EndStyle::default(), &PaperFonts::new("", "en", true));
+    let on = note_group(&note([0.0, 0.0], None), "ROUND", &numbered(&tips), LINE_MM, EndStyle::default(), &PaperFonts::new("", "en", true));
     let (lines, ends) = leaders_of(&on.group);
     assert_eq!(ends, tips);
     let knee = |side: f64| Vec2::new(side * (half + landing), 0.0);
@@ -207,7 +213,8 @@ fn leaders_from_one_side_meet_at_its_landing() {
     }
     // The first from the left is too short to draw: the second draws the landing.
     let short = Vec2::new(-(half + landing + 0.1), 0.0);
-    let on = note_group(&note([0.0, 0.0], None), "ROUND", &[short, tips[0]], LINE_MM, EndStyle::default(), &PaperFonts::new("", "en", true));
+    let on =
+        note_group(&note([0.0, 0.0], None), "ROUND", &numbered(&[short, tips[0]]), LINE_MM, EndStyle::default(), &PaperFonts::new("", "en", true));
     let (lines, ends) = leaders_of(&on.group);
     assert_eq!((ends, on.why.as_deref()), (vec![tips[0]], Some("its leader ends too near its text to draw")));
     assert!(lines.len() == 1 && lines[0].len() == 3 && lines[0][2].dist(text(-1.0)) < 1e-9, "{lines:?}");
@@ -238,6 +245,125 @@ fn a_leader_too_short_for_its_arrowhead_is_left_out() {
     }
 }
 
+/// `run`ning `note`'s leaders, by number.
+fn running(note: &Note, leaders: &[LeaderRun]) -> Note {
+    Note { leaders: leaders.to_vec(), ..note.clone() }
+}
+
+/// A leader runs from its arrow through its bends, each measured from the note's place, and comes to its
+/// text from the last of them: here round to the right, though its arrow is on the left. Its arrowhead
+/// points along the piece it is on. As a curve it runs through the same points, piece by piece, into
+/// the same landing, with the same arrowhead. The text stays where it is.
+#[test]
+fn a_leader_runs_through_its_bends_straight_or_as_a_curve() {
+    let half = width("ROUND", TEXT_MM) / 2.0 + GAP_MM;
+    let landing = LANDING_PER_LINE_WIDTH * LINE_MM;
+    let (place, tip) = ([20.0, 10.0], Vec2::new(-20.0, -30.0));
+    let plain = note(place, None);
+    let without = drawn(&plain, "ROUND", Some(tip));
+    let bends = vec![[-40.0, 30.0], [40.0, 25.0]];
+    let bent = |shape| drawn(&running(&plain, &[LeaderRun { bends: bends.clone(), shape }]), "ROUND", Some(tip));
+    let straight = bent(LeaderShape::Straight);
+    let want = [tip, Vec2::new(-20.0, 40.0), Vec2::new(60.0, 35.0), Vec2::new(20.0 + half + landing, 10.0), Vec2::new(20.0 + half, 10.0)];
+    let [(LineRole::Leader, line)] = &straight.layout.lines[..] else { panic!("one leader: {:?}", straight.layout) };
+    assert!(line.len() == want.len() && line.iter().zip(want).all(|(a, b)| a.dist(b) < 1e-9), "{line:?} != {want:?}");
+    // Straight down from the bend over the tip, where without it the arrow pointed down to the left.
+    assert_eq!(straight.layout.arrows, [(tip, Vec2::new(0.0, -1.0))]);
+    assert!(without.layout.arrows[0].1.x < -0.4, "{:?}", without.layout.arrows);
+    let curved = bent(LeaderShape::Curve);
+    assert_eq!((&curved.layout.lines, &curved.layout.arrows), (&straight.layout.lines, &straight.layout.arrows));
+    let texts = |on: &OnPaper| runs(&on.group).into_iter().cloned().collect::<Vec<_>>();
+    assert_eq!([texts(&straight), texts(&curved)], [texts(&without), texts(&without)]);
+    let paths = [&straight, &curved]
+        .map(|on| on.group.items.iter().find_map(|item| if let Item::Stroke { path, .. } = item { Some(path.clone()) } else { None }).unwrap());
+    assert!(paths[0].iter().all(|seg| matches!(seg, cad_values::Seg2::Line { .. })), "{:?}", paths[0]);
+    let cubics = paths[1].iter().filter(|seg| matches!(seg, cad_values::Seg2::Cubic { .. })).count();
+    assert_eq!((cubics, paths[1].len()), (3, 4), "a curve to each point, then the landing: {:?}", paths[1]);
+    for pair in paths[1].windows(2) {
+        assert!((pair[0].end_tangent() - pair[1].start_tangent()).len() < 1e-9, "a corner: {pair:?}");
+    }
+    // What its grips are given: the bends where they are, and each piece, with the number a bend
+    // added there takes. Drawn again for other bends it is what the note draws once it saves them.
+    for on in [&straight, &curved] {
+        let [leader] = &on.layout.leaders[..] else { panic!("one leader: {:?}", on.layout) };
+        assert_eq!((leader.leader, leader.tip, leader.bends().collect::<Vec<_>>()), (0, tip, want[1..3].to_vec()));
+        assert_eq!(leader.pieces.iter().map(|(bend, _)| *bend).collect::<Vec<_>>(), [0, 1, 2]);
+        let again = LeaderRun { bends: vec![[-35.0, 5.0]], shape: LeaderShape::Curve };
+        let saved = drawn(&running(&plain, std::slice::from_ref(&again)), "ROUND", Some(tip));
+        let lines = saved.group.items.iter().filter(|item| !matches!(item, Item::Text(_))).cloned().collect::<Vec<_>>();
+        assert_eq!(leader.drawn_as(&again), Some(lines));
+    }
+    // So is one that ends at a landing another draws: it shows none of its own.
+    let tips = [tip, Vec2::new(-30.0, -20.0)];
+    let two = |leaders: &[LeaderRun]| {
+        note_group(&running(&plain, leaders), "ROUND", &numbered(&tips), LINE_MM, EndStyle::default(), &PaperFonts::new("", "en", true))
+    };
+    let again = LeaderRun { bends: vec![[-35.0, 5.0]], shape: LeaderShape::Straight };
+    let saved = two(&[LeaderRun::default(), again.clone()]);
+    let [first, second] = &saved.layout.lines[..] else { panic!("two leaders: {:?}", saved.layout) };
+    assert_eq!((first.1.len(), second.1.len()), (3, 3), "the first with the landing, the second with its bend: {:?}", saved.layout.lines);
+    let shown = two(&[]).layout.leaders[1].drawn_as(&again).unwrap();
+    assert_eq!(leader_points(tips[1], &shown), second.1);
+    let middle = straight.layout.leaders[0].pieces[1].1.mid();
+    assert!(middle.dist(Vec2::new(20.0, 37.5)) < 1e-9, "{middle:?}");
+    // A bend added on a piece, as near as the band allows, goes between the two its piece runs between.
+    let on = &straight.layout.leaders[0];
+    let added = |x: f64, y: f64| on.bend_at(Vec2::new(x, y), 1.0).map(|(bend, _)| bend);
+    assert_eq!([added(-20.0, 0.0), added(20.0, 38.2), added(20.0, 39.0), added(61.0, 10.0)], [Some(0), Some(1), None, None]);
+    // 0.7 mm above the second piece, which falls by 5 mm over 80 mm.
+    let off = 0.7 * 80.0 / (80.0f64 * 80.0 + 5.0 * 5.0).sqrt();
+    assert!(on.bend_at(Vec2::new(20.0, 38.2), 1.0).is_some_and(|(_, far)| (far - off).abs() < 1e-9));
+}
+
+/// A run belongs to its leader's number, not to its place among those found: with the anchor's lost, the
+/// branch keeps its own bend. A bend on the arrow's tip, or nearer to it than the arrowhead is long,
+/// is passed by, and so is one on the bend before it: the leader is drawn without them, never lost.
+#[test]
+fn a_bend_in_the_way_is_passed_by_and_a_lost_leader_takes_only_its_own() {
+    let far = Vec2::new(-60.0, -30.0);
+    let bend = LeaderRun { bends: vec![[-30.0, 20.0]], shape: LeaderShape::Straight };
+    let on = |leaders: &[LeaderRun], tips: &[Tip]| {
+        note_group(&running(&note([0.0, 0.0], None), leaders), "ROUND", tips, LINE_MM, EndStyle::default(), &PaperFonts::new("", "en", true))
+    };
+    let branch = on(&[LeaderRun::default(), bend.clone()], &[Tip { leader: 1, at: far }]);
+    assert_eq!(branch.layout.lines[0].1[1], Vec2::new(-30.0, 20.0));
+    let anchor = on(&[LeaderRun::default(), bend.clone()], &[Tip { leader: 0, at: far }]);
+    assert_eq!(anchor.layout.lines[0].1.len(), 3, "straight to its landing: {:?}", anchor.layout.lines);
+    let good = [-30.0, 20.0];
+    for (bends, drawn_to) in
+        [(vec![[-60.0, -30.0], good], 1), (vec![[-59.0, -29.5], good], 1), (vec![[-59.0, -29.5], [-60.0, -29.0], good], 2), (vec![good, good], 0)]
+    {
+        for shape in [LeaderShape::Straight, LeaderShape::Curve] {
+            let on = on(&[LeaderRun { bends: bends.clone(), shape }], &[Tip { leader: 0, at: far }]);
+            assert_eq!((&on.layout.lines, on.why.as_deref()), (&branch.layout.lines, None), "{bends:?} {shape:?}");
+            // A bend added on a piece goes next to the bend it is drawn to, never before one passed by.
+            let numbers = on.layout.leaders[0].pieces.iter().map(|(bend, _)| *bend).collect::<Vec<_>>();
+            assert_eq!(numbers, [drawn_to, bends.len()], "{bends:?} {shape:?}");
+        }
+    }
+}
+
+/// With its last bend passed by, a leader comes to its text from the points that are left. The text's right
+/// end is at x = 11 here, and a landing there would start 5 further out. The bend is past that, within the
+/// arrowhead of an arrow short of it: from the arrow there is no landing, and the leader is the one it is
+/// without the bend.
+#[test]
+fn a_leader_whose_last_bend_is_passed_by_comes_to_its_text_from_what_is_left() {
+    let place = [11.0 - GAP_MM - width("ROUND", TEXT_MM) / 2.0, 0.0];
+    let plain = note(place, None);
+    let starts = 11.0 + LANDING_PER_LINE_WIDTH * LINE_MM;
+    let (tip, bend) = (Vec2::new(starts - 1.0, 30.0), Vec2::new(starts + 1.0, 30.0));
+    let without = drawn(&plain, "ROUND", Some(tip));
+    let [(LineRole::Leader, line)] = &without.layout.lines[..] else { panic!("one leader: {:?}", without.layout) };
+    assert!(line.len() == 2 && line[0] == tip && line[1].dist(Vec2::new(11.0, 0.0)) < 1e-9, "straight to its text: {line:?}");
+    let bends = vec![[bend.x - place[0], bend.y - place[1]]];
+    for shape in [LeaderShape::Straight, LeaderShape::Curve] {
+        let run = |bends: &[[f64; 2]]| drawn(&running(&plain, &[LeaderRun { bends: bends.to_vec(), shape }]), "ROUND", Some(tip));
+        let (bent, none) = (run(&bends), run(&[]));
+        assert_eq!((&bent.group, &bent.layout.lines), (&none.group, &without.layout.lines), "{shape:?}");
+    }
+}
+
 /// A note's layout is its group's. Each leader's points are those it draws, the landing's end
 /// included, from the arrowhead's tip where its line starts at the arrowhead's base; each arrow is at
 /// its leader's tip, pointing there from the next point. Its text's box is as wide as the text
@@ -246,7 +372,7 @@ fn a_leader_too_short_for_its_arrowhead_is_left_out() {
 #[test]
 fn a_notes_layout_is_its_groups() {
     let tips = [Vec2::new(-40.0, -30.0), Vec2::new(-50.0, 10.0), Vec2::new(60.0, 25.0)];
-    let on = note_group(&note([0.0, 0.0], None), "ROUND", &tips, LINE_MM, EndStyle::default(), &PaperFonts::new("", "en", true));
+    let on = note_group(&note([0.0, 0.0], None), "ROUND", &numbered(&tips), LINE_MM, EndStyle::default(), &PaperFonts::new("", "en", true));
     let (lines, _) = leaders_of(&on.group);
     assert!(on.layout.lines.len() == 3 && on.layout.lines.iter().all(|(role, _)| *role == LineRole::Leader), "{:?}", on.layout);
     for (((_, leader), line), tip) in on.layout.lines.iter().zip(&lines).zip(tips) {
@@ -275,6 +401,11 @@ fn hostile_places_never_panic() {
             for align in [HAlign::Left, HAlign::Centre, HAlign::Right] {
                 let on = drawn(&Note { align: Some(align), ..note([x, y], Some(x.abs())) }, "ROUND\nTWO", Some(Vec2::new(x, y)));
                 assert_eq!(on.group.kind, ObjectKind::Note);
+                for shape in [LeaderShape::Straight, LeaderShape::Curve] {
+                    let run = LeaderRun { bends: vec![[x, y], [y, x], [5.0, x]], shape };
+                    let on = drawn(&running(&note([0.0, 0.0], None), &[run]), "ROUND", Some(Vec2::new(y, 40.0)));
+                    assert_eq!(on.group.kind, ObjectKind::Note);
+                }
             }
         }
     }
@@ -282,7 +413,7 @@ fn hostile_places_never_panic() {
     assert!(runs(&empty.group).is_empty());
     let many: Vec<Vec2> = odd.iter().flat_map(|x| odd.map(|y| Vec2::new(*x, y))).collect();
     assert_eq!(drawn(&note([0.0, 0.0], None), "ROUND", None).group.kind, ObjectKind::Note);
-    let all = note_group(&note([0.0, 0.0], None), "ROUND", &many, LINE_MM, EndStyle::default(), &PaperFonts::new("", "en", true));
+    let all = note_group(&note([0.0, 0.0], None), "ROUND", &numbered(&many), LINE_MM, EndStyle::default(), &PaperFonts::new("", "en", true));
     assert_eq!(all.group.kind, ObjectKind::Note);
 }
 

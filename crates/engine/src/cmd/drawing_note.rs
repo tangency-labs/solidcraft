@@ -10,7 +10,7 @@ use serde_json::Value;
 use solidcraft_doc::bom::Tree;
 use solidcraft_doc::drawing::dimension::{ModelPoint, Reference, Status};
 use solidcraft_doc::drawing::fields::{FieldState, Values, no_field};
-use solidcraft_doc::drawing::note::{Anchor, Branch, End, Note, Resolved, leaders_refused};
+use solidcraft_doc::drawing::note::{Anchor, Branch, End, LeaderRun, Note, Resolved, leaders_refused};
 use solidcraft_doc::drawing::{ByNumber, Drawing, OnSheet, kept_by_number};
 use solidcraft_doc::{DocError, ids};
 use solidcraft_geom::cell::{Content, HAlign, Part};
@@ -31,7 +31,7 @@ use crate::schema::drawing_balloon::AtEdge;
 use crate::schema::drawing_dimension::ArrowResult;
 use crate::schema::drawing_note::{
     AddParams, AnchorParam, BranchParam, BranchResult, BranchesSet, DeleteParams, DeleteResult, EditParams, EditResult, FieldResult, InspectParams,
-    NoteLayoutResult, NoteResult,
+    LeaderParam, NoteLayoutResult, NoteResult,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -56,7 +56,9 @@ pub static COMMANDS: &[CommandSpec] = &[
             "anchor: {sheet: id or name}, {view: id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority)}, {edge: {view, edge}} or {corner: {view, corner}} (an edge or a corner as drawing.dimension.add \
              takes it; its leader ends there); at: [x, y] on paper in mm, from the sheet's lower-left corner or the view's centre; content: text, \
              or [{text} or {field: {source: component|drawing|sheet|revision, key, format?}}]; cap_mm?: 0.5..100, its text height; wrap_mm?: 1..5000, the width on paper its lines wrap to, broken between words (a word wider than it stands alone; its own line breaks stay; default: none, each line as long as its text); align?: left (default: the text starts at `at`), centre (the text is centred on `at`) or right (the text ends at `at`), each line of several standing the same way; at_edge?: middle (default) or picked, where an edge anchor's leader ends: on the edge's middle, or at its `point`, kept as a part of the edge's length; branches?: [{edge} or \
-             {corner}], more leaders of a note on a view, 16 leaders in all, its anchor's included → what drawing.note.inspect answers \
+             {corner}], more leaders of a note on a view, 16 leaders in all, its anchor's included; leaders?: [{leader?: 0 (default) is the anchor's, the branches' follow from 1, \
+             bends?: up to 4 [x, y] it runs through, in order from its arrow to its text, in mm on paper from `at`, so they move with the text, \
+             shape?: straight (default) or curve, one smooth curve through the same points}], each leader once → what drawing.note.inspect answers \
              for it. Saved by name, never the point picked; an edge or a corner on a part its view doesn't \
              draw is refused. One undo step; no model is evaluated.",
         ),
@@ -75,7 +77,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<EditResult>)
         .params(
             "note: its id; set: {at?: [x, y], content?, cap_mm?: a height, or null for the drawing's, wrap_mm?: a width, or null for lines as long as their text, align?: left, centre or right, branches?: {remove?: [numbers from 0 \
-             as the list is now, each once], add?: [{edge} or {corner}], after those that stay}} → {note, changed: [fields]}. What it \
+             as the list is now, each once], add?: [{edge} or {corner}], after those that stay}, leaders?: [{leader?, bends?, shape?}] as \
+             drawing.note.add takes them, by their numbers after `branches`: what isn't given stays, and bends: [] takes its bends out} → {note, changed: [fields]}. What it \
              belongs to stays: to point at something else, add a new one. One undo step, none when nothing changes; no model is evaluated.",
         ),
     CommandSpec::new(INSPECT, "Inspect Note", crate::checked!("drawing.note.inspect", inspect))
@@ -92,7 +95,7 @@ pub static COMMANDS: &[CommandSpec] = &[
              fields?: [{source, key, state: shown, empty, lost (its sheet documents a component the design no longer has) or unknown \
              (its source has no such field), value?, why?}], \
              warnings?: its view edited since to leave out a part a leader points at, or its text, by its alignment at `at`, running off the paper, layout?: where it sits on its sheet now, in \
-             paper mm from the sheet's lower-left corner: {leaders: [[[x, y], ..]] each from its arrow's tip through its elbow to \
+             paper mm from the sheet's lower-left corner: {leaders: [[[x, y], ..]] each from its arrow's tip through its bends and its elbow to \
              its end by the text, its landing included, arrows: [{tip, points: the unit direction}], text_box?: [4 corners]: start \
              and end along its foot, then end and start along its top} (none when it isn't drawn; none while its text \
              waits for a font, which is never waited for here), layout_why?: why it has no layout, or no box for its text, or a \
@@ -125,9 +128,11 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         wrap_mm: request.wrap_mm,
         align,
         branches,
+        leaders: Vec::new(),
         hardware: None,
         format: false,
     };
+    run_leaders(&mut note, &request.leaders, ADD)?;
     check_on_view(s, &record, &note.anchor, note.references(), ADD)?;
     note.id = record.allocate_id(&mut s.ids).map_err(|e| bad(ADD, e.to_string()))?;
     check_intersection_leaders(s, &record, &note, ADD)?;
@@ -212,6 +217,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
 fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let request: EditParams = crate::schema::read(EDIT, p)?;
     let id = request.note.0;
+    let removed = request.set.branches.as_ref().map(|set| set.remove.clone()).unwrap_or_default();
     let branches = request.set.branches.map(|set| new_branches(s, id, set)).transpose()?;
     let changed = s.edit_drawing(EDIT, |d| {
         let at = d.notes.index_of(id).ok_or_else(|| bad(EDIT, format!("the drawing has no note {}", ids::encode(id))))?;
@@ -238,14 +244,42 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
             note.align = Some(align);
             changed.push("align".to_string());
         }
+        let before = note.leaders.clone();
+        // A branch taken out takes its bends with it, also when the same one is added again.
+        if !removed.is_empty() {
+            note.drop_runs(&removed);
+        }
         if let Some(branches) = branches.filter(|branches| *branches != note.branches) {
             note.branches = branches;
             changed.push("branches".to_string());
+        }
+        if let Some(leaders) = request.set.leaders {
+            run_leaders(note, &leaders, EDIT)?;
+        }
+        if note.leaders != before {
+            changed.push("leaders".to_string());
         }
         Ok(changed)
     })?;
     let reply = EditResult { note: ids::encode(id), changed, param_warnings: Vec::new() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// Runs `note`'s leaders as `leaders` asks, each named once: what one doesn't give stays as it is. One
+/// the note lacks, or can't run so, is refused with its reason ([`Note::run_refused`]).
+fn run_leaders(note: &mut Note, leaders: &[LeaderParam], cmd: &str) -> Result<()> {
+    for (at, asked) in leaders.iter().enumerate() {
+        if leaders.iter().take(at).any(|before| before.leader == asked.leader) {
+            return Err(bad(cmd, "`leaders` names each leader once"));
+        }
+        let now = note.run(asked.leader);
+        let run = LeaderRun { bends: asked.bends.clone().unwrap_or(now.bends), shape: asked.shape.map_or(now.shape, Into::into) };
+        if let Some(why) = note.run_refused(asked.leader, &run) {
+            return Err(bad(cmd, why));
+        }
+        note.set_run(asked.leader, run);
+    }
+    Ok(())
 }
 
 /// Refuses `note` when it is part of its sheet's format (#3875): only a template changes that.

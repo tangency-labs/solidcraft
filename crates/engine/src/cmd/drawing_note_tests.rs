@@ -1176,3 +1176,138 @@ fn a_notes_wrap_width_is_added_edited_and_taken_off() {
     let (wide, high) = tall(&one_line);
     assert!(wide > 60.0 && high < 5.0, "{one_line}: one line again");
 }
+
+/// How a note's leader runs (#37703): the points an edit gives it, from its arrow to its text, are drawn as
+/// they were given from the note's place, and the arrow turns to the piece it is on. Its text and its
+/// tip stay where they are, and each edit is one undo step, none when nothing changes. As a curve it
+/// runs through the same points. What an edit doesn't give stays; no bends and straight leave nothing
+/// of it in the record, which is then the note's from before.
+#[test]
+fn a_leaders_bends_are_one_step_and_leave_its_tip_and_its_text() {
+    let (mut s, _, view, [bracket, _]) = placed();
+    let added = on_edge(&mut s, view, bracket);
+    let id = added["note"].clone();
+    let inspect = |s: &mut Session| run(s, INSPECT, json!({"note": id}));
+    let set = |s: &mut Session, leader: Value| run(s, EDIT, json!({"note": id, "set": {"leaders": [leader]}}))["changed"].clone();
+    let steps = s.undo.len();
+    let evaluations = s.evaluations;
+    // Straight over the tip at (150, 135), then towards the text at (260, 190).
+    let bends = json!([[-110, -10], [-60, 5]]);
+    assert_eq!(set(&mut s, json!({"bends": bends})), json!(["leaders"]));
+    let straight = inspect(&mut s);
+    assert_eq!(straight["record"]["leaders"], json!([{"bends": [[-110.0, -10.0], [-60.0, 5.0]]}]));
+    let ((leaders, arrows, text), (before, _, text_before)) = (laid_out(&straight), laid_out(&added));
+    let (tip, elbow, end) = (before[0][0], before[0][1], before[0][2]);
+    let near = |a: &[Vec2], b: &[Vec2]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.dist(*b) < 1e-9);
+    assert!(near(&leaders[0], &[tip, Vec2::new(150.0, 180.0), Vec2::new(200.0, 195.0), elbow, end]), "{straight}");
+    assert!(arrows[0].0 == tip && arrows[0].1.dist(Vec2::new(0.0, -1.0)) < 1e-9, "{straight}");
+    assert_eq!(text, text_before, "the text stays");
+    assert_eq!(set(&mut s, json!({"bends": bends})), json!([]));
+    assert_eq!((s.undo.len(), s.evaluations), (steps + 1, evaluations), "one step, and no model evaluated");
+    // The curve, the bends kept.
+    assert_eq!(set(&mut s, json!({"leader": 0, "shape": "curve"})), json!(["leaders"]));
+    let curved = inspect(&mut s);
+    assert_eq!(curved["record"]["leaders"], json!([{"bends": [[-110.0, -10.0], [-60.0, 5.0]], "shape": "curve"}]));
+    assert_eq!(curved["layout"], straight["layout"], "through the same points, to the same text");
+    // The sheet draws it, and its grips are where its bends are.
+    let sheet = sheet_now(&s);
+    let (strokes, tips, _) = drawn_parts(&sheet, &added);
+    assert!(near(&strokes[0][1..], &leaders[0][1..]) && tips == [tip], "{strokes:?}");
+    let [grips] = &state_of(&sheet, &added).leaders[..] else { panic!("one leader") };
+    assert!(grips.tip == tip && near(&grips.bends().collect::<Vec<_>>(), &leaders[0][1..3]), "{grips:?}");
+    // Undone in one step, and taken out: the record is what it was before.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(inspect(&mut s), straight);
+    assert_eq!(set(&mut s, json!({"bends": []})), json!(["leaders"]));
+    assert_eq!(inspect(&mut s), added);
+}
+
+/// A leader's bends move with the note's text, and its tip stays on what it points at: the text 10 right
+/// and 5 up takes the bends along, not the tip. A view moved on the sheet takes all of it along. The
+/// box 20 taller, whose bottom front edge the view then draws 10 lower, moves the tip alone.
+#[test]
+fn bends_move_with_the_text_and_the_tip_stays_on_the_edge() {
+    let (mut s, _, view, [bracket, _]) = placed();
+    let added = run(
+        &mut s,
+        ADD,
+        json!({"anchor": {"edge": {"view": ids::encode(view), "edge": {"point": [40, 0, 0], "path": [bracket]}}}, "at": [60, 40], "content": "Deburr",
+            "leaders": [{"bends": [[-110, -10], [-60, 5]], "shape": "curve"}]}),
+    );
+    let id = added["note"].clone();
+    let points = |s: &mut Session| laid_out(&run(s, INSPECT, json!({"note": id}))).0.remove(0);
+    let moved = |line: &[Vec2], by: Vec2| line.iter().map(|p| *p + by).collect::<Vec<_>>();
+    let near = |a: &[Vec2], b: &[Vec2]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.dist(*b) < 1e-9);
+    let first = points(&mut s);
+    assert!(near(&first[..3], &[Vec2::new(150.0, 135.0), Vec2::new(150.0, 180.0), Vec2::new(200.0, 195.0)]), "{first:?}");
+    run(&mut s, "drawing.object.move", json!({"objects": [id], "by_mm": [10, 5]}));
+    let text = points(&mut s);
+    assert!(text[0] == first[0] && near(&text[1..], &moved(&first[1..], Vec2::new(10.0, 5.0))), "{text:?}");
+    run(&mut s, "drawing.object.move", json!({"objects": [ids::encode(view)], "by_mm": [-20, 15]}));
+    let with_view = points(&mut s);
+    assert!(near(&with_view, &moved(&text, Vec2::new(-20.0, 15.0))), "{with_view:?}");
+    let drawing = json!({"drawing": ids::encode(s.drawing("test").unwrap().id)});
+    run(&mut s, "drawing.close", json!({}));
+    let block = s.doc.features[0].id;
+    run(&mut s, "timeline.edit", json!({"feature": block.to_string(), "set": {"height": 50}}));
+    run(&mut s, "drawing.open", drawing);
+    let taller = points(&mut s);
+    assert!(near(&taller[..1], &moved(&with_view[..1], Vec2::new(0.0, -10.0))) && near(&taller[1..], &with_view[1..]), "{taller:?}");
+}
+
+/// Each leader has bends of its own, by its number: 0 the anchor's, then the branches'. A branch taken
+/// out takes its bends with it, the next one keeps its own, and an edit that changes both numbers the
+/// leaders as the branches are then. What no leader can run through, and a leader the note lacks, are
+/// refused with the reason, by add and by edit, and the drawing is left as it was.
+#[test]
+fn each_leader_has_its_own_bends_and_a_wrong_run_is_refused() {
+    let (mut s, _, view, [bracket, _]) = placed();
+    let corner = |p: [i32; 3]| json!({"corner": {"point": p, "path": [bracket]}});
+    let anchor = json!({"edge": {"view": ids::encode(view), "edge": {"point": [40, 0, 0], "path": [bracket]}}});
+    let add = |leaders: Value| json!({"anchor": anchor, "at": [60, 40], "content": "Deburr", "branches": [corner([0, 0, 0]), corner([80, 0, 30])], "leaders": leaders});
+    let added = run(&mut s, ADD, add(json!([{"leader": 2, "bends": [[-20, 9]]}, {"leader": 1, "shape": "curve"}])));
+    let id = added["note"].clone();
+    let record = |s: &mut Session| run(s, INSPECT, json!({"note": id}))["record"]["leaders"].clone();
+    assert_eq!(added["record"]["leaders"], json!([{}, {"shape": "curve"}, {"bends": [[-20.0, 9.0]]}]));
+    assert_eq!(laid_out(&added).0.iter().map(Vec::len).collect::<Vec<_>>(), [3, 2, 3], "only the last has a bend: {added}");
+    let both = json!({"branches": {"remove": [0]}, "leaders": [{"leader": 1, "shape": "curve"}]});
+    assert_eq!(run(&mut s, EDIT, json!({"note": id, "set": both}))["changed"], json!(["branches", "leaders"]));
+    assert_eq!(record(&mut s), json!([{}, {"bends": [[-20.0, 9.0]], "shape": "curve"}]));
+    run(&mut s, EDIT, json!({"note": id, "set": {"branches": {"remove": [0]}}}));
+    assert_eq!(record(&mut s), Value::Null, "its bends went with it");
+    // So they do when the same branch is added again: it is a new one, and runs straight.
+    let bent = json!({"branches": {"add": [corner([80, 0, 30])]}, "leaders": [{"leader": 1, "bends": [[-20, 9]]}]});
+    run(&mut s, EDIT, json!({"note": id, "set": bent}));
+    assert_eq!(record(&mut s), json!([{}, {"bends": [[-20.0, 9.0]]}]));
+    let same = json!({"note": id, "set": {"branches": {"remove": [0], "add": [corner([80, 0, 30])]}}});
+    assert_eq!(run(&mut s, EDIT, same.clone())["changed"], json!(["leaders"]));
+    assert_eq!(record(&mut s), Value::Null);
+    let steps = s.undo.len();
+    assert_eq!((run(&mut s, EDIT, same)["changed"].clone(), s.undo.len()), (json!([]), steps), "nothing left to change");
+    let before = saved(&s);
+    let free = |leaders: Value| json!({"anchor": {"sheet": "Sheet 1"}, "at": [20, 20], "content": "x", "leaders": leaders});
+    let none = "its anchor has no leader to bend: it points at no edge and no corner";
+    assert!(refused(&mut s, ADD, free(json!([{"shape": "curve"}]))).contains(none));
+    let bad = [
+        (json!([{"bends": vec![json!([1, 2]); 2]}]), "no two bends in a row"),
+        (json!([{"bends": (0..5).map(|x| json!([x, 0])).collect::<Vec<_>>()}]), "at most 4 bends"),
+        (json!([{"bends": [[0, 5000.5]]}]), "at most 5000 mm from the note's place"),
+        (json!([{"leader": 3, "bends": [[1, 2]]}]), "it has no leader 3"),
+        (json!([{"leader": u64::MAX, "bends": [[1, 2]]}]), "leader"),
+        (json!([{"leader": -1}]), "leader"),
+        (json!([{"leader": 0, "shape": "curve"}, {"bends": []}]), "names each leader once"),
+        (json!([{"shape": "wavy"}]), "wavy"),
+        (json!([{"bends": [[1]]}]), "bends"),
+        (json!([{"bends": null}]), "bends"),
+        (json!([{"bend": [[1, 2]]}]), "bend"),
+        (json!({}), "leaders"),
+    ];
+    for (leaders, says) in bad {
+        let edit = json!({"note": id, "set": {"leaders": leaders}});
+        for (cmd, p) in [(ADD, add(leaders.clone())), (EDIT, edit)] {
+            let e = refused(&mut s, cmd, p);
+            assert!(e.contains(says), "{cmd} {leaders}: {e}");
+            assert_eq!(saved(&s), before, "{cmd} {leaders}");
+        }
+    }
+}

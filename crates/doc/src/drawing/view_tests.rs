@@ -2068,6 +2068,7 @@ fn broken_views_allow_sheet_notes_but_refuse_unmapped_view_anchors() {
         wrap_mm: None,
         align: None,
         branches: Vec::new(),
+        leaders: Vec::new(),
         hardware: None,
         format: false,
     })]);

@@ -165,6 +165,54 @@ fn a_leader_is_its_line_landing_and_terminator() {
     valid([up, bare, left, open].concat());
 }
 
+/// A stroke's own pieces.
+fn pieces(item: &Item) -> &[Seg2] {
+    let Item::Stroke { path, .. } = item else { panic!("a stroke") };
+    path
+}
+
+/// A curved leader is one smooth line through the points a straight one runs through: a cubic from each
+/// to the next, meeting without a corner, from the arrowhead's base along the arrowhead's own axis,
+/// and into its landing without a corner either. With no bend it curves into its landing alone, and
+/// with no way to arrive it ends straight from its last point. The terminator and the landing are the
+/// straight leader's own.
+#[test]
+fn a_curved_leader_runs_smoothly_through_the_same_points() {
+    let same = |a: Vec2, b: Vec2| (a - b).len() <= 1e-12;
+    let points = [p(0.0, 0.0), p(0.0, 20.0), p(15.0, 32.0), p(40.0, 30.0)];
+    let landed = leader(&points, Some(5.0), arrow(ArrowShape::Filled, 3.0, FRAC_PI_6));
+    let (straight, curved) = (landed.items().unwrap(), landed.curved(Some(Vec2::X)).unwrap());
+    assert_eq!(drawn(&curved[0]), drawn(&straight[0]), "the same ends, piece by piece");
+    assert_eq!(curved[1..], straight[1..], "the same arrowhead");
+    let path = pieces(&curved[0]);
+    assert!(path.len() == 4 && path[..3].iter().all(|seg| matches!(seg, Seg2::Cubic { .. })), "{path:?}");
+    // It leaves the arrowhead's base along the arrowhead, whose tip points the other way.
+    assert!(same(path[0].start_tangent(), p(0.0, 1.0)), "{:?}", path[0]);
+    for pair in path.windows(2) {
+        assert!(same(pair[0].end_tangent(), pair[1].start_tangent()), "a corner between {pair:?}");
+    }
+    // From a point to another alone: still a curve, into its landing.
+    let bare = leader(&[p(0.0, 0.0), p(30.0, 40.0)], Some(5.0), Terminator::None).curved(Some(Vec2::X)).unwrap();
+    let first = pieces(&bare[0])[0];
+    assert!(same(first.start_tangent(), p(0.6, 0.8)) && same(first.end_tangent(), Vec2::X), "{first:?}");
+    // With no landing to run into it ends straight from its last point: two points make a line.
+    let line = leader(&[p(0.0, 0.0), p(30.0, 18.0)], None, Terminator::None).curved(None).unwrap();
+    let middle = pieces(&line[0])[0].point_at(0.5);
+    assert!(same(middle, p(15.0, 9.0)), "{middle:?}");
+    // Ending where its arrowhead's base is, it still leaves the base along the arrowhead, and comes back
+    // along its last piece: its ends don't join into one loop.
+    let round = leader(&[p(0.0, 0.0), p(0.0, 21.0), p(15.0, 33.0), p(0.0, 3.0)], None, arrow(ArrowShape::Filled, 3.0, FRAC_PI_6));
+    let round = round.curved(None).unwrap();
+    let path = pieces(&round[0]);
+    assert_eq!(path[0].start(), path[2].end(), "its ends meet");
+    assert!(same(path[0].start_tangent(), p(0.0, 1.0)), "{:?}", path[0]);
+    assert!(same(path[2].end_tangent(), p(-1.0, -2.0).normalized().unwrap()), "{:?}", path[2]);
+    valid([curved, bare, line, round].concat());
+    // What a straight leader refuses, a curved one refuses too.
+    let short = leader(&[p(0.0, 0.0), p(3.0, 0.0), p(9.0, 9.0)], None, arrow(ArrowShape::Filled, 3.0, FRAC_PI_6));
+    assert_eq!(short.curved(None).unwrap_err().0, "a leader's first piece is longer than its arrowhead");
+}
+
 /// Every check at its bounds, both ways: sizes above 0 and at most 5000 mm, the arrowhead's angle
 /// 15° to 90°, 2 to 256 points within the paper's coordinates with no two in a row the same, a
 /// direction for the terminator, and a first piece longer than a closed or filled arrowhead.

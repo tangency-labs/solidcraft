@@ -394,6 +394,8 @@ pub struct MenuState {
     /// The title block text cell under the cursor when the sheet's menu opened: its sheet, its name
     /// and whether it shows a logo, for Logo... and Remove Logo (#19031).
     pub(crate) title_cell: Option<(u64, String, bool)>,
+    /// The leader of the note selected a right-click on the sheet landed on, which the menu bends (#37703).
+    pub(crate) note_leader: Option<crate::drawing_sheet_page::note_bends::Under>,
     /// The sketch of the 3D Brush stroke under the right-click.
     ink_sketch: Option<u64>,
     /// The exact point of the model under the right-click: Add Note Here anchors a note there.
@@ -1357,6 +1359,10 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
             v.push(act("ui.drawingEdit", "Edit Text", "edit").with(object));
         } else if drawing.notes.by_id(*one).is_some() {
             v.push(act("ui.drawingEdit", "Edit Note", "edit").with(object));
+            // On its leader, what bends it there.
+            if let Some(leader) = app.menu.note_leader.as_ref().filter(|leader| leader.note == *one) {
+                v.extend(crate::drawing_sheet_page::note_bends::menu(app, leader));
+            }
         } else if let Some(balloon) = drawing.balloons.by_id(*one) {
             v.push(act("ui.drawingEdit", "Edit Balloon", "edit").with(object));
             if balloon.tip.is_some() {
@@ -3956,16 +3962,20 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
         // An automatic centre mark or line under the pointer is picked on its own: the menu is its.
         // Its ends reach past the view, so it is looked for off the view too, as a click does.
         let mark = if list.is_none() { crate::drawing_sheet_page::auto_mark_under(app, at) } else { None };
-        let line = if over_view && mark.is_none() { crate::drawing_sheet_page::line_under(app, at) } else { None };
+        // The selected note's leader is the note's, over the view it points into.
+        let leader = if list.is_none() { crate::drawing_sheet_page::note_leader_under(app) } else { None };
+        let mark = mark.filter(|_| leader.is_none());
+        let line = if over_view && mark.is_none() && leader.is_none() { crate::drawing_sheet_page::line_under(app, at) } else { None };
         let cell = title_cell_under(app, at);
         if let Some(mark) = &mark {
             crate::drawing_sheet_page::auto_marks::pick(app, mark.clone());
         }
-        open_on_sheet(app, at, held, if mark.is_some() { None } else { under });
+        open_on_sheet(app, at, held, if mark.is_some() || leader.is_some() { None } else { under });
         app.menu.drawing_line = line;
         app.menu.auto_mark = mark;
         app.menu.parts_list = list;
         app.menu.title_cell = cell;
+        app.menu.note_leader = leader;
         return;
     }
     if crate::viewport::view_gizmo_at(app, at) {
@@ -4098,6 +4108,7 @@ pub(crate) fn open_on_sheet(app: &mut SolveApp, at: Pos2, held: crate::tool_modi
     app.menu.auto_mark = None;
     app.menu.parts_list = None;
     app.menu.title_cell = None;
+    app.menu.note_leader = None;
     crate::select_other::close(app);
     if let Some(sel) = under {
         let before = app.session.selection.clone();

@@ -55,6 +55,7 @@ fn noted() -> (Drawing, [u64; 3]) {
             wrap_mm: None,
             align: None,
             branches: Vec::new(),
+            leaders: Vec::new(),
             hardware: None,
             format: false,
         })]);
@@ -336,5 +337,72 @@ fn a_notes_wrap_width_saves_and_an_older_note_has_none() {
     assert_eq!([width(json!(0.99)), width(json!(5000.5)), width(json!(-60.0))], [rule.clone(), rule.clone(), rule]);
     for hostile in [json!("60"), json!([60.0]), json!({})] {
         assert!(width(hostile.clone()).starts_with("damaged drawing: "), "{hostile}");
+    }
+}
+
+/// A leader's bends and its curve save with their note, by the leader's number, and read back; a note
+/// whose leaders run straight saves no key, so an older drawing is the same bytes again. What no leader
+/// can run through is refused with its reason (#37703).
+#[test]
+fn a_leaders_bends_and_curve_save_and_an_older_note_has_none() {
+    let (mut d, [on_sheet, on_view, on_edge]) = noted();
+    let older = d.to_json().unwrap();
+    let curve = LeaderRun { bends: vec![[-30.0, 2.5], [-12.0, -4.0]], shape: LeaderShape::Curve };
+    let bent = LeaderRun { bends: vec![[-8.0, 6.0]], shape: LeaderShape::Straight };
+    let edge = ModelEdge { body: "Bolt".into(), origin_feature: 4, name: "F1:side|F2:head".into(), path: vec![3] };
+    let at = d.notes.index_of(on_edge).unwrap();
+    let of = Arc::make_mut(d.notes.get_mut(at).unwrap());
+    of.branches = vec![Branch::Edge(edge.clone()), Branch::Edge(edge)];
+    of.set_run(2, bent.clone());
+    of.set_run(0, curve.clone());
+    assert_eq!([of.run(0), of.run(1), of.run(2)], [curve.clone(), LeaderRun::default(), bent.clone()]);
+    d.validate().unwrap();
+    let mut v = file(&d);
+    assert_eq!(
+        note(&mut v, &ids::encode(on_edge))["leaders"],
+        json!([{"bends": [[-30.0, 2.5], [-12.0, -4.0]], "shape": "curve"}, {}, {"bends": [[-8.0, 6.0]]}])
+    );
+    assert_eq!(note(&mut v, &ids::encode(on_view)).get("leaders"), None);
+    let reopened = Drawing::from_json(&d.to_json().unwrap()).unwrap();
+    assert_eq!(reopened, d);
+    assert_eq!(reopened.to_json().unwrap(), d.to_json().unwrap());
+    // A branch taken out takes its run with it: the next one's goes on with its own leader.
+    let mut fewer = d.clone();
+    let of = Arc::make_mut(fewer.notes.get_mut(at).unwrap());
+    of.branches.remove(0);
+    of.drop_runs(&[0]);
+    assert_eq!(of.leaders, [curve.clone(), bent]);
+    // Straight again with no bend says nothing, and the drawing is the older one's bytes.
+    of.branches.clear();
+    of.drop_runs(&[0]);
+    of.set_run(0, LeaderRun::default());
+    assert!(of.leaders.is_empty());
+    assert_eq!(fewer.to_json().unwrap(), older);
+    // So does a list that names each of them as straight: it isn't saved.
+    let of = Arc::make_mut(fewer.notes.get_mut(at).unwrap());
+    of.leaders = vec![LeaderRun::default()];
+    assert_eq!(fewer.to_json().unwrap(), older);
+    // What is refused, and why.
+    let id = ids::encode(on_edge);
+    let runs = |of: &str, runs: Value| refused(&d, |v| note(v, of)["leaders"] = runs);
+    let rule = |of: &str, rule: &str| format!("damaged drawing: note {of}: {rule}");
+    let bends = |n: usize| json!([{"bends": (0..n).map(|x| [x as f64, 0.0]).collect::<Vec<_>>()}]);
+    assert_eq!([runs(&id, bends(MAX_BENDS)), runs(&id, bends(MAX_BENDS + 1))], ["read".to_string(), rule(&id, "a leader has at most 4 bends")]);
+    let far = "a leader's bend is at most 5000 mm from the note's place";
+    assert_eq!(
+        [runs(&id, json!([{"bends": [[5000.0, -5000.0]]}])), runs(&id, json!([{"bends": [[0.0, 5000.5]]}]))],
+        ["read".to_string(), rule(&id, far)]
+    );
+    let twice = "no two bends in a row of a leader are at the same place";
+    assert_eq!(runs(&id, json!([{"bends": [[1.0, 2.0], [1.0, 2.0]]}])), rule(&id, twice));
+    let bend = json!({"bends": [[1.0, 2.0]]});
+    let none = "its anchor has no leader to bend: it points at no edge and no corner";
+    for of in [on_sheet, on_view].map(ids::encode) {
+        assert_eq!(runs(&of, json!([bend])), rule(&of, none));
+    }
+    assert_eq!(runs(&id, json!([{}, {}, {}, bend])), rule(&id, "it has no leader 3: 0 is its anchor's, and its branches' follow from 1"));
+    assert_eq!(runs(&id, json!([{}, {}, {}, {}])), rule(&id, "it says how more leaders run than it has"));
+    for hostile in [json!({}), json!([{"bend": []}]), json!([{"bends": [[1.0]]}]), json!([{"shape": "wavy"}]), json!([{"bends": [["1", 2.0]]}])] {
+        assert!(runs(&id, hostile.clone()).starts_with("damaged drawing: "), "{hostile}");
     }
 }

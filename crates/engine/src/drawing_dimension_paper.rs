@@ -303,6 +303,8 @@ pub struct Layout {
     /// in reading order: start and end on the line's side, then end and start on the far side. A
     /// text that isn't set has none.
     pub text_boxes: Vec<[Vec2; 4]>,
+    /// Each of a note's leaders as laid out, in the order of its `lines`. Empty for anything else.
+    pub leaders: Vec<crate::drawing_note_paper::NoteLeader>,
 }
 
 /// A dimension's lines, arrowheads and texts as its layout gives them, before its lines are stroked,

@@ -694,13 +694,18 @@ The predominant pattern or direction of marks left on a manufactured surface.
 
 ### leader
 
-The line from a note to what it points at on the model. It is worked out from where that thing is
-now and is never saved: if the thing is lost, the note stays and has no leader.
+The line from a note to what it points at on the model. Where it ends is worked out from where that
+thing is now and is never saved: if the thing is lost, the note stays and has no leader. How it runs
+between its two ends is saved with the note: up to four *bends*, measured from the note's place, so
+they move with its text, joined by straight pieces or by one curve.
 
-- **In SolidCraft:** `drawing.note.inspect`'s `point`, where the leader ends.
-- **Don't use:** arrow (the end of the line, on a balloon or a dimension); pointer.
+- **In SolidCraft:** `drawing.note.inspect`'s `point`, where the leader ends, and `layout.leaders`, how
+  it runs; the `leaders` of `drawing.note.add` and `drawing.note.edit`, and of a note in the design file.
+- **Don't use:** arrow (the end of the line, on a balloon or a dimension); pointer; for a bend, corner,
+  vertex or kink.
 - **Elsewhere:** leader, leader line.
-- **For translators:** a drawn line; not a person who leads.
+- **For translators:** a drawn line; not a person who leads. A bend is a point where the line turns, not
+  the bend of a sheet metal part.
 
 ### library entry
 

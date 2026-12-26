@@ -2494,6 +2494,39 @@ fn a_sheet_exports_as_dxf_with_a_layer_for_each_kind_of_line() {
     assert_eq!(shaded["report"]["pictures_left_out"], json!(1), "{}", shaded["report"]);
 }
 
+/// A note's curved leader (#37703) is in a sheet's PDF and DXF the curve the sheet draws: with two bends,
+/// three curves more than the same leader straight, in a PDF curve operators and in a DXF SPLINEs on
+/// the layer its lines were on, instead of the three lines. Everything else is the same.
+#[test]
+fn a_curved_leader_exports_as_the_curve_the_sheet_draws() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let anchor = json!({"edge": {"view": ids::encode(front), "edge": [50, 0, 0]}});
+    let leaders = json!([{"bends": [[-60, 10], [-30, 15]]}]);
+    let note = run(&mut s, "drawing.note.add", json!({"anchor": anchor, "at": [60, -60], "content": "Deburr", "leaders": leaders}))["note"].clone();
+    let exports = |s: &mut Session| {
+        let dxf = run(s, CMD, json!({"sheet": ids::encode(sheet), "format": "dxf"}));
+        let (entities, _) = dxf_entities(dxf["dxf"].as_str().unwrap());
+        let pdf = pdf_pages(&exported(s, json!({"sheet": ids::encode(sheet), "format": "pdf"}))).remove(0).1;
+        let ending = |op: &str| pdf.split_whitespace().filter(|word| *word == op).count();
+        (entities, [ending("c"), ending("l")])
+    };
+    let (straight, [curves, lines]) = exports(&mut s);
+    run(&mut s, "drawing.note.edit", json!({"note": note, "set": {"leaders": [{"shape": "curve"}]}}));
+    let (curved, [curves_now, lines_now]) = exports(&mut s);
+    assert_eq!((curves_now, lines_now), (curves + 3, lines - 3));
+    // The text's outlines are SPLINEs too, on a layer of their own.
+    let drawn = |entities: &[(String, String, Option<i32>)]| {
+        entities.iter().filter(|(kind, layer, _)| kind == "SPLINE" && layer != "TEXT").cloned().collect::<Vec<_>>()
+    };
+    let splines = drawn(&curved);
+    assert_eq!((splines.len(), drawn(&straight).len()), (3, 0), "{splines:?}");
+    let count = |entities: &[(String, String, Option<i32>)], layer: &str| entities.iter().filter(|(_, l, _)| l == layer).count();
+    let layer = &splines[0].1;
+    assert!(splines.iter().all(|(_, l, w)| l == layer && *w == splines[0].2) && count(&straight, layer) >= 4, "{splines:?} {straight:?}");
+    let others = |entities: &[(String, String, Option<i32>)]| entities.iter().filter(|(_, l, _)| l != layer).cloned().collect::<Vec<_>>();
+    assert_eq!(others(&curved), others(&straight));
+}
+
 /// `drawing.print` is the whole drawing's PDF, as `drawing.export` makes it with no sheet named:
 /// every sheet a page, asking to print at actual size (an export doesn't), written to its path.
 /// The app's own print takes the same bytes in-process (`print_pdf`); the command never puts them

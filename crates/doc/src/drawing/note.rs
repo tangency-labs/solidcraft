@@ -17,11 +17,15 @@
 //!   as its first leader.
 //! - **The leaders** are worked out, never saved, from where the anchor and each branch stand with
 //!   the model now ([`Document::resolve_notes`]). A lost reference loses only its own leader: the note
-//!   and its text stay where they are.
+//!   and its text stay where they are. How a leader runs between its two ends is saved
+//!   ([`LeaderRun`], #37703): its bends, measured from the note's place so that they move with the
+//!   text, and whether it is straight or a curve through the same points. It is kept beside the
+//!   content and the references, so neither changes for it.
 //!
 //! The rules, beside the record's: its sheet or view is one of the drawing's; an edge or a corner
 //! keeps a dimension's reference rules; branches only on a note on a view, and at most
-//! [`MAX_LEADERS`] leaders in all ([`leaders_refused`]); its place is on paper
+//! [`MAX_LEADERS`] leaders in all ([`leaders_refused`]); a run only for a leader it has, with at most
+//! [`MAX_BENDS`] bends on paper ([`Note::run_refused`]); its place is on paper
 //! ([`is_paper_coordinate`]); its text height is [`CAP_MM`], and the width it wraps to
 //! [`WRAP_MM`]; at most [`MAX_NOTES`] notes, listed by id.
 
@@ -43,6 +47,8 @@ use crate::{DocError, Document, Model, Result, ids};
 pub const MAX_NOTES: usize = 10_000;
 /// The most leaders one note may have: its anchor's, when it points at the model, and its branches.
 pub const MAX_LEADERS: usize = 16;
+/// The most bends one leader may have between its arrow and its text.
+pub const MAX_BENDS: usize = 4;
 /// The text heights a note may set, in millimetres of paper.
 pub const CAP_MM: RangeInclusive<f64> = 0.5..=100.0;
 /// The widths a note's lines may wrap to, in millimetres of paper: from a word's width up to the
@@ -157,6 +163,57 @@ pub fn leaders_refused(on_view: bool, branches: usize, leaders: usize) -> Option
     }
 }
 
+/// The line a leader draws through its points.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeaderShape {
+    /// A straight piece from each point to the next, as every leader was before bends.
+    #[default]
+    Straight,
+    /// One smooth curve through the same points.
+    Curve,
+}
+
+impl LeaderShape {
+    fn is_straight(&self) -> bool {
+        *self == LeaderShape::Straight
+    }
+}
+
+/// How one leader of a note runs from its arrow to its text (#37703). The default is the leader every
+/// note had before: straight, with no bend.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeaderRun {
+    /// The points it runs through, in order from its arrow to its text, each in millimetres of paper
+    /// from the note's place: they move with the text, and stay where they are on paper when the
+    /// thing it points at moves.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bends: Vec<[f64; 2]>,
+    #[serde(default, skip_serializing_if = "LeaderShape::is_straight")]
+    pub shape: LeaderShape,
+}
+
+impl LeaderRun {
+    /// Why its bends can't be saved, when they can't.
+    fn refused(&self) -> Option<String> {
+        if self.bends.len() > MAX_BENDS {
+            Some(format!("a leader has at most {MAX_BENDS} bends"))
+        } else if !self.bends.iter().flatten().all(|v| is_paper_coordinate(*v)) {
+            Some(format!("a leader's bend is at most {MAX_SIDE_MM} mm from the note's place"))
+        } else if self.bends.iter().zip(self.bends.iter().skip(1)).any(|(a, b)| a == b) {
+            Some("no two bends in a row of a leader are at the same place".into())
+        } else {
+            None
+        }
+    }
+}
+
+/// Whether all of `leaders` run straight without a bend, as they do when a note saves none.
+fn all_straight(leaders: &[LeaderRun]) -> bool {
+    leaders.iter().all(|run| *run == LeaderRun::default())
+}
+
 /// One note of a drawing.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -186,6 +243,11 @@ pub struct Note {
     /// Its leaders beside its anchor's, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub branches: Vec<Branch>,
+    /// How its leaders run, by their numbers: 0 is its anchor's, then its branches' in order. Shorter
+    /// when the rest run straight without a bend, and empty when they all do ([`Note::set_run`]). Saved
+    /// only when one of them bends or curves.
+    #[serde(default, skip_serializing_if = "all_straight")]
+    pub leaders: Vec<LeaderRun>,
     /// The press-in hardware hole it reads (#20112): its text is then the hardware record's now
     /// ([`super::hardware_callout`]), and `content` is the text it last had, kept for when the hole is lost.
     /// A flat pattern view's leader ends on that hole.
@@ -211,6 +273,65 @@ impl Note {
     /// Whether one of its leaders points at the model ([`Note::references`]).
     pub fn on_model(&self) -> bool {
         self.references().next().is_some()
+    }
+
+    /// Whether it has a leader numbered `leader`: 0 is its anchor's, when that points at the model or at
+    /// its hardware's hole, and its branches' follow from 1.
+    pub fn has_leader(&self, leader: usize) -> bool {
+        match leader.checked_sub(1) {
+            None => self.anchor.on_model() || self.hardware.is_some(),
+            Some(branch) => branch < self.branches.len(),
+        }
+    }
+
+    /// How its leader numbered `leader` runs: straight, with no bend, unless it saves otherwise.
+    pub fn run(&self, leader: usize) -> LeaderRun {
+        self.leaders.get(leader).cloned().unwrap_or_default()
+    }
+
+    /// Runs its leader numbered `leader` as `run`, keeping the list as short as it says ([`Note::leaders`]).
+    /// A number past its leaders changes nothing.
+    pub fn set_run(&mut self, leader: usize, run: LeaderRun) {
+        if !self.has_leader(leader) {
+            return;
+        }
+        if self.leaders.len() <= leader {
+            self.leaders.resize_with(leader.saturating_add(1), LeaderRun::default);
+        }
+        if let Some(slot) = self.leaders.get_mut(leader) {
+            *slot = run;
+        }
+        self.trim_runs();
+    }
+
+    /// Takes the runs of the branches `removed` (numbers from 0, as the branches were) out with them, so
+    /// the runs of those that stay go on with their own leaders.
+    pub fn drop_runs(&mut self, removed: &[usize]) {
+        let mut leader = 0usize;
+        self.leaders.retain(|_| {
+            let gone = leader.checked_sub(1).is_some_and(|branch| removed.contains(&branch));
+            leader = leader.saturating_add(1);
+            !gone
+        });
+        self.trim_runs();
+    }
+
+    fn trim_runs(&mut self) {
+        while self.leaders.last().is_some_and(|run| *run == LeaderRun::default()) {
+            self.leaders.pop();
+        }
+    }
+
+    /// Why the leader numbered `leader` can't run as `run`, when it can't. The record and the commands
+    /// share it.
+    pub fn run_refused(&self, leader: usize, run: &LeaderRun) -> Option<String> {
+        if self.has_leader(leader) {
+            return run.refused();
+        }
+        Some(match leader {
+            0 => "its anchor has no leader to bend: it points at no edge and no corner".to_string(),
+            _ => format!("it has no leader {leader}: 0 is its anchor's, and its branches' follow from 1"),
+        })
     }
 }
 
@@ -272,6 +393,12 @@ impl Drawing {
                 Branch::Corner(point) => check_point(point)?,
             }
         }
+        // A straight leader with no bend says nothing, so a list may hold one for a leader the note lacks.
+        let mut runs = n.leaders.iter().enumerate().filter(|(_, run)| **run != LeaderRun::default());
+        if let Some(why) = runs.find_map(|(leader, run)| n.run_refused(leader, run)) {
+            return Err(DocError::Invalid(why));
+        }
+        require(n.leaders.len() <= n.branches.len().saturating_add(1), || "it says how more leaders run than it has".into())?;
         if let Some(hole) = &n.hardware {
             hole.validate()?;
             require(n.anchor.view().is_some(), || "a hardware callout is on a view".into())?;
