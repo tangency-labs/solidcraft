@@ -963,13 +963,9 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) -
             painter.galley(hint.min, galley, tk.text);
             crate::scenario::publish_rect("viewport:snap_hint", hint);
         }
-        painter.text(
-            crate::tool_cursor::readout_at(painter, proj.rect, s),
-            egui::Align2::LEFT_TOP,
-            format!("{}, {}, {}", crate::prefs::show_mm(app, h.x, 1), crate::prefs::show_mm(app, h.y, 1), crate::prefs::show_mm(app, h.z, 1)),
-            egui::FontId::proportional(solidcraft_theme::Tokens::get().font_small),
-            tk.text_dim,
-        );
+        let start = crate::tool_cursor::readout_at(painter, proj.rect, s);
+        let xyz = format!("{}, {}, {}", crate::prefs::show_mm(app, h.x, 1), crate::prefs::show_mm(app, h.y, 1), crate::prefs::show_mm(app, h.z, 1));
+        crate::sketch_cursor_readout::paint(painter, start, xyz);
     }
     if matches!(t.cmd, "sketch.arc.three_point" | "sketch.arc3d") && pts.len() == 2 {
         // The arc the third click would finish: from the first point to the second, through the cursor.
