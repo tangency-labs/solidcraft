@@ -219,3 +219,21 @@ fn ids_made_by_a_resize_in_0_73_0_stay_with_the_section_that_was_resized() {
         }
     }
 }
+
+/// A cone leaning 1 degree, widened at its base from 30 to 37.5 in 0.73.0 and its region extruded
+/// after that by the new ids `s3` and `s4`. The wider section has as many points today as the one
+/// the file holds, which would keep `s1` and `s2` and lose the plate. The volume is by the formula
+/// for the other cones: 37.5 wide at 100 below the sketch, 15 at 200 along the axis from there.
+#[test]
+fn a_resized_cones_section_with_as_many_points_gets_the_ids_a_later_step_names() {
+    let (sin, cos) = (1f64.to_radians().det_sin(), 1f64.to_radians().det_cos());
+    let t = 22.5 / 200.0;
+    let h = 37.5 / t * cos - 100.0;
+    let volume = 2.0 * PI * h * h * t * t / (cos * cos - sin * sin * t * t).det_powf(1.5);
+    let mut s = opened("section-resized-same-points-0.73.0.sc");
+    for when in ["opened", "computed again"] {
+        plate_is(&mut s, volume, when);
+        assert_eq!(section_ids(&s), ["s3", "s4"], "{when}");
+        run(&mut s, "timeline.compute_all", json!({}));
+    }
+}

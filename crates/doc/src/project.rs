@@ -4496,7 +4496,9 @@ pub(crate) fn refresh_sketch_links_with(
                 // its body has not changed, so the new ids a step names are another section's,
                 // which gets them when its turn comes.
                 let rebuilt = matches!(&updated, Ok(update) if update.rebuilt);
-                if let Some((id, unread, said)) = unread.filter(|_| rebuilt) {
+                let mut kept_all = updated.is_ok();
+                if let Some((id, unread, said)) = unread.as_ref().filter(|_| rebuilt) {
+                    let (id, said) = (*id, *said);
                     let held: std::collections::BTreeSet<&str> = unread.curves.iter().map(|c| c.id.as_str()).collect();
                     let new: Vec<String> = sk
                         .link_curves(&l.id)
@@ -4505,7 +4507,8 @@ pub(crate) fn refresh_sketch_links_with(
                         .filter(|c| !held.contains(c.id.as_str()))
                         .map(|c| c.id.clone())
                         .collect();
-                    let still = !new.is_empty() && unread.other_section_with_splines(&l.id) && sk.link_splines_lie_as_in(&unread, &l.id);
+                    kept_all &= new.is_empty();
+                    let still = !new.is_empty() && unread.other_section_with_splines(&l.id) && sk.link_splines_lie_as_in(unread, &l.id);
                     if !new.is_empty() && (still || !sketch_curves_named(doc, id, &new)) {
                         let (matched, told) = (std::mem::replace(sk, unread.clone()), warn.split_off(said));
                         match read_into(sk, &r, &mut warn, Reading::ByCourse) {
@@ -4513,7 +4516,7 @@ pub(crate) fn refresh_sketch_links_with(
                                 updated = Ok(update);
                                 let kept = |c: &usize| sk.curves.get(*c).is_some_and(|c| unread.curves.iter().any(|h| h.id == c.id));
                                 if still && sk.link_curves(&l.id).iter().all(kept) {
-                                    sk.number_curves_as(&unread);
+                                    sk.number_curves_as(unread);
                                 }
                             }
                             Err(_) => {
@@ -4522,6 +4525,25 @@ pub(crate) fn refresh_sketch_links_with(
                                 warn.extend(told);
                             }
                         }
+                    }
+                }
+                // The other way round: the changed section happens to match the held one point for
+                // point and keeps its ids, but the version that changed it gave new ones, and a
+                // step made after that names those and none of the held. It gets the ids named.
+                if let Some((id, unread, _)) = unread.filter(|_| kept_all)
+                    && !unread.other_section_with_splines(&l.id)
+                    && !sk.link_splines_lie_as_in(&unread, &l.id)
+                {
+                    let ids = |sk: &Sketch| -> Vec<String> {
+                        sk.link_curves(&l.id).into_iter().filter_map(|c| sk.curves.get(c)).map(|c| c.id.clone()).collect()
+                    };
+                    let (matched, told) = (sk.clone(), warn.clone());
+                    // One time per change of the body that gave new ids, for a few of them.
+                    let named = !sketch_curves_named(doc, id, &ids(sk))
+                        && (0..4).any(|_| read_into(sk, &r, &mut warn, Reading::Renewed).is_ok() && sketch_curves_named(doc, id, &ids(sk)));
+                    warn = told;
+                    if !named {
+                        *sk = matched;
                     }
                 }
                 // Both readings below make the link from another outline than the one it was
