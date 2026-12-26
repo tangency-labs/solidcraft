@@ -44,8 +44,8 @@ pub(super) fn is_wall(shape: &Shape, up: Vec3, angle: f64) -> bool {
 /// the regions of the wall's own solid that face down and all regions of other solids, `below`
 /// the same with up, and both hold every box. All of them are seen in `view`.
 ///
-/// A wall that can't be read, or one with a place its outline crosses an odd number of times,
-/// comes back `open`.
+/// A wall that can't be read, one with a place its outline crosses an odd number of times, or
+/// one whose outline holds no area comes back `open`.
 ///
 /// # Errors
 ///
@@ -89,6 +89,7 @@ pub(super) fn stuck(
             if !((seen.min[0]..=seen.max[0]).contains(&at[0])
                 && (seen.min[1]..=seen.max[1]).contains(&at[1]))
             {
+                poll.tick(1)?;
                 continue;
             }
             poll.tick(count(seen.edges.len()))?;
@@ -127,6 +128,7 @@ pub(super) fn stuck(
         }
     }
 
+    out.open |= out.total.is_nan() || out.total <= 0.0;
     for run in known.counted(&wall.course, tol.overlap) {
         out.blocked += run.area;
         out.by.extend(run.by);
@@ -160,7 +162,7 @@ enum Course {
     Straight {
         along: Vec3,
         out: Vec3,
-        /// How far the plane lies along `out`.
+        /// How far along `out` the outermost corner lies.
         offset: f64,
         up: Vec3,
         /// `along` and `out` in the picture.
@@ -168,7 +170,7 @@ enum Course {
     },
     /// A cylinder. The position is the angle round the axis, from the picture's x.
     Round {
-        /// The point of the axis at height 0.
+        /// Where the axis, as it lies at the wall's mid height, meets height 0.
         foot: Vec3,
         /// The axis in the picture.
         centre: [f64; 2],
@@ -256,20 +258,35 @@ impl Course {
             } => {
                 let radius = radius_off(radius, outward, off);
                 let from = [a[0] - centre[0], a[1] - centre[1]];
+                let to = [b[0] - centre[0], b[1] - centre[1]];
+                // Each corner is inside or outside by itself, so the two edges that meet at
+                // one on the circle cannot both leave the crossing to the other.
+                let inside = |p: [f64; 2]| p[0] * p[0] + p[1] * p[1] < radius * radius;
+                let (from_in, to_in) = (inside(from), inside(to));
+                if from_in && to_in {
+                    return;
+                }
                 let run = [b[0] - a[0], b[1] - a[1]];
                 // |from + t run| = radius.
                 let square = run[0] * run[0] + run[1] * run[1];
+                if square <= 0.0 {
+                    return;
+                }
                 let half = from[0] * run[0] + from[1] * run[1];
                 let rest = from[0] * from[0] + from[1] * from[1] - radius * radius;
                 let under = half * half - square * rest;
-                if square <= 0.0 || under < 0.0 {
-                    return;
-                }
-                let root = det::sqrt(under);
-                for t in [(-half - root) / square, (-half + root) / square] {
-                    if (0.0..=1.0).contains(&t) {
-                        found.push(det::atan2(from[1] + run[1] * t, from[0] + run[0] * t));
-                    }
+                let root = det::sqrt(under.max(0.0));
+                let (enters, leaves) = ((-half - root) / square, (-half + root) / square);
+                // With both ends outside it goes in and out again, if it comes near enough.
+                let dips = under > 0.0 && (0.0..=1.0).contains(&(-half / square));
+                let crossed = match (from_in, to_in) {
+                    (true, _) => [Some(leaves), None],
+                    (_, true) => [Some(enters), None],
+                    _ => [dips.then_some(enters), dips.then_some(leaves)],
+                };
+                for t in crossed.into_iter().flatten() {
+                    let t = t.clamp(0.0, 1.0);
+                    found.push(det::atan2(from[1] + run[1] * t, from[0] + run[0] * t));
                 }
             }
         }
@@ -323,7 +340,10 @@ impl Wall {
             Shape::Plane { normal } => {
                 let out = (normal - up * normal.dot(up)).normalized()?;
                 let along = up.cross(out);
-                let offset = corners().next()?.dot(out);
+                // From the outermost corner, so that no corner is beyond the line off the wall.
+                let offset = corners()
+                    .map(|p| p.dot(out))
+                    .fold(f64::NEG_INFINITY, f64::max);
                 let edges: Vec<Edge> = ends()
                     .map(|(a, b)| [[a.dot(along), a.dot(up)], [b.dot(along), b.dot(up)]])
                     .collect();
@@ -343,13 +363,18 @@ impl Wall {
             }
             Shape::Cylinder {
                 origin,
+                axis,
                 radius,
                 outward,
-                ..
             } => {
                 if radius <= EPS || outward.abs() != 1.0 {
                     return None;
                 }
+                // The point of the axis at the wall's mid height: a leaning axis named by a
+                // point far along it would otherwise be placed to the side of the wall.
+                let axis = axis.normalized()?;
+                let along = (0.5 * (low + high) - origin.dot(up)) / axis.dot(up);
+                let origin = origin + axis * along;
                 let angle =
                     |p: Vec3| det::atan2((p - origin).dot(view.y), (p - origin).dot(view.x));
                 let mut edges = Vec::new();
@@ -626,7 +651,7 @@ mod tests {
         SAG, arc, arc_within, cylinder, flat, near, rect, tolerances, v,
     };
     use super::super::{Halt, Patch, Poll, Shape, Tolerances, View};
-    use super::{is_wall, stuck};
+    use super::{Course, is_wall, stuck};
     use crate::det;
     use crate::vec_geom::Vec3Geom as _;
 
@@ -1187,5 +1212,178 @@ mod tests {
         assert_eq!(ended(true, None), Some(Halt::Stopped));
         assert_eq!(ended(false, Some(1)), Some(Halt::Spent));
         assert_eq!(ended(false, None), None);
+    }
+
+    #[test]
+    fn the_corner_a_loop_starts_at_changes_nothing() {
+        let patches = [
+            shelf(1, 10.0, 0.0, 10.0, false),
+            shelf(2, 0.0, 0.0, 10.0, true),
+        ];
+        // One corner 0.004 off the plane, to either side, at each place in the loop.
+        for off in [0.004, -0.004] {
+            for start in 0..4 {
+                let mut wall = upright_wall(0.0, 10.0, 0.0, 10.0);
+                wall.rings[0][0].x += off;
+                wall.rings[0].rotate_left(start);
+                let got = measure(&wall, &patches);
+                near(got.blocked, 100.0, 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn a_leaning_wall_is_looked_up_beyond_its_outermost_corner() {
+        // Out by 0.9e-6 for each unit of height: 0.00306 at the top, where the roof ends.
+        let (lean, high) = (0.9e-6, 3400.0);
+        let top = 10.0 + lean * high;
+        let wall = read(flat(
+            v(1.0, 0.0, -lean),
+            &[
+                v(10.0, 0.0, 0.0),
+                v(10.0, 10.0, 0.0),
+                v(top, 10.0, high),
+                v(top, 0.0, high),
+            ],
+        ));
+        let roof = read(rect(high, top, 40.0, 0.0, 10.0, false));
+        let got = measure(&wall, &[roof, shelf(2, 0.0, 0.0, 10.0, true)]);
+        // 10 × 3400.
+        near(got.blocked, 34_000.0, 1e-3);
+    }
+
+    #[test]
+    fn a_far_origin_on_a_leaning_axis_changes_nothing() {
+        let lean: f64 = 0.9e-6;
+        let (sin, cos) = det::sin_cos(lean);
+        let axis = v(sin, 0.0, cos);
+        // The same axis, named by a point 10,000 along it: 0.009 to the side.
+        let wall = cylinder(
+            axis * 10_000.0,
+            axis,
+            12.0,
+            -1.0,
+            vec![circle(12.0, 0.0, SAG), circle(12.0, 30.0, SAG)],
+        );
+        let patches = [
+            disc(1, 12.0, 0.0, true, SAG),
+            disc(2, 12.0, 30.0, false, SAG),
+        ];
+        let got = measure(&wall, &patches);
+        // 2π × 12 × 30.
+        near(got.blocked, 2261.947, 1e-2);
+    }
+
+    #[test]
+    fn a_blocker_is_looked_up_by_its_own_line_error() {
+        // Its edge stands 0.05 short of the wall, within its own error of 0.1: looked up
+        // 0.3 out. The wall's error would look 0.003 out and miss it.
+        let roof = Patch {
+            error: 0.1,
+            ..rect(10.0, 10.05, 40.0, 0.0, 10.0, false)
+        };
+        let wall = upright_wall(0.0, 10.0, 0.0, 10.0);
+        let got = measure(&wall, &[roof, shelf(2, 0.0, 0.0, 10.0, true)]);
+        near(got.blocked, 100.0, 1e-6);
+    }
+
+    #[test]
+    fn a_box_is_looked_up_by_the_walls_line_error() {
+        // It reaches from the wall to x = 11. By its own error of 5 it would be looked up 15
+        // out, past its end.
+        let beside = Patch {
+            error: 5.0,
+            ..boxed(read(rect(10.0, 10.0, 11.0, 0.0, 10.0, false)))
+        };
+        let wall = upright_wall(0.0, 10.0, 0.0, 10.0);
+        let got = measure(&wall, &[beside, shelf(2, 0.0, 0.0, 10.0, true)]);
+        near(got.unsure, 100.0, 1e-6);
+    }
+
+    #[test]
+    fn a_small_hole_is_looked_up_no_closer_to_its_axis_than_half_its_radius() {
+        // Radius 0.004, and 3 × 1e-3 off it would be at 0.001: it is looked up at 0.002. The
+        // roof is a ring from 0.0015 out.
+        let fine = 1e-7;
+        let wall = Patch {
+            error: SAG,
+            ..round(
+                0.004,
+                -1.0,
+                vec![circle(0.004, 0.0, fine), circle(0.004, 10.0, fine)],
+            )
+        };
+        let mut roof = read(disc(1, 0.004, 10.0, false, fine));
+        roof.rings.push(circle(0.0015, 10.0, fine));
+        let got = measure(&wall, &[roof, disc(2, 0.01, 0.0, true, fine)]);
+        // 2π × 0.004 × 10.
+        near(got.blocked, 0.251_327, 1e-6);
+    }
+
+    #[test]
+    fn a_round_blocker_is_read_along_the_wall_not_once() {
+        // An arched ceiling, its axis square to the wall: z = 2 + √(25 − (y − 5)²).
+        let (y, z) = (v(0.0, 1.0, 0.0), v(0.0, 0.0, 1.0));
+        let mut ring = arc(v(10.0, 5.0, 2.0), 5.0, y, z, 0.0, PI);
+        ring.extend(arc(v(40.0, 5.0, 2.0), 5.0, y, z, PI, 0.0));
+        let arch = cylinder(v(10.0, 5.0, 2.0), v(1.0, 0.0, 0.0), 5.0, -1.0, vec![ring]);
+        let wall = upright_wall(0.0, 10.0, 0.0, 10.0);
+        let got = measure(&wall, &[arch, shelf(2, 0.0, 0.0, 10.0, true)]);
+        // 2 × 10 and half a disc of radius 5: 20 + 12.5 π. Read once, at y = 5, it is 70.
+        near(got.blocked, 59.270, 0.5);
+    }
+
+    #[test]
+    fn a_corner_on_the_circle_is_crossed() {
+        let course = Course::Round {
+            foot: v(0.0, 0.0, 0.0),
+            centre: [0.0, 0.0],
+            radius: 10.0,
+            outward: 1.0,
+            view: square_on(),
+        };
+        // A corner on the circle of radius 10, at 123.7°, between one inside and one outside.
+        // Rounding puts the crossing just past the end of both its edges.
+        let corner = [-5.551_809_508_801_359, 8.317_295_905_399_952];
+        let ends = [
+            [-7.081_382_318_667_213, 7.568_855_176_785_322_5],
+            [-4.022_236_698_935_504_5, 9.065_736_634_014_58],
+        ];
+        let mut found = Vec::new();
+        for end in ends {
+            course.crossings([end, corner], 0.0, &mut found);
+        }
+        assert!(!found.is_empty());
+        for at in found {
+            near(at, 2.159_376_836_886_348, 1e-9);
+        }
+        // An edge with both ends outside crosses twice: at y = 5, at 30° and at 150°.
+        let mut found = Vec::new();
+        course.crossings([[-20.0, 5.0], [20.0, 5.0]], 0.0, &mut found);
+        found.sort_by(f64::total_cmp);
+        assert_eq!(found.len(), 2);
+        near(found[0], PI / 6.0, 1e-12);
+        near(found[1], 5.0 * PI / 6.0, 1e-12);
+    }
+
+    #[test]
+    fn a_wall_without_any_area_is_told() {
+        let wall = wall(&[(5.0, 5.0), (5.0, 5.0), (5.0, 5.0)]);
+        let got = measure(&wall, &[]);
+        near(got.total, 0.0, 0.0);
+        assert!(got.open);
+    }
+
+    #[test]
+    fn a_blocker_passed_over_by_its_bounds_is_counted() {
+        let wall = upright_wall(0.0, 10.0, 0.0, 10.0);
+        let patches = [shelf(1, 10.0, 0.0, 1.0, false)];
+        let stopped = || false;
+        let mut poll = Poll::new(&stopped, None);
+        poll_stuck(&wall, &patches, &upright(), &tolerances(), &mut poll).unwrap();
+        // 4 edges of the lid for crossings. Two stretches, at y 0 to 1 and 1 to 10, each with
+        // the wall's 4 edges. The first: the lid's 4, then 2 own edges and 1 blocker read.
+        // The second: 1 for the lid passed over, then 2 own edges.
+        assert_eq!(poll.used(), 4 + (4 + 4 + 3) + (4 + 1 + 2));
     }
 }

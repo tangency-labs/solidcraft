@@ -22,7 +22,8 @@ pub(super) struct Covered {
     /// The area that only what could not be read may cover: the box of a face, or a blocker
     /// whose outline doesn't close.
     pub(super) unsure: f64,
-    /// The largest single blocked piece: its area and its middle, on the region's surface.
+    /// The largest single blocked piece: its area and its middle, on the surface. A piece is
+    /// no larger than what one strip of a region, or one part of a stretch of a wall, holds.
     pub(super) widest: Option<(f64, Vec3)>,
     /// The faces that block some of it.
     pub(super) by: BTreeSet<usize>,
