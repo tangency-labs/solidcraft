@@ -807,6 +807,26 @@ impl Reader<'_> {
 /// known, and a wall face bounding it (for orienting open boundary chains).
 struct Piece(Vec<Vec3>, Vec<Seg2>, Option<usize>);
 
+/// Whether `now` has material between wall `f` and the panel's face at depth `side`: on the
+/// fibers through the wall's edges, halfway from the edge to that face. A bore that leaves a skin
+/// there does not go through.
+fn metal_beyond(now: &Body, q: &Query, slab: &dyn Fibers, f: usize, side: f64, tol: f64, sag: f64) -> Result<bool, String> {
+    for l in &face_loops(q, f).map_err(|e| e.to_string())? {
+        let TopoLoop::Edges(edges) = l else { continue };
+        for oe in edges {
+            for (_, p) in q.edge_points(oe.0 as usize, sag).unwrap_or_default() {
+                let Some(d) = slab.depth(p) else { continue };
+                let on = 0.5 * (side - d.w);
+                if on.abs() > tol * 10.0 && now.classify_point(p + d.deeper * on).map_err(|e| e.to_string())? == solidcraft_kernel::PointClass::Inside
+                {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// The shadow on the panel `name` in `slab` of what a cut took through it, from the body `now`
 /// it left and the faces it made there (`walls`, faces of `now`), as regions of the panel's
 /// parameters within a half turn of `around` round a roll. `tol`: points this near are one;
@@ -887,8 +907,8 @@ pub(crate) fn shadow(
                 crate::sheet_surface_cuts::NOT_SQUARE
             );
             // A square wall that ends on an older cut's wall may reach one of the panel's faces
-            // only: the older cut took the rest of it (#41033).
-            if !(ends && (near || far)) {
+            // only, where the older cut took all that lay between it and the other (#41033).
+            if !ends || near == far || metal_beyond(now, q, slab, f, if near { slab.thickness() } else { 0.0 }, tol, sag)? {
                 return Err(short);
             }
             stops_short.get_or_insert(short);
