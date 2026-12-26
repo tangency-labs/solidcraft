@@ -4576,7 +4576,9 @@ where
 /// Refining is dear, and wasted on a round that is too large. So where a picked edge ends with
 /// its two faces tangent, where a round narrows to a point, the blend is built with the ordinary
 /// skins first, on a copy, and refused as too large if those are. Only where a skin was left
-/// without its refinement is it built again, with it. Refused then: what the ordinary skins gave.
+/// without its refinement is it built again, with it, on a copy of its own. Refused then: what the
+/// ordinary skins gave. `body` changes once, when the result is put in its place: a refused build
+/// may put a body back as it was yet leave it counted as changed ([`Body::take_from_unchanged`]).
 /// Any other blend is built with the refinement at once ([`or_with_ordinary_point_skins`]), and
 /// where the ordinary skins are asked for ([`with_ordinary_point_skins`]) once, with those.
 fn with_point_skins<T>(
@@ -4589,20 +4591,21 @@ fn with_point_skins<T>(
     let at_tangent_end = |k: &mut Kernel, b: &mut Brep, _: &[EdgeId], picked: &[EdgeId]| {
         Ok(chord_round_at_tangent_end(k, b, picked)?.map(|p| [p.x, p.y, p.z]))
     };
+    let copy_of_body = || match order {
+        Some(order) => body
+            .copy_counted_with_order(order)
+            .map(|(copy, mapped, seen)| (copy, Some(mapped), seen))
+            .ok(),
+        None => body
+            .copy_counted()
+            .map(|(copy, seen)| (copy, None, seen))
+            .ok(),
+    };
     let copied = if kind == Blend::Round && !ordinary_point_skins_asked() {
         // a question that cannot be asked, or a copy that cannot be made, refuses nothing
         let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
         let copied = asked_of_picked("with_point_skins", body, order, edges, at_tangent_end)
-            .and_then(|_| match order {
-                Some(order) => body
-                    .copy_counted_with_order(order)
-                    .map(|(copy, mapped, seen)| (copy, Some(mapped), seen))
-                    .ok(),
-                None => body
-                    .copy_counted()
-                    .map(|(copy, seen)| (copy, None, seen))
-                    .ok(),
-            });
+            .and_then(|_| copy_of_body());
         if copied.is_none() {
             crate::session::note_back(note);
             crate::session::failure_back(failed);
@@ -4614,7 +4617,7 @@ fn with_point_skins<T>(
     let Some((copy, mapped, seen)) = copied else {
         return or_with_ordinary_point_skins(|| build(body, order));
     };
-    let ordinary = match noting_ordinary_point_skins(|| build(&copy, mapped.as_ref())) {
+    let (made, built_on) = match noting_ordinary_point_skins(|| build(&copy, mapped.as_ref())) {
         (
             Err(
                 e @ (Error::Argument
@@ -4627,22 +4630,24 @@ fn with_point_skins<T>(
         ) => return Err(e),
         (ordinary, true) => {
             let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
-            match crate::body::expecting_unchanged(body, seen, || build(body, order)) {
-                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
-                    return Err(e)
-                }
-                Err(_) => {
+            let refined = copy_of_body().map(|(again, mapped, _)| {
+                let made = build(&again, mapped.as_ref());
+                (made, again)
+            });
+            match refined {
+                Some((Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })), _)) => return Err(e),
+                Some((Ok(made), again)) => (made, again),
+                Some((Err(_), _)) | None => {
                     crate::session::note_back(note);
                     crate::session::failure_back(failed);
-                    ordinary
+                    (ordinary?, copy)
                 }
-                made => return made,
             }
         }
-        (ordinary, false) => ordinary,
-    }?;
-    if body.take_from_unchanged(&copy, seen) {
-        Ok(ordinary)
+        (ordinary, false) => (ordinary?, copy),
+    };
+    if body.take_from_unchanged(&built_on, seen) {
+        Ok(made)
     } else {
         Err(Error::ChangedMeanwhile)
     }

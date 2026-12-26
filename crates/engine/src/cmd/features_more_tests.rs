@@ -13621,3 +13621,54 @@ fn a_primitive_given_a_radius_and_a_diameter_that_disagree_is_refused() {
     let e = s.execute("solid.cylinder", &json!({"radius": 5, "diameter": 10.01, "height": 10})).unwrap_err().to_string();
     assert!(e.contains("diameter"), "{e}");
 }
+
+/// Groins of two crossing vaults, whose edges fade to tangent at the crown, rounded where the
+/// round with its skin refined at the point end is refused: the round with the ordinary skin
+/// stands. These were refused as "changed by another call".
+#[test]
+fn a_groin_round_builds_where_its_refined_skin_is_refused() {
+    let spline = |w: f64, z: [f64; 5]| -> Vec<[f64; 2]> { (0..9_usize).map(|i| [w * (i as f64 - 4.) / 4., z[i.abs_diff(4)]]).collect() };
+    // A vault along `y` and one along `x`, each `long` and open below, and what they share.
+    let vaults = |s: &mut Session, w: f64, foot: f64, long: f64, first: (&str, Value), second: Vec<[f64; 2]>| {
+        let sides = json!({"points": [[w, foot], [w, 0], [-w, 0], [-w, foot]]});
+        run(s, "sketch.create", json!({"plane": {"origin": [0, -long / 2., 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "P0"}));
+        run(s, first.0, first.1);
+        run(s, "sketch.line", sides.clone());
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "P0", "distance": -long, "operation": "new", "body_name": "V0"}));
+        run(s, "sketch.create", json!({"plane": {"origin": [-long / 2., 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "P1"}));
+        run(s, "sketch.spline.fit_point", json!({ "points": second }));
+        run(s, "sketch.line", sides);
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "P1", "distance": long, "operation": "new", "body_name": "V1"}));
+        run(s, "solid.combine", json!({"target": "V0", "tools": ["V1"], "operation": "intersect"}));
+    };
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+
+    // All four groins of two equal vaults. The volume is the one the ordinary skin gave before
+    // skins were refined at a point end.
+    let mut s = Session::default();
+    let (w, foot) = (16.48403492345043, 9.24830490460166);
+    let arch = spline(w, [14.9281499767283, 14.573159659720385, 13.50818870869664, 11.733237123657066, foot]);
+    vaults(&mut s, w, foot, 120., ("sketch.spline.fit_point", json!({ "points": arch.clone() })), arch);
+    let (a, z) = (w / 2., 13.50818870869664);
+    let edges = json!([[a, a, z], [a, -a, z], [-a, a, z], [-a, -a, z]]);
+    let sharp = volume(&mut s);
+    run(&mut s, "solid.fillet", json!({"body": "V0", "edges": edges, "radius": 6, "tangent_chain": false}));
+    let rounded = volume(&mut s);
+    assert!(rounded < sharp && (rounded - 13102.9136).abs() < 0.01, "{sharp} {rounded}");
+
+    // One groin of a quarter of an arc's vault across a spline's.
+    let mut s = Session::default();
+    let (w, foot) = (1.7973467732354949, 0.43850364789747937);
+    let arc = json!({"start": [-w, foot], "through": [0, 1.3357275990823583], "end": [w, foot]});
+    let arch = spline(w, [1.3357275990823583, 1.2796511021333035, 1.1114216112861386, 0.8310391265408641, foot]);
+    vaults(&mut s, w, foot, 12., ("sketch.arc.three_point", arc), arch);
+    run(&mut s, "solid.box", json!({"corner": [0, 0, -0.1], "length": 8, "width": 8, "height": 2.6714551981647165, "body_name": "Q"}));
+    run(&mut s, "solid.combine", json!({"target": "V0", "tools": ["Q"], "operation": "intersect"}));
+    let sharp = volume(&mut s);
+    let edges = json!([[0.8986733866177474, 0.8213468887363251, 1.1483617918192979]]);
+    run(&mut s, "solid.fillet", json!({"body": "V0", "edges": edges, "radius": 1.2, "tangent_chain": false}));
+    let rounded = volume(&mut s);
+    assert!(rounded < sharp && (rounded - 2.818584).abs() < 1e-4, "{sharp} {rounded}");
+}
