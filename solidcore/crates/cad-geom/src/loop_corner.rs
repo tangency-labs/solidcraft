@@ -241,6 +241,27 @@ pub fn opening_corner(p: Vec2, tin: Vec2, q: Vec2, tout: Vec2, d: f64, round: bo
     OpenCorner { end, start, pieces }
 }
 
+/// The sharp corner a round stands in for (#34077): where the line `before` and the line `after`
+/// meet once run on, when `arc` joins them, turning off each by at most `smooth` (radians), and
+/// the meeting lies on from `before`'s end and back from `after`'s start. `None` for any other
+/// run: a neighbour that is not a line, a joint that kinks, parallel lines, or lines that meet
+/// behind their ends.
+#[must_use]
+pub fn round_sharp(before: &Seg2, arc: &Seg2, after: &Seg2, smooth: f64) -> Option<Vec2> {
+    let (Seg2::Line { a: p, b: q }, Seg2::Arc { .. }, Seg2::Line { a: r, b: s }) =
+        (*before, *arc, *after)
+    else {
+        return None;
+    };
+    let (u, v) = ((q - p).normalized()?, (s - r).normalized()?);
+    if u.angle_between(arc.start_tangent()) > smooth || arc.end_tangent().angle_between(v) > smooth
+    {
+        return None;
+    }
+    let sharp = crate::plate_layout::lines_meet(q, u, r, v)?;
+    ((sharp - q).dot(u) > 0.0 && (r - sharp).dot(v) > 0.0).then_some(sharp)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -529,6 +550,37 @@ mod tests {
         assert!(arc_between(&moved, a, a).is_none());
         let line = Seg2::Line { a, b };
         assert!(arc_between(&line, a, b).is_none());
+    }
+
+    /// A quarter round of radius 5 from (0, 5) to (5, 0), between the line down from (0, 40) and
+    /// the line on to (40, 0), stands in for the sharp at the origin. Kinked, between parallel
+    /// lines (a half turn), or beside an arc, it stands in for none.
+    #[test]
+    fn a_round_between_two_lines_stands_in_for_the_sharp_they_meet_at() {
+        use std::f64::consts::{FRAC_PI_2, PI};
+        let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line {
+            a: Vec2::new(a.0, a.1),
+            b: Vec2::new(b.0, b.1),
+        };
+        let arc = |c: (f64, f64), start: f64, sweep: f64| Seg2::Arc {
+            center: Vec2::new(c.0, c.1),
+            radius: 5.0,
+            start,
+            sweep,
+        };
+        let round = arc((5.0, 5.0), PI, FRAC_PI_2);
+        let (down, on) = (line((0.0, 40.0), (0.0, 5.0)), line((5.0, 0.0), (40.0, 0.0)));
+        let sharp = round_sharp(&down, &round, &on, 1e-6).expect("a sharp");
+        assert!(sharp.dist(Vec2::new(0.0, 0.0)) < 1e-12, "{sharp:?}");
+        let kinked = line((-10.0, 5.0), (0.0, 5.0));
+        assert_eq!(round_sharp(&kinked, &round, &on, 1e-6), None);
+        let half = arc((10.0, 5.0), -FRAC_PI_2, PI);
+        let (out, back) = (
+            line((0.0, 0.0), (10.0, 0.0)),
+            line((10.0, 10.0), (0.0, 10.0)),
+        );
+        assert_eq!(round_sharp(&out, &half, &back, 1e-6), None);
+        assert_eq!(round_sharp(&round, &round, &on, 1e-6), None);
     }
 
     #[test]

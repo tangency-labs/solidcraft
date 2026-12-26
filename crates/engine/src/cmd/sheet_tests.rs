@@ -1441,15 +1441,17 @@ fn contour_flange_orientation_tracks_all_segments_of_a_bent_chain() {
     }
 }
 
-/// Main's #15287, on a sheet made from surfaces (#6748): a contour flange takes tangent arcs, and a
-/// drawn arc is a rolled panel that keeps its own radius (a modelled cylinder face is a roll, a
-/// sharp corner a bend at the rule's radius), so its development is the roll's, with the numbers
-/// main gave the bend.
+/// Main's #15287, on a sheet made from surfaces (#6748): a contour flange takes tangent arcs. An
+/// arc between two lines whose inside radius is short of about five thicknesses is a bend drawn
+/// in (#34077), as Convert reads a cylinder modelled between two planes: the lines run on to their
+/// virtual sharp, which bends at the rule's radius, and the flange says so.
 #[test]
 fn contour_flange_takes_tangent_arcs_and_develops_their_bends() {
     // A 90° arc after a 30 mm line and before a 20 mm line. The chain turns toward the material,
-    // so the arc is the outer surface: radius 10 with the roll's inner radius 10 - 2 = 8.
-    // Developed length = 30 + (π/2)(8 + 0.5·2) + 20.
+    // so the arc is the outer surface: radius 10, inside 10 - 2 = 8, four thicknesses. The lines
+    // run on to their virtual sharp at (40, 0), 40 and 30 long on the outside, which bends at the
+    // rule's R 2: set back (R + T)·tan 45° = 4 from the sharp on each, the bend (π/2)(R + K·T) =
+    // (π/2)(2 + 0.5·2). Developed length = 40 + 30 - 2·4 + 1.5π.
     let mut s = Session::default();
     run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": 2, "k_factor": 0.5, "bend_radius": 2, "active": true}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Arc"}));
@@ -1460,18 +1462,18 @@ fn contour_flange_takes_tangent_arcs_and_develops_their_bends() {
     run(&mut s, "sketch.finish", json!({}));
     let r = run(&mut s, "sheet.flange", json!({"sketch": "Arc", "curves": ["l1", "a1", "l2"], "distance": 50, "rule": "R"}));
     assert!(r.get("error").is_none(), "{r}");
+    let note = r["warning"].as_str().unwrap_or_default();
+    assert!(note.contains("the arc `a1`, inside R 8.000, is a bend drawn in: it bends at R 2.000"), "{r}");
     // The developed length is the flat's longer side, whichever axis it lies on; the other is
     // the flange's 50.
     let (f, [across, got]) = contour_flat(&mut s);
-    let want = 50.0 + FRAC_PI_2 * (8.0 + 0.5 * 2.0);
+    let want = 62.0 + 1.5 * PI;
     assert!((got - want).abs() < 1e-6 && (across - 50.0).abs() < 1e-6, "{got} vs {want}: {f}");
-    // One roll, no bend: inside radius 8, a quarter turn, as wide in the flat as its neutral arc.
-    assert_eq!(f["bends"].as_array().map(Vec::len), Some(0), "{f}");
-    let rolls = f["roll_table"].as_array().cloned().unwrap_or_default();
-    assert_eq!(rolls.len(), 1, "{f}");
-    assert!((rolls[0]["radius"].as_f64().unwrap_or(0.0) - 8.0).abs() < 1e-9, "{f}");
-    assert!((rolls[0]["angle_deg"].as_f64().unwrap_or(0.0) - 90.0).abs() < 1e-9, "{f}");
-    assert!((rolls[0]["width"].as_f64().unwrap_or(0.0) - FRAC_PI_2 * 9.0).abs() < 1e-9, "{f}");
+    // One bend, a quarter turn at the rule's radius, and no roll.
+    assert_eq!(f["bends"].as_array().map(Vec::len), Some(1), "{f}");
+    assert!((f["bends"][0]["angle_deg"].as_f64().unwrap_or(0.0) - 90.0).abs() < 1e-9, "{f}");
+    assert!((f["bends"][0]["allowance"].as_f64().unwrap_or(0.0) - 1.5 * PI).abs() < 1e-9, "{f}");
+    assert_eq!(f["roll_table"].as_array().map_or(0, Vec::len), 0, "{f}");
     // Main's #15364: the same chain listed out of order builds the same flange, the curves put
     // in chain order before their segments are joined.
     run(&mut s, "edit.undo", json!({}));
@@ -1521,42 +1523,165 @@ fn contour_flat(s: &mut Session) -> (Value, [f64; 2]) {
 }
 
 /// A contour flange through a tangent arc rolls the arc (#6748): a 30 mm line, a quarter turn of
-/// radius 8 tangent to it, and a 20 mm line, pushed 50 along the sketch's normal under a rule 2
-/// thick, K 0.4. The arc is a roll that keeps its own radius, joined to the lines by seams: the
-/// flat has no bend. Its material on the right of the travel (counterclockwise round the arc) lies
-/// outside the arc, so the drawn arc is the roll's inside, R 8, and its outside R 10. The develop
-/// engine lays a roll out at its neutral surface, which for a roll lies at mid-thickness, K 0.5
-/// whatever the rule's K (`ROLL_K` in `Flatten::of`: R + 0.5·T with the material outward,
-/// R − 0.5·T inward), here 8 + 1 = 9: the flat is 30 + (π/2)·9 + 20 = 64.137167 long and 50
-/// across. Flipped, the material lies inside the arc: the drawn arc is the roll's outside, R 8,
-/// its inside 6, its neutral surface 7, and the flat 30 + (π/2)·7 + 20 = 60.995574 long. The
-/// folded volume is the lines' 2·50·(30 + 20) = 5000 and the roll's ring sector,
-/// (π/2)(10² − 8²)/2·50 = 450π (flipped (π/2)(8² − 6²)/2·50 = 350π): 6413.716694 (6099.557429).
-/// With the neutral surface at mid-thickness that is the flat's area times T exactly:
-/// 2·50·(50 + 4.5π) = 5000 + 450π (flipped 2·50·(50 + 3.5π) = 5000 + 350π).
+/// radius 13 tangent to it, and a 20 mm line, pushed 50 along the sketch's normal under a rule 2
+/// thick, K 0.4. The arc's inside radius is past `ROLL_FROM` (about five) thicknesses either way
+/// round, so it is no bend drawn in (#34077) but a roll that keeps its own radius, joined to the
+/// lines by seams: the flat has no bend. Its material on the right of the travel
+/// (counterclockwise round the arc) lies outside the arc, so the drawn arc is the roll's inside,
+/// R 13, and its outside R 15. The develop engine lays a roll out at its neutral surface, which
+/// for a roll lies at mid-thickness, K 0.5 whatever the rule's K (`ROLL_K` in `Flatten::of`:
+/// R + 0.5·T with the material outward, R − 0.5·T inward), here 13 + 1 = 14: the flat is
+/// 30 + (π/2)·14 + 20 = 71.991149 long and 50 across. Flipped, the material lies inside the arc:
+/// the drawn arc is the roll's outside, R 13, its inside 11 (still past 10.02), its neutral
+/// surface 12, and the flat 30 + (π/2)·12 + 20 = 68.849556 long. The folded volume is the lines'
+/// 2·50·(30 + 20) = 5000 and the roll's ring sector, (π/2)(15² − 13²)/2·50 = 700π (flipped
+/// (π/2)(13² − 11²)/2·50 = 600π): 7199.114858 (6884.955592). With the neutral surface at
+/// mid-thickness that is the flat's area times T exactly: 2·50·(50 + 7π) = 5000 + 700π (flipped
+/// 2·50·(50 + 6π) = 5000 + 600π).
 #[test]
 fn a_contour_flange_rolls_a_tangent_arc_at_its_own_radius() {
-    for (flip, neutral, ring) in [(false, 9.0, 450.0 * PI), (true, 7.0, 350.0 * PI)] {
+    for (flip, neutral, ring) in [(false, 14.0, 700.0 * PI), (true, 12.0, 600.0 * PI)] {
         let mut s = Session::default();
         curved_contour_rule(&mut s);
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
         run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0]], "ids": ["l1"]}));
-        let arc = run(&mut s, "sketch.arc.center_point", json!({"center": [30, 8], "start": [30, 0], "sweep": 90}));
+        let arc = run(&mut s, "sketch.arc.center_point", json!({"center": [30, 13], "start": [30, 0], "sweep": 90}));
         let arc = arc["created"]["curves"][0].clone();
-        run(&mut s, "sketch.line", json!({"points": [[38, 8], [38, 28]], "ids": ["l2"]}));
+        run(&mut s, "sketch.line", json!({"points": [[43, 13], [43, 33]], "ids": ["l2"]}));
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "sheet.flange", json!({"type": "contour", "sketch": "Profile", "curves": ["l1", arc, "l2"], "distance": 50, "flip": flip}));
         let (f, sides) = contour_flat(&mut s);
-        // 30 + (π/2)·9 + 20 = 64.137167 by 50 (flipped 30 + (π/2)·7 + 20 = 60.995574 by 50).
+        // 30 + (π/2)·14 + 20 = 71.991149 by 50 (flipped 30 + (π/2)·12 + 20 = 68.849556 by 50).
         let length = 30.0 + FRAC_PI_2 * neutral + 20.0;
         assert!((sides[0] - 50.0).abs() < 1e-6 && (sides[1] - length).abs() < 1e-6, "flip {flip}: {sides:?} vs {length}");
         assert_eq!(f["bends"].as_array().map(Vec::len), Some(0), "flip {flip}: {f}");
         assert_eq!(f["rolls"].as_u64(), Some(1), "flip {flip}: {f}");
-        // 5000 + 450π = 6413.716694 (flipped 5000 + 350π = 6099.557429), which is
-        // 2·64.137167·50 = 6413.716694 (flipped 2·60.995574·50 = 6099.557429).
+        // 5000 + 700π = 7199.114858 (flipped 5000 + 600π = 6884.955592), which is
+        // 2·71.991149·50 = 7199.114858 (flipped 2·68.849556·50 = 6884.955592).
         let v = volume(&mut s);
         assert!(rel(v, 5000.0 + ring) < 1e-9, "flip {flip}: {v} vs {}", 5000.0 + ring);
         assert!(rel(v, 2.0 * length * 50.0) < 1e-9, "flip {flip}: {v}");
+    }
+}
+
+/// #34077: a contour drawn as a U, a 35 mm line down the side, a tangent arc of radius 5 into the
+/// bottom, the bottom on to (40, 0) and a sharp corner up a 40 mm side, under a rule 2 thick, K 0.5,
+/// R 2. The material lies outside the U, so the drawn arc is the inside of the turn, R 5: two and a
+/// half thicknesses, short of `ROLL_FROM`, so it is a bend drawn in. The side and the bottom run on
+/// to their virtual sharp at the origin and bend there at the rule's R 2, as the sharp corner does,
+/// and the flange says so. Three legs 40 long on the inside, each bend set back R·tan 45° = 2 on
+/// both, two bends of (π/2)(R + K·T) = 1.5π: the flat is 120 - 8 + 3π = 121.424778 long, and the
+/// folded part (40 - 2 + 40 - 4 + 40 - 2)·2·50 + 2·(π/4)(4² - 2²)·50 = 11200 + 300π = 12142.4778.
+/// Before, the arc was a roll of its own R 5 and the bend table held one bend.
+#[test]
+fn an_arc_drawn_between_two_lines_of_a_contour_bends_at_the_rules_radius() {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "S2", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "2 mm", "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "C"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 40], [0, 5]], "ids": ["l1"]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [5, 5], "start": [0, 5], "sweep": 90, "id": "a1"}));
+    run(&mut s, "sketch.line", json!({"points": [[5, 0], [40, 0], [40, 40]], "ids": ["l2", "l3"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let r = run(&mut s, "sheet.flange", json!({"sketch": "C", "curves": ["l1", "a1", "l2", "l3"], "distance": 50}));
+    let note = r["warning"].as_str().unwrap_or_default();
+    // It starts (5 - 2) tan 45° = 3 mm nearer the corner on each side, more than the 2 mm of the sheet.
+    assert!(note.contains("the arc `a1`, inside R 5.000, is a bend drawn in: it bends at R 2.000"), "{r}");
+    assert!(note.contains("the bend starts 3.000 mm nearer the corner than drawn, more than the sheet is thick"), "{r}");
+    let (f, [across, length]) = contour_flat(&mut s);
+    assert!((across - 50.0).abs() < 1e-6 && (length - (112.0 + 3.0 * PI)).abs() < 1e-6, "{f}");
+    let bends = f["bends"].as_array().cloned().unwrap_or_default();
+    assert_eq!(bends.len(), 2, "{f}");
+    assert!(
+        bends.iter().all(|b| (b["angle_deg"].as_f64().unwrap_or(0.0) - 90.0).abs() < 1e-9
+            && (b["allowance"].as_f64().unwrap_or(0.0) - 1.5 * PI).abs() < 1e-9),
+        "{f}"
+    );
+    assert_eq!(f["roll_table"].as_array().map_or(0, Vec::len), 0, "{f}");
+    assert!(rel(volume(&mut s), 11200.0 + 300.0 * PI) < 1e-9, "{}", volume(&mut s));
+}
+
+/// A side 60 long, an arc of inside radius 5 and a second side 60 long, 50 wide, under a rule 2 thick,
+/// K 0.5, R 2, the material outside the arc. Turning 170° the arc sets how far apart the two sides lie,
+/// so it stays a roll and the part is as drawn: (60 + 60) 2 x 50 + (170/360) π (7² - 5²) 50 =
+/// 12000 + 566.667π mm³, its flat 120 + (17/18) π x 6 = 120 + 17π/3 long. A bend at R 2 would run each side
+/// on by 3 tan 85° = 34.3 mm. Turning 150° it is a bend, and each side runs on by 3 tan 75° = 11.196 mm.
+#[test]
+fn an_arc_that_turns_a_contour_almost_all_the_way_back_stays_as_drawn() {
+    let part = |turn: f64| {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "S2", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "2 mm", "active": true}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "C"}));
+        // Down the first side to (0, 0), round (5, 0) to the left turn's end, and on along its tangent.
+        let end = PI + turn.to_radians();
+        let (x, y) = (5.0 + 5.0 * end.det_cos(), 5.0 * end.det_sin());
+        let on = [x - 60.0 * end.det_sin(), y + 60.0 * end.det_cos()];
+        run(&mut s, "sketch.line", json!({"points": [[0, 60], [0, 0]], "ids": ["l1"]}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [5, 0], "start": [0, 0], "sweep": turn, "id": "a1"}));
+        run(&mut s, "sketch.line", json!({"points": [[x, y], on], "ids": ["l2"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let r = run(&mut s, "sheet.flange", json!({"sketch": "C", "curves": ["l1", "a1", "l2"], "distance": 50}));
+        (s, r["warning"].as_str().unwrap_or_default().to_string())
+    };
+    let (mut s, note) = part(170.0);
+    assert!(!note.contains("drawn in"), "{note}");
+    let (f, [_, length]) = contour_flat(&mut s);
+    assert!((length - (120.0 + 17.0 * PI / 3.0)).abs() < 1e-6, "{f}");
+    let count = |f: &Value, table: &str| f[table].as_array().map_or(0, Vec::len);
+    assert_eq!((count(&f, "bends"), count(&f, "roll_table")), (0, 1), "{f}");
+    let want = 12000.0 + 170.0 / 360.0 * PI * 24.0 * 50.0;
+    assert!(rel(volume(&mut s), want) < 1e-9, "{}, not {want}", volume(&mut s));
+
+    let (mut s, note) = part(150.0);
+    assert!(note.contains("the bend starts 11.196 mm nearer the corner than drawn"), "{note}");
+    let (f, _) = contour_flat(&mut s);
+    assert_eq!((count(&f, "bends"), count(&f, "roll_table")), (1, 0), "{f}");
+}
+
+/// The U's corner drawn at the rule's own radius is a bend, and the part is as drawn: nothing to say.
+/// With a radius typed for the flange the corner bends at that one, whatever the rule's, and the
+/// note says so: R 2 drawn and R 3 typed start the bend 1 tan 45° = 1 mm farther from the corner.
+#[test]
+fn a_bend_drawn_in_at_the_radius_it_bends_at_says_nothing() {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "S2", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "2 mm", "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "C"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 40], [0, 2]], "ids": ["l1"]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [2, 2], "start": [0, 2], "sweep": 90, "id": "a1"}));
+    run(&mut s, "sketch.line", json!({"points": [[2, 0], [40, 0]], "ids": ["l2"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let r = run(&mut s, "sheet.flange", json!({"sketch": "C", "curves": ["l1", "a1", "l2"], "distance": 50}));
+    assert_eq!(r["warning"].as_str().unwrap_or_default(), "", "{r}");
+    let (f, _) = contour_flat(&mut s);
+    assert_eq!(f["bends"].as_array().map_or(0, Vec::len), 1, "{f}");
+    run(&mut s, "edit.undo", json!({}));
+    let r = run(&mut s, "sheet.flange", json!({"sketch": "C", "curves": ["l1", "a1", "l2"], "distance": 50, "radius": "3 mm"}));
+    let note = r["warning"].as_str().unwrap_or_default();
+    assert!(note.contains("it bends at R 3.000, so on each side the bend starts 1.000 mm farther from the corner than drawn"), "{r}");
+    assert!(!note.contains("still fits"), "{r}");
+}
+
+/// `sheet-contour-drawn-bend-0.67.1.sc` is the U above, saved with its model by the 0.67.1
+/// release, when the arc was a roll of its own R 5: 35·2·50 + 33·2·50 + 38·2·50 for the lines,
+/// (π/2)(7² - 5²)/2·50 = 300π for the roll and (π/4)(4² - 2²)·50 = 150π for the bend,
+/// 10600 + 450π = 12013.717 mm³. A window shows the saved model at once and rebuilds it beside the
+/// window. The same file with its results numbered as this build numbers them is rebuilt only by
+/// the contour's `"sheet-contour-drawn-bend-34077"` salt. Either way the body came out differently,
+/// so the saved one is kept and said; Undo shows the arc bent at the rule's radius,
+/// 11200 + 300π = 12142.478 mm³.
+#[test]
+fn a_contour_with_a_bend_drawn_in_saved_by_0_67_1_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-contour-drawn-bend-0.67.1.sc");
+    let dir = tempfile::tempdir().unwrap();
+    let (saved, rebuilt) = (10600.0 + 450.0 * PI, 11200.0 + 300.0 * PI);
+    for file in [path.clone(), crate::tests::retagged(&path, dir.path())] {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": file.to_string_lossy()}));
+        assert_eq!(s.model.recomputed, 0, "{file:?} shown as saved at once");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{file:?}: {said:?}");
+        assert!((volume(&mut s) - saved).abs() < 0.01, "{file:?} kept as saved: {}", volume(&mut s));
+        run(&mut s, "edit.undo", json!({}));
+        assert!((volume(&mut s) - rebuilt).abs() < 0.01, "{file:?} rebuilt, the arc a bend: {}", volume(&mut s));
     }
 }
 
