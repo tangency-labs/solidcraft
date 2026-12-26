@@ -417,3 +417,144 @@ fn an_edge_that_ends_on_the_seam_with_the_face_beyond_it_is_refused() {
     let want = PI * (10.0 * 12.0 + 5.0 * 6.0 + 5.0 * 15.0);
     assert!((a - want).abs() < 1e-6 * want, "{a} against {want}");
 }
+
+/// The curve `c` from its parameter `a` to `z`.
+fn piece(k: &Kernel, c: &Curve, a: f64, z: f64) -> Curve {
+    let mut c = c.copy(k).unwrap();
+    c.trim(k, &mut Extent1d::from_raw(a, z), TrimMode::Silent)
+        .unwrap();
+    c
+}
+
+/// [`up_to_rim`] with the rim in two edges, parted at (-10, 0): both picked, in either order, move
+/// as one run.
+fn up_to_two(k: &mut Kernel, rim: &Curve, z: f64) -> (Brep, FaceId) {
+    let surface = round_surface(k, 10.0, 10.0, 20.0);
+    let ivl = rim.natural_interval();
+    let mid = ivl.evaluate(0.5);
+    let (first, last) = (piece(k, rim, ivl.min(), mid), piece(k, rim, mid, ivl.max()));
+    face_on(
+        k,
+        surface,
+        vec![
+            (circle(0.0, 10.0), OrientType::Same),
+            (line([10.0, 0.0, 0.0], [10.0, 0.0, z]), OrientType::Same),
+            (last, OrientType::Opposite),
+            (first, OrientType::Opposite),
+            (line([10.0, 0.0, z], [10.0, 0.0, 0.0]), OrientType::Same),
+        ],
+    )
+}
+
+/// The rims of [`a_whole_cylinder_s_rims_are_pulled_back`] and
+/// [`a_slanted_rim_crosses_the_seam_away_from_its_own_end`] in two edges (the areas are derived
+/// there): the slanted one meets the seam within one of its edges, whose part beyond the seam is
+/// joined to the other edge, so the rim stays two edges with one corner on the seam. Turned about
+/// (the slope the other way), it meets the seam within the other edge.
+#[test]
+fn a_rim_in_two_edges_is_pulled_back_whole() {
+    let mut k = Kernel::default();
+    let level = round_at([15.0; 9]);
+    let up = [14.0, 17.0, 17.0, 17.0, 14.0, 11.0, 11.0, 11.0, 14.0];
+    let round: f64 = (0..64)
+        .map(|i| {
+            let c = det::cos(f64::from(i) * PI / 32.0);
+            (100.0 + 9.0 * c * c).sqrt()
+        })
+        .sum::<f64>()
+        * (PI / 32.0);
+    for (rim, z, side, d, want) in [
+        (level, 15.0, 15.0, 5.0, 200.0 * PI),
+        (round_at(up), 14.0, 17.0, 4.0, 280.0 * PI - 4.0 * round),
+        (
+            round_at(up.map(|z| 28.0 - z)),
+            14.0,
+            11.0,
+            4.0,
+            280.0 * PI - 4.0 * round,
+        ),
+    ] {
+        let cut = up_to_two(&mut k, &rim, z);
+        let a = edge_at(&k, &cut.0, [0.0, 10.0, side]);
+        let b = edge_at(&k, &cut.0, [0.0, -10.0, 2.0 * z - side]);
+        assert_ne!(a, b);
+        for edges in [[a, b], [b, a]] {
+            let (out, got) = left(&mut k, &cut, &edges, d);
+            assert!(
+                (got - want).abs() < 1e-5 * want,
+                "{side}: {got} against {want}"
+            );
+            edge_at(&k, &out, [0.0, 10.0, side - d]);
+            edge_at(&k, &out, [0.0, -10.0, 2.0 * z - side - d]);
+        }
+        let l = longest(&mut k, &cut, &[a, b], 16.0);
+        let low = side.min(2.0 * z - side);
+        assert!((low - l).abs() < 1e-3, "{side}: {l}");
+    }
+}
+
+/// A rim in two edges that meet in a valley at the seam and in one across from it: on each side
+/// z = 14 + 0.1 |y|. Unrolled, each edge starts and ends at a slope of 1 in 10, an angle
+/// `a` = atan 0.1, and turns by 2 a between, about centres below it; each valley turns back by
+/// 2 a. Moved `d` down, the parallel of an edge loses (2 a) d^2 / 2 on its length times `d`, and
+/// the corner of a valley, carried on along both edges, adds d^2 tan a: the strip is
+/// L d - 2 a d^2 + 0.2 d^2 in all, `L` the rim's length, the integral of sqrt(100 + cos^2 t)
+/// over a turn (each edge that of z = 14 +- 0.1 y, 10 cos t a radian). The whole face is
+/// 2 pi 10 14 and 0.1 times the integral of |y|, 400. Both corners stay where they were, straight
+/// below: sqrt(1.01) d down.
+#[test]
+fn a_rim_in_two_edges_with_a_corner_on_the_seam_is_pulled_back() {
+    let mut k = Kernel::default();
+    let side = |k: &Kernel, up: bool| {
+        let s = if up { 1.0 } else { -1.0 };
+        let tilted = round_at([
+            14.0,
+            14.0 + s,
+            14.0 + s,
+            14.0 + s,
+            14.0,
+            14.0 - s,
+            14.0 - s,
+            14.0 - s,
+            14.0,
+        ]);
+        let ivl = tilted.natural_interval();
+        let mid = ivl.evaluate(0.5);
+        if up {
+            piece(k, &tilted, ivl.min(), mid)
+        } else {
+            piece(k, &tilted, mid, ivl.max())
+        }
+    };
+    let (first, last) = (side(&k, true), side(&k, false));
+    let surface = round_surface(&k, 10.0, 10.0, 20.0);
+    let cut = face_on(
+        &mut k,
+        surface,
+        vec![
+            (circle(0.0, 10.0), OrientType::Same),
+            (line([10.0, 0.0, 0.0], [10.0, 0.0, 14.0]), OrientType::Same),
+            (last, OrientType::Opposite),
+            (first, OrientType::Opposite),
+            (line([10.0, 0.0, 14.0], [10.0, 0.0, 0.0]), OrientType::Same),
+        ],
+    );
+    let a = edge_at(&k, &cut.0, [0.0, 10.0, 15.0]);
+    let b = edge_at(&k, &cut.0, [0.0, -10.0, 15.0]);
+    let d = 2.0;
+    let mut out = shrink_trim(&mut k, &cut.0, cut.1, &[a, b], d).unwrap();
+    let round: f64 = (0..64)
+        .map(|i| {
+            let c = det::cos(f64::from(i) * PI / 32.0);
+            (100.0 + c * c).sqrt()
+        })
+        .sum::<f64>()
+        * (PI / 32.0);
+    let turn = det::atan(0.1);
+    let want = 280.0 * PI + 40.0 - (round * d - 2.0 * turn * d * d + 0.2 * d * d);
+    let got = area(&k, &mut out.brep, out.face);
+    assert!((got - want).abs() < 1e-5 * want, "{got} against {want}");
+    let low = 14.0 - 1.01_f64.sqrt() * d;
+    edge_at(&k, &out.brep, [10.0, 0.0, low]);
+    edge_at(&k, &out.brep, [-10.0, 0.0, low]);
+}
