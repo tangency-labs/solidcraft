@@ -140,6 +140,15 @@ pub struct SolveReport {
 }
 
 impl SolveReport {
+    /// Take the points `gone` (indices, ascending) out, as the sketch did.
+    pub fn forget_points(&mut self, gone: &[usize]) {
+        let mut index = 0;
+        self.point_determined.retain(|_| {
+            index += 1;
+            gone.binary_search(&(index - 1)).is_err()
+        });
+    }
+
     pub fn ok(&self) -> bool {
         self.status == SolveStatus::Solved
     }
