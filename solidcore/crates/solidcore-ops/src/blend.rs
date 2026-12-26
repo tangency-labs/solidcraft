@@ -92,8 +92,8 @@ use solidcore::blend::pinched_wall::{
 use solidcore::blend::round_room::rounds_cross;
 use solidcore::blend::rounds_run_into::rounds_run_into;
 use solidcore::blend::seam_pieces::{
-    band_seams_asked, chain_off_short_seam_pieces, short_seam_piece_faces, swept_walls,
-    with_band_seams, with_seams_cleared, with_swept_walls, PieceLength,
+    band_seams_asked, chain_off_short_seam_pieces, join_law_edges, short_seam_piece_faces,
+    swept_walls, with_band_seams, with_seams_cleared, with_swept_walls, PieceLength,
 };
 use solidcore::blend::touching_faces::{plan as touching_plan, round_face, TouchingRound};
 use solidcore::error::blend::BlendFailure;
@@ -13888,6 +13888,8 @@ fn variable_chain_once(
                         }
                         ids.push(e);
                     }
+                    let expect = blend_expect(k, b, contract)?;
+                    join_law_edges(k, b, &mut ids)?;
                     curved.set(beside_a_curved_face(b, &ids)?);
                     let [x, y, z] = start;
                     let Some(laws) = FilletLaw::chain_of_radii(
@@ -13908,7 +13910,6 @@ fn variable_chain_once(
                         .into_iter()
                         .map(|law| Ok(with(law)?.with_run_on(run_on).with_proof_work(work)))
                         .collect::<solidcore::Result<Vec<_>>>()?;
-                    let expect = blend_expect(k, b, contract)?;
                     let (r0, r1) = (
                         radii.first().copied().unwrap_or(0.0),
                         radii.last().copied().unwrap_or(0.0),
@@ -14195,9 +14196,20 @@ fn fillet_variable_once(
                     if order.is_some() && !b.edge_list().contains(&e) {
                         return Ok(Err(Error::Argument));
                     }
+                    // Resolve native indices before the join can remove the seam vertex.
+                    let vertex = match start {
+                        VariableStart::Vertex(i) => b.vertex_list().get(i).copied(),
+                        VariableStart::Point(_) => None,
+                    };
+                    let expect = blend_expect(k, b, contract)?;
+                    let mut chain = vec![e];
+                    join_law_edges(k, b, &mut chain)?;
+                    let [e] = *chain.as_slice() else {
+                        return Ok(Err(Error::Argument));
+                    };
                     let reversed = match start {
-                        VariableStart::Vertex(start) => {
-                            let Some(&v) = b.vertex_list().get(start) else {
+                        VariableStart::Vertex(_) => {
+                            let Some(v) = vertex else {
                                 return Ok(Err(Error::Argument));
                             };
                             let Some(reversed) = room::runs_back(b, e, v)? else {
@@ -14226,7 +14238,6 @@ fn fillet_variable_once(
                     // A seam splits the representation, not the requested round. Give every
                     // continuation its share of one law, rather than ending a variable round
                     // at the seam or repeating the whole law on each piece.
-                    let mut chain = vec![e];
                     chain.extend(
                         runs_on_across_seams(k, b, &[e], 10.0)?
                             .into_iter()
@@ -14237,10 +14248,7 @@ fn fillet_variable_once(
                         vec![law.clone()]
                     } else {
                         // A vertex inside the chain is a seam's, not an end the law can start from.
-                        if let VariableStart::Vertex(start) = start {
-                            let Some(&v) = b.vertex_list().get(start) else {
-                                return Ok(Err(Error::Argument));
-                            };
+                        if let Some(v) = vertex {
                             for &piece in chain.iter().skip(1) {
                                 if room::runs_back(b, piece, v)?.is_some() {
                                     return Ok(Err(Error::Argument));
@@ -14320,7 +14328,6 @@ fn fillet_variable_once(
                         }
                         _ => error,
                     };
-                    let expect = blend_expect(k, b, contract)?;
                     let (r0, r1) = (
                         radii.first().copied().unwrap_or(0.0),
                         radii.last().copied().unwrap_or(0.0),

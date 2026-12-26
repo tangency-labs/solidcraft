@@ -1874,6 +1874,14 @@ impl VariableRadiusFs {
         law_orientation: bool,
     ) -> Result<Self> {
         const OP: &str = OP_VR_CTOR;
+        // A square section is skinned directly from the stations. Share
+        // the angular tolerance between tracing the rails and fitting the
+        // sections as their plane turns along a curved edge.
+        let ang_tol_rad = if law.section == RoundSection::SquareToEdge {
+            0.5 * ang_tol_rad
+        } else {
+            ang_tol_rad
+        };
         let mut curve_based = CurveBasedFs::new_in(
             k,
             pseudo,
@@ -2518,6 +2526,7 @@ impl VariableRadiusFs {
         let mut mu = [zero; 2];
         let mut mv = [zero; 2];
         let mut mt = [zero; 2];
+        let mut in_plane = true;
         for (i, (&off, &o)) in offs.iter().zip(orient.iter()).enumerate() {
             let uv = Point2::new(at(x, off, OP)?, at(x, plus(off, 1, OP)?, OP)?);
             // the face through its offset at distance zero, which reads the face's extension
@@ -2555,13 +2564,9 @@ impl VariableRadiusFs {
             // section's centre `b + r m` only while the face's normal lies in the station's
             // plane (planes, cylinders and cones along their lines, extrusions' sides, faces
             // of revolution about a rim's axis); elsewhere not built yet
-            if (n - mi).length() * r.abs() > self.curve_based.solver.approx_tol_3d {
-                return Err(SolidError::Unsupported {
-                    operation: OP,
-                    reason: "a round square to its edge where a face's normal leaves the plane \
-                             square to the edge",
-                });
-            }
+            // On a curved edge the trial feet can lie in different station planes.
+            // Check the offset centres once the station equations agree.
+            in_plane &= (n - mi).length() * r.abs() <= self.curve_based.solver.approx_tol_3d;
             let dm = |dq: Vec3| (dq - mi * mi.dot(dq)) / ql;
             let qu = nu - tt * (nu.dot(tt) / tl2);
             let qv = nv - tt * (nv.dot(tt) / tl2);
@@ -2625,10 +2630,18 @@ impl VariableRadiusFs {
         }
         let centre = b1 + m1 * r;
         let scaled_tol = self.curve_based.solver.conversion_tol * (1.0 + centre.max_dimension());
-        Ok(diff.x.abs() < scaled_tol
+        let found = diff.x.abs() < scaled_tol
             && diff.y.abs() < scaled_tol
             && diff.z.abs() < scaled_tol
-            && plane.abs() < scaled_tol)
+            && plane.abs() < scaled_tol;
+        if found && !in_plane {
+            return Err(SolidError::Unsupported {
+                operation: OP,
+                reason: "a round square to its edge where a face's normal leaves the plane \
+                         square to the edge",
+            });
+        }
+        Ok(found)
     }
 
     /// `GetSurface(rail)`, mutable.

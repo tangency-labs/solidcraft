@@ -560,6 +560,11 @@ pub trait FilletSolverOps {
         false
     }
 
+    /// Whether the trace has gone beyond the continuation of its law edge.
+    fn past_law_extension(&mut self, _point: &TsectPnt) -> bool {
+        false
+    }
+
     /// The solver's offset radius at `point`, when its offsets vary along the trace.
     ///
     /// # Errors
@@ -2055,6 +2060,10 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
         // part of the edge curve: stop cleanly with `terminal_contact` rather than
         // `boundary_hit` so the trace does not pile up microscopic steps against the floor.
         if check_curved_pinch {
+            if solver.past_law_extension(next_tsp) {
+                out.terminal_contact = true;
+                return Ok(out);
+            }
             if let Some(next_r) = solver.offset_radius_at(next_tsp)? {
                 let reversed = if let (Some(cur_r), Some(&next_t), Some(&cur_t), Some(&before)) = (
                     tsect_radius,

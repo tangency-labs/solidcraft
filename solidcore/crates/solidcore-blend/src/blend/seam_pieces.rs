@@ -249,6 +249,40 @@ pub fn chain_off_short_seam_pieces(
     along: &[FaceId],
     length: PieceLength,
 ) -> Result<Option<Vec<(usize, EdgeId)>>> {
+    let plan = pieces(k, b, edges, reach, along, length)?;
+    move_seams(k, b, edges, plan)
+}
+
+/// Join the pieces of a variable round across a seam separating two faces of
+/// one surface. The law needs the physical ends of the edge even when both
+/// pieces are long enough for a round of their own.
+///
+/// # Errors
+/// Those of reading the seam splits and mapping the picks onto the joined faces.
+pub fn join_law_edges(k: &mut Kernel, b: &mut Brep, edges: &mut Vec<EdgeId>) -> Result<()> {
+    let mut plan = Pieces::default();
+    for &e in edges.iter() {
+        let (start, end) = edge::start_end_vertices(b, e)?;
+        for at in [start, end].into_iter().flatten() {
+            if let Some((_, split)) = across_seam_split(k, b, e, at, k.tolerances.ang_tol_deg)? {
+                if !plan.splits.iter().any(|s| s.edge == split.edge) {
+                    plan.splits.push(split);
+                }
+            }
+        }
+    }
+    if let Some(kept) = move_seams(k, b, edges, plan)? {
+        *edges = kept.into_iter().map(|(_, e)| e).collect();
+    }
+    Ok(())
+}
+
+fn move_seams(
+    k: &mut Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    plan: Pieces,
+) -> Result<Option<Vec<(usize, EdgeId)>>> {
     let Pieces {
         faces,
         splits,
@@ -256,7 +290,7 @@ pub fn chain_off_short_seam_pieces(
         through,
         joins,
         points,
-    } = pieces(k, b, edges, reach, along, length)?;
+    } = plan;
     if faces.is_empty()
         && splits.is_empty()
         && through.is_empty()

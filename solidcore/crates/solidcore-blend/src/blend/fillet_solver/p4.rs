@@ -5540,6 +5540,22 @@ impl crate::blend::fillet_intersector::FilletSolverOps for IntersectorSolver<'_>
         self.ops.has_variable_radius_law()
     }
 
+    fn past_law_extension(&mut self, point: &TsectPnt) -> bool {
+        // A trimmed rim can lie on a full cylinder. Its surface domain then
+        // extends past the gap even before the trace expands it. Apply the
+        // turn limit from cap_run_on to the edge itself as well.
+        let factor = self.ops.solver().extension_factor();
+        let Some(solver) = self.ops.variable_radius_mut() else {
+            return false;
+        };
+        let span = solver.fillet_law_interval();
+        factor < 0.5
+            && point
+                .user_doubles
+                .first()
+                .is_some_and(|&t| span.distance_from(t) > factor * (span.max() - span.min()))
+    }
+
     fn offset_radius_at(&mut self, point: &TsectPnt) -> Result<Option<f64>> {
         if !self.ops.has_variable_radius_law() || !self.ops.offset_radii_can_change()? {
             return Ok(None);

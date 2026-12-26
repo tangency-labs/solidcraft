@@ -510,8 +510,10 @@ impl FilletLaw {
                 (t - t0) / length
             }
         };
-        // the pieces' ends: the map's nodes
-        let mut cuts: Vec<f64> = map.node_parameters().map(share_of).collect();
+        // Keep each node's original t. Converting its share back to t can
+        // round across a knot, taking both second derivatives from the same
+        // side. The fit then fails even on a trimmed circular arc.
+        let mut cuts: Vec<_> = map.node_parameters().map(|t| (share_of(t), t)).collect();
         // the law over the edge and as far past its ends as the map follows the curve
         let (lo, hi) = {
             let ends = [share_of(map.first.t), share_of(map.last.t)];
@@ -520,14 +522,13 @@ impl FilletLaw {
                 ends[0].max(ends[1]).min(1.0 + run_on),
             )
         };
-        cuts.extend([lo, 0.0, 1.0, hi]);
-        cuts.retain(|x| x.is_finite() && (lo..=hi).contains(x));
-        cuts.sort_by(f64::total_cmp);
-        cuts.dedup_by(|x, y| (*x - *y).abs() <= 1.0e-13);
+        cuts.extend([lo, 0.0, 1.0, hi].map(|x| (x, t_of(x))));
+        cuts.retain(|(x, _)| x.is_finite() && (lo..=hi).contains(x));
+        cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        cuts.dedup_by(|a, b| (a.0 - b.0).abs() <= 1.0e-13);
         let mut law = self.clone();
         // the law's value and derivatives by T at the share T, from the left of T or its right
-        let mut at = |share: f64, from_left: bool| -> Result<Node> {
-            let t = t_of(share);
+        let mut at = |share: f64, t: f64, from_left: bool| -> Result<Node> {
             let t_side = if reverse { !from_left } else { from_left };
             let [u, du, ddu] = map.values_side(t, t_side);
             // (the law's flag, as the curve's, picks the span above a knot when set)
@@ -547,16 +548,17 @@ impl FilletLaw {
         let mut pieces: Vec<[f64; 6]> = Vec::new();
         let mut knots: Vec<f64> = Vec::new();
         for pair in cuts.windows(2) {
-            let [a, b] = *pair else {
+            let [(a, ta), (b, tb)] = *pair else {
                 continue;
             };
-            let start = at(a, false)?;
-            let end = at(b, true)?;
-            if !fit_piece(&mut at, start, end, 0, &mut pieces, &mut knots)? {
+            let start = at(a, ta, false)?;
+            let end = at(b, tb, true)?;
+            let mut inside = |x, left| at(x, t_of(x), left);
+            if !fit_piece(&mut inside, start, end, 0, &mut pieces, &mut knots)? {
                 return Ok(None);
             }
         }
-        let (Some(&first), Some(last)) = (cuts.first(), pieces.last()) else {
+        let (Some(&(first, _)), Some(last)) = (cuts.first(), pieces.last()) else {
             return Ok(None);
         };
         // one B-spline of degree 5: each piece's Bezier points, the joints shared

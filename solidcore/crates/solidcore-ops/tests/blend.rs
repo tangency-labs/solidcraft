@@ -42420,6 +42420,157 @@ fn a_variable_round_of_a_semicircular_rim_builds() {
     );
 }
 
+/// The cut leaves an arc from asin(y/R) to pi - asin(y/R). The seam can be
+/// anywhere on it. Neither the picked piece nor the seam sets the law's ends.
+///
+/// Independent volume integral in polar coordinates (rho, theta) on the top.
+/// Put d = R - rho = u² r(theta), r linear in theta, 0 <= u <= 1. Integrate
+/// 2 u r(theta) rho times the missing height between the two roots of
+/// rho sin(theta) = y. For square sections the height is r - sqrt(2rd - d²).
+/// For the envelope minimise that expression over ball angles phi, taking r
+/// at phi and subtracting 2 rho (R-r) (1-cos(phi-theta)) under the root.
+/// Gauss-Legendre at 24 and 48 points each way agrees to the digits below.
+#[test]
+fn a_variable_round_of_a_trimmed_disc_follows_the_rim_angle() {
+    use solidcore_ops::RoundSection;
+    all_fixes();
+    for (radius, y, radii, rolling, square) in [
+        (
+            7.38,
+            -2.476,
+            [2.1133, 0.6328],
+            12.072_193_525,
+            12.087_126_407,
+        ),
+        (4.17, -0.568, [1.1845, 0.6314], 2.474_219_223, 2.475_915_370),
+        (
+            3.119,
+            -0.159,
+            [0.5334, 0.1613],
+            0.278_844_139,
+            0.278_991_850,
+        ),
+        (
+            10.079,
+            4.428,
+            [1.7704, 1.5111],
+            12.334_276_963,
+            12.334_941_830,
+        ),
+        (6.045, 0.721, [1.5022, 0.53], 3.979_235_719, 3.984_436_599),
+        (
+            5.974,
+            -0.991,
+            [0.9013, 2.6883],
+            14.440_463_493,
+            14.500_079_453,
+        ),
+        (
+            3.615,
+            -1.322,
+            [0.7332, 1.6268],
+            4.135_812_736,
+            4.145_371_925,
+        ),
+    ] {
+        let disc = trimmed_disc(radius, y, 0.6131);
+        let before = volume(&disc);
+        let x = (radius * radius - y * y).sqrt();
+        for (section, expected) in [
+            (RoundSection::RollingBall, rolling),
+            (RoundSection::SquareToEdge, square),
+        ] {
+            let b = disc.copy().unwrap();
+            let e = edge_at(&b, [0.0, radius, 20.0]);
+            blend::fillet_variable_from_section(
+                &b,
+                e,
+                [x, y, 20.0],
+                1,
+                &[0.0, 0.0, 1.0, 1.0],
+                &radii,
+                section,
+            )
+            .unwrap_or_else(|err| panic!("{radius} {section:?}: {err}"));
+            let removed = before - volume(&b);
+            assert!(
+                b.check(CheckLevel::All).unwrap().is_valid(),
+                "{radius} {section:?}"
+            );
+            // The rolling ball has a procedural definition. Square sections
+            // are a fitted skin, measured here to the nearest 0.001 mm³.
+            let accurate = match section {
+                RoundSection::RollingBall => (removed - expected).abs() < 1e-9 * before,
+                RoundSection::SquareToEdge => {
+                    (1000.0 * removed).round() == (1000.0_f64 * expected).round()
+                }
+            };
+            assert!(
+                accurate,
+                "{radius} {section:?}: {removed} against {expected}"
+            );
+            // The volume is invariant under reversal. Check which end got each radius.
+            edge_at(&b, [x, y, 20.0 - radii[0]]);
+            edge_at(&b, [-x, y, 20.0 - radii[1]]);
+        }
+    }
+}
+
+fn trimmed_disc(radius: f64, y: f64, seam: f64) -> Body {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    let disc = extrude(
+        &[Curve::Arc {
+            center: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius,
+            start: seam,
+            end: seam + 2.0 * PI,
+        }],
+        [0.0, 0.0, 1.0],
+        20.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let cutter = make_box([-60.0, y - 120.0, -5.0], [120.0, 120.0, 60.0]).unwrap();
+    boolean(disc, cutter, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// Pick the other piece, both pieces, or the single arc when the cut takes
+/// the seam away. Reflecting the law in the YZ plane preserves volume.
+#[test]
+fn a_variable_round_of_a_trimmed_disc_runs_from_either_cut_end() {
+    all_fixes();
+    let (radius, y) = (7.38_f64, -2.476);
+    let x = (radius * radius - y * y).sqrt();
+    let knots = [0.0, 0.0, 1.0, 1.0];
+    let radii = [0.6328, 2.1133];
+    for (seam, side) in [(0.0, -1.0), (2.1, -1.0), (4.8, -1.0), (0.6131, 1.0)] {
+        let b = trimmed_disc(radius, y, seam);
+        let before = volume(&b);
+        let e = edge_at(&b, [0.0, radius, 20.0]);
+        let start = [side * x, y, 20.0];
+        if seam == 0.0 {
+            let other = edge_at(&b, [(radius * radius - y * y / 4.0).sqrt(), y / 2.0, 20.0]);
+            blend::fillet_variable_chain_from(&b, &[other, e], start, 1, &knots, &radii).unwrap();
+        } else if side > 0.0 {
+            fillet_variable(&b, e, vertex_at(&b, start), 1, &knots, &radii).unwrap();
+        } else {
+            fillet_variable_from(&b, e, start, 1, &knots, &radii).unwrap();
+        }
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let removed = before - volume(&b);
+        edge_at(&b, [side * x, y, 20.0 - radii[0]]);
+        edge_at(&b, [-side * x, y, 20.0 - radii[1]]);
+        assert!(
+            (removed - 12.072_193_525).abs() < 1e-9 * before,
+            "{seam}: {removed}"
+        );
+    }
+}
+
 /// A variable round of a straight edge reads the same in any direction: the top edge of a
 /// 10 x 10 x 10 prism rounded 1 to 2, the prism square to the axes and turned 45 degrees about
 /// z, takes the same volume to 1e-9. (The turned edge's tangent is a rounding off one unit
