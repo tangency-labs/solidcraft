@@ -5016,13 +5016,13 @@ fn flat_size(s: &mut Session) -> Vec2 {
 }
 
 /// View `id`'s strokes on its sheet, drawn at once: each path with its dash lengths, and the view's
-/// state.
+/// state. A detail view's mark on its parent isn't among them.
 fn flat_strokes(s: &Session, id: u64) -> (Vec<(Vec<cad_values::Seg2>, Option<Vec<f64>>)>, crate::drawing_scene::Status) {
     let d = s.drawing("test").unwrap();
     let sheet = d.view(id).unwrap().sheet;
     let built = crate::drawing_scene::build(s, d, sheet).unwrap();
     let status = built.views.iter().find(|v| v.view == id).unwrap().status.clone();
-    let items = built.scene.groups.iter().filter(|g| g.object == id).flat_map(|g| &g.items);
+    let items = built.scene.groups.iter().filter(|g| g.object == id && g.kind == ObjectKind::View).flat_map(|g| &g.items);
     let stroke = |item: &solidcraft_geom::paper::Item| match item {
         solidcraft_geom::paper::Item::Stroke { path, pattern, .. } => Some((path.clone(), pattern.as_ref().map(|p| p.lengths_mm.clone()))),
         _ => None,
@@ -6002,8 +6002,8 @@ fn a_flat_view_follows_the_flange_and_the_rule() {
     assert!((size_on_sheet(&mut s) - smaller).len() < 1e-6);
 }
 
-/// A flat view inspects as `flat`, and the drawing's status answers with it on the sheet. No view of
-/// any kind is made from it yet: each command refuses with nothing changed, and
+/// A flat view inspects as `flat`, and the drawing's status answers with it on the sheet. No view but a
+/// detail is made from it yet: each command refuses with nothing changed, and
 /// `drawing.view.projection_for` gives none with the same reason.
 #[test]
 fn a_flat_view_inspects_as_flat() {
@@ -6100,6 +6100,168 @@ fn a_flat_view_is_the_same_after_saving_and_opening() {
     assert_eq!((lines, status.name()), (was, before.name()));
 }
 
+/// A detail view of `parent` showing `region` at `scale`, centred at (300, 150) on the sheet.
+fn detail_view(s: &mut Session, parent: u64, region: Value, scale: &str) -> u64 {
+    let p = json!({"parent": ids::encode(parent), "boundary": region, "scale": scale, "place": {"at": [300, 150]}});
+    create(s, "drawing.view.detail", p).1
+}
+
+/// Where the flat's bend line is on [`sheet_plate`]'s flat, by hand: the base ends 2 + 1 mm (the
+/// thickness and the bend's radius) from the flange's outer face, and the bend takes
+/// (1 + 0.5 x 2) x 90 degrees = π mm, its line in the middle. The flange's 20 - 3 mm go on past it.
+const PLATE_BEND_Y: f64 = 3.0 - std::f64::consts::FRAC_PI_2;
+const PLATE_FREE_Y: f64 = 3.0 - std::f64::consts::PI - 17.0;
+
+/// The ends of `path`'s one line, the lower or left one first.
+fn one_line(path: &[cad_values::Seg2]) -> (Vec2, Vec2) {
+    match path {
+        [cad_values::Seg2::Line { a, b }] if (a.x, a.y) <= (b.x, b.y) => (*a, *b),
+        [cad_values::Seg2::Line { a, b }] => (*b, *a),
+        other => panic!("not one line: {other:?}"),
+    }
+}
+
+/// A detail of a flat pattern view (#35304) shows its region of the flat at its own scale, and nothing
+/// past it. At 2:1 the region x -5 to 15, y -5 to 10 holds a stretch of the flat's left edge (x = 0)
+/// and of its bend line, 0 to 15 along x, dashed as bent up: about the region's middle (5, 2.5), each
+/// is twice as far from the view's centre on paper. Of a flat turned a quarter, the same region of the
+/// flat, turned with it, shows both turned. With its border on, the region's outline is drawn too.
+#[test]
+fn a_detail_of_a_flat_view_draws_its_region_of_the_flat() {
+    let quarter = |p: Vec2| Vec2::new(-p.y, p.x);
+    for turn in [0, 90] {
+        let mut s = sheet_plate();
+        let (flat, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [100, 150], "turn": turn}));
+        let turned = |p: Vec2| if turn == 90 { quarter(p) } else { p };
+        let region = if turn == 90 { json!({"min": [-10, -5], "max": [5, 15]}) } else { json!({"min": [-5, -5], "max": [15, 10]}) };
+        let id = detail_view(&mut s, flat, json!({"rectangle": region}), "2:1");
+        let on_paper = |x: f64, y: f64| Vec2::new(300.0, 150.0) + turned(Vec2::new(x - 5.0, y - 2.5)) * 2.0;
+        let near = |(a, b): (Vec2, Vec2), p: Vec2, q: Vec2| (a.dist(p) < 1e-6 && b.dist(q) < 1e-6) || (a.dist(q) < 1e-6 && b.dist(p) < 1e-6);
+
+        let (strokes, status) = flat_strokes(&s, id);
+        assert_eq!(status.name(), "drawn", "{status:?}");
+        let lines = |strokes: &[(Vec<cad_values::Seg2>, Option<Vec<f64>>)]| -> Vec<Vec<cad_values::Seg2>> {
+            strokes.iter().filter(|(_, dashes)| dashes.is_none()).map(|(path, _)| path.clone()).collect()
+        };
+        let solid = lines(&strokes);
+        assert_eq!((strokes.len(), solid.len()), (2, 1), "the edge and the bend line: {strokes:?}");
+        assert!(near(one_line(&solid[0]), on_paper(0.0, -5.0), on_paper(0.0, 10.0)), "{turn}: {solid:?}");
+        let (bend, dashes) = strokes.iter().find(|(_, dashes)| dashes.is_some()).unwrap();
+        assert_eq!(dashes.as_deref(), Some(bend_dashes_mm(true, LineGroup::DEFAULT).as_slice()), "{turn}");
+        assert!(near(one_line(bend), on_paper(0.0, PLATE_BEND_Y), on_paper(15.0, PLATE_BEND_Y)), "{turn}: {bend:?}");
+
+        let (size, centre) = boundary(&inspect_view(&mut s, id));
+        let want = turned(Vec2::new(40.0, 30.0));
+        assert!((size - Vec2::new(want.x.abs(), want.y.abs())).len() < EPS && centre.dist(Vec2::new(300.0, 150.0)) < EPS, "{turn}: {size:?}");
+
+        edit_view(&mut s, id, json!({"border": true}));
+        let bordered = lines(&flat_strokes(&s, id).0);
+        assert_eq!(bordered.len(), 2, "{bordered:?}");
+        assert!(bordered.iter().any(|path| path.len() == 4 && (line_box(path.iter()).size() - size).len() < EPS), "{bordered:?}");
+    }
+}
+
+/// A circular detail cuts a round cut-out at its own edge. The hole of radius 5 about (50, 30), in the
+/// region of radius 5 about (55, 30), is inside it where both circles meet, 60 degrees either side of
+/// +x: at 4:1 one open arc of 120 degrees and radius 20, 20 mm left of the view's centre.
+#[test]
+fn a_detail_of_a_flat_view_cuts_a_hole_at_its_circle() {
+    let mut s = sheet_plate();
+    with_the_model(&mut s, |s| {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "Hole"}));
+        run(s, "sketch.circle.center", json!({"center": [50, 30], "radius": 5}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "Hole", "through_all": true, "direction": "symmetric", "operation": "cut"}));
+    });
+    let (flat, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "scale": "1:1", "position_mm": [100, 150]}));
+    let id = detail_view(&mut s, flat, json!({"circle": {"centre": [55, 30], "radius": 5}}), "4:1");
+    let (strokes, _) = flat_strokes(&s, id);
+    let [(path, None)] = strokes.as_slice() else { panic!("one solid arc: {strokes:?}") };
+    let mut swept = 0.0;
+    for seg in path {
+        let cad_values::Seg2::Arc { center, radius, sweep, .. } = seg else { panic!("{seg:?}") };
+        assert!(center.dist(Vec2::new(280.0, 150.0)) < 1e-6 && (radius - 20.0).abs() < 1e-6, "{seg:?}");
+        swept += sweep.abs();
+    }
+    assert!((swept - 120f64.to_radians()).abs() < 1e-6, "{swept}");
+    let mut ends = [path[0].start(), path[path.len() - 1].end()];
+    ends.sort_by(|a, b| a.y.total_cmp(&b.y));
+    let rise = 10.0 * 3f64.sqrt();
+    assert!(ends[0].dist(Vec2::new(290.0, 150.0 - rise)) < 1e-6 && ends[1].dist(Vec2::new(290.0, 150.0 + rise)) < 1e-6, "{ends:?}");
+}
+
+/// A detail of a flat pattern view follows the part, and draws the same after its design is saved and
+/// opened again. The region round the flange's free edge shows it at y -17.14; with the flange 10 mm
+/// taller the edge is 10 mm further down the same region, 20 mm at 2:1. With its body renamed, the
+/// detail says why it draws nothing, as the flat pattern view does.
+#[test]
+fn a_detail_of_a_flat_view_follows_the_part_and_a_save() {
+    let mut s = sheet_plate();
+    let (flat, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "body": "Plate", "scale": "1:1", "position_mm": [100, 150]}));
+    let id = detail_view(&mut s, flat, json!({"rectangle": {"min": [40, -30], "max": [60, -10]}}), "2:1");
+    let edge_y = |s: &Session| {
+        let (strokes, status) = flat_strokes(s, id);
+        assert_eq!((strokes.len(), status.name()), (1, "drawn"), "the free edge alone: {strokes:?}");
+        let (a, b) = one_line(&strokes[0].0);
+        assert!((a.x - 280.0).abs() < 1e-6 && (b.x - 320.0).abs() < 1e-6 && (a.y - b.y).abs() < 1e-9, "{a:?} {b:?}");
+        a.y
+    };
+    let at = |y: f64| 150.0 + (y + 20.0) * 2.0;
+    let before = edge_y(&s);
+    assert!((before - at(PLATE_FREE_Y)).abs() < 1e-6, "{before}");
+    with_the_model(&mut s, |s| {
+        let names = s.doc.features.last().map(|f| f.param_names.clone()).unwrap_or_default();
+        run(s, "parameters.change", json!({"name": names[0], "expression": "30"}));
+    });
+    let after = edge_y(&s);
+    assert!((after - at(PLATE_FREE_Y - 10.0)).abs() < 1e-6, "{after}");
+
+    let drawing = json!({"drawing": ids::encode(s.open_drawing.unwrap())});
+    let dir = std::env::temp_dir().join(format!("solidcraft-flat-detail-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("part.{}", solidcraft_io::DESIGN_EXT));
+    run(&mut s, "file.save_as", json!({"path": path}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    run(&mut opened, "drawing.open", drawing);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(opened.drawing("test").unwrap().view(id).unwrap().kind, s.drawing("test").unwrap().view(id).unwrap().kind);
+    assert_eq!(flat_strokes(&opened, id).0, flat_strokes(&s, id).0);
+
+    with_the_model(&mut s, |s| {
+        run(s, "body.rename", json!({"body": "Plate", "name": "Blank"}));
+    });
+    let (strokes, status) = flat_strokes(&s, id);
+    assert!(strokes.is_empty() && status.reason().is_some_and(|why| why.contains("`Plate` is not a sheet metal body")), "{status:?}");
+}
+
+/// A bend note is on a detail of a flat pattern view when all of it lies in the region, set as on the
+/// flat pattern view and the same distance from the bend line's middle. A region that would cut
+/// through the text leaves it out and still draws the bend line.
+#[test]
+fn a_detail_of_a_flat_view_writes_the_bend_notes_it_holds_whole() {
+    let mut s = sheet_plate();
+    let (flat, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "body": "Plate", "scale": "1:1", "position_mm": [100, 150]}));
+    in_the_model(&mut s, "sheet.bend_notes.add", json!({"body": "Plate"}));
+    let of_bend = |s: &Session, id: u64| {
+        let strokes = flat_strokes(s, id).0;
+        let bends: Vec<_> = strokes.iter().filter(|(_, dashes)| dashes.is_some()).flat_map(|(path, _)| path.iter().copied()).collect();
+        line_box(bends.iter()).center()
+    };
+    let whole = detail_view(&mut s, flat, json!({"rectangle": {"min": [0, -15], "max": [100, 15]}}), "1:1");
+    let (on_flat, on_detail) = (flat_texts(&s, flat), flat_texts(&s, whole));
+    let written = |texts: &[(String, Vec2, f64)]| texts.iter().map(|(text, ..)| text.as_str()).collect::<String>();
+    // The detail's own label is text of the view's too, drawn after its lines.
+    assert!(written(&on_flat) == "B1 UP 90° R1" && written(&on_detail).contains("B1 UP 90° R1"), "{on_flat:?} {on_detail:?}");
+    let on_detail = on_detail.iter().find(|(text, ..)| *text == on_flat[0].0).unwrap();
+    let (from, to) = (on_flat[0].1 - of_bend(&s, flat), on_detail.1 - of_bend(&s, whole));
+    assert!(from.dist(to) < 1e-6 && on_detail.2 == on_flat[0].2, "{from:?} {to:?}");
+
+    let through = detail_view(&mut s, flat, json!({"rectangle": {"min": [45, -5], "max": [55, 8]}}), "1:1");
+    assert!(!written(&flat_texts(&s, through)).contains("B1"), "{:?}", flat_texts(&s, through));
+    assert!((of_bend(&s, through).y - (150.0 + PLATE_BEND_Y - 1.5)).abs() < 1e-6);
+}
+
 /// A flat sheet of `size`, 1.5 mm thick, with a hole 16 mm across in its middle when `hole`, perforated
 /// as `field` says, and an open drawing of it.
 fn perforated_sheet(size: [f64; 2], hole: bool, field: Option<Value>) -> Session {
@@ -6164,6 +6326,37 @@ fn a_perforations_holes_are_circles_on_a_flat_view() {
                 assert_eq!(circles.iter().filter(|c| c.dist(at) < 1e-6).count(), 1, "{cut}, {scale}, {turn} degrees: {hole:?}");
             }
         }
+    }
+}
+
+/// A detail of a flat pattern view draws the perforation's holes in its region, the ones its edge
+/// crosses cut there (#35304). In the field above without its cut-out, the region x 0 to 19, y 0 to 21
+/// holds (7.5, 7.5) and (12.5, 16.16) whole and cuts (17.5, 7.5) at x = 19, 1.5 mm right of its centre:
+/// the arc left out is 2 acos(1.5 / 2.5).
+#[test]
+fn a_detail_of_a_flat_view_draws_the_perforations_holes_in_its_region() {
+    let mut s = perforated_sheet([80.0, 60.0], false, Some(json!({"diameter": 5, "pitch": 10, "cut": "annotate"})));
+    let (flat, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [100, 150]}));
+    let id = detail_view(&mut s, flat, json!({"rectangle": {"min": [0, 0], "max": [19, 21]}}), "2:1");
+    let (strokes, status) = flat_strokes(&s, id);
+    assert_eq!(status.name(), "drawn", "{status:?}");
+    let arcs = |path: &[cad_values::Seg2]| -> Option<(Vec2, f64)> {
+        let all: Option<Vec<(Vec2, f64)>> = path
+            .iter()
+            .map(|seg| match seg {
+                cad_values::Seg2::Arc { center, radius, sweep, .. } if (radius - 5.0).abs() < 1e-9 => Some((*center, sweep.abs())),
+                _ => None,
+            })
+            .collect();
+        all.map(|all| (all[0].0, all.iter().map(|(_, sweep)| sweep).sum()))
+    };
+    let holes: Vec<(Vec2, f64)> = strokes.iter().filter_map(|(path, _)| arcs(path)).collect();
+    assert_eq!(holes.len(), 3, "{holes:?}");
+    let full = std::f64::consts::TAU;
+    let row = 7.5 + 5.0 * 3f64.sqrt();
+    for (x, y, sweep) in [(7.5, 7.5, full), (12.5, row, full), (17.5, 7.5, full - 2.0 * 0.6f64.det_acos())] {
+        let at = Vec2::new(300.0, 150.0) + (Vec2::new(x, y) - Vec2::new(9.5, 10.5)) * 2.0;
+        assert_eq!(holes.iter().filter(|(c, swept)| c.dist(at) < 1e-6 && (swept - sweep).abs() < 1e-6).count(), 1, "{x} {y}: {holes:?}");
     }
 }
 

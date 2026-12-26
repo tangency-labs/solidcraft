@@ -19,7 +19,7 @@ use std::sync::{Arc, Weak};
 use cad_values::{Plane, Vec2};
 use solidcraft_doc::config::RowKey;
 use solidcraft_doc::drawing::cutting_line::SectionKind;
-use solidcraft_doc::drawing::view::{Cut, ResolvedView, SetBy, View, ViewKind};
+use solidcraft_doc::drawing::view::{Cut, ResolvedView, SetBy};
 use solidcraft_doc::drawing::{Drawing, Sheet};
 use solidcraft_doc::drawing_view::{Exploded, HiddenBody, Pose, Shows, StudyStep, ViewConfiguration};
 use solidcraft_doc::{MAX_PLACEMENT_DEPTH, MAX_PLACEMENTS, ModelBody, ModelState, ids};
@@ -60,7 +60,7 @@ pub use threads::ThreadLine;
 mod flat;
 
 pub use flat::{Flat, bend_dashes_mm, bend_note_items, flat, flat_from, flat_group};
-pub(crate) use flat::{HOLE_RECORDS, hole_items, holes_fit, holes_left_out};
+pub(crate) use flat::{hole_items, holes_fit, holes_left_out, holes_near};
 
 /// The paper millimetres each way of a view's boundary when there's nothing to measure, round its
 /// centre, so it can still be picked, moved and deleted.
@@ -879,7 +879,7 @@ pub fn unsupported_centre_view(d: &Drawing, id: u64) -> Option<&'static str> {
     let view = d.resolve_view(id).ok()?;
     if d.own_source() != Some(view.source) {
         Some("a view of another design")
-    } else if d.view(id).and_then(no_model_edges).is_some() {
+    } else if no_model_edges(d, id).is_some() {
         Some("a flat pattern view")
     } else if view.exploded.value != Exploded::Assembled {
         Some("an exploded view")
@@ -1000,12 +1000,12 @@ pub fn not_drawable_flat(view: &ResolvedView) -> Option<&'static str> {
     }
 }
 
-/// Why nothing on saved view `view` can point at the model, if nothing can (#13030): a flat pattern
-/// view draws its body's flat, whose edges aren't the model's, so no dimension, balloon or note
-/// leader has a place on it. A note on it that points at nothing is drawn.
-pub fn no_model_edges(view: &View) -> Option<&'static str> {
+/// Why nothing on saved view `id` of `d` can point at the model, if nothing can (#13030): a flat pattern
+/// view, or a detail of one, draws its body's flat, whose edges aren't the model's, so no dimension,
+/// balloon or note leader has a place on it. A note on it that points at nothing is drawn.
+pub fn no_model_edges(d: &Drawing, id: u64) -> Option<&'static str> {
     let why = "a flat pattern view draws its body's flat, not the model's edges: nothing on it points at the model";
-    matches!(view.kind, ViewKind::Flat { .. }).then_some(why)
+    d.flat_body_of(id).map(|_| why)
 }
 
 /// What saved view `view` shows of `shown`, with its extents on its plane, or why there's nothing to
@@ -1382,7 +1382,7 @@ pub(crate) fn view_on_sheet(s: &Session, d: &Drawing, id: u64, points_at_model: 
     let copy = (!s.pending_moves.is_empty()).then(|| designed(s));
     let s = copy.as_ref().unwrap_or(s);
     let view = d.resolve_view(id).map_err(|_| NOT_DRAWN)?;
-    if points_at_model && d.view(id).and_then(no_model_edges).is_some() {
+    if points_at_model && no_model_edges(d, id).is_some() {
         return Err(NO_PLACE);
     }
     if not_drawable_apart(&view).is_some() || not_cut_yet(&view).is_some() {

@@ -95,7 +95,7 @@ use super::centre_mark::MarkCircle;
 use super::coverage::{edge_makers, face_maker};
 use super::flat_ref::{self, FlatFeatures, FlatPlace, FlatRef};
 use super::length_format::{LengthFormat, fractional_inches, rounded_to_fraction};
-use super::view::{MAX_BODY_BYTES, ResolvedView, ViewKind};
+use super::view::{MAX_BODY_BYTES, ResolvedView};
 use super::{Drawing, Units, add_by_id, in_id_order, require};
 use crate::config::MAX_REFERENCE_NAME_BYTES;
 use crate::construct::{MAX_VERTEX_EDGES, point_tolerance, shared_ends};
@@ -690,7 +690,7 @@ impl Drawing {
             }
         }
         if let Some(body) = d.kind.flat_body() {
-            let flat_of_it = self.view(d.view).is_some_and(|view| matches!(&view.kind, ViewKind::Flat { body: of, .. } if of == body));
+            let flat_of_it = self.flat_body_of(d.view) == Some(body);
             require(flat_of_it, || format!("it measures the flat of `{body}`, so it is on a flat pattern view of that body"))?;
         }
         let off_paper = || format!("its offset and its text's place are at most {MAX_SIDE_MM} mm on paper");
@@ -2757,21 +2757,21 @@ impl<'a> Lookup<'a> {
         {
             return Err(Status::Unmeasurable(format!("it measures the flat of `{body}`, and its view doesn't draw that flat")));
         }
+        // A detail shows only its region of the parent's plane. Check the named points before scaling
+        // them onto paper, on every read in case the region or model moved.
+        let in_detail = |points: [Vec3; 2]| match view.detail {
+            Some(region) if points.into_iter().any(|point| !region.contains(basis.to_local(point))) => Err(Status::Unmeasurable(
+                "a linear dimension point lies outside the detail view. Enlarge the detail or dimension the parent view".into(),
+            )),
+            _ => Ok(()),
+        };
         match &d.kind {
             DimensionKind::Linear { a, b, direction, reading } => {
                 let (a_ref, b_ref) = (a, b);
                 let along = along_view(basis, *direction);
                 let a = self.point(a_ref, Some(basis), section, along)?;
                 let b = self.point(b_ref, Some(basis), section, along)?;
-                // A detail shows only its region of the parent's plane. Check the named points
-                // before scaling them onto paper, on every read in case the region or model moved.
-                if let Some(region) = view.detail
-                    && [a.at, b.at].into_iter().any(|point| !region.contains(basis.to_local(point)))
-                {
-                    return Err(Status::Unmeasurable(
-                        "a linear dimension point lies outside the detail view. Enlarge the detail or dimension the parent view".into(),
-                    ));
-                }
+                in_detail([a.at, b.at])?;
                 if *reading == Reading::True && (!a.in_3d || !b.in_3d) {
                     return Err(Status::Unmeasurable(
                         "a true length needs 3D points: an intersection of skew lines, or the centre of an edge only this view reads as a circle, has a place only in this view's projection".into(),
@@ -2865,6 +2865,7 @@ impl<'a> Lookup<'a> {
                 let flat = self.flat(body)?;
                 let [p, q] = flat_ref::span(flat.find(a)?, flat.find(b)?)?;
                 let (p, q) = (p.extend(0.0), q.extend(0.0));
+                in_detail([p, q])?;
                 let measured = measure::linear(basis, p, q, *direction, Reading::Projected).map_err(unmeasurable)?;
                 Ok(Found::new(measured, vec![p, q], true))
             }
@@ -2873,6 +2874,7 @@ impl<'a> Lookup<'a> {
                     return Err(Status::Unmeasurable("a flat pattern length is a straight edge's or a bend line's".into()));
                 };
                 let (p, q) = (p.extend(0.0), q.extend(0.0));
+                in_detail([p, q])?;
                 let measured = measure::linear(basis, p, q, *direction, Reading::Projected).map_err(unmeasurable)?;
                 Ok(Found::new(measured, vec![p, q], true))
             }

@@ -841,13 +841,18 @@ pub fn flat_line_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, d
     };
     let views: Vec<SheetObject> = answer.objects.iter().filter(|o| o.kind == ObjectKind::View).copied().collect();
     let Some(view) = hit(&views, point_mm, band_mm).map(|h| h.object) else { return Ok(None) };
-    let Some(FlatOf { body, .. }) = d.resolve_view(view).ok().and_then(|resolved| resolved.flat) else { return Ok(None) };
+    let Ok(resolved) = d.resolve_view(view) else { return Ok(None) };
+    let Some(FlatOf { body, .. }) = resolved.flat else { return Ok(None) };
     if !answer.views.iter().any(|v| v.view == view && v.status == Status::Drawn) {
         return Ok(None);
     }
     let centre = views_on(s, &d, sheet)?.into_iter().find(|(id, ..)| *id == view).map(|(.., centre)| centre);
     let (Some(centre), Some(entry)) = (centre, s.drawing_scenes.views.get(&view)) else { return Ok(None) };
     let Some(frame) = entry.drawn.frame else { return Ok(None) };
+    // Past a detail's region the flat goes on, but the view draws none of it.
+    if resolved.detail.is_some_and(|region| !crate::drawing_view::detail_window(&region, &frame).contains(point_mm - centre)) {
+        return Ok(None);
+    }
     let state = s.model.state();
     let Some(sheet_metal) = state.surface_sheets.iter().find(|x| x.body == body).filter(|x| x.flat_matches_body().is_ok()) else { return Ok(None) };
     let flat = FlatFeatures::of(sheet_metal);
@@ -2032,8 +2037,7 @@ fn draw(
             };
             // With its border, it draws its window's outline round itself, thin, as its parent draws it.
             if let Some(window) = window.filter(|_| view.border) {
-                let width_mm = LineKind::Thin.width_mm(view.line_group.value);
-                group.items.push(Item::Stroke { path: window.path(), closed: true, width_mm, pattern: None });
+                group.items.push(window_outline(&window, view.line_group.value));
                 drew.push(None);
             }
             let mut unbroken = None;
@@ -2270,6 +2274,11 @@ fn wall_outlines(
         .collect())
 }
 
+/// A detail view's border: its `window`'s outline, thin, as its parent draws it.
+fn window_outline(window: &Shape, group: LineGroup) -> Item {
+    Item::Stroke { path: window.path(), closed: true, width_mm: LineKind::Thin.width_mm(group), pattern: None }
+}
+
 /// `group`'s items cut to `window`, one at a time ([`solidcraft_geom::paper::clip::clipped`]), and
 /// for each part the line of `drew` its item drew.
 fn cut_to_window(group: &Group, drew: &[Option<usize>], window: &Shape) -> std::result::Result<(Group, Vec<Option<usize>>), String> {
@@ -2432,6 +2441,8 @@ const HATCH_CUT_TOLERANCE_MM: f64 = 1e-6;
 
 /// Flat pattern view `id`, drawing as `view` does, of its body's flat `of` ([`crate::drawing_view::flat`]):
 /// centred on the view as [`draw`]'s lines are. Its lines name no body, so nothing is picked on them.
+/// A detail of a flat pattern view (#35304) draws the same, cut to its window as [`draw`]'s are, with
+/// the bend notes that lie wholly inside it.
 fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
     let flat = crate::drawing_view::flat(s, of, view.rotation, CMD);
     let placing = crate::drawing_view::flat_measured(&flat);
@@ -2458,16 +2469,26 @@ fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
         Ok(flat) => flat,
         Err(e) => return none(Status::Failed(reason(e))),
     };
-    let frame = match crate::drawing_view::frame(view.drawn(), view.scale.value, &flat.model, Vec2::ZERO, CMD) {
+    let frame = match crate::drawing_view::view_frame(view, &flat.model, Vec2::ZERO, CMD) {
         Ok(frame) => frame,
         Err(e) => return none(Status::Failed(reason(e))),
     };
+    let window = view.detail.map(|region| crate::drawing_view::detail_window(&region, &frame));
     let mut group = crate::drawing_view::flat_group(&flat, &frame, id, view.line_group.value);
+    if let Some(window) = &window {
+        group = match cut_to_window(&group, &[], window) {
+            Ok((cut, _)) => cut,
+            Err(e) => return none(Status::Failed(e)),
+        };
+        if view.border {
+            group.items.push(window_outline(window, view.line_group.value));
+        }
+    }
     // Its bend notes, written along their bend lines as the flat DXF writes them.
     let mut fonts = Vec::new();
     if let Some(noted) = &view.bend_notes {
         let lettering = PaperFonts::new(&noted.font, &noted.language, true);
-        let (items, used) = crate::drawing_view::bend_note_items(&flat, &frame, &noted.notes, &lettering);
+        let (items, used) = crate::drawing_view::bend_note_items(&flat, &frame, &noted.notes, &lettering, window.as_ref());
         group.items.extend(items);
         fonts = used;
     }
@@ -2479,10 +2500,27 @@ fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
         Ok(holes) => holes,
         Err(e) => return none(Status::Failed(reason(e))),
     };
-    let circles = (!holes.is_empty() && crate::drawing_view::holes_fit(group.records(), holes.len())).then(|| {
+    // A detail draws those in its region.
+    let holes = match view.detail {
+        Some(region) => crate::drawing_view::holes_near(holes, of, view.rotation, &region.shape().bounds()),
+        None => holes,
+    };
+    let mut count = holes.len();
+    let mut circles = (!holes.is_empty() && crate::drawing_view::holes_fit(group.records(), holes.len())).then(|| {
         let items = crate::drawing_view::hole_items(&holes, of, view.rotation, &frame, view.line_group.value);
-        Arc::new(Group { object: id, kind: ObjectKind::View, items })
+        Group { object: id, kind: ObjectKind::View, items }
     });
+    if let (Some(whole), Some(window)) = (&circles, &window) {
+        let each: Vec<Option<usize>> = (0..whole.items.len()).map(Some).collect();
+        let (cut, mut kept) = match cut_to_window(whole, &each, window) {
+            Ok(cut) => cut,
+            Err(e) => return none(Status::Failed(e)),
+        };
+        // The window's edge can leave one hole in several parts, which follow one another.
+        kept.dedup();
+        count = kept.len();
+        circles = Some(cut);
+    }
     Drawn {
         group: Some(Arc::new(group)),
         status: Status::Drawn,
@@ -2496,7 +2534,7 @@ fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
         hatches: Vec::new(),
         chord_mm: Some(CHORD_MM),
         fonts,
-        holes: Holes { count: holes.len(), circles },
+        holes: Holes { count, circles: circles.map(Arc::new) },
     }
 }
 
@@ -2554,7 +2592,7 @@ fn draw_dimensions<'a>(
         Ok(Some(resolved)) => {
             // On a view that draws none of the model's edges, only one that measures its flat has a place to draw.
             let flat = record.kind.flat_body().is_some();
-            let placed = flat || !d.view(record.view).is_some_and(|view| crate::drawing_view::no_model_edges(view).is_some());
+            let placed = flat || crate::drawing_view::no_model_edges(d, record.view).is_none();
             let rotation = view_turn(d, record.view);
             let paper = frame(record.view).filter(|_| placed).and_then(|(frame, lines)| {
                 let breaks = d.view(record.view)?.break_map(frame.scale()).ok()?;
@@ -2682,7 +2720,7 @@ fn drawn_notes(
             neighbours: Vec::new(),
         };
         // A leader on a view that draws none of the model's edges has no place to end.
-        if note.paths().next().is_some() && d.view(view).and_then(crate::drawing_view::no_model_edges).is_some() {
+        if note.paths().next().is_some() && crate::drawing_view::no_model_edges(d, view).is_some() {
             return DrawnDimension { why: Some(NO_PLACE.to_string()), ..base };
         }
         let (Some(resolved), Some((frame, group))) = (resolved, frame(view)) else { return base };
@@ -2745,7 +2783,7 @@ fn drawn_balloons(
             neighbours: Vec::new(),
         };
         // Its leader ends on the model, which a view that draws none of its edges has no place for.
-        if d.view(view).and_then(crate::drawing_view::no_model_edges).is_some() {
+        if crate::drawing_view::no_model_edges(d, view).is_some() {
             return DrawnDimension { row: Some(row), why: Some(NO_PLACE.to_string()), ..base };
         }
         let (Some(resolved), Some((frame, group))) = (resolved, frame(view)) else { return DrawnDimension { row: Some(row), ..base } };
@@ -3568,7 +3606,10 @@ impl Assembly {
         for (_, group) in self.groups.iter_mut().filter(|(_, group)| group.kind == ObjectKind::View) {
             let Some((centre, holes)) = waiting.remove(&group.object) else { continue };
             let Some(state) = self.states.iter_mut().find(|state| state.view == group.object) else { continue };
-            let circles = holes.circles.filter(|_| crate::drawing_view::holes_fit(self.records, holes.count));
+            // What they add to the sheet, as their group joins the view's: a hole a detail cuts can take
+            // more records than a whole one.
+            let more = holes.circles.as_ref().map_or(0, |circles| circles.records().saturating_sub(1));
+            let circles = holes.circles.filter(|_| self.records.saturating_add(more) <= MAX_RECORDS);
             let Some(circles) = circles else {
                 state.left_out = Some(crate::drawing_view::holes_left_out(holes.count));
                 continue;
@@ -3580,7 +3621,6 @@ impl Assembly {
             match checked {
                 Ok(()) => {
                     group.items.extend(joined.into_iter().flat_map(|one| one.items));
-                    let more = holes.count.saturating_mul(crate::drawing_view::HOLE_RECORDS);
                     self.records = self.records.saturating_add(more);
                     state.records = state.records.map(|own| own.saturating_add(more));
                 }
@@ -4714,7 +4754,7 @@ impl Cache {
         let logos = crate::drawing_pictures::logo_items(d, record.id);
         let views = on.iter().map(|(id, _, centre)| (*id, serial(id), *centre)).collect();
         let centre_foreign_views = on.iter().filter_map(|(id, _, _)| crate::drawing_view::centre_on_another_design(d, *id).then_some(*id)).collect();
-        let centre_flat_views = on.iter().filter_map(|(id, _, _)| d.view(*id).and_then(crate::drawing_view::no_model_edges).map(|_| *id)).collect();
+        let centre_flat_views = on.iter().filter_map(|(id, _, _)| crate::drawing_view::no_model_edges(d, *id).map(|_| *id)).collect();
         let read = dimensions_on(d, on.iter().map(|(id, ..)| *id));
         let dimensions = read.iter().filter_map(|record| self.dimensions.get(&record.id()).map(|e| (record.id(), e.serial))).collect();
         let sketches = sketches_on(d, record.id).iter().map(|record| (record.id, self.sketches.get(&record.id).map_or(0, |e| e.serial))).collect();
@@ -5248,7 +5288,7 @@ fn provider_marks(
             } else {
                 "centre annotations on a view of another design are not supported yet"
             })
-        } else if d.view(group.view).and_then(crate::drawing_view::no_model_edges).is_some() {
+        } else if crate::drawing_view::no_model_edges(d, group.view).is_some() {
             Some(if weld {
                 "weld annotations on a flat pattern view are not supported yet"
             } else {

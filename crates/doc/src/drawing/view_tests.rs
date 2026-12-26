@@ -1671,7 +1671,7 @@ fn a_flat_view_saves_its_body_and_turn_and_resolves_to_its_basis() {
 }
 
 /// A flat view's rules, saved or made: its body is 1 to 255 bytes with no control characters, its turn
-/// a quarter turn, it has a scale and is placed at a point, and no view of any kind is made from it yet.
+/// a quarter turn, it has a scale and is placed at a point, and no view but a detail is made from it yet.
 #[test]
 fn a_flat_view_keeps_its_rules() {
     let (d, mut id_source, id) = flat(QuarterTurn::None);
@@ -1703,6 +1703,35 @@ fn a_flat_view_keeps_its_rules() {
         let error = made_from.validate().unwrap_err().to_string();
         assert!(error.contains(refusal), "{error}");
     }
+}
+
+/// A detail view of a flat pattern view (#35304) keeps the flat view's body, turn and basis and adds its
+/// own region and scale. It saves naming its parent, and reads back as saved. No view is made from the
+/// detail, and it isn't made of a flat pattern view turned on its sheet.
+#[test]
+fn a_detail_of_a_flat_view_draws_the_flat_views_body() {
+    let (mut d, mut id_source, id) = flat(QuarterTurn::Quarter);
+    let boundary = DetailBoundary::Circle { centre: [5.0, 2.0], radius: 4.0 };
+    let of = |parent| ViewKind::Detail { parent, boundary, border: false };
+    let at = ViewPlace::At([450.0, 150.0]);
+    d.can_detail(id).unwrap();
+    let detail = add(&mut d, &mut id_source, of(id), at, scaled("4:1"));
+    d.validate().unwrap();
+    assert_eq!(Drawing::from_json(&d.to_json().unwrap()).unwrap(), d);
+    let resolved = d.resolve_view(detail).unwrap();
+    assert_eq!(resolved.basis, QuarterTurn::Quarter.basis());
+    assert_eq!(resolved.flat, Some(FlatOf { body: "Plate".into(), turn: QuarterTurn::Quarter }));
+    assert_eq!(resolved.detail, Some(boundary.geometry().unwrap()));
+    assert_eq!(resolved.scale.value.to_string(), "4:1");
+    let base = d.views.iter().find(|v| matches!(v.kind, ViewKind::Base { .. })).unwrap().id;
+    assert_eq!([id, detail, base].map(|view| d.flat_body_of(view)), [Some("Plate"), Some("Plate"), None]);
+
+    let refusal = "not supported yet: a view made from a detail view";
+    assert_eq!(d.can_detail(detail).unwrap_err().to_string(), refusal);
+    assert_eq!(d.can_project_from(detail).unwrap_err().to_string(), refusal);
+    view_mut(&mut d, id).rotation = 30.0;
+    let error = d.validate().unwrap_err().to_string();
+    assert!(error.contains("detail view of a turned view"), "{error}");
 }
 
 /// A flat pattern turned in quarter turns maps its points exactly: the corner (100, 0) of a flat

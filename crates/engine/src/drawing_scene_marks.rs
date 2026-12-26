@@ -240,7 +240,7 @@ pub(super) fn centre_groups(
     }
     for (id, (frame, at)) in frames {
         let Some(view) = drawing.view(*id) else { continue };
-        if crate::drawing_view::no_model_edges(view).is_some() {
+        if crate::drawing_view::no_model_edges(drawing, *id).is_some() {
             continue;
         }
         let Some(rule) = view.centre_marks.as_ref() else { continue };
@@ -466,7 +466,7 @@ pub(super) fn unframed(drawing: &Drawing, id: u64, status: &super::Status) -> Ve
 /// Eligible marks and lines for a saved view, independent of exclusions.
 pub(super) fn candidates(s: &Session, id: u64) -> Result<(Vec<MarkCandidate>, Vec<LineCandidate>)> {
     let drawing = s.drawing(CMD)?;
-    if drawing.view(id).and_then(crate::drawing_view::no_model_edges).is_some() {
+    if crate::drawing_view::no_model_edges(drawing, id).is_some() {
         return Ok((Vec::new(), Vec::new()));
     }
     let view = drawing.resolve_view(id).map_err(|e| bad(CMD, e.to_string()))?;

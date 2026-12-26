@@ -11,6 +11,7 @@ use cad_values::{Seg2, Vec2};
 use serde_json::Value;
 use solidcraft_doc::drawing::view::{FlatOf, QuarterTurn, turn_sin_cos};
 use solidcraft_geom::Aabb2;
+use solidcraft_geom::drawing_detail::Shape;
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::paper::line::{LineGroup, LineKind};
 use solidcraft_geom::paper::text::Font;
@@ -197,10 +198,16 @@ pub fn flat_group(flat: &Flat, frame: &ViewFrame, object: u64, group: LineGroup)
 /// The bend notes of `flat` through `frame` (RFC 0025 §4.6): each of `notes`' texts, by its bend's
 /// number, along its bend line as the flat DXF writes it, read from below or from the right, centred
 /// on the line's middle, half a capital's height beside it, set in `lettering` at the drawing's text
-/// height. A bend the flat no longer has, or a text that can't be set, is left out. With them the
-/// fonts their text uses.
-pub fn bend_note_items(flat: &Flat, frame: &ViewFrame, notes: &[(usize, String)], lettering: &PaperFonts) -> (Vec<Item>, Vec<Font>) {
-    use crate::drawing_dimension_paper::{TEXT_MM, Text, placed};
+/// height. A bend the flat no longer has, or a text that can't be set, is left out, and so is one that
+/// isn't wholly inside `window`, a detail view's: text can't be cut. With them the fonts their text uses.
+pub fn bend_note_items(
+    flat: &Flat,
+    frame: &ViewFrame,
+    notes: &[(usize, String)],
+    lettering: &PaperFonts,
+    window: Option<&Shape>,
+) -> (Vec<Item>, Vec<Font>) {
+    use crate::drawing_dimension_paper::{TEXT_MM, Text, placed, text_box};
     let map = frame.paper_map();
     let (mut items, mut fonts) = (Vec::new(), Vec::new());
     for (number, text) in notes {
@@ -214,6 +221,9 @@ pub fn bend_note_items(flat: &Flat, frame: &ViewFrame, notes: &[(usize, String)]
         // Its baseline half a capital's height off the line, as the DXF's: `placed` starts the
         // baseline `half.y - TEXT_MM` above the centre.
         let centre = (a + b) * 0.5 + along.perp() * (TEXT_MM * 1.5 - set.half.y);
+        if window.is_some_and(|window| !text_box(centre, along, set.half).into_iter().all(|corner| window.contains(corner))) {
+            continue;
+        }
         items.extend(placed(set.runs, set.half, TEXT_MM, centre, along));
         fonts.extend(set.fonts);
     }
@@ -242,6 +252,13 @@ pub(crate) fn holes_left_out(holes: usize) -> String {
         "{holes} perforation hole{are} left out: at {HOLE_RECORDS} records each, they don't all fit on the sheet beside what else is on it, within the {} records a paper scene takes. The flat pattern's DXF has every hole",
         solidcraft_geom::paper::MAX_RECORDS
     )
+}
+
+/// Those of `holes` near a detail view's region, by its box `around` on the view's plane: a field of
+/// holes can be far larger than what a detail of it shows.
+pub(crate) fn holes_near(holes: Vec<(Vec2, f64)>, of: &FlatOf, rotation: f64, around: &Aabb2) -> Vec<(Vec2, f64)> {
+    let turn = Turn::new(of.turn, rotation);
+    holes.into_iter().filter(|&(center, radius)| around.inflated(radius).contains(turn.apply(center))).collect()
 }
 
 /// `holes`, each its centre and radius in the flat ([`crate::cmd::flat_perforation`]), as visible

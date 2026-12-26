@@ -7252,6 +7252,50 @@ fn a_flat_pattern_view_dimensions_its_flat() {
     }
 }
 
+/// On a detail of a flat pattern view (#35304), a flat pattern dimension reads the flat's own size and is
+/// laid out at the detail's scale: the cut-out's centre is 30 mm from the left edge, 60 on paper at
+/// 2:1, and its diameter 10. One that measures to the right edge, or along the whole bend line, past
+/// the region, is refused, and so is one of the model's edges. A pick finds the flat's cut-out in the
+/// region, and nothing past its circle. Saved and opened again, both read the same.
+#[test]
+fn a_detail_of_a_flat_view_dimensions_its_flat() {
+    let (mut s, flat, _) = flat_plate("1:1", 0);
+    let region = json!({"circle": {"centre": [20, 35], "radius": 22}});
+    let made =
+        run(&mut s, "drawing.view.detail", json!({"parent": ids::encode(flat), "boundary": region, "scale": "2:1", "place": {"at": [340, 150]}}));
+    let detail = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    let from_left = add_flat(&mut s, detail, json!({"flat_distance": {"a": {"hole": [30, 35]}, "b": {"edge": [0, 35]}}}));
+    let [a, b] = dimension_line(&from_left);
+    assert!((value_of(&from_left) - 30.0).abs() < 1e-9 && (a.dist(b) - 60.0).abs() < 1e-6, "{from_left}");
+    let diameter = add_flat(&mut s, detail, json!({"flat_radial": {"hole": {"hole": [30, 35]}}}));
+    assert!((value_of(&diameter) - 10.0).abs() < 1e-9, "{diameter}");
+    for (kind, why) in [
+        (json!({"flat_distance": {"a": {"hole": [30, 35]}, "b": {"edge": [100, 35]}}}), "outside the detail"),
+        (json!({"flat_length": {"line": {"bend": 1}}}), "outside the detail"),
+        (json!({"length": {"edge": [50, 60, 2]}}), "nothing on it points at the model"),
+    ] {
+        let said = refused(&mut s, json!({"view": ids::encode(detail), "kind": kind}));
+        assert!(said.contains(why), "{kind}: {said}");
+    }
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let mut under = |x: f64, y: f64| {
+        let at = [340.0 + (x - 20.0) * 2.0, 150.0 + (y - 35.0) * 2.0];
+        s.execute("drawing.scene.line", &json!({"sheet": sheet, "point_mm": at, "band_mm": 1.0})).unwrap()
+    };
+    let hole = under(35.0, 35.0);
+    assert!(hole["flat"]["place"].get("hole").is_some(), "{hole}");
+    // On the left edge 21 mm above the region's middle: in its box, 29 mm from its centre.
+    let past = under(0.0, 56.0);
+    assert!(past.get("flat").is_none_or(Value::is_null), "{past}");
+
+    let drawing = s.open_drawing.unwrap();
+    let mut opened = reopened(&mut s, drawing, "flat-detail-dimensions.sc");
+    for added in [&from_left, &diameter] {
+        let p = json!({"dimension": added["dimension"]});
+        assert_eq!(run(&mut opened, INSPECT, p.clone())["value"], run(&mut s, INSPECT, p)["value"]);
+    }
+}
+
 /// A flat pattern dimension placed with no offset lies outside the flat, 10 mm on paper past its
 /// outline on the nearer side, at 1:1 and 1:2: the blank's length between the flat's bottom and top
 /// edges, measured at their middle (x = 50 of a flat 100 wide), sits 50 + 10 mm from there at
