@@ -158,6 +158,65 @@ fn a_0_69_0_design_importing_a_closed_surface_model_keeps_its_solid_and_cut() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `text` (a STEP file) inserted in an empty design.
+fn inserted(dir: &std::path::Path, text: &str) -> Session {
+    let file = dir.join("part.step");
+    std::fs::write(&file, text).unwrap();
+    let mut s = crate::session();
+    s.execute("file.insert_step", &json!({"path": file, "link": false})).unwrap();
+    s
+}
+
+/// The one body of `s` packaged without its history comes back in the opened package as the same
+/// B-rep, and the package's import says `why` the body is not sound.
+fn packages_flat_as_it_is(s: &mut Session, dir: &std::path::Path, why: &str) {
+    let package = dir.join("flat.sc");
+    s.execute("file.package", &json!({"path": package, "keep_history": false})).unwrap();
+    let mut opened = crate::session();
+    opened.execute("doc.open", &json!({"path": package})).unwrap();
+    let (was, now) = (s.model.state(), opened.model.state());
+    assert_eq!((was.bodies.len(), now.bodies.len()), (1, 1));
+    let (was, now) = (&was.bodies[0], &now.bodies[0]);
+    assert_eq!(was.name, now.name);
+    let still = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    assert!(now.body.is_moved_from(&was.body, &still), "the same faces, edges and vertices, where they were");
+    assert_eq!(was.body.is_surface(), now.body.is_surface());
+    let said: Vec<_> = opened.model.results.iter().filter_map(|r| r.warning.clone()).collect();
+    assert!(said.iter().any(|w| w.contains(why)), "{said:?}");
+}
+
+/// Save as Package without history, of imported bodies the kernel's check fails (#37071). Each was
+/// refused: they were kept as STEP, which does not bring them back as they are.
+///
+/// The stepped block without one of its faces, one vertex 1 µm above its edges' ends: an open body
+/// whose faces the STEP round trip makes otherwise ("does not come back the same"). The torus with
+/// one of its two faces turned over: the kernel cannot measure it ("nonpositive mass or volume").
+#[test]
+fn flawed_imports_package_without_history_as_they_are() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-flat-flawed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let edited = |text: &str, edits: &[(&str, &str)]| {
+        edits.iter().fold(text.to_string(), |t, (from, to)| {
+            assert_eq!(t.matches(from).count(), 1, "{from}");
+            t.replace(from, to)
+        })
+    };
+
+    let block = include_str!("../../../tests/step-regressions/stepped_block_wide_lens.step");
+    let open =
+        edited(block, &[("#167,#179,#191", "#167,#191"), ("#8 = CARTESIAN_POINT('',(0.0,10.0,0.0))", "#8 = CARTESIAN_POINT('',(0.0,10.0,0.001))")]);
+    let mut s = inserted(&dir, &open);
+    assert!(s.model.state().bodies[0].body.is_surface(), "the block is open");
+    packages_flat_as_it_is(&mut s, &dir, "needs repair");
+
+    let torus = include_str!("../../../tests/step-regressions/torus_patch_and_rest.step");
+    let mut s = inserted(&dir, &edited(torus, &[("ADVANCED_FACE('',(#76),#70,.T.)", "ADVANCED_FACE('',(#76),#70,.F.)")]));
+    assert!(measure(&s.model.state().bodies[0].body).is_err(), "the kernel cannot measure the torus");
+    packages_flat_as_it_is(&mut s, &dir, "needs repair");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `loose-step-part-0.69.0.sc`, saved by SolidCraft 0.69.0 (`file.insert_step`), and
 /// `loose-step-part-0.70.0.sc`, the same design opened and saved again by 0.70.0: a 9 x 7.2 x
 /// 3.6 mm box with a hole of radius 1.5 through it, two of its corners 0.7 mm off their edges.

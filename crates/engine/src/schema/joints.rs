@@ -1158,6 +1158,12 @@ pub struct DriveJointParams {
     /// stops it at the last placement checked clear (`stopped_by_budget`). Default: false.
     #[serde(default)]
     pub stop_at_budget: Option<bool>,
+    /// Joints that keep the values they have now while the rest of a closed loop follows: the
+    /// second axis of a universal joint, say, while the first is driven. The drive stops where the
+    /// loop cannot close with them there. Not the driven joint, nor one a motion link sets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "JointKeyList")]
+    pub keep: Option<JointKeyList>,
 }
 
 fn drive_required(schema: &mut Schema) {
@@ -1197,6 +1203,7 @@ impl<'de> Deserialize<'de> for DriveJointParams {
             quiet: flag(&m, "quiet")?,
             continuous: flag(&m, "continuous")?,
             stop_at_budget: flag(&m, "stop_at_budget")?,
+            keep: listed(&m, "keep", |v| JointKeyList::read(v).map_err(|e| e.replace("`joints`", "`keep`")))?,
         })
     }
 }
@@ -2097,6 +2104,23 @@ pub struct HeldValue {
     pub why: String,
 }
 
+/// Another joint's value that a drive changed: the joint is in a closed loop with the driven one.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FollowedValue {
+    /// The joint, by id.
+    pub joint: u64,
+    /// The joint's name.
+    pub joint_name: String,
+    /// The coordinate's name.
+    pub name: String,
+    /// The value it had before the drive, in `unit`.
+    pub from: f64,
+    /// The value it has now, in `unit`.
+    pub to: f64,
+    /// `deg` or `mm`.
+    pub unit: ValueUnit,
+}
+
 /// Where contact stopped a drive.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ContactStop {
@@ -2153,6 +2177,14 @@ pub struct DriveJointResult {
     /// Each driven value that ended up elsewhere than asked, and why. Left out when there is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<Vec<HeldValue>>,
+    /// The values of other joints the drive changed, because a closed loop joins them to the driven
+    /// one, at most 100. A value a motion link sets is not listed. Left out when there is none, and
+    /// for a `continuous` call. `keep` holds a joint where it is instead.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub followed: Vec<FollowedValue>,
+    /// How many more there are than `followed` lists. Left out when it lists them all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub followed_omitted: Option<usize>,
     /// Why the joint can move nothing: it is suppressed, its origins are lost, its chain joins
     /// nothing grounded, the position marker it is held from is rolled back, or, when nothing
     /// moved, the first held value's reason.

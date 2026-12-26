@@ -679,7 +679,7 @@ fn finish(app: &mut SolveApp, ctx: &egui::Context) {
         crate::control::Outcome::Screenshot { .. } | crate::control::Outcome::Deferred => json!({"ok": false, "error": "not a command"}),
     };
     let out = match job.ahead {
-        Some(ahead) => app.run_with_ahead(ahead.kept, ahead.answers, run),
+        Some(ahead) => app.run_with_ahead(ahead.kept, ahead.evaluated, ahead.answers, run),
         None => run(app),
     };
     let ran = out.get("ok").and_then(Value::as_bool).unwrap_or(false);
