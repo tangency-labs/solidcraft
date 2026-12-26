@@ -20,6 +20,7 @@
 //! | [`has_built_law_corners`]    | `SmFilletSolver::HasBuiltLawCorners` (58d03ef)           |
 //! | [`sphere_zone`]              | `sm_SphereZone` (`SmFilletExecutive.cpp`)                |
 //! | [`curve_between`]            | `sm_CurveBetween` (`SmFilletExecutive.cpp`)              |
+//! | [`arc_between`]              | not the fork's (tangency-labs/solidcraft#29648)          |
 //!
 //! What is in: 6eecf04's trace (the law's
 //! corners, [`FilletLaw::corner_parameters`](crate::blend::fillet_standard_solver::p1::FilletLaw::corner_parameters),
@@ -56,17 +57,23 @@
 //! on a failed cast has no counterpart. No loop depends on input beyond the pieces and
 //! knots given.
 
+use crate::blend::fillet_corner::p3::join_with_gap;
+use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::Curve;
 use crate::error::blend::trace::defect;
 use crate::error::blend::{SolverFailure, TraceFailure};
 use crate::error::{Result, SolidError};
 use crate::eval::vec::VecExt;
+use crate::geom::extent1d::Extent1d;
+use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::vector2d::Point2;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::{BSplineCurve, KnotType};
+use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::{BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData};
 use crate::surface::ball_patch::BallPatch;
+use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::Surface;
 
 const OP_CLASSIFY: &str = "blend::law_corners::LawCornerPieces::classify";
@@ -460,7 +467,10 @@ pub fn sphere_zone(
 }
 
 /// `sm_CurveBetween` (7babe17): a copy of `curve` running from `from` to `to` (reversed
-/// if it runs the other way), `None` when its ends are not those points within `tol`.
+/// if it runs the other way), trimming a longer crossing to those points.
+/// Returns `None` when either point is off the curve by more than `tol`, and for a closed
+/// curve unless the points are one, at its start ([`arc_between`] for two points). Under
+/// [`with_traced_crossings_only`] a longer crossing is not trimmed: it is `None`, and counted.
 ///
 /// # Errors
 ///
@@ -477,28 +487,176 @@ pub fn curve_between(
     let end = curve.evaluate_point(k, ivl.max())?;
     let forward = start.closer_than(tol, from) && end.closer_than(tol, to);
     let backward = start.closer_than(tol, to) && end.closer_than(tol, from);
-    if !forward && !backward {
-        return Ok(None);
-    }
     let mut copy = curve.copy(k)?;
-    if !forward {
-        let natural = copy.natural_interval();
-        copy.reverse_parameterization(k, &natural)?;
-    }
-    Ok(Some(copy))
+    let reverse = if forward || backward {
+        !forward
+    } else if start.closer_than(tol, end) {
+        // a closed crossing runs between the points both ways round: `arc_between` says which
+        return Ok(None);
+    } else if traced_crossings_only() {
+        note_left_to_wider_search();
+        return Ok(None);
+    } else {
+        // SSI ends at the pieces' domain boundaries, which need not be the
+        // topological rail points. Invert those points on the crossing itself;
+        // never replace the crossing by a chord or move a rail to fit it.
+        let (Some(a), Some(b)) = (
+            parameter_on(k, curve, from, tol)?,
+            parameter_on(k, curve, to, tol)?,
+        ) else {
+            return Ok(None);
+        };
+        if a == b {
+            return Ok(None);
+        }
+        let mut part = Extent1d::from_min_max(a.min(b), a.max(b));
+        copy.trim(k, &mut part, TrimMode::Notify)?;
+        b < a
+    };
+    running(k, copy, reverse, from, to, tol)
 }
 
-// solidcore keeps its state in the `Kernel` (solidcore/AGENTS.md). These two cross a retry that
+/// The arc of the closed curve `closed` from `from` to `to` that is the corner's: of the
+/// two, the one whose middle is nearer the corner ball's sphere. A peak's sides cross
+/// beside the ball between the rail points; the other way round leads away from it.
+/// The arc over the curve's own start is joined there into one curve.
+///
+/// Returns `None` for a curve that is not closed, for rail points within `tol` of each
+/// other or farther than `tol` from the curve, and where the two middles' distances from
+/// the sphere differ by no more than `2 * tol`: each middle is known within `tol`, so
+/// such a difference does not order them.
+///
+/// # Errors
+///
+/// Those of the evaluations, the point solves, `Copy`, `Trim`, `JoinWith` and
+/// `ReverseParameterization`.
+pub fn arc_between(
+    k: &Kernel,
+    closed: &Curve,
+    from: Point3,
+    to: Point3,
+    corner: &LawCorner,
+    tol: f64,
+) -> Result<Option<Curve>> {
+    let ivl = closed.natural_interval();
+    let seam = closed.evaluate_point(k, ivl.min())?;
+    if !seam.closer_than(tol, closed.evaluate_point(k, ivl.max())?) || from.closer_than(tol, to) {
+        return Ok(None);
+    }
+    let (Some(a), Some(b)) = (
+        parameter_on(k, closed, from, tol)?,
+        parameter_on(k, closed, to, tol)?,
+    ) else {
+        return Ok(None);
+    };
+    if a == b {
+        return Ok(None);
+    }
+    let (lo, hi) = (a.min(b), a.max(b));
+
+    // each arc's middle: between the two parameters, and half the rest of the way past `hi`
+    let mut beyond = hi + 0.5 * (ivl.length() - (hi - lo));
+    if beyond > ivl.max() {
+        beyond -= ivl.length();
+    }
+    let gap = |t: f64| -> Result<f64> {
+        let p = closed.evaluate_point(k, t)?;
+        Ok(((p - corner.centre).length() - corner.radius).abs())
+    };
+    let (direct, wrapped) = (gap(0.5 * (lo + hi))?, gap(beyond)?);
+    let over_seam = if wrapped - direct > 2.0 * tol {
+        false
+    } else if direct - wrapped > 2.0 * tol {
+        true
+    } else {
+        return Ok(None);
+    };
+
+    let piece = |start: f64, end: f64| -> Result<Curve> {
+        let mut out = closed.copy(k)?;
+        let mut part = Extent1d::from_min_max(start, end);
+        out.trim(k, &mut part, TrimMode::Notify)?;
+        Ok(out)
+    };
+    let arc = if over_seam {
+        // a rail point at the curve's start leaves nothing to join on that side of it
+        let at_seam =
+            |t: f64| -> Result<bool> { Ok(closed.evaluate_point(k, t)?.closer_than(tol, seam)) };
+        match (at_seam(hi)?, at_seam(lo)?) {
+            (false, false) => {
+                let mut upper = piece(hi, ivl.max())?;
+                let mut lower = piece(ivl.min(), lo)?;
+                join_with_gap(k, &mut upper, true, &mut lower, false, Some(tol))?;
+                upper
+            }
+            (false, true) => piece(hi, ivl.max())?,
+            (true, false) => piece(ivl.min(), lo)?,
+            (true, true) => return Ok(None),
+        }
+    } else {
+        piece(lo, hi)?
+    };
+    // the direct arc runs from `lo` to `hi`, the one over the start from `hi` to `lo`
+    running(k, arc, over_seam != (b < a), from, to, tol)
+}
+
+/// The parameter of `point` on `curve`, `None` where it is farther than `tol` from it.
+fn parameter_on(k: &Kernel, curve: &Curve, point: Point3, tol: f64) -> Result<Option<f64>> {
+    let solutions = curve.global_point_solve(
+        k,
+        &curve.natural_interval(),
+        SolverOperation::Minimize,
+        point,
+        tol,
+        SolutionRequested::Single,
+        &GlobalPointSolveOptions::<NoObject>::default(),
+    )?;
+    let Some(solution) = solutions.as_slice().first() else {
+        return Ok(None);
+    };
+    let t = solution.start.param(0)?;
+    Ok(curve
+        .evaluate_point(k, t)?
+        .closer_than(tol, point)
+        .then_some(t))
+}
+
+/// `curve`, reversed where `reverse`, if it then runs from `from` to `to` within `tol`.
+fn running(
+    k: &Kernel,
+    mut curve: Curve,
+    reverse: bool,
+    from: Point3,
+    to: Point3,
+    tol: f64,
+) -> Result<Option<Curve>> {
+    if reverse {
+        let natural = curve.natural_interval();
+        curve.reverse_parameterization(k, &natural)?;
+    }
+    // trimming can move a parameter onto a knot beside it
+    let natural = curve.natural_interval();
+    let start = curve.evaluate_point(k, natural.min())?;
+    let end = curve.evaluate_point(k, natural.max())?;
+    Ok((start.closer_than(tol, from) && end.closer_than(tol, to)).then_some(curve))
+}
+
+// solidcore keeps its state in the `Kernel` (solidcore/AGENTS.md). These cross a retry that
 // solidcore-ops makes as a second call, which may run on another kernel, so they are kept per
 // thread, as `fillet_standard_solver::touch_circle` keeps its own for the same kind of retry. Only
-// `with_corners_after_the_trim` sets the switch, and it puts it back on return and on a panic; the
-// count only grows and is read as a difference.
+// `with_corners_after_the_trim` and `with_traced_crossings_only` set the switches, and they put them
+// back on return and on a panic; the counts only grow and are read as differences.
 std::thread_local! {
     /// [`with_corners_after_the_trim`] is running on this thread.
     static AFTER_THE_TRIM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// How many times this thread built rounds at their corners before a trim
     /// ([`rounds_built_before_the_trim`]).
     static BEFORE_THE_TRIM: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// [`with_traced_crossings_only`] is running on this thread.
+    static TRACED_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How many corners this thread refused, or took at another edge, for that switch
+    /// ([`corners_left_to_wider_search`]).
+    static LEFT_TO_WIDER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// How many times this thread has built rounds past their faces exactly at their law's corners
@@ -534,6 +692,41 @@ pub fn with_corners_after_the_trim<T>(f: impl FnOnce() -> T) -> T {
 /// Whether [`with_corners_after_the_trim`] is running on this thread.
 pub(crate) fn corners_after_the_trim() -> bool {
     AFTER_THE_TRIM.with(std::cell::Cell::get)
+}
+
+/// How many law corners this thread has left to the wider search under
+/// [`with_traced_crossings_only`]: a count that only grows. A caller whose blend failed there with
+/// the count moved may try it again without the switch.
+#[must_use]
+pub fn corners_left_to_wider_search() -> u64 {
+    LEFT_TO_WIDER.with(std::cell::Cell::get)
+}
+
+/// Count one such corner ([`corners_left_to_wider_search`]).
+pub(crate) fn note_left_to_wider_search() {
+    LEFT_TO_WIDER.with(|c| c.set(c.get().wrapping_add(1)));
+}
+
+/// `f`, with the peaks of its rounds' laws on this thread built only where a traced crossing of
+/// the sides starts and ends at the rail points of the first edge they share, as all were before
+/// tangency-labs/solidcraft#36858: no longer crossing trimmed to them, no arc of a closed one, no
+/// end section for one that is not traced, and no other shared edge.
+pub fn with_traced_crossings_only<T>(f: impl FnOnce() -> T) -> T {
+    /// Puts the setting before back when dropped: on return and on a panic out of `f` alike.
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            TRACED_ONLY.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(TRACED_ONLY.with(|c| c.replace(true)));
+    f()
+}
+
+/// Whether [`with_traced_crossings_only`] is running on this thread.
+pub(crate) fn traced_crossings_only() -> bool {
+    TRACED_ONLY.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]
