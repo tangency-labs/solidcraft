@@ -4597,7 +4597,8 @@ fn mapped_block(shapes: &[&str], more: &str) -> String {
 }
 
 /// A part that is only the mapped shape of another one comes in there, once: the mesh in its place
-/// where the exact shape gives no body, and both where the file maps both.
+/// where the exact shape gives no body, and both where the file maps both. The shapes listed as used
+/// are those that came in.
 #[test]
 fn the_next_shape_of_a_mapped_part_comes_in_where_it_is_mapped() {
     let no_solid = [&EXACT.replace("#101", "#102"), NO_SOLID, LOD_1_IS_ALTERNATIVE];
@@ -4611,6 +4612,7 @@ fn the_next_shape_of_a_mapped_part_comes_in_where_it_is_mapped() {
         for workers in [1, 8] {
             let imp = step_import_with_workers(&text, workers).unwrap();
             assert_eq!(root_items(&imp), [("Holder", items)], "{:?}", imp.warnings);
+            assert_eq!(listed(&imp), [("", false, items.contains(&101)), ("LOD_1", true, items.contains(&770))]);
             for b in &imp.bodies {
                 let m = measure(&b.body).unwrap();
                 assert!(rel(m.volume, 1000.0) < 1e-9 && m.bbox.min.dist(Vec3::new(50.0, 0.0, 0.0)) < 1e-6, "{:?}", m.bbox);
@@ -4618,6 +4620,44 @@ fn the_next_shape_of_a_mapped_part_comes_in_where_it_is_mapped() {
             assert_eq!(step_import_of_design(&text, None, None, true, &imp.tree).unwrap().tree, imp.tree);
         }
     }
+}
+
+/// A second main shape of the block, the exact solid #106: the part is made of both.
+const MORE_EXACT: &str = "#106=MANIFOLD_SOLID_BREP('Other half',#100);\n#107=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#106),#20);\n\
+    #108=SHAPE_DEFINITION_REPRESENTATION(#54,#107);\n";
+
+/// A mapping places the shape it names. The part's other main shape is no stand-in for it: it stays
+/// at the part's own place.
+#[test]
+fn a_mapping_brings_no_other_main_shape_with_it() {
+    let text = mapped_block(&[EXACT, MORE_EXACT, LOD_1_IS_ALTERNATIVE], "");
+    for workers in [1, 8] {
+        let imp = step_import_with_workers(&text, workers).unwrap();
+        assert_eq!(root_items(&imp), [("Block", &[106, 101][..]), ("Holder", &[101])], "{:?}", imp.warnings);
+        assert_eq!(step_import_of_design(&text, None, None, true, &imp.tree).unwrap().tree, imp.tree);
+    }
+    // Nor does it come in there when the shape mapped gives no body. That place gets the mesh where
+    // no main shape gives one.
+    let unread = |shape: &str| shape.replace("',#100)", "',#109)").replace("(#101)", "(#105)");
+    let none = "#105=MANIFOLD_SOLID_BREP('',#109);\n#109=CLOSED_SHELL('',());\n";
+    let text = mapped_block(&[&unread(EXACT), &unread(MORE_EXACT), none, LOD_1_IS_ALTERNATIVE], "");
+    assert_eq!(root_items(&step_import(&text).unwrap()), [("Block", &[770][..]), ("Holder", &[770])]);
+    let text = mapped_block(&[&unread(EXACT), MORE_EXACT, none, LOD_1_IS_ALTERNATIVE], "");
+    assert_eq!(root_items(&step_import(&text).unwrap()), [("Block", &[106][..]), ("Holder", &[])]);
+}
+
+/// A mesh mapped for itself comes in where it is mapped, beside the exact shape at the part's own
+/// place, and is listed as used. A design from before the reader knew alternatives, with the mesh at
+/// the part's place too, keeps it.
+#[test]
+fn a_mesh_mapped_for_itself_is_listed_as_used() {
+    let file = |named: &str| mapped_block(&[EXACT, named], "").replace("REPRESENTATION_MAP(#965,#60)", "REPRESENTATION_MAP(#965,#760)");
+    let (then, now) = (step_import(&file("")).unwrap(), step_import(&file(LOD_1_IS_ALTERNATIVE)).unwrap());
+    assert_eq!(root_items(&now), [("Block", &[101][..]), ("Holder", &[770])]);
+    assert_eq!(listed(&now), [("", false, true), ("LOD_1", true, true)]);
+    assert_eq!(then.tree[0].items.len(), 2);
+    let kept = step_import_of_design(&file(LOD_1_IS_ALTERNATIVE), None, None, true, &then.tree).unwrap();
+    assert_eq!(kept.tree, then.tree);
 }
 
 /// The number that chooses one body counts the bodies of every shape and of every part, as it did
@@ -4642,6 +4682,29 @@ fn alternative_shapes_do_not_renumber_the_bodies() {
         let past = step_import_selection_shared(&now, Some(count)).unwrap_err().to_string();
         assert!(past.contains(&format!("the file has {count} body slots")), "{past}");
         assert_eq!(step_import_of_design(&now, None, None, true, &before.tree).unwrap().tree, before.tree);
+    }
+}
+
+/// A design holds the shapes it was saved with, not every shape of the part: a third one that no
+/// reader of its time could read stays out, at the part's own place and where the part is mapped.
+#[test]
+fn a_shape_a_design_does_not_hold_stays_out_of_it() {
+    let no_lod_2 = |text: String| text.replace(TETRAHEDRON, "TRIANGULATED_SURFACE_SET('',#771,4,(),(),())");
+    let names = [LOD_1_IS_ALTERNATIVE, LOD_2_IS_ALTERNATIVE];
+    let one = |names: [&str; 2]| shaped_block(CENTIMETRES, &[EXACT, LOD_1, LOD_2, names[0], names[1]]);
+    let mapped = |names: [&str; 2]| mapped_block(&[EXACT, LOD_2, names[0], names[1]], "");
+    let holder = ("Holder", &[101][..]);
+    for (then, now, items) in [
+        (no_lod_2(one(["", ""])), one(names), vec![("Block", &[770, 101][..])]),
+        (no_lod_2(mapped(["", ""])), mapped(names), vec![("Block", &[770, 101]), holder]),
+    ] {
+        let then = step_import(&then).unwrap();
+        assert_eq!(root_items(&then), items);
+        for workers in [1, 8] {
+            let kept = step_import_of_design(&now, Some(workers), None, true, &then.tree).unwrap();
+            assert_eq!(root_items(&kept), items, "{:?}", kept.warnings);
+            assert_eq!(kept.representations.iter().map(|s| s.used).collect::<Vec<_>>(), [true, true, false]);
+        }
     }
 }
 

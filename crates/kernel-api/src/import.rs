@@ -299,7 +299,7 @@ impl<B, C> StepImport<B, C> {
     /// A tree from before [`StepNode::items`] does not say, and a design that kept no tree is older
     /// still, so both count as other shapes.
     pub fn chose_other_shapes_than(&self, saved: &[StepNode]) -> bool {
-        if self.representations.iter().all(|s| s.used) {
+        if self.representations.is_empty() {
             return false;
         }
         let shown: BTreeSet<u64> = self.representations.iter().flat_map(|s| s.items.iter().copied()).collect();
