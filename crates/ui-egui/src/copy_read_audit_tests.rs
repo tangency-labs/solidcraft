@@ -279,6 +279,24 @@ fn long_readings_sent_alone_are_answered_from_a_copy_as_on_the_window() {
     crate::documents::view_open(&mut h.app, solidcraft_views::ViewKind::Model, None, false);
     assert!(answer(&mut h, &reply) && h.app.session.distances_asked().is_none(), "asked in another view");
     assert!(crate::documents::view_activate(&mut h.app, asked_in) && h.app.session.distances_asked().is_some());
+    // The view may have moved to a window of its own meanwhile; one that was closed shows nothing.
+    h.app.run("inspect.compare", json!({"clear": true})).unwrap();
+    let other = h.app.docs.views.views().iter().map(|view| view.id).find(|id| *id != asked_in).unwrap();
+    let (_, reply) = ask(&mut h, "A (2)");
+    h.app.run("tab.view.move_to_window", json!({"view": asked_in})).unwrap();
+    assert!(h.app.docs.views.get(asked_in).is_none() && h.app.docs.views.window_of(asked_in).is_some(), "in a window of its own");
+    assert!(answer(&mut h, &reply) && h.app.session.distances_asked().is_none(), "asked in the other window");
+    let kept = |h: &Harness, id: u64| {
+        let mut session = h.app.session.scratch();
+        session.set_inspect(h.app.docs.inspect.get(&id)?.clone());
+        session.distances_asked().map(|asked| asked.b.clone())
+    };
+    assert_eq!((kept(&h, asked_in).as_deref(), kept(&h, other)), (Some("A (2)"), None));
+    let closing = crate::documents::view_open(&mut h.app, solidcraft_views::ViewKind::Model, None, false);
+    let (_, reply) = ask(&mut h, "A (2)");
+    assert!(crate::documents::view_close(&mut h.app, closing));
+    assert!(answer(&mut h, &reply) && h.app.session.distances_asked().is_none(), "closed since");
+    assert_eq!(kept(&h, closing), None, "closed since");
     let (coloured, _reply) =
         ControlRequest::new("engine.execute", json!({"command": "inspect.compare", "params": {"a": "A", "b": "A (2)", "color": true}}));
     assert!(copy_read_for(&h.app.session, &coloured).is_none(), "colouring the faces is a change of the design: it runs here");

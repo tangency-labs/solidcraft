@@ -8,10 +8,10 @@
 
 use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcraft_engine::Sel;
 use solidcraft_engine::schema::compare_curves::Compared;
 use solidcraft_engine::schema::compare_map::LargestDistance;
 use solidcraft_engine::status_items::StatusSetting;
+use solidcraft_engine::{DistanceEnd, Sel, Session, SurfaceAnalysis};
 use solidcraft_theme::Tokens;
 use solidcraft_ui_text::tr_by_id;
 
@@ -32,10 +32,9 @@ pub struct Measuring {
 }
 
 impl Measuring {
-    /// Whether the view still shows the map it measures: another tab, another map or none wants it
-    /// no more.
-    fn wanted(&self, app: &SolveApp) -> bool {
-        self.session == app.session.uid && app.session.compare_map_asked() == Some(&self.job.asked)
+    /// Whether the design `s`, as a view shows it, has the map it measures on.
+    fn is_of(&self, s: &Session) -> bool {
+        self.session == s.uid && s.compare_map_asked() == Some(&self.job.asked)
     }
 }
 
@@ -44,32 +43,65 @@ pub(crate) fn key(m: &Measuring) -> String {
     format!("compare_map:{}", m.serial)
 }
 
-/// Start the measuring a map wants, take up a finished one, and keep the window drawing while one
-/// runs.
+/// Read the design as its Model views with a map show it, the active view first: those on the screen
+/// (`shown`: the active view and the layout of each window), or every one. The first answer of
+/// `read` is taken, and what the active view shows comes back.
+fn in_views<T>(app: &mut SolveApp, shown: bool, mut read: impl FnMut(&mut Session) -> Option<T>) -> Option<T> {
+    if let Some(answer) = read(&mut app.session) {
+        return Some(answer);
+    }
+    let views = &app.docs.views;
+    let on_screen = |id: u64| {
+        let window = views.window_of(id).and_then(|window| views.views_of(window));
+        window.is_some_and(|set| set.active().id == id || set.is_tiled() && set.tiles().is_some_and(|tiles| tiles.contains(id)))
+    };
+    let mut others: Vec<_> = app.docs.inspect.iter().filter(|(id, _)| **id != views.active().id && (!shown || on_screen(**id))).collect();
+    others.retain(|(_, state)| matches!(state.analysis, Some(SurfaceAnalysis::Distance { .. })));
+    if others.is_empty() {
+        return None;
+    }
+    others.sort_unstable_by_key(|(id, _)| **id);
+    let others: Vec<_> = others.into_iter().map(|(_, state)| state.clone()).collect();
+    let own = app.session.inspect();
+    let answer = others.into_iter().find_map(|state| {
+        app.session.set_inspect(state);
+        read(&mut app.session)
+    });
+    app.session.set_inspect(own);
+    answer
+}
+
+/// Start the measuring a map on the screen wants, the active view's first, take up a finished one,
+/// and keep the window drawing while one runs. Another tab, or no view that shows the map any more,
+/// ends it.
 pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
-    if let Some(m) = &app.distances_measuring {
-        let wanted = m.wanted(app);
-        if m.job.finished() || !wanted {
-            let Some(m) = app.distances_measuring.take() else { return };
-            if !wanted {
-                m.job.cancel();
-            }
-            let outcome = if m.job.progress.is_cancelled() { Outcome::Cancelled } else { Outcome::Done };
-            crate::operations::ended(app, &key(&m), outcome);
-            if let Some(why) = app.session.distances_failed() {
-                app.set_status(why, true);
-            }
-            ctx.request_repaint();
-        } else {
+    if let Some(m) = app.distances_measuring.take() {
+        // Why the map has no colours, in the view that still shows it.
+        let shown = in_views(app, true, |s| m.is_of(s).then(|| s.distances_failed()));
+        if shown.is_some() && !m.job.finished() {
+            app.distances_measuring = Some(m);
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
             return;
         }
+        if shown.is_none() {
+            m.job.cancel();
+        }
+        let outcome = match (m.job.ended(), &shown) {
+            (Some(DistanceEnd::Stopped) | None, _) => Outcome::Cancelled,
+            (Some(DistanceEnd::Refused(why)), _) | (_, Some(Some(why))) => Outcome::Failed(why.clone()),
+            (Some(DistanceEnd::Measured), _) => Outcome::Done,
+        };
+        if let (Outcome::Failed(why), Some(_)) = (&outcome, &shown) {
+            app.set_status(why.clone(), true);
+        }
+        crate::operations::ended(app, &key(&m), outcome);
+        ctx.request_repaint();
     }
-    if let Some(job) = app.session.start_distance_job() {
+    if let Some(job) = in_views(app, true, |s| s.start_distance_job()) {
         app.distances_measuring = Some(Measuring { job, serial: crate::operations::serial(), session: app.session.uid });
     }
     // Its own worker's, or that of another run on the same bodies, which nothing else tells of.
-    if matches!(standing(app), Some(Standing::Measuring)) {
+    if app.distances_measuring.is_some() || matches!(standing(app), Some(Standing::Measuring)) {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
 }
@@ -100,15 +132,29 @@ fn standing(app: &SolveApp) -> Option<Standing> {
     })
 }
 
-/// Stop a running measuring (Esc, or its row's X): the map stays without colours until it is asked
-/// for again. `false` when none is running.
+/// Stop a running measuring (Esc, or its row's X): the map stays without colours, in every view that
+/// shows it, until it is asked for again. `false` when none is running.
 pub fn cancel(app: &mut SolveApp) -> bool {
-    let Some(m) = app.distances_measuring.as_ref().filter(|m| !m.job.progress.is_cancelled() && !m.job.finished()) else { return false };
-    m.job.cancel();
-    if m.wanted(app) {
-        app.session.stop_distances();
+    let Some(m) = app.distances_measuring.take() else { return false };
+    let running = !m.job.progress.is_cancelled() && !m.job.finished();
+    if running {
+        m.job.cancel();
+        in_views(app, false, |s| {
+            if m.is_of(s) {
+                s.stop_distances();
+            }
+            None::<()>
+        });
     }
-    true
+    app.distances_measuring = Some(m);
+    running
+}
+
+/// Stop the measuring Esc is for: of this map and a Thickness analysis both measuring, the one whose
+/// colours the view shows, then the other.
+pub(crate) fn cancel_shown(app: &mut SolveApp) -> bool {
+    let map_shown = app.session.compare_map_asked().is_some();
+    map_shown && cancel(app) || crate::thickness_job::cancel(app) || cancel(app)
 }
 
 /// Compare Bodies started by hand: the map of the two bodies, edges or sketch curves selected,
@@ -430,6 +476,60 @@ mod tests {
             h.app.run(command, shown).unwrap();
             assert_eq!(seen(&mut h), (true, false, "Old".into()), "{command}, shown again");
         }
+        // Wireframe draws no faces, so no colours that the second would cover.
+        h.app.ui.visual_style = 2;
+        assert_eq!(seen(&mut h), (true, true, "New".into()), "Wireframe");
+        h.app.ui.visual_style = 0;
+        assert_eq!(seen(&mut h), (true, false, "Old".into()), "shaded again");
+    }
+
+    /// The map of a view on the screen is measured though another view is the active one: in a
+    /// layout, or in a window of its own. One that is not on the screen waits. A stop holds for the
+    /// view whose map it was.
+    #[test]
+    fn a_view_beside_the_active_one_is_measured_too() {
+        use solidcraft_views::{Preset, ViewKind};
+
+        use crate::documents::{view_activate, view_open};
+        let mut h = two_blocks();
+        let ctx = h.ctx.clone();
+        let first = h.app.docs.views.active().id;
+        let second = view_open(&mut h.app, ViewKind::Model, None, false);
+        let ask = |h: &mut Harness, spacing: f64| {
+            assert!(view_activate(&mut h.app, second));
+            h.app.run("inspect.compare", json!({"a": "New", "b": "Old", "map": {"only": true}, "spacing": spacing})).unwrap();
+            assert!(view_activate(&mut h.app, first) && h.app.session.compare_map_asked().is_none());
+        };
+        // Whether the second view's map is measured, and whether it was stopped.
+        let stands = |h: &mut Harness| {
+            super::in_views(&mut h.app, false, |s| s.compare_map_asked().is_some().then(|| (s.distances_kept().is_some(), s.distances_stopped())))
+        };
+        ask(&mut h, 0.05);
+        super::tick(&mut h.app, &ctx);
+        assert!(h.app.distances_measuring.is_none(), "not on the screen");
+        assert_eq!(h.app.docs.views.set_layout(Preset::SideBySide), 2);
+        super::tick(&mut h.app, &ctx);
+        let serial = |h: &Harness| h.app.distances_measuring.as_ref().map(|m| m.serial);
+        let started = serial(&h);
+        super::tick(&mut h.app, &ctx);
+        assert!(started.is_some() && serial(&h) == started, "goes on beside the active view");
+        assert!(super::cancel(&mut h.app) && stands(&mut h) == Some((false, true)), "stopped where it shows");
+        super::settle(&mut h);
+        super::tick(&mut h.app, &ctx);
+        assert!(h.app.distances_measuring.is_none(), "and not started again");
+        ask(&mut h, 1.0);
+        super::settle(&mut h);
+        assert_eq!(stands(&mut h), Some((true, false)));
+        assert!(h.app.session.compare_map_asked().is_none(), "the active view shows what it did");
+        // The same in a window of its own.
+        h.app.docs.views.set_layout(Preset::Single);
+        ask(&mut h, 0.9);
+        super::tick(&mut h.app, &ctx);
+        assert!(h.app.distances_measuring.is_none(), "not on the screen");
+        h.app.run("tab.view.move_to_window", json!({"view": second})).unwrap();
+        assert!(h.app.docs.views.get(second).is_none());
+        super::settle(&mut h);
+        assert_eq!(stands(&mut h), Some((true, false)));
     }
 
     /// The range is fitted until one is typed, and each field of the card changes that field alone;
@@ -622,5 +722,54 @@ mod tests {
         h.app.start("inspect.compare");
         super::settle(&mut h);
         assert!(h.app.session.distances_kept().is_some());
+    }
+
+    /// Esc stops what the view shows: this map's measuring, though a Thickness analysis chosen before
+    /// it is still measuring, which the next Esc stops.
+    #[test]
+    fn escape_stops_the_map_before_an_older_thickness_analysis() {
+        let mut h = two_blocks();
+        let ctx = h.ctx.clone();
+        h.app.run("inspect.thickness", json!({})).unwrap();
+        crate::thickness_job::tick(&mut h.app, &ctx);
+        h.app.run("inspect.compare", json!({"map": {"only": true}, "spacing": 0.02})).unwrap();
+        super::tick(&mut h.app, &ctx);
+        let stopped = |h: &Harness| {
+            let map = h.app.distances_measuring.as_ref().map(|m| m.job.progress.is_cancelled());
+            (map, h.app.thickness_measuring.as_ref().map(|m| m.job.progress.is_cancelled()))
+        };
+        assert_eq!(stopped(&h), (Some(false), Some(false)));
+        let key = |pressed| egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        h.app.session.selection.clear();
+        h.frame_with(vec![key(true), key(false)]);
+        assert!(h.app.session.distances_stopped());
+        assert_ne!(stopped(&h).1, Some(true), "the older one goes on");
+    }
+
+    /// How a measuring ended is in the list of operations: stopped by hand, refused with the
+    /// reason, here a body deleted meanwhile, or done.
+    #[test]
+    fn the_operation_says_how_the_measuring_ended() {
+        let mut h = two_blocks();
+        let mut ended = |spacing: f64, meanwhile: &dyn Fn(&mut Harness)| {
+            h.app.run("inspect.compare", json!({"a": "New", "b": "Old", "map": {"only": true}, "spacing": spacing})).unwrap();
+            let ctx = h.ctx.clone();
+            super::tick(&mut h.app, &ctx);
+            let key = super::key(h.app.distances_measuring.as_ref().expect("a worker measures"));
+            h.call("ui.operations", json!({}));
+            meanwhile(&mut h);
+            super::settle(&mut h);
+            let listed = h.call("ui.operations", json!({}))["result"]["finished"].clone();
+            let row = listed.as_array().unwrap().iter().find(|row| row["key"] == key.as_str()).cloned();
+            row.unwrap_or_else(|| panic!("{key} is listed: {listed}"))
+        };
+        assert_eq!(ended(1.0, &|_| {})["outcome"], "done");
+        assert_eq!(ended(0.05, &|h| assert!(super::cancel(&mut h.app)))["outcome"], "cancelled");
+        let failed = ended(0.9, &|h| {
+            let old = h.app.session.doc.features[0].id;
+            h.app.run("timeline.delete", json!({"features": [old]})).unwrap();
+        });
+        assert_eq!(failed["outcome"], "failed", "{failed}");
+        assert!(failed.to_string().contains("no body `Old`"), "{failed}");
     }
 }
