@@ -13355,6 +13355,13 @@ fn tab_and_shift_tab_cross_settled_non_focusable_blocks_when_culled() {
         let item = match n {
             51 => Item::Notice { text: "Settled notice with no tab stop".into(), error: false },
             53 => Item::Plan(vec![("Verify bolt spacing".into(), "completed".into())]),
+            55 => Item::Permission {
+                key: 1,
+                title: "Plan".into(),
+                options: Vec::new(),
+                answer: Some("Approved".into()),
+                plan: Some("## ![Front](/no/such/file.png)".into()),
+            },
             _ => Item::Agent { thought: false, text: format!("Interactive message {n}") },
         };
         h.app.agent_chat.items.push(item);
@@ -13425,6 +13432,19 @@ fn tab_and_shift_tab_cross_settled_non_focusable_blocks_when_culled() {
         Some(52),
         "Shift+Tab must cross settled Plan back to previous interactive block"
     );
+
+    // And across an answered question (55) whose plan shows only a picture that can't be read.
+    let unreadable = |h: &crate::scenario::Harness| {
+        let plan = h.app.agent_chat.transcript_cache.answer_pictures.gallery(55, 0);
+        plan.is_some_and(|plan| plan.pictures.iter().map(Picture::look).eq([Look::Unreadable]))
+    };
+    assert!(until(&mut h, unreadable));
+    for next in [54, 56] {
+        h.app.agent_chat.transcript_cache.scroll_to_slot = Some(119);
+        h.frames(6);
+        tab(&mut h, egui::Modifiers::NONE);
+        assert_eq!(h.app.agent_chat.transcript_cache.focused_slot.map(|(_, s)| s), Some(next));
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

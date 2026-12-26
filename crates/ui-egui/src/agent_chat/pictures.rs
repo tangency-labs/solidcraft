@@ -511,6 +511,16 @@ impl AnswerPictures {
         Some((at, answer.files.get(at)?.found().cloned()))
     }
 
+    /// The file at `path` in the answer at `slot` is drawn as something to click: the picture, or
+    /// Show picture.
+    pub(super) fn clickable(&self, slot: u64, path: &str) -> bool {
+        let file = self.answers.get(&slot).and_then(|answer| answer.files.get(*answer.places.get(path)?));
+        file.and_then(Named::found).is_some_and(|found| match found {
+            Found::Asks(_) => true,
+            Found::Picture(picture) => matches!(picture.look(), Look::Sized(_)),
+        })
+    }
+
     /// A file is looked for in the next frame.
     pub(super) fn waiting(&self) -> bool {
         self.waiting

@@ -3712,7 +3712,9 @@ fn block_has_tab_stop(chat: &AgentChat, view: &PanelView, ctx: &egui::Context, n
         Item::Plan(_) | Item::Notice { .. } => false,
         Item::Permission { options, answer, plan, .. } => {
             (answer.is_none() && !options.is_empty())
-                || plan.as_deref().is_some_and(|p| super::markdown_view::has_tab_stop(ctx, chat.slot(n) as usize, p))
+                || plan
+                    .as_deref()
+                    .is_some_and(|p| super::markdown_view::has_tab_stop(ctx, chat.slot(n) as usize, p, &chat.transcript_cache.answer_pictures))
         }
         Item::Approval { id, answer, .. } => answer.is_none() || chat.held.iter().any(|held| held.id == *id && held.review.is_some()),
         Item::Changes { revision, history, undone, .. } => {

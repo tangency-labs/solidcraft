@@ -77,17 +77,19 @@ fn blocks(ctx: &egui::Context, slot: usize, src: &str) -> Arc<Vec<Block>> {
 }
 
 /// Whether rendering `src` with [`show_with_entities`] produces any keyboard Tab stop
-/// (fenced code Copy button, hyperlink or picture) when screen-reader label focus is off.
-pub(super) fn has_tab_stop(ctx: &egui::Context, slot: usize, src: &str) -> bool {
-    let has_link = |spans: &[Span]| spans.iter().any(|s| matches!(s, Span::Link { .. } | Span::Image { .. }));
+/// (fenced code Copy button, hyperlink, picture or its **Show picture**) when screen-reader label
+/// focus is off.
+pub(super) fn has_tab_stop(ctx: &egui::Context, slot: usize, src: &str, pictures: &AnswerPictures) -> bool {
+    let has_picture = |spans: &[Span]| images(spans).any(|(path, _)| pictures.clickable(slot as u64, path));
+    let has_link = |spans: &[Span]| spans.iter().any(|s| matches!(s, Span::Link { .. })) || has_picture(spans);
     blocks(ctx, slot, src).iter().any(|block| match block {
         Block::Code { .. } => true,
         Block::Paragraph(s) | Block::Quote(s) => has_link(s),
         Block::List { items, .. } => items.iter().any(|item| has_link(item)),
         Block::Table { header, rows, .. } => {
-            header.iter().any(|cell| images(cell).next().is_some()) || rows.iter().any(|row| row.iter().any(|cell| has_link(cell)))
+            header.iter().any(|cell| has_picture(cell)) || rows.iter().any(|row| row.iter().any(|cell| has_link(cell)))
         }
-        Block::Heading { spans, .. } => images(spans).next().is_some(),
+        Block::Heading { spans, .. } => has_picture(spans),
         Block::Pre(_) | Block::Rule => false,
     })
 }
