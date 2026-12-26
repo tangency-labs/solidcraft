@@ -72,6 +72,7 @@ impl Answer for Vec<[f64; 3]> {}
 impl Answer for Vec<Option<f64>> {}
 impl Answer for Vec<Option<Result<FaceCentroid>>> {}
 impl Answer for Vec<Vec<Option<f64>>> {}
+impl Answer for Vec<Option<(f64, usize)>> {}
 impl Answer for Vec<Result<PointClass>> {}
 impl Answer for Vec<Result<PointLocation>> {}
 impl Answer for Vec<f64> {}
@@ -2258,6 +2259,34 @@ impl Body {
             .collect::<Result<Vec<_>>>()?;
         with_body("face_distances_within", self, |k, b| {
             q::faces_closest_distances_within(k, b, BrepId::from_index(0), &faces, &points, reach)
+        })
+    }
+
+    /// For each of `points`, the record face nearest it and its distance (the first face of
+    /// equals), by the exact distance to each face as it is trimmed, looked for as far as
+    /// `farthest`, or however far the point is with `None`. `None` for a point no face answers.
+    /// Only the faces near a point are measured
+    /// ([`solidcore::query::api_queries::nearest_faces`]).
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for a coordinate that is not finite; the kernel's refusal of a
+    /// `farthest` that is not finite and at least zero; any other kernel error. One point the
+    /// kernel fails on fails the call.
+    pub fn nearest_faces(
+        &self,
+        order: &Order,
+        points: &[[f64; 3]],
+        farthest: Option<f64>,
+    ) -> Result<Vec<Option<(f64, usize)>>> {
+        let faces = (0..order.faces.len())
+            .map(|f| order::face(order, f))
+            .collect::<Result<Vec<_>>>()?;
+        let points = points
+            .iter()
+            .map(|p| point(*p))
+            .collect::<Result<Vec<_>>>()?;
+        with_body("nearest_faces", self, |k, b| {
+            q::nearest_faces(k, b, BrepId::from_index(0), &faces, &points, farthest)
         })
     }
 
@@ -4770,6 +4799,75 @@ pub(crate) mod tests {
     use super::*;
     use crate::{make_box, session};
     use solidcore::surface::surface::SurfaceKind;
+
+    /// Forty 8 x 8 tiles on z = 0, 10 apart along x, answered as measuring every face answers:
+    /// 0.5 above each tile's middle that tile is 0.5 away. In the middle of the 2 mm gap two tiles
+    /// are 1 away and the first is taken. Far past the last tile's edge at x = 398, at x = 100398,
+    /// that tile is 100000 away, unless the farthest reach stops short of it.
+    #[test]
+    fn the_nearest_faces_are_those_every_face_measured_gives() {
+        use crate::sweep::{planar_faces, Curve};
+        let tiles: Vec<Curve> = (0..40)
+            .flat_map(|i| {
+                let x = 10.0 * f64::from(i);
+                let c = [
+                    [x, 0.0, 0.0],
+                    [x + 8.0, 0.0, 0.0],
+                    [x + 8.0, 8.0, 0.0],
+                    [x, 8.0, 0.0],
+                ];
+                (0..4).map(move |k| Curve::Line {
+                    start: c[k],
+                    end: c[(k + 1) % 4],
+                })
+            })
+            .collect();
+        let b = planar_faces(&tiles).unwrap();
+        let (_, order) = b.to_record().unwrap();
+        assert_eq!(order.faces.len(), 40);
+        let every = |points: &[[f64; 3]]| -> Vec<Option<(f64, usize)>> {
+            let rows = b.face_distances_within(&order, points, 1e6).unwrap();
+            (0..points.len())
+                .map(|j| {
+                    let of = |(f, r): (usize, &Vec<Option<f64>>)| Some((r[j]?, f));
+                    rows.iter()
+                        .enumerate()
+                        .filter_map(of)
+                        .min_by(|a, b| a.0.total_cmp(&b.0))
+                })
+                .collect()
+        };
+        let above: Vec<[f64; 3]> = (0..40)
+            .map(|i| [10.0 * f64::from(i) + 4.0, 4.0, 0.5])
+            .collect();
+        let found = b.nearest_faces(&order, &above, None).unwrap();
+        assert_eq!(found, every(&above));
+        assert!(
+            found
+                .iter()
+                .all(|f| f.is_some_and(|(d, _)| (d - 0.5).abs() < 1e-9)),
+            "{found:?}"
+        );
+        let odd = [[9.0, 4.0, 0.0], [100_398.0, 4.0, 0.0], [4.0, 4.0, 30.0]];
+        let found = b.nearest_faces(&order, &odd, None).unwrap();
+        assert_eq!(found, every(&odd));
+        for (f, want) in found.iter().zip([1.0, 100_000.0, 30.0]) {
+            assert!(
+                f.is_some_and(|(d, _)| (d - want).abs() < 1e-6),
+                "{f:?} vs {want}"
+            );
+        }
+        assert_eq!(
+            b.nearest_faces(&order, &odd[1..2], Some(50.0)).unwrap(),
+            [None]
+        );
+        assert_eq!(b.nearest_faces(&order, &[], None).unwrap(), []);
+        assert_eq!(
+            b.nearest_faces(&order, &[[f64::NAN, 0.0, 0.0]], None),
+            Err(Error::Argument)
+        );
+        assert!(b.nearest_faces(&order, &odd, Some(f64::INFINITY)).is_err());
+    }
 
     /// A diagonal starts at the top corner. Its perpendicular run goes toward
     /// negative X, where a second plate can support the end of the run.

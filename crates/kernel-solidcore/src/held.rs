@@ -1194,7 +1194,9 @@ mod tests {
         for p in points {
             let want = drilled.face_and_dist_at(p, 0.05).map(|(d, f)| (d.to_bits(), f));
             assert_eq!(refusing.face_and_dist_at(p, 0.05).map(|(d, f)| (d.to_bits(), f)), want, "{p:?}: the record answers");
+            assert_eq!(refusing.nearest_face(p), drilled.nearest_face(p), "{p:?}: the record's nearest face");
         }
+        assert_eq!(refusing.nearest_distances(&points), drilled.nearest_distances(&points), "the record's distances");
         assert!(refusing.held_record_reads().is_some_and(|(made, _)| made), "the refusal had the record answer");
     }
 

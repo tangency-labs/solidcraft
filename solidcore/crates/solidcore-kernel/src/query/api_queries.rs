@@ -1747,6 +1747,8 @@ pub(crate) mod forced {
         static SHAPE: RefCell<Option<(usize, SolidError)>> = const { RefCell::new(None) };
         /// Fail the solve of this (face index, point index) pair.
         static SOLVE: RefCell<Option<(usize, usize, SolidError)>> = const { RefCell::new(None) };
+        /// How many pairs were solved on this thread.
+        pub(crate) static SOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     /// Clears both forced failures when it is dropped, so one test cannot leak into another.
@@ -1786,6 +1788,7 @@ pub(crate) mod forced {
 
     /// `r`, or the forced failure of pair (`face`, `point`)'s solve.
     pub(crate) fn on_solve<T>(face: usize, point: usize, r: Result<T>) -> Result<T> {
+        SOLVES.with(|n| n.set(n.get() + 1));
         match SOLVE.with(|c| {
             c.borrow()
                 .as_ref()
@@ -1886,6 +1889,98 @@ pub fn faces_closest_distances_within(
             }
         }
         out.push(row);
+    }
+    Ok(out)
+}
+
+/// How many distances one pass of [`nearest_faces`] may hold: one per face per point.
+const NEAREST_TABLE: usize = 65_536;
+
+/// For each of `points`, the face of `faces` nearest it, by its index there, and its distance (the
+/// first of equals), as [`faces_closest_distances_within`] measures them; `None` for a point no
+/// face answers (not upstream).
+///
+/// Asked at a growing reach: 1, then eight times farther each time, so a face far from every point
+/// is never measured. A face skipped lies past the reach by its box, and may measure nearer than
+/// its box by the tolerance of the faces and edges: a face nearer than the reach by the loosest of
+/// those is the nearest of all. The last reach is `farthest`, and whatever it answers is taken;
+/// `None` covers the whole B-rep however far the points are.
+///
+/// # Errors
+///
+/// [`QueryFailure::InvalidReach`] for a `farthest` that is not finite and at least zero;
+/// [`SolidError::InvalidInput`] for a non-finite point when there is no `farthest`; those of the
+/// box, the tolerances and [`faces_closest_distances_within`].
+pub fn nearest_faces(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    id: BrepId,
+    faces: &[FaceId],
+    points: &[Point3],
+    farthest: Option<f64>,
+) -> Result<Vec<Option<(f64, usize)>>> {
+    if farthest.is_some_and(|f| !f.is_finite() || f < 0.0) {
+        return Err(SolidError::query(OP, QueryFailure::InvalidReach));
+    }
+    let mut out = vec![None; points.len()];
+    if points.is_empty() {
+        return Ok(out);
+    }
+    let mut margin = 0.0_f64;
+    for &f in faces {
+        margin = margin.max(face_reach_tolerance(brep, f)?);
+    }
+    for (_, e) in brep.edges().iter() {
+        margin = margin.max(e.tolerance);
+    }
+    let (limit, whole) = if let Some(f) = farthest {
+        (f, None)
+    } else {
+        let x = brep_bounding_box(k, brep, false)?;
+        let (lo, hi) = (x.min(), x.max());
+        (box_max_distance_to_point(lo, hi, lo)?, Some((lo, hi)))
+    };
+    let batch = (NEAREST_TABLE / faces.len().max(1)).max(1);
+    for (points, out) in points.chunks(batch).zip(out.chunks_mut(batch)) {
+        let mut open: Vec<(usize, Point3)> = points.iter().copied().enumerate().collect();
+        let mut reach = 1.0;
+        while !open.is_empty() {
+            let last = reach >= limit;
+            if last {
+                reach = limit;
+                if let Some((lo, hi)) = whole {
+                    let mut far = 0.0_f64;
+                    for (_, p) in &open {
+                        far = far.max(box_max_distance_to_point(lo, hi, *p)?);
+                    }
+                    // past the box's far corner, with the box's own size to spare
+                    reach += far;
+                }
+            }
+            let at: Vec<Point3> = open.iter().map(|(_, p)| *p).collect();
+            let rows = faces_closest_distances_within(k, brep, id, faces, &at, reach)?;
+            let mut best: Vec<Option<(f64, usize)>> = vec![None; at.len()];
+            for (face, row) in rows.into_iter().enumerate() {
+                for (best, d) in best.iter_mut().zip(row) {
+                    let Some(d) = d else { continue };
+                    if best.is_none_or(|(b, _)| d.total_cmp(&b).is_lt()) {
+                        *best = Some((d, face));
+                    }
+                }
+            }
+            let mut left = Vec::new();
+            for ((i, p), best) in open.into_iter().zip(best) {
+                if last || best.is_some_and(|(d, _)| d + margin <= reach) {
+                    if let Some(slot) = out.get_mut(i) {
+                        *slot = best;
+                    }
+                } else {
+                    left.push((i, p));
+                }
+            }
+            open = left;
+            reach *= 8.0;
+        }
     }
     Ok(out)
 }
@@ -3795,6 +3890,63 @@ mod tests {
             QueryFailure::EdgeWithoutCurve,
             SM_ERR,
         );
+    }
+
+    /// [`nearest_faces`] solves only the faces near a point. Half a millimetre outside the middle of
+    /// each face of a 100 mm cube, the other faces are 50 away: 6 solves, not 36, and each face 0.5
+    /// away. A point 1000 past the face x = 100 finds it at 1000, and nothing within 50.
+    #[test]
+    fn the_nearest_faces_are_found_by_solving_only_those_near_a_point() {
+        let mut k = Kernel::default();
+        let s = 100.0;
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, s, s, s).unwrap();
+        let faces = get_faces(&b).unwrap();
+        let id = BrepId::from_index(0);
+        let points = [
+            Point3::new(-0.5, 50.0, 50.0),
+            Point3::new(100.5, 50.0, 50.0),
+            Point3::new(50.0, -0.5, 50.0),
+            Point3::new(50.0, 100.5, 50.0),
+            Point3::new(50.0, 50.0, -0.5),
+            Point3::new(50.0, 50.0, 100.5),
+        ];
+        for farthest in [None, Some(1e4)] {
+            let before = forced::SOLVES.with(std::cell::Cell::get);
+            let found = nearest_faces(&mut k, &mut b, id, &faces, &points, farthest).unwrap();
+            assert_eq!(forced::SOLVES.with(std::cell::Cell::get) - before, 6);
+            let mut on: Vec<usize> = found
+                .iter()
+                .map(|f| {
+                    let (d, face) = f.unwrap();
+                    assert!((d - 0.5).abs() < 1e-9, "{d}");
+                    face
+                })
+                .collect();
+            on.sort_unstable();
+            assert_eq!(on, [0, 1, 2, 3, 4, 5]);
+        }
+        let far = [Point3::new(1100.0, 50.0, 50.0)];
+        let found = nearest_faces(&mut k, &mut b, id, &faces, &far, None).unwrap();
+        assert!(
+            found[0].is_some_and(|(d, _)| (d - 1000.0).abs() < 1e-6),
+            "{found:?}"
+        );
+        let near = nearest_faces(&mut k, &mut b, id, &faces, &far, Some(50.0)).unwrap();
+        assert_eq!(near, [None]);
+        // a wrong limit is refused whether or not there are points to ask for
+        for points in [&far[..], &[]] {
+            for limit in [-1.0, f64::NAN, f64::INFINITY] {
+                let e = nearest_faces(&mut k, &mut b, id, &faces, points, Some(limit)).unwrap_err();
+                assert_eq!(e.query_failure(), Some(&QueryFailure::InvalidReach));
+            }
+        }
+        for limit in [None, Some(50.0)] {
+            assert_eq!(
+                nearest_faces(&mut k, &mut b, id, &faces, &[], limit).unwrap(),
+                []
+            );
+        }
     }
 
     /// Both call sites of [`faces_closest_distances_within`] read a kernel status as no answer
