@@ -305,13 +305,12 @@ fn judge(
         return Ok(None);
     }
     let (t1, t2) = (b.edge(e1)?.tolerance, b.edge(e2)?.tolerance);
-    let (keep, gone) = match (common.contains(&e1), common.contains(&e2)) {
+    let first = match (common.contains(&e1), common.contains(&e2)) {
         (true, true) => return Ok(None),
-        (true, false) => (e1, e2),
-        (false, true) => (e2, e1),
-        (false, false) if t1 <= t2 => (e1, e2),
-        (false, false) => (e2, e1),
+        (false, false) => t1 <= t2,
+        (first, _) => first,
     };
+    let (keep, gone) = if first { (e1, e2) } else { (e2, e1) };
     let (Some(keeps), Some(goes)) = (
         other_face_edge_uses(b, keep, face)?,
         other_face_edge_uses(b, gone, face)?,
