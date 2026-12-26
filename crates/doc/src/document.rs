@@ -939,6 +939,12 @@ pub struct Extent {
 }
 
 impl Extent {
+    /// Whether this is a symmetric extent with a To Object: the first side runs to the object and
+    /// the other as far the other way from the start (#11431).
+    pub fn symmetric_to_object(&self) -> bool {
+        self.to.is_some() && self.direction == Direction::Symmetric && self.distance2.is_none()
+    }
+
     /// Which of the To, From and second side's To picks name a face, in that order, as the
     /// feature's `face_names` hold them: a point on a construction plane or point names none.
     pub fn named_picks(&self) -> [bool; 3] {

@@ -90,7 +90,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "faces?: [[x,y,z],…] (coplanar faces of one body); ",
             "face_body?: name (whose face, where faces of several bodies meet at the point); ",
             "fixed?: true (with face or faces: start on the face's plane as a fixed plane, which won't follow later changes to the face; for a face whose history can't keep an attachment, such as a converted mesh's); ",
-            "direction?: positive|negative|symmetric (distance is total thickness, split evenly around the start plane); ",
+            "direction?: positive|negative|symmetric (distance is total thickness, split evenly around the start plane; symmetric with `to`: each side is as long as the way to the object, which must be level with the sketch: a point, or a face or plane parallel to it); ",
             "convention?: total_distance|legacy_per_side (how a symmetric distance is read; default total_distance, split evenly around the start plane; legacy_per_side: the distance on each side, as older symmetric extrudes keep); ",
             "distance2?: expr (Two Sides: a second distance on the side direction leaves free, the first side may be through_all or to; with direction: negative the first side goes against the normal and distance2 along it; a negative distance only turns its own side over); ",
             "through_all2?: bool (Two Sides: the second side runs through all, instead of distance2); ",
@@ -700,7 +700,9 @@ fn grouped_face(p: &Value) -> Option<Vec3> {
 /// [`auto_operation`] probing the model `st`, which is in the frame of the component `frame`
 /// (the root's for the placed model): a construction plane To / From Object is read there.
 fn auto_operation_in(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, frame: u64) -> Option<&'static str> {
-    let symmetric = p.get("to").is_none() && str_(p, "direction").is_some_and(|d| d.eq_ignore_ascii_case("symmetric"));
+    // To Object goes both ways too, but not with a second distance, as the evaluator builds it (#11431).
+    let symmetric =
+        (p.get("to").is_none() || expr(p, "distance2").is_none()) && str_(p, "direction").is_some_and(|d| d.eq_ignore_ascii_case("symmetric"));
     // Imported face groups can belong to a child of an empty active component.
     // Probe in the same coordinate frame as the face picks.
     let grouped = grouped_face(p);

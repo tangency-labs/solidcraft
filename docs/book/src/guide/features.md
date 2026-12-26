@@ -231,6 +231,10 @@ plane or the point it follows. Scripts and MCP give them as `to: {plane: "Target
 plane's name) and `to: {construct_point: "P1"}`, and the same for `from`. With **Two Sides**,
 scripts and MCP give the second side's To Object the same way, as `to2`. The second side ends on
 a level, so it takes a plane parallel to the sketch or a point; a plane at a slant is refused.
+With **Symmetric**, the extrusion runs to the object and as far the other way from its start, so
+To Object also needs a face or plane parallel to the sketch, a vertex or a point; a curved or
+slanted one is refused. Extrusions saved as Symmetric with To Object by an earlier release were
+built on one side only, and open as **One Side**.
 
 **To Next** (Extent Type, or `to_next: true` in scripts) runs each part of the profile on, one
 way, until it first meets a face of a solid body, so a boss grows up to a curved wall, a stepped

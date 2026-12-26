@@ -24929,6 +24929,14 @@ fn feature_tools_with_constructor(
             let curved = curved_face(&tst, to_end_face, Some(n))
                 .filter(|_| toward_to && from_to.is_none())
                 .filter(|_| !to_end_face.is_some_and(|face| runs_along(&tst, face, n) && !meets_footprint(&tst, face, &ss.plane, &regions)));
+            // The other side of a symmetric extrude ends on a level, as far from the start as the
+            // object: an end that follows a curved or slanted face has no one distance to repeat.
+            let symmetric_to = extent.symmetric_to_object();
+            if symmetric_to && (curved.is_some() || from_to.is_some() || to_slanted.is_some()) {
+                return Err(DocError::Invalid(
+                    "not supported yet: Symmetric with To Object on a curved face or a face not parallel to the sketch, or with From Object on a slanted face; pick a face or plane parallel to the sketch, a vertex or a point, or use One Side".into(),
+                ));
+            }
             let to_offset = match (&extent.to, &extent.to_offset) {
                 (Some(_), Some(e)) => val(vals, e, Kind::Length)?,
                 _ => 0.0,
@@ -25031,9 +25039,8 @@ fn feature_tools_with_constructor(
                 (Some(e), Some(_)) => val(vals, e, Kind::Angle)?,
                 (None, _) => taper,
             };
-            // Both ways from the start: a second distance, or symmetric (To Object makes a
-            // symmetric extrude one-sided, as on the straight path below).
-            let two_ways = extent.distance2.is_some() || (extent.to.is_none() && extent.direction == crate::Direction::Symmetric);
+            // Both ways from the start: a second distance, or symmetric.
+            let two_ways = extent.distance2.is_some() || extent.direction == crate::Direction::Symmetric;
             if (taper != 0.0 || taper2 != 0.0) && extent.extend_to_face && curved.is_some() {
                 return Err(DocError::Invalid("not supported yet: extending the To face with a taper".into()));
             }
@@ -25046,7 +25053,7 @@ fn feature_tools_with_constructor(
                         Some(e) => val(vals, e, Kind::Length)?,
                         None => 0.0,
                     };
-                let direction = if extent.to.is_some() { crate::Direction::Positive } else { extent.direction };
+                let direction = if extent.to.is_some() && !symmetric_to { crate::Direction::Positive } else { extent.direction };
                 // As the straight path tells a symmetric offset (refused there with a second side).
                 if direction == crate::Direction::Symmetric && extent.symmetric_offset && base.abs() > 1e-9 {
                     return Err(DocError::Invalid("not supported yet: a taper with symmetric offset".into()));
@@ -25330,8 +25337,8 @@ fn feature_tools_with_constructor(
                     Some(e) => val(vals, e, Kind::Length)?,
                     None => 0.0,
                 };
-            // To Object gives a signed distance from the start: one side only.
-            let direction = if extent.to.is_some() { crate::Direction::Positive } else { extent.direction };
+            // To Object gives a signed distance from the start: one side only, unless symmetric.
+            let direction = if extent.to.is_some() && !symmetric_to { crate::Direction::Positive } else { extent.direction };
             let (a, b) = extent_sides(vals, extent, d, direction, second_end)?;
             // To a curved face with a second distance: the face ends side one only, the way the
             // To object lies (`d`'s sign). Side two keeps its own extent, built apart from the
@@ -25405,6 +25412,14 @@ fn feature_tools_with_constructor(
             }
             if is_symmetric_offset && extent.from.is_some() {
                 return Err(DocError::Invalid("not supported yet: symmetric offset with From Object".into()));
+            }
+            // Each side starts the offset away from the sketch and runs on away from it: an object
+            // back across the sketch from the start is on neither side's way.
+            if is_symmetric_offset && symmetric_to && off * d < 0.0 {
+                return Err(DocError::Invalid(
+                    "the To object must lie past the start offset, on the same side of the sketch; change the sign or size of the start offset"
+                        .into(),
+                ));
             }
             let symmetric_intervals = is_symmetric_offset.then(|| cad_geom::extrude::symmetric_offset_intervals(off, hi));
             // Through all, the tool is the same straight prism, run past the bodies: its interval is
@@ -27728,8 +27743,8 @@ pub(crate) fn extent_sides(
         (None, crate::Direction::Positive) => (0.0, d),
         (None, crate::Direction::Negative) => (-d, 0.0),
         (None, crate::Direction::Symmetric) => {
-            // Through All is a reach computed from target bodies, not an entered total.
-            let half = if extent.through_all { d } else { extent.convention.symmetric_half_distance(d) };
+            // Through All and To Object are reaches read from the model, not an entered total.
+            let half = if extent.through_all || extent.to.is_some() { d } else { extent.convention.symmetric_half_distance(d) };
             (-half, half)
         }
     })
