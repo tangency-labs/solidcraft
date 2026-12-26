@@ -5497,6 +5497,9 @@ pub enum ExtendTo {
 pub enum FilletStyle {
     #[default]
     Constant,
+    /// A constant round replacing a straight chamfer. The face picks are its two
+    /// planar supports followed by the named chamfer face to heal on rebuild.
+    AcrossChamfer,
     /// Replace a flat end with a round tangent to the end and both parallel sides.
     FullRound,
     /// `radius` is the chord: the width across the blend.
@@ -5568,7 +5571,7 @@ impl FilletStyle {
     /// What the feature's `radius` is in this style (the label of its parameter).
     pub fn radius_label(&self) -> &'static str {
         match self {
-            FilletStyle::Constant | FilletStyle::FullRound => "Radius",
+            FilletStyle::Constant | FilletStyle::AcrossChamfer | FilletStyle::FullRound => "Radius",
             FilletStyle::Curvature => "Equivalent radius",
             FilletStyle::Chord => "Chord length",
             FilletStyle::TwoDistance { .. } => "Distance 1",
