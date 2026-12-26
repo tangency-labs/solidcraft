@@ -6153,7 +6153,7 @@ fn a_ball_on_the_end_of_a_slightly_tilted_tube_unions_and_intersects() {
             (BooleanOp::Intersect, tube + 4.0 * PI / 3.0 - union),
         ] {
             let made = || boolean(body(key), body("ball"), op);
-            let r = solidcore_ops::session::settling_tilted_tubes(made, made, Result::is_ok);
+            let r = session::settling_tilted_tubes(made, made, Result::is_ok);
             let r = match r {
                 Ok(Some(r)) => r,
                 Ok(None) => panic!("{deg}° {op:?}: empty"),
