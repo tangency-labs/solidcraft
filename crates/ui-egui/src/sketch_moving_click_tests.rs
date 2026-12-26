@@ -529,6 +529,13 @@ fn chain_with_a_line(on: bool) -> Harness {
     h
 }
 
+/// [`chain_with_a_line`] with the Line tool's pen shake, which starts off, switched on.
+fn chain_with_pen_shake(on: bool) -> Harness {
+    let mut h = chain_with_a_line(on);
+    h.app.preferences.line_pen_shake_tangent_arc = true;
+    h
+}
+
 /// #10653: Tangent Arc's first click on a line between its ends is refused at once, with the
 /// tool's hint as the error, and picks nothing; a click on the line's end starts the arc.
 #[test]
@@ -1370,7 +1377,7 @@ fn pen_wiggle_coalesced_samples_count_but_predictions_and_cancelled_contacts_do_
 #[test]
 fn an_unshaken_pen_stroke_from_the_chain_end_draws_one_line() {
     use crate::input_sources::Phase;
-    let mut h = chain_with_a_line(false);
+    let mut h = chain_with_pen_shake(false);
     let a = pen_wiggle_screen(&mut h, [0.0, 0.0]);
     let b = pen_wiggle_screen(&mut h, [20.0, 15.0]);
     pen_wiggle_frame(&mut h, Phase::Down, a, 0.0);
@@ -1389,7 +1396,7 @@ fn an_unshaken_pen_stroke_from_the_chain_end_draws_one_line() {
 fn pen_wiggle_changes_the_live_chain_and_mode_chip_then_lift_places_one_arc() {
     use crate::input_sources::{Phase, PointerFrame, Source};
     use egui::{Event, PointerButton, Pos2};
-    let mut h = chain_with_a_line(false);
+    let mut h = chain_with_pen_shake(false);
     let screen = |h: &mut Harness, at| {
         let p = h.call("ui.at", json!({"sketch":at}))["result"].clone();
         Pos2::new(p[0].as_f64().unwrap() as f32, p[1].as_f64().unwrap() as f32)
@@ -1485,30 +1492,33 @@ fn pen_wiggle_frame(h: &mut Harness, phase: crate::input_sources::Phase, p: egui
 fn pen_wiggle_a_shake_in_the_air_between_taps_switches() {
     use crate::input_sources::{Phase, PointerFrame, Source};
     use egui::Event;
-    let mut h = chain_with_a_line(false);
-    let b = pen_wiggle_screen(&mut h, [20., 15.]);
     let hover = |h: &mut Harness, p: egui::Pos2, time: f64| {
         let mut e = wiggle_event(Source::Pen, Phase::Move, p, time);
         e.buttons = 0;
         h.frame_with_input(vec![Event::PointerMoved(p)], PointerFrame { events: vec![e], ..Default::default() });
     };
-    // Moving over to where the next point goes is not a shake.
-    for i in 0..40 {
-        hover(&mut h, b + egui::vec2(-40. + i as f32, 0.), i as f64 * 0.008);
+    for on in [false, true] {
+        // Off is a default install.
+        let mut h = if on { chain_with_pen_shake(false) } else { chain_with_a_line(false) };
+        let b = pen_wiggle_screen(&mut h, [20., 15.]);
+        // Moving over to where the next point goes is not a shake.
+        for i in 0..40 {
+            hover(&mut h, b + egui::vec2(-40. + i as f32, 0.), i as f64 * 0.008);
+        }
+        assert_eq!(tool(&h), Some("sketch.line"));
+        for i in 0..30 {
+            let phase = (i % 22) as f32 / 11.;
+            let y = 18. * if phase <= 1. { phase } else { 2. - phase };
+            hover(&mut h, b + egui::vec2(0., y), 0.4 + i as f64 * 0.008);
+        }
+        assert_eq!(tool(&h), Some(if on { "sketch.arc.tangent" } else { "sketch.line" }), "shake option {on}");
     }
-    assert_eq!(tool(&h), Some("sketch.line"));
-    for i in 0..30 {
-        let phase = (i % 22) as f32 / 11.;
-        let y = 18. * if phase <= 1. { phase } else { 2. - phase };
-        hover(&mut h, b + egui::vec2(0., y), 0.4 + i as f64 * 0.008);
-    }
-    assert_eq!(tool(&h), Some("sketch.arc.tangent"));
 }
 
 #[test]
 fn pen_wiggle_a_short_shaken_stroke_is_an_arc_even_inside_the_pen_tap_distance() {
     use crate::input_sources::Phase;
-    let mut h = chain_with_a_line(false);
+    let mut h = chain_with_pen_shake(false);
     let at = h.call("ui.at", json!({"sketch":[0.,0.]}))["result"].clone();
     let a = egui::pos2(at[0].as_f64().unwrap() as f32, at[1].as_f64().unwrap() as f32);
     let b = a + egui::vec2(0., -10.);
@@ -1530,7 +1540,7 @@ fn pen_wiggle_a_short_shaken_stroke_is_an_arc_even_inside_the_pen_tap_distance()
 #[test]
 fn pen_wiggle_a_pause_after_a_small_shake_keeps_the_arc() {
     use crate::input_sources::Phase;
-    let mut h = chain_with_a_line(false);
+    let mut h = chain_with_pen_shake(false);
     let at = h.call("ui.at", json!({"sketch":[0.,0.]}))["result"].clone();
     let a = egui::pos2(at[0].as_f64().unwrap() as f32, at[1].as_f64().unwrap() as f32);
     let b = a + egui::vec2(0., -10.);
@@ -1587,7 +1597,7 @@ fn pen_wiggle_a_deferred_press_retains_its_reported_contact() {
     use crate::input_sources::{Phase, PointerFrame, Source};
     use egui::{Event, PointerButton};
     for batched in [false, true] {
-        let mut h = chain_with_a_line(false);
+        let mut h = chain_with_pen_shake(false);
         let a = pen_wiggle_screen(&mut h, [0., 0.]);
         let b = pen_wiggle_screen(&mut h, [20., 15.]);
         let mut reported = vec![wiggle_event(Source::Pen, Phase::Down, a, 0.0)];
@@ -1628,7 +1638,7 @@ fn pen_wiggle_two_shakes_in_one_frame_keep_both_switches() {
     use crate::input_sources::{Phase, PointerFrame, Source};
     use egui::Event;
     for coalesced in [false, true] {
-        let mut h = chain_with_a_line(false);
+        let mut h = chain_with_pen_shake(false);
         let a = pen_wiggle_screen(&mut h, [0., 0.]);
         let end = a + egui::vec2(20., 0.);
         pen_wiggle_frame(&mut h, Phase::Down, a, 0.0);
@@ -1657,7 +1667,7 @@ fn pen_wiggle_two_shakes_in_one_frame_keep_both_switches() {
 fn pen_wiggle_lost_contact_restores_the_line_chain_after_an_arc_switch() {
     use crate::input_sources::{Phase, PointerFrame};
     for hidden in [false, true] {
-        let mut h = chain_with_a_line(false);
+        let mut h = chain_with_pen_shake(false);
         let a = pen_wiggle_screen(&mut h, [0., 0.]);
         let b = pen_wiggle_screen(&mut h, [20., 15.]);
         pen_wiggle_frame(&mut h, Phase::Down, a, 0.0);
@@ -1682,7 +1692,7 @@ fn pen_wiggle_lost_contact_restores_the_line_chain_after_an_arc_switch() {
 #[test]
 fn pen_wiggle_a_typed_length_keeps_a_deliberate_line_switch_through_lift() {
     use crate::input_sources::{Phase, PointerFrame};
-    let mut h = chain_with_a_line(true);
+    let mut h = chain_with_pen_shake(true);
     leave_and_rest(&mut h, [0., 0.], REST);
     assert_eq!(tool(&h), Some("sketch.arc.tangent"));
     h.app.preferences.line_hover_tangent_arc = false;
@@ -1710,8 +1720,8 @@ fn pen_wiggle_a_typed_length_keeps_a_deliberate_line_switch_through_lift() {
 fn pen_shake_option_on_switches_to_an_arc_and_off_keeps_the_line() {
     use crate::input_sources::Phase;
     for on in [true, false] {
-        let mut h = chain_with_a_line(false);
-        h.app.preferences.line_pen_shake_tangent_arc = on;
+        // Off is a default install.
+        let mut h = if on { chain_with_pen_shake(false) } else { chain_with_a_line(false) };
         let a = pen_wiggle_screen(&mut h, [0., 0.]);
         let b = pen_wiggle_screen(&mut h, [20., 15.]);
         pen_wiggle_frame(&mut h, Phase::Down, a, 0.0);

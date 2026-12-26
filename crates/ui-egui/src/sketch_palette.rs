@@ -1478,12 +1478,12 @@ mod tests {
             h.settle();
             let row = crate::scenario::handle_at("sketch_palette:toggle:pen_shake_tangent_arc");
             assert_eq!(row.is_some(), pen_seen, "only pen users see the shake option");
-            assert!(h.app.preferences.line_pen_shake_tangent_arc, "on by default");
+            assert!(!h.app.preferences.line_pen_shake_tangent_arc, "off by default");
             if let Some(at) = row {
                 h.call("ui.click", json!({"x":at.x,"y":at.y}));
-                assert!(!h.app.preferences.line_pen_shake_tangent_arc, "the row turns the shake off");
+                assert!(h.app.preferences.line_pen_shake_tangent_arc, "the row turns the shake on");
                 h.call("ui.click", json!({"x":at.x,"y":at.y}));
-                assert!(h.app.preferences.line_pen_shake_tangent_arc, "and on again");
+                assert!(!h.app.preferences.line_pen_shake_tangent_arc, "and off again");
             }
         }
     }
