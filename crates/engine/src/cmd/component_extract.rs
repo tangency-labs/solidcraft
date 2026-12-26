@@ -215,6 +215,7 @@ fn prune_params(doc: &mut Document) {
         let mut used: BTreeSet<String> = BTreeSet::new();
         for f in &doc.features {
             used.extend(f.param_names.iter().cloned());
+            used.extend(f.suppress_expr.as_deref().into_iter().flat_map(references));
             used.extend(f.kind.expressions().into_iter().flat_map(references));
             if let FeatureKind::Sketch { sketch, .. } = &f.kind {
                 used.extend(sketch.dimension_params().into_iter().cloned());

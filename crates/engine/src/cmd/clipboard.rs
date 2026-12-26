@@ -579,6 +579,9 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         for pasted in &made {
             if let Some(f) = doc.feature_mut(pasted.id) {
                 f.kind.clone_expressions(&parameters);
+                if let Some(expr) = &mut f.suppress_expr {
+                    *expr = solidcraft_doc::clone_expression(expr, &parameters).into();
+                }
                 if let FeatureKind::Sketch { sketch, .. } = &mut f.kind {
                     super::clipboard_foreign::clone_sketch_word_and_pattern_expressions(sketch, &parameters);
                 }
@@ -608,6 +611,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             f.profile_frame = frame;
         }
     }
+    s.doc_mut().apply_suppression_expressions()?;
     s.refresh();
     let errors: Vec<PasteError> = made
         .iter()

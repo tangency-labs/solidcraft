@@ -10893,6 +10893,15 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
     if let Kind::SdfExport(f) = &d.kind {
         return crate::dialogs_sdf::run(app, f);
     }
+    if let Kind::SuppressExpression { feature, expr } = &d.kind {
+        let trimmed = expr.trim();
+        if !trimmed.is_empty() {
+            app.session.doc.eval_suppress_expr(trimmed).map_err(|e| e.to_string())?;
+        }
+        let params =
+            if trimmed.is_empty() { json!({"feature": feature, "expression": null}) } else { json!({"feature": feature, "expression": trimmed}) };
+        return app.run_heavy("timeline.suppress", params).map(|_| ());
+    }
     if let Kind::StepExport { named_selections, pmi, edition } = d.kind {
         // A keyboard confirmation can arrive while a save is holding the picker.
         if !crate::toolbar::FileAction::Export("step").enabled(app) {

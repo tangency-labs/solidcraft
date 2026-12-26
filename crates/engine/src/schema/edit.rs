@@ -886,8 +886,9 @@ pub enum SuppressChanged {
     Features {
         /// The features changed, by id.
         features: Vec<u64>,
-        /// Whether they are suppressed now.
-        suppressed: bool,
+        /// Whether they are suppressed now. Omitted when clearing expressions preserves mixed states.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        suppressed: Option<bool>,
     },
     /// Timeline folders were given.
     Folders {
@@ -898,8 +899,9 @@ pub enum SuppressChanged {
         /// The folders given, by id.
         #[schemars(with = "Vec<u64>")]
         groups: Vec<ObjectId>,
-        /// Whether they are suppressed now.
-        suppressed: bool,
+        /// Whether they are suppressed now. Omitted when clearing expressions preserves mixed states.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        suppressed: Option<bool>,
     },
 }
 

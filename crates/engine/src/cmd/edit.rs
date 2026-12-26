@@ -1761,7 +1761,10 @@ fn suppress(s: &mut Session, p: &Value) -> Result<Value> {
     let want = match (&expr_action, explicit_suppressed) {
         (ExprAction::Set(text), _) => s.doc.eval_suppress_expr(text).map_err(|e| bad(cmd, e.to_string()))?,
         (ExprAction::Clear, Some(b)) => b,
-        (ExprAction::Clear, None) => ids.iter().all(|id| s.doc.feature(*id).is_some_and(|f| f.suppressed)),
+        (ExprAction::Clear, None) => {
+            ids.iter().all(|id| s.doc.feature(*id).is_some_and(|f| f.suppressed))
+                && joints.iter().all(|id| s.doc.assembly.joints.iter().any(|joint| joint.id == *id && joint.suppressed))
+        }
         (ExprAction::KeepManual, Some(b)) => b,
         // Toggle: one feature flips; several are all suppressed unless all already are.
         (ExprAction::KeepManual, None) => {
@@ -1820,10 +1823,24 @@ fn suppress(s: &mut Session, p: &Value) -> Result<Value> {
         ExprAction::Set(text) => Some(text),
         _ => None,
     };
+    let reported_suppressed = if change_suppressed {
+        Some(want)
+    } else {
+        let mut states = ids
+            .iter()
+            .filter_map(|id| s.doc.feature(*id).map(|f| f.suppressed))
+            .chain(joints.iter().filter_map(|id| s.doc.assembly.joints.iter().find(|j| j.id == *id).map(|j| j.suppressed)));
+        match states.next() {
+            Some(first) if states.all(|st| st == first) => Some(first),
+            _ => None,
+        }
+    };
     let changed = match ids.as_slice() {
-        [id] if groups.is_empty() && p.get("features").is_none_or(Value::is_null) => SuppressChanged::One { feature: *id, suppressed: want },
-        _ if groups.is_empty() => SuppressChanged::Features { features: ids, suppressed: want },
-        _ => SuppressChanged::Folders { features: ids, joints, groups, suppressed: want },
+        [id] if groups.is_empty() && p.get("features").is_none_or(Value::is_null) => {
+            SuppressChanged::One { feature: *id, suppressed: reported_suppressed.unwrap_or(want) }
+        }
+        _ if groups.is_empty() => SuppressChanged::Features { features: ids, suppressed: reported_suppressed },
+        _ => SuppressChanged::Folders { features: ids, joints, groups, suppressed: reported_suppressed },
     };
     reply(cmd, TimelineSuppressResult { changed, expression, failing: Vec::new(), param_warnings: Vec::new() })
 }

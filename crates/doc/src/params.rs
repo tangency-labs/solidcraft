@@ -2300,20 +2300,28 @@ impl Document {
     }
 
     /// Re-evaluate every feature's `suppress_expr` against the design's current parameters and
-    /// update `suppressed` for each feature whose state changed. An expression that cannot be
-    /// evaluated (for example a missing parameter) leaves its feature unchanged. Returns
-    /// `(feature_id, suppressed)` for every feature that changed state.
-    pub fn apply_suppression_expressions(&mut self) -> Vec<(u64, bool)> {
+    /// update `suppressed` for each feature whose state changed. Features whose suppression is
+    /// driven by the active configuration (`configuration_suppression_targets`) keep the
+    /// configuration's precedence. Validates all applicable expressions before mutating any
+    /// feature so a failing expression (for example division by zero) is reported instead of
+    /// silently ignored. Returns `(feature_id, suppressed)` for every feature that changed state.
+    pub fn apply_suppression_expressions(&mut self) -> Result<Vec<(u64, bool)>> {
         if !self.features.iter().any(|f| f.suppress_expr.is_some()) {
-            return Vec::new();
+            return Ok(Vec::new());
         }
+        let config_driven: std::collections::BTreeSet<u64> =
+            if self.configs.active.is_some() { self.configuration_suppression_targets() } else { std::collections::BTreeSet::new() };
         let (values, _) = self.param_values();
         let mut updates = Vec::new();
         for f in &self.features {
             let Some(expr_str) = f.suppress_expr.as_deref() else { continue };
-            if let Ok(want) = self.eval_suppress_expr_with(expr_str, &values)
-                && f.suppressed != want
-            {
+            if config_driven.contains(&f.id) {
+                continue;
+            }
+            let want = self
+                .eval_suppress_expr_with(expr_str, &values)
+                .map_err(|e| DocError::Expr(format!("feature `{}` suppression expression: {e}", f.name)))?;
+            if f.suppressed != want {
                 updates.push((f.id, want));
             }
         }
@@ -2322,7 +2330,7 @@ impl Document {
                 f.suppressed = want;
             }
         }
-        updates
+        Ok(updates)
     }
 
     /// Evaluate all parameters: values (mm, rad, g, unit-less…) and errors by name. Errors name
@@ -4627,16 +4635,16 @@ mod user_group_tests {
             )
             .unwrap();
         // NX-style: > 0 keeps active (suppressed = false), <= 0 suppresses (suppressed = true).
-        assert_eq!(d.eval_suppress_expr("if(gt(len, 100 mm), 1, 0)").unwrap(), false);
-        assert_eq!(d.eval_suppress_expr("0").unwrap(), true);
-        assert_eq!(d.eval_suppress_expr("-5").unwrap(), true);
-        assert_eq!(d.eval_suppress_expr("1").unwrap(), false);
+        assert!(!d.eval_suppress_expr("if(gt(len, 100 mm), 1, 0)").unwrap());
+        assert!(d.eval_suppress_expr("0").unwrap());
+        assert!(d.eval_suppress_expr("-5").unwrap());
+        assert!(!d.eval_suppress_expr("1").unwrap());
         // Dimensioned result is refused.
         assert!(d.eval_suppress_expr("len").is_err());
         assert!(d.eval_suppress_expr("").is_err());
 
         d.feature_mut(id).unwrap().suppress_expr = Some("if(gt(len, 100 mm), 1, 0)".into());
-        assert!(d.apply_suppression_expressions().is_empty());
+        assert!(d.apply_suppression_expressions().unwrap().is_empty());
         assert!(!d.feature(id).unwrap().suppressed);
 
         // Parameter users include the feature's suppression expression.
@@ -4649,8 +4657,15 @@ mod user_group_tests {
 
         // Lowering plate_len below threshold suppresses the feature.
         d.change_param("plate_len", "80 mm", None, None).unwrap();
-        let switched = d.apply_suppression_expressions();
+        let switched = d.apply_suppression_expressions().unwrap();
         assert_eq!(switched, vec![(id, true)]);
         assert!(d.feature(id).unwrap().suppressed);
+
+        // Division by zero in a suppression expression returns an error instead of being ignored.
+        d.change_param("n", "1", Some(""), None).unwrap();
+        d.feature_mut(id).unwrap().suppress_expr = Some("1 / n".into());
+        assert_eq!(d.apply_suppression_expressions().unwrap(), vec![(id, false)]);
+        d.change_param("n", "0", None, None).unwrap();
+        assert!(d.apply_suppression_expressions().is_err());
     }
 }
