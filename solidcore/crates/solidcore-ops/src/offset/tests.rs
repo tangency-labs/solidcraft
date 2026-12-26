@@ -24810,7 +24810,9 @@ fn a_flat_moved_out_closes_a_side_hole_beside_any_number_of_holes_pockets_and_no
 /// the notch that is wide enough to take all of the notch's short side at the top. Moved out past
 /// the hole, the top meets that side again: it is moved with it, or refused, and never built
 /// without it (the volume came out 17.7 too small). The same goes for a chamfer narrower than the
-/// hole drilled square into it (the corner was filled over the hole, 0.4 too much).
+/// hole drilled square into it (the corner was filled over the hole, 0.4 too much), also where the
+/// top stops just past the place where the hole is as wide as the chamfer, and only the two ends
+/// of the chamfer are back (0.0006 too much).
 ///
 /// The expected volume is that of the same plate drawn at the new height.
 #[test]
@@ -24848,7 +24850,9 @@ fn a_flat_moved_out_past_a_hole_that_took_a_whole_side_of_its_outline_keeps_that
             turned(make_box([-1.768, -10.0, -1.0], [20.0, 20.0, 80.0]).unwrap()),
         );
         let start = -1.768 - depth;
-        cut(b, turned(x_cylinder(start, 0.0, 10.2, 2.9, 20.0)))
+        let b = cut(b, turned(x_cylinder(start, 0.0, 10.2, 2.9, 20.0)));
+        // the plate's other side has a hole that closes on the way
+        cut(b, x_cylinder(-5.0, 20.0, 10.6, 1.5, 10.0))
     };
     let mut wrong = Vec::new();
     for turn in [0.0, -0.222, 0.222] {
