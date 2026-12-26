@@ -618,6 +618,75 @@ fn coplanar_flat_panel_wall(
     matched == 1
 }
 
+/// Which of the panel's two faces the walls `group` reach, and whether they reach any other face
+/// but their own.
+fn meets(now: &Body, q: &Query, frame: &Rigid3, t: f64, group: &[usize], tol: f64) -> (bool, bool, bool) {
+    let size = now.size();
+    let (mut near, mut far, mut stray) = (false, false, false);
+    for &f in group {
+        let Some(face) = q.face_loops(f) else { continue };
+        for l in &face {
+            let TopoLoop::Edges(edges) = l else { continue };
+            for g in edges.iter().flat_map(|oe| q.edge_faces(oe.0 as usize)) {
+                if g == f || group.contains(&g) {
+                    continue;
+                }
+                let depth = match face_surface(now, g) {
+                    Some(FaceSurface::Plane { normal, point }) if normal.vec().cross(frame.z).len() * size <= tol => {
+                        Some((point - frame.shift).dot(frame.z))
+                    }
+                    _ => None,
+                };
+                match depth {
+                    Some(d) if d.abs() <= tol => near = true,
+                    Some(d) if (d - t).abs() <= tol => far = true,
+                    _ => stray = true,
+                }
+            }
+        }
+    }
+    (near, far, stray)
+}
+
+/// The cut's walls as they are read: those joined to each other, each with the pieces of the flat
+/// it reaches. An older cut can part the walls of one bore along a panel in two, one of them on
+/// that panel alone. Where it runs to the sheet's edge, the outline closes only between the two,
+/// so it is read with the walls that cross from that panel (#41033).
+fn wall_groups(
+    now: &Body,
+    q: &Query,
+    folded: &Folded<'_>,
+    pieces: &[(Piece, Region2)],
+    frames: &[Option<Rigid3>],
+    walls: &[usize],
+    t: f64,
+    tol: f64,
+    sag: f64,
+) -> std::result::Result<Vec<(Vec<usize>, BTreeSet<usize>)>, String> {
+    let (mut crossing, mut parted) = (Vec::new(), Vec::new());
+    for group in components(q, walls).map_err(|e| e.to_string())? {
+        let reach = reached(q, folded, &group, sag).map_err(|e| e.to_string())?;
+        let alone = match reach.iter().map(|k| pieces.get(*k).map(|p| p.0)).collect::<Vec<_>>().as_slice() {
+            [Some(Piece::Panel(p))] => frames.get(*p).copied().flatten(),
+            _ => None,
+        };
+        let runs_off = alone.is_some_and(|frame| {
+            group.iter().any(|f| matches!(lean(now, *f, &frame, t, tol), Lean::Lying(..))) && meets(now, q, &frame, t, &group, tol).2
+        });
+        if runs_off { &mut parted } else { &mut crossing }.push((group, reach));
+    }
+    for (group, reach) in parted {
+        match crossing.iter_mut().find(|(_, r): &&mut (Vec<usize>, BTreeSet<usize>)| r.len() > 1 && !r.is_disjoint(&reach)) {
+            Some((with, r)) => {
+                with.extend(group);
+                r.extend(reach);
+            }
+            None => crossing.push((group, reach)),
+        }
+    }
+    Ok(crossing)
+}
+
 /// What the cut takes through flat panel `name` (its frame `frame`, `t` thick) with each bore
 /// lying in it, and the walls of `here` (faces of `now`, the cut's in the panel) it is read from.
 /// A bore lying in the panel is a cylinder along it, ended by planes square to its axis. Its walls
@@ -651,31 +720,7 @@ fn lying(
         }) else {
             continue;
         };
-        // Which of the panel's two faces it reaches, and whether it reaches any other face but
-        // its own walls.
-        let (mut near, mut far, mut stray) = (false, false, false);
-        for &f in &group {
-            let Some(face) = q.face_loops(f) else { continue };
-            for l in &face {
-                let TopoLoop::Edges(edges) = l else { continue };
-                for oe in edges {
-                    for g in q.edge_faces(oe.0 as usize) {
-                        if g == f || group.contains(&g) {
-                            continue;
-                        }
-                        let depth = match face_surface(now, g) {
-                            Some(FaceSurface::Plane { normal, point }) if parallel(normal.vec(), frame.z) => Some((point - frame.shift).dot(frame.z)),
-                            _ => None,
-                        };
-                        match depth {
-                            Some(d) if d.abs() <= tol => near = true,
-                            Some(d) if (d - t).abs() <= tol => far = true,
-                            _ => stray = true,
-                        }
-                    }
-                }
-            }
-        }
+        let (near, far, stray) = meets(now, q, frame, t, &group, tol);
         if !(near && far) {
             return Err(format!(
                 "{NOT_SQUARE} and don't run through it on {name}: not supported yet (a rounded or chamfered face edge, a drill point)"
@@ -2651,8 +2696,8 @@ fn onto_panels(
             Some(fold) => face_to_face(&sk.sheet, fold, &dev, &pieces, t, &mut FlatWork::new()).map_err(|e| e.to_string())?,
             None => Vec::new(),
         };
-        for group in components(&qb, walls).map_err(|e| e.to_string())?.into_iter().filter(|_| flat.is_none()) {
-            let reach = reached(&qb, &folded, &group, sag).map_err(|e| e.to_string())?;
+        let groups = if flat.is_none() { wall_groups(now, &qb, &folded, &pieces, &frames, walls, t, tol, sag)? } else { Vec::new() };
+        for (group, reach) in groups {
             let piece = |k: &usize| pieces.get(*k).map(|p| p.0);
             let mut panels = reach.iter().map(|k| match piece(k) {
                 Some(Piece::Panel(i)) => Some(i),

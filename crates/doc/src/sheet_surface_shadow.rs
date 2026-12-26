@@ -848,7 +848,7 @@ pub(crate) fn shadow(
     let mut seen = BTreeSet::new();
     let mut has_boundary = false;
     for &f in walls {
-        let (mut near, mut far, mut depths) = (false, false, Vec::new());
+        let (mut near, mut far, mut ends, mut depths) = (false, false, false, Vec::new());
         for l in &nth(&rec.faces, f, "face")?.loops {
             let Bounds::Edges { edges: used } = l else { continue };
             for oe in used {
@@ -866,7 +866,7 @@ pub(crate) fn shadow(
                     far = true;
                     Kind::Rim { far: true, wall: f }
                 } else {
-                    has_boundary = true;
+                    (has_boundary, ends) = (true, true);
                     Kind::Boundary { wall: f }
                 };
                 if seen.insert(e) {
@@ -876,8 +876,10 @@ pub(crate) fn shadow(
                 }
             }
         }
-        if !(near && far) {
-            let level = depths.first().is_none_or(|d0| depths.iter().all(|w| (w - d0).abs() <= tol * 10.0));
+        let level = depths.first().is_none_or(|d0| depths.iter().all(|w| (w - d0).abs() <= tol * 10.0));
+        // A wall that ends on an older cut's wall may reach one of the panel's faces only: the
+        // older cut took the rest of it (#41033).
+        if !(near && far) && (level || !(ends && (near || far))) {
             return Err(if level {
                 format!("leaves a recess in {name}: not supported yet at a slant, on a roll or in a bend")
             } else {
