@@ -17,6 +17,8 @@
 //! spline side) goes to SolidCore, which extends every neighbour on its own surface to meet. So
 //! does a round that fillet removal cannot take (the middle of a tangent chain of rounds, whose
 //! rounds either side stretch along their length to meet each other and the faces beyond).
+//! Curved faces refused as a whole that lie in parts that share no edge (the chamfers on the ends
+//! of a spline's teeth) are taken off one part after another.
 //! A round that ends in a later round's free-form corner patch, which no extension closes, takes
 //! the later round off with it, and the later round goes back on round the new sharp edge
 //! ([`later_round`]).
@@ -775,16 +777,29 @@ fn heal_ring_groove(body: &Body, selected: &BTreeSet<usize>, neighbours: &BTreeS
 /// stay apart through a further Delete Face (a pattern's next copy), as a shell's do.
 pub fn delete_faces(body: &Body, faces: &[usize]) -> Result<Body> {
     let refused = match delete_faces_plain(body, faces) {
-        Err(e @ KernelError::Internal(_)) => return Err(e),
-        Err(e) => e,
-        healed => return healed,
+        Err(e) if !matches!(e, KernelError::Internal(_)) && !stopped() => e,
+        done => return done,
     };
     // Only a refusal asks, so no selection healed above changes.
-    heal_rebounding(body, faces)?.ok_or(refused)
+    match heal_rebounding(body, faces)? {
+        Some(healed) => Ok(healed),
+        None => apart_or(body, faces, refused),
+    }
 }
 
-/// [`delete_faces`] without [`heal_rebounding`], which [`delete_faces_grown`] asks only after
-/// its larger selections, so none of those that heal changes.
+/// [`heal_apart`], or the refusal of the whole pick (`refused`) where that does not take it off. A
+/// stop is passed on as the stop, also where the stopped work only looked like no such pick.
+fn apart_or(body: &Body, faces: &[usize], refused: KernelError) -> Result<Body> {
+    match guard("delete face", || heal_apart(body, faces)) {
+        Ok(Some(healed)) => Ok(healed),
+        Err(e) if stopped() => Err(e),
+        Ok(None) if stopped() => Err(crate::watch::cancelled_error("Delete Face")),
+        Ok(None) | Err(_) => Err(refused),
+    }
+}
+
+/// [`delete_faces`] without [`heal_rebounding`] and [`heal_apart`], which [`delete_faces_grown`]
+/// asks only after its larger selections, so none of those that heal changes.
 fn delete_faces_plain(body: &Body, faces: &[usize]) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "delete_faces");
     let refused = match heal_selection(body, faces) {
@@ -814,6 +829,77 @@ fn delete_faces_plain(body: &Body, faces: &[usize]) -> Result<Body> {
     })
 }
 
+/// `faces` in the parts that share no edge, each in the body's face order: the chamfers on the ends
+/// of a spline's teeth, with the plain ends of the teeth between them, are one part each.
+fn parts_apart(rec: &Brep, faces: &[usize]) -> Vec<Vec<usize>> {
+    let mut left: BTreeSet<usize> = faces.iter().copied().collect();
+    let mut parts = Vec::new();
+    while let Some(first) = left.pop_first() {
+        let (mut part, mut next) = (BTreeSet::from([first]), vec![first]);
+        while let Some(f) = next.pop() {
+            let beside: Vec<usize> = rec.edges.iter().map(faces_of).filter(|fs| fs.contains(&f)).flatten().filter(|g| left.contains(g)).collect();
+            for g in beside {
+                if left.remove(&g) {
+                    part.insert(g);
+                    next.push(g);
+                }
+            }
+        }
+        parts.push(part.into_iter().collect());
+    }
+    parts
+}
+
+/// Curved faces refused as a whole for a curved neighbour, in parts that share no edge (the
+/// chamfers on a spline's teeth, #26563), taken off one part after another as if each were picked
+/// alone: the heals for curved neighbours close one gap at a time. `None` where the pick is one
+/// part or no such pick, where a round between its parts was left out (the refusal names it), or
+/// where a face of a later part is no longer a face of its own once the parts before it are gone;
+/// the first part that is refused refuses the pick. The result's history is over `[body]`.
+fn heal_apart(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
+    let rec = crate::native::brep_record(body)?;
+    let del: BTreeSet<usize> = faces.iter().copied().collect();
+    // asked first: it looks at each picked face once, the parts walk the body's edges for each
+    if !round_chain(&rec, &del) {
+        return Ok(None);
+    }
+    let parts = parts_apart(&rec, faces);
+    let [first, rest @ ..] = &parts[..] else { return Ok(None) };
+    if rest.is_empty() {
+        return Ok(None);
+    }
+    let gap = Gap::new(&rec, &del, body.size().max(1e-9), body);
+    let takes = |f: usize| gap.as_ref().is_ok_and(|g| g.takes(f));
+    if curved_neighbour(&rec, &del, takes).is_none() || next_in_chain(body, &rec, &del).is_some() {
+        return Ok(None);
+    }
+    let mut healed = delete_faces(body, first)?;
+    for part in rest {
+        // where the part's faces are now: each made from picked faces of this part alone
+        let Some(history) = healed.history().cloned() else { return Ok(None) };
+        let of_part = |o: &FaceOrigin| matches!(o, FaceOrigin::Face { operand: 0, face } if part.contains(face));
+        let mut now = Vec::new();
+        for (f, prov) in history.faces.iter().enumerate() {
+            if prov.origins.iter().any(of_part) {
+                if !prov.origins.iter().all(of_part) {
+                    return Ok(None);
+                }
+                now.push(f);
+            }
+        }
+        if now.is_empty() {
+            return Ok(None);
+        }
+        let next = delete_faces(&healed, &now)?;
+        let through = crate::boolean_record::through(&next, 0, Some(&history));
+        if through.is_none() {
+            return Ok(None);
+        }
+        healed = next.with_checked_history(through, &crate::record::counts(&[body])).inherit_split_lines(&[body]);
+    }
+    Ok(Some(healed))
+}
+
 /// Run `run` (a [`delete_faces`] or [`delete_faces_grown`]) knowing, for the body it deletes
 /// faces of (of `before.len()` faces), per face the timeline position of the feature that made
 /// that face and the body as it was before that feature, where the timeline knows them (`None`
@@ -836,6 +922,8 @@ pub type Grown = solidcraft_kernel_api::op_values::Grown<Body>;
 /// selection heals only by the heals main had: where only the cone run on or the flat cap closes
 /// it, it does not count, so a pick never grows into a result those alone make.
 /// A cone that the plain heal ran on past a hole's floor is trimmed there as in [`delete_faces`].
+/// The pick is taken off part after part ([`heal_apart`]) only where no rule heals either, so a
+/// pick that grew before the parts were tried still grows to the same faces.
 pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<Grown> {
     let refused = match delete_faces_plain(body, faces) {
         Ok(body) => return Ok(Grown { body, added: Vec::new(), growth: None }),
@@ -866,10 +954,11 @@ pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<Grown> {
             }
         }
     }
-    match heal_rebounding(body, faces)? {
-        Some(body) => Ok(Grown { body, added: Vec::new(), growth: None }),
-        None => Err(refused),
-    }
+    let body = match heal_rebounding(body, faces)? {
+        Some(healed) => healed,
+        None => apart_or(body, faces, refused)?,
+    };
+    Ok(Grown { body, added: Vec::new(), growth: None })
 }
 
 /// The heal of a selection that takes every edge round a flat face it keeps (the six cones of a
@@ -3408,6 +3497,113 @@ mod tests {
                 m.triangles.iter().zip(&m.tri_face).filter(|(_, x)| **x as usize == *f).all(|(t, _)| m.tri(t).unwrap().iter().all(|p| keep(*p)))
             })
             .collect()
+    }
+
+    /// #26563: a splined shaft's teeth, both ends chamfered: a Ø28 × 20 cylinder with 1 mm
+    /// chamfers, `spaces` flat-bottomed slots cut along it to 11.5 mm from the axis.
+    fn toothed(spaces: usize, distance: f64) -> crate::Body {
+        let mut shaft = cylinder(Vec3::ZERO, Vec3::Z, 14.0, 20.0).unwrap();
+        if distance > 0.0 {
+            shaft = chamfer(&shaft, &[Vec3::new(14.0, 0.0, 0.0), Vec3::new(14.0, 0.0, 20.0)], distance).unwrap();
+        }
+        for k in 0..spaces {
+            let turn = std::f64::consts::TAU * (k as f64 + 0.5) / spaces as f64;
+            let (out, across) = (Vec3::new(turn.det_cos(), turn.det_sin(), 0.0), Vec3::new(-turn.det_sin(), turn.det_cos(), 0.0));
+            let sides = [(out, 20.0), (-out, -11.5), (across, 3.0), (-across, 3.0), (Vec3::Z, 21.0), (-Vec3::Z, 1.0)];
+            let slot: Vec<HalfSpace> = sides.iter().map(|&(n, d)| HalfSpace { n, d }).collect();
+            shaft = boolean(&shaft, &convex_polyhedron(&slot).unwrap(), BoolOp::Cut).unwrap().unwrap();
+        }
+        shaft
+    }
+
+    /// The chamfer faces of a [`toothed`] shaft at the ends whose height passes `end`.
+    fn tooth_chamfers(b: &crate::Body, end: impl Fn(f64) -> bool) -> Vec<usize> {
+        let rec = crate::native::brep_record(b).unwrap();
+        let cones = faces_where(b, |p| end(p.z));
+        cones.into_iter().filter(|&f| super::surface_kind(&rec, f) == "a cone").collect()
+    }
+
+    /// #26563: the chamfers on a spline's teeth, a cone each beside the round top of its own
+    /// tooth, share no edge. One at a time they came off; picked together they were refused.
+    #[test]
+    fn the_chamfers_of_separate_teeth_picked_together_come_off() {
+        let (plain, shaft) = (toothed(6, 0.0), toothed(6, 1.0));
+        let (low, all) = (tooth_chamfers(&shaft, |z| z < 1.5), tooth_chamfers(&shaft, |z| !(1.5..=18.5).contains(&z)));
+        assert_eq!((low.len(), all.len()), (6, 12));
+        let mass = |b: &crate::Body| crate::measure_mass(b).unwrap().volume;
+        let (without, with) = (mass(&plain), mass(&shaft));
+        assert!(super::delete_faces_plain(&shaft, &all).is_err(), "the pick heals as a whole: this tests nothing");
+        for (picked, expected) in [(&all, without), (&low, (without + with) / 2.0)] {
+            let healed = delete_faces(&shaft, picked).unwrap();
+            assert!((mass(&healed) - expected).abs() < 1e-9 * expected, "{} for {expected}", mass(&healed));
+            assert_eq!(healed.face_count(), shaft.face_count() - picked.len());
+            // every face left is the shaft's own, each once, and no picked one is among them
+            let mut from: Vec<usize> = healed
+                .history()
+                .unwrap()
+                .faces
+                .iter()
+                .map(|f| match f.origins[..] {
+                    [super::FaceOrigin::Face { operand: 0, face }] => face,
+                    ref o => panic!("{o:?}"),
+                })
+                .collect();
+            from.sort_unstable();
+            assert_eq!(from, (0..shaft.face_count()).filter(|f| !picked.contains(f)).collect::<Vec<_>>());
+            // the pick given in another order makes the same body
+            let turned: Vec<usize> = picked.iter().rev().copied().collect();
+            assert_eq!(delete_faces(&shaft, &turned).unwrap().record(), healed.record());
+            // the app's Delete Face may grow a pick: here it takes off the pick alone
+            let grown = super::delete_faces_grown(&shaft, picked).unwrap();
+            assert_eq!((grown.added.len(), grown.growth.is_none()), (0, true));
+            assert_eq!(grown.body.record(), healed.record());
+        }
+    }
+
+    /// Where one part of a pick cannot come off, the whole pick is refused as it was before its
+    /// parts were tried one by one, and nothing else of it is taken off.
+    #[test]
+    fn a_pick_with_a_part_that_cannot_come_off_is_refused_as_a_whole() {
+        let shaft = toothed(6, 1.0);
+        let rec = crate::native::brep_record(&shaft).unwrap();
+        let chamfers = tooth_chamfers(&shaft, |z| z < 1.5);
+        let alone = |f: &usize| super::parts_apart(&rec, &[chamfers[0], *f]).len() == 2 && delete_faces(&shaft, &[*f]).is_err();
+        let top = (0..shaft.face_count()).find(alone).expect("a face that cannot come off");
+        let pick = [chamfers[0], top];
+        let (whole, refused) = (super::delete_faces_plain(&shaft, &pick).unwrap_err(), delete_faces(&shaft, &pick).unwrap_err());
+        assert_eq!(whole.to_string(), refused.to_string());
+    }
+
+    /// A Delete Face stopped while its parts are looked at gives the stop back, not the refusal of
+    /// the whole pick: a stopped look finds no pick to take apart, as a pick of one part does.
+    #[test]
+    fn a_stop_while_the_parts_are_tried_gives_the_stop_back() {
+        let shaft = toothed(6, 1.0);
+        let chamfers = tooth_chamfers(&shaft, |z| z < 1.5);
+        let refused = || crate::KernelError::Invalid("the whole pick".into());
+        // not stopped, a pick of one part keeps its refusal
+        assert_eq!(super::apart_or(&shaft, &chamfers[..1], refused()).unwrap_err(), refused());
+        for pick in [&chamfers[..1], &chamfers[..]] {
+            let stop = solidcraft_smlib::stop::Stop::new();
+            stop.stop();
+            let err = stop.within(|| super::apart_or(&shaft, pick, refused())).unwrap_err();
+            assert!(matches!(&err, crate::KernelError::Failed(why) if why.contains("cancelled")), "{err}");
+        }
+    }
+
+    /// Faces that share an edge are one part, each part in the body's face order.
+    #[test]
+    fn a_pick_falls_into_the_parts_that_share_no_edge() {
+        let block = box_solid(Vec3::ZERO, Vec3::new(3.0, 2.0, 1.0)).unwrap();
+        let rec = crate::native::brep_record(&block).unwrap();
+        let on = |keep: &dyn Fn(Vec3) -> bool| faces_where(&block, keep)[0];
+        let (bottom, top) = (on(&|p| p.z < 1e-9), on(&|p| p.z > 1.0 - 1e-9));
+        let side = on(&|p| p.x < 1e-9);
+        assert_eq!(super::parts_apart(&rec, &[top, bottom]), [[bottom.min(top)], [bottom.max(top)]]);
+        let mut joined = vec![bottom, top, side];
+        joined.sort_unstable();
+        assert_eq!(super::parts_apart(&rec, &[side, top, bottom, top]), [joined]);
+        assert!(super::parts_apart(&rec, &[]).is_empty());
     }
 
     /// #32212: a 40 × 40 × 10 block with its +X and +Y sides split at half height, the upper +X
