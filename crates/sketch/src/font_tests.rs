@@ -36,6 +36,11 @@ pub(crate) fn build_font(family: &str, glyphs: &[Glyph]) -> Vec<u8> {
 
 /// The same font with explicit hhea ascent, descent and line gap, and format-12 characters mapped to glyph zero.
 fn build_font_with(family: &str, glyphs: &[Glyph], metrics: [i16; 3], notdef: &[char]) -> Vec<u8> {
+    build_font_named(family, &format!("{family} Regular"), glyphs, metrics, notdef)
+}
+
+/// The same font with an explicit full name.
+fn build_font_named(family: &str, full: &str, glyphs: &[Glyph], metrics: [i16; 3], notdef: &[char]) -> Vec<u8> {
     fn u16s(out: &mut Vec<u8>, values: &[u16]) {
         values.iter().for_each(|v| out.extend(v.to_be_bytes()));
     }
@@ -101,7 +106,7 @@ fn build_font_with(family: &str, glyphs: &[Glyph], metrics: [i16; 3], notdef: &[
         u32s(&mut cmap, &[c, c, g]);
     }
     // name: family (1), style (2), full name (4), all Windows Unicode.
-    let strings = [(1u16, family.to_string()), (2, "Regular".to_string()), (4, format!("{family} Regular"))];
+    let strings = [(1u16, family.to_string()), (2, "Regular".to_string()), (4, full.to_string())];
     let (mut name, mut storage) = (Vec::new(), Vec::new());
     u16s(&mut name, &[0, strings.len() as u16, 6 + 12 * strings.len() as u16]);
     for (id, s) in &strings {
@@ -919,6 +924,87 @@ fn saved_text_and_complex_fallback_report_only_unresolved_missing_glyphs() {
     assert!(!seq_unresolved);
     assert!(seq_used_fallback);
     assert!(seq_missing.is_empty());
+}
+
+/// #33849: a character the font lacks is named once, with the installed fonts that have it; the outlines stay as they were.
+#[test]
+fn missing_characters_are_named_with_the_installed_fonts_that_have_them() {
+    use crate::text::sketch_text_missing_characters_in;
+    let folder = Folder::new("missing-characters");
+    let square = || vec![block(100, 0, 600, 700)];
+    let glyph = |ch: char| Glyph { ch, advance: 700, contours: square() };
+    std::fs::write(folder.0.join("a.ttf"), build_font("Test Arrows", &[glyph('\u{25B6}'), glyph('\u{2713}')])).unwrap();
+    std::fs::write(folder.0.join("b.ttf"), build_font("Test Numerals", &[glyph('\u{2161}')])).unwrap();
+    let dirs = std::slice::from_ref(&folder.0);
+    // The search runs on a thread of its own: asked again until it's done, as the window does.
+    let searched = |text: &str| {
+        for _ in 0..1000 {
+            match sketch_text_missing_characters_in(dirs, None, text, false, false) {
+                Some(missing) if missing.fonts.is_none() => std::thread::sleep(std::time::Duration::from_millis(10)),
+                answer => return answer,
+            }
+        }
+        panic!("the font search didn't finish");
+    };
+    let named = |characters: &[char], fonts: &[(&str, &[char])]| {
+        let fonts = fonts.iter().map(|(family, has)| (family.to_string(), has.to_vec())).collect();
+        Some(MissingCharacters { characters: characters.to_vec(), more: false, fonts: Some(fonts) })
+    };
+
+    assert_eq!(searched("AB"), None);
+    assert_eq!(searched("A\u{25B6}B\n\u{25B6}"), named(&['\u{25B6}'], &[("Test Arrows", &['\u{25B6}'])]));
+    // One font is named for all it has, another for the rest, and none for a character no font has.
+    assert_eq!(
+        searched("\u{25B6}\u{2161}\u{2713}\u{E123}"),
+        named(&['\u{25B6}', '\u{2161}', '\u{2713}', '\u{E123}'], &[("Test Arrows", &['\u{25B6}', '\u{2713}']), ("Test Numerals", &['\u{2161}'])])
+    );
+    assert_eq!(searched("\u{E123}"), named(&['\u{E123}'], &[]));
+    // The face its family gives lacks what another face of it has: choosing the family wouldn't help, so the file is named.
+    std::fs::write(folder.0.join("c.ttf"), build_font("Test Split", &[glyph('A')])).unwrap();
+    std::fs::write(folder.0.join("d.ttf"), build_font("Test Split", &[glyph('\u{2605}')])).unwrap();
+    let file = folder.0.join("d.ttf").display().to_string();
+    assert_eq!(searched("\u{2605}"), named(&['\u{2605}'], &[(file.as_str(), &['\u{2605}'])]));
+    // A font without a space draws its box or `?` there, so the space is named.
+    let tiny = folder.font();
+    let spaced = sketch_text_missing_characters_in(&[], Some(&tiny), "H O", false, false).unwrap();
+    assert_eq!(spaced.characters, [' ']);
+    // Characters that print nothing aren't named, and a complex script has its own note.
+    assert_eq!(searched("A\u{200B}\u{FE0F}\tB"), None);
+    assert_eq!(searched("A\u{0915}B"), None);
+    // Without font folders (the browser) there is nothing to wait for.
+    assert_eq!(sketch_text_missing_characters_in(&[], None, "\u{25B6}", false, false), named(&['\u{25B6}'], &[]));
+    // A text that lacks many names the first few.
+    let many: String = ('\u{E100}'..'\u{E110}').collect();
+    let few = sketch_text_missing_characters_in(&[], None, &many, false, false).unwrap();
+    let first: Vec<char> = ('\u{E100}'..'\u{E108}').collect();
+    assert_eq!((few.characters, few.more), (first, true));
+
+    let drawn = crate::text::text_geometry_styled_in(dirs, None, "A\u{25B6}B", Vec2::ZERO, 10.0, 0.0, &TextStyle::default(), None).unwrap();
+    assert_eq!(drawn, text_geometry("A?B", Vec2::ZERO, 10.0, 0.0).unwrap(), "the note changes no outline");
+}
+
+/// A bold text asks a family without a bold face for its nearest one; with Bold turned off the family can give another.
+/// The character is looked for in that one, so a family that would not show it isn't named.
+#[test]
+fn a_family_without_bold_is_checked_in_the_face_it_gives_once_bold_is_off() {
+    use crate::fonts::fallback::Han;
+    let folder = Folder::new("missing-characters-bold");
+    let glyph = |ch: char| Glyph { ch, advance: 700, contours: vec![block(100, 0, 600, 700)] };
+    let metrics = [800, -200, 0];
+    let has = folder.0.join("a.ttf");
+    std::fs::write(&has, build_font_named("Test Pair", "Test Pair Book", &[glyph('\u{2605}')], metrics, &[])).unwrap();
+    std::fs::write(folder.0.join("b.ttf"), build_font_named("Test Pair", "Test Pair", &[glyph('A')], metrics, &[])).unwrap();
+    let dirs = std::slice::from_ref(&folder.0);
+    let star = |bold: bool| {
+        let (face, _, _) = crate::fonts::find_style_in(dirs, "Test Pair", bold, false).unwrap().expect("a face of the family");
+        let metrics = TextMetrics::new(&face, &TextStyle::default()).unwrap();
+        metrics.missing("\u{2605}").is_empty()
+    };
+    assert!(star(true) && !star(false), "the two styles give two faces");
+    for bold in [true, false] {
+        let found = crate::text::search_fonts_with(&(dirs.to_vec(), Han::SimplifiedChinese, bold, false, vec!['\u{2605}']));
+        assert_eq!(found, [(has.display().to_string(), vec!['\u{2605}'])], "bold: {bold}");
+    }
 }
 
 #[test]

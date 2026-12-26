@@ -16,6 +16,7 @@ use cad_geom::rigid::Rigid2;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use cad_values::{Seg2, Vec2};
 use serde::{Deserialize, Serialize};
@@ -23,7 +24,10 @@ use solidcraft_geom::Ring;
 use solidcraft_geom::prelude::*;
 
 use crate::fonts::fallback::{self, Han, Query};
-use crate::fonts::{DEFAULT_FONT_FAMILY, FontData, SavedFontNote, face_at, face_family, font_data_saved, font_data_styled, font_dirs, variable_bold};
+use crate::fonts::{
+    DEFAULT_FONT_FAMILY, FontData, SavedFontNote, check_family, face_at, face_family, find_style_in, font_data_saved, font_data_styled, font_dirs,
+    normalize, variable_bold,
+};
 use crate::link::{LinkGeom, LinkKind, LinkSource, MAX_LINK_ENTITIES};
 use crate::model::{Result, Sketch, SketchError};
 use crate::text_corners;
@@ -958,6 +962,143 @@ pub(crate) fn sketch_text_font_note_in(dirs: &[PathBuf], font: Option<&str>, tex
         }
     }
     Some(SketchTextFontNote { fallback_families, missing_scripts })
+}
+
+/// Most characters [`sketch_text_missing_characters`] names, and looks for a font for: a text can lack a whole script.
+const MAX_NAMED_CHARACTERS: usize = 8;
+
+/// The characters of a sketch text its font lacks and no other font stands in for (the text's outlines have a `?` or the
+/// font's box there), and the installed fonts that have them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MissingCharacters {
+    /// Each once, in order of first appearance: the first few of them.
+    pub characters: Vec<char>,
+    /// The text lacks others too.
+    pub more: bool,
+    /// Fonts that have them, as the font of a text names one: a family, or a file when the family's face in the text's
+    /// style lacks what another face of it has. Each comes with those of `characters` it is named for: a character has
+    /// one font, or none when no installed font has it. None while the fonts are still being searched.
+    pub fonts: Option<FontsFound>,
+}
+
+/// The fonts a search found: each one's name and the characters it is named for.
+pub(crate) type FontsFound = Vec<(String, Vec<char>)>;
+
+/// What a search for fonts is asked: the font folders, whose Han the text wants, bold, italic and the characters.
+pub(crate) type FontsWanted = (Vec<PathBuf>, Han, bool, bool, Vec<char>);
+
+/// Most answers of [`fonts_with`] kept; past it the table starts again.
+const MAX_FONTS_FOUND: usize = 64;
+
+#[derive(Default)]
+struct FontsSearch {
+    found: HashMap<FontsWanted, FontsFound>,
+    /// One search at a time: words typed meanwhile are searched for when it is done.
+    running: bool,
+}
+
+fn fonts_search() -> MutexGuard<'static, FontsSearch> {
+    static STATE: OnceLock<Mutex<FontsSearch>> = OnceLock::new();
+    STATE.get_or_init(Default::default).lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The installed fonts that have the characters of `wanted`, or None until a thread has searched for them. When no
+/// thread can be started the next call tries again: the caller, a window drawing a frame, never searches itself.
+fn fonts_with(wanted: FontsWanted) -> Option<FontsFound> {
+    let mut state = fonts_search();
+    if let Some(found) = state.found.get(&wanted) {
+        return Some(found.clone());
+    }
+    if !state.running {
+        // The thread waits for this lock before it says it is done.
+        let spawned = std::thread::Builder::new().name("font-names".into()).spawn(move || {
+            // A search that panics has found no font: the next one can start, and the window stops asking for this one.
+            let found = std::panic::catch_unwind(|| search_fonts_with(&wanted)).unwrap_or_default();
+            let mut state = fonts_search();
+            if state.found.len() >= MAX_FONTS_FOUND {
+                state.found.clear();
+            }
+            state.found.insert(wanted, found);
+            state.running = false;
+        });
+        state.running = spawned.is_ok();
+    }
+    None
+}
+
+pub(crate) fn search_fonts_with((dirs, han, bold, italic, characters): &FontsWanted) -> FontsFound {
+    let style = TextStyle { bold: *bold, italic: *italic, ..TextStyle::default() };
+    let queries: Vec<Query> = characters.iter().map(|ch| Query::new(dirs, *han, *bold, *italic, *ch)).collect();
+    let answers = fallback::answers(&queries, true).unwrap_or_default();
+    let has = |data: &FontData, ch: char| TextMetrics::new(data, &style).is_ok_and(|metrics| !metrics.is_missing(ch));
+    let mut left = characters.clone();
+    let mut fonts = FontsFound::new();
+    for (ch, answer) in characters.iter().zip(answers) {
+        // A font named for an earlier character is named for all it has, so few fonts are named.
+        if !left.contains(ch) {
+            continue;
+        }
+        let Some((path, index)) = answer else { continue };
+        let Some(face) = face_at(&path, index) else { continue };
+        // The family as choosing it sets the text: in its face nearest the style, which isn't always the face found. The
+        // built-in font's name means the built-in font, and a name with a dot first is a system's private font.
+        let family = face_family(&face)
+            .filter(|name| !name.starts_with('.') && check_family(name).is_ok() && normalize(name) != normalize(DEFAULT_FONT_FAMILY))
+            .and_then(|name| {
+                let (mut chosen, face_bold, _) = find_style_in(dirs, &name, *bold, *italic).ok()??;
+                if *bold && !face_bold && variable_bold(&chosen).is_none() {
+                    // Edit Text turns Bold off for a family without it, which can set the text in another of its faces.
+                    (chosen, _, _) = find_style_in(dirs, &name, false, *italic).ok()??;
+                }
+                has(&chosen, *ch).then_some((name, chosen))
+            });
+        // A file is set in its first face.
+        let Some((name, data)) = family.or_else(|| (index == 0).then(|| (path.display().to_string(), face))) else { continue };
+        let (named, lacks): (Vec<char>, Vec<char>) = left.iter().copied().partition(|ch| has(&data, *ch));
+        if !named.is_empty() {
+            left = lacks;
+            fonts.push((name, named));
+        }
+    }
+    fonts
+}
+
+/// What [`MissingCharacters`] says of `text` in `font`; None when the font has every character (or can't be loaded).
+/// Complex scripts are left to [`sketch_text_font_note`], and characters that print nothing are not named. It never
+/// waits for the search for fonts, which has a thread of its own: ask again until `fonts` is there.
+pub fn sketch_text_missing_characters(font: Option<&str>, text: &str, bold: bool, italic: bool) -> Option<MissingCharacters> {
+    sketch_text_missing_characters_in(&font_dirs(), font, text, bold, italic)
+}
+
+pub(crate) fn sketch_text_missing_characters_in(
+    dirs: &[PathBuf],
+    font: Option<&str>,
+    text: &str,
+    bold: bool,
+    italic: bool,
+) -> Option<MissingCharacters> {
+    let style = TextStyle { bold, italic, ..TextStyle::default() };
+    let (data, _) = font_data_styled(font, bold, italic).ok()?;
+    let metrics = TextMetrics::new(&data, &style).ok()?;
+    let text = clean_text(text);
+    let mut seen = HashSet::new();
+    let mut characters: Vec<char> = text
+        .split('\n')
+        .flat_map(|line| metrics.missing(line))
+        .filter(|ch| !is_complex_script(*ch) && !ch.is_control() && !is_harfrust_default_ignorable(*ch) && seen.insert(*ch))
+        .collect();
+    if characters.is_empty() {
+        return None;
+    }
+    let more = characters.len() > MAX_NAMED_CHARACTERS;
+    characters.truncate(MAX_NAMED_CHARACTERS);
+    if dirs.is_empty() {
+        // The browser has no installed fonts to name, and asking would fetch the web app's.
+        return Some(MissingCharacters { characters, more, fonts: Some(Vec::new()) });
+    }
+    let han = Han::of("", &text);
+    let fonts = fonts_with((dirs.to_vec(), han, bold, italic, characters.clone()));
+    Some(MissingCharacters { characters, more, fonts })
 }
 
 /// The numbers of a text, checked before its font is looked for: finding an installed font can
