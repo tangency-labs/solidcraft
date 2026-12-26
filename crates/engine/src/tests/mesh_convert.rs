@@ -139,6 +139,48 @@ fn reduction_refusal_identifies_the_original_uncertain_triangle() {
     assert!(state.body("Mesh Reduced").is_none());
 }
 
+/// #36617: two cubes that share one edge can't be reduced. The refusal says how many edges are at
+/// fault and where, not only that there is one.
+#[test]
+fn reduction_refused_over_bad_edges_counts_them_and_names_the_first() {
+    let mut stl = String::from("solid cubes\n");
+    for corner in [[0.0, 0.0, 0.0], [40.0, 40.0, 0.0]] {
+        // Each face from its corner and its two directions, outward, as 4 x 4 squares.
+        for (at, u, v) in [
+            ([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+            ([0.0, 0.0, 40.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            ([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            ([0.0, 40.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+            ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+            ([40.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        ] {
+            for (i, j) in (0..16).map(|k| (f64::from(k % 4) * 10.0, f64::from(k / 4) * 10.0)) {
+                let p = |a: f64, b: f64| -> [f64; 3] { std::array::from_fn(|k| corner[k] + at[k] + u[k] * a + v[k] * b) };
+                let [a, b, c, d] = [p(i, j), p(i + 10.0, j), p(i + 10.0, j + 10.0), p(i, j + 10.0)];
+                for triangle in [[a, b, c], [a, c, d]] {
+                    stl += "facet normal 0 0 0\nouter loop\n";
+                    for [x, y, z] in triangle {
+                        stl += &format!("vertex {x} {y} {z}\n");
+                    }
+                    stl += "endloop\nendfacet\n";
+                }
+            }
+        }
+    }
+    stl += "endsolid cubes\n";
+    let path = std::env::temp_dir().join(format!("solidcraft-reduce-bad-edges-{}.stl", std::process::id()));
+    std::fs::write(&path, stl).unwrap();
+    let mut s = Session::default();
+    let inserted = run(&mut s, "file.insert_mesh", json!({"path": path, "name": "Cubes"}));
+    std::fs::remove_file(path).unwrap();
+    s.active_component = inserted["component"].as_u64().unwrap();
+    let body = s.model.state().bodies[0].name.clone();
+    let before = s.doc.to_json();
+    let error = s.execute("mesh.reduce", &json!({"body": body, "triangle_count": 200})).unwrap_err().to_string();
+    assert!(error.contains("4 edges belong to more than two triangles; the first runs from (40, 40, "), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
 #[test]
 fn reduction_uses_source_component_and_its_placements() {
     let path = std::env::temp_dir().join(format!("solidcraft-reduce-placed-{}.stl", std::process::id()));
@@ -3304,6 +3346,68 @@ fn two_equally_long_cones_are_right_or_the_conversion_says_so() {
             assert!((got / exact - 1.0).abs() < 0.03, "at {tolerance}: {got} against {exact}, {faces:?}");
         }
     }
+}
+
+/// #39761: stacks of cones whose facets are on other faces too, within the tolerance.
+///
+/// Four circles, 12 round: the first three are on one ball, so its two rows came back as a ball, 6.3 % over the cones'
+/// 1450.20 mm³, with no message. Nothing in the mesh tells the two apart, so the conversion says that it may be cones.
+///
+/// In the other two, one row of facets came back as several cones side by side, each bulging its own way: 0.5 % under
+/// 460.04 and 7177.70 mm³, with no message. The flat end says which axis the rows are round, so each is one cone.
+/// Every volume is what is between the circles listed (`frusta`).
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn a_stack_of_cones_comes_back_as_its_cones_or_the_conversion_says_so() {
+    let on_a_ball = [(0.0, 9.7068), (2.7637, 8.6985), (6.9693, 4.3544), (11.4652, 1.5)];
+    let exact = frusta(&on_a_ball);
+    assert!((exact - 1450.20).abs() < 0.01, "{exact}");
+    for from_a_corner in [false, true] {
+        for (got, faces, notes) in converted_and_told(&on_a_ball, 12, Some("0.05 mm"), from_a_corner) {
+            let told = notes.iter().any(|n| n.contains("could also be two bands of cylinders or cones"));
+            assert!(told || (got / exact - 1.0).abs() < 0.003, "{got} against {exact}, {faces:?}, {notes:?}");
+            assert!((got / exact - 1.0).abs() < 0.07, "{got} against {exact}, {faces:?}");
+        }
+    }
+    let three = [(0.0, 4.7586), (4.5257, 3.3832), (11.664, 2.9059)];
+    let five = [(-17.9539, 16.621), (-13.2326, 12.7788), (-8.5082, 11.0763), (-3.2412, 7.193), (0.0, 5.8992)];
+    for (rings, n, volume) in [(&three[..], 72, 460.04), (&five[..], 48, 7177.70)] {
+        let exact = frusta(rings);
+        assert!((exact - volume).abs() < 0.01, "{exact}");
+        for from_a_corner in [false, true] {
+            for (got, faces, notes) in converted_and_told(rings, n, Some("0.05 mm"), from_a_corner) {
+                assert!((got / exact - 1.0).abs() < 1e-5, "{got} against {exact}, {faces:?}");
+                assert_eq!(
+                    (faces.get("cone"), faces.get("plane"), faces.values().sum::<usize>()),
+                    (Some(&(rings.len() - 1)), Some(&2), rings.len() + 1),
+                    "{faces:?}"
+                );
+                assert!(notes.is_empty(), "{notes:?}");
+            }
+        }
+    }
+}
+
+/// `reconstruct-five-circles-0.73.0.sc`, saved by SolidCraft 0.73.0 (`solidcraft-cli run --save`): the five circles
+/// above, upside down, converted with Reconstruct at 0.05 mm. 0.73.0 left one row as 44 facets: 174 faces. Opened, it is
+/// shown as saved and said to come out differently; undo shows the rebuild, the four cones and two flat ends, with the
+/// 7177.70 mm³ between the circles.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn a_stack_of_cones_0_73_0_saved_with_a_row_in_facets_says_so_when_opened() {
+    let exact = frusta(&[(-17.9539, 16.621), (-13.2326, 12.7788), (-8.5082, 11.0763), (-3.2412, 7.193), (0.0, 5.8992)]);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/reconstruct-five-circles-0.73.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    let faces = |s: &Session| s.model.state().bodies.iter().map(|b| b.body.face_count()).collect::<Vec<_>>();
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert_eq!(faces(&s), [174], "as saved");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("five10") && said.contains("came out differently"), "{said}");
+    assert_eq!(faces(&s), [174], "kept");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(faces(&s), [6], "rebuilt");
+    let got = volume(&mut s);
+    assert!((got / exact - 1.0).abs() < 1e-5, "rebuilt: {got} against {exact}");
 }
 
 /// #39152: a long, slightly sloping wall and one row of the round beside it have three circles, and any two circles
