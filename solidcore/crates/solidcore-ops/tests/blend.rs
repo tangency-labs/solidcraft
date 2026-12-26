@@ -2860,6 +2860,68 @@ fn a_vertex_only_joins_two_edges_that_run_on_where_no_sharp_edge_ends() {
     }
 }
 
+/// The same block without its prism and with a triangle of its front face taken away, from the
+/// corner (17, 0, 0) where the front's bottom edge runs on into the round's arc up to the top
+/// edge. Both edges still lie between two faces and run on into each other there, but two open
+/// edges end at the corner now, the front's and the round's: it does not only join the two.
+#[test]
+fn a_vertex_where_open_edges_end_does_not_only_join_two_edges() {
+    use solidcore::blend::blend_refusal::{chains_among, only_joins};
+    use solidcore_ops::split::{split_faces, Tool};
+    use solidcore_ops::trim::remove_faces;
+
+    all_fixes();
+    let block = make_box([0.0; 3], [20.0, 10.0, 10.0]).unwrap();
+    let upright = edge_at(&block, [20.0, 0.0, 5.0]);
+    blend(
+        &block,
+        Blend::Round,
+        &[upright],
+        &[3.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let face_at =
+        |b: &Body, order: &Order, p: [f64; 3]| b.face_at(order, p, 1e-6).unwrap().unwrap();
+    let (_, order) = block.to_record().unwrap();
+    let front = face_at(&block, &order, [5.0, 0.0, 5.0]);
+    let slope = 5.0_f64.sqrt();
+    let cut = Tool {
+        surface: solidcore_record::brep::Surface::Plane {
+            origin: [17.0, 0.0, 0.0],
+            u_axis: [0.0, 1.0, 0.0],
+            v_axis: [-1.0 / slope, 0.0, 2.0 / slope],
+        },
+        domain: [[-5.0, 5.0], [-5.0, 20.0]],
+    };
+    let (split, _) = split_faces(&block, &order, &[front], &[cut])
+        .unwrap()
+        .unwrap();
+    let (_, order) = split.to_record().unwrap();
+    let triangle = face_at(&split, &order, [16.0, 0.0, 8.0]);
+    let open = remove_faces(&split, &order, &[triangle]).unwrap();
+    let arc = 3.0 * (1.0 - 0.5_f64.sqrt());
+    let picks = [
+        edge_at(&open, [8.0, 0.0, 0.0]),
+        nearest_edge(&open, [20.0 - arc, arc, 0.0]),
+    ];
+    let (k, mut brep) = kernel_copy(&open);
+    let [e, f] = picks.map(|i| brep.edge_list()[i]);
+    let ends = edge::vertices(&brep, f, None).unwrap();
+    let v = edge::vertices(&brep, e, None)
+        .unwrap()
+        .into_iter()
+        .find(|v| ends.contains(v))
+        .unwrap()
+        .unwrap();
+    let tangency = 10.0_f64.to_radians();
+    let chains = chains_among(&k, &mut brep, &[e, f], tangency).unwrap();
+    assert_eq!(chains[0], chains[1]);
+    assert!(!only_joins(&k, &mut brep, v, [e, f], tangency).unwrap());
+    assert!(!only_joins(&k, &mut brep, v, [f, e], tangency).unwrap());
+}
+
 /// The same corner on a convex cylinder: a bar whose flat top z = 0 runs at x = 0 into a round of
 /// radius 8, one end cut by a cylinder of radius 40, hollow or domed, askew to the bar, that
 /// passes through the end's corner (0, 0, 0) of the two and meets the top only there. The ball
