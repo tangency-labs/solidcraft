@@ -127,3 +127,32 @@ fn an_offset_face_after_a_rod_joined_to_touching_tubes_builds_as_in_0_72_0() {
         }
     }
 }
+
+/// #41633: three stacked boxes in one body, 27.264 by 46.64 mm and 47.788, 31.648 and 23.472 mm high.
+/// A round of radius `T` on an upright edge of the middle one takes `(1 - pi / 4) T² h` off it, and so
+/// does one on the bottom box after it, also when `T` changes. The middle box had turned into a hollow of
+/// the other two.
+#[test]
+fn rounds_on_two_of_three_touching_boxes_follow_their_radius() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/touching-boxes.step");
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path}));
+    run(&mut s, "parameters.add", json!({"name": "T", "expression": "1.3632 mm"}));
+    let (area, heights) = (27.264 * 46.64, [47.788, 31.648, 23.472]);
+    let full = area * heights.iter().sum::<f64>();
+    let check = |s: &mut Session, radius: f64, rounded: f64, faces: u64| {
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        let m = run(s, "inspect.measure", json!({}));
+        let bodies = m["bodies"].as_array().unwrap();
+        assert_eq!(bodies.len(), 1, "{m}");
+        assert!(bodies[0]["closed"] == json!(true) && bodies[0]["kernel"]["faces"] == json!(faces), "{m}");
+        let want = full - (1.0 - std::f64::consts::FRAC_PI_4) * radius * radius * rounded;
+        assert!(rel(bodies[0]["volume_mm3"].as_f64().unwrap(), want) < 1e-9, "{want} for {m}");
+    };
+    run(&mut s, "solid.fillet", json!({"edges": [[27.264, 46.64, 63.612]], "radius": "T"}));
+    check(&mut s, 1.3632, heights[1], 19);
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 46.64, 20]], "radius": "T"}));
+    check(&mut s, 1.3632, heights[0] + heights[1], 20);
+    run(&mut s, "parameters.change", json!({"name": "T", "expression": "4 mm"}));
+    check(&mut s, 4.0, heights[0] + heights[1], 20);
+}
