@@ -87,12 +87,6 @@
 //!   feature is then judged against the concave rounds in those roles (`Feature::fills`) and
 //!   against the others as before. A boss that ends within the round is cut by its top too, so
 //!   every face of it is a wall.
-//! - **A concave round over the end of a short face (#40807).** Its rail is on the face past that
-//!   end, so the features on the short one were on no face a rail lies on and were missed: the round
-//!   ran over a boss and a hole's walls went on into it. Where the caller asks for every feature,
-//!   both faces of a concave edge count as faces its round rolls on.
-//! - **The caps of a concave round.** Where the round's end cap lies in the plane of the end face
-//!   beside it, the two are one face again (`beside_a_cap`), as the merge leaves them.
 //! - **A tube in a concave round.** A boss whose bore goes on through the floor is kept whether
 //!   the caller asks or not, for it is no island a caller can watch (`unwatched`). Its outside
 //!   cuts the round; where the round stands over its top, its bore goes on up from its mouth
@@ -107,6 +101,12 @@
 //!   bore does, whether it ends in the boss or in the body below. A hole that ends in the boss has
 //!   solid ground under it, so the piece of the round over it is told by the hole's own mouth
 //!   (`over_loop`).
+//! - **A concave round over the end of a short face (#40807).** Its rail is on the face past that
+//!   end, so the features on the short one were on no face a rail lies on and were missed: the round
+//!   ran over a boss and a hole's walls went on into it. Where the caller asks for every feature,
+//!   both faces of a concave edge count as faces its round rolls on.
+//! - **The caps of a concave round.** Where the round's end cap lies in the plane of the end face
+//!   beside it, the two are one face again (`beside_a_cap`), as the merge leaves them.
 //! - **The trace.** The fork's `SM_ERR_MESSAGE` naming a reached feature isn't kept: the
 //!   port's kernel has no message channel for a step that goes on.
 //! - **Merging on a face.** The fork's `MergeCurvesOnSurface` takes the face's surface; the
