@@ -3,7 +3,7 @@
     "cmd.form.prototype.cage_check": "Comprobar jaula de forma",
     "diagnostic.tspline_lost_face": "{message}. Consejo: elimina esta operación y vuelve a sustituir la cara",
     "diagnostic.tspline_lost_fill": "{message}. Consejo: elimina este relleno y vuelve a rellenar la abertura",
-    "diagnostic.tspline_lost_side": "{message}. Consejo: edita la T-spline, haz clic derecho en el lado, elige Separar lado, luego Unir lado y vuelve a seleccionar",
+    "diagnostic.tspline_lost_side": "{message}. Consejo: edita la T-spline, haz clic derecho en el lado, elige Desvincular lado, luego Vincular lado y vuelve a seleccionar",
     "forms.cage_check.free_edges": "Aristas libres: {count}, bordes abiertos: {rims}",
     "forms.cage_check.help": "Marca dónde es irregular la jaula, que es donde la superficie tiende a ondularse: puntos en estrella, donde confluyen más o menos de cuatro aristas (más de tres en un borde abierto); caras con otro número de lados que cuatro; en un Form refinado, puntos en T, donde una arista termina en el lado de una cara; y aristas libres, los bordes abiertos. Las marcas siguen tus ediciones. Seleccionar elige todas las de un tipo.",
     "forms.cage_check.hide": "Ocultar comprobación de jaula",
