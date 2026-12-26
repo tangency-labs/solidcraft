@@ -2,8 +2,8 @@
 //! schemas. Each expected value is one the file's text states, or a sum of such values.
 
 use super::{
-    AreaExtent, ConstituentKind, FileLayups, LayupFinding, LayupFindingKind as Kind, LayupPly, LayupTable, LayupTableKind, MAX_ROWS, MAX_WORK,
-    ReferenceKind, StatedLayup, mentioned, read,
+    AreaExtent, ConstituentKind, FileLayups, LayupFinding, LayupFindingKind as Kind, LayupPly, LayupTable, LayupTableKind, MAX_COUNTS, MAX_ROWS,
+    MAX_WORK, ReferenceKind, StatedLayup, areas, mentioned, plies, read,
 };
 use crate::p21;
 
@@ -525,12 +525,12 @@ fn very_many_rows_end_at_the_limit() {
     assert_eq!((table.plies.len(), kinds(&table.findings), table.thickness()), (MAX_ROWS, vec![Kind::TooMany], None));
 }
 
-/// Many tables that share one long chain would take the product of both to follow: the work is
-/// capped, and what is left out is said.
+/// Many tables that share one long chain would take the product of both to follow: each layer
+/// counts, with a ply or without, and the tables that are cut short say so.
 #[test]
 fn many_tables_on_one_chain_do_not_run_on() {
     let (tables, layers) = (1500_u64, 1500_u64);
-    assert!(tables * layers > MAX_WORK as u64);
+    assert!(tables * layers > MAX_ROWS as u64);
     let mut many = PART.to_string();
     for i in 0..layers {
         let id = 1000 + 2 * i;
@@ -544,6 +544,89 @@ fn many_tables_on_one_chain_do_not_run_on() {
         many += &format!("#{id}=PLY_LAMINATE_TABLE('','',#11,#9);\n#{}=NEXT_ASSEMBLY_USAGE_OCCURRENCE('','','',#{id},#1000,$);\n", id + 1);
     }
     let read = layups(&many);
-    assert_eq!(read.parts.iter().map(|p| p.tables.len()).sum::<usize>(), tables as usize + 1);
+    let tables_read: Vec<&LayupTable> = read.parts.iter().flat_map(|p| &p.tables).collect();
+    assert_eq!(tables_read.len(), tables as usize + 1);
+    let whole = MAX_ROWS / layers as usize;
+    let cut = tables_read.iter().filter(|t| kinds(&t.findings).contains(&Kind::TooMany)).count();
+    // The part's own table (#20) has no layer here.
+    assert_eq!(cut, tables as usize - whole);
+}
+
+/// Many plies that share one long list of values would take the product of both to read: the work
+/// is capped, and that some of it is missing is said.
+#[test]
+fn many_plies_on_one_list_do_not_run_on() {
+    let n = 1500_u64;
+    assert!(n * n > MAX_WORK as u64);
+    let items: Vec<String> = (0..n).map(|_| "#32".to_string()).collect();
+    let mut many = panel() + &format!("#900=REPRESENTATION('',({}),#6);\n", items.join(","));
+    for i in 0..n {
+        let id = 10_000 + 4 * i;
+        many += &format!(
+            "#{id}=PRODUCT_DEFINITION('','',#103,#9);\n#{}=NEXT_ASSEMBLY_USAGE_OCCURRENCE('','','',#100,#{id},$);\n\
+             #{}=PROPERTY_DEFINITION('','',#{id});\n#{}=PROPERTY_DEFINITION_REPRESENTATION(#{},#900);\n",
+            id + 1,
+            id + 2,
+            id + 3,
+            id + 2
+        );
+    }
+    let read = layups(&many);
+    // The first layer has them all, and the chain ends there.
+    let table = &read.parts[0].tables[0];
+    assert_eq!((table.plies.len(), kinds(&table.findings)), (n as usize + 1, vec![Kind::TooMany]));
     assert!(read.not_read.iter().any(|n| n.contains("more often than is followed")), "{:?}", read.not_read);
+}
+
+/// What one ply, material, part or place lists is capped too, as every row that names it repeats
+/// it: angles to very many directions, documents, counts and kinds of geometry.
+#[test]
+fn long_lists_are_cut() {
+    let n = 3000_u64;
+    let list = |of: &str| (0..n).map(|_| of.to_string()).collect::<Vec<_>>().join(",");
+    let mut many = with(&panel(), "PLY_ANGLE_REPRESENTATION('',(#113),#6)", &format!("PLY_ANGLE_REPRESENTATION('',({}),#6)", list("#113")));
+    let (mut counts, mut kinds_of_geometry) = (Vec::new(), Vec::new());
+    for i in 0..n {
+        let id = 10_000 + 5 * i;
+        many += &format!(
+            "#{id}=PLY_ORIENTATION_ANGLE('','',#30,#112);\n#{}=DOCUMENT('S-{i}','','',#9);\n\
+             #{}=APPLIED_DOCUMENT_REFERENCE(#{},'',(#42));\n#{}=INTEGER_REPRESENTATION_ITEM('number of plies',{i});\n\
+             #{}=KIND_{i}('');\n",
+            id + 1,
+            id + 2,
+            id + 1,
+            id + 3,
+            id + 4
+        );
+        counts.push(format!("#{}", id + 3));
+        kinds_of_geometry.push(format!("#{}", id + 4));
+    }
+    many += &format!(
+        "#900=PROPERTY_DEFINITION('composite validation property','',#12);\n#901=PROPERTY_DEFINITION_REPRESENTATION(#900,#902);\n\
+         #902=REPRESENTATION('',({}),#6);\n#910=NO_SPLICE_AREA('','',#11,#9);\n#911=PRODUCT_DEFINITION_SHAPE('','',#910);\n\
+         #912=SHAPE_ASPECT('','',#911,.F.);\n#913=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#912,#902,({}));\n",
+        counts.join(","),
+        kinds_of_geometry.join(",")
+    );
+    let layup = layup(&many);
+    assert_eq!(layup.counts.len(), MAX_COUNTS);
+    assert_eq!(layup.areas[0].places[0].geometry.len(), areas::MAX_GEOMETRY);
+    let ply = &layup.tables[0].plies[0];
+    assert_eq!((ply.angle, ply.reference.as_ref().map(|r| r.id)), (Some(0.0), Some(30)));
+    assert_eq!(ply.material.as_ref().unwrap().specifications.len(), plies::MAX_SPECIFICATIONS);
+}
+
+/// An area on a ply in a zone's table and in the part's is on the part's row; of a ply that the
+/// part's table has twice, no row is given.
+#[test]
+fn an_area_finds_the_one_row_of_its_ply() {
+    let area = "#900=NO_SPLICE_AREA('','',#11,#9);\n#901=PRODUCT_DEFINITION_RELATIONSHIP('','','',#900,#204);\n";
+    let tied = |entities: String| {
+        let area = layup(&(entities + area)).areas[0].clone();
+        (area.table, area.layer, area.ply)
+    };
+    assert_eq!(tied(panel()), (Some(20), Some(2), Some(204)));
+    let zone = "#50=THICKNESS_LAMINATE_TABLE('zone','Z',#11,#9);\n#51=NEXT_ASSEMBLY_USAGE_OCCURRENCE('','','Z',#50,#204,$);\n";
+    assert_eq!(tied(panel() + zone), (Some(20), Some(2), Some(204)));
+    assert_eq!(tied(panel() + "#52=NEXT_ASSEMBLY_USAGE_OCCURRENCE('','','',#300,#204,$);\n"), (None, None, Some(204)));
 }

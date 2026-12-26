@@ -184,7 +184,7 @@ pub struct LayupMaterial {
     /// What sort of material the file says it is, such as `filament_assembly`; empty when it does
     /// not.
     pub category: String,
-    /// The numbers of the documents that specify it.
+    /// The numbers of the documents that specify it, the first few.
     pub specifications: Vec<String>,
 }
 
@@ -304,7 +304,8 @@ pub struct AreaPlace {
     pub name: String,
     /// Its description.
     pub description: String,
-    /// The records of its geometry, such as `CARTESIAN_POINT`, in the file's order, each once.
+    /// The records of its geometry, such as `CARTESIAN_POINT`, in the file's order, each once,
+    /// the first few.
     pub geometry: Vec<String>,
     /// The point it is, in mm in the part's coordinates; `None` unless its geometry is one point.
     pub point: Option<[f64; 3]>,

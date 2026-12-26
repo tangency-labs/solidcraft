@@ -11,11 +11,10 @@ use std::collections::HashMap;
 
 use super::{
     AreaExtent, AreaPlace, Book, Chain, Index, LayupArea, LayupDocument, LayupFindingKind, LayupTableKind, Owner, finding, is_specification, name,
-    representation,
+    record_name, representation,
 };
 use crate::p21::{Entity, Param};
 use crate::read::Reader;
-use crate::units;
 
 /// What the name of a record that specifies an area ends with.
 pub(super) const SPECIFICATION: &str = "_LLAI_SPECIFICATION";
@@ -47,21 +46,31 @@ pub(super) const RECORDS: [(&str, Option<AreaExtent>); 22] = [
     ("LIMITED_LENGTH_AREA_INDICATOR", None),
 ];
 const USER_DEFINED: &str = "USER_DEFINED_LLAI";
+/// Most kinds of geometry named of one place.
+pub(super) const MAX_GEOMETRY: usize = 20;
 /// How many of [`RECORDS`] say a rule.
 const RULES: usize = 18;
 
 /// Where the layers and plies of the file's tables are.
 #[derive(Default)]
 pub(super) struct Rows {
-    tables: HashMap<u64, (Owner, LayupTableKind)>,
+    tables: HashMap<u64, Owner>,
     /// Formation → its tables.
     by_formation: HashMap<u64, Vec<u64>>,
     /// Layer → its table and its place in it.
     layers: HashMap<u64, (u64, usize)>,
-    /// Ply → the tables and layers it is in.
-    plies: HashMap<u64, Vec<(u64, usize)>>,
+    plies: HashMap<u64, PlyRows>,
     /// Shape representation → the ply or table whose shape it is; `None` when it is several's.
     shapes: HashMap<u64, Option<u64>>,
+}
+
+/// The rows a ply has: a table, and the layer in it.
+struct PlyRows {
+    first: (u64, usize),
+    /// It has more than that one.
+    several: bool,
+    /// The same of a part's own tables: `Some(None)` when it is in them more than once.
+    of_part: Option<Option<(u64, usize)>>,
 }
 
 /// What an area belongs to.
@@ -82,7 +91,7 @@ impl Book<'_> {
         let mut rows = Rows::default();
         for chain in tables {
             let id = chain.table.id;
-            rows.tables.insert(id, (chain.owner, chain.table.kind));
+            rows.tables.insert(id, chain.owner);
             if let Some(formation) = chain.formation {
                 rows.by_formation.entry(formation).or_default().push(id);
             }
@@ -90,7 +99,12 @@ impl Book<'_> {
                 rows.layers.entry(*layer).or_insert((id, i + 1));
             }
             for ply in &chain.table.plies {
-                rows.plies.entry(ply.id).or_default().push((id, ply.layer));
+                let row = (id, ply.layer);
+                let known = rows.plies.entry(ply.id);
+                let known = known.and_modify(|of| of.several = true).or_insert(PlyRows { first: row, several: false, of_part: None });
+                if chain.table.kind == LayupTableKind::Plies {
+                    known.of_part = Some(if known.of_part.is_none() { Some(row) } else { None });
+                }
             }
         }
         for id in rows.plies.keys().chain(rows.tables.keys()) {
@@ -162,28 +176,22 @@ impl Book<'_> {
         let others: Vec<u64> = related.iter().copied().chain(shared).collect();
         if let Some((ply, places)) = others.iter().find_map(|o| Some((*o, rows.plies.get(o)?))) {
             // The part's own table rather than a zone's; none when there are several.
-            let of_part: Vec<&(u64, usize)> =
-                places.iter().filter(|(t, _)| rows.tables.get(t).is_some_and(|(_, kind)| *kind == LayupTableKind::Plies)).collect();
-            let place = match (of_part.as_slice(), places.as_slice()) {
-                ([one], _) => Some(**one),
-                ([], [one]) => Some(*one),
-                _ => None,
-            };
-            let owner = place.or_else(|| places.first().copied()).and_then(|(table, _)| rows.tables.get(&table)).map(|(owner, _)| *owner);
+            let place = places.of_part.unwrap_or_else(|| (!places.several).then_some(places.first));
+            let owner = rows.tables.get(&place.unwrap_or(places.first).0).copied();
             return Tie { owner, table: place.map(|(t, _)| t), layer: place.map(|(_, l)| l), ply: Some(ply) };
         }
         if let Some((table, layer)) = others.iter().find_map(|o| rows.layers.get(o)).copied() {
-            return Tie { owner: rows.tables.get(&table).map(|(owner, _)| *owner), table: Some(table), layer: Some(layer), ply: None };
+            return Tie { owner: rows.tables.get(&table).copied(), table: Some(table), layer: Some(layer), ply: None };
         }
-        if let Some((table, owner)) = others.iter().find_map(|o| Some((*o, rows.tables.get(o)?.0))) {
+        if let Some((table, owner)) = others.iter().find_map(|o| Some((*o, *rows.tables.get(o)?))) {
             return Tie { owner: Some(owner), table: Some(table), ..Tie::default() };
         }
         let formation = self.formation(id);
         if let Some([table]) = formation.and_then(|f| rows.by_formation.get(&f)).map(Vec::as_slice) {
-            return Tie { owner: rows.tables.get(table).map(|(owner, _)| *owner), table: Some(*table), ..Tie::default() };
+            return Tie { owner: rows.tables.get(table).copied(), table: Some(*table), ..Tie::default() };
         }
         // No table: the part, where a relationship or the formation names one.
-        let part = others.iter().find(|o| index.parts.values().any(|part| part == *o)).map(|part| Owner::Part(*part));
+        let part = others.iter().find(|o| self.is_part(**o)).map(|part| Owner::Part(*part));
         let of_formation = formation.and_then(|f| index.parts.get(&f)).map(|part| Owner::Part(*part));
         Tie { owner: part.or(of_formation), ..Tie::default() }
     }
@@ -218,9 +226,9 @@ impl Book<'_> {
             items.extend(listed.iter().filter_map(Param::as_ref_id).map(|item| (item, shape.unwrap_or(0))));
         }
         let mut geometry: Vec<String> = Vec::new();
-        for record in items.iter().filter_map(|(item, _)| self.ex.get(*item)).map(Entity::name) {
-            if !geometry.iter().any(|known| known == record) {
-                geometry.push(record.to_string());
+        for record in items.iter().filter_map(|(item, _)| self.ex.get(*item)).map(record_name) {
+            if geometry.len() < MAX_GEOMETRY && !geometry.contains(&record) {
+                geometry.push(record);
             }
         }
         let point = match items.as_slice() {
@@ -232,15 +240,15 @@ impl Book<'_> {
 
     /// Where point or vertex `#id` of representation `#shape` is, in mm; `None` when it is neither
     /// or the representation gives no unit of length.
-    fn point(&self, id: u64, shape: u64) -> Option<[f64; 3]> {
+    fn point(&mut self, id: u64, shape: u64) -> Option<[f64; 3]> {
         let e = self.ex.get(id)?;
         let point = match e.name() {
             "CARTESIAN_POINT" => id,
             "VERTEX_POINT" => e.params().get(1)?.as_ref_id()?,
             _ => return None,
         };
-        let context = representation(self.ex.get(shape)?)?.1.filter(|c| units::length_unit_note(self.ex, *c).is_none())?;
-        Reader::new(self.ex, units::context(self.ex, context).units).point(point).ok()
+        let units = self.units(representation(self.ex.get(shape)?)?.1?)?;
+        Reader::new(self.ex, units).point(point).ok()
     }
 
     /// The documents that specify area `#id`, by a relationship or a reference.

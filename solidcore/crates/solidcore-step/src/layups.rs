@@ -29,11 +29,13 @@ pub use solidcore_record::step::layups::{
 };
 
 use crate::p21::{self, Entity, Exchange, Param};
+use crate::read::Units;
+use crate::units;
 
 mod areas;
 mod plies;
 
-/// Most rows read from one file, in all its tables.
+/// Most rows read from one file, in all its tables. A layer without a ply counts as one.
 pub const MAX_ROWS: usize = 100_000;
 /// Most areas read from one file.
 pub const MAX_AREAS: usize = 100_000;
@@ -45,6 +47,12 @@ const MAX_WORK: usize = 2_000_000;
 const MAX_NOTES: usize = 200;
 /// Most characters of a name kept.
 const MAX_NAME: usize = 256;
+/// Most characters of a reason why something cannot be read.
+const MAX_REASON: usize = 400;
+/// Most counts read of what a file states for one part, table or layer.
+const MAX_COUNTS: usize = 20;
+/// Most categories read of one product.
+const MAX_CATEGORIES: usize = 20;
 
 /// The records that are a table; of a complex entity, the first here that it holds is what it is.
 const TABLES: [(&str, LayupTableKind); 8] = [
@@ -358,7 +366,10 @@ impl Index {
                         };
                         let category = name(category).to_ascii_lowercase().replace([' ', '-'], "_");
                         for of in products.and_then(Param::as_list).unwrap_or(&[]).iter().filter_map(Param::as_ref_id) {
-                            out.categories.entry(of).or_default().push(category.clone());
+                            let known = out.categories.entry(of).or_default();
+                            if known.len() < MAX_CATEGORIES && !known.contains(&category) {
+                                known.push(category.clone());
+                            }
                         }
                     }
                     "NAME_ATTRIBUTE" => {
@@ -416,6 +427,8 @@ struct Book<'a> {
     /// What each constituent says of itself.
     facts: HashMap<u64, Rc<plies::Facts>>,
     references: HashMap<u64, Result<AngleReference, String>>,
+    /// The units of each representation context asked for; `None` when it gives none of length.
+    units: HashMap<u64, Option<Units>>,
     /// The descriptions of the file's tables, which links of zone tables name them by.
     descriptions: HashSet<String>,
     /// Layers some table's chain has.
@@ -434,6 +447,7 @@ impl<'a> Book<'a> {
             rows: 0,
             facts: HashMap::new(),
             references: HashMap::new(),
+            units: HashMap::new(),
             descriptions: HashSet::new(),
             reached: HashSet::new(),
             places: areas::Rows::default(),
@@ -454,6 +468,17 @@ impl<'a> Book<'a> {
 
     fn definition(&self, id: u64) -> Option<&'a [Param]> {
         definition(self.ex.get(id)?)
+    }
+
+    /// The units of representation context `#id`; `None` when it gives none of length.
+    fn units(&mut self, id: u64) -> Option<Units> {
+        let ex = self.ex;
+        *self.units.entry(id).or_insert_with(|| units::length_unit_note(ex, id).is_none().then(|| units::context(ex, id).units))
+    }
+
+    /// `#id` is the definition of a part that a layup can be of.
+    fn is_part(&self, id: u64) -> bool {
+        self.formation(id).and_then(|f| self.index.parts.get(&f)) == Some(&id)
     }
 
     fn description(&self, id: u64) -> String {
@@ -591,7 +616,9 @@ impl<'a> Book<'a> {
                         return;
                     }
                 }
-                self.layer_done(chain, at, others.len());
+                if !self.layer_done(chain, at, others.len()) {
+                    return;
+                }
             } else if by_layers && next.is_empty() && !others.is_empty() {
                 let n = others.len();
                 let detail = format!("{} on the table itself and not on a {LAYER}, so the file gives no order", some(n, "ply hangs", "plies hang"));
@@ -639,32 +666,43 @@ impl<'a> Book<'a> {
         links.into_iter().filter(|link| link.description == description || !self.descriptions.contains(&link.description)).collect()
     }
 
-    /// Add `#id` to the table's last layer; false once there are too many rows.
-    fn add_row(&mut self, chain: &mut Chain, id: u64, layer_name: String, rosettes: &HashSet<u64>) -> bool {
+    /// Count one more row of `chain`'s table; false once the file has too many.
+    fn has_room(&mut self, chain: &mut Chain) -> bool {
         if self.rows >= MAX_ROWS {
             chain.find(LayupFindingKind::TooMany, format!("the file has more than {MAX_ROWS} rows in its tables: the rest are left out"));
             return false;
         }
         self.rows += 1;
+        true
+    }
+
+    /// Add `#id` to the table's last layer; false once there are too many rows.
+    fn add_row(&mut self, chain: &mut Chain, id: u64, layer_name: String, rosettes: &HashSet<u64>) -> bool {
+        if !self.has_room(chain) {
+            return false;
+        }
         let row = self.row(id, chain.table.layers, layer_name, rosettes);
         chain.table.plies.push(row);
         true
     }
 
     /// Layer `#id` of the chain has `rows` rows: say when that is none, or not what the file states.
-    fn layer_done(&mut self, chain: &mut Chain, id: u64, rows: usize) {
+    /// False once there are too many rows.
+    fn layer_done(&mut self, chain: &mut Chain, id: u64, rows: usize) -> bool {
         if rows == 0 {
+            if !self.has_room(chain) {
+                return false;
+            }
             chain.find(LayupFindingKind::EmptyLayer, format!("layer {} has no ply", self.called(id)));
         }
         let from = chain.table.plies.len().saturating_sub(rows);
         let plies = chain.table.plies.get(from..).unwrap_or(&[]).iter().filter(|p| p.kind == ConstituentKind::Ply).count();
-        for (what, stated) in self.stated_counts(id) {
-            if what == "plies"
-                && let (_, Some(differs)) = compared("plies", stated, Some(plies), Some(rows))
-            {
-                chain.find(LayupFindingKind::CountDiffers, format!("layer {}: {differs}", self.called(id)));
-            }
+        if let Some((what, stated)) = self.stated_counts(id).into_iter().find(|(what, _)| *what == "plies")
+            && let (_, Some(differs)) = compared(what, stated, Some(plies), Some(rows))
+        {
+            chain.find(LayupFindingKind::CountDiffers, format!("layer {}: {differs}", self.called(id)));
         }
+        true
     }
 
     /// Say of each layer no chain has that its table's chain breaks before it.
@@ -734,6 +772,7 @@ impl<'a> Book<'a> {
                 let label = name(label).to_ascii_lowercase();
                 let Some((_, what)) = COUNTED.iter().find(|(n, _)| *n == label) else { continue };
                 if let Some(stated) = value.and_then(Param::as_i64)
+                    && out.len() < MAX_COUNTS
                     && !out.contains(&(*what, stated))
                 {
                     out.push((*what, stated));
@@ -905,6 +944,11 @@ fn and_more(n: usize) -> String {
 /// A text of the file without the blanks around it, cut to [`MAX_NAME`] characters.
 fn name(p: Option<&Param>) -> String {
     p.and_then(Param::as_str).map_or("", str::trim).chars().take(MAX_NAME).collect()
+}
+
+/// What `e` is, for a message: the name of its record, cut to [`MAX_NAME`] characters.
+fn record_name(e: &Entity) -> String {
+    e.name().chars().take(MAX_NAME).collect()
 }
 
 /// The parameters `e` has from its supertype `of`: a complex instance keeps them in that record,

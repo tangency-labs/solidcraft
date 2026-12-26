@@ -13,8 +13,8 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use super::{
-    AngleReference, Book, ConstituentKind, Index, LayupFinding, LayupFindingKind, LayupMaterial, LayupPly, ReferenceKind, finding, name,
-    representation,
+    AngleReference, Book, ConstituentKind, Index, LayupFinding, LayupFindingKind, LayupMaterial, LayupPly, MAX_REASON, ReferenceKind, finding, name,
+    record_name, representation,
 };
 use crate::p21::{Entity, Param};
 use crate::read::{Reader, operator_axes};
@@ -30,6 +30,11 @@ const MATERIALS: [&str; 7] = [
     "anisotropic_material",
     "stock_core",
 ];
+
+/// Most angles read of one ply. A ply that several tables share has one to a direction of each.
+const MAX_ANGLES: usize = 100;
+/// Most documents read of one material.
+pub(super) const MAX_SPECIFICATIONS: usize = 8;
 
 /// What a constituent says of itself, whichever table it is in.
 pub(super) struct Facts {
@@ -192,9 +197,8 @@ impl Book<'_> {
             };
             facts.findings.push(finding(LayupFindingKind::MaterialWithoutName, detail));
         }
-        let documents = Index::of(&self.index.documents, material);
-        self.spend(documents.len());
-        let specifications = documents.iter().filter_map(|d| self.ex.get(*d)?.record("DOCUMENT")).map(|p| name(p.first())).filter(|n| !n.is_empty());
+        let documents = Index::of(&self.index.documents, material).iter().take(MAX_SPECIFICATIONS);
+        let specifications = documents.filter_map(|d| self.ex.get(*d)?.record("DOCUMENT")).map(|p| name(p.first())).filter(|n| !n.is_empty());
         facts.material = Some(LayupMaterial {
             id: material,
             name: own,
@@ -228,11 +232,10 @@ impl Book<'_> {
                         lengths.push((of_thickness || called(&own_name(item, "REPRESENTATION_ITEM")), Err(why)));
                     }
                     Some(Measured::Angle(value)) => {
-                        let start = facts.angles.len();
-                        facts.angles.extend(bases.iter().map(|basis| Angle { value, basis: Some(*basis) }));
-                        if facts.angles.len() == start {
-                            facts.angles.push(Angle { value, basis: None });
-                        }
+                        let room = MAX_ANGLES.saturating_sub(facts.angles.len());
+                        let untied = bases.is_empty().then_some(None);
+                        let tied = bases.iter().copied().map(Some).chain(untied);
+                        facts.angles.extend(tied.take(room).map(|basis| Angle { value, basis }));
                     }
                     Some(Measured::Unreadable { is_angle: true, why }) => unreadable_angle = Some(why),
                     None if is_angle_of_ply => unreadable_angle = Some("it is no angle".into()),
@@ -311,7 +314,7 @@ impl Book<'_> {
         if let Some(known) = self.references.get(&id) {
             return known.clone();
         }
-        let read = self.read_reference(id);
+        let read = self.read_reference(id).map_err(|why| why.chars().take(MAX_REASON).collect());
         self.references.insert(id, read.clone());
         read
     }
@@ -319,7 +322,7 @@ impl Book<'_> {
     fn read_reference(&mut self, id: u64) -> Result<AngleReference, String> {
         let e = self.ex.get(id).ok_or_else(|| format!("#{id} is not in the file"))?;
         if !e.has("REINFORCEMENT_ORIENTATION_BASIS") {
-            return Err(format!("#{id} is a {} and no REINFORCEMENT_ORIENTATION_BASIS", e.name()));
+            return Err(format!("#{id} is a {} and no REINFORCEMENT_ORIENTATION_BASIS", record_name(e)));
         }
         let (items, context) = representation(e).ok_or_else(|| format!("#{id} has no items"))?;
         let item_id = items.first().and_then(Param::as_ref_id).ok_or_else(|| format!("#{id} has no item"))?;
@@ -334,7 +337,7 @@ impl Book<'_> {
             // A plain frame says as much as one that is also a CARTESIAN_11.
             ("AXIS2_PLACEMENT_3D", ReferenceKind::Frame),
         ];
-        let kind = kinds.iter().find(|(n, _)| item.has(n)).map(|(_, k)| *k).ok_or_else(|| format!("#{item_id} is a {}", item.name()))?;
+        let kind = kinds.iter().find(|(n, _)| item.has(n)).map(|(_, k)| *k).ok_or_else(|| format!("#{item_id} is a {}", record_name(item)))?;
         let own = own_name(item, "REPRESENTATION_ITEM");
         let mut out = AngleReference {
             id,
@@ -348,8 +351,8 @@ impl Book<'_> {
         };
         match kind {
             ReferenceKind::Frame | ReferenceKind::Pole => {
-                let context = context.filter(|c| units::length_unit_note(self.ex, *c).is_none());
-                let reader = Reader::new(self.ex, context.map(|c| units::context(self.ex, c).units).unwrap_or_default());
+                let units = context.and_then(|c| self.units(c));
+                let reader = Reader::new(self.ex, units.unwrap_or_default());
                 // A complex instance keeps its location in PLACEMENT and its axes in its own record.
                 let (location, axes) = match item.record("PLACEMENT") {
                     Some(placement) if item.is_complex() => (placement.first(), item.record("AXIS2_PLACEMENT_3D").unwrap_or(&[])),
@@ -358,7 +361,7 @@ impl Book<'_> {
                 if let Some(at) = location.and_then(Param::as_ref_id) {
                     let origin = reader.point(at).map_err(|why| format!("the origin of its frame #{item_id}: {why}"))?;
                     // Without a unit of length the point has no place; the axes need none.
-                    out.origin = context.map(|_| origin);
+                    out.origin = units.map(|_| origin);
                 }
                 if kind == ReferenceKind::Frame {
                     let axis = |i: usize| axes.get(i).and_then(Param::as_ref_id).map(|d| reader.direction(d)).transpose();
@@ -369,8 +372,10 @@ impl Book<'_> {
                 }
             }
             ReferenceKind::Curve => {
-                let settings = Index::of(&self.index.curve_settings, item_id);
-                self.spend(settings.len());
+                let mut settings = Index::of(&self.index.curve_settings, item_id);
+                if !self.spend(settings.len()) {
+                    settings = &[];
+                }
                 for setting in std::iter::once(item).chain(settings.iter().filter_map(|s| self.ex.get(*s))) {
                     if let Some(Measured::Angle(offset)) = self.measured(setting) {
                         out.offset = out.offset.or(Some(offset));
