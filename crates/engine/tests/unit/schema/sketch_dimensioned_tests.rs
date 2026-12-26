@@ -28,7 +28,7 @@ fn matches(reply: &Value) {
 
 #[test]
 fn schemas_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<DrawDimensionedParams>(), &["as_drawn", "command", "dimensions", "locate", "params"]);
+    assert_keys(input_schema_for::<DrawDimensionedParams>(), &["as_drawn", "auto_name", "command", "dimensions", "locate", "params"]);
 }
 
 /// The creators in the schema are exactly the ones `dimension_roles` knows.
