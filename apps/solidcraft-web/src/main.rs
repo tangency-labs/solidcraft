@@ -2112,6 +2112,10 @@ fn main() {
     if compute_worker::start() {
         return;
     }
+    // The page shows an import once its parts are read, as the desktop does, and the window runs
+    // SMLib's check of them and their heal between frames (the desktop runs them on a thread).
+    // Not in a worker: it has no frames to run them in.
+    solidcraft_engine::kernel::ImportChecks::defer_on_this_thread(true);
     web::start();
 }
 

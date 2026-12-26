@@ -3296,7 +3296,7 @@ fn script_file(a: &Map<String, Value>) -> Result<Option<Vec<Value>>, String> {
     if a.contains_key("commands") {
         return Err("give `commands` or `path`, not both".into());
     }
-    let text = vfs::read_to_string(path, MAX_SCRIPT_BYTES).map_err(|e| format!("script file `{path}`: {e}"))?;
+    let text = vfs::read_to_string(path, MAX_SCRIPT_BYTES).map_err(|e| format!("script file `{path}`: {}", vfs::reason(path, &e)))?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let script: Value = serde_json::from_str(text).map_err(|e| format!("script file `{path}` is not JSON: {e}"))?;
     let steps = match script {
@@ -3485,6 +3485,11 @@ pub(crate) fn dry_run_refusal(id: &str, params: Option<&Value>) -> Option<String
             | "drawing.template.save"
             | "frame.export_cope_dxf"
             | "library.export"
+            | "library.entry.favorite"
+            | "library.places.add"
+            | "library.places.remove"
+            | "library.places.set"
+            | "appearance.favorite"
             | "motion.export"
             | "motion.export_animation"
             | "render.export"

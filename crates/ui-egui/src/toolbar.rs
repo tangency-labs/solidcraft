@@ -3514,6 +3514,25 @@ pub(crate) fn unfinished(app: &SolveApp) -> bool {
         || app.tree.canvas_panel.as_ref().is_some_and(|p| p.edit_drag.is_some())
 }
 
+/// Close Review, or else Bill of Materials, for an Escape with nothing left to cancel or deselect
+/// (#39156). One window a press, Review first: it is drawn over the report. A pin being written or
+/// placed is Review's own to cancel.
+fn close_report_window(app: &mut SolveApp) -> bool {
+    if app.review.open {
+        // Its own Escape: the report under it stays for the next press.
+        if app.review.draft.is_some() || app.review.placing {
+            return false;
+        }
+        crate::review_pins::set_open(app, Some(false));
+        return true;
+    }
+    if crate::bom_panel::available(app) {
+        app.bom = None;
+        return true;
+    }
+    false
+}
+
 /// Cancels what one Esc cancels before it reaches the dialog, the selection or the sketch:
 /// a drag, the Select Other list, or the active tool's points and then the tool. The view's
 /// corner Cancel (#6709) takes this step first too. Returns whether anything was cancelled.
@@ -3532,6 +3551,8 @@ pub(crate) fn cancel_unfinished(app: &mut SolveApp) -> bool {
     }
     if crate::select_other::is_open(app) {
         crate::select_other::close(app);
+    } else if crate::snap_cycle::release(app) {
+        // The tool goes on, with the snap it finds itself.
     } else if !app.preferences.escape_closes_analyses && app.tool.as_ref().is_some_and(|t| t.cmd == "inspect.curvature_comb") {
         // Escape puts the comb tool down and keeps its combs on; a right click or the button
         // still turns them off. `escape_closes_analyses` brings back Escape turning them off.
@@ -3547,6 +3568,7 @@ pub(crate) fn cancel_unfinished(app: &mut SolveApp) -> bool {
 /// The Sketch Palette's Done button: what Esc does, repeated until the tool is down, so one press keeps what
 /// was drawn (a Line chain, a spline) and leaves the tool, where Esc takes two in the Line tool.
 pub(crate) fn finish_tool(app: &mut SolveApp) {
+    crate::snap_cycle::release(app);
     // Bounded: a tool that keeps itself after Esc must not hang the frame.
     for _ in 0..4 {
         if app.tool.is_none() || !cancel_unfinished(app) {
@@ -3759,6 +3781,24 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 drop(app.run(id, json!({})));
                 handled.push((press.key, press.raw));
             }
+        }
+        // `]` and `[` step the drawing snap while the box shows the cursor's value. In a box with a
+        // typed value they are typing, as a key that can start a value (a letter, a digit, a
+        // decimal point) always is, whatever it is bound to.
+        if crate::sketch_dims::unlocked_box_focused(app, ctx) {
+            let keys: Vec<_> = ctx.input(|i| crate::keymap::chord_keys(i).into_iter().filter(|c| c.pressed).collect());
+            let mut ran = Vec::new();
+            for (index, press) in keys.iter().enumerate() {
+                let key = crate::keymap::key_name(press.key, press.modifiers);
+                let plain = key.trim_start_matches("Shift+");
+                let types = plain.len() == 1 || matches!(plain, "Period" | "Comma" | "Minus");
+                let commands = crate::keymap::commands_for(app, &key);
+                if let Some(id) = ["sketch.snap.next", "sketch.snap.previous"].into_iter().find(|id| !types && commands.contains(id)) {
+                    drop(app.run(id, json!({})));
+                    ran.push(index);
+                }
+            }
+            drop_shortcut_events(ctx, &ran, &ran);
         }
         if !handled.is_empty() {
             let keep = |event: &egui::Event| !matches!(event, egui::Event::Key {key, modifiers, ..} if handled.contains(&(*key, *modifiers)));
@@ -4113,7 +4153,9 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     // A Thickness analysis measuring beside the window stops (T-4815), once
                     // nothing in front takes the press; the bodies it measured stay coloured.
                     app.last_escape = None;
-                } else if crate::viewport_status::enabled(app) && crate::viewport_status::escape(app, repeat) {
+                } else if (crate::viewport_status::enabled(app) && crate::viewport_status::escape(app, repeat))
+                    || (!app.session.has_selection() && app.session.active_sketch.is_none() && !repeat && close_report_window(app))
+                {
                     app.last_escape = None;
                 } else if app.session.has_selection()
                     || app.tree.selected_weld.is_some()
@@ -6227,6 +6269,123 @@ mod header_report_tests {
         export_on_the_window(&mut h, &refused.to_string_lossy());
         assert_eq!(told(&h), ours);
         assert!(!refused.exists());
+    }
+
+    /// Quitting while File › Export is still being written waits for the file, and for one queued
+    /// behind it: the app ending would leave neither. Cancelling lets the app close at once.
+    #[test]
+    fn quitting_waits_for_an_export_still_being_written() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 2, "width": 3, "height": 4})).unwrap();
+        h.app.run("file.save_as", json!({"path": h.dir.join("part.sc").to_string_lossy()})).unwrap();
+        let (first, second, third) = (h.dir.join("first.step"), h.dir.join("second.step"), h.dir.join("third.step"));
+        answers(&mut h, &[first.as_path(), second.as_path(), third.as_path()]);
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        h.app.file_load.worker_gate = Some((started_tx, release_rx));
+        export(&mut h.app, "step");
+        held_export(&mut h, &started);
+        export(&mut h.app, "step");
+        for _ in 0..20 {
+            if !h.app.file_load.queued_requests().is_empty() {
+                break;
+            }
+            h.frame();
+        }
+        assert_eq!(h.app.file_load.queued_requests().len(), 1, "the second waits for the first");
+        crate::documents::request_quit(&mut h.app);
+        h.frames(3);
+        crate::view_memory::wait_for_pending().unwrap();
+        assert!(h.app.quit_requested, "a saved design has nothing to ask about");
+        assert!(!h.app.ready_to_quit(), "the export is still to be written");
+        release.send(()).unwrap();
+        quits_in_time(&mut h);
+        assert!(first.exists() && second.exists(), "both are on disk before the app may close");
+
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        h.app.file_load.worker_gate = Some((started_tx, release_rx));
+        export(&mut h.app, "step");
+        held_export(&mut h, &started);
+        assert!(!h.app.ready_to_quit(), "the export is still to be written");
+        h.app.file_load.cancel();
+        quits_in_time(&mut h);
+        drop(release);
+    }
+
+    /// The window stays up while quitting waits for an export. It takes no edit then, also with
+    /// "Wait for files to open" off: the app closes without asking again, so the edit would be lost.
+    #[test]
+    fn a_window_waiting_to_quit_for_an_export_takes_no_edit() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.file_operations_wait = false;
+        h.app.run("solid.box", json!({"length": 2, "width": 3, "height": 4})).unwrap();
+        h.app.run("file.save_as", json!({"path": h.dir.join("part.sc").to_string_lossy()})).unwrap();
+        let out = h.dir.join("out.step");
+        answers(&mut h, &[out.as_path()]);
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        h.app.file_load.worker_gate = Some((started_tx, release_rx));
+        export(&mut h.app, "step");
+        held_export(&mut h, &started);
+        crate::documents::request_quit(&mut h.app);
+        h.frames(3);
+        crate::view_memory::wait_for_pending().unwrap();
+        assert!(h.app.run("solid.box", json!({"length": 1, "width": 1, "height": 1})).is_err(), "the edit would be lost");
+        assert!(!h.app.session.is_dirty(), "nothing changed");
+        release.send(()).unwrap();
+        quits_in_time(&mut h);
+        assert!(out.exists());
+    }
+
+    /// A held File › Export of a saved design: the app, the file it is to write and the worker's
+    /// release.
+    fn held_step_export() -> (crate::scenario::Harness, std::path::PathBuf, std::sync::mpsc::Sender<()>) {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 2, "width": 3, "height": 4})).unwrap();
+        h.app.run("file.save_as", json!({"path": h.dir.join("part.sc").to_string_lossy()})).unwrap();
+        let out = h.dir.join("out.step");
+        answers(&mut h, &[out.as_path()]);
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        h.app.file_load.worker_gate = Some((started_tx, release_rx));
+        export(&mut h.app, "step");
+        held_export(&mut h, &started);
+        (h, out, release)
+    }
+
+    /// A close the host forces, such as a system shutdown or a lost graphics device, does not wait
+    /// for an export: unsaved changes are kept on the way out, while there is still time.
+    #[test]
+    fn a_close_nobody_chose_does_not_wait_for_an_export() {
+        let (mut h, _out, release) = held_step_export();
+        h.app.quit_requested = true;
+        crate::view_memory::wait_for_pending().unwrap();
+        assert!(h.app.ready_to_quit(), "a forced close goes at once");
+        drop(release);
+    }
+
+    /// The same when it comes while a quit the person chose is waiting.
+    #[test]
+    fn a_forced_close_ends_a_quit_that_waits_for_an_export() {
+        let (mut h, _out, release) = held_step_export();
+        crate::documents::request_quit(&mut h.app);
+        h.frames(3);
+        crate::view_memory::wait_for_pending().unwrap();
+        assert!(!h.app.ready_to_quit(), "the chosen quit waits");
+        h.app.force_close();
+        assert!(h.app.ready_to_quit(), "the forced close does not");
+        drop(release);
+    }
+
+    /// Frames until the app may close.
+    fn quits_in_time(h: &mut crate::scenario::Harness) {
+        let began = std::time::Instant::now();
+        while !h.app.ready_to_quit() {
+            assert!(began.elapsed() < std::time::Duration::from_secs(60), "the app never became ready to quit");
+            h.frame();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
     }
 
     /// The bench of #29139 (`--include-ignored`, `profiling` build): how long File › Export STEP of

@@ -408,6 +408,12 @@ impl FilletOverflowScope {
     pub fn left_a_ride(&self) -> bool {
         false
     }
+
+    /// Whether a chamfer made meanwhile cut past an edge it was to keep: none is made.
+    #[must_use]
+    pub fn cut_past(&self) -> bool {
+        false
+    }
 }
 
 /// Every fillet this thread makes takes `overflow` until the returned scope is dropped: what a
@@ -423,6 +429,30 @@ pub fn fillet_overflow_scope(overflow: FilletOverflow) -> FilletOverflowScope {
     {
         let _ = overflow;
         FilletOverflowScope
+    }
+}
+/// What [`kept_rounds_scope`] holds: the rounds it named, until it is dropped.
+#[cfg(feature = "solidcore")]
+pub type KeptRoundsScope = solidcraft_kernel_solidcore::KeptRounds;
+/// What [`kept_rounds_scope`] holds (the stub build rolls no round again).
+#[cfg(not(feature = "solidcore"))]
+#[derive(Debug)]
+pub struct KeptRoundsScope;
+
+/// Every Offset Face this thread makes until the returned scope is dropped is told that the
+/// faces `faces` of its body (in the body's face order) are rounds made keeping the far edges of
+/// faces they are bigger than ([`FilletOverflow::KeepEdges`]): one the move rolls again keeps
+/// them where it can (#30685). With none held, the rounds it rolls again roll past.
+#[must_use = "the rounds are named only while the scope is kept"]
+pub fn kept_rounds_scope(faces: Vec<usize>) -> KeptRoundsScope {
+    #[cfg(feature = "solidcore")]
+    {
+        solidcraft_kernel_solidcore::kept_rounds_scope(faces)
+    }
+    #[cfg(not(feature = "solidcore"))]
+    {
+        let _ = faces;
+        KeptRoundsScope
     }
 }
 pub use solidcraft_kernel_api::{EdgeExact, FaceExact};
@@ -477,9 +507,9 @@ pub mod stub;
 mod surface_ops;
 #[cfg(feature = "solidcore")]
 pub use surface_ops::{
-    as_surface, blend_between, copy_faces, extend, extend_surface, extend_surface_growing_target, extend_surface_noted, fill_closed_shells,
-    morph_surface, patch_edges, patch_edges_on_face, remove_faces, reverse_faces, stitch, stitch_at_requested_tolerance, stitch_order, stitch_ranked,
-    unstitch, unstitch_edges,
+    as_surface, blend_between, copy_faces, extend, extend_surface, extend_surface_growing_target, extend_surface_noted, extension_crossings,
+    fill_closed_shells, morph_surface, patch_edges, patch_edges_on_face, remove_faces, reverse_faces, stitch, stitch_at_requested_tolerance,
+    stitch_order, stitch_ranked, unstitch, unstitch_edges,
 };
 #[cfg(feature = "solidcore")]
 pub mod surfaces;
@@ -504,9 +534,9 @@ pub use measure::{
     measure_many, measure_mass, measure_mass_many, normals_past, pull_side_facts, reach_past, reaches_past_plane,
 };
 pub use picks::{
-    CylinderFace, CylinderStart, EdgeCircle, EndOpening, FieldKind, PieceSides, comb_edge_near, cone_face, cylinder_between_rims, cylinder_end_at,
-    cylinder_face, cylinder_face_at, edge_circle, edge_closest_point, edge_distance, edge_middle, edge_middle_offset, end_opening,
-    exact_cylinder_face, face_edge_indices, material_in_ring, split_piece_sides,
+    CylinderFace, CylinderStart, EdgeBeside, EdgeCircle, EdgeSought, EndOpening, FieldKind, PieceSides, comb_edge_near, cone_face,
+    cylinder_between_rims, cylinder_end_at, cylinder_face, cylinder_face_at, edge_beside, edge_circle, edge_closest_point, edge_distance,
+    edge_middle, edge_middle_offset, end_opening, exact_cylinder_face, face_edge_indices, material_in_ring, split_piece_sides,
 };
 pub use projection::{PlanarPiece, PlanarSpline};
 pub use rigor::with_rigor;
