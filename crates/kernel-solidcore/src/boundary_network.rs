@@ -456,8 +456,17 @@ pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body
         let mut inputs: Vec<(Option<[Vec3; 2]>, f64)> = Vec::new();
         for (c, ring) in boundary.into_iter().zip(rings) {
             let scale = if ring { zone.max(default_tolerance(surface.reach()) / 2.0) } else { zone };
-            if let Some((ends, gap)) = input_gap(c, &made, scale, ring)? {
+            if let Some((mut ends, mut gap)) = input_gap(c, &made, scale, ring)? {
                 if placed.closed {
+                    // A line across that runs past the end rings is measured whole above: only the
+                    // part between them is the seam (#40425), whose edge takes that part's distance.
+                    if gap > CROSS_TOLERANCE
+                        && let Some(past) = ends
+                        && let Some(border) = border_gap(c, &made, scale, past)?
+                    {
+                        gap = border;
+                        ends = seam_ends(&surface);
+                    }
                     within_crossing(&c.label, gap)?;
                 }
                 // A curve that runs past the surface's corners is measured whole above, and no side
@@ -674,6 +683,12 @@ fn border_gap(c: &BoundaryCurve, made: &Body, zone: f64, ends: [Vec3; 2]) -> Res
         gap = gap.max(piece_gap(&c.label, &smlib, curve, interval, zone)?);
     }
     Ok(Some(gap))
+}
+
+/// The ends of a tube's seam: the first and last points of the surface's first column.
+fn seam_ends(s: &NurbsSurface) -> Option<[Vec3; 2]> {
+    let last = s.count()[1].checked_sub(1)?;
+    Some([s.point(0, 0).project()?, s.point(0, last).project()?])
 }
 
 /// The pieces of `curves` (the boundary curve `label`, its pieces end to end, each drawn either way
@@ -2108,6 +2123,47 @@ mod tests {
             (near(ends[0], at(0.0, 0.0)) && near(ends[1], at(0.0, 20.0))) || (near(ends[1], at(0.0, 0.0)) && near(ends[0], at(0.0, 20.0)))
         });
         assert!(seam, "{:?}", body.record().vertices);
+    }
+
+    /// #40425: a tube's lines across that run past its end rings by `past`, at one end or both, give
+    /// the tube they give when they end on the rings. The rings have radius 8 at z = 0 and 9.5 at
+    /// z = 15 and the lines lie on the cone through both, so every point of the face is
+    /// 8 + z / 10 from the z-axis within the fit's 1e-4 (times cos of the cone's slope, under 1), at
+    /// a height in [0, 15]: the parts past the rings make no surface. The area is the cone's,
+    /// π (8 + 9.5) √(15² + 1.5²) = 828.785 mm². The seam's edge says how far the line is from it.
+    /// A line 0.5 mm off the cone at both rings meets neither and is still refused.
+    #[test]
+    fn a_tube_stops_at_its_end_rings_where_a_line_runs_past_them() {
+        use std::f64::consts::PI;
+        let circle = |radius: f64| Seg2::Arc { center: Vec2::new(0.0, 0.0), radius, start: 0.0, sweep: 2.0 * PI };
+        let rings = || [sketch("R0", Plane::XY, vec![circle(8.0)]), sketch("R1", Plane::XY.offset(15.0), vec![circle(9.5)])];
+        let at = |angle: f64, z: f64| Vec3::new((8.0 + 0.1 * z) * angle.det_cos(), (8.0 + 0.1 * z) * angle.det_sin(), z);
+        let want = PI * 17.5 * (15.0_f64 * 15.0 + 1.5 * 1.5).sqrt();
+        for n in 1..=3 {
+            for (below, above) in [(0.0, 0.0), (0.3, 0.3), (0.6, 0.6), (3.0, 3.0), (0.0, 8.0), (8.0, 0.0)] {
+                let case = format!("{n} lines, {below} below and {above} above");
+                let lines: Vec<BoundaryCurve> = (0..n)
+                    .map(|i| {
+                        let angle = 0.3 + 2.0 * PI * f64::from(i) / f64::from(n);
+                        line3(&format!("w{}", i + 1), at(angle, -below), at(angle, 15.0 + above))
+                    })
+                    .collect();
+                let body = boundary_surface(&rings(), &lines).unwrap_or_else(|e| panic!("{case}: {e}"));
+                let check = body.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
+                assert!(check.is_valid(), "{case}: {check}");
+                let (points, edges, vertices) = tube_points(&body, 48);
+                assert_eq!((edges, vertices), (3, 2), "{case}: two rings and a seam");
+                for p in points {
+                    let off = p.x.det_hypot(p.y) - (8.0 + 0.1 * p.z);
+                    assert!(off.abs() < 2.0 * FIT_TOLERANCE && p.z > -FIT_TOLERANCE && p.z < 15.0 + FIT_TOLERANCE, "{case}: {p:?}");
+                }
+                let area: f64 = body.faces(0.001).unwrap().iter().map(|f| f.area).sum();
+                assert!((area - want).abs() < 0.05, "{case}: area {area}, not {want}");
+                assert!(widest(&body) <= 2.0 * CROSS_TOLERANCE, "{case}: a tolerance of {}", widest(&body));
+            }
+        }
+        let off = |z: f64| at(0.3, z) + Vec3::new(0.5, 0.0, 0.0);
+        assert!(boundary_surface(&rings(), &[line3("w1", off(-3.0), off(18.0))]).is_err(), "a line that misses the rings");
     }
 
     /// Two pipes of radius 10, z in [−10, 0] and [20, 30]: the tube between the top rim of one and
