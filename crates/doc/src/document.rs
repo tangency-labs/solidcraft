@@ -3060,6 +3060,10 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "Depth")]
         depth: Option<Expr>,
+        /// Radius where the sides of each wall meet the part. Zero or omitted keeps the root sharp.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Root fillet")]
+        fillet: Option<Expr>,
         /// Draft both wall faces. A positive angle narrows the wall along the pull.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(angle = "Draft angle")]

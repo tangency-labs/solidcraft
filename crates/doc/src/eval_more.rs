@@ -151,7 +151,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // stops the wall.
             let shown = targets_as_shown(st, f, &["*".to_string()])?;
             let tools = rib_tools(vals, &shown, f)?;
-            apply_traced(doc, st, f, tools, feature_op(f).0, &[])
+            apply_traced(doc, st, f, tools, feature_op(f).0, &[])?;
+            round_rib_roots(vals, st, f, None)
         }
         FeatureKind::ReplaceFace { faces, target, body } => {
             let tp = doc.resolve_plane_in(vals, target, 0, f.component, Some(st))?;
@@ -355,6 +356,98 @@ pub fn align_motion(doc: &Document, vals: &BTreeMap<String, Value>, kind: &Featu
         }
     }
     Ok(m)
+}
+
+/// Round only the edges between a broad side of a new wall and a face of the part.
+/// The join has already split these edges at intersections. Edges between two walls,
+/// across their open ends or along their tops are not roots.
+pub(super) fn round_rib_roots(vals: &BTreeMap<String, Value>, st: &mut ModelState, src: &Feature, before_copy: Option<&ModelState>) -> Result<()> {
+    use crate::lineage::Operand;
+    use kernel::history::FaceOrigin;
+
+    let FeatureKind::Rib { fillet: Some(e), normal, .. } = &src.kind else { return Ok(()) };
+    let radius = val(vals, e, Kind::Length)?;
+    if radius == 0.0 {
+        return Ok(());
+    }
+    if !radius.is_finite() || radius < 0.0 {
+        return Err(DocError::Invalid("the root fillet radius must be zero or positive".into()));
+    }
+    // Its own body stands on the part's face with no edge between them to round.
+    if matches!(src.kind, FeatureKind::Rib { new_body: true, .. }) {
+        return Err(DocError::Invalid("a root fillet needs the walls joined to the part: set the operation to Join".into()));
+    }
+
+    #[derive(PartialEq)]
+    enum Face {
+        Wall,
+        Support,
+        Other,
+    }
+    let mut rounded = false;
+    for mb in &mut st.bodies {
+        let Some(lineage) = mb.lineage() else { continue };
+        let face_kind = |origin: &FaceOrigin| {
+            let FaceOrigin::Face { operand, face } = *origin else { return Face::Other };
+            let roles = match lineage.operands.get(operand).map(AsRef::as_ref) {
+                Some(Operand::Made(roles)) if before_copy.is_none() => roles,
+                Some(Operand::CopiedTool { roles, feature, .. }) if before_copy.is_some() && *feature == src.id => roles,
+                Some(Operand::Body(name) | Operand::Copy { body: name, .. }) => {
+                    // The original wall and the plate are now one operand. A crossing with
+                    // the original wall is no more a root than a crossing within one Web.
+                    if let Some(body) = before_copy.and_then(|before| before.body(name)) {
+                        let names = crate::naming::names(body);
+                        if names.verified(face) && names.faces.get(face).and_then(|n| crate::persistent_name::made_by(n)) == Some(src.id) {
+                            return Face::Other;
+                        }
+                    }
+                    return Face::Support;
+                }
+                Some(Operand::Stage(_) | Operand::CopiedTool { .. }) => return Face::Support,
+                _ => return Face::Other,
+            };
+            // In plane the walls are the two extrusion caps. Along the normal they
+            // are the two offsets of the sketched curve, never the start/end cuts.
+            let side = |role: &String| {
+                if *normal {
+                    role.starts_with("wall:") && (role.ends_with(":left") || role.ends_with(":right"))
+                } else {
+                    matches!(role.as_str(), "start" | "end")
+                }
+            };
+            if roles.get(face).is_some_and(|names| names.iter().any(side)) { Face::Wall } else { Face::Other }
+        };
+        let faces: Vec<_> = lineage
+            .history
+            .faces
+            .iter()
+            .map(|f| {
+                let mut origins = f.origins.iter().map(face_kind);
+                let first = origins.next().unwrap_or(Face::Other);
+                if origins.all(|kind| kind == first) { first } else { Face::Other }
+            })
+            .collect();
+        let mut edges = Vec::new();
+        for (index, edge) in lineage.history.edges.iter().enumerate() {
+            let [a, b] = edge.faces.as_slice() else { continue };
+            if matches!((faces.get(*a), faces.get(*b)), (Some(Face::Wall), Some(Face::Support)) | (Some(Face::Support), Some(Face::Wall))) {
+                edges.push(
+                    kernel::picks::edge_middle(&mb.body, index)?.ok_or_else(|| DocError::Invalid("cannot locate the root fillet edge".into()))?,
+                );
+            }
+        }
+        if !edges.is_empty() {
+            let body = kernel::fillet(&mb.body, &edges, radius)?;
+            *mb = mb.remade(mb.traced().then(body));
+            rounded = true;
+        }
+    }
+    // A fixed-depth copy can land away from the support. Keep the join's separate-pieces
+    // warning in that case. An error rounding an actual edge still propagates above.
+    if !rounded && before_copy.is_none() {
+        return Err(DocError::Invalid("the root fillet needs a wall side that meets the part".into()));
+    }
+    Ok(())
 }
 
 /// The body the Remove feature `f` takes away only for the next feature to bring it in as it was

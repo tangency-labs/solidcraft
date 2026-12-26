@@ -1202,6 +1202,210 @@ fn rib_meets_a_curved_face_across_its_whole_thickness() {
     assert!(!class([8.25, 6.5, 20.0]));
 }
 
+/// #36490: the two rounds add a square less a quarter disc per mm of each wall side.
+/// Both ends are free, so a round around either end would also change this volume.
+#[test]
+fn rib_root_fillet_rounds_only_the_two_long_roots() {
+    use solidcraft_kernel::PointClass::{Inside, Outside};
+
+    for (command, normal) in [("solid.rib", false), ("solid.web", true)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 5, "corner": [0, 0, 0], "body_name": "Plate"}));
+        let plane = if normal {
+            json!({"origin": [0, 10, 15], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]})
+        } else {
+            json!({"origin": [0, 10, 15], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]})
+        };
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": "R"}));
+        run(&mut s, "sketch.line", json!({"points": [[5, 0], [35, 0]], "ids": ["l1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut params = json!({"sketch": "R", "curves": ["l1"], "thickness": 2, "fillet": "1 mm"});
+        if normal {
+            params["direction"] = json!("normal");
+        }
+        let before = s.doc.to_json();
+        run(&mut s, command, params.clone());
+        let sharp = 40. * 20. * 5. + 30. * 2. * 10.;
+        let expected = sharp + 2. * 30. * (1. - std::f64::consts::FRAC_PI_4);
+        let got = volume(&mut s);
+        assert!(rel(got, expected) < 1e-8, "{command}: {got} vs {expected}");
+        let points = [Vec3::new(20., 8.8, 5.2), Vec3::new(20., 11.2, 5.2), Vec3::new(4.8, 10., 5.2)];
+        let state = s.model.state();
+        let plate = &state.body("Plate").unwrap().body;
+        assert!(plate.validity().is_empty());
+        assert_eq!(plate.classify_points(&points).unwrap(), [Inside, Inside, Outside]);
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!(rel(volume(&mut reopened), expected) < 1e-8);
+        run(&mut reopened, "sketch.edit", json!({"sketch": "R"}));
+        run(&mut reopened, "sketch.move_point", json!({"point": "l1.end", "to": [25, 0]}));
+        run(&mut reopened, "sketch.finish", json!({}));
+        let shorter = 40. * 20. * 5. + 20. * (2. * 10. + 2. * (1. - std::f64::consts::FRAC_PI_4));
+        assert!(rel(volume(&mut reopened), shorter) < 1e-8);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.to_json(), before);
+        for bad in [json!(-1), json!(true), json!(100)] {
+            params["fillet"] = bad;
+            assert!(s.execute(command, &params).is_err());
+            assert_eq!(s.doc.to_json(), before);
+        }
+        params["fillet"] = json!(0);
+        run(&mut s, command, params);
+        assert!(rel(volume(&mut s), sharp) < 1e-8);
+    }
+}
+
+#[test]
+fn rib_root_fillet_follows_a_radius_edit_and_a_mirrored_wall() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "root_radius", "expression": "1 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 5, "corner": [0, -10, 0]}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 15, "name": "R"}));
+    run(&mut s, "sketch.line", json!({"points": [[5, 5], [35, 5]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.rib",
+        json!({"sketch": "R", "curves": ["l1"], "thickness": 2, "direction": "normal", "fillet": "root_radius", "name": "Wall"}),
+    );
+    run(&mut s, "solid.mirror", json!({"features": ["Wall"], "plane": "XZ"}));
+    let expected = |r: f64| 40. * 20. * 5. + 2. * 30. * (2. * 10. + 2. * r * r * (1. - std::f64::consts::FRAC_PI_4));
+    assert!(rel(volume(&mut s), expected(1.)) < 1e-8);
+    run(&mut s, "parameters.change", json!({"name": "root_radius", "expression": "2 mm"}));
+    assert!(rel(volume(&mut s), expected(2.)) < 1e-8);
+}
+
+#[test]
+fn rib_root_fillet_leaves_the_mirrored_crossing_sharp() {
+    use solidcraft_kernel::PointClass::{Inside, Outside};
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [-20, -20, 0], "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 15, "name": "R"}));
+    run(&mut s, "sketch.line", json!({"points": [[-10, -10], [10, 10]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.rib",
+        json!({"sketch": "R", "curves": ["l1"], "thickness": 2, "direction": "normal", "depth": 11, "fillet": 1, "name": "Wall"}),
+    );
+    run(&mut s, "solid.mirror", json!({"features": ["Wall"], "plane": "XZ"}));
+    let state = s.model.state();
+    let plate = &state.body("Plate").unwrap().body;
+    assert!(plate.validity().is_empty());
+    // At 1.7 / sqrt(2) mm from each diagonal the probes are 0.20 mm outside the
+    // sides. Each plate root adds material here, a sharp crossing at mid-height does not.
+    for sign in [-1., 1.] {
+        let points = [
+            Vec3::new(5., 5. + sign * 1.7, 5.2),
+            Vec3::new(5., -5. + sign * 1.7, 5.2),
+            Vec3::new(sign * 1.7, 0., 10.),
+            Vec3::new(0., sign * 1.7, 10.),
+        ];
+        assert_eq!(plate.classify_points(&points).unwrap(), [Inside, Inside, Outside, Outside]);
+    }
+}
+
+#[test]
+fn rib_root_fillet_allows_a_detached_fixed_depth_copy() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 5, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 15, "name": "R"}));
+    run(&mut s, "sketch.line", json!({"points": [[5, 10], [35, 10]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.rib",
+        json!({"sketch": "R", "curves": ["l1"], "thickness": 2, "direction": "normal", "depth": 11, "fillet": 1, "name": "Wall"}),
+    );
+    let reply = run(&mut s, "solid.mirror", json!({"features": ["Wall"], "plane": {"origin": [50, 0, 0], "normal": [1, 0, 0]}}));
+    assert!(reply["warning"].as_str().unwrap_or_default().contains("separate pieces"), "{reply}");
+    assert_eq!(s.model.state().body("Plate").unwrap().body.lumps().unwrap().len(), 2);
+    // Only the original overlaps the plate by 1 mm and has two rounds.
+    let expected = 40. * 20. * 5. + 30. * 2. * (10. + 11.) + 2. * 30. * (1. - std::f64::consts::FRAC_PI_4);
+    assert!(rel(volume(&mut s), expected) < 1e-8);
+}
+
+#[test]
+fn web_root_fillet_leaves_the_crossing_sharp() {
+    use solidcraft_kernel::PointClass::{Inside, Outside};
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 5, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 15, "name": "R"}));
+    run(&mut s, "sketch.line", json!({"points": [[5, 10], [35, 10]], "ids": ["l1"]}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 3], [20, 17]], "ids": ["l2"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.web", json!({"sketch": "R", "curves": ["l1", "l2"], "thickness": 2, "direction": "normal", "fillet": 1}));
+    // Material at all eight roots. At mid-height the re-entrant edges of the crossing stay sharp.
+    let state = s.model.state();
+    let plate = &state.body("Plate").unwrap().body;
+    assert!(plate.validity().is_empty());
+    for dx in [-1.2, 1.2] {
+        for dy in [-1.2, 1.2] {
+            let points = [Vec3::new(20. + dx, 10. + 3. * dy, 5.2), Vec3::new(20. + 3. * dx, 10. + dy, 5.2), Vec3::new(20. + dx, 10. + dy, 10.)];
+            assert_eq!(plate.classify_points(&points).unwrap(), [Inside, Inside, Outside]);
+        }
+    }
+}
+
+/// A drafted wall stands at 90° plus the draft to the plate, so each round adds `r² (cot(θ/2) -
+/// (π - θ)/2)` per mm for `θ` = 92° (#36490 with #36499). A mirrored copy gets the same rounds.
+#[test]
+fn rib_root_fillet_rounds_a_drafted_wall_and_its_copy() {
+    for command in ["solid.rib", "solid.web"] {
+        let added = |copies: usize| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, -20, 0], "body_name": "Plate"}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 15, "name": "R"}));
+            run(&mut s, "sketch.line", json!({"points": [[5, 10], [35, 10]], "ids": ["l1"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let mut volumes = Vec::new();
+            for fillet in [0, 1] {
+                let wall = json!({"sketch": "R", "curves": ["l1"], "thickness": 2, "direction": "normal", "draft": "2 deg", "fillet": fillet, "name": "Wall"});
+                run(&mut s, command, wall);
+                if copies == 2 {
+                    run(&mut s, "solid.mirror", json!({"features": ["Wall"], "plane": "XZ"}));
+                }
+                assert!(s.model.state().body("Plate").unwrap().body.validity().is_empty());
+                volumes.push(volume(&mut s));
+                for _ in 0..copies {
+                    run(&mut s, "edit.undo", json!({}));
+                }
+            }
+            volumes[1] - volumes[0]
+        };
+        let theta = 92.0_f64.to_radians();
+        let side = 30.0 * (1.0 / (theta / 2.0).det_tan() - (std::f64::consts::PI - theta) / 2.0);
+        for copies in [1, 2] {
+            let (got, want) = (added(copies), 2.0 * side * copies as f64);
+            assert!(rel(got, want) < 1e-6, "{command}, {copies} walls: {got} vs {want}");
+        }
+    }
+}
+
+/// A wall kept as a body of its own has no root on the part, so a radius is refused in words and
+/// nothing is added; zero is no radius (#36490 with #36492).
+#[test]
+fn rib_root_fillet_needs_a_joined_wall() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 5, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 15, "name": "R"}));
+        run(&mut s, "sketch.line", json!({"points": [[5, 10], [35, 10]], "ids": ["l1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let before = s.doc.to_json();
+        let mut wall =
+            json!({"sketch": "R", "curves": ["l1"], "thickness": 2, "direction": "normal", "operation": "new", "body_name": "Wall", "fillet": 1});
+        let error = s.execute(command, &wall).unwrap_err().to_string();
+        assert!(error.contains("joined to the part"), "{command}: {error}");
+        assert_eq!(s.doc.to_json(), before);
+        wall["fillet"] = json!(0);
+        run(&mut s, command, wall);
+        assert!(rel(body_volume(&s, "Wall"), 30.0 * 2.0 * 10.0) < 1e-8);
+        assert!(rel(body_volume(&s, "Plate"), 40.0 * 20.0 * 5.0) < 1e-8);
+    }
+}
+
 /// The walls end at the top of the unchanged plate. Two crossing walls share the
 /// 2 by 2 square where they intersect, counted only once (#36492).
 #[test]
@@ -1663,6 +1867,19 @@ fn a_mirrored_wall_along_the_normal_goes_to_the_side_the_wall_took() {
         let mut s = normal_wall_between_plates(command, &json!({}));
         run(&mut s, "solid.mirror", json!({"plane": "XY", "features": ["Wall"]}));
         assert!(rel(volume(&mut s), 40800.0) < 1e-7, "{command}: {}", volume(&mut s));
+    }
+}
+
+#[test]
+fn mirrored_root_fillets_stay_on_the_plate_the_wall_chose() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut s = normal_wall_between_plates(command, &json!({"fillet": 1}));
+        run(&mut s, "solid.mirror", json!({"plane": "YZ", "features": ["Wall"]}));
+        // Both walls reach the upper plate. Each adds two 20 mm roots with a unit
+        // square minus a quarter circle as their cross section.
+        let high = 20000.0 + 2.0 * 400.0 + 4.0 * 20.0 * (1.0 - std::f64::consts::FRAC_PI_4);
+        assert!(rel(body_volume(&s, "High"), high) < 1e-7, "{command}");
+        assert!(rel(body_volume(&s, "Low"), 20000.0) < 1e-7, "{command}");
     }
 }
 

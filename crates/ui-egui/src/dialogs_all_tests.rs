@@ -1718,7 +1718,7 @@ fn scale_about_follows_the_features_before_it() {
 form_case!(offset_faces, "solid.offset_face", ["Distance"]);
 form_case!(section, "inspect.section", ["Distance"]);
 form_case!(move_copy, "solid.move", ["Move Type", "X Distance", "Y Distance", "Z Distance", "X Angle", "Y Angle", "Z Angle"]);
-form_case!(rib, "solid.rib", ["Direction", "Thickness", "Depth"]);
+form_case!(rib, "solid.rib", ["Direction", "Thickness", "Depth", "ui.rib_root_fillet"]);
 
 /// Extend ends is opt-in (#13019): a new Rib or Web starts with it off, so it builds as before
 /// unless it is ticked.
@@ -1730,6 +1730,42 @@ fn a_new_rib_starts_with_extend_ends_off() {
         assert!(matches!(&d.kind, Kind::Rib { extend: false, .. }), "{command}");
     }
 }
+
+#[test]
+fn rib_root_fillet_reopens_with_its_radius_and_can_be_cleared() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 5, "corner": [0, 0, 0]})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY", "offset": 15, "name": "R"})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[5, 10], [35, 10]], "ids": ["l1"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let made = h.app.run(command, json!({"sketch": "R", "curves": ["l1"], "thickness": 2, "direction": "normal", "fillet": "1 mm"})).unwrap();
+        h.app.edit_feature(made["feature"].as_u64().unwrap());
+        h.frames(4);
+        let d = h.app.dialog.as_mut().unwrap();
+        let Kind::Rib { fillet, .. } = &mut d.kind else { panic!("a rib or web") };
+        assert_eq!(fillet, "1 mm");
+        fillet.clear();
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        assert!(commands.last().unwrap().1["params"].get("fillet").is_none());
+    }
+}
+
+/// A wall kept as a body of its own has no root on the part: the radius typed before is not sent.
+#[test]
+fn rib_root_fillet_is_left_out_for_a_new_body() {
+    let mut h = fixture();
+    let mut d = representative(&h, "solid.rib");
+    for (separate, sent) in [(false, Some("1 mm")), (true, None)] {
+        if let Kind::Rib { new_body, fillet, .. } = &mut d.kind {
+            (*new_body, *fillet) = (separate, "1 mm".into());
+        }
+        draw_form(&mut h, &mut d, "solid.rib");
+        let p = apply_commands(&h.app, &d).unwrap()[0].1.clone();
+        assert_eq!(p.get("fillet").and_then(Value::as_str), sent);
+    }
+}
+
 #[test]
 fn rib_and_web_default_to_join_and_can_keep_a_new_body() {
     let h = Harness::new();
@@ -1753,7 +1789,7 @@ fn rib_and_web_send_the_new_body_option() {
     }
 }
 
-form_case!(web, "solid.web", ["Direction", "Thickness", "Depth"]);
+form_case!(web, "solid.web", ["Direction", "Thickness", "Depth", "ui.rib_root_fillet"]);
 form_case!(emboss, "solid.emboss", ["Depth", "Type", "Offset X", "Offset Y", "Angle"]);
 form_case!(
     cell_grid,
