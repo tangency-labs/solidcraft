@@ -29343,6 +29343,34 @@ fn pattern_count(vals: &BTreeMap<String, Value>, e: &str) -> Result<usize> {
     Ok(n as usize)
 }
 
+/// The turn from one of a circular pattern's `n` instances to the next: a full turn either way is
+/// shared evenly all round, any other `total` runs from the first instance to the last.
+fn circular_step(total: f64, n: usize) -> f64 {
+    let full = (total.abs() - std::f64::consts::TAU).abs() < 1e-9;
+    if full {
+        total / n as f64
+    } else if n > 1 {
+        total / (n - 1) as f64
+    } else {
+        0.0
+    }
+}
+
+/// How many instances a circular pattern of `count` over `angle` has, the original included, and
+/// how many different places they stand in: fewer when some come round onto others, and one when
+/// every copy stands on the original (#9088). `None` when either value can't be read.
+pub fn circular_pattern_places(vals: &BTreeMap<String, Value>, count: &str, angle: &str) -> Option<(usize, usize)> {
+    let n = pattern_count(vals, count).ok()?;
+    let step = circular_step(val(vals, angle, Kind::Angle).ok()?, n);
+    // The instances are whole steps apart, so they repeat from the first number of steps that
+    // comes to whole turns.
+    let whole_turns = |steps: &usize| {
+        let past = (step * *steps as f64).abs() % std::f64::consts::TAU;
+        past.min(std::f64::consts::TAU - past) < 1e-9
+    };
+    Some((n, (1..n).find(whole_turns).unwrap_or(n)))
+}
+
 /// One direction of a rectangular pattern, worked out from its distance type (#8523).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PatternRow {
@@ -30243,14 +30271,7 @@ fn source_pattern_transforms(
             };
             let n = count(c)?;
             let total = val(vals, angle, Kind::Angle)?;
-            let full = (total.abs() - std::f64::consts::TAU).abs() < 1e-9;
-            let step = if full {
-                total / n as f64
-            } else if n > 1 {
-                total / (n - 1) as f64
-            } else {
-                0.0
-            };
+            let step = circular_step(total, n);
             for i in 1..n {
                 out.push(rotation(origin, axis, step * alignment.multiplier(i, *reversed)));
             }

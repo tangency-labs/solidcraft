@@ -1468,6 +1468,18 @@ fn refuse_zero_spacing(s: &Session, cmd: &str, count: &str, spacing: &str, what:
     Ok(())
 }
 
+/// A circular pattern whose `angle` puts every copy on the original, 0 or whole turns between
+/// neighbours, is refused when given, as a zero spacing is ([`refuse_zero_spacing`]): a design
+/// saved with one still builds as it did.
+fn refuse_stacking_angle(s: &Session, cmd: &str, count: &str, angle: &str) -> Result<()> {
+    match solidcraft_doc::circular_pattern_places(&s.doc.evaluation_values(), count, angle) {
+        Some((instances, 1)) if instances > 1 => {
+            Err(bad(cmd, "`angle` puts every copy on the original: 360 deg spaces them evenly round the axis (a negative angle runs the other way)"))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Transform of `consumer` relative to the lowest common ancestor of `consumer` and the profile
 /// sketch's component at authoring time, when the two components differ and `consumer` is not an
 /// ancestor of the sketch's component. For a Boundary Fill, the first tool or plane of another
@@ -7182,7 +7194,33 @@ fn pattern_circ(s: &mut Session, p: &Value) -> Result<Value> {
     let (features, pattern, bodies) = circular_pattern_input(s, p)?;
     // Direct commands and edits both supply a world axis, and the pattern owns its mapping.
     let _world = crate::frames::world_geometry();
-    finish_pattern(s, p, features, pattern, bodies)
+    let mut reply = finish_pattern(s, p, features, pattern, bodies)?;
+    append_circular_pattern_advice(s, p, &mut reply);
+    Ok(reply)
+}
+
+/// Some copies of a circular pattern over more than a full turn can land on others (4 instances
+/// over 720 deg: the last is back on the original), which nothing in the model shows (#9088). It
+/// is said, not refused: past a full turn the copies can all stand apart (8 over 400 deg). With
+/// copies left out, those may be the ones that would land on others, so nothing is said. Both
+/// creation and redefinition report it.
+pub(super) fn append_circular_pattern_advice(s: &Session, p: &Value, reply: &mut Value) {
+    let leaves_out = |key: &str| p.get(key).and_then(Value::as_array).is_some_and(|list| !list.is_empty());
+    if leaves_out("skip") || leaves_out("skip_members") {
+        return;
+    }
+    let Some(count) = expr(p, "count") else { return };
+    let angle = expr(p, "angle").unwrap_or_else(|| "360 deg".into());
+    if let Some((instances, places)) = solidcraft_doc::circular_pattern_places(&s.doc.evaluation_values(), &count, &angle)
+        && places < instances
+    {
+        let note = format!(
+            "{} of {} copies land on the original or on another copy: `angle` goes past a full turn (360 deg spaces them evenly round the axis)",
+            instances - places,
+            instances - 1
+        );
+        append_reply_warning(reply, &note);
+    }
 }
 
 fn circular_pattern_input(s: &Session, p: &Value) -> Result<PatternInput> {
@@ -7193,6 +7231,7 @@ fn circular_pattern_input(s: &Session, p: &Value) -> Result<PatternInput> {
     check_count(s, &count, cmd, "count")?;
     let angle = optional_expr(p, "angle", cmd)?.unwrap_or_else(|| "360 deg".into());
     check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
+    refuse_stacking_angle(s, cmd, &count, &angle)?;
     let skip = pattern_placement_exclusions(p, cmd)?;
     let skip_members = pattern_member_exclusions(s, p, cmd)?;
     if (!skip.is_empty() || !skip_members.is_empty()) && features.is_empty() && bodies.bodies.is_empty() {

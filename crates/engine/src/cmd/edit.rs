@@ -7194,6 +7194,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     if !rolled_back && spec.id == "solid.extrude" {
         super::features::append_extrude_advice(s, &params, &mut result);
     }
+    if !rolled_back && spec.id == "solid.pattern.circular" {
+        super::features::append_circular_pattern_advice(s, &params, &mut result);
+    }
     Ok(result)
 }
 

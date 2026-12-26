@@ -301,6 +301,7 @@ pub use eval::body_frame_in;
 pub use eval::cell_grid::MAX_CUT_CELLS;
 pub use eval::cell_grid::SLOW_CUT_CELLS;
 pub use eval::cell_grid::cell_profile;
+pub use eval::circular_pattern_places;
 pub use eval::curve_pick_error;
 pub use eval::disambiguated_body_name_base;
 pub use eval::draft_corner_options;
