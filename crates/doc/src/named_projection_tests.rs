@@ -1408,6 +1408,35 @@ fn an_intersection_side_far_from_its_body_is_the_nearest_face() {
     assert!(are_lines(&lines, upright(rim_x())), "{lines:?}");
 }
 
+/// With the picked body gone, a body far away does not change which face is nearest: (0, 100.5, 10.6)
+/// is 0.5 above the ring's top and √(0.5² + 0.5²) from its bore, both more than the 0.31 the ring's
+/// display triangles may leave it by. The box is 2000 wide, so its own may leave it by 3.4.
+#[test]
+fn an_intersection_side_whose_body_is_gone_ignores_the_size_of_a_far_body() {
+    let mut state = ring_and_sheet();
+    let along = [1., -1.].map(|side| [Vec3::new(side * 80., 60., 10.1), Vec3::new(side * rim_x(), 60., 10.1)]);
+    let top = |state: &ModelState| meets_sheet(state, "Gone", Vec3::new(0., 100.5, 10.6)).unwrap();
+    assert!(are_lines(&top(&state), along), "without the box: {:?}", top(&state));
+    let far = solidcraft_kernel::box_solid(Vec3::new(10_000., 0., 0.), Vec3::new(12_000., 2_000., 2_000.)).unwrap();
+    state.bodies.push(ModelBody::new("Far".into(), far, 3));
+    assert!(state.bodies[2].display_tol() > 1. && state.bodies[0].display_tol() < 0.4, "the box's triangles are coarser");
+    assert!(are_lines(&top(&state), along), "with the box: {:?}", top(&state));
+}
+
+/// Work that was stopped chooses no face, even for a point that lies on one: some body may not
+/// have been measured.
+#[test]
+fn a_stopped_search_for_a_picked_face_is_stopped() {
+    let state = ring_and_sheet();
+    let bodies: Vec<_> = state.bodies.iter().collect();
+    let pick = || crate::project3d::picked_face(&bodies, Vec3::new(60., 80., 5.));
+    assert!(pick().unwrap().is_some_and(|(b, _)| b.name == "Ring"));
+    let stop = crate::kernel::Stop::new();
+    stop.stop();
+    let stopped = stop.within(pick).map(|found| found.map(|(_, face)| face));
+    assert!(matches!(stopped, Err(crate::DocError::Kernel(crate::kernel::KernelError::Stopped(_)))), "{stopped:?}");
+}
+
 /// A face pick on a mesh body, which holds no exact face, is refused as one, not as a lost face.
 #[test]
 fn an_intersection_side_on_a_mesh_body_is_refused_as_a_mesh() {

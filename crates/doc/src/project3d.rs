@@ -34,7 +34,7 @@ fn part_of<'a>(st: &'a ModelState, src: &LinkSource) -> crate::Result<Option<(&'
 /// every face, but no further than triangles stand off a curved one, was clicked on a curved face,
 /// even where the flat face across an edge is nearer. A point further off, on a model changed since,
 /// is on the nearest face of all; of faces as near, the first.
-fn picked_face<'a>(among: &[&'a crate::ModelBody], at: Vec3) -> crate::Result<Option<(&'a crate::ModelBody, usize)>> {
+pub(crate) fn picked_face<'a>(among: &[&'a crate::ModelBody], at: Vec3) -> crate::Result<Option<(&'a crate::ModelBody, usize)>> {
     let reach = among.iter().map(|b| b.display_tol()).fold(0.0, f64::max);
     let mut hits: Vec<(u8, f64, &'a crate::ModelBody, usize)> = Vec::new();
     for &b in among {
