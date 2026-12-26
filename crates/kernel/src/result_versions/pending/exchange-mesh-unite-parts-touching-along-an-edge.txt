@@ -1,0 +1,1 @@
+exchange: Convert Mesh unites overlapping parts of a mesh also where two of the parts meet along an edge alone (#37328)
