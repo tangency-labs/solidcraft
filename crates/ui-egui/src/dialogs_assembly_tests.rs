@@ -7376,6 +7376,65 @@ mod motion_trace_preview {
     }
 }
 
+/// #39277: Interference with one body selected, which makes no pair, says that nothing was checked
+/// and not "no interference", though the body overlaps another. With both selected it lists the
+/// overlap, which can be marked intended, and with two bodies apart it says there is none.
+#[test]
+fn interference_with_one_body_selected_says_nothing_was_checked() {
+    let nothing = "Nothing was checked: this takes two solid bodies. Select another one, or none to check them all.";
+    for (picked, shown) in [(&["Plate"][..], nothing), (&["Plate", "Clash"][..], "Mark intended"), (&["Plate", "Apart"][..], "no interference")] {
+        let mut h = crate::scenario::Harness::new();
+        for (name, x) in [("Plate", 0), ("Clash", 5), ("Apart", 40)] {
+            h.app
+                .run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new", "body_name": name}))
+                .unwrap();
+        }
+        h.app.session.selection = picked.iter().map(|body| Sel::Body { name: body.to_string() }).collect();
+        h.app.start("inspect.interference");
+        h.settle();
+        h.step(&json!({"widget": "Compute"})).unwrap();
+        h.settle();
+        for text in [nothing, "Mark intended", "no interference"] {
+            assert_eq!(h.widget(text).is_some(), text == shown, "{picked:?}: {text}");
+        }
+    }
+}
+
+/// #39277 review: with a box and a mesh body, selected or not, no pair is left to check either. The
+/// window says so and still lists the mesh as a body it could not check.
+#[test]
+fn interference_lists_a_mesh_it_could_not_check_when_nothing_was_checked() {
+    use solidcraft_engine::doc::{Document, FeatureKind, MeshData};
+    let cube = solidcraft_engine::kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let mesh = cube.mesh(&solidcraft_engine::kernel::MeshTolerance::chord(0.01)).unwrap();
+    let data = MeshData {
+        name: "Scan".into(),
+        positions: mesh.positions.iter().flat_map(|p| [p.x, p.y, p.z]).collect(),
+        triangles: mesh.triangles.iter().flatten().copied().collect(),
+        color: None,
+        corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
+    };
+    for picked in [&["Plate", "Scan"][..], &[]] {
+        let mut doc = Document::default();
+        doc.add_feature(FeatureKind::MeshImport { file: "scan.stl".into(), meshes: vec![data.clone()] }, None).unwrap();
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.session = solidcraft_engine::Session::new(doc);
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "Plate"})).unwrap();
+        h.app.session.selection = picked.iter().map(|body| Sel::Body { name: body.to_string() }).collect();
+        h.app.start("inspect.interference");
+        h.settle();
+        h.step(&json!({"widget": "Compute"})).unwrap();
+        h.settle();
+        let nothing = "Nothing was checked: this takes two solid bodies. Select another one, or none to check them all.";
+        assert!(h.widget(nothing).is_some() && h.widget("no interference").is_none(), "{picked:?}");
+        let Some(Kind::Assembly(Asm::Interference { result: Some(r), .. })) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!() };
+        assert_eq!((r["unchecked"][0]["a"].as_str(), r["unchecked"][0]["reason"].as_str()), (Some("Scan"), Some("mesh body: not checked")), "{r}");
+        assert!(crate::scenario::rect_of("dialog:row:Scan").is_some(), "{picked:?}: the mesh is listed");
+    }
+}
+
 /// #32248: an overlap Compute found is marked intended in the window, with why. The design saves
 /// the pair, the check runs again and lists it under Intended instead of as a clash, and Unmark
 /// takes it back.
