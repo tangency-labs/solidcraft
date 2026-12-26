@@ -5,13 +5,13 @@ description: "Use when adding or changing a SolidCraft dialog, panel, menu, over
 
 # Dialogs and UI
 
-The UI is thin: it reads engine state and acts through `app.run(id, params)` or `app.start(id)`. A dialog is a form that builds the parameters of a command (`.agents/skills/solidcraft-commands/SKILL.md`). The full control list is `docs/ui-kit.md`.
+Read engine state. Use `app.run(id, params)` or `app.start(id)`. Dialogs supply command parameters (`.agents/skills/solidcraft-commands/SKILL.md`). Controls: `docs/ui-kit.md`.
 
 ## One outer container
 - All panels, floating sheets, menus, overlays and platform UI windows use `ui_kit::Container`, directly or through `Panel`, `Window`, `Confirm` and `Menu`. Declare the semantic `Surface`; workspace panels use its shared layout policy and chrome.
 - System and report windows use `ui_kit::Window`; its low-level host builder is kit-private.
 - Do not construct raw egui hosts, outer popup or window frames, or shadows in feature modules.
-- Tooltips go through `ui_kit::BackingTooltipExt` (`backing_on_hover_text` and friends), which gives them the themed backing and blur; egui's own `on_hover_*` and `show_tooltip_*` methods are not called outside the kit. A tooltip egui draws inside its own widget (an elided label) is outside this rule.
+- Use `ui_kit::BackingTooltipExt` for themed tooltips and blur. Raw `on_hover_*` and `show_tooltip_*` calls stay in the kit. Internal egui tooltips for clipped labels are exempt.
 - `cargo xtask ui-containers` checks source and examples in all current and future crates and apps, recursively, for raw hosts and raw tooltip calls. It runs in the fast repository CI job and in `cargo xtask ci`, with no caller allowances. The inventory and the legitimate content and native exceptions are in `docs/ui-container-audit.md`.
 
 ## Controls and colour
@@ -27,10 +27,7 @@ Every page or canvas with a camera (viewport, Render preview, a flat pattern or 
 Command icons are original SVG masters compiled by the look crate (`crates/look/src/icons.rs`). Read `assets/AGENTS.md`, `crates/look/icons/AGENTS.md` and `crates/look/icons/STYLE_GUIDE.md` first, add the ATTRIBUTION.md row, and run `cargo xtask icons` and `cargo xtask assets`. See `.agents/skills/solidcraft-ground-rules/SKILL.md`.
 
 ## Text
-See [English UI text by role](../../../docs/localization.md#english-ui-text-by-role).
-Check hover help on fields, values, checkboxes, icons and buttons, including disabled states.
-Keep essential instructions usable without hover.
-
+Follow [UI wording](../../../docs/localization.md#english-ui-text-by-role). Hover help explains what a control changes.
 Every label, tooltip and message goes through the catalogs: `.agents/skills/solidcraft-ui-text/SKILL.md`. A new behaviour that is on by default: `.agents/skills/solidcraft-preferences/SKILL.md`.
 
 ## Drawing workspace

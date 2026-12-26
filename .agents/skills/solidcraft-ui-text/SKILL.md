@@ -11,7 +11,7 @@ SolidCraft embeds its translations and works offline. The long form is `docs/loc
 1. Add the id and English text in a new pending file (next section); `assets/locales/en.json` itself is only edited to change an existing message. Ids are stable: keep them when you change wording.
 2. Read it with `tr!("ui.some_id")` (`tr!(app, ..)`: the app's language), placeholders by name: `tr!("ui.saved", path = &path)`; the compiler checks both. A run-time id uses `tr_by_id`. Translate whole sentences, punctuation included, so a translator can reorder arguments. Avoid the English-label adapter (`app.tr_label`), for old tables.
 3. Command labels live under `cmd.<command id>`; `cargo xtask i18n --add-missing` writes the ones that are missing into `en.json`.
-4. Write source values in [US English](../../../docs/localization.md#english-spelling), including pending messages. Check values independently of their keys. Add the UK spelling to `assets/locales/en-GB.json` when the US spelling differs (Centre, Colour, Licence, ...). That file holds only the differing messages.
+4. Use US English in `en`, including pending files. Put only UK differences in `en-GB` (color/colour). Keep keys stable.
 5. New labels need `en`, `ar`, `he`, `ja`, `vi`, `zh`, `de` and `ko`. The complete catalogs (`ar`, `he`, `ja`, `vi`, `zh`) require every English key; others fall back to English. `cargo xtask i18n` reports gaps; tests reject gaps in complete catalogs.
 6. Run `cargo xtask lists --fix` before committing, then `cargo xtask i18n`.
 
@@ -27,8 +27,5 @@ New strings go in a new `assets/locales/pending/<slug>.json` (lowercase, dashes,
 - `docs/features.md` and `THIRD-PARTY-LICENSES.txt` are generated on `main` after each merge: never edit or regenerate them in a PR.
 
 ## Wording
-See [English UI text by role](../../../docs/localization.md#english-ui-text-by-role).
-Write hover help as a short present-tense explanation of meaning or effect. A repeated label,
-checkbox state or current value alone is insufficient.
-
-Use the terms in the glossary (`docs/book/src/reference/glossary.md`); words with several meanings (Construction, Flat, Round, Normal, Gap, Clearance) have one catalogue entry per meaning. A new idea adds its glossary term. Command labels are Title Case, other text sentence case. Tests also require tabs, panels, menu labels and command labels to be in `en.json`.
+Follow [UI wording and hover help](../../../docs/localization.md#english-ui-text-by-role).
+Explain what each control does. Use `docs/book/src/reference/glossary.md`, add new terms and give each meaning its own ID. Title case for commands, sentence case elsewhere. Tests require tabs, panels, menus and commands in `en.json`.
