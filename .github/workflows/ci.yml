@@ -2891,14 +2891,44 @@ jobs:
       contents: read
       actions: read
     steps:
-      # Main's history without file contents, for that list. If it fails, the issue is still written.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Some of the Windows shader tests run in the nightly only, after the merge. When they fail, the
+      # issue names the pull requests merged since the last finished nightly that changed graphics code.
+      # A step of its own with its own limit: if it fails or hangs, the issue is still written.
+      # GitHub's compare gives main's chain of merges between the two nightlies; git then fetches the
+      # file lists of just those commits, without history or contents (a few MB). Not `git fetch
+      # --shallow-since`: a merge of an older pull request ends the history there, and the list is wrong.
+      - name: Find the merged pull requests that changed graphics code
+        id: graphics
         if: needs.windows-fxc.result == 'failure'
         continue-on-error: true
-        with:
-          fetch-depth: 0
-          filter: blob:none
-          sparse-checkout: .github
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          GIT_NO_LAZY_FETCH: "1"
+        run: |
+          set -o pipefail
+          prev=$(gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?event=schedule&per_page=20" \
+            --jq "[.workflow_runs[] | select(.id != $GITHUB_RUN_ID and (.conclusion == \"success\" or .conclusion == \"failure\"))] | first | .head_sha // empty")
+          test -n "$prev"
+          cd "$(mktemp -d)"
+          gh api --paginate "repos/$GH_REPO/compare/$prev...$SHA?per_page=100" \
+            --jq '.commits[] | "\(.sha) \(.parents[0].sha) \(.commit.message | split("\n")[0])"' > commits
+          # From this nightly back to the last one by first parents; fails if they don't connect.
+          awk -v at="$SHA" -v stop="$prev" '
+            { parent[$1] = $2; pr[$1] = ($3 == "Merge" && $4 ~ /^#[0-9]+:?$/) ? $4 : "" }
+            END { while (at != stop) { if (!(at in parent)) exit 1; print parent[at], at, pr[at]; at = parent[at] } }' commits > chain
+          git init -q .
+          { echo "$prev"; cut -d' ' -f2 chain; } \
+            | git fetch -q --no-tags --depth=1 --filter=blob:none --stdin "$GITHUB_SERVER_URL/$GH_REPO"
+          while read -r parent sha pr; do
+            changed=$(git diff-tree -r --name-only "$parent" "$sha" -- crates/gpu crates/viewport-gpu crates/viewport \
+              crates/render crates/color crates/doc/src/gpu_plan.rs ':(glob)**/*.wgsl' Cargo.lock)
+            if [ -n "$changed" ]; then echo "${pr:-$sha}"; fi
+          done < chain > found
+          prs=$(tr -d : < found | sort -u | paste -sd , - | sed 's/,/, /g')
+          echo "prs=${prs:-none}" | tee -a "$GITHUB_OUTPUT"
       - name: Open, update or close the nightly issue
         env:
           GH_TOKEN: ${{ github.token }}
@@ -2906,6 +2936,7 @@ jobs:
           RESULTS: ${{ toJSON(needs) }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           SHA: ${{ github.sha }}
+          GRAPHICS_PRS: ${{ steps.graphics.outputs.prs }}
         run: |
           title="Nightly CI is failing"
           failed=$(jq -r 'to_entries[] | select(.value.result == "failure") | .key' <<<"$RESULTS")
@@ -2916,23 +2947,10 @@ jobs:
             body="The nightly run on ${SHA:0:9} failed: $RUN_URL
 
           Failed jobs: $(paste -sd , - <<<"$failed" | sed 's/,/, /g')."
-            # Some of the Windows shader tests run in the nightly only, after the merge: name the pull
-            # requests merged since the last nightly that finished that changed the graphics crates, a
-            # shader or Cargo.lock. By commit, not by date: a pull request's commits can be older than
-            # the nightly it merged after. Every call that fails must reach the `||`, or the issue would say "none".
             if grep -qx windows-fxc <<<"$failed"; then
-              prs=$(
-                set -o pipefail
-                prev=$(gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?event=schedule&per_page=20" \
-                  --jq "[.workflow_runs[] | select(.id != $GITHUB_RUN_ID and (.conclusion == \"success\" or .conclusion == \"failure\"))] | first | .head_sha // empty") || exit 1
-                [ -n "$prev" ] || exit 1
-                merges=$(git log --first-parent -m --format=%s "$prev..$SHA" -- crates/gpu crates/viewport-gpu crates/viewport \
-                  crates/render crates/color crates/doc/src/gpu_plan.rs ':(glob)**/*.wgsl' Cargo.lock) || exit 1
-                sed -nE 's/^Merge (#[0-9]+).*/\1/p' <<<"$merges" | sort -u | paste -sd , - | sed 's/,/, /g'
-              ) || prs="the list could not be read"
               body="$body
 
-          The Windows shader tests failed. Pull requests merged since the last finished nightly that changed the graphics crates, a shader or Cargo.lock: ${prs:-none}."
+          The Windows shader tests failed. Pull requests merged since the last finished nightly that changed the graphics crates, a shader or Cargo.lock: ${GRAPHICS_PRS:-the list could not be read}."
             fi
             if [ -n "$issue" ]; then
               gh issue comment "$issue" --body "$body"
