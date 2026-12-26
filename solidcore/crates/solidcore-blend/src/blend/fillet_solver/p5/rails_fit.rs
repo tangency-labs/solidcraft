@@ -214,11 +214,17 @@ fn is_concave_edge_at(
     let options = eu2::StepOffOptions::default();
     let first = eu2::evaluate_binormal_step_off(k, target, use_, parameter, 0.0, &options)?;
     let second = eu2::evaluate_binormal_step_off(k, target, radial, parameter, 0.0, &options)?;
-    // The same sign criterion as IsConvexRadialSector at zero angular tolerance.
-    concave_from_dots(
-        second.face_normal.dot(first.binormal),
-        first.face_normal.dot(second.binormal),
-    )
+    // The same sign criterion as IsConvexRadialSector at zero angular tolerance,
+    // including second-order resolution at knife-edge cusps.
+    let first_dot = second.face_normal.dot(first.binormal);
+    let second_dot = first.face_normal.dot(second.binormal);
+    let concave = concave_from_dots(first_dot, second_dot)?;
+    if let eu2::CuspSector::Decided(cusp_concave) =
+        eu2::cusp_sector_is_convex_from_eval(k, target, use_, radial, parameter, &first, &second)?
+    {
+        return Ok(cusp_concave);
+    }
+    Ok(concave)
 }
 
 /// The sign test of [`is_concave_edge_at`] on its two dot products. A non-finite one is

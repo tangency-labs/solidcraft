@@ -184,6 +184,7 @@ use crate::surface::surface::p3::{out_of_bounds_enabled, set_out_of_bounds_enabl
 use crate::surface::surface::p5::{SS_UMAX, SS_UMIN};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::p1 as edgeuse;
+use crate::topology::edgeuse::p2 as edgeuse_p2;
 use crate::topology::edgeuse::p3 as edgeuse_p3;
 use crate::topology::face::p2 as face;
 use crate::topology::{edge, Brep, EdgeuseId};
@@ -660,20 +661,10 @@ fn normal_section(
         .ok_or_else(|| SolidError::invalid_input(op, "edge use without face"))?;
     let surface = face::surface(brep, f)?
         .ok_or_else(|| SolidError::invalid_input(op, "face without surface"))?;
-    let u_side = if uv_dir.x >= 0.0 {
-        Side::Left
-    } else {
-        Side::Right
-    };
-    let v_side = if uv_dir.y >= 0.0 {
-        Side::Left
-    } else {
-        Side::Right
-    };
-    Ok(
-        ignored(surface.evaluate_normal_section(k, uv, u_side, v_side, binormal))?
-            .map(|section| (section.curvature, section.normal)),
-    )
+    Ok(ignored(edgeuse_p2::evaluate_inward_normal_section(
+        k, surface, uv, uv_dir, binormal,
+    ))?
+    .map(|section| (section.curvature, section.normal)))
 }
 
 /// The face surface at an edge use as the base of an offset surface.
