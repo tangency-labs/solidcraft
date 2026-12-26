@@ -52,7 +52,7 @@ use solidcore::{Brep, EntityRef, SolidError};
 use crate::body::{finish_under, finish_under_or_keep, Body, Contract, Expect, Outward, Proof};
 use crate::measure::{locate_points_with_tolerances, Located};
 use crate::session::{read_locked, run_on, run_taking, BallReading};
-use crate::{Error, Order, PointLocation, Result};
+use crate::{Error, OpenLoop, Order, PointLocation, Result};
 
 /// Which boolean.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -207,9 +207,9 @@ fn operation(op: BooleanOp) -> BooleanOperation {
 }
 
 /// The first of `points` that shows `result` is not `a` op `b` (`None`: the result is empty), where the
-/// boundary of one of the two goes through the other's material or its void, clear of its boundary.
-/// The result's boundary, its material or its void is known there from the two alone. A point that
-/// does not lie so, or that the kernel cannot place, shows nothing.
+/// boundary of one of the two goes through the other's material or its void, clear of its boundary,
+/// or that is clear of both boundaries. The result's boundary, its material or its void is known there
+/// from the two alone. A point that does not lie so, or that the kernel cannot place, shows nothing.
 ///
 /// # Errors
 /// Those of [`Body::locate_points`].
@@ -229,24 +229,27 @@ pub fn refuting_point(
         let (Some(Ok(of_a)), Some(Ok(of_b))) = (in_a.get(i), in_b.get(i)) else {
             continue;
         };
-        let (on_a, material) = match (of_a, of_b) {
-            (PointLocation::OnBoundary, PointLocation::Inside) => (true, true),
-            (PointLocation::OnBoundary, PointLocation::Outside) => (true, false),
-            (PointLocation::Inside, PointLocation::OnBoundary) => (false, true),
-            (PointLocation::Outside, PointLocation::OnBoundary) => (false, false),
+        // whether the result has material where each of the two does or does not
+        let made = |in_a: bool, in_b: bool| match op {
+            BooleanOp::Union => in_a || in_b,
+            BooleanOp::Intersect => in_a && in_b,
+            BooleanOp::Subtract => in_a && !in_b,
+        };
+        // on a boundary, the result there on either side of it
+        let sides = match (material_at(*of_a), material_at(*of_b)) {
+            (Some(in_a), Some(in_b)) => [made(in_a, in_b); 2],
+            (None, Some(in_b)) if matches!(of_a, PointLocation::OnBoundary) => {
+                [made(true, in_b), made(false, in_b)]
+            }
+            (Some(in_a), None) if matches!(of_b, PointLocation::OnBoundary) => {
+                [made(in_a, true), made(in_a, false)]
+            }
             _ => continue,
         };
-        // the boundary of one is the result's where the other leaves it, and else the result
-        // is material (a union) or void there
-        let kept = match op {
-            BooleanOp::Union => !material,
-            BooleanOp::Intersect => material,
-            BooleanOp::Subtract => on_a != material,
-        };
-        let known = match (kept, op) {
-            (true, _) => PointLocation::OnBoundary,
-            (false, BooleanOp::Union) => PointLocation::Inside,
-            (false, _) => PointLocation::Outside,
+        let known = match sides {
+            [true, true] => PointLocation::Inside,
+            [false, false] => PointLocation::Outside,
+            _ => PointLocation::OnBoundary,
         };
         let found = match &in_result {
             None => &PointLocation::Outside,
@@ -260,6 +263,16 @@ pub fn refuting_point(
         }
     }
     Ok(None)
+}
+
+/// Whether a body has material at a point located in it: `None` on its boundary, or where that is
+/// not told.
+const fn material_at(location: PointLocation) -> Option<bool> {
+    match location {
+        PointLocation::Inside => Some(true),
+        PointLocation::Outside => Some(false),
+        _ => None,
+    }
 }
 
 fn result(d: Done, empty: Result<Option<Body>>) -> Result<Option<Body>> {
@@ -331,8 +344,12 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
             primary_orig_slots,
             coarser,
         )
-        .and_then(|d| held.refute(k, d))
-        .and_then(|d| match held.operands.as_slice() {
+        .and_then(|d| held.refute(k, d));
+        let done = match op {
+            BooleanOp::Union => misplaced_as_refusal(done),
+            _ => done,
+        };
+        let done = done.and_then(|d| match held.operands.as_slice() {
             [a, b] => other_order(k, d, a, b, expect),
             _ => Ok(d),
         });
@@ -363,8 +380,9 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
 
 /// Union copies of two bodies under [`Contract::Closed`]. For a failed radial search at a
 /// shared edge between solid operands, retry in reverse order and, if needed, with rebuilt native
-/// operands. Solid operands whose union is [`Error::NotSolid`] are united once more in reverse
-/// order, and keep that refusal unless it gives a proved solid. The inputs and the attributes
+/// operands. Solid operands whose union is [`Error::NotSolid`], or leaves one of the solids open
+/// to the outside ([`BooleanFailure::SolidLeaks`]), are united once more in reverse order, and
+/// keep that refusal unless it gives a proved solid. The inputs and the attributes
 /// that carry their provenance are kept.
 pub fn union_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
     let inputs = [("a", a), ("b", b)];
@@ -380,9 +398,15 @@ pub fn union_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
         let expect = expect_of(k, &mut operands, Contract::Closed)?;
         let [(ca, _), (cb, _)] = operands;
         let first = union_pair(k, ca, cb, expect, Contract::Closed);
-        if expect.solid() && matches!(first, Ok(Done::Refused(Error::NotSolid))) {
+        let leaks =
+            |e: &SolidError| matches!(e.boolean_failure(), Some(BooleanFailure::SolidLeaks { .. }));
+        if expect.solid()
+            && (matches!(first, Ok(Done::Refused(Error::NotSolid)))
+                || first.as_ref().is_err_and(leaks))
+        {
             // A test ray along a wall that only just misses the other operand can put one piece
-            // on the wrong side in this order and on the right side in the other (#38420).
+            // on the wrong side in this order and on the right side in the other (#38420); so can
+            // a piece that ends a rounding from the other operand's face (#29354).
             let cb = read_locked(b, |b| brep_copy(k, b))?;
             let ca = read_locked(a, |a| brep_copy(k, a))?;
             return match union_pair(k, cb, ca, expect, Contract::Proved) {
@@ -557,9 +581,11 @@ fn union_pair(
     matched_tolerances(k, &mut a, &mut b)?;
     let held = Held::of(k, &[&a, &b], expect)?;
     let coarser = CoarserTolerance::of([&a, &b]);
-    let mut r = sm::boolean_union(k, a, b)?;
-    after_boolean(k, &mut r, coarser)?;
-    let done = finished(k, r, expect, contract)?;
+    let done = sm::boolean_union(k, a, b).and_then(|mut r| {
+        after_boolean(k, &mut r, coarser)?;
+        finished(k, r, expect, contract)
+    });
+    let done = misplaced_as_refusal(done)?;
     held.refute(k, done)
 }
 
@@ -574,15 +600,45 @@ fn union_pair_constrained(
     matched_tolerances(k, &mut a, &mut b)?;
     let held = Held::of(k, &[&a, &b], expect)?;
     let coarser = CoarserTolerance::of([&a, &b]);
-    let mut r = sm::boolean_union_constrained(k, a, b)?;
-    after_boolean(k, &mut r, coarser)?;
-    let done = finished(k, r, expect, contract)?;
+    let done = sm::boolean_union_constrained(k, a, b).and_then(|mut r| {
+        after_boolean(k, &mut r, coarser)?;
+        finished(k, r, expect, contract)
+    });
+    let done = misplaced_as_refusal(done)?;
     held.refute(k, done)
 }
 
-/// Whether a union was refused as one that lost an operand's material.
+/// Whether a union was refused as one that lost an operand's material: one of its vertices, or a
+/// separate piece put on the wrong side of the other operand ([`misplaced_as_refusal`]).
 fn lost_material(done: &Done) -> bool {
-    matches!(done, Done::Refused(Error::UnionLostMaterial { .. }))
+    matches!(
+        done,
+        Done::Refused(
+            Error::UnionLostMaterial { .. } | Error::LoopLeftOpen(OpenLoop::PieceMisplaced { .. })
+        )
+    )
+}
+
+/// `done`, a union, with the kernel's error that the result has a separate piece on the wrong side
+/// (tangency-labs/solidcraft#39067) made the refusal it is, so that the union is tried the other
+/// ways one that lost material is ([`other_order`], [`one_at_a_time`]): beside the flat end of a
+/// ring the merge drops a sliver in one order and keeps it in the other
+/// (tangency-labs/solidcraft#38669).
+fn misplaced_as_refusal(done: KernelResult<Done>) -> KernelResult<Done> {
+    match done {
+        Err(e) => match e.boolean_failure() {
+            Some(&BooleanFailure::LoopLeftOpenAcrossCut {
+                misplaced: Some(at),
+                ..
+            }) => Ok(Done::Refused(Error::LoopLeftOpen(
+                OpenLoop::PieceMisplaced {
+                    at: [at.x, at.y, at.z],
+                },
+            ))),
+            _ => Err(e),
+        },
+        done => done,
+    }
 }
 
 /// `first`, the union of `a` with `b`. Where it was refused for losing an operand's material,
@@ -1297,12 +1353,17 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
         }
         let kept = Held::of(k, &breps.iter().collect::<Vec<_>>(), expect)?;
         let booleans = AtomicBool::new(false);
-        let done = match sm::union_all_breps_with(k, breps, |kernel, pairs| {
+        let united = sm::union_all_breps_with(k, breps, |kernel, pairs| {
             crate::session::run_parallel(kernel, pairs, |wk, (a, b)| {
                 union_step(wk, a, b, &booleans)
             })
-        })? {
-            Some(mut r) => {
+        });
+        let done = match united {
+            Err(e) => match misplaced_as_refusal(Err(e))? {
+                done @ Done::Refused(_) => one_at_a_time(k, done, &kept, expect),
+                done => Ok(done),
+            },
+            Ok(Some(mut r)) => {
                 // a pairwise boolean can build geometry the check refuses (#26689), which the
                 // topology tests of `Contract::Closed` let through
                 if contract == Contract::Closed
@@ -1327,7 +1388,7 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
                     Ok(done)
                 }
             }
-            None => Ok(Done::Empty),
+            Ok(None) => Ok(Done::Empty),
         }?;
         if balls != BallReading::USUAL {
             return balls_put_back(done);
@@ -1827,7 +1888,9 @@ mod tests {
 
     /// #36862: two unit cubes, the second moved by half along x. The middle of the first's end face
     /// lies in the second, that of its start face clear of it. Each right answer passes at both, one
-    /// that lost its part is shown wrong, and a point on neither boundary shows nothing.
+    /// that lost its part is shown wrong, and a point on both boundaries shows nothing. #35484: a
+    /// point clear of both boundaries is known too: (0.7, 0.5, 0.5) is in both cubes, so in their
+    /// overlap and not in what is left of the first.
     #[test]
     fn a_point_on_one_boundary_shows_a_result_that_lost_its_part() {
         all_fixes();
@@ -1857,9 +1920,18 @@ mod tests {
             refuted(BooleanOp::Union, Some(&a), &[clear, inside]),
             Some(inside)
         );
+        let (both, on_both) = ([0.7, 0.5, 0.5], [0.7, 0.0, 0.5]);
         assert_eq!(
-            refuted(BooleanOp::Intersect, None, &[[0.7, 0.5, 0.5], [3.0; 3]]),
+            refuted(BooleanOp::Intersect, None, &[on_both, [3.0; 3]]),
             None
+        );
+        assert_eq!(
+            refuted(BooleanOp::Intersect, None, &[on_both, both]),
+            Some(both)
+        );
+        assert_eq!(
+            refuted(BooleanOp::Subtract, Some(&a), &[on_both, both]),
+            Some(both)
         );
     }
 
