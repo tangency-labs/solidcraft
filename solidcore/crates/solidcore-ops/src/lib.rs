@@ -301,6 +301,7 @@ pub use error::FitKind;
 pub use error::OffsetRefusal;
 pub use error::OpenLoop;
 pub use error::RecordEntity;
+pub use error::RefusedAt;
 pub use error::Result;
 pub use error::RoomReason;
 pub use error::SolidTest;

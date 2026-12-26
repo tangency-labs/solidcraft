@@ -16612,6 +16612,45 @@ fn two_spline_edges_cut_short_by_a_wide_notch_are_rounded() {
     }
 }
 
+/// #32866's second point: a round the kernel refuses as larger than its faces allow without
+/// finding a size that fits said only "the fillet is larger than the faces beside its edges
+/// allow", the kernel's reason and the place it noted dropped on the way. It now says both, as a
+/// refusal with a size does. Two such refusals, both of rounds the kernel does not build yet
+/// (#22150, #29651): a fix that builds one replaces its check here with the round's volume.
+#[test]
+fn a_round_refused_with_no_size_that_fits_says_why_and_where() {
+    // #22150: a block with a step at its back, the step's crease rounded 5 (the knuckle) and the
+    // block's top back edge 3, and a slanted cut under the step. The side's tangent chain at
+    // x = 40 rounded 2 is refused where the knuckle's round ends on the back wall: on that wall
+    // (y = 25) at its radius above the step (z = 5), on the side (x = 40).
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 25, "height": 13, "corner": [0, 0, -3], "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 3, "corner": [0, 25, -3], "operation": "join"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 25, 10]], "radius": 3}));
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 25, 0]], "radius": 5}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ"}));
+    run(&mut s, "sketch.line", json!({"points": [[26, -4], [36, -4], [36, 2]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 100, "direction": "symmetric", "operation": "cut"}));
+    let e = s.execute("solid.fillet", &json!({"edges": [[40, 25, 6]], "radius": 2})).unwrap_err().to_string();
+    let said = "the fillet is larger than the faces beside its edges allow, at (40.000, 25.000, 5.000): the blend's contact line runs past \
+                the end of its end face's edge, where the end face runs on smoothly into the next face, and an end across both faces is not \
+                built yet";
+    assert!(e.contains(said), "{e}");
+    // #29651: a 4.8 mm square slot cut down into a block's back edge, its three top edges rounded
+    // with a variable radius of 0.28 at both ends. The round's contact line on the top beside the
+    // slot's front edge (y = 17.6 - 0.28) reaches the slot's side (x = -2.4), where the top face
+    // between the side and the round comes to a point.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 25, "corner": [-30, -20, 0], "body_name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 4.8, "width": 4.8, "height": 12.5, "corner": [-2.4, 17.6, 12.5], "operation": "cut"}));
+    let round = json!({"edges": [[0, 17.6, 25], [-2.4, 18.8, 25], [2.4, 18.8, 25]], "radius": 0.28, "type": "variable", "radius2": 0.28, "start": [-2.4, 20, 25]});
+    let e = s.execute("solid.fillet", &round).unwrap_err().to_string();
+    let said = "the variable fillet is larger than the faces beside its edges allow, at (-2.400, 17.320, 25.000): the blend's band runs \
+                off its face, which comes to a point at the vertex (a side edge leaves it along the blended edge)";
+    assert!(e.contains(said), "{e}");
+}
+
 /// #14965: a rectangular frame with a 0.75 mm wall, 4.5 mm tall (a sketch of two nested
 /// rectangles extruded from z = 1), its inside vertical corner chamfered 1 mm, was refused as
 /// "1 mm is too large for this chamfer". A chamfer of a concave corner adds a triangular prism of

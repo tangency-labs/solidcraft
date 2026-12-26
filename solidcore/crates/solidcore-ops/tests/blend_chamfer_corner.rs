@@ -2433,7 +2433,10 @@ fn a_chamfer_is_not_cut_as_its_half_space_under_a_post_or_past_a_groove_or_a_ste
             assert!(
                 matches!(
                     r,
-                    Err(Error::NoRoom | Error::TooLarge { .. } | Error::BlendFailed { .. })
+                    Err(Error::NoRoom
+                        | Error::NoRoomBecause { .. }
+                        | Error::TooLarge { .. }
+                        | Error::BlendFailed { .. })
                 ),
                 "{what} {i}: {r:?}, {} shells, {} mm3",
                 made.to_record().unwrap().0.shells.len(),

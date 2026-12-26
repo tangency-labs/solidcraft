@@ -535,7 +535,8 @@ fn a_setback_short_of_where_the_rails_cross_names_the_least() {
 /// tangent into the top line) chamfered past its arc: the arc is a quarter circle, so its far
 /// end, `(TIP - R, -R)`, is `R sqrt 2 = 29.70` from the tip in a straight line, and no distance
 /// round it reaches farther (200 is past the circle's diameter too). Refused as a blend with no
-/// room on its faces; no other size is built in its place. 29 builds the closed form of
+/// room on its faces, its line leaving the face it runs along, at the knife edge's middle
+/// (solidcraft#32866); no other size is built in its place. 29 builds the closed form of
 /// `knife_edge_chamfers`: the triangle tip, top foot, arc foot (`d^3 / 4R`) less the arc's
 /// circular segment, `R^2 / 2 (phi - sin phi)`, `phi = 2 asin(d / 2R)`, over the height. (The
 /// ball's convention built 200 short of the whole part, naming 184.03, #15250.)
@@ -557,7 +558,16 @@ fn a_knife_edge_chamfer_past_its_arc_is_refused() {
     for d in [200.0, 30.0] {
         let part = extrude(&profile, [0.0, 0.0, 1.0], H, 0.0, DraftCorner::Curvature, true).unwrap();
         let e = timed("knife_past_arc", move || blend(&part, Blend::Chamfer, &[tip], &[d], TOL, &[], &[], Corners::Filled).map(|_| ()).unwrap_err());
-        assert!(matches!(e, Error::NoRoom), "d {d}: {e:?}");
+        let Error::Refused(solidcore_ops::Error::NoRoomBecause {
+            why: crate::RoomReason::RailLeavesFace,
+            said: None,
+            at: Some(solidcore_ops::RefusedAt::Edge(at)),
+            ..
+        }) = e
+        else {
+            panic!("d {d}: {e:?}")
+        };
+        assert!(at.iter().zip(tip).all(|(a, t)| (a - t).abs() < 1e-9), "d {d}: at {at:?}");
     }
     let part = extrude(&profile, [0.0, 0.0, 1.0], H, 0.0, DraftCorner::Curvature, true).unwrap();
     let cut = timed("knife_29_builds", move || blend(&part, Blend::Chamfer, &[tip], &[29.0], TOL, &[], &[], Corners::Filled).unwrap());
@@ -1013,7 +1023,7 @@ fn a_variable_round_is_the_union_of_its_balls() {
     assert!(rel(removed(&[1.0, 3.0], [30.0, 0.0, 10.0]), linear) < 1e-8);
     let steep = [0.0, 0.0, 0.0, 0.0, 0.02, 0.04, 1.0, 1.0, 1.0, 1.0];
     let folds = fillet_variable(&b, TOP_FRONT, TOL, [0.0, 0.0, 10.0], 3, &steep, &[1.0, 1.0, 4.0, 4.0, 4.0, 4.0]).err();
-    assert_eq!(folds, Some(Error::NoRoom));
+    assert!(matches!(folds, Some(Error::Refused(solidcore_ops::Error::NoRoomBecause { why: crate::RoomReason::BallsFold, .. }))), "{folds:?}");
     // A pick that misses is still named first.
     assert_eq!(fillet_variable(&b, [90.0; 3], TOL, [0.0; 3], 1, &[0.0, 0.0, 1.0, 1.0], &[1.0, 3.0]).err(), Some(Error::NoMatch { point: 0 }));
 }
@@ -1321,8 +1331,9 @@ fn a_chamfer_ending_where_its_face_comes_to_a_point_is_refused_with_a_reason() {
     // The ledge's straight rim: the side y = -10 from the corner to the outer parabola, at z = 10.
     let side = [0.5 * (-10.0 + p0[0]), -10.0, 10.0];
     let e = blend(&body, Blend::Chamfer, &[side], &[1.0], TOL, &[], &[], Corners::Filled).map(|_| ()).unwrap_err();
-    // No room, the rail leaving its face (main: Status(1001)); a chamfer's words name no rolling ball.
-    assert_eq!(e, Error::NoRoom);
+    // No room, the rail leaving its face (main: Status(1001)); a chamfer's words name no rolling
+    // ball, nor the kernel's note of it, which speaks of a round's.
+    assert!(matches!(e, Error::Refused(solidcore_ops::Error::NoRoomBecause { why: crate::RoomReason::RailLeavesFace, said: None, .. })), "{e:?}");
     assert!(!e.to_string().contains("ball"), "{e}");
     // The wide part of the ledge takes the chamfer: one face more, 0.5 mm² along ~14 mm of parabola.
     let mid = para(a3, c3, b3, 0.5);
