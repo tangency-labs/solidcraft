@@ -18,6 +18,8 @@
 //!    by SMLib's stitch, which gives each edge it glues its own tolerance from that pair's gap
 //!    (`SmBrep::GlueEdgesGeneral`: at least twice the gap); the body's tolerance, and every other
 //!    edge's, stays as it was.
+//!    Where that is over the 1 mm a body may have, the item states 1 mm, as the part reads back from
+//!    a file, as long as that covers the gap (`within_tolerance_limit`).
 //! 3. A loop of free edges no pair explains is a missing face: Patch on that loop is offered (and
 //!    made, and sewn in, when asked), planar only where the faces around it are that plane; where
 //!    they are curved the patch meets them tangent (G1). Loops in one plane, one around the others,
@@ -320,6 +322,7 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
         // each of them glues and nothing farther apart does.
         let tol = (widest * 1.05).max(current.tolerance() * 2.0);
         let (stitched, post_gap) = crate::surfaces::stitch_no_worse(&[&current], tol, opts.gap, &TOLERANCE_BOUND_TESTS)?;
+        let stitched = within_tolerance_limit(stitched, &current, widest)?;
         current = stitched;
         source = current.history().map_or_else(Vec::new, |h| carried_faces(&source, h.faces.iter().map(sewn_from)));
         merge_gap_report(&mut report.gap_repaired, post_gap);
@@ -823,6 +826,33 @@ fn pair_up(r: &Brep, free: &[u32], gap: f64) -> Vec<Pair> {
     out
 }
 
+/// The part `sewn` from `before` across gaps of at most `widest` mm, its tolerances no more than a
+/// body may have ([`solidcraft_smlib::flat::MAX_TOLERANCE`], 1 mm). SMLib's stitch states up to four
+/// times the gap, so from 0.25 mm on nothing in the session took the part it made, while the same
+/// part measured once saved and opened again: a file is read back at the limit (#25077). The part is
+/// that one here too, but only where the limit still covers the gap: the kernel's own zone of a
+/// tolerance is half of it, so `widest` must be within half the limit, and the full check of the
+/// part must fail no more tests than `before`'s, those that bound a tolerance by the body's aside.
+/// Otherwise `sewn` stays as SMLib made it.
+fn within_tolerance_limit(sewn: Body, before: &Body, widest: f64) -> Result<Body> {
+    let limit = solidcraft_smlib::flat::MAX_TOLERANCE;
+    let r = sewn.record();
+    let stated = r.edges.iter().map(|e| e.tolerance).chain(r.vertices.iter().map(|v| v.tolerance)).fold(0.0, f64::max);
+    if stated <= limit || widest > 0.5 * limit {
+        return Ok(sewn);
+    }
+    let read = crate::decode_native_body(&crate::encode_native_body(&sewn)?)?.with_unchecked_faces(sewn.unchecked_faces());
+    // A note says that some of its geometry lies further apart than the limit.
+    if read.import_note.is_some() || read.smlib().is_err() {
+        return Ok(sewn);
+    }
+    let failures = |b: &Body| -> Result<usize> {
+        let check = crate::validation::failing_check(b)?.into_failure();
+        Ok(crate::tolerance_heal::non_exempt_failures(check.as_ref(), &TOLERANCE_BOUND_TESTS))
+    };
+    Ok(if failures(&read)? > failures(before)? { sewn } else { read })
+}
+
 // ---- 3. Holes ---------------------------------------------------------------------------
 
 /// The edges `rest` of `r` in chains joined at shared vertices: each a loop around a hole (or an
@@ -1058,6 +1088,74 @@ mod tests {
         // A gap wider than asked for is not sewn: the free edges then bound holes.
         let err = repair(&part, &RepairOptions { gap: 0.01, patch_holes: false, heal_first: true }).unwrap_err().to_string();
         assert!(err.contains("nothing sewn"), "{err}");
+    }
+
+    /// `part` sewn with a gap setting of 1 mm, and the same part saved and read back.
+    fn sewn_and_read_back(part: &Body) -> (Body, RepairReport, Body) {
+        let (sewn, report) = repair(part, &RepairOptions { gap: 1.0, patch_holes: false, heal_first: true }).unwrap();
+        assert!(report.closed && report.holes.is_empty(), "{report:?}");
+        let back = crate::decode_native_body(&crate::encode_native_body(&sewn).unwrap()).unwrap();
+        (sewn, report, back)
+    }
+
+    /// A cylinder of radius 5 and height 10 whose lid floats `up` above it and whose floor hangs
+    /// `down` below it, each a face of its own (0: still joined to the wall).
+    fn can(up: f64, down: f64) -> Body {
+        let solid = bore(0.0, 0.0, 0.0, 5.0, 10.0);
+        let (lid, floor, wall) = (Vec3::new(0.0, 0.0, 10.0), Vec3::ZERO, Vec3::new(5.0, 0.0, 5.0));
+        let moved = |at: Vec3, by: f64| transform(&copy_faces(&solid, &[at]).unwrap(), Vec3::new(0.0, 0.0, by), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+        if down <= 0.0 {
+            return stitch(&[&copy_faces(&solid, &[wall, floor]).unwrap(), &moved(lid, up)], 1e-6).unwrap();
+        }
+        stitch(&[&copy_faces(&solid, &[wall]).unwrap(), &moved(lid, up), &moved(floor, -down)], 1e-6).unwrap()
+    }
+
+    /// The box with its lid `up` above the walls.
+    fn box_with_its_lid_up(up: f64) -> Body {
+        let faces = box_faces();
+        let lid = transform(&faces[1], Vec3::new(0.0, 0.0, up), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+        stitch(&[&open_box(&faces), &lid], 1e-6).unwrap()
+    }
+
+    /// #25077: a gap of 0.28 mm sewn with a setting of 1 mm gave a rim of 1.12 mm tolerance, over the
+    /// 1 mm a body may have: the part was "closed", and nothing in the session could measure it.
+    /// Saved and opened again it measured exactly. It is that part at once now, each lid's plane
+    /// closing its end: 25π(10 + up + down) and 10 · 20 · (30 + up).
+    #[test]
+    fn a_wide_gap_is_sewn_into_a_part_that_measures_now_and_read_back() {
+        let round = |h: f64| 25.0 * std::f64::consts::PI * h;
+        let parts = [
+            ("lid 0.28", can(0.28, 0.0), round(10.28), 0.28),
+            ("lid 0.45", can(0.45, 0.0), round(10.45), 0.45),
+            ("lid 0.28, floor 0.05", can(0.28, 0.05), round(10.33), 0.28),
+            ("box 0.499", box_with_its_lid_up(0.499), 6099.8, 0.499),
+        ];
+        for (what, part, want, gap) in parts {
+            let (sewn, report, back) = sewn_and_read_back(&part);
+            assert!(report.modelling, "{what}: {report:?}");
+            // The gap is stated, and no more than a body may have.
+            let widest = report.largest_edge_tolerance[1];
+            assert!((gap..=1.0).contains(&widest), "{what}: {widest}");
+            for (which, body) in [("sewn", &sewn), ("read back", &back)] {
+                let volume = measure(body).unwrap_or_else(|e| panic!("{what}, {which}: {e}")).volume;
+                assert!((volume - want).abs() < 1e-6 * want, "{what}, {which}: {volume} against {want}");
+            }
+            assert_eq!(sewn.record(), back.record(), "{what}");
+        }
+    }
+
+    /// Past 0.5 mm the kernel's half of 1 mm no longer covers the gap: the sewn part keeps what SMLib
+    /// states, is said not to be one that can be modelled, and measures once read back, as before.
+    #[test]
+    fn a_gap_wider_than_the_limit_covers_is_not_stated_smaller() {
+        for (part, want) in
+            [(can(0.9, 0.0), 25.0 * std::f64::consts::PI * 10.9), (box_with_its_lid_up(0.55), 6110.0), (box_with_its_lid_up(0.8), 6160.0)]
+        {
+            let (_, report, back) = sewn_and_read_back(&part);
+            assert!(!report.modelling && report.largest_edge_tolerance[1] > 1.0, "{report:?}");
+            let volume = measure(&back).unwrap().volume;
+            assert!((volume - want).abs() < 1e-6 * want, "{volume} against {want}");
+        }
     }
 
     #[test]

@@ -5673,6 +5673,25 @@ mod tests {
         assert!((volume - whole).abs() < 55.0, "{volume} against {whole}");
     }
 
+    /// #25077: a cylinder's lid 0.28 mm above it, sewn on with a gap setting of 1 mm, gives a part the
+    /// same session measures: 25π · 10.28 mm³, as after saving and opening the design.
+    #[test]
+    fn repair_part_sews_a_wide_gap_into_a_part_the_session_measures() {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"diameter": 10, "height": 10, "center": [0, 0, 0], "body_name": "Can"}));
+        let v = run(&mut s, "surface.unstitch", json!({"body": "Can", "faces": [[0, 0, 10]]}));
+        let lid = v["created_bodies"].as_array().unwrap().iter().find(|b| **b != json!("Can")).unwrap().clone();
+        run(&mut s, "solid.move", json!({"bodies": [lid], "translate": [0, 0, 0.28]}));
+        run(&mut s, "surface.stitch", json!({"bodies": ["Can", lid], "tolerance": 1e-6, "allow_open": true}));
+        let v = run(&mut s, "body.repair", json!({"body": "Can", "gap": 1}));
+        assert_eq!((v["repair"]["closed"].clone(), v["repair"]["modelling"].clone()), (json!(true), json!(true)), "{v}");
+        let want = 25.0 * std::f64::consts::PI * 10.28;
+        let volume = |s: &Session| solidcraft_kernel::measure(&s.model.state().body("Can").unwrap().body).unwrap().volume;
+        assert!((volume(&s) - want).abs() < 1e-6 * want, "{}", volume(&s));
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!((volume(&cold) - want).abs() < 1e-6 * want, "{}", volume(&cold));
+    }
+
     #[test]
     fn body_rename_preserves_plastic_rules_and_current_visibility_through_history() {
         let mut s = Session::default();
