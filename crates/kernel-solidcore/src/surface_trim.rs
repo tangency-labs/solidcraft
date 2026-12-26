@@ -1093,7 +1093,7 @@ struct Boundary {
 }
 
 fn boundary(x: &Body) -> Result<Boundary> {
-    let record = crate::native::brep_record(x)?;
+    let record = crate::native::shared_brep_record(x)?;
     let mut b = Boundary { edges: Vec::new(), ids: Vec::new(), ends: Vec::new(), joins: Vec::new(), seams: Vec::new(), seam_faces: Vec::new() };
     for (k, e) in record.edges.iter().enumerate() {
         if e.uses.is_empty() {
