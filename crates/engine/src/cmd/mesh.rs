@@ -12,13 +12,17 @@ use super::{
     not_in_sketch,
 };
 use crate::schema::features::FeatureResult;
-use crate::schema::mesh::{MeshConvertParams, MeshReduceParams, MeshReduceResult, MeshSectionStackParams, MeshSectionStackResult, SkippedSection};
+use crate::schema::mesh::{
+    MeshCheckParams, MeshCheckResult, MeshConvertParams, MeshReduceParams, MeshReduceResult, MeshRepairPreview, MeshSectionStackParams,
+    MeshSectionStackResult, SkippedSection,
+};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{
     EngineError, Result, Sel, Session,
     params::{bad, bool_, expr, str_},
 };
 
+const MESH_CHECK_CONTRACT: TypedContract<MeshCheckParams> = TypedContract::new();
 const MESH_CONVERT_CONTRACT: TypedContract<MeshConvertParams> = TypedContract::new();
 const MESH_REDUCE_CONTRACT: TypedContract<MeshReduceParams> = TypedContract::new();
 const SECTION_STACK_CONTRACT: TypedContract<MeshSectionStackParams> = TypedContract::new();
@@ -28,6 +32,13 @@ const SECTION_STACK_CONTRACT: TypedContract<MeshSectionStackParams> = TypedContr
 pub const SECTION_STACK_END: &str = "the stack's end: drawn, not extruded";
 
 pub static COMMANDS: &[CommandSpec] = &[
+    CommandSpec::new("mesh.check", "Check Mesh", crate::checked!("mesh.check", check_mesh))
+        .icon("inspect")
+        .noundo()
+        .read_only()
+        .contract(&MESH_CHECK_CONTRACT)
+        .output(output_schema_for::<MeshCheckResult>)
+        .params("body?: mesh body name (default: the selected body). Check the source mesh and preview Convert Mesh's repair without changing it → body, triangles, closed, repair (triangle counts, holes filled, remaining open and crowded edges, first pinched edge in component coordinates when known). Edge closure alone does not prove a valid solid."),
     CommandSpec::new("mesh.convert", "Convert Mesh", crate::checked!("mesh.convert", convert)).begins_edit()
         .icon("import")
         .contract(&MESH_CONVERT_CONTRACT)
@@ -450,6 +461,68 @@ fn target(s: &Session, p: &Value, cmd: &str) -> Result<String> {
         [] => Err(bad(cmd, "select a mesh body")),
         _ => Err(bad(cmd, "select one mesh body")),
     }
+}
+
+/// Show the same repair Convert Mesh would try, including the report it normally discards.
+/// Read the component definition as Convert Mesh does. A placement must not change the
+/// result of the repair or which corners fall within the weld distance.
+fn check_mesh(s: &mut Session, p: &Value) -> Result<Value> {
+    use solidcraft_kernel::mesh_fit::{MeshFitError, repair_mesh};
+    let cmd = "mesh.check";
+    let _: MeshCheckParams = crate::schema::read(cmd, p)?;
+    let given = target(s, p, cmd)?;
+    let body = s.own_body_name(&given).ok_or_else(|| bad(cmd, format!("no body `{given}`")))?;
+    let state = s.model.state();
+    let source = state.body(&body).ok_or_else(|| bad(cmd, format!("no body `{given}`")))?;
+    let (positions, triangles) = source.body.triangle_mesh().ok_or_else(|| bad(cmd, format!("`{given}` is {}, not a mesh body", kind_of(source))))?;
+    if !cfg!(feature = "mesh-convert") {
+        return Err(bad(cmd, "mesh repair is not available in this build"));
+    }
+    let stopped = || {
+        solidcraft_kernel::stop_token().is_some_and(|t| t.is_cancelled())
+            || solidcraft_kernel::watch::cancelled()
+            || solidcraft_doc::progress::cancelled()
+    };
+    if stopped() {
+        return Err(EngineError::Cancelled(cmd.into()));
+    }
+    let attempt = repair_mesh(positions, triangles);
+    if stopped() {
+        return Err(EngineError::Cancelled(cmd.into()));
+    }
+    let report = match attempt {
+        Ok(mesh) => mesh.report,
+        Err(MeshFitError::Cancelled(_)) => return Err(EngineError::Cancelled(cmd.into())),
+        Err(MeshFitError::Failed(reason)) => return Err(bad(cmd, reason.to_string())),
+    };
+    let reply = MeshCheckResult {
+        body,
+        triangles: triangles.len(),
+        closed: source.body.is_closed_mesh(),
+        repair: MeshRepairPreview {
+            triangles_before: report.triangles_before,
+            triangles_after: report.triangles_after,
+            closed: report.triangles_after != 0 && report.closed(),
+            facets_doubled: report.facets_doubled,
+            edges_split: report.edges_split,
+            facets_unhooked: report.facets_unhooked,
+            holes_filled: report.holes_filled,
+            triangles_added: report.triangles_added,
+            pieces_removed: report.pieces_removed,
+            triangles_removed: report.triangles_removed,
+            slivers_removed: report.slivers_removed,
+            folds_laid_flat: report.folds_laid_flat,
+            corners_merged: report.corners_merged,
+            open_edges: report.open_edges,
+            crowded_edges: report.crowded_edges,
+            sheets_left_open: report.sheets_left_open,
+            shells_sharing_edges: report.shells_sharing_edges,
+            pinched_edges: report.pinched_edges,
+            first_pinched_edge: report.first_pinched_edge.map(|ends| ends.map(|p| [p.x, p.y, p.z])),
+        },
+        param_warnings: Vec::new(),
+    };
+    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 /// Create the conversion feature in its owning component and restore the original authoring context.
