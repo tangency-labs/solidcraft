@@ -969,6 +969,12 @@ pub trait OffsetExecutive<O> {
     fn note_dropped_end(&mut self, original: O, vertex: O) {
         let _ = (original, vertex);
     }
+    /// Not upstream (solidcraft#39608): notes that of the four edges at original vertex `vertex`,
+    /// convex and concave by turns, the convex ones (`convex`) or the concave ones are creases;
+    /// nothing unless the adapter keeps it.
+    fn note_creases(&mut self, vertex: O, convex: bool) {
+        let _ = (vertex, convex);
+    }
     /// Not upstream: whether original face `face` is a face of two edges whose offset is
     /// empty, its neighbours' offsets mated across it (`empty_lens`); `false` unless the
     /// adapter says so.
@@ -1359,6 +1365,9 @@ pub trait OffsetBrep<O>: ProtoGeometry<O> {
     /// (`topology::edgeuse::p3::evaluate_binormal`): the unit vector across the edge,
     /// perpendicular to the face use normal, pointing into the edge use's face.
     fn edgeuse_middle_binormal(&mut self, k: &Kernel, eu: O) -> Result<Vec3>;
+    /// Not upstream: [`Self::edgeuse_middle_binormal`] at the end of the edge at `vertex` instead
+    /// of its middle (at its start where the edge is closed there).
+    fn edgeuse_end_binormal(&mut self, k: &Kernel, eu: O, vertex: O) -> Result<Vec3>;
     /// `SmEdgeuse::NormalizedEvaluate(t, bParameterSpaceEval, rPoint, pOptFirstDeriv,
     /// bOKToMakeUVTrimCurve)` (`topology::edgeuse::p3::normalized_evaluate`): the point
     /// (`want_first_deriv` is `pOptFirstDeriv != NULL`; the derivative is not returned).
@@ -4420,7 +4429,7 @@ fn line_trim_gap(k: &Kernel, surface: &Surface, c3: &Curve, uv: &Curve) -> Resul
 /// 30. Moves were refused for it at angles up to 11 degrees.
 const BLUNT_EDGE_DEG: f64 = 30.0;
 
-/// Two flat faces across a vertex from each other whose planes are at most this far apart, in
+/// Two faces across a vertex from each other whose planes there are at most this far apart, in
 /// degrees, count as a step up beside a step down
 /// ([`OffsetGeometryCreation::faces_across_are_level`]). Level steps are 0 apart and drafted ones
 /// little more, but steps may lean by 60 degrees and look like creases then; at a crease beside a
@@ -4438,6 +4447,10 @@ const CREASE_DEG: f64 = 20.0;
 /// the two edges between walls and end faces, 90 and 29 say, turn less together than the creases,
 /// 66 and 82, and one of them 24 more than a crease.
 const CREASE_OVER_DEG: f64 = 15.0;
+
+/// Not upstream: an edge's two faces, each with the direction from the edge into it at one of the
+/// edge's ends.
+type EdgeDirections<O> = [(O, Vec3); 2];
 
 /// The four edges at a corner, two of them convex and two concave
 /// ([`OffsetGeometryCreation::by_turns`]).
@@ -7684,7 +7697,7 @@ impl OffsetGeometryCreation {
                     &solutions,
                     &face_solutions,
                     tan_tol_deg,
-                    executive.is_local_operation(),
+                    executive,
                 )? {
                     found_param = param;
                     found_twin = false;
@@ -8144,7 +8157,7 @@ impl OffsetGeometryCreation {
     /// first trim point again round a closed curve, [`is_first_point_again`]), and the two
     /// cuts are apart, the one nearer along the
     /// curve to where the base edge's middle drops onto it; for the edge across the vertex
-    /// from the unlike one, the other. So too in a local operation (`moves`) where two concave
+    /// from the unlike one, the other. So too in a local operation where two concave
     /// edges face each other across the vertex between two convex ones (solidcraft#39608): the
     /// other for the pair that turns less, unless a face is level with the one across, here or at
     /// such a corner at another end of these edges. `None` keeps the nearest.
@@ -8162,7 +8175,7 @@ impl OffsetGeometryCreation {
         solutions: &SolutionArray<O>,
         face_solutions: &[(usize, usize)],
         tan_tol_deg: f64,
-        moves: bool,
+        executive: &mut impl OffsetExecutive<O>,
     ) -> Result<Option<f64>> {
         // an open edge's second trim point is never the first one again reached round a
         // closed 3D curve (WR-673, [`is_first_point_again`], as in `trim_extended_edge_ends`)
@@ -8230,11 +8243,12 @@ impl OffsetGeometryCreation {
                 .iter()
                 .find(|&&(convex, _)| convex == odd)
                 .map(|&(_, touches)| !touches)
-        } else if moves && kinds.len() == 4 && convex_count == 2 {
-            let mut creases = match Self::by_turns(k, brep, &v_edges, &sides, same_tol)? {
-                ByTurns::Creases(convex) => Some(convex),
-                ByTurns::Untold | ByTurns::Other => None,
-            };
+        } else if executive.is_local_operation() && kinds.len() == 4 && convex_count == 2 {
+            let mut creases =
+                match Self::by_turns(k, brep, base_vertex, &v_edges, &sides, same_tol)? {
+                    ByTurns::Creases(convex) => Some(convex),
+                    ByTurns::Untold | ByTurns::Other => None,
+                };
             for &e in &v_edges {
                 let other = brep.edge_other_vertex(e, base_vertex)?;
                 let Some(other) = other.filter(|&v| creases.is_some() && v != base_vertex) else {
@@ -8245,12 +8259,15 @@ impl OffsetGeometryCreation {
                     continue;
                 }
                 if let Some(ends) = Self::edge_sides(k, brep, &edges, shell, tan_tol_deg)? {
-                    if Self::by_turns(k, brep, &edges, &ends, same_tol)? == ByTurns::Untold {
+                    if Self::by_turns(k, brep, other, &edges, &ends, same_tol)? == ByTurns::Untold {
                         creases = None;
                     }
                 }
             }
             by_turns = creases.is_some();
+            if let Some(convex) = creases {
+                executive.note_creases(base_vertex, convex);
+            }
             base_convex.and_then(|convex| creases.map(|creases| convex == creases))
         } else {
             None
@@ -8419,15 +8436,18 @@ impl OffsetGeometryCreation {
         Ok(Some(sides))
     }
 
-    /// Not upstream: which edges are the creases at a vertex of the four `edges`, `sides` each
+    /// Not upstream: which edges are the creases at `vertex`, of the four `edges`, `sides` each
     /// one's kind and edge use ([`OffsetGeometryCreation::edge_sides`]), `tol` the flatness.
+    /// Everything is read at the vertex, where a curved face stands as its tangent plane; a
+    /// corner with a face that has none there is not told.
     ///
     /// # Errors
     ///
-    /// Those of [`Self::faces_across_are_level`] and [`Self::pair_that_turns_less`].
+    /// Those of [`Self::directions_at`] and [`Self::faces_across_are_level`].
     fn by_turns<O: ClassObject + SolutionObject>(
         k: &Kernel,
         brep: &mut impl OffsetBrep<O>,
+        vertex: O,
         edges: &[O],
         sides: &[(bool, O)],
         tol: f64,
@@ -8444,18 +8464,61 @@ impl OffsetGeometryCreation {
         if edges.len() != 4 || convex_count != 2 || pairs != 2 {
             return Ok(ByTurns::Other);
         }
-        if Self::faces_across_are_level(k, brep, edges, tol)? {
+        let Some(directions) = Self::directions_at(k, brep, vertex, sides)? else {
+            return Ok(ByTurns::Untold);
+        };
+        if Self::faces_across_are_level(k, brep, &directions, tol)? {
             return Ok(ByTurns::Untold);
         }
-        Ok(match Self::pair_that_turns_less(k, brep, sides)? {
+        let kinds = sides.iter().map(|&(convex, _)| convex);
+        Ok(match Self::pair_that_turns_less(kinds.zip(&directions)) {
             Some(convex) => ByTurns::Creases(convex),
             None => ByTurns::Untold,
         })
     }
 
-    /// Not upstream: whether two of the faces at a vertex, `edges` its edges, that share none of
-    /// these edges are flat within `tol` and their planes at most [`LEVEL_DEG`] apart, whichever
-    /// way each looks.
+    /// Not upstream: for each edge at `vertex`, by its edge use in `sides`, its two faces, each
+    /// with the direction from the edge into it at the vertex, square to the edge. `None` where an
+    /// edge has one face only, or a direction cannot be read there (a cone's tip).
+    ///
+    /// # Errors
+    ///
+    /// Those of the walk's reads; of [`OffsetBrep::edgeuse_end_binormal`] an unported call and a
+    /// cancellation only.
+    fn directions_at<O: ClassObject + SolutionObject>(
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        vertex: O,
+        sides: &[(bool, O)],
+    ) -> Result<Option<Vec<EdgeDirections<O>>>> {
+        let mut directions = Vec::new();
+        for &(_, side) in sides {
+            let Some(other) = brep.edgeuse_radial(side)? else {
+                return Ok(None);
+            };
+            let mut into = Vec::new();
+            for eu in [side, other] {
+                let face = brep
+                    .edgeuse_face(eu)?
+                    .ok_or(dangling("edge use without face"))?;
+                match brep.edgeuse_end_binormal(k, eu, vertex) {
+                    Ok(direction) => into.push((face, direction)),
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    Err(_) => return Ok(None),
+                }
+            }
+            let &[a, b] = into.as_slice() else {
+                return Ok(None);
+            };
+            directions.push([a, b]);
+        }
+        Ok(Some(directions))
+    }
+
+    /// Not upstream: whether two of the faces at a vertex that share none of its edges
+    /// (`directions`, [`Self::directions_at`]) have planes at most [`LEVEL_DEG`] apart there,
+    /// whichever way each looks. A face's plane holds its directions at its two edges; where
+    /// these are in line, it is the face's own if that is flat within `tol`, else it is not read.
     ///
     /// # Errors
     ///
@@ -8463,16 +8526,24 @@ impl OffsetGeometryCreation {
     fn faces_across_are_level<O: ClassObject + SolutionObject>(
         k: &Kernel,
         brep: &impl OffsetBrep<O>,
-        edges: &[O],
+        directions: &[EdgeDirections<O>],
         tol: f64,
     ) -> Result<bool> {
-        let mut beside = Vec::new();
-        for &e in edges {
-            beside.push(brep.edge_faces(e)?);
-        }
-        let mut flat: Vec<(O, Vec3)> = Vec::new();
-        for &face in beside.iter().flatten() {
-            if flat.iter().any(|&(f, _)| f == face) {
+        // the sine below which two directions count as in line: 1 degree
+        let in_line = det::sin(1.0_f64.to_radians());
+        let mut planes: Vec<(O, Vec3)> = Vec::new();
+        for &(face, a) in directions.iter().flatten() {
+            if planes.iter().any(|&(f, _)| f == face) {
+                continue;
+            }
+            let across = directions
+                .iter()
+                .flatten()
+                .filter(|&&(f, _)| f == face)
+                .map(|&(_, b)| a.cross(b))
+                .find(|n| n.length() > in_line);
+            if let Some(n) = across {
+                planes.push((face, n / n.length()));
                 continue;
             }
             let sur = brep
@@ -8485,45 +8556,38 @@ impl OffsetGeometryCreation {
             ) {
                 let plane = surface.is_planar(k, tol)?;
                 if plane.is_planar {
-                    flat.push((face, plane.normal));
+                    planes.push((face, plane.normal));
                 }
             }
         }
         let most = det::sin(LEVEL_DEG.to_radians());
-        Ok(flat.iter().enumerate().any(|(i, &(f, n))| {
-            flat.iter().skip(i + 1).any(|&(g, m)| {
-                n.cross(m).length() <= most
-                    && !beside
-                        .iter()
-                        .any(|faces| faces.contains(&f) && faces.contains(&g))
-            })
+        let share_an_edge = |f: O, g: O| {
+            directions
+                .iter()
+                .any(|&[(a, _), (b, _)]| (a == f && b == g) || (a == g && b == f))
+        };
+        Ok(planes.iter().enumerate().any(|(i, &(f, n))| {
+            planes
+                .iter()
+                .skip(i + 1)
+                .any(|&(g, m)| n.cross(m).length() <= most && !share_an_edge(f, g))
         }))
     }
 
-    /// Not upstream: whether the convex edges of `sides` (each edge at a vertex: convex or not, and
-    /// an edge use of it) are those that turn less (`true`) or the concave ones (`false`): their
-    /// turns summed by more than [`CREASE_DEG`], and none by [`CREASE_OVER_DEG`] more than one of
-    /// the other kind; `None` where neither. An edge turns by the angle between its two faces'
-    /// planes at its middle, 0 where they run on into each other.
-    ///
-    /// # Errors
-    ///
-    /// Those of [`OffsetBrep::edgeuse_middle_binormal`].
-    fn pair_that_turns_less<O: ClassObject + SolutionObject>(
-        k: &Kernel,
-        brep: &mut impl OffsetBrep<O>,
-        sides: &[(bool, O)],
-    ) -> Result<Option<bool>> {
+    /// Not upstream: whether the convex edges at a corner (each edge: convex or not, and its
+    /// faces' directions there, [`Self::directions_at`]) are those that turn less (`true`) or the
+    /// concave ones (`false`): their turns summed by more than [`CREASE_DEG`], and none by
+    /// [`CREASE_OVER_DEG`] more than one of the other kind; `None` where neither. An edge turns by
+    /// the angle between its two faces' planes, 0 where they run on into each other.
+    fn pair_that_turns_less<'a, O: ClassObject + SolutionObject + 'a>(
+        edges: impl Iterator<Item = (bool, &'a EdgeDirections<O>)>,
+    ) -> Option<bool> {
         // each kind's turns: the least, the most, the sum
         let none = (f64::INFINITY, 0.0_f64, 0.0);
         let (mut convex_turns, mut concave_turns) = (none, none);
-        for &(convex, side) in sides {
-            let Some(other) = brep.edgeuse_radial(side)? else {
-                return Ok(None);
-            };
+        for (convex, &[(_, into), (_, other)]) in edges {
             // each points from the edge into its face, so they are opposite where it is flat
-            let into = brep.edgeuse_middle_binormal(k, side)?;
-            let beyond = -brep.edgeuse_middle_binormal(k, other)?;
+            let beyond = -other;
             let turn = det::atan2(into.cross(beyond).length(), into.dot(beyond));
             let turns = if convex {
                 &mut convex_turns
@@ -8535,13 +8599,13 @@ impl OffsetGeometryCreation {
         let less = |a: (f64, f64, f64), b: (f64, f64, f64)| {
             a.1 - b.0 <= CREASE_OVER_DEG.to_radians() && b.2 - a.2 > CREASE_DEG.to_radians()
         };
-        Ok(if less(convex_turns, concave_turns) {
+        if less(convex_turns, concave_turns) {
             Some(true)
         } else if less(concave_turns, convex_turns) {
             Some(false)
         } else {
             None
-        })
+        }
     }
 
     /// Not upstream: whether `edge` (its edge use `edgeuse`, and `other` on its other face)
