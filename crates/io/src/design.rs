@@ -8,6 +8,7 @@ use std::io::Write;
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::sync::Arc;
 
+mod deflate;
 mod drawing;
 mod import_cache;
 mod native_cache;
@@ -274,6 +275,11 @@ fn part_level(name: &str, length: usize) -> i64 {
     }
 }
 
+/// [`part_level`] as the Deflate encoder takes it.
+fn deflate_level(name: &str, length: usize) -> u32 {
+    u32::try_from(part_level(name, length).clamp(0, 9)).unwrap_or(1)
+}
+
 /// A design container being written, within [`LIMITS`].
 struct PackageWriter(Writer);
 
@@ -307,6 +313,14 @@ fn part_limit(name: &str) -> usize {
 impl PackageWriter {
     fn new() -> PackageWriter {
         PackageWriter(Writer::for_save(SAVE_LIMITS, max_expanded))
+    }
+    /// Add a part of the saved model, compressed: a large one on several threads ([`deflate`]).
+    fn model_part(&mut self, name: &str, bytes: &[u8]) -> Result<()> {
+        if deflate::in_pieces(bytes.len()) {
+            Ok(self.0.deflated_part(name, bytes, &deflate::deflated(bytes, deflate_level(name, bytes.len()))?)?)
+        } else {
+            Ok(self.0.part(name, bytes, true)?)
+        }
     }
     fn finish(self) -> Result<Vec<u8>> {
         Ok(self.0.finish()?)
@@ -484,8 +498,8 @@ fn write_container(
     let whole = doc.newer_file.is_some();
     let mut features = Vec::new();
     let mut features_text = Vec::new();
-    for feature in &doc.features {
-        let replacements = match &feature.kind {
+    for in_file in solidcraft_doc::features_in_file(&doc.features) {
+        let replacements = match &in_file.feature.kind {
             FeatureKind::Import { step, records, .. } => {
                 // STEP is text and shrinks several times: always compressed, so an import as large
                 // as MAX_STEP_BYTES still fits in a design file.
@@ -520,7 +534,7 @@ fn write_container(
         // Extra reference fields are added after serializing existing fields.
         let step_blob = replacements.get("step_blob").cloned();
         let records_blob = replacements.get("records_blob").cloned();
-        let mut value = replace(feature, replacements).map_err(invalid)?;
+        let mut value = replace(&in_file, replacements).map_err(invalid)?;
         for (key, blob) in [("step_blob", step_blob), ("records_blob", records_blob)] {
             if let Some(blob) = blob {
                 value.as_object_mut().ok_or_else(|| invalid("feature metadata"))?.insert(key.into(), blob);
@@ -678,8 +692,8 @@ fn write_container(
         let [manifest_entry, payload_entry] = native_cache::ENTRIES;
         // Deflated whatever the policy: the encoded bodies shrink about fourfold to tenfold, faster
         // than the extra bytes would be written and read.
-        writer.part(manifest_entry, &manifest, true)?;
-        writer.part(payload_entry, &data, true)?;
+        writer.model_part(manifest_entry, &manifest)?;
+        writer.model_part(payload_entry, &data)?;
     }
     if let Some((manifest, data)) = preview.and_then(|p| encode_preview(p, &metadata).ok())
         && writer.room(2, manifest.len().saturating_add(data.len()), budget)
@@ -6071,6 +6085,51 @@ mod tests {
         plain
     }
 
+    /// A Thicken whose thickness varies (#34045), 1 at x = 0 and 3 at x = 20, in a container: its
+    /// file says what the varying thickness goes with, so one an older build then made 2 thick
+    /// opens 2 everywhere with a warning, and one nothing changed opens as it was with nothing
+    /// said. Compact or fast, and in a newer build's file, whose features are put together otherwise.
+    #[test]
+    fn a_containers_varying_thickness_is_dropped_once_an_older_build_changed_the_one() {
+        use solidcraft_doc::FeatureKind;
+        let mut doc = Document::new("Sheet");
+        let sheet = doc.add_feature(serde_json::from_value(json!({"type": "patch"})).unwrap(), Some("Sheet")).unwrap();
+        doc.feature_mut(sheet).unwrap().body_names = vec!["Sheet".into()];
+        let slab = json!({
+            "type": "thicken", "bodies": ["Sheet"], "thickness": "1", "operation": "new_body",
+            "varying": {"at": [0, 0, 0], "then": [{"at": [20, 0, 0], "size": "3"}]}
+        });
+        doc.add_feature(serde_json::from_value(slab).unwrap(), Some("Slab")).unwrap();
+        for (compression, newer) in [(DesignCompression::Compact, false), (DesignCompression::Fast, false), (DesignCompression::Fast, true)] {
+            let changed = |bytes: &[u8], change: &dyn Fn(&mut Value)| {
+                let mut entries = parts(bytes);
+                let mut metadata: Value = serde_json::from_slice(&entries["document.json"]).unwrap();
+                change(&mut metadata);
+                entries.insert("document.json".into(), serde_json::to_vec(&metadata).unwrap());
+                package(&entries)
+            };
+            let mut saved = write_design_container_with_compression(&doc, compression).unwrap();
+            if newer {
+                let format = solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT + 1);
+                let opened = crate::read_design(&changed(&saved, &|file| file["format"] = json!(format))).unwrap();
+                assert!(opened.newer_file.is_some());
+                saved = write_design_container_with_compression(&opened, compression).unwrap();
+            }
+            let what = format!("{compression:?}, newer: {newer}");
+            let file: Value = serde_json::from_slice(&parts(&saved)["document.json"]).unwrap();
+            let note = json!({"distance": "1", "settings": {"bodies": [[sheet, 0]]}});
+            assert_eq!(file["features"][1]["distances_saved_with"], note, "{what}");
+            for thickness in ["1", "2"] {
+                let opened = crate::read_design(&changed(&saved, &|file| file["features"][1]["thickness"] = json!(thickness))).unwrap();
+                let FeatureKind::Thicken { thickness: one, varying, .. } = &opened.features[1].kind else { panic!("{what}") };
+                let said = opened.load_warnings.join(" ");
+                let kept = thickness == "1";
+                assert_eq!((one.to_string().as_str(), varying.is_some()), (thickness, kept), "{what}");
+                assert_eq!(said.contains("Slab: changed in an older SolidCraft") && said.contains("(1 mm, 3 mm)"), !kept, "{what}: {said}");
+            }
+        }
+    }
+
     /// A newer build's container: its feature this build can't read, that feature's blob, a part
     /// this build has never heard of and a payload in a newer encoding all open and save back.
     #[test]
@@ -7775,6 +7834,27 @@ mod tests {
         }
     }
 
+    /// A saved model large enough to be deflated on several threads is one Deflate entry like any
+    /// other, as long as the budget check counted, and reads back as it was.
+    #[test]
+    fn a_large_saved_model_deflated_in_pieces_reads_back() {
+        let mut model = native_geometry();
+        let name: String = (0..9u32 << 20).map(|i| char::from(b'a' + (i.wrapping_mul(2_654_435_761) >> 28) as u8)).collect();
+        model.records["model_bodies"][0]["name"] = json!(name);
+        let bytes = write_design_container_with_cache(&document(), DesignCompression::Fast, None, Some(&model)).unwrap();
+        let [manifest, _] = native_cache::ENTRIES;
+        let raw = parts(&bytes);
+        assert!(deflate::in_pieces(raw[manifest].len()), "the manifest holds the long name");
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+        let entry = archive.by_name(manifest).unwrap();
+        assert_eq!(entry.compression(), zip::CompressionMethod::Deflated);
+        assert_eq!(entry.compressed_size(), native_cache::deflated_len(&raw[manifest], manifest).unwrap() as u64);
+        drop(entry);
+        let back = DesignContainerReader::new(Cursor::new(&bytes)).unwrap().geometry().unwrap();
+        assert_eq!(back.records["model_bodies"][0]["name"], json!(name));
+        assert_eq!(back.bodies.len(), model.bodies.len());
+    }
+
     /// The saved model is deflated at [`SAVED_MODEL_LEVEL`] by a plain save and a compact one
     /// alike, smaller than level 1 left it, and reads back as the same bodies (#19988).
     #[test]
@@ -8068,9 +8148,17 @@ mod tests {
         use cad_values::Vec3;
         let mut doc = Document::new("Sections");
         assert!(!String::from_utf8_lossy(&crate::write_design(&doc).unwrap()).contains("saved_sections"), "none saved, nothing written");
-        let plane = solidcraft_doc::SavedSectionPlane { id: 1, origin: Vec3::new(0.0, 15.0, 0.0), normal: Vec3::Y, hidden: false, slice: None };
-        doc.saved_sections.push(solidcraft_doc::SavedSection { name: "Wall".into(), planes: vec![plane.clone()], hatch: true });
+        let plane = solidcraft_doc::SavedSectionPlane {
+            attachment: None,
+            id: 1,
+            origin: Vec3::new(0.0, 15.0, 0.0),
+            normal: Vec3::Y,
+            hidden: false,
+            slice: None,
+        };
+        doc.saved_sections.push(solidcraft_doc::SavedSection { id: 0, name: "Wall".into(), planes: vec![plane.clone()], hatch: true });
         doc.saved_sections.push(solidcraft_doc::SavedSection {
+            id: 0,
             name: "Hidden".into(),
             planes: vec![solidcraft_doc::SavedSectionPlane { hidden: true, ..plane }],
             hatch: false,

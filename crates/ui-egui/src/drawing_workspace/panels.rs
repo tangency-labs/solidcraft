@@ -362,7 +362,7 @@ fn read_bodies(app: &mut SolveApp, view: u64, from: &ReadFrom) -> Option<Bodies>
 fn bodies_list(ui: &mut egui::Ui, view: u64, list: &mut Bodies, inherited: bool, design: bool) {
     let t = Tokens::get();
     if inherited {
-        ui_kit::text(ui, &format!("ⓘ {}", tr!("ui.drawing_panel.from_parent")), ui_kit::Text::Note("ui.drawing_panel.from_parent"));
+        caption(ui, "ui.drawing_panel.from_parent");
     }
     let hint = if design { "ui.drawing_panel.bodies_in_view_hint_design" } else { "ui.drawing_panel.bodies_in_view_hint" };
     ui_kit::text(ui, tr(hint), ui_kit::Text::Hint(hint));
@@ -1032,7 +1032,7 @@ fn dimension(ui: &mut egui::Ui, drawing: Option<&Drawing>, sheet: Option<u64>, s
         ui_kit::section_heading(ui, tr!("ui.drawing_panel.dimensions"));
         for item in drawing.dimensions.iter().filter(|item| drawing.view(item.view).is_some_and(|view| Some(view.sheet) == sheet)) {
             if let Some(value) = item.override_text.as_deref() {
-                ui.label(format!("{value} · ⓘ {}", tr!("ui.drawing_panel.overridden")));
+                ui.label(format!("{value} · {}", tr!("ui.drawing_panel.overridden")));
             } else if let Some(value) = item.last_good {
                 ui.label(format!("{value:.precision$}", precision = usize::from(item.decimals)));
             }
