@@ -465,6 +465,26 @@ fn a_tab_in_the_hollow_of_a_bend_builds_and_one_into_its_metal_is_refused() {
     assert_eq!(flat(&mut s)["outline"].as_array().map(Vec::len), Some(1));
 }
 
+/// A perforation field is counted on the flat as it grows: a tab that would stretch the flat until the field the
+/// sheet already holds lays out more holes than a sheet takes is refused, and the design stays as it was. A coarser
+/// field on the same flat takes the same tab.
+#[test]
+fn a_tab_that_grows_the_flat_past_the_hole_limit_of_its_field_is_refused() {
+    let mut s = crate::session();
+    tab_sketch(&mut s);
+    // 100 x 60: about 8.2 million holes on the flat now, about 12 million once the tab makes it 100 x 90.
+    run(&mut s, "sheet.perforate", json!({"diameter": "0.02", "pitch": "0.027", "margin": "0", "pattern": "square"}));
+    refused(&mut s, json!({"sketch": "Ear"}), "too many holes for one sheet");
+    // No tab metal. (The flat pattern would lay out every one of the millions of holes.)
+    assert!(!contains(&s, [50.0, 75.0, 1.0]));
+    let mut coarse = crate::session();
+    tab_sketch(&mut coarse);
+    run(&mut coarse, "sheet.perforate", json!({"diameter": "0.02", "pitch": "0.2", "margin": "0", "pattern": "square"}));
+    run(&mut coarse, "sheet.tab", json!({"sketch": "Ear"}));
+    assert_eq!(flat(&mut coarse)["flat_size_mm"], json!([100.0, 90.0, 2.0]));
+    assert!(contains(&coarse, [50.0, 75.0, 1.0]));
+}
+
 /// Regression for #34870: a 45-degree edge flange and a 90-degree edge flange meet at a closed
 /// corner (`JointKind::Rip`). A tab on the flat of the 45-degree flange (20 mm clear of its bend)
 /// carrying the flange out to x = 0 across the closed-corner rip edge must build instead of being

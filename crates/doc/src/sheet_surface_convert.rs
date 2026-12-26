@@ -5778,6 +5778,11 @@ impl SurfaceSheet {
         let loose: Vec<Region2> =
             self.loose.iter().filter_map(|l| dev.placements.get(l.panel).copied().flatten().map(|at| at.region(&l.region))).collect();
         self.regions.extend(loose);
+        // A field cut into the solid makes the sheet lay out the holes of every field below: count them on the flat first, so a field over the limit
+        // is refused before one hole is laid out.
+        if self.perforations.iter().any(|p| p.model) && self.perforations.iter().any(|p| crate::sheet::perforation_over_limit(&self.regions, p)) {
+            return err(crate::sheet::perforation_too_many());
+        }
         // Each panel's frame: folded, or laid flat in the sheet's flat (see `SurfaceSheet::flat`).
         let (folded, frames) = if self.unfolded {
             let base = self.flat;

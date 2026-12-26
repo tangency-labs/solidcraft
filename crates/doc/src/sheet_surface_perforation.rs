@@ -357,4 +357,47 @@ mod tests {
         assert!(cut.iter().all(|h| !on_piece(h.centre)));
         assert_eq!(hole_masses(&sheet).unwrap().len(), loose, "the loose piece's holes come off the measure");
     }
+
+    /// A field cut into the solid makes the build lay out the holes of every field of the sheet. A field over the hole limit is
+    /// refused by the build itself, before any hole is laid out, with the limit's message.
+    #[test]
+    fn a_field_over_the_hole_limit_is_refused_by_the_build_before_its_holes_are_laid_out() {
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]);
+        let plate = Region2 { outer: rect(0.0, 0.0, 100.0, 60.0), holes: Vec::new() };
+        let solid = extrude(&Plane::XY, std::slice::from_ref(&plate), 0.0, 1.0).unwrap().remove(0);
+        let mb = ModelBody::new("Plate".into(), solid, 1);
+        let rule = ConvertRule {
+            thickness: 1.0,
+            k_factor: 0.5,
+            bend_radius: 1.0,
+            gap: 0.1,
+            corner_relief: ReliefShape::Notch,
+            corner_relief_size: 1.0,
+            relief_width: 1.0,
+            relief_depth: 1.0,
+            bend_relief: BendReliefShape::Rectangular,
+        };
+        let conv = convert_surfaces(&mb, &|_| Ok(rule), &[], SheetFaces::Sheet { face: None, skip: &[] }, &[], false, &IDENTITY).unwrap();
+        let (mut sheet, _) = SurfaceSheet::converted("Plate", "T1", &conv, 1, &crate::naming::face_names(&mb)).unwrap();
+        let field = |feature, diameter, pitch, model| SheetPerforation {
+            feature,
+            diameter,
+            pitch,
+            margin: 0.5,
+            square: true,
+            from_right: false,
+            outline: None,
+            model,
+        };
+        // A small field cut into the solid, and an annotation field of about 10.4 million holes.
+        sheet.perforations.push(field(10, 2.0, 20.0, true));
+        sheet.perforations.push(field(11, 0.02, 0.024, false));
+        sheet.perforation_joints.push((10, sheet.sheet.joints.len()));
+        sheet.perforation_joints.push((11, sheet.sheet.joints.len()));
+        let refusal = sheet.build().expect_err("a field over the limit is refused");
+        assert!(refusal.to_string().contains("too many holes for one sheet"), "{refusal}");
+        // The same sheet without the field over the limit builds.
+        sheet.perforations.pop();
+        assert!(sheet.build().is_ok());
+    }
 }

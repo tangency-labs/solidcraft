@@ -2555,6 +2555,10 @@ fn rebuild_surface_sheet(st: &mut ModelState, i: usize) -> Result<()> {
     // What the body's faces were made for, as the sheet last built it.
     let prev = std::mem::take(&mut sk.parts);
     let solid = sk.build()?;
+    // A tab or a flange can grow the flat under a field made before it: the field's holes are counted on the flat as it is now.
+    if sk.perforations.iter().any(|p| crate::sheet::perforation_over_limit(&sk.regions, p)) {
+        return Err(DocError::Invalid(crate::sheet::perforation_too_many()));
+    }
     // Built from the sheet, the body is at the sheet's size again.
     sk.scaled = None;
     let b = st.bodies.iter_mut().find(|b| b.name == sk.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", sk.body)))?;
@@ -3189,16 +3193,11 @@ pub(super) fn sheet_eval(
                 append_warning(warning, "the perforation's outline does not overlap the sheet, so it holds no holes".into());
             }
             let sh = st.surface_sheets.get_mut(i).ok_or_else(|| DocError::Invalid("sheet".into()))?;
-            sh.perforations.push(crate::sheet::SheetPerforation {
-                feature: f.id,
-                diameter: d,
-                pitch,
-                margin,
-                square,
-                from_right: false,
-                outline,
-                model,
-            });
+            let field = crate::sheet::SheetPerforation { feature: f.id, diameter: d, pitch, margin, square, from_right: false, outline, model };
+            if crate::sheet::perforation_over_limit(&sh.regions, &field) {
+                return Err(DocError::Invalid(crate::sheet::perforation_too_many()));
+            }
+            sh.perforations.push(field);
             // It keeps clear of the bends the sheet has now; a bend made later runs through it.
             let joints = sh.sheet.joints.len();
             sh.perforation_joints.push((f.id, joints));

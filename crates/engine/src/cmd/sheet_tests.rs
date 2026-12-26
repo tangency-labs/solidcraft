@@ -11989,6 +11989,80 @@ fn perforate_supports_a_square_pattern_and_refuses_impossible_values() {
     }
 }
 
+/// A pitch tiny beside the flat would make a field of hundreds of millions of holes, and every use of the flat (the
+/// flat pattern, the DXF, a measure) holds every hole: it is refused when the field is made, whatever the diameter
+/// and the pattern, and the design stays as it was. An outline holds the field to its own part of the flat, so the
+/// same pitch is taken on a small outline.
+#[test]
+fn a_perforation_of_more_holes_than_a_sheet_takes_is_refused() {
+    let mut s = Session::default();
+    sheet_with_a_field_outline(&mut s);
+    let mut wrong = Vec::new();
+    let mut outlined = json!({"diameter": "0.02", "pitch": "0.025", "margin": "0"});
+    // The outline is 50 x 30 of the flat's 100 x 60: its field is a quarter of the flat's.
+    let whole_flat = outlined.clone();
+    outlined["sketch"] = json!("Field");
+    outlined["profiles"] = json!([{"point": [15, 15]}]);
+    let too_many = [
+        json!({"diameter": "0.02", "pitch": "0.024", "margin": "0"}),
+        json!({"diameter": "0.02", "pitch": "0.024", "margin": "0", "pattern": "square"}),
+        json!({"diameter": "0.0001", "pitch": "0.0002", "margin": "0", "cut": "annotate"}),
+        json!({"diameter": "1e-300", "pitch": "2e-300"}),
+        whole_flat,
+    ];
+    for p in &too_many {
+        let before = s.doc.to_json();
+        match s.execute("sheet.perforate", p) {
+            Ok(_) => wrong.push(format!("{p}: was accepted")),
+            Err(e) => {
+                if !e.to_string().contains("too many holes for one sheet") {
+                    wrong.push(format!("{p}: {e}"));
+                }
+                if s.doc.to_json() != before {
+                    wrong.push(format!("{p}: the design changed"));
+                }
+            }
+        }
+    }
+    if let Err(e) = s.execute("sheet.perforate", &outlined) {
+        wrong.push(format!("the same pitch on the outline: {e}"));
+    }
+    // A sheet of about a million holes, 1010 x 1010 at 1 mm pitch, is in use and is taken.
+    let mut big = Session::default();
+    outline_blank(&mut big, json!([[0, 0], [1010, 0], [1010, 1010], [0, 1010]]));
+    if let Err(e) = big.execute("sheet.perforate", &json!({"diameter": "0.5", "pitch": "1", "margin": "0"})) {
+        wrong.push(format!("a million holes: {e}"));
+    }
+    // A frame or an L shape holds holes only on its material, however much air its bounding box has.
+    for [outer, inner] in [[[3000, 2000], [2950, 1950]], [[2100, 900], [2020, 820]]] {
+        let mut frame = frame_sheet(outer, inner);
+        let pitch = if outer[0] == 3000 { ["0.5", "0.8"] } else { ["0.35", "0.4"] };
+        if let Err(e) = frame.execute("sheet.perforate", &json!({"diameter": pitch[0], "pitch": pitch[1]})) {
+            wrong.push(format!("a frame of {outer:?}: {e}"));
+        }
+    }
+    // Few holes, but ten thousand million places to walk to find them.
+    let mut thin = frame_sheet([100_000, 100_000], [99_999, 99_999]);
+    match thin.execute("sheet.perforate", &json!({"diameter": "0.5", "pitch": "1", "margin": "0"})) {
+        Ok(_) => wrong.push("a huge thin frame: was accepted".into()),
+        Err(e) if !e.to_string().contains("too many holes for one sheet") => wrong.push(format!("a huge thin frame: {e}")),
+        Err(_) => {}
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A flat plate from (0, 0) to `outer` with the cut-out from (50, 50), or (1, 1) for a 1 mm frame, to `inner`.
+fn frame_sheet(outer: [i32; 2], inner: [i32; 2]) -> Session {
+    let mut s = Session::default();
+    let width = outer[0] - inner[0];
+    s.execute("sketch.create", &json!({"plane": "XY", "name": "B"})).unwrap();
+    s.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": outer})).unwrap();
+    s.execute("sketch.rectangle.two_point", &json!({"p0": [width, width], "p1": inner})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    s.execute("sheet.flange", &json!({"sketch": "B"})).unwrap();
+    s
+}
+
 /// The hole centres `staggered_count` counts, over the box (x0, y0)..(x1, y1).
 fn staggered_centres(x0: f64, y0: f64, x1: f64, y1: f64, d: f64, pitch: f64, margin: f64) -> Vec<(f64, f64)> {
     let (clear, dy) = (d / 2.0 + margin, pitch * 3f64.sqrt() / 2.0);
