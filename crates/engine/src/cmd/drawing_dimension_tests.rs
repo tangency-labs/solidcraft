@@ -7973,6 +7973,36 @@ fn a_dimension_measures_to_an_edges_midpoint_and_an_end_attaches_onto_one() {
     assert!(e.contains("isn't straight"), "{e}");
 }
 
+/// #39050: the straight sides of a loft's slot sections are splines in the model, and every
+/// reference that takes a straight edge takes them. On a loft from a slot 51 by 44 to one 66 by 10 at
+/// 103, seen from the top: between the middles of the upper slot's two sides, 10, and of the lower
+/// one's, 44; from the corner of a block at (50, -20, 103) to where its edge along Y meets the line
+/// of the upper slot's side at y = 5, 25; and an auxiliary view folds along that side. A round end
+/// is still no straight edge.
+#[test]
+fn a_lofts_straight_spline_edges_are_straight_edges() {
+    let mut s = Session::default();
+    for (name, z, half, width) in [("Bottom", 0.0, 25.5, 44.0), ("Top", 103.0, 33.0, 10.0)] {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+        run(&mut s, "sketch.slot.overall", json!({"p0": [-half, 0], "p1": [half, 0], "width": width}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Bottom"}, {"sketch": "Top"}]}));
+    run(&mut s, "solid.box", json!({"corner": [50, -20, 93], "length": 10, "width": 40, "height": 10, "body_name": "Block"}));
+    let (mut s, view) = drawn_from(s, NamedView::Top);
+    for (z, y, value, text) in [(103.0, 5.0, 10.0, "10.00"), (0.0, 22.0, 44.0, "44.00")] {
+        let middles = json!({"linear": {"a": {"midpoint": [0, y, z]}, "b": {"midpoint": [0, -y, z]}, "direction": "vertical"}});
+        reads(&add(&mut s, view, middles), value, text);
+    }
+    let sharp = json!({"intersection": {"a": {"edge": [0, 5, 103]}, "b": {"edge": [50, 0, 103]}}});
+    reads(&add(&mut s, view, json!({"linear": {"a": [50, -20, 103], "b": sharp, "direction": "vertical"}})), 25.0, "25.00");
+    run(&mut s, "drawing.view.auxiliary", json!({"parent": ids::encode(view), "edge": [0, 5, 103]}));
+
+    let round = json!({"linear": {"a": {"midpoint": [33, 0, 103]}, "b": [50, -20, 103], "direction": "vertical"}});
+    let e = refused(&mut s, json!({"view": ids::encode(view), "kind": round}));
+    assert!(e.contains("isn't straight"), "{e}");
+}
+
 /// #32542 Q1: `drawing.dimension_spacing.set`. With no offset it changes nothing, adds no undo step and
 /// answers the default, the 10 mm a new dimension has always taken. Set to 14 mm, in one undo step, a
 /// new dimension given no offset is placed 14 mm from what it measures, on the side it takes by
