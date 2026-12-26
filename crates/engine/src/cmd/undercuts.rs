@@ -38,6 +38,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Find Undercuts", 
          behind_unchecked | work_limit}], free_tolerance_mm, steps, limit_reached, complete, clear. \
          Reports what no parting surface can release. A part can be free here and still lock in a mold split at a flat plane. \
          Free means free down to `free_tolerance_mm`; it is not a proof. \
+         A face counts as running along the pull only within 0.000001 radians, so with a pull slightly off, one side of an upright wall can be an undercut: \
+         give `pull` with all its digits. \
          The part is free of undercuts only when `clear` is true. Look at every place in `possible_undercuts`: it may be a real undercut or the method's own error. \
          `approximate` areas come with `error_estimate_mm2`, an estimate and not a bound. \
          It is null when it could not be worked out. \

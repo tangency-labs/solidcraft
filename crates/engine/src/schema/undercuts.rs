@@ -15,7 +15,7 @@ pub struct UndercutsParams {
     #[serde(default)]
     pub body: Option<String>,
     /// The pull direction, not zero (default `[0, 0, 1]`). The part is pulled both ways along
-    /// it.
+    /// it. Give all its digits: a wall more than 0.000001 radians off it is no longer upright.
     #[serde(default)]
     pub pull: Option<Direction3>,
     /// The most steps the check may take; the faces it doesn't reach are listed under
