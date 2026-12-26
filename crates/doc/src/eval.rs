@@ -13031,7 +13031,9 @@ impl Model {
         self.results
             .iter()
             .filter(|r| r.stands())
-            .filter_map(|r| Some((r.id, LastImport { of: self.import_digests.source(r.id)?, state: r.state.clone(), report: r.import_report.clone() })))
+            .filter_map(|r| {
+                Some((r.id, LastImport { of: self.import_digests.source(r.id)?, state: r.state.clone(), report: r.import_report.clone() }))
+            })
             .collect()
     }
 
