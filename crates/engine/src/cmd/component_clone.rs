@@ -754,7 +754,10 @@ fn freeze_body_snapshot(
         return Err(bad(CMD, mesh_error));
     }
     let offset = source.model_body_offset(base).copied().unwrap_or(solidcraft_doc::IDENTITY);
-    let geometry = solidcraft_kernel::transform_matrix(&base.body, offset)?;
+    // A closed surface body is one by the model's mark, which the kernel's record does not hold:
+    // its shell is written as a surface, so the copy is no solid (#39649).
+    let shape = base.exchange_body()?;
+    let geometry = solidcraft_kernel::transform_matrix(&shape, offset)?;
     // Kept as the kernel's own record, face for face: written to STEP and read back, an imported
     // body that needs repair came back as another shape, and a large component took minutes
     // (#35940, #27695).
@@ -2195,8 +2198,15 @@ fn build_to(
         if copied_exactly(&body.body, from, &cloned.body, to) {
             continue;
         }
-        let a = solidcraft_kernel::transform_matrix(&body.body, *from.unwrap_or(&solidcraft_doc::IDENTITY))?;
-        let b = solidcraft_kernel::transform_matrix(&cloned.body, *to.unwrap_or(&solidcraft_doc::IDENTITY))?;
+        // An independent base of a closed surface body holds a surface shell where the source has a
+        // solid's record and the model's mark: compared as the surface bodies both are.
+        let (shape, again) = if body.body.is_surface() == cloned.body.is_surface() {
+            (std::borrow::Cow::Borrowed(&body.body), std::borrow::Cow::Borrowed(&cloned.body))
+        } else {
+            (body.exchange_body()?, cloned.exchange_body()?)
+        };
+        let a = solidcraft_kernel::transform_matrix(&shape, *from.unwrap_or(&solidcraft_doc::IDENTITY))?;
+        let b = solidcraft_kernel::transform_matrix(&again, *to.unwrap_or(&solidcraft_doc::IDENTITY))?;
         // The copy holds the very record the source has where it stands: every measure below would
         // agree, and measuring takes most of a large paste. `cloned`, not `b`: moving a body by
         // nothing can still round its record.

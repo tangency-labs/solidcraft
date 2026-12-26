@@ -82,7 +82,7 @@ pub fn validate_body_transfer(doc: &Document, bodies: &[String], from: u64, to: 
 
 /// Moves the bodies in `st`, which the evaluator discards when this fails (so it is changed in
 /// place rather than copied: a copy of every body for each moved one was most of the cost).
-pub(crate) fn evaluate(doc: &Document, st: &mut ModelState, bodies: &[String], from: u64, to: u64, transform: Mat) -> Result<()> {
+pub(crate) fn evaluate(doc: &Document, st: &mut ModelState, f: &crate::Feature, bodies: &[String], from: u64, to: u64, transform: Mat) -> Result<()> {
     validate_body_transfer(doc, bodies, from, to, &transform)?;
     let mut moved = Vec::with_capacity(bodies.len());
     for name in bodies {
@@ -95,6 +95,8 @@ pub(crate) fn evaluate(doc: &Document, st: &mut ModelState, bodies: &[String], f
         let mut body = ModelBody::new(old.name.clone(), shape, old.feature);
         body.component = to;
         body.transferred = true;
+        // Moving a body to another component keeps what it is (#39649).
+        body.sheet = f.keeps_as_surface(old);
         body.separated_from = old.separated_from.clone();
         body.source_name = old.source_name.clone();
         body.source_transform = crate::mat_mul(&transform, &old.source_transform).into();
