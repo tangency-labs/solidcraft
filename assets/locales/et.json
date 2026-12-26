@@ -5636,9 +5636,7 @@
   "ui.pattern_distance_type_2": "Kauguse tüüp 2",
   "ui.pattern_extent": "Ulatus",
   "ui.pattern_extent_2": "Ulatus 2",
-  "ui.pattern_object_type_tip": "Kehad: kinnised kujundid, mis valitakse vaates või mudelipuus; igaüks kopeeritakse tervikuna.
-Toimingud: ajaloosammud, nagu ekstrusioon või auk, mis valitakse ajaloost või nende loodud pinnalt; samm korratakse.
-Visand ei ole kumbki: korda selle kõveraid visandi enda Muster- või Peegeldus-toiminguga või ekstrudeeri see esmalt.",
+  "ui.pattern_object_type_tip": "Kehad: kinnised kujundid, mis valitakse vaates või mudelipuus; igaüks kopeeritakse tervikuna.\nToimingud: ajaloosammud, nagu ekstrusioon või auk, mis valitakse ajaloost või nende loodud pinnalt; samm korratakse.\nVisand ei ole kumbki: korda selle kõveraid visandi enda Muster- või Peegeldus-toiminguga või ekstrudeeri see esmalt.",
   "ui.pattern_on_path": "Muster teel",
   "ui.pattern_spacing_extent": "Vahe ja ulatus",
   "ui.perforate_margin_default": "läbimõõdust",
