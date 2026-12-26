@@ -196,3 +196,26 @@ fn a_ball_on_a_tilted_tube_on_a_large_block_is_joined_and_cut() {
         }
     });
 }
+
+/// The tube leaves two equal slivers of the ball, together 0.00011 mm³ and 0.00000051 mm³. The exact
+/// circles made one of the two. Both are left, or the cut is refused and the ball stays whole.
+#[test]
+fn a_ball_cut_to_two_slivers_by_a_tilted_tube_keeps_both_or_stays_whole() {
+    as_the_app(|| {
+        for part in [
+            Part { radius: 5.378, degrees: 0.4194, length: 24.885, ball: 16.073_148_262_413_632, turned: 0.336_080_038_744_593_25 },
+            Part { radius: 1.0, degrees: 0.3785, length: 8.889, ball: 4.4445, turned: 1.498_227_374_789_094 },
+        ] {
+            let [_, ball, shared] = part.volumes();
+            let mut s = part.bodies();
+            let made = s.execute("solid.combine", &json!({"target": "Ball", "tools": ["Tube"], "operation": "cut"}));
+            let got = volume(&mut s, "Ball");
+            if made.is_ok() {
+                let want = ball - shared;
+                assert!((got - want).abs() < 0.1 * want, "{}°: {got:e}, want {want:e}", part.degrees);
+            } else {
+                assert!((got - ball).abs() < 1e-6 * ball, "{}°: {got}, want {ball}", part.degrees);
+            }
+        }
+    });
+}

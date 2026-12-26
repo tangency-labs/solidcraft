@@ -215,7 +215,8 @@ mod smlib {
     /// `again`, along the exact circles of a ball and an obliquely swept circle of its own radius
     /// ([`solidcore_ops::session::settling_tilted_tubes`], #35904). Refused where neither gives a
     /// possible answer: a tube and a ball that are nearly tangent all round can come out as one of
-    /// them alone, a valid body, or as nothing.
+    /// them alone, a valid body, or as nothing. Along the circles an answer that is only a sliver
+    /// ([`SLIVER`]) is refused too: of the two that a ball leaves beside its tube, one can be missing.
     fn settled_on_tilted_tubes(
         op: BoolOp,
         operands: &[&Body],
@@ -228,7 +229,12 @@ mod smlib {
         }
         let met = std::cell::Cell::new(false);
         let possible = |r: &Result<Option<Body>>| r.as_ref().map_or(true, |made| possible(op, made.as_ref(), operands));
-        let made = solidcore_ops::session::settling_tilted_tubes(attempt, again, |r| {
+        let slivers = |r: &Result<Option<Body>>| r.as_ref().is_ok_and(|made| only_slivers(made.as_ref(), operands));
+        let along_circles = || match again() {
+            r if slivers(&r) => Err(KernelError::Failed("SMLib boolean: only slivers would be left, too thin to be sure of".into())),
+            r => r,
+        };
+        let made = solidcore_ops::session::settling_tilted_tubes(attempt, along_circles, |r| {
             met.set(true);
             passes(r) && possible(r)
         });
@@ -263,6 +269,22 @@ mod smlib {
         let slack = LOST * smallest + MEASURED * all;
         volume >= least - slack && volume <= most + slack
     }
+
+    /// Whether `made` (`None`: nothing) measures less than [`SLIVER`] of the smallest of `operands`,
+    /// solids all.
+    fn only_slivers(made: Option<&Body>, operands: &[&Body]) -> bool {
+        if operands.iter().copied().chain(made).any(|b| b.material_region_count() == 0) {
+            return false;
+        }
+        let volumes: Option<Vec<f64>> = operands.iter().map(|b| b.measured_volume().ok()).collect();
+        let (Some(volumes), Ok(volume)) = (volumes, made.map_or(Ok(0.0), Body::measured_volume)) else { return false };
+        volume < SLIVER * volumes.into_iter().fold(f64::INFINITY, f64::min)
+    }
+
+    /// The share of the smaller operand below which what a boolean along the exact circles of a tube
+    /// and a ball leaves is a sliver. Of 1,440 such pairs two lost one of their two slivers, both
+    /// under a fifth of this share; the smallest that came out right measured 1e-10.
+    const SLIVER: f64 = 1e-6;
 
     /// How much smaller than its largest piece, as a share of it, a union may measure and still
     /// hold it: far above what the volumes are integrated to (1e-8) and what an edge moved within
