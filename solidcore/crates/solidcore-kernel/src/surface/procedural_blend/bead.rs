@@ -417,7 +417,7 @@ pub fn throat_of(chamfer: &ChamferDefinition, face: BeadFace) -> f64 {
                 chamfer: *chamfer,
                 sagitta,
             }
-            .throat()
+            .throat();
         }
         BeadFace::Halves(s) => s,
     };
@@ -455,7 +455,7 @@ pub fn section_area_of(chamfer: &ChamferDefinition, face: BeadFace) -> f64 {
                 chamfer: *chamfer,
                 sagitta,
             }
-            .section_area()
+            .section_area();
         }
         BeadFace::Halves(s) => s,
     };
@@ -518,27 +518,34 @@ pub fn legs_for_throat(throat: f64, wedge: f64, face: BeadFace) -> Result<f64> {
     Ok(0.5 * (lo + hi))
 }
 
-/// The height a concave half `half` (0 or 1) of the face `halves` takes, refused with the fit
-/// `fit` (a magnitude) at the equal legs [`legs_for_throat`] gives each of `throats` (a throat and
-/// its wedge) for `halves`, once that fit is applied at the same throats: its dip grows each
-/// throat's legs, so a shallower half shrinks them and its bound with them. The bound taken as
-/// growing with the legs in proportion (exact between two planes, where it is a length of the
-/// section), it is the largest `h <= fit` with `h <= fit z(h) / z(halves)` on every throat (by
-/// bisection, at most 100 steps), times `1 - 1e-9` for the rounding of the bound read at other
-/// legs. `None` where no such `h` is above 0, or the legs are not found.
+/// The height a concave part of `face` takes (its arc; of two halves the half `part`, 0 or 1),
+/// refused with the fit `fit` (a magnitude) at the equal legs [`legs_for_throat`] gives each of
+/// `throats` (a throat and its wedge) for `face`, once that fit is applied at the same throats:
+/// its dip grows each throat's legs, so a shallower part shrinks them and its bound with them.
+/// The bound taken as growing with the legs in proportion (exact between two planes, where it is
+/// a length of the section), it is the largest `h <= fit` with `h <= fit z(h) / z(face)` on every
+/// throat (by bisection, at most 100 steps), times `1 - 1e-9` for the rounding of the bound read
+/// at other legs. `None` where no such `h` is above 0, or the legs are not found.
+///
+/// For an arc between two planes at `alpha` it is `a sin(alpha / 2)`: the equal legs `(a + h) /
+/// cos(alpha / 2)` have half the chord `(a + h) tan(alpha / 2)` and toes of `(pi - alpha) / 2`,
+/// so with `t = tan((pi - alpha) / 4)` the bound is `(a + h) (1 - t^2) / 2`, and `h` meets it at
+/// `a (1 - t^2) / (1 + t^2)`.
 #[must_use]
-pub fn half_fit_at_throats(
-    halves: [f64; 2],
-    half: usize,
+pub fn sagitta_fit_at_throats(
+    face: BeadFace,
+    part: usize,
     fit: f64,
     throats: &[(f64, f64)],
 ) -> Option<f64> {
-    let with = |h: f64| {
-        let mut s = halves;
-        if let Some(s) = s.get_mut(half) {
-            *s = -h;
+    let with = |h: f64| match face {
+        BeadFace::Arc(_) => BeadFace::Arc(-h),
+        BeadFace::Halves(mut s) => {
+            if let Some(s) = s.get_mut(part) {
+                *s = -h;
+            }
+            BeadFace::Halves(s)
         }
-        BeadFace::Halves(s)
     };
     let legs = |face: BeadFace| -> Option<Vec<f64>> {
         throats
@@ -546,7 +553,7 @@ pub fn half_fit_at_throats(
             .map(|&(a, wedge)| legs_for_throat(a, wedge, face).ok())
             .collect()
     };
-    let from = legs(BeadFace::Halves(halves))?;
+    let from = legs(face)?;
     // whether `h` is within the fit, grown or shrunk with every throat's legs
     let within = |h: f64| -> bool {
         let Some(to) = legs(with(h)) else {

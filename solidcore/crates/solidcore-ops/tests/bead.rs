@@ -2397,6 +2397,96 @@ fn a_concave_half_sized_by_its_throat_is_refused_with_a_fit_at_that_throat() {
     }
 }
 
+/// A weld of a face size (mm) to try.
+type Weld<'a> = &'a dyn Fn(f64) -> Result<Body, Error>;
+
+/// A concave arc sized by its throat is refused with the fit at that throat, whatever depth was
+/// asked (#31456), on one part and between two. At 90 degrees the throat a and the dip h give a
+/// chord of 2 (a + h) and toes of 45 degrees, so h stays below (a + h) tan(22.5) =
+/// (a + h) (sqrt 2 - 1): h = a / sqrt 2, 2.1213 for a = 3.
+#[test]
+fn a_concave_arc_sized_by_its_throat_is_refused_with_the_fit_at_that_throat() {
+    let t = tee(0.0);
+    let (e, order) = record_edge_at(&t, [45.0, 50.0, 10.0]);
+    let runs = [Run {
+        edge: e,
+        faces: None,
+        size: Size::Throat(3.0),
+    }];
+    let web = make_box([45.0, 0.0, 10.0], [10.0, LENGTH, 50.0]).unwrap();
+    let base = make_box([0.0; 3], [100.0, LENGTH, 10.0]).unwrap();
+    let (side, web_order) = record_face_at(&web, [45.0, 50.0, 35.0]);
+    let (top, base_order) = record_face_at(&base, [30.0, 50.0, 10.0]);
+    let parts = [(&web, &web_order), (&base, &base_order)];
+    let between = [Placed::Between(Between {
+        parts: [0, 1],
+        faces: [side, top],
+        line: [[45.0, 0.0, 10.0], [45.0, LENGTH, 10.0]],
+        size: Size::Throat(3.0),
+    })];
+    let square = [End::Square; 2];
+    let on_one = |h: f64| weld_body(&t, &order, &runs, BeadFace::Arc(h), &[], square);
+    let on_two = |h: f64| weld_among(&parts, &between, BeadFace::Arc(h), &[], square);
+    let builds = [("one part", &on_one as Weld), ("two parts", &on_two)];
+    let want = 3.0 * std::f64::consts::FRAC_1_SQRT_2;
+    for (name, weld) in builds {
+        for asked in [2.2, 3.0, 20.0] {
+            let got = weld(-asked);
+            let Err(Error::TooLarge {
+                size,
+                kind: FitKind::Sagitta,
+                ..
+            }) = got
+            else {
+                panic!("{name} {asked}: {got:?}")
+            };
+            assert!((size - want).abs() <= 1e-8, "{name} {asked}: {size}");
+            weld(-size)
+                .unwrap_or_else(|err| panic!("{name} {asked}: at {size}: {err:?}"))
+                .check_solid()
+                .unwrap();
+        }
+        // a depth that fits still builds
+        weld(-2.0).unwrap();
+    }
+}
+
+/// Beside a bead sized by its throat, one sized by its legs keeps its own bound (#31456). With
+/// the throat 3 (bound 3 / sqrt 2 = 2.1213), legs of 6 have a chord of 6 sqrt 2 and take
+/// 3 sqrt 2 tan(22.5) = 6 - 3 sqrt 2 = 1.7574, the smaller: it is named as it is. Legs of 7.4
+/// take 7.4 - 3.7 sqrt 2 = 2.1674, named first at a depth of 3 and too deep for the throat: the
+/// throat's bound is named.
+#[test]
+fn a_concave_arc_s_fit_is_the_least_of_a_throat_s_and_the_legs_beside_it() {
+    let t = tee(0.0);
+    let (left, order) = record_edge_at(&t, [45.0, 50.0, 10.0]);
+    let (right, _) = record_edge_at(&t, [55.0, 50.0, 10.0]);
+    let run = |edge, size| Run {
+        edge,
+        faces: None,
+        size,
+    };
+    let root = std::f64::consts::SQRT_2;
+    for (leg, want) in [(6.0, 6.0 - 3.0 * root), (7.4, 3.0 / root)] {
+        let runs = [
+            run(left, Size::Throat(3.0)),
+            run(right, Size::Legs([leg; 2])),
+        ];
+        let weld = |h: f64| weld_body(&t, &order, &runs, BeadFace::Arc(h), &[], [End::Square; 2]);
+        let got = weld(-3.0);
+        let Err(Error::TooLarge {
+            size,
+            kind: FitKind::Sagitta,
+            ..
+        }) = got
+        else {
+            panic!("{leg}: {got:?}")
+        };
+        assert!((size - want).abs() <= 1e-8, "{leg}: {size} against {want}");
+        weld(-size).unwrap_or_else(|err| panic!("{leg}: at {size}: {err:?}"));
+    }
+}
+
 /// [`legs_and_throat`] gives no sizes for halves the build refuses between two planes (#29353),
 /// as for an arc past its bound: 5 mm legs at 90 degrees take a 2 mm convex half on neither
 /// side (its half circle's bound there is about 1.68), by legs or by the throat of those legs,

@@ -58,7 +58,7 @@ use solidcore::curve::curve::Curve;
 use solidcore::curve::line::Line;
 use solidcore::error::{FitMeasure, TargetEdge};
 use solidcore::surface::procedural_blend::bead::{
-    half_fit_at_throats, legs_for_throat, planar_half_bound, throat_of, BeadDefinition,
+    legs_for_throat, planar_half_bound, sagitta_fit_at_throats, throat_of, BeadDefinition,
     BeadFaceExt, BeadSpan,
 };
 use solidcore::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
@@ -1401,33 +1401,37 @@ pub fn legs_and_throat(
     }
 }
 
-/// How many retries [`throat_fit`] builds at most.
+/// How many retries at a fit it worked out [`throat_fit`] builds at most.
 const THROAT_FIT_ROUNDS: usize = 4;
 
-/// The fit of a half refused on a bead sized by throats, as [`throat_fit`] found it.
+/// The fit of an arc or a half refused on a bead sized by throats, as [`throat_fit`] found it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum AtThroat {
     /// The throats do not move the kernel's fit: it holds as named.
     AsNamed,
-    /// The half's fit at the throats.
+    /// The arc's or the half's fit at the throats.
     Fit(f64),
     /// None was kept within [`THROAT_FIT_ROUNDS`]: no size is named.
     Unsized,
 }
 
-/// A fit that holds at the same throats, for a concave half the kernel refused (`refused`) on a
-/// bead with the face `face`, its joints built at `sizes`, each sized by its throat where
-/// `throats` gives that throat and the joint's angle. A concave half's dip grows a throat's legs
-/// ([`legs_for_throat`]), so the fit the kernel names at the legs it built is too deep once it
-/// is applied at the same throat: the legs shrink with the dip, and the bound with them.
+/// A fit that holds at the same throats, for a concave arc or half the kernel refused
+/// (`refused`) on a bead with the face `face`, its joints built at `sizes`, each sized by its
+/// throat where `throats` gives that throat and the joint's angle. A concave face's dip grows a
+/// throat's legs ([`legs_for_throat`]), so the fit the kernel names at the legs it built is too
+/// deep once it is applied at the same throat: the legs shrink with the dip, and the bound with
+/// them.
 ///
-/// The kernel's [`half_fit_at_throats`] gives the half's height at the throats from the fit
-/// named; `build` retries at it, each joint at its legs for it. A refusal of the retry naming
-/// the same half's smaller fit starts the next round from that fit, up to
+/// The kernel's [`sagitta_fit_at_throats`] gives the height at the throats from the fit named;
+/// `build` retries at it, each joint at its legs for it. A refusal of the retry naming a smaller
+/// fit of the same arc or half starts the next round from that fit, up to
 /// [`THROAT_FIT_ROUNDS`]; a retry that builds, or is refused for anything else, keeps it.
 ///
+/// An arc is retried first at the fit as named: it holds where a joint sized by its legs set it,
+/// and where it does not, the refusal there is of a joint sized by its throat.
+///
 /// [`AtThroat::AsNamed`] where the throats do not move the fit: no joint sized by its throat,
-/// an arc, a convex half, a refusal naming no half's fit.
+/// a convex arc or half, a refusal naming no fit of the face, an arc's fit that holds as named.
 fn throat_fit(
     face: BeadFace,
     sizes: &[ChamferSize],
@@ -1435,20 +1439,30 @@ fn throat_fit(
     refused: &SolidError,
     mut build: impl FnMut(BeadFace, &[ChamferSize]) -> solidcore::Result<()>,
 ) -> AtThroat {
-    let half_of = |e: &SolidError| match e.fit().map(|f| f.measure) {
-        Some(FitMeasure::SagittaFirstHalf) => Some(0),
-        Some(FitMeasure::SagittaSecondHalf) => Some(1),
-        _ => None,
-    };
-    let (BeadFace::Halves(mut at), Some(half), Some(named)) =
-        (face, half_of(refused), refused.fit())
-    else {
+    let Some(named) = refused.fit() else {
         return AtThroat::AsNamed;
+    };
+    // the part of the face the fit is of: the arc, or one half
+    let part: usize = match (face, named.measure) {
+        (BeadFace::Arc(_), FitMeasure::Sagitta)
+        | (BeadFace::Halves(_), FitMeasure::SagittaFirstHalf) => 0,
+        (BeadFace::Halves(_), FitMeasure::SagittaSecondHalf) => 1,
+        _ => return AtThroat::AsNamed,
     };
     let sized: Vec<(f64, f64)> = throats.iter().flatten().copied().collect();
-    if sized.is_empty() || at.get(half).is_none_or(|&s| s >= 0.0) {
+    if sized.is_empty() || face.sagittas().get(part).is_none_or(|&s| s >= 0.0) {
         return AtThroat::AsNamed;
     }
+    // the face with that part at the height `h`, on its side
+    let with = |face: BeadFace, h: f64| match face {
+        BeadFace::Arc(s) => BeadFace::Arc(h.copysign(s)),
+        BeadFace::Halves(mut s) => {
+            if let Some(s) = s.get_mut(part) {
+                *s = h.copysign(*s);
+            }
+            BeadFace::Halves(s)
+        }
+    };
     // each joint's legs with a face: its own, or the equal legs for its throat
     let legs_at = |face: BeadFace| -> Option<Vec<ChamferSize>> {
         sizes
@@ -1463,28 +1477,34 @@ fn throat_fit(
             })
             .collect()
     };
-    let mut fit = named.size;
+    // the same part's fit below `h`, where a retry at `h` is refused with one
+    let mut smaller = |face: BeadFace, sizes: &[ChamferSize], h: f64| -> Option<f64> {
+        let fit = build(face, sizes).err()?.fit()?;
+        (fit.measure == named.measure && fit.size > 0.0 && fit.size < h).then_some(fit.size)
+    };
+    let (mut at, mut fit) = (face, named.size);
+    if let BeadFace::Arc(_) = face {
+        let next = with(face, fit);
+        let Some(sizes) = legs_at(next) else {
+            return AtThroat::Unsized;
+        };
+        let Some(less) = smaller(next, &sizes, fit) else {
+            return AtThroat::AsNamed;
+        };
+        (at, fit) = (next, less);
+    }
     for _ in 0..THROAT_FIT_ROUNDS {
-        let Some(h) = half_fit_at_throats(at, half, fit, &sized) else {
+        let Some(h) = sagitta_fit_at_throats(at, part, fit, &sized) else {
             return AtThroat::Unsized;
         };
-        let mut next = at;
-        if let Some(s) = next.get_mut(half) {
-            *s = h.copysign(*s);
-        }
-        let Some(sizes) = legs_at(BeadFace::Halves(next)) else {
+        let next = with(at, h);
+        let Some(sizes) = legs_at(next) else {
             return AtThroat::Unsized;
         };
-        match build(BeadFace::Halves(next), &sizes) {
-            Err(e) if half_of(&e) == Some(half) => match e.fit() {
-                Some(f) if f.size > 0.0 && f.size < h => {
-                    fit = f.size;
-                    at = next;
-                }
-                _ => return AtThroat::Fit(h),
-            },
-            _ => return AtThroat::Fit(h),
-        }
+        let Some(less) = smaller(next, &sizes, h) else {
+            return AtThroat::Fit(h);
+        };
+        (at, fit) = (next, less);
     }
     AtThroat::Unsized
 }
