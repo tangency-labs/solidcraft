@@ -3074,6 +3074,7 @@ fn interference_rows(
         return;
     }
     host.show([Field::value("checked", "Checked", &tr!("dialog.bodies_count", count = &r["bodies"].as_u64().unwrap_or(0).to_string()))]);
+    decide.forget_gone(pairs);
     let list = |key: &str| r[key].as_array().map_or(&[][..], Vec::as_slice);
     let (hits, unchecked, near, intended) = (list("overlaps"), list("unchecked"), list("near"), list("intended"));
     // A design that keeps decisions has its pairs grouped by what became of them (#39281).
@@ -3165,9 +3166,9 @@ fn interference_rows(
         Control::Results { id: "interference_results", columns, groups, picked: Some(&mut picked), reveal: Some(&mut decide.reveal) },
     )]);
     if picked != before
-        && let Some(pair) = picked.and_then(|i| pairs.get(i))
+        && let Some(at) = picked
     {
-        decide.pick(pair);
+        decide.pick(pairs, at);
     }
 }
 

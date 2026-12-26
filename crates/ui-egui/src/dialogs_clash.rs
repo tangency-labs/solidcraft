@@ -15,8 +15,9 @@ use crate::tool_form::{Control, Field};
 #[derive(Clone, Debug, Default)]
 pub struct Decide {
     /// The pair selected, by its bodies' names: a decision runs the check again, which can list
-    /// the pair in another place.
-    pair: Option<(String, String)>,
+    /// the pair in another place. With it, how many pairs of the same names are before it: a body
+    /// that took the name of a deleted one is listed beside the pair of that one.
+    pair: Option<(String, String, usize)>,
     /// Why, as typed for the next decision.
     reason: String,
     /// The list is to scroll to the pair: a decision selected it.
@@ -115,6 +116,11 @@ pub fn pairs(r: &Value, kept: bool) -> Vec<Pair<'_>> {
 }
 
 impl Pair<'_> {
+    /// Whether its bodies are called `a` and `b`, in either order.
+    fn is_named(&self, a: &str, b: &str) -> bool {
+        [(self.a, self.b), (self.b, self.a)].contains(&(a, b))
+    }
+
     pub fn label(&self) -> String {
         if self.b.is_empty() { self.a.to_owned() } else { format!("{} · {}", self.a, self.b) }
     }
@@ -259,32 +265,50 @@ fn in_order<'p>(pairs: &'p [Pair<'_>]) -> impl Iterator<Item = usize> + 'p {
 }
 
 impl Decide {
-    /// The place of the selected pair in `pairs`: the first of the list until one is picked.
+    /// The place of the selected pair in `pairs`: the first of the list until one is picked, not one
+    /// of the closed group while another is shown.
     pub fn picked(&self, pairs: &[Pair<'_>]) -> Option<usize> {
-        let same = |p: &Pair<'_>| self.pair.as_ref().is_some_and(|(a, b)| [(p.a, p.b), (p.b, p.a)].contains(&(a.as_str(), b.as_str())));
-        pairs.iter().position(same).or_else(|| in_order(pairs).next())
+        let shown = |i: &usize| pairs.get(*i).is_some_and(|p| p.state != State::Accepted);
+        self.found(pairs).or_else(|| in_order(pairs).find(shown)).or_else(|| in_order(pairs).next())
     }
 
-    /// Select the next pair nobody decided on after `done`, from the top again behind the last one;
-    /// without one, `done` stays selected.
-    fn advance(&mut self, pairs: &[Pair<'_>], done: &Pair<'_>) {
-        let is_done = |p: &Pair<'_>| (p.a, p.b) == (done.a, done.b);
-        let listed: Vec<&Pair<'_>> = in_order(pairs).filter_map(|i| pairs.get(i)).collect();
-        let (before, after) = listed.split_at(listed.iter().position(|p| is_done(p)).unwrap_or(0));
-        let next = after.iter().chain(before).find(|p| p.undecided() && !is_done(p));
-        self.pick(next.copied().unwrap_or(done));
+    /// The place of the pair picked, while the list has it.
+    fn found(&self, pairs: &[Pair<'_>]) -> Option<usize> {
+        let (a, b, nth) = self.pair.as_ref()?;
+        pairs.iter().enumerate().filter(|(_, p)| p.is_named(a, b)).nth(*nth).map(|(i, _)| i)
     }
 
-    pub fn pick(&mut self, pair: &Pair<'_>) {
-        self.pair = Some((pair.a.to_owned(), pair.b.to_owned()));
+    /// Drops the pair picked when a new check does not list it, and what was typed about it: the
+    /// first of the list is selected then, and the reason is not one for that.
+    pub fn forget_gone(&mut self, pairs: &[Pair<'_>]) {
+        if self.pair.is_some() && self.found(pairs).is_none() {
+            self.pair = None;
+            self.reason.clear();
+        }
+    }
+
+    /// Select the next pair nobody decided on after the one at `done`, from the top again behind the
+    /// last one; without one, that one stays selected.
+    fn advance(&mut self, pairs: &[Pair<'_>], done: usize) {
+        let listed: Vec<usize> = in_order(pairs).collect();
+        let (before, after) = listed.split_at(listed.iter().position(|i| *i == done).unwrap_or(0));
+        let next = after.iter().chain(before).copied().find(|&i| i != done && pairs.get(i).is_some_and(Pair::undecided));
+        self.pick(pairs, next.unwrap_or(done));
+    }
+
+    /// Select the pair at `at`.
+    pub fn pick(&mut self, pairs: &[Pair<'_>], at: usize) {
+        self.pair = pairs.get(at).map(|p| {
+            let before = pairs.iter().take(at).filter(|q| q.is_named(p.a, p.b)).count();
+            (p.a.to_owned(), p.b.to_owned(), before)
+        });
     }
 
     /// The controls under the list: what is known of the selected pair, the decision on it, and
     /// Save check (`whole`: the check was of every body). Each is a command and one undo step.
     /// True when one ran: the check is then out of date.
     pub fn show(&mut self, app: &mut SolveApp, host: &mut impl ToolBody, pairs: &[Pair<'_>], whole: bool) -> bool {
-        let pair = self.picked(pairs).and_then(|i| pairs.get(i));
-        let mut ran = pair.is_some_and(|pair| self.decide(app, host, pairs, pair));
+        let mut ran = self.picked(pairs).is_some_and(|at| self.decide(app, host, pairs, at));
         let mut save = false;
         host.show([Field::action("clash_save_check", tr!("dialog.clash_save_check"), whole, &mut save)]);
         if !whole {
@@ -309,9 +333,10 @@ impl Decide {
         }
     }
 
-    /// The selected pair: what changed, what was decided, and the buttons that decide on it. After
-    /// a decision the next undecided pair is selected.
-    fn decide(&mut self, app: &mut SolveApp, host: &mut impl ToolBody, pairs: &[Pair<'_>], pair: &Pair<'_>) -> bool {
+    /// The selected pair, at `at`: what changed, what was decided, and the buttons that decide on
+    /// it. After a decision the next undecided pair is selected.
+    fn decide(&mut self, app: &mut SolveApp, host: &mut impl ToolBody, pairs: &[Pair<'_>], at: usize) -> bool {
+        let Some(pair) = pairs.get(at) else { return false };
         let label = pair.label();
         host.show([Field::value("intended_pair", tr!("dialog.intended_pair"), &label)]);
         if let Some(change) = pair.change(app) {
@@ -351,6 +376,10 @@ impl Decide {
             }
         }
         host.show([Field::text("clash_reason", tr!("dialog.clash_reason"), &mut self.reason, tr!("dialog.clash_reason_hint"))]);
+        if self.pair.is_none() && !self.reason.is_empty() {
+            // Typed about this pair, also when a new check lists another one first.
+            self.pick(pairs, at);
+        }
         let typed = self.reason.trim();
         // The same decision again needs no new reason; it takes over the values the pair has now.
         let reason = |to: State| match decision {
@@ -378,10 +407,10 @@ impl Decide {
         match app.run(command, p) {
             Ok(_) => {
                 if done.is_empty() {
-                    self.pick(pair);
+                    self.pick(pairs, at);
                 } else {
                     app.set_status(done, false);
-                    self.advance(pairs, pair);
+                    self.advance(pairs, at);
                 }
                 self.reason.clear();
                 self.reveal = true;

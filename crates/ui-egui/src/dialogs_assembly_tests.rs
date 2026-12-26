@@ -7684,7 +7684,7 @@ fn interference_window_shows_the_pair_selected_after_a_decision() {
     assert_eq!(selected_clash(&h), "Plate · Pin0");
     if let Some(Kind::Assembly(Asm::Interference { result: Some(r), decide, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
         let pairs = crate::dialogs_clash::pairs(r, false);
-        decide.pick(pairs.iter().find(|p| p.b == "Pin12").unwrap());
+        decide.pick(&pairs, pairs.iter().position(|p| p.b == "Pin12").unwrap());
     }
     h.settle();
     assert!(!selected_in_view(&h), "far down the list");
@@ -7694,6 +7694,30 @@ fn interference_window_shows_the_pair_selected_after_a_decision() {
     // The list glides there.
     h.frames(60);
     assert!(selected_in_view(&h), "{:?}", clash_row("Plate · Pin13"));
+}
+
+/// #39281: a reason typed about a pair is not taken for another one that is selected because a new
+/// check no longer lists the first.
+#[test]
+fn interference_window_forgets_the_reason_with_its_pair() {
+    let mut h = clashes_on_a_plate();
+    assert_eq!(selected_clash(&h), "Plate · Clash");
+    // Not clicked in the list: it is selected as the first.
+    h.step(&json!({"click": {"handle": "dialog:Reason"}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"text": "press fit"})).unwrap();
+    h.settle();
+    h.app.run("timeline.delete", json!({"feature": "ClashBox"})).unwrap();
+    h.settle();
+    compute_clashes(&mut h);
+    assert_eq!(selected_clash(&h), "Plate · Pin");
+    h.step(&json!({"click": {"handle": "dialog:button:clash_accept"}})).unwrap();
+    h.settle();
+    assert!(h.app.session.doc.assembly.intended_contacts.is_empty(), "accepted without a reason of its own");
+    h.step(&json!({"click": {"handle": "dialog:button:clash_to_fix"}})).unwrap();
+    h.settle();
+    let decisions = &h.app.session.doc.assembly.clash_review.decisions;
+    assert_eq!(decisions.iter().map(|d| d.reason.as_deref()).collect::<Vec<_>>(), [None]);
 }
 
 /// #39281: a check of picked bodies is no check of the design, so it can't be saved as one. The
@@ -7765,7 +7789,7 @@ fn every_listed_clash_can_be_selected() {
         let mut decide = crate::dialogs_clash::Decide::default();
         assert_eq!(decide.picked(&pairs), Some(0), "the first one until another is picked");
         for at in [999, 1001] {
-            decide.pick(&pairs[at]);
+            decide.pick(&pairs, at);
             assert_eq!(decide.picked(&pairs), Some(at));
         }
         let listed = crate::dialogs_clash::groups(&app, &pairs);
@@ -7773,6 +7797,25 @@ fn every_listed_clash_can_be_selected() {
         assert_eq!(listed.iter().map(|g| g.rows.len()).sum::<usize>(), count);
         assert_eq!(listed.iter().filter(|g| g.folded).map(|g| g.key.as_str()).collect::<Vec<_>>(), ["clash_accepted"]);
     }
+
+    // A body that took the name of a deleted one: both its pair and the one of the deleted body can
+    // be selected. Of the pairs a closed group hides and the ones shown, one shown is the first.
+    let accepted = json!({"a": "W", "b": "B", "saved": {"a": {"body": "W"}, "b": {"body": "B"}}, "review": {"state": "accepted"}});
+    let gone = json!({"a": "Pin", "b": "B", "gone": ["Pin"]});
+    let r = json!({
+        "overlaps": [{"a": "B", "b": "Pin", "volume_mm3": 1.0, "review": {"state": "new"}}],
+        "intended": [accepted.clone()],
+        "review": {"fixed": [gone.clone(), gone.clone()]},
+    });
+    let pairs = crate::dialogs_clash::pairs(&r, true);
+    let mut decide = crate::dialogs_clash::Decide::default();
+    for at in 0..4 {
+        decide.pick(&pairs, at);
+        assert_eq!(decide.picked(&pairs), Some(at));
+    }
+    let r = json!({"intended": [accepted], "review": {"fixed": [gone]}});
+    let pairs = crate::dialogs_clash::pairs(&r, true);
+    assert_eq!(crate::dialogs_clash::Decide::default().picked(&pairs), Some(1));
 }
 
 /// Regression test for #35034: while the Joint tool waits for its Component picks, the Angle field
