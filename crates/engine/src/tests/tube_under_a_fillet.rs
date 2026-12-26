@@ -883,10 +883,10 @@ fn a_shallow_hole_in_a_lip_on_a_long_plate_does_not_change_its_foot_s_chamfer() 
 }
 
 /// #39580: a shallow hole that leans 1 degree in a wall lower than its chamfer, up the wall and along
-/// the edge. The chamfer filled it whole and said nothing. Its opening can't be cut out of the
-/// chamfer straight, so it is refused; made after the chamfer, the hole is open.
+/// the edge. The chamfer filled it whole and said nothing. It is open as it is where it is
+/// drilled after the chamfer; one that leans 4 degrees, which has no opening, is refused.
 #[test]
-fn a_chamfer_that_would_fill_a_leaning_hole_is_refused() {
+fn a_chamfer_over_a_leaning_hole_does_not_fill_it() {
     let first = (
         json!([[-60, -20], [4.925_093, -20], [4.925_093, 4.369_363], [0, 4.369_363], [0, 0], [-60, 0]]),
         json!({"base": [123.491_5, 0.131_205, 2.106_403], "axis": [0, -0.999_848, -0.017_452], "radius": 0.836_199, "height": 60, "operation": "cut", "targets": ["B"]}),
@@ -897,7 +897,11 @@ fn a_chamfer_that_would_fill_a_leaning_hole_is_refused() {
         json!({"base": [97.349_225, 0.044_419, 3.873_123], "axis": [0.017_452, -0.999_848, 0], "radius": 0.533_774, "height": 60, "operation": "cut", "targets": ["B"]}),
         json!({"edges": [[5.31, 0, 0]], "distance": 6.076_359, "angle": "23.3411 deg", "flip": true}),
     );
-    for (section, hole, chamfer) in [first, last] {
+    // the first one's hole at 4 degrees, too far from square for an opening of its own
+    let (section, mut hole, chamfer) = first.clone();
+    hole["axis"] = json!([0, -0.997_564, -0.069_756]);
+    let far = (section, hole, chamfer);
+    for ((section, hole, chamfer), refused) in [(first, false), (last, false), (far, true)] {
         let wall = || {
             let mut s = Session::default();
             run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "S"}));
@@ -907,15 +911,19 @@ fn a_chamfer_that_would_fill_a_leaning_hole_is_refused() {
             s
         };
         let mut s = wall();
-        run(&mut s, "solid.cylinder", hole.clone());
-        let before = volume(&mut s);
-        assert!(s.execute("solid.chamfer", &chamfer).is_err());
-        assert!((volume(&mut s) - before).abs() < 1e-9);
-        let mut s = wall();
-        run(&mut s, "solid.chamfer", chamfer);
+        run(&mut s, "solid.chamfer", chamfer.clone());
         let whole = volume(&mut s);
+        run(&mut s, "solid.cylinder", hole.clone());
+        let right = volume(&mut s);
+        assert!(right < whole - 0.5);
+        let mut s = wall();
         run(&mut s, "solid.cylinder", hole);
-        assert!(volume(&mut s) < whole - 0.5);
+        let before = volume(&mut s);
+        let made = s.execute("solid.chamfer", &chamfer);
+        assert_eq!(made.is_err(), refused, "{made:?}");
+        let after = volume(&mut s);
+        let expected = if refused { before } else { right };
+        assert!((after - expected).abs() < 1e-3, "{after} against {expected}");
     }
 }
 
