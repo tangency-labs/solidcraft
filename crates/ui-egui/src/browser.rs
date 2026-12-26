@@ -6460,6 +6460,8 @@ fn apply_drop(app: &mut SolveApp, d: DropAction) {
 /// it in place without editing the sketch (`crate::dim_view::model_double_click`).
 pub fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewport::Proj) {
     crate::dim_view::set_model_drawn(Vec::new());
+    let frame = painter.ctx().cumulative_frame_nr();
+    crate::dim_view::set_model_grips(proj.rect, frame, Vec::new());
     let shown = &app.session.visibility.shown_dimensions;
     // Edit Dimensions' sketch is usually one a feature used up, so hidden: its dimensions show anyway.
     let edit = app.viewport.edit_dimensions;
@@ -6492,6 +6494,7 @@ pub fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
     if annotations {
         crate::model_annotations::draw_dims(app, painter, proj, &mut drawn);
     }
+    crate::dim_view::set_model_grips(proj.rect, frame, drawn.iter().flat_map(|d| d.grips.iter().cloned()).collect());
     crate::dim_view::set_model_drawn(drawn);
 }
 
@@ -6554,8 +6557,21 @@ pub(crate) fn sketch_dims(
     }
     let doc = &app.session.doc;
     let asme = doc.annotations.standard_in_use(doc.sketch_component(id), units) == solidcraft_engine::geom::gdt::Standard::AsmeY14_5_2018;
+    // The sketch Edit Dimensions shows (a click on a face or the sketch) drags its dimensions by
+    // their arrowheads (#6642); other shown dimensions only show.
+    let draggable = !annotation && app.viewport.edit_dimensions == Some(id);
     for c in sk.constraints.iter().filter(|c| !hidden.contains(c.id.as_str())) {
         let Some(frame) = crate::dim_view::shown_frame(app.preferences.ellipse_axes, sk, &c.kind, c.text) else { continue };
+        // While a drag moves the dimension, it reads and is drawn with the dragged value.
+        let dragged = c.param.as_deref().and_then(crate::feature_dims::live);
+        let kind = dragged.map_or_else(
+            || c.kind.clone(),
+            |v| {
+                let mut k = c.kind.clone();
+                k.set_value(if k.is_angle() { v.to_radians() } else { v });
+                k
+            },
+        );
         let anchor = match frame {
             DimFrame::Linear { p0, p1, .. } => (p0 + p1) * 0.5,
             DimFrame::Radial { center, .. } | DimFrame::ArcLength { center, .. } | DimFrame::HalfAxis { center, .. } => center,
@@ -6569,6 +6585,8 @@ pub(crate) fn sketch_dims(
         let basic = c.role == solidcraft_engine::sketch::DimensionRole::Exact;
         let col = if failing.contains(&c.id) {
             crate::viewport::Conflict::glyph_colour(app, &tk)
+        } else if draggable && c.param.as_deref().is_some_and(crate::feature_dims::lit) {
+            tk.accent
         } else {
             crate::prefs::dimension_colour(&app.preferences, reference)
         }
@@ -6576,7 +6594,7 @@ pub(crate) fn sketch_dims(
         let angle = c.kind.is_angle();
         let tolerance = c.tolerance.as_ref().map(|t| t.suffix(|v| if angle { v.to_degrees() } else { v * unit_scale })).unwrap_or_default();
         let label =
-            crate::dim_view::frame_label(&frame, &c.kind, expr, reference, units, app.preferences.length_decimals, app.preferences.angle_decimals);
+            crate::dim_view::frame_label(&frame, &kind, expr, reference, units, app.preferences.length_decimals, app.preferences.angle_decimals);
         let galley = painter.layout_no_wrap(
             crate::dim_view::count_prefix(c.count, asme)
                 + crate::dim_view::canvas_label(label, units, app.ui.dimension_hide_design_unit).as_str()
@@ -6595,6 +6613,7 @@ pub(crate) fn sketch_dims(
                 crate::icons::markers::dimension_arrow(painter, t, back, col);
             }
         }
+        let grips = if draggable && !reference { dim_grips(app, to, plane, &frame, c, &lay.arrows, px) } else { Vec::new() };
         let Some(tc) = to(lay.text) else { continue };
         let back = tk.viewport_top.gamma_multiply(crate::dim_view::MODEL_VALUE_BACK * fade);
         let angle = if annotation { along_plane(to, lay.text, px) } else { 0.0 };
@@ -6620,9 +6639,76 @@ pub(crate) fn sketch_dims(
         if rect.contains(tc) {
             let driven = c.driven.then(|| c.driven_param.clone()).flatten();
             let on_plane = annotation.then(|| Box::new((*plane, lay.text)));
-            drawn.push(crate::dim_view::ModelDim { sketch: id, id: c.id.clone(), param: c.param.clone(), driven, text: r, on_plane });
+            drawn.push(crate::dim_view::ModelDim { sketch: id, id: c.id.clone(), param: c.param.clone(), driven, text: r, on_plane, grips });
         }
     }
+}
+
+/// The arrowheads of sketch dimension `c` (laid out in `frame`, its arrows `arrows`, `px` sketch
+/// millimetres a screen point) that drag its value over the model (#6642): each with the way that
+/// grows the value from it. A length moves along what it measures, a radius or diameter straight
+/// out from its centre, an angle about its vertex. An arc length has none; a dimension with no
+/// parameter, or one set by an expression other than a bare parameter name, has none.
+fn dim_grips(
+    app: &SolveApp,
+    to: impl Fn(cad_values::Vec2) -> Option<Pos2>,
+    plane: &cad_values::Plane,
+    frame: &solidcraft_engine::sketch::DimFrame,
+    c: &solidcraft_engine::sketch::Constraint,
+    arrows: &[(cad_values::Vec2, cad_values::Vec2)],
+    px: f64,
+) -> Vec<crate::feature_dims::Grip> {
+    use crate::feature_dims::{Grip, Way};
+    use solidcraft_engine::doc::expr::Kind;
+    use solidcraft_engine::sketch::{ConstraintKind, DimFrame};
+    let doc = &app.session.doc;
+    let Some(name) = c.param.clone() else { return Vec::new() };
+    let Some(expression) = doc.param(&name).map(|p| p.expr.clone()) else { return Vec::new() };
+    if crate::feature_dims::drag_target(doc, &name, &expression).is_none() {
+        return Vec::new();
+    }
+    let Some(value) = c.kind.value() else { return Vec::new() };
+    let v2 = |p: cad_values::Vec2| [p.x, p.y];
+    // A direction on the sketch plane in the model.
+    let world = |at: cad_values::Vec2, d: [f64; 2]| plane.to_world(at + cad_values::Vec2::new(d[0], d[1])) - plane.to_world(at);
+    let diameter = matches!(c.kind, ConstraintKind::Diameter { .. });
+    let mut out = Vec::new();
+    for (tip, dir) in arrows {
+        let (way, value, kind) = match *frame {
+            DimFrame::Linear { p0, p1, dir: along } => {
+                let Some(g) = cad_geom::dimension::linear_growth(v2(p0), v2(p1), v2(along), v2(*tip)) else { continue };
+                (Way::Along { base: plane.to_world(*tip), dir: world(*tip, g), per: 1.0 }, value, Kind::Length)
+            }
+            DimFrame::HalfAxis { center, dir: along, len } => {
+                let Some(g) = cad_geom::dimension::linear_growth(v2(center), v2(center + along * len), v2(along), v2(*tip)) else { continue };
+                (Way::Along { base: plane.to_world(*tip), dir: world(*tip, g), per: 1.0 }, value, Kind::Length)
+            }
+            DimFrame::Radial { center, .. } => {
+                let Some(g) = cad_geom::dimension::radial_growth(v2(center), v2(*tip)) else { continue };
+                (Way::Along { base: plane.to_world(*tip), dir: world(*tip, g), per: if diameter { 2.0 } else { 1.0 } }, value, Kind::Length)
+            }
+            DimFrame::Angular { vertex, d0, sweep } => {
+                // The frame is drawn for the angle's size; a negative angle turns the other way,
+                // so the same move shrinks it.
+                let sign = cad_geom::dimension::angular_growth(v2(vertex), v2(d0), sweep, v2(*tip)) * if value < 0.0 { -1.0 } else { 1.0 };
+                (Way::Turn { center: plane.to_world(vertex), axis: plane.normal(), sign }, value.to_degrees(), Kind::Angle)
+            }
+            DimFrame::ArcLength { .. } => return Vec::new(),
+        };
+        let (Some(t), Some(back)) = (to(*tip), to(*tip - *dir * px)) else { continue };
+        let run = t - back;
+        let Some(toward) = cad_geom::dimension::screen_unit([f64::from(run.x), f64::from(run.y)]) else { continue };
+        out.push(Grip {
+            name: name.clone(),
+            expression: expression.clone(),
+            value,
+            kind,
+            way,
+            tip: t,
+            toward: vec2(toward[0] as f32, toward[1] as f32),
+        });
+    }
+    out
 }
 
 /// The turn on screen that lays text along a plane's x direction at `at` (a point of the plane, `px`

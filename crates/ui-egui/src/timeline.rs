@@ -308,8 +308,9 @@ pub(crate) fn finish_naming() {
     }
 }
 
-/// Has the face names the picked face or edge, the face under the pointer and a click waiting for
-/// its values ([`crate::feature_dims::waiting_body`]) need worked out on a thread of their own, so
+/// Has the face names the picked face or edge, the face under the pointer, a click waiting for
+/// its values ([`crate::feature_dims::waiting_body`]) and the hole or chamfer whose dimensions
+/// show ([`crate::feature_dims::unnamed_bodies`]) need worked out on a thread of their own, so
 /// the window does not wait for a body's history to be walked (seconds on a large assembly).
 /// Meanwhile the timeline lights the feature that made the body, and the face's own creator at the
 /// first frame after. In the Features selection mode the face under the pointer lights all the
@@ -334,6 +335,7 @@ pub(crate) fn name_followed(app: &SolveApp) -> bool {
     let world = if whole_feature { crate::open_meshing::shown_world(app) } else { crate::open_meshing::still_world(app) };
     let missing = |name: &String| world.body(name).is_some_and(|b| names_missing(app, b));
     let mut cold: Vec<String> = [picked, crate::feature_dims::waiting_body(), hovered].into_iter().flatten().filter(missing).collect();
+    cold.extend(crate::feature_dims::unnamed_bodies(app).into_iter().filter(missing));
     if whole_feature {
         cold.extend(world.bodies.iter().filter(|b| names_missing(app, b) && app.body_visible(&b.name)).map(|b| b.name.clone()));
     }

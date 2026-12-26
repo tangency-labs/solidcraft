@@ -4383,16 +4383,36 @@ fn a_click_on_a_face_in_an_assembly_shows_dimensions_only_in_the_active_part() {
     assert_eq!(h.app.viewport.edit_feature, None, "a component's face does not");
 }
 
-/// A Distance that reads a parameter keeps it: the box takes a new expression, but there is no
-/// arrowhead to drag, which would replace the parameter with a number.
+/// A Distance that reads a parameter by its bare name drags that parameter: the Distance keeps
+/// reading it, and the parameter takes the dragged value. A Distance set by another expression
+/// has no handle to drag, which would replace the expression with a number; its box still takes
+/// a new one.
 #[test]
-fn an_extrude_distance_from_a_parameter_has_no_handle_to_drag() {
+fn an_extrude_distance_from_a_parameter_drags_the_parameter() {
     let (mut h, distance) = plate_values_shown();
     h.app.run("parameters.add", json!({"name":"depth","expression":"6 mm"})).unwrap();
     h.app.run("parameters.change", json!({"name": distance, "expression":"depth"})).unwrap();
     h.settle();
     assert_eq!(plate_height(&h), 6.0);
-    assert!(crate::scenario::handle_at(&format!("feature_value:{distance}")).is_none(), "no handle for an expression");
+    let grip = crate::scenario::handle_at(&format!("feature_value:{distance}")).expect("a bare parameter name has a handle");
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"drag": [[grip.x, grip.y], [grip.x, grip.y - 60.0]], "steps": 6})).unwrap();
+    h.settle();
+    let raised = plate_height(&h);
+    assert!(raised > 7.0, "the drag raises the plate: {raised}");
+    let extrude = h.app.viewport.edit_feature.expect("the values stay shown");
+    let read = crate::feature_dims::inputs(&h.app, extrude).into_iter().find(|v| v.name == distance).unwrap().expression;
+    assert_eq!(read, "depth", "the Distance still reads the parameter");
+    let depth = h.app.session.doc.param("depth").unwrap().expr.clone();
+    assert!(depth.starts_with(&format!("{raised}")), "the parameter took the dragged value: {depth}");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+
+    let pull = crate::scenario::handle_at(&format!("feature_pull:{distance}")).expect("the top face has an arrow");
+    h.app.run("parameters.change", json!({"name": distance, "expression":"depth - 1"})).unwrap();
+    h.settle();
+    assert!(crate::scenario::handle_at(&format!("feature_value:{distance}")).is_none(), "no handle for another expression");
+    assert!(crate::scenario::handle_at(&format!("feature_pull:{distance}")).is_none(), "nor an arrow on its face");
+    assert!(!crate::feature_dims::at(pull), "and no arrow left to hit where it stood");
     let text = crate::scenario::handle_at(&format!("feature_value_text:{distance}")).expect("the value still shows");
     h.step(&json!({"click": [text.x, text.y]})).unwrap();
     h.frames(2);
@@ -4400,7 +4420,188 @@ fn an_extrude_distance_from_a_parameter_has_no_handle_to_drag() {
     crate::feature_dims::set_text("depth + 1");
     h.step(&json!({"key": "Enter"})).unwrap();
     h.settle();
-    assert_eq!(plate_height(&h), 7.0, "an expression is kept as typed");
+    assert_eq!(plate_height(&h), raised + 1.0, "an expression is kept as typed");
+}
+
+/// A value that reads another feature's value by its bare name drags that value, as a value that
+/// reads a parameter does; an expression over it still has no handle.
+#[test]
+fn a_value_reading_another_features_value_drags_that_value() {
+    let (h, distance) = plate_values_shown();
+    let doc = &h.app.session.doc;
+    assert_eq!(crate::feature_dims::drag_target(doc, "x", &distance), Some(distance.clone()), "a feature's value by its name");
+    assert_eq!(crate::feature_dims::drag_target(doc, "x", &format!("{distance} * 2")), None, "an expression over it");
+    assert_eq!(crate::feature_dims::drag_target(doc, "x", "no_such_name"), None);
+}
+
+/// A parameter written as a bare number stays one: a drag on a Distance that reads it writes a
+/// bare number in the design's unit, which the parameter takes; a length would be refused.
+#[test]
+fn a_drag_on_a_unitless_parameter_writes_a_bare_number() {
+    let (mut h, distance) = plate_values_shown();
+    h.app.run("parameters.add", json!({"name":"depth","expression":"6"})).unwrap();
+    h.app.run("parameters.change", json!({"name": distance, "expression":"depth"})).unwrap();
+    h.settle();
+    assert_eq!(plate_height(&h), 6.0);
+    let grip = crate::scenario::handle_at(&format!("feature_value:{distance}")).expect("a bare parameter name has a handle");
+    h.step(&json!({"drag": [[grip.x, grip.y], [grip.x, grip.y - 60.0]], "steps": 6})).unwrap();
+    h.settle();
+    let raised = plate_height(&h);
+    assert!(raised > 7.0, "the drag raises the plate: {raised}");
+    let depth = h.app.session.doc.param("depth").unwrap().expr.clone();
+    assert_eq!(depth.trim().parse::<f64>().ok(), Some(raised), "a bare number, as it was: {depth}");
+}
+
+/// The top face picked carries an arrow square to it (#6642): pulling the arrow up raises the
+/// plate, as the Distance's arrowhead does, one undo step. A drag on the face itself still starts
+/// an Extrude.
+#[test]
+fn a_picked_end_face_has_an_arrow_that_pulls_its_distance() {
+    let (mut h, distance) = plate_values_shown();
+    let arrow = crate::scenario::handle_at(&format!("feature_pull:{distance}")).expect("the top face has an arrow");
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"drag": [[arrow.x, arrow.y], [arrow.x, arrow.y - 60.0]], "steps": 6})).unwrap();
+    h.settle();
+    let raised = plate_height(&h);
+    assert!(raised > 6.0, "pulling the arrow raises the plate: {raised}");
+    assert_eq!(raised, raised.round(), "in whole steps of the 1 mm dimension step");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+    assert!(h.app.dialog.is_none(), "no Extrude window opens");
+}
+
+/// The dimensions of the sketch a picked face shows drag by their arrowheads (#6642): the
+/// plate's width grows when its arrowhead moves out, and its parameter takes the value, one undo
+/// step.
+#[test]
+fn a_shown_sketch_dimension_drags_by_its_arrowhead() {
+    let (mut h, _) = plate_values_shown();
+    let grips = crate::dim_view::model_grips_in(h.app.viewport.rect.unwrap());
+    assert!(!grips.is_empty(), "the sketch's dimensions have arrowheads to drag");
+    let g = grips.iter().find(|g| g.name == "d1").expect("d1 has an arrowhead").clone();
+    let before = plate_max(&h);
+    let crate::feature_dims::Way::Along { base, dir, .. } = g.way else { panic!("a length drags along a line") };
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let out = proj.to_screen(base + dir * 10.0).unwrap() - proj.to_screen(base).unwrap();
+    let to = g.tip + out.normalized() * 60.0;
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"drag": [[g.tip.x, g.tip.y], [to.x, to.y]], "steps": 6})).unwrap();
+    h.settle();
+    let after = plate_max(&h);
+    assert!(after[0] > before[0] + 1.0, "the width grew: {before:?} to {after:?}");
+    assert_eq!(after[1], before[1], "the other dimension stays");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+}
+
+/// A picked side face, made by a line of the sketch, carries an arrow that drags the sketch
+/// dimension square to it (#6642), but only when changing that dimension moves the face. The
+/// plate's front face lies on the origin, which holds it: it has no arrow. Its right face moves
+/// with the width: pulling its arrow out widens the plate, through the `width` parameter the
+/// width dimension reads, one undo step.
+#[test]
+fn only_a_side_face_the_sketch_moves_has_an_arrow() {
+    let (mut h, _) = plate_values_shown();
+    h.step(&json!({"click":{"world":[10.0, 0.0, 2.5]}})).unwrap();
+    h.settle();
+    assert!(crate::scenario::handle_at("feature_pull:d2").is_none(), "the front face stays where it is: no arrow");
+
+    h.step(&json!({"click":{"world":[20.0, 5.0, 2.5]}})).unwrap();
+    h.settle();
+    let arrow = crate::scenario::handle_at("feature_pull:d1").expect("the right face has an arrow for the width");
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let at = cad_values::Vec3::new(20.0, 5.0, 2.5);
+    let out = proj.to_screen(at + cad_values::Vec3::new(10.0, 0.0, 0.0)).unwrap() - proj.to_screen(at).unwrap();
+    let to = arrow + out.normalized() * 60.0;
+    let before = plate_max(&h);
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"drag": [[arrow.x, arrow.y], [to.x, to.y]], "steps": 6})).unwrap();
+    h.settle();
+    let after = plate_max(&h);
+    assert!(after[0] > before[0] + 1.0, "pulling the right face out widens the plate: {before:?} to {after:?}");
+    assert_eq!(after[1], before[1], "the depth stays");
+    assert_eq!(h.app.session.doc.param("d1").unwrap().expr, "width", "the width dimension still reads the parameter");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+}
+
+/// A hole's depth is a dimension line along the hole: dragging its arrowhead deeper deepens the
+/// hole, and a face of the hole carries an arrow at its bottom that does the same.
+#[test]
+fn a_holes_depth_drags_along_the_hole() {
+    crate::feature_dims::cancel();
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 30, "corner": [0, 0, 0], "name": "Plate"})).unwrap();
+    let hole = h.app.run("solid.hole", json!({"position": [30, 20, 30], "diameter": 8, "depth": "10 mm", "name": "Drill"})).unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    h.app.run("select.dimensions_on_click", json!({"on": true})).unwrap();
+    h.call("ui.view", json!({"view":"front"}));
+    h.settle();
+    crate::feature_dims::clicked(&mut h.app, Some(&solidcraft_engine::Sel::Feature { id: hole }), None);
+    h.settle();
+    let depth = crate::feature_dims::inputs(&h.app, hole).into_iter().find(|v| v.label == "Depth").unwrap().name;
+    let grip = crate::scenario::handle_at(&format!("feature_value:{depth}")).expect("the depth has an arrowhead");
+    let read = |h: &Harness| crate::feature_dims::inputs(&h.app, hole).into_iter().find(|v| v.label == "Depth").unwrap().value;
+    h.step(&json!({"drag": [[grip.x, grip.y], [grip.x, grip.y + 60.0]], "steps": 6})).unwrap();
+    h.settle();
+    let deeper = read(&h);
+    assert!(deeper > 11.0, "dragging down the hole deepens it: {deeper}");
+    assert_eq!(deeper, deeper.round(), "in whole steps of the 1 mm dimension step");
+}
+
+/// A hole into a slanted face has an ellipse for a mouth, so nothing marks where along its axis it
+/// starts: its depth is listed by the hole, with no dimension line, rather than drawn from the
+/// circle at its floor.
+#[test]
+fn a_hole_into_a_slanted_face_lists_its_depth_without_a_line() {
+    crate::feature_dims::cancel();
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 40, "corner": [0, 0, 0], "name": "Plate"})).unwrap();
+    // The slope runs from (40, 40) down to (60, 20): its middle is at x 50, z 30.
+    h.app.run("solid.chamfer", json!({"edges": [[60, 20, 40]], "distance": 20})).unwrap();
+    let hole = h
+        .app
+        .run("solid.hole", json!({"position": [50, 20, 30], "direction": [0, 0, -1], "diameter": 6, "depth": "12 mm", "name": "Drill"}))
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    h.app.run("select.dimensions_on_click", json!({"on": true})).unwrap();
+    h.call("ui.view", json!({"view":"front"}));
+    h.settle();
+    crate::feature_dims::clicked(&mut h.app, Some(&solidcraft_engine::Sel::Feature { id: hole }), None);
+    h.settle();
+    crate::timeline::finish_naming();
+    h.settle();
+    let depth = feature_value(&h, hole, "Depth").name;
+    assert!(crate::scenario::handle_at(&format!("feature_value_text:{depth}")).is_some(), "the depth is listed");
+    assert!(crate::scenario::handle_at(&format!("feature_value:{depth}")).is_none(), "with no line from a wrong start");
+}
+
+/// A hole picked in the timeline on a body whose face names nobody worked out: drawing its
+/// values does not work them out on the window thread, and its depth line shows once a thread has.
+#[test]
+fn a_holes_line_waits_for_the_face_names() {
+    use solidcraft_engine::doc::naming::face_names_ready;
+    crate::feature_dims::cancel();
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 30, "corner": [0, 0, 0], "name": "Plate"})).unwrap();
+    let hole = h.app.run("solid.hole", json!({"position": [30, 20, 30], "diameter": 8, "depth": "10 mm", "name": "Drill"})).unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    // An in-place Move leaves the body unnamed (`a_click_on_a_body_nobody_named_...`).
+    let body = crate::open_meshing::still_world(&h.app).bodies.first().unwrap().name.clone();
+    h.app.run("solid.move", json!({"bodies": [body], "translate": [1, 0, 0]})).unwrap();
+    crate::timeline::finish_naming();
+    let world = crate::open_meshing::still_world(&h.app);
+    let body = world.bodies.first().unwrap();
+    assert!(face_names_ready(body).is_none(), "the fixture must be unnamed");
+    h.app.viewport.edit_feature = Some(hole);
+    assert_eq!(crate::feature_dims::unnamed_bodies(&h.app), std::slice::from_ref(&body.name), "the hole's line waits for the body's names");
+    assert!(face_names_ready(body).is_none(), "asking worked them out");
+    h.settle();
+    crate::timeline::finish_naming();
+    h.settle();
+    let depth = feature_value(&h, hole, "Depth").name;
+    assert!(crate::scenario::handle_at(&format!("feature_value:{depth}")).is_some(), "the depth line shows once they are known");
+    assert!(crate::feature_dims::unnamed_bodies(&h.app).is_empty(), "nothing is left to work out");
 }
 
 /// A fillet has no sketch, but Edit Dimensions on it lists its radius by the edge it rounds, and
@@ -4432,6 +4633,148 @@ fn edit_dimensions_on_a_fillet_lists_its_radius_to_type() {
     let after = volume(&h);
     assert!(((before - after) - (cut(4.0) - cut(2.0))).abs() < 1e-6, "radius 2 to 4: {before} to {after}");
     assert_eq!(h.app.session.undo.len(), undo + 1);
+}
+
+/// A block with one top edge treated by `command` (`params` without the edge), seen from the iso
+/// view with the treated feature's face picked at `face` and Show dimensions on click on.
+/// Returns the harness and the feature.
+fn treated_block(command: &str, mut params: serde_json::Value, face: [f64; 3]) -> (Harness, u64) {
+    crate::feature_dims::cancel();
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":20,"corner":[0,0,0],"body_name":"Block"})).unwrap();
+    params["edges"] = json!([[20, 10, 20]]);
+    let feature = h.app.run(command, params).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("select.dimensions_on_click", json!({"on": true})).unwrap();
+    h.call("ui.view", json!({"view":"iso"}));
+    h.settle();
+    h.step(&json!({"click":{"world": face}})).unwrap();
+    h.settle();
+    assert_eq!(h.app.viewport.edit_feature, Some(feature), "the face shows the feature's values: {:?}", h.app.session.selection);
+    (h, feature)
+}
+
+/// The value of feature `id` labelled `label`.
+fn feature_value(h: &Harness, id: u64, label: &str) -> crate::feature_dims::Input {
+    crate::feature_dims::inputs(&h.app, id).into_iter().find(|v| v.label == label).unwrap_or_else(|| panic!("no {label}"))
+}
+
+/// Drag a feature value's handle `by` screen points along the way from its value's box to it,
+/// which runs along its dimension line.
+fn drag_value_out(h: &mut Harness, name: &str, by: f32) {
+    let grip = crate::scenario::handle_at(&format!("feature_value:{name}")).expect("the value has a handle");
+    let text = crate::scenario::handle_at(&format!("feature_value_text:{name}")).unwrap();
+    let to = grip + (grip - text).normalized() * by;
+    h.step(&json!({"drag": [[grip.x, grip.y], [to.x, to.y]], "steps": 6})).unwrap();
+    h.settle();
+}
+
+/// A fillet's round face picked carries an arrow pointing in (#6642): pulled in, the round
+/// grows.
+#[test]
+fn a_picked_fillet_face_has_an_arrow_in_that_grows_the_radius() {
+    // The middle of a 2 mm round on the block's top right edge.
+    let mid = 18.0 + 2.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let (mut h, fillet) = treated_block("solid.fillet", json!({"radius": 2}), [mid, 10.0, mid]);
+    let radius = feature_value(&h, fillet, "Radius").name;
+    let arrow = crate::scenario::handle_at(&format!("feature_pull:{radius}")).expect("the round face has an arrow");
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let at = cad_values::Vec3::new(mid, 10.0, mid);
+    let inward = proj.to_screen(at - cad_values::Vec3::new(1.0, 0.0, 1.0)).unwrap() - proj.to_screen(at).unwrap();
+    let to = arrow + inward.normalized() * 40.0;
+    h.step(&json!({"drag": [[arrow.x, arrow.y], [to.x, to.y]], "steps": 6})).unwrap();
+    h.settle();
+    let grown = feature_value(&h, fillet, "Radius").value;
+    assert!(grown > 2.5, "pulling the arrow in grows the round: {grown}");
+}
+
+/// A fillet with a radius per edge rounds nothing by its own Radius, so its faces carry no arrow
+/// that would drag a value with no effect.
+#[test]
+fn a_fillet_with_a_radius_per_edge_has_no_arrow() {
+    let mid = 18.0 + 2.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let (h, fillet) = treated_block("solid.fillet", json!({"radius": 2, "edge_radii": [2], "tangent_chain": false}), [mid, 10.0, mid]);
+    assert!(
+        matches!(&h.app.session.doc.feature(fillet).unwrap().kind, solidcraft_engine::doc::FeatureKind::Fillet { edge_radii, .. } if edge_radii.len() == 1),
+        "the fillet keeps its radius per edge"
+    );
+    for v in crate::feature_dims::inputs(&h.app, fillet) {
+        assert!(crate::scenario::handle_at(&format!("feature_pull:{}", v.name)).is_none(), "no arrow for {}", v.label);
+    }
+}
+
+/// A fillet's arrow pulled far out stops above zero, at one step, or with Ctrl/Cmd at a small
+/// radius: the fillet still builds and its round stays on the part.
+#[test]
+fn a_fillet_dragged_far_out_ends_above_zero_and_builds() {
+    let mid = 18.0 + 2.0 * std::f64::consts::FRAC_1_SQRT_2;
+    for (modifiers, least) in [(egui::Modifiers::default(), 1.0), (egui::Modifiers::COMMAND, 0.01)] {
+        let (mut h, fillet) = treated_block("solid.fillet", json!({"radius": 2}), [mid, 10.0, mid]);
+        let radius = feature_value(&h, fillet, "Radius").name;
+        let arrow = crate::scenario::handle_at(&format!("feature_pull:{radius}")).expect("the round face has an arrow");
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let at = cad_values::Vec3::new(mid, 10.0, mid);
+        let out = proj.to_screen(at + cad_values::Vec3::new(1.0, 0.0, 1.0)).unwrap() - proj.to_screen(at).unwrap();
+        let step = out * 2.0; // 8 steps of 2 mm along X and Z: far past the 2 mm radius
+        let button = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers };
+        h.frame_with_modifiers(vec![egui::Event::PointerMoved(arrow)], modifiers);
+        h.frame_with_modifiers(vec![button(arrow, true)], modifiers);
+        for k in 1..=8 {
+            h.frame_with_modifiers(vec![egui::Event::PointerMoved(arrow + step * k as f32)], modifiers);
+        }
+        assert!(crate::feature_dims::dragging(), "the arrow is held");
+        h.frame_with_modifiers(vec![button(arrow + step * 8.0, false)], modifiers);
+        h.frame_with_modifiers(vec![], egui::Modifiers::default());
+        h.settle();
+        assert_eq!(feature_value(&h, fillet, "Radius").value, least, "stopped above zero");
+        // A round of radius r along the 20 mm edge takes (1 - π/4) r² × 20 off the block.
+        let cut = (1.0 - std::f64::consts::FRAC_PI_4) * least * least * 20.0;
+        let volume = h.app.session.world_state().unwrap().body("Block").unwrap().volume().unwrap();
+        assert!((8000.0 - volume - cut).abs() < 1e-6, "the round is still on the part: {volume}");
+    }
+}
+
+/// A chamfer's distances show on the model as a drawing's do (#6642), each along its own face
+/// from the corner the chamfer cut away, and drag: an unequal chamfer shows both, the longer on
+/// the face it runs along.
+#[test]
+fn a_chamfers_distances_show_on_the_model_and_drag() {
+    // The chamfer runs from 2 mm in on the top to 4 mm down the side: its middle.
+    let (mut h, chamfer) = treated_block("solid.chamfer", json!({"distance": 2, "distance2": 4}), [19.0, 10.0, 18.0]);
+    let first = feature_value(&h, chamfer, "Distance");
+    let second = feature_value(&h, chamfer, "Distance 2");
+    assert!(crate::scenario::handle_at(&format!("feature_value:{}", first.name)).is_some(), "the Distance is a dimension line");
+    assert!(crate::scenario::handle_at(&format!("feature_value:{}", second.name)).is_some(), "and so is Distance 2");
+    drag_value_out(&mut h, &first.name, 40.0);
+    let dragged = feature_value(&h, chamfer, "Distance").value;
+    assert!(dragged > 2.5, "dragging the Distance out lengthens it: {dragged}");
+    assert_eq!(feature_value(&h, chamfer, "Distance 2").value, 4.0, "Distance 2 stays");
+}
+
+/// A chamfer picked whole (its Browser or History row, no face picked) shows its dimensions at
+/// the middle of the chamfer, not off past the end of the part where its face's plane happens to
+/// start.
+#[test]
+fn a_chamfer_picked_whole_shows_its_dimensions_at_the_chamfer() {
+    let (mut h, chamfer) = treated_block("solid.chamfer", json!({"distance": 2, "distance2": 4}), [19.0, 10.0, 18.0]);
+    h.app.session.selection.clear();
+    crate::feature_dims::clicked(&mut h.app, Some(&solidcraft_engine::Sel::Feature { id: chamfer }), None);
+    h.settle();
+    let name = feature_value(&h, chamfer, "Distance").name;
+    let grip = crate::scenario::handle_at(&format!("feature_value:{name}")).expect("the Distance shows");
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    // The middle of the chamfer: halfway along the 20 mm edge, at the corner it cut.
+    let middle = proj.to_screen(cad_values::Vec3::new(20.0, 10.0, 20.0)).unwrap();
+    let away = (grip - middle).length();
+    assert!(away < 120.0, "the dimension stands by the chamfer: {away} points away");
+}
+
+/// A chamfer set by a distance and an angle shows the angle as an arc with an arrowhead to drag.
+#[test]
+fn a_chamfers_angle_shows_as_an_arc_to_drag() {
+    let (h, chamfer) = treated_block("solid.chamfer", json!({"distance": 3, "angle": 30}), [19.0, 10.0, 19.0]);
+    let angle = feature_value(&h, chamfer, "Angle");
+    assert!(crate::scenario::handle_at(&format!("feature_value:{}", angle.name)).is_some(), "the Angle has an arc with a handle");
+    assert!(crate::scenario::handle_at(&format!("feature_value_text:{}", angle.name)).is_some(), "and its value");
 }
 
 /// A sketch seen nearly edge-on, with one of its directions pointing at the eye, keeps its
