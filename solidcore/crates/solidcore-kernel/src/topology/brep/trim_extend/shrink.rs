@@ -1939,9 +1939,10 @@ fn started_at(k: &Kernel, rim: Vec<NewCurve>, cut: &SeamCut) -> Result<Vec<NewCu
     Ok(out)
 }
 
-/// The loop whose run, moved to `run`, closes on itself on a face with a seam (module docs): its
-/// corners between the run's own edges (`later` the starts, `ends`) as [`moved_loop`] finds them, `round` the loop from
-/// the edge after the run round to the one before it, and `seam` the uses of the seam in it
+/// The loop whose run, moved to `run`, closes on itself on a face with a seam (module docs).
+/// `later` and `ends` are the corners between the run's own edges as [`moved_loop`] finds them
+/// (where each edge but the first starts, and each but the last ends), `round` the loop from the
+/// edge after the run round to the one before it, and `seam` the uses of the seam in it
 /// ([`seam_uses`]). The seam is cut at both its uses where the run crosses it, and the edges
 /// between them are kept whole.
 fn round_a_seam(
