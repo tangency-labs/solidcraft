@@ -43,6 +43,8 @@ pub trait PlaneGeom {
     ) -> bool;
     /// The plane moved along its normal by `d`.
     fn offset(&self, d: f64) -> Plane;
+    /// Midplane between offsets along the normal and against it, respectively.
+    fn wall_midplane(&self, positive: f64, negative: f64) -> Plane;
     /// The plane turned about its normal by `angle` (radians, from its x axis towards its y axis):
     /// the same origin and normal.
     fn turned(&self, angle: f64) -> Plane;
@@ -110,6 +112,9 @@ impl PlaneGeom for Plane {
             origin: self.origin + self.normal() * d,
             ..*self
         }
+    }
+    fn wall_midplane(&self, positive: f64, negative: f64) -> Plane {
+        self.offset(0.5 * (positive - negative))
     }
     fn turned(&self, angle: f64) -> Plane {
         let (s, c) = crate::det::DetMath::det_sin_cos(angle);
@@ -839,6 +844,16 @@ mod face_onto_plane_tests {
 #[cfg(test)]
 mod flush_tests {
     use super::*;
+
+    #[test]
+    fn wall_midplane_centers_the_two_signed_offsets() {
+        let plane = Plane::new(Vec3::new(1.0, 3.0, 5.0), Vec3::X, Vec3::Z).unwrap();
+        for (positive, negative) in [(1.0, 3.0), (3.0, 1.0), (2.0, 2.0)] {
+            let middle = plane.wall_midplane(positive, negative);
+            assert_eq!(middle.offset(2.0), plane.offset(positive));
+            assert_eq!(middle.offset(-2.0), plane.offset(-negative));
+        }
+    }
 
     #[test]
     fn oriented_face_matching_preserves_alignment_and_height_boundaries() {

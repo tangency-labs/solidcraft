@@ -12,6 +12,7 @@ Add a thin wall along an open sketch line, filled out to the faces of the part: 
 | --- | --- | --- |
 | Curves | The open sketch line or lines for the rib's edge. | A diagonal line across the inside corner of an L-bracket. |
 | Direction | In plane: the rib fills from the line within the sketch plane, Thickness across the plane. Normal: the rib grows along the sketch's normal instead, Thickness across the line. | In plane for a gusset. |
+| Wall Location | Center splits the total thickness equally. Two Sides sets a distance on each side. In plane, the first side follows the sketch normal. With Normal, the first side is inside a bend, or left of a straight line as drawn. | Keep an existing sketch and place 1 mm on one side and 2 mm on the other. |
 | Operation | Join adds the walls to the part. New Body trims them to the supporting solids and keeps the result separate. | Use New Body for a removable divider. |
 | Thickness | How thick the rib is. It starts at 2 in the design's unit. | 0.25 in for a gusset on a 0.25 in bracket. |
 | Depth | How far the rib fills from the line. Empty means to the next face of the part. | Leave it empty for a gusset. |

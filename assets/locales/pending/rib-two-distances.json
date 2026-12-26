@@ -1,0 +1,34 @@
+{
+  "ar": {
+    "ui.rib_first_thickness": "سُمك الجانب 1",
+    "ui.rib_second_thickness": "سُمك الجانب 2"
+  },
+  "de": {
+    "ui.rib_first_thickness": "Dicke auf Seite 1",
+    "ui.rib_second_thickness": "Dicke auf Seite 2"
+  },
+  "en": {
+    "ui.rib_first_thickness": "Side 1 thickness",
+    "ui.rib_second_thickness": "Side 2 thickness"
+  },
+  "he": {
+    "ui.rib_first_thickness": "עובי צד 1",
+    "ui.rib_second_thickness": "עובי צד 2"
+  },
+  "ja": {
+    "ui.rib_first_thickness": "側面 1 の厚さ",
+    "ui.rib_second_thickness": "側面 2 の厚さ"
+  },
+  "ko": {
+    "ui.rib_first_thickness": "측면 1 두께",
+    "ui.rib_second_thickness": "측면 2 두께"
+  },
+  "vi": {
+    "ui.rib_first_thickness": "Độ dày phía 1",
+    "ui.rib_second_thickness": "Độ dày phía 2"
+  },
+  "zh": {
+    "ui.rib_first_thickness": "第 1 侧厚度",
+    "ui.rib_second_thickness": "第 2 侧厚度"
+  }
+}

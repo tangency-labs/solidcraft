@@ -96,6 +96,10 @@ pub struct RibParams {
     /// The wall's thickness: across the sketch plane, or across the curves with `direction:
     /// normal`.
     pub thickness: LengthExpr,
+    /// If supplied, thickness is the first side and thickness2 is the second.
+    /// Omit for a centered wall of the given total thickness.
+    #[serde(default)]
+    pub thickness2: Option<LengthExpr>,
     /// How far the wall grows. Default: until it meets the part.
     #[serde(default)]
     pub depth: Option<LengthExpr>,
