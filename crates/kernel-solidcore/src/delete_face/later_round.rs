@@ -837,8 +837,10 @@ thread_local! {
 }
 
 /// While held, [`heal_through_later_round`] is running on this thread. One that meets another inside
-/// itself is turned away, and the next one after that is let in: rounds that come off one after the
-/// other ([`heal_round_by_round`]) need it where a later round ends in two of them (#38572).
+/// itself is turned away, and that ends the hold, so the next one after it is let in. That was a
+/// slip, but two opposite corner rounds of a pocket or a boss come off only because of it, where a
+/// later round ends in both of them (#38572): turned away every time, some of these are refused and
+/// some come out wrong. So it is not to be made strict without another way for those corners.
 struct Inside;
 
 impl Inside {
