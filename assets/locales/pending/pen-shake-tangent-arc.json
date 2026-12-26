@@ -1,0 +1,104 @@
+{
+  "en": {
+    "ui.palette_pen_shake_tangent_arc": "Shake to switch to tangent arc"
+  },
+  "ar": {
+    "ui.palette_pen_shake_tangent_arc": "الهزّ للتبديل إلى قوس مماسي"
+  },
+  "bs": {
+    "ui.palette_pen_shake_tangent_arc": "Protresite za prelazak na tangentni luk"
+  },
+  "ca": {
+    "ui.palette_pen_shake_tangent_arc": "Sacsejar per canviar a arc tangent"
+  },
+  "cs": {
+    "ui.palette_pen_shake_tangent_arc": "Zatřesení přepne na tečný oblouk"
+  },
+  "da": {
+    "ui.palette_pen_shake_tangent_arc": "Ryst for at skifte til en tangentbue"
+  },
+  "de": {
+    "ui.palette_pen_shake_tangent_arc": "Schütteln, um zum Tangentialbogen zu wechseln"
+  },
+  "es": {
+    "ui.palette_pen_shake_tangent_arc": "Agitar para cambiar a un arco tangente"
+  },
+  "fi": {
+    "ui.palette_pen_shake_tangent_arc": "Ravista vaihtaaksesi tangenttikaareen"
+  },
+  "fr": {
+    "ui.palette_pen_shake_tangent_arc": "Secouer pour passer à un arc tangent"
+  },
+  "gl": {
+    "ui.palette_pen_shake_tangent_arc": "Abanear para cambiar a un arco tanxente"
+  },
+  "he": {
+    "ui.palette_pen_shake_tangent_arc": "ניעור עובר לקשת משיקה"
+  },
+  "hr": {
+    "ui.palette_pen_shake_tangent_arc": "Protresite za prelazak na tangentni luk"
+  },
+  "hu": {
+    "ui.palette_pen_shake_tangent_arc": "Rázással váltás érintő ívre"
+  },
+  "id": {
+    "ui.palette_pen_shake_tangent_arc": "Goyangkan untuk beralih ke busur tangen"
+  },
+  "it": {
+    "ui.palette_pen_shake_tangent_arc": "Scuoti per passare a un arco tangente"
+  },
+  "ja": {
+    "ui.palette_pen_shake_tangent_arc": "振ると接線円弧に切り替える"
+  },
+  "ka": {
+    "ui.palette_pen_shake_tangent_arc": "შერხევით მხებ რკალზე გადართვა"
+  },
+  "ko": {
+    "ui.palette_pen_shake_tangent_arc": "흔들어 접선 호로 전환"
+  },
+  "lv": {
+    "ui.palette_pen_shake_tangent_arc": "Sakratiet, lai pārslēgtos uz pieskares loku"
+  },
+  "ms": {
+    "ui.palette_pen_shake_tangent_arc": "Goncang untuk bertukar kepada lengkok tangen"
+  },
+  "nb": {
+    "ui.palette_pen_shake_tangent_arc": "Rist for å bytte til en tangentbue"
+  },
+  "nl": {
+    "ui.palette_pen_shake_tangent_arc": "Schudden om naar een tangentiële boog te wisselen"
+  },
+  "pl": {
+    "ui.palette_pen_shake_tangent_arc": "Potrząśnij, aby przełączyć na łuk styczny"
+  },
+  "pt-BR": {
+    "ui.palette_pen_shake_tangent_arc": "Agitar muda para arco tangente"
+  },
+  "ro": {
+    "ui.palette_pen_shake_tangent_arc": "Scutură pentru a trece la un arc tangent"
+  },
+  "ru": {
+    "ui.palette_pen_shake_tangent_arc": "Встряхнуть, чтобы перейти к касательной дуге"
+  },
+  "sr": {
+    "ui.palette_pen_shake_tangent_arc": "Протресите да пређете на тангентни лук"
+  },
+  "sv": {
+    "ui.palette_pen_shake_tangent_arc": "Skaka för att växla till en tangentbåge"
+  },
+  "tr": {
+    "ui.palette_pen_shake_tangent_arc": "Teğet yaya geçmek için salla"
+  },
+  "uk": {
+    "ui.palette_pen_shake_tangent_arc": "Струснути, щоб перейти до дотичної дуги"
+  },
+  "vi": {
+    "ui.palette_pen_shake_tangent_arc": "Lắc để chuyển sang cung tiếp tuyến"
+  },
+  "zh-TW": {
+    "ui.palette_pen_shake_tangent_arc": "搖動以切換到相切圓弧"
+  },
+  "zh": {
+    "ui.palette_pen_shake_tangent_arc": "摇动以切换到相切圆弧"
+  }
+}
