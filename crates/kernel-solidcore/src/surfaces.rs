@@ -687,16 +687,62 @@ pub(crate) fn edge_near(body: &Body, p: Vec3) -> Option<usize> {
 /// point off them, one whose nearest point lies inside it comes before one whose nearest point is
 /// an end; else the first.
 pub(crate) fn nearest_record_edge(record: &Brep, p: Vec3, reach: f64) -> Option<(f64, usize)> {
+    nearest_edge(record, p, reach, false)
+}
+
+/// [`nearest_record_edge`] for a surface built on a rim (Ruled Surface, Surface Patch, Surface
+/// Extend): of edges as near, the seam of a turned or an extruded face
+/// ([`crate::smooth_edges::runs_down_its_face`]) comes last. Where a cone's seam meets its rim, the
+/// point is the rim's (#41013). The seam of a coil or a bent pipe runs along it, as a path a user
+/// may pick, and is taken as any other edge.
+pub(crate) fn nearest_rim_edge(record: &Brep, p: Vec3, reach: f64) -> Option<(f64, usize)> {
+    nearest_edge(record, p, reach, true)
+}
+
+/// [`nearest_record_edge`], or with `rims_first` [`nearest_rim_edge`].
+fn nearest_edge(record: &Brep, p: Vec3, reach: f64, rims_first: bool) -> Option<(f64, usize)> {
     // As near: within a billionth of the body's size.
     let on = reach * 2e-8 + 1e-9;
-    let mut best: Option<(f64, bool, usize)> = None;
+    let mut best: Option<NearEdge> = None;
     for (i, e) in record.edges.iter().enumerate() {
-        let Some((d, inside)) = edge_from_point(e, p, on) else { continue };
-        if best.is_none_or(|(bd, was, _)| d < bd - on || (d > on && d <= bd + on && inside && !was)) {
-            best = Some((d, inside, i));
+        // An edge whose box is farther than the reach, or than the best so far, is not the nearest:
+        // the closest point is solved only for the few edges near `p`.
+        let mut held = solidcraft_geom::Aabb3::EMPTY;
+        if crate::body::edge_curve_bounds(e.parameters(), e.interval, &mut held).is_some()
+            && held.distance_to(p) > best.as_ref().map_or(reach, |b| b.distance.min(reach)) + on
+        {
+            continue;
+        }
+        let Some((distance, inside)) = edge_from_point(e, p, on) else { continue };
+        let found = NearEdge { distance, inside, index: i };
+        if best.as_ref().is_none_or(|b| found.comes_before(b, on, rims_first.then_some(record))) {
+            best = Some(found);
         }
     }
-    best.filter(|(d, ..)| *d <= reach).map(|(d, _, i)| (d, i))
+    best.filter(|b| b.distance <= reach).map(|b| (b.distance, b.index))
+}
+
+/// An edge as [`nearest_edge`] compares it with the others.
+struct NearEdge {
+    distance: f64,
+    /// Whether its nearest point lies inside it, not at an end.
+    inside: bool,
+    index: usize,
+}
+
+impl NearEdge {
+    /// Whether this edge is taken over `best`, found before it. Given the `record` they are of,
+    /// distances within `on` are equal, and only then is it asked which of the two is a seam.
+    fn comes_before(&self, best: &NearEdge, on: f64, record: Option<&Brep>) -> bool {
+        if let Some(record) = record.filter(|_| (self.distance - best.distance).abs() <= on) {
+            let seam = |e: &NearEdge| crate::smooth_edges::runs_down_its_face(record, e.index);
+            let best_is_seam = seam(best);
+            if seam(self) != best_is_seam {
+                return best_is_seam;
+            }
+        }
+        self.distance < best.distance - on || (self.distance > on && self.distance <= best.distance + on && self.inside && !best.inside)
+    }
 }
 
 /// The distance from `p` to edge `e`, and whether the nearest point lies inside the edge, not at
@@ -737,6 +783,18 @@ pub fn patch_edges(body: &Body, at: &[Vec3]) -> Result<Body> {
 /// chain, are refused.
 pub(crate) fn picked_chain(body: &Body, at: &[Vec3]) -> Result<(Chain, bool)> {
     chained(body, picked_edges(body, at, false)?)
+}
+
+/// [`picked_chain`] of rims: a pick where a seam meets a rim is the rim's ([`nearest_rim_edge`]).
+pub(crate) fn picked_rim_chain(body: &Body, at: &[Vec3]) -> Result<(Chain, bool)> {
+    let mut edges: Vec<usize> = Vec::new();
+    for p in at {
+        let (_, e) = nearest_rim_edge(body.record(), *p, body.size() * 0.05 + 1e-6).ok_or_else(|| invalid(format!("no edge at {p}")))?;
+        if !edges.contains(&e) {
+            edges.push(e);
+        }
+    }
+    chained(body, edges)
 }
 
 /// [`picked_chain`] where a pick takes the whole edge the user sees: every piece a seam of a
@@ -3617,7 +3675,7 @@ pub fn loft_sheet_shaped(
 /// section. The sections are planar sketch chains, joined as [`loft_sheet_shaped`] takes them, with
 /// no rails, connectors or end angles; at least one end is above `g0`.
 /// `homogeneous_spacing` as [`LoftShape::homogeneous_spacing`], `control_point_ends` as
-/// [`LoftShape::control_point_ends`].
+/// [`LoftShape::control_point_ends`], `steady` as [`LoftShape::steady_halves`].
 ///
 /// # Errors
 /// Both ends `g0`, an end past `g3`, a crown outside −0.9 to 3, and what [`loft_sheet_shaped`]
@@ -3630,6 +3688,7 @@ pub fn loft_sheet_square_ends(
     crown: [f64; 2],
     homogeneous_spacing: bool,
     control_point_ends: bool,
+    steady: bool,
 ) -> Result<Body> {
     use crate::continuity_order::Construction;
     use solidcore_ops::sweep::LoftEnd;
@@ -3646,7 +3705,7 @@ pub fn loft_sheet_square_ends(
             *end = LoftEnd::Square { weight: 1.0 + c, order: g.order(), by_control_points: control_point_ends };
         }
     }
-    let shape = LoftShape::default();
+    let shape = LoftShape { steady_halves: steady, ..LoftShape::default() };
     let (all_closed, matched, reversed) = sheet_matched(sections, Some(joins), &[], &shape)?;
     let lofted = sheet_rows(&matched, all_closed, reversed, &[], crate::RailFit::default())?;
     // The rows run as the sections were matched: last section first when `reversed`.
@@ -3732,22 +3791,23 @@ pub use solidcraft_kernel_api::op_values::{SpaceLoftPoint, SpaceLoftSection};
 /// with rails, and a closed 3D section with a curve square to its mean plane or a rational
 /// curve of degree 3 or more.
 pub fn loft_sheet_space_with_rails(sections: &[SpaceLoftSection], rails: &[Vec<Vec3>], fit: crate::RailFit) -> Result<Body> {
-    lofted_sheet_space(sections, None, rails, fit, true, false)
+    lofted_sheet_space(sections, None, rails, fit, true, false, false)
 }
 
 /// [`loft_sheet_space_with_rails`] where the pieces of one drawn curve are one curve for the loft,
 /// as [`loft_sheet_with_rails_joined`]: `joins[s]` says which pieces of a planar section `s` come
 /// from the sketch curve of the piece before them; a 3D section's pieces are joined within each
 /// 3D sketch curve of its path ([`crate::PointPath`]'s pieces). `homogeneous_spacing` as
-/// [`LoftShape::homogeneous_spacing`].
+/// [`LoftShape::homogeneous_spacing`], `steady` as [`LoftShape::steady_halves`].
 pub fn loft_sheet_space_with_rails_joined(
     sections: &[SpaceLoftSection],
     joins: &[Vec<bool>],
     rails: &[Vec<Vec3>],
     fit: crate::RailFit,
     homogeneous_spacing: bool,
+    steady: bool,
 ) -> Result<Body> {
-    lofted_sheet_space(sections, Some(joins), rails, fit, true, homogeneous_spacing)
+    lofted_sheet_space(sections, Some(joins), rails, fit, true, homogeneous_spacing, steady)
 }
 
 /// [`loft_sheet_space_with_rails_joined`] as designs saved before `faced` built it: each wall
@@ -3758,8 +3818,9 @@ pub fn loft_sheet_space_with_rails_legacy_sides(
     rails: &[Vec<Vec3>],
     fit: crate::RailFit,
     homogeneous_spacing: bool,
+    steady: bool,
 ) -> Result<Body> {
-    lofted_sheet_space(sections, Some(joins), rails, fit, false, homogeneous_spacing)
+    lofted_sheet_space(sections, Some(joins), rails, fit, false, homogeneous_spacing, steady)
 }
 
 /// Whether the ends of an ordered planar section meet, at the sketch chain's join tolerance.
@@ -3836,7 +3897,7 @@ fn sheet_matched(
     let (matched, reversed) = if all_closed {
         closed_sections(sections, joins, rails, &shape.connectors)?
     } else {
-        (open_sections(sections, joins, &shape.connectors)?, false)
+        (open_sections(sections, joins, &shape.connectors, shape.steady_halves)?, false)
     };
     Ok((all_closed, matched, reversed))
 }
@@ -3934,6 +3995,7 @@ fn lofted_sheet_space(
     fit: crate::RailFit,
     faced: bool,
     homogeneous_spacing: bool,
+    steady: bool,
 ) -> Result<Body> {
     if sections.len() < 2 || sections.len() > 50 {
         return Err(invalid("a loft needs 2…50 sections"));
@@ -3961,7 +4023,8 @@ fn lofted_sheet_space(
             return Err(invalid("the loft sections must be all open or all closed"));
         }
     }
-    let (matched, reversed) = if all_closed { closed_space_sections(sections, joins)? } else { (open_space_sections(sections, joins)?, false) };
+    let (matched, reversed) =
+        if all_closed { closed_space_sections(sections, joins)? } else { (open_space_sections(sections, joins, steady)?, false) };
     if rails.len() > 2 {
         let skin = crate::smlib_sweeps::skin_sections(&matched)?;
         return all_new(Body::from_record(crate::smlib_sweeps::railed_skin(&skin, rails, fit, false, homogeneous_spacing)?)?, &[]);
@@ -4417,7 +4480,7 @@ fn closed_runs(
             Ok(solidcore_ops::sweep::LoftRunSection { pieces, joins: j.clone() })
         })
         .collect::<Result<Vec<_>>>()?;
-    let runs = solidcore_ops::sweep::loft_runs(&given, true, true).map_err(|e| failed(format!("surface loft: the sections' curves: {e}")))?;
+    let runs = solidcore_ops::sweep::loft_runs(&given, true, true, true).map_err(|e| failed(format!("surface loft: the sections' curves: {e}")))?;
     let out = matched
         .into_iter()
         .zip(runs)
@@ -4447,7 +4510,7 @@ fn flat_joins(sections: &[(Plane, Vec<Seg2>)], joins: &[Vec<bool>]) -> Vec<bool>
 /// ([`crate::loft_shown`]).
 pub fn loft_shown(sections: &[(Plane, Vec<Seg2>)], joins: &[Vec<bool>], rails: &[Vec<Vec3>], shape: &LoftShape) -> Result<Vec<LoftShown>> {
     if !sheet_sections_closed(sections)? {
-        return open_shown(sections, joins, &shape.connectors);
+        return open_shown(sections, joins, &shape.connectors, shape.steady_halves);
     }
     let loops: Vec<(Plane, solidcore_record::Loop2)> = sections.iter().map(|(p, c)| (*p, solidcore_record::Loop2 { segs: c.clone() })).collect();
     let reversed = crate::build::loft_reversed(&loops)?;
@@ -4464,13 +4527,15 @@ pub fn loft_shown(sections: &[(Plane, Vec<Seg2>)], joins: &[Vec<bool>], rails: &
 /// own. Sections with fewer runs have their longest cut in half until the counts match
 /// (solidcore's `loft_runs`, [`loft_runs`]). Each section's curves are its runs, each standing for
 /// the segments it covers. With `connectors` (#16528), each connector's point is a joint between
-/// runs on every section, as solidcore matches them ([`open_given_matched`]).
+/// runs on every section, as solidcore matches them ([`open_given_matched`]), `steady` as
+/// [`LoftShape::steady_halves`].
 fn open_sections(
     sections: &[(Plane, Vec<Seg2>)],
     joins: Option<&[Vec<bool>]>,
     connectors: &[Vec<LoftPoint>],
+    steady: bool,
 ) -> Result<Vec<crate::loft_rails::Section>> {
-    let (given, runs) = open_runs(sections, joins, connectors)?;
+    let (given, runs) = open_runs(sections, joins, connectors, steady)?;
     Ok(given
         .into_iter()
         .zip(runs)
@@ -4494,10 +4559,11 @@ fn open_runs(
     sections: &[(Plane, Vec<Seg2>)],
     joins: Option<&[Vec<bool>]>,
     connectors: &[Vec<LoftPoint>],
+    steady: bool,
 ) -> Result<(Vec<OpenGiven>, Vec<Vec<solidcore_ops::sweep::LoftRun>>)> {
     // Without connectors, the sections as open lofts have always been paired (existing designs
     // keep their walls); with them, as solidcore matches them.
-    let given = if connectors.is_empty() { open_given(sections, joins) } else { open_given_matched(sections, joins, connectors)? };
+    let given = if connectors.is_empty() { open_given(sections, joins, steady) } else { open_given_matched(sections, joins, connectors, steady)? };
     let pieces: Vec<(Vec<solidcraft_geom::bspline::CurveN<4>>, Vec<bool>)> = given
         .iter()
         .map(|(plane, segs, joined)| {
@@ -4505,7 +4571,7 @@ fn open_runs(
             Ok((curves, joined.clone()))
         })
         .collect::<Result<_>>()?;
-    let runs = loft_runs(&pieces, joins.is_some())?;
+    let runs = loft_runs(&pieces, joins.is_some(), !steady)?;
     Ok((given, runs))
 }
 
@@ -4520,8 +4586,8 @@ fn runs_against(before: Option<(Vec3, Vec3)>, now: Option<(Vec3, Vec3)>) -> bool
     matches!((before, now), (Some((ps, pe)), Some((s, e))) if s.dist(ps) + e.dist(pe) > s.dist(pe) + e.dist(ps))
 }
 
-/// [`open_runs`]' pieces without connectors.
-fn open_given(sections: &[(Plane, Vec<Seg2>)], joins: Option<&[Vec<bool>]>) -> Vec<OpenGiven> {
+/// [`open_runs`]' pieces without connectors, `steady` as [`LoftShape::steady_halves`].
+fn open_given(sections: &[(Plane, Vec<Seg2>)], joins: Option<&[Vec<bool>]>, steady: bool) -> Vec<OpenGiven> {
     let mut given: Vec<OpenGiven> = Vec::with_capacity(sections.len());
     let mut prev: Option<(Vec3, Vec3)> = None;
     let mut offset = 0;
@@ -4536,7 +4602,7 @@ fn open_given(sections: &[(Plane, Vec<Seg2>)], joins: Option<&[Vec<bool>]>) -> V
         offset += chain.len();
         if pieces_are_runs {
             while segs.len() < most {
-                let Some(i) = segs.iter().enumerate().max_by(|a, c| a.1.0.length().total_cmp(&c.1.0.length())).map(|(i, _)| i) else { break };
+                let Some(i) = solidcore_ops::sweep::longest_loft_piece(segs.iter().map(|(s, _)| s.length()), !steady) else { break };
                 let Some(&(s, n)) = segs.get(i) else { break };
                 let (a, c) = s.split_half();
                 segs.splice(i..=i, [(a, n), (c, n)]);
@@ -4563,6 +4629,7 @@ fn open_matched(
     sections: &[(Plane, Vec<Seg2>)],
     joins: Option<&[Vec<bool>]>,
     connectors: &[Vec<LoftPoint>],
+    steady: bool,
 ) -> Result<solidcore_ops::sweep::LoftMatch> {
     let given: Vec<solidcore_ops::sweep::LoftSection> =
         sections.iter().map(|(plane, chain)| solidcore_ops::sweep::LoftSection { plane: *plane, segs: chain.clone() }).collect();
@@ -4576,7 +4643,7 @@ fn open_matched(
         })
         .collect();
     let (points, _) = Pins { connectors, guides: &[] }.ops(false);
-    let matched = solidcore_ops::sweep::match_open_loft_sections(&given, &flags, &points, crate::build::MAX_SEGS).map_err(|e| match e {
+    let matched = solidcore_ops::sweep::match_open_loft_sections(&given, &flags, &points, crate::build::MAX_SEGS, !steady).map_err(|e| match e {
         solidcore_ops::Error::Argument => {
             invalid("these loft sections cannot be matched (no pieces, a point that is not finite, or plane axes that are not a frame)")
         }
@@ -4594,8 +4661,13 @@ fn open_matched(
 /// (section after section as given) and whether it goes on the drawn curve of the piece before
 /// it, as solidcore says for that section. The sections may have different numbers of pieces;
 /// their runs, strip by strip, are as many.
-fn open_given_matched(sections: &[(Plane, Vec<Seg2>)], joins: Option<&[Vec<bool>]>, connectors: &[Vec<LoftPoint>]) -> Result<Vec<OpenGiven>> {
-    let matched = open_matched(sections, joins, connectors)?;
+fn open_given_matched(
+    sections: &[(Plane, Vec<Seg2>)],
+    joins: Option<&[Vec<bool>]>,
+    connectors: &[Vec<LoftPoint>],
+    steady: bool,
+) -> Result<Vec<OpenGiven>> {
+    let matched = open_matched(sections, joins, connectors, steady)?;
     let mut offset = 0;
     let mut out = Vec::with_capacity(sections.len());
     for ((plane, chain), m) in sections.iter().zip(matched.sections) {
@@ -4611,9 +4683,9 @@ fn open_given_matched(sections: &[(Plane, Vec<Seg2>)], joins: Option<&[Vec<bool>
 /// (built or not with connectors, the loft's pairing is the same): every connector given, and
 /// each joint between runs the loft pairs by itself. The sections' starts and ends pair as
 /// always and are left out.
-fn open_shown(sections: &[(Plane, Vec<Seg2>)], joins: &[Vec<bool>], connectors: &[Vec<LoftPoint>]) -> Result<Vec<LoftShown>> {
+fn open_shown(sections: &[(Plane, Vec<Seg2>)], joins: &[Vec<bool>], connectors: &[Vec<LoftPoint>], steady: bool) -> Result<Vec<LoftShown>> {
     let joins = Some(joins).filter(|j| !j.is_empty());
-    let matched = open_matched(sections, joins, connectors)?;
+    let matched = open_matched(sections, joins, connectors, steady)?;
     let ends = matched.shown.iter().map(|c| c.vertex).max().unwrap_or(0);
     let shown = matched.shown.into_iter().filter(|c| c.connector.is_some() || (c.vertex != 0 && c.vertex != ends)).collect();
     Ok(loft_shape::shown(shown, false))
@@ -4630,8 +4702,12 @@ fn reversed_joins(joined: &[bool]) -> Vec<bool> {
 /// of the piece before it) as solidcore's runs ([`solidcore_ops::sweep::loft_runs`]).
 ///
 /// `tangent` (the new rules) also makes the tangent joints between runs tangent across the
-/// sections where their proportions differ.
-fn loft_runs(sections: &[(Vec<solidcraft_geom::bspline::CurveN<4>>, Vec<bool>)], tangent: bool) -> Result<Vec<Vec<solidcore_ops::sweep::LoftRun>>> {
+/// sections where their proportions differ. `by_rounding` as solidcore's.
+fn loft_runs(
+    sections: &[(Vec<solidcraft_geom::bspline::CurveN<4>>, Vec<bool>)],
+    tangent: bool,
+    by_rounding: bool,
+) -> Result<Vec<Vec<solidcore_ops::sweep::LoftRun>>> {
     let given: Vec<solidcore_ops::sweep::LoftRunSection> = sections
         .iter()
         .map(|(curves, joins)| solidcore_ops::sweep::LoftRunSection {
@@ -4639,7 +4715,7 @@ fn loft_runs(sections: &[(Vec<solidcraft_geom::bspline::CurveN<4>>, Vec<bool>)],
             joins: joins.clone(),
         })
         .collect();
-    solidcore_ops::sweep::loft_runs(&given, false, tangent).map_err(|e| failed(format!("surface loft: the sections' curves: {e}")))
+    solidcore_ops::sweep::loft_runs(&given, false, tangent, by_rounding).map_err(|e| failed(format!("surface loft: the sections' curves: {e}")))
 }
 
 /// The most pieces one section of [`lofted_sheet_space`] takes.
@@ -4655,8 +4731,8 @@ fn too_many_pieces(n: usize) -> KernelError {
 /// it runs the way the one before it does, as runs ([`open_sections`]): with `joins`, a planar
 /// section's pieces joined where `joins` says they come from one sketch curve, a 3D section's
 /// within each 3D sketch curve of its path; without, every piece a run of its own. The caller
-/// has sent closed ones to [`closed_space_sections`].
-fn open_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool>]>) -> Result<Vec<crate::loft_rails::Section>> {
+/// has sent closed ones to [`closed_space_sections`]. `steady` as [`LoftShape::steady_halves`].
+fn open_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool>]>, steady: bool) -> Result<Vec<crate::loft_rails::Section>> {
     struct Raw {
         plane: Option<Plane>,
         items: Vec<(solidcraft_geom::bspline::CurveN<4>, Option<Seg2>, usize)>,
@@ -4708,7 +4784,7 @@ fn open_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool>]
             let mut lengths: Vec<f64> =
                 if sec.items.len() < most { sec.items.iter().map(|it| crate::loft_rails::curve_length(&it.0)).collect() } else { Vec::new() };
             while sec.items.len() < most {
-                let Some(i) = lengths.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i) else {
+                let Some(i) = solidcore_ops::sweep::longest_loft_piece(lengths.iter().copied(), !steady) else {
                     break;
                 };
                 let Some((c, seg_opt, k)) = sec.items.get(i).cloned() else { break };
@@ -4754,7 +4830,7 @@ fn open_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool>]
     }
     let pieces: Vec<(Vec<solidcraft_geom::bspline::CurveN<4>>, Vec<bool>)> =
         raw.iter().map(|sec| (sec.items.iter().map(|(c, _, _)| c.clone()).collect(), sec.joined.clone())).collect();
-    let runs = loft_runs(&pieces, joins.is_some())?;
+    let runs = loft_runs(&pieces, joins.is_some(), !steady)?;
     Ok(raw
         .into_iter()
         .zip(runs)
@@ -4915,9 +4991,10 @@ fn space_connected_match(
     sections: &[SpaceLoftSection],
     joins: &[Vec<bool>],
     connectors: &[Vec<SpaceLoftPoint>],
+    steady: bool,
 ) -> Result<(Vec<solidcore_ops::sweep::LoftSpaceSection>, solidcore_ops::sweep::LoftSpaceMatch)> {
     let SpaceMatchInput { given, flags, points } = space_match_input(sections, joins, connectors)?;
-    let matched = match solidcore_ops::sweep::match_open_space_loft_sections(&given, &flags, &points, crate::build::MAX_SEGS) {
+    let matched = match solidcore_ops::sweep::match_open_space_loft_sections(&given, &flags, &points, crate::build::MAX_SEGS, !steady) {
         Ok(solidcore_ops::sweep::LoftSpaceMatched::Matched(m)) => m,
         Ok(solidcore_ops::sweep::LoftSpaceMatched::Refused(r)) => return Err(loft_shape::refusal(&r, sections.len(), false)),
         Ok(solidcore_ops::sweep::LoftSpaceMatched::TooLarge) => return Err(loft_shape::refuse_resplit()),
@@ -5033,6 +5110,7 @@ fn space_loft_points(
 /// match finds by itself (`None`), with its point on every section in loft order: in space, and as
 /// the piece of the section's path (of a planar section, the segment) and the fraction of it. The
 /// sections' starts and ends pair as always and are left out, as [`open_shown`] leaves them out.
+/// `steady` as [`LoftShape::steady_halves`].
 ///
 /// # Errors
 /// As [`loft_sheet_space_connected`] for sections and connectors it refuses.
@@ -5040,8 +5118,9 @@ pub fn loft_space_shown(
     sections: &[SpaceLoftSection],
     joins: &[Vec<bool>],
     connectors: &[Vec<SpaceLoftPoint>],
+    steady: bool,
 ) -> Result<Vec<(Option<usize>, Vec<SpaceLoftPoint>)>> {
-    let (given, matched) = space_connected_match(sections, joins, connectors)?;
+    let (given, matched) = space_connected_match(sections, joins, connectors, steady)?;
     let places = space_span_places(sections, &given)?;
     let ends = matched.shown.iter().map(|c| c.vertex).max().unwrap_or(0);
     matched
@@ -5063,12 +5142,13 @@ pub fn loft_space_paired(
     joins: &[Vec<bool>],
     connectors: &[Vec<SpaceLoftPoint>],
     (section, piece, fraction): (usize, usize, f64),
+    steady: bool,
 ) -> Result<Option<Vec<SpaceLoftPoint>>> {
     let SpaceMatchInput { given, flags, points } = space_match_input(sections, joins, connectors)?;
     let places = space_span_places(sections, &given)?;
     let found = places.get(section).zip(given.get(section)).and_then(|(places, sec)| space_span_point(places, &sec.spans, piece, fraction));
     let Some(at) = found else { return Ok(None) };
-    solidcore_ops::sweep::space_loft_paired_points(&given, &flags, &points, section, at, crate::build::MAX_SEGS)
+    solidcore_ops::sweep::space_loft_paired_points(&given, &flags, &points, section, at, crate::build::MAX_SEGS, !steady)
         .map_err(|e| crate::body::ops_failure("loft pairing", e))?
         .map(|pair| {
             let mut points = space_loft_points(&pair, &given, &places)?;
@@ -5088,7 +5168,7 @@ pub fn loft_space_paired(
 /// before it does, cut at its connector points, and given as many runs in every strip between
 /// them; the walls run through the sections' own curves, exactly. `faced` as in
 /// [`loft_sheet_space_with_rails`] and its legacy sides, `homogeneous_spacing` as
-/// [`LoftShape::homogeneous_spacing`].
+/// [`LoftShape::homogeneous_spacing`], `steady` as [`LoftShape::steady_halves`].
 ///
 /// # Errors
 /// As [`loft_sheet_space_with_rails_joined`]; invalid input for a connector point off its section
@@ -5101,8 +5181,9 @@ pub fn loft_sheet_space_connected(
     connectors: &[Vec<SpaceLoftPoint>],
     faced: bool,
     homogeneous_spacing: bool,
+    steady: bool,
 ) -> Result<Body> {
-    let (given, matched) = space_connected_match(sections, joins, connectors)?;
+    let (given, matched) = space_connected_match(sections, joins, connectors, steady)?;
     // The matched pieces as exact curves, each numbered by the given piece it is part of
     // (section after section), and joined to the piece before as solidcore says.
     let mut offset = 0usize;
@@ -5115,7 +5196,7 @@ pub fn loft_sheet_space_connected(
         offset += g.spans.len();
         pieces.push((curves, joined));
     }
-    let runs = loft_runs(&pieces, true)?;
+    let runs = loft_runs(&pieces, true, !steady)?;
     let mut lofted_sections: Vec<crate::loft_rails::Section> = numbered
         .iter()
         .zip(runs)
@@ -6280,9 +6361,22 @@ pub fn emboss_slab_under(
     Ok(crate::ops::join_pieces(slabs)?.ok_or(NoCroppedSlab::NoPiece))
 }
 
+/// The same body with its edges listed the other way round, its loops naming each by its new place.
+#[cfg(test)]
+pub(crate) fn list_edges_backwards(record: &mut Brep) {
+    let last = u32::try_from(record.edges.len().saturating_sub(1)).unwrap_or(u32::MAX);
+    record.edges.reverse();
+    for l in record.faces.iter_mut().flat_map(|f| f.loops.iter_mut()) {
+        if let b::Loop::Edges { edges } = l {
+            edges.iter_mut().for_each(|used| used.edge = last - used.edge);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::smooth_edges::{closes_smoothly, runs_down_its_face};
     use crate::{box_solid, cylinder, measure, trim};
     use cad_geom::det::DetMath;
     use solidcore_ops::eval_surface::ExactSurface;
@@ -6307,7 +6401,7 @@ mod tests {
         let both = [section(10.0009, 0.0), section(10.0, 20.0)];
         let joins = [vec![], vec![]];
         for (k, x) in [(1, 15.0), (0, 15.00045)] {
-            let pair = loft_space_paired(&both, &joins, &[], (k, 1, 0.5)).unwrap().unwrap();
+            let pair = loft_space_paired(&both, &joins, &[], (k, 1, 0.5), false).unwrap().unwrap();
             let [low, high] = pair.as_slice() else { panic!("{pair:?}") };
             assert_eq!((low.piece, high.piece), (1, 1));
             assert!((low.at.x - x).abs() < 1e-9 && (high.at.x - x).abs() < 1e-9, "{pair:?}");
@@ -6329,11 +6423,135 @@ mod tests {
         let joins = [vec![], vec![]];
         for k in [0, 1] {
             for asked in [0.0, 0.1, 0.25, 0.5, 0.9, 1.0] {
-                let pair = loft_space_paired(&both, &joins, &[], (k, 1, asked)).unwrap().unwrap();
+                let pair = loft_space_paired(&both, &joins, &[], (k, 1, asked), false).unwrap().unwrap();
                 assert_eq!((pair[k].piece, pair[k].fraction), (1, asked), "{pair:?}");
-                let back = loft_space_paired(&both, &joins, &[], (1 - k, pair[1 - k].piece, pair[1 - k].fraction)).unwrap().unwrap();
+                let back = loft_space_paired(&both, &joins, &[], (1 - k, pair[1 - k].piece, pair[1 - k].fraction), false).unwrap().unwrap();
                 assert_eq!(back[k].piece, 1, "{back:?}");
                 assert!((back[k].fraction - asked).abs() < 1e-6, "{asked}: {pair:?} {back:?}");
+            }
+        }
+    }
+
+    /// A pick skips the edges whose box is too far, and takes the same edge at the same distance as
+    /// measuring every edge does: on a rod with a cross hole (circles, lines and splines), at points
+    /// on each edge, beside it, at its ends, and out of reach of all of them.
+    #[test]
+    fn a_pick_that_skips_far_edges_takes_the_edge_that_measuring_all_of_them_gives() {
+        let rod = cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 10.0, 60.0).unwrap();
+        let drill = cylinder(Vec3::new(-20.0, 0.7, 30.0), Vec3::new(1.0, 0.0, 0.0), 3.0, 40.0).unwrap();
+        let body = crate::boolean(&rod, &drill, crate::BoolOp::Cut).unwrap().unwrap();
+        let (record, reach) = (body.record(), body.size() * 0.05 + 1e-6);
+        let on = reach * 2e-8 + 1e-9;
+        let every = |p: Vec3, rims: Option<&Brep>| {
+            let mut best: Option<NearEdge> = None;
+            for (index, e) in record.edges.iter().enumerate() {
+                let Some((distance, inside)) = edge_from_point(e, p, on) else { continue };
+                let found = NearEdge { distance, inside, index };
+                if best.as_ref().is_none_or(|b| found.comes_before(b, on, rims)) {
+                    best = Some(found);
+                }
+            }
+            best.filter(|b| b.distance <= reach).map(|b| (b.distance, b.index))
+        };
+        let mut found = 0;
+        for e in &record.edges {
+            let c = ExactCurve::read(e.parameters()).unwrap();
+            for u in [0.0, 0.001, 0.2, 0.5, 0.9, 1.0] {
+                let q = c.point(e.interval[0] + (e.interval[1] - e.interval[0]) * u).unwrap();
+                for off in [0.0, 1e-4, 0.5, 2.0, 1000.0] {
+                    let p = q + Vec3::new(0.6, -0.48, 0.64) * off;
+                    let got = nearest_record_edge(record, p, reach);
+                    assert_eq!(got, every(p, None), "{p:?}");
+                    assert_eq!(nearest_rim_edge(record, p, reach), every(p, Some(record)), "{p:?}");
+                    found += usize::from(got.is_some());
+                }
+            }
+        }
+        assert!(found >= 12 * record.edges.len(), "{found} picks of {} edges", record.edges.len());
+        assert_eq!(nearest_record_edge(record, Vec3::new(1000.0, 0.0, 0.0), reach), None);
+    }
+
+    /// Where a seam ends on a rim, both are at no distance: the pick takes the rim, whichever comes
+    /// first in the body's list (#41013). On a cone, a turned vase of three
+    /// cones, a cylinder and a ball cut flat at both ends, and on a tube open at both ends, whose rims have one face.
+    /// Off the rim along the seam, the seam is nearer and is taken.
+    #[test]
+    fn a_pick_where_a_seam_meets_a_rim_takes_the_rim() {
+        let (o, z) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        let turned = |pts: &[[f64; 2]]| crate::build::revolve_about_axis(o, -z, pts).pop().unwrap();
+        let cone = turned(&[[0.0, 0.0], [13.685, 0.0], [6.883555, 20.722], [0.0, 20.722]]);
+        let vase = turned(&[[0.0, 0.0], [8.0, 0.0], [12.0, 9.0], [5.0, 20.0], [7.0, 24.0], [0.0, 24.0]]);
+        let post = cylinder(o, z, 5.0, 10.0).unwrap();
+        let ball = crate::sphere(o, 10.0).unwrap();
+        let slab = cylinder(Vec3::new(0.0, 0.0, -6.0), z, 30.0, 14.0).unwrap();
+        let ball = crate::boolean(&ball, &slab, crate::BoolOp::Intersect).unwrap().unwrap();
+        let circle = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 5.0, start: 0.0, sweep: std::f64::consts::TAU }];
+        let tube = crate::extrude_sheet(&Plane::XY, &[circle], 0.0, 10.0).unwrap();
+        for (name, body) in [("cone", cone), ("vase", vase), ("cylinder", post), ("ball", ball), ("tube", tube)] {
+            let reach = body.size() * 0.05 + 1e-6;
+            let mut record = crate::native::brep_record(&body).unwrap();
+            let seams: Vec<[Vec3; 3]> = record
+                .edges
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| runs_down_its_face(&record, *i))
+                .map(|(_, e)| {
+                    let c = ExactCurve::read(e.parameters()).unwrap();
+                    let [a, b] = e.interval;
+                    [a, b, 0.5 * (a + b)].map(|t| c.point(t).unwrap())
+                })
+                .collect();
+            assert_eq!(seams.len(), if name == "vase" { 3 } else { 1 }, "{name}");
+            for _ in 0..2 {
+                for [a, b, middle] in &seams {
+                    let taken = |p: Vec3| nearest_rim_edge(&record, p, reach).unwrap().1;
+                    for end in [a, b] {
+                        let rim = taken(*end);
+                        assert!(!closes_smoothly(&record, rim), "{name} at {end:?}: {:?}", record.edges.get(rim));
+                    }
+                    assert!(closes_smoothly(&record, taken(*middle)), "{name}");
+                }
+                list_edges_backwards(&mut record);
+            }
+        }
+    }
+
+    /// The side of an extruded closed curve is one face that meets itself at an upright edge, 10 high.
+    /// The curve is a quartic from (0, 0) round (12, 0) and back, leaving along (0, -1) and coming back
+    /// along (-x, -5): it turns by atan(x / 5) at (0, 0). Smooth, or off by 0.23 degrees, the upright edge is a
+    /// seam and the pick at its ends takes the outline. A corner of 1.15 degrees, 45 degrees or the drop's 90 is
+    /// a real edge: there the pick takes the first of the edges, as between any others, whatever their order.
+    #[test]
+    fn a_sharp_edge_between_a_face_and_itself_is_picked_as_any_other_edge() {
+        for (x, corner) in [(0.0, false), (0.02, false), (0.1, true), (5.0, true), (f64::INFINITY, true)] {
+            let last = if x.is_finite() { Vec2::new(x, 5.0) } else { Vec2::new(5.0, 0.0) };
+            let mut p = [Vec2::new(0.0, 0.0); solidcore_record::MAX_BEZIER_CTRL];
+            for (slot, q) in p.iter_mut().zip([Vec2::new(0.0, 0.0), Vec2::new(0.0, -5.0), Vec2::new(12.0, 0.0), last, Vec2::new(0.0, 0.0)]) {
+                *slot = q;
+            }
+            let outline = Region2 { outer: solidcore_record::Loop2 { segs: vec![Seg2::Bezier { n: 4, p }] }, holes: Vec::new() };
+            let body = crate::build::extrude(&Plane::XY, &[outline], 0.0, 10.0).unwrap().pop().unwrap();
+            let reach = body.size() * 0.05 + 1e-6;
+            let mut record = crate::native::brep_record(&body).unwrap();
+            for _ in 0..2 {
+                let own: Vec<usize> = (0..record.edges.len())
+                    .filter(|&i| matches!(record.edges.get(i).map(|e| e.uses.as_slice()), Some([a, b]) if a.face == b.face))
+                    .collect();
+                let [upright] = own.as_slice() else { panic!("{x}: {own:?}") };
+                assert_eq!(closes_smoothly(&record, *upright), !corner, "{x}");
+                assert_eq!(runs_down_its_face(&record, *upright), !corner, "{x}");
+                for z in [0.0, 10.0] {
+                    let at = Vec3::new(0.0, 0.0, z);
+                    let first = |seam: bool| {
+                        let there = |i: &usize| record.edges.get(*i).and_then(|e| edge_from_point(e, at, 1e-9)).is_some_and(|(d, _)| d < 1e-9);
+                        (0..record.edges.len()).filter(there).find(|i| seam || i != upright)
+                    };
+                    let taken = nearest_rim_edge(&record, at, reach).map(|(_, i)| i);
+                    assert!(taken.is_some());
+                    assert_eq!(taken, first(corner), "{x} at {z}");
+                }
+                assert_eq!(nearest_rim_edge(&record, Vec3::new(0.0, 0.0, 5.0), reach).map(|(_, i)| i), Some(*upright), "{x}");
+                list_edges_backwards(&mut record);
             }
         }
     }

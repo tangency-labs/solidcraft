@@ -313,8 +313,6 @@ impl eframe::App for App {
         #[cfg(unix)]
         if system_quit::requested() {
             self.solve.force_close();
-            // Nor about the background programs still at work (update::at_quit).
-            solidcraft_ui_egui::update::at_quit::system_quit(&mut self.solve);
         }
         #[cfg(target_os = "windows")]
         self.reconcile_gl_titlebar(ctx);
@@ -443,7 +441,7 @@ impl eframe::App for App {
         #[cfg(target_os = "windows")]
         {
             let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
-            if let Some(delay) = self.wheel_gestures.update(raw, now, solidcraft_ui_egui::prefs::BrowserScrollWheel::Automatic) {
+            if let Some(delay) = self.wheel_gestures.update(raw, now, self.solve.preferences.browser_scroll_wheel) {
                 ctx.request_repaint_after(delay);
             }
         }
@@ -3662,7 +3660,7 @@ mod prefs_writer_tests {
         let now = Instant::now();
         assert_eq!(writer.store(&mut disk, app.prefs(), now), None);
         assert_eq!(disk.flushes, 0, "the settings read at start are not written again");
-        app.preferences.navigator_style = NavigatorStyle::Custom;
+        app.preferences.navigation.navigator_style = NavigatorStyle::Custom;
         app.preferences.display_quality = "fine".into();
         assert!(writer.due(true, now), "a frame with input is checked");
         assert_eq!(writer.store(&mut disk, app.prefs(), now), None);
@@ -3674,7 +3672,7 @@ mod prefs_writer_tests {
         let mut next = new_app();
         let stored = solidcraft_ui_egui::prefs::stored(|k| disk.flushed.get(k).cloned()).expect("settings on disk");
         next.load_prefs(&stored);
-        assert_eq!(next.preferences.navigator_style, NavigatorStyle::Custom);
+        assert_eq!(next.preferences.navigation.navigator_style, NavigatorStyle::Custom);
         assert_eq!(next.preferences.display_quality, "fine");
         assert!(disk.flushed.contains_key(STORAGE_KEY));
     }

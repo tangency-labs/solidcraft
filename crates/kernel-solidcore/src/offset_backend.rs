@@ -742,6 +742,12 @@ pub(crate) fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<(Body
     let (sb, order) = smlib_operand_ordered(b)?;
     let picked = picked_faces(NAME, b, &sb, order.as_ref(), at, true)?;
     let tagged = sb.tagged(0).map_err(|e| failed(NAME, "tag", e))?;
+    // (only a body the boolean made of touching solids taken a few at a time is asked for the face meant)
+    let apart = solidcore_ops::boolean::kept_so_far();
+    let one_meant = |moved: &Body| match solidcore_ops::boolean::kept_so_far() == apart {
+        true => Ok(()),
+        false => crate::swept_face::one_meant(NAME, b, &picked.input, at, [distance; 2], moved),
+    };
     let kept: Vec<usize> = KEPT_ROUNDS.with(|r| r.borrow().iter().copied().filter(|&f| f < b.face_count()).collect());
     let kept = match order.as_ref() {
         Some(order) => in_smlib_order(NAME, &kept, order)?,
@@ -752,11 +758,16 @@ pub(crate) fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<(Body
         Ok(r) => r,
         Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => return Err(e),
         // (no round is told of here: the kernel extended none)
-        Err(e) => return crate::swept_face::instead(NAME, b, &picked.input, distance)?.map(|moved| (moved, picked.input)).ok_or(e),
+        Err(e) => {
+            let moved = crate::swept_face::instead(NAME, b, &picked.input, distance)?.ok_or(e)?;
+            one_meant(&moved)?;
+            return Ok((moved, picked.input));
+        }
     };
     let (r, h) = finish_run(NAME, b, &sb, order, r)?;
     let mut moved = moved_faces(r, h, b, &picked.input);
     if let Some(settled) = crate::swept_face::settled(NAME, b, &picked.input, Some(distance), &moved)? {
+        one_meant(&settled)?;
         moved = settled;
     }
     // (on the settled body too: the same faces moved, beside the same rounds)
@@ -803,7 +814,12 @@ pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: V
     let mut moved = moved_faces(r, h, b, &[chosen]);
     // Not turned, a flat face moves by the part of the motion along its normal.
     let along = b.planar_face(chosen).filter(|_| angle == 0.0).map(|plane| plane.height(plane.origin + translate));
+    let apart = solidcore_ops::boolean::kept_so_far();
     if let Some(settled) = crate::swept_face::settled(NAME, b, &[chosen], along, &moved)? {
+        if let Some(along) = along.filter(|_| solidcore_ops::boolean::kept_so_far() != apart) {
+            // (moved the same way, a face that lies on this one goes into its own solid where this goes out)
+            crate::swept_face::one_meant(NAME, b, &[chosen], &[at], [along, -along], &settled)?;
+        }
         moved = settled;
     }
     Ok(moved.with_split_lines(b.splits.clone()).inherit_regularization_protection(b))

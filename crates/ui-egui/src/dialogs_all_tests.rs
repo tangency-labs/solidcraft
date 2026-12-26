@@ -2507,7 +2507,19 @@ form_case!(surface_ruled, "surface.ruled", ["Distance", "Type", "Corners"]);
 form_case!(surface_stitch, "surface.stitch", ["Tolerance"]);
 form_case!(surface_fair, "surface.fair", ["ui.fair_strength", "ui.fair_iterations", "Tolerance"]);
 form_case!(surface_match, "surface.match", ["Continuity"]);
-form_case!(surface_fillet, "surface.fillet", ["Type", "Radius", "ui.trim"]);
+/// Surface Fillet with no hold line picked: the type is chosen and the radius typed.
+#[test]
+fn surface_fillet() {
+    check_form_with("surface.fillet", &["Type", "Radius", "ui.trim"], &[], |d| d.inputs[2].items.clear());
+}
+/// Surface Fillet with a hold line picked: the line sets the radius, and its round is circular, so there
+/// is no Radius and no Type row.
+#[test]
+fn surface_fillet_with_a_hold_line() {
+    check_form_with("surface.fillet", &["ui.trim"], &["Type", "Radius"], |d| {
+        assert!(!d.inputs[2].items.is_empty(), "the representative fills the hold line")
+    });
+}
 form_case!(surface_chamfer, "surface.chamfer", ["Chamfer Type", "Distance", "ui.trim"]);
 /// Surface Chamfer asks which surface is the reference only where its two sizes differ (#32436).
 #[test]
@@ -4861,7 +4873,7 @@ fn pattern_skip_uses_the_viewports_selection_shape_modifiers_and_navigation() {
     assert_eq!(skipped(&h), [4], "the toggle modifier can restore a boxed marker");
     h.step(&json!({"click": two})).unwrap();
 
-    h.app.preferences.nav = "alias".into();
+    h.app.preferences.navigation.nav = "alias".into();
     let camera = h.app.cam;
     h.step(&json!({"drag": diagonal, "shift": true, "alt": true})).unwrap();
     assert_ne!(h.app.cam, camera, "Alias's navigation chord still moves the view");
@@ -5756,7 +5768,7 @@ fn coil_revolutions_arrows_step_whole_turns() {
 fn chamfer_paste_fixture() -> Harness {
     let mut h = Harness::new();
     h.app.home.open = false;
-    h.app.preferences.nav = "blender".into();
+    h.app.preferences.navigation.nav = "blender".into();
     h.call("ui.view", json!({"view":"front"}));
     h.step(&json!({"start":"solid.chamfer"})).unwrap();
     h.frames(4);
