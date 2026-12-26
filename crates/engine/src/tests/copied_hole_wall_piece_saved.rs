@@ -475,9 +475,9 @@ fn a_pick_where_two_pieces_of_a_merged_side_lie_on_each_other_stays_on_the_one_t
 }
 
 /// #35622: that side of the plate picked right of the joint for something other than a change to the body: a plane midway
-/// to the far side, the plate's outline projected into a sketch, a joint, and the length of its edge in a drawing. Once the
-/// corner moves up by 3, each is where it is in a plate drawn so from the start: on the sloped piece,
-/// `sqrt(35 * 35 + 3 * 3)` = 35.128 long. Each was put on the other piece, 55 long, without a word.
+/// to the far side, a turn about its edge, the plate's outline projected into a sketch, a joint, and the length of its edge
+/// in a drawing. Once the corner moves up by 3, each is where it is in a plate drawn so from the start: on the sloped
+/// piece, `sqrt(35 * 35 + 3 * 3)` = 35.128 long. Each was put on the other piece, 55 long, without a word.
 #[test]
 fn a_plane_a_projection_a_joint_and_a_dimension_on_a_merged_side_stay_on_the_piece_picked() {
     let built = |y: f64, kind: &str| {
@@ -496,6 +496,11 @@ fn a_plane_a_projection_a_joint_and_a_dimension_on_a_merged_side_stay_on_the_pie
                 let between = json!({"a": {"face": on(3.0)}, "b": {"face": [40, 24, 3]}, "name": "Middle"});
                 [vec![("construct.plane.midplane", between)], round("Middle").to_vec()].concat()
             }
+            "turn" => vec![
+                ("sketch.create", json!({"plane": "XY", "name": "T"})),
+                ("sketch.circle.center", json!({"center": [0, -120], "radius": 3})),
+                ("solid.revolve", json!({"sketch": "T", "profiles": "all", "axis": {"edge": on(0.0)}, "angle": 90, "operation": "new"})),
+            ],
             "projected face" => {
                 let extrude = json!({"sketch": "T", "profiles": "all", "distance": 2, "operation": "new"});
                 [project("XZ", json!({"face": on(3.0)})).to_vec(), vec![("solid.extrude", extrude)]].concat()
@@ -518,7 +523,7 @@ fn a_plane_a_projection_a_joint_and_a_dimension_on_a_merged_side_stay_on_the_pie
         };
         plate_with_a_merged_side(y, &steps)
     };
-    for kind in ["plane", "projected face", "projected edge", "joint", "dimension"] {
+    for kind in ["plane", "turn", "projected face", "projected edge", "joint", "dimension"] {
         let (mut s, mut drawn_so) = (built(-44.0, kind), built(-41.0, kind));
         run(&mut s, "sketch.move_point", json!({"sketch": "S", "point": "l1.start", "to": [45, -41]}));
         let (got, want) = (measured(&mut s), measured(&mut drawn_so));

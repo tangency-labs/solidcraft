@@ -553,8 +553,7 @@ fn edge_name_on(b: &ModelBody, at: Vec3) -> Option<(f64, String)> {
     if !(dist.is_finite() && dist <= reach) {
         return None;
     }
-    let name = crate::naming::edge_name_index(b).names.get(edge).filter(|n| !n.is_empty()).cloned()?;
-    Some((dist, name))
+    Some((dist, b.picked_edge_name(edge, at)?))
 }
 
 /// Does `at` lie on the surface of a mesh body, within the pick tolerance? Only mesh bodies:
