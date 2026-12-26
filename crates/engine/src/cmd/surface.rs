@@ -8554,6 +8554,126 @@ mod tests {
         assert!((area(&s, "Sheet") - 300.0).abs() < 1e-6, "{}", area(&s, "Sheet"));
     }
 
+    /// The scripts of #38413: a target that crosses the sheet itself never makes it shorter. The
+    /// flat sheet x = 0…20, 20 high, its edge x = 20 extended up to x = 25 is 25 · 20 = 500; up to
+    /// x = 15, which meets the sheet and nothing past its edge, it is refused with that reason and
+    /// stays 20 · 20 = 400. The half cylinder of radius 10 and 20 high, its edge at (0, −10)
+    /// extended up to the plane y = −9, meets the plane in the sheet and again acos 0.9 past the
+    /// edge: 10 · 20 · (π + acos 0.9) = 718.524, the same undone, redone, and reopened.
+    #[test]
+    fn extend_up_to_a_plane_crossing_the_sheet_keeps_it_whole() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "As"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "As", "curves": ["l1"], "distance": 20, "body_name": "A"}));
+        let up_to = |x: f64| json!({"body": "A", "edges": [[20, 0, 10]], "up_to": {"origin": [x, 0, 0], "normal": [1, 0, 0]}});
+        let before = s.doc.features.len();
+        let e = s.execute("surface.extend", &up_to(15.0)).unwrap_err().to_string();
+        assert!(e.contains("the target crosses the sheet itself"), "{e}");
+        assert_eq!(s.doc.features.len(), before);
+        assert!((area(&s, "A") - 400.0).abs() < 1e-6, "{}", area(&s, "A"));
+        run(&mut s, "surface.extend", up_to(25.0));
+        assert!((area(&s, "A") - 500.0).abs() < 1e-6, "{}", area(&s, "A"));
+
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "As"}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [0, -10], "sweep": 180}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "As", "curves": ["a1"], "distance": 20, "body_name": "A"}));
+        run(&mut s, "surface.extend", json!({"body": "A", "edges": [[0, -10, 10]], "up_to": {"origin": [0, -9, 0], "normal": [0, 1, 0]}}));
+        let want = 200.0 * (std::f64::consts::PI + 0.9f64.det_acos());
+        assert!((area(&s, "A") - want).abs() < want * 1e-6, "{} vs {want}", area(&s, "A"));
+        assert_eq!(s.world_state().unwrap().body("A").unwrap().body.face_count(), 1);
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.redo", json!({}));
+        assert!((area(&s, "A") - want).abs() < want * 1e-6, "{} vs {want}", area(&s, "A"));
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!((area(&cold, "A") - want).abs() < want * 1e-6, "{} vs {want}", area(&cold, "A"));
+    }
+
+    /// A plane that crosses the sheet and meets its extension far round (#38413). The arc of radius
+    /// R = √(6.42377² + 7.94881²) = 10.22 turns 111.2° from 51.057° to 162.257°, extruded 28.89. The
+    /// plane lies 2.05174 · 0.92080 + 0.86908 · 0.39004 = 2.22821 from the axis along 22.957°, so it
+    /// crosses at 22.957° ± acos(2.22821 / 10.22) = 22.957° ± 77.407°: 100.364°, in the sheet, and
+    /// 305.550°, 143.293° past the edge at 162.257°. The sheet turns 111.2° + 143.293° = 254.493° =
+    /// 4.441741 in all: 10.22 · 28.89 · 4.441741 = 1311.449.
+    #[test]
+    fn extend_up_to_a_plane_crossing_the_sheet_goes_far_round() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"name": "S", "plane": "XY"}));
+        let start = [6.423766449139032, 7.948812779712182];
+        run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": start, "sweep": 111.2}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["a1"], "distance": 28.89, "body_name": "A"}));
+        let up_to = json!({"origin": [2.051735067828868, 0.8690843659305535, 0], "normal": [0.920799257395214, 0.3900368284924161, 0]});
+        let edge = [-9.733859126409376, 3.114544349855517, 14.445];
+        run(&mut s, "surface.extend", json!({"body": "A", "edges": [edge], "up_to": up_to}));
+        assert!((area(&s, "A") - 1311.449).abs() < 1e-3, "{}", area(&s, "A"));
+        assert_eq!(s.world_state().unwrap().body("A").unwrap().body.face_count(), 1);
+    }
+
+    /// A plane that crosses the picked edge itself (#38413): the sheet ends on it, longer on one side
+    /// and trimmed on the other.
+    ///
+    /// The flat sheet runs from (0.4, −1.1) along (21.3, 4.3), 17.3 high, its end trimmed on a slant
+    /// from 15.270 at the bottom to 22.190 at the top. The plane stands square to it at (18.65339,
+    /// 3.76571) · (21.3, 4.3) / 21.72970 = 19.02971, between the two: 19.02971 · 17.3 = 329.21386.
+    ///
+    /// The arc of radius 11.4 turns 60° from 20° to 80°, 17.3 high: 206.52830. The plane leans, and
+    /// crosses the edge at mid-height, 0.0001 mm before it there, turned as far past it above as it
+    /// falls short below: 0.0001 · 17.3 = 0.00173 less, 206.52657. It meets the cylinder again on the
+    /// other side, to which the sheet must not go round (826.115).
+    #[test]
+    fn extend_up_to_a_plane_across_the_picked_edge_ends_the_sheet_on_it() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[0.4, -1.1], [21.7, 3.2]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": 17.3, "body_name": "A"}));
+        let end = [18.759324764339286, 2.606342558059105, 8.65];
+        let slant = json!({"origin": end, "normal": [0.9101161372581631, 0.18373236573756346, -0.3713906763541038]});
+        run(&mut s, "surface.trim", json!({"body": "A", "plane": slant, "keep": [16.308762067955357, 2.111628023108359, 8.65]}));
+        let up_to = json!({"origin": [19.053392287905357, 2.6657083022531944, 8.65], "normal": [0.9802250785535711, 0.19788581398029842, 0.0]});
+        run(&mut s, "surface.extend", json!({"body": "A", "edges": [end], "up_to": up_to}));
+        assert!((area(&s, "A") - 329.21386).abs() < 1e-4, "{}", area(&s, "A"));
+        assert_eq!(s.world_state().unwrap().body("A").unwrap().body.face_count(), 1);
+
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        let start = [11.712495876959357, 5.899029633912623];
+        run(&mut s, "sketch.arc.center_point", json!({"center": [1, 2], "start": start, "sweep": 60.0}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["a1"], "distance": 17.3, "body_name": "A"}));
+        let up_to = json!({"origin": [2.979687706178308, 13.226791019521405, 8.65], "normal": [-0.9724391899508453, 0.17146726628661807, 0.15799050110667284]});
+        run(&mut s, "surface.extend", json!({"body": "A", "edges": [[2.9795892254030067, 13.226808384339172, 8.65]], "up_to": up_to}));
+        assert!((area(&s, "A") - 206.52657).abs() < 1e-4, "{}", area(&s, "A"));
+        assert_eq!(s.world_state().unwrap().body("A").unwrap().body.face_count(), 1);
+    }
+
+    /// `extend-crossed-sheet-cut-short-0.69.0.sc`, saved by SolidCraft 0.69.0: the parabola
+    /// y = x²/20 over x = 0…10 (a conic, rho 0.5) extruded 10 as the sheet `A`, its edge x = 0
+    /// extended up to the plane y = 0.45. The parabola meets the plane at x = ±3, and 0.69.0 cut the
+    /// sheet itself at x = 3: 10 · (arc(10) − arc(3)) = 84.335, less than the 114.779 before the
+    /// step (#38413). With arc(x) the parabola's length from x = 0, the whole sheet and its
+    /// extension to x = −3 are 10 · (arc(10) + arc(3)) = 145.223. The design opens as saved, the
+    /// note says that A came out differently, and Undo shows the extended sheet.
+    #[test]
+    fn a_sheet_0_69_0_cut_short_at_a_plane_that_crosses_it_is_extended_after_undo() {
+        let arc = |x: f64| 0.5 * x * (1.0 + x * x / 100.0).sqrt() + 5.0 * (x / 10.0).det_asinh();
+        let (saved, rebuilt) = (10.0 * (arc(10.0) - arc(3.0)), 10.0 * (arc(10.0) + arc(3.0)));
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extend-crossed-sheet-cut-short-0.69.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        assert!((area(&s, "A") - saved).abs() < saved * 1e-9, "shown as 0.69.0 saved it: {} vs {saved}", area(&s, "A"));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("A came out differently") && said.contains("Undo"), "{said}");
+        assert!((area(&s, "A") - saved).abs() < saved * 1e-9, "kept as saved: {} vs {saved}", area(&s, "A"));
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        assert!((area(&s, "A") - rebuilt).abs() < rebuilt * 1e-6, "rebuilt: {} vs {rebuilt}", area(&s, "A"));
+    }
+
     /// The script of #31077: the sheet 0…20 × 0…20 extended up to the whole box `Stop` (x 30…34,
     /// y 5…11, z −2…2), which stands in front of the middle of its edge x = 20 only: the plane of
     /// the face it meets first, x = 30, is extended across the whole edge, 20 × 30 = 600, as up

@@ -1267,25 +1267,45 @@ pub fn split_faces_where_crossed(body: &Body, faces: &[usize], tool: &SplitTool)
 /// without cutting any through is an error), with the body face each face of the result came
 /// from: `None` where the tool misses every listed face; every other failure is an error.
 pub(crate) fn split_if_crossed(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<Option<(Body, Vec<usize>)>> {
-    split_or_none(body, faces, tool, true).map(|s| s.map(|(b, map, _)| (b, map)))
+    split_or_none(body, faces, tool, Some((body, faces))).map(|s| s.map(|(b, map, _)| (b, map)))
 }
 
 /// [`split_if_crossed`] with a face tool as it stands, never continued: for a question asked of
 /// the face as it is (Mutual Trim's probes of a sheet of several surfaces).
 pub(crate) fn split_if_crossed_as_it_is(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<Option<(Body, Vec<usize>)>> {
-    split_or_none(body, faces, tool, false).map(|s| s.map(|(b, map, _)| (b, map)))
+    split_or_none(body, faces, tool, None).map(|s| s.map(|(b, map, _)| (b, map)))
 }
 
 /// [`split_if_crossed`], with for each listed face how many faces it became besides itself (0:
 /// the tool missed it).
 pub(crate) fn split_counted_if_crossed(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<Option<(Body, Vec<usize>, Vec<usize>)>> {
-    split_or_none(body, faces, tool, true)
+    split_or_none(body, faces, tool, Some((body, faces)))
+}
+
+/// Split the listed faces of `body` by the very tool that cuts the faces `whole_faces` of
+/// `whole`, a body holding `body` and more ([`crate::surface_extend`]: a sheet and the sheet
+/// extended): the tool reaches as far, and a face tool is continued as far, as for `whole`. With
+/// the body face each face of the result came from; `None` where the tool cuts none of the faces
+/// through (it misses them, or runs into them and ends inside).
+pub(crate) fn split_as_within(
+    body: &Body,
+    faces: &[usize],
+    tool: &SplitTool,
+    whole: &Body,
+    whole_faces: &[usize],
+) -> Result<Option<(Body, Vec<usize>)>> {
+    match split_or_none(body, faces, tool, Some((whole, whole_faces))) {
+        Ok(split) => Ok(split.map(|(b, map, _)| (b, map))),
+        // the tool ends inside the faces: it parts nothing
+        Err(KernelError::Invalid(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// The split, the body face each result face came from, and for each listed face how many faces
 /// it became besides itself.
 fn split(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<(Body, Vec<usize>, Vec<usize>)> {
-    split_or_none(body, faces, tool, true)?.ok_or_else(misses_the_faces)
+    split_or_none(body, faces, tool, Some((body, faces)))?.ok_or_else(misses_the_faces)
 }
 
 /// The refusal of a tool that misses every listed face. A caller that goes on where the tool
@@ -1295,27 +1315,34 @@ pub(crate) fn misses_the_faces() -> KernelError {
     invalid("the tool does not cross the selected faces")
 }
 
-/// [`split`], `None` where the tool misses every listed face; a face tool continued where its cut
-/// would end inside the listed faces when `continued` ([`face_form`]), else as it stands.
+/// [`split`], `None` where the tool misses every listed face. The tool reaches past the body
+/// `within` names, and a face tool is continued where its cut would end inside those faces of it
+/// ([`face_form`]): `body` and its listed faces, or a body they are part of ([`split_as_within`]).
+/// With no `within` the tool reaches past `body`, a face tool as it stands.
 ///
 /// Spans of one sketch curve are joined into one edge ([`curve_runs`]) only where every listed
 /// face is flat; a curved face is cut span by span. Where the check refuses the joined cut, it
 /// is made span by span instead, if that one builds.
-fn split_or_none(body: &Body, faces: &[usize], tool: &SplitTool, continued: bool) -> Result<Option<(Body, Vec<usize>, Vec<usize>)>> {
-    let SplitTool::Curves { plane, curves, along, one_curve } = tool else { return split_as_given(body, faces, tool, continued) };
+fn split_or_none(
+    body: &Body,
+    faces: &[usize],
+    tool: &SplitTool,
+    within: Option<(&Body, &[usize])>,
+) -> Result<Option<(Body, Vec<usize>, Vec<usize>)>> {
+    let SplitTool::Curves { plane, curves, along, one_curve } = tool else { return split_as_given(body, faces, tool, within) };
     if !one_curve.iter().flatten().any(|one| *one) {
-        return split_as_given(body, faces, tool, continued);
+        return split_as_given(body, faces, tool, within);
     }
     let spans = SplitTool::Curves { plane: *plane, curves: curves.clone(), along: *along, one_curve: Vec::new() };
     if !faces.iter().all(|f| body.planar_face(*f).is_some()) {
-        return split_as_given(body, faces, &spans, continued);
+        return split_as_given(body, faces, &spans, within);
     }
-    let joined = split_as_given(body, faces, tool, continued);
+    let joined = split_as_given(body, faces, tool, within);
     let refused = matches!(&joined, Err(e) if crate::validation::is_result_only_check_refusal(e));
     if !refused {
         return joined;
     }
-    match split_as_given(body, faces, &spans, continued) {
+    match split_as_given(body, faces, &spans, within) {
         Ok(made) => Ok(made),
         Err(stopped @ KernelError::Stopped(_)) => Err(stopped),
         Err(_) => joined,
@@ -1323,7 +1350,12 @@ fn split_or_none(body: &Body, faces: &[usize], tool: &SplitTool, continued: bool
 }
 
 /// [`split_or_none`] with the tool as it is given.
-fn split_as_given(body: &Body, faces: &[usize], tool: &SplitTool, continued: bool) -> Result<Option<(Body, Vec<usize>, Vec<usize>)>> {
+fn split_as_given(
+    body: &Body,
+    faces: &[usize],
+    tool: &SplitTool,
+    within: Option<(&Body, &[usize])>,
+) -> Result<Option<(Body, Vec<usize>, Vec<usize>)>> {
     const NAME: &str = "split face";
     body.require_brep(NAME)?;
     let total = body.face_count();
@@ -1333,8 +1365,8 @@ fn split_as_given(body: &Body, faces: &[usize], tool: &SplitTool, continued: boo
     if faces.iter().enumerate().any(|(i, f)| faces.get(..i).is_some_and(|before| before.contains(f))) {
         return Err(invalid("a face is listed twice"));
     }
-    let reach = reach_of(body);
-    let against = if continued { Against::Faces { body, faces, solid: false } } else { Against::AsItIs };
+    let reach = reach_of(within.map_or(body, |(whole, _)| whole));
+    let against = within.map_or(Against::AsItIs, |(body, faces)| Against::Faces { body, faces, solid: false });
     let (groups, continued) = cutters_reaching(tool, &reach, against)?;
     let tools = smlib_tools(&groups, &reach)?;
     if tools.is_empty() {
