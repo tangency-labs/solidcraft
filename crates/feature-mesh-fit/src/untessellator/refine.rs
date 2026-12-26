@@ -428,6 +428,10 @@ pub(crate) const ALSO_ROUND: &str = "uneven bands, also on one sphere or torus: 
 /// the middles of the facets' sides, which the conversion has to say.
 pub(crate) const ALSO_BANDS: &str = "a torus in two rows, which may be two cylinders or cones";
 
+/// How part_uneven_bands types a sphere or torus it leaves whole because the mesh shows that its two uneven rows are one
+/// round (made_round).
+const MADE_ROUND: &str = "a sphere or torus in two uneven rows, as the mesh shows";
+
 /// How part_uneven_bands and round_beside_bands type a sphere or torus they leave as facets.
 const UNDECIDED: &str = "undecided: a round goes on past a band read with it";
 
@@ -940,6 +944,8 @@ enum Reading {
     Bands([Band; 2]),
     /// The torus it was, which may as well be two bands.
     AlsoBands,
+    /// The sphere or torus it was, as the mesh shows.
+    Round,
     /// Neither: a round goes on past one of the bands.
     Undecided,
 }
@@ -961,7 +967,7 @@ pub fn part_uneven_bands(mesh: &Mesh, groups: &mut Vec<Group>, owner: &mut [i64]
         let round = g.fit?.surface;
         match rows_on_round(&g.tris, mesh, &round).filter(|rows| rows.off_round(mesh.exact())) {
             Some(rows) if rows.goes_on => Some(Reading::Undecided),
-            Some(rows) if made_round(mesh, groups, owner, &rows.bands) => None,
+            Some(rows) if made_round(mesh, groups, owner, &rows.bands) => Some(Reading::Round),
             Some(rows) => Some(Reading::Bands(rows.bands)),
             None => may_be_bands(i, mesh, groups, owner, &round).then_some(Reading::AlsoBands),
         }
@@ -974,22 +980,49 @@ pub fn part_uneven_bands(mesh: &Mesh, groups: &mut Vec<Group>, owner: &mut [i64]
                 groups[gi].typed_by = ALSO_BANDS;
                 continue;
             }
+            Some(Reading::Round) => {
+                groups[gi].typed_by = MADE_ROUND;
+                continue;
+            }
             Some(Reading::Undecided) => {
                 leave_as_facets(&mut groups[gi]);
                 continue;
             }
             None => continue,
         };
-        let painted = groups[gi].painted;
-        let round = groups[gi].fit.is_some_and(|f| worst_distance(&groups[gi].tris, mesh, &f.surface, mesh.exact()) <= mesh.exact());
-        let typed_by = if round { ALSO_ROUND } else { "uneven bands: two cylinders or cones, not the arc through their three circles" };
-        for (k, (tris, s)) in bands.into_iter().enumerate() {
-            let id = if k == 0 { gi } else { groups.len() };
-            put_face(mesh, groups, owner, id, (tris, s), painted, typed_by);
-        }
+        put_bands(mesh, groups, owner, gi, bands);
         parted += 1;
     }
     parted
+}
+
+/// The faces with every round that part_uneven_bands kept because the mesh shows it (made_round) as its two bands after
+/// all, for a caller whose kernel does not build the round: a mesh that converted as cones still does, and the
+/// conversion says so. None when it kept none.
+pub fn without_made_rounds(mesh: &Mesh, groups: &[Group], owner: &[i64]) -> Option<(Vec<Group>, Vec<i64>)> {
+    let made: Vec<usize> = (0..groups.len()).filter(|&i| groups[i].typed_by == MADE_ROUND).collect();
+    if made.is_empty() {
+        return None;
+    }
+    let (mut groups, mut owner) = (groups.to_vec(), owner.to_vec());
+    for gi in made {
+        let rows = groups[gi].fit.and_then(|f| rows_on_round(&groups[gi].tris, mesh, &f.surface));
+        if let Some(rows) = rows {
+            put_bands(mesh, &mut groups, &mut owner, gi, rows.bands);
+        }
+    }
+    Some((groups, owner))
+}
+
+/// Group `gi`, on a sphere or torus, as its two bands: the first takes its place, the second is added. `owner` follows.
+fn put_bands(mesh: &Mesh, groups: &mut Vec<Group>, owner: &mut [i64], gi: usize, bands: [Band; 2]) {
+    let painted = groups[gi].painted;
+    let round = groups[gi].fit.is_some_and(|f| worst_distance(&groups[gi].tris, mesh, &f.surface, mesh.exact()) <= mesh.exact());
+    let typed_by = if round { ALSO_ROUND } else { "uneven bands: two cylinders or cones, not the arc through their three circles" };
+    for (k, (tris, s)) in bands.into_iter().enumerate() {
+        let id = if k == 0 { gi } else { groups.len() };
+        put_face(mesh, groups, owner, id, (tris, s), painted, typed_by);
+    }
 }
 
 /// `band` as group `id` (a group there is replaced, one past the last is added). `owner` follows.
@@ -3218,6 +3251,14 @@ mod tests {
             assert_eq!(groups.len(), 2 + parted);
             let kind = if parted == 0 { Kind::Torus } else { Kind::Cone };
             assert!(groups[1..].iter().all(|g| g.kind == Some(kind)), "from height {height}");
+            // a kernel that refuses the round is offered its two cones, which the conversion then tells of
+            let cones = without_made_rounds(&mesh, &groups, &owner);
+            assert_eq!(cones.is_some(), parted == 0, "from height {height}");
+            if let Some((cones, owner)) = cones {
+                assert_eq!(cones.len(), 3);
+                assert!(cones[1..].iter().all(|g| g.kind == Some(Kind::Cone) && g.typed_by == ALSO_ROUND));
+                assert!(cones.iter().all(|g| g.tris.iter().all(|&t| owner[t] == g.id as i64)));
+            }
         }
     }
 
