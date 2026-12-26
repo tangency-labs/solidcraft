@@ -719,6 +719,17 @@ pub fn asking_keys_on(method: &str, params: &Value, undo_left: usize, reach: Rea
     if keys.is_empty() { vec![tool_key(method, params)] } else { keys }
 }
 
+/// Whether an endpoint's model may read a picture file of the user's without asking: it reaches
+/// one with `canvas.insert`. `covered`: the chat's permissions answer for a command, by its key.
+pub fn reads_picture_unasked(covered: impl Fn(&str) -> bool) -> bool {
+    let read = serde_json::json!({"command": "canvas.insert", "params": {"path": "picture.png"}});
+    match request_as("engine.execute", &read, 0, Reach::AppOnly) {
+        Verdict::Run { .. } => true,
+        Verdict::Ask(_) => covered(&tool_key("engine.execute", &read)),
+        Verdict::Refuse(_) | Verdict::Unknown(_) => false,
+    }
+}
+
 /// A request as an approval card says it: the command, or a batch's commands.
 pub fn describe(method: &str, params: &Value) -> String {
     match method {
@@ -1051,6 +1062,15 @@ mod tests {
             assert!(matches!(request_as("engine.batch", &json!({"steps": []}), 5, reach), Verdict::Refuse(_)));
             assert!(matches!(request_as("engine.execute", &json!(["file.save"]), 5, reach), Verdict::Refuse(_)));
         }
+    }
+
+    /// An endpoint's model reaches a picture file only through a command that asks.
+    #[test]
+    fn an_endpoints_picture_files_ask_unless_the_permissions_answer() {
+        solidcraft_engine_app::install();
+        assert!(!reads_picture_unasked(|_| false));
+        assert!(reads_picture_unasked(|key| key == "canvas.insert"), "an answer for the command that reads it");
+        assert!(!reads_picture_unasked(|key| key == "file.save"));
     }
 
     /// Reading the design, the selection and the view never asks or is refused, whatever the agent.

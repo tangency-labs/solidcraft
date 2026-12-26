@@ -8,6 +8,7 @@
 
 use serde_json::Value;
 
+use super::Picture;
 pub use super::acp::{AuthMethod, PermissionOption, ToolStatus};
 pub use super::acp::{ConfigChoice, ConfigOption};
 
@@ -104,7 +105,16 @@ pub enum Event {
         status: Option<ToolStatus>,
         input: Option<Value>,
         output: Option<String>,
+        /// The pictures it returned, when this news has any.
+        pictures: Option<Vec<Picture>>,
     },
+    /// The first bytes of a picture call `id` returned, the rest left out on the way.
+    CutPicture {
+        id: String,
+        head: Vec<u8>,
+    },
+    /// Pictures the agent put in its answer.
+    Pictures(Vec<Picture>),
     /// Its plan, replaced whole: each entry with its status.
     Plan(Vec<(String, String)>),
     /// It asks before running something of its own; answered with [`ChatBackend::answer_permission`].
@@ -402,6 +412,21 @@ pub fn picture_data<'a>(mime: &str, data: &'a str, max: usize) -> Option<(&'stat
     (data.len() <= max && is_valid_base64(data) && matches_image_header(mime, &decode_base64_prefix(data, 12))).then_some((mime, data))
 }
 
+/// A picture in a message as its encoded bytes, when the conversation can show it ([`picture_data`]).
+pub fn read_picture(mime: &str, data: &str) -> Option<Vec<u8>> {
+    let (_, data) = picture_data(mime, data, super::MAX_PICTURE_BYTES / 3 * 4)?;
+    Some(decode_base64_prefix(data, data.len() / 4 * 3))
+}
+
+/// Fewest first bytes that tell one picture from another: a PNG starts with its size and settings.
+const MIN_HEAD: usize = 4 << 10;
+
+/// The bytes of base64 text that was cut off somewhere, when they are enough to know a picture by.
+pub fn base64_head(data: &str) -> Option<Vec<u8>> {
+    let head = decode_base64_prefix(data, data.len() / 4 * 3);
+    (head.len() >= MIN_HEAD).then_some(head)
+}
+
 /// A message's parts as ACP content blocks.
 pub fn content_blocks(parts: &[PromptPart]) -> Vec<Value> {
     parts
@@ -426,6 +451,25 @@ mod tests {
         {
             assert_eq!(base64(i.as_bytes()), o);
         }
+    }
+
+    #[test]
+    fn a_picture_is_read_only_when_it_is_the_kind_it_says() {
+        let png: Vec<u8> = b"\x89PNG\r\n\x1a\n".iter().copied().chain(0..=255).collect();
+        for cut in 0..3 {
+            let bytes = &png[..png.len() - cut];
+            assert_eq!(read_picture("image/png", &base64(bytes)).as_deref(), Some(bytes), "every padding decodes whole");
+        }
+        let data = base64(&png);
+        assert_eq!(read_picture(" IMAGE/PNG ", &format!("{data}\n")), Some(png.clone()));
+        assert_eq!(read_picture("image/jpeg", &data), None, "a PNG that says it is a JPEG");
+        assert_eq!(read_picture("image/svg+xml", &data), None);
+        assert_eq!(read_picture("image/png", ""), None);
+        assert_eq!(read_picture("image/png", &data[1..]), None, "not base64");
+        assert_eq!(read_picture("image/png", &format!("{}é===", &data[..data.len() - 5])), None);
+        let mut big = png;
+        big.resize(super::super::MAX_PICTURE_BYTES + 3, 0);
+        assert_eq!(read_picture("image/png", &base64(&big)), None, "over the size the chat keeps");
     }
 
     #[test]

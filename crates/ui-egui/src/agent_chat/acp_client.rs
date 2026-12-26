@@ -270,9 +270,12 @@ impl AcpBackend {
                 }
             }
             Incoming::Text { thought, text } => out.push(Event::Text { thought, text }),
-            Incoming::Tool { id, title, kind, status, input, output, claude_tool } => {
+            Incoming::Picture(picture) => out.push(Event::Pictures(vec![picture])),
+            Incoming::Tool { id, title, kind, status, input, output, pictures, cut, claude_tool } => {
                 let unasked = self.calls.update(&id, claude_tool.as_deref(), status);
-                out.push(Event::Tool { id, title, kind, status, input, output });
+                let cut = cut.map(|head| Event::CutPicture { id: id.clone(), head });
+                out.push(Event::Tool { id, title, kind, status, input, output, pictures });
+                out.extend(cut);
                 if let Some(tool) = unasked {
                     out.push(Event::Unasked { tool });
                 }

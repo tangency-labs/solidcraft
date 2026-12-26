@@ -63,7 +63,8 @@ pub(super) fn markdown_snapshot(items: &[Item], include_tools: bool) -> String {
                 }
             }
             Item::Agent { thought: false, text } => push_message(&mut output, "Assistant", text),
-            Item::Tool { id, title, kind, status, input, output: result } if include_tools => {
+            Item::Pictures(pictures) => push_message(&mut output, "Assistant", &vec!["[image]"; pictures.len()].join("\n")),
+            Item::Tool { id, title, kind, status, input, output: result, .. } if include_tools => {
                 output.push_str("## Tool call: ");
                 push_literal(&mut output, if title.is_empty() { "Untitled" } else { title });
                 output.push_str("\n\n- Call ID: ");

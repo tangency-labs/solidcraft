@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.agent_chat_show_picture": "Show picture"
+  },
+  "ar": {
+    "ui.agent_chat_show_picture": "إظهار الصورة"
+  },
+  "de": {
+    "ui.agent_chat_show_picture": "Bild anzeigen"
+  },
+  "he": {
+    "ui.agent_chat_show_picture": "הצגת התמונה"
+  },
+  "ja": {
+    "ui.agent_chat_show_picture": "画像を表示"
+  },
+  "ko": {
+    "ui.agent_chat_show_picture": "이미지 표시"
+  },
+  "vi": {
+    "ui.agent_chat_show_picture": "Hiện hình ảnh"
+  },
+  "zh": {
+    "ui.agent_chat_show_picture": "显示图片"
+  }
+}

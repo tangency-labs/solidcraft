@@ -263,7 +263,7 @@ fn item_json(index: u64, item: &Item) -> Value {
     match item {
         Item::User { text, files, .. } => json!({"index": index, "kind": "user", "text": clip(text, MAX_TEXT), "files": files}),
         Item::Agent { thought, text } => json!({"index": index, "kind": "agent", "thought": thought, "text": clip(text, MAX_TEXT)}),
-        Item::Tool { id, title, kind, status, input, output } => json!({
+        Item::Tool { id, title, kind, status, input, output, pictures } => json!({
             "index": index,
             "kind": "tool",
             "id": id,
@@ -272,7 +272,9 @@ fn item_json(index: u64, item: &Item) -> Value {
             "status": status_name(*status),
             "input": input.as_ref().map(bounded),
             "output": output.as_deref().map(|o| clip(o, MAX_DETAIL)),
+            "pictures": pictures.len(),
         }),
+        Item::Pictures(pictures) => json!({"index": index, "kind": "pictures", "pictures": pictures.len()}),
         Item::Plan(steps) => {
             let steps: Vec<Value> = steps.iter().map(|(step, status)| json!({"step": clip(step, 300), "status": status})).collect();
             json!({"index": index, "kind": "plan", "steps": steps})
@@ -722,6 +724,7 @@ fn clear_conversation(
     chat.chips_version += 1;
     chat.pending.clear();
     chat.by_path.clear();
+    chat.coming.clear();
     chat.pending_edit = None;
     chat.queued = None;
     chat.last = None;
@@ -1590,6 +1593,7 @@ mod tests {
             status: Some(ToolStatus::Failed),
             input: Some(json!({"command": "solid.fillet", "params": {"radius": 99}})),
             output: Some("the radius is too large for the edges".into()),
+            pictures: Vec::new(),
         });
         chat.push(Item::Tool {
             id: "t2".into(),
@@ -1598,6 +1602,7 @@ mod tests {
             status: Some(ToolStatus::Completed),
             input: Some(json!({"command": "solid.box", "params": {}})),
             output: Some("ok".into()),
+            pictures: Vec::new(),
         });
         chat.push(Item::Notice { text: "The agent stopped answering".into(), error: true });
         chat.push(Item::Notice { text: "just so you know".into(), error: false });
@@ -1669,6 +1674,7 @@ mod tests {
             status: Some(ToolStatus::Failed),
             input: Some(json!({"command": "solid.box", "params": {"blob": "y".repeat(MAX_DETAIL * 2)}})),
             output: Some("z".repeat(MAX_DETAIL * 2)),
+            pictures: Vec::new(),
         });
         let read = read_of(&mut app, None);
         assert!(read["items"][0]["text"].as_str().is_some_and(|t| t.chars().count() <= MAX_TEXT + 1), "agent text cut");
@@ -1976,6 +1982,7 @@ mod tests {
             status: Some(ToolStatus::Completed),
             input: Some(json!({"command": "solid.box"})),
             output: Some("ok".into()),
+            pictures: Vec::new(),
         });
         chat.push(Item::Agent { thought: false, text: "Intermediate note".into() });
         chat.push(Item::Tool {
@@ -1985,6 +1992,7 @@ mod tests {
             status: Some(ToolStatus::Completed),
             input: Some(json!({"command": "solid.shell"})),
             output: Some("ok".into()),
+            pictures: Vec::new(),
         });
         chat.push(Item::Notice { text: "Shell warning".into(), error: true });
         chat.push(Item::Agent { thought: false, text: "Final summary reply".into() });

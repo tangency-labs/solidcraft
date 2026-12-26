@@ -15,11 +15,11 @@ use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
-use super::MODEL_LIST_CAP;
 use super::acp::ModelInfo;
 use super::agents::{Protocol, ServiceTier};
 use super::backend::{ChatBackend, Event, HttpFn, HttpRequest, HttpStreamFn, PromptPart, StartContext, ToolStatus, Usage};
 use super::process::{AgentProcess, FromAgent, ProcessHandle};
+use super::{MODEL_LIST_CAP, Picture};
 
 /// Longest tool result handed back to the model.
 const MAX_TOOL_TEXT: usize = 20_000;
@@ -1435,6 +1435,7 @@ impl Worker {
                     status: Some(ToolStatus::InProgress),
                     input: c.arguments.as_ref().ok().filter(|a| a.is_object()).cloned(),
                     output: None,
+                    pictures: None,
                 });
                 let output = if self.cancel.load(Ordering::Relaxed) {
                     ToolOutput::plain(CANCELLED.to_string(), true)
@@ -1459,6 +1460,7 @@ impl Worker {
                     status: Some(if output.failed { ToolStatus::Failed } else { ToolStatus::Completed }),
                     input: None,
                     output: Some(shown),
+                    pictures: output.pictures(),
                 });
                 match self.cfg.protocol {
                     Protocol::OpenAi => self.history.push(openai_tool_message(&c.id, &output)),
@@ -3123,6 +3125,13 @@ struct ToolOutput {
 impl ToolOutput {
     fn plain(text: String, failed: bool) -> Self {
         Self { text, images: Vec::new(), failed }
+    }
+
+    /// The pictures as the conversation shows them; `None` without any.
+    fn pictures(&self) -> Option<Vec<Picture>> {
+        let read = |i: &ToolImage| super::backend::read_picture(&i.mime_type, &i.data_base64);
+        let pictures: Vec<Picture> = self.images.iter().filter_map(read).map(|bytes| Picture::new(bytes, "")).collect();
+        (!pictures.is_empty()).then_some(pictures)
     }
 
     fn display_text(&self) -> String {
@@ -5637,6 +5646,8 @@ mod tests {
         assert!(!out.failed);
         assert_eq!(out.text, "Front view 800x600");
         assert_eq!(out.images, vec![ToolImage { mime_type: "image/png".into(), data_base64: png.clone() }]);
+        let shown = out.pictures().expect("the conversation shows it too");
+        assert_eq!(shown.iter().map(|p| super::super::backend::base64(p.bytes())).collect::<Vec<_>>(), std::slice::from_ref(&png));
         assert_eq!(out.display_text(), "Front view 800x600");
 
         // Image-only payload keeps empty text for protocol encoders and fallback text for UI display.
@@ -5650,6 +5661,7 @@ mod tests {
         assert!(plain_err.failed);
         assert_eq!(plain_err.text, "no body");
         assert!(plain_err.images.is_empty());
+        assert_eq!(plain_err.pictures(), None);
 
         // Supported image formats (including normalized `image/jpg` -> `image/jpeg`).
         let formats = extract_tool_output(&json!({"content": [
