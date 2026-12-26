@@ -1944,7 +1944,9 @@ fn annotation_compare_finds_a_far_edge_by_its_own_circle() {
     let mut other = base.scratch();
     far(&mut other, [&left, &right], &right);
     run(&mut other, "timeline.edit", turned);
-    assert_eq!(row(&mut other, "k1"), is("changed", Some("id"), vec![reason("measures", "changed"), plane_turned]));
+    // Its text, put where the saved one was, is elsewhere on the plane once that is turned.
+    let shown = reason("place", "presentation_only");
+    assert_eq!(row(&mut other, "k1"), is("changed", Some("id"), vec![reason("measures", "changed"), plane_turned, shown]));
 }
 
 /// A projection whose placement was deleted keeps its last geometry: the dimension on it, and the datum
