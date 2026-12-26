@@ -92,6 +92,21 @@ fn break_can_still_pick_a_shared_endpoint() {
     assert!(!shared(&h));
 }
 
+/// #38073: a click on a curve that nothing crosses says what Break needs, in the app's words.
+#[test]
+fn break_on_a_lone_curve_says_what_it_needs() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[-20,0],[20,0]]})).unwrap();
+    h.call("ui.view", json!({"view": "fit"}));
+    h.settle();
+    h.step(&json!({"start": "sketch.break"})).unwrap();
+    h.step(&json!({"click": {"sketch": [5,0]}})).unwrap();
+    let (message, ..) = h.app.status.clone().unwrap();
+    assert!(message.contains(&tr!("sketch.error.break_needs_a_place").to_string()), "{message}");
+    assert!(!message.contains("`points`"), "{message}");
+}
+
 #[test]
 fn existing_patterns_reopen_from_menu_and_badge_and_edit_without_changing_surviving_ids() {
     for circular in [false, true] {
@@ -1082,6 +1097,63 @@ fn the_move_window_moves_from_one_picked_point_to_another() {
     assert!(at.iter().any(|p| (*p - cad_values::Vec2::new(70.0, 50.0)).len2() < 1e-12), "the far corner moved with it: {at:?}");
 }
 
+/// #36933: several To points put a copy at each, moved from From to it, and the original stays.
+/// Create Copy ticks itself, the window previews every copy, and one Undo takes them all back.
+#[test]
+fn the_move_window_copies_to_each_to_point() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [10, 10], "p1": [30, 20]})).unwrap();
+    let rect = curve_ids(&h);
+    for (id, at) in [("from", [10, 5]), ("a", [50, 45]), ("b", [-40, 5])] {
+        h.app.run("sketch.point", json!({"point": at, "id": id})).unwrap();
+    }
+    h.settle();
+    let sid = h.app.session.active_sketch.unwrap();
+    h.step(&json!({"start": "sketch.move"})).unwrap();
+    let point = |id: &str| Sel::SketchPoint { id: id.into() };
+    {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items = rect.iter().map(|id| Sel::SketchCurve { id: id.clone(), sketch: None }).collect();
+        d.inputs[2].toggle(vec![point("from")]);
+        d.inputs[3].toggle(vec![point("a")]);
+    }
+    h.frames(2);
+    assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::SketchModify(Mod::Move { copy: false, .. })), "one To point is a plain move");
+    h.app.dialog.as_mut().unwrap().inputs[3].toggle(vec![point("b")]);
+    h.frames(2);
+    let d = h.app.dialog.as_ref().unwrap();
+    let Kind::SketchModify(k @ Mod::Move { copy: true, .. }) = &d.kind else { panic!("Create Copy is not ticked: {:?}", d.kind) };
+    let sent: Vec<_> =
+        commands(&h.app, k, &d.inputs, &d.extra).unwrap().into_iter().map(|(cmd, p)| (cmd, p["translate"].clone(), p["copy"].clone())).collect();
+    assert_eq!(sent, [("sketch.move".into(), json!([40.0, 40.0]), json!(true)), ("sketch.move".into(), json!([-50.0, 0.0]), json!(true))]);
+    // Back to one To point it is the plain move the user left, and a second one copies again.
+    h.app.dialog.as_mut().unwrap().inputs[3].toggle(vec![point("b")]);
+    h.frames(2);
+    assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::SketchModify(Mod::Move { copy: false, .. })), "Create Copy stayed ticked");
+    h.app.dialog.as_mut().unwrap().inputs[3].toggle(vec![point("b")]);
+    // From itself as a To point gets no copy, and doesn't stop the others.
+    h.app.dialog.as_mut().unwrap().inputs[3].toggle(vec![point("from")]);
+    h.frames(2);
+    let d = h.app.dialog.as_ref().unwrap();
+    let Kind::SketchModify(k) = &d.kind else { panic!("{:?}", d.kind) };
+    assert_eq!(commands(&h.app, k, &d.inputs, &d.extra).unwrap().len(), 2);
+    h.step(&json!({"until": {"count": {"name": "sketch_preview_curves", "value": 8}}})).unwrap();
+
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "Enter applies and closes the window: {:?}", h.app.status);
+    let corners = |h: &Harness, x: f64, y: f64| {
+        let st = h.app.session.model.state();
+        let sk = &st.sketch(sid).unwrap().sketch;
+        [[x, y], [x + 20.0, y + 10.0]].iter().all(|c| sk.points.iter().any(|p| (p.pos - cad_values::Vec2::new(c[0], c[1])).len2() < 1e-12))
+    };
+    assert!(corners(&h, 10.0, 10.0) && corners(&h, 50.0, 50.0) && corners(&h, -40.0, 10.0), "the original and a copy at each To point");
+    assert_eq!(curve_ids(&h).len(), 12);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(curve_ids(&h).len(), 4, "one Undo takes both copies back");
+}
+
 /// #19523: the Move/Copy window showed nothing until OK, so a user could not see where the
 /// picked entities would land before committing the move. The window previews the move: the
 /// entities are drawn where they will be, and the design itself is untouched until OK.
@@ -1126,6 +1198,40 @@ fn the_move_window_previews_where_the_entities_will_land() {
     let xs: Vec<f64> = now.points.iter().filter(|p| corners.contains(&p.id)).map(|p| p.pos.x).collect();
     assert_eq!(xs.len(), 4, "{xs:?}");
     assert!(xs.iter().all(|x| (*x - 10.0).abs() < 1e-6 || (*x - 30.0).abs() < 1e-6), "the rectangle has not moved: {xs:?}");
+}
+
+/// #38539: Sketch Scale showed nothing until OK, so finding the right size took an OK and an undo
+/// for each try. The window draws the entities at the size the typed factor gives them, follows
+/// another factor, and leaves the design as it is until OK.
+#[test]
+fn the_scale_window_previews_the_size_the_factor_gives() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [10, 10], "p1": [30, 20]})).unwrap();
+    h.settle();
+    let sid = h.app.session.active_sketch.unwrap();
+    let points = |s: &solidcraft_engine::doc::SolvedSketch| s.sketch.points.iter().map(|p| p.pos).collect::<Vec<_>>();
+    let before = points(h.app.session.model.state().sketch(sid).unwrap());
+    h.step(&json!({"start": "sketch.scale"})).unwrap();
+    let picks: Vec<Sel> = curve_ids(&h).iter().map(|id| Sel::SketchCurve { id: id.clone(), sketch: None }).collect();
+    h.app.dialog.as_mut().unwrap().inputs[0].items = picks;
+    for (factor, corner) in [("2", [60.0, 40.0]), ("0.5", [15.0, 10.0])] {
+        h.app.dialog.as_mut().unwrap().kind = Kind::SketchModify(Mod::Scale { factor: factor.into() });
+        let there = |h: &Harness| {
+            let shown = h.app.preview.sketches.first().map(|p| points(&p.sketch)).unwrap_or_default();
+            shown.iter().any(|p| (p.x - corner[0]).abs() < 1e-6 && (p.y - corner[1]).abs() < 1e-6)
+        };
+        // The preview runs on a worker.
+        for _ in 0..200 {
+            h.frames_after_preview(1);
+            if there(&h) {
+                break;
+            }
+        }
+        assert!(there(&h), "the far corner at {factor} times: {:?}", h.app.preview.error);
+        assert_eq!(h.app.preview.sketches[0].curves.len(), 4, "the four sides are drawn");
+        assert_eq!(points(h.app.session.model.state().sketch(sid).unwrap()), before, "the design is untouched until OK");
+    }
 }
 
 #[test]
@@ -1402,7 +1508,7 @@ fn offset_accepts_circles_and_slot_caps_before_and_after_opening() {
         for preselect in [false, true] {
             let mut h = Harness::new();
             h.app.home.open = false;
-            h.app.preferences.look_at_anim = false;
+            h.app.preferences.navigation.look_at_anim = false;
             h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
             let (command, params, at, count) = if slot {
                 ("sketch.slot.center_to_center", json!({"p0": [-40, 0], "p1": [-20, 0], "width": 10}), [-45, 0], 4)

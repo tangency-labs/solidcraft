@@ -34,8 +34,8 @@
 //! the face is otherwise made as `CreateFaceFromSurface` makes it.
 
 use super::taper_walls::{
-    circle_closing_at_apex, curvature_keeping_walls, has_corner, lines_and_arcs, CornerRefusal,
-    TaperCornerRefusal, WallsInput,
+    circle_closing_at_apex, curvature_keeping_walls, has_corner, lines_and_arcs, ClosingPart,
+    CornerRefusal, TaperCornerRefusal, WallClosing, WallsInput,
 };
 use super::{as_bspline, PrimitiveCreationAccess};
 use crate::curve::composite_curve::{
@@ -524,7 +524,7 @@ fn taper(
         // walls that meet across the profile before the far end (#18452): refused at the
         // lowest height where they meet
         if let Some(at) = offset_junction(a.kernel(brep)?, &trimmed, 2.0 * zone_tol)? {
-            let corner = walls_meet(
+            let (corner, share) = walls_meet(
                 a.kernel(brep)?,
                 &composite,
                 direction,
@@ -536,6 +536,7 @@ fn taper(
             return Ok(Some(CornerRefusal {
                 reason: TaperCornerRefusal::WallCloses,
                 corner,
+                closes: WallClosing::below_far_end(share, ClosingPart::Other),
             }));
         }
 
@@ -726,7 +727,7 @@ const MEETING_HALVINGS: u32 = 100;
 /// fraction `f` of the height is the profile offset by `f` of the far end's offset, so the
 /// lowest fraction whose section has such a junction is halved to, until the bracket is
 /// within the B-rep's tolerance `tol` of the height, and the junction there is moved up by
-/// that fraction of `translation`, the height.
+/// that fraction of `translation`, the height; with that fraction.
 fn walls_meet(
     k: &Kernel,
     composite: &CompositeCurve,
@@ -735,7 +736,7 @@ fn walls_meet(
     at: Point3,
     translation: Vec3,
     tol: f64,
-) -> Result<Point3> {
+) -> Result<(Point3, f64)> {
     let height = translation.length();
     let mut f_lo = 0.0;
     let mut f_hi = 1.0;
@@ -761,7 +762,7 @@ fn walls_meet(
             None => f_lo = f,
         }
     }
-    Ok(point + f_hi * translation)
+    Ok((point + f_hi * translation, f_hi))
 }
 
 /// The missing-face fallback: ruled surfaces of the untrimmed offsets in

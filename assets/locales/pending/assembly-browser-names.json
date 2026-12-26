@@ -1,0 +1,42 @@
+{
+  "en": {
+    "constrain.browser_name": "{rule}{number}",
+    "joint.browser_name": "{kind} Joint{number}",
+    "joint.row_tip": "{kind} joint"
+  },
+  "ar": {
+    "constrain.browser_name": "{rule} {number}",
+    "joint.browser_name": "مفصل {kind} {number}",
+    "joint.row_tip": "مفصل {kind}"
+  },
+  "de": {
+    "constrain.browser_name": "{rule} {number}",
+    "joint.browser_name": "Gelenk {number} ({kind})",
+    "joint.row_tip": "Gelenktyp „{kind}“"
+  },
+  "he": {
+    "constrain.browser_name": "{rule} {number}",
+    "joint.browser_name": "מפרק {kind} {number}",
+    "joint.row_tip": "מפרק {kind}"
+  },
+  "ja": {
+    "constrain.browser_name": "{rule}{number}",
+    "joint.browser_name": "{kind}ジョイント{number}",
+    "joint.row_tip": "{kind}ジョイント"
+  },
+  "ko": {
+    "constrain.browser_name": "{rule}{number}",
+    "joint.browser_name": "{kind} 관절{number}",
+    "joint.row_tip": "{kind} 관절"
+  },
+  "vi": {
+    "constrain.browser_name": "{rule} {number}",
+    "joint.browser_name": "Khớp {kind} {number}",
+    "joint.row_tip": "Khớp {kind}"
+  },
+  "zh": {
+    "constrain.browser_name": "{rule}{number}",
+    "joint.browser_name": "{kind}关节{number}",
+    "joint.row_tip": "{kind}关节"
+  }
+}

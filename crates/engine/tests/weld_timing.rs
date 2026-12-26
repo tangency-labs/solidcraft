@@ -298,7 +298,7 @@ fn weld_timing_on_the_playground_models() {
             let groove = weld_groove_shape(&w, &world);
             let groove_ms = ms(start);
             let start = Instant::now();
-            let closed = weld_runs_closed(&w, &world);
+            let closed = weld_runs_closed(&w, &world, &[]);
             let closed_ms = ms(start);
             let start = Instant::now();
             let built = build_weld_preview_noted(&w, &world);
@@ -564,7 +564,7 @@ fn weld_interactions_timing() {
         let _ = weld_groove_shape(w, world);
         let groove = ms(start);
         let start = Instant::now();
-        let _ = weld_runs_closed(w, world);
+        let _ = weld_runs_closed(w, world, &[]);
         let closed = ms(start);
         let mut settings = w.clone();
         let start = Instant::now();
@@ -742,7 +742,7 @@ fn weld_floor_timing() {
         let start = Instant::now();
         let _ = solidcraft_doc::weld_build::weld_type_for(&parts, &clicks);
         let _ = weld_groove_shape(w, world);
-        let _ = weld_runs_closed(w, world);
+        let _ = weld_runs_closed(w, world, &[]);
         let built = build_weld_preview_saving(&mut w.clone(), world).map(|p| p.beads);
         if let Ok(beads) = &built {
             for b in beads {
