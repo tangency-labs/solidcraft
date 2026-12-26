@@ -146,7 +146,8 @@ pub enum MidsurfaceSteps {
     /// Each thickness has its sheet halfway through it, over its own part of the wall, and a face
     /// joins the two sheets' edges at the step: across a straight step, square or leaning, or
     /// round a whole pad or recess with square sides. Any other step along a curve is not
-    /// connected, and the reply's `warning` says so. The faces between come after the sheets.
+    /// connected, nor is one with a step on the wall's other side too, and the reply's `warning`
+    /// says so. The faces between come after the sheets.
     Connected,
 }
 

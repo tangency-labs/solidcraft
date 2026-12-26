@@ -1113,7 +1113,7 @@ fn midsurface(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`level` must be 0 or more: how far the sheet lies from its wall's flat side"));
     }
     let mut input = midsurface_input(s, p, cmd)?;
-    let mut opts = mid::Options {
+    let opts = mid::Options {
         min_thickness: input.min,
         max_thickness: input.max,
         min_aspect: input.min_aspect,
@@ -1127,11 +1127,14 @@ fn midsurface(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // The suggested limit is made from the walls alone: with the steps asked for, it takes the
     // thicknesses those walls step to as well.
-    if input.max_expr.is_none() {
-        input.max = mid::limit_with_steps(&input.body, &opts).map_err(|e| bad(cmd, e.to_string()))?;
-        opts.max_thickness = input.max;
-    }
-    let analysis = mid::analyze(&input.body, &opts).map_err(|e| bad(cmd, e.to_string()))?;
+    let refused = |e: solidcraft_doc::DocError| bad(cmd, e.to_string());
+    let analysis = if input.max_expr.is_some() {
+        mid::analyze(&input.body, &opts).map_err(refused)?
+    } else {
+        let (analysis, limit) = mid::analyze_to_steps(&input.body, &opts).map_err(refused)?;
+        input.max = limit;
+        analysis
+    };
     // The pairs asked for, or the confident ones (and those for review, when asked).
     let mut chosen = match &asked {
         None => analysis.pairs.iter().filter(|x| review || x.confidence == mid::Confidence::High).cloned().collect(),
@@ -1162,12 +1165,15 @@ fn midsurface(s: &mut Session, p: &Value) -> Result<Value> {
     // A sheet on one level runs through every step of its wall: the feature stores them all, so
     // that a rebuild finds the same wall. An edit of such a feature takes no more of them than it
     // has: a thickness it was made without stays out until `pairs` names it, whoever sends the edit
-    // and whatever else it changes, and the feature's warning names it.
+    // and whatever else it changes, and the feature's warning names it. With no `pairs` the
+    // confident ones are built, and that names none.
     if steps == MidsurfaceSteps::OneLevel {
         if let Some((_, points)) = &was {
-            left_out.extend(mid::left_out_by(&input.body, &analysis, points).into_iter().filter(|two| !chosen.iter().any(|x| x.is_of(*two))));
+            let missing = mid::left_out_by(&input.body, &analysis, points).map_err(refused)?;
+            left_out.extend(missing.into_iter().filter(|two| asked.is_none() || !chosen.iter().any(|x| x.is_of(*two))));
+            chosen.retain(|x| !left_out.iter().any(|two| x.is_of(*two)));
         }
-        chosen = mid::with_their_steps(&input.body, &analysis, chosen, &excluded, &left_out);
+        chosen = mid::with_their_steps(&input.body, &analysis, chosen, &excluded, &left_out).map_err(refused)?;
     }
     if chosen.is_empty() {
         let review = analysis.pairs.iter().filter(|x| x.confidence == mid::Confidence::Review).count();
@@ -1186,7 +1192,10 @@ fn midsurface(s: &mut Session, p: &Value) -> Result<Value> {
     let level_kept =
         was.as_ref().and_then(|(level, _)| level.as_ref()).is_some_and(|was| built_length(s, was).is_ok_and(|was| Some(was) == level_at));
     if level_at.is_some() && !level_kept && !mid::any_step(&input.body, &chosen).map_err(|e| bad(cmd, e.to_string()))? {
-        return Err(bad(cmd, "`level` places the sheet of a wall that steps in thickness, and none of the walls built does: leave `level` out"));
+        return Err(bad(
+            cmd,
+            "`level` places the sheet of a wall that steps in thickness on one side and is flat on the other, and none of the walls built does: leave `level` out",
+        ));
     }
     // The limit is stored as asked, or as the suggestion's number in full: the shortest decimal
     // that reads back as the same number, so a rebuild checks the limits this call passed.

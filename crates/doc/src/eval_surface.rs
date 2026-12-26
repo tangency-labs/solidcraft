@@ -1685,7 +1685,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // The pairs were stored for the walls as they stepped then, or before the steps were
             // asked for: a thickness that is not among them is left out, and said.
             if let mid::StepMode::Level(_) = steps {
-                let missing = mid::left_out_by(&mb.body, &analysis, &points);
+                let missing = mid::left_out_by(&mb.body, &analysis, &points)?;
                 if !missing.is_empty() {
                     notes.push(format!(
                         "the walls built also step to the pairs of faces {missing:?}, which are not among this feature's: the sheet does not run on there; add them to `pairs`"

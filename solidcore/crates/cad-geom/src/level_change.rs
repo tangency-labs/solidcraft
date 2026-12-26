@@ -73,6 +73,116 @@ pub fn common_stretch(a: [[f64; 3]; 2], b: [[f64; 3]; 2]) -> Option<[[[f64; 3]; 
     ])
 }
 
+/// Edges `a` and `b`, running [`side_by_side`], as the two ends of what lies between them: where
+/// `own` says so of an end, the two edges' own ends there (a corner of what lies between runs from
+/// one to the other), else as far as both edges go ([`common_stretch`]). Both read from the end `a`
+/// starts at. `None` when no more than `tolerance` is left of either.
+#[must_use]
+pub fn stretch_between(
+    a: [[f64; 3]; 2],
+    b: [[f64; 3]; 2],
+    own: [bool; 2],
+    tolerance: f64,
+) -> Option<[[[f64; 3]; 2]; 2]> {
+    let along = unit(sub(a[1], a[0]))?;
+    let b = if dot(sub(b[1], b[0]), along) < 0.0 {
+        [b[1], b[0]]
+    } else {
+        b
+    };
+    let [mut on_a, mut on_b] = common_stretch(a, b)?;
+    if own[0] {
+        (on_a[0], on_b[0]) = (a[0], b[0]);
+    }
+    if own[1] {
+        (on_a[1], on_b[1]) = (a[1], b[1]);
+    }
+    let long = |e: [[f64; 3]; 2]| distance_along(e[1], e[0], along) > tolerance;
+    (long(on_a) && long(on_b)).then_some([on_a, on_b])
+}
+
+/// Whether two curves, each read at points in order along it, run beside one another over some of
+/// their length: a point of one, not an end, whose nearest point on the other is not an end either.
+/// Any curve runs beside a closed one.
+#[must_use]
+pub fn abreast(a: &[[f64; 3]], b: &[[f64; 3]], tolerance: f64) -> bool {
+    let inner = |c: &[[f64; 3]], other: &[[f64; 3]]| {
+        c.iter()
+            .skip(1)
+            .take(c.len().saturating_sub(2))
+            .any(|p| nearest_inside(other, *p, tolerance))
+    };
+    inner(a, b) || inner(b, a)
+}
+
+/// Whether the point nearest `at` on the curve read at `points` is no end of it, or the curve is
+/// closed.
+fn nearest_inside(points: &[[f64; 3]], at: [f64; 3], tolerance: f64) -> bool {
+    let (Some(first), Some(last)) = (points.first(), points.last()) else {
+        return false;
+    };
+    if points.len() > 2 && together(*first, *last, tolerance) {
+        return true;
+    }
+    points
+        .iter()
+        .zip(points.iter().skip(1))
+        .filter_map(|(p, q)| {
+            let along = unit(sub(*q, *p))?;
+            let t = distance_along(at, *p, along).clamp(0.0, distance_along(*q, *p, along));
+            let on = moved(*p, along, t);
+            Some((length_squared(sub(at, on)), on))
+        })
+        .min_by(|x, y| x.0.total_cmp(&y.0))
+        .is_some_and(|(_, on)| !together(on, *first, tolerance) && !together(on, *last, tolerance))
+}
+
+/// Whether outlines `a` and `b` are sure to have nothing in common, not even where they touch: the
+/// boxes that hold them stand apart.
+#[must_use]
+pub fn outlines_apart(a: &Loop2, b: &Loop2) -> bool {
+    let ([ax, ay], [bx, by]) = (extent(a), extent(b));
+    let apart = |s: [f64; 2], t: [f64; 2]| s[1] < t[0] || t[1] < s[0];
+    apart(ax, bx) || apart(ay, by)
+}
+
+/// A box that holds outline `lp`: the least and the greatest x, then y. An arc counts as its whole
+/// circle, a spline as its control points.
+fn extent(lp: &Loop2) -> [[f64; 2]; 2] {
+    let none = [f64::INFINITY, f64::NEG_INFINITY];
+    let mut out = [none, none];
+    let mut add = |p: Vec2, r: f64| {
+        let [x, y] = &mut out;
+        *x = [x[0].min(p.x - r), x[1].max(p.x + r)];
+        *y = [y[0].min(p.y - r), y[1].max(p.y + r)];
+    };
+    for s in &lp.segs {
+        match s {
+            Seg2::Line { a, b } => {
+                add(*a, 0.0);
+                add(*b, 0.0);
+            }
+            Seg2::Arc { center, radius, .. } => add(*center, radius.abs()),
+            Seg2::Cubic { p0, p1, p2, p3 } => {
+                for p in [p0, p1, p2, p3] {
+                    add(*p, 0.0);
+                }
+            }
+            Seg2::Conic { a, apex, b, .. } => {
+                for p in [a, apex, b] {
+                    add(*p, 0.0);
+                }
+            }
+            Seg2::Bezier { n, p } => {
+                for p in p.iter().take(usize::from(*n) + 1) {
+                    add(*p, 0.0);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Whether `at` lies on the straight line through `edge`'s ends, within `tolerance`.
 #[must_use]
 pub fn on_line(edge: [[f64; 3]; 2], at: [f64; 3], tolerance: f64) -> bool {
@@ -368,6 +478,57 @@ mod tests {
         assert!(
             together(b[0], [55.0, 40.0, 1.0], 1e-12) && together(b[1], [55.0, 60.0, 1.0], 1e-12)
         );
+    }
+
+    #[test]
+    fn what_lies_between_two_edges_ends_with_both_or_at_its_own_corners() {
+        // 40 of the 60 long edge has the other beside it, whichever way that one runs.
+        let short = [[55.0, 40.0, 1.0], [55.0, 0.0, 1.0]];
+        let ends = |own| {
+            let [a, b] = stretch_between(EDGE, short, own, 1e-4).unwrap();
+            [a[0][1], a[1][1], b[0][1], b[1][1]]
+        };
+        assert_eq!(ends([false, false]), [0.0, 40.0, 0.0, 40.0]);
+        assert_eq!(ends([false, true]), [0.0, 60.0, 0.0, 40.0]);
+        // End to end, nothing lies between them.
+        let past = [[55.0, 60.0, 1.0], [55.0, 90.0, 1.0]];
+        assert_eq!(stretch_between(EDGE, past, [false, false], 1e-4), None);
+    }
+
+    #[test]
+    fn arcs_about_one_centre_run_abreast_only_where_both_turn() {
+        let arc = |r: f64, from: f64, to: f64| -> Vec<[f64; 3]> {
+            (0..=16u32)
+                .map(|k| {
+                    let turn = from + (to - from) * f64::from(k) / 16.0;
+                    let (sin, cos) = crate::det::sin_cos(turn);
+                    [r * cos, r * sin, 0.0]
+                })
+                .collect()
+        };
+        assert!(abreast(&arc(10.0, 0.0, 1.5), &arc(11.0, 1.0, 2.5), 1e-6));
+        assert!(!abreast(&arc(10.0, 0.0, 1.5), &arc(11.0, 1.5, 3.0), 1e-6));
+        // One runs along a whole circle wherever the circle starts.
+        let circle = arc(10.0, 0.0, std::f64::consts::TAU);
+        assert!(abreast(&arc(10.0, -0.2, 0.2), &circle, 1e-6));
+    }
+
+    #[test]
+    fn outlines_whose_boxes_meet_are_not_sure_to_be_apart() {
+        let rect = |x: f64| {
+            Loop2::polygon(&[
+                Vec2::new(x, 0.0),
+                Vec2::new(x + 2.0, 0.0),
+                Vec2::new(x + 2.0, 2.0),
+                Vec2::new(x, 2.0),
+            ])
+        };
+        assert!(outlines_apart(&rect(0.0), &rect(2.5)));
+        assert!(!outlines_apart(&rect(0.0), &rect(2.0)));
+        // A circle of radius 1 about (4, 1) reaches x = 3.
+        let circle = Loop2::circle(Vec2::new(4.0, 1.0), 1.0);
+        assert!(outlines_apart(&rect(0.5), &circle));
+        assert!(!outlines_apart(&rect(1.5), &circle));
     }
 
     #[test]

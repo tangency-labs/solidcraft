@@ -57,7 +57,7 @@ use solidcraft_feature_sheet_metal::Query;
 
 mod steps;
 use steps::{NO_STEP, ONE_LEVEL, OneWall, Settled, Stepped};
-pub use steps::{StepMode, any_step, left_out_by, limit_with_steps, with_their_steps};
+pub use steps::{StepMode, analyze_to_steps, any_step, left_out_by, with_their_steps};
 
 /// The most faces a body may have to be analysed.
 pub const MAX_FACES: usize = 20_000;
@@ -1836,7 +1836,7 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
             }
         }
     }
-    let one_wall = OneWall::of(body, &q, &pairs, opts.steps);
+    let one_wall = OneWall::of(body, &q, &pairs, opts.steps)?;
     for (wall, patches) in rivalries(&mut pairs, tol, &one_wall)? {
         let a = pairs.get(wall).and_then(|p| p.faces.first()).and_then(|f| flats.get(*f)).and_then(Option::as_ref);
         if let Some(a) = a {
@@ -2125,6 +2125,9 @@ fn rivalries(pairs: &mut [Pair], tol: f64, one_wall: &OneWall) -> Result<Vec<(us
                 }
                 format!("competes with the pair of faces {other:?}: they share {area:.1} mm² of the same wall; choose which to build")
             }
+            // Two thicknesses of one wall: the caller has said what the step between them does,
+            // and along a curve they meet no closer than its chords.
+            Ok(Some(Err(_))) if one_wall.holds((i, p.faces), (j, r.faces)) => continue,
             Ok(Some(Err(area))) => format!(
                 "may compete with the pair of faces {other:?}: {area:.3} mm² they share cannot be told from where the walls meet (curved edges read on chords within {:.4} mm); choose which to build",
                 finer
@@ -3707,7 +3710,7 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run, cut: bool) 
     // The walls that step in thickness, settled first: every joint is then made on what they became.
     let Settled { pairs, links } = steps::settle(body, pairs, build.steps)?;
     let pairs = pairs.as_slice();
-    let linked: Vec<[usize; 2]> = links.iter().map(|l| l.pairs).collect();
+    let linked: Vec<[usize; 2]> = links.iter().filter(|l| l.steps()).map(|l| l.pairs).collect();
     // Where flat walls meet round ones: the circles their sheets are joined on, and the round
     // sheets' ends carried there.
     let (joints, ends) = round_joints(body, &q, pairs);
@@ -4017,7 +4020,7 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run, cut: bool) 
         }
     }
     // Last, on the sheets as every joint left them: the faces between two levels of one wall.
-    steps::connect(&mut built, &before, links, matching)?;
+    steps::connect(&q, &mut built, &before, links, matching)?;
     Ok((built, joining))
 }
 
@@ -4929,14 +4932,15 @@ fn join_flat(
         }
         // The faces closing a wall: a plane in no pair across this edge from one of a flat
         // pair's faces, bordering both of them. Square to the halfway plane it already holds the
-        // side (nothing moves); at a slant the side moves onto the line they meet in.
+        // side (nothing moves); at a slant the side moves onto the line they meet in. Not where the
+        // wall steps over that face to a sheet of its own ([`StepMode::Connected`]).
         for (f, g) in [(*fa, *fb), (*fb, *fa)] {
             if !pairs_of.get(g).is_some_and(Vec::is_empty) {
                 continue;
             }
             for i in pairs_of.get(f).map_or(none, Vec::as_slice).iter().copied() {
                 let Some(p) = pairs.get(i).filter(|p| p.round.is_none()) else { continue };
-                if !runs_along(i) || !p.closed_by(borders.get(g).map_or(none, Vec::as_slice)) {
+                if !runs_along(i) || p.stepped.over.contains(&g) || !p.closed_by(borders.get(g).map_or(none, Vec::as_slice)) {
                     continue;
                 }
                 if let (Some(read), Some(slot)) = (rim_read.get_mut(g), rim_planes.get_mut(g))

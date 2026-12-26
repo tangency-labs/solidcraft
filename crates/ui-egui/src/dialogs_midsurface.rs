@@ -86,6 +86,9 @@ pub struct MidOpts {
     /// The `max_thickness` the pairs were found with: a different one asks for Find Pairs again
     /// (the ticked pairs may not be pairs under the new limit).
     pub proposed_with: String,
+    /// Whether the cards began as an edited feature's stored pairs: on one level, a pair found now
+    /// that it was made without starts with Build off. Another solid's pairs are all new.
+    pub stored: bool,
     /// The limit the analysis used for the cards (the typed one, or its suggestion), as text;
     /// empty before any analysis (an edited feature's stored pairs).
     pub found_up_to: String,
@@ -110,6 +113,7 @@ impl Default for MidOpts {
             stitch: true,
             pairs: Vec::new(),
             analysed: None,
+            stored: false,
             proposed_with: String::new(),
             found_up_to: String::new(),
             uncovered: Vec::new(),
@@ -138,12 +142,15 @@ fn number(v: &Value, key: &str) -> f64 {
 /// Reads `surface.midsurface_analyze`'s reply into the cards: one per pair, the limit they were
 /// found with, and the faces left uncovered. It writes no field: Max thickness stays as typed,
 /// and a pair that already has a card (the same two points) keeps its Build value, so only a pair
-/// new to the list starts with the analysis's answer (ticked when it is sure of the pair).
+/// new to the list starts with the analysis's answer (ticked when it is sure of the pair). In an
+/// edit of a feature on one level that pair is one it was made without, and starts unticked:
+/// sending it would run the sheet on through it, and nobody asked for that.
 fn propose(o: &mut MidOpts, reply: &Value) {
     // Rounded to a nanometre: a coarser rounding would show a tiny part's limit as 0 mm.
     o.found_up_to = format!("{} mm", (number(reply, "max_thickness") * 1e6).round() / 1e6);
     o.proposed_with = o.max_thickness.trim().to_string();
     let shown = std::mem::take(&mut o.pairs);
+    let left_out = o.stored && o.steps == solidcraft_engine::doc::MidsurfaceSteps::OneLevel;
     o.pairs = reply
         .get("pairs")
         .and_then(Value::as_array)
@@ -158,7 +165,7 @@ fn propose(o: &mut MidOpts, reply: &Value) {
                 .map(|n| n.iter().filter_map(Value::as_str).map(str::to_string).collect())
                 .unwrap_or_default();
             let sure = p.get("confidence").and_then(Value::as_str) == Some("high");
-            let build = shown.iter().find(|card| card.points == points).map_or(sure, |card| card.build);
+            let build = shown.iter().find(|card| card.points == points).map_or(sure && !left_out, |card| card.build);
             let found = Found {
                 faces: [face(0), face(1)],
                 thickness: number(p, "thickness"),
@@ -287,6 +294,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, o: &mut MidOpts, input
     if body != o.analysed {
         o.analysed = body.clone();
         o.pairs.clear();
+        o.stored = false;
         o.found_up_to.clear();
         o.uncovered.clear();
         o.error = None;
@@ -416,6 +424,7 @@ pub fn for_feature(kind: &FeatureKind) -> Option<(MidOpts, Vec<SelInput>)> {
         stitch: *stitch,
         pairs,
         analysed: body.as_ref().map(|b| b.to_string()),
+        stored: true,
         found_up_to: String::new(),
         uncovered: Vec::new(),
         error: None,
@@ -495,6 +504,27 @@ mod tests {
         // build its confident pairs unseen).
         let unproposed = MidOpts { max_thickness: "10 mm".into(), ..MidOpts::default() };
         assert!(command(&unproposed, &ins).is_err());
+    }
+
+    /// A feature on one level holds one of a wall's two thicknesses, and Find Pairs finds the other
+    /// again: its card starts with Build off, however sure the analysis is, and stays so. In a new
+    /// midsurface, and with each thickness on its own, it starts ticked.
+    #[test]
+    fn a_pair_a_feature_on_one_level_was_made_without_starts_unticked() {
+        use solidcraft_engine::doc::MidsurfaceSteps;
+        let mut found = reply();
+        found["pairs"][1]["confidence"] = json!("high");
+        let own = Proposed { points: json!([[1, 1, 2], [1, 1, 0]]), found: None, notes: Vec::new(), build: true };
+        let ticked = |o: &MidOpts| o.pairs.iter().map(|x| x.build).collect::<Vec<_>>();
+        for (stored, steps, second) in
+            [(true, MidsurfaceSteps::OneLevel, false), (false, MidsurfaceSteps::OneLevel, true), (true, MidsurfaceSteps::Apart, true)]
+        {
+            let mut o = MidOpts { stored, steps, pairs: vec![own.clone()], ..MidOpts::default() };
+            propose(&mut o, &found);
+            assert_eq!(ticked(&o), [true, second], "{stored} {steps:?}");
+            propose(&mut o, &found);
+            assert_eq!(ticked(&o), [true, second], "{stored} {steps:?}");
+        }
     }
 
     #[test]
@@ -644,6 +674,7 @@ mod tests {
             stitch,
             pairs,
             analysed,
+            stored,
             proposed_with,
             found_up_to,
             uncovered,
@@ -661,6 +692,7 @@ mod tests {
             format!("keep_original {keep_original}"),
             format!("stitch {stitch}"),
             format!("analysed {analysed:?}"),
+            format!("stored {stored}"),
             format!("proposed_with {proposed_with:?}"),
             format!("found_up_to {found_up_to:?}"),
             format!("uncovered {uncovered:?}"),

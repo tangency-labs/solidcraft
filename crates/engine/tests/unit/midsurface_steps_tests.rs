@@ -552,3 +552,249 @@ fn a_low_pad_with_leaning_sides_is_connected_along_its_slopes() {
     assert!((made.area - area).abs() < 1e-3, "{area}: {made:?}");
     assert_eq!(made.faces, 6, "{made:?}");
 }
+
+/// `outline`, closed, on the plane at `origin` with the axes `x` and `y`, extruded by `height` to be
+/// joined to `Part`, or to make it.
+fn slab(s: &mut Session, [origin, x, y]: [[i32; 3]; 3], outline: &Value, height: f64, operation: &str) {
+    let mut last = json!({"distance": height, "operation": operation});
+    if operation == "new" {
+        last["body_name"] = json!("Part");
+    } else {
+        last["targets"] = json!(["Part"]);
+    }
+    for (cmd, p) in [
+        ("sketch.create", json!({"plane": {"origin": origin, "x_dir": x, "y_dir": y}})),
+        ("sketch.line", json!({"points": outline, "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", last),
+    ] {
+        s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd} {p}: {e}"));
+    }
+}
+
+const FLOOR: [[i32; 3]; 3] = [[0, 0, 0], [1, 0, 0], [0, 1, 0]];
+
+/// How long the edges of the bodies other than `Part` are that border one face only: the free edges
+/// of flat sheets that are sewn wherever they meet.
+fn free_edges(s: &Session) -> f64 {
+    let state = s.model.state();
+    let sheets = state.bodies.iter().filter(|b| b.name != "Part");
+    let edges = sheets.flat_map(|b| b.body.edge_faces_and_points()).filter(|(faces, _)| faces.len() == 1);
+    let length = |p: &[cad_values::Vec3]| (p[0].x - p[1].x).det_hypot(p[0].y - p[1].y).det_hypot(p[0].z - p[1].z);
+    edges.map(|(_, points)| points.windows(2).map(length).sum::<f64>()).sum()
+}
+
+/// `part` connected at its steps: `area` in `faces` faces from z = `z[0]` to `z[1]`, one body with
+/// free edges of the length `free`, and nothing to say.
+#[track_caller]
+fn check_connected(mut part: Session, area: f64, faces: usize, z: [f64; 2], free: f64) {
+    let made = midsurface(&mut part, &json!({"steps": "connected", "max_thickness": 7})).unwrap();
+    check(&made, area, faces, z);
+    assert_eq!((made.bodies, made.warning.as_str()), (1, ""), "{made:?}");
+    let open = free_edges(&part);
+    assert!((open - free).abs() < 1e-5, "free edges {free}, not {open}: {made:?}");
+}
+
+/// A plate 50 x 60 x 4 with a tab 50 x 40 x 2, flat underneath: along the tab the plate's side is
+/// the step, and past it the same face goes on down to the flat side. Connected, 3000 and 2000 with
+/// a face 40 x 1 between them; the free edges are the three outlines, 220, 180 and 82, less the 40
+/// that each two share, twice. On one level 5000, halfway through the plate, the larger part.
+#[test]
+fn a_tab_narrower_than_its_plate_is_connected_and_run_through() {
+    for y in [0.0, 10.0] {
+        let part = || design(&[block([0.0, 0.0, 0.0], [50.0, 60.0, 4.0], "new"), block([50.0, y, 0.0], [50.0, 40.0, 2.0], "join")]);
+        check_connected(part(), 5040.0, 3, [1.0, 2.0], 322.0);
+        for limit in [json!({}), json!({"max_thickness": 5})] {
+            for (steps, area, z) in [("connected", 5040.0, [1.0, 2.0]), ("one_level", 5000.0, [2.0, 2.0])] {
+                let mut p = limit.clone();
+                p["steps"] = json!(steps);
+                let made = midsurface(&mut part(), &p).unwrap();
+                check(&made, area, if steps == "connected" { 3 } else { 1 }, z);
+            }
+        }
+        let made = midsurface(&mut part(), &json!({"steps": "one_level", "level": 1})).unwrap();
+        check(&made, 5000.0, 1, [1.0, 1.0]);
+    }
+}
+
+/// A thin part that runs round a corner of the thick one, 50 x 80 beside it and 30 x 20 behind it:
+/// one of the two faces between them is low all along, the other goes down to the flat side past
+/// the thin part. 3000 + 4600 + 60 + 30. The outlines are 220 and 320 long, the faces between 122
+/// and 62, and 60, 60, 30, 30 and the 1 at the corner are each on two of them.
+#[test]
+fn a_thin_part_round_a_corner_of_the_thick_one_is_connected_on_both_sides() {
+    let part = || {
+        design(&[
+            block([0.0, 0.0, 0.0], [50.0, 60.0, 4.0], "new"),
+            block([50.0, 0.0, 0.0], [50.0, 80.0, 2.0], "join"),
+            block([20.0, 60.0, 0.0], [30.0, 20.0, 2.0], "join"),
+        ])
+    };
+    check_connected(part(), 7690.0, 4, [1.0, 2.0], 362.0);
+    let made = midsurface(&mut part(), &json!({"steps": "one_level", "max_thickness": 7})).unwrap();
+    check(&made, 7600.0, 1, [1.0, 1.0]);
+}
+
+/// A step at an angle, from (40, 0) to (70, 60), with the thin part along the first 40 of its 60
+/// in y: 3300 + 2000, and the face between is 20 sqrt 5 long and 1 high.
+#[test]
+fn a_tab_at_an_angle_is_connected_and_run_through() {
+    let part = || {
+        let mut s = design(&[]);
+        slab(&mut s, FLOOR, &json!([[0, 0], [40, 0], [70, 60], [0, 60]]), 4.0, "new");
+        slab(&mut s, FLOOR, &json!([[40, 0], [100, 0], [100, 40], [60, 40]]), 2.0, "join");
+        s
+    };
+    let made = midsurface(&mut part(), &json!({"steps": "connected", "max_thickness": 7})).unwrap();
+    check(&made, 5300.0 + 20.0 * 5.0_f64.sqrt(), 3, [1.0, 2.0]);
+    assert_eq!((made.bodies, made.warning.as_str()), (1, ""), "{made:?}");
+    check(&midsurface(&mut part(), &json!({"steps": "one_level", "max_thickness": 7})).unwrap(), 5300.0, 1, [2.0, 2.0]);
+}
+
+/// A disc of radius 30, 4 thick, with a strip 20 wide and 2 thick out to x = 80. The strip's own
+/// part is 1600 less what of it lies in the disc, 10 sqrt 800 + 900 asin(1/3). On one level the two
+/// are one sheet. Part of a round step is not connected yet: said, and the sheets stay as they are.
+#[test]
+fn a_strip_on_a_disc_is_run_through_and_its_curved_step_is_said() {
+    let part = || {
+        design(&[
+            ("solid.cylinder", json!({"base": [0, 0, 0], "axis": "Z", "radius": 30, "height": 4, "body_name": "Part"})),
+            block([0.0, -10.0, 0.0], [80.0, 20.0, 2.0], "join"),
+        ])
+    };
+    let area = 900.0 * std::f64::consts::PI + 1600.0 - 10.0 * 800.0_f64.sqrt() - 900.0 * (1.0_f64 / 3.0).det_asin();
+    check(&midsurface(&mut part(), &json!({"steps": "one_level", "max_thickness": 7})).unwrap(), area, 1, [2.0, 2.0]);
+    let made = midsurface(&mut part(), &json!({"steps": "connected", "max_thickness": 7})).unwrap();
+    check(&made, area, 2, [1.0, 2.0]);
+    assert!(made.warning.contains("follows a curve"), "{made:?}");
+}
+
+/// A block 4 thick over the rim of a plate 100 x 60 x 2, standing out past it by 10: at one side,
+/// at a corner, over a whole end, and across a plate 40 wide in the middle. Each has the block's
+/// sheet, what is left of the plate's, and a face 1 high along each side of the block on the plate:
+/// 1600 + 4800 + 100, 1600 + 5100 + 60, 3200 + 4200 + 60, and 2400 + 2 x 1200 + 80.
+#[test]
+fn a_thick_part_over_the_plates_rim_is_connected_on_the_plate() {
+    let part = |plate: [f64; 3], at: [f64; 3], size: [f64; 3]| move || design(&[block([0.0; 3], plate, "new"), block(at, size, "join")]);
+    for (part, flat, upright, faces) in [
+        (part([100.0, 60.0, 2.0], [30.0, -10.0, 0.0], [40.0, 40.0, 4.0]), 6400.0, 100.0, 5),
+        (part([100.0, 60.0, 2.0], [-10.0, -10.0, 0.0], [40.0, 40.0, 4.0]), 6700.0, 60.0, 4),
+        (part([100.0, 60.0, 2.0], [-10.0, -10.0, 0.0], [40.0, 80.0, 4.0]), 7400.0, 60.0, 3),
+        (part([100.0, 40.0, 2.0], [30.0, -10.0, 0.0], [40.0, 60.0, 4.0]), 4800.0, 80.0, 5),
+    ] {
+        let made = midsurface(&mut part(), &json!({"steps": "connected", "max_thickness": 7})).unwrap();
+        check(&made, flat + upright, faces, [1.0, 2.0]);
+        assert_eq!((made.bodies, made.warning.as_str()), (1, ""), "{made:?}");
+        let made = midsurface(&mut part(), &json!({"steps": "one_level", "max_thickness": 7, "level": 1})).unwrap();
+        check(&made, flat, 1, [1.0, 1.0]);
+    }
+}
+
+/// Three thicknesses that meet at one point: 6 along x < 50, then 2 and 4 side by side. The faces
+/// between are 40 x 2, 20 x 1 and 50 x 1 on sheets of 6000, and all three have an edge at that
+/// point: the tallest one's is cut where the other two end on it, so that no edge there is free.
+/// Then the same with the thick part the widest: 5000 + 20 + 40 + 50. Outlines and faces are 768
+/// and 688 long together, less 222 and 182 twice.
+#[test]
+fn three_thicknesses_that_meet_at_a_point_are_sewn_there() {
+    let part = |four: [f64; 2], two: [f64; 2]| {
+        design(&[
+            block([0.0, 0.0, 0.0], [50.0, 60.0, 6.0], "new"),
+            block([50.0, four[0], 0.0], [50.0, four[1], 4.0], "join"),
+            block([50.0, two[0], 0.0], [50.0, two[1], 2.0], "join"),
+        ])
+    };
+    check_connected(part([40.0, 20.0], [0.0, 40.0]), 6150.0, 6, [1.0, 3.0], 324.0);
+    check_connected(part([0.0, 20.0], [20.0, 20.0]), 5110.0, 6, [1.0, 3.0], 324.0);
+}
+
+/// The same 6 and 2 with, in place of the 4, a wedge that is no thickness: the face between the two
+/// ends inside the wall, where nothing meets its edge. It is made, 3000 + 2000 + 80, and that is
+/// said.
+#[test]
+fn a_step_that_ends_inside_the_wall_is_said() {
+    let mut s = design(&[block([0.0, 0.0, 0.0], [50.0, 60.0, 6.0], "new"), block([50.0, 0.0, 0.0], [50.0, 40.0, 2.0], "join")]);
+    slab(&mut s, [[0, 60, 0], [1, 0, 0], [0, 0, 1]], &json!([[50, 0], [100, 0], [100, 5], [50, 4]]), 20.0, "join");
+    let pairs = json!([[[25, 30, 6], [25, 30, 0]], [[75, 20, 2], [75, 20, 0]]]);
+    let made = midsurface(&mut s, &json!({"steps": "connected", "max_thickness": 7, "pairs": pairs})).unwrap();
+    check(&made, 5080.0, 3, [1.0, 3.0]);
+    assert!(made.warning.contains("it ends inside the wall"), "{made:?}");
+}
+
+/// A tab of 50 x 40 x 2 beside a part 4 thick and 60 wide whose side is broken by a chamfer of 1 at
+/// the top, or leans from x = 50 at the top to 60 at the flat side. The face between runs from the
+/// one sheet's edge to the other's: from (49, 2) to (50, 1), and from (50, 2) to (55, 1).
+#[test]
+fn a_tab_on_a_side_that_is_not_square_is_connected() {
+    let part = |outline: Value| {
+        let mut s = design(&[]);
+        slab(&mut s, [[0, 0, 0], [1, 0, 0], [0, 0, 1]], &outline, 60.0, "new");
+        let (cmd, p) = block([50.0, -40.0, 0.0], [50.0, 40.0, 2.0], "join");
+        s.execute(cmd, &p).unwrap();
+        s
+    };
+    let chamfered = json!([[0, 0], [50, 0], [50, 3], [49, 4], [0, 4]]);
+    let leaning = json!([[0, 0], [60, 0], [50, 4], [0, 4]]);
+    for (outline, area) in [(chamfered, 4940.0 + 40.0 * 2.0_f64.sqrt()), (leaning, 4800.0 + 40.0 * 26.0_f64.sqrt())] {
+        let made = midsurface(&mut part(outline), &json!({"steps": "connected", "max_thickness": 7})).unwrap();
+        check(&made, area, 3, [1.0, 2.0]);
+        assert_eq!((made.bodies, made.warning.as_str()), (1, ""), "{made:?}");
+    }
+}
+
+/// The tab flush with neither face of the plate. From z = 0.5 to 2.5 its sheet lies at 1.5 and the
+/// plate's at 2, with a step on either side: the two stay apart, 5000, and both choices say so. From
+/// 1 to 3 the two sheets lie in one plane, and are sewn along the tab: 220 + 180 - 2 x 40 is free.
+#[test]
+fn a_wall_that_steps_on_both_sides_is_said_or_sewn() {
+    let part = |z: f64| design(&[block([0.0, 0.0, 0.0], [50.0, 60.0, 4.0], "new"), block([50.0, 0.0, z], [50.0, 40.0, 2.0], "join")]);
+    for steps in ["connected", "one_level"] {
+        let made = midsurface(&mut part(0.5), &json!({"steps": steps, "max_thickness": 7})).unwrap();
+        check(&made, 5000.0, 2, [1.5, 2.0]);
+        assert!(made.warning.contains("steps on both its sides"), "{steps}: {made:?}");
+        let mut level = part(1.0);
+        let made = midsurface(&mut level, &json!({"steps": steps, "max_thickness": 7})).unwrap();
+        check(&made, 5000.0, 2, [2.0, 2.0]);
+        assert_eq!((made.bodies, made.warning.as_str()), (1, ""), "{steps}: {made:?}");
+        let open = free_edges(&level);
+        assert!((open - 320.0).abs() < 1e-5, "{steps}: {open}");
+    }
+    let e = midsurface(&mut part(0.5), &json!({"steps": "one_level", "level": 1, "max_thickness": 7})).unwrap_err();
+    assert!(e.contains("none of the walls built does"), "{e}");
+}
+
+/// A plate 100 x 100 x 2 with a pad 60 x 60 x 1 on it, a pad 40 x 40 x 1 on that, and the thickness
+/// between left out: the step from 2 to 4 is not made. The plate's sheet then stays as it is
+/// without `steps`, whole, 10000 + 1600: what the pads cover was cut out of it, 3600, with no face
+/// made in its place.
+#[test]
+fn a_step_that_is_not_made_leaves_the_sheets_whole() {
+    let pairs = json!([[[5, 5, 2], [5, 5, 0]], [[50, 50, 4], [50, 50, 0]]]);
+    for steps in ["apart", "connected"] {
+        let mut s = design(&[
+            block([0.0, 0.0, 0.0], [100.0, 100.0, 2.0], "new"),
+            block([20.0, 20.0, 2.0], [60.0, 60.0, 1.0], "join"),
+            block([30.0, 30.0, 3.0], [40.0, 40.0, 1.0], "join"),
+        ]);
+        let made = midsurface(&mut s, &json!({"steps": steps, "max_thickness": 5, "pairs": pairs.clone()})).unwrap();
+        check(&made, 11600.0, 2, [1.0, 2.0]);
+        assert_eq!(made.warning.contains("another thickness between the two"), steps == "connected", "{steps}: {made:?}");
+    }
+}
+
+/// An edit that names no `pairs` builds the confident ones, and that is not to name them: the thin
+/// half that the feature left out stays out, 50 x 60 at z = 2, and the warning names it.
+#[test]
+fn an_edit_without_pairs_brings_back_no_thickness_left_out() {
+    let mut s = stepped_plate();
+    let first = json!({"name": "M", "steps": "one_level", "pairs": [[[25, 30, 4], [25, 30, 0]]], "exclude_pairs": [[[75, 30, 2], [75, 30, 0]]]});
+    check(&midsurface(&mut s, &first).unwrap(), 3000.0, 1, [2.0, 2.0]);
+    let id = s.doc.features.iter().find(|f| f.name == "M").unwrap().id;
+    for review in [false, true] {
+        let params = json!({"body": "Part", "body_name": "Mid", "steps": "one_level", "max_thickness": 5, "include_review_pairs": review});
+        s.execute("timeline.redefine", &json!({"feature": id, "command": "surface.midsurface", "params": params})).unwrap();
+        let made = made(&s, &s.model.result(id).and_then(|f| f.warning.clone()).unwrap_or_default());
+        check(&made, 3000.0, 1, [2.0, 2.0]);
+        assert!(made.warning.contains("also step to the pairs of faces"), "{}", made.warning);
+    }
+}
