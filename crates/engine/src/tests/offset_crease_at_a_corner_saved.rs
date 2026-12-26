@@ -336,6 +336,39 @@ fn a_wall_beside_a_fold_with_a_round_side_moves_and_the_fold_stays() {
     }
 }
 
+/// A wall moved past the far end of the wall beside it swallows that wall, and with it the corner:
+/// what is left is one flat front, under the same fold. Either wall does it, with a level bottom
+/// and with a folded one, by a little more than it takes and by far more.
+#[test]
+fn a_wall_moved_past_the_whole_of_the_wall_beside_it_leaves_one_front() {
+    let flat = |a: f64, b: f64, z: f64| [Half(z, a, 0.0), Half(z, b, 0.0)];
+    let parts: [(f64, [Half; 2], [Half; 2], bool, &[f64]); 5] = [
+        (-0.2, flat(-0.3, 0.0, 30.0), flat(0.0, 0.0, 0.0), true, &[4.5, 5.0, 20.0]),
+        (-0.3, flat(-0.3, 0.0, 30.0), flat(0.2, -0.2, 0.0), true, &[6.5, 8.0]),
+        (-0.2, flat(0.0, 0.3, 30.0), flat(0.0, 0.0, 0.0), false, &[4.0, 4.5, 20.0]),
+        (-0.5, flat(0.0, 0.3, 30.0), flat(-0.2, 0.1, 0.0), false, &[9.5, 11.0]),
+        (-0.5, flat(-0.1, 0.4, 30.0), flat(0.2, -0.2, 0.0), false, &[9.5, 11.0]),
+    ];
+    for (i, (m, up, down, first, moves)) in parts.into_iter().enumerate() {
+        let s = folded(m, up, down);
+        let side = |x: f64| usize::from(x > 20.0);
+        let height = |x: f64| up[side(x)].at(x) - down[side(x)].at(x);
+        let middle = |x: f64| (up[side(x)].at(x) + down[side(x)].at(x)) / 2.0;
+        for &d in moves {
+            // the one front there is: the first wall's at y = -d, or the second's all the way along
+            let depth = |x: f64| if first { 30.0 + d } else { 30.0 - m * (x - 20.0) + d * (1.0 + m * m).sqrt() };
+            let want = integral(0.0, 20.0, |x| depth(x) * height(x)) + integral(20.0, 40.0, |x| depth(x) * height(x));
+            let pick = if first { [10.0, 0.0, middle(10.0)] } else { [30.0, 10.0 * m, middle(30.0)] };
+            let mut s = s.scratch();
+            let what = format!("part {i}, {d}");
+            s.execute("solid.offset_face", &json!({"faces": [pick], "distance": d})).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let got = volume(&mut s);
+            assert!(rel(got, want) < 1e-7, "{what}: {got}, not {want}");
+            assert!(i != 0 || d != 5.0 || rel(want, 44_100.0) < 1e-12, "{want}");
+        }
+    }
+}
+
 /// A moved wall's edge along a round face ends where the face beyond the corner cuts it, not on the
 /// fold of the round faces past that: a wall that was refused moves, and a drafted one is refused
 /// or right, where it kept a stray corner on the fold (0.017 mm³ too large). Half of a top raised
