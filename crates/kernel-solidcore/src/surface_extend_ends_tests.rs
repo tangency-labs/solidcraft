@@ -88,7 +88,9 @@ fn an_arc_side_that_curves_in_reaches_a_slanted_target_all_along_or_is_refused()
 /// the wall's top: past 10 out the arc is over the line and cut off whole, and what is left of the side
 /// is the lower part of that straight piece, never on the line: refused. Up to y = 14 it is reached all
 /// along from 80 / 7 out: 44 by 14, the plane or the face's surface cutting off the sheet's corner above
-/// the line too. (A body there would run through the sheet itself.)
+/// the line too. (A body there would run through the sheet itself.) So it does with an upright face
+/// 8 high sewn to the sheet's lower side, 352 more: the sewing keeps the straight piece known as part
+/// of the side.
 #[test]
 fn a_curved_side_that_runs_on_to_its_neighbour_is_cut_all_along_or_refused() {
     let s = sheet(vec![
@@ -108,6 +110,10 @@ fn a_curved_side_that_runs_on_to_its_neighbour_is_cut_all_along_or_refused() {
     for limit in [ExtendLimit::UpTo(&low), ExtendLimit::UpTo(&face(&under))] {
         assert_flat_area(&extended(&s, &at, limit).unwrap(), 616.0);
     }
+    let flap = crate::extrude_sheet(&Plane::XY, &[vec![line([-4.0, 0.0], [40.0, 0.0])]], 0.0, 8.0).unwrap();
+    let sewn = crate::stitch(&[&s, &flap], 0.0).unwrap();
+    assert!(extended(&sewn, &at, ExtendLimit::UpTo(&high)).is_err());
+    assert_flat_area(&extended(&sewn, &at, ExtendLimit::UpTo(&low)).unwrap(), 616.0 + 352.0);
 }
 
 /// An L on an arc curving out below (the circle of radius 42.5 about (20, 37.5) through (0, 0),

@@ -84,8 +84,8 @@ enum Side {
     Carried,
     /// Kept, a straight side joining the corner to the new end.
     Square,
-    /// Cut back to the new end: at this parameter of a curved neighbour, none of a straight one.
-    Cut(Option<f64>),
+    /// Cut back to the new end, at this parameter of the neighbour.
+    Cut(f64),
     /// Left out: the new end is its other end.
     Gone,
 }
@@ -216,10 +216,10 @@ fn own_end(k: &Kernel, asked: &Asked<'_>, c: &Corner<'_>) -> Result<(Meeting, Ve
     Ok((met, away))
 }
 
-/// Where the ray leaving corner `c` along `along` meets the moved edge or its continuation there
+/// Where the neighbour of corner `c`, carried on, meets the moved edge or its continuation there
 /// ([`meet`]).
-fn meets(k: &Kernel, asked: &Asked<'_>, c: &Corner<'_>, along: Vec3) -> Result<Option<Meeting>> {
-    let ray = (c.at, along, REACH * (asked.size + asked.distance));
+fn meets(k: &Kernel, asked: &Asked<'_>, c: &Corner<'_>) -> Result<Option<Meeting>> {
+    let ray = (c.at, c.carried, REACH * (asked.size + asked.distance));
     let met = meet(k, ray, asked.moved, !c.before, asked.tol)?;
     if let Some(on) = &met {
         // the intersector meets curves up to a thousandth apart: a ray that passes that near the
@@ -248,7 +248,7 @@ fn ended(k: &Kernel, asked: &Asked<'_>, c: &Corner<'_>) -> Result<End> {
             }
         };
         return Ok(End {
-            met: meets(k, asked, c, c.carried)?.ok_or_else(missed)?,
+            met: meets(k, asked, c)?.ok_or_else(missed)?,
             side: Side::Carried,
         });
     }
@@ -261,21 +261,12 @@ fn ended(k: &Kernel, asked: &Asked<'_>, c: &Corner<'_>) -> Result<End> {
         });
     }
     // the neighbour heads outward: the moved edge ends on it, or has passed its other end
-    let (mut met, cut) = if straight {
-        let met = meets(k, asked, c, -c.carried)?.ok_or_else(passed)?;
-        if (met.point - c.at).length() > (far - c.at).length() + tol {
-            return Err(passed());
-        }
-        (met, None)
-    } else {
-        let (met, t) = on_curved(k, asked, c)?.ok_or_else(passed)?;
-        (met, Some(t))
-    };
+    let (mut met, t) = on_neighbour(k, asked, c)?.ok_or_else(passed)?;
     let side = if (met.point - far).length() <= tol {
         met.point = far;
         Side::Gone
     } else {
-        Side::Cut(cut)
+        Side::Cut(t)
     };
     Ok(End { met, side })
 }
@@ -330,9 +321,9 @@ fn stops_of(k: &Kernel, u: &Use) -> Result<Vec<f64>> {
     Ok(stops)
 }
 
-/// Where the moved edge or its continuation meets the curved neighbour of corner `c` nearest the
-/// corner along it, and the neighbour's parameter there.
-fn on_curved(k: &Kernel, asked: &Asked<'_>, c: &Corner<'_>) -> Result<Option<(Meeting, f64)>> {
+/// Where the moved edge or its continuation meets the neighbour of corner `c`, nearest the corner
+/// along it, and the neighbour's parameter there.
+fn on_neighbour(k: &Kernel, asked: &Asked<'_>, c: &Corner<'_>) -> Result<Option<(Meeting, f64)>> {
     let tol = asked.tol;
     let length = asked.size + asked.distance;
     let (own, away) = own_end(k, asked, c)?;
@@ -403,8 +394,7 @@ fn joined(k: &Kernel, c: &Corner<'_>, end: &End, tol: f64) -> Result<Vec<(NewCur
             (kept(u.curve.copy(k)?), false),
             (piece(c.at, end.met.point)?, true),
         ],
-        Side::Cut(at) => {
-            let t = at.ok_or_else(|| unsupported("a curved neighbour cut at no parameter"))?;
+        Side::Cut(t) => {
             let mut span = if c.at_max() {
                 Extent1d::from_raw(u.interval.min(), t)
             } else {

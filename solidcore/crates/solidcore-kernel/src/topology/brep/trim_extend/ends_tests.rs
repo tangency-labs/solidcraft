@@ -193,9 +193,43 @@ fn a_curved_side_at_an_inside_corner_runs_on_straight_to_its_neighbour() {
     );
 }
 
+/// A side that dips from (20, 10) at 45 degrees and climbs past the wall there, 10 long at 60 degrees:
+/// the wall's line meets it far over the wall too. Moved out 2 the side runs on to the wall itself,
+/// 2 / cos 15 along it, from (20, 10) + 2 (1, 1) / sqrt 2.
+#[test]
+fn a_side_ends_on_its_neighbour_where_it_first_meets_it() {
+    let mut k = Kernel::default();
+    let root = det::sqrt(3.0);
+    let top = [25.0, 10.0 + 5.0 * root];
+    let base = [
+        top,
+        [0.0, top[1]],
+        [0.0, -20.0],
+        [60.0, -20.0],
+        [60.0, 60.0],
+    ];
+    let mut curves = sides(&[&[[20.0, 10.0]], &base[..], &[[40.0, 60.0]]].concat());
+    curves.push(bezier(&[
+        [20.0, 10.0],
+        [30.0, 0.0],
+        [40.0, 0.0],
+        [40.0, 60.0],
+    ]));
+    let (b, f) = planar(&mut k, &curves);
+    let e = edge_between(&b, [20.0, 10.0], [40.0, 60.0]);
+    let out = extend_trim(&mut k, &b, f, e, 2.0).expect("cut back");
+    let (s, r) = (2.0 / det::cos(15.0_f64.to_radians()), det::sqrt(2.0));
+    let ends = [
+        [20.0 + 0.5 * s, 10.0 + 0.5 * root * s],
+        [20.0 + r, 10.0 + r],
+        [38.0, 60.0],
+    ];
+    assert_corners(&out.brep, &[&base[..], &ends].concat());
+}
+
 /// A deep dip, the arc (20, 10)-(40, 10) of radius 12.5 about (30, 17.5), beside a side that leans in
 /// along (-2, 1): that side carried on passes sqrt 5 under the centre. Moved out 5 the arc still meets
-/// it; moved out 11, 1.5 of its radius left, it does not, and the side runs on into the other one.
+/// it, `s` steps on, where (10 - 2 s)^2 + (s - 7.5)^2 = 7.5^2: 5 s^2 - 55 s + 100 = 0; moved out 11, 1.5 of its radius left, it does not, and the side runs on into the other one.
 #[test]
 fn a_neighbour_that_passes_under_the_moved_edge_is_refused() {
     let mut k = Kernel::default();
@@ -209,7 +243,19 @@ fn a_neighbour_that_passes_under_the_moved_edge_is_refused() {
     curves.push(arc([30.0, 17.5], 12.5, [20.0, 10.0], [40.0, 10.0]));
     let (b, f) = planar(&mut k, &curves);
     let e = edge_between(&b, [20.0, 10.0], [40.0, 10.0]);
-    assert!(extend_trim(&mut k, &b, f, e, 5.0).is_ok());
+    let out = extend_trim(&mut k, &b, f, e, 5.0).expect("met");
+    let s = 5.5 - 0.1 * det::sqrt(1025.0);
+    assert_corners(
+        &out.brep,
+        &[
+            [20.0, 0.0],
+            [50.0, 0.0],
+            [50.0, 5.0],
+            [40.0 - 2.0 * s, 10.0 + s],
+            [24.0, 13.0],
+            [20.0, 10.0 + 5.0 / 0.6],
+        ],
+    );
     assert_eq!(
         refusal(extend_trim(&mut k, &b, f, e, 11.0)),
         ExtendRefusal::CrossesOutline
