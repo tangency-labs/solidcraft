@@ -3066,8 +3066,8 @@ fn read_surfaces(
         let (o, d) = (place.point(a.origin.extend(0.0)), place.vector(a.dir.extend(0.0)));
         let run = |panel: usize| {
             let on = m.sides.iter().find(|(g, ..)| order.get(panel) == Some(g)).map(|(_, es, _)| es);
-            let along = on.into_iter().flatten().filter_map(|e| q.edge_points(*e, sag)).flatten().map(|(_, p)| (p - o).dot(d));
-            along.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(x), hi.max(x)))
+            let points = on.into_iter().flatten().filter_map(|e| q.edge_points(*e, sag)).flatten().map(|(_, p)| p);
+            cad_geom::sheet_corner::run_along(points, o, d)
         };
         let setback = Bend { radius: m.inside, ..bend.clone() }.setback(modelled_t);
         let reach = (bend.radius + t) * (bend.angle / 2.0).det_tan();
@@ -3458,39 +3458,25 @@ struct OwnBend {
 /// off as [`close_corners_on`](crate::sheet_surface_features::close_corners_on) closes them, on a
 /// sheet `t` thick; `near` is how near two points are one.
 fn set_back_ends(bends: &[OwnBend], t: f64, near: f64) -> Vec<(usize, bool)> {
+    use cad_geom::sheet_corner::{StandingBend, end_at_corner};
     // Each bend's end that has a corner to close: whether it ends where one of them would end it.
     let mut ends: BTreeMap<(usize, bool), bool> = BTreeMap::new();
-    let sides = |b: &OwnBend| [(b.a, 1.0, b.runs[0], b.b.panel), (b.b, -1.0, b.runs[1], b.a.panel)];
+    // The bend on each of its panels, with that panel and the one across it.
+    let sides = |b: &OwnBend| {
+        let [on_a, on_b] = b.runs;
+        let longest = (on_a.0.min(on_b.0), on_a.1.max(on_b.1));
+        let on = |an: &Anchor, side: f64, beside| StandingBend { origin: an.origin, dir: an.dir, side, setback: b.setback, beside, longest };
+        [(on(&b.a, 1.0, on_a), b.a.panel, b.b.panel), (on(&b.b, -1.0, on_b), b.b.panel, b.a.panel)]
+    };
     for x in bends {
         for y in bends.iter().filter(|y| y.joint != x.joint) {
-            for (on_x, side_x, run_x, wall_x) in sides(x) {
-                for (on_y, side_y, _, wall_y) in sides(y) {
-                    if on_x.panel != on_y.panel || wall_x == wall_y {
+            for (on_x, panel_x, wall_x) in sides(x) {
+                for (on_y, panel_y, wall_y) in sides(y) {
+                    if panel_x != panel_y || wall_x == wall_y {
                         continue;
                     }
-                    let Some(corner) = crossing((on_x.origin, on_x.dir), (on_y.origin, on_y.dir)) else { continue };
-                    let line = |an: &Anchor, side: f64, setback: f64| (an.origin + an.dir.perp() * (side * setback), an.dir);
-                    let Some(met) = crossing(line(&on_x, side_x, x.setback), line(&on_y, side_y, y.setback)) else { continue };
-                    // The end of each bend nearer the corner, and how far from it.
-                    let end = |an: &Anchor, runs: &[(f64, f64); 2]| {
-                        let at = (corner - an.origin).dot(an.dir);
-                        let (lo, hi) = (runs[0].0.min(runs[1].0), runs[0].1.max(runs[1].1));
-                        if at < (lo + hi) / 2.0 { (false, lo, (at - lo).abs()) } else { (true, hi, (at - hi).abs()) }
-                    };
-                    let ((x_end, longest, off_x), (y_end, _, off_y)) = (end(&on_x, &x.runs), end(&on_y, &y.runs));
-                    let reach = x.reach + y.reach + t;
-                    if !(off_x <= reach && off_y <= reach) {
-                        continue;
-                    }
-                    // A corner the panel fills: each bend runs off into the panel's side of the other.
-                    let into = |an: &Anchor, at_end: bool| if at_end { -an.dir } else { an.dir };
-                    if !(into(&on_y, y_end).dot(on_x.dir.perp() * side_x) > 1e-9 && into(&on_x, x_end).dot(on_y.dir.perp() * side_y) > 1e-9) {
-                        continue;
-                    }
-                    let along = (met - on_x.origin).dot(on_x.dir);
-                    let beside = if x_end { run_x.1 } else { run_x.0 };
-                    let there = (along - beside).abs() <= near || (along - longest).abs() <= near;
-                    *ends.entry((x.joint, x_end)).or_insert(false) |= there;
+                    let Some(end) = end_at_corner(&on_x, &on_y, x.reach + y.reach + t, near) else { continue };
+                    *ends.entry((x.joint, end.at_end)).or_insert(false) |= end.meets;
                 }
             }
         }
