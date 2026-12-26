@@ -25500,6 +25500,113 @@ fn a_shell_slot_floor_just_past_an_exact_round_builds_in_every_face_order() {
     assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
 }
 
+/// #34865: a flat square sheet `[0, s] × [0, s]` trimmed to its inscribed disc (four
+/// quarter-circle edges touching all four sides of the plane's UV domain) must thicken cleanly to
+/// `pi * (s / 2)^2 * (s / 10)` across large scales (`20`, `16384`, `19999`, `20000`, `20001`,
+/// `32768`, `65536`, `200000`) without failing `TrimPastExtension` or ruling pinched spline walls.
+#[test]
+fn issue_34865_inscribed_disc_sheet_thickens_accurately_at_large_scales() {
+    use crate::sweep::{extrude, Curve as SweepCurve, DraftCorner};
+    use crate::trim::trim_sheet;
+    use solidcore::geom::extent2d::Extent2d;
+    use solidcore::geom::tol::USE_DEFAULT;
+    use solidcore::geom::vector2d::Vec2;
+    use solidcore::geom::vector3d::{Point3, Vec3};
+    use solidcore::surface::plane::Plane;
+    use solidcore::surface::surface::Surface;
+    use solidcore::topology::brep::p3::new_brep;
+    use solidcore::topology::brep::sheet::face_on;
+    all_fixes();
+
+    let mut failures = Vec::new();
+    let cases = [
+        (20.0_f64, 0.5_f64),
+        (2000.0, 0.5),
+        (10_000.0, 0.5),
+        (16_384.0, 0.5),
+        (19_999.0, 0.5),
+        (20_000.0, 0.5),
+        (20_000.0, 0.49),
+        (20_000.0, 0.4),
+        (20_001.0, 0.5),
+        (30_000.0, 0.5),
+        (32_767.0, 0.5),
+        (32_768.0, 0.5),
+        (32_768.0, 0.49),
+        (65_536.0, 0.5),
+        (200_000.0, 0.5),
+    ];
+    for (s, frac) in cases {
+        let r = s * frac;
+        let center = s * 0.5;
+        let mut sq_brep = run("sq_sheet", |k| {
+            let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
+            let dom = Extent2d::from_bounds(0.0, 0.0, s, s);
+            let plane = Surface::from(Plane::new(
+                Point3::ZERO,
+                Vec3::X,
+                Vec3::Y,
+                Vec2::new(1.0, 1.0),
+                &dom,
+            ));
+            face_on(k, &mut b, plane, &dom)?;
+            Ok(Some(b))
+        })
+        .unwrap()
+        .unwrap();
+        sq_brep.refresh_cached_topology();
+        let square = Body::new(sq_brep);
+        let cutter = extrude(
+            &[SweepCurve::Arc {
+                center: [center, center, -center],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: r,
+                start: 0.0,
+                end: std::f64::consts::TAU,
+            }],
+            [0.0, 0.0, 1.0],
+            s,
+            0.0,
+            DraftCorner::Round,
+            false,
+        )
+        .unwrap();
+        let sheet = trim_sheet(&square, &cutter, &[[center, center, 0.0]]).unwrap();
+        let thickness = s / 10.0;
+        let expected = PI * r * r * thickness;
+        match super::thicken_lifting_exactly(&sheet, thickness, false) {
+            Ok(()) => {
+                let vol = sheet.volume(1e-9).unwrap();
+                let rel_err = (vol - expected).abs() / expected;
+                let mut non_cyl_walls = 0usize;
+                session::read_body("inspect", &sheet, |_k, b| {
+                    for &f in b.face_list() {
+                        let surf = b.face(f)?.surface.as_ref().unwrap();
+                        match surf.kind() {
+                            solidcore::surface::surface::SurfaceKind::Plane(_) => {}
+                            solidcore::surface::surface::SurfaceKind::Cone(c)
+                                if c.is_cylinder() => {}
+                            _ => non_cyl_walls += 1,
+                        }
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                if rel_err >= 1e-9 || non_cyl_walls != 0 {
+                    failures.push(format!(
+                        "s={s}, r={r}: volume {vol} vs expected {expected} (rel={rel_err:.3e}, non_cyl_walls={non_cyl_walls})"
+                    ));
+                }
+            }
+            Err(e) => {
+                failures.push(format!("s={s}, r={r}: thicken failed: {e:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
+}
+
 /// The capsule of [`capsule`] with its rim in three pieces: the side's seam turned `seam` degrees
 /// about z, and the ball turned so that its poles lie on the rim at y = -5 and y = 5 with its seam
 /// below, inside the side. Each pole and the side's seam split the rim, so for a seam near 90
