@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use solidcraft_doc::Occurrence;
 
 use super::check::{located, whole};
-use super::component_link::{ComponentRef, component_key, require};
+use super::component_link::{ComponentList, ComponentRef, component_key, require};
 use super::edit::FailingFeature;
 use super::types::{AngleExpr, Direction3, IdOrName, LengthExpr, Move3, Point3, PointExpr3, StringList, not_blank_pattern, present};
 use crate::cmd::{MirrorAs, mirror_as_form, mirror_symmetry_form};
@@ -574,6 +574,12 @@ fn component<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ComponentRef>, D:
 
 fn component_required(schema: &mut Schema) {
     require(schema, "component");
+}
+
+/// `component` or `components`, not both.
+fn component_or_components(schema: &mut Schema) {
+    schema.insert("anyOf".into(), json!([{"required": ["component"]}, {"required": ["components"]}]));
+    schema.insert("not".into(), json!({"required": ["component", "components"]}));
 }
 
 /// Make a new component, in the active component unless `parent` says another, and make it the
@@ -1193,23 +1199,29 @@ pub struct RenameResult {
     pub param_warnings: Vec<String>,
 }
 
-/// Delete a component with its subcomponents, placements and features. Refused for the design
-/// itself, and for a tree that supplies a body transfer recorded outside it. Features outside it
-/// that fail without it stay and are named in `failing`.
+/// Delete a component, or several together, with their subcomponents, placements and features, as
+/// one undo step. Refused for the design itself, and for a tree that supplies a body transfer
+/// recorded outside it. Features outside them that fail without them stay and are named in
+/// `failing`.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields, transform = component_required)]
+#[schemars(deny_unknown_fields, transform = component_or_components)]
 pub struct DeleteParams {
-    // Optional in the type and required in the schema (`component_required`).
-    /// The component, by id or name.
+    // Both optional in the type, one required in the schema (`component_or_components`).
+    /// One component, by id or name. Not with `components`.
     #[serde(default, deserialize_with = "component", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ComponentRef")]
     pub component: Option<ComponentRef>,
+    /// Several components, by id or name, deleted together: the design is computed once after the
+    /// last, where a call for each computes it every time. Not with `component`.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "ComponentList")]
+    pub components: Option<ComponentList>,
 }
 
 /// What `component.delete` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct DeleteResult {
-    /// The components removed, by id: it and everything inside it.
+    /// The components removed, by id: those asked for and everything inside them.
     pub deleted: Vec<u64>,
     /// The features that were inside them, by id.
     pub features: Vec<u64>,

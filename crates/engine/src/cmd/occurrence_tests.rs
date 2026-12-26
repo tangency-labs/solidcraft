@@ -308,6 +308,7 @@ fn ambiguous_component_names_are_refused_without_changing_the_session() {
     assert!(!s.redo.is_empty(), "exercise refusal with an existing redo step");
     let commands = [
         ("component.delete", json!({"component":"A"})),
+        ("component.delete", json!({"components":[second, "A"]})),
         ("component.rename", json!({"component":"A","name":"Changed"})),
         ("component.activate", json!({"component":"A"})),
         ("component.create", json!({"name":"Child","parent":"A"})),
