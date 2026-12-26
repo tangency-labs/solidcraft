@@ -251,9 +251,10 @@ fn greatest_abs(g: impl Fn(f64) -> f64, lo: f64, hi: f64, peak: f64) -> f64 {
 }
 
 /// Eberly's nearest point on the ellipse `x²/e0² + y²/e1² = 1` (`e0 ≥ e1 > 0`) to `(y0, y1)`,
-/// both non-negative. The nearest point is `(r0·y0/(s + r0), y1/(s + 1))` with `r0 = (e0/e1)²`,
-/// for the one root `s` of `(r0·z0/(s + r0))² + (z1/(s + 1))² = 1` in `[z1 − 1, |(r0·z0, z1)| −
-/// 1]` (`z = y/e`), found by bisection; the axes are their own cases.
+/// both non-negative. The nearest point is `(r0·y0/(w + r0 − 1), y1/w)` with `r0 = (e0/e1)²`, for
+/// the one root `w` of `(r0·z0/(w + r0 − 1))² + (z1/w)² = 1` in `[z1, |(r0·z0, z1)|]` (`z = y/e`),
+/// found by bisection; the axes are their own cases. The root is `s + 1` of Eberly's `s`: close to
+/// the longer axis it is about as small as `y1`, and `s` itself has no digits left for that.
 fn nearest_in_quadrant(e0: f64, e1: f64, y0: f64, y1: f64) -> (f64, f64) {
     if y1 > 0.0 {
         if y0 > 0.0 {
@@ -263,8 +264,8 @@ fn nearest_in_quadrant(e0: f64, e1: f64, y0: f64, y1: f64) -> (f64, f64) {
                 return (y0, y1);
             }
             let r0 = (e0 / e1) * (e0 / e1);
-            let s = quartic_root(r0, z0, z1, g);
-            (r0 * y0 / (s + r0), y1 / (s + 1.0))
+            let w = quartic_root(r0, z0, z1, g);
+            (r0 * y0 / (w + (r0 - 1.0)), y1 / w)
         } else {
             (0.0, e1)
         }
@@ -282,29 +283,25 @@ fn nearest_in_quadrant(e0: f64, e1: f64, y0: f64, y1: f64) -> (f64, f64) {
 /// The bracketed root of Eberly's equation (see [`nearest_in_quadrant`]).
 fn quartic_root(r0: f64, z0: f64, z1: f64, g: f64) -> f64 {
     let n0 = r0 * z0;
-    let mut s0 = z1 - 1.0;
-    let mut s1 = if g < 0.0 {
-        0.0
-    } else {
-        det::hypot(n0, z1) - 1.0
-    };
-    let mut s = 0.0;
+    let mut w0 = z1;
+    let mut w1 = if g < 0.0 { 1.0 } else { det::hypot(n0, z1) };
+    let mut w = w1;
     for _ in 0..ROOT_STEPS {
-        s = 0.5 * (s0 + s1);
-        if s == s0 || s == s1 {
+        w = 0.5 * (w0 + w1);
+        if w == w0 || w == w1 {
             break;
         }
-        let (q0, q1) = (n0 / (s + r0), z1 / (s + 1.0));
+        let (q0, q1) = (n0 / (w + (r0 - 1.0)), z1 / w);
         let g = q0 * q0 + q1 * q1 - 1.0;
         if g > 0.0 {
-            s0 = s;
+            w0 = w;
         } else if g < 0.0 {
-            s1 = s;
+            w1 = w;
         } else {
             break;
         }
     }
-    s
+    w
 }
 
 impl Target {
@@ -722,6 +719,29 @@ mod tests {
         );
         // Off the plane the height adds in quadrature.
         assert!((d(Vec3::new(9.0, 0.0, 3.0)) - 5.0).abs() < 1e-12);
+    }
+
+    /// A point beside the major axis, inside, by however little, comes nearest beside where the
+    /// point on the axis does: at (x a²/(a² − b²), b √(1 − x² a²/(a² − b²)²)), and as far, b √(1 −
+    /// x²/(a² − b²)), but for the step beside the axis, as no distance changes by more than the
+    /// way. The foot stays on the ellipse.
+    #[test]
+    fn a_point_a_rounding_beside_the_longer_axis() {
+        let e = flat(30.0, 10.0);
+        for x in [0.0f64, 1e-15, 5.0, 20.0, 26.0] {
+            let want = 10.0 * (1.0 - x * x / 800.0).sqrt();
+            let foot = x * 900.0 / 800.0;
+            for y in [
+                1e-4f64, 1e-7, 1e-9, 1e-12, 1e-14, 1e-15, 1e-16, 1e-20, 1e-300,
+            ] {
+                let c = closest(&e, &Target::Point(Vec3::new(x, -y, 0.0))).unwrap();
+                assert!((c.distance - want).abs() <= y + 1e-12, "{x} {y}: {c:?}");
+                let q = c.on_ellipse;
+                assert!((q.x - foot).abs() < 10.0 * y + 1e-12, "{x} {y}: {c:?}");
+                let on = q.x * q.x / 900.0 + q.y * q.y / 100.0;
+                assert!((on - 1.0).abs() < 1e-14 && q.y < 0.0, "{x} {y}: {c:?}");
+            }
+        }
     }
 
     /// On a 1000 by 1 ellipse, a point inside near the end of the major axis, at (x, 0) with

@@ -114,6 +114,8 @@ enum Cancel {
     Verify,
     /// A Thickness analysis measuring beside the window.
     Thickness,
+    /// A Compare Bodies map measuring beside the window.
+    CompareMap,
     /// A Motion Study step solving beside the window.
     MotionStudy,
     /// Check Drawing checking beside the window.
@@ -250,6 +252,14 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
             cancelling: m.job.progress.is_cancelled(),
             cancel: Some(Cancel::Thickness),
             ..Row::new(crate::thickness_job::key(m), command_name("inspect.thickness"))
+        });
+    }
+    // Compare Bodies' colours being measured.
+    if let Some(m) = &app.distances_measuring {
+        rows.push(Row {
+            cancelling: m.job.progress.is_cancelled(),
+            cancel: Some(Cancel::CompareMap),
+            ..Row::new(crate::distance_map::key(m), command_name(crate::distance_map::COMMAND))
         });
     }
     // A Motion Study step solving: the step of how many, once it has taken long enough to show.
@@ -542,6 +552,12 @@ pub fn cancel(app: &mut SolveApp, key: &str) -> Result<(), String> {
         // when the analysis is run again.
         Cancel::Thickness => {
             if !crate::thickness_job::cancel(app) {
+                return Err(format!("no operation `{}` is under way", row.key));
+            }
+        }
+        // It stops at its next check: nothing is coloured until the bodies are compared again.
+        Cancel::CompareMap => {
+            if !crate::distance_map::cancel(app) {
                 return Err(format!("no operation `{}` is under way", row.key));
             }
         }

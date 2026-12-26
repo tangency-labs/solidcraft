@@ -13,7 +13,7 @@
 use solidcraft_color::AnalysisColors;
 use solidcraft_engine::geom::Mesh;
 use solidcraft_kernel_api::Vec3;
-use solidcraft_viewport::{AnalysisMode, Camera, Rgb, Scene, SceneAnalysis, SceneMesh, StandardView};
+use solidcraft_viewport::{AnalysisMode, Camera, NOT_COMPARED, Rgb, Scene, SceneAnalysis, SceneMesh, StandardView};
 use solidcraft_viewport_gpu::GpuError;
 use solidcraft_viewport_gpu::capture::{self, Capturer};
 use std::sync::Arc;
@@ -195,6 +195,51 @@ fn values_ramp_through_the_curvature_colours() {
     assert!(near(left, flat), "left {left:?}, flat {flat:?}");
     assert!(near(mid, middle), "middle {mid:?}, {middle:?}");
     assert!(near(right, tight), "right {right:?}, tight {tight:?}");
+}
+
+/// Compare Bodies' distances (#40207), a hundredth of x over two triangles: the colour at each x
+/// is the one a body has that is that far everywhere, with no step at the edge the triangles
+/// share; past the range's end it is the end's, and a triangle with a corner that has no distance
+/// draws in the body's own colour.
+#[test]
+fn distances_colour_evenly_and_leave_what_is_not_compared() {
+    let Some(c) = capturer() else { return };
+    let quad = |x0: f64, x1: f64| Mesh {
+        positions: vec![Vec3::new(x0, 0.0, -15.0), Vec3::new(x1, 0.0, -15.0), Vec3::new(x1, 0.0, 15.0), Vec3::new(x0, 0.0, 15.0)],
+        normals: vec![Vec3::new(0.0, -1.0, 0.0); 4],
+        triangles: vec![[0, 1, 2], [0, 2, 3]],
+        tri_face: vec![0, 0],
+        ..Default::default()
+    };
+    let at = |img: &[u8], x: f64, z: f64| {
+        let (px, py) = screen(Vec3::new(x, 0.0, z));
+        pixel(img, px.round() as u32, py.round() as u32)
+    };
+    let near = |p: [u8; 4], q: [u8; 4], by: i32| (0..3).all(|k| (i32::from(p[k]) - i32::from(q[k])).abs() <= by);
+    let mode = AnalysisMode::Distance { low: -0.2, high: 0.2 };
+    let even = |v: f32| picture(c, quad(-15.0, 15.0), Some(vec![v; 4]), mode);
+    let sloped = picture(c, quad(-15.0, 15.0), Some(vec![-0.15, 0.15, 0.15, -0.15]), mode);
+    for x in [-12.0, -5.0, 0.0, 5.0, 12.0] {
+        let want = at(&even((0.01 * x) as f32), x, 0.0);
+        assert!(near(at(&sloped, x, 0.0), want, 3), "x = {x}: {:?} is not {want:?}", at(&sloped, x, 0.0));
+        // Either side of the edge the two triangles share (z = x).
+        let (over, under) = (at(&sloped, x, x + 0.4), at(&sloped, x, x - 0.4));
+        assert!(near(over, under, 3), "x = {x}: {over:?} and {under:?} at the shared edge");
+    }
+    assert_eq!(at(&even(0.2), 0.0, 0.0), at(&even(5.0), 0.0, 0.0), "past the range's end: its colour");
+    // The first triangle has a corner without a distance.
+    let part = picture(c, quad(-15.0, 15.0), Some(vec![0.1, f32::NAN, 0.1, 0.1]), mode);
+    let plain = picture(c, quad(-15.0, 15.0), None, mode);
+    assert_eq!(at(&part, 8.0, -8.0), at(&plain, 8.0, -8.0), "no distance: the body's own colour");
+    assert_eq!(at(&part, -8.0, 8.0), at(&even(0.1), -8.0, 8.0));
+    // A corner with nothing opposite: the body's own colour, with dark lines over it.
+    let grey = picture(c, quad(-15.0, 15.0), Some(vec![0.1, NOT_COMPARED, 0.1, 0.1]), mode);
+    let own = at(&plain, 8.0, -8.0);
+    let along: Vec<[u8; 4]> = (0..40).map(|k| at(&grey, 4.0 + 0.2 * f64::from(k), -8.0)).collect();
+    let dark = |p: &[u8; 4]| (0..3).all(|k| p[k] + 20 < own[k]);
+    assert!(along.iter().any(|p| near(*p, own, 1)) && along.iter().any(dark), "hatched over {own:?}: {along:?}");
+    assert!(along.iter().all(|p| near(*p, own, 1) || (0..3).all(|k| p[k] < own[k])), "no other colour than its own: {along:?}");
+    assert_eq!(at(&grey, -8.0, 8.0), at(&even(0.1), -8.0, 8.0));
 }
 
 /// Thickness mode (#27198): below `min` clips to black with a light +45° hatch (even when colour

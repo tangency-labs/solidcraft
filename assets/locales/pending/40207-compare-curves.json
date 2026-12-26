@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.compare_map_largest": "Largest"
+  },
+  "ar": {
+    "ui.compare_map_largest": "الأكبر"
+  },
+  "de": {
+    "ui.compare_map_largest": "Größter Wert"
+  },
+  "he": {
+    "ui.compare_map_largest": "הגדול ביותר"
+  },
+  "ja": {
+    "ui.compare_map_largest": "最大"
+  },
+  "ko": {
+    "ui.compare_map_largest": "최대"
+  },
+  "vi": {
+    "ui.compare_map_largest": "Lớn nhất"
+  },
+  "zh": {
+    "ui.compare_map_largest": "最大值"
+  }
+}

@@ -14,8 +14,8 @@ use solidcraft_kernel_api::record::{Plane, Seg2, Vec2};
 
 pub use solidcraft_kernel_api::curves::{BezierChain, CurveAt, CurveOrder, CurveRefused, CurveSample, EllipseArc, RimError};
 pub use solidcraft_kernel_api::record::curve_query::{
-    Crossing, CubicPiece, CubicStanding, CurvePoint, CurveRayPoint, EllipseClosest, EllipseTarget, FitSplineBounds, PlanarBsplineClosest, PlanePart,
-    PlaneSection,
+    ApartAsked, ApartStation, Crossing, CubicPiece, CubicStanding, CurvePoint, CurveRayPoint, CurvesApart, EllipseClosest, EllipseTarget,
+    FitSplineBounds, PlanarBsplineClosest, PlanePart, PlaneSection,
 };
 
 #[cfg(not(feature = "solidcore"))]
@@ -127,6 +127,17 @@ pub fn join_curves(a: &Curve, b: &Curve, tolerance: f64) -> Result<Curve, CurveR
     match which(OpKind::Curves) {
         #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.join_curves(a, b, tolerance),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
+    }
+}
+
+/// How far curve `a` lies from curve `b` all along `a`, each the exact pieces it is made of
+/// ([`Curves::curves_apart`]).
+pub fn curves_apart(a: &[(Curve, [f64; 2])], b: &[(Curve, [f64; 2])], asked: ApartAsked) -> Result<CurvesApart, CurveRefused> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.curves_apart(a, b, asked),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
     }

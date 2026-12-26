@@ -242,6 +242,7 @@ mod seam_ends_tests;
 mod seam_faces_tests;
 pub mod services;
 mod sew;
+mod side_distance;
 mod smlib_boolean;
 mod smlib_sweeps;
 #[cfg(test)]
