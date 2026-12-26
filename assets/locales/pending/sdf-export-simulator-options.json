@@ -17,7 +17,7 @@
     "sdf_export.mesh_paths_model": "model:// (Gazebo)",
     "sdf_export.mesh_paths_relative": "نسبةً إلى model.sdf",
     "sdf_export.simple_collisions": "أشكال تصادم بسيطة",
-    "sdf_export.simple_collisions_help": "معطّل افتراضيًا. كل جسم شكل التصادم له «تلقائي» يتصادم كصندوق أو أسطوانة أو كرة تلائمه أفضل ملاءمة. يحسب المحاكي هذه الأشكال أسرع بكثير من الشبكة."
+    "sdf_export.simple_collisions_help": "معطّل افتراضيًا. كل جسم قيمة «شكل التصادم» فيه «تلقائي» يتصادم بوصفه الصندوق أو الأسطوانة أو الكرة الأنسب له. يحسب المحاكي هذه الأشكال أسرع بكثير من الشبكة."
   },
   "de": {
     "sdf_export.mesh_paths": "Netzpfade",

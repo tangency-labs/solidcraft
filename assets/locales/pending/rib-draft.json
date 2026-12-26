@@ -1,7 +1,7 @@
 {
   "ar": {
     "ui.rib.auto_pull": "تلقائي، X، Y، Z، [x, y, z]",
-    "ui.rib.draft_angle": "زاوية السحب"
+    "ui.rib.draft_angle": "زاوية الميل"
   },
   "de": {
     "ui.rib.auto_pull": "Automatisch, X, Y, Z, [x, y, z]",

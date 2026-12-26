@@ -7,7 +7,7 @@
   "ar": {
     "prefs.wheel_focused_only": "عند التركيز فقط",
     "prefs.wheel_focused_only_tip": "تغيّر العجلة الرقم فقط عندما يكون تركيز لوحة المفاتيح على الحقل ويكون المؤشر فوقه.",
-    "prefs.wheel_on_hover": "عند التمرير فوق الحقل"
+    "prefs.wheel_on_hover": "عند تمرير المؤشر"
   },
   "de": {
     "prefs.wheel_focused_only": "Nur mit Fokus",
