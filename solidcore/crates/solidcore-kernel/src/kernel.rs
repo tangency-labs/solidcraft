@@ -270,11 +270,13 @@ enum Note {
     KeptApart = 1 << 19,
     /// A step onto a near crossing of two branches was taken (#40934).
     SteppedThrough = 1 << 20,
+    /// A cap that seems to be within the tolerance was kept a crossing (#41500).
+    CapKept = 1 << 21,
 }
 
 impl Note {
     /// Every note, for the check below: a new one is listed here too.
-    const ALL: [Self; 21] = [
+    const ALL: [Self; 22] = [
         Self::Coincident,
         Self::Touching,
         Self::Exact,
@@ -296,6 +298,7 @@ impl Note {
         Self::ThinDip,
         Self::KeptApart,
         Self::SteppedThrough,
+        Self::CapKept,
     ];
 }
 
@@ -377,6 +380,9 @@ pub struct ContactReadings {
     /// ([`Self::strict`]).
     strict: bool,
     crossings: AddedCrossings,
+    /// Whether a cap that seems to be within the tolerance is a touch even so
+    /// ([`Self::closing_kept_caps`]).
+    kept_caps_closed: bool,
     /// Whether an end beside a corner is read as a crossing ([`Self::with_corner_ends`]).
     corner_ends: CornerEnds,
     /// What [`CornerEnds::Measured`] gave ([`Self::other_corner_ends`]), apart from `given`:
@@ -766,6 +772,38 @@ impl ContactReadings {
     #[must_use]
     pub fn split_at_tolerance(&self) -> bool {
         self.has(Note::SplitAtTolerance)
+    }
+}
+
+/// Whether a cap two faces enclose, which they seem to do within the tolerance of each other, is a
+/// touch where it was kept a crossing (not upstream, tangency-labs/solidcraft#41500), and whether
+/// one was kept: where an edge of one of them cuts it, or where samples of its rim say that it is
+/// within the tolerance and no proof does.
+impl ContactReadings {
+    /// These readings with every such cap a touch at its middle. They
+    /// note into the same record.
+    #[must_use]
+    pub fn closing_kept_caps(&self) -> Self {
+        Self {
+            kept_caps_closed: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether such a cap is a touch ([`Self::closing_kept_caps`]); where it stays a
+    /// crossing, that is noted ([`Self::kept_a_cap`]).
+    pub(crate) fn closes_kept_cap(&self) -> bool {
+        if !self.kept_caps_closed {
+            self.keep(Note::CapKept);
+        }
+        self.kept_caps_closed
+    }
+
+    /// Whether such a cap stayed a crossing, so an operation that failed with these may succeed
+    /// with [`Self::closing_kept_caps`].
+    #[must_use]
+    pub fn kept_a_cap(&self) -> bool {
+        self.has(Note::CapKept)
     }
 }
 
@@ -4311,10 +4349,11 @@ mod tests {
                     readings.turned_a_pair(),
                     readings.hook_in_doubt(),
                     readings.split_at_tolerance(),
+                    readings.kept_a_cap(),
                 ],
             )
         };
-        let none = [false; 4];
+        let none = [false; 5];
         assert_eq!(read(|_| ()), (vec![], none));
         assert_eq!(
             read(|r| r.note(true)),
@@ -4324,17 +4363,25 @@ mod tests {
             read(|r| r.note(false)),
             (vec![ContactReading::Touching], none)
         );
-        let taken: [Take; 4] = [
+        let taken: [Take; 5] = [
             ContactReadings::note_exact,
             ContactReadings::note_pair_turned,
             ContactReadings::note_hook_in_doubt,
             ContactReadings::note_split_at_tolerance,
+            |r| assert!(!r.closes_kept_cap()),
         ];
         for (at, take) in taken.into_iter().enumerate() {
             let mut alone = none;
             alone[at] = true;
             assert_eq!(read(take), (vec![], alone));
         }
+    }
+
+    /// A cap kept a crossing is a touch only with the readings that say so, which note nothing.
+    #[test]
+    fn a_kept_cap_is_a_touch_only_when_asked() {
+        let closing = ContactReadings::default().closing_kept_caps();
+        assert!(closing.closes_kept_cap() && !closing.kept_a_cap());
     }
 
     #[test]

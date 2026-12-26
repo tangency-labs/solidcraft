@@ -578,7 +578,10 @@ faces' UV domains with the curve angle tolerance, then for each curve:
   caps across the seam of a closed B-spline and on blends without a certified bound, still use the eight-sample centre-of-curvature check `cap_centre_within_tolerance` until after the SSI
   switchover (Phase A1). When collapsed, the curve becomes a touch point once per cap. An edge there
   would join faces within tolerance of each other across a band tol / θ wide, wider than the cap,
-  which the merge pairs as coincident;
+  which the merge pairs as coincident. A cap proved within the tolerance but cut
+  by an edge of one face, or undecided and within it by the eight samples, stays a crossing, and a
+  boolean refused with it is tried once more with it as a touch
+  (`ContactReadings::closing_kept_caps`);
 - a degenerate curve (a touch point) is classified at its point on both faces and kept as a point when
   it is on or inside both;
 - every other curve is classified on each face (`curve_on_classify_mut`), with its UV curve when SSI

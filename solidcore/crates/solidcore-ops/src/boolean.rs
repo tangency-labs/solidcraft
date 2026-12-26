@@ -872,6 +872,11 @@ fn finish_or_refute_empty(
             if let Some(at) = witnesses.tool_missed(k, &b, primary_orig_slots) {
                 return Ok(Done::Refused(Error::ToolMissed { at }));
             }
+            if k.contact_readings().kept_a_cap() {
+                if let Some(at) = witnesses.kept_beyond(k, &b) {
+                    return Ok(Done::Refused(Error::KeptBeyond { at }));
+                }
+            }
             Ok(match witnesses.piece_lost(k, &b)? {
                 Some(at) => Done::Refused(Error::PieceLost { at }),
                 None => Done::Body(Box::new(b), outward),
@@ -1022,6 +1027,44 @@ impl Witnesses {
                 )
             })
             .map(|(&(at, _), _)| at)
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#41500): a vertex of an operand on the boundary of
+    /// `result`, a difference or an intersection, that lies more than a skin ([`skin_reach_3d`])
+    /// inside the other operand where the operation keeps what is outside it, or outside it where
+    /// it keeps what is inside: `result` has material there that it must not have. A ball that
+    /// reached 1e-7 into a loft from outside came back whole as what the two share. Asked where a
+    /// cap was kept a crossing ([`ContactReadings::kept_a_cap`]): one too shallow to split the
+    /// faces by leaves both sides of it in the result.
+    ///
+    /// [`ContactReadings::kept_a_cap`]: solidcore::kernel::ContactReadings::kept_a_cap
+    fn kept_beyond(&self, k: &Kernel, result: &Brep) -> Option<[f64; 3]> {
+        for check in &self.0 {
+            let points: Vec<([f64; 3], f64)> = check
+                .points
+                .iter()
+                .map(|&(at, tol)| (at, skin_reach_3d(tol)))
+                .collect();
+            let beyond: Vec<([f64; 3], f64)> = points
+                .iter()
+                .zip(locate_points_with_tolerances(k, &check.against, &points))
+                .filter(|(_, l)| {
+                    matches!(l, Ok(Located::InRegion { material: Some(m), .. }) if *m != check.material)
+                })
+                .map(|(&p, _)| p)
+                .collect();
+            if beyond.is_empty() {
+                continue;
+            }
+            let on_result = beyond
+                .iter()
+                .zip(locate_points_with_tolerances(k, result, &beyond))
+                .find(|(_, l)| matches!(l, Ok(Located::OnBoundary)));
+            if let Some((&(at, _), _)) = on_result {
+                return Some(at);
+            }
+        }
+        None
     }
 
     /// Not upstream (tangency-labs/solidcraft#39048): a vertex of an operand that shows that
@@ -2459,6 +2502,42 @@ mod tests {
             );
         }
         assert_eq!(missed(3.0, BooleanOp::Union, None), None);
+    }
+
+    /// solidcraft#41500: a result that is the first operand whole keeps material it must not have
+    /// where a vertex of that operand lies on the wrong side of the second: outside it for an
+    /// intersection, inside it for a difference. One on its boundary, or a skin past it, shows
+    /// nothing.
+    #[test]
+    fn a_vertex_kept_on_the_wrong_side_of_the_other_body_refutes_the_result() {
+        all_fixes();
+        let block = make_box([0.0; 3], [1.0; 3]).unwrap();
+        // the other body is a box from (-1, -1, -1) to (2, 2, top)
+        let beyond = |top: f64, op: BooleanOp| {
+            let other = make_box([-1.0; 3], [3.0, 3.0, top + 1.0]).unwrap();
+            session::run("kept_beyond", |k| {
+                let a = block.lock();
+                let b = other.lock();
+                let w = Witnesses::of(k, &a, &b, op, Expect::SOLID)?;
+                Ok(Some(w.kept_beyond(k, &a)))
+            })
+            .unwrap()
+            .unwrap()
+        };
+        for (top, op, z) in [
+            (0.5, BooleanOp::Intersect, 1.0),
+            (0.5, BooleanOp::Subtract, 0.0),
+        ] {
+            let at = beyond(top, op).unwrap();
+            assert!((at[2] - z).abs() < 1e-12, "{op:?}: {at:?}");
+        }
+        for top in [2.0, 1.0, 1.0 - 1e-6] {
+            assert_eq!(beyond(top, BooleanOp::Intersect), None, "{top}");
+        }
+        for top in [-0.5, 0.0, 1e-6] {
+            assert_eq!(beyond(top, BooleanOp::Subtract), None, "{top}");
+        }
+        assert_eq!(beyond(0.5, BooleanOp::Union), None);
     }
 
     /// solidcraft#28340: an empty-result witness vertex carries its own 3D zone tolerance.

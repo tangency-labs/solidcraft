@@ -426,7 +426,7 @@ pub fn find_infinite_region(
             };
             if meets_clearly(k, b, &hit, ray)? == Some(false) {
                 if let Some(region) =
-                    region_by_clear_rays(k, query, b, &edges, &parameters, ray_start)?
+                    region_by_clear_rays(k, query, b, &edges, &parameters, ray_start, hit.region)?
                 {
                     return Ok(Some(region));
                 }
@@ -688,7 +688,10 @@ fn meets_clearly(k: &Kernel, b: &Brep, hit: &RayFireResult, ray: Vec3) -> Result
 /// decide: a few clear rays are read wrong too, at an edge whose faces meet almost flat, and their
 /// targets lie side by side. `None` where no region has more than three quarters of the clear
 /// rays: where the walls of a body cross they disagree (6 to 3 on a loft that pinches through
-/// itself), and most of them prove nothing. They are fired at a copy: a ray fire may add UV trim
+/// itself), and most of them prove nothing. `None` too where they do not agree with `read`, the
+/// region one ray read before, and the volume shows them wrong ([`encloses_less_than_nothing`]):
+/// the few clear rays at a thin piece can all aim at one edge, and all be read wrong there
+/// (tangency-labs/solidcraft#41500). They are fired at a copy: a ray fire may add UV trim
 /// curves, and what is built from `b` later would come out differently for having been asked.
 ///
 /// # Errors
@@ -701,6 +704,7 @@ fn region_by_clear_rays(
     edges: &[EdgeId],
     parameters: &[f64],
     start: Point3,
+    read: Option<RegionId>,
 ) -> Result<Option<RegionId>> {
     let mut copy = b.clone_standing_for_self()?;
     let query = BrepQuery::new(query.effective_identity());
@@ -736,10 +740,38 @@ fn region_by_clear_rays(
             None => votes.push((region, 1)),
         }
     }
-    Ok(votes
-        .into_iter()
-        .find(|&(_, count)| 4 * count > 3 * clear)
-        .map(|(region, _)| region))
+    let most = votes.into_iter().find(|&(_, count)| 4 * count > 3 * clear);
+    let Some((region, _)) = most else {
+        return Ok(None);
+    };
+    let wrong = read != Some(region) && encloses_less_than_nothing(k, &mut copy, region)?;
+    Ok((!wrong).then_some(region))
+}
+
+/// Not upstream (tangency-labs/solidcraft#41500): whether the volume of `b` is proved negative
+/// with the region `outside` void and the other one solid, so that `outside` is the inside.
+/// `false` where that is not proved, and for a body that is not two regions and closed walls
+/// between them. The regions of `b` are left marked so.
+///
+/// # Errors
+///
+/// A cancellation; those of the topology queries.
+fn encloses_less_than_nothing(k: &Kernel, b: &mut Brep, outside: RegionId) -> Result<bool> {
+    let regions = crate::topology::brep::p1::regions(b, None)?;
+    if regions.len() != 2 {
+        return Ok(false);
+    }
+    for region in regions {
+        crate::topology::brep::p1::region_set_is_void(b, region, i32::from(region == outside))?;
+    }
+    match crate::mass::enclosure::volume_sign(k, b) {
+        Ok(sign) => Ok(matches!(
+            sign,
+            crate::mass::enclosure::VolumeSign::Negative(_)
+        )),
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(false),
+    }
 }
 
 /// `this->RayFire(start, direction, tolerance, pRegion, sPC)` (unit `topology.brep_p2`)
@@ -4288,9 +4320,28 @@ mod tests {
         let edges = brep_edges(&b).unwrap();
         let start = Point3::new(30.0, 30.0, 40.0);
         assert_eq!(
-            region_by_clear_rays(&k, &query, &b, &edges, &[0.12345, 0.56789], start).unwrap(),
+            region_by_clear_rays(&k, &query, &b, &edges, &[0.12345, 0.56789], start, None).unwrap(),
             outside
         );
+    }
+
+    /// The volume tells the inside of a box from its outside (tangency-labs/solidcraft#41500):
+    /// taken for the outside, the inside gives it a volume below nothing.
+    #[test]
+    fn the_inside_taken_for_the_outside_encloses_less_than_nothing() {
+        let mut k = Kernel::default();
+        let b = crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 3.0, 2.0, 1.0)
+            .unwrap();
+        let outside = b.infinite_region().unwrap();
+        let regions = crate::topology::brep::p1::regions(&b, None).unwrap();
+        assert_eq!(regions.len(), 2);
+        for region in regions {
+            let mut copy = b.clone_standing_for_self().unwrap();
+            assert_eq!(
+                encloses_less_than_nothing(&k, &mut copy, region).unwrap(),
+                region != outside
+            );
+        }
     }
 
     /// A UV trim curve that cannot be split does not leave the edge split half done

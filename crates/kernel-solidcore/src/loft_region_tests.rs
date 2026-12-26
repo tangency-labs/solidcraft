@@ -121,6 +121,52 @@ fn loft_regions_refuse_ambiguous_hole_pairings_in_any_draw_order() {
     }
 }
 
+/// #41500: a ball whose top is 0.0000001 mm above a loft's round end, right at its rim, and a rod
+/// whose side is 0.00001 mm below one. What the two have in common, what a cut leaves and the union
+/// are held against each other and the volumes of the loft and the ball or rod, and every piece
+/// passes the check a kept body gets.
+#[test]
+fn a_ball_or_a_rod_a_hair_off_level_with_a_loft_combines_with_it() {
+    use crate::{BoolOp, boolean, cylinder, loft_regions_shaped, sphere, transform};
+    let slot = |x: f64, r: f64| {
+        let arc = |x, start| solidcore_record::Seg2::Arc { center: Vec2::new(x, 0.0), radius: r, start, sweep: PI };
+        let line = |a, b, y| solidcore_record::Seg2::Line { a: Vec2::new(a, y), b: Vec2::new(b, y) };
+        Loop2 { segs: vec![line(-x, x, -r), arc(x, -PI / 2.0), line(x, -x, r), arc(-x, PI / 2.0)] }
+    };
+    let loft = |a: Loop2, b: Loop2, height: f64| {
+        let joins = vec![false; a.segs.len() + b.segs.len()];
+        let secs = [(Plane::XY, a), (Plane::XY.offset(height), b)].map(|(plane, outer)| (plane, Region2 { outer, holes: vec![] }));
+        loft_regions_shaped(&secs, &joins, &Default::default()).unwrap()
+    };
+    let round = |r| Loop2::circle(Vec2::ZERO, r);
+    let ball = sphere(Vec3::new(-11.47, 0.0, 1.2700000999999996), 6.82).unwrap();
+    let rod = cylinder(Vec3::new(-45.0, 0.0, 0.0), Vec3::X, 2.83, 90.0).unwrap();
+    let rod = transform(&rod, Vec3::new(0.0, 12.62, 2.82999), Vec3::ZERO, Vec3::Z, 13.696082420642668f64.to_radians()).unwrap();
+    let volume = |b: &Body| measure(b).unwrap().volume;
+    for (what, a, b, own) in [
+        ("ball", loft(slot(5.49, 4.58), round(11.47), 8.09), ball, 4.0 / 3.0 * PI * 6.82f64.powi(3)),
+        ("rod", loft(round(12.62), slot(5.87, 5.91), 13.72), rod, PI * 2.83 * 2.83 * 90.0),
+    ] {
+        let made = |a: &Body, b: &Body, op| {
+            let body = boolean(a, b, op).unwrap_or_else(|e| panic!("{what} {op:?}: {e}")).unwrap();
+            for piece in body.lumps().unwrap() {
+                crate::check_kept(&piece).unwrap_or_else(|e| panic!("{what} {op:?}: {e}"));
+            }
+            volume(&body)
+        };
+        let common = made(&a, &b, BoolOp::Intersect);
+        assert!(common > 1.0 && common < 0.5 * own, "{what}: {common}");
+        for (got, want) in [
+            (made(&b, &a, BoolOp::Intersect), common),
+            (made(&a, &b, BoolOp::Cut), volume(&a) - common),
+            (made(&b, &a, BoolOp::Cut), own - common),
+            (made(&a, &b, BoolOp::Union), volume(&a) + own - common),
+        ] {
+            assert!((got - want).abs() < 1e-5 * want, "{what}: {got} for {want}");
+        }
+    }
+}
+
 /// #13331: a loft between two parallel squares has planar sides, each joining two parallel
 /// lines: a tapered square duct (the reporter's hopper) and a square prism alike. The skin
 /// gave B-spline walls, which count as "other" and which Convert to Sheet Metal refuses.

@@ -85,9 +85,13 @@ pub(crate) enum CapVerdict {
     /// and `Point3` is a certified contact witness within `min(approx_tol_3d, face_tol_i)` of
     /// both trimmed faces.
     Collapse(Point3),
-    /// Proved the cap exceeds `approx_tol_3d`, is cut by a real trim boundary or hole, or is
-    /// not a single local cap. Must NOT be collapsed.
+    /// Proved the cap exceeds `approx_tol_3d` or is not a single local cap. Must NOT be collapsed.
     KeepCrossing,
+    /// Proved the entire cap stays within `approx_tol_3d` as for [`CapVerdict::Collapse`], the
+    /// point its middle, but a real trim boundary or hole of one of the faces cuts it, so it is
+    /// a crossing. A boolean that is refused may take it as a touch at that point
+    /// ([`crate::kernel::ContactReadings::closing_kept_caps`]).
+    CutByTrim(Point3),
     /// Supported pair kind where neither collapse nor crossing could be proved (search budget
     /// exhausted, cap height straddles `[tau_upper, tau_lower]`, non-decomposable trim curve,
     /// or failed geometric query). Callers keep the crossing and count the decline.
@@ -882,7 +886,7 @@ fn enclose_plane_sphere(
         false,
     )?;
     if pln_v == FootprintVerdict::CutByTrim {
-        return Ok(CapVerdict::KeepCrossing);
+        return Ok(CapVerdict::CutByTrim(p_mid));
     }
 
     let sph_v = cap_footprint_inside_trimmed_face(
@@ -895,7 +899,7 @@ fn enclose_plane_sphere(
         true,
     )?;
     if sph_v == FootprintVerdict::CutByTrim {
-        return Ok(CapVerdict::KeepCrossing);
+        return Ok(CapVerdict::CutByTrim(p_mid));
     }
     if pln_v == FootprintVerdict::Undecided || sph_v == FootprintVerdict::Undecided {
         return Ok(CapVerdict::Undecided);
@@ -1030,12 +1034,12 @@ fn enclose_sphere_sphere(
     let v0 =
         cap_footprint_inside_trimmed_face(k, breps.brep_mut(0), faces[0], p0, r0, sp0.eps, true)?;
     if v0 == FootprintVerdict::CutByTrim {
-        return Ok(CapVerdict::KeepCrossing);
+        return Ok(CapVerdict::CutByTrim(p_mid));
     }
     let v1 =
         cap_footprint_inside_trimmed_face(k, breps.brep_mut(1), faces[1], p1, r1, sp1.eps, true)?;
     if v1 == FootprintVerdict::CutByTrim {
-        return Ok(CapVerdict::KeepCrossing);
+        return Ok(CapVerdict::CutByTrim(p_mid));
     }
     if v0 == FootprintVerdict::Undecided || v1 == FootprintVerdict::Undecided {
         return Ok(CapVerdict::Undecided);
@@ -2435,7 +2439,7 @@ fn enclose_plane_bspline_in_box(
         false,
     )?;
     if pln_v == FootprintVerdict::CutByTrim {
-        return Ok(CapVerdict::KeepCrossing);
+        return Ok(CapVerdict::CutByTrim(p_mid));
     }
     let bsp_v = cap_footprint_inside_trimmed_face(
         k,
@@ -2447,7 +2451,7 @@ fn enclose_plane_bspline_in_box(
         true,
     )?;
     if bsp_v == FootprintVerdict::CutByTrim {
-        return Ok(CapVerdict::KeepCrossing);
+        return Ok(CapVerdict::CutByTrim(p_mid));
     }
     if pln_v == FootprintVerdict::Undecided || bsp_v == FootprintVerdict::Undecided {
         return Ok(CapVerdict::Undecided);
@@ -2814,6 +2818,55 @@ mod tests {
                 CapVerdict::Undecided,
                 "missing UV curve must return Undecided, never Unsupported"
             );
+        }
+    }
+
+    /// A ball of radius 1 that reaches a fifth of the tolerance past the top of a box, over the
+    /// middle of an edge of it (tangency-labs/solidcraft#41500): the cap, `sqrt(0.4 tol)` wide,
+    /// is within the tolerance, and the edge cuts it. Over the middle of the top it is a touch.
+    #[test]
+    fn a_shallow_cap_an_edge_cuts_is_told_from_one_past_the_tolerance() {
+        use crate::primitive::api_primitives::{create_box, create_sphere};
+        use crate::topology::brep::p1::faces;
+
+        let mut k = Kernel::default();
+        let tol = k.tolerances.approx_tol_3d;
+        for (x, height, cut) in [(0.0, 0.2, true), (2.0, 0.2, false), (0.0, 3.0, false)] {
+            let mut plate = create_box(&mut k, Vec3::new(0.0, -2.0, -1.0), 4.0, 4.0, 1.0).unwrap();
+            let centre = Vec3::new(x, 0.0, 1.0 - height * tol);
+            let mut ball = create_sphere(&mut k, centre, 1.0).unwrap();
+            let surface = |b: &Brep, f: FaceId| {
+                let s = b.face(f).unwrap().surface.as_ref().unwrap();
+                s.clone_for_evaluation().unwrap()
+            };
+            let top = faces(&plate, None)
+                .unwrap()
+                .into_iter()
+                .find(|&f| {
+                    matches!(AnalyticSupport::of(&surface(&plate, f)), Some(AnalyticSupport::Plane { placement, .. })
+                        if placement.origin().z.abs() < 1e-9 && placement.z_axis().z.abs() > 0.99)
+                })
+                .unwrap();
+            let round = faces(&ball, None).unwrap()[0];
+            let surfaces = [surface(&plate, top), surface(&ball, round)];
+            let verdict = enclose_cap(
+                &k,
+                &mut CapBreps::Two(&mut plate, &mut ball),
+                [top, round],
+                [&surfaces[0], &surfaces[1]],
+                [None, None],
+                &mut PairPatches::default(),
+                tol,
+            )
+            .unwrap();
+            match verdict {
+                CapVerdict::CutByTrim(at) if cut => assert!(at.distance(Vec3::ZERO) <= tol),
+                CapVerdict::Collapse(at) if !cut && height < 1.0 => {
+                    assert!(at.distance(Vec3::new(x, 0.0, 0.0)) <= tol);
+                }
+                CapVerdict::KeepCrossing if height > 1.0 => {}
+                other => panic!("x {x}, height {height}: {other:?}"),
+            }
         }
     }
 

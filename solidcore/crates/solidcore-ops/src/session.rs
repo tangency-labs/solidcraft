@@ -725,10 +725,14 @@ pub(crate) fn ball_reading() -> BallReading {
 /// where one was moved off an edge whose tolerance covers the seam, or by more than a tenth of that
 /// tolerance ([`ContactReadings::on_loose_edges`]): an edge read from a file can lie 0.04 beside its
 /// face, and two bodies' walls can run a hair apart.
-/// In a later try of the operation ([`trying_again`]) that is not tried again.
 ///
-/// `stands` and `whole` are asked only where a contact was in doubt, an edge was split so or a
-/// vertex was moved so.
+/// Last, one that does not stand is tried with every cap that seems to be within the tolerance
+/// taken as a touch ([`ContactReadings::closing_kept_caps`], tangency-labs/solidcraft#41500): a
+/// ball that reaches a millionth past a flat face right at its rim.
+/// In a later try of the operation ([`trying_again`]) those two are not tried again.
+///
+/// `stands` and `whole` are asked only where a contact was in doubt, an edge was split so, a
+/// vertex was moved so or such a cap was kept.
 /// Both are to be `true` for stopped work, which is then passed on and not tried again.
 pub fn settling_splits<T>(
     attempt: impl FnMut() -> T,
@@ -749,6 +753,7 @@ pub fn settling_splits_held<T>(
 ) -> T {
     let split = Cell::new(false);
     let left_edge = Cell::new(false);
+    let kept_cap = Cell::new(false);
     let first = settling_contacts_held(
         || {
             let answer = attempt();
@@ -756,13 +761,14 @@ pub fn settling_splits_held<T>(
                 let readings = c.borrow();
                 split.set(split.get() || readings.split_at_tolerance());
                 left_edge.set(left_edge.get() || readings.left_a_loose_edge());
+                kept_cap.set(kept_cap.get() || readings.kept_a_cap());
             });
             answer
         },
         &stands,
         &refuted,
     );
-    if !split.get() && !left_edge.get() {
+    if !split.get() && !left_edge.get() && !kept_cap.get() {
         return first;
     }
     // (asked of the answer given, which is not always the last one made)
@@ -793,6 +799,12 @@ pub fn settling_splits_held<T>(
         let (on_edge, stands) = again(ContactReadings::on_loose_edges);
         if stands {
             return on_edge;
+        }
+    }
+    if kept_cap.get() && !stood && !TRYING_AGAIN.with(Cell::get) {
+        let (closed, stands) = again(ContactReadings::closing_kept_caps);
+        if stands {
+            return closed;
         }
     }
     DETAIL.with(|d| d.replace(words));

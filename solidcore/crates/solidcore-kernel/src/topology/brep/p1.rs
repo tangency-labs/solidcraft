@@ -1720,7 +1720,7 @@ fn region_shells(
 }
 
 /// `SmRegion::SetIsVoid(flag)` (`Region::set_is_void`): the raw `SmBoolean` flag.
-fn region_set_is_void(b: &mut Brep, region: RegionId, is_void: i32) -> Result<()> {
+pub(super) fn region_set_is_void(b: &mut Brep, region: RegionId, is_void: i32) -> Result<()> {
     b.region_mut(region)?.set_is_void(is_void);
     Ok(())
 }

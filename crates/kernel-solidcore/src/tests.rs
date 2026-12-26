@@ -2062,6 +2062,28 @@ fn the_other_readings_of_a_ball_do_not_try_its_loose_edges_again() {
     assert!(!others.is_empty() && others.iter().all(|n| *n == 1), "{runs:?}");
 }
 
+/// #41500: an imported block whose edges bow up to 0.02 mm off its faces, and a ball centred in its
+/// face y = 0 that passes the face x = 0 by 0.000002 mm, right at the edge between them. Half the
+/// ball lies in the block.
+#[test]
+fn a_ball_a_hair_past_a_bowed_edge_combines_with_the_block() {
+    let text = include_str!("../../engine/src/tests/fixtures/block-bowed-edges-ball-over-two-edges.step");
+    let block = step_import(text).unwrap().bodies.remove(0).body;
+    let ([x, y, z], r) = ([52.1664, 28.3672, 56.7392], 25.5);
+    let ball = sphere(Vec3::new(r - 0.000002, 0.0, z / 2.0), r).unwrap();
+    let half = 2.0 / 3.0 * PI * r * r * r;
+    for (op, want) in [(BoolOp::Intersect, half), (BoolOp::Cut, x * y * z - half), (BoolOp::Union, x * y * z + half)] {
+        // (each answer checked, as the app does)
+        let made = validating(Validation::EachFeature, || {
+            let made = boolean(&block, &ball, op)?.unwrap();
+            check_kept(&made).map(|()| made)
+        });
+        let made = made.0.unwrap_or_else(|e| panic!("{op:?}: {e}"));
+        let got = measure(&made).unwrap().volume;
+        assert!((got - want).abs() < 1e-5, "{op:?}: {got}, by formula {want}");
+    }
+}
+
 #[test]
 fn similar_spheres_meet() {
     // bherbruck/solidcraft#232: the contact test compared every pair of nearby triangles of the
