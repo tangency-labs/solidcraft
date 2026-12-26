@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore_record::Vec3;
 use solidcraft_smlib::history::Order;
-use solidcraft_smlib::{Brep, CheckLevel, Error as SmError};
+use solidcraft_smlib::{Brep, Error as SmError, ShellRules};
 
 use crate::body::Body;
 use crate::history::{Change, EdgeOrigin, FaceOrigin, History};
@@ -146,6 +146,21 @@ pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
             why: why @ (solidcore_ops::OffsetRefusal::DraftConeCloses | solidcore_ops::OffsetRefusal::DraftNeutralPlanePastApex),
             ..
         }) => KernelError::Invalid(format!("{op}: {why}")),
+        // A drafted plane whose angle its hinge, or a right angle to the pull, cannot take (#29743):
+        // a geometric refusal naming the largest draft angle the face can turn by (an upper limit:
+        // the body may still be refused below it), in degrees as angles are entered.
+        SmError::Refused(solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::DraftBeyondHinge { largest }, .. }) => {
+            KernelError::Invalid(format!(
+                "{op}: a drafted plane's line on the neutral plane is too near the pull for the draft angle; the face can turn by at most {}°",
+                fitting_degrees(largest)
+            ))
+        }
+        SmError::Refused(solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::DraftLeansPastSquare { largest }, .. }) => {
+            KernelError::Invalid(format!(
+                "{op}: the drafted plane's own lean plus the draft angle reaches a right angle to the pull; a draft angle of at most {}° keeps it below",
+                fitting_degrees(largest)
+            ))
+        }
         SmError::Refused(solidcore_ops::Error::OffsetRefused { why: why @ solidcore_ops::OffsetRefusal::SectionOrderLost { .. }, .. }) => {
             KernelError::Invalid(format!("{op}: {why}"))
         }
@@ -157,6 +172,13 @@ pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
         SmError::NoEffect => KernelError::Failed(format!("SMLib made no change: the {op} reported success but moved no face onto its new surface")),
         e => failed(op, "operation", e),
     })
+}
+
+/// A largest draft angle in radians, in degrees to four places rounded toward zero, so that the
+/// angle shown is within the limit too (rounding 84.99999° up to 85° could name one past it).
+fn fitting_degrees(radians: f64) -> String {
+    let degrees = radians * (180.0 / std::f64::consts::PI);
+    format!("{:.4}", (degrees * 1e4).trunc() / 1e4)
 }
 
 /// The refusal of `op`'s wall of `wall` mm that leaves no cavity: how far in from the faces it
@@ -233,22 +255,72 @@ fn finish_run(name: &str, b: &Body, sb: &Brep, ob: Option<Order>, r: Brep) -> Re
         }),
         _ => None,
     };
-    if step == Step::Check
-        && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {name}"), body.kernel_record())?
-    {
-        // on a copy, as the boolean checks its operands: `sb` is the body's kept form, which later operations share
-        let input = sb.try_clone().and_then(|c| c.check(CheckLevel::All));
-        // With its history, so what the step carried over untouched may keep the warnings its
-        // input came with (solidcore#3653).
-        let with_history = history.is_some().then(|| body.clone().with_checked_history(history.clone(), &crate::record::counts(&[b])));
-        if !crate::validation::accepts_inherited(with_history.as_ref(), &detail, std::slice::from_ref(&input), &[b]) {
-            let input = input.is_ok_and(|c| !c.is_valid());
-            let what = if input { "SMLib's check refuses the result (the body already fails it)" } else { "SMLib's check refuses the result" };
-            return Err(failed(name, what, detail));
-        }
+    if step == Step::Check {
+        check_result(name, b, sb, &body, &history)?;
     }
     let body = if step == Step::Defer { body.left_unchecked(&format!("SMLib {name}"), &[b]) } else { body };
     Ok((body, history))
+}
+
+/// SMLib's check of `body`, the result of `name` on `b` with `history`: an error with its
+/// reason unless it passes, or fails only as `sb`, the input, already does.
+fn check_result(name: &str, b: &Body, sb: &Brep, body: &Body, history: &Option<History>) -> Result<()> {
+    let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {name}"), body.kernel_record())? else {
+        return Ok(());
+    };
+    // as the boolean checks its operands: `sb` is the body's kept form, which later operations share
+    let input = crate::validation::operand_check(crate::validation::Judged::Open(sb), &detail);
+    // With its history, so what the step carried over untouched may keep the warnings its
+    // input came with (solidcore#3653).
+    let with_history = history.is_some().then(|| body.clone().with_checked_history(history.clone(), &crate::record::counts(&[b])));
+    if crate::validation::accepts_inherited(with_history.as_ref(), &detail, std::slice::from_ref(&input), &[b]) {
+        return Ok(());
+    }
+    let input = input.is_ok_and(|c| !c.is_valid());
+    let what = if input { "SMLib's check refuses the result (the body already fails it)" } else { "SMLib's check refuses the result" };
+    Err(failed(name, what, detail))
+}
+
+/// `first`, the one-sided or symmetric thicken of the open sheet `b`, or where the check refuses
+/// it and a rim edge of the sheet runs over several spans, the thicken with those edges cut at
+/// their joints (a side wall per span), if that one passes; else `first` as it was. Tried once.
+fn wall_per_span(b: &Body, thickness: f64, symmetric: bool, first: Result<(Body, Option<History>)>) -> Result<(Body, Option<History>)> {
+    use crate::validation::Step;
+    // A check left to the end of the feature is run here for a sheet that has the other way
+    // to be built.
+    let deferred = crate::validation::step() == Step::Defer;
+    let refused = match &first {
+        Err(e) => crate::validation::is_result_only_check_refusal(e),
+        Ok((body, history)) if deferred => {
+            let (sb, _) = smlib_operand_ordered(b)?;
+            let jointed = sb.try_clone().and_then(|c| c.has_rim_joints()).map_err(|e| failed("thicken", "rim joints", e))?;
+            jointed
+                && match check_result("thicken", b, &sb, body, history) {
+                    Ok(()) => false,
+                    Err(e) if crate::validation::is_result_only_check_refusal(&e) => true,
+                    Err(e) => return Err(e),
+                }
+        }
+        Ok(_) => false,
+    };
+    if !refused {
+        return first;
+    }
+    match run("thicken", b, Some(thickness.abs()), |s| s.thicken_by_joints(thickness, symmetric)) {
+        Ok((body, history)) => {
+            if deferred {
+                let (sb, _) = smlib_operand_ordered(b)?;
+                match check_result("thicken", b, &sb, &body, &history) {
+                    Ok(()) => {}
+                    Err(e) if crate::validation::is_result_only_check_refusal(&e) => return first,
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok((body, history))
+        }
+        Err(stopped @ KernelError::Stopped(_)) => Err(stopped),
+        Err(_) => first,
+    }
 }
 
 /// The faces picked at `at`, in `b`'s own order (`input`, for the operation's history) and in
@@ -328,21 +400,41 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     // wall the refusal names does build. The kernel's shell gives its result by the topology test
     // alone (the plain call's contract), so this check is the one the result gets.
     // A refusal comes with the kernel's own, where the shell itself was refused.
-    let once = |t: f64| {
+    let once = |t: f64, rules: ShellRules| {
         crate::validation::validating(crate::Validation::EachStep, || {
             let (result, walls) =
-                tagged.shell_faces_with_walls(&opened, -t).map_err(|e| Box::new((refused("shell", Some(t), e.clone()), Some(e))))?;
+                tagged.shell_faces_with_walls(&opened, -t, rules).map_err(|e| Box::new((refused("shell", Some(t), e.clone()), Some(e))))?;
             finish_run("shell", b, &sb, order.clone(), result).map(|made| (made, walls)).map_err(|e| Box::new((e, None)))
         })
         .0
     };
     // A refused wall whose intersections could be drawn otherwise where two faces touch is tried
     // with that drawing (#36869); the refusal shown is the first.
+    let stands = |done: &std::result::Result<_, Box<(KernelError, Option<SmError>)>>| {
+        done.as_ref().err().is_none_or(|refusal| crate::smlib_boolean::stopped(&refusal.0))
+    };
+    let by = |t: f64, rules: ShellRules| solidcore_ops::session::settling_node_ends(|| once(t, rules), stands);
+    // A shell the kernel still refuses is tried last by the rules for a curved wall that touches
+    // its neighbours at a corner (solidcore#3776): after every way that builds it without them, so
+    // that what builds without them keeps its body. A fast run leaves them to the certified run,
+    // which may build the shell without them; it says so, or the evaluation could keep its refusal
+    // as final. That holds with no certified run behind it too: a preview would show, and offer to
+    // later picks, a body OK does not make.
     let attempt = |t: f64| {
-        let stands = |done: &std::result::Result<_, Box<(KernelError, Option<SmError>)>>| {
-            done.as_ref().err().is_none_or(|refusal| crate::smlib_boolean::stopped(&refusal.0))
-        };
-        solidcore_ops::session::settling_node_ends(|| once(t), stands)
+        let first = by(t, ShellRules::Usual);
+        let refused = matches!(&first, Err(refusal) if refusal.1.as_ref().is_some_and(rules_may_cure));
+        if !refused || stands(&first) || !tagged.curved_wall_at_four_face_corner().unwrap_or(false) {
+            return first;
+        }
+        if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
+            crate::rigor::worded_by_rigor();
+            return first;
+        }
+        let code = first.as_ref().err().and_then(|refusal| crate::failure::code_for(&refusal.0));
+        solidcore_ops::session::settling_by(first, || by(t, ShellRules::TouchingWalls), stands).map_err(|refusal| {
+            let (error, failure) = *refusal;
+            Box::new((crate::failure::remember(error, code), failure))
+        })
     };
     let ((r, h), walls) = match attempt(thickness) {
         Ok(done) => done,
@@ -406,6 +498,13 @@ pub(crate) fn fold_bound(e: &SmError, thickness: f64) -> Option<f64> {
         SmError::WallFolds { largest: Some(l), .. } if l.is_finite() && *l >= 0.0 && *l < thickness => Some(*l),
         _ => None,
     }
+}
+
+/// A refusal of the shell's offset, which other rules for it can cure: not of its arguments or for
+/// want of room inside, found before any offset is made, and not for two faces measured apart at a
+/// corner ([`gap_left_open`]), which a fast run refuses at once and finally (#37063).
+fn rules_may_cure(e: &SmError) -> bool {
+    !matches!(e, SmError::Argument | SmError::NoRoom | SmError::WallLeavesNoRoom { .. }) && gap_left_open(e).is_none()
 }
 
 /// A refusal a thinner wall can cure: a fold, or a result that is not a solid.
@@ -610,16 +709,18 @@ fn shell_refusal_cause(failure: &SmError) -> String {
 
 /// [`crate::offset_faces`] through SMLib: the faces picked at `at`, and those on one surface
 /// with them ([`picked_faces`]), moved `distance` along their outward normals. The moved faces
-/// are the faces themselves, moved (Modified); they are returned too, in `b`'s face order.
+/// are the faces themselves, moved (Modified); they are returned too, in `b`'s face order. The body holds the axes of the rounds the move extended
+/// beside them ([`Body::rounds_extended`]).
 pub(crate) fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<(Body, Vec<usize>)> {
     const NAME: &str = "offset faces";
     b.require_brep(NAME)?;
     let (sb, order) = smlib_operand_ordered(b)?;
     let picked = picked_faces(NAME, b, &sb, order.as_ref(), at, true)?;
     let tagged = sb.tagged(0).map_err(|e| failed(NAME, "tag", e))?;
-    let r = match tagged.offset_faces_by_index(&picked.smlib, distance).map_err(|e| refused(NAME, None, e)) {
+    let (r, extended) = match tagged.offset_faces_by_index(&picked.smlib, distance).map_err(|e| refused(NAME, None, e)) {
         Ok(r) => r,
         Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => return Err(e),
+        // (no round is told of here: the kernel extended none)
         Err(e) => return crate::swept_face::instead(NAME, b, &picked.input, distance)?.map(|moved| (moved, picked.input)).ok_or(e),
     };
     let (r, h) = finish_run(NAME, b, &sb, order, r)?;
@@ -627,6 +728,8 @@ pub(crate) fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<(Body
     if let Some(settled) = crate::swept_face::settled(NAME, b, &picked.input, Some(distance), &moved)? {
         moved = settled;
     }
+    // (on the settled body too: the same faces moved, beside the same rounds)
+    moved.rounds_extended = (!extended.is_empty()).then(|| std::sync::Arc::new(extended));
     Ok((moved, picked.input))
 }
 
@@ -683,8 +786,9 @@ pub(crate) fn thicken(b: &Body, thickness: f64, symmetric: bool) -> Result<Body>
         return Err(KernelError::Invalid("thickness must be non-zero".into()));
     }
     let closed = !b.is_surface();
-    let (r, h) =
-        run("thicken", b, Some(thickness.abs()), |s| if closed { s.thicken_closed(thickness, symmetric) } else { s.thicken(thickness, symmetric) })?;
+    let first =
+        run("thicken", b, Some(thickness.abs()), |s| if closed { s.thicken_closed(thickness, symmetric) } else { s.thicken(thickness, symmetric) });
+    let (r, h) = if closed { first } else { wall_per_span(b, thickness, symmetric, first) }?;
     let step = if symmetric { thickness.abs() / 2.0 } else { thickness.abs() };
     // The walls first, while the sheet's edges still carry their tags on both copies.
     let h = h.map(with_edge_walls).and_then(|h| with_offsets(&r, b, h, step));
