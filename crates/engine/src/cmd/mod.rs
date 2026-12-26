@@ -537,6 +537,7 @@ mod tab_layouts;
 mod tab_views;
 pub(crate) mod threads;
 mod tolerance_stack;
+mod unused_step_data;
 mod vertex_chamfer;
 mod view_dxf;
 mod view_navigation;
@@ -1043,6 +1044,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(component::COMMANDS.iter());
     v.extend(component_link::COMMANDS.iter());
     v.extend(where_used::COMMANDS.iter());
+    v.extend(unused_step_data::COMMANDS.iter());
     v.extend(joints::COMMANDS.iter());
     v.extend(joints::constraint::COMMANDS.iter());
     v.extend(clearance::COMMANDS.iter());

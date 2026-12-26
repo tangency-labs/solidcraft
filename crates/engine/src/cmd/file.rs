@@ -1021,8 +1021,13 @@ fn add_read_step(
 /// What the file holds that `import` did not use, as a reply lists it. With `pmi` the PMI is not
 /// in it: it was read, and the reply's `pmi` lists each item that could not be.
 fn not_used(import: &solidcraft_kernel::StepImport, pmi: bool) -> Vec<NotUsed> {
+    import.not_used.iter().filter(|n| !(pmi && n.kind == solidcraft_kernel::NotUsedKind::Pmi)).map(not_used_entry).collect()
+}
+
+/// One kind of information a STEP import does not use, as a reply names it.
+pub(super) fn not_used_entry(n: &solidcraft_kernel::NotUsed) -> NotUsed {
     use solidcraft_kernel::NotUsedKind;
-    let name = |kind| match kind {
+    let name = match n.kind {
         NotUsedKind::Joint => "joints",
         NotUsedKind::HoleFeature => "hole features",
         NotUsedKind::FormFeature => "form features",
@@ -1038,18 +1043,13 @@ fn not_used(import: &solidcraft_kernel::StepImport, pmi: bool) -> Vec<NotUsed> {
         NotUsedKind::Pmi => "PMI items",
         NotUsedKind::Other => "other records",
     };
-    import
-        .not_used
-        .iter()
-        .filter(|n| !(pmi && n.kind == NotUsedKind::Pmi))
-        .map(|n| NotUsed {
-            kind: n.kind.id().to_string(),
-            name: name(n.kind).to_string(),
-            count: n.count,
-            records: n.records.clone(),
-            more_records: Some(n.more_records).filter(|more| *more > 0),
-        })
-        .collect()
+    NotUsed {
+        kind: n.kind.id().to_string(),
+        name: name.to_string(),
+        count: n.count,
+        records: n.records.clone(),
+        more_records: Some(n.more_records).filter(|more| *more > 0),
+    }
 }
 
 /// The bodies of `import` that came in as open surfaces because no closed solid could be made of

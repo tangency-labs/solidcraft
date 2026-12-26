@@ -309,6 +309,30 @@ pub struct NotUsed {
     pub more_records: usize,
 }
 
+/// What a STEP file holds that an import does not use, by the part of the file it belongs to. Read
+/// from the file's text when it is asked for: a design keeps the text, not this list.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NotUsedByPart {
+    /// The parts something belongs to, in file order.
+    pub parts: Vec<NotUsedOfPart>,
+    /// What the file ties to none of its parts, or to several of them.
+    pub file: Vec<NotUsed>,
+}
+
+/// What belongs to one part (a product) of a STEP file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotUsedOfPart {
+    /// The part's name in the file.
+    pub name: String,
+    /// The STEP items (solid entity ids, as [`StepNode::items`]) of the bodies that are this
+    /// part's alone. None for an assembly, which has no bodies of its own.
+    pub items: Vec<u64>,
+    /// What belongs to the part as a whole.
+    pub whole: Vec<NotUsed>,
+    /// What belongs to some of its faces, edges or corners.
+    pub faces: Vec<NotUsed>,
+}
+
 /// What a STEP import read: its bodies, product tree, warnings and the file's header. `B` is the
 /// kernel's body and `C` its check of the parts ([`ImportCheckRun`]).
 #[derive(Clone, Debug)]

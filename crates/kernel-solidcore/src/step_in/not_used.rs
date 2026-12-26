@@ -581,19 +581,24 @@ fn short(name: &str) -> String {
 }
 
 /// One of the things that count, by the record that stands for it.
-struct Counted<'a> {
+pub(super) struct Counted<'a> {
     kind: NotUsedKind,
     name: &'a str,
+    pub(super) id: u64,
 }
 
 /// What the import had no use for in `ex`, by kind, in the kinds' order: at most one entry for
 /// each. One look at every record; empty for a file with nothing but parts.
 pub(super) fn find(ex: &Exchange) -> Vec<NotUsed> {
+    list(&counted(ex), pmi::notes_and_drawn(ex))
+}
+
+/// `counted` by kind, with `drawn` notes and drawings among the PMI.
+pub(super) fn list<'a>(counted: impl IntoIterator<Item = &'a Counted<'a>>, drawn: usize) -> Vec<NotUsed> {
     let mut kinds: BTreeMap<NotUsedKind, Tally> = BTreeMap::new();
-    for one in counted(ex) {
+    for one in counted {
         kinds.entry(one.kind).or_default().add(one.name);
     }
-    let drawn = pmi::notes_and_drawn(ex);
     if drawn > 0 {
         // Several records make up a note or a drawing, so it gives no name of one.
         kinds.entry(NotUsedKind::Pmi).or_default().count += drawn;
@@ -603,7 +608,7 @@ pub(super) fn find(ex: &Exchange) -> Vec<NotUsed> {
 
 /// The records of `ex` that count, each once, but for the notes and drawings of the PMI
 /// ([`pmi::notes_and_drawn`]).
-fn counted(ex: &Exchange) -> Vec<Counted<'_>> {
+pub(super) fn counted(ex: &Exchange) -> Vec<Counted<'_>> {
     let mut found: Vec<(Class, &str, u64)> = Vec::new();
     // Products the file calls requirements, once each.
     let mut requirements: BTreeSet<u64> = BTreeSet::new();
@@ -643,7 +648,7 @@ fn counted(ex: &Exchange) -> Vec<Counted<'_>> {
         Class::Other => Some(NotUsedKind::Other),
         Class::Category | Class::Quiet => None,
     };
-    found.into_iter().filter_map(|(class, name, id)| Some(Counted { kind: kind_of(class, id)?, name })).collect()
+    found.into_iter().filter_map(|(class, name, id)| Some(Counted { kind: kind_of(class, id)?, name, id })).collect()
 }
 
 /// The records of a kind that a record which says more stands for: a joint its pair refers to, the
