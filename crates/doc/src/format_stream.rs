@@ -3929,6 +3929,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         participants: Vec<String>,
         #[serde(default)]
+        participant_features: Vec<crate::FeatureId>,
+        #[serde(default)]
         shell_piece_order: bool,
         #[serde(default)]
         kernel_piece_order: bool,
@@ -3970,6 +3972,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 old_cap_names: w.old_cap_names,
                 require_sheet_faces: w.require_sheet_faces,
                 participants: w.participants,
+                participant_features: w.participant_features,
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
                 least_face_piece_order: w.least_face_piece_order,
@@ -4028,6 +4031,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         participants: Vec<String>,
         #[serde(default)]
+        participant_features: Vec<crate::FeatureId>,
+        #[serde(default)]
         shell_piece_order: bool,
         #[serde(default)]
         kernel_piece_order: bool,
@@ -4079,6 +4084,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 old_cap_names: w.old_cap_names,
                 require_sheet_faces: w.require_sheet_faces,
                 participants: w.participants,
+                participant_features: w.participant_features,
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
                 least_face_piece_order: w.least_face_piece_order,
@@ -4144,6 +4150,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         participants: Vec<String>,
         #[serde(default)]
+        participant_features: Vec<crate::FeatureId>,
+        #[serde(default)]
         shell_piece_order: bool,
         #[serde(default)]
         kernel_piece_order: bool,
@@ -4185,6 +4193,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 old_cap_names: w.old_cap_names,
                 require_sheet_faces: w.require_sheet_faces,
                 participants: w.participants,
+                participant_features: w.participant_features,
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
                 least_face_piece_order: w.least_face_piece_order,
