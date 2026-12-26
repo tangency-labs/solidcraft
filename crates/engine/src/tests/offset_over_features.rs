@@ -724,3 +724,80 @@ fn a_flat_moved_past_the_round_of_a_leg_beside_it_is_refused() {
         assert!((got - want).abs() < 1e-4, "rounded {rounded} by {d}: {got} against {want}");
     }
 }
+
+/// #41650: moving a raised pad's top face down level with the plate (`distance: -3` on a 3 mm
+/// pad) must succeed both when a through-hole passes through the pad and when the pad runs along
+/// one edge of the plate. Previously the inward room check bounded the plate's top face by its
+/// untrimmed UV domain, which sealed off the pad's footprint at `z = 5` and refused both with
+/// NoRoom.
+#[test]
+fn a_pad_moved_down_level_with_its_plate_builds_with_a_hole_or_along_an_edge() {
+    // 1. 30 x 40 x 5 plate + 8 x 10 x 3 pad + r=1.5 through-hole, pad top moved by -3.
+    let mut s1 = Session::default();
+    run(&mut s1, "sketch.create", json!({"name": "S1", "plane": "XY", "offset": 0}));
+    run(&mut s1, "sketch.line", json!({"points": [[0, 0], [30, 0]]}));
+    run(&mut s1, "sketch.line", json!({"points": [[30, 0], [30, 40]]}));
+    run(&mut s1, "sketch.line", json!({"points": [[30, 40], [0, 40]]}));
+    run(&mut s1, "sketch.line", json!({"points": [[0, 40], [0, 0]]}));
+    run(&mut s1, "sketch.finish", json!({}));
+    run(
+        &mut s1,
+        "solid.extrude",
+        json!({"name": "E1", "sketch": "S1", "profiles": [{"point": [15, 20]}], "distance": 5, "operation": "new", "body_name": "B"}),
+    );
+    run(&mut s1, "sketch.create", json!({"name": "S2", "plane": "XY", "offset": 5}));
+    run(&mut s1, "sketch.line", json!({"points": [[10, 15], [18, 15]]}));
+    run(&mut s1, "sketch.line", json!({"points": [[18, 15], [18, 25]]}));
+    run(&mut s1, "sketch.line", json!({"points": [[18, 25], [10, 25]]}));
+    run(&mut s1, "sketch.line", json!({"points": [[10, 25], [10, 15]]}));
+    run(&mut s1, "sketch.finish", json!({}));
+    run(
+        &mut s1,
+        "solid.extrude",
+        json!({"name": "E2", "sketch": "S2", "profiles": [{"point": [14.0, 20.0]}], "distance": 3, "operation": "join", "targets": ["B"]}),
+    );
+    run(&mut s1, "sketch.create", json!({"name": "S3", "plane": "XY", "offset": 0}));
+    run(&mut s1, "sketch.circle.center", json!({"center": [14, 20], "radius": 1.5}));
+    run(&mut s1, "sketch.finish", json!({}));
+    run(
+        &mut s1,
+        "solid.extrude",
+        json!({"name": "E3", "sketch": "S3", "profiles": [{"point": [14, 20]}], "distance": 8, "operation": "cut", "targets": ["B"]}),
+    );
+    run(&mut s1, "solid.offset_face", json!({"faces": [[11, 16, 8]], "distance": -3}));
+    let body1 = s1.world_state().unwrap().body("B").unwrap().body.clone();
+    assert_eq!(body1.face_count(), 7, "pad with hole moved flush: 7 faces");
+    let want1 = 30.0 * 40.0 * 5.0 - PI * 1.5 * 1.5 * 5.0;
+    let got1 = volume(&mut s1);
+    assert!((got1 - want1).abs() < 1e-2, "pad with hole volume {got1} vs {want1}");
+
+    // 2. 30 x 40 x 5 plate + 30 x 6 x 3 pad along y = 0..6, pad top moved by -3.
+    let mut s2 = Session::default();
+    run(&mut s2, "sketch.create", json!({"name": "S1", "plane": "XY", "offset": 0}));
+    run(&mut s2, "sketch.line", json!({"points": [[0, 0], [30, 0]]}));
+    run(&mut s2, "sketch.line", json!({"points": [[30, 0], [30, 40]]}));
+    run(&mut s2, "sketch.line", json!({"points": [[30, 40], [0, 40]]}));
+    run(&mut s2, "sketch.line", json!({"points": [[0, 40], [0, 0]]}));
+    run(&mut s2, "sketch.finish", json!({}));
+    run(
+        &mut s2,
+        "solid.extrude",
+        json!({"name": "E1", "sketch": "S1", "profiles": [{"point": [15, 20]}], "distance": 5, "operation": "new", "body_name": "B"}),
+    );
+    run(&mut s2, "sketch.create", json!({"name": "S2", "plane": "XY", "offset": 5}));
+    run(&mut s2, "sketch.line", json!({"points": [[0, 0], [30, 0]]}));
+    run(&mut s2, "sketch.line", json!({"points": [[30, 0], [30, 6]]}));
+    run(&mut s2, "sketch.line", json!({"points": [[30, 6], [0, 6]]}));
+    run(&mut s2, "sketch.line", json!({"points": [[0, 6], [0, 0]]}));
+    run(&mut s2, "sketch.finish", json!({}));
+    run(
+        &mut s2,
+        "solid.extrude",
+        json!({"name": "E2", "sketch": "S2", "profiles": [{"point": [15.0, 3.0]}], "distance": 3, "operation": "join", "targets": ["B"]}),
+    );
+    run(&mut s2, "solid.offset_face", json!({"faces": [[1, 1, 8]], "distance": -3}));
+    let body2 = s2.world_state().unwrap().body("B").unwrap().body.clone();
+    assert_eq!(body2.face_count(), 6, "edge pad moved flush: 6 faces");
+    let got2 = volume(&mut s2);
+    assert!((got2 - 6000.0).abs() < 1e-2, "edge pad volume {got2} vs 6000.0");
+}
