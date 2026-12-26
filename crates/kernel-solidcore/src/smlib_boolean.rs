@@ -331,7 +331,7 @@ mod smlib {
                     .collect(),
             )
         };
-        let Some(found) = made.map_or_else(|| Some(vec![Some(false); points.len()]), &material) else { return true };
+        let Some(found) = made.map_or_else(|| Some(vec![Some(false); points.len()]), material) else { return true };
         let Some(of_operands) = operands.iter().map(|b| material(b)).collect::<Option<Vec<_>>>() else { return true };
         found.into_iter().enumerate().all(|(i, found)| {
             let of_each: Option<Vec<bool>> = of_operands.iter().map(|of| of.get(i).copied().flatten()).collect();
