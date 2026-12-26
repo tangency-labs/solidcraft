@@ -72,6 +72,8 @@ pub(crate) struct State {
     pub(crate) dialogs: Vec<EntryDialog>,
     /// The next dialog's id.
     next_dialog: u64,
+    /// Set while several dropped or handed-over files open: a form holding one keeps it.
+    pub(crate) keeps_form_file: bool,
     /// The runs waiting in the control queue: each one's request serial and the session it is for.
     pending: Vec<(u64, u64)>,
     /// Trusted folder consent keyed by an internal request serial, never by JSON arguments.
@@ -1885,6 +1887,20 @@ fn pick_entry_file(app: &mut SolveApp, plugin: &Listed, entry_name: &str, dialog
     });
 }
 
+/// The entry's form on the design shown already holds a file that is not `path`.
+fn holds_other_file(app: &SolveApp, plugin: &str, entry: &str, path: &str) -> bool {
+    app.plugin_menu
+        .dialogs
+        .iter()
+        .any(|d| d.plugin.id == plugin && d.entry == entry && d.session == app.session.uid && d.source.as_deref().is_some_and(|s| s != path))
+}
+
+/// An importer's form on the design shown waits with its file: the design must not be replaced
+/// under it, which would drop the form and the file unsaid.
+pub(crate) fn form_waits_with_file(app: &SolveApp) -> bool {
+    app.plugin_menu.dialogs.iter().any(|d| d.session == app.session.uid && d.source.is_some())
+}
+
 /// File › Open and drops arrive here with a path. Programmatic requests bypass this UI route.
 pub(crate) fn offer_import(app: &mut SolveApp, path: &str) -> bool {
     if !solidcraft_engine::cmd::runs_plugin_importer(&app.session, "doc.open", &json!({"path":path})) {
@@ -1907,7 +1923,7 @@ pub(crate) fn offer_import(app: &mut SolveApp, path: &str) -> bool {
     let asks = app.plugin_menu.listed.get(p).and_then(|p| p.entries.get(e)).is_some_and(|entry| {
         entry.file_first || (remembered(app, &importer.plugin_id, &importer.entry).is_some() && form(&entry.input_schema).is_some())
     });
-    if !asks {
+    if !asks || (app.plugin_menu.keeps_form_file && holds_other_file(app, &importer.plugin_id, &importer.entry, path)) {
         return false;
     }
     open_entry_at(app, p, e, Some(path.into()), false);
@@ -3100,7 +3116,14 @@ pub(crate) fn run_dialog(app: &mut SolveApp, id: u64) -> Result<(), String> {
         request.plugin_folders = Some(Box::new(consent));
         request.options.insert("format".into(), json!(format!("{}.{}", dialog.plugin.id, dialog.entry)));
         request.options.insert("options".into(), params);
-        crate::file_load::begin_request(app, request)?;
+        // The form hands its file over here, so it no longer holds the design's tab.
+        let held = app.plugin_menu.dialogs.iter_mut().find(|d| d.id == id).and_then(|d| d.source.take());
+        if let Err(error) = crate::file_load::begin_request(app, request) {
+            if let Some(dialog) = app.plugin_menu.dialogs.iter_mut().find(|d| d.id == id) {
+                dialog.source = held;
+            }
+            return Err(error);
+        }
         app.plugin_menu.dialogs.retain(|d| d.id != id);
         return Ok(());
     }
@@ -3235,6 +3258,11 @@ pub(crate) fn run_panel(app: &mut SolveApp, command: String, params: Value) -> R
     });
     app.control_held.push_back(request);
     Ok(())
+}
+
+/// Whether this queued request came from a panel in the active design.
+pub(crate) fn is_panel_run(app: &SolveApp, serial: u64) -> bool {
+    app.plugin_menu.panel_runs.iter().any(|run| run.serial == serial && run.session == app.session.uid)
 }
 
 /// Whether a request is a run the user started from the Plugins menu, not an agent's.
@@ -3588,38 +3616,42 @@ fn docked_card<'a>(
     let grow_key = window_id.with("label_grow");
     let label_grow = ctx.data(|d| d.get_temp::<f32>(grow_key)).unwrap_or(0.0).min((vp.width() - t.space_24 - t.form_card_width).max(0.0));
     // The card also widens so its dropdowns show their longest choice in full, up to twice a
-    // card (#30979). The dropdowns say each pass how much they lack (or have to spare) at the
-    // width they were drawn; that is added to all the growth the card had then, so the card
-    // settles a frame later and narrows again when the long choices go. All of it, not the
-    // choices' part alone: a wider card has a wider basis for its label column and asks for less
-    // label growth, and the choices' part then makes up the difference (#32575).
-    let grown_key = window_id.with(CARD_GROWN);
-    let grown = ctx.data(|d| d.get_temp::<f32>(grown_key)).unwrap_or(0.0);
-    let shortfall = ctx.data_mut(|d| d.remove_temp::<f32>(ui_kit::Panel::choice_shortfall_key(grow_key)));
+    // card (#30979). The card publishes the absolute width needed from text metrics rather than
+    // a per-frame delta, so long labels and fractional display scales settle without oscillating.
+    let choice_width = ctx.data(|d| d.get_temp::<f32>(ui_kit::Panel::choice_width_key(grow_key))).unwrap_or(0.0);
     let room = (vp.width() - t.space_24 - t.form_card_width - label_grow).max(0.0);
-    let choice_grow = shortfall.map_or(0.0, |lacking| (grown + lacking - label_grow).clamp(0.0, t.form_card_width.min(room)));
+    let choice_grow = (choice_width - (t.form_card_width + label_grow)).clamp(0.0, t.form_card_width.min(room));
     let max_width = (docked.x - drag_bounds.left()).max(crate::frame::DIALOG_MIN_W);
     let width = (t.form_card_width + label_grow + choice_grow).min(max_width);
-    ctx.data_mut(|d| d.insert_temp(grown_key, width - t.form_card_width));
+    ctx.data_mut(|d| d.insert_temp(window_id.with(CARD_GROWN), width - t.form_card_width));
     let panel = ui_kit::Panel::new(title, window_id, anchor, drag_bounds, side, ui_kit::Panel::feature_frame(ctx, app.ui.layout, side))
         .width(width)
-        .grow_label(grow_key);
+        .grow_label(grow_key, t.form_card_width);
     Some((panel, drag_key, moved, docked))
 }
 
 /// Where a docked card keeps how much wider than a plain card it was last drawn.
 const CARD_GROWN: &str = "card_grown";
 
-/// After a docked card is drawn: ask for another frame while its width still changes from frame
-/// to frame. Only the pass that is shown counts: one that egui draws again can have another width.
+/// After a docked card is drawn: ask for another frame while its width or dropdown requirement
+/// still changes from frame to frame. Only the pass that is shown counts: one that egui draws
+/// again can have another width.
 fn settle_docked_card(ctx: &egui::Context, window_id: egui::Id) {
     if ctx.will_discard() {
         return;
     }
+    let t = solidcraft_theme::Tokens::get();
+    let grow_key = window_id.with("label_grow");
     let shown_key = window_id.with("card_grown_shown");
-    let (grown, shown) = ctx.data(|d| (d.get_temp::<f32>(window_id.with(CARD_GROWN)).unwrap_or(0.0), d.get_temp::<f32>(shown_key)));
-    if shown.is_none_or(|shown| (grown - shown).abs() > 0.5) {
-        ctx.data_mut(|d| d.insert_temp(shown_key, grown));
+    let (grown, choice, shown) = ctx.data(|d| {
+        (
+            d.get_temp::<f32>(window_id.with(CARD_GROWN)).unwrap_or(0.0),
+            d.get_temp::<f32>(ui_kit::Panel::choice_width_key(grow_key)).unwrap_or(0.0).max(t.form_card_width),
+            d.get_temp::<(f32, f32)>(shown_key),
+        )
+    });
+    if shown.is_none_or(|(shown_grown, shown_choice)| (grown - shown_grown).abs() > 0.5 || (choice - shown_choice).abs() > 0.5) {
+        ctx.data_mut(|d| d.insert_temp(shown_key, (grown, choice)));
         ctx.request_repaint();
     }
 }

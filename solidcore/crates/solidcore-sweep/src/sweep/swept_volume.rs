@@ -2958,16 +2958,45 @@ pub fn grid(domain: [[f64; 2]; 2]) -> Vec<[f64; 2]> {
     out
 }
 
+/// The point at `uv` of `surface` and its unit normal, the natural one when `outward` (otherwise
+/// reversed); `None` where the surface has no normal or no point.
+#[must_use]
+pub fn point_and_normal(surface: &Surface, uv: [f64; 2], outward: bool) -> Option<(V, V)> {
+    let eval = crate::eval::SurfaceEval::new(surface).ok()?;
+    let (p, su, sv) = eval.derivs(uv[0], uv[1])?;
+    let n = unit(cross([su.x, su.y, su.z], [sv.x, sv.y, sv.z]))?;
+    Some(([p.x, p.y, p.z], if outward { n } else { mul(n, -1.0) }))
+}
+
 /// Which way the point at `uv` of `surface` moves under `motion`, its outward normal the
 /// natural one when `outward` (otherwise reversed); `None` where the surface has no normal or no
 /// point.
 #[must_use]
 pub fn side_at(motion: &Motion, surface: &Surface, uv: [f64; 2], outward: bool) -> Option<Side> {
-    let eval = crate::eval::SurfaceEval::new(surface).ok()?;
-    let (p, su, sv) = eval.derivs(uv[0], uv[1])?;
-    let n = unit(cross([su.x, su.y, su.z], [sv.x, sv.y, sv.z]))?;
-    let n = if outward { n } else { mul(n, -1.0) };
-    Some(motion.side([p.x, p.y, p.z], n))
+    let (p, n) = point_and_normal(surface, uv, outward)?;
+    Some(motion.side(p, n))
+}
+
+/// The point `by` off `p` along the unit `n`, as the moving solid meets it: moved back to where
+/// the solid starts, at times along `motion`. One of them inside the solid says the motion takes
+/// the solid over that point.
+///
+/// The times run from the whole motion towards its start, or its end when `from_end`, each
+/// `√2` nearer than the last. Material that grows steadily over `p` from that end on is so met
+/// before it is `√2 · by` deep, however soon it has passed.
+#[must_use]
+pub fn met_beyond(motion: &Motion, p: V, n: V, by: f64, from_end: bool) -> Vec<V> {
+    const HALVINGS: usize = 30;
+    let q = add(p, mul(n, by));
+    let mut whole = 1.0;
+    let mut out = Vec::new();
+    for _ in 0..HALVINGS {
+        for t in [whole, whole * core::f64::consts::FRAC_1_SQRT_2] {
+            out.push(motion.at(q, if from_end { t - 1.0 } else { -t }));
+        }
+        whole *= 0.5;
+    }
+    out
 }
 
 /// A wall on a sphere ([`sphere_wall`]).
@@ -3047,7 +3076,7 @@ fn sphere_part(
     let t = (am * dot(between, a) - dot(between, m)) / square;
     let centre = add(point, mul(a, s));
     let size = radius + norm(between);
-    if norm(sub(centre, add(frame.origin, mul(m, t)))) > 1e-12 * size {
+    if norm(sub(centre, add(frame.origin, mul(m, t)))) > 1e-12 * size + BESIDE {
         return None;
     }
     let ball = det::sqrt(t * t + radius * radius);
@@ -3127,6 +3156,11 @@ fn sphere_part(
         natural,
     ))
 }
+
+/// How far apart the circle's axis and the turn's may pass and still count as meeting for
+/// [`sphere_wall`]: the wall is then that far from the circle's own, a hundredth of the 1e-6 the
+/// kernel joins edges within.
+const BESIDE: f64 = 1e-8;
 
 /// The room, in radians, [`sphere_wall`] leaves round the arc's wall.
 const ROOM: f64 = 0.05;
@@ -3288,11 +3322,22 @@ mod tests {
             let (q, m) = at_wall(&made.surface, [0.5, 0.5]);
             assert_eq!((dot(p, n) > 0.0) == (dot(q, m) > 0.0), made.natural);
         }
-        // a circle whose axis passes 1 beside the turn's lies on no sphere about it
-        assert_eq!(
-            sphere_wall(&motion, &rim(1.0), &quarter(1.0), [0.0, 1.0]).unwrap(),
-            None
-        );
+        // a circle whose axis passes 1 beside the turn's lies on no sphere about it, nor one 1e-7
+        // beside; one 5e-9 beside is on the sphere to well within what the kernel joins
+        for beside in [1.0, 1e-7] {
+            assert_eq!(
+                sphere_wall(&motion, &rim(beside), &quarter(beside), [0.0, 1.0]).unwrap(),
+                None,
+                "{beside}"
+            );
+        }
+        let made = sphere_wall(&motion, &rim(5e-9), &quarter(5e-9), [0.0, 1.0])
+            .unwrap()
+            .unwrap();
+        for uv in grid(made.domain) {
+            let (p, _) = at_wall(&made.surface, uv);
+            assert!((norm(p) - det::sqrt(109.0)).abs() < 1e-8, "{p:?}");
+        }
         // wherever along it the turn's axis is given: a tenth beside is still beside, and one that
         // meets it still sweeps the sphere
         for z in [0.0, 1e3, -1e12] {

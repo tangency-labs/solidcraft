@@ -33,7 +33,7 @@ A Thread feature saves its `series`, its `designation` (none: the size of the se
 the face), its `class`, `hand`, `starts` and the options below. A tapped hole saves its `thread`
 designation and `thread_class`; its series is its designation's. A design saved before series
 existed is read into them as it opens: its `form` names the series it meant
-(`crates/doc/src/format/pending/thread-series.rs`).
+(`crates/doc/src/format/v77/thread-series.rs`).
 
 ## Series
 
@@ -80,7 +80,7 @@ the selected size.
 
 A Thread of a design saved before threads saved their series, with no form and a designation
 that is a text parameter or expression, is marked `series_from_designation` as it opens
-(`crates/doc/src/format/pending/thread-series.rs`) and, as the last release did, takes its
+(`crates/doc/src/format/v77/thread-series.rs`) and, as the last release did, takes its
 series on each rebuild from the size its designation comes to then:
 `'Tr' + number(Lead) + 'x4'` with `Lead` at 20 is trapezoidal, and `Size` changed from
 `Tr20x4` to `M20` builds M20. It never takes a Unified series that way, so an inch callout
@@ -196,14 +196,14 @@ each feature, and a group whose shared face move or cut the kernel refuses.
 
 A design saved before modelled threads set their face to the thread's size opens with the shape it
 was saved with: as it opens, its modelled threads (a Thread's, a tapped hole's) are marked
-`face_as_drawn` (`crates/doc/src/format/pending/thread-series.rs`) and cut into their faces as
+`face_as_drawn` (`crates/doc/src/format/v77/thread-series.rs`) and cut into their faces as
 drawn, with the basic groove (a hole as wide as the thread filled in to its minor diameter first,
 saying so; a tapped hole cut from its drill). Editing such a thread drops the mark, and it is made
 at the thread's size; a thread made now never has it.
 
 A tapped hole's modelled thread is cut with continuous flanks, as a Thread's is: each flank is one
 face along the thread, not one per half turn. A hole saved before opens with its half-turn faces
-(`half_turn_flanks`, `crates/doc/src/format/pending/tapped-continuous-flanks.rs`), and an edit
+(`half_turn_flanks`, `crates/doc/src/format/v85/tapped-continuous-flanks.rs`), and an edit
 keeps them.
 
 A Thread's modelled groove starts round the axis on the y axis of the frame the face's cylinder was
@@ -231,7 +231,7 @@ off those planes, so Offset Face moves the flank as a spline fitted to its offse
 did, as it does for a thread turned after it was cut. A Thread saved before has no `start_on_face`
 and keeps its groove started on the world axes, where the thread's axis crossed with world X (world
 Y for an axis near X) points, from the lower end of the axis as the thread reads it
-(`crates/doc/src/format/pending/thread-start-on-face.rs`); an edit keeps it. A tapped hole's groove
+(`crates/doc/src/format/v96/thread-start-on-face.rs`); an edit keeps it. A tapped hole's groove
 still starts on the world axes.
 
 A tapped hole with a modelled parallel thread is drilled at the size its thread sets the wall to,
@@ -242,7 +242,7 @@ the wall at size meets the point: a little deeper than the drilled wall did when
 the drill (M6 drilled 5 mm, at 4.917 mm: (2.5 − 4.917 / 2) / tan 59° = 0.025 mm deeper), a little
 higher when it is over it (M6 6H, at 5.035 mm). A hole saved before opens drilled and then set to
 size, as it was made (`drilled_then_sized`,
-`crates/doc/src/format/pending/hole-tapped-drilled-at-size.rs`), and an edit keeps it.
+`crates/doc/src/format/v91/hole-tapped-drilled-at-size.rs`), and an edit keeps it.
 
 With no class it cuts the service's **basic groove** of its side: the standard's basic profile
 of that side's member between its crest and its root, in an axial half-plane, with straight
@@ -304,7 +304,7 @@ A design saved before the drills came from the thread service keeps the drills i
 were saved with, even one the service's range would not take (the last release drilled 1/4-28 UNF
 5.45 mm, from its own table; the service drills it 5.4102 mm): as it opens, each tapped hole with a
 drill is marked `saved_drill_for`, the size its thread comes to then
-(`crates/doc/src/format/pending/thread-series.rs`), and is drilled with its saved drill while its
+(`crates/doc/src/format/v77/thread-series.rs`), and is drilled with its saved drill while its
 thread comes to that size. A hole whose drill was left to a thread given by a text parameter or
 expression is marked where its saved drill is that size's (not one saved for a size the parameter
 had before), and takes the service's drill when its thread comes to another size, as a newly
