@@ -23,10 +23,11 @@ use crate::schema::inspect::{
     DocumentBody, DocumentBodyDetail, DocumentInspectParams, DocumentInspectResult, DocumentParam, DocumentRevisionParams, DocumentSketch, FaceCone,
     FaceCylinder, FaceKernelInfo, FaceKernelInfoParams, FaceSphere, FaceTorus, KernelBlendKind, KernelCounts, KernelCurveKind, KernelEdgeCurves,
     KernelFaceKind, KernelFeatureTime, KernelSplineNet, ListedMaterial, MaterialAssignParams, MaterialAssignResult, MaterialListParams,
-    MaterialListResult, MeasureParams, MeasureResult, MeasureTotal, Measured, MeasuredBodies, MeasuredBody, ModelBodyFeatures, ModelEdge, ModelEdges,
-    ModelFace, ModelFaces, ModelThread, ModelThreads, ModelThreadsParams, PointFixedBy, RevisionResult, SketchConstraint, SketchCurve,
-    SketchInspectParams, SketchInspected, SketchPoint, SketchProfile, SketchWire, SplineTangentHandle, SurfaceType, SurfaceTypesParams,
-    SurfaceTypesResult, TimelineEntry, TimelineSummary, WireArcInfo, WireControlInfo,
+    MaterialListResult, MeasureParams, MeasureResult, MeasureTotal, Measured, MeasuredBodies, MeasuredBody, MeasuredSummary, ModelBodyFeatures,
+    ModelEdge, ModelEdges, ModelFace, ModelFaces, ModelThread, ModelThreads, ModelThreadsParams, PointFixedBy, RevisionResult, SketchConstraint,
+    SketchCurve, SketchInspectParams, SketchInspected, SketchPoint, SketchProfile, SketchWire, SplineTangentHandle, SummaryBody, SummaryBodyFailure,
+    SummaryBodyFigures, SummaryBodyOutcome, SummaryTotal, SurfaceType, SurfaceTypesParams, SurfaceTypesResult, TimelineEntry, TimelineSummary,
+    WireArcInfo, WireControlInfo,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -116,7 +117,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo().read_only()
         .contract(&MEASURE_CONTRACT)
         .output(output_schema_for::<MeasureResult>)
-        .params("bodies?: [names] (default all); within?: {min:[x,y,z], max:[x,y,z]} (world mm); mode?: intersects|inside (default intersects, includes touching); names_only?: bool (each world body's name and its definition's, nothing measured); count_only?: bool (only body_count of matching bodies, nothing listed or measured); limit?: integer (>=1, page the bodies list, adding offset and truncated while body_count keeps the total matching count and total sums the page); offset?: integer (>=0, skip this many matching bodies first) → closed per body; volume_mm3, center_of_mass, density_g_cm3 and mass_g only for closed, consistently oriented bodies (mass_g 0 for a body left out of the mass, body.mass); area, bbox and counts for all; total.open_bodies_skipped counts bodies excluded from volume/mass totals; unmeasured_bodies?: [{body, reason}] and warnings? name bodies that could not be measured at all (left out of every total); warnings? also says when an assembly deeper than 64 levels or with more than 100000 placements leaves bodies out of body_count and the totals; or items: [1-2 selections, or 3-64 round edges or cylinder faces with parallel axes] (face/edge: type, body, and point on it or index from model.faces/model.edges, or both) → length/area/volume; a face's perimeter_mm, with outer_perimeter_mm and inner_perimeter_mm on a flat face with holes; area_moments of a flat face {centroid, x_axis, y_axis, ixx_mm4, iyy_mm4, ixy_mm4} about its centroid, with a straight edge along the face as the second item the X axis runs along that edge; diameter, radius, circumference or arc_length/angle_deg of circles, arcs and cylinders; slot sizes; min (distance_mm, from, to), max, center_distance (centre to centre, or from an axis) and angle; three or more round items (a row of holes, a bolt circle): spacing {pattern: line|circle|none, order, gaps (centre to centre, in order along the row or round the circle), span, even, pitch, odd_gaps, and for a circle pcd, pcd_center, angle_deg}"),
+        .params("bodies?: [names] (default all); within?: {min:[x,y,z], max:[x,y,z]} (world mm); mode?: intersects|inside (default intersects, includes touching); names_only?: bool (each world body's name and its definition's, nothing measured); count_only?: bool (only body_count of matching bodies, nothing listed or measured); summary?: bool (per body only name, volume_mm3, bbox, faces and closed, plus total.volume_mm3 and total.bbox); limit?: integer (>=1, page the bodies list, adding offset and truncated while body_count keeps the total matching count and total sums the page); offset?: integer (>=0, skip this many matching bodies first) → closed per body; volume_mm3, center_of_mass, density_g_cm3 and mass_g only for closed, consistently oriented bodies (mass_g 0 for a body left out of the mass, body.mass); area, bbox and counts for all; total.bbox is the union of measured body boxes in the page (omitted when none); total.open_bodies_skipped counts bodies excluded from volume/mass totals; unmeasured_bodies?: [{body, reason}] and warnings? name bodies that could not be measured at all (left out of every total); warnings? also says when an assembly deeper than 64 levels or with more than 100000 placements leaves bodies out of body_count and the totals; or items: [1-2 selections, or 3-64 round edges or cylinder faces with parallel axes] (face/edge: type, body, and point on it or index from model.faces/model.edges, or both) → length/area/volume; a face's perimeter_mm, with outer_perimeter_mm and inner_perimeter_mm on a flat face with holes; area_moments of a flat face {centroid, x_axis, y_axis, ixx_mm4, iyy_mm4, ixy_mm4} about its centroid, with a straight edge along the face as the second item the X axis runs along that edge; diameter, radius, circumference or arc_length/angle_deg of circles, arcs and cylinders; slot sizes; min (distance_mm, from, to), max, center_distance (centre to centre, or from an axis) and angle; three or more round items (a row of holes, a bolt circle): spacing {pattern: line|circle|none, order, gaps (centre to centre, in order along the row or round the circle), span, even, pitch, odd_gaps, and for a circle pcd, pcd_center, angle_deg}"),
     CommandSpec::new("document.inspect", "Inspect Design", crate::checked!("document.inspect", inspect))
         .icon("inspect")
         .noundo().read_only()
@@ -530,19 +531,66 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
         BodyOutcome::Measured(f) => (counted(Some(f.faces)), counted(Some(f.edges)), counted(Some(f.vertices))),
         BodyOutcome::Failed(x) => (counted(x.faces), counted(x.edges), counted(x.vertices)),
     };
+    let mut total_bbox: Option<BoundingBox> = None;
+    for b in &bodies {
+        if let Some(f) = figures(b)
+            && f.bbox.min.iter().all(|v| v.is_finite())
+            && f.bbox.max.iter().all(|v| v.is_finite())
+        {
+            match &mut total_bbox {
+                Some(acc) => {
+                    for i in 0..3 {
+                        acc.min[i] = acc.min[i].min(f.bbox.min[i]);
+                        acc.max[i] = acc.max[i].max(f.bbox.max[i]);
+                    }
+                }
+                None => total_bbox = Some(f.bbox.clone()),
+            }
+        }
+    }
+    let total_volume = bodies.iter().filter_map(|b| b.measurement.volume()).sum::<f64>() + 0.0;
+    // A body with no figures is in none of the totals above, and is not an open body either:
+    // say which it is and why, rather than leave it out unseen.
+    let (unmeasured_bodies, unmeasured_warnings) = unmeasured_report(&bodies);
+    let warnings: Vec<String> = walk_warnings.into_iter().chain(unmeasured_warnings).collect();
+    if bool_(p, "summary").unwrap_or(false) {
+        let summary_bodies = bodies
+            .into_iter()
+            .map(|b| {
+                let outcome = match b.measurement.outcome {
+                    BodyOutcome::Measured(f) => {
+                        SummaryBodyOutcome::Measured(SummaryBodyFigures { closed: f.closed, volume_mm3: f.volume_mm3, bbox: f.bbox, faces: f.faces })
+                    }
+                    BodyOutcome::Failed(x) => SummaryBodyOutcome::Failed(SummaryBodyFailure { error: x.error }),
+                };
+                SummaryBody { name: b.measurement.name, outcome }
+            })
+            .collect();
+        return typed_reply(
+            cmd,
+            MeasureResult {
+                measured: Measured::Summary(MeasuredSummary {
+                    body_count: total_bodies,
+                    bodies: summary_bodies,
+                    offset: page_offset,
+                    truncated,
+                    total: SummaryTotal { volume_mm3: total_volume, bbox: total_bbox },
+                    warnings,
+                }),
+                param_warnings: Vec::new(),
+            },
+        );
+    }
     let total = MeasureTotal {
         open_bodies_skipped: bodies.iter().filter(|b| figures(b).is_some_and(|f| !f.closed)).count(),
-        volume_mm3: bodies.iter().filter_map(|b| b.measurement.volume()).sum::<f64>() + 0.0,
+        volume_mm3: total_volume,
         area_mm2: bodies.iter().filter_map(|b| figures(b)).map(|f| f.area_mm2).filter(|a| a.is_finite()).sum::<f64>() + 0.0,
         mass_g: bodies.iter().filter_map(|b| b.mass_g).filter(|m| m.is_finite()).sum::<f64>() + 0.0,
         faces: bodies.iter().filter_map(|b| faces(b).0).sum(),
         edges: bodies.iter().filter_map(|b| faces(b).1).sum(),
         vertices: bodies.iter().filter_map(|b| faces(b).2).sum(),
+        bbox: total_bbox,
     };
-    // A body with no figures is in none of the totals above, and is not an open body either:
-    // say which it is and why, rather than leave it out unseen.
-    let (unmeasured_bodies, unmeasured_warnings) = unmeasured_report(&bodies);
-    let warnings = walk_warnings.into_iter().chain(unmeasured_warnings).collect();
     typed_reply(
         cmd,
         MeasureResult {

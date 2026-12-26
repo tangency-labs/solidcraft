@@ -357,7 +357,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "limit": {"type": "integer"},
                     "offset": {"type": "integer"},
                     "items": {"type": "array", "items": {"type": "object"}, "description": "One or two selections to measure instead of bodies, e.g. {\"type\": \"face\", \"body\": \"Body1\", \"index\": 3, \"point\": [x,y,z]}; or 3 to 64 round edges or hole faces with parallel axes, for the spacing along a row or round a bolt circle (gaps, span, pitch, pitch-circle diameter)"},
-                    "summary": {"type": "boolean", "description": "Per body only name, volume_mm3, bbox {min, max}, faces and closed, and total.volume_mm3 (default false: the full reply)"},
+                    "summary": {"type": "boolean", "description": "Per body only name, volume_mm3, bbox {min, max}, faces and closed, plus total.volume_mm3 and total.bbox (default false: the full reply)"},
                     "within": {"type": "object", "properties": {
                         "min": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
                         "max": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}
@@ -2450,8 +2450,14 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
             if let Some(items) = a.get("items") {
                 return exec(b, "inspect.measure", measure_items_params(a, items));
             }
-            let m = exec(b, "inspect.measure", measure_params(a))?;
-            Ok(if measure_summary_wanted(a) { measure_summary(m) } else { m })
+            let want_summary = measure_summary_wanted(a);
+            let mut params = measure_params(a);
+            if want_summary && b.in_process() {
+                params["summary"] = json!(true);
+                return exec(b, "inspect.measure", params);
+            }
+            let m = exec(b, "inspect.measure", params)?;
+            Ok(if want_summary { measure_summary(m) } else { m })
         }
         "body_topology" => {
             let p = pick(a, &["body"]);
@@ -4454,10 +4460,15 @@ pub(crate) fn measure_summary(v: Value) -> Value {
             Value::Object(s)
         })
         .collect();
+    let mut total = Map::new();
+    total.insert("volume_mm3".into(), o.get("total").and_then(|t| t.get("volume_mm3")).cloned().unwrap_or(Value::Null));
+    if let Some(bbox) = o.get("total").and_then(|t| t.get("bbox")).filter(|b| !b.is_null()) {
+        total.insert("bbox".into(), bbox.clone());
+    }
     let mut out = json!({
         "body_count": o.get("body_count").cloned().unwrap_or_else(|| json!(bodies.len())),
         "bodies": bodies,
-        "total": {"volume_mm3": o.get("total").and_then(|t| t.get("volume_mm3")).cloned().unwrap_or(Value::Null)},
+        "total": Value::Object(total),
     });
     for key in ["offset", "truncated", "warnings"] {
         if let Some(val) = o.get(key) {
