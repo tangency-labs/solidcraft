@@ -13746,8 +13746,8 @@ impl Model {
                                         IMPORT_HEALS.with(|h| *h.borrow_mut() = self.import_digests.heals(f.id).cloned());
                                         IMPORT_LAST.with(|l| *l.borrow_mut() = self.import_digests.last.get(&f.id).cloned());
                                         let meshes = prepared_meshes.as_ref().filter(|(id, _)| *id == f.id).map(|(_, meshes)| meshes);
-                                        let (notes, mut again) = (warning.clone(), false);
-                                        let r = crate::merged_side_names::retried(eval_doc, &state, f, |f| {
+                                        let (notes, mut again, mut copies) = (warning.clone(), false, Vec::new());
+                                        let r = crate::merged_side_names::retried(eval_doc, &state, f, &mut copies, |f| {
                                             if std::mem::replace(&mut again, true) {
                                                 next = start_from(&state, &reserved, &self.frame_bodies, &self.import_digests);
                                                 if let Some(points) = &start_faces {
@@ -13774,6 +13774,7 @@ impl Model {
                                                 Some(&before_states),
                                             )
                                         });
+                                        copies.into_iter().for_each(|note| append_warning(&mut warning, note));
                                         IMPORT_HEALS.with(|h| *h.borrow_mut() = None);
                                         IMPORT_LAST.with(|l| *l.borrow_mut() = None);
                                         r
@@ -30884,7 +30885,12 @@ fn thread_target_bodies<'a>(doc: &Document, st: &'a ModelState, kind: &FeatureKi
 /// it to be picked again), or when the frame the faces are looked up in cannot be made. A hole
 /// placed by length expressions is looked up where they evaluate in `vals`, not where it was made.
 fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state: &ModelState, f: &Feature) -> Result<Option<(Feature, Vec<String>)>> {
-    crate::merged_side_names::retried(doc, state, f, |f| named_face_points(doc, vals, state, f))
+    let mut copies = Vec::new();
+    let mut found = crate::merged_side_names::retried(doc, state, f, &mut copies, |f| named_face_points(doc, vals, state, f))?;
+    if let Some((_, notes)) = &mut found {
+        notes.append(&mut copies);
+    }
+    Ok(found)
 }
 
 fn named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state: &ModelState, f: &Feature) -> Result<Option<(Feature, Vec<String>)>> {
@@ -32961,7 +32967,7 @@ fn with_tool_lineage<'s>(
     }
     // The copier's own notes wait while the step runs.
     let notes = JOINED_TARGETS.with(|n| std::mem::take(&mut *n.borrow_mut()));
-    let ran = crate::merged_side_names::retried(doc, input, step, |step| {
+    let ran = crate::merged_side_names::retried(doc, input, step, &mut Vec::new(), |step| {
         let mut scratch = input.clone();
         for b in &mut scratch.bodies {
             b.made = Made::Before;

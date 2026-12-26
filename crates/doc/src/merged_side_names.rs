@@ -5,6 +5,9 @@
 //! can give it another line's name. A feature that lost a reference that way is evaluated again
 //! with the name the side has now. Extrusions only, thin ones not: a revolve's, sweep's or loft's
 //! side is not flat in general, and its sketch line alone does not say where it lies.
+//!
+//! The same is done for a piece picked where a mirrored or patterned copy of its extrusion lay on
+//! it, once the piece is gone from there and the copy is not ([`copy_under`]).
 
 use std::sync::Arc;
 
@@ -21,30 +24,124 @@ use crate::{DocError, Document, Feature, FeatureKind, Mat, ModelBody, ModelState
 
 /// What `run` gives for `f`; where that is a lost reference to a side that is named after another
 /// of its lines in `st`, what it gives with the side's name in its place. A name once replaced is
-/// one a side has, so it is not again.
-pub(crate) fn retried<T>(doc: &Document, st: &ModelState, f: &Feature, mut run: impl FnMut(&Feature) -> Result<T>) -> Result<T> {
+/// one a side has, so it is not again. `notes` gets what to check: each reference that is a copy's
+/// now, where `run` gives a result with it.
+pub(crate) fn retried<T>(
+    doc: &Document,
+    st: &ModelState,
+    f: &Feature,
+    notes: &mut Vec<String>,
+    mut run: impl FnMut(&Feature) -> Result<T>,
+) -> Result<T> {
     let mut done = run(f);
     let mut renamed_to = None;
+    let mut on_copies = Vec::new();
     while let Err(DocError::Reselect { reference, .. }) = &done {
-        let Some(next) = renamed(doc, st, renamed_to.as_ref().unwrap_or(f), reference) else { break };
+        let Some((next, copied)) = renamed(doc, st, renamed_to.as_ref().unwrap_or(f), reference) else { break };
+        if copied {
+            on_copies.push(crate::name_lookup::found_by_geometry(reference));
+        }
         done = run(&next);
         renamed_to = Some(next);
+    }
+    if done.is_ok() {
+        notes.append(&mut on_copies);
     }
     done
 }
 
 /// `f` with its reference `lost` under the names its merged sides have now, each time it is there
-/// after the point picked with it. `None` where one of them has no such point or no such side.
-fn renamed(doc: &Document, st: &ModelState, f: &Feature, lost: &str) -> Option<Feature> {
-    let (mut v, mut found) = (serde_json::to_value(f).ok()?, Vec::new());
+/// after the point picked with it, and whether one is a copy's. `None` where one of them has no such
+/// point or no such side.
+fn renamed(doc: &Document, st: &ModelState, f: &Feature, lost: &str) -> Option<(Feature, bool)> {
+    let (mut v, mut found, mut copied) = (serde_json::to_value(f).ok()?, Vec::new(), false);
     crate::old_cap_names::each_picked_name(&mut v, f.kind.face_points(), &mut |name, at| {
         if name == lost {
-            let now = at.and_then(|at| name_now(doc, st, lost, at));
+            let now = at.and_then(|at| {
+                name_now(doc, st, lost, at).or_else(|| {
+                    let now = on_a_copy(doc, st, lost, at);
+                    copied |= now.is_some();
+                    now
+                })
+            });
             found.push(now.is_some());
             *name = now.unwrap_or_default();
         }
     });
-    if found.contains(&true) && !found.contains(&false) { serde_json::from_value(v).ok() } else { None }
+    if found.contains(&true) && !found.contains(&false) { Some((serde_json::from_value(v).ok()?, copied)) } else { None }
+}
+
+/// The name now of the face or edge `lost`, picked at `at`, with each of its sides that is gone named
+/// as the side a copy of its extrusion has there ([`copy_under`]). `None` when no copy has one.
+fn on_a_copy(doc: &Document, st: &ModelState, lost: &str, at: Vec3) -> Option<String> {
+    let mut changed = false;
+    let mut now: Vec<String> = Vec::new();
+    for part in split_top_level_bars(lost) {
+        let copy = copy_under(doc, st, part, at);
+        changed |= copy.is_some();
+        now.push(copy.unwrap_or_else(|| part.into()));
+    }
+    now.sort_unstable();
+    changed.then(|| now.join("|"))
+}
+
+/// The name of the flat side under `at` that a copy of extrusion side `lost` is part of. A piece of
+/// a side can be picked where a mirrored or patterned copy lies on it: the pick is on both, and stays
+/// on the copy when a change to the sketch takes the piece away. `None` when a body still has `lost`,
+/// when no such side is at `at` or several are, when anything but sides of that extrusion is part of
+/// it, and when a side copied no other way than `lost` can be what lies at `at`: that is another piece.
+fn copy_under(doc: &Document, st: &ModelState, lost: &str, at: Vec3) -> Option<String> {
+    let (feature, _, copies) = side_of(lost)?;
+    let FeatureKind::Extrude { sketch, thin: None, .. } = &doc.feature(feature)?.kind else { return None };
+    let ss = st.sketch(sketch.0)?;
+    let on_sketch = ss.plane.to_local(at);
+    let mut found = None;
+    for body in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
+        let (names, tol) = (crate::naming::names(body), on_tolerance(body));
+        for (face, name) in names.faces.iter().enumerate() {
+            let more = names.info.get(face).into_iter().flat_map(|i| i.synonyms.iter().chain(&i.aliases));
+            let all: Vec<&String> = std::iter::once(name).chain(more).collect();
+            if all.iter().any(|name| *name == lost) {
+                return None;
+            }
+            if body.body.planar_face(face).is_none() || !matches!(body.body.point_lies_on_face(face, at, tol), Ok(Some(_))) {
+                continue;
+            }
+            let Some(sides) = all.iter().map(|name| side_of(name)).collect::<Option<Vec<_>>>() else { continue };
+            if sides.iter().any(|(made, ..)| *made != feature) || sides.iter().all(|(.., its)| *its == copies) {
+                continue;
+            }
+            let there = |curve: &str| {
+                let k = ss.sketch.curves.iter().position(|c| c.id == curve)?;
+                match ss.sketch.segs(k).as_slice() {
+                    [Seg2::Line { a, b }] => Some(past_its_ends([*a, *b], on_sketch) <= tol),
+                    _ => None,
+                }
+            };
+            // Where a copy was put is not known here, so nor is which part of it lies at `at`.
+            let gone = |(_, curve, its): &(u64, String, Vec<Suffix>)| *its != copies || copies.is_empty() && there(curve) == Some(false);
+            if !sides.iter().all(gone) || found.is_some() {
+                return None;
+            }
+            found = Some(name.clone());
+        }
+    }
+    found
+}
+
+/// The feature and the curve of extrusion side `name`, and the copies it is of. `None` for another face.
+fn side_of(name: &str) -> Option<(u64, String, Vec<Suffix>)> {
+    let FaceName { base: Base::Made { feature, role: Role::Side { profile: None, curve } }, mut suffixes } = FaceName::parse(name).ok()? else {
+        return None;
+    };
+    suffixes.retain(|s| matches!(s, Suffix::Copy { .. }));
+    Some((feature.0, curve, suffixes))
+}
+
+/// How far along `line` `at` is past its ends, 0 between them.
+fn past_its_ends([a, b]: [Vec2; 2], at: Vec2) -> f64 {
+    let before = |a: Vec2, b: Vec2| -cad_geom::circle_points::along(a, b, at - a).unwrap_or(0.);
+    before(a, b).max(before(b, a)).max(0.)
 }
 
 /// The name now of the face or edge `lost`, picked at `at`. `None` when none of its sides has another.
@@ -416,12 +513,10 @@ fn line_at(b: &ModelBody, name: &str, p: Vec3) -> Option<String> {
     let (drawn, moved) = lines_under(b, face)?;
     let at = drawn.plane.to_local(crate::apply_point(&crate::mat_inverse(&moved)?, p));
     // How far along the side `at` is past the line's ends: a side drafted or moved out of its plane since is off its lines.
-    let before = |a: Vec2, b: Vec2| -cad_geom::circle_points::along(a, b, at - a).unwrap_or(0.);
-    let past = |[a, b]: [Vec2; 2]| before(a, b).max(before(b, a)).max(0.);
     let own = drawn.lines.iter().find(|(id, _)| *id == curve).map(|(_, line)| *line);
     let apart = |[a, b]: [Vec2; 2]| own.map_or(0., |[c, d]| Seg2::Line { a: c, b: d }.distance_to((a + b) * 0.5));
     let of_side = drawn.lines.iter().filter(|(id, _)| *id == curve || synonyms.contains(&whole(id)));
-    let lines: Vec<(f64, f64, &str)> = of_side.map(|(id, line)| (past(*line), apart(*line), id.as_str())).collect();
+    let lines: Vec<(f64, f64, &str)> = of_side.map(|(id, line)| (past_its_ends(*line, at), apart(*line), id.as_str())).collect();
     let near = lines.iter().map(|(off, ..)| *off).fold(f64::INFINITY, f64::min) + on_tolerance(b);
     let (_, _, line) = lines.into_iter().filter(|(off, ..)| *off <= near).min_by(|(_, a, _), (_, b, _)| a.total_cmp(b))?;
     if line == curve {
