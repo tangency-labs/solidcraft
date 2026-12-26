@@ -381,6 +381,16 @@ pub fn cubic_contains(source: &Seg2, piece: &Seg2) -> bool {
     }
 }
 
+/// As [`cubic_contains`], permitting bounded movement of only the endpoint controls.
+pub fn cubic_contains_with_joined_ends(source: &Seg2, piece: &Seg2, endpoint_tol: f64) -> bool {
+    match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.cubic_contains_with_joined_ends(source, piece, endpoint_tol),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("affine::cubic_contains_with_joined_ends", false),
+    }
+}
+
 /// The circle of a loop of arcs making one directed turn on one stored support: its centre
 /// and radius.
 pub fn loop_circle(lp: &Loop2) -> Option<(Vec2, f64)> {

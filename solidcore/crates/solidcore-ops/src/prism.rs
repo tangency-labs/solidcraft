@@ -55,6 +55,12 @@ pub fn cubic_contains(source: &Seg2, piece: &Seg2) -> bool {
     convert::seg2(source).cubic_contains(&convert::seg2(piece))
 }
 
+/// As [`cubic_contains`], allowing only the endpoint controls to move within `endpoint_tol`.
+#[must_use]
+pub fn cubic_contains_with_joined_ends(source: &Seg2, piece: &Seg2, endpoint_tol: f64) -> bool {
+    convert::seg2(source).cubic_contains_with_joined_ends(&convert::seg2(piece), endpoint_tol)
+}
+
 /// The tolerance (mm) the planar booleans take: at least this.
 pub const MIN_TOLERANCE: f64 = 1e-9;
 /// ... and at most this.

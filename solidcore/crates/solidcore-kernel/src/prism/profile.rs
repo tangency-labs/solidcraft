@@ -469,6 +469,14 @@ impl Seg2 {
     /// restriction must all agree, which bounds the whole curve by the convex hull property.
     #[must_use]
     pub fn cubic_contains(&self, piece: &Self) -> bool {
+        self.cubic_contains_with_joined_ends(piece, 0.0)
+    }
+
+    /// As [`Self::cubic_contains`], but permit adjustment of just the two endpoint controls
+    /// within `endpoint_tol` (for profile closure). The two inner controls still have to agree
+    /// to the original roundoff.
+    #[must_use]
+    pub fn cubic_contains_with_joined_ends(&self, piece: &Self, endpoint_tol: f64) -> bool {
         let (
             Self::Cubic { p0, p1, p2, p3 },
             Self::Cubic {
@@ -481,6 +489,12 @@ impl Seg2 {
         else {
             return false;
         };
+        if !endpoint_tol.is_finite()
+            || endpoint_tol < 0.0
+            || ![p0, p1, p2, p3, a, b, c, d].into_iter().all(finite2)
+        {
+            return false;
+        }
         let controls = [p0, p1, p2, p3];
         let mut hull = Extent2d::new();
         for p in controls {
@@ -488,7 +502,8 @@ impl Seg2 {
         }
         let tol =
             (128.0 * f64::EPSILON * hull.min.length().max(hull.max.length()).max(1.0)).min(1e-9);
-        if !hull.contains_point(a, tol) || !hull.contains_point(d, tol) {
+        let end_tol = endpoint_tol.max(tol);
+        if !hull.contains_point(a, end_tol) || !hull.contains_point(d, end_tol) {
             return false;
         }
         let params = |p: Point2, tangent: Vec2| {
@@ -510,7 +525,7 @@ impl Seg2 {
             // Include the span ends: a crossing there can differ by roundoff in the chosen coordinate.
             let mut roots = vec![0.0, 1.0];
             let mut work = 128;
-            crate::query::tangent_edge::bernstein_roots(
+            solidcore_nurbs::bernstein::bernstein_roots(
                 &controls.map(|v| coord(v) - coord(p)),
                 0.0,
                 1.0,
@@ -518,6 +533,22 @@ impl Seg2 {
                 &mut work,
                 &mut roots,
             );
+            if endpoint_tol > 0.0 {
+                let derivative = [
+                    coord(p1) - coord(p0),
+                    coord(p2) - coord(p1),
+                    coord(p3) - coord(p2),
+                ];
+                let mut work = 128;
+                solidcore_nurbs::bernstein::bernstein_roots(
+                    &derivative,
+                    0.0,
+                    1.0,
+                    48,
+                    &mut work,
+                    &mut roots,
+                );
+            }
             roots
         };
         let ends = params(d, d - c);
@@ -530,14 +561,69 @@ impl Seg2 {
             let cd = lerp(p2, p3, s);
             lerp(lerp(ab, bc, t), lerp(bc, cd, t), u)
         };
-        params(a, b - a).into_iter().any(|u| {
-            blossom(u, u, u).distance(a) <= tol
-                && ends.iter().copied().any(|v| {
-                    u != v
-                        && blossom(v, v, v).distance(d) <= tol
-                        && blossom(u, u, v).distance(b) <= tol
-                        && blossom(u, v, v).distance(c) <= tol
-                })
+        let matches = |u: f64, v: f64| {
+            u != v
+                && blossom(u, u, u).distance(a) <= end_tol
+                && blossom(v, v, v).distance(d) <= end_tol
+                && blossom(u, u, v).distance(b) <= tol
+                && blossom(u, v, v).distance(c) <= tol
+        };
+        let starts = params(a, b - a);
+        if starts
+            .iter()
+            .copied()
+            .any(|u| ends.iter().copied().any(|v| matches(u, v)))
+        {
+            return true;
+        }
+        if endpoint_tol == 0.0 {
+            return false;
+        }
+
+        // A snapped end need not lie on the source, so coordinate inversion can only seed
+        // [u,v]. Solve for the unchanged inner controls B(u,u,v) and B(u,v,v), using the
+        // partial of the symmetric multi-affine blossom in its remaining argument. The
+        // bounded least-squares iteration is only a proposal; `matches` is the certificate.
+        let partial = |u, v| blossom(u, v, 1.0) - blossom(u, v, 0.0);
+        let refine = |mut u: f64, mut v: f64| {
+            for _ in 0..12 {
+                if matches(u, v) {
+                    return true;
+                }
+                let r = b - blossom(u, u, v);
+                let s = c - blossom(u, v, v);
+                let bu = partial(u, v) * 2.0;
+                let bv = partial(u, u);
+                let cu = partial(v, v);
+                let cv = partial(u, v) * 2.0;
+                let aa = bu.dot(bu) + cu.dot(cu);
+                let bb = bu.dot(bv) + cu.dot(cv);
+                let cc = bv.dot(bv) + cv.dot(cv);
+                let det = aa * cc - bb * bb;
+                if !det.is_finite() || det <= 128.0 * f64::EPSILON * aa * cc {
+                    break;
+                }
+                let x = bu.dot(r) + cu.dot(s);
+                let y = bv.dot(r) + cv.dot(s);
+                let next_u = (u + (cc * x - bb * y) / det).clamp(0.0, 1.0);
+                let next_v = (v + (aa * y - bb * x) / det).clamp(0.0, 1.0);
+                if !next_u.is_finite() || !next_v.is_finite() || (next_u == u && next_v == v) {
+                    break;
+                }
+                u = next_u;
+                v = next_v;
+            }
+            matches(u, v)
+        };
+        // Only seeds already near the requested ends are worth refining. Inverting the
+        // fastest coordinate at an endpoint gives such a seed unless that coordinate turns
+        // within the join tolerance. Include the coordinate's extrema in that case.
+        starts.into_iter().any(|u| {
+            blossom(u, u, u).distance(a) <= 4.0 * end_tol
+                && ends
+                    .iter()
+                    .copied()
+                    .any(|v| blossom(v, v, v).distance(d) <= 4.0 * end_tol && refine(u, v))
         })
     }
 

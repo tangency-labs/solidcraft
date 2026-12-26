@@ -17476,6 +17476,29 @@ fn a_side_drawn_in_two_collinear_pieces_extrudes_into_one_face() {
     run(&mut s, "sketch.finish", json!({}));
 }
 
+/// Moving only the start of a fit spline onto a neighbouring line must keep its whole wall and
+/// the persistent edge for a downstream fillet, even on a single region (#38113).
+#[test]
+fn a_joined_spline_keeps_its_wall_name_and_fillet() {
+    for gap in [0.0, 1e-9, 5.7e-6] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 5]}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[4.,5. + gap],[8.,12.],[13.,11.],[16.,5.]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": 1, "profiles": [1], "exact_regions": true, "distance": 1, "operation": "new"}));
+        let f = run(&mut s, "model.faces", json!({"body": "Body1"}));
+        let names: Vec<&str> = f["faces"].as_array().into_iter().flatten().filter_map(|x| x["name"].as_str()).collect();
+        assert_eq!(names.len(), 4, "gap {gap}: {names:?}");
+        assert!(names.contains(&"F2:side:s1"), "gap {gap}: {names:?}");
+        run(&mut s, "solid.fillet", json!({"edges": [[8,12,1]], "radius": 0.2, "name": "Round"}));
+        let f = run(&mut s, "model.faces", json!({"body": "Body1"}));
+        assert_eq!(f["faces"].as_array().map(Vec::len), Some(5), "gap {gap}");
+        let round = s.doc.find_feature("Round").unwrap();
+        assert_eq!(round.edge_names, vec!["F2:side:s1|F2:top".to_string()], "gap {gap}");
+    }
+}
+
 /// A sketch made on the second piece's face while the side was two faces (as in a design saved
 /// before #1788) stays attached once the side is straight and extrudes into one face.
 #[test]

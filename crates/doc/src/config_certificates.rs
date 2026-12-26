@@ -397,6 +397,20 @@ pub(crate) struct ExactSketchCurves<'a> {
     free_form: Vec<(&'a str, Vec<Seg2>)>,
 }
 
+/// Profile closure may move just a free-form span's ends onto adjacent straight edges.
+/// The inner controls (and conic weight) must still be those of the source, not merely nearby.
+fn free_form_ends_joined(source: &Seg2, piece: &Seg2, tol: f64) -> bool {
+    let same_inner = match (*source, *piece) {
+        (Seg2::Cubic { p1, p2, .. }, Seg2::Cubic { p1: q1, p2: q2, .. }) => p1 == q1 && p2 == q2,
+        (Seg2::Conic { apex, w, .. }, Seg2::Conic { apex: q, w: v, .. }) => apex == q && w == v,
+        (Seg2::Bezier { n, p }, Seg2::Bezier { n: m, p: q }) if n == m && usize::from(n) >= 4 => {
+            p.get(1..usize::from(n)).zip(q.get(1..usize::from(n))).is_some_and(|(a, b)| a == b) && p.get(usize::from(n)).is_some()
+        }
+        _ => false,
+    };
+    same_inner && source.start().dist(piece.start()) <= tol && source.end().dist(piece.end()) <= tol
+}
+
 impl<'a> ExactSketchCurves<'a> {
     /// Prepare only bounded analytic curves, once per certification pass. Point lookup
     /// and segment allocation must not be repeated for every generated face.
@@ -438,19 +452,30 @@ impl<'a> ExactSketchCurves<'a> {
     }
 
     /// The one free-form sketch curve (an ellipse, conic or spline) a generated segment is a
-    /// whole piece of, or a trimmed part of a cubic span, either way round. A segment
-    /// two curves share stays ambiguous.
+    /// whole piece of, or a trimmed part of a cubic span, either way round. Prefer an exact
+    /// source; only an otherwise unmatched piece can have a profile-closure endpoint adjustment.
+    /// A segment two curves share stays ambiguous within either search.
     pub(crate) fn find_free_form(&self, generated: &Seg2) -> Option<String> {
         let reversed = generated.reversed();
-        let mut found: Option<Option<&str>> = None;
-        for (id, originals) in &self.free_form {
-            if originals
-                .iter()
-                .any(|original| *original == *generated || *original == reversed || solidcraft_kernel::affine::cubic_contains(original, generated))
-            {
-                found = Some(if found.is_some() { None } else { Some(*id) });
+        let find = |matches: &dyn Fn(&Seg2) -> bool| {
+            let mut found: Option<Option<&str>> = None;
+            for (id, originals) in &self.free_form {
+                if originals.iter().any(matches) {
+                    found = Some(if found.is_some() { None } else { Some(*id) });
+                }
             }
-        }
+            found
+        };
+        let exact =
+            find(&|original| *original == *generated || *original == reversed || solidcraft_kernel::affine::cubic_contains(original, generated));
+        let found = exact.or_else(|| {
+            let tol = solidcraft_sketch::ENDPOINT_JOIN_TOL;
+            find(&|original| {
+                free_form_ends_joined(original, generated, tol)
+                    || free_form_ends_joined(original, &reversed, tol)
+                    || solidcraft_kernel::affine::cubic_contains_with_joined_ends(original, generated, tol)
+            })
+        });
         found.flatten().map(str::to_owned)
     }
 
@@ -1156,6 +1181,54 @@ mod tests {
         assert_eq!(sources.find_free_form(&different), None);
         sources.free_form.push(("s2", vec![trimmed]));
         assert_eq!(sources.find_free_form(&trimmed), None);
+    }
+
+    #[test]
+    fn free_form_lookup_preserves_inner_controls_and_matches_only_joined_ends() {
+        let p0 = Vec2::ZERO;
+        let p1 = Vec2::new(2., 4.);
+        let p2 = Vec2::new(6., -1.);
+        let p3 = Vec2::new(8., 2.);
+        let original = Seg2::Cubic { p0, p1, p2, p3 };
+        let tol = solidcraft_sketch::ENDPOINT_JOIN_TOL;
+        let mut sources = ExactSketchCurves { segments: vec![], free_form: vec![("s1", vec![original])] };
+        for (u, v) in [(0., 1.), (0.125, 0.875), (0., 0.875), (0.125, 1.)] {
+            let Seg2::Cubic { p0, p1, p2, p3 } = original.part(u, v) else { panic!("a trimmed cubic remains cubic") };
+            let joined = Seg2::Cubic { p0: p0 + Vec2::Y * (0.5 * tol), p1, p2, p3: p3 - Vec2::X * (0.25 * tol) };
+            assert_eq!(sources.find_free_form(&joined).as_deref(), Some("s1"), "interval {u}..{v}");
+            assert_eq!(sources.find_free_form(&joined.reversed()).as_deref(), Some("s1"));
+            let outside = Seg2::Cubic { p0: p0 + Vec2::Y * (2. * tol), p1, p2, p3 };
+            assert_eq!(sources.find_free_form(&outside), None);
+            let different = Seg2::Cubic { p0, p1: p1 + Vec2::Y * (0.5 * tol), p2, p3 };
+            assert_eq!(sources.find_free_form(&different), None, "inner controls cannot be snapped");
+        }
+        let alternate = Seg2::Cubic { p0: p0 + Vec2::Y * (0.75 * tol), p1, p2, p3 };
+        let joined = Seg2::Cubic { p0: p0 + Vec2::Y * (0.5 * tol), p1, p2, p3 };
+        sources.free_form.push(("s2", vec![alternate]));
+        assert_eq!(sources.find_free_form(&original).as_deref(), Some("s1"), "exact sources take precedence");
+        assert_eq!(sources.find_free_form(&joined), None, "two joined candidates are ambiguous");
+        sources.free_form.push(("s3", vec![original]));
+        assert_eq!(sources.find_free_form(&original), None, "two exact candidates stay ambiguous");
+    }
+
+    #[test]
+    fn joined_conic_and_bezier_must_keep_their_inner_control_net() {
+        let tol = solidcraft_sketch::ENDPOINT_JOIN_TOL;
+        let conic = Seg2::Conic { a: Vec2::ZERO, apex: Vec2::new(2., 3.), b: Vec2::new(4., 0.), w: 1. };
+        let joined = Seg2::Conic { a: Vec2::Y * (0.5 * tol), apex: Vec2::new(2., 3.), b: Vec2::new(4., 0.), w: 1. };
+        let different = Seg2::Conic { a: Vec2::Y * (0.5 * tol), apex: Vec2::new(2., 3.), b: Vec2::new(4., 0.), w: 1. + tol };
+        assert!(free_form_ends_joined(&conic, &joined, tol));
+        assert!(!free_form_ends_joined(&conic, &different, tol));
+        let mut p = [Vec2::ZERO; cad_values::MAX_BEZIER_CTRL];
+        for (i, v) in p.iter_mut().take(5).enumerate() {
+            *v = Vec2::new(i as f64, (i * i) as f64);
+        }
+        let bezier = Seg2::Bezier { n: 4, p };
+        p[4] += Vec2::Y * (0.5 * tol);
+        let joined = Seg2::Bezier { n: 4, p };
+        assert!(free_form_ends_joined(&bezier, &joined, tol));
+        p[2] += Vec2::Y * (0.5 * tol);
+        assert!(!free_form_ends_joined(&bezier, &Seg2::Bezier { n: 4, p }, tol));
     }
 
     #[test]

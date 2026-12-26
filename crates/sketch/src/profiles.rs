@@ -940,7 +940,8 @@ fn close_graph_joints(mut segs: Vec<Seg2>, edge_nodes: &[(usize, usize)], edge_a
 /// Close the joints a line leaves open: the graph joins ends within `tol` into one node, but a
 /// free-form curve's polyline pieces keep their own ends, so two near-coincident curves can leave
 /// a loop open by more than the closing tolerance. A line meeting a line moves both ends to their
-/// middle; a line meeting another segment moves its end onto that segment's.
+/// middle; a line meeting an arc moves its end onto the arc's; a line meeting a free-form segment
+/// keeps the line on its carrier and moves the free-form end onto the line's (#38113).
 fn close_line_joints(mut segs: Vec<Seg2>, tol: f64) -> Vec<Seg2> {
     let n = segs.len();
     for i in 0..n {
@@ -955,8 +956,10 @@ fn close_line_joints(mut segs: Vec<Seg2>, tol: f64) -> Vec<Seg2> {
                 let p = (a.end() + b.start()) * 0.5;
                 (with_end(a, p), set_start(b, p))
             }
-            (Seg2::Line { .. }, _) => (with_end(a, b.start()), b),
-            (_, Seg2::Line { .. }) => (a, set_start(b, a.end())),
+            (Seg2::Line { .. }, Seg2::Arc { .. }) => (with_end(a, b.start()), b),
+            (Seg2::Arc { .. }, Seg2::Line { .. }) => (a, set_start(b, a.end())),
+            (Seg2::Line { .. }, Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. }) => (a, started_at(b, a.end())),
+            (Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. }, Seg2::Line { .. }) => (ended_at(a, b.start()), b),
             _ => continue,
         };
         if let Some(slot) = segs.get_mut(i) {
@@ -4075,6 +4078,27 @@ fn started_at(s: Seg2, p: Vec2) -> Seg2 {
     }
 }
 
+/// `s` ending at `p`, a point within a corner's tolerance of its end, its start kept: a line to
+/// `p`, an arc to `p`'s angle about its centre, a free-form segment to `p` as its last control
+/// point.
+fn ended_at(s: Seg2, p: Vec2) -> Seg2 {
+    match s {
+        Seg2::Line { a, .. } => Seg2::Line { a, b: p },
+        Seg2::Arc { center, radius, start, sweep } => {
+            let delta = ((p - center).angle() - (start + sweep) + std::f64::consts::PI).rem_euclid(TAU) - std::f64::consts::PI;
+            Seg2::Arc { center, radius, start, sweep: sweep + delta }
+        }
+        Seg2::Cubic { p0, p1, p2, .. } => Seg2::Cubic { p0, p1, p2, p3: p },
+        Seg2::Conic { a, apex, w, .. } => Seg2::Conic { a, apex, b: p, w },
+        Seg2::Bezier { n, p: mut ctrl } => {
+            if let Some(c) = ctrl.get_mut(usize::from(n).clamp(1, MAX_BEZIER_DEGREE)) {
+                *c = p;
+            }
+            Seg2::Bezier { n, p: ctrl }
+        }
+    }
+}
+
 /// Cancel exact opposite segment pairs in place, returning whether any pair was cancelled.
 /// Pass 1 matches exact opposite segments within `MERGE_TOL` first (including zero-width slits
 /// within a single loop, e.g. a ring cut by a radial seam, while leaving slivers wider than
@@ -5774,6 +5798,180 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// #38113: when a free-form curve ends a few millionths of a mm off a shared line, closing the
+    /// joint must keep the line on its exact carrier so that adjacent regions cancel their shared
+    /// boundary (and both sides of a shared conic move to the same point on that line).
+    #[test]
+    fn merging_regions_with_near_miss_conic_preserves_shared_line_carrier() {
+        let build = |dy: f64, reversed: bool| -> Sketch {
+            let mut sk = Sketch::new();
+            sk.add_line(Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), None, None, None).unwrap();
+            sk.add_line(Vec2::new(20.0, 0.0), Vec2::new(20.0, 5.0), None, None, None).unwrap();
+            sk.add_line(Vec2::new(20.0, 5.0), Vec2::new(0.0, 5.0), None, None, None).unwrap();
+            sk.add_line(Vec2::new(0.0, 5.0), Vec2::new(0.0, 0.0), None, None, None).unwrap();
+            let (p0, p1) = if reversed { (Vec2::new(16.0, 5.0), Vec2::new(4.0, 5.0 + dy)) } else { (Vec2::new(4.0, 5.0 + dy), Vec2::new(16.0, 5.0)) };
+            let ia = sk.add_point(p0, None).unwrap();
+            let ib = sk.add_point(p1, None).unwrap();
+            let iapex = sk.add_point(Vec2::new(10.0, 25.0), None).unwrap();
+            sk.add_curve(CurveKind::Conic { a: ia, b: ib, apex: iapex, rho: 0.5 }, None).unwrap();
+            let oa = sk.add_point(Vec2::new(0.0, 5.0), None).unwrap();
+            let ob = sk.add_point(Vec2::new(20.0, 5.0), None).unwrap();
+            let oapex = sk.add_point(Vec2::new(10.0, 35.0), None).unwrap();
+            sk.add_curve(CurveKind::Conic { a: oa, b: ob, apex: oapex, rho: 0.5 }, None).unwrap();
+            sk
+        };
+        let assert_no_overlaps = |segs: &[Seg2]| {
+            for (i, a) in segs.iter().enumerate() {
+                for b in segs.iter().skip(i + 1) {
+                    assert!(
+                        !same_seg(a, b, ENDPOINT_JOIN_TOL, MERGE_TOL)
+                            && !same_seg(a, &b.reversed(), ENDPOINT_JOIN_TOL, MERGE_TOL)
+                            && partial_overlap(*a, *b, ENDPOINT_JOIN_TOL, MERGE_TOL).is_none()
+                            && partial_overlap(*a, b.reversed(), ENDPOINT_JOIN_TOL, MERGE_TOL).is_none(),
+                        "overlapping edges left in merged loop: {a:?} vs {b:?}"
+                    );
+                }
+            }
+        };
+
+        for (dy, reversed) in
+            [(0.0, false), (1e-6, false), (3e-6, false), (5.7e-6, false), (5.7e-6, true), (-5.7e-6, false), (-5.7e-6, true), (1e-5, false)]
+        {
+            let sk = build(dy, reversed);
+            let ps = find_profiles(&sk);
+            assert_eq!(ps.len(), 3, "dy={dy}, rev={reversed}: {:?}", ps.iter().map(|p| p.area).collect::<Vec<_>>());
+            for p in &ps {
+                assert!(p.region.outer.joints().all(|(a, b)| a.end().dist(b.start()) <= 1e-12), "dy={dy}, rev={reversed}: open loop");
+                for seg in &p.region.outer.segs {
+                    if let Seg2::Line { a, b } = *seg
+                        && (a.y - 5.0).abs() < 1e-3
+                        && (b.y - 5.0).abs() < 1e-3
+                    {
+                        assert!(
+                            (a.y - 5.0).abs() <= 1e-12 && (b.y - 5.0).abs() <= 1e-12,
+                            "dy={dy}, rev={reversed}: shared line left y=5 carrier: {seg:?}"
+                        );
+                    }
+                }
+            }
+            let by_area = |want: f64| ps.iter().find(|p| (p.area - want).abs() < 1e-3).unwrap().region.clone();
+            let (crescent, rect, inner) = (by_area(120.0), by_area(100.0), by_area(80.0));
+            for (label, picked, want_area, want_holes) in [
+                ("crescent+rect", vec![crescent.clone(), rect.clone()], 220.0, 1),
+                ("rect+inner", vec![rect.clone(), inner.clone()], 180.0, 0),
+                ("crescent+inner", vec![crescent.clone(), inner.clone()], 200.0, 0),
+                ("all", vec![crescent, rect, inner], 300.0, 0),
+            ] {
+                let merged = merge_regions(&picked);
+                assert_eq!(merged.len(), 1, "dy={dy}, rev={reversed}, {label}: {merged:?}");
+                assert_eq!(merged[0].holes.len(), want_holes, "dy={dy}, rev={reversed}, {label}: {merged:?}");
+                assert!((merged[0].area() - want_area).abs() < 1e-5, "dy={dy}, rev={reversed}, {label}: got {}", merged[0].area());
+                assert!(merged[0].outer.joints().all(|(a, b)| a.end().dist(b.start()) <= 1e-12), "dy={dy}, rev={reversed}, {label}: open");
+                let mut all_segs = merged[0].outer.segs.clone();
+                for h in &merged[0].holes {
+                    assert!(h.joints().all(|(a, b)| a.end().dist(b.start()) <= 1e-12), "dy={dy}, rev={reversed}, {label}: open hole");
+                    all_segs.extend_from_slice(&h.segs);
+                }
+                assert_no_overlaps(&all_segs);
+            }
+        }
+    }
+
+    /// #38113: cubic splines and Béziers keep a shared line on its carrier, while arc/line,
+    /// arc/free-form, free-form/free-form, outside-tolerance gaps and narrow-gap controls keep
+    /// their existing behaviour.
+    #[test]
+    fn near_miss_freeform_line_joints_and_controls() {
+        // Near-miss cubic spline on a rectangle's top side (forward and reversed).
+        for reversed in [false, true] {
+            let mut sk = Sketch::new();
+            sk.add_line(Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), None, None, None).unwrap();
+            sk.add_line(Vec2::new(20.0, 0.0), Vec2::new(20.0, 5.0), None, None, None).unwrap();
+            sk.add_line(Vec2::new(20.0, 5.0), Vec2::new(0.0, 5.0), None, None, None).unwrap();
+            sk.add_line(Vec2::new(0.0, 5.0), Vec2::new(0.0, 0.0), None, None, None).unwrap();
+            let mut ctrl = [(4.0, 5.0000057), (8.0, 15.0), (12.0, 15.0), (16.0, 5.0)];
+            if reversed {
+                ctrl.reverse();
+            }
+            let pts: Vec<usize> = ctrl.into_iter().map(|(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap()).collect();
+            sk.add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();
+            let ps = find_profiles(&sk);
+            assert_eq!(ps.len(), 2, "rev={reversed}: {:?}", ps.iter().map(|p| p.area).collect::<Vec<_>>());
+            for p in &ps {
+                for seg in &p.region.outer.segs {
+                    if let Seg2::Line { a, b } = *seg
+                        && (a.y - 5.0).abs() < 1e-3
+                        && (b.y - 5.0).abs() < 1e-3
+                    {
+                        assert!((a.y - 5.0).abs() <= 1e-12 && (b.y - 5.0).abs() <= 1e-12, "rev={reversed}: {seg:?}");
+                    }
+                }
+            }
+            let merged = merge_regions(&[ps[0].region.clone(), ps[1].region.clone()]);
+            assert_eq!(merged.len(), 1, "rev={reversed}: {merged:?}");
+            assert!(merged[0].holes.is_empty(), "rev={reversed}: {merged:?}");
+            assert!(merged[0].outer.joints().all(|(a, b)| a.end().dist(b.start()) <= 1e-12));
+        }
+
+        // Direct `close_line_joints` check for Bézier/line (both orders): line stays on y = 5.
+        let bez = solidcraft_geom::bezier(&[
+            Vec2::new(16.0, 5.0),
+            Vec2::new(14.0, 14.0),
+            Vec2::new(10.0, 18.0),
+            Vec2::new(6.0, 14.0),
+            Vec2::new(4.0, 5.0000057),
+        ])
+        .unwrap();
+        let line = Seg2::Line { a: Vec2::new(4.0, 5.0), b: Vec2::new(16.0, 5.0) };
+        let closed = close_line_joints(vec![line, bez], ENDPOINT_JOIN_TOL);
+        assert_eq!(closed[0], line);
+        assert!(closed[1].end().dist(Vec2::new(4.0, 5.0)) <= 1e-12);
+        let closed_rev = close_line_joints(vec![bez.reversed(), line.reversed()], ENDPOINT_JOIN_TOL);
+        assert_eq!(closed_rev[1], line.reversed());
+        assert!(closed_rev[0].start().dist(Vec2::new(4.0, 5.0)) <= 1e-12);
+
+        // Unchanged stock behaviour: line/arc keeps arc on its circle; arc/conic and conic/conic are untouched.
+        let arc = Seg2::Arc { center: Vec2::new(10.0, 5.0), radius: 6.0, start: 0.0, sweep: std::f64::consts::PI };
+        let shifted_line = Seg2::Line { a: Vec2::new(4.0, 5.0000057), b: Vec2::new(16.0, 5.0) };
+        let la = close_line_joints(vec![arc, shifted_line], ENDPOINT_JOIN_TOL);
+        assert_eq!(la[0], arc);
+        assert!(la[1].start().dist(arc.end()) <= 1e-12);
+        let c1 = Seg2::Conic { a: Vec2::new(16.0, 5.0), apex: Vec2::new(10.0, 25.0), b: Vec2::new(4.0, 5.0000057), w: 1.0 };
+        let c2 = Seg2::Conic { a: Vec2::new(4.0, 5.0), apex: Vec2::new(10.0, -5.0), b: Vec2::new(16.0, 5.0), w: 1.0 };
+        assert_eq!(close_line_joints(vec![arc, c1.reversed()], ENDPOINT_JOIN_TOL), vec![arc, c1.reversed()]);
+        assert_eq!(close_line_joints(vec![c1, c2], ENDPOINT_JOIN_TOL), vec![c1, c2]);
+
+        // Outside-tolerance gap (> ENDPOINT_JOIN_TOL) stays open in both `close_line_joints` and `find_profiles`.
+        let wide_conic = Seg2::Conic { a: Vec2::new(16.0, 5.0), apex: Vec2::new(10.0, 25.0), b: Vec2::new(4.0, 5.0002), w: 1.0 };
+        assert_eq!(close_line_joints(vec![line, wide_conic], ENDPOINT_JOIN_TOL), vec![line, wide_conic]);
+        let mut sk_open = Sketch::new();
+        sk_open.add_line(Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), None, None, None).unwrap();
+        sk_open.add_line(Vec2::new(20.0, 0.0), Vec2::new(20.0, 5.0), None, None, None).unwrap();
+        sk_open.add_line(Vec2::new(20.0, 5.0), Vec2::new(0.0, 5.0), None, None, None).unwrap();
+        sk_open.add_line(Vec2::new(0.0, 5.0), Vec2::new(0.0, 0.0), None, None, None).unwrap();
+        let ia = sk_open.add_point(Vec2::new(4.0, 5.0002), None).unwrap();
+        let ib = sk_open.add_point(Vec2::new(16.0, 5.0), None).unwrap();
+        let iapex = sk_open.add_point(Vec2::new(10.0, 25.0), None).unwrap();
+        sk_open.add_curve(CurveKind::Conic { a: ia, b: ib, apex: iapex, rho: 0.5 }, None).unwrap();
+        let oa = sk_open.add_point(Vec2::new(0.0, 5.0), None).unwrap();
+        let ob = sk_open.add_point(Vec2::new(20.0, 5.0), None).unwrap();
+        let oapex = sk_open.add_point(Vec2::new(10.0, 35.0), None).unwrap();
+        sk_open.add_curve(CurveKind::Conic { a: oa, b: ob, apex: oapex, rho: 0.5 }, None).unwrap();
+        assert_eq!(find_profiles(&sk_open).len(), 2);
+
+        // Intentional narrow gap (0.005 mm) between two rectangles stays two separate regions.
+        let mut sk_gap = Sketch::new();
+        for (y0, y1) in [(0.0, 5.0), (5.005, 10.0)] {
+            sk_gap.add_line(Vec2::new(0.0, y0), Vec2::new(20.0, y0), None, None, None).unwrap();
+            sk_gap.add_line(Vec2::new(20.0, y0), Vec2::new(20.0, y1), None, None, None).unwrap();
+            sk_gap.add_line(Vec2::new(20.0, y1), Vec2::new(0.0, y1), None, None, None).unwrap();
+            sk_gap.add_line(Vec2::new(0.0, y1), Vec2::new(0.0, y0), None, None, None).unwrap();
+        }
+        let gap_ps = find_profiles(&sk_gap);
+        assert_eq!(gap_ps.len(), 2);
+        assert_eq!(merge_regions(&[gap_ps[0].region.clone(), gap_ps[1].region.clone()]).len(), 2);
     }
 
     /// Merging two regions whose shared boundary is an interior sub-stretch of one cubic
