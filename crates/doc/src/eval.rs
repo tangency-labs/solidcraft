@@ -2665,6 +2665,19 @@ impl ModelState {
         Ok(in_frame(body, matrix, &placed))
     }
 
+    /// This state with each body that `by` names moved by its matrix, faces, names and all: a
+    /// body whose offset in the design ([`Document::body_offsets`]) changed, for its geometry to be
+    /// compared with the one the new offset is of. A transferred body has no offset and stays.
+    pub fn with_bodies_moved(&self, by: &std::collections::BTreeMap<String, Mat>) -> Result<ModelState> {
+        let mut out = self.clone();
+        for body in &mut out.bodies {
+            if let Some(m) = by.get(&body.name).filter(|_| !body.transferred) {
+                *body = self.body_in_frame(body, m)?;
+            }
+        }
+        Ok(out)
+    }
+
     /// A digest of everything later features can read: bodies (by content identity), sketches,
     /// the body counter, threads, sheet bodies and construction geometry.
     fn digest(&self) -> u64 {
@@ -41294,35 +41307,33 @@ fn mesh_bodies(meshes: &[crate::MeshData], prepared: Option<&PreparedMeshImport>
 /// are the feature's stored names (by index), else the file's own; the ones past the file's
 /// bodies are kept for solids the reader left out.
 pub fn import_body_names(st: &ModelState, body_names: &[String], imp: &kernel::StepImport, skip: &[u64]) -> Vec<Option<String>> {
+    numbered_body_names(st, body_names, imp.bodies.iter().map(|b| b.name.as_str()), skip)
+}
+
+/// [`import_body_names`] of a file whose own names for its bodies are `own`.
+pub fn numbered_body_names<'a>(
+    st: &ModelState,
+    body_names: &[String],
+    own: impl ExactSizeIterator<Item = &'a str>,
+    skip: &[u64],
+) -> Vec<Option<String>> {
     let skip: std::collections::HashSet<u64> = skip.iter().copied().collect();
     // Files from board and assembly tools give thousands of bodies the same name: name them
     // from a set, not by searching the bodies for every candidate (cubic).
     let mut names = BodyNames::new(st);
     // Names kept after the file's bodies belong to solids this reader leaves out (#16857): no
     // other body takes them.
-    for kept in body_names.iter().skip(imp.bodies.len()).map(|n| n.trim()).filter(|n| !n.is_empty()) {
+    for kept in body_names.iter().skip(own.len()).map(|n| n.trim()).filter(|n| !n.is_empty()) {
         names.taken.insert(kept.to_string());
     }
-    imp.bodies
-        .iter()
-        .enumerate()
-        .map(|(k, b)| {
+    own.enumerate()
+        .map(|(k, own)| {
             if skip.contains(&(k as u64)) {
                 return None;
             }
-            let base = body_names.get(k).filter(|n| !n.trim().is_empty()).unwrap_or(&b.name);
-            Some(names.unique(base))
+            Some(names.unique(body_names.get(k).map(String::as_str).filter(|n| !n.trim().is_empty()).unwrap_or(own)))
         })
         .collect()
-}
-
-/// The names an import's bodies get from its stored `names`, by body index, after bodies named
-/// `taken`: a name another body has is numbered. A skipped body's name, and an empty one (the
-/// file's name is used there), stay as they are.
-pub fn numbered_body_names<'a>(taken: impl Iterator<Item = &'a String>, names: &[String], skip: &std::collections::HashSet<u64>) -> Vec<String> {
-    let mut used = BodyNames { taken: taken.cloned().collect(), next: std::collections::HashMap::new() };
-    let as_stored = |k: usize, name: &str| name.trim().is_empty() || skip.contains(&(k as u64));
-    names.iter().enumerate().map(|(k, name)| if as_stored(k, name) { name.clone() } else { used.unique(name) }).collect()
 }
 
 /// [`unique_body_name`] for many bodies in a row: the same names, in time linear in the bodies.
