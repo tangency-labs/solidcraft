@@ -4011,9 +4011,9 @@ mod tests {
         let mut h = Harness::new();
         h.app.session.selection = boss_walls(&mut h).to_vec();
         h.step(&json!({"start":"solid.fillet"})).unwrap();
-        h.frames(4);
+        h.frames_after_preview(4);
         h.step(&json!({"click":{"handle":"dialog:ui.fillet_between_faces"}})).unwrap();
-        h.frames(4);
+        h.frames_after_preview(4);
         let sent = parameters(&h);
         assert_eq!(sent["between_faces"], json!(["F2:side", "F3:side"]));
         for unused in ["near", "faces", "edges", "overflow", "turn", "fit", FACES_APART] {
@@ -4026,7 +4026,7 @@ mod tests {
         assert_eq!(h.app.session.doc.features.len(), features);
         // The window says so in the user's language, with no issue to report.
         h.app.dialog.as_mut().unwrap().error = Some(error);
-        h.frames(2);
+        h.frames_after_preview(2);
         let drawn: Vec<&str> =
             h.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text()) } else { None }).collect();
         assert!(drawn.contains(&tr!("ui.fillet_faces_apart")), "{drawn:?}");
@@ -4044,28 +4044,28 @@ mod tests {
             let near = |h: &Harness| object_on(&h.app.dialog.as_ref().unwrap().inputs, FILLET_NEAR);
             h.app.session.selection = walls.to_vec();
             h.step(&json!({"start":"solid.fillet"})).unwrap();
-            h.frames(4);
+            h.frames_after_preview(4);
             assert!(!near(&h));
             let toggle = json!({"click":{"handle":"dialog:ui.fillet_between_faces"}});
             h.step(&toggle).unwrap();
-            h.frames(4);
+            h.frames_after_preview(4);
             assert!(near(&h));
             let d = h.app.dialog.as_mut().unwrap();
             assert_eq!(d.active, 0, "the faces keep the pick");
             let point = Vec3::new(20., -15., 15.);
             d.inputs.iter_mut().find(|i| i.label == FILLET_NEAR).unwrap().items = vec![Sel::Vertex { body: "Block".into(), point }];
-            h.frames(2);
+            h.frames_after_preview(2);
             assert_eq!(parameters(&h)["near"], json!([20., -15., 15.]));
             h.step(&toggle).unwrap();
-            h.frames(2);
+            h.frames_after_preview(2);
             assert!(!near(&h) && parameters(&h).get("near").is_none());
             // Faces that share an edge need no point.
             h.app.dialog = None;
             h.app.session.selection = plate.to_vec();
             h.step(&json!({"start":"solid.fillet"})).unwrap();
-            h.frames(4);
+            h.frames_after_preview(4);
             h.step(&toggle).unwrap();
-            h.frames(4);
+            h.frames_after_preview(4);
             assert!(!near(&h) && parameters(&h).get("near").is_none());
         });
     }
@@ -4093,7 +4093,7 @@ mod tests {
         h.app.session = solidcraft_engine::Session::new(doc);
         assert!(h.app.session.model.result(id).unwrap().error.is_some());
         h.app.edit_feature(id);
-        h.frames(4);
+        h.frames_after_preview(4);
         let params = redefined(&h);
         assert_eq!(params["between_faces"], json!(["F2:side", "F3:side"]), "{params}");
         assert_eq!(params["near"], json!([20., -15., 15.]), "{params}");
@@ -4108,10 +4108,10 @@ mod tests {
         h.app.session.selection = boss_walls(&mut h).to_vec();
         h.step(&json!({"start":"solid.fillet"})).unwrap();
         h.step(&json!({"click":{"handle":"dialog:ui.fillet_between_faces"}})).unwrap();
-        h.frames(4);
+        h.frames_after_preview(4);
         let why = "the operation failed: the smallest radius that reaches both walls is 5.833 mm";
         h.app.dialog.as_mut().unwrap().error = Some(why.into());
-        h.frames(2);
+        h.frames_after_preview(2);
         let drawn: Vec<&str> =
             h.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text()) } else { None }).collect();
         assert!(drawn.iter().any(|t| t.contains("5.833 mm")), "{drawn:?}");

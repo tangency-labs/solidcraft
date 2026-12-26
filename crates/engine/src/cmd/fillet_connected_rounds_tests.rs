@@ -201,6 +201,9 @@ impl solidcraft_kernel::api::HeldBody for WebBody {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
+    fn counts(&self) -> Option<(usize, usize)> {
+        Some((self.body.face_count(), self.body.edge_count()))
+    }
     fn topology(&self) -> Option<std::result::Result<solidcraft_kernel::api::HeldTopology, solidcraft_kernel::api::BackendError>> {
         use solidcraft_kernel::api::{HeldLoop, HeldShell};
         let mut t = solidcraft_kernel::api::topology::of_record(self.body.record());
@@ -219,6 +222,30 @@ impl solidcraft_kernel::api::HeldBody for WebBody {
         }
         t.edges.iter_mut().for_each(|e| e.id += WEB_SHIFT);
         Some(Ok(t))
+    }
+    fn tessellate(
+        &self,
+        chord: f64,
+        angle: Option<f64>,
+    ) -> Option<std::result::Result<solidcraft_kernel::api::HeldMesh, solidcraft_kernel::api::BackendError>> {
+        let m = match self.body.mesh(&solidcraft_kernel::MeshTolerance { chord, angle }) {
+            Ok(m) => m,
+            Err(e) => return Some(Err(solidcraft_kernel::api::BackendError::Invalid(e.to_string()))),
+        };
+        let point = |v: Vec3| [v.x, v.y, v.z];
+        let id = |face: u32| u64::from(face) + WEB_SHIFT;
+        Some(Ok(solidcraft_kernel::api::HeldMesh {
+            positions: m.positions.iter().copied().map(point).collect(),
+            normals: m.normals.iter().copied().map(point).collect(),
+            triangles: m.triangles.clone(),
+            tri_face: m.tri_face.iter().copied().map(id).collect(),
+            edges: m.edges.iter().map(|e| e.iter().copied().map(point).collect()).collect(),
+            edge_faces: m.edge_faces.iter().map(|fs| fs.iter().copied().map(id).collect()).collect(),
+            edge_ids: (WEB_SHIFT..).take(m.edges.len()).collect(),
+            seams: m.seams.clone(),
+            smooth: m.smooth_edges.clone(),
+            sharp: m.sharp_edges.clone(),
+        }))
     }
     fn history(&self) -> Option<std::result::Result<solidcraft_kernel::api::HeldHistory, solidcraft_kernel::api::BackendError>> {
         let faces = self.faces.as_ref()?.iter().cloned().zip(WEB_SHIFT..).map(|(prov, id)| (id, prov)).collect();
@@ -393,6 +420,7 @@ fn between_faces_apart_without_a_kernel_says_so_and_keeps_the_design() {
 
     let kernel = std::sync::Arc::new(WebKernel::default());
     let bytes = on_kernel(&kernel, || {
+        let mut s = two_bosses();
         run(&mut s, "solid.fillet", params);
         crate::io::write_design_container(&s.doc).unwrap()
     });
@@ -437,13 +465,13 @@ fn between_faces_asks_the_kernel_only_for_a_round_across_a_gap() {
             // The plate's opposite walls: parallel, and facing away from each other.
             (json!({"between_faces":["F1:-x","F1:+x"],"radius":2}), "face away from each other"),
             (json!({"between_faces":["F2:side","F2:side"],"radius":2}), "different faces"),
-            (json!({"between_faces":["F2:side","F3:side"],"radius":0}), "radius"),
-            (json!({"between_faces":["F2:side","F3:side"],"radius":-4}), "radius"),
+            (json!({"between_faces":["F2:side","F3:side"],"radius":0}), "positive"),
+            (json!({"between_faces":["F2:side","F3:side"],"radius":-4}), "positive"),
             (json!({"between_faces":["F2:side","F3:side"],"radius":"no_such_size"}), ""),
             (json!({"between_faces":["F2:side","F3:side"],"radius":10,"near":[1,2]}), "near"),
             (json!({"between_faces":["F2:side","F3:side"],"radius":10,"near":"front"}), "near"),
             (json!({"between_faces":["F2:side","F3:side"],"radius":10,"near":{"point":[1,2,3]}}), "near"),
-            (json!({"between_faces":["F2:side","F3:side"],"radius":10,"type":"variable","radius2":12}), "constant radius"),
+            (json!({"between_faces":["F2:side","F3:side"],"radius":10,"type":"variable","radius2":12,"start":[0,-15,30]}), "constant radius"),
             (json!({"between_faces":["F2:side","F3:side"],"radius":10,"type":"curvature"}), "constant radius"),
             (json!({"between_faces":["F2:side","F3:side"],"radius":10,"fit":"reduce"}), "exact fit"),
             (json!({"between_faces":["F1:+z","F1:-y"],"radius":2,"near":[0,-30,0]}), "near"),
@@ -454,8 +482,8 @@ fn between_faces_asks_the_kernel_only_for_a_round_across_a_gap() {
             assert_eq!(s.doc.to_json(), before, "{args}");
         }
         run(&mut s, "solid.fillet", json!({"between_faces":["F1:+z","F1:-y"],"radius":2}));
-        run(&mut s, "solid.chamfer", json!({"edges":[[70,0,0]],"distance":1}));
-        run(&mut s, "solid.fillet", json!({"between_faces":["F1:+z","F1:+x"],"radius":2}));
+        run(&mut s, "solid.chamfer", json!({"edges":[[70,0,-10]],"distance":1}));
+        run(&mut s, "solid.fillet", json!({"between_faces":["F1:-z","F1:+x"],"radius":2}));
         let FeatureKind::Fillet { style, .. } = &s.doc.features.last().unwrap().kind else { panic!() };
         assert_eq!(*style, solidcraft_doc::FilletStyle::AcrossChamfer);
         assert!(kernel.asked.lock().unwrap().is_empty(), "{:?}", kernel.asked);
@@ -470,7 +498,8 @@ fn between_faces_apart_is_not_patterned() {
         let mut s = two_bosses();
         run(&mut s, "solid.fillet", json!({"between_faces":["F2:side","F3:side"],"radius":10,"name":"Round"}));
         let before = s.doc.to_json();
-        let err = s.execute("solid.pattern.rectangular", &json!({"features":["Round"],"count1":2,"spacing1":5,"dir1":"X"})).unwrap_err().to_string();
+        let err =
+            s.execute("solid.pattern.rectangular", &json!({"features":["Round"],"count1":2,"spacing1":5,"dir1":[1,0,0]})).unwrap_err().to_string();
         assert!(err.contains("between faces that share no edge"), "{err}");
         assert_eq!(s.doc.to_json(), before);
     });
