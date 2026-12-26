@@ -2958,16 +2958,45 @@ pub fn grid(domain: [[f64; 2]; 2]) -> Vec<[f64; 2]> {
     out
 }
 
+/// The point at `uv` of `surface` and its unit normal, the natural one when `outward` (otherwise
+/// reversed); `None` where the surface has no normal or no point.
+#[must_use]
+pub fn point_and_normal(surface: &Surface, uv: [f64; 2], outward: bool) -> Option<(V, V)> {
+    let eval = crate::eval::SurfaceEval::new(surface).ok()?;
+    let (p, su, sv) = eval.derivs(uv[0], uv[1])?;
+    let n = unit(cross([su.x, su.y, su.z], [sv.x, sv.y, sv.z]))?;
+    Some(([p.x, p.y, p.z], if outward { n } else { mul(n, -1.0) }))
+}
+
 /// Which way the point at `uv` of `surface` moves under `motion`, its outward normal the
 /// natural one when `outward` (otherwise reversed); `None` where the surface has no normal or no
 /// point.
 #[must_use]
 pub fn side_at(motion: &Motion, surface: &Surface, uv: [f64; 2], outward: bool) -> Option<Side> {
-    let eval = crate::eval::SurfaceEval::new(surface).ok()?;
-    let (p, su, sv) = eval.derivs(uv[0], uv[1])?;
-    let n = unit(cross([su.x, su.y, su.z], [sv.x, sv.y, sv.z]))?;
-    let n = if outward { n } else { mul(n, -1.0) };
-    Some(motion.side([p.x, p.y, p.z], n))
+    let (p, n) = point_and_normal(surface, uv, outward)?;
+    Some(motion.side(p, n))
+}
+
+/// The point `by` off `p` along the unit `n`, as the moving solid meets it: moved back to where
+/// the solid starts, at times along `motion`. One of them inside the solid says the motion takes
+/// the solid over that point.
+///
+/// The times run from the whole motion towards its start, or its end when `from_end`, each
+/// `√2` nearer than the last. Material that grows steadily over `p` from that end on is so met
+/// before it is `√2 · by` deep, however soon it has passed.
+#[must_use]
+pub fn met_beyond(motion: &Motion, p: V, n: V, by: f64, from_end: bool) -> Vec<V> {
+    const HALVINGS: usize = 30;
+    let q = add(p, mul(n, by));
+    let mut whole = 1.0;
+    let mut out = Vec::new();
+    for _ in 0..HALVINGS {
+        for t in [whole, whole * core::f64::consts::FRAC_1_SQRT_2] {
+            out.push(motion.at(q, if from_end { t - 1.0 } else { -t }));
+        }
+        whole *= 0.5;
+    }
+    out
 }
 
 /// A wall on a sphere ([`sphere_wall`]).

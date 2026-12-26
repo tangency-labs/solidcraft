@@ -1,0 +1,1 @@
+exchange: where the faces of an imported part are sewn one by one, and its edges have more than 4,096 knots, or more than 16,384 between them, an edge of more than 256 gets its tolerance from its trims' sampled distance instead of a proof that took minutes for each (#37409)

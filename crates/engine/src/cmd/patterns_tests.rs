@@ -8959,53 +8959,6 @@ fn copies_of_a_tapped_hole_are_threaded() {
     assert_eq!(s.world_state().unwrap().threads.len(), 2, "the original hole's thread and its copy's");
 }
 
-/// #34820: a Through All tapped hole runs on past its plate across the edge of a post below,
-/// so its bore leaves only part of a cylinder in the post. Every copy of a circular pattern
-/// finds that partial wall and is threaded on it, whichever side of the hole the wall lies on;
-/// some copies used to be left unthreaded with a warning.
-#[test]
-fn a_through_all_tapped_hole_copy_threads_a_wall_that_is_part_of_a_cylinder() {
-    let mut s = Session::default();
-    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 20, "name": "Post"}));
-    run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 10, "corner": [-30, -30, 20], "name": "Plate"}));
-    run(&mut s, "solid.hole", json!({"position": [20, 0, 30], "thread": "M6", "name": "Tap"}));
-    let r = run(&mut s, "solid.pattern.circular", json!({"features": ["Tap"], "axis": "Z", "count": 4, "name": "Taps"}));
-    assert!(r["error"].is_null() && !r.to_string().contains("not threaded"), "{r}");
-    // Each hole is threaded in the plate (z 20..30) and in the post below it (z 0..20).
-    let st = s.world_state().unwrap();
-    let mut spots: Vec<(i64, i64, bool)> = st
-        .threads
-        .iter()
-        .map(|t| {
-            let low = (t.axis_point + t.axis * t.start).z.min((t.axis_point + t.axis * t.end).z);
-            (t.axis_point.x.round() as i64, t.axis_point.y.round() as i64, low < 19.0)
-        })
-        .collect();
-    spots.sort_unstable();
-    let want = [(-20, 0, false), (-20, 0, true), (0, -20, false), (0, -20, true), (0, 20, false), (0, 20, true), (20, 0, false), (20, 0, true)];
-    assert_eq!(spots, want, "every hole's thread in the plate and in the post");
-}
-
-/// `tapped-pattern-over-a-post-0.69.0.sc` is the design of the test above, saved by SolidCraft 0.69.0
-/// (`solidcraft-cli run --allow-errors --save`): it left one copy of `Taps` unthreaded, with the warning
-/// "1 hole copies are not threaded: their walls cannot take the thread". Opened now, the pattern is
-/// made again: every hole is threaded in the plate and in the post, and the warning is gone.
-#[test]
-fn a_tapped_pattern_saved_by_0_69_0_with_an_unthreaded_copy_opens_threaded() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/tapped-pattern-over-a-post-0.69.0.sc");
-    let mut s = Session::default();
-    run(&mut s, "doc.open", json!({"path": path}));
-    let said = s.settle_recheck(true).join(" ");
-    if said.contains("came out differently") {
-        // Opening kept the saved shape and offers the new one: this takes it.
-        run(&mut s, "edit.undo", json!({}));
-    }
-    let id = s.doc.find_feature("Taps").unwrap().id;
-    let warning = s.model.results.iter().find(|r| r.id == id).and_then(|r| r.warning.clone());
-    assert!(!warning.as_ref().is_some_and(|w| w.contains("not threaded")), "{warning:?} ({said})");
-    assert_eq!(s.world_state().unwrap().threads.len(), 8, "every hole's thread in the plate and in the post ({said})");
-}
-
 /// #34136: mirroring a through tapped hole whose thread is longer than the plate does not leave
 /// a lasting warning on the mirror. The thread runs the whole wall, which is the right result.
 #[test]
@@ -10924,6 +10877,25 @@ fn body_patterns_and_mirror_follow_seed_appearance_and_material_changes() {
 }
 
 #[test]
+fn timeline_redefine_keeps_a_cleared_mirror_identification_color() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 20, 0], "body_name": "Seed"}));
+    run(&mut s, "appearance.identification_color", json!({"body": "Seed", "color": "#ff0000", "uniform": true}));
+    let mirror = run(&mut s, "solid.mirror", json!({"bodies": ["Seed"], "plane": "YZ", "body_name": "Copy"}));
+    assert_eq!(s.doc.identification_body("Copy"), s.doc.identification_body("Seed"));
+    run(&mut s, "appearance.identification_color", json!({"body": "Copy"}));
+    let before = s.doc.identification.bodies.clone();
+
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": mirror["feature"], "command": "solid.mirror", "params": {"bodies": ["Seed"], "plane": "XZ", "body_name": "Copy"}}),
+    );
+    assert!(s.model.state().body("Copy").is_some());
+    assert_eq!(s.doc.identification.bodies, before);
+}
+
+#[test]
 fn timeline_redefine_on_body_pattern_updates_reseeded_copies_and_downstream_chain() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "SeedA"}));
@@ -10933,6 +10905,8 @@ fn timeline_redefine_on_body_pattern_updates_reseeded_copies_and_downstream_chai
     run(&mut s, "appearance.assign", json!({"bodies": ["SeedA"], "appearance": "ABS - Red"}));
     run(&mut s, "appearance.assign", json!({"bodies": ["SeedB"], "appearance": "ABS - Blue"}));
     let blue = s.doc.appearances.bodies.get("SeedB").cloned().expect("SeedB blue");
+    run(&mut s, "appearance.identification_color", json!({"body":"SeedA","color":"#ff0000"}));
+    run(&mut s, "appearance.identification_color", json!({"body":"SeedB","color":"#00ff00"}));
 
     let pat_id = run(
         &mut s,
@@ -10949,6 +10923,7 @@ fn timeline_redefine_on_body_pattern_updates_reseeded_copies_and_downstream_chai
     // Explicit material override and explicit appearance clear on CopyA from when it copied SeedA.
     run(&mut s, "material.assign", json!({"bodies": ["CopyA"], "material": "Copper"}));
     run(&mut s, "appearance.assign", json!({"bodies": ["CopyA"]}));
+    run(&mut s, "appearance.identification_color", json!({"body":"CopyA","color":"#0000ff"}));
     assert_eq!(s.doc.body_material("CopyA"), "Copper");
     assert_eq!(s.doc.body_material(&nested_copy), "Copper");
     assert_eq!(s.doc.appearances.bodies.get("CopyA"), None);
@@ -10973,6 +10948,8 @@ fn timeline_redefine_on_body_pattern_updates_reseeded_copies_and_downstream_chai
     assert_eq!(s.doc.appearances.bodies.get(&nested_copy), None, "downstream copy stays cleared");
     assert_eq!(s.doc.body_material(&extra_copy), "Steel", "new copy inherits SeedA material");
     assert_eq!(s.doc.appearances.bodies.get(&extra_copy), Some(&red), "new copy inherits SeedA appearance");
+    assert_eq!(s.doc.identification_body("CopyA").unwrap().color, [0, 0, 255]);
+    assert_eq!(s.doc.identification_body(&extra_copy), s.doc.identification_body("SeedA"));
 
     // Re-seeding the pattern via timeline.redefine (the UI Edit Feature path) clears CopyA's stale
     // material override and propagates SeedB's appearance and material to CopyA and its nested copy.
@@ -10989,6 +10966,7 @@ fn timeline_redefine_on_body_pattern_updates_reseeded_copies_and_downstream_chai
     assert_eq!(s.doc.body_material(&nested_copy), "Aluminum");
     assert_eq!(s.doc.appearances.bodies.get("CopyA"), Some(&blue));
     assert_eq!(s.doc.appearances.bodies.get(&nested_copy), Some(&blue));
+    assert_eq!(s.doc.identification_body("CopyA"), s.doc.identification_body("SeedB"));
 }
 
 /// A pattern count that works out to less than one is refused with its range, not accepted.

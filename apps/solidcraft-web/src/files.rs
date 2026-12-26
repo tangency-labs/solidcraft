@@ -378,6 +378,9 @@ async fn read_all() -> Result<Vec<(String, Vec<u8>, f64)>, String> {
 /// Ask the browser to keep the storage (not evict it under pressure), then load every stored
 /// file into the engine's files.
 pub fn start(files: &Rc<Files>, suppress_recovery_after_leave: bool) {
+    // Checked as a command writes, not in `flush`: by then the command has answered that it wrote,
+    // and the recovery copy waiting in the engine's files is gone (#35267).
+    vfs::set_write_refusal(disk::own_file_refusal);
     files.suppress_recovery_after_leave.set(suppress_recovery_after_leave);
     if let Some(sm) = storage_manager().filter(|sm| has(sm, "persist"))
         && let Ok(p) = sm.persist()
