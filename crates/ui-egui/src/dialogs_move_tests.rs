@@ -4202,6 +4202,83 @@ fn from_and_to_take_scan_points_only_while_clouds_move() {
     }
 }
 
+/// `name` chosen in the Object row, with the clicks a user makes.
+fn choose_object(h: &mut crate::scenario::Harness, name: &str) {
+    h.step(&json!({"click": {"handle": "dialog:Object"}})).unwrap();
+    h.step(&json!({"click": {"handle": format!("dialog:Object:{name}")}})).unwrap();
+    h.frames(2);
+}
+
+/// The Object row goes from Faces (Transform Face's dialog) to Point Clouds, to Bodies and back.
+/// Each starts with nothing picked and takes its own kind alone, and what the last one had typed
+/// or picked moves nothing.
+#[test]
+fn object_goes_between_faces_point_clouds_and_bodies() {
+    use crate::viewport::{Hit, candidate, dialog_pick};
+    let (mut h, cloud) = box_and_cloud("objects");
+    let top = Vec3::new(3.0, 5.0, 20.0);
+    let index = crate::open_meshing::session_world(&h.app.session).body("Body1").unwrap().body.face_at_point(top).unwrap().unwrap();
+    let on_face = Hit::Face { body: "Body1".into(), index, point: top };
+    let on_cloud = Hit::PointCloudPoint { cloud, cloud_name: "two".into(), index: 1, point: Vec3::new(10.0, 0.0, 0.0) };
+    let takes = |h: &crate::scenario::Harness, hit: &Hit| candidate(&h.app, std::slice::from_ref(hit)).map(|(_, sel)| sel);
+    let take = |h: &mut crate::scenario::Harness, hit: &Hit| {
+        let sel = takes(h, hit).expect("taken");
+        dialog_pick(&mut h.app, hit, sel);
+        h.frames(2);
+    };
+    let faces = |h: &crate::scenario::Harness| {
+        assert!(moving_faces(h.app.dialog.as_ref().unwrap()), "Faces is Transform Face's dialog");
+        assert!(picks(h).is_empty(), "it starts with no face");
+        assert!(matches!(takes(h, &on_face), Some(Sel::Face { .. })));
+        assert_eq!(takes(h, &on_cloud), None, "a cloud is not picked while faces move");
+        assert!(!moves_cloud(&h.app, cloud) && cloud_preview(&h.app, cloud).is_none(), "the cloud is drawn where it is");
+    };
+    let point_clouds = |h: &crate::scenario::Harness| {
+        let d = h.app.dialog.as_ref().unwrap();
+        assert!(matches!(d.kind, Kind::Move { .. }) && !d.extra.contains_key(FROM_MOVE), "Move/Copy's own dialog");
+        assert_eq!((object(d), picks(h)), (OBJECT_CLOUDS, Vec::new()));
+        assert_eq!(takes(h, &on_face), None, "neither a face nor its body is picked while clouds move");
+        assert!(matches!(takes(h, &on_cloud), Some(Sel::PointCloudPoint { .. })));
+    };
+    let bodies = |h: &crate::scenario::Harness| {
+        let d = h.app.dialog.as_ref().unwrap();
+        assert!(matches!(d.kind, Kind::Move { .. }) && !d.extra.contains_key(FROM_MOVE), "Move/Copy's own dialog");
+        assert_eq!((object(d), picks(h)), (OBJECT_BODIES, Vec::new()));
+        assert_eq!(takes(h, &on_face), Some(body("Body1")), "a face stands for its body");
+        assert_eq!(takes(h, &on_cloud), None, "a cloud is not picked while bodies move");
+    };
+
+    h.app.start("solid.move");
+    h.frames(2);
+    choose_object(&mut h, "Faces");
+    faces(&h);
+    take(&mut h, &on_face);
+    assert!(matches!(picks(&h)[..], [Sel::Face { .. }]));
+
+    choose_object(&mut h, "Point Clouds");
+    point_clouds(&h);
+    take(&mut h, &on_cloud);
+    type_x(&mut h, "15 mm");
+    assert_eq!(command_ids(&h), ["pointcloud.edit"]);
+
+    choose_object(&mut h, "Bodies");
+    bodies(&h);
+    take(&mut h, &on_face);
+    assert_eq!(command_ids(&h), ["solid.move"]);
+
+    choose_object(&mut h, "Point Clouds");
+    point_clouds(&h);
+    take(&mut h, &on_cloud);
+    type_x(&mut h, "15 mm");
+    assert!(moves_cloud(&h.app, cloud));
+
+    choose_object(&mut h, "Faces");
+    faces(&h);
+    choose_object(&mut h, "Bodies");
+    bodies(&h);
+    assert!(is_identity(&cloud_placement(&h, cloud)), "nothing moved");
+}
+
 /// The view reaches as far as the moved cloud is drawn, so a cloud moved far is not cut off; its
 /// points are not built again for the move, which the GPU makes once.
 #[test]
