@@ -128,6 +128,7 @@ mod trace_reach;
 mod trim_at_creases;
 pub(in crate::blend) use trim_at_creases::straight_seam;
 mod two_offsets;
+pub(in crate::blend) use two_offsets::edge_section;
 
 thread_local! {
     /// [`with_open_chains_one_offset`] is running on this thread.
@@ -249,7 +250,7 @@ fn open_chains_one_offset() -> bool {
 pub struct FoldedChamfers {
     /// At the size asked: there is no chamfer of that size.
     pub at_size: u64,
-    /// So little above the size asked that it did not build.
+    /// So little above the size asked that it may not build, counted whether it does or not.
     pub just_above: u64,
 }
 

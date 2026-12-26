@@ -2344,13 +2344,8 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
             && (t.kind == Kind::Dimension || !is_constraint_pick_tool(t))
             && crate::dim_view::preview_world(app).is_none()
         {
-            let readout = painter.text(
-                crate::tool_cursor::readout_at(painter, proj.rect, sp),
-                egui::Align2::LEFT_TOP,
-                crate::sketch_cursor_readout::text(app, *hp),
-                egui::FontId::proportional(solidcraft_theme::Tokens::get().font_small),
-                tk.text_dim,
-            );
+            let start = crate::tool_cursor::readout_at(painter, proj.rect, sp);
+            let readout = crate::sketch_cursor_readout::paint(painter, start, crate::sketch_cursor_readout::text(app, *hp));
             crate::scenario::publish_rect("viewport:readout", readout);
         }
     }

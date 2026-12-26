@@ -9,19 +9,35 @@
 //! It moves on steadily through a fold, one section a station, and so `1 - r k` is read where the
 //! band folds.
 
-use super::*;
+use super::{
+    edge_of, face_jet_at, golden_least, largest_curvature_toward_ball, offset_surface_missing,
+    ops_of, seed_guesses, smos_max, smos_min, solve4, FaceJet, OP, STEPS,
+};
+use crate::blend::fillet_executive::session::SolverObject;
 use crate::blend::fillet_solver::p1::seam_periods;
+use crate::error::Result;
+use crate::geom::extent1d::Extent1d;
+use crate::geom::extent2d::Extent2d;
+use crate::geom::vector2d::Point2;
+use crate::kernel::Kernel;
+use crate::math::{Point3, Vec3, BIG_DOUBLE, EFF_ZERO};
+use crate::nurbs::knots::Side;
 use crate::surface::procedural_blend::chamfer::StationSize;
+use crate::surface::surface::{Surface, SurfaceKind};
+use crate::topology::Brep;
 
 /// The solves' Newton steps at most.
 const NEWTON: usize = 20;
-/// The first step of the size, as a part of the one asked, and the least it is halved to.
+/// The first step of the size, as a part of the one asked, and the least it is halved to: each
+/// section starts from the feet of the last, and a quarter is near enough for the shafts and cones
+/// tried. 1/64 bounds the work at a station; one that needs less is left unread, not refused.
 const FIRST_STEP: f64 = 0.25;
 const LEAST_STEP: f64 = 1.0 / 64.0;
 /// The halvings of the size between the last that does not fold and the first that does.
 const HALVINGS: usize = 40;
-/// A least margin under this is looked for between the stations too; a wider one changes far less
-/// than this from a station to the next.
+/// A least margin under this is looked for between the stations too. A wider one is no fold there:
+/// from a station to halfway to the next the margin changes by 0.04 on a shaft whose end is cut at
+/// 70 degrees, by less at a smaller tilt.
 const NEAR_A_FOLD: f64 = 0.3;
 
 /// The two faces as the solves read them.
