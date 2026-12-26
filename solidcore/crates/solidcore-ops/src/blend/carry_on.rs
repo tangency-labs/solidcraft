@@ -425,7 +425,16 @@ pub fn blend_over_holes<O: CarryOnOps>(
         .filter(|(_, r)| !r.ledge)
         .map(|&(c, _)| *c)
         .collect();
-    match over_holes(ops, body, &faces, size, &blend) {
+    let mut out = over_holes(ops, body, &faces, size, &blend);
+    if !matches!(out, Ok(OverHoles::Built(_))) {
+        if let Some(wider) = with_wider_lids(&faces) {
+            let again = over_holes(ops, body, &wider, size, &blend);
+            if matches!(again, Ok(OverHoles::Built(_))) {
+                out = again;
+            }
+        }
+    }
+    match out {
         out @ Ok(OverHoles::No | OverHoles::Built(_)) => out,
         _ if whole.len() == faces.len() => Ok(OverHoles::No),
         out => match carry_on(ops, body, &whole, size, &blend) {
@@ -433,6 +442,39 @@ pub fn blend_over_holes<O: CarryOnOps>(
             _ => out,
         },
     }
+}
+
+/// How much wider all round the lid of a hole that something covers in part is made for a second try,
+/// as a share of its thickness. A hole that leans too little to have a column of its own moves aside
+/// by up to 0.01 of the depth.
+const LID_WIDER: f64 = 0.04;
+
+/// `faces` with the lids of the holes that something standing beside them covers in part a little
+/// wider. Those lids are as wide as the mouth, so where such a hole leans a little the lid's side lies
+/// almost on its wall, and the boolean can fail there. What opens the blend again stays as it is.
+/// `None` where no face has such a hole, or a hole that the blend can't be opened over.
+fn with_wider_lids<'a>(
+    faces: &[(&'a CarriedFace, Raised)],
+) -> Option<Vec<(&'a CarriedFace, Raised)>> {
+    if faces.iter().all(|(_, r)| r.covered.is_empty()) || faces.iter().any(|(_, r)| r.unopened) {
+        return None;
+    }
+    let mut out = faces.to_vec();
+    for (_, raised) in &mut out {
+        let [from, to] = raised.lid_depth;
+        let by = LID_WIDER * (to - from).abs();
+        let mut wider = Vec::new();
+        for lid in &raised.covered {
+            let made = crate::prism::offset_planar_regions(std::slice::from_ref(lid), by).ok()?;
+            let [one] = made.as_slice() else { return None };
+            for same in raised.lids.iter_mut().filter(|l| *l == lid) {
+                *same = one.clone();
+            }
+            wider.push(one.clone());
+        }
+        raised.covered = wider;
+    }
+    Some(out)
 }
 
 /// The steps of [`blend_over_holes`] on `faces`, each with what [`CarryOnOps::raised`] says of it.
