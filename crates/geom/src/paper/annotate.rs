@@ -10,16 +10,20 @@
 //!   lengths are left to the caller: what we've read of the standards doesn't give them.
 //! - A closed or filled arrowhead's line stops at its base, and an open circle's at its rim, so the
 //!   line never shows inside the mark.
+//! - A leader runs straight from point to point ([`Leader::items`]), or as one smooth curve through the
+//!   same points ([`Leader::curved`], #37703). Either way its arrowhead points along the leader's last
+//!   piece before the arrow.
 //! - A drawing saves how its lines end by name ([`EndStyle`]), never by size: the sizes are its own.
 //! - Anything outside these rules is refused, never drawn differently.
 
 use cad_geom::det::DetMath;
+use cad_geom::hermite::{arriving_along, hermite_bezier};
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 use std::ops::RangeInclusive;
 
 use super::{Invalid, Item, MAX_COORDINATE_MM, MAX_SIDE_MM, Result, require};
 use crate::prelude::*;
-use cad_values::{Loop2, Region2, Seg2, Vec2};
+use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 
 /// A leader's dot on a surface, in line widths across (ISO 128-2 clause 9).
 pub const DOT_PER_LINE_WIDTH: f64 = 5.0;
@@ -112,7 +116,7 @@ impl EndStyle {
     }
 }
 
-/// A leader: a line through `points`, a landing `landing_mm` long from the last one in the reading
+/// A leader: a line through `points`, straight or curved, a landing `landing_mm` long from the last one in the reading
 /// direction (none without), and its terminator at the first, all its strokes `width_mm` wide.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Leader {
@@ -174,9 +178,42 @@ fn fill(outer: Loop2) -> Item {
     Item::Fill { region: Region2 { outer, holes: vec![] } }
 }
 
+/// The smooth curve through `points` (two or more), a cubic from each to the next: the centripetal
+/// Catmull-Rom spline a 3D sketch draws through its points ([`crate::catmull_rom`]), which has no
+/// loops or cusps between them, or one piece for two points. It leaves the first point straight towards
+/// the second, and arrives at the last one along `arrives` when that is given. `None` when it doesn't
+/// come out finite.
+fn curve_through(points: &[Vec2], arrives: Option<Vec2>) -> Option<Vec<Seg2>> {
+    let mut pieces: Vec<[Vec2; 4]> = match points {
+        [a, b] => vec![hermite_bezier(*a, *b, &[*b - *a], &[*b - *a])?.try_into().ok()?],
+        _ => {
+            let fit: Vec<Vec3> = points.iter().map(|p| Vec3::new(p.x, p.y, 0.0)).collect();
+            crate::catmull_rom::beziers(&fit)?.into_iter().map(|piece| piece.map(|q| Vec2::new(q.x, q.y))).collect()
+        }
+    };
+    if let (Some(way), Some(last)) = (arrives, pieces.last_mut()) {
+        *last = arriving_along(*last, way)?;
+    }
+    Some(pieces.into_iter().map(|[p0, p1, p2, p3]| Seg2::Cubic { p0, p1, p2, p3 }).collect())
+}
+
 impl Leader {
-    /// The leader's line, then its terminator over it.
+    /// The leader's line, a straight piece from each point to the next, then its terminator over it.
     pub fn items(&self) -> Result<Vec<Item>> {
+        self.marked(|points| Some(points.iter().zip(points.iter().skip(1)).map(|(a, b)| line(*a, *b)).collect()))
+    }
+
+    /// The leader as one smooth curve through the same points, one piece from each point to the next
+    /// ([`curve_through`]), then its terminator over it. It leaves the arrowhead the way that points,
+    /// straight towards the next point, and arrives along `arrives` at its last point when that is
+    /// given, so it runs on into its landing without a corner.
+    pub fn curved(&self, arrives: Option<Vec2>) -> Result<Vec<Item>> {
+        self.marked(|points| curve_through(points, arrives))
+    }
+
+    /// The leader's line, its pieces drawn by `run` through its points from where the terminator stops
+    /// the line on, then its landing, then its terminator over them.
+    fn marked(&self, run: impl FnOnce(&[Vec2]) -> Option<Vec<Seg2>>) -> Result<Vec<Item>> {
         let points = &self.points;
         require((2..=MAX_LEADER_POINTS).contains(&points.len()), "a leader has 2 to 256 points")?;
         let on_paper = |p: &Vec2| p.x.abs() <= MAX_COORDINATE_MM && p.y.abs() <= MAX_COORDINATE_MM;
@@ -189,8 +226,8 @@ impl Leader {
         let (mut marks, stop) = self.terminator.place(first, second, self.width_mm)?;
         require(first.dist(stop) < first.dist(second), "a leader's first piece is longer than its arrowhead")?;
         // From where the terminator stops the line, through every point after the first.
-        let rest = points.iter().skip(1).copied();
-        let mut path: Vec<Seg2> = std::iter::once(stop).chain(rest.clone()).zip(rest).map(|(a, b)| line(a, b)).collect();
+        let from_stop: Vec<Vec2> = std::iter::once(stop).chain(points.iter().skip(1).copied()).collect();
+        let mut path = run(&from_stop).ok_or(Invalid("a leader's curve is within the paper's numbers"))?;
         if let Some(landing) = self.landing_mm {
             require(size(landing), "a landing is above 0 and at most 5000 mm long")?;
             // The reading direction away from the leader: to the right unless it arrives going left.

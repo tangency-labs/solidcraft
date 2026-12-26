@@ -1,8 +1,8 @@
 use cad_values::{Vec2, Vec3};
 
-use super::{blend_bezier, hermite_bezier, unit_speed_derivatives};
+use super::{arriving_along, blend_bezier, hermite_bezier, unit_speed_derivatives};
 use crate::profile::binom;
-use crate::vec_geom::Vec3Geom;
+use crate::vec_geom::{Vec2Geom, Vec3Geom};
 
 fn close(a: Vec3, b: Vec3, tol: f64) -> bool {
     (a - b).len() <= tol * (1.0 + b.len())
@@ -289,4 +289,33 @@ fn blend_bezier_does_not_depend_on_where_it_is() {
         assert_eq!(far.x, 0.0, "{far}");
         assert!(close(*far, *near, 1e-6), "{far} against {near}");
     }
+}
+
+/// A cubic turned at its end arrives along the line it runs on into: its ends, the way it starts and
+/// the length of its last leg (a 3-4-5 triangle's hypotenuse here) stay, and only the way that leg
+/// points changes. A way with no direction, or a value that isn't finite, gives nothing.
+#[test]
+fn a_cubic_turned_at_its_end_arrives_along_the_way_given() {
+    let v = Vec2::new;
+    let p = [v(0.0, 0.0), v(2.0, 6.0), v(9.0, 6.0), v(12.0, 10.0)];
+    for (way, before) in [
+        (v(1.0, 0.0), v(7.0, 10.0)),
+        (v(250.0, 0.0), v(7.0, 10.0)),
+        (v(-1.0, 0.0), v(17.0, 10.0)),
+        (v(0.0, -2.0), v(12.0, 15.0)),
+        (v(3.0, 4.0), v(9.0, 6.0)),
+    ] {
+        let [start, out, leg, end] = arriving_along(p, way).unwrap();
+        assert_eq!([start, out, end], [p[0], p[1], p[3]], "{way:?}");
+        assert!((leg - before).len() <= 1e-12, "{way:?}: {leg:?}");
+    }
+    // A last leg with no length has nothing to turn.
+    let flat = [p[0], p[1], p[3], p[3]];
+    assert_eq!(arriving_along(flat, v(1.0, 0.0)), Some(flat));
+    assert_eq!(arriving_along(p, Vec2::ZERO), None);
+    assert_eq!(arriving_along(p, v(f64::NAN, 1.0)), None);
+    assert_eq!(
+        arriving_along([p[0], v(f64::INFINITY, 0.0), p[2], p[3]], v(1.0, 0.0)),
+        None
+    );
 }
