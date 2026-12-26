@@ -135,6 +135,12 @@ pub fn start(_: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     (id == "surface.tspline").then(|| (Kind::Tspline(Tspline::default()), inputs(0)))
 }
 
+/// The marks stand on the picked rim, and go with it.
+fn forget_marks(k: &mut Tspline) {
+    k.marks.clear();
+    (k.hover, k.menu, k.drag, k.dropped) = (None, None, None, None);
+}
+
 pub fn rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Tspline, picks: &mut Vec<SelInput>) -> bool {
     let doc = &app.session.doc;
     let eval = |text: &str| doc.eval(text.trim(), ValueKind::Unitless).ok();
@@ -144,9 +150,10 @@ pub fn rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Tspline, picks: &m
     // Another start picks other things: a plane, or the rim's edges.
     if k.start != was {
         *picks = inputs(k.start);
-        // The marks stood on the rim that was picked.
-        k.marks.clear();
-        (k.hover, k.menu, k.drag, k.dropped) = (None, None, None, None);
+        forget_marks(k);
+    }
+    if k.start == OPENING && !k.marks.is_empty() && picks.first().is_none_or(|i| i.items.is_empty()) {
+        forget_marks(k);
     }
     if k.start == OPENING {
         let rim_picked = picks.first().is_some_and(|i| !i.items.is_empty());

@@ -182,6 +182,29 @@ must preserve the same field IDs. Connect capability negotiation and projection
 to each wire host before exposing a production tool. Keep new operation and
 intent variants subject to D8.
 
+**Registering a command.** Add a definition to `tools::REGISTRATIONS`. A
+command that never opens a tool gives its reason in `NonInteractive`. For an
+interactive command, call `form::registration::Mode::bind` on each mode's
+borrowed fields, including collapsed cards. Use the same stable parent and
+child IDs as the panel. Give each command input one route, and use
+`parameter: None` for draft-only fields. A system input needs a reason.
+Spatial fields left in the panel need a reason and a reviewer per field.
+When a panel borrows its fields in several batches, collect them with
+`Visit::batch` and finish once. For an expression driver, use `Visit::evaluate`
+with the controller's evaluator and retain the authored string. A grouped
+pick can supply several explicit schema paths through one role. See
+`registered_depth` in the ui-intent vocabulary tests.
+
+The registry test compares each mode with the input schema, including
+`profile.id`, `rows[].height` and tuple components such as `point[0]`.
+Supply an explicit inventory only if the schema is absent. A finite top-level
+`mode` enumerates required modes. Check other mode lists during review.
+When migrating a legacy tool, remove its ID from `xtask/viewport-legacy.txt`
+and register the whole command. The exemption list can only shrink. So can
+`xtask/viewport-tools-in-review.txt` and `xtask/viewport-commands-in-review.txt`,
+the tools and the commands without a tool that were in review before
+definitions were required.
+
 ### D8. Vocabulary governance
 Node kinds, value types, hints, roles, presenter variants and canvas kinds change only by amending this document in the same PR (label `vocabulary`, owner review). The counts are stated here (18 node kinds; their purpose sub-enums count as vocabulary too) so drift is visible.
 
