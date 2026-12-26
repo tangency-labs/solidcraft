@@ -344,6 +344,7 @@ pub(crate) mod import_report;
 #[cfg(test)]
 mod joint_drive_ahead_tests;
 mod module_host;
+pub use module_host::UiHost;
 mod modules;
 pub mod mouse_gesture;
 #[cfg(test)]
@@ -1037,7 +1038,7 @@ pub struct GraphicsRecovery {
 pub struct SolveApp {
     notice_frame: notice_host::NoticeFrame,
     ui_runtime: ui_intent::Runtime<SolveApp>,
-    module_presentation: module_host::DesktopState,
+    module_presentation: module_host::HostState,
     /// Common panel foundation, internal opt-in; stays on the app across document tabs.
     pub(crate) panel_runtime: Option<panel_runtime::AppPanelRuntime>,
     /// Current immutable geometry while production content borrows the app.

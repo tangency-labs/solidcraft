@@ -1,6 +1,6 @@
-//! Wire view of the desktop module host. Request receipts follow queue sequences,
-//! so interleaved desktop input and other connections keep their own effects.
-use crate::ui_intent::{Act, Described, FrameReport, Intent, IntentOutcome, IntentSink, ModuleId, NodeId, Text};
+//! Wire view of the active module host. Request receipts follow queue sequences,
+//! so interleaved pointer input and other connections keep their own effects.
+use crate::ui_intent::{Act, Described, FrameReport, HostCaps, Intent, IntentOutcome, IntentSink, ModuleId, NodeId, Text};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -26,7 +26,7 @@ pub(crate) struct Describe {
 }
 
 impl AgentView {
-    pub(super) fn describe<'a>(frame: u64, modules: impl Iterator<Item = (&'a Described, bool)>) -> Result<Value, String> {
+    pub(super) fn describe<'a>(frame: u64, caps: HostCaps, modules: impl Iterator<Item = (&'a Described, bool)>) -> Result<Value, String> {
         let mut messages = BTreeMap::new();
         let mut descriptions = Vec::new();
         for (module, visible) in modules {
@@ -41,7 +41,7 @@ impl AgentView {
                 (id, label)
             })
             .collect();
-        Ok(json!({"frame": frame, "caps": super::desktop_caps(), "modules": descriptions, "strings": strings}))
+        Ok(json!({"frame": frame, "caps": caps, "modules": descriptions, "strings": strings}))
     }
 
     pub(super) fn enqueue(&mut self, p: &Value, sink: &IntentSink, reply: Sender<Value>) -> Result<(), String> {
