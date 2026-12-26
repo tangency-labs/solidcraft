@@ -489,6 +489,39 @@ fn surface_extend_and_trim_contracts_and_replies() {
     }
 }
 
+/// #39926: the sheet of the issue, a flat between a small bend and a large one. Its left end run
+/// off flat by 25 mm goes through the large bend after 21.688 mm, at (11.922, -18.75), as worked
+/// out at `extension_crossings`: the sheet is built as before (each mm adds 1 x 10 mm²) and Extend
+/// says where, by a distance and up to a plane 25 mm out. 15 mm stops before the bend: no word.
+#[test]
+fn an_extension_through_another_face_of_its_sheet_is_built_and_says_where() {
+    let r = 0.5_f64.sqrt();
+    let end = [-3.414213562, -3.414213562];
+    let plane = json!({"origin": [end[0] + 25.0 * r, end[1] - 25.0 * r, 5], "normal": [r, -r, 0]});
+    for (to, by, crosses) in [(json!({"distance": 15}), 15.0, false), (json!({"distance": 25}), 25.0, true), (json!({"up_to": plane}), 25.0, true)] {
+        let mut s = session(
+            ParamCheck::Strict,
+            &[
+                ("sketch.create", json!({"plane": "XY", "name": "S"})),
+                ("sketch.arc.three_point", json!({"start": end, "through": [-3.847759065, -1.234633135], "end": [-2, 0]})),
+                ("sketch.line", json!({"points": [[-2, 0], [2, 0]]})),
+                ("sketch.arc.three_point", json!({"start": [2, 0], "through": [13.954336377, -10.954131087], "end": [4.083778132, -23.817693036]})),
+                ("sketch.finish", json!({})),
+                ("surface.extrude", json!({"sketch": "S", "curves": ["a1", "l1", "a2"], "distance": 10, "body_name": "W"})),
+            ],
+        );
+        let area = |s: &mut Session| s.execute("inspect.measure", &json!({})).unwrap()["bodies"][0]["area_mm2"].as_f64().unwrap();
+        let before = area(&mut s);
+        let mut params = json!({"body": "W", "edges": [[end[0], end[1], 5]], "mode": "tangent"});
+        params.as_object_mut().unwrap().extend(to.as_object().unwrap().clone());
+        let reply = s.execute("surface.extend", &params).unwrap();
+        assert!((area(&mut s) - before - 10.0 * by).abs() < 1e-3, "{to}: {} from {before}", area(&mut s));
+        let said = reply["warning"].as_str().unwrap_or_default();
+        assert_eq!(said.contains("runs through the sheet's own surface at [11.922, -18.75, 5]"), crosses, "{to}: {reply}");
+        assert!(crosses || said.is_empty(), "{to}: {reply}");
+    }
+}
+
 /// With their contracts, Surface Extend and Surface Trim refuse an unknown key in strict.
 #[test]
 fn surface_extend_and_trim_check_their_keys() {

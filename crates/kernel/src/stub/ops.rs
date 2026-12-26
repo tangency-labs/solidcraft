@@ -1895,6 +1895,14 @@ pub fn extend_surface_noted(_body: &Body, _at: &[Vec3], _opts: &ExtendOptions) -
     refused("extend surface")
 }
 
+/// Where the sheet `out`, extended from `body`, now runs through another of its own faces.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn extension_crossings(_body: &Body, _out: &Body) -> Result<Vec<Vec3>> {
+    refused("extend surface")
+}
+
 /// [`extend_surface`] up to a whole body, with the target body's faces grown to meet it: the
 /// extended surface and the grown target.
 ///
