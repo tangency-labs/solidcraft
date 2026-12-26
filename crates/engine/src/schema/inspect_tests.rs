@@ -1057,6 +1057,7 @@ fn sketch_inspect_reports_ordered_trimmed_profile_pieces() {
     // Verify the loop is closed in order.
     for profile in profiles {
         let pcs = profile["outer_pieces"].as_array().unwrap();
+        assert!(!pcs.is_empty(), "{profile}");
         for i in 0..pcs.len() {
             let end = &pcs[i]["end"];
             let next_start = &pcs[(i + 1) % pcs.len()]["start"];

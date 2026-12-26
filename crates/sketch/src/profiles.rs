@@ -94,6 +94,8 @@ struct LoopSegSource {
     /// Precomputed parameter interval in the loop's direction.
     /// `None` for analytic curves (line, arc, circle), derived directly from their shape.
     span: Option<LoopParamSpan>,
+    /// Whether the source curve closes back onto its start point (periodic or geometrically closed).
+    closed: bool,
 }
 
 impl LoopSegSource {
@@ -105,6 +107,7 @@ impl LoopSegSource {
                 LoopParamSpan::Range([t0, t1]) => LoopParamSpan::Range([t1, t0]),
                 LoopParamSpan::Exact { seg_index, seg_count, u0, u1 } => LoopParamSpan::Exact { seg_index, seg_count, u0: u1, u1: u0 },
             }),
+            closed: self.closed,
         }
     }
 }
@@ -636,6 +639,7 @@ fn restore_exact(
                 curve,
                 id: id.clone(),
                 span: param_ranges.get(idx).copied().flatten().map(LoopParamSpan::Range),
+                closed: false,
             })
             .collect()
     };
@@ -662,7 +666,7 @@ fn restore_exact(
                 let curve = curves.get(x).copied()?;
                 let id = ids.get(x).cloned()?;
                 let span = param_ranges.get(x).copied().flatten().map(LoopParamSpan::Range);
-                Some((seg, LoopSegSource { curve, id, span }))
+                Some((seg, LoopSegSource { curve, id, span, closed: false }))
             })
             .collect();
         let full = k0.and_then(|(ci, k, fwd)| exact.get(&ci).and_then(|e| e.get(k)).map(|s| if fwd { *s } else { s.reversed() }));
@@ -813,7 +817,13 @@ impl Run {
     fn set_end(&mut self, p: Vec2, t: f64) {
         match self {
             Run::Plain(v) => {
-                if let Some((s, _)) = v.last_mut() {
+                if let Some((s, src)) = v.last_mut() {
+                    let (a, b) = (s.start(), s.end());
+                    if matches!(*s, Seg2::Line { .. })
+                        && let Some(LoopParamSpan::Range([t0, t1])) = src.span.as_mut()
+                    {
+                        *t1 = moved_range_param(a, b, p, *t0, *t1);
+                    }
                     *s = with_end(*s, p);
                 }
             }
@@ -823,7 +833,13 @@ impl Run {
     fn set_start(&mut self, p: Vec2, t: f64) {
         match self {
             Run::Plain(v) => {
-                if let Some((s, _)) = v.first_mut() {
+                if let Some((s, src)) = v.first_mut() {
+                    let (a, b) = (s.start(), s.end());
+                    if matches!(*s, Seg2::Line { .. })
+                        && let Some(LoopParamSpan::Range([t0, t1])) = src.span.as_mut()
+                    {
+                        *t0 = moved_range_param(b, a, p, *t1, *t0);
+                    }
                     *s = with_end(s.reversed(), p).reversed();
                 }
             }
@@ -884,6 +900,7 @@ impl Run {
                     curve: meta.curve,
                     id: meta.id,
                     span: Some(LoopParamSpan::Exact { seg_index: meta.seg_index, seg_count: meta.seg_count, u0, u1 }),
+                    closed: false,
                 });
                 if chords.1
                     && let Some((tail, src)) = plain.last()
@@ -894,6 +911,25 @@ impl Run {
             }
         }
     }
+}
+
+/// Update the moving end of a `LoopParamSpan::Range` when a `Run::Plain` line segment moves
+/// its endpoint from `old_moving` to `p`, keeping `old_anchor` fixed.
+fn moved_range_param(old_anchor: Vec2, old_moving: Vec2, p: Vec2, t_anchor: f64, t_moving: f64) -> f64 {
+    let full = old_anchor.dist(old_moving);
+    if !full.is_finite() || full <= 1e-12 || !p.is_finite() {
+        return t_moving;
+    }
+    let seg = Seg2::Line { a: old_anchor, b: old_moving };
+    let u = seg.closest_param(p);
+    let ratio = if u <= 0.0 {
+        0.0
+    } else if u < 1.0 {
+        old_anchor.dist(p) / full
+    } else {
+        1.0 + old_moving.dist(p) / full
+    };
+    (t_anchor + (t_moving - t_anchor) * ratio).clamp(0.0, 1.0)
 }
 
 /// The part of `seg` between parameters `t0` and `t1`.
@@ -2587,6 +2623,8 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
     let mut shapes: Vec<(usize, Shape)> = Vec::new();
     let mut tags: Vec<Option<Piece>> = Vec::new();
     let mut shape_ranges: Vec<Option<[f64; 2]>> = Vec::new();
+    let mut straight_conic_segs: std::collections::HashMap<usize, Seg2> = std::collections::HashMap::new();
+    let mut closed_curves: HashSet<usize> = HashSet::new();
     let mut exact: std::collections::HashMap<usize, Vec<Seg2>> = std::collections::HashMap::new();
     let mut whole_graph_complete = true;
     let mut expected = std::collections::HashMap::<usize, Vec<usize>>::new();
@@ -2622,6 +2660,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
             }
             CurveKind::Circle { c, r } => {
                 if let Some(c) = sk.point(c) {
+                    closed_curves.insert(ci);
                     shapes.push((ci, Shape::Round { c, r, start: 0.0, sweep: TAU }));
                 }
             }
@@ -2637,6 +2676,9 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                 if let (Some(a), Some(b)) = (sk.point(a), sk.point(b))
                     && a.dist(b) > MERGE_TOL
                 {
+                    if let Some(conic) = sk.exact_segs(ci).and_then(|v| v.into_iter().next()) {
+                        straight_conic_segs.insert(shapes.len(), conic);
+                    }
                     shapes.push((ci, Shape::Line { a, b }));
                     shape_ranges.resize(shapes.len() - 1, None);
                     shape_ranges.push(Some([0.0, 1.0]));
@@ -2646,6 +2688,11 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
             // a whole segment get the exact one back.
             _ => match sk.exact_segs(ci) {
                 Some(ex) => {
+                    if matches!(c.kind, CurveKind::Ellipse { .. } | CurveKind::Spline { periodic: true, .. })
+                        || ex.first().zip(ex.last()).is_some_and(|(first, last)| first.start().dist(last.end()) <= ENDPOINT_JOIN_TOL)
+                    {
+                        closed_curves.insert(ci);
+                    }
                     let denom = ex.len() as f64;
                     let mut spans = Vec::with_capacity(ex.len());
                     for (k, seg) in ex.iter().enumerate() {
@@ -2681,6 +2728,11 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                 }
                 None => {
                     let segs = sk.segs(ci);
+                    if matches!(c.kind, CurveKind::Ellipse { .. } | CurveKind::Spline { periodic: true, .. })
+                        || segs.first().zip(segs.last()).is_some_and(|(first, last)| first.start().dist(last.end()) <= ENDPOINT_JOIN_TOL)
+                    {
+                        closed_curves.insert(ci);
+                    }
                     let total: f64 = segs.iter().map(Seg2::length).sum();
                     let mut acc = 0.0;
                     for s in segs {
@@ -3126,7 +3178,10 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                         let last = piece + 2 == ps.len();
                         let u = node(p, first.then(|| endpoints.map(|(a, _)| a)).flatten());
                         let v = node(q, last.then(|| endpoints.map(|(_, b)| b)).flatten());
-                        let param_range = base_range.map(|[r0, r1]| [r0 + (r1 - r0) * fw[0], r0 + (r1 - r0) * fw[1]]);
+                        let param_range = match straight_conic_segs.get(&k) {
+                            Some(conic) => Some([conic.closest_param(p), conic.closest_param(q)]),
+                            None => base_range.map(|[r0, r1]| [r0 + (r1 - r0) * fw[0], r0 + (r1 - r0) * fw[1]]),
+                        };
                         edges.push(Edge {
                             seg: Seg2::Line { a: p, b: q },
                             u,
@@ -3161,7 +3216,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                             whole_graph_complete.then(|| vec![id.clone()]),
                             (0, *ci, 0),
                         )
-                        .with_seg_sources(vec![LoopSegSource { curve: *ci, id: id.clone(), span: None }]),
+                        .with_seg_sources(vec![LoopSegSource { curve: *ci, id: id.clone(), span: None, closed: true }]),
                     );
                     continue;
                 }
@@ -3344,7 +3399,10 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                 kept(&mut coverage_tags, &keep);
             }
             let segs = close_graph_joints(segs, &edge_nodes, &edge_analytic, &joints, TANGENT_JOIN_TOL);
-            let (restored, seg_sources) = restore_exact(segs, &edge_curves, &ids, &param_ranges, &ptags, &exact);
+            let (restored, mut seg_sources) = restore_exact(segs, &edge_curves, &ids, &param_ranges, &ptags, &exact);
+            for src in &mut seg_sources {
+                src.closed = closed_curves.contains(&src.curve);
+            }
             let lp = Loop2 { segs: close_line_joints(restored, ENDPOINT_JOIN_TOL) };
             let area = lp.signed_area();
             let perimeter: f64 = lp.segs.iter().map(Seg2::length).sum();
@@ -4068,10 +4126,6 @@ pub fn distinct_curves(ids: &[String]) -> Vec<String> {
     out
 }
 
-fn is_closed_curve(kind: &CurveKind) -> bool {
-    matches!(kind, CurveKind::Circle { .. } | CurveKind::Ellipse { .. } | CurveKind::Spline { periodic: true, .. })
-}
-
 fn wrap_arc_offset(angle: f64, base: f64, total_sweep: f64) -> f64 {
     let off = (angle - base).rem_euclid(TAU);
     if off > total_sweep && TAU - off <= (TAU - total_sweep) * 0.5 { 0.0 } else { off.clamp(0.0, total_sweep) }
@@ -4181,7 +4235,7 @@ fn loop_pieces(sk: &Sketch, lp: &Loop2, srcs: &[LoopSegSource]) -> Option<Vec<Pr
         if !start.is_finite() || !end.is_finite() || !params[0].is_finite() || !params[1].is_finite() {
             return None;
         }
-        let closed = sk.curves.get(src.curve).is_some_and(|c| is_closed_curve(&c.kind));
+        let closed = src.closed;
         let params = if closed { normalize_closed_params(params) } else { params };
         raw.push((ProfilePiece { curve: src.id.clone(), start, end, params }, closed));
     }
@@ -7229,5 +7283,37 @@ mod tests {
         assert_eq!(rpieces.len(), 1, "closed rational cubic merges cleanly without seam reversal: {rpieces:?}");
         assert_piece_loop_closed(&rpieces);
         assert!((rpieces[0].params[0] - 0.0).abs() < 1e-6 && (rpieces[0].params[1] - 1.0).abs() < 1e-6, "{rpieces:?}");
+
+        // Cutting that closed non-periodic rational cubic across its seam merges into one piece.
+        let ca = sk_rat.add_point(Vec2::new(0.0, 1.0), None).unwrap();
+        let cb = sk_rat.add_point(Vec2::new(1.0, 0.0), None).unwrap();
+        sk_rat.add_curve(CurveKind::Line { a: ca, b: cb }, Some("seam_cut")).unwrap();
+        let cut_rps = find_profiles(&sk_rat);
+        let corner = cut_rps.iter().find(|p| p.centroid.x < 1.0 && p.centroid.y < 1.0).unwrap();
+        let corner_pcs = corner.outer_pieces(&sk_rat).unwrap();
+        assert_eq!(corner_pcs.len(), 2, "seam-crossing spline stays merged: {corner_pcs:?}");
+        assert_piece_loop_closed(&corner_pcs);
+        let seam_pc = corner_pcs.iter().find(|pc| pc.curve == "rat").unwrap();
+        assert!(seam_pc.params[0] < 1.0 && seam_pc.params[1] > 1.0, "{seam_pc:?}");
+
+        // Straight conic cut uses the conic's parameter, not linear chord fraction.
+        let mut sk_con = Sketch::new();
+        let pa = sk_con.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+        let pb = sk_con.add_point(Vec2::new(10.0, 0.0), None).unwrap();
+        let apex = sk_con.add_point(Vec2::new(2.0, 0.0), None).unwrap();
+        let pc = sk_con.add_point(Vec2::new(10.0, 5.0), None).unwrap();
+        let pd = sk_con.add_point(Vec2::new(0.0, 5.0), None).unwrap();
+        sk_con.add_curve(CurveKind::Conic { a: pa, b: pb, apex, rho: 0.5 }, Some("con")).unwrap();
+        sk_con.add_curve(CurveKind::Line { a: pb, b: pc }, Some("r")).unwrap();
+        sk_con.add_curve(CurveKind::Line { a: pc, b: pd }, Some("t")).unwrap();
+        sk_con.add_curve(CurveKind::Line { a: pd, b: pa }, Some("l")).unwrap();
+        let xa = sk_con.add_point(Vec2::new(3.5, -1.0), None).unwrap();
+        let xb = sk_con.add_point(Vec2::new(3.5, 6.0), None).unwrap();
+        sk_con.add_curve(CurveKind::Line { a: xa, b: xb }, Some("div")).unwrap();
+        let cps = find_profiles(&sk_con);
+        assert_eq!(cps.len(), 2);
+        let left_con = cps.iter().find(|p| p.centroid.x < 3.5).unwrap();
+        let con_pc = left_con.outer_pieces(&sk_con).unwrap().into_iter().find(|pc| pc.curve == "con").unwrap();
+        assert!((con_pc.params[0] - 0.0).abs() < 1e-6 && (con_pc.params[1] - 0.5).abs() < 1e-4, "{con_pc:?}");
     }
 }
