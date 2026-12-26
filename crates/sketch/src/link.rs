@@ -3343,10 +3343,7 @@ impl Sketch {
             .collect();
         let in_self_text_pt =
             |p: &crate::model::SPoint| p.link.as_deref().is_some_and(|l| texts.contains(&l)) || self_copy_points.contains(p.id.as_str());
-        let in_solved_text_pt =
-            |p: &crate::model::SPoint| p.link.as_deref().is_some_and(|l| texts.contains(&l)) || solved_copy_points.contains(p.id.as_str());
         let in_self_text_cu = |c: &Curve| c.link.as_deref().is_some_and(|l| texts.contains(&l)) || self_copy_curves.contains(c.id.as_str());
-        let in_solved_text_cu = |c: &Curve| c.link.as_deref().is_some_and(|l| texts.contains(&l)) || solved_copy_curves.contains(c.id.as_str());
         // Other words are other outlines, with other points and curves. An offset that follows
         // one of them would lose it: only then is the sketch not adopted.
         if !same {
@@ -3370,11 +3367,18 @@ impl Sketch {
         // its curves' points renumbered to where the adopted points have them (by id).
         let stored_points: std::collections::HashMap<&str, &crate::model::SPoint> = self.points.iter().map(|p| (p.id.as_str(), p)).collect();
         let stored_curves: std::collections::HashMap<&str, &Curve> = self.curves.iter().map(|c| (c.id.as_str(), c)).collect();
+        let solved_copy_text_pts = text_copy_points(solved, &texts);
+        let solved_copy_text_curves = text_copy_curves(solved, &texts);
         let adopted_at: std::collections::HashMap<&str, usize> = solved.points.iter().enumerate().map(|(i, p)| (p.id.as_str(), i)).collect();
         let points: Option<Vec<_>> = solved
             .points
             .iter()
-            .map(|q| if in_solved_text_pt(q) { Some(q.clone()) } else { stored_points.get(q.id.as_str()).map(|p| (*p).clone()) })
+            .map(|q| {
+                let is_direct_text = q.link.as_deref().is_some_and(|l| texts.contains(&l));
+                let is_rebuilt_copy = solved_copy_text_pts.contains(q.id.as_str())
+                    || (solved_copy_points.contains(q.id.as_str()) && !stored_points.contains_key(q.id.as_str()));
+                if is_direct_text || is_rebuilt_copy { Some(q.clone()) } else { stored_points.get(q.id.as_str()).map(|p| (*p).clone()) }
+            })
             .collect();
         let unmapped = std::cell::Cell::new(false);
         let renumber = |i: usize| match self.points.get(i).and_then(|p| adopted_at.get(p.id.as_str())) {
@@ -3388,7 +3392,10 @@ impl Sketch {
             .curves
             .iter()
             .map(|d| {
-                if in_solved_text_cu(d) {
+                let is_direct_text = d.link.as_deref().is_some_and(|l| texts.contains(&l));
+                let is_rebuilt_copy = solved_copy_text_curves.contains(d.id.as_str())
+                    || (solved_copy_curves.contains(d.id.as_str()) && !stored_curves.contains_key(d.id.as_str()));
+                if is_direct_text || is_rebuilt_copy {
                     return Some(d.clone());
                 }
                 let mut c = (*stored_curves.get(d.id.as_str())?).clone();
@@ -3565,6 +3572,59 @@ fn text_copy_groups<'a>(sk: &'a Sketch, texts: &[&str]) -> std::collections::Has
         }
     }
     copies
+}
+
+/// Copy-group points whose seed originates from one of `texts` (transitively across chained
+/// group patterns).
+fn text_copy_points<'a>(sk: &'a Sketch, texts: &[&str]) -> std::collections::HashSet<&'a str> {
+    let mut from_text: std::collections::HashSet<&str> =
+        sk.points.iter().filter(|p| p.link.as_deref().is_some_and(|l| texts.contains(&l))).map(|p| p.id.as_str()).collect();
+    let mut out: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for pat in &sk.patterns {
+            for inst in &pat.instances {
+                if inst.groups.is_empty() {
+                    continue;
+                }
+                for (seed_pid, copy_pid) in &inst.points {
+                    if from_text.contains(seed_pid.as_str()) && from_text.insert(copy_pid.as_str()) {
+                        out.insert(copy_pid.as_str());
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Copy-group curves whose seed originates from one of `texts` (transitively across chained
+/// group patterns).
+fn text_copy_curves<'a>(sk: &'a Sketch, texts: &[&str]) -> std::collections::HashSet<&'a str> {
+    let mut from_text: std::collections::HashSet<&str> =
+        sk.curves.iter().filter(|c| c.link.as_deref().is_some_and(|l| texts.contains(&l))).map(|c| c.id.as_str()).collect();
+    let mut out: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for pat in &sk.patterns {
+            let seed_curves: Vec<&str> = pat.entities.iter().filter(|e| sk.curve_index(e).is_some()).map(String::as_str).collect();
+            for inst in &pat.instances {
+                if inst.groups.is_empty() {
+                    continue;
+                }
+                for (&seed_cid, copy_cid) in seed_curves.iter().zip(&inst.curves) {
+                    if from_text.contains(seed_cid) && from_text.insert(copy_cid.as_str()) {
+                        out.insert(copy_cid.as_str());
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]

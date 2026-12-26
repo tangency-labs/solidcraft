@@ -137,21 +137,20 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
             expressions.insert("spacing2".into(), e);
         }
         let (mut cs, mut ps, mut seed_groups) = pattern_entities(sk, &params, cmd)?;
-        if let Some(open) = sk.open_group_now() {
-            if let Some((free, inside)) = sk.open_contents() {
-                if let Some(id) = cs.iter().find(|&&c| !inside.get(c).copied().unwrap_or(false)).and_then(|&c| sk.curves.get(c)).map(|c| c.id.clone())
-                {
-                    return Err(bad(
-                        cmd,
-                        format!("`{id}` is outside group {}, which is open for editing its contents: close the group first", open.label()),
-                    ));
-                }
-                if let Some(id) = ps.iter().find(|&&q| !free.get(q).copied().unwrap_or(false)).and_then(|&q| sk.points.get(q)).map(|p| p.id.clone()) {
-                    return Err(bad(
-                        cmd,
-                        format!("`{id}` is outside group {}, which is open for editing its contents: close the group first", open.label()),
-                    ));
-                }
+        if let Some(open) = sk.open_group_now()
+            && let Some((free, inside)) = sk.open_contents()
+        {
+            if let Some(id) = cs.iter().find(|&&c| !inside.get(c).copied().unwrap_or(false)).and_then(|&c| sk.curves.get(c)).map(|c| c.id.clone()) {
+                return Err(bad(
+                    cmd,
+                    format!("`{id}` is outside group {}, which is open for editing its contents: close the group first", open.label()),
+                ));
+            }
+            if let Some(id) = ps.iter().find(|&&q| !free.get(q).copied().unwrap_or(false)).and_then(|&q| sk.points.get(q)).map(|p| p.id.clone()) {
+                return Err(bad(
+                    cmd,
+                    format!("`{id}` is outside group {}, which is open for editing its contents: close the group first", open.label()),
+                ));
             }
         }
         // Any touched closed group is patterned whole (by its curves and axis), while members of
@@ -190,6 +189,13 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
             cs.retain(|c| !axes.contains(c));
             ps.retain(|q| !group_pts.contains(q));
         }
+        // Canonicalize seed group order by their order in `sk.groups` so count-only edits compare
+        // stably even if groups were originally picked in reverse order.
+        if seed_groups.len() > 1 {
+            let order: std::collections::HashMap<&str, usize> = sk.groups.iter().enumerate().map(|(i, b)| (b.id.as_str(), i)).collect();
+            seed_groups.sort_by_key(|id| order.get(id.as_str()).copied().unwrap_or(usize::MAX));
+            seed_groups.dedup();
+        }
         cs.sort_unstable();
         cs.dedup();
         ps.sort_unstable();
@@ -200,7 +206,12 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
             .chain(ps.iter().filter_map(|i| sk.points.get(*i).map(|p| p.id.clone())))
             .collect();
         if let Some(old) = &mut old {
-            if entity_ids != old.entities || seed_groups != old.groups {
+            let same_groups = {
+                let a: std::collections::BTreeSet<&str> = seed_groups.iter().map(String::as_str).collect();
+                let b: std::collections::BTreeSet<&str> = old.groups.iter().map(String::as_str).collect();
+                a == b
+            };
+            if entity_ids != old.entities || !same_groups {
                 // A changed seed list (#10649) rebuilds every copy: the old copies go, and the
                 // new ones get fresh ids. A copy cannot seed the pattern that makes it.
                 let copy_axes: std::collections::HashSet<String> = old

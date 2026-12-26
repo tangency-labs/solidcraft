@@ -1673,4 +1673,30 @@ fn patterning_a_closed_group_supports_mixed_entities_retirement_and_refusals() {
     let err = carried_session.execute("sketch.pattern.rectangular", &json!({"pattern": inner_pat, "count": 4})).unwrap_err().to_string();
     assert!(err.contains("Edit Group Contents"), "expected carried-pattern edit refusal: {err}");
     assert_eq!(carried_session.doc.to_json(), before_carried);
+
+    // Multi-group pattern created in reverse group order `[B, A]`: a count-only edit must keep
+    // surviving copy group IDs and constraints on their axes intact.
+    let mut multi = new_sketch();
+    run(&mut multi, "parameters.add", json!({"name": "n", "expression": "3", "unit": ""}));
+    run(&mut multi, "sketch.circle.center", json!({"center": [0, 0], "radius": 3, "id": "ca"}));
+    run(&mut multi, "sketch.circle.center", json!({"center": [0, 20], "radius": 3, "id": "cb"}));
+    let ga = run(&mut multi, "sketch.group.make", json!({"curves": ["ca"], "scale": "fixed"}))["group"].as_str().unwrap().to_string();
+    let gb = run(&mut multi, "sketch.group.make", json!({"curves": ["cb"], "scale": "fixed"}))["group"].as_str().unwrap().to_string();
+    let mp = run(&mut multi, "sketch.pattern.rectangular", json!({"entities": [&gb, &ga], "count": "n", "spacing": 25}));
+    let mp_id = mp["pattern"].as_str().unwrap().to_string();
+    let copy_ids_before: Vec<String> = ids(&mp["groups"]);
+    assert_eq!(copy_ids_before.len(), 4);
+    let first_copy_axis = sketch(&multi).groups.iter().find(|b| b.id == copy_ids_before[0]).unwrap().axis.clone();
+    let pin_id = run(&mut multi, "sketch.constraint.horizontal", json!({"line": &first_copy_axis}))["constraint"].as_str().unwrap().to_string();
+    // Changing parameter `n` from 3 -> 5 on a patterned closed group creates 4 copy instances (8 copy groups).
+    run(&mut multi, "parameters.change", json!({"name": "n", "expression": "5"}));
+    assert_eq!(sketch(&multi).patterns[0].instances.len(), 4, "parameter-driven count 3 -> 5 must create 4 instances");
+    // Count-only edit back to 4 preserves surviving copy group IDs and their axis constraint.
+    let edited = run(&mut multi, "sketch.pattern.rectangular", json!({"pattern": &mp_id, "count": 4}));
+    let copy_ids_after: Vec<String> = ids(&edited["groups"]);
+    for old_id in &copy_ids_before {
+        assert!(copy_ids_after.contains(old_id), "surviving copy group {old_id} must keep its ID: {copy_ids_after:?}");
+    }
+    assert!(sketch(&multi).constraints.iter().any(|c| c.id == pin_id), "axis constraint on surviving copy group must remain");
+    check_relations(&multi);
 }

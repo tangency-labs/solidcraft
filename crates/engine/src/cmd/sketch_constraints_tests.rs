@@ -4610,13 +4610,26 @@ fn a_group_containing_a_sketch_pattern_moves_turns_scales_edits_and_ungroups() {
     assert!(at(&s, "l1.start").dist(rot90(before_seed) + Vec2::new(25.0, 10.0)) < 1e-6);
     assert!(at(&s, "l5.start").dist(rot90(before_copy) + Vec2::new(25.0, 10.0)) < 1e-6);
 
-    // Scale as one via `sketch.scale` and verify spacing scaled cleanly, plus undo/redo.
+    // Scale as one via `sketch.scale` and verify spacing scaled cleanly (and unparameterized
+    // carried `PatternSpacing` was not scaled twice!), plus undo/redo.
     let before_scale_doc = s.doc.to_json();
     let dist_before_scale = at(&s, "l1.start").dist(at(&s, "l5.start"));
     let scaled = run(&mut s, "sketch.scale", json!({"entities": ["l5"], "base": [0, 0], "factor": 2.0}));
     assert_eq!(scaled["sketch"]["solved"], json!(true), "{scaled}");
     assert_eq!(scaled["sketch"]["dof"], json!(3), "{scaled}");
     assert!((at(&s, "l1.start").dist(at(&s, "l5.start")) - dist_before_scale * 2.0).abs() < 1e-6);
+    {
+        let sk = sketch(&s);
+        for c in &sk.constraints {
+            if let ConstraintKind::PatternSpacing { pattern: pid, second, value } = &c.kind
+                && pid == &pattern
+                && c.param.is_none()
+            {
+                let expected = if *second { 30.0 } else { 40.0 };
+                assert!((*value - expected).abs() < 1e-6, "carried PatternSpacing must scale once to {expected}, not double: {value}");
+            }
+        }
+    }
     let after_scale_doc = s.doc.to_json();
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.doc.to_json(), before_scale_doc);
@@ -4882,6 +4895,40 @@ fn patterning_a_closed_group_keeps_shape_syncs_edits_and_round_trips() {
     assert!((seed_span_after - seed_span_before * 1.5).abs() < 1e-3, "seed text grew 1.5x: {seed_span_before} -> {seed_span_after}");
     assert!((copy_span_after - copy_span_before * 1.5).abs() < 1e-3, "copy text grew 1.5x: {copy_span_before} -> {copy_span_after}");
     assert!((seed_span_after - copy_span_after).abs() < 1e-6, "{seed_span_after} vs {copy_span_after}");
+
+    // Simultaneous text height + pattern spacing update via a shared parameter `h` on a patterned
+    // text group must adopt both the rebuilt text outlines and the new pattern spacing cleanly.
+    let mut both = new_sketch();
+    run(&mut both, "parameters.add", json!({"name": "h", "expression": "8 mm"}));
+    let btxt = run(&mut both, "sketch.text", json!({"at": [0, 0], "text": "AB", "height": "h"}));
+    let bcurve = ids(&btxt["curves"])[0].clone();
+    let bmade = run(&mut both, "sketch.group.make", json!({"curves": [&bcurve], "scale": "fixed"}));
+    let bseed = bmade["group"].as_str().unwrap().to_string();
+    let bpat = run(&mut both, "sketch.pattern.rectangular", json!({"entities": [&bseed], "count": 2, "spacing": "h * 5"}));
+    let bcopy = ids(&bpat["groups"])[0].clone();
+    run(&mut both, "parameters.change", json!({"name": "h", "expression": "12 mm"}));
+    {
+        let sk = sketch(&both);
+        let so = sk.point(sk.resolve_point(&format!("{}.start", sk.groups.iter().find(|b| b.id == bseed).unwrap().axis)).unwrap()).unwrap();
+        let co = sk.point(sk.resolve_point(&format!("{}.start", sk.groups.iter().find(|b| b.id == bcopy).unwrap().axis)).unwrap()).unwrap();
+        assert!((co.x - so.x - 60.0).abs() < 1e-4, "pattern spacing updated to 5*12=60: {so:?} -> {co:?}");
+        sk.validate_groups().unwrap();
+        sk.validate_patterns().unwrap();
+    }
+
+    // Saving a design while a group is open with a newly added pattern inside it must still pass
+    // format validation and close/capture cleanly on reopen.
+    let mut open_save = new_sketch();
+    let open_made = plate_group(&mut open_save, "fixed");
+    let open_gid = open_made["group"].as_str().unwrap().to_string();
+    run(&mut open_save, "sketch.group.open", json!({"group": &open_gid}));
+    run(&mut open_save, "sketch.pattern.rectangular", json!({"entities": ["c1"], "count": 2, "spacing": 8}));
+    let reopened_doc = solidcraft_doc::format::read(&open_save.doc.to_json()).unwrap();
+    let reopened_sk = reopened_doc.sketch(open_save.active_sketch.unwrap()).unwrap();
+    assert!(!reopened_sk.groups[0].is_open(), "saved open group closes on reopen");
+    assert_eq!(reopened_sk.groups[0].patterns.len(), 1, "pattern added while open is captured on reopen");
+    reopened_sk.validate_groups().unwrap();
+    reopened_sk.validate_patterns().unwrap();
 
     let saved = ts.doc.to_json();
     let mut reopened = Session { doc: solidcraft_doc::format::read(&saved).unwrap().into(), active_sketch: ts.active_sketch, ..Default::default() };

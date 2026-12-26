@@ -6559,6 +6559,132 @@ fn a_closed_group_patterns_rectangularly_and_circularly_with_exact_dof() {
         let cp = solved.point(solved.point_index(copy_pid).unwrap()).unwrap();
         assert!(cp.dist(sp + v(0.0, 25.0)) < 1e-7, "copy group shifted by (0, 25): {cp:?} vs {:?}", sp + v(0.0, 25.0));
     }
+
+    // Group created on an existing axis whose member shares an axis endpoint (`make_group_on`):
+    // patterning reuses the copied axis endpoints (exact DOF = 3, zero redundancy) and editing
+    // contents keeps reusing them cleanly.
+    let mut sk = Sketch::new();
+    let axis_i = sk.add_line(v(0.0, 0.0), v(10.0, 0.0), None, None, None).unwrap();
+    let axis_id = sk.curves[axis_i].id.clone();
+    let (ao, _) = sk.curves[axis_i].kind.ends().unwrap();
+    let tip = sk.add_point(v(0.0, 8.0), None).unwrap();
+    let leg_i = sk.add_curve(CurveKind::Line { a: ao, b: tip }, None).unwrap();
+    let leg_id = sk.curves[leg_i].id.clone();
+    let made = sk.make_group_on(std::slice::from_ref(&leg_id), &axis_id, GroupScale::Fixed, None).unwrap();
+    let pat_id = sk.fresh("pat").unwrap();
+    let kind = SketchPatternKind::Rectangular {
+        dir: v(1.0, 0.0),
+        dir2: None,
+        direction: None,
+        direction2: None,
+        count: 2,
+        spacing: 25.0,
+        count2: 1,
+        spacing2: 25.0,
+        alignment: PatternAlignment::Right,
+        alignment2: PatternAlignment::Right,
+        reversed: false,
+        reversed2: false,
+        row: Default::default(),
+        row2: Default::default(),
+    };
+    sk.patterns.push(SketchPattern {
+        id: pat_id,
+        entities: vec![leg_id.clone()],
+        kind: kind.clone(),
+        count_expression: None,
+        instances: vec![],
+        expressions: Default::default(),
+        groups: vec![made.group.clone()],
+    });
+    let idx = sk.patterns.len() - 1;
+    sk.update_pattern(idx, kind).unwrap();
+    let copy_gid = sk.patterns[idx].instances[0].groups[0].1.clone();
+    let copy_group = sk.groups.iter().find(|b| b.id == copy_gid).unwrap();
+    let (copy_ao, _) = sk.curves[sk.curve_index(&copy_group.axis).unwrap()].kind.ends().unwrap();
+    let copy_leg = &sk.curves[sk.curve_index(&copy_group.curves[0]).unwrap()];
+    assert!(copy_leg.kind.point_ids().contains(&copy_ao), "copy member reuses copied axis endpoint");
+    let (_, rep) = same_as_kept_in(&sk);
+    assert!(rep.ok() && rep.dof == 3 && rep.redundant.is_empty(), "{rep:?}");
+
+    // Count-1 mixed pattern `[group, plain]` preserves the plain sibling curve across group edits.
+    let plain_i = sk.add_circle(v(0.0, 20.0), 3.0, None, None).unwrap();
+    let plain_id = sk.curves[plain_i].id.clone();
+    let single_pat_id = sk.fresh("pat").unwrap();
+    sk.patterns.push(SketchPattern {
+        id: single_pat_id.clone(),
+        entities: vec![leg_id.clone(), plain_id.clone()],
+        kind: SketchPatternKind::Rectangular {
+            dir: v(0.0, 1.0),
+            dir2: None,
+            direction: None,
+            direction2: None,
+            count: 1,
+            spacing: 20.0,
+            count2: 1,
+            spacing2: 20.0,
+            alignment: PatternAlignment::Right,
+            alignment2: PatternAlignment::Right,
+            reversed: false,
+            reversed2: false,
+            row: Default::default(),
+            row2: Default::default(),
+        },
+        count_expression: None,
+        instances: vec![],
+        expressions: Default::default(),
+        groups: vec![made.group.clone()],
+    });
+    sk.edit_group(&made.group, None, Some(Some("Renamed".into())), &[], &[]).unwrap();
+    let single = sk.patterns.iter().find(|p| p.id == single_pat_id).unwrap();
+    assert!(single.entities.contains(&plain_id), "count-1 plain sibling must survive group edit: {:?}", single.entities);
+
+    // `sync_group_sources` is atomic: a collapsed pattern group leaves an earlier text group's
+    // link source unchanged when sync returns `false`.
+    let mut atomic = text_sketch("AB", v(0.0, 0.0), 8.0);
+    let tcurve = atomic.curves[0].id.clone();
+    let tmade = atomic.make_group(&[tcurve], GroupScale::Fixed, None, None).unwrap();
+    let p_seed = atomic.add_circle(v(40.0, 0.0), 2.0, None, None).unwrap();
+    let p_seed_id = atomic.curves[p_seed].id.clone();
+    let pid = atomic.fresh("pat").unwrap();
+    let pkind = SketchPatternKind::Rectangular {
+        dir: v(1.0, 0.0),
+        dir2: None,
+        direction: None,
+        direction2: None,
+        count: 2,
+        spacing: 10.0,
+        count2: 1,
+        spacing2: 10.0,
+        alignment: PatternAlignment::Right,
+        alignment2: PatternAlignment::Right,
+        reversed: false,
+        reversed2: false,
+        row: Default::default(),
+        row2: Default::default(),
+    };
+    atomic.patterns.push(SketchPattern {
+        id: pid,
+        entities: vec![p_seed_id.clone()],
+        kind: pkind.clone(),
+        count_expression: None,
+        instances: vec![],
+        expressions: Default::default(),
+        groups: vec![],
+    });
+    let pi = atomic.patterns.len() - 1;
+    atomic.update_pattern(pi, pkind).unwrap();
+    let pmade = atomic.make_group(&[p_seed_id], GroupScale::Free, None, None).unwrap();
+    // Move the text group's axis so `sync_group_texts` would mutate `links`, while collapsing the
+    // second group's axis to zero length so `sync_group_patterns` rejects.
+    let (to, tx) = atomic.curves[atomic.curve_index(&tmade.axis).unwrap()].kind.ends().unwrap();
+    atomic.points[to].pos += v(5.0, 0.0);
+    atomic.points[tx].pos += v(5.0, 0.0);
+    let (po, px) = atomic.curves[atomic.curve_index(&pmade.axis).unwrap()].kind.ends().unwrap();
+    atomic.points[px].pos = atomic.points[po].pos;
+    let links_before = atomic.links.clone();
+    assert!(!atomic.sync_group_sources(), "collapsed axis must fail sync_group_sources");
+    assert_eq!(atomic.links, links_before, "failed sync_group_sources must roll back earlier text link changes");
 }
 
 /// Saved `GroupPattern` entries and patterned groups (`SketchPattern::groups` /

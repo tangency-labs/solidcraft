@@ -866,6 +866,7 @@ impl Sketch {
         let loose = self.loose_points(&b);
         let saved_length = self.axis_length(&b).filter(|l| l.is_finite() && *l > 0.0).unwrap_or(b.length);
         let saved_held = b.held.clone();
+        let old_curves = b.curves.clone();
         let group_id = b.id.clone();
         let mut next = b.clone();
         if self.capture(&mut next, &members, &loose).is_ok() {
@@ -874,13 +875,21 @@ impl Sketch {
                 next.length = saved_length;
             }
             if check_group(&next).is_ok() {
+                let has_copies = !self.patterns_of_seed_group(&group_id).is_empty();
+                let backup = has_copies.then(|| self.clone());
                 self.rescale_held(index);
                 if let Some(slot) = self.groups.get_mut(index) {
                     *slot = next;
                 } else {
+                    if let Some(prev) = backup {
+                        *self = prev;
+                    }
                     return false;
                 }
-                if !self.patterns_of_seed_group(&group_id).is_empty() && self.sync_patterned_group_copies(&group_id).is_err() {
+                if has_copies && self.sync_patterned_group_copies(&group_id, Some(&old_curves), None).is_err() {
+                    if let Some(prev) = backup {
+                        *self = prev;
+                    }
                     return false;
                 }
                 return true;
@@ -1733,8 +1742,11 @@ impl Sketch {
         if !self.sync_group_sources() {
             return Err(SketchError::Invalid("group pose or size would be out of range".into()));
         }
+        let has_copies = !self.patterns_of_seed_group(id).is_empty();
+        let backup = has_copies.then(|| self.clone());
         self.rescale_held(index);
         let mut group = self.groups.get(index).cloned().ok_or_else(|| SketchError::Unknown(id.into()))?;
+        let old_curves = group.curves.clone();
         let old_held = group.held.clone();
         let old_patterns = group.patterns.clone();
         if let Some(s) = scale {
@@ -1796,8 +1808,11 @@ impl Sketch {
         let pat_released = self.release_patterns(&gone_patterns);
         released.restored.extend(pat_released.restored);
         released.dropped.extend(pat_released.dropped);
-        if !self.patterns_of_seed_group(id).is_empty() {
-            self.sync_patterned_group_copies(id)?;
+        if has_copies && let Err(err) = self.sync_patterned_group_copies(id, Some(&old_curves), None) {
+            if let Some(prev) = backup {
+                *self = prev;
+            }
+            return Err(err);
         }
         let origin = self.group_origin(&group);
         Ok((GroupMade { group: group.id, axis: group.axis, origin, held: group.held }, released))
@@ -2084,16 +2099,22 @@ impl Sketch {
                 }
             }
         }
+        let outside_curves: Option<HashSet<String>> = b.open.as_ref().map(|o| o.outside.iter().cloned().collect());
         let mut group = b.clone();
         self.capture(&mut group, &members, &loose)?;
         group.open = None;
         check_group(&group)?;
         let made = GroupMade { group: group.id.clone(), axis: group.axis.clone(), origin: self.group_origin(&group), held: group.held.clone() };
+        let has_copies = !self.patterns_of_seed_group(id).is_empty();
+        let backup = has_copies.then(|| self.clone());
         if let Some(slot) = self.groups.get_mut(index) {
             *slot = group;
         }
-        if !self.patterns_of_seed_group(id).is_empty() {
-            self.sync_patterned_group_copies(id)?;
+        if has_copies && let Err(err) = self.sync_patterned_group_copies(id, None, outside_curves.as_ref()) {
+            if let Some(prev) = backup {
+                *self = prev;
+            }
+            return Err(err);
         }
         Ok(GroupClosed { made: Some(made), added, left_out })
     }
@@ -2101,9 +2122,18 @@ impl Sketch {
     /// Propagate edits of closed seed group `seed_id` (changed shape, added/removed curves,
     /// rebuilt text outlines, scale or name) to every copy group created by patterns of `seed_id`,
     /// preserving surviving copy curve and point ids and walking chained group patterns via BFS.
-    pub(crate) fn sync_patterned_group_copies(&mut self, seed_id: &str) -> Result<()> {
+    pub(crate) fn sync_patterned_group_copies(
+        &mut self,
+        seed_id: &str,
+        old_seed_curves_hint: Option<&[String]>,
+        outside_curves_hint: Option<&HashSet<String>>,
+    ) -> Result<()> {
         let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::from([seed_id.to_string()]);
         let mut visited: HashSet<String> = HashSet::from([seed_id.to_string()]);
+        let mut old_curves_by_group: HashMap<String, Vec<String>> = HashMap::new();
+        if let Some(old) = old_seed_curves_hint {
+            old_curves_by_group.insert(seed_id.to_string(), old.to_vec());
+        }
         while let Some(cur_seed) = queue.pop_front() {
             let Some(seed_group) = self.groups.iter().find(|b| b.id == cur_seed && !b.is_open()).cloned() else {
                 continue;
@@ -2126,13 +2156,11 @@ impl Sketch {
                     .filter_map(|g| self.groups.iter().find(|b| b.id == *g))
                     .flat_map(|b| b.curves.iter().cloned())
                     .collect();
-                let copy_groups_in_first: HashSet<String> =
-                    pat.instances.first().into_iter().flat_map(|i| i.groups.iter().map(|(_, c)| c.clone())).collect();
                 let first_copy_of_cur = pat.instances.first().and_then(|i| i.groups.iter().find(|(s, _)| s == &cur_seed).map(|(_, c)| c.clone()));
                 // The first instance pairs `pat.entities` curves 1-to-1 with `instance.curves`,
                 // so any curve of `pat.entities` whose paired copy curve sits in `first_copy_of_cur`
-                // belonged to `cur_seed`. When `count == 1` (`instances` empty), rebuild directly
-                // from `seed_group.curves` plus any other seed groups and plain entities.
+                // belonged to `cur_seed`. When `count == 1` (`instances` empty), use the caller's
+                // exact prior curves or outside-group set so plain sibling entities are preserved.
                 let old_seed_curves: Vec<String> = if let (Some(inst0), Some(copy0_id)) = (pat.instances.first(), &first_copy_of_cur)
                     && let Some(copy0) = self.groups.iter().find(|b| b.id == *copy0_id)
                 {
@@ -2146,10 +2174,26 @@ impl Sketch {
                         .map(|(seed_cid, _)| (*seed_cid).clone())
                         .collect();
                     if paired.len() != copy0.curves.len() {
-                        // Fallback: slice by copy group order if any entity id wasn't paired above.
-                        paired = ent_curves.iter().filter(|e| !other_seed_curves.contains(e.as_str())).map(|e| (*e).clone()).collect();
+                        paired = ent_curves
+                            .iter()
+                            .filter(|e| {
+                                !other_seed_curves.contains(e.as_str())
+                                    && (cur_seed != seed_id || outside_curves_hint.is_none_or(|out| !out.contains(e.as_str())))
+                            })
+                            .map(|e| (*e).clone())
+                            .collect();
                     }
                     paired
+                } else if let Some(old) = old_curves_by_group.get(&cur_seed) {
+                    old.clone()
+                } else if cur_seed == seed_id
+                    && let Some(outside) = outside_curves_hint
+                {
+                    pat.entities
+                        .iter()
+                        .filter(|e| !other_seed_curves.contains(e.as_str()) && !outside.contains(e.as_str()) && self.point_index(e).is_none())
+                        .cloned()
+                        .collect()
                 } else {
                     pat.entities.iter().filter(|e| !other_seed_curves.contains(e.as_str()) && self.point_index(e).is_none()).cloned().collect()
                 };
@@ -2175,42 +2219,55 @@ impl Sketch {
                     .axis_frame(&seed_group.axis)
                     .ok_or_else(|| SketchError::Invalid(format!("group {} has no valid axis", seed_group.label())))?;
                 let seed_inv = seed_frame.inverse();
+                let (seed_o_id, seed_x_id) = self
+                    .curve_index(&seed_group.axis)
+                    .and_then(|a| self.curves.get(a))
+                    .and_then(|c| c.kind.ends())
+                    .and_then(|(o, x)| Some((self.points.get(o)?.id.clone(), self.points.get(x)?.id.clone())))
+                    .ok_or_else(|| SketchError::Invalid(format!("group {} has no valid axis", seed_group.label())))?;
 
-                let mut seed_curve_indices: Vec<usize> = seed_group.curves.iter().filter_map(|id| self.curve_index(id)).collect();
-                let spline_ids: std::collections::BTreeSet<String> = seed_curve_indices
+                // Collect stable string ids (not `usize` indices, which compact as each copy drops
+                // deleted curves/points).
+                let mut seed_curve_ids: Vec<String> = seed_group.curves.iter().filter(|id| self.curve_index(id).is_some()).cloned().collect();
+                let spline_ids: std::collections::BTreeSet<String> = seed_curve_ids
                     .iter()
-                    .filter_map(|ci| self.curves.get(*ci))
+                    .filter_map(|id| self.curve_index(id).and_then(|ci| self.curves.get(ci)))
                     .filter(|c| matches!(c.kind, CurveKind::Spline { .. }))
                     .map(|c| c.id.clone())
                     .collect();
-                let mut seen_cs: std::collections::BTreeSet<usize> = seed_curve_indices.iter().copied().collect();
-                let seed_guides: Vec<usize> = self
+                let mut seen_cids: HashSet<String> = seed_curve_ids.iter().cloned().collect();
+                let seed_guide_ids: Vec<String> = self
                     .curves
                     .iter()
-                    .enumerate()
-                    .filter_map(|(ci, c)| c.spline_guide_owner().is_some_and(|p| spline_ids.contains(p)).then_some(ci))
-                    .filter(|ci| seen_cs.insert(*ci))
+                    .filter(|c| c.spline_guide_owner().is_some_and(|p| spline_ids.contains(p)))
+                    .map(|c| c.id.clone())
+                    .filter(|id| seen_cids.insert(id.clone()))
                     .collect();
-                seed_curve_indices.extend(seed_guides);
-                let seed_loose_ps: Vec<usize> = seed_group.loose.iter().filter_map(|id| self.point_index(id)).collect();
-                let mut seed_pts: Vec<usize> = Vec::new();
-                for &ci in &seed_curve_indices {
-                    if let Some(c) = self.curves.get(ci) {
+                seed_curve_ids.extend(seed_guide_ids);
+
+                let mut seed_pt_ids: Vec<String> = Vec::new();
+                let mut seen_pids: HashSet<String> = HashSet::new();
+                for cid in &seed_curve_ids {
+                    if let Some(ci) = self.curve_index(cid)
+                        && let Some(c) = self.curves.get(ci)
+                    {
                         for p in c.kind.point_ids() {
-                            if !seed_pts.contains(&p) {
-                                seed_pts.push(p);
+                            if let Some(pid) = self.points.get(p).map(|pt| pt.id.clone())
+                                && seen_pids.insert(pid.clone())
+                            {
+                                seed_pt_ids.push(pid);
                             }
                         }
                     }
                 }
-                for p in seed_loose_ps {
-                    if !seed_pts.contains(&p) {
-                        seed_pts.push(p);
+                for pid in &seed_group.loose {
+                    if self.point_index(pid).is_some() && seen_pids.insert(pid.clone()) {
+                        seed_pt_ids.push(pid.clone());
                     }
                 }
 
-                // Collect curves and points across all instances to update cleanly.
-                let _ = &copy_groups_in_first;
+                // Update every instance cleanly, resolving fresh indices from stable ids on each
+                // pass so removals in an earlier instance never invalidate a later one.
                 for inst_idx in 0..pat.instances.len() {
                     let Some(copy_id) =
                         pat.instances.get(inst_idx).and_then(|inst| inst.groups.iter().find(|(s, _)| s == &cur_seed)).map(|(_, c)| c.clone())
@@ -2220,8 +2277,15 @@ impl Sketch {
                     let Some(copy_group) = self.groups.iter().find(|b| b.id == copy_id).cloned() else {
                         continue;
                     };
+                    old_curves_by_group.insert(copy_id.clone(), copy_group.curves.clone());
                     let (copy_frame, copy_l) = self
                         .axis_frame(&copy_group.axis)
+                        .ok_or_else(|| SketchError::Invalid(format!("group {} has no valid axis", copy_group.label())))?;
+                    let (copy_o_id, copy_x_id) = self
+                        .curve_index(&copy_group.axis)
+                        .and_then(|a| self.curves.get(a))
+                        .and_then(|c| c.kind.ends())
+                        .and_then(|(o, x)| Some((self.points.get(o)?.id.clone(), self.points.get(x)?.id.clone())))
                         .ok_or_else(|| SketchError::Invalid(format!("group {} has no valid axis", copy_group.label())))?;
                     let radius_scale = copy_l / seed_l;
                     let map_pos = |pos: Vec2| -> Vec2 { copy_frame.point(seed_inv.point(pos) * radius_scale) };
@@ -2242,38 +2306,42 @@ impl Sketch {
                         HashMap::new()
                     };
 
-                    // Map every seed point (reusing surviving copy point ids where possible).
+                    // Map every seed point: reuse copied axis endpoints for members sharing an
+                    // axis endpoint (`make_group_on`), and reuse surviving copy member point ids.
                     let mut pt_id_map: HashMap<String, String> = HashMap::new();
                     let mut reused_pts: HashSet<String> = HashSet::new();
-                    for &seed_pi in &seed_pts {
-                        let Some(seed_pt) = self.points.get(seed_pi).cloned() else { continue };
-                        let target = map_pos(seed_pt.pos);
+                    pt_id_map.insert(seed_o_id.clone(), copy_o_id.clone());
+                    pt_id_map.insert(seed_x_id.clone(), copy_x_id.clone());
+                    reused_pts.insert(copy_o_id.clone());
+                    reused_pts.insert(copy_x_id.clone());
+                    for seed_pid in &seed_pt_ids {
+                        if pt_id_map.contains_key(seed_pid) {
+                            continue;
+                        }
+                        let Some(seed_pos) = self.point_index(seed_pid).and_then(|pi| self.point(pi)) else { continue };
+                        let target = map_pos(seed_pos);
                         if !in_range(target) {
                             return Err(SketchError::Invalid("pattern point is out of range".into()));
                         }
-                        if let Some(copy_pid) = existing_pt_by_seed.get(&seed_pt.id)
+                        if let Some(copy_pid) = existing_pt_by_seed.get(seed_pid)
                             && let Some(qi) = self.point_index(copy_pid)
                             && let Some(slot) = self.points.get_mut(qi)
                         {
                             slot.pos = target;
-                            pt_id_map.insert(seed_pt.id.clone(), copy_pid.clone());
+                            pt_id_map.insert(seed_pid.clone(), copy_pid.clone());
                             reused_pts.insert(copy_pid.clone());
                         } else {
                             let qi = self.add_point(target, None)?;
                             let copy_pid = self.points.get(qi).map(|p| p.id.clone()).unwrap_or_default();
-                            pt_id_map.insert(seed_pt.id.clone(), copy_pid);
+                            pt_id_map.insert(seed_pid.clone(), copy_pid);
                         }
                     }
 
                     // Resolve current point index map: seed point index -> copy point index.
                     let pt_index_by_id: HashMap<&str, usize> = self.points.iter().enumerate().map(|(i, p)| (p.id.as_str(), i)).collect();
-                    let seed_to_copy_pi: HashMap<usize, usize> = seed_pts
+                    let seed_to_copy_pi: HashMap<usize, usize> = pt_id_map
                         .iter()
-                        .filter_map(|&pi| {
-                            let sid = self.points.get(pi).map(|p| p.id.as_str())?;
-                            let cid = pt_id_map.get(sid)?;
-                            Some((pi, *pt_index_by_id.get(cid.as_str())?))
-                        })
+                        .filter_map(|(sid, cid)| Some((*pt_index_by_id.get(sid.as_str())?, *pt_index_by_id.get(cid.as_str())?)))
                         .collect();
 
                     // Map every seed curve (reusing surviving copy curve ids in place).
@@ -2281,8 +2349,8 @@ impl Sketch {
                     let mut reused_curves: HashSet<String> = HashSet::new();
                     let mut new_curves_to_push: Vec<crate::model::Curve> = Vec::new();
                     let mut updates_in_place: Vec<(String, crate::model::Curve)> = Vec::new();
-                    for &seed_ci in &seed_curve_indices {
-                        let Some(sc) = self.curves.get(seed_ci).cloned() else { continue };
+                    for seed_cid in &seed_curve_ids {
+                        let Some(sc) = self.curve_index(seed_cid).and_then(|ci| self.curves.get(ci)).cloned() else { continue };
                         let mut kind = sc.kind.clone();
                         kind.map_points(&|p| seed_to_copy_pi.get(&p).copied().unwrap_or(p));
                         match &mut kind {
@@ -2415,12 +2483,11 @@ impl Sketch {
 
                         let mut next_inst_points: Vec<(String, String)> =
                             inst.points.iter().filter(|(_, q)| !old_copy_pts_set.contains(q)).cloned().collect();
-                        for &seed_pi in &seed_pts {
-                            if let Some(sid) = self.points.get(seed_pi).map(|p| p.id.clone())
-                                && let Some(cid) = pt_id_map.get(&sid)
+                        for seed_pid in &seed_pt_ids {
+                            if let Some(cid) = pt_id_map.get(seed_pid)
                                 && !next_inst_points.iter().any(|(_, q)| q == cid)
                             {
-                                next_inst_points.push((sid, cid.clone()));
+                                next_inst_points.push((seed_pid.clone(), cid.clone()));
                             }
                         }
                         inst.points = next_inst_points;

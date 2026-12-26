@@ -7907,6 +7907,10 @@ fn scale_dimensions(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, curves:
                 return false;
             }
             if let ConstraintKind::PatternSpacing { pattern, .. } = &c.kind {
+                // `sync_group_sources` already scaled unparameterized carried pattern spacings.
+                if c.param.is_none() && sk.is_closed_group_pattern(pattern) {
+                    return false;
+                }
                 return sk.patterns.iter().find(|p| p.id == *pattern).is_some_and(|pat| {
                     !pat.instances.is_empty()
                         && pat.entities.iter().all(|id| {

@@ -3083,9 +3083,8 @@ fn grouped_pattern_offers_make_group_hides_pattern_edits_and_glyphs_while_closed
         let state = h.app.session.model.state();
         let ss = state.sketch(sid).unwrap();
         let ci = ss.sketch.curve_index(&copy_curve).unwrap();
-        let (a, b) = ss.sketch.curves[ci].kind.ends().unwrap();
-        let (pa, pb) = (ss.sketch.point(a).unwrap(), ss.sketch.point(b).unwrap());
-        let w = ss.plane.to_world(pa + (pb - pa) * 0.3);
+        let p = ss.sketch.curves[ci].kind.point_ids()[0];
+        let w = ss.plane.to_world(ss.sketch.point(p).unwrap());
         [w.x, w.y, w.z]
     };
     let is_open = |h: &Harness| h.app.session.doc.sketch(sid).unwrap().groups.iter().find(|g| g.id == group).is_some_and(|g| g.is_open());
