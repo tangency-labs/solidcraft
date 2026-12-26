@@ -1,0 +1,26 @@
+{
+  "en": {
+    "clipboard.copy_face": "To copy a face, use Offset Surface with a distance of 0"
+  },
+  "ar": {
+    "clipboard.copy_face": "لنسخ وجه، استخدم «إزاحة سطح» بمسافة 0"
+  },
+  "de": {
+    "clipboard.copy_face": "Um eine Fläche zu kopieren, „Offsetfläche“ mit Abstand 0 verwenden"
+  },
+  "he": {
+    "clipboard.copy_face": "כדי להעתיק פאה, השתמש ב„היסט משטח” עם מרחק 0"
+  },
+  "ja": {
+    "clipboard.copy_face": "面をコピーするには、「オフセットサーフェス」を距離 0 で使用してください"
+  },
+  "ko": {
+    "clipboard.copy_face": "면을 복사하려면 거리 0으로 '오프셋 서피스'를 사용하세요"
+  },
+  "vi": {
+    "clipboard.copy_face": "Để sao chép một bề mặt, hãy dùng Tạo mặt song song cách đều (Offset Surface) với khoảng cách 0"
+  },
+  "zh": {
+    "clipboard.copy_face": "要复制面，请使用“偏移曲面”并将距离设为 0"
+  }
+}
