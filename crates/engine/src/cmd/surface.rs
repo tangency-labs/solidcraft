@@ -10584,7 +10584,8 @@ mod tests {
         check(&opened, "checked again");
         check(&untrim_reopened(&opened), "built from nothing");
         let params = json!({"face": {"body": body, "point": face}, "in_place": true, "outer": true});
-        run(&mut opened, "timeline.redefine", json!({"feature": untrim_in(&opened).0, "command": "surface.untrim", "params": params}));
+        let feature = untrim_in(&opened).0;
+        run(&mut opened, "timeline.redefine", json!({"feature": feature, "command": "surface.untrim", "params": params}));
         check(&opened, "edited");
         run(&mut opened, "edit.undo", json!({}));
         check(&opened, "edit undone");
@@ -10606,7 +10607,8 @@ mod tests {
         ] {
             let mut s = untrim_comes_out_as_saved(file, body, face, faces, whole + disc);
             let params = json!({"face": {"body": body, "point": face}, "in_place": true, "outer": true, "merge_sewn": true});
-            run(&mut s, "timeline.redefine", json!({"feature": untrim_in(&s).0, "command": "surface.untrim", "params": params}));
+            let feature = untrim_in(&s).0;
+            run(&mut s, "timeline.redefine", json!({"feature": feature, "command": "surface.untrim", "params": params}));
             assert!((area(&s, body) - whole).abs() < 1e-6, "{file}, merged: {}", area(&s, body));
             assert_eq!(s.world_state().unwrap().body(body).unwrap().body.face_count(), faces - 1, "{file}, merged");
             assert_eq!(untrim_in(&s).1["merge_sewn"], json!(true), "{file}, merged");
