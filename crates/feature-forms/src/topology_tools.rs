@@ -1,5 +1,6 @@
 //! Bounded quad topology tools independent of document and viewport state.
 use super::{Cage, Result, bad, key, symmetry::Symmetry};
+use cad_geom::{loop_flatten::newell_plane, plane_geom::farthest_from_plane, ring::Ring};
 use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -196,6 +197,67 @@ impl Cage {
         let first = parts.pop().ok_or_else(|| bad("missing first seam region"))?;
         Ok([first, second])
     }
+    /// `ring` (points of `other`) turned to start where its points lie nearest to those of `a`, and
+    /// the sum of the squared distances there.
+    fn nearest_pairing(&self, a: &[usize], other: &Self, ring: &[usize]) -> Result<(Vec<usize>, f64)> {
+        let mut best = (0, f64::INFINITY);
+        for offset in 0..ring.len() {
+            let mut score = 0.0;
+            for (&v, &w) in a.iter().zip(ring.iter().cycle().skip(offset)) {
+                score += (self.point(v)? - other.point(w)?).len2();
+            }
+            if score < best.1 {
+                best = (offset, score);
+            }
+        }
+        let mut ring = ring.to_vec();
+        ring.rotate_left(best.0);
+        Ok((ring, best.1))
+    }
+    /// Whether the seam halfway between the paired rings `a` and `b` encloses next to nothing beside
+    /// the openings. Between two openings that meet at an angle it encloses the sine of half that
+    /// angle, so 5 % is an angle of about 6 degrees.
+    fn seam_folds_flat(&self, a: &[usize], other: &Self, b: &[usize]) -> Result<bool> {
+        let first = a.iter().map(|&v| self.point(v)).collect::<Result<Vec<_>>>()?;
+        let second = b.iter().map(|&v| other.point(v)).collect::<Result<Vec<_>>>()?;
+        let seam: Vec<_> = first.iter().zip(&second).map(|(&p, &q)| (p + q) * 0.5).collect();
+        let area = |ring: Vec<Vec3>| Ring::new(ring).area_vector().len();
+        Ok(area(seam) < 0.05 * area(first).min(area(second)))
+    }
+    /// Whether the faces joined to the free `edge` all lie in the plane of its opening `ring`: a flat
+    /// sheet has no inside, so turning it over changes nothing but its winding.
+    fn is_flat_beside(&self, ring: &[usize], edge: [usize; 2]) -> Result<bool> {
+        let ring = ring.iter().map(|&v| self.point(v)).collect::<Result<Vec<_>>>()?;
+        let Some((centre, normal)) = newell_plane(&ring) else { return Ok(false) };
+        let size = ring.iter().map(|&p| (p - centre).len()).fold(0.0, f64::max);
+        let mut sheet = Vec::new();
+        for id in self.faces_joined_to(edge)? {
+            for &v in self.faces.get(id).ok_or_else(|| bad("missing Weld face"))? {
+                sheet.push(self.point(v)?);
+            }
+        }
+        Ok(farthest_from_plane(centre, normal, sheet).is_some_and(|(distance, ..)| distance <= 1e-6 * size))
+    }
+    /// The faces that reach `edge` across shared edges.
+    fn faces_joined_to(&self, edge: [usize; 2]) -> Result<BTreeSet<usize>> {
+        let topology = self.topology()?;
+        let mut neighbours: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for e in &topology.edges {
+            if let [f, g] = *e.faces.as_slice() {
+                neighbours.entry(f).or_default().push(g);
+                neighbours.entry(g).or_default().push(f);
+            }
+        }
+        let seed = topology.lookup.get(&key(edge[0], edge[1])).and_then(|&id| topology.edges.get(id));
+        let mut pending = seed.ok_or_else(|| bad("select a free boundary edge on each Form"))?.faces.clone();
+        let mut joined = BTreeSet::new();
+        while let Some(face) = pending.pop() {
+            if joined.insert(face) {
+                pending.extend(neighbours.get(&face).into_iter().flatten());
+            }
+        }
+        Ok(joined)
+    }
     /// Join equal free openings by identifying their controls; no extra faces
     /// are introduced. Both cages must already use the same coordinate frame.
     pub fn weld_openings(&self, other: &Self, first_edge: [usize; 2], second_edge: [usize; 2]) -> Result<Self> {
@@ -215,18 +277,19 @@ impl Cage {
         if a.len() != b.len() || a.len() > 256 {
             return Err(bad("Weld requires equal openings within256 controls"));
         }
-        b.reverse();
-        let mut best = (0, f64::INFINITY);
-        for offset in 0..b.len() {
-            let mut score = 0.0;
-            for (i, &v) in a.iter().enumerate() {
-                score += (self.point(v)? - other.point(b[(i + offset) % b.len()])?).len2();
-            }
-            if score < best.1 {
-                best = (offset, score);
-            }
-        }
-        b.rotate_left(best.0);
+        // Matching outward windings run opposite ways around their openings, so `other`'s opening is
+        // reversed. Two openings wound the same way round (an open Form Face under a bottomless Box)
+        // pair unreversed instead, and the part of `other` that borders `b` is turned over so the
+        // welded cage keeps one winding (#40506).
+        let reversed: Vec<_> = b.iter().rev().copied().collect();
+        let (crossed, crossed_score) = self.nearest_pairing(&a, other, &reversed)?;
+        let (same_way, same_way_score) = self.nearest_pairing(&a, other, &b)?;
+        // How near the corners are doesn't settle it alone: two Forms that meet at a sharp angle
+        // are nearer unreversed too, but both already face outwards.
+        let flip = same_way_score < crossed_score
+            && (self.seam_folds_flat(&a, other, &crossed)? || self.is_flat_beside(&a, first_edge)? || other.is_flat_beside(&b, second_edge)?);
+        b = if flip { same_way } else { crossed };
+        let flipped_faces = if flip { other.faces_joined_to(second_edge)? } else { BTreeSet::new() };
         let mut out = self.clone();
         let mut remap: BTreeMap<_, _> = b.iter().copied().zip(a.iter().copied()).collect();
         for (&source, &target) in &remap {
@@ -239,8 +302,11 @@ impl Cage {
             }
         }
         let mut existing: BTreeSet<_> = self.faces.iter().map(|f| f.iter().copied().collect::<BTreeSet<_>>()).collect();
-        for face in &other.faces {
-            let face: Vec<_> = face.iter().map(|id| remap.get(id).copied().ok_or_else(|| bad("missing Weld remap"))).collect::<Result<_>>()?;
+        for (face_id, face) in other.faces.iter().enumerate() {
+            let mut face: Vec<_> = face.iter().map(|id| remap.get(id).copied().ok_or_else(|| bad("missing Weld remap"))).collect::<Result<_>>()?;
+            if flipped_faces.contains(&face_id) {
+                face.reverse();
+            }
             if !existing.insert(face.iter().copied().collect()) {
                 return Err(bad("Weld would create faces with identical controls"));
             }

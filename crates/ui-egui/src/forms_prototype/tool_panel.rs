@@ -1883,6 +1883,71 @@ mod tests {
         assert!(!matching(&app));
     }
     #[test]
+    fn pipe_ribbon_sends_the_end_shapes_and_reopens_with_the_forms_own() {
+        use solidcraft_feature_forms::pipe_network::EndShape;
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.session.execute("sketch.create", &json!({"plane":"XY","name":"Rod"})).unwrap();
+        app.session.execute("sketch.line", &json!({"points":[[0,0],[40,0]]})).unwrap();
+        app.session.execute("sketch.finish", &json!({})).unwrap();
+        app.start("form.pipe");
+        assert!(matching(&app));
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        // The rows open on the default and send it by name.
+        assert_eq!(pipe_panel::ends_for_test(&state), [EndShape::Soft; 2]);
+        let given = params(&app, &state).unwrap();
+        assert_eq!((&given["pipe"]["start"], &given["pipe"]["end"]), (&json!("soft"), &json!("soft")));
+        pipe_panel::set_ends_for_test(&mut state, [EndShape::Point, EndShape::Open]);
+        let given = params(&app, &state).unwrap();
+        assert_eq!((&given["pipe"]["start"], &given["pipe"]["end"]), (&json!("point"), &json!("open")));
+        app.forms_prototype.tool_panel = Some(state);
+        let revision = app.session.forms_prototype.as_ref().unwrap().revision;
+        let prepared = app.session.scratch().compute_commands(&[("form.prototype.tool.preview".into(), given.clone())], None).unwrap();
+        inject(&mut app, revision, given, prepared);
+        tick(&mut app);
+        // The preview: a creased tip control one radius before the start, and the end left open.
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        assert_eq!(form.cage.vertex_creases.len(), 1);
+        assert!(form.control_positions()[form.cage.vertex_creases[0].vertex].dist(Vec3::new(-5.0, 0.0, 0.0)) < 1e-9);
+        assert_eq!(form.cage.boundary_loops().unwrap().len(), 1);
+        assert!(run(&mut app, "form.prototype.tool.apply", json!({})));
+        let settings = &app.session.forms_prototype.as_ref().unwrap().pipe.as_ref().unwrap().settings;
+        assert_eq!([settings.start, settings.end], [EndShape::Point, EndShape::Open]);
+        // Pipe settings opens the panel on the Form's own shapes.
+        start(&mut app, Mode::Pipe);
+        let state = app.forms_prototype.tool_panel.take().unwrap();
+        assert_eq!(pipe_panel::ends_for_test(&state), [EndShape::Point, EndShape::Open]);
+        let given = params(&app, &state).unwrap();
+        assert_eq!((&given["pipe"]["start"], &given["pipe"]["end"]), (&json!("point"), &json!("open")));
+        app.forms_prototype.tool_panel = Some(state);
+        cancel(&mut app);
+    }
+    /// The start dot follows the network's word on closure: a line's segment starts at the
+    /// line's first point, a circle's closed loop has no start.
+    #[test]
+    fn pipe_start_dot_marks_an_open_segment_and_not_a_closed_loop() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        let line = app.session.execute("sketch.create", &json!({"plane":"XY","name":"Rod"})).unwrap()["sketch"].as_u64().unwrap();
+        app.session.execute("sketch.line", &json!({"points":[[0,0],[40,0]]})).unwrap();
+        app.session.execute("sketch.finish", &json!({})).unwrap();
+        let circle = app.session.execute("sketch.create", &json!({"plane":"XY","name":"Ring"})).unwrap()["sketch"].as_u64().unwrap();
+        app.session.execute("sketch.circle.center", &json!({"center":[0,50],"radius":10})).unwrap();
+        app.session.execute("sketch.finish", &json!({})).unwrap();
+
+        app.session.execute("form.pipe", &json!({"sketch":line,"diameter":4})).unwrap();
+        let segments = &app.session.forms_prototype.as_ref().unwrap().pipe_segments;
+        assert_eq!(segments.len(), 1);
+        assert!(!segments[0].closed);
+        let start = pipe_panel::start_dot_for_test(&app, 0).expect("an open segment has a start");
+        assert!(start.dist(Vec3::ZERO) < 1e-9, "{start:?}");
+        app.session.execute("form.prototype.close", &json!({})).unwrap();
+
+        app.session.execute("form.pipe", &json!({"sketch":circle,"diameter":4})).unwrap();
+        let segments = &app.session.forms_prototype.as_ref().unwrap().pipe_segments;
+        assert_eq!(segments.len(), 1);
+        assert!(segments[0].closed);
+        assert_eq!(pipe_panel::start_dot_for_test(&app, 0), None);
+    }
+    #[test]
     fn extrude_ribbon_previews_a_sketch_profile_with_expression_fields_and_cancels_to_its_source() {
         let mut app = SolveApp::new(Default::default(), Default::default());
         app.session.execute("sketch.create", &json!({"plane":"XY","name":"Plate"})).unwrap();

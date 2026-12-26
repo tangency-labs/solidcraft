@@ -2622,6 +2622,7 @@ fn sheet_fill_profiles_refuse_equation_metadata_without_disabling_sketch_inspect
         variable_unit: solidcraft_sketch::VariableUnit::Number,
         tolerance: 0.01,
         radians_trig: false,
+        units: None,
     });
     let before = s.doc.clone();
     let history = (s.undo.len(), s.redo.len(), s.evaluations);
@@ -4681,6 +4682,31 @@ fn sheet_batch_dimensioned_creation_respects_paper_units_and_owner() {
     }
 }
 
+/// #38824: a centre arc drawn with a radius on a drawing sheet says where it ends with that radius,
+/// as one in a model sketch does, and warns only when that is not the end given.
+#[test]
+fn sheet_centre_arc_with_a_radius_says_where_it_ends() {
+    // The radius the arc was drawn with keeps it where it is; another one moves its end.
+    for (radius, warns) in [(10, false), (20, true)] {
+        let (mut s, drawing, sketch, _) = sheet_editor();
+        let out = run(
+            &mut s,
+            "sketch.draw.dimensioned",
+            json!({
+                "command": "sketch.arc.center_point", "params": {"center": [0, 0], "start": [10, 0], "end": [0, 10], "connect": false},
+                "dimensions": {"radius": radius}
+            }),
+        );
+        let arc = out["curves"][0].as_str().unwrap();
+        let drawn = &s.doc.drawing(drawing).unwrap().sheet_sketch(sketch).unwrap().sketch;
+        let at = drawn.point(drawn.resolve_point(&format!("{arc}.end")).unwrap()).unwrap();
+        for (told, is) in [(&out["end"][0], at.x), (&out["end"][1], at.y)] {
+            assert!((told.as_f64().unwrap() - is).abs() < 1e-6, "{radius}: {out}");
+        }
+        assert_eq!(out.get("warnings").is_some(), warns, "{radius}: {out}");
+    }
+}
+
 /// Wrong target and unadmitted record families never borrow active model geometry.
 #[test]
 fn sheet_batch_modify_refuses_foreign_owner_and_unpersisted_families_atomically() {
@@ -5706,6 +5732,86 @@ fn a_drawing_file_opens_on_the_design_it_draws_and_saves_back_to_its_file() {
     // Opened again on the same design, the drawing is the one already there.
     let again = run(&mut opened, "drawing.open_file", json!({"path": file}));
     assert_eq!((opened.doc.drawings.len(), &again["drawing"]), (1, &made["id"]));
+}
+
+/// What a save to the design's own file `part` says when that can't be written: a folder has its
+/// name meanwhile. A Save As writes no drawing file, so it has none to put back (#39388).
+fn refused_own_save(s: &mut Session, part: &str) -> String {
+    let aside = format!("{part}.aside");
+    std::fs::rename(part, &aside).unwrap();
+    std::fs::create_dir(part).unwrap();
+    let why = refused(s, "file.save", json!({"overwrite": true}));
+    std::fs::remove_dir(part).unwrap();
+    std::fs::rename(&aside, part).unwrap();
+    why
+}
+
+/// The design's own file is written after its drawing files. When it can't be written, they are
+/// put back: they would otherwise name a design that was never saved.
+#[test]
+fn a_failed_save_leaves_the_drawing_file_as_it_was() {
+    let folder = Folder::new("drawing-file-failed-save");
+    let (part, file, taken) = (folder.path("bracket.scprt"), folder.path("bracket.scdwg"), folder.path("taken.scprt"));
+    let mut s = design();
+    run(&mut s, "file.save_as", json!({"path": part}));
+    run(&mut s, "drawing.create", json!({"name": "Bracket drawing"}));
+    run(&mut s, "drawing.save_file", json!({"path": file}));
+    run(&mut s, "file.save", json!({}));
+    let before = std::fs::read(&file).unwrap();
+    run(&mut s, "drawing.set", json!({"name": "Renamed"}));
+    // A folder has the name, and a folder that isn't there.
+    std::fs::create_dir(&taken).unwrap();
+    let missing = folder.path("missing/bracket.scprt");
+    for target in [&taken, &missing] {
+        refused(&mut s, "file.save_as", json!({"path": target}));
+        assert_eq!(std::fs::read(&file).unwrap(), before, "{target}: the drawing file is as it was");
+    }
+    refused_own_save(&mut s, &part);
+    assert_eq!(std::fs::read(&file).unwrap(), before, "its own file: the drawing file is as it was");
+    assert!(s.is_dirty() && s.path.as_deref() == Some(part.as_str()), "still to save, to the same file");
+    std::fs::remove_file(&file).unwrap();
+    refused_own_save(&mut s, &part);
+    assert!(!std::path::Path::new(&file).exists(), "a drawing file that was gone is not left behind");
+    run(&mut s, "file.save", json!({}));
+    let saved = solidcraft_io::read_drawing_file(&file).unwrap();
+    assert_eq!((saved.name.as_str(), saved.sources[0].path.as_deref()), ("Renamed", Some("bracket.scprt")));
+}
+
+/// Putting the drawing files back removes the file the save made, not a link to it, leaves a file
+/// that can't be read as it was, and says nothing of a file the save never changed.
+#[cfg(unix)]
+#[test]
+fn a_failed_save_keeps_a_drawing_files_link_and_what_it_cannot_read() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let folder = Folder::new("drawing-file-failed-save-unix");
+    let part = folder.path("bracket.scprt");
+    let (held, link, target) = (folder.path("held"), folder.path("bracket.scdwg"), folder.path("held/bracket.scdwg"));
+    std::fs::create_dir(&held).unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let mut s = design();
+    run(&mut s, "file.save_as", json!({"path": part}));
+    run(&mut s, "drawing.create", json!({"name": "Bracket drawing"}));
+    run(&mut s, "drawing.save_file", json!({"path": link}));
+    run(&mut s, "file.save", json!({}));
+    let mode = |path: &str, mode: u32| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+
+    std::fs::remove_file(&target).unwrap();
+    refused_own_save(&mut s, &part);
+    assert!(std::fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink()), "the link stays");
+    assert!(!std::path::Path::new(&target).exists(), "the file the save made is gone");
+
+    run(&mut s, "file.save", json!({}));
+    let before = std::fs::read(&target).unwrap();
+    run(&mut s, "drawing.set", json!({"name": "Renamed"}));
+    mode(&target, 0o200);
+    refused_own_save(&mut s, &part);
+    mode(&target, 0o600);
+    assert_eq!(std::fs::read(&target).unwrap(), before, "a file that can't be read is not written over");
+
+    mode(&held, 0o500);
+    let why = refused(&mut s, "file.save", json!({}));
+    mode(&held, 0o700);
+    assert!(!why.contains("could not be put back"), "{why}");
 }
 
 /// Save As leaves the drawing file alone (#39388): it still draws the original, also when that was

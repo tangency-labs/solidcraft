@@ -1351,6 +1351,126 @@ mod tests {
         let edge = [cage.faces[0][0], cage.faces[0][1]];
         let error = cage.weld_openings(&opposite, edge, edge).unwrap_err();
         assert!(error.to_string().contains("identical controls"));
+        // Same-winding duplicate plane is also refused instead of folding crosswise.
+        let same_error = cage.weld_openings(&cage, edge, edge).unwrap_err();
+        assert!(same_error.to_string().contains("identical controls"));
+    }
+
+    /// #40506: welding two equal openings that run the same way round (e.g. a 40 × 40 mm Form Face
+    /// under an open 40 × 40 × 20 mm Box) pairs each corner with its matching partner and flips
+    /// the welded component of `other`, instead of crossing corners onto x = 0.
+    #[test]
+    fn boundary_weld_pairs_same_winding_openings_without_crossing_corners() {
+        use cad_values::Vec3;
+        let face = Parameters { kind: "plane".into(), dimensions: [40.0, 40.0, 20.0], segments: [1; 3], ..Default::default() }.build().unwrap();
+        let full_box = Parameters { kind: "box".into(), dimensions: [40.0, 40.0, 20.0], segments: [1; 3], ..Default::default() }.build().unwrap();
+        let bottom = full_box.faces.iter().position(|f| f.iter().all(|&v| full_box.points[v].z < 0.0)).expect("bottom face of box");
+        let mut open_box = full_box.delete_faces(&[bottom]).unwrap();
+        for p in &mut open_box.points {
+            p.z += 13.0;
+        }
+        let edge_of = |c: &super::super::Cage| {
+            let r = c.boundary_loops().unwrap().remove(0);
+            [r[0], r[1]]
+        };
+        // Both orders: box welding face, and face welding box.
+        for (first, second) in [(&open_box, &face), (&face, &open_box)] {
+            let welded = first.weld_openings(second, edge_of(first), edge_of(second)).unwrap();
+            assert_eq!((welded.points.len(), welded.faces.len()), (8, 6));
+            assert!(welded.boundary_loops().unwrap().is_empty());
+            // Seam corners sit at (±20, ±20, 1.5), never collapsed onto x = 0 or y = 0.
+            let seam_pts: Vec<Vec3> = welded.points.iter().copied().filter(|p| (p.z - 1.5).abs() < 1e-9).collect();
+            assert_eq!(seam_pts.len(), 4, "{seam_pts:?}");
+            for p in &seam_pts {
+                assert!((p.x.abs() - 20.0).abs() < 1e-9, "seam x collapsed: {p:?}");
+                assert!((p.y.abs() - 20.0).abs() < 1e-9, "seam y collapsed: {p:?}");
+            }
+        }
+        // An unrelated disconnected component in `other` keeps its own original winding.
+        let mut detached = face.clone();
+        for p in &mut detached.points {
+            p.x += 100.0;
+        }
+        let other = face.disjoint_union(&detached).unwrap();
+        let seed = edge_of(&face);
+        let welded = open_box.weld_openings(&other, edge_of(&open_box), seed).unwrap();
+        assert_eq!(welded.faces.len(), 7);
+        let kept_face = welded.faces.iter().find(|f| f.iter().all(|&v| welded.points[v].x > 50.0)).expect("detached face");
+        let orig_pts: Vec<Vec3> = detached.faces[0].iter().map(|&v| detached.points[v]).collect();
+        let kept_pts: Vec<Vec3> = kept_face.iter().map(|&v| welded.points[v]).collect();
+        assert_eq!(kept_pts, orig_pts, "disconnected component must not be flipped");
+    }
+    /// Two open boxes set as an elbow both face outwards, so neither is turned over, although their
+    /// corners are nearer unreversed below 90 degrees. The boxes mirror each other in x = 0, so the
+    /// seam corners lie on it, at 20 sin(angle / 2) to each side of the middle.
+    #[test]
+    fn boundary_weld_of_a_sharp_elbow_keeps_both_boxes_the_right_way_round() {
+        use cad_values::Vec3;
+        for degrees in [80.0_f64, 60.0] {
+            let (s, c) = cad_geom::det::sin_cos((degrees / 2.0).to_radians());
+            let open_box = |side: f64| {
+                let whole =
+                    Parameters { kind: "box".into(), dimensions: [40.0, 30.0, 60.0], segments: [1; 3], ..Default::default() }.build().unwrap();
+                let end = whole.faces.iter().position(|f| f.iter().all(|&v| whole.points[v].z < 0.0)).unwrap();
+                let mut cage = whole.delete_faces(&[end]).unwrap();
+                for p in &mut cage.points {
+                    // The open end's middle at (side, 0, 0), the box running away along (side s, 0, c).
+                    let (x, z) = (p.x, p.z + 30.0);
+                    *p = Vec3::new(side + c * x + side * s * z, p.y, c * z - side * s * x);
+                }
+                cage
+            };
+            let (first, second) = (open_box(1.0), open_box(-1.0));
+            let edge_of = |cage: &super::super::Cage| {
+                let ring = cage.boundary_loops().unwrap().remove(0);
+                [ring[0], ring[1]]
+            };
+            let welded = first.weld_openings(&second, edge_of(&first), edge_of(&second)).unwrap();
+            assert_eq!((welded.points.len(), welded.faces.len()), (12, 10));
+            assert!(welded.boundary_loops().unwrap().is_empty());
+            for (y, z) in [(-15.0, -20.0 * s), (-15.0, 20.0 * s), (15.0, -20.0 * s), (15.0, 20.0 * s)] {
+                assert!(welded.points.iter().any(|&p| (p - Vec3::new(0.0, y, z)).len() < 1e-9), "{degrees}: no seam corner at {y}, {z}");
+            }
+            // Each half is 30 thick over the quad of its two seam corners and its two far corners,
+            // whose area is half the cross product of its diagonals.
+            let (d1, d2) = ((1.0 + 60.0 * s + 20.0 * c, 60.0 * c - 40.0 * s), (1.0 + 60.0 * s - 20.0 * c, 60.0 * c + 40.0 * s));
+            let want = 2.0 * 30.0 * (d1.0 * d2.1 - d1.1 * d2.0).abs() / 2.0;
+            let got: f64 = welded
+                .faces
+                .iter()
+                .map(|f| {
+                    let p = |i: usize| welded.points[f[i]];
+                    (p(0).dot(p(1).cross(p(2))) + p(0).dot(p(2).cross(p(3)))) / 6.0
+                })
+                .sum();
+            assert!((got - want).abs() < 1e-6 * want, "{degrees}: cage volume {got}, want {want}");
+        }
+    }
+    /// A flat Face has no inside: wound like the box above it and tilted 20 degrees, it is still
+    /// turned over and closes the box without crossing the seam.
+    #[test]
+    fn boundary_weld_turns_a_tilted_flat_face_over() {
+        use cad_values::Vec3;
+        let whole = Parameters { kind: "box".into(), dimensions: [40.0, 40.0, 20.0], segments: [1; 3], ..Default::default() }.build().unwrap();
+        let bottom = whole.faces.iter().position(|f| f.iter().all(|&v| whole.points[v].z < 0.0)).unwrap();
+        let open_box = whole.delete_faces(&[bottom]).unwrap();
+        let mut face = Parameters { kind: "plane".into(), dimensions: [40.0, 40.0, 20.0], segments: [1; 3], ..Default::default() }.build().unwrap();
+        let (s, c) = cad_geom::det::sin_cos(20.0_f64.to_radians());
+        for p in &mut face.points {
+            *p = Vec3::new(c * p.x, p.y, s * p.x - 20.0);
+        }
+        let edge_of = |cage: &super::super::Cage| {
+            let ring = cage.boundary_loops().unwrap().remove(0);
+            [ring[0], ring[1]]
+        };
+        for (first, second) in [(&open_box, &face), (&face, &open_box)] {
+            let welded = first.weld_openings(second, edge_of(first), edge_of(second)).unwrap();
+            assert!(welded.boundary_loops().unwrap().is_empty());
+            for (x, y) in [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)] {
+                let corner = Vec3::new(x * (10.0 + 10.0 * c), y * 20.0, x * 10.0 * s - 15.0);
+                assert!(welded.points.iter().any(|&p| (p - corner).len() < 1e-9), "no seam corner at {corner:?}: {:?}", welded.points);
+            }
+        }
     }
     #[test]
     fn ring_insertion_keeps_quads_and_transfers_sharpness_to_split_edges() {
