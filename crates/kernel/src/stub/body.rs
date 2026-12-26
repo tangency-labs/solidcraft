@@ -821,6 +821,10 @@ impl Body {
         None
     }
 
+    pub fn take_narrow_kept_face(&mut self) -> Option<[f64; 2]> {
+        None
+    }
+
     /// The constant-radius rounds that made this body: none known, in the stub build.
     #[must_use]
     pub fn rounds(&self) -> Option<(&Body, &[(usize, f64)], crate::FilletTurn)> {

@@ -397,6 +397,10 @@ pub struct FilletOverflowScope;
 
 #[cfg(not(feature = "solidcore"))]
 impl FilletOverflowScope {
+    pub fn on_worker<T>(&self, build: impl FnOnce() -> T) -> T {
+        build()
+    }
+
     /// Whether a fillet made meanwhile kept edges: always, as far as this build tells.
     #[must_use]
     pub fn kept_edges(&self) -> bool {

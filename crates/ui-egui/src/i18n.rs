@@ -236,6 +236,25 @@ fn translated_detail(locale: Locale, text: &str, id: &str) -> Option<String> {
     Some(format!("{before}{}{after}", locale.text(id)))
 }
 
+/// A fillet can report one limiting face per body. Keep the engine's
+/// millimetre values verbatim, including very small widths.
+fn kept_face_notes(locale: Locale, text: &str) -> Option<String> {
+    let template = Locale::new(&ENGLISH).text("diagnostic.fillet_narrow_kept_face");
+    let (start, rest) = template.split_once("{radius}")?;
+    let (middle, end) = rest.split_once("{width}")?;
+    if !text.contains(end) {
+        return None;
+    }
+    let translate = |note: &str| {
+        let (radius, width) = note.strip_prefix(start)?.strip_suffix(end)?.split_once(middle)?;
+        if ![radius, width].iter().all(|value| value.parse::<f64>().is_ok_and(|v| v.is_finite() && v >= 0.0)) {
+            return None;
+        }
+        Some(tr!(locale, "diagnostic.fillet_narrow_kept_face", radius = radius, width = width))
+    };
+    Some(text.split("; ").map(|note| translate(note).unwrap_or_else(|| note.to_owned())).collect::<Vec<_>>().join("; "))
+}
+
 /// An airfoil error ends in the hint. The filename may itself contain the same words.
 fn airfoil_binary_hint(locale: Locale, text: &str) -> Option<String> {
     let id = "diagnostic.airfoil_binary_file";
@@ -650,6 +669,9 @@ impl LocaleNames for Locale {
             && let Some(design) = text.strip_prefix(before).and_then(|rest| rest.strip_suffix(after))
         {
             return tr!(self, "diagnostic.bom_missing_suppressions", design = design);
+        }
+        if let Some(message) = kept_face_notes(self, text) {
+            return message;
         }
         if let Some(message) = save_warning(self, text) {
             return message;
@@ -1659,6 +1681,23 @@ mod tests {
             // Right-to-left text comes back in display order, so only what it holds is checked.
             assert!(translated.contains("Fillet {2}") && translated.contains("`F4:side:c1#1|F4:top`"), "{language}: {translated}");
         }
+    }
+
+    #[test]
+    fn narrow_kept_face_diagnostic_preserves_both_measurements() {
+        install();
+        let note =
+            "the 2.5 mm radius round ends at the far edge of a 0.000044 mm wide face. Turn off Keep Edges (overflow: roll_past) to cut past it";
+        let message = format!("{note}; another warning; {}", note.replace("0.000044", "0.02"));
+        assert_eq!(Locale::for_language("en").diagnostic(&message), message);
+        let de = Locale::for_language("de");
+        let translated = de.diagnostic(&message);
+        assert!(translated.contains("Radius von 2.5 mm") && translated.contains("0.000044 mm breiten Fläche"), "{translated}");
+        assert!(translated.contains("0.02 mm breiten Fläche") && translated.contains("; another warning; "), "{translated}");
+        assert_eq!(translated.matches("Kanten behalten").count(), 2);
+        assert_eq!(translated.matches("overflow: roll_past").count(), 2);
+        let malformed = note.replace("2.5", "unknown");
+        assert_eq!(de.diagnostic(&malformed), malformed);
     }
 
     #[test]

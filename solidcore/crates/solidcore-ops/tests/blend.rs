@@ -16680,6 +16680,103 @@ fn rolling_past_the_side_of_a_thin_tilted_disc_takes_the_side_off_whole() {
     assert!(rel(volume(&b), want) < 1e-6, "{} vs {want}", volume(&b));
 }
 
+fn round_beside_flat(
+    depth: f64,
+    edge_overflow: EdgeOverflow,
+) -> solidcore_ops::Result<(Body, Option<[f64; 2]>)> {
+    let end = 20.0 - depth * 2.0_f64.sqrt();
+    let profile = [
+        segment((0., 0.), (20., 0.)),
+        segment((20., 0.), (20., end)),
+        segment((20., end), (end, 20.)),
+        segment((end, 20.), (0., 20.)),
+        segment((0., 20.), (0., 0.)),
+    ];
+    let b = swept(&profile, 10.);
+    let pick = edge_at(&b, [20., end, 5.]);
+    let options = BlendOptions {
+        edge_overflow,
+        ..BlendOptions::default()
+    };
+    let made = blend_with(
+        &b,
+        Blend::Round,
+        &[pick],
+        &[2.],
+        &[],
+        Corners::Filled,
+        options,
+    )?;
+    assert_eq!(made.dropped, [false]);
+    assert!(b.check(CheckLevel::All)?.is_valid());
+    Ok((b, made.narrow_kept_face))
+}
+
+/// A 45° shave of depth d leaves a flat 2d wide. Measured inwards from the
+/// original corner, its ends are (0,a) and (a,0), a = d sqrt(2). The R2
+/// centre (r,h) is tangent to the first wall. Keeping the second edge puts
+/// (a,0) on the circle. Rolling past puts the centre r from x+y = a.
+/// The loss from the original square is the integral of
+/// x = r - sqrt(r² - (y-h)²) from 0 to h.
+#[test]
+fn a_round_beside_a_narrow_flat_keeps_its_radius_and_ends_at_the_chosen_rail() {
+    rig_fixes();
+    let r = 2.0;
+    for d in [0.1, 0.01, 0.001, 0.0001, 0.000022] {
+        let a = d * 2.0_f64.sqrt();
+        let end = 20.0 - a;
+        for edge_overflow in [EdgeOverflow::KeepEdges, EdgeOverflow::RollPast] {
+            let (b, report) = round_beside_flat(d, edge_overflow).unwrap();
+            let h = if edge_overflow == EdgeOverflow::KeepEdges {
+                if d == 0.1 {
+                    assert_eq!(report, None);
+                } else {
+                    let [width, radius] = report.unwrap();
+                    assert!((width - 2.0 * d).abs() < 1e-9);
+                    assert_eq!(radius, r);
+                }
+                edge_at(&b, [end, 20., 5.]);
+                (a * (2.0 * r - a)).sqrt()
+            } else {
+                assert_eq!(report, None);
+                a + r * (2.0_f64.sqrt() - 1.0)
+            };
+            let taken = r * h - (h * (r * r - h * h).sqrt() + r * r * det::asin(h / r)) / 2.0;
+            let want = 4000.0 - 10.0 * taken;
+            let got = volume(&b);
+            assert!(
+                (got - want).abs() < 1e-8,
+                "{d} {edge_overflow:?}: {got} vs {want}"
+            );
+            edge_at(&b, [20., 20. - h, 5.]);
+        }
+    }
+}
+
+/// A size probe reports nothing. A failed build or a later ordinary round
+/// cannot change the face reported by a successful blend.
+#[test]
+fn kept_faces_belong_only_to_accepted_rounds() {
+    use solidcore_ops::blend::{narrower_kept_face, with_estimated_sizes};
+
+    rig_fixes();
+    let round = |depth| round_beside_flat(depth, EdgeOverflow::KeepEdges);
+    let mut report = None;
+    let mut accept = |result: solidcore_ops::Result<(Body, Option<[f64; 2]>)>| {
+        let (_, face) = result?;
+        report = narrower_kept_face(report, face);
+        Ok::<_, Error>(())
+    };
+    accept(round(0.01)).unwrap();
+    accept(round(0.001)).unwrap();
+    assert!(accept(round(0.0001).and_then(|_| Err(Error::NoEffect))).is_err());
+    accept(with_estimated_sizes(|| round(0.0001))).unwrap();
+    accept(round(0.01)).unwrap();
+    accept(round(0.4)).unwrap();
+    assert!((report.unwrap()[0] - 0.002).abs() < 1e-9);
+    assert_eq!(round(0.4).unwrap().1, None);
+}
+
 /// [`solidcore_ops::edges_kept`] counts each blend that takes [`EdgeOverflow::KeepEdges`]: a
 /// round of one of the block's top edges asked to keep edges (the default) takes it; the same
 /// round asked to roll past, and a round of two top edges asked to keep them, do not (a blend of

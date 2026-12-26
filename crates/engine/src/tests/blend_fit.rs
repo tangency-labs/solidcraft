@@ -4257,6 +4257,136 @@ fn a_sheet_round_with_three_faces_off_saved_by_0_71_0_is_said_and_refused_when_r
     assert!(rel(total, 1200.0 + 76.0 * PI) < 1e-6, "{total}");
 }
 
+/// Shave a corner of the block at a perpendicular depth from its tip, then
+/// pick one of the two upright edges of the flat by index, even on a tiny flat.
+fn fillet_beside_flat(depth: f64, degrees: f64, scale: f64, first: bool, each: bool, overflow: &str) -> (Option<String>, f64) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "A"}));
+    let angle = degrees.to_radians();
+    let (y, x) = angle.det_sin_cos();
+    let point = |along: f64, out: f64| [20.0 + along * y + (out - depth) * x, 20.0 - along * x + (out - depth) * y];
+    let points = [point(7., 0.), point(7., 7.), point(-7., 7.), point(-7., 0.)];
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "operation": "cut"}));
+    // Scale the finished bevel so all three rounds start from the same topology.
+    if scale != 1.0 {
+        run(&mut s, "solid.scale", json!({"bodies": ["A"], "factor": scale, "origin": [0, 0, 0]}));
+    }
+    let listed = run(&mut s, "model.edges", json!({"body": "A"}));
+    let index = listed["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|e| {
+            let [x, y, z]: [f64; 3] = serde_json::from_value(e["mid"].clone()).unwrap();
+            x > 19.0 * scale && y > 19.0 * scale && (z - 5.0 * scale).abs() < 1e-9 && (x > y) == first
+        })
+        .unwrap_or_else(|| panic!("missing upright at {scale} {depth} {degrees}: {listed}"));
+    let radius = 2.0 * scale;
+    let mut params = json!({"edges": [{"body": "A", "index": index}], "radius": radius, "overflow": overflow});
+    if each {
+        params["edge_radii"] = json!([radius]);
+        params["tangent_chain"] = json!(false);
+    }
+    let before = volume(&mut s);
+    let reply = run(&mut s, "solid.fillet", params);
+    let warning = s.model.results.last().unwrap().warning.clone();
+    assert_eq!(reply["warning"].as_str(), warning.as_deref());
+    assert!(s.model.state().bodies[0].body.validity().is_empty());
+    let faces = super::fillet_face_kinds(&mut s, "A");
+    assert_eq!(faces.len(), 1);
+    assert_eq!(faces[0].0, "cylinder");
+    (warning, before - volume(&mut s))
+}
+
+/// At 45 degrees the flat is 2d wide. Keeping its far edge leaves only a
+/// short arc of the R2 cylinder. Rolling past takes a larger cut.
+#[test]
+fn a_fillet_beside_a_narrow_flat_explains_where_it_stops() {
+    for depth in [0.000022, 0.0001, 0.001, 0.01] {
+        for first in [true, false] {
+            for each in [false, true] {
+                let (note, kept) = fillet_beside_flat(depth, 45., 1., first, each, "keep_edges");
+                let note = note.unwrap();
+                assert!(note.contains("2 mm radius") && note.contains(&format!("{} mm wide", 2.0 * depth)), "{note}");
+                assert!(note.contains("Turn off Keep Edges (overflow: roll_past)"), "{note}");
+                let (warning, past) = fillet_beside_flat(depth, 45., 1., first, each, "roll_past");
+                assert!(warning.is_none(), "{warning:?}");
+                assert!(past > kept && kept > 0.0, "{depth} {each} {first}: {past} vs {kept}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_narrow_flat_limits_the_round_at_different_angles_and_scales() {
+    // The flat is d / (sin(angle) cos(angle)) wide, at most 4d here.
+    // Even the deepest cut is below 5% of R2 at every scale.
+    for scale in [0.1, 1.0, 10.0] {
+        for depth in [0.000022, 0.0001, 0.001, 0.01] {
+            for angle in [15., 30., 45., 60., 75.] {
+                let (warning, _) = fillet_beside_flat(depth, angle, scale, true, false, "keep_edges");
+                assert!(warning.as_deref().is_some_and(|w| w.contains("Turn off Keep Edges")), "{scale} {depth} {angle}: {warning:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn keeping_an_ordinary_faces_far_edge_needs_no_warning() {
+    for (length, width, height, radius) in [(40., 30., 10., 15.), (20., 20., 5., 7.5)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": length, "width": width, "height": height}));
+        let reply = run(&mut s, "solid.fillet", json!({"edges": [[length / 2.0, 0, height]], "radius": radius, "overflow": "keep_edges"}));
+        assert!(s.model.results.last().unwrap().warning.is_none(), "{reply}");
+        assert!(reply["warning"].is_null(), "{reply}");
+        let body = &s.model.state().bodies[0].body;
+        assert!(body.validity().is_empty());
+        assert!(solidcraft_kernel::measure(body).unwrap().bbox.min.y.abs() < 1e-9);
+    }
+    for depth in [0.4, 0.5] {
+        let (warning, removed) = fillet_beside_flat(depth, 45., 1., true, false, "keep_edges");
+        assert!(removed > 0.0);
+        assert!(warning.is_none(), "{depth}: {warning:?}");
+    }
+}
+
+/// A single feature blends two bodies on separate workers. Each 45° flat must
+/// keep its other upright and report its own width, in body order.
+#[test]
+fn a_fillet_over_two_bodies_keeps_both_far_edges_and_reports_both_widths() {
+    let mut s = Session::default();
+    let parts = [("A", 20.0, 0.02), ("B", 60.0, 0.004)];
+    let mut edges = Vec::new();
+    for (name, x, width) in parts {
+        let a = width / 2.0_f64.sqrt();
+        let points = [[x - 20., 0.], [x, 0.], [x, 20. - a], [x - a, 20.], [x - 20., 20.]];
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 10, "operation": "new", "body_name": name}));
+        edges.push([x, 20. - a, 5.]);
+    }
+    let reply = run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 2, "overflow": "keep_edges"}));
+    for (name, x, width) in parts {
+        let listed = run(&mut s, "model.edges", json!({"body": name}));
+        let far = x - width / 2.0_f64.sqrt();
+        assert!(
+            listed["edges"].as_array().unwrap().iter().any(|edge| {
+                let [x, y, z]: [f64; 3] = serde_json::from_value(edge["mid"].clone()).unwrap();
+                (x - far).abs() < 1e-8 && (y - 20.).abs() < 1e-8 && (z - 5.).abs() < 1e-8
+            }),
+            "{name} lost its far edge: {reply}"
+        );
+    }
+    let warning = reply["warning"].as_str().unwrap();
+    assert_eq!(s.model.results.last().unwrap().warning.as_deref(), Some(warning));
+    let widths: Vec<_> = warning.split("; ").map(|note| note.split_once(" mm wide face").unwrap().0.split_whitespace().last().unwrap()).collect();
+    assert_eq!(widths, ["0.02", "0.004"]);
+}
+
 /// A rod revolved about `axis` (in the XZ plane), `size[0]` wide at its foot and `size[1]` high, its
 /// wall widening by `wall` per mm and its sketch plane turned by `tilt` off square to the axis, the
 /// rim at its top blended by 1 mm with `command`: its volume, or the refusal.

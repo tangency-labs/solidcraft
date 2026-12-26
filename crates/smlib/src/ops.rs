@@ -6,6 +6,8 @@
 //! edge (face) nearest to it, which must lie within `tolerance` of it and be nearer than any other
 //! by more than the body's modelling tolerance ([`Error::NoMatch`], [`Error::Ambiguous`]).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use serde_json::json;
 
 use crate::trace::{self, PickKind};
@@ -86,6 +88,10 @@ thread_local! {
 #[derive(Debug)]
 pub struct OverflowScope {
     before: Overflow,
+    overflow: Overflow,
+    worker_kept: AtomicBool,
+    worker_left_ride: AtomicBool,
+    worker_cut_past: AtomicBool,
     /// [`solidcore_ops::edges_kept`] when the scope was made.
     kept_at: u64,
     /// [`solidcore_ops::edge_rides_left`] when the scope was made.
@@ -95,28 +101,45 @@ pub struct OverflowScope {
 }
 
 impl OverflowScope {
-    /// Whether a blend made on this thread since the scope was made kept edges
+    /// Install this attempt's choice on a worker and include its decisions in
+    /// the caller's retry checks, even when the worker's blend was refused.
+    pub fn on_worker<T>(&self, build: impl FnOnce() -> T) -> T {
+        let scope = overflow_scope(self.overflow);
+        let result = build();
+        if scope.kept_edges() {
+            self.worker_kept.store(true, Ordering::Relaxed);
+        }
+        if scope.left_a_ride() {
+            self.worker_left_ride.store(true, Ordering::Relaxed);
+        }
+        if scope.cut_past() {
+            self.worker_cut_past.store(true, Ordering::Relaxed);
+        }
+        result
+    }
+
+    /// Whether a blend made here or on a worker since the scope was made kept edges
     /// ([`solidcore_ops::edges_kept`]). Where none did, every blend made meanwhile ran as it runs
     /// with [`Overflow::RollPast`]: [`Overflow::KeepEdges`] changed nothing.
     #[must_use]
     pub fn kept_edges(&self) -> bool {
-        solidcore_ops::edges_kept() != self.kept_at
+        self.worker_kept.load(Ordering::Relaxed) || solidcore_ops::edges_kept() != self.kept_at
     }
 
-    /// Whether a round made on this thread since the scope was made was judged as running off
+    /// Whether a round made here or on a worker since the scope was made was judged as running off
     /// its face where [`Overflow::RideEdges`] may roll it on an edge
     /// ([`solidcore_ops::edge_rides_left`]). Where none was, asking for it changes nothing.
     #[must_use]
     pub fn left_a_ride(&self) -> bool {
-        solidcore_ops::edge_rides_left() != self.rides_at
+        self.worker_left_ride.load(Ordering::Relaxed) || solidcore_ops::edge_rides_left() != self.rides_at
     }
 
-    /// Whether a chamfer made on this thread since the scope was made was to keep edges, was
+    /// Whether a chamfer made here or on a worker since the scope was made was to keep edges, was
     /// wider than a face beside its edge and cut past that face's far edge all the same
     /// ([`solidcore_ops::chamfers_cut_past`]).
     #[must_use]
     pub fn cut_past(&self) -> bool {
-        solidcore_ops::chamfers_cut_past() != self.cut_at
+        self.worker_cut_past.load(Ordering::Relaxed) || solidcore_ops::chamfers_cut_past() != self.cut_at
     }
 }
 
@@ -130,6 +153,10 @@ impl Drop for OverflowScope {
 pub fn overflow_scope(overflow: Overflow) -> OverflowScope {
     OverflowScope {
         before: OVERFLOW.with(|o| o.replace(overflow)),
+        overflow,
+        worker_kept: AtomicBool::new(false),
+        worker_left_ride: AtomicBool::new(false),
+        worker_cut_past: AtomicBool::new(false),
         kept_at: solidcore_ops::edges_kept(),
         rides_at: solidcore_ops::edge_rides_left(),
         cut_at: solidcore_ops::chamfers_cut_past(),
@@ -249,6 +276,13 @@ impl Turn {
             Turn::MitreFirst => "mitre_first",
         }
     }
+}
+
+/// What a blend did to the caller's picks and the face that limited a round.
+#[derive(Debug, PartialEq)]
+pub struct BlendReport {
+    pub dropped: Vec<bool>,
+    pub narrow_kept_face: Option<[f64; 2]>,
 }
 
 /// Per-edge turn rule for [`Brep::blend_dropping_turns`]: at a two-round sharp-side-edge Turn
@@ -445,7 +479,7 @@ impl Brep {
     /// its faces, removed whole: that edge is gone and not rounded (SMLib rounds the edges whose
     /// blends overflow first, then what is left of the others). Two rounds turn at a side edge as
     /// `turn` says; [`Turn::Swept`] is for [`Blend::Round`] only ([`Error::Argument`] otherwise).
-    pub fn blend_dropping(&self, kind: Blend, turn: Turn, edges: &[[f64; 3]], sizes: &[f64], tolerance: f64) -> Result<(Brep, Vec<bool>)> {
+    pub fn blend_dropping(&self, kind: Blend, turn: Turn, edges: &[[f64; 3]], sizes: &[f64], tolerance: f64) -> Result<(Brep, BlendReport)> {
         if edges.len() > MAX_POINTS || edges.is_empty() || sizes.len() != edges.len() {
             return Err(Error::Argument);
         }
@@ -470,7 +504,7 @@ impl Brep {
         edges: &[[f64; 3]],
         sizes: &[f64],
         tolerance: f64,
-    ) -> Result<(Brep, Vec<bool>)> {
+    ) -> Result<(Brep, BlendReport)> {
         if edges.len() > MAX_POINTS || edges.is_empty() || sizes.len() != edges.len() || !(edge_turns.is_empty() || edge_turns.len() == edges.len()) {
             return Err(Error::Argument);
         }
@@ -498,7 +532,7 @@ impl Brep {
         edge_turns: &[EdgeTurn],
         edges: &[usize],
         sizes: &[f64],
-    ) -> Result<(Brep, Vec<bool>)> {
+    ) -> Result<(Brep, BlendReport)> {
         if edges.len() > MAX_POINTS || edges.is_empty() || sizes.len() != edges.len() || !(edge_turns.is_empty() || edge_turns.len() == edges.len()) {
             return Err(Error::Argument);
         }
@@ -526,7 +560,7 @@ impl Brep {
         edges: &[[f64; 3]],
         sizes: &[f64],
         tolerance: f64,
-    ) -> Result<(Brep, Vec<bool>)> {
+    ) -> Result<(Brep, BlendReport)> {
         if edges.len() > MAX_POINTS || edges.is_empty() || sizes.len() != edges.len() {
             return Err(Error::Argument);
         }
@@ -545,7 +579,7 @@ impl Brep {
 
     /// [`Brep::blend_dropping_into_square_walls`] taking edge indices directly in SMLib's edge
     /// order instead of picking them by 3D proximity.
-    pub fn blend_dropping_edges_into_square_walls(&self, kind: Blend, turn: Turn, edges: &[usize], sizes: &[f64]) -> Result<(Brep, Vec<bool>)> {
+    pub fn blend_dropping_edges_into_square_walls(&self, kind: Blend, turn: Turn, edges: &[usize], sizes: &[f64]) -> Result<(Brep, BlendReport)> {
         if edges.len() > MAX_POINTS || edges.is_empty() || sizes.len() != edges.len() {
             return Err(Error::Argument);
         }
@@ -563,7 +597,7 @@ impl Brep {
 
     /// [`Brep::blend_dropping`] taking edge indices directly in SMLib's edge order instead of
     /// picking them by 3D proximity.
-    pub fn blend_dropping_edges(&self, kind: Blend, turn: Turn, edges: &[usize], sizes: &[f64]) -> Result<(Brep, Vec<bool>)> {
+    pub fn blend_dropping_edges(&self, kind: Blend, turn: Turn, edges: &[usize], sizes: &[f64]) -> Result<(Brep, BlendReport)> {
         if edges.len() > MAX_POINTS || edges.is_empty() || sizes.len() != edges.len() {
             return Err(Error::Argument);
         }

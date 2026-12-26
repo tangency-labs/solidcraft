@@ -540,8 +540,10 @@ pub struct Hole {
 }
 
 /// What [`blend`] reports besides the blended body.
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct Blended {
+    /// The narrowest face that stopped a round at its far edge, as [width, radius].
+    pub narrow_kept_face: Option<[f64; 2]>,
     /// Per edge asked, whether a larger round that overflowed its faces and went first removed
     /// it whole (nothing of it was left to round). An asked edge that the blend joined into
     /// another before rounding (a short seam piece, or a pick through a vertex where only splits
@@ -1652,6 +1654,7 @@ enum RollOverStep<'a> {
 
 /// What one pass made: the faces new after it, and each set-back corner's patch.
 struct Made {
+    narrow_kept_face: Option<[f64; 2]>,
     faces: Vec<FaceId>,
     patches: Vec<Vec<FaceId>>,
 }
@@ -2195,7 +2198,7 @@ fn pass_on(
     p.trim.unmapped_edge.set(false);
     let before = face_set(b);
     let mut fit_edge = None;
-    let done = {
+    let (done, narrow_kept_face) = {
         let mut s = FilletSession::new(k, b)?;
         // read as the corners are made: a lone round's rims (#30466)
         s.set_keep_edges(p.trim.keep_edges.get());
@@ -2378,7 +2381,7 @@ fn pass_on(
         limit.at |= s.polygons_taken_at_their_limit();
         limit.near |= s.polygons_near_their_limit();
         p.trim.limit.set(limit);
-        ran
+        (ran, s.narrow_kept_face())
     };
     let (set_back, marked) = match done? {
         Ok(d) => d,
@@ -2455,7 +2458,11 @@ fn pass_on(
             }
         }
     }
-    Ok(Ok(Made { faces, patches }))
+    Ok(Ok(Made {
+        narrow_kept_face,
+        faces,
+        patches,
+    }))
 }
 
 /// [`pass`] whose refusals are the operation's (a corner refused is [`Error::CornerRefused`]).
@@ -2830,11 +2837,13 @@ fn mixed_saddle_passes(
                         *flag = true;
                     }
                 }
-                k.blend_face_log
+                let faces = k
+                    .blend_face_log
                     .iter()
                     .flat_map(|log| log.sessions.iter().flatten())
                     .map(|made| made.face)
-                    .collect::<Vec<FaceId>>()
+                    .collect::<Vec<FaceId>>();
+                (faces, rim.narrow_kept_face)
             })
         })
     } else {
@@ -2851,11 +2860,11 @@ fn mixed_saddle_passes(
                 trim,
             ),
         )
-        .map(|made| made.map(|made| made.faces))
+        .map(|made| made.map(|made| (made.faces, made.narrow_kept_face)))
     };
     let logged = outer_log.is_some();
     let first_log = std::mem::replace(&mut k.blend_face_log, outer_log).filter(|_| logged);
-    let first_made = match first_res? {
+    let (first_made, narrow_kept_face) = match first_res? {
         Ok(faces) => faces,
         Err(e) => return Ok(Some(Err(e))),
     };
@@ -2900,6 +2909,7 @@ fn mixed_saddle_passes(
                 log.sessions.extend(first.sessions);
             }
             Blended {
+                narrow_kept_face,
                 dropped: dropped.to_vec(),
                 holes: Vec::new(),
                 made: Vec::new(),
@@ -2966,6 +2976,7 @@ fn mixed_saddle_passes(
         }
     }
     Ok(Some(Ok(Blended {
+        narrow_kept_face: narrower_kept_face(narrow_kept_face, pass2_blended.narrow_kept_face),
         dropped: dropped.to_vec(),
         holes: Vec::new(),
         made: Vec::new(),
@@ -4219,6 +4230,7 @@ fn blend_impl_tried(
         Ok(made.map(|made| Blended {
             dropped: vec![false; edges.len()],
             holes: Vec::new(),
+            narrow_kept_face: None,
             made,
         }))
     };
@@ -4278,6 +4290,7 @@ fn blend_impl_tried(
                 refused,
             )
             .map(|made| Blended {
+                narrow_kept_face: None,
                 dropped: vec![false; edges.len()],
                 holes: Vec::new(),
                 made,
@@ -4996,7 +5009,7 @@ pub fn with_searched_sizes<T>(f: impl FnOnce() -> T) -> T {
 
 thread_local! {
     /// How many blends this thread has run keeping edges ([`edges_kept`]).
-    static EDGES_KEPT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static EDGES_KEPT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 thread_local! {
@@ -5141,7 +5154,17 @@ pub fn chamfers_as_before(as_before: bool) -> ChamfersAsBeforeScope {
 /// for step, so the same blends asked to roll past give the same answers.
 #[must_use]
 pub fn edges_kept() -> u64 {
-    EDGES_KEPT.with(std::cell::Cell::get)
+    EDGES_KEPT.with(std::cell::Cell::get) as u64
+}
+
+/// Combine the [width, radius] reports of two accepted passes, keeping the
+/// earlier radius when their faces have the same width.
+#[must_use]
+pub fn narrower_kept_face(earlier: Option<[f64; 2]>, face: Option<[f64; 2]>) -> Option<[f64; 2]> {
+    earlier
+        .into_iter()
+        .chain(face)
+        .min_by(|[a, _], [b, _]| a.total_cmp(b))
 }
 
 /// How many of this thread's fillet sessions judged a concave round's contact line as running
@@ -5485,9 +5508,14 @@ fn blend_impl_in(
     split: SplitEnds,
 ) -> Result<Blended> {
     let run = || {
-        blend_routes(
+        let mut made = blend_routes(
             body, order, kind, edges, sizes, edge_turns, setbacks, corners, options, in_turn, split,
-        )
+        )?;
+        // A turn on a temporary copy and a size trial are probes.
+        if matches!(in_turn, InTurn::Yes) || estimated_sizes() {
+            made.narrow_kept_face = None;
+        }
+        Ok(made)
     };
     if band_seams_asked() {
         return or_split_at_crossings(run);
@@ -5632,6 +5660,7 @@ fn blend_routes(
             rim_cone::chamfer_by_cone(body, order, edges, &each, options.contract)
         })? {
             return Ok(Blended {
+                narrow_kept_face: None,
                 dropped: vec![false; edges.len()],
                 holes: Vec::new(),
                 made,
@@ -5652,6 +5681,7 @@ fn blend_routes(
                     options.contract,
                 )? {
                     return Ok(Blended {
+                        narrow_kept_face: None,
                         dropped: vec![false; edges.len()],
                         holes: Vec::new(),
                         made,
@@ -5693,6 +5723,7 @@ fn blend_routes(
                 )
             })? {
                 return Ok(Blended {
+                    narrow_kept_face: None,
                     dropped: vec![false; edges.len()],
                     holes: Vec::new(),
                     made,
@@ -5736,6 +5767,7 @@ fn blend_routes(
         }) {
             Ok(Some(made)) => {
                 return Ok(Blended {
+                    narrow_kept_face: None,
                     dropped: vec![false; edges.len()],
                     holes: Vec::new(),
                     made,
@@ -5778,6 +5810,7 @@ fn blend_routes(
                 EDGES_KEPT.with(|n| n.set(n.get().wrapping_add(1)));
                 FAR_EDGES_KEPT.with(|n| n.set(n.get().wrapping_add(1)));
                 return Ok(Blended {
+                    narrow_kept_face: None,
                     dropped: vec![false; edges.len()],
                     holes: Vec::new(),
                     made,
@@ -5813,6 +5846,7 @@ fn blend_routes(
         }) {
             Ok(Some(made)) => {
                 return Ok(Blended {
+                    narrow_kept_face: None,
                     dropped: vec![false; edges.len()],
                     holes: Vec::new(),
                     made,
@@ -5898,11 +5932,12 @@ fn blend_routes(
             match crate::attempts::run_opt("ops.blend.strips_without_their_ends", || {
                 strips_without_their_ends(body, asked, options)
             }) {
-                Ok(Some(StripsAlone::Built(made))) => {
+                Ok(Some(StripsAlone::Built(blended))) => {
                     return Ok(Blended {
                         dropped: vec![false; edges.len()],
                         holes: Vec::new(),
-                        made,
+                        made: blended.made,
+                        narrow_kept_face: blended.narrow_kept_face,
                     });
                 }
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
@@ -6153,6 +6188,7 @@ fn blend_routes(
             match past_voids::blend_past_voids(body, order, kind, edges, &each, options) {
                 Ok(Some(made)) => {
                     return Ok(Blended {
+                        narrow_kept_face: None,
                         dropped: vec![false; edges.len()],
                         holes: Vec::new(),
                         made,
@@ -6215,6 +6251,7 @@ fn blend_routes(
             ) {
                 Ok(Some(round_into_wall::IntoWalls::Made(made))) => {
                     return Ok(Blended {
+                        narrow_kept_face: None,
                         dropped: vec![false; edges.len()],
                         holes: Vec::new(),
                         made,
@@ -6286,6 +6323,7 @@ fn blend_routes(
             }) {
                 Ok(Some(made)) => {
                     return Ok(Blended {
+                        narrow_kept_face: None,
                         dropped: vec![false; edges.len()],
                         holes: Vec::new(),
                         made,
@@ -6332,6 +6370,7 @@ fn blend_routes(
             }) {
                 Ok(Some(made)) => {
                     return Ok(Blended {
+                        narrow_kept_face: None,
                         dropped: vec![false; edges.len()],
                         holes: Vec::new(),
                         made,
@@ -6362,6 +6401,7 @@ fn blend_routes(
                 }) {
                     Ok(Some(made)) => {
                         return Ok(Blended {
+                            narrow_kept_face: None,
                             dropped: vec![false; edges.len()],
                             holes: Vec::new(),
                             made,
@@ -6415,6 +6455,7 @@ fn blend_routes(
                 }) {
                     Ok(Some(made)) => {
                         return Ok(Blended {
+                            narrow_kept_face: None,
                             dropped: vec![false; edges.len()],
                             holes: Vec::new(),
                             made,
@@ -6461,6 +6502,7 @@ fn blend_routes(
                 }) {
                     Ok(Some(made)) => {
                         return Ok(Blended {
+                            narrow_kept_face: None,
                             dropped: vec![false; edges.len()],
                             holes: Vec::new(),
                             made,
@@ -6531,6 +6573,7 @@ fn blend_routes(
                 }) {
                     Ok(Some(made)) => {
                         return Ok(Blended {
+                            narrow_kept_face: None,
                             dropped: vec![false; edges.len()],
                             holes: Vec::new(),
                             made,
@@ -6584,6 +6627,7 @@ fn blend_routes(
                 }) {
                     Ok(Some(made)) => {
                         return Ok(Blended {
+                            narrow_kept_face: None,
                             dropped: vec![false; edges.len()],
                             holes: Vec::new(),
                             made,
@@ -6644,6 +6688,7 @@ fn blend_routes(
                 }) {
                     Ok(Some(made)) => {
                         return Ok(Blended {
+                            narrow_kept_face: None,
                             dropped: vec![false; edges.len()],
                             holes: Vec::new(),
                             made,
@@ -6735,6 +6780,7 @@ fn blend_routes(
                 }) {
                     Ok(Some(made)) => {
                         return Ok(Blended {
+                            narrow_kept_face: None,
                             dropped: vec![false; edges.len()],
                             holes: Vec::new(),
                             made,
@@ -6946,6 +6992,7 @@ fn paired_riser(
                         |(made, _)| {
                             *b = made;
                             Blended {
+                                narrow_kept_face: None,
                                 dropped: vec![false; edges.len()],
                                 holes: Vec::new(),
                                 made: Vec::new(),
@@ -7081,7 +7128,7 @@ fn crossing_in_turns(
     // order is built too, and the body with fewer edges is the answer
     let forward: Vec<usize> = (0..turns).collect();
     let backward: Vec<usize> = (0..turns).rev().collect();
-    let mut held: Option<(Body, Vec<usize>)> = None;
+    let mut held: Option<(Body, Blended)> = None;
     for sequence in [forward, backward] {
         let turned = Turned {
             places: &places,
@@ -7125,11 +7172,7 @@ fn crossing_in_turns(
         return Ok(None);
     };
     body.take_from(&out);
-    Ok(Some(Blended {
-        dropped: vec![false; edges.len()],
-        holes: Vec::new(),
-        made,
-    }))
+    Ok(Some(made))
 }
 
 /// How many specks of an edge `body` has beside blends of the sizes `each`
@@ -7245,11 +7288,7 @@ fn sides_in_turns(
     if !body.take_from_unchanged(&out, seen) {
         return Err(Error::ChangedMeanwhile);
     }
-    Ok(Some(Blended {
-        dropped: vec![false; edges.len()],
-        holes: Vec::new(),
-        made,
-    }))
+    Ok(Some(made))
 }
 
 /// Whether a sharp edge of `out` still runs along one of the edges of `body` at `places` in its
@@ -7617,6 +7656,7 @@ fn touching_faces_first(
         })
         .collect();
     Ok(Some(Blended {
+        narrow_kept_face: None,
         dropped,
         holes: Vec::new(),
         made,
@@ -7711,11 +7751,7 @@ fn pinched_wall_in_turns(
             if !body.take_from_unchanged(&out, seen) {
                 return Err(Error::ChangedMeanwhile);
             }
-            return Ok(Some(Ok(Blended {
-                dropped: vec![false; edges.len()],
-                holes: Vec::new(),
-                made,
-            })));
+            return Ok(Some(Ok(made)));
         }
     }
     // Neither order builds. Where a side alone is refused as too large, the rounds together
@@ -7882,11 +7918,7 @@ fn turned_over_in_turns(
     match in_turns(body, turned, &[0, 1]) {
         Ok(Some((out, made, _))) => {
             body.take_from(&out);
-            Ok(Some(Blended {
-                dropped: vec![false; edges.len()],
-                holes: Vec::new(),
-                made,
-            }))
+            Ok(Some(made))
         }
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
         Ok(None) | Err(_) => Ok(None),
@@ -8190,7 +8222,7 @@ fn in_turns(
     body: &Body,
     turned: Turned<'_>,
     sequence: &[usize],
-) -> Result<Option<(Body, Vec<usize>, u64)>> {
+) -> Result<Option<(Body, Blended, u64)>> {
     let Turned {
         places,
         turn_of,
@@ -8204,6 +8236,7 @@ fn in_turns(
         later_contact,
     } = turned;
     let (out, seen) = body.copy_counted()?;
+    let mut narrow_kept_face = None;
     let mut ends_of = Vec::new();
     with_body("blend_in_turns", &out, |_, b| {
         let native = b.edge_list().to_vec();
@@ -8402,7 +8435,10 @@ fn in_turns(
                 if alone { InTurn::No } else { InTurn::Yes },
                 split,
             )
-            .map(|made| made.made),
+            .map(|made| {
+                narrow_kept_face = narrower_kept_face(narrow_kept_face, made.narrow_kept_face);
+                made.made
+            }),
         };
         let made = match turn {
             Ok(made) => made,
@@ -8458,7 +8494,13 @@ fn in_turns(
         }
         Ok(Ok::<_, Error>(made))
     })??;
-    Ok(Some((out, made, seen)))
+    let blended = Blended {
+        narrow_kept_face,
+        dropped: vec![false; places.len()],
+        holes: Vec::new(),
+        made,
+    };
+    Ok(Some((out, blended, seen)))
 }
 
 /// The volume of `body` less the bars of its edges `at` (places in its own edge list) blended at
@@ -8618,11 +8660,7 @@ fn full_round_in_turns(
     match in_turns(body, turned, &[0, 1]) {
         Ok(Some((out, made, _))) => {
             body.take_from(&out);
-            Ok(Some(Blended {
-                dropped: vec![false; edges.len()],
-                holes: Vec::new(),
-                made,
-            }))
+            Ok(Some(made))
         }
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
         Ok(None) | Err(_) => Ok(None),
@@ -8655,6 +8693,7 @@ fn square_walls(
         split,
     } = asked;
     let blended = |made| Blended {
+        narrow_kept_face: None,
         dropped: vec![false; edges.len()],
         holes: Vec::new(),
         made,
@@ -8729,7 +8768,7 @@ fn square_walls(
             if !body.take_from_unchanged(&out, seen) {
                 return Err(Error::ChangedMeanwhile);
             }
-            return Ok(Some(blended(made)));
+            return Ok(Some(made));
         }
     }
     Ok(None)
@@ -9191,6 +9230,7 @@ fn blend_on_body_inner(
                 return Ok(Err(e));
             }
             return Ok(done(k, b, expect, contract)?.map(|()| Blended {
+                narrow_kept_face: None,
                 dropped,
                 holes: Vec::new(),
                 made: Vec::new(),
@@ -9234,6 +9274,7 @@ fn blend_on_body_inner(
                     );
                 }
                 return Ok(Ok(Blended {
+                    narrow_kept_face: None,
                     dropped,
                     holes: Vec::new(),
                     made: Vec::new(),
@@ -9287,6 +9328,7 @@ fn blend_on_body_inner(
                     return Ok(Err(e));
                 }
                 return Ok(done(k, b, expect, contract)?.map(|()| Blended {
+                    narrow_kept_face: None,
                     dropped,
                     holes: Vec::new(),
                     made: Vec::new(),
@@ -9345,6 +9387,7 @@ fn blend_on_body_inner(
                 return Ok(Err(e));
             }
             return Ok(done(k, b, expect, contract)?.map(|()| Blended {
+                narrow_kept_face: None,
                 dropped,
                 holes: Vec::new(),
                 made: Vec::new(),
@@ -9637,6 +9680,7 @@ fn blend_on_body_inner(
                     *b = rolled;
                     spread_dropped(&rolled_picks, &places, &mut rolled_dropped);
                     return Ok(Ok(Blended {
+                        narrow_kept_face: None,
                         dropped: rolled_dropped,
                         holes: Vec::new(),
                         made: Vec::new(),
@@ -9692,6 +9736,7 @@ fn blend_on_body_inner(
                     Ok(Ok(rolled)) => {
                         *b = rolled;
                         return Ok(Ok(Blended {
+                            narrow_kept_face: None,
                             dropped,
                             holes: Vec::new(),
                             made: Vec::new(),
@@ -9824,6 +9869,7 @@ fn blend_on_body_inner(
                 && done(k, b, expect, contract)?.is_ok()
             {
                 return Ok(Ok(Blended {
+                    narrow_kept_face: None,
                     dropped: dropped_before,
                     holes: Vec::new(),
                     made: Vec::new(),
@@ -9831,6 +9877,7 @@ fn blend_on_body_inner(
             }
         }
         return Ok(first.map(|()| Blended {
+            narrow_kept_face: None,
             dropped,
             holes: Vec::new(),
             made: Vec::new(),
@@ -9843,6 +9890,7 @@ fn blend_on_body_inner(
     };
     if corners == Corners::Filled {
         return Ok(done(k, b, expect, contract)?.map(|()| Blended {
+            narrow_kept_face: made.narrow_kept_face,
             dropped,
             holes: Vec::new(),
             made: Vec::new(),
@@ -9886,6 +9934,7 @@ fn blend_on_body_inner(
         holes.push(hole);
     }
     Ok(done(k, b, Expect::FACES, contract)?.map(|()| Blended {
+        narrow_kept_face: made.narrow_kept_face,
         dropped,
         holes,
         made: Vec::new(),
@@ -11746,6 +11795,7 @@ fn blend_swallowed_strips(
     };
     match made {
         Ok(Some(made)) => Ok(Some(Blended {
+            narrow_kept_face: None,
             dropped: vec![false; asked.edges.len()],
             holes: Vec::new(),
             made,
@@ -11976,7 +12026,7 @@ fn strips_then_the_rest(
             if !body.take_from_unchanged(&out, seen) {
                 return Err(Error::ChangedMeanwhile);
             }
-            Ok(Some(made))
+            Ok(Some(made.made))
         }
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
         // an edge the strips' chamfers took away or cut back: all from the part as it was
@@ -12000,8 +12050,8 @@ fn strips_then_the_rest(
 /// What the rounds of narrow strips' long edges alone make of a blend that asks for more edges
 /// ([`strips_without_their_ends`]).
 enum StripsAlone {
-    /// All of it, the other edges gone with the strips: the faces made.
-    Built(Vec<usize>),
+    /// All of it, the other edges gone with the strips: the blend result.
+    Built(Blended),
     /// They leave some of what the round of an edge that ends a strip would take: the middle of
     /// that edge.
     LeavesOf(Option<[f64; 3]>),
@@ -14642,6 +14692,7 @@ fn step_ends_on_original(
         return Err(Error::ChangedMeanwhile);
     }
     Ok(Some(Blended {
+        narrow_kept_face: None,
         dropped,
         holes: Vec::new(),
         made,

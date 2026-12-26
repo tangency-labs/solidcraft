@@ -313,6 +313,8 @@ fn tangent_through_rim(
 /// for each side the rim it touches there (`None`: it stays tangent to that face).
 #[derive(Debug, Clone, Copy)]
 struct Outline {
+    /// Distance from the picked edge to the rim the ball touches.
+    width: f64,
     centre: P2,
     touches: [Option<P2>; 2],
 }
@@ -367,11 +369,12 @@ fn decide(lines: [Line2; 2], c2: P2, radius: f64, rims: [&[P2]; 2], tol: f64) ->
     }
     let mut found = Vec::with_capacity(2);
     for (keep, leave, leaving, first) in [(&s1, &s0, p0, true), (&s0, &s1, p1, false)] {
-        let Some((rim, _)) = leave.rim.filter(|_| leaving) else {
+        let Some((rim, width)) = leave.rim.filter(|_| leaving) else {
             continue;
         };
         if let Some(centre) = tangent_through_rim(keep, leave, rim, e, c2, radius, tol) {
             found.push(Outline {
+                width,
                 centre,
                 touches: if first {
                     [Some(rim), None]
@@ -563,6 +566,14 @@ fn turns_away(k: &Kernel, target: &mut Brep, e: EdgeId, tangency_tol_rad: f64) -
     Ok(!test_manifold_tangent_rollover(k, target, e, tangency_tol_rad)?.0)
 }
 
+/// A round on the outline and the width of the face it replaces, measured in section.
+pub struct OutlineSupports {
+    /// The substitute support for the side that ends on the rim.
+    pub surfaces: [Option<Surface>; 2],
+    /// [width, radius] when keeping the rim leaves only a short arc.
+    pub narrow_face: Option<[f64; 2]>,
+}
+
 /// The surfaces a lone constant round's ball rolls on so that it ends on the body's outline
 /// (the rolling ball solver's supports in place of the faces), or `None` where the round
 /// does not end there ([`decide`]).
@@ -594,7 +605,7 @@ pub fn outline_supports(
     faces: [FaceId; 2],
     offsets: [f64; 2],
     tangency_tol_rad: f64,
-) -> Result<Option<[Option<Surface>; 2]>> {
+) -> Result<Option<OutlineSupports>> {
     // the outline is a solid's: its rims bound material on one side
     if !crate::topology::brep::p2::is_manifold_solid(target)? {
         return Ok(None);
@@ -776,7 +787,13 @@ pub fn outline_supports(
         }
         *support = Some(tangent);
     }
-    Ok(Some(supports))
+    Ok(Some(OutlineSupports {
+        surfaces: supports,
+        // The normal distance the arc climbs off its tangent plane is at most the
+        // face width. Below 5% of the radius even the largest such arc turns less
+        // than acos(0.95) (about 18 degrees). Only the report uses this cutoff.
+        narrow_face: (outline.width < 0.05 * radius).then_some([outline.width, radius]),
+    }))
 }
 
 /// The surface tangent to the ball along a rim at `rim` (in the section), whose normal there

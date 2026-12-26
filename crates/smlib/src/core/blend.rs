@@ -309,7 +309,14 @@ pub(crate) fn blend_edges(
 
 /// `smlib_blend_dropping`: [`blend`] with one size per point, no corners, and per point whether it
 /// picked an edge that a larger round, overflowing its faces, removed whole.
-pub(crate) fn blend_dropping(body: &Body, kind: Blend, turn: Turn, points: &[[f64; 3]], sizes: &[f64], tolerance: f64) -> Result<(Body, Vec<bool>)> {
+pub(crate) fn blend_dropping(
+    body: &Body,
+    kind: Blend,
+    turn: Turn,
+    points: &[[f64; 3]],
+    sizes: &[f64],
+    tolerance: f64,
+) -> Result<(Body, crate::BlendReport)> {
     blend_dropping_turns(body, kind, turn, &[], points, sizes, tolerance)
 }
 
@@ -322,23 +329,10 @@ pub(crate) fn blend_dropping_turns(
     points: &[[f64; 3]],
     sizes: &[f64],
     tolerance: f64,
-) -> Result<(Body, Vec<bool>)> {
-    let mut dropped = vec![false; points.len()];
-    let (b, _) = blend_call(
-        body,
-        kind,
-        turn,
-        edge_turns,
-        Edges::Nearest { points, tolerance },
-        sizes,
-        tolerance,
-        &[],
-        &[],
-        Corners::Filled,
-        &mut dropped,
-        false,
-    )?;
-    Ok((b, dropped))
+) -> Result<(Body, crate::BlendReport)> {
+    let (b, _, report) =
+        blend_call(body, kind, turn, edge_turns, Edges::Nearest { points, tolerance }, sizes, tolerance, &[], &[], Corners::Filled, false)?;
+    Ok((b, report))
 }
 
 /// [`blend_dropping_turns`] taking SMLib edge indices directly instead of picking by 3D points.
@@ -349,27 +343,31 @@ pub(crate) fn blend_dropping_turns_edges(
     edge_turns: &[crate::EdgeTurn],
     edges: &[usize],
     sizes: &[f64],
-) -> Result<(Body, Vec<bool>)> {
-    let mut dropped = vec![false; edges.len()];
-    let (b, _) = blend_call(body, kind, turn, edge_turns, Edges::Native(edges), sizes, 0.0, &[], &[], Corners::Filled, &mut dropped, false)?;
-    Ok((b, dropped))
+) -> Result<(Body, crate::BlendReport)> {
+    let (b, _, report) = blend_call(body, kind, turn, edge_turns, Edges::Native(edges), sizes, 0.0, &[], &[], Corners::Filled, false)?;
+    Ok((b, report))
 }
 
 /// [`blend_dropping`] as a caller's last try (solidcore#3466): with
 /// `solidcore_ops::BlendOptions::square_wall_runs`, a blend refused as running into an open run
 /// of walls square to its face, that its edge runs into at its end, built cut off by them.
-pub(crate) fn blend_dropping_into_square_walls(body: &Body, kind: Blend, turn: Turn, edges: Edges<'_>, sizes: &[f64]) -> Result<(Body, Vec<bool>)> {
+pub(crate) fn blend_dropping_into_square_walls(
+    body: &Body,
+    kind: Blend,
+    turn: Turn,
+    edges: Edges<'_>,
+    sizes: &[f64],
+) -> Result<(Body, crate::BlendReport)> {
     let tolerance = match edges {
         Edges::Nearest { tolerance, .. } => tolerance,
         Edges::Native(_) => 0.0,
     };
-    let mut dropped = vec![false; edges.len()];
-    let (b, _) = blend_call(body, kind, turn, &[], edges, sizes, tolerance, &[], &[], Corners::Filled, &mut dropped, true)?;
-    Ok((b, dropped))
+    let (b, _, report) = blend_call(body, kind, turn, &[], edges, sizes, tolerance, &[], &[], Corners::Filled, true)?;
+    Ok((b, report))
 }
 
 /// [`blend_dropping`] taking SMLib edge indices directly instead of picking by 3D points.
-pub(crate) fn blend_dropping_edges(body: &Body, kind: Blend, turn: Turn, edges: &[usize], sizes: &[f64]) -> Result<(Body, Vec<bool>)> {
+pub(crate) fn blend_dropping_edges(body: &Body, kind: Blend, turn: Turn, edges: &[usize], sizes: &[f64]) -> Result<(Body, crate::BlendReport)> {
     blend_dropping_turns_edges(body, kind, turn, &[], edges, sizes)
 }
 
@@ -388,20 +386,8 @@ pub(crate) fn blend_holes(
     setbacks: &[f64],
     open: Corners,
 ) -> Result<(Body, Vec<Hole>)> {
-    blend_call(
-        body,
-        kind,
-        Turn::Mitre,
-        &[],
-        Edges::Nearest { points, tolerance },
-        sizes,
-        tolerance,
-        corners,
-        setbacks,
-        open,
-        &mut vec![false; points.len()],
-        false,
-    )
+    blend_call(body, kind, Turn::Mitre, &[], Edges::Nearest { points, tolerance }, sizes, tolerance, corners, setbacks, open, false)
+        .map(|(body, holes, _)| (body, holes))
 }
 
 /// [`blend_holes`] taking SMLib edge indices directly instead of picking edges by 3D points.
@@ -416,20 +402,8 @@ pub(crate) fn blend_holes_edges(
     corner_tolerance: f64,
     open: Corners,
 ) -> Result<(Body, Vec<Hole>)> {
-    blend_call(
-        body,
-        kind,
-        Turn::Mitre,
-        &[],
-        Edges::Native(edges),
-        sizes,
-        corner_tolerance,
-        corners,
-        setbacks,
-        open,
-        &mut vec![false; edges.len()],
-        false,
-    )
+    blend_call(body, kind, Turn::Mitre, &[], Edges::Native(edges), sizes, corner_tolerance, corners, setbacks, open, false)
+        .map(|(body, holes, _)| (body, holes))
 }
 
 /// `blend_call`: [`blend_holes`], with per point in `dropped` whether it picked an edge an
@@ -453,9 +427,8 @@ fn blend_call(
     corners: &[[f64; 3]],
     setbacks: &[f64],
     open: Corners,
-    dropped: &mut [bool],
     square_wall_runs: bool,
-) -> Result<(Body, Vec<Hole>)> {
+) -> Result<(Body, Vec<Hole>, crate::BlendReport)> {
     let one_size = sizes.len() == 1;
     let has_swept = if edge_turns.is_empty() { turn == Turn::Swept } else { edge_turns.iter().any(|t| t.turn == Turn::Swept) };
     if !edges.is_ok()
@@ -548,9 +521,7 @@ fn blend_call(
             e => e,
         })?;
     // Every point that picked an edge an overflowing round removed whole.
-    for (flag, &place) in dropped.iter_mut().zip(&picked.place) {
-        *flag = blended.dropped.get(place).copied().unwrap_or(false);
-    }
+    let dropped = picked.place.iter().map(|&place| blended.dropped.get(place).copied().unwrap_or(false)).collect();
     // Each corner opened: the edges round its hole in the result's orders, once per corner point
     // (a vertex picked twice gives its hole twice).
     let mut holes = Vec::new();
@@ -560,7 +531,7 @@ fn blend_call(
             holes.push(Hole { edges: hole.edges.iter().map(|h| HoleEdge { edge: h.edge, face: h.face, forward: h.forward }).collect() });
         }
     }
-    Ok((w, holes))
+    Ok((w, holes, crate::BlendReport { dropped, narrow_kept_face: blended.narrow_kept_face }))
 }
 
 /// `smlib_chamfer_sides`: the edges nearest `points` chamfered `distance` back along the face

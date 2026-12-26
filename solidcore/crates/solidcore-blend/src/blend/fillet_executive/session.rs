@@ -2296,6 +2296,7 @@ pub struct FilletSession<'target> {
     pub(crate) riser_trace_times: Vec<std::time::Duration>,
     consumed_riser: Option<crate::blend::paired_riser::ConsumedRiser>,
     consumed_riser_installed: bool,
+    narrow_kept_face: Option<[f64; 2]>,
     executive: FilletExecutive<FilletObject>,
     objects: SessionObjects<'target>,
     /// The fork's `SmFilletExecutive::m_sGnScope` (b8ec238, smlib#109): the blend
@@ -2434,6 +2435,7 @@ impl<'target> FilletSession<'target> {
             riser_trace_times: Vec::new(),
             consumed_riser: None,
             consumed_riser_installed: false,
+            narrow_kept_face: None,
             executive,
             objects: SessionObjects {
                 target,
