@@ -73,6 +73,9 @@ use crate::topology::topology_traverser::face_edges;
 use crate::topology::{edge, vertex, EdgeId, FaceId, VertexId};
 use crate::{Brep, Kernel, Point3, Result, Vec3};
 
+mod leaning;
+pub use leaning::{leaning_columns, stands_leaning, LeaningColumn};
+
 /// The blend a run-out carries on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunOutKind {
@@ -565,6 +568,15 @@ pub fn regions_in_plane(
     frame: &Frame,
     tolerance: f64,
 ) -> Result<Vec<Region2>> {
+    let there = faces_in_plane(k, b, frame, tolerance)?;
+    Ok(planar_face_regions(k, b, frame, tolerance, |f, _| Ok(there.contains(&f)))?.regions)
+}
+
+/// The flat faces of `b` that lie in `frame`'s plane within `tolerance`.
+///
+/// # Errors
+/// The kernel's errors from the topology walk.
+fn faces_in_plane(k: &Kernel, b: &mut Brep, frame: &Frame, tolerance: f64) -> Result<Vec<FaceId>> {
     let mut there = Vec::new();
     for f in b.face_list().to_vec() {
         let mut level = true;
@@ -578,7 +590,7 @@ pub fn regions_in_plane(
             there.push(f);
         }
     }
-    Ok(planar_face_regions(k, b, frame, tolerance, |f, _| Ok(there.contains(&f)))?.regions)
+    Ok(there)
 }
 
 /// A slab of the part behind one of a concave edge's faces, square to that face's outward
