@@ -774,7 +774,7 @@ fn sweep_join_joins_the_target_bodies_picked_in_the_dialog() {
         let shown = |h: &Harness| h.app.dialog.as_ref().and_then(crate::dialogs::targets::bodies);
         assert_eq!(shown(&h), Some(vec![]), "a sketch on no body: All");
         let y = |text: &str| h.widget(text).map(|at| at[1]).unwrap_or_else(|| panic!("no {text} row"));
-        assert!(y("Operation") < y("Target Bodies") && y("Target Bodies") < y("Advanced"), "Target Bodies under Operation");
+        assert!(y("Operation") < y("Target bodies") && y("Target bodies") < y("Advanced"), "Target Bodies under Operation");
         if !picked.is_empty() {
             crate::dialogs::targets::pick(h.app.dialog.as_mut().unwrap(), &h.app.session, &picked);
             h.frames(2);

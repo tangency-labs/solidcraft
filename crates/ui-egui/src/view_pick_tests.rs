@@ -717,7 +717,7 @@ fn a_covered_surface_extrude_profile_is_visible_during_hover_and_selection() {
 #[test]
 fn a_covered_thin_extrude_profile_is_visible_during_hover_and_selection() {
     let (mut h, sketch) = profile_dialog_over_a_covered_sketch("solid.extrude", 20);
-    h.step(&json!({"widget":"Thin Extrude"})).unwrap();
+    h.step(&json!({"widget":"Thin extrude"})).unwrap();
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].label, "Profiles/Curves");
     assert_covered_profile_feedback(&mut h, sketch);
 }

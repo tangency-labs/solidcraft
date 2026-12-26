@@ -215,6 +215,14 @@ impl Catalog {
             let labels = self.messages().iter().filter(|(id, text)| !text.contains('{') && !is_read_by_id_only(id));
             for (id, text) in labels {
                 ids.entry(text.as_str()).or_default().push(id.as_str());
+                // Legacy dialog labels are also stable control and scenario identifiers.
+                match id.as_str() {
+                    "ui.extent_type" => ids.entry("Extent Type").or_default().push(id.as_str()),
+                    "ui.extrude_extent_type_2" => ids.entry("Extent Type 2").or_default().push(id.as_str()),
+                    "ui.taper_angle" => ids.entry("Taper Angle").or_default().push(id.as_str()),
+                    "ui.taper_angle_2" => ids.entry("Taper Angle 2").or_default().push(id.as_str()),
+                    _ => {}
+                }
             }
             ids
         })
@@ -285,6 +293,7 @@ impl Catalog {
 /// rules' words are read by id only so its "Arc" (a plate outline) doesn't replace shared
 /// labels (#21885).
 const READ_BY_ID_ONLY: &[&str] = &[
+    "Reverse Direction", // Keep the prototype and construction labels independent.
     "ui.joint_plate_title",
     "ui.joint_plate.",
     "ui.joint_rules.",
