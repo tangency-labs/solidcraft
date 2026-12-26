@@ -1,1 +1,1 @@
-offset: Move and Offset Faces reblend chamfers that meet at a corner, or lie further apart than their bands reach, with their setbacks held at every station (#41144)
+offset: Move and Offset Faces reblend chamfers that meet at a corner, or lie further apart than their bands reach, with their setbacks held at every station, where chamfers so held can be joined; otherwise with one offset for the whole edge, as before (#41144)

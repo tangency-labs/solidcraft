@@ -1069,8 +1069,14 @@ const MAX_PAIRS: usize = 4096;
 ///
 /// # Errors
 ///
-/// Those of the topology reads.
-fn edges_apart(b: &crate::Brep, one: EdgeId, other: EdgeId, margin: f64) -> Result<bool> {
+/// Those of the topology reads; a cancellation.
+fn edges_apart(
+    k: &Kernel,
+    b: &crate::Brep,
+    one: EdgeId,
+    other: EdgeId,
+    margin: f64,
+) -> Result<bool> {
     let (one, other) = (b.edge(one)?, b.edge(other)?);
     let (Some(c0), Some(c1)) = (one.curve.as_ref(), other.curve.as_ref()) else {
         return Ok(false);
@@ -1083,6 +1089,7 @@ fn edges_apart(b: &crate::Brep, one: EdgeId, other: EdgeId, margin: f64) -> Resu
     let mut pairs = vec![(whole0, whole1)];
     let mut bounded = 0;
     while let Some((p0, p1)) = pairs.pop() {
+        k.check_cancelled(OP_ALONG)?;
         if super::aabb_distance_lower(&p0.1, &p1.1) > margin {
             continue;
         }
@@ -1168,7 +1175,8 @@ fn shares_a_face_with_another(
             ) else {
                 return Ok(true);
             };
-            if !own_box.are_disjoint(&other_box, margin) && !edges_apart(b, own_id, id, margin)? {
+            if !own_box.are_disjoint(&other_box, margin) && !edges_apart(k, b, own_id, id, margin)?
+            {
                 return Ok(true);
             }
         }

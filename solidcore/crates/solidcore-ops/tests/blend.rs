@@ -42430,12 +42430,11 @@ fn an_open_rim_chamfered_with_an_edge_it_meets_keeps_its_setback() {
 /// as two equal pieces, and the side it goes with as two halves, joined into one curve each
 /// ([`solidcore_ops::sweep::loft_runs`]). Gives the loft and the points of the circle its upright
 /// edges run to.
-#[allow(clippy::disallowed_methods)] // the test's sections, not ops computing geometry
 fn loft_to_circle(foot: &[[f64; 2]], centre: [f64; 3], r: f64) -> (Body, Vec<[f64; 3]>) {
     use solidcore_ops::sweep::{loft, loft_runs, LoftCurve, LoftRunSection};
 
     let n = foot.len();
-    let mut at: Vec<f64> = foot.iter().map(|[x, y]| y.atan2(*x)).collect();
+    let mut at: Vec<f64> = foot.iter().map(|[x, y]| det::atan2(*y, *x)).collect();
     at.push(at[0]);
     for i in 1..=n {
         while at[i] <= at[i - 1] {
@@ -42443,7 +42442,7 @@ fn loft_to_circle(foot: &[[f64; 2]], centre: [f64; 3], r: f64) -> (Body, Vec<[f6
         }
     }
     let on = |angle: f64, r: f64| {
-        let (sin, cos) = angle.sin_cos();
+        let (sin, cos) = det::sin_cos(angle);
         [centre[0] + r * cos, centre[1] + r * sin, centre[2]]
     };
     let weighted = |[x, y, z]: [f64; 3], w: f64| [w * x, w * y, w * z, w];
@@ -42469,7 +42468,7 @@ fn loft_to_circle(foot: &[[f64; 2]], centre: [f64; 3], r: f64) -> (Body, Vec<[f6
             });
             // a rational quadratic, its middle weight the cosine of half the piece's turn
             let [a, b] = ends.map(|t| at[i] + span * t);
-            let w = ((b - a) / 2.0).cos();
+            let w = det::cos((b - a) / 2.0);
             circle.pieces.push(LoftCurve {
                 degree: 2,
                 knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
@@ -42633,6 +42632,80 @@ fn a_loft_s_whole_foot_chamfered_keeps_its_setback_on_every_edge() {
             (low - d).abs() < twist * d * d && (high - d).abs() < twist * d * d,
             "edge {i}: {low} to {high} for {d}"
         );
+    }
+}
+
+/// #41144: a curved blade that leans, on a round bar: the foot of a side and the foot of an end,
+/// chamfered in one step, add what they add one by one, and the piece round the upright edge
+/// between them. Round a square corner that piece is `d^3 / 3`; here the walls lean. With one
+/// offset for the side's foot the two added 19% less than one by one.
+#[test]
+fn two_feet_of_a_leaning_curved_blade_chamfered_together_add_what_they_do_alone() {
+    use solidcore_ops::sweep::loft;
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+    // four corners [x, z] of a section at a distance y along the bar
+    let section = |y: f64, corners: [[f64; 2]; 4]| -> Vec<Curve> {
+        let at = |i: usize| [corners[i % 4][0], y, corners[i % 4][1]];
+        (0..4)
+            .map(|i| Curve::Line {
+                start: at(i),
+                end: at(i + 1),
+            })
+            .collect()
+    };
+    let blade = loft(
+        &[
+            section(10.0, [[2.7, -3.0], [-0.1, -3.0], [-2.6, 24.0], [0.2, 24.0]]),
+            section(14.0, [[2.5, -3.0], [-0.3, -3.0], [9.4, 18.0], [12.2, 18.0]]),
+            section(18.0, [[1.9, -3.0], [-0.9, -3.0], [-1.5, 18.0], [1.3, 18.0]]),
+        ],
+        2,
+        true,
+    )
+    .unwrap();
+    // the bar's axis runs along y, its top at z = 0
+    let bar = make_cylinder([0.0, 0.0, -5.0], 25.0, 60.0).unwrap();
+    bar.transform(&[
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, -1.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, -25.0, 1.0],
+    ])
+    .unwrap();
+    let part = boolean(bar, blade, BooleanOp::Union).unwrap().unwrap();
+    // the feet by their middles: of the end at y = 10, and of the two sides
+    let on_bar = |p: &[f64; 3]| (p[0].hypot(p[2] + 25.0) - 25.0).abs() < 1e-5;
+    let feet: Vec<(usize, f64)> = part
+        .edge_samples(&part.own_order(), &[0.0, 0.3, 0.5, 1.0])
+        .unwrap()
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            s.len() == 4
+                && s.iter()
+                    .all(|p| on_bar(p) && p[1] > 9.99 && p[1] < 18.01 && p[0].abs() < 12.0)
+        })
+        .map(|(e, s)| (e, s[2][1]))
+        .collect();
+    assert_eq!(feet.len(), 4, "{feet:?}");
+    let end = feet.iter().find(|f| f.1 < 10.01).unwrap().0;
+    let sides = feet.iter().filter(|f| f.1 > 10.01 && f.1 < 17.99);
+    let before = volume(&part);
+    for d in [0.0375, 0.3] {
+        let added = |edges: &[usize]| {
+            let made = chamfered_copy(&part, edges, d).unwrap();
+            assert!(made.check(CheckLevel::All).unwrap().is_valid());
+            volume(&made) - before
+        };
+        for &(side, _) in sides.clone() {
+            let corner = added(&[side, end]) - added(&[side]) - added(&[end]);
+            let square = d.powi(3) / 3.0;
+            assert!(
+                corner > 0.5 * square && corner < 2.0 * square,
+                "side {side}, {d}: {corner} round the corner, {square} round a square one"
+            );
+        }
     }
 }
 
