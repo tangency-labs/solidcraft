@@ -2882,6 +2882,26 @@ fn a_long_wound_face_whose_helices_are_cut_unevenly_is_read() {
     assert!((mass.area - area).abs() < 1e-3 * area, "area {} for {area}", mass.area);
 }
 
+/// A rational quadratic arc that runs a hair past the joint of its quarters, as an edge trimmed
+/// there leaves it: the last span is 1e-10 long, and its control points as close together. It runs
+/// no faster than its quarters do, so its knots stay as the file has them. Bounded by the box of
+/// the neighbouring points over that span, its speed read 1e11 and the knots were scaled past
+/// what the kernel takes ("invalid B-rep record: flat arrays").
+#[test]
+fn a_rational_curve_with_a_sliver_of_a_last_span_keeps_its_knots() {
+    let (r, c) = (5.0, std::f64::consts::FRAC_1_SQRT_2);
+    // The first quarter, and `t` of the second by de Casteljau on its homogeneous points.
+    let t = 1e-10;
+    let second = [[0.0, r, 0.0, 1.0], [-r * c, r * c, 0.0, c], [-r, 0.0, 0.0, 1.0]];
+    let lerp = |a: [f64; 4], b: [f64; 4]| -> [f64; 4] { std::array::from_fn(|k| a[k] + (b[k] - a[k]) * t) };
+    let [a, b, d] = second;
+    let (ab, bd) = (lerp(a, b), lerp(b, d));
+    let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0 + t, 1.0 + t, 1.0 + t];
+    let homogeneous = vec![[r, 0.0, 0.0, 1.0], [r * c, r * c, 0.0, c], a, ab, lerp(ab, bd)];
+    let curve = BCurve::RationalSpline { knots, homogeneous };
+    assert_eq!(resolvable(curve.clone()).unwrap(), curve);
+}
+
 fn rational_spline_cylinder(w: &mut W, r: f64, z0: f64, z1: f64, quarters: usize, u_circ: bool) -> u64 {
     use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_4, SQRT_2};
     let n_circ = 2 * quarters + 1;

@@ -1,1 +1,1 @@
-exchange: a STEP face bounded by edges of many turns is imported instead of refused as winding more than once
+exchange: a STEP thread's faces are imported: edges of many turns are counted as they wind, and a rational curve with a very short span keeps its knots
