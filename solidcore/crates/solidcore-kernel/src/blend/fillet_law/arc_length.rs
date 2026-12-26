@@ -463,7 +463,8 @@ impl FilletLaw {
     /// two derivatives at the piece's ends (each from inside the piece), a piece halved until it
     /// is within `1e-12` of the radius of the law at three points inside it (`None`, the law
     /// left on the edge's parameter, where a piece is not after [`MAX_HALVINGS`]). The pieces join
-    /// with the law's value and slope, so this law has no corners. Its edge
+    /// with the law's value and slope, so this law has no corners ([`FilletLaw::joins_smoothly`]).
+    /// Its edge
     /// map is `[0, 1]`, and its curve runs on past the edge's ends, `run_on` of the interval
     /// at each, as the law continued along the curve's own continuation (the trace's run-on
     /// reads it there); further out it continues as its end pieces' polynomials, as any
@@ -600,6 +601,7 @@ impl FilletLaw {
             keeps_parameter: false,
             short_proof: self.short_proof,
             proof_work: self.proof_work.clone(),
+            joins_smoothly: true,
         }))
     }
 }

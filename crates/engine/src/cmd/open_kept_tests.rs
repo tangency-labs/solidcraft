@@ -1838,3 +1838,29 @@ fn a_linked_design_with_two_equal_bodies_keeps_both() {
     s.execute("component.insert_design", &json!({"path": part})).unwrap();
     assert_eq!(volumes(&s).len(), 2);
 }
+
+/// #39228: three cylinders whose whole rim has a smooth variable round, as 0.71.0 saved them, with a
+/// gap of a few thousandths of a millimetre at the round's edge that the reader of stored bodies
+/// refuses. Kept as they were saved, they read back with their four faces and the volume 0.71.0
+/// saved. The rounds build again now, so opening the designs does not need this; it is asked for the
+/// saved bodies here.
+#[test]
+fn a_saved_round_with_a_gap_at_its_edge_can_be_kept() {
+    for (file, volume) in [
+        ("smooth-rim-round-issue-0.71.0.sc", 40_488.575_231_447_65),
+        ("smooth-rim-round-573-0.71.0.sc", 4_186.086_178_648_481),
+        ("smooth-rim-round-589-0.71.0.sc", 4_674.375_405_075_381),
+    ] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        s.execute("doc.open", &json!({"path": path})).unwrap();
+        assert_eq!(s.model.recomputed, 0, "{file}: shown as it was saved");
+        let saved = s.model.state().bodies[0].clone();
+        let frozen = super::remove_history::freeze_as_saved(&s, &saved).unwrap();
+        let super::remove_history::FrozenPayload::Records(records) = &frozen.payload else { panic!("{file}: kept as text") };
+        let read = solidcraft_kernel::records_import(records).unwrap();
+        let [body] = read.bodies.as_slice() else { panic!("{file}: {} bodies", read.bodies.len()) };
+        let now = solidcraft_kernel::measure(&body.body).unwrap().volume;
+        assert!(body.body.face_count() == 4 && (now - volume).abs() < 1e-6 * volume, "{file}: {now}, want {volume}");
+    }
+}

@@ -1956,9 +1956,9 @@ fn a_spoked_wheel_saved_by_0_69_0_keeps_the_names_it_was_saved_with() {
 }
 
 /// #39228: three cylinders whose whole rim has a smooth variable round, saved by SolidCraft 0.71.0.
-/// This version's check finds a gap of a few thousandths of a millimetre at the round's edge and
-/// refuses to build it. Each still opens with its round, says that it was kept as it was saved, and
-/// is the same when it is saved and opened again.
+/// Each opens with its round and is the same when it is saved and opened again. 0.72.0 refused to
+/// build these rounds; that a body with such a gap at its round's edge can be kept is
+/// `cmd::open_kept_tests::a_saved_round_with_a_gap_at_its_edge_can_be_kept`.
 #[test]
 fn a_smooth_rim_round_an_earlier_version_built_stays_as_saved() {
     let shape = |s: &Session| {
@@ -1979,7 +1979,6 @@ fn a_smooth_rim_round_an_earlier_version_built_stays_as_saved() {
         let said = s.settle_recheck(true).join(" ");
         let same = |(faces, now): (usize, f64)| faces == 4 && (now - volume).abs() < 1e-6 * volume;
         assert!(same(shape(&s)), "{file}: {:?}, {said}", shape(&s));
-        assert!(said.contains("The body as it was saved is kept"), "{file}: {said}");
         assert!(!said.contains("could not be kept"), "{file}: {said}");
 
         let dir = std::env::temp_dir().join(format!("solidcraft-rim-kept-{}", std::process::id()));
