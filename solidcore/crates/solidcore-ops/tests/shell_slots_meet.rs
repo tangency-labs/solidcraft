@@ -378,7 +378,7 @@ fn a_block_open_at_the_side_of_a_slot_keeps_its_walls() {
             ],
             0,
             1,
-            Some(7500.796_1),
+            Some(7_500.796_1),
         ),
         (
             2.59,
@@ -396,7 +396,7 @@ fn a_block_open_at_the_side_of_a_slot_keeps_its_walls() {
             ],
             1,
             1,
-            Some(8630.504_6),
+            Some(8_630.504_6),
         ),
         (
             1.37,
@@ -419,7 +419,7 @@ fn a_block_open_at_the_side_of_a_slot_keeps_its_walls() {
             ],
             0,
             0,
-            Some(4363.933_5),
+            Some(4_363.933_5),
         ),
         (
             1.88,
@@ -447,7 +447,7 @@ fn a_block_open_at_the_side_of_a_slot_keeps_its_walls() {
             ],
             2,
             1,
-            Some(5579.233_7),
+            Some(5_579.233_7),
         ),
         (
             2.6,
