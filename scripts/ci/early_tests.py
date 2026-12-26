@@ -22,6 +22,10 @@ disk), and nothing in it is trusted:
     in the report fails the job, by name.
 Without a list, or when one of its binaries is no longer built, everything runs after the build.
 
+nextest asks every test program for its tests before it runs one. A program that has not answered
+after --list-limit seconds hangs: what its threads are doing goes to the log, and that nextest is
+started once more. If a program hangs again, the job fails.
+
 The report of both parts together goes to PATH, as one nextest run writes it. Exits with 0 when
 every test passed, 100 when a test failed (nextest's own code), and anything else for
 an error: a failed build, or nextest's own.
@@ -30,8 +34,11 @@ import argparse
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
+import threading
+import time
 import xml.etree.ElementTree as ET
 
 LATE = ("solidcraft-engine", "solidcraft-ui-egui")
@@ -39,6 +46,10 @@ LIST = "target/.test-binaries.json"
 PARTS = "target/nextest/parts"
 KINDS = ["--workspace", "--lib", "--bins", "--tests"]
 TESTS_FAILED = 100
+# nextest's code when a test program did not give its list. No test has run then.
+LIST_FAILED = 104
+# How nextest asks a test program for its tests.
+ASK = ["--list", "--format", "terse"]
 
 
 def say(text):
@@ -58,7 +69,9 @@ def saved_list(path=LIST):
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
-        needed(data)  # with the next line, reads every field the early part uses
+        needed(data)  # with the next lines, reads every field the early part uses
+        if len({named(b) for b in data["rust-binaries"].values()}) < len(data["rust-binaries"]):
+            return None  # one message of cargo would count for two binaries
         for info in scripts(data).values():
             info["envs"].items()
         script_dirs(data).items()
@@ -138,12 +151,118 @@ def nextest(what, name, data, args):
            "--config-file", f"{base}.toml", "--profile", args.profile, "--ignore-default-filter", "-E", args.filter]
 
 
+def processes():
+    """Every process, by id: (its parent, its command). Empty where there is no /proc."""
+    found = {}
+    for pid in filter(str.isdigit, os.listdir("/proc") if os.path.isdir("/proc") else []):
+        try:
+            with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as f:
+                parent = int(f.read().rpartition(")")[2].split()[1])
+            with open(f"/proc/{pid}/cmdline", encoding="utf-8", errors="replace") as f:
+                found[int(pid)] = (parent, f.read().split("\0")[:-1])
+        except (OSError, ValueError, IndexError):
+            continue  # it ended meanwhile
+    return found
+
+
+def asked(root):
+    """The test programs below process `root` that are being asked for their tests, by process id."""
+    found = processes()
+
+    def below(pid):
+        seen = set()
+        while pid in found and pid not in seen:
+            if pid == root:
+                return True
+            seen.add(pid)
+            pid = found[pid][0]
+        return False
+    return {pid: command[0] for pid, (_, command) in found.items() if any(command[i:i + 3] == ASK for i in range(1, len(command))) and below(pid)}
+
+
+def show_threads(pid):
+    """Writes what the threads of process `pid` are doing to the log, as far as this machine tells it."""
+    root = [] if os.geteuid() == 0 else ["sudo", "-n"]
+
+    def tell(command, limit):
+        try:
+            out = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=limit, check=False)
+            print(out.stdout.decode("utf-8", "replace")[-200_000:], flush=True)
+        except (OSError, subprocess.SubprocessError) as e:
+            say(f"{command[0]}: {e}")
+    print(f"::group::Threads of process {pid}", flush=True)
+    tell([*root, "sh", "-c", f"for t in /proc/{pid}/task/*; do echo \"$t $(cat $t/comm) $(grep State $t/status)\"; cat $t/wchan; echo; cat $t/syscall $t/stack; done"], 20)
+    if not shutil.which("gdb"):
+        tell([*root, "apt-get", "install", "-y", "-q", "--no-install-recommends", "gdb"], 90)
+    tell([*root, "gdb", "-p", str(pid), "-batch", "-ex", "set pagination off", "-ex", "thread apply all bt 40"], 120)
+    print("::endgroup::", flush=True)
+
+
+class Nextest:
+    """A nextest that runs, started once more if a test program hangs when asked for its tests."""
+
+    def __init__(self, command, limit, **how):
+        self.command, self.limit, self.how = command, limit, how
+        self.stopped = False
+        self.lock = threading.Lock()
+        self.process = subprocess.Popen(command, **how)
+        self.watch = threading.Thread(target=self.look, daemon=True)
+        self.watch.start()
+
+    def look(self):
+        for again in (True, False):
+            if not self.hangs():
+                return
+            code = self.process.wait()
+            with self.lock:
+                # With any other code tests may have run: that result stands.
+                if self.stopped or not again or code != LIST_FAILED:
+                    return
+                say("starting it once more")
+                self.process = subprocess.Popen(self.command, **self.how)
+
+    def hangs(self):
+        """Waits for the end. True when a test program hung and was stopped, which ends nextest."""
+        since = {}
+        while True:
+            try:
+                self.process.wait(min(2, self.limit / 4))
+                return False
+            except subprocess.TimeoutExpired:
+                pass
+            now, programs = time.monotonic(), asked(self.process.pid)
+            since = {pid: since.get(pid, now) for pid in programs}
+            stuck = [pid for pid in programs if now - since[pid] >= self.limit]
+            for pid in stuck:
+                print(f"::warning title=A test program hung::{programs[pid]} did not list its tests in {self.limit:g} seconds", flush=True)
+                show_threads(pid)
+            # One that answered while its threads were written down only was slow: it goes on.
+            killed = False
+            for pid in set(stuck) & asked(self.process.pid).keys():
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                    killed = True
+                except ProcessLookupError:
+                    pass
+            if killed:
+                return True
+
+    def wait(self):
+        self.watch.join()
+        return self.process.wait()
+
+    def stop(self):
+        with self.lock:
+            self.stopped = True
+            stop(self.process)
+
+
 def start(name, data, args, threads=None):
     cmd = [*nextest("run", name, data, args), "--no-tests=pass"]
     if threads:
         cmd += ["--test-threads", str(threads)]
     say(f"running the tests of {len(data['rust-binaries'])} binaries ({name})")
-    return subprocess.Popen(cmd)
+    return Nextest(cmd, args.list_limit)
 
 
 def merge(names, args):
@@ -162,8 +281,15 @@ def merge(names, args):
 
 def not_run(real, args):
     """The tests the filter selects in the finished build that the report does not have."""
-    out = subprocess.run([*nextest("list", "all", real, args), "--message-format", "json"], stdout=subprocess.PIPE, check=True).stdout
-    want = {(suite, test) for suite, s in json.loads(out)["rust-suites"].items() for test, t in s["testcases"].items()
+    path = os.path.join(PARTS, "all-tests.json")
+    # Through a shell, so that a second start begins with an empty file.
+    command = ["sh", "-c", f'exec "$@" > {path}', "sh", *nextest("list", "all", real, args), "--message-format", "json"]
+    code = Nextest(command, args.list_limit).wait()
+    if code != 0:
+        raise SystemExit(code if code > 0 else 1)
+    with open(path, encoding="utf-8") as f:
+        listed = json.load(f)
+    want = {(suite, test) for suite, s in listed["rust-suites"].items() for test, t in s["testcases"].items()
             if t["filter-match"]["status"] == "matches"}
     have = {(s.get("name"), t.get("name")) for s in ET.parse(args.junit).getroot() for t in s.iter("testcase")}
     say(f"{len(want)} tests selected in the finished build, {len(have)} in the report")
@@ -216,7 +342,7 @@ def run(args):
         differs = difference(early, real) if first else None
         if differs:
             say(f"the build differs from the list at {differs}: the early results are thrown away and every test runs")
-            stop(first)
+            first.stop()
             first = None
         elif waiting and not first:
             say(f"not built any more, so nothing started early: {', '.join(sorted(waiting)[:5])}")
@@ -228,7 +354,8 @@ def run(args):
         if first:
             codes["early"] = first.wait()
     finally:
-        stop(first)
+        if first:
+            first.stop()
         stop(build)
     bad = [c for c in codes.values() if c not in (0, TESTS_FAILED)]
     if bad:
@@ -259,6 +386,7 @@ def main():
     r.add_argument("--profile", required=True)
     r.add_argument("--filter", required=True)
     r.add_argument("--junit", required=True)
+    r.add_argument("--list-limit", type=float, default=120)
     args = ap.parse_args()
     return save() if args.what == "save" else run(args)
 

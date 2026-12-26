@@ -1,1 +1,0 @@
-blend: a chamfer whose edge runs on into a round at a slanted end, beside a curved face, keeps the size asked: the straight edge took the offset of the end's upright edge (#36730)

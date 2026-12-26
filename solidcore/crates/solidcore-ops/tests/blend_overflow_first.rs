@@ -630,3 +630,123 @@ fn a_round_that_runs_on_into_an_arc_rounds_it_too_where_that_builds() {
     );
     assert!((v - want).abs() <= 1e-8 * want, "{v}, want {want}");
 }
+
+/// tangency-labs/solidcraft#38050: a 60 x 30 x 10 block with a slot cut through it along y, leaning
+/// `deg` degrees up from x (`sin`, `cos` its direction), `w` wide, the centres of its two round ends
+/// at `low` and `high` in the front plane. The slot cuts the top front edge in two.
+#[allow(clippy::disallowed_methods)] // the test's own set-up, not ops computing geometry
+fn block_with_a_leaning_slot(
+    [low, high]: [[f64; 2]; 2],
+    [sin, cos]: [f64; 2],
+    deg: f64,
+    w: f64,
+) -> Body {
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let h = 0.5 * w;
+    let lean = deg.to_radians();
+    // `side` 1 is the wall over the slot's middle line, -1 the one under it
+    let at = |c: [f64; 2], side: f64| [c[0] - side * h * sin, 40.0, c[1] + side * h * cos];
+    let round_end = |c: [f64; 2], start: f64| Curve::Arc {
+        center: [c[0], 40.0, c[1]],
+        axis: [0.0, -1.0, 0.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: h,
+        start,
+        end: start + PI,
+    };
+    let profile = [
+        Curve::Line {
+            start: at(low, -1.0),
+            end: at(high, -1.0),
+        },
+        round_end(high, lean - FRAC_PI_2),
+        Curve::Line {
+            start: at(high, 1.0),
+            end: at(low, 1.0),
+        },
+        round_end(low, lean + FRAC_PI_2),
+    ];
+    let slot = extrude(
+        &profile,
+        [0.0, -1.0, 0.0],
+        50.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let block = solidcore_ops::make_box([0.0; 3], [60.0, 30.0, 10.0]).unwrap();
+    solidcore_ops::boolean::boolean(block, slot, solidcore_ops::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// tangency-labs/solidcraft#38050: both pieces of an edge a leaning slot cuts in two, rounded
+/// together and one at a time. At 45 degrees the right piece ends on the slot's upper round end,
+/// whose axis is at z = 11.121 and which the flat wall takes over from at z = 9.707. A round of 1
+/// touches the front face at z = 9, under that round end's lowest point (z = 9.121): its contact
+/// line never meets the round end's surface, but ends on the flat wall the round end runs on into.
+/// The same holds for a round of 2 at 30 and 45 degrees, and for none of the others.
+///
+/// The volumes are integrals over z of the slot's outline. With `a(z)` and `b(z)` where the slot
+/// begins and ends at height z (on a round end's circle or a flat wall), the slot takes
+/// `30 (b - a)`, and a round `r` takes `d(z) a(z)` from the left piece and `d(z) (60 - b(z))` from
+/// the right one over `10 - r <= z <= 10`, `d = r - sqrt(r^2 - (z - 10 + r)^2)`. The two pieces
+/// share nothing, so what both rounds take is the sum: 17282.009097 for the 45 degree block,
+/// less 5.997736 and 5.667802, is 17270.343559.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own set-up, not ops computing geometry
+fn both_pieces_of_an_edge_a_leaning_slot_cuts_are_rounded_together() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let left = [2.0, 0.0, 10.0];
+    let right = [58.0, 0.0, 10.0];
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    // sin 60 = cos 30, and sin 15 = (sqrt 6 - sqrt 2) / 4, cos 15 = (sqrt 6 + sqrt 2) / 4
+    let long = 0.5 * 3.0_f64.sqrt();
+    let (six, two) = (6.0_f64.sqrt(), 2.0_f64.sqrt());
+    let at_15 = [0.25 * (six - two), 0.25 * (six + two)];
+    // the round ends' centres 3 either way of (30, 9)
+    let about = |[sin, cos]: [f64; 2]| {
+        [
+            [30.0 - 3.0 * cos, 9.0 - 3.0 * sin],
+            [30.0 + 3.0 * cos, 9.0 + 3.0 * sin],
+        ]
+    };
+    let at_45 = ([[27.879, 6.879], [32.121, 11.121]], [half, half], 45.0);
+    let at_15 = (about(at_15), at_15, 15.0);
+    let at_30 = (about([0.5, long]), [0.5, long], 30.0);
+    let at_60 = (about([long, 0.5]), [long, 0.5], 60.0);
+    let both = &[left, right][..];
+    for ((centres, lean, deg), r, picks, want) in [
+        (at_45, 1.0, both, 17_270.343_559),
+        (at_45, 1.0, &[left][..], 17_276.011_361),
+        (at_45, 1.0, &[right][..], 17_276.341_295),
+        (at_45, 2.0, both, 17_235.352_711),
+        (at_45, 2.0, &[right][..], 17_259.151_926),
+        (at_30, 2.0, both, 17_183.542_206),
+        (at_15, 1.0, both, 17_163.219_880),
+        (at_15, 2.0, both, 17_130.519_335),
+        (at_60, 1.0, both, 17_301.055_469),
+        (at_60, 2.0, both, 17_265.400_749),
+    ] {
+        let b = block_with_a_leaning_slot(centres, lean, deg, 4.0);
+        let edges = edges_at(&b.to_smb(false).unwrap(), picks);
+        let made = blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled);
+        let made = made.unwrap_or_else(|e| panic!("{deg} degrees, r {r}, {picks:?}: {e}"));
+        assert_eq!(
+            made.dropped,
+            vec![false; picks.len()],
+            "{deg} degrees, r {r}"
+        );
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "{deg} degrees, r {r}, {picks:?}"
+        );
+        let v = b.volume(1e-8).unwrap();
+        assert!(
+            (v - want).abs() <= 1e-7 * want,
+            "{deg} degrees, r {r}, {picks:?}: {v}, want {want}"
+        );
+    }
+}

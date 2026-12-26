@@ -96,6 +96,11 @@ pub(crate) fn tick_tessellation(app: &mut crate::SolveApp) {
     }
 }
 
+/// Have the light of the saved 3D look built with the pipelines. A host calls it before it builds them.
+pub fn expect_look(preferences: &crate::prefs::Prefs) {
+    solidcraft_viewport_gpu::view::expect_classic(preferences.viewport_look == crate::prefs::ViewportLook::Classic);
+}
+
 /// SolidCraft's report of a GPU error no error scope caught
 /// ([`solidcraft_viewport_egui::log_uncaptured_errors`] logs it too): a line on stderr, which a
 /// terminal or crash report shows beside the app's own lines.

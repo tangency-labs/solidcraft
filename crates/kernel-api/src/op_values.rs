@@ -48,6 +48,9 @@ pub struct MeetingEdge {
     pub interval: [f64; 2],
     /// Its points at the chord tolerance asked for, from its start to its end.
     pub points: Vec<Vec3>,
+    /// Whether it runs along an edge the first body already has (it ends on the second there), so
+    /// only the second body's imprint shows it. These come after the others.
+    pub on_own_edge: bool,
 }
 
 /// An offset of a curve along a face (`offset_on_face`).
@@ -63,6 +66,33 @@ pub struct FaceOffset {
     /// From an edge: the edge's point nearest the point asked, where the link finds the edge
     /// again next time (so it follows the edge as the model changes).
     pub edge_at: Option<Vec3>,
+    /// From curves: the side of them that was asked for (before any flip), which
+    /// [`OffsetToward::Side`] asks for again wherever the curves go. None from an edge, and where
+    /// a point lies on the left of some of the curves and on the right of others.
+    pub side: Option<CurveSide>,
+}
+
+/// A side of a curve lying on a face, seen along the curve's direction with the normal of the
+/// face's surface (`S_u x S_v`) pointing up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CurveSide {
+    Left,
+    Right,
+}
+
+/// The side of curves lying on a face that their offset goes to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OffsetToward {
+    /// The side of each curve that this point of the face is on.
+    Point(Vec3),
+    /// This side of every curve, which stays the same side however the curves move.
+    Side(CurveSide),
+}
+
+impl From<Vec3> for OffsetToward {
+    fn from(point: Vec3) -> Self {
+        Self::Point(point)
+    }
 }
 
 /// The direction a ruled strip leaves its edge.
@@ -333,6 +363,10 @@ pub struct LoftShape {
     /// control points, so a loft through arcs, ellipses or conics keeps the shape it was made with
     /// then. Off, they are spaced by points on them, and where the loft lies does not change it.
     pub homogeneous_spacing: bool,
+    /// An end above `g0` between two circles leaves by the distances between their arcs' control
+    /// points, as before #38055, so a loft made then keeps the shape it had, creased at the arcs'
+    /// ends. Off, it leaves by the distances between the circles' points: round about one axis.
+    pub control_point_ends: bool,
 }
 
 impl Default for LoftShape {
@@ -343,6 +377,7 @@ impl Default for LoftShape {
             continuity: [crate::Continuity::G0; 2],
             draft: [0.0; 2],
             homogeneous_spacing: false,
+            control_point_ends: false,
         }
     }
 }
@@ -582,6 +617,16 @@ pub struct Taper {
 pub enum SpaceLoftSection {
     Planar { plane: crate::record::Plane, segs: Vec<crate::record::Seg2> },
     Space(crate::PointPath),
+}
+
+/// A point of a loft section drawn in a 3D sketch ([`SpaceLoftSection::Space`]) and where on it:
+/// the piece of its path (one drawn curve) and the fraction (0 to 1) of that piece in the path's
+/// direction, each span of the piece an equal share.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpaceLoftPoint {
+    pub at: Vec3,
+    pub piece: usize,
+    pub fraction: f64,
 }
 
 /// What a search for the largest blend size that fits found: the largest size it built, with its
@@ -1628,6 +1673,11 @@ pub const MAX_ISO_COUNT: usize = 100;
 
 /// Most points picking the edges of one curve of a boundary surface.
 pub const MAX_EDGE_PICKS: usize = 10_000;
+/// Most edges one fillet or chamfer blends in one step (#35335): SMLib's blend takes this many
+/// (`MAX_POINTS`, as for Shell's faces, #28161), and solidcore's adapter checks the two agree when
+/// it builds. A pattern of studs has thousands of edges to round; it stays a limit because input
+/// is hostile.
+pub const MAX_BLEND_EDGES: usize = 4096;
 /// Most sketch curves one curve of a boundary surface chains.
 pub const MAX_CHAIN_CURVES: usize = 1000;
 /// The smallest tangent strength of a G1 or G2 curve of a boundary network: solidcore's,

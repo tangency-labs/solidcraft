@@ -1220,6 +1220,32 @@ fn tab_steps_the_3d_line_tools_drawing_plane_and_clicks_land_on_it() {
     assert_eq!(plane_name(&h), Some("XY"));
 }
 
+/// The drawing plane's name beside the cursor is not under the tool at the cursor, and stays 10
+/// right of and 14 above the point while that preference is off (#37389).
+#[test]
+fn the_tool_at_the_cursor_does_not_cover_the_drawing_plane_hint() {
+    let (mut h, _) = line3d_in_an_empty_sketch(json!("XY"));
+    assert!(!h.app.ui.tool_cursor, "off by default");
+    let pos = off_centre(&h, -80.0, 40.0);
+    let hint_at = |h: &mut crate::scenario::Harness| {
+        h.step(&json!({"move": [pos.x, pos.y]})).unwrap();
+        h.frames(2);
+        crate::scenario::rect_of("viewport:snap_hint").expect("the plane hint is drawn")
+    };
+    // Nothing to snap to: the point is on the drawing plane, under the pointer.
+    let plain = hint_at(&mut h);
+    assert!(plain.left_bottom().distance(pos + egui::vec2(10.0, -14.0)) < 0.5, "{plain:?} by {pos:?}");
+
+    h.app.ui.tool_cursor = true;
+    let moved = hint_at(&mut h);
+    let badge = crate::scenario::rect_of("viewport:tool_cursor").expect("the badge is drawn");
+    assert!(plain.intersects(badge), "the badge {badge:?} is where the hint {plain:?} was");
+    assert!(!moved.intersects(badge), "the badge {badge:?} covers the hint {moved:?}");
+
+    h.app.ui.tool_cursor = false;
+    assert_eq!(hint_at(&mut h), plain);
+}
+
 /// #24156: Tab is the 3D Line tool's key only. In a flat sketch, and for the Line tool of a 3D
 /// sketch, there is no drawing plane to step and the tool's hint stays.
 #[test]
@@ -2090,6 +2116,38 @@ fn tab_overrides_the_plane_facing_the_view_until_the_tool_starts_again() {
     h.app.start("sketch.line3d");
     h.frames(2);
     assert_eq!(plane_name(&h), Some("XY"));
+}
+
+/// #37399: Line, started again from the Sketch tab or with its key in a sketch started by 3D
+/// Sketch, is the 3D Line tool the sketch opened with: it names its plane, and Tab steps it.
+#[test]
+fn line_restarted_in_a_3d_sketch_is_3d_line_with_its_plane_and_tab() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.call("ui.view", json!({"view":"top"}));
+    h.frames(3);
+    h.app.start("sketch.create3d");
+    h.settle();
+    let running = |h: &crate::scenario::Harness| h.app.tool.as_ref().map(|t| t.cmd);
+    let named = |h: &crate::scenario::Harness, plane: &str| Some(tr!(h.app, "sketch.hint.line3d_plane", plane = plane).to_string());
+    for restart in [json!({"click": {"handle": "button:sketch.line"}}), json!({"key": "L"})] {
+        h.step(&json!({"key": "Escape"})).unwrap();
+        assert_eq!(running(&h), None, "Escape leaves the tool");
+        h.app.ui.tab = "SKETCH".into();
+        h.frames(4);
+        let shown = crate::scenario::handle_at("button:sketch.line").is_some();
+        assert!(shown, "tab {}, context {:?}, tabs {:?}", h.app.ui.tab, h.app.ui.ribbon_context, crate::workspace::visible_tabs(&h.app));
+        h.step(&restart).unwrap();
+        h.frames(2);
+        assert_eq!(running(&h), Some("sketch.line3d"), "{restart}");
+        // Seen from the top, the plane facing the view is XY, and Tab goes on to YZ.
+        assert_eq!((plane_name(&h), status(&h)), (Some("XY"), named(&h, "XY")), "{restart}");
+        h.step(&json!({"key": "Tab"})).unwrap();
+        assert_eq!((plane_name(&h), status(&h)), (Some("YZ"), named(&h, "YZ")), "{restart}");
+    }
+    // Line's button and key still end the tool they started.
+    assert!(crate::toolbar::end_running_command(&mut h.app, "sketch.line"));
+    assert_eq!(running(&h), None);
 }
 
 /// `sketch3d-0.69.0.sc` was saved by SolidCraft 0.69.0: `Sketch1`, started by 3D Sketch, with two 3D

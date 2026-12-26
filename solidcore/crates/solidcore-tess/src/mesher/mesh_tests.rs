@@ -2753,3 +2753,83 @@ fn shallow_cone_stays_inside_its_side_planes() {
         assert!((extent - 28.).abs() < 0.01, "chord {chord}: extent {extent}");
     }
 }
+
+/// The height of a bump of raised control points at `x` from the raised one, over its own height:
+/// the cubic basis function on even knots `step` apart (2/3 at its middle, none past two steps).
+fn bump_at(x: f64, step: f64) -> f64 {
+    let s = (x / step).abs();
+    if s < 1.0 {
+        2.0 / 3.0 - s * s + 0.5 * s * s * s
+    } else {
+        det::powi((2.0 - s).max(0.0), 3) / 6.0
+    }
+}
+
+/// #36852: a side 8 long and 10 high, extruded from a cubic spline on 201 control points in line but
+/// for a few raised ones, its rails following the spline. Its facets follow each bump all the way up,
+/// not only at the rails: a triangle side across a bump 0.16 wide has its middle beside it, on the
+/// flat, so the middle alone never tells. (An 8 x 4 x 10 export was 0.04 high half way up where the
+/// bump is 0.2.)
+#[test]
+fn a_narrow_bump_in_an_extruded_spline_side_is_as_high_all_the_way_up() {
+    let step = 8.0 / 198.0;
+    let tol = 0.0027;
+    for (raised, curved) in [(&[(90, 0.3)][..], CurvedFaces::Chord), (&[(90, 0.3), (40, 0.3), (150, -0.3)], CurvedFaces::Shaped)] {
+        let mut knots = vec![0.0; 3];
+        knots.extend((0..=198).map(|i| step * f64::from(i)));
+        knots.extend([8.0; 3]);
+        // Each control point at the mean of its three knots, so x is the spline's parameter.
+        let row = |z: f64| {
+            (0..201).zip(knots.windows(3).skip(1)).map(move |(i, k)| {
+                let y = raised.iter().find(|(at, _)| *at == i).map_or(0.0, |(_, h)| *h);
+                [(k[0] + k[1] + k[2]) / 3.0, y, z, 1.0]
+            })
+        };
+        let ctrl: Vec<[f64; 4]> = row(0.0).chain(row(10.0)).collect();
+        let middle = |at: i32| step * f64::from(at - 1);
+        let height = |x: f64| raised.iter().map(|(at, h)| h * bump_at(x - middle(*at), step)).sum::<f64>();
+        let s = EvalSurface::nurbs([3, 1], [knots.clone(), vec![0.0, 0.0, 10.0, 10.0]], [201, 2], ctrl);
+        // The rails' nodes: eight to a knot span on the bumps, few on the flat.
+        let mut along: Vec<f64> = (0..20).map(|i| 0.4 * f64::from(i)).collect();
+        along.retain(|x| raised.iter().all(|(at, _)| (x - middle(*at)).abs() > 3.0 * step));
+        along.extend(raised.iter().flat_map(|(at, _)| (-16..=16).map(move |j| middle(*at) + step * f64::from(j) / 8.0)));
+        along.sort_by(f64::total_cmp);
+        let back = along.iter().rev().map(|x| [*x, 10.0]).filter(|q| q[0] > 0.0);
+        let up = (0..20).map(|i| [8.0, 0.5 * f64::from(i)]);
+        let down = (0..20).map(|i| [0.0, 10.0 - 0.5 * f64::from(i)]);
+        let uv: Vec<[f64; 2]> = along.iter().map(|x| [*x, 0.0]).chain(up).chain([[8.0, 10.0]]).chain(back).chain(down).collect();
+        let point = |q: [f64; 2]| s.derivs(q[0], q[1]).map(crate::vec::k3).expect("evaluates").0;
+        let border = seam::Loop { pts: uv.iter().map(|q| point(*q)).collect(), uv };
+        let what = format!("{raised:?}, {curved:?}");
+        let face = poles::Face::new(s.clone(), 0.0);
+        let rules = size::Rules::new(tol, 13.4, None);
+        let size = size::face_size(&s, &uv::domain(&s), &rules);
+        let shape = Shape { min_angle: 25.0, side: None, size_at: None, sides: Sides::Kept, planar: Planar::Shaped, curved };
+        let mut stats = PlanStats::default();
+        let plan = plan_face(0, "spline", &face, std::slice::from_ref(&border), &[], &rules, size, 1e-6, &mut stats, Lenient::No, Purpose::Mesh(shape));
+        let Ok(Planned::Face(fp)) = plan else { panic!("{what}: no face") };
+        // A facet cut at one x is farthest off the side where it meets one of its own sides, so
+        // those are followed. How far a point is, square to the spline: the least distance to it.
+        let mut worst = (0.0f64, Vec3::ZERO);
+        for t in &fp.triangles {
+            let c = t.map(|i| point(fp.uv[i as usize]));
+            for (p, q) in [(c[0], c[1]), (c[1], c[2]), (c[2], c[0])] {
+                let cuts = ((q.x - p.x).abs() / 0.005).ceil().max(1.0) as u32;
+                for at in (0..=cuts).map(|i| p + (q - p) * (f64::from(i) / f64::from(cuts))) {
+                    if (at.y - height(at.x)).abs() <= worst.0.max(tol) {
+                        continue;
+                    }
+                    let near = (-200..=200)
+                        .map(|j| at.x + f64::from(j) * 0.001)
+                        .map(|x| det::hypot(x - at.x, height(x) - at.y))
+                        .fold(f64::INFINITY, f64::min);
+                    if near > worst.0 {
+                        worst = (near, at);
+                    }
+                }
+            }
+        }
+// A tenth over the chord: the farthest point may lie between the places looked at.
+        assert!(worst.0 <= 1.1 * tol, "{what}: {} off the side at {:?}", worst.0, worst.1);
+    }
+}

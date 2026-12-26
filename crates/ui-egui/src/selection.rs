@@ -72,8 +72,8 @@ pub(crate) fn holds_body(session: &solidcraft_engine::Session, body: &str) -> bo
     })
 }
 
-/// Two distinct point intents for the alignment command, without creating sketch points.
-pub(crate) fn alignment_points(selection: &[Sel]) -> Option<[serde_json::Value; 2]> {
+/// Distinct point intents for the alignment command, without creating sketch points.
+pub(crate) fn alignment_points(selection: &[Sel]) -> Option<Vec<serde_json::Value>> {
     solidcraft_engine::sketch_selection::alignment_points(selection)
 }
 
@@ -132,6 +132,8 @@ pub const SNAP_POINTS: Accept = 65536;
 pub const OCCURRENCES: Accept = 131072;
 /// Sampled points of a visible point cloud (#8933).
 pub const CLOUD_POINTS: Accept = 262144;
+/// The place on a sketch curve where it is clicked, picked as a point of no body (#37017).
+pub const CURVE_PLACES: Accept = 524288;
 /// What a 3D axis input takes (Revolve, Circular Pattern, Plane at Angle, Move's Rotate): an
 /// origin or construction axis, a straight sketch line, and an edge or face of the model that
 /// has an axis (a straight or circular edge, a cylinder, cone or torus face; the dialog takes
@@ -170,6 +172,12 @@ pub struct SelInput {
     pub(crate) chain_seeds: Vec<(Sel, Option<Vec<Sel>>)>,
     /// The items as the chains last wrote them: a difference is a pick or a removal to follow.
     pub(crate) chain_written: Vec<Sel>,
+    /// The open-loop chain: an edge picked that bounds one
+    /// face (a sheet's boundary, or a hole's in it) brings the whole loop of such edges it lies on,
+    /// when that loop closes ([`crate::dialogs::Dialog::sync_input_chains`]). An edge of two faces,
+    /// or one on open edges that branch or end, stays the edge alone (and its Tangent Chain, when
+    /// that is on). Kept in the chains' own `chain_seeds`, so taking out a pick takes its loop out.
+    pub open_loops: bool,
     /// The input takes geometry from outside the sketch being edited, never that sketch's own
     /// curves and points (Project and Intersect: the command refuses them, "a sketch cannot
     /// project its own geometry"). A click on one falls through to what lies under it, such as
@@ -199,6 +207,7 @@ impl SelInput {
             chain: None,
             chain_seeds: Vec::new(),
             chain_written: Vec::new(),
+            open_loops: false,
             other_sketches: false,
             follows_control: false,
             vertices_only: false,
@@ -228,6 +237,18 @@ impl SelInput {
     pub fn chains(mut self) -> SelInput {
         self.chain = Some(false);
         self
+    }
+
+    /// This input with the open-loop chain (see [`SelInput::open_loops`]): a click on an open edge
+    /// takes its whole loop.
+    pub fn open_loops(mut self) -> SelInput {
+        self.open_loops = true;
+        self
+    }
+
+    /// Whether the chains rewrite this input's picks: Tangent Chain on, or the open-loop chain.
+    pub(crate) fn chained(&self) -> bool {
+        self.chain == Some(true) || self.open_loops
     }
 
     /// This input with a tooltip saying what it is for (see [`SelInput::tip`]).
@@ -295,6 +316,7 @@ impl SelInput {
             Hit::SketchCurve { sketch, id, straight: true, .. } if a & AXES != 0 && a & CURVES == 0 => Some(curve_pick(id, *sketch, active)),
             Hit::SketchCurve { sketch, id, .. } if a & SKETCH_LINES != 0 => Some(Sel::ExternalSketchCurve { sketch: *sketch, id: id.clone() }),
             Hit::SketchCurve { sketch, id, .. } if a & CURVES != 0 => Some(curve_pick(id, *sketch, active)),
+            Hit::SketchCurve { point, .. } if a & CURVE_PLACES != 0 => Some(Sel::Vertex { body: String::new(), point: *point }),
             Hit::SketchPoint { sketch, id, .. } if a & EXTERNAL_POINTS != 0 => Some(Sel::ExternalSketchPoint { sketch: *sketch, id: id.clone() }),
             Hit::SketchPoint { id, .. } if a & SKETCH_POINTS != 0 => Some(Sel::SketchPoint { id: id.clone() }),
             Hit::SketchPoint { sketch, id, .. } if a & POINTS != 0 => Some(Sel::SketchPoint { id: format!("{sketch}:{id}") }),
@@ -696,6 +718,7 @@ mod shared_geometry_baseline_tests {
             EXTERNAL_POINTS,
             CONSTRUCTION_POINTS,
             SNAP_POINTS,
+            CURVE_PLACES,
         ];
         assert!(bits.iter().all(|b| b.count_ones() == 1));
         assert_eq!(bits.iter().fold(0, |all, b| all | b).count_ones() as usize, bits.len());

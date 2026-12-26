@@ -1,1 +1,0 @@
-offset: a flat strip exactly the tolerance wide, to rounding, closes to a ridge in a local operation wherever it stands, so four sides drafted to a top 0.00001 wide end in a ridge instead of keeping a face or being refused by their last digits (#33059)

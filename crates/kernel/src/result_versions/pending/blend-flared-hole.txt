@@ -1,1 +1,0 @@
-blend: a spline face beside a plane in the operation's internal boolean is now classified by its certified gap

@@ -1,0 +1,24 @@
+{
+  "eu": {
+    "cmd.drawing_revision": "Gehitu marrazkiaren berrikuspena",
+    "cmd.drawing_revision_table": "Berrikuspen-taula",
+    "cmd.form.prototype.freeze": "Izoztu formaren puntuak",
+    "cmd.frame.joint_plate": "Lotura-xafla",
+    "cmd.frame.joint_plate.check": "Lotura-xaflaren egiaztapenak",
+    "forms.freeze.freeze": "Izoztu",
+    "forms.freeze.help": "Izoztutako puntuek lekuan jarraitzen dute gainerakoa moldatzen duzun bitartean: arrastatzeak, hautapen biguna eta tresnek ez dituzte mugitzen, eta puntu bat mugitu beharko lukeen tresna baztertu egiten da. Forma osoa kokatzean, haiek ere berarekin mugitzen dira.",
+    "forms.freeze.unfreeze": "Desizoztu",
+    "forms.freeze.unfreeze_all": "Desizoztu guztiak",
+    "forms.prototype.finish_first": "Amaitu edo utzi bertan behera forma lehenik",
+    "forms.selection.frozen": "{count} izoztuta",
+    "help.drawing.revision": "Berrikuspen-lerro bat gehitzen du marrazkian, gaurko datarekin, eta «Marraztua» eremuan azkenekoz idatzitako izena jartzen du. Erabili marrazkia aldatu eta berriro igortzen den bakoitzean.",
+    "help.drawing.revision_table": "Marrazkiaren berrikuspen-taula orri honetan jartzen du. Erabili marrazkiaren berrikuspen-historia erakusteko.",
+    "prefs.history_sketch_contents": "Erakutsi bozetoaren edukia",
+    "revision.checked": "Egiaztatua",
+    "revision.date": "Data",
+    "revision.description": "Deskribapena",
+    "revision.drawn": "Marraztua",
+    "ui.drawing_first.builtin_template_summary": "Bista estandarren antolamendua · {paper} · {projection} · Ereduaren unitateak",
+    "ui.drawing_first.file_template_summary": "Bista estandarren antolamendua · {name} · {projection}"
+  }
+}

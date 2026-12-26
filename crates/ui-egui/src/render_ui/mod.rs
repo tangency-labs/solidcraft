@@ -127,7 +127,8 @@ fn stage_tools(app: &mut SolveApp, ui: &mut egui::Ui) {
                 }
             });
             crate::scenario::publish_target("render:pick", pick.response.rect);
-            pick.response.backing_on_hover_text(tr!(app, "render.pick_help"));
+            let pick_help = crate::tool_modifiers::mac_key_names(ui.ctx(), tr!(app, "render.pick_help")).into_owned();
+            pick.response.backing_on_hover_text(pick_help);
             ui_kit::StageBar::tool_gap(ui);
             for (id, label, icon) in
                 [("appearance.paint", "render.paint_label", "appearance"), ("appearance.pick_up", "render.pick_up_label", "select")]

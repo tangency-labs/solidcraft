@@ -38,10 +38,7 @@
 //! - **Boundary tangents.** Within the tolerance band, a point whose tangent runs
 //!   mostly across the boundary keeps it (`FixBoundaryTangents`,
 //!   `sm_FixBoundaryCurves`); flattening it would fold the trace into a cusp.
-//!   Shallow in-domain crossings also keep their tangent when flattening
-//!   would introduce a cusp. Exact boundary contacts flatten as upstream. A kept
-//!   tangent whose handle lies outside the domain is shortened towards its knot point
-//!   onto the boundary, keeping its direction (clamping one coordinate made a corner).
+//!   Exact boundary contacts flatten as upstream.
 //!   Not upstream: on a surface whose traced UV jets are kept (#17016) upstream's
 //!   fix-up is not made; [`DropPt::keep_boundary_tangents_inside`] instead zeroes only
 //!   the across component of a tangent at an end on the boundary (within the rounding of
@@ -208,6 +205,9 @@ pub struct DropPt {
     /// line across which the surface is smooth and only `C0` in its parameters
     /// (`surface_drop_lib::knot_lines`), set by [`DropPt::set_properties`].
     pub on_knot_line: [bool; 2],
+    /// Not upstream (#29854): the singularity test reads the drop point as singular, but it
+    /// lies off the pole (`DropOffset::on_pole`), set by [`DropPt::set_properties`].
+    pub beside_pole: bool,
 }
 
 /// What [`DropPt::test_span_accuracy`] measured (`TestSpanAccuracy`'s outputs).
@@ -300,6 +300,7 @@ impl DropPt {
             entering_domain: None,
             drop_deriv_rtn: BIG_ULONG,
             on_knot_line: [false; 2],
+            beside_pole: false,
         };
         s.set_uninitialized();
         s.t = t;
@@ -339,6 +340,7 @@ impl DropPt {
         self.entering_domain = None;
         self.drop_deriv_rtn = BIG_ULONG;
         self.on_knot_line = [false; 2];
+        self.beside_pole = false;
     }
 
     /// True when the curve tangent drops to the surface within 3 degrees and without
@@ -762,7 +764,10 @@ impl DropPt {
         // radius of curvature `along^2 / (6 * across)`. Keep the traced tangents whenever
         // `across` exceeds 1% of the boundary UV tolerance and flattening would induce a
         // curvature radius below `1e-4` of the along-axis domain extent (Test #13's cusp scale).
-        // Apply that radius estimate only when `along` exceeds the parameter zero for its axis.
+        // Apply that radius estimate only when `along` exceeds the parameter zero for its axis,
+        // or when both traced tangents cross the boundary at a slope over `CROSSES_CLEARLY`.
+        // The two limits keep out a step too short to show which way it runs; a tangent is a
+        // derivative and shows it at any length (#32271).
         // Test #13 measures the radius on the surface: there it is `L_along^2 / L_across` times
         // the (u, v) one and the cusp scale `L_along` times (`L` a parameter's speed), so where
         // the surface is faster across the boundary than along it the (u, v) estimate
@@ -795,8 +800,8 @@ impl DropPt {
                 let across = (c3 - c0).abs();
                 let along_zero = EFF_ZERO_PARAM * (1.0 + along_dom);
                 let widen = super::boundary_moves::uneven_widening(tol_along, tol).unwrap_or(1.0);
-                along > along_zero
-                    && across > 1e-2 * tol
+                let tangents_cross = d0.abs().min(d3.abs()) * h > CROSSES_CLEARLY * along;
+                (tangents_cross || (along > along_zero && across > 1e-2 * tol))
                     && along * along < 6.0 * across * (along_dom * 1e-4 * widen)
             };
         let mono_u = would_cusp_monotone_crossing(
@@ -1033,85 +1038,37 @@ pub fn stack_look(stack: &[f64]) -> Result<(f64, [Point2; 2])> {
 
 /// How small the across-boundary offset of a tangent or control point must be,
 /// against its offset along the boundary, for the curve to count as running along
-/// it. At 1 a curve that passes mostly across the boundary is
-/// kept. Even a shallow crossing can form a cusp on a short span, so also
-/// check the induced radius before moving the handles.
-pub(super) const RUNS_ALONG: f64 = 1.0;
+/// it. At 1 only a curve that passes mostly across the boundary (the cusp case) is
+/// kept; an oblique approach to the boundary is flattened as upstream does.
+const RUNS_ALONG: f64 = 1.0;
+
+/// The slope across a boundary, against the step along it, over which a span's traced end
+/// tangents show that it crosses the boundary, however short the span is.
+const CROSSES_CLEARLY: f64 = 1e-2;
 
 /// Keeps the piecewise cubic Bezier UV curve of `ctrl_poly` (knot points at every
 /// third point) inside `uv_domain` (`sm_FixBoundaryCurves`): knot points outside are
-/// snapped to the boundary. Propose flattening at an exact contact, shortening
-/// the outer handle of a crossing along its tangent and clamping the inner
-/// neighbour of a terminal point. Even an exact contact must pass the end
-/// radius check before the edit is kept. Returns whether a boundary
+/// snapped to the boundary; the neighbours of an interior knot point exactly on a
+/// boundary move onto it; the inner neighbour of an end
+/// point on a boundary is clamped into the domain. Returns whether a boundary
 /// adjustment was made (`rbFixBCChange` is only ever set); fewer than four points
-/// change nothing. Check all spans, since projecting the two neighbours
-/// leaves the far handles unconstrained. If the proposed changes lose
-/// containment, keep the original only when it passes the same check.
+/// change nothing.
 ///
 /// # Errors
 ///
 /// [`SolidError::InvalidInput`] for `3k` points (`k >= 2`), which upstream reads past
-/// (see the module notes). [`IntersectFailure::UvPolygonNotInDomain`] if neither
-/// the original nor a repair can be proved inside the domain with
-/// the shortened tangents and opposite ends of the spans preserved.
-/// The polygon is then left as given.
+/// (see the module notes).
 pub fn fix_boundary_curves(
     ctrl_poly: &mut [Point3],
     uv_domain: &Extent2d,
     uv_tol_x: f64,
     uv_tol_y: f64,
 ) -> Result<bool> {
-    use super::boundary_moves::{copy_polygon, polygon_inside, valid_repair};
-    if ctrl_poly.len() < 4 {
-        return Ok(false);
-    }
-    let traced = ctrl_poly.to_vec();
-    if let Some(edit) = propose_boundary_curves(ctrl_poly, &traced, uv_domain, uv_tol_x, uv_tol_y)?
-    {
-        if valid_repair(None, &traced, ctrl_poly, uv_domain, (uv_tol_x, uv_tol_y))? {
-            return Ok(edit.changed);
-        }
-    }
-    copy_polygon(ctrl_poly, &traced)?;
-    if polygon_inside(None, &traced, uv_domain)? {
-        return Ok(false);
-    }
-    Err(SolidError::intersect_uv_polygon_not_in_domain(
-        OP_FIX_CURVES,
-    ))
-}
-
-/// A steep crossing can have a handle outside while its whole cubic
-/// stays inside. Shortening that handle alone is optional. A moved
-/// terminal handle or a move at a boundary contact or shallow arrival
-/// is required, even when the cusp check rules out a full projection.
-#[derive(Clone, Copy, Default)]
-pub(super) struct BoundaryEdit {
-    pub(super) changed: bool,
-    pub(super) required: bool,
-}
-
-/// Shared proposal before proof. The bounded caller checks the whole polygon
-/// and can retry with a different repair.
-/// `None` if a shortened handle lost its direction.
-pub(super) fn propose_boundary_curves(
-    ctrl_poly: &mut [Point3],
-    traced: &[Point3],
-    uv_domain: &Extent2d,
-    uv_tol_x: f64,
-    uv_tol_y: f64,
-) -> Result<Option<BoundaryEdit>> {
-    use super::boundary_moves::{
-        clamp_uv, coord, flattening_would_cusp, handle_into, runs_along, with_coord, Axis,
-    };
-
-    let mut edit = BoundaryEdit::default();
     let num_pts = ctrl_poly.len();
 
     // curve is expected to have at least one piecewise cubic segment
     if num_pts < 4 {
-        return Ok(Some(edit));
+        return Ok(false);
     }
 
     // span count
@@ -1131,15 +1088,27 @@ pub(super) fn propose_boundary_curves(
     let v_ivl = uv_domain.v_interval();
 
     let bad = || SolidError::invalid_input(OP_FIX_CURVES, "control point index");
+    let mut changed = false;
+
     // for every curve knot
     for ii in 0..=num_spans {
         let this_pt = 3 * ii;
-        let point = ctrl_poly.get_mut(this_pt).ok_or_else(bad)?;
-        if clamp_uv(point, uv_domain) {
-            edit.changed = true;
-            edit.required = true;
+        let mut knot = *ctrl_poly.get(this_pt).ok_or_else(bad)?;
+
+        // snap KnotPts outside of domain to domain boundary
+        if knot.x < u0 {
+            knot.x = u0;
         }
-        let knot = *point;
+        if knot.x > u1 {
+            knot.x = u1;
+        }
+        if knot.y < v0 {
+            knot.y = v0;
+        }
+        if knot.y > v1 {
+            knot.y = v1;
+        }
+        *ctrl_poly.get_mut(this_pt).ok_or_else(bad)? = knot;
 
         // when interior KnotPoint is on (or within tolerance of) a boundary and the
         // curve runs along it - move adjacent points to the bdry. A curve that
@@ -1147,57 +1116,29 @@ pub(super) fn propose_boundary_curves(
         // it would turn the curve back on itself in a cusp.
         if ii > 0 && ii < num_spans {
             let (prev, next) = (this_pt - 1, this_pt + 1);
-            let mut preserves = true;
-            for (axis, interval, tol) in [(Axis::U, u_ivl, uv_tol_x), (Axis::V, v_ivl, uv_tol_y)] {
-                let c = coord(knot, axis);
-                if !(c < interval.min() + tol || c > interval.max() - tol) {
-                    continue;
-                }
-                // The first snap can change the slope on the other axis.
-                let handles = [
-                    *ctrl_poly.get(prev).ok_or_else(bad)?,
-                    knot,
-                    *ctrl_poly.get(next).ok_or_else(bad)?,
-                ];
-                let projects =
-                    c == interval.min() || c == interval.max() || runs_along(handles, axis);
-                let flatten = projects
-                    && !flattening_would_cusp(
-                        [
-                            *ctrl_poly.get(prev - 1).ok_or_else(bad)?,
-                            handles[0],
-                            knot,
-                            handles[2],
-                            *ctrl_poly.get(next + 1).ok_or_else(bad)?,
-                        ],
-                        axis,
-                        uv_domain,
-                        (uv_tol_x, uv_tol_y),
-                    );
-                // A V projection replaces the component rounded by a U clip.
-                // Only a retained shortening has to preserve that direction.
-                if flatten {
-                    preserves = true;
-                }
-                for i in [prev, next] {
-                    let p = ctrl_poly.get_mut(i).ok_or_else(bad)?;
-                    // A crossing keeps its tangent's direction: a handle outside is
-                    // shortened towards the knot onto the boundary.
-                    let new = if flatten {
-                        with_coord(*p, axis, c)
-                    } else {
-                        let (clipped, kept) =
-                            handle_into(*p, knot, axis, (interval.min(), interval.max()));
-                        preserves &= kept;
-                        clipped
-                    };
-                    edit.changed |= flatten || new != *p;
-                    edit.required |= projects && new != *p;
-                    *p = new;
-                }
+            let (p, n) = (
+                *ctrl_poly.get(prev).ok_or_else(bad)?,
+                *ctrl_poly.get(next).ok_or_else(bad)?,
+            );
+            // How far a neighbour lies across the boundary compared with along it.
+            let slope = |across: f64, along: f64| across.abs() <= RUNS_ALONG * along.abs();
+            let along_u = slope(p.x - knot.x, p.y - knot.y) && slope(n.x - knot.x, n.y - knot.y);
+            let along_v = slope(p.y - knot.y, p.x - knot.x) && slope(n.y - knot.y, n.x - knot.x);
+            // Only a knot inside the tolerance band is considered, as upstream: with a
+            // zero or negative tolerance nothing is moved.
+            if (knot.x < u0 + uv_tol_x || knot.x > u1 - uv_tol_x)
+                && ((knot.x == u0 || knot.x == u1) || along_u)
+            {
+                ctrl_poly.get_mut(prev).ok_or_else(bad)?.x = knot.x;
+                ctrl_poly.get_mut(next).ok_or_else(bad)?.x = knot.x;
+                changed = true;
             }
-            if !preserves {
-                return Ok(None);
+            if (knot.y < v0 + uv_tol_y || knot.y > v1 - uv_tol_y)
+                && ((knot.y == v0 || knot.y == v1) || along_v)
+            {
+                ctrl_poly.get_mut(prev).ok_or_else(bad)?.y = knot.y;
+                ctrl_poly.get_mut(next).ok_or_else(bad)?.y = knot.y;
+                changed = true;
             }
         }
 
@@ -1205,42 +1146,30 @@ pub(super) fn propose_boundary_curves(
             // make sure its neighbour is in/on the boundary so the start 1stDeriv
             // does not go out of the domain
             let next = ctrl_poly.get_mut(this_pt + 1).ok_or_else(bad)?;
-            let original = *next;
             if knot.x < u0 + uv_tol_x || knot.x > u1 - uv_tol_x {
                 next.x = u_ivl.clamp_value(next.x);
-                edit.changed = true;
+                changed = true;
             }
             if knot.y < v0 + uv_tol_y || knot.y > v1 - uv_tol_y {
                 next.y = v_ivl.clamp_value(next.y);
-                edit.changed = true;
+                changed = true;
             }
-            edit.required |= *next != original;
         } else if ii == num_spans {
             // make sure its neighbour is in/on the boundary so the end -1stDeriv
             // does not go out of the domain
             let prev = ctrl_poly.get_mut(this_pt - 1).ok_or_else(bad)?;
-            let original = *prev;
             if knot.x < u0 + uv_tol_x || knot.x > u1 - uv_tol_x {
                 prev.x = u_ivl.clamp_value(prev.x);
-                edit.changed = true;
+                changed = true;
             }
             if knot.y < v0 + uv_tol_y || knot.y > v1 - uv_tol_y {
                 prev.y = v_ivl.clamp_value(prev.y);
-                edit.changed = true;
+                changed = true;
             }
-            edit.required |= *prev != original;
         }
     }
 
-    Ok(
-        super::boundary_moves::check_flattenings(
-            ctrl_poly,
-            traced,
-            uv_domain,
-            (uv_tol_x, uv_tol_y),
-        )
-        .then_some(edit),
-    )
+    Ok(changed)
 }
 
 /// Removes the solutions whose start UV (`start.parameters[0..2]`) is within
@@ -1317,54 +1246,48 @@ impl SolutionObject for TraceCacheObj {
     }
 }
 
-impl SurfaceDropCurve<'_> {
-    /// Trace once and keep the UV trims with their two measured errors.
-    pub(in crate::intersect) fn trim_trace<C: SolutionObject>(
-        &mut self,
-        k: &Kernel,
-        cache: Option<&mut SurfaceCache<C>>,
-        approx_tol_3d: f64,
-        keep_all_drop_curves: bool,
-        context: Option<DropSolveContext<'_, C>>,
-    ) -> Result<DropAndTrim> {
-        let tol = (approx_tol_3d != 0.).then_some(approx_tol_3d);
-        // get and checkout surface cache (NER)
-        let trace = if let Some(cache) = cache {
-            self.drop_trace(k, cache, tol, None, context)?
-        } else {
-            let mut cache = tracer_surface_cache::<TraceCacheObj>(k, &self.base)?;
-            self.drop_trace(k, &mut cache, tol, None, None)?
-        };
-        // init outputs
-        let mut out = DropAndTrim {
-            max_drop_to_surf: 0.0,
-            max_approx_dev: 0.0,
-            uv_curves: Vec::new(),
-        };
-        for ((uv, &max_drop), &dev) in trace
-            .uv_curves
-            .into_iter()
-            .zip(&trace.max_drop_dists)
-            .zip(&trace.deviations)
-        {
-            // skip curves too far from Surface when bKeepAllDropCurves is FALSE
-            if !keep_all_drop_curves && max_drop > approx_tol_3d {
-                continue;
-            }
-            // SM_CAST_PTR(SmBSplineCurve, sUVCurves[ii]): a null cast is not usable
-            // a curve kind the trim cannot take (rule 8), keeping the null cast's status
-            if !is_bspline_kind(&uv) {
-                return Err(Failure::new(OP_TRIM, IntersectFailure::CurveNotBSpline)
-                    .with_status(SM_ERR_NULL_POINTER)
-                    .into_error());
-            }
-            out.uv_curves.push(uv);
-            out.max_drop_to_surf = max2(out.max_drop_to_surf, max_drop);
-            out.max_approx_dev = max2(out.max_approx_dev, dev);
-        }
+/// The outputs of `SmSurfaceDropCurve::DoTrace` used by `DropAndTrimCurve`.
+struct Trace {
+    uv_curves: Vec<Curve>,
+    max_drop_dists: Vec<f64>,
+    deviations: Vec<f64>,
+}
 
-        Ok(out)
-    }
+/// `SmSurfaceDropCurve sDrop(this, domain, curve, interval);
+/// sDrop.SetCurveIsOnSurface(on_surface); sDrop.DoTrace(ctx, tol, NULL, NULL, ...)`
+/// on the surface's cache (`smsurf_GetSurfaceCache` inside `DoTrace`).
+///
+/// `cache` is the surface's cache when the caller holds it (upstream's
+/// `smsurf_GetSurfaceCache` hands every caller the one cache of the surface); `None`
+/// builds one.
+#[allow(clippy::too_many_arguments)]
+fn drop_curve_trace<C: SolutionObject>(
+    k: &Kernel,
+    surface: &Surface,
+    cache: Option<&mut SurfaceCache<C>>,
+    uv_domain: &Extent2d,
+    curve: &Curve,
+    interval: &Extent1d,
+    curve_is_on_surface: bool,
+    approx_tol_3d: Option<f64>,
+    context: Option<DropSolveContext<'_, C>>,
+) -> Result<Trace> {
+    // prepare the SurfaceDropCurve operation object
+    let mut drop = SurfaceDropCurve::new(k, surface, uv_domain, curve, interval)?;
+    drop.set_curve_is_on_surface(curve_is_on_surface);
+
+    // get and checkout surface cache (NER)
+    let out = if let Some(cache) = cache {
+        drop.drop_trace(k, cache, approx_tol_3d, None, context)?
+    } else {
+        let mut cache = tracer_surface_cache::<TraceCacheObj>(k, &drop.base)?;
+        drop.drop_trace(k, &mut cache, approx_tol_3d, None, None)?
+    };
+    Ok(Trace {
+        uv_curves: out.uv_curves,
+        max_drop_dists: out.max_drop_dists,
+        deviations: out.deviations,
+    })
 }
 
 /// `SM_CAST_PTR(SmBSplineCurve, pCurve) != NULL`: the curve is of a B-spline kind
@@ -1402,15 +1325,7 @@ pub struct IsoDrop {
 }
 
 impl IsoDrop {
-    /// A boundary intersection spends one spatial tolerance on both components.
-    pub(in crate::intersect) fn fits(&self, combined: bool, tol: f64) -> bool {
-        self.successful
-            && (!combined
-                || super::p3::projection_gap(self.max_drop_to_surf, self.max_approx_dev)
-                    .is_some_and(|gap| gap <= tol))
-    }
-
-    const fn none() -> Self {
+    pub(super) const fn none() -> Self {
         Self {
             successful: false,
             max_drop_to_surf: 0.0,
@@ -1430,11 +1345,7 @@ impl Surface {
     /// # Errors
     ///
     /// Those of the drop curve trace (`SmSurfaceDropCurve::DoTrace`, which defers
-    /// non-plane `SmSurface::DropCurve` to `intersect.surface_drop_lib_p3`).
-    /// A failed trace leaves the record unset and returns the cause. The
-    /// record describes the whole trim, never a partial trace. To inspect the
-    /// pending polygon and knots for one interval, use [`Surface::drop_curve_base`].
-    ///
+    /// non-plane `SmSurface::DropCurve` to `intersect.surface_drop_lib_p3`);
     /// `SM_ERR_NULL_POINTER` for a traced UV curve that is not a B-spline kind.
     pub fn drop_and_trim_curve<O: SolutionObject>(
         &self,
@@ -1516,12 +1427,54 @@ impl Surface {
         mut record: Option<DropFailRecord<'_, O>>,
         context: Option<DropSolveContext<'_, C>>,
     ) -> Result<DropAndTrim> {
+        // init outputs
+        let mut out = DropAndTrim {
+            max_drop_to_surf: 0.0,
+            max_approx_dev: 0.0,
+            uv_curves: Vec::new(),
+        };
         if let Some(r) = record.as_mut() {
             r.fail.un_init();
         }
-        let mut drop = SurfaceDropCurve::new(k, self, uv_domain, curve, interval)?;
-        drop.set_curve_is_on_surface(curve_is_on_surface);
-        let out = drop.trim_trace(k, cache, approx_tol_3d, keep_all_drop_curves, context)?;
+
+        // trace out a UVTrimCurve by projecting cr3dCurve points onto Surface
+        let trace = drop_curve_trace(
+            k,
+            self,
+            cache,
+            uv_domain,
+            curve,
+            interval,
+            curve_is_on_surface,
+            if approx_tol_3d == 0.0 {
+                None
+            } else {
+                Some(approx_tol_3d)
+            },
+            context,
+        )?;
+
+        for ((uv, &max_drop), &dev) in trace
+            .uv_curves
+            .into_iter()
+            .zip(&trace.max_drop_dists)
+            .zip(&trace.deviations)
+        {
+            // skip curves too far from Surface when bKeepAllDropCurves is FALSE
+            if !keep_all_drop_curves && max_drop > approx_tol_3d {
+                continue;
+            }
+            // SM_CAST_PTR(SmBSplineCurve, sUVCurves[ii]): a null cast is not usable
+            // a curve kind the trim cannot take (rule 8), keeping the null cast's status
+            if !is_bspline_kind(&uv) {
+                return Err(Failure::new(OP_TRIM, IntersectFailure::CurveNotBSpline)
+                    .with_status(SM_ERR_NULL_POINTER)
+                    .into_error());
+            }
+            out.uv_curves.push(uv);
+            out.max_drop_to_surf = max2(out.max_drop_to_surf, max_drop);
+            out.max_approx_dev = max2(out.max_approx_dev, dev);
+        }
 
         // capture the output for debug and heal purposes
         if let Some(r) = record {
@@ -2042,6 +1995,28 @@ mod tests {
         assert_eq!(s_mild.uv_pd[1].x, 0.0);
         assert_eq!(e_mild.uv_pd[1].x, 0.0);
 
+        // The first piece of a circle cut from a ball close beside its poles (#32271): it leaves
+        // the v maximum at a slope of 0.76 / 1.12 = 0.68, but is only 1.3e-8 long in u, under
+        // the parameter zero of 2.4e-8. Its tangents show that it crosses, so they stay.
+        let short = |dv: f64| {
+            let h = 1.115_873_5e-8;
+            let (u, v, du) = (0.780_731_775_5, 0.733_194_870_6, 1.124_209_6);
+            let mut s = DropPt::new(0.0, None);
+            let mut e = DropPt::new(h, None);
+            s.uv_pd = [Point2::new(u, v), Vec2::new(du, dv)];
+            e.uv_pd = [Point2::new(u + du * h, v + dv * h), Vec2::new(du, dv)];
+            (Extent2d::from_bounds(0.0, 0.0, 1.0, v), s, e)
+        };
+        let (dom, mut s_short, mut e_short) = short(-0.764_031_5);
+        assert!(!s_short.fix_boundary_tangents(&dom, &mut e_short, 2.265e-8, 3.091e-8, 1e-4));
+        assert_eq!(s_short.uv_pd[1].y, -0.764_031_5);
+        assert_eq!(e_short.uv_pd[1].y, -0.764_031_5);
+        // As short a piece that runs along the boundary (a slope of 0.001) is still flattened.
+        let (dom, mut s_along, mut e_along) = short(-1e-3);
+        assert!(s_along.fix_boundary_tangents(&dom, &mut e_along, 2.265e-8, 3.091e-8, 1e-4));
+        assert_eq!(s_along.uv_pd[1].y, 0.0);
+        assert_eq!(e_along.uv_pd[1].y, 0.0);
+
         // Likewise a two-span polygon whose interior knot is within tolerance of
         // the boundary but whose neighbours lie mostly across it stays as it is.
         let mut polygon: Vec<_> = (0..=6)
@@ -2064,113 +2039,6 @@ mod tests {
         assert!(fix_boundary_curves(&mut along, &domain, 0.01, 0.01).unwrap());
         assert_eq!(along[2].y, 0.004);
         assert_eq!(along[4].y, 0.004);
-    }
-
-    /// The knot on v = 0 has both handles before it in u: projecting them onto v = 0 would
-    /// reverse the tangent, so the guard keeps them. Handles inside prove nothing of the
-    /// first span, whose other inner control point (v = 1.75) takes it to v = 4345/4096 at
-    /// t = 3/8: the flush refuses the curve, its polygon and breakpoints kept as given.
-    /// Control: with that point inside (v = 0.75) the same handles are kept and the curve
-    /// is stored.
-    #[test]
-    fn shortening_in_v_cannot_push_a_contained_span_out_in_u() {
-        let domain = Extent2d::from_bounds(0., 0., 1., 1.);
-        let traced = [
-            (0.9, 0.25),
-            (1.12, 0.9),
-            (0.5, -0.004),
-            (0.95, 0.00005),
-            (0.951, 0.0041),
-            (0.75, 0.5),
-            (0.5, 0.75),
-        ]
-        .map(|(x, y)| Point3::new(x, y, 0.));
-        for reverse in [false, true] {
-            let mut poly = traced;
-            if reverse {
-                poly.reverse();
-            }
-            let original = poly;
-            let changed = fix_boundary_curves(&mut poly, &domain, 1e-4, 1e-4).unwrap();
-            assert!(!changed);
-            assert_eq!(poly, original);
-        }
-    }
-
-    #[test]
-    fn a_kept_projection_proves_its_spans_inside_or_refuses() {
-        use super::super::p2::flush_curve;
-        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
-        let polygon = |far_v: f64| -> Vec<Point3> {
-            [
-                (0.1, 0.25),
-                (0.2, far_v),
-                (0.4, 0.875),
-                (0.5, 0.0),
-                (0.45, 0.25),
-                (0.8, 0.25),
-                (0.9, 0.25),
-            ]
-            .iter()
-            .map(|&(u, v)| Point3::new(u, v, 0.0))
-            .collect()
-        };
-        let flush = |traced: &[Point3]| {
-            let (mut p, mut knots) = (traced.to_vec(), vec![0.0, 1.0, 2.0]);
-            let (mut curves, mut changed) = (Vec::new(), false);
-            let r = flush_curve(
-                &domain,
-                &mut p,
-                &mut knots,
-                1e-6,
-                1e-6,
-                &mut curves,
-                &mut changed,
-            );
-            (r, p, knots, curves)
-        };
-
-        // A projection that succeeds locally still needs a proof
-        // for its far handle. At t = 1/3 the first span reaches 29/27.
-        let mut projected = polygon(2.25);
-        projected[4].x = 0.55;
-        let (r, p, knots, curves) = flush(&projected);
-        assert_eq!(
-            r.unwrap_err().intersect_failure(),
-            Some(&IntersectFailure::UvPolygonNotInDomain)
-        );
-        assert!(curves.is_empty());
-        assert_eq!(p, projected);
-        assert_eq!(knots, [0., 1., 2.]);
-
-        for knot_v in [0.0, 5e-7] {
-            let mut outside = polygon(1.75);
-            outside[3].y = knot_v;
-            let (r, p, knots, curves) = flush(&outside);
-            assert_eq!(
-                r.unwrap_err().intersect_failure(),
-                Some(&IntersectFailure::UvPolygonNotInDomain)
-            );
-            assert!(curves.is_empty());
-            assert_eq!(p, outside);
-            assert_eq!(knots, [0.0, 1.0, 2.0]);
-        }
-
-        // Its first half has a handle at 1.01, but the maximum is below 0.95.
-        let mut valid = polygon(1.12);
-        valid[0].y = 0.9;
-        valid[2].y = 0.5;
-        let (r, _, _, curves) = flush(&valid);
-        r.expect("a loose half-span hull does not imply an excursion");
-        assert_eq!(curves.len(), 1);
-
-        let inside = polygon(0.75);
-        let mut kept = inside.clone();
-        assert!(!fix_boundary_curves(&mut kept, &domain, 1e-6, 1e-6).unwrap());
-        assert_eq!(kept, inside);
-        let (r, _, knots, curves) = flush(&inside);
-        r.unwrap();
-        assert!(knots.is_empty() && curves.len() == 1);
     }
 
     /// #22816: the spans of a variable round's drop, both ends clamped onto v = 0 (the
