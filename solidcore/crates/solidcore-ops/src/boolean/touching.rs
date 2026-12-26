@@ -25,7 +25,7 @@ use solidcore::boolean::apart::{boxes_meet, group_boxes, in_common, same_volume}
 use solidcore::boolean::api_brep as sm;
 use solidcore::geom::extent3d::Extent3d;
 use solidcore::kernel::Kernel;
-use solidcore::mass::enclosure::{faces_volume_sign, VolumeSign};
+use solidcore::mass::enclosure::{faces_volume_sign_within_cells, VolumeSign};
 use solidcore::query::api_queries::brep_is_closed_touching_solids;
 use solidcore::topology::brep::p2::ArenaNotifyState;
 use solidcore::topology::brep::p3::{brep_copy, delete_face, DeleteFaceOptions};
@@ -127,6 +127,12 @@ fn without(k: &mut Kernel, b: &mut Brep, others: &[FaceId]) -> KernelResult<()> 
     deleted
 }
 
+/// How many cells the sign of one solid's volume may take, and how many for each of its faces where
+/// that is more. A sound solid of 12 to 18 faces is proved in at most about 1,500. One that bounds
+/// next to nothing is never proved, and would use up the 131,072 the sign has by itself.
+const SIGN_CELLS: usize = 4096;
+const SIGN_CELLS_PER_FACE: usize = 256;
+
 /// The solids of a body: their faces, and a box round each.
 struct Solids {
     faces: Vec<Vec<FaceId>>,
@@ -150,8 +156,9 @@ impl Solids {
             if face_to_face {
                 let mut read = brep_copy(k, b)?;
                 for solid in &faces {
+                    let cells = SIGN_CELLS.max(solid.len().saturating_mul(SIGN_CELLS_PER_FACE));
                     if !matches!(
-                        faces_volume_sign(k, &mut read, solid)?,
+                        faces_volume_sign_within_cells(k, &mut read, solid, cells)?,
                         VolumeSign::Positive(_)
                     ) {
                         return Ok(None);
