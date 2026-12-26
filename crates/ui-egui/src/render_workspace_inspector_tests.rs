@@ -132,6 +132,31 @@ fn render_workspace_shot_and_scene_widgets_fit_inspector_content_width() {
 }
 
 #[test]
+fn render_settings_keeps_sections_collapsed_from_before_the_inset() {
+    let mut h = fixture();
+    select_editor(&mut h.app, Editor::Scene);
+    let ctx = crate::fonts::test_context();
+    // Seed the two saved states in the original scroll area and editor scope.
+    let _ = ctx.run_ui(Default::default(), |ui| {
+        egui::ScrollArea::vertical().id_salt(("render_inspector", "scene", h.app.docs.active)).show(ui, |ui| {
+            ui.scope(|ui| {
+                for section in ["render_quick_setup", "render_scene_stages"] {
+                    let id = ui.make_persistent_id(section);
+                    ui.ctx().data_mut(|data| data.insert_persisted(id, false));
+                }
+            });
+        });
+    });
+    let _ = ctx.run_ui(Default::default(), |ui| {
+        crate::scenario::clear_handles();
+        super::super::inspector_panel::shared_body(&mut h.app, ui);
+    });
+    ordered_sections(&["render.quick_setup", "render.scene_stages"], &h.app);
+    assert!(crate::scenario::rect_of("render:quick:quality:quick").is_none());
+    assert!(crate::scenario::rect_of("render:scene:look").is_none());
+}
+
+#[test]
 fn render_settings_has_an_inset_and_a_foldable_resolution_section() {
     let mut h = fixture();
     select_editor(&mut h.app, Editor::Scene);
