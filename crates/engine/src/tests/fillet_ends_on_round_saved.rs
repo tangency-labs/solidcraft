@@ -104,3 +104,29 @@ fn strips_on_edges_the_spline_face_split_saved_by_0_70_0_open_as_saved() {
     strip(&mut s, "rebuilt", "Fin", 30.0 + over_fillet);
     strip(&mut s, "rebuilt", "Stub", 30.0 + over_fillet);
 }
+
+/// tangency-labs/solidcore#3771: `inside-corner-round-0.73.0.sc` is a plate 10 thick with an inside
+/// corner rounded R12.5. 0.73.0 left the round's tolerance on one of the plate's end faces. The
+/// kernel's result version builds it again on open, with the plate's own tolerance there: the same
+/// body, so nothing is said and the design is not changed.
+///
+/// The outline (0, 0), (60.8, 0), (60.8, 44), (30, 40), (0, 40) holds 2493.6 and turns by a,
+/// tan a = 4 / 30.8, at the corner, where the round fills R^2 (tan(a / 2) - a / 2).
+#[test]
+fn an_inside_corner_s_round_saved_by_0_73_0_opens_unchanged() {
+    let a = 4.0_f64.det_atan2(30.8);
+    let want = 24_936.0 + 10.0 * 12.5 * 12.5 * ((a / 2.0).det_tan() - a / 2.0);
+    let mut s = opened("inside-corner-round-0.73.0.sc");
+    let is = |s: &mut Session, when: &str| {
+        let m = run(s, "inspect.measure", json!({}));
+        let b = &m["bodies"][0];
+        assert!((b["volume_mm3"].as_f64().unwrap() - want).abs() < 1e-7, "{when}: {b} against {want}");
+        assert_eq!((b["faces"].as_u64(), b["edges"].as_u64()), (Some(8), Some(18)), "{when}: {b}");
+    };
+    is(&mut s, "shown as saved");
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty() && !s.is_dirty(), "the same plate: {said:?}");
+    is(&mut s, "built again");
+    run(&mut s, "timeline.compute_all", json!({}));
+    is(&mut s, "computed anew");
+}
