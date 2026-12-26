@@ -316,6 +316,23 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(active) = scratch.active_occurrence_path.as_deref().and_then(|path| rebased(path, &old_path, &new_path)) {
         scratch.active_occurrence_path = Some(active);
     }
+    // A body in it has another name in the world now (`Block (Part:2)` becomes
+    // `Block (Container:1/Part:2)`), which a point at the center of mass (#36623), a combine's tool
+    // or a projection finds it by. The copies a pattern makes of it go into the new parent too.
+    let st = s.model.state();
+    let mut placed = (*scratch.doc).clone();
+    if solidcraft_doc::reconcile_component_patterns(&mut placed, &st).is_ok() && placed.occurrences != scratch.doc.occurrences {
+        scratch.set_doc(placed);
+    }
+    let parents: std::collections::HashMap<u64, u64> = s.doc.occurrences.iter().map(|x| (x.id, x.parent)).collect();
+    let moved: BTreeSet<u64> = scratch.doc.occurrences.iter().filter(|x| parents.get(&x.id).is_some_and(|p| *p != x.parent)).map(|x| x.id).collect();
+    crate::cmd::sketch_project::follow_placements(scratch.doc_mut(), &st, (&s.doc, &st), |_, own, component, path| {
+        let path = match path.iter().position(|x| moved.contains(x)) {
+            Some(at) => to_path.iter().chain(path.iter().skip(at)).copied().collect(),
+            None => path.to_vec(),
+        };
+        Some((own.to_string(), component, path))
+    });
     // Hidden placements follow too, or the refresh drops their old paths and accepting reads
     // that as the move showing them (#22153).
     follow_visibility(&mut scratch, &old_path, &new_path);

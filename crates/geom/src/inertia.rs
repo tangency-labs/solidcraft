@@ -6,6 +6,8 @@ use crate::mesh_distance::apply_point;
 use crate::prelude::*;
 use cad_values::Vec3;
 
+pub use cad_geom::mass::shifted_inertia as shifted;
+
 /// A symmetric 3 × 3 tensor, row by row.
 pub type Tensor3 = [[f64; 3]; 3];
 
@@ -94,20 +96,6 @@ pub fn transformed(g: &Tensor3, l: &Tensor3) -> Tensor3 {
     mul(&mul(l, g), &transpose(l))
 }
 
-/// `inertia` of `mass` about its centre of mass, taken about a point `d` from that centre
-/// instead (parallel-axis theorem): I + m (|d|² E − d dᵀ).
-pub fn shifted(inertia: &Tensor3, mass: f64, d: Vec3) -> Tensor3 {
-    let dv = [d.x, d.y, d.z];
-    let d2 = d.dot(d);
-    let mut out = *inertia;
-    for (i, (row, di)) in out.iter_mut().zip(dv).enumerate() {
-        for (j, (cell, dj)) in row.iter_mut().zip(dv).enumerate() {
-            *cell += mass * (if i == j { d2 } else { 0.0 } - di * dj);
-        }
-    }
-    out
-}
-
 /// Principal moments of `inertia`, smallest first, and the unit axis each is about: the axes
 /// with no products of inertia between them. The first two point along the world axis each is
 /// nearest to, and the third is the first × the second (right-handed). Moments within `equal`
@@ -155,9 +143,7 @@ pub fn principal(inertia: &Tensor3, equal: f64) -> Option<([f64; 3], [Vec3; 3])>
     order.sort_by(|&x, &y| a[x][x].total_cmp(&a[y][y]));
     let moments = order.map(|k| a[k][k]);
     let [e0, e1, _] = order.map(|k| Vec3::new(v[0][k], v[1][k], v[2][k]));
-    let largest = moments.iter().fold(0.0f64, |m, x| m.max(x.abs()));
-    let same = |x: f64, y: f64| (y - x).abs() <= equal * largest;
-    let (low, high) = (same(moments[0], moments[1]), same(moments[1], moments[2]));
+    let (low, high) = equal_neighbours(&moments, equal);
     let (first, second) = if low && high {
         (Vec3::X, Vec3::Y)
     } else if low {
@@ -173,6 +159,21 @@ pub fn principal(inertia: &Tensor3, equal: f64) -> Option<([f64; 3], [Vec3; 3])>
     let (first, second) = (forward(first), forward(second));
     let axes = [first, second, first.cross(second)];
     (moments.iter().all(|x| x.is_finite()) && axes.iter().all(|e| e.is_finite())).then_some((moments, axes))
+}
+
+/// Whether the first two and the last two of `moments` (smallest first) count as equal: within
+/// `equal`, a share of the largest.
+fn equal_neighbours(moments: &[f64; 3], equal: f64) -> (bool, bool) {
+    let largest = moments.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+    let same = |x: f64, y: f64| (y - x).abs() <= equal * largest;
+    (same(moments[0], moments[1]), same(moments[1], moments[2]))
+}
+
+/// Which of the axes [`principal`] gives for `moments` the shape leaves free, turned to the
+/// nearest world axis: those whose moment counts as equal to another's.
+pub fn free_axes(moments: &[f64; 3], equal: f64) -> [bool; 3] {
+    let (low, high) = equal_neighbours(moments, equal);
+    [low, low || high, high]
 }
 
 /// `e` turned to point along the world axis it is nearest to, so the same body gives the same

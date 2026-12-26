@@ -718,6 +718,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         done = true;
     }
     // An occurrence goes alone while its component has others; the last one takes the component.
+    let placed = (s.doc.clone(), s.model.state());
     let mut components: Vec<u64> = Vec::new();
     for (id, component) in placements {
         // A copy of a pattern that went with an earlier placement, or with a deleted feature.
@@ -746,6 +747,9 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         } else {
             components.push(component);
         }
+    }
+    if s.doc.occurrences.len() < placed.0.occurrences.len() {
+        super::sketch_project::follow_removed_placements(s, (&placed.0, &placed.1));
     }
     for k in keys(p, "components") {
         let id = s.doc.resolve_component(&k).map_err(|error| bad(cmd, error.to_string()))?.ok_or_else(|| bad(cmd, format!("no component `{k}`")))?;

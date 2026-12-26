@@ -568,6 +568,9 @@ fn sync_doc_inner(
         return Ok(SyncedDoc { synced: Synced { changed, ..Synced::default() }, gone_joints: BTreeSet::new(), needs_refresh: false });
     }
     let mut changed = false;
+    // A step that weighs a body at a placement of this component finds it there afterwards.
+    let weighed = state.is_some() && d.features.iter().any(|f| !f.kind.weighed_bodies().is_empty());
+    let design_before = weighed.then(|| d.clone());
     // A link that kept its design in one component and now keeps its components: the bodies
     // leave the linked component for the ones kept inside it. A joint side or a joint origin
     // found on a face or an edge of those bodies stays where it is, as a frame on the linked
@@ -674,7 +677,7 @@ fn sync_doc_inner(
         let name = c.name.trim();
         !name.is_empty() && components.get(&c.id).is_some_and(|&id| d.components.iter().any(|x| x.id == id && x.name != name))
     });
-    let placed_before = state.filter(|_| will_rename).map(|st| d.body_frames_with_source(st));
+    let placed_before = state.filter(|_| will_rename && !weighed).map(|st| super::super::sketch_project::placed_bodies(d, st));
     let mut parent_before: Vec<(u64, u64)> = Vec::new();
     for c in &source.components {
         let Some(&id) = components.get(&c.id) else { continue };
@@ -1190,7 +1193,9 @@ fn sync_doc_inner(
         link.tree = tree;
         changed = true;
     }
-    if let (Some(st), Some(placed_before)) = (state, placed_before) {
+    if let (Some(st), Some(before)) = (state, &design_before) {
+        super::super::sketch_project::follow_inside(d, st, (before, as_it_was.unwrap_or(st)), top);
+    } else if let (Some(st), Some(placed_before)) = (state, placed_before) {
         // A sketch that projects a body of one of the renamed occurrences keeps it.
         super::super::sketch_project::follow_placed_renames(d, st, &placed_before, None);
     }

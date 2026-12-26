@@ -2180,6 +2180,19 @@ fn reverse_row(d: &mut Dialog, host: &mut impl ToolBody) {
     render(host, [Field::options("construct_options", vec![Field::toggle("construct_reverse", label, &mut d.reverse)])]);
 }
 
+/// Which principal axis to make, numbered as Properties numbers them, or all three. A step
+/// already made is one axis.
+fn principal_axis_row(host: &mut impl ToolBody, which: &mut usize, editing: bool) {
+    let mut names: Vec<String> = (1..=3).map(|number| tr!("ui.properties.principal_axis", number = &number.to_string())).collect();
+    if !editing {
+        names.push(tr!("dialog.principal_axes_all").to_string());
+    }
+    let labels: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut selected = which.checked_sub(1).unwrap_or(3);
+    render(host, [Field::choice("principal_axis", "Axis", &mut selected, &labels).with_help(tr!("dialog.principal_axis_tip"))]);
+    *which = if selected == 3 { 0 } else { selected + 1 };
+}
+
 fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
     if matches!(d.kind, Kind::ScanAlign(_)) {
         crate::dialogs_scan_align::fields(host, app, d);
@@ -2190,6 +2203,11 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         && let Kind::Construct { other_side: Some(other_side), .. } = &mut d.kind
     {
         return render(host, [Field::toggle("other_side", "Other side", other_side)]);
+    }
+    let editing = d.editing.is_some();
+    if let Kind::Construct { which: Some(which), .. } = &mut d.kind {
+        principal_axis_row(host, which, editing);
+        return false;
     }
     let scale_was_per_axis = matches!(d.kind, Kind::Scale { per_axis: true, .. });
     if let Some(fields) = super::tool_definitions::fields(d) {

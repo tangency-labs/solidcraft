@@ -503,7 +503,7 @@ fn every_axis_kind_reports_its_command_and_reference_parameters() {
         let solidcraft_doc::FeatureKind::ConstructionAxis { def, .. } = &s.doc.feature(id).unwrap().kind else {
             panic!("{command}: not a construction axis");
         };
-        let (found, refs) = crate::cmd::picked_axis_refs(def);
+        let (found, refs) = crate::cmd::picked_axis_refs(def).unwrap();
         assert_eq!(found, command);
         let (keys, saved): (&[&str], &[&GeoRef]) = match def {
             AxisDef::ThroughFace { face } => (&["face"], &[face]),
@@ -511,6 +511,7 @@ fn every_axis_kind_reports_its_command_and_reference_parameters() {
             AxisDef::TwoPlanes { a, b } => (&["a", "b"], &[a, b]),
             AxisDef::TwoPoints { a, b } => (&["a", "b"], &[a, b]),
             AxisDef::Edge { edge } => (&["edge"], &[edge]),
+            AxisDef::Principal { .. } => panic!("{command}: not made of picks"),
         };
         assert_eq!(refs.iter().map(|(key, _)| *key).collect::<Vec<_>>(), keys, "{command}");
         assert!(refs.iter().zip(saved).all(|((_, reference), saved)| reference == saved), "{command}: {refs:?}");
@@ -542,7 +543,7 @@ fn every_point_kind_reports_its_command_and_reference_parameters() {
             PointDef::Center { of } => (vec!["of"], vec![of]),
             PointDef::EdgeAndPlane { edge, plane, .. } => (vec!["edge", "plane"], vec![edge, plane]),
             PointDef::Average { points } => (vec!["points"; 3], points.iter().collect()),
-            PointDef::AlongPath { .. } => panic!("{command}: a point along a path"),
+            PointDef::AlongPath { .. } | PointDef::MassCenter { .. } => panic!("{command}: not made of picks"),
         };
         assert_eq!(refs.iter().map(|(key, _)| *key).collect::<Vec<_>>(), keys, "{command}");
         assert!(refs.iter().zip(&saved).all(|((_, reference), saved)| reference == saved), "{command}: {refs:?}");
@@ -954,6 +955,1204 @@ fn point_at_the_average_of_points_takes_any_number_in_any_order_and_follows_them
         assert!(s.execute("construct.point.average", &params).is_err(), "{params}");
     }
     assert_eq!(s.doc.features.len(), features);
+}
+
+/// Two 20 mm cubes, `A` around (10, 10, 10) and `B` around (90, 10, 10), `B` as long along X as
+/// the parameter `long`, and the point `Balance` at their center of mass (the values of #36623).
+fn balanced_cubes() -> Session {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "long", "expression": "20 mm"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"length": "long", "width": 20, "height": 20, "corner": [80, 0, 0], "body_name": "B"}));
+    run(&mut s, "material.create", json!({"name": "Light", "density_g_cm3": 2}));
+    run(&mut s, "material.create", json!({"name": "Dense", "density_g_cm3": 4}));
+    run(&mut s, "material.assign", json!({"bodies": ["A", "B"], "material": "Light"}));
+    run(&mut s, "construct.point.mass_center", json!({"bodies": ["A", "B"], "name": "Balance"}));
+    s
+}
+
+/// Where Center of Mass has `bodies` now.
+fn mass_center(s: &mut Session, bodies: Value) -> Vec3 {
+    let r = run(s, "inspect.center_of_mass", json!({"bodies": bodies}));
+    serde_json::from_value::<[f64; 3]>(r["center"].clone()).map(Vec3::from).unwrap()
+}
+
+/// The error and the warning of the step `name`.
+fn step_notes(s: &Session, name: &str) -> (Option<String>, Option<String>) {
+    let id = s.doc.find_feature(name).unwrap().id;
+    s.model.results.iter().find(|r| r.id == id).map(|r| (r.error.clone(), r.warning.clone())).unwrap_or_else(|| panic!("{name} was not evaluated"))
+}
+
+fn no_errors(s: &Session) {
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+fn exactly(a: Vec3, b: Vec3) -> bool {
+    a.dist(b) < 1e-9
+}
+
+/// #36623: the point is found again from the bodies as they are, by volume and density: with one
+/// material, with B twice as dense (190 / 3 along X), with B 40 mm long, and with B left out of
+/// the mass. Materials and Include in Mass are not in the bodies, so the step is keyed on them.
+#[test]
+fn a_point_at_the_center_of_mass_follows_size_material_and_include_in_mass() {
+    let mut s = balanced_cubes();
+    no_errors(&s);
+    let at = |x: f64| Vec3::new(x, 10.0, 10.0);
+    assert!(exactly(point(&s, "Balance"), at(50.0)), "{:?}", point(&s, "Balance"));
+    run(&mut s, "material.assign", json!({"bodies": ["B"], "material": "Dense"}));
+    assert!(exactly(point(&s, "Balance"), at(190.0 / 3.0)), "B twice as dense: {:?}", point(&s, "Balance"));
+    assert!(exactly(point(&s, "Balance"), mass_center(&mut s, json!(["A", "B"]))));
+    // The material itself changed, not which one B has.
+    run(&mut s, "material.edit", json!({"material": "Dense", "density_g_cm3": 6}));
+    assert!(exactly(point(&s, "Balance"), at(70.0)), "B three times as dense: {:?}", point(&s, "Balance"));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(exactly(point(&s, "Balance"), at(50.0)), "undone: {:?}", point(&s, "Balance"));
+    run(&mut s, "parameters.change", json!({"name": "long", "expression": "40 mm"}));
+    assert!(exactly(point(&s, "Balance"), at(70.0)), "B from 80 to 120: {:?}", point(&s, "Balance"));
+    run(&mut s, "body.mass", json!({"body": "B", "include": false}));
+    assert!(exactly(point(&s, "Balance"), at(10.0)), "B left out: {:?}", point(&s, "Balance"));
+    assert_eq!(step_notes(&s, "Balance"), (None, None));
+    run(&mut s, "body.mass", json!({"body": "B", "include": true}));
+    assert!(exactly(point(&s, "Balance"), at(70.0)), "B counted again: {:?}", point(&s, "Balance"));
+    // Reopened, it stands where it was, and follows on.
+    let bytes = crate::io::write_design_container(&s.doc).unwrap();
+    let mut reopened = crate::session_new(crate::io::read_design(&bytes).unwrap());
+    assert!(exactly(point(&reopened, "Balance"), at(70.0)), "{:?}", point(&reopened, "Balance"));
+    run(&mut reopened, "parameters.change", json!({"name": "long", "expression": "20 mm"}));
+    assert!(exactly(point(&reopened, "Balance"), at(50.0)), "{:?}", point(&reopened, "Balance"));
+}
+
+/// #36623: the point is ordinary construction geometry: a plane through it, the sketch on that
+/// plane and the boss made from it move with each change, in the reopened design too.
+#[test]
+fn a_sketch_on_the_center_of_mass_follows_it() {
+    let mut s = balanced_cubes();
+    run(&mut s, "construct.plane.square_to_line", json!({"line": {"axis": "X"}, "point": {"construct_point": "Balance"}, "name": "Cut"}));
+    run(&mut s, "sketch.create", json!({"plane": "Cut", "name": "Ring"}));
+    run(&mut s, "sketch.project", json!({"refs": [{"point": "Balance"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let id = s.doc.find_feature("Ring").unwrap().id;
+    let projected = |s: &Session| {
+        let state = s.model.state();
+        let sketch = state.sketch(id).unwrap();
+        let on = sketch.sketch.points.iter().map(|p| sketch.plane.to_world(p.pos)).collect::<Vec<_>>();
+        assert!(on.iter().any(|p| near(*p, point(s, "Balance"))), "{on:?} {:?}", point(s, "Balance"));
+        sketch.plane.origin.x
+    };
+    assert!((projected(&s) - 50.0).abs() < 1e-6);
+    run(&mut s, "parameters.change", json!({"name": "long", "expression": "40 mm"}));
+    assert!((projected(&s) - 70.0).abs() < 1e-6);
+    let bytes = crate::io::write_design_container(&s.doc).unwrap();
+    let mut s = crate::session_new(crate::io::read_design(&bytes).unwrap());
+    assert!((projected(&s) - 70.0).abs() < 1e-6);
+    run(&mut s, "parameters.change", json!({"name": "long", "expression": "20 mm"}));
+    assert!((projected(&s) - 50.0).abs() < 1e-6);
+    no_errors(&s);
+}
+
+/// #36623: the point weighs the bodies as they are at its step. A cut after it, a Combine after
+/// it and a later Move of one of its bodies leave it; a Move of all of them takes it along, as it
+/// takes every construction built on the bodies it moves (#10127).
+#[test]
+fn later_features_leave_a_point_at_the_center_of_mass() {
+    let mut s = balanced_cubes();
+    let start = Vec3::new(50.0, 10.0, 10.0);
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 20, "body_name": "Tool", "corner": [100, 40, 0], "operation": "new"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Tool"], "translate": [-10, -40, 0]}));
+    run(&mut s, "solid.combine", json!({"target": "B", "tools": ["Tool"], "operation": "cut"}));
+    assert!(mass_center(&mut s, json!(["A", "B"])).x < 40.0, "the cut took half of B");
+    assert!(exactly(point(&s, "Balance"), start), "after the cut: {:?}", point(&s, "Balance"));
+    run(&mut s, "solid.move", json!({"bodies": ["B"], "translate": [0, 30, 0]}));
+    assert!(exactly(point(&s, "Balance"), start), "one body moved: {:?}", point(&s, "Balance"));
+    run(&mut s, "solid.move", json!({"bodies": ["A", "B"], "translate": [0, 0, 5]}));
+    assert!(exactly(point(&s, "Balance"), start + Vec3::new(0.0, 0.0, 5.0)), "both moved: {:?}", point(&s, "Balance"));
+    no_errors(&s);
+}
+
+/// #36623: with nothing left to weigh the step says why and there is no point, not one at the
+/// origin. With another body left, a body that is open or gone is told apart from one that is
+/// deliberately left out of the mass.
+#[test]
+fn a_point_at_the_center_of_mass_says_why_it_cannot_be_found() {
+    let gone = |s: &Session| construction_points(s).iter().all(|p| p.1 != "Balance");
+    // Left out of the mass.
+    let mut s = balanced_cubes();
+    run(&mut s, "body.mass", json!({"bodies": ["A", "B"], "include": false}));
+    let (error, _) = step_notes(&s, "Balance");
+    assert!(error.as_ref().is_some_and(|e| e.contains("Include in Mass is off for `A`; Include in Mass is off for `B`")), "{error:?}");
+    assert!(gone(&s));
+    run(&mut s, "body.mass", json!({"bodies": ["A"], "include": true}));
+    assert!(exactly(point(&s, "Balance"), Vec3::new(10.0, 10.0, 10.0)), "{:?}", point(&s, "Balance"));
+    // Opened before the step: the other body still counts, with a warning; alone it is refused.
+    for (bodies, x) in [(json!(["A", "B"]), Some(90.0)), (json!(["A"]), None)] {
+        let mut s = balanced_cubes();
+        run(&mut s, "timeline.redefine", json!({"feature": "Balance", "command": "construct.point.mass_center", "params": {"bodies": bodies}}));
+        run(&mut s, "timeline.rollback", json!({"position": 2}));
+        run(&mut s, "surface.unstitch", json!({"body": "A", "faces": [[10, 10, 20]]}));
+        run(&mut s, "timeline.rollback", json!({"position": "end"}));
+        let (error, warning) = step_notes(&s, "Balance");
+        match x {
+            Some(x) => {
+                assert!(exactly(point(&s, "Balance"), Vec3::new(x, 10.0, 10.0)), "{:?}", point(&s, "Balance"));
+                assert!(warning.as_ref().is_some_and(|w| w.contains("`A` is not weighed: it encloses no volume")), "{warning:?}");
+            }
+            None => {
+                assert!(error.as_ref().is_some_and(|e| e.contains("`A` is not weighed: it encloses no volume")), "{error:?}");
+                assert!(gone(&s));
+            }
+        }
+    }
+    // Deleted before the step: the point is not that of the other body alone.
+    let mut s = balanced_cubes();
+    run(&mut s, "timeline.rollback", json!({"position": 2}));
+    run(&mut s, "solid.remove", json!({"bodies": ["B"]}));
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+    let (error, _) = step_notes(&s, "Balance");
+    assert!(error.as_ref().is_some_and(|e| e.contains("`B` is not among the bodies at this step")), "{error:?}");
+    assert!(gone(&s));
+    // Choosing again mends it.
+    run(&mut s, "timeline.redefine", json!({"feature": "Balance", "command": "construct.point.mass_center", "params": {"bodies": ["A"]}}));
+    assert!(exactly(point(&s, "Balance"), Vec3::new(10.0, 10.0, 10.0)), "{:?}", point(&s, "Balance"));
+    no_errors(&s);
+}
+
+/// #36623: the bodies are followed through a rename and through a Combine put before the step,
+/// which joins one into the other: the point is that of the joined body, and the step says so.
+#[test]
+fn a_point_at_the_center_of_mass_follows_renamed_and_joined_bodies() {
+    use solidcraft_doc::construct::PointDef;
+    let mut s = balanced_cubes();
+    run(&mut s, "body.rename", json!({"body": "B", "name": "Weight"}));
+    let saved = |s: &Session| match &s.doc.find_feature("Balance").unwrap().kind {
+        solidcraft_doc::FeatureKind::ConstructionPoint { def: PointDef::MassCenter { bodies } } => {
+            bodies.iter().map(ToString::to_string).collect::<Vec<_>>()
+        }
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(saved(&s), ["A", "Weight"]);
+    run(&mut s, "parameters.change", json!({"name": "long", "expression": "40 mm"}));
+    assert!(exactly(point(&s, "Balance"), Vec3::new(70.0, 10.0, 10.0)), "{:?}", point(&s, "Balance"));
+    run(&mut s, "timeline.rollback", json!({"position": 2}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 20, "corner": [20, 0, 0], "body_name": "Bar", "operation": "new"}));
+    run(&mut s, "solid.combine", json!({"target": "A", "tools": ["Bar", "Weight"], "operation": "join"}));
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+    let (error, warning) = step_notes(&s, "Balance");
+    assert_eq!(error, None);
+    assert!(warning.as_ref().is_some_and(|w| w.contains("`Weight` is part of `A` now")), "{warning:?}");
+    assert!(exactly(point(&s, "Balance"), Vec3::new(60.0, 10.0, 10.0)), "0 to 120 in one body: {:?}", point(&s, "Balance"));
+}
+
+/// #36623: a point made in a component is found and saved in that component's frame, so it goes
+/// with each placement; one made in the root weighs the placements chosen where they stand.
+#[test]
+fn a_point_at_the_center_of_mass_works_in_a_moved_component_and_over_placements() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [100, 0, 0], "body_name": "Block"}));
+    run(&mut s, "construct.point.mass_center", json!({"bodies": ["Block"], "name": "Own"}));
+    assert!(exactly(point(&s, "Own"), Vec3::new(110.0, 10.0, 10.0)), "{:?}", point(&s, "Own"));
+    let own = s.model.state().construct.iter().find(|c| c.name == "Own").map(|c| c.geom.clone()).unwrap();
+    assert!(matches!(own, solidcraft_doc::construct::ConstructGeom::Point(p) if exactly(p, Vec3::new(10.0, 10.0, 10.0))), "{own:?}");
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [200, 0, 0]}));
+    let names: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(names, ["Block", "Block (Part:2)"]);
+    // Inside the component the body is there once: either placement is the body itself, and the
+    // two together are not.
+    run(&mut s, "component.activate", json!({"component": "Part"}));
+    run(&mut s, "construct.point.mass_center", json!({"bodies": ["Block (Part:2)"], "name": "Again"}));
+    assert!(exactly(point(&s, "Again"), Vec3::new(110.0, 10.0, 10.0)), "{:?}", point(&s, "Again"));
+    let refused = s.execute("construct.point.mass_center", &json!({"bodies": names})).unwrap_err().to_string();
+    assert!(refused.contains("`Block` is chosen at more than one placement"), "{refused}");
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "construct.point.mass_center", json!({"bodies": names, "name": "Both"}));
+    let both = mass_center(&mut s, json!(names));
+    assert!(exactly(point(&s, "Both"), both), "{:?} {both:?}", point(&s, "Both"));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:2", "translate": [0, 40, 0]}));
+    assert!(exactly(point(&s, "Both"), both + Vec3::new(0.0, 20.0, 0.0)), "one placement moved: {:?}", point(&s, "Both"));
+    // The body's own name and the component's are both in a placement's name.
+    run(&mut s, "body.rename", json!({"body": "Block", "name": "Slab"}));
+    assert_eq!(step_notes(&s, "Both"), (None, None));
+    assert!(exactly(point(&s, "Both"), both + Vec3::new(0.0, 20.0, 0.0)), "renamed: {:?}", point(&s, "Both"));
+    no_errors(&s);
+}
+
+/// The design saved and opened again, so nothing of the model it had is left.
+fn reopened(s: &Session) -> Session {
+    let bytes = crate::io::write_design_container(&s.doc).unwrap();
+    crate::session_new(crate::io::read_design(&bytes).unwrap())
+}
+
+/// Boxes `Block` (0 to 20 along X) and `Peg` (20 to 60) in `Part`, placed at the origin and 200 mm
+/// along Y, with the root active.
+fn part_placed_twice() -> Session {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 20, "corner": [20, 0, 0], "body_name": "Peg", "operation": "new"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [0, 200, 0]}));
+    s
+}
+
+/// #36623: the name of a further placement's body holds the body's and the component's, and a
+/// rename of either is followed in the design itself: the step finds its bodies once nothing of
+/// the old model is left. So it does for a body that a later Combine used up.
+#[test]
+fn a_point_at_the_center_of_mass_keeps_a_renamed_placement_when_reopened() {
+    let mut s = part_placed_twice();
+    run(&mut s, "construct.point.mass_center", json!({"bodies": ["Block", "Block (Part:2)"], "name": "Both"}));
+    run(&mut s, "construct.point.mass_center", json!({"bodies": ["Peg (Part:2)"], "name": "Far"}));
+    let check = |s: &Session, what: &str| {
+        for (name, at) in [("Both", Vec3::new(10.0, 110.0, 10.0)), ("Far", Vec3::new(40.0, 210.0, 10.0))] {
+            assert_eq!(step_notes(s, name), (None, None), "{what}: {name}");
+            assert!(exactly(point(s, name), at), "{what}: {name} {:?}", point(s, name));
+        }
+    };
+    check(&s, "made");
+    run(&mut s, "body.rename", json!({"body": "Block", "name": "Slab"}));
+    check(&s, "body renamed");
+    check(&reopened(&s), "body renamed, reopened");
+    run(&mut s, "component.rename", json!({"component": "Part", "name": "Arm"}));
+    check(&s, "component renamed");
+    check(&reopened(&s), "component renamed, reopened");
+    run(&mut s, "component.activate", json!({"component": "Arm"}));
+    run(&mut s, "solid.combine", json!({"target": "Slab", "tools": ["Peg"], "operation": "join"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.rename", json!({"component": "Arm", "name": "Leg"}));
+    check(&s, "joined later");
+    check(&reopened(&s), "joined later, reopened");
+    no_errors(&s);
+}
+
+/// #36623: a body joined into another before the step is weighed as that body, at the placement
+/// chosen and not at the component's first.
+#[test]
+fn a_point_at_the_center_of_mass_follows_a_joined_body_at_its_placement() {
+    let mut s = part_placed_twice();
+    run(&mut s, "construct.point.mass_center", json!({"bodies": ["Peg (Part:2)"], "name": "Far"}));
+    assert!(exactly(point(&s, "Far"), Vec3::new(40.0, 210.0, 10.0)), "{:?}", point(&s, "Far"));
+    run(&mut s, "timeline.rollback", json!({"position": 2}));
+    run(&mut s, "component.activate", json!({"component": "Part"}));
+    run(&mut s, "solid.combine", json!({"target": "Block", "tools": ["Peg"], "operation": "join"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+    for (s, what) in [(&reopened(&s), "reopened"), (&s, "joined")] {
+        let (error, warning) = step_notes(s, "Far");
+        assert_eq!(error, None, "{what}");
+        assert!(warning.as_ref().is_some_and(|w| w.contains("`Peg (Part:2)` is part of `Block (Part:2)` now")), "{what}: {warning:?}");
+        assert!(exactly(point(s, "Far"), Vec3::new(30.0, 210.0, 10.0)), "{what}: 0 to 60 in one body: {:?}", point(s, "Far"));
+    }
+}
+
+/// #36623: a Combine joins only what is there. While the feature that makes it is suppressed, a
+/// body is part of nothing: a step that weighs it fails, and does not go to the body it was joined
+/// into, at a further placement either. It is back where it was once the feature is.
+#[test]
+fn a_point_at_the_center_of_mass_of_a_joined_body_fails_while_its_feature_is_suppressed() {
+    let mut joined = Vec::new();
+    // `Block` is 0 to 20 along X, `Peg` 20 to 60 and `Tip` 60 to 80.
+    let tip = json!({"length": 20, "width": 20, "height": 20, "corner": [60, 0, 0], "body_name": "Tip", "operation": "new"});
+    for (tools, x) in [(json!(["Peg"]), 30.0), (json!(["Peg", "Tip"]), 40.0)] {
+        let join = json!({"target": "Block", "tools": tools, "operation": "join"});
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Block"}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 20, "corner": [20, 0, 0], "body_name": "Peg", "operation": "new"}));
+        run(&mut s, "solid.box", tip.clone());
+        weigh(&mut s, "Balance", "Peg");
+        run(&mut s, "timeline.rollback", json!({"position": 3}));
+        run(&mut s, "solid.combine", join.clone());
+        run(&mut s, "timeline.rollback", json!({"position": "end"}));
+        joined.push((format!("{tools}"), s, Vec3::new(x, 10.0, 10.0)));
+        for (body, y) in [("Peg", 10.0), ("Peg (Part:2)", 210.0)] {
+            let mut s = part_placed_twice();
+            run(&mut s, "component.activate", json!({"component": "Part"}));
+            run(&mut s, "solid.box", tip.clone());
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            weigh(&mut s, "Balance", body);
+            run(&mut s, "timeline.rollback", json!({"position": 3}));
+            run(&mut s, "component.activate", json!({"component": "Part"}));
+            run(&mut s, "solid.combine", join.clone());
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "timeline.rollback", json!({"position": "end"}));
+            joined.push((format!("{tools}, {body} of Part"), s, Vec3::new(x, y, 10.0)));
+        }
+    }
+    for (what, mut s, at) in joined {
+        let peg = s.doc.features.iter().find(|f| f.body_names.iter().any(|n| n == "Peg")).unwrap().id;
+        let steps: Vec<String> = s.doc.features.iter().filter(|f| !f.kind.weighed_bodies().is_empty()).map(|f| f.name.clone()).collect();
+        for suppressed in [false, true, false] {
+            run(&mut s, "timeline.suppress", json!({"feature": peg, "suppressed": suppressed}));
+            for s in [&s, &reopened(&s)] {
+                for step in &steps {
+                    let (error, warning) = step_notes(s, step);
+                    let failed = error.as_ref().is_some_and(|e| e.contains("is not among the bodies at this step"));
+                    assert_eq!(failed, suppressed, "{what}: {step}: {error:?}");
+                    let part_of = warning.as_ref().is_some_and(|w| w.contains("is part of `Block"));
+                    assert_eq!(part_of, !suppressed, "{what}: {step}: {warning:?}");
+                }
+                if !suppressed {
+                    assert!(exactly(point(s, "Balance"), at), "{what}: {:?}", point(s, "Balance"));
+                    let (o, d) = axis(s, "Balance axis");
+                    assert!(on_line(o, d, at) && d.x.abs() > 1.0 - 1e-9, "{what}: {o:?} {d:?}");
+                }
+            }
+        }
+    }
+}
+
+/// The points at the center of mass `wanted` names, each with the names of the bodies its step
+/// keeps and where it is, in the design and once it is opened again. One with no place has to
+/// fail, since its body is not there. The principal axis named after each
+/// ([`weigh`]) weighs the same bodies, goes through the point and fails with it.
+fn assert_weighed(s: &Session, what: &str, wanted: &[(&str, &[&str], Option<Vec3>)]) {
+    for (s, what) in [(s, what.to_string()), (&reopened(s), format!("{what}, reopened"))] {
+        for (name, bodies, at) in wanted {
+            let through = format!("{name} axis");
+            for step in [*name, &through] {
+                let kind = &s.doc.features.iter().find(|f| f.name == step).unwrap().kind;
+                let kept: Vec<&str> = kind.weighed_bodies().iter().map(|b| b.0.as_str()).collect();
+                assert_eq!(kept, *bodies, "{what}: {step}");
+                let error = step_notes(s, step).0;
+                match at {
+                    Some(_) => assert_eq!(error, None, "{what}: {step}"),
+                    None => {
+                        let error = error.unwrap_or_else(|| panic!("{what}: {step} has to fail"));
+                        assert!(error.contains("is not among the bodies at this step"), "{what}: {step}: {error}");
+                    }
+                }
+            }
+            if let Some(at) = at {
+                assert_eq!(step_notes(s, name).1, None, "{what}: {name}");
+                assert!(exactly(point(s, name), *at), "{what}: {name} {:?}", point(s, name));
+                let (o, d) = axis(s, &through);
+                assert!(on_line(o, d, *at), "{what}: {through} {o:?} {d:?}");
+            }
+        }
+    }
+}
+
+/// `name` at the center of mass of `body`, with a principal axis of the same body.
+fn weigh(s: &mut Session, name: &str, body: &str) {
+    run(s, "construct.point.mass_center", json!({"bodies": [body], "name": name}));
+    run(s, "construct.axis.principal", json!({"bodies": [body], "which": 1, "name": format!("{name} axis")}));
+}
+
+/// `Near` at the center of mass of `near`, and `Far` at that of `far`, each with its axis.
+fn weigh_near_and_far(s: &mut Session, near: &str, far: &str) {
+    run(s, "component.activate", json!({"component": "root"}));
+    weigh(s, "Near", near);
+    weigh(s, "Far", far);
+}
+
+/// The center of the 20 mm cube `Block`, 200 mm along Y for each placement before it.
+fn cube_at(placement: f64) -> Vec3 {
+    Vec3::new(10.0, 10.0 + 200.0 * placement, 10.0)
+}
+
+/// #36623: a placement moved into another component gives its bodies another name in the design.
+/// The point goes on weighing them where they were, whichever placement moves.
+#[test]
+fn a_point_at_the_center_of_mass_stays_on_its_body_when_the_component_moves_into_another() {
+    let mut s = part_placed_twice();
+    run(&mut s, "component.create", json!({"name": "Container", "grounded": false}));
+    weigh_near_and_far(&mut s, "Block", "Block (Part:2)");
+    let made: &[(&str, &[&str], Option<Vec3>)] = &[("Near", &["Block"], Some(cube_at(0.0))), ("Far", &["Block (Part:2)"], Some(cube_at(1.0)))];
+    let inside: &[(&str, &[&str], Option<Vec3>)] =
+        &[("Near", &["Block"], Some(cube_at(0.0))), ("Far", &["Block (Container:1/Part:2)"], Some(cube_at(1.0)))];
+    assert_weighed(&s, "made", made);
+    run(&mut s, "occurrence.reparent", json!({"occurrence": "Part:2", "parent": "Container"}));
+    assert_weighed(&s, "moved in", inside);
+    run(&mut s, "edit.undo", json!({}));
+    assert_weighed(&s, "undone", made);
+    run(&mut s, "edit.redo", json!({}));
+    assert_weighed(&s, "redone", inside);
+    run(&mut s, "occurrence.reparent", json!({"occurrence": "Part:1", "parent": "Container"}));
+    assert_weighed(&s, "the first one too", inside);
+    run(&mut s, "occurrence.reparent", json!({"occurrence": "Part:2", "parent": 0}));
+    assert_weighed(&s, "moved out", made);
+    no_errors(&s);
+}
+
+/// #36623: the copies a pattern makes of a component go with it into another one, and so do the
+/// names of their bodies.
+#[test]
+fn a_point_at_the_center_of_mass_stays_on_a_pattern_copy_when_the_pattern_moves_into_another_component() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Block"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"components": ["Part"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 200}));
+    run(&mut s, "component.create", json!({"name": "Container", "grounded": false}));
+    weigh_near_and_far(&mut s, "Block", "Block (Part:3)");
+    run(&mut s, "occurrence.reparent", json!({"occurrence": "Part:1", "parent": "Container"}));
+    assert_weighed(&s, "moved in", &[("Near", &["Block"], Some(cube_at(0.0))), ("Far", &["Block (Container:1/Part:3)"], Some(cube_at(2.0)))]);
+    run(&mut s, "occurrence.reparent", json!({"occurrence": "Part:1", "parent": 0}));
+    assert_weighed(&s, "moved out", &[("Near", &["Block"], Some(cube_at(0.0))), ("Far", &["Block (Part:3)"], Some(cube_at(2.0)))]);
+    no_errors(&s);
+}
+
+/// The name a step keeps for the body `own` at the placement of `s` called `occurrence` once that
+/// is gone: by the ids, which nothing else gets.
+fn at_gone(s: &Session, own: &str, occurrence: &str) -> String {
+    let mut ids = Vec::new();
+    let mut parent = 0;
+    for name in occurrence.split('/') {
+        let o = s.doc.occurrences.iter().find(|o| o.parent == parent && o.name == name).unwrap();
+        ids.push(o.id.to_string());
+        parent = o.component;
+    }
+    format!("\"{own}\"@occ[{}]", ids.join("/"))
+}
+
+/// #36623: the body at a component's first placement has its own name. When that placement goes,
+/// the next one is the first: the point that weighed the body there fails and says why, and never
+/// moves to the other placement.
+#[test]
+fn a_point_at_the_center_of_mass_never_moves_to_another_placement() {
+    let twice = || {
+        let mut s = part_placed_twice();
+        weigh_near_and_far(&mut s, "Block", "Block (Part:2)");
+        s
+    };
+    let mut s = twice();
+    let gone = at_gone(&s, "Block", "Part:1");
+    run(&mut s, "selection.delete", json!({"occurrences": ["Part:1"]}));
+    assert_weighed(&s, "first placement deleted", &[("Near", &[&gone], None), ("Far", &["Block"], Some(cube_at(1.0)))]);
+
+    let mut s = twice();
+    let gone = at_gone(&s, "Block", "Part:2");
+    run(&mut s, "selection.delete", json!({"occurrences": ["Part:2"]}));
+    assert_weighed(&s, "second placement deleted", &[("Near", &["Block"], Some(cube_at(0.0))), ("Far", &[&gone], None)]);
+    // A new placement gets the name the deleted one had, and is another one all the same.
+    run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [0, 400, 0]}));
+    assert!(s.doc.occurrences.iter().any(|o| o.name == "Part:2"));
+    assert_weighed(&s, "placed again", &[("Near", &["Block"], Some(cube_at(0.0))), ("Far", &[&gone], None)]);
+
+    let mut s = part_placed_twice();
+    run(&mut s, "component.create", json!({"name": "Holder", "grounded": false}));
+    run(&mut s, "occurrence.reparent", json!({"occurrence": "Part:1", "parent": "Holder"}));
+    weigh_near_and_far(&mut s, "Block", "Block (Part:2)");
+    let gone = at_gone(&s, "Block", "Holder:1/Part:1");
+    run(&mut s, "component.delete", json!({"component": "Holder"}));
+    assert_weighed(&s, "its holder deleted", &[("Near", &[&gone], None), ("Far", &["Block"], Some(cube_at(1.0)))]);
+
+    // A Combine makes the placement it changes a component of its own, after the points.
+    let mut s = twice();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 20, "corner": [-10, 0, 0], "body_name": "Bar", "operation": "new"}));
+    run(&mut s, "solid.combine", json!({"target": "Block", "tools": ["Bar"], "operation": "join"}));
+    assert_weighed(&s, "first placement joined", &[("Near", &["Block (2)"], None), ("Far", &["Block"], Some(cube_at(1.0)))]);
+}
+
+/// #36623: a body of the design can be called what a placed body was, before that placement is
+/// deleted or after it. The point fails all the same, and never weighs that body.
+#[test]
+fn a_point_at_the_center_of_mass_of_a_deleted_placement_takes_no_body_of_that_name() {
+    for (deleted, named_before) in [("Part:1", true), ("Part:1", false), ("Part:2", true), ("Part:2", false)] {
+        let what = format!("{deleted}, named before: {named_before}");
+        let mut s = part_placed_twice();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [500, 0, 0], "body_name": "Other", "operation": "new"}));
+        weigh_near_and_far(&mut s, "Block", "Block (Part:2)");
+        let named = json!({"body": "Other", "name": format!("Block ({deleted})")});
+        if named_before {
+            run(&mut s, "body.rename", named.clone());
+            for s in [&s, &reopened(&s)] {
+                no_errors(s);
+                let (near, far) = (point(s, "Near"), point(s, "Far"));
+                assert!(exactly(near, cube_at(0.0)) && exactly(far, cube_at(1.0)), "{what}: {near:?} {far:?}");
+            }
+        }
+        let gone = at_gone(&s, "Block", deleted);
+        run(&mut s, "selection.delete", json!({"occurrences": [deleted]}));
+        if !named_before {
+            run(&mut s, "body.rename", named);
+        }
+        let (near, far): (&[&str], &[&str]) = if deleted == "Part:1" { (&[&gone], &["Block"]) } else { (&["Block"], &[&gone]) };
+        let at = |placement: f64, bodies: &[&str]| (bodies != [gone.as_str()]).then(|| cube_at(placement));
+        assert_weighed(&s, &what, &[("Near", near, at(0.0, near)), ("Far", far, at(1.0, far))]);
+        // The deleted placement comes back with Undo, and its body with it.
+        for _ in 0..if named_before { 1 } else { 2 } {
+            run(&mut s, "edit.undo", json!({}));
+        }
+        no_errors(&s);
+        assert!(exactly(point(&s, "Near"), cube_at(0.0)) && exactly(point(&s, "Far"), cube_at(1.0)), "{what}");
+    }
+}
+
+/// `Other`, a 10 mm cube around (505, 5, 5), beside [`part_placed_twice`], with `Near` at its center
+/// of mass, `Far` at that of the second `Block`, and `Cut`, which takes both of them away from `Bar`
+/// and keeps them. A sketch projects a face of each.
+fn other_beside_two_placements() -> Session {
+    let mut s = part_placed_twice();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [500, 0, 0], "body_name": "Other", "operation": "new"}));
+    run(&mut s, "solid.box", json!({"length": 510, "width": 210, "height": 5, "corner": [0, 0, 0], "body_name": "Bar", "operation": "new"}));
+    weigh_near_and_far(&mut s, "Other", "Block (Part:2)");
+    s
+}
+
+/// The names `Cut` takes its tools by, and the bodies the links of the sketch `Seen` are on.
+fn tools_and_links(s: &Session) -> (Vec<String>, Vec<String>) {
+    let kind = |name: &str| &s.doc.features.iter().find(|f| f.name == name).unwrap().kind;
+    let solidcraft_doc::FeatureKind::Combine { tools, .. } = kind("Cut") else { panic!("{:?}", kind("Cut")) };
+    let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = kind("Seen") else { panic!("{:?}", kind("Seen")) };
+    let links = sketch.links.iter().map(|l| match &l.source {
+        solidcraft_sketch::LinkSource::Vertex { body, .. } => body.clone(),
+        other => panic!("{other:?}"),
+    });
+    (tools.iter().map(|t| t.0.clone()).collect(), links.collect())
+}
+
+/// #36623: a body can be given the name a placed body has, which then has another, and give it
+/// back. Each step follows the body it had: the two renames are one, not one after the other.
+#[test]
+fn a_point_at_the_center_of_mass_follows_its_body_to_the_name_of_a_placement_and_back() {
+    let other = Some(Vec3::new(505.0, 5.0, 5.0));
+    let mut s = other_beside_two_placements();
+    let placed = "Block (Part:2)";
+    let key = at_gone(&s, "Block", "Part:2");
+    let near_and_far = |s: &Session, what: &str, near: &str, far: &str| {
+        assert_weighed(s, what, &[("Near", &[near], other), ("Far", &[far], Some(cube_at(1.0)))]);
+        no_errors(s);
+    };
+    near_and_far(&s, "made", "Other", placed);
+    run(&mut s, "body.rename", json!({"body": "Other", "name": placed}));
+    near_and_far(&s, "renamed", placed, &key);
+    run(&mut s, "body.rename", json!({"body": placed, "name": "Other"}));
+    near_and_far(&s, "renamed back", "Other", placed);
+}
+
+/// So do a Combine's tools and a sketch's projections, which keep a placed body by the same name.
+#[test]
+fn tools_and_projections_follow_their_body_to_the_name_of_a_placement_and_back() {
+    let mut s = other_beside_two_placements();
+    let placed = "Block (Part:2)";
+    let key = at_gone(&s, "Block", "Part:2");
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Seen"}));
+    let corners = json!([{"body": "Other", "vertex": [510, 10, 10]}, {"body": placed, "vertex": [20, 220, 20]}]);
+    run(&mut s, "sketch.project", json!({"refs": corners}));
+    run(&mut s, "sketch.finish", json!({}));
+    // A projection made now has a placed body by its own name and the placement, one of an older
+    // design by the name in the world.
+    if let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut s.doc_mut().features.iter_mut().find(|f| f.name == "Seen").unwrap().kind {
+        sketch.links[1].source = solidcraft_sketch::LinkSource::Vertex { body: placed.into(), at: Vec3::new(20.0, 220.0, 20.0) };
+        sketch.links[1].placement = None;
+    }
+    run(&mut s, "solid.combine", json!({"target": "Bar", "tools": ["Other"], "operation": "cut", "keep_tools": true, "name": "Cut"}));
+    let named = |a: &str, b: &str| (vec![a.to_string()], vec![a.to_string(), b.to_string()]);
+    assert_eq!(tools_and_links(&s), named("Other", placed), "made");
+    run(&mut s, "body.rename", json!({"body": "Other", "name": placed}));
+    assert_eq!(tools_and_links(&s), named(placed, &key), "renamed");
+    no_errors(&s);
+    no_errors(&reopened(&s));
+    run(&mut s, "body.rename", json!({"body": placed, "name": "Other"}));
+    assert_eq!(tools_and_links(&s), named("Other", placed), "renamed back");
+    no_errors(&s);
+    no_errors(&reopened(&s));
+}
+
+/// #36623: relinking a component to another design can give its body the name of a placed one.
+#[test]
+fn a_point_at_the_center_of_mass_follows_its_body_when_a_relink_names_it_like_a_placement() {
+    let dir = folder("relink-names");
+    let placed = "Block (Part:2)";
+    let save = |file: &std::path::Path, body: &str| {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [500, 0, 0], "body_name": body}));
+        run(&mut s, "file.save", json!({"path": file}));
+    };
+    let (one, two) = (dir.join("one.sc"), dir.join("two.sc"));
+    save(&one, "Other");
+    save(&two, placed);
+    let mut s = part_placed_twice();
+    run(&mut s, "component.insert_design", json!({"path": one, "name": "Unit"}));
+    weigh_near_and_far(&mut s, "Other", placed);
+    let key = at_gone(&s, "Block", "Part:2");
+    let other = Some(Vec3::new(505.0, 5.0, 5.0));
+    run(&mut s, "component.relink", json!({"component": "Unit", "path": two, "names": "sync"}));
+    assert_weighed(&s, "relinked", &[("Near", &[placed], other), ("Far", &[&key], Some(cube_at(1.0)))]);
+    run(&mut s, "component.relink", json!({"component": "Unit", "path": one, "names": "sync"}));
+    assert_weighed(&s, "relinked back", &[("Near", &["Other"], other), ("Far", &[placed], Some(cube_at(1.0)))]);
+    no_errors(&s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `Part` with the cube `Block`, placed `n` times, `gap` apart along Y, by the pattern `Row`, and
+/// `Near`, `Mid` and `Far` at the centers of mass of the first, the second and the third one.
+fn cubes_in_a_row() -> Session {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "n", "expression": "3", "unit": ""}));
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "200 mm"}));
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Block"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"components": ["Part"], "dir1": [0, 1, 0], "count1": "n", "spacing1": "gap", "name": "Row"}));
+    weigh_near_and_far(&mut s, "Block", "Block (Part:3)");
+    weigh(&mut s, "Mid", "Block (Part:2)");
+    s
+}
+
+/// #36623: a point at the center of mass of a pattern's copy goes with it when the pattern's
+/// spacing changes, and has its body by the new name when the component is renamed while the
+/// pattern is suppressed.
+#[test]
+fn a_point_at_the_center_of_mass_follows_a_pattern_copy_through_spacing_and_a_rename() {
+    let mut s = cubes_in_a_row();
+    let at = |bodies: [&'static str; 2]| [("Mid", bodies[0], cube_at(1.5)), ("Far", bodies[1], cube_at(3.0))];
+    let check = |s: &Session, what: &str, bodies: [&'static str; 2]| {
+        for (name, body, place) in at(bodies) {
+            assert_weighed(s, what, &[(name, &[body], Some(place))]);
+        }
+    };
+    run(&mut s, "parameters.change", json!({"name": "gap", "expression": "300 mm"}));
+    check(&s, "wider", ["Block (Part:2)", "Block (Part:3)"]);
+    run(&mut s, "timeline.suppress", json!({"feature": "Row", "suppressed": true}));
+    run(&mut s, "component.rename", json!({"component": "Part", "name": "Arm"}));
+    run(&mut s, "timeline.suppress", json!({"feature": "Row", "suppressed": false}));
+    check(&s, "renamed while suppressed", ["Block (Arm:2)", "Block (Arm:3)"]);
+    no_errors(&s);
+}
+
+/// #36623: a pattern of components with fewer copies removes the last ones. The point that weighed
+/// a body there fails, and goes on failing once a new copy has the name of the one it had.
+#[test]
+fn a_point_at_the_center_of_mass_of_a_removed_pattern_copy_takes_no_new_copy_of_that_name() {
+    let count = |s: &mut Session, by: &str, n: u32| match by {
+        "parameter" => run(s, "parameters.change", json!({"name": "n", "expression": n.to_string()})),
+        "edit" => run(s, "timeline.edit", json!({"feature": "Row", "set": {"pattern.count1": n}})),
+        _ => run(
+            s,
+            "timeline.redefine",
+            json!({
+                "feature": "Row", "command": "solid.pattern.rectangular",
+                "params": {"components": ["Part"], "dir1": [0, 1, 0], "count1": n, "spacing1": 200}
+            }),
+        ),
+    };
+    for by in ["parameter", "edit", "redefine"] {
+        let mut s = cubes_in_a_row();
+        let made: &[(&str, &[&str], Option<Vec3>)] = &[
+            ("Near", &["Block"], Some(cube_at(0.0))),
+            ("Mid", &["Block (Part:2)"], Some(cube_at(1.0))),
+            ("Far", &["Block (Part:3)"], Some(cube_at(2.0))),
+        ];
+        assert_weighed(&s, "made", made);
+        let gone = at_gone(&s, "Block", "Part:3");
+        let fewer: &[(&str, &[&str], Option<Vec3>)] =
+            &[("Near", &["Block"], Some(cube_at(0.0))), ("Mid", &["Block (Part:2)"], Some(cube_at(1.0))), ("Far", &[&gone], None)];
+        let r = count(&mut s, by, 2);
+        assert!(by != "edit" || r["failing"].to_string().contains("Far"), "{by}: {r}");
+        assert_weighed(&s, &format!("{by}: two"), fewer);
+        count(&mut s, by, 3);
+        assert!(s.doc.occurrences.iter().any(|o| o.name == "Part:3"), "{by}: the third one is back");
+        assert_weighed(&s, &format!("{by}: three again"), fewer);
+        for _ in 0..2 {
+            run(&mut s, "edit.undo", json!({}));
+        }
+        assert_weighed(&s, &format!("{by}: undone"), made);
+        no_errors(&s);
+    }
+}
+
+/// #36623: so it is when the pattern goes with all its copies, also one that is suppressed or
+/// comes after the history marker then, whose copies are not placed.
+#[test]
+fn a_point_at_the_center_of_mass_of_a_deleted_patterns_copy_takes_no_new_placement_of_that_name() {
+    for how in ["deleted", "suppressed first", "rolled back first", "of another component"] {
+        let mut s = cubes_in_a_row();
+        let row = s.doc.find_feature("Row").unwrap().id;
+        let (second, third) = (at_gone(&s, "Block", "Part:2"), at_gone(&s, "Block", "Part:3"));
+        match how {
+            "suppressed first" => {
+                run(&mut s, "timeline.suppress", json!({"feature": row, "suppressed": true}));
+            }
+            "rolled back first" => {
+                run(&mut s, "timeline.rollback", json!({"position": 1}));
+            }
+            _ => {}
+        }
+        if how == "of another component" {
+            run(&mut s, "component.create", json!({"name": "Else", "parent": "root", "grounded": false}));
+            run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [900, 0, 0], "body_name": "Small"}));
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            // Before the pattern, which can copy only what is there.
+            let small = s.doc.features.iter().find(|f| f.body_names.iter().any(|n| n == "Small")).unwrap().id;
+            run(&mut s, "timeline.reorder", json!({"feature": small, "before": row}));
+            let params = json!({"components": ["Else"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 200});
+            run(&mut s, "timeline.redefine", json!({"feature": row, "command": "solid.pattern.rectangular", "params": params}));
+        } else {
+            run(&mut s, "timeline.delete", json!({"features": [row]}));
+        }
+        run(&mut s, "timeline.rollback", json!({"position": "end"}));
+        let left: &[(&str, &[&str], Option<Vec3>)] = &[("Near", &["Block"], Some(cube_at(0.0))), ("Mid", &[&second], None), ("Far", &[&third], None)];
+        assert_weighed(&s, how, left);
+        for y in [400, 600] {
+            run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [0, y, 0]}));
+        }
+        assert!(["Part:2", "Part:3"].iter().all(|name| s.doc.occurrences.iter().any(|o| o.name == *name)), "{how}: placed again");
+        assert_weighed(&s, &format!("{how}, placed again"), left);
+    }
+}
+
+/// #36623: a Combine makes the placement it changes a component of its own. A pattern that copies
+/// from that placement goes with its copies, and a point that weighed a body at one of them fails.
+#[test]
+fn a_point_at_the_center_of_mass_of_a_pattern_copy_fails_once_a_combine_takes_the_patterns_source() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Block"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let second = run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [0, 600, 0]}))["occurrence"].clone();
+    run(&mut s, "solid.pattern.rectangular", json!({"occurrences": [[second]], "dir1": [0, 1, 0], "count1": 2, "spacing1": 200, "name": "Row"}));
+    weigh_near_and_far(&mut s, "Block", "Block (Part:3)");
+    let gone = at_gone(&s, "Block", "Part:3");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 20, "corner": [-10, 600, 0], "body_name": "Bar", "operation": "new"}));
+    run(&mut s, "solid.combine", json!({"target": "Block (Part:2)", "tools": ["Bar"], "operation": "join"}));
+    assert!(!s.doc.features.iter().any(|f| f.name == "Row"), "the pattern goes with the placement it copies");
+    assert_weighed(&s, "joined", &[("Near", &["Block"], Some(cube_at(0.0))), ("Far", &[&gone], None)]);
+}
+
+/// #36623: a body whose features move to another component is named by that one's placements.
+#[test]
+fn a_point_at_the_center_of_mass_stays_on_a_body_whose_features_move_to_another_component() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Sub", "grounded": false}));
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    let block = run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Block"}))["feature"].clone();
+    run(&mut s, "component.create", json!({"name": "Other", "parent": "Sub", "grounded": false}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Sub", "translate": [0, 200, 0]}));
+    weigh_near_and_far(&mut s, "Block", "Block (Sub:2/Part:1)");
+    run(&mut s, "component.move_features", json!({"component": "Other", "features": [block]}));
+    assert_weighed(&s, "moved", &[("Near", &["Block"], Some(cube_at(0.0))), ("Far", &["Block (Sub:2/Other:1)"], Some(cube_at(1.0)))]);
+    no_errors(&s);
+}
+
+/// A folder of its own for the files of one test.
+fn folder(test: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("solidcraft-mass-center-{test}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// A design saved at `path`: the 20 mm cube `Block`, in the component `Part` or in none.
+fn save_cube(path: &std::path::Path, part: bool) {
+    let mut s = crate::session();
+    if part {
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    }
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Block"}));
+    run(&mut s, "file.save", json!({"path": path}));
+}
+
+/// #36623: a component linked to a design holds the bodies itself or in the design's components.
+/// The point stays on them when that changes: by the link's mode, by a part the linked design
+/// moved into another, by Break Link and by Extract to File.
+#[test]
+fn a_point_at_the_center_of_mass_stays_on_the_bodies_of_a_linked_design() {
+    let dir = folder("link");
+    let file = dir.join("unit.sc");
+    save_cube(&file, true);
+    let linked = |structure: bool| {
+        let mut s = crate::session();
+        run(&mut s, "component.insert_design", json!({"path": file, "name": "Unit", "structure": structure}));
+        run(&mut s, "occurrence.copy", json!({"component": "Unit", "translate": [0, 200, 0]}));
+        weigh_near_and_far(&mut s, "Block", if structure { "Block (Unit:2/Part:1)" } else { "Block (Unit:2)" });
+        s
+    };
+    let stays = |s: &Session, what: &str, far: &str| {
+        assert_weighed(s, what, &[("Near", &["Block"], Some(cube_at(0.0))), ("Far", &[far], Some(cube_at(1.0)))]);
+        no_errors(s);
+    };
+    let mut s = linked(false);
+    run(&mut s, "component.link_mode", json!({"component": "Unit", "structure": true}));
+    stays(&s, "its components kept", "Block (Unit:2/Part:1)");
+    run(&mut s, "component.link_mode", json!({"component": "Unit", "structure": false}));
+    stays(&s, "in one component", "Block (Unit:2)");
+    run(&mut s, "component.break_link", json!({"component": "Unit"}));
+    assert!(s.doc.links.is_empty() && s.doc.components.iter().any(|c| c.name == "Part"), "the history came in");
+    stays(&s, "link broken", "Block (Unit:2/Part:1)");
+    run(&mut s, "component.extract", json!({"component": "Unit", "path": dir.join("extracted.sc")}));
+    stays(&s, "extracted", "Block (Unit:2)");
+
+    let mut s = linked(true);
+    let mut design = crate::session_new(crate::io::read_design(&std::fs::read(&file).unwrap()).unwrap());
+    run(&mut design, "component.create", json!({"name": "Holder", "parent": "root", "grounded": false}));
+    run(&mut design, "occurrence.reparent", json!({"occurrence": "Part:1", "parent": "Holder"}));
+    run(&mut design, "component.rename", json!({"component": "Part", "name": "Arm"}));
+    run(&mut design, "file.save", json!({"path": file}));
+    run(&mut s, "component.update_links", json!({}));
+    stays(&s, "the part moved in its design", "Block (Unit:2/Holder:1/Arm:1)");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #36623: a linked STEP assembly follows its file, in which a part can sit in another
+/// subassembly now.
+#[test]
+fn a_point_at_the_center_of_mass_stays_on_a_part_that_moves_in_a_linked_step_file() {
+    let dir = folder("step");
+    let file = dir.join("unit.step");
+    let export = |held: bool| {
+        let mut s = crate::session();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Block"}));
+        run(&mut s, "component.create", json!({"name": "Other", "parent": "root", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [100, 0, 0], "body_name": "Peg"}));
+        if held {
+            run(&mut s, "component.create", json!({"name": "Holder", "parent": "root", "grounded": false}));
+            run(&mut s, "occurrence.reparent", json!({"occurrence": "Part:1", "parent": "Holder"}));
+        }
+        run(&mut s, "file.export", json!({"path": file}));
+    };
+    export(false);
+    let mut s = crate::session();
+    run(&mut s, "file.insert_step", json!({"path": file, "name": "Unit"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Unit", "translate": [0, 200, 0]}));
+    weigh_near_and_far(&mut s, "Block", "Block (Unit:2/Part:1)");
+    export(true);
+    run(&mut s, "component.update_links", json!({}));
+    assert_weighed(&s, "updated", &[("Near", &["Block"], Some(cube_at(0.0))), ("Far", &["Block (Unit:2/Holder:1/Part:1)"], Some(cube_at(1.0)))]);
+    no_errors(&s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #36623: a placement can get another component: one placement linked to another design, or a
+/// component replaced with a link. The point there weighs the body that stands for its own, and
+/// one at another placement stays where it is when that becomes the first or no longer is.
+#[test]
+fn a_point_at_the_center_of_mass_stays_at_its_placement_when_a_link_changes_what_is_there() {
+    let dir = folder("relink");
+    let (one, two) = (dir.join("one.sc"), dir.join("two.sc"));
+    save_cube(&one, false);
+    let mut slab = crate::session();
+    run(&mut slab, "solid.box", json!({"length": 40, "width": 20, "height": 20, "body_name": "Slab"}));
+    run(&mut slab, "file.save", json!({"path": two}));
+    let placement = |s: &Session, name: &str| s.doc.occurrences.iter().find(|o| o.name == name).unwrap().id;
+    let mut s = crate::session();
+    run(&mut s, "component.insert_design", json!({"path": one, "name": "Unit", "structure": false}));
+    run(&mut s, "occurrence.copy", json!({"component": "Unit", "translate": [0, 200, 0]}));
+    weigh_near_and_far(&mut s, "Block", "Block (Unit:2)");
+    let first = placement(&s, "Unit:1");
+    run(&mut s, "component.relink", json!({"component": "Unit", "occurrence": first, "path": two}));
+    assert_weighed(&s, "relinked", &[("Near", &["Slab"], Some(Vec3::new(20.0, 10.0, 10.0))), ("Far", &["Block"], Some(cube_at(1.0)))]);
+    no_errors(&s);
+
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Cube"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.insert_design", json!({"path": one, "name": "Unit", "structure": false}));
+    run(&mut s, "occurrence.copy", json!({"component": "Unit", "translate": [0, 200, 0]}));
+    weigh_near_and_far(&mut s, "Block", "Block (Unit:2)");
+    run(&mut s, "component.replace_with_link", json!({"component": "Part", "with": "Unit"}));
+    assert_eq!(placement(&s, "Unit:3"), s.doc.occurrences.first().unwrap().id, "the replaced one is the link's first placement");
+    assert_weighed(&s, "replaced", &[("Near", &["Block (Unit:1)"], Some(cube_at(0.0))), ("Far", &["Block (Unit:2)"], Some(cube_at(1.0)))]);
+    no_errors(&s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #36623: one component with a slash in its name has every placed body named by its key. The
+/// point keeps the name it was given and finds the body by it, before and after.
+#[test]
+fn a_point_at_the_center_of_mass_finds_its_body_beside_a_name_with_a_slash() {
+    let mut s = part_placed_twice();
+    weigh_near_and_far(&mut s, "Block", "Block (Part:2)");
+    run(&mut s, "component.create", json!({"name": "Nut 1/2", "parent": "root", "grounded": false}));
+    let world: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    assert!(!world.contains(&"Block (Part:2)".to_string()), "named by its key: {world:?}");
+    assert_weighed(&s, "beside a slash", &[("Near", &["Block"], Some(cube_at(0.0))), ("Far", &["Block (Part:2)"], Some(cube_at(1.0)))]);
+    run(&mut s, "component.rename", json!({"component": "Part", "name": "Arm"}));
+    run(&mut s, "component.delete", json!({"component": "Nut 1/2"}));
+    assert_weighed(&s, "without it", &[("Near", &["Block"], Some(cube_at(0.0))), ("Far", &["Block (Arm:2)"], Some(cube_at(1.0)))]);
+    no_errors(&s);
+}
+
+/// #36623: two steps can keep the same placed body by two names, one given before a name in the
+/// design made the short one unclear and one after. Both follow it, also when a later step used
+/// the body up.
+#[test]
+fn points_at_the_center_of_mass_follow_a_body_they_have_by_two_names() {
+    let mut s = part_placed_twice();
+    let key = at_gone(&s, "Peg", "Part:2");
+    weigh(&mut s, "Near", "Peg (Part:2)");
+    run(&mut s, "component.create", json!({"name": "Nut 1/2", "parent": "root", "grounded": false}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    weigh(&mut s, "Far", &key);
+    run(&mut s, "component.activate", json!({"component": "Part"}));
+    run(&mut s, "solid.combine", json!({"target": "Block", "tools": ["Peg"], "operation": "join"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let at = Some(Vec3::new(40.0, 210.0, 10.0));
+    assert_weighed(&s, "two names", &[("Near", &["Peg (Part:2)"], at), ("Far", &[&key], at)]);
+    run(&mut s, "component.rename", json!({"component": "Part", "name": "Arm"}));
+    run(&mut s, "component.delete", json!({"component": "Nut 1/2"}));
+    assert_weighed(&s, "renamed", &[("Near", &["Peg (Arm:2)"], at), ("Far", &["Peg (Arm:2)"], at)]);
+    no_errors(&s);
+}
+
+/// A rename changes the names a construction goes with its bodies by, in the model too: a Move
+/// right after it takes along what was built on the renamed body, the center of mass (#36623) and
+/// an axis through its cylinder alike.
+#[test]
+fn construction_on_a_renamed_body_still_moves_with_it() {
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "body_name": "Pin"}));
+    run(&mut s, "construct.point.mass_center", json!({"bodies": ["Pin"], "name": "Balance"}));
+    run(&mut s, "construct.axis.through_cylinder", json!({"face": {"face": [5, 0, 10]}, "name": "PinAxis"}));
+    run(&mut s, "body.rename", json!({"body": "Pin", "name": "Dowel"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Dowel"], "translate": [30, 0, 0]}));
+    let check = |s: &Session, what: &str| {
+        assert!(near(point(s, "Balance"), Vec3::new(30.0, 0.0, 10.0)), "{what}: {:?}", point(s, "Balance"));
+        let (o, d) = axis(s, "PinAxis");
+        assert!(parallel(d, Vec3::Z) && on_line(o, d, Vec3::new(30.0, 0.0, 0.0)), "{what}: {o:?} {d:?}");
+    };
+    check(&s, "moved");
+    check(&reopened(&s), "reopened");
+    no_errors(&s);
+}
+
+/// #36623: what is no list of bodies is refused and leaves the design as it was.
+#[test]
+fn a_point_at_the_center_of_mass_needs_bodies() {
+    let mut s = balanced_cubes();
+    let before = (*s.doc).clone();
+    for params in [
+        json!({}),
+        json!({"bodies": []}),
+        json!({"bodies": null}),
+        json!({"bodies": [5]}),
+        json!({"bodies": ["A", "Nope"]}),
+        json!({"bodies": {"a": 1}}),
+    ] {
+        let error = s.execute("construct.point.mass_center", &params).expect_err(&params.to_string()).to_string();
+        assert!(error.contains("bodies") || error.contains("no body `Nope`"), "{params}: {error}");
+        assert_eq!(*s.doc, before, "{params}");
+    }
+    run(&mut s, "surface.unstitch", json!({"body": "A", "faces": [[10, 10, 20]]}));
+    let error = s.execute("construct.point.mass_center", &json!({"bodies": ["A"]})).unwrap_err().to_string();
+    assert!(error.contains("`A` is not weighed: it encloses no volume"), "{error}");
+}
+
+/// A block `long` (40 mm) × 20 × 10 mm turned 30° about Z, with its three principal axes named
+/// `Axis 1` to `Axis 3` (the values of #36623).
+fn turned_block() -> Session {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "long", "expression": "40 mm"}));
+    run(&mut s, "solid.box", json!({"length": "long", "width": 20, "height": 10, "body_name": "Block"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Block"], "origin": [0, 0, 0], "axis": [0, 0, 1], "angle": "30 deg"}));
+    run(&mut s, "construct.axis.principal", json!({"bodies": ["Block"], "which": "all", "name": "Axis"}));
+    s
+}
+
+/// `v` turned 30° about Z.
+fn turned(v: Vec3) -> Vec3 {
+    let (sin, cos) = (0.5, 3.0f64.sqrt() / 2.0);
+    Vec3::new(v.x * cos - v.y * sin, v.x * sin + v.y * cos, v.z)
+}
+
+/// The three axes are the ones Properties gives, through the same centre of mass.
+fn as_properties(s: &mut Session, bodies: Value, names: [&str; 3]) {
+    let total = run(s, "component.properties", json!({}))["total"].clone();
+    let vector = |v: &Value| serde_json::from_value::<[f64; 3]>(v.clone()).map(Vec3::from).unwrap();
+    let center = mass_center(s, bodies);
+    assert!(center.dist(vector(&total["center_of_mass"])) < 1e-9);
+    for (i, name) in names.into_iter().enumerate() {
+        let (origin, dir) = axis(s, name);
+        assert!(exactly(origin, center), "{name}: {origin:?} {center:?}");
+        assert!(dir.dist(vector(&total["principal_axes"][i])) < 1e-9, "{name}: {dir:?} {}", total["principal_axes"][i]);
+    }
+}
+
+/// #36623: a 40 × 20 × 10 mm block turned 30° about Z has the moments 41.67, 141.67 and 166.67
+/// per unit of mass, (b² + c²) / 12, about its long side, its 20 mm side and Z. The three axes are
+/// steps of their own made in one undo step.
+#[test]
+fn principal_axes_of_a_turned_block_run_along_its_sides() {
+    let mut s = turned_block();
+    let center = turned(Vec3::new(20.0, 10.0, 5.0));
+    for (name, side) in [("Axis 1", turned(Vec3::X)), ("Axis 2", turned(Vec3::Y)), ("Axis 3", Vec3::Z)] {
+        let (origin, dir) = axis(&s, name);
+        assert!(exactly(origin, center) && exactly(dir, side), "{name}: {origin:?} {dir:?}");
+        assert_eq!(step_notes(&s, name), (None, None));
+    }
+    as_properties(&mut s, json!(["Block"]), ["Axis 1", "Axis 2", "Axis 3"]);
+    let features = s.doc.features.len();
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!((s.doc.features.len(), construction_axes(&s).len()), (features - 3, 0), "one undo takes the three back");
+    let reply = run(&mut s, "construct.axis.principal", json!({"bodies": ["Block"], "which": "all"}));
+    assert_eq!(reply["features"].as_array().map(Vec::len), Some(3), "{reply}");
+    assert_eq!(reply["feature"], reply["features"][0]);
+    assert_eq!(reply["warning"], Value::Null, "three different sides: {reply}");
+}
+
+/// #36623: longer than 20 mm the block has its smallest moment about its long side, shorter about
+/// the 20 mm one: axes 1 and 2 change places as the length passes it, in the reopened design too.
+/// What stands on an axis goes with it.
+#[test]
+fn principal_axes_follow_their_moments_through_an_edit() {
+    let mut s = turned_block();
+    run(&mut s, "construct.plane.square_to_line", json!({"line": {"axis": "Axis 1"}, "point": {"point": [0, 0, 0]}, "name": "Cap"}));
+    assert!(exactly(plane(&s, "Cap").normal(), turned(Vec3::X)));
+    let bytes = crate::io::write_design_container(&s.doc).unwrap();
+    let mut s = crate::session_new(crate::io::read_design(&bytes).unwrap());
+    assert!(exactly(axis(&s, "Axis 1").1, turned(Vec3::X)));
+    run(&mut s, "parameters.change", json!({"name": "long", "expression": "15 mm"}));
+    assert!(parallel(axis(&s, "Axis 1").1, turned(Vec3::Y)), "{:?}", axis(&s, "Axis 1"));
+    assert!(parallel(axis(&s, "Axis 2").1, turned(Vec3::X)), "{:?}", axis(&s, "Axis 2"));
+    assert!(exactly(axis(&s, "Axis 1").0, turned(Vec3::new(7.5, 10.0, 5.0))));
+    assert!(parallel(plane(&s, "Cap").normal(), turned(Vec3::Y)));
+    as_properties(&mut s, json!(["Block"]), ["Axis 1", "Axis 2", "Axis 3"]);
+    no_errors(&s);
+}
+
+/// #36623: a cylinder 40 mm long and 20 mm across has one axis its shape fixes, axis 1, with half
+/// of r² = 50 about it and (3 r² + h²) / 12 = 158.33 about every line across it. Axes 2 and 3
+/// take the component's nearest axes, and their steps say so. So does the reply for all three,
+/// which has what all of them say (a surface that has no mass) once.
+#[test]
+fn principal_axes_across_a_cylinder_are_told_to_be_free() {
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 40, "axis": [0, 0, 1], "base": [5, 6, 7], "body_name": "Rod"}));
+    let free = |number: u8| {
+        format!(
+            "the shape does not fix the direction of principal axis {number}, as its moment of inertia equals another's: it takes the nearest axis of the component"
+        )
+    };
+    let reply = run(&mut s, "construct.axis.principal", json!({"bodies": ["Rod"], "which": "all", "name": "Axis"}));
+    assert_eq!(reply["warning"], json!(format!("{}; {}", free(2), free(3))), "{reply}");
+    for (name, side) in [("Axis 1", Vec3::Z), ("Axis 2", Vec3::X), ("Axis 3", Vec3::Y)] {
+        let (origin, dir) = axis(&s, name);
+        assert!(origin.dist(Vec3::new(5.0, 6.0, 27.0)) < 1e-6 && exactly(dir, side), "{name}: {origin:?} {dir:?}");
+    }
+    assert_eq!(step_notes(&s, "Axis 1"), (None, None));
+    for (name, number) in [("Axis 2", 2), ("Axis 3", 3)] {
+        let (error, warning) = step_notes(&s, name);
+        assert_eq!(error, None);
+        assert!(
+            warning.as_ref().is_some_and(|w| w.contains(&format!("does not fix the direction of principal axis {number}"))),
+            "{name}: {warning:?}"
+        );
+    }
+    as_properties(&mut s, json!(["Rod"]), ["Axis 1", "Axis 2", "Axis 3"]);
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0], "body_name": "Lid", "operation": "new"}));
+    run(&mut s, "surface.unstitch", json!({"body": "Lid", "faces": [[52.5, 2.5, 5]]}));
+    let reply = run(&mut s, "construct.axis.principal", json!({"bodies": ["Rod", "Lid"], "which": "all"}));
+    let said = reply["warning"].as_str().unwrap_or_default();
+    assert_eq!(said.matches("`Lid` is not weighed").count(), 1, "{reply}");
+    assert!(said.ends_with(&format!("; {}; {}", free(2), free(3))), "{reply}");
+}
+
+/// #36623: the axes weigh each body by its density, as Center of Mass does: the cubes 80 mm apart
+/// have their smallest moment along the line between them, whatever their materials, and the
+/// centre it goes through moves with them. A body left out of the mass no longer counts, which
+/// leaves one cube, whose axes are all free.
+#[test]
+fn principal_axes_weigh_bodies_by_their_materials() {
+    let mut s = balanced_cubes();
+    run(&mut s, "construct.axis.principal", json!({"bodies": ["A", "B"], "which": 1, "name": "Line"}));
+    let line = |s: &Session| axis(s, "Line");
+    assert!(exactly(line(&s).0, Vec3::new(50.0, 10.0, 10.0)) && exactly(line(&s).1, Vec3::X), "{:?}", line(&s));
+    run(&mut s, "material.assign", json!({"bodies": ["B"], "material": "Dense"}));
+    assert!(exactly(line(&s).0, Vec3::new(190.0 / 3.0, 10.0, 10.0)), "{:?}", line(&s));
+    // A third block beside B turns the axis by how much it weighs.
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [80, 60, 0], "body_name": "C", "operation": "new"}));
+    run(&mut s, "construct.axis.principal", json!({"bodies": ["A", "B", "C"], "which": "all", "name": "Axis"}));
+    let light = axis(&s, "Axis 1").1;
+    as_properties(&mut s, json!(["A", "B", "C"]), ["Axis 1", "Axis 2", "Axis 3"]);
+    run(&mut s, "material.assign", json!({"bodies": ["C"], "material": "Dense"}));
+    let dense = axis(&s, "Axis 1").1;
+    assert!(dense.dist(light) > 0.01, "{light:?} {dense:?}");
+    as_properties(&mut s, json!(["A", "B", "C"]), ["Axis 1", "Axis 2", "Axis 3"]);
+    run(&mut s, "body.mass", json!({"body": "B", "include": false}));
+    assert!(exactly(line(&s).0, Vec3::new(10.0, 10.0, 10.0)), "{:?}", line(&s));
+    assert!(step_notes(&s, "Line").1.is_some_and(|w| w.contains("does not fix the direction")));
+    // Nothing left to weigh: the reason, and no axis.
+    run(&mut s, "body.mass", json!({"body": "A", "include": false}));
+    assert!(step_notes(&s, "Line").0.is_some_and(|e| e.contains("Include in Mass is off for `A`; Include in Mass is off for `B`")));
+    assert!(construction_axes(&s).iter().all(|a| a.1 != "Line"));
+}
+
+/// #36623: a step is one axis. Editing it can make it another one or turn it round, never three;
+/// Reverse direction holds through a rebuild.
+#[test]
+fn a_principal_axis_is_edited_as_one_axis() {
+    let mut s = turned_block();
+    let command = "construct.axis.principal";
+    let features = s.doc.features.len();
+    let edit = |s: &mut Session, params: Value| s.execute("timeline.redefine", &json!({"feature": "Axis 2", "command": command, "params": params}));
+    edit(&mut s, json!({"bodies": ["Block"], "which": 3, "reverse": true})).unwrap();
+    assert!(exactly(axis(&s, "Axis 2").1, Vec3::ZERO - Vec3::Z), "{:?}", axis(&s, "Axis 2"));
+    run(&mut s, "parameters.change", json!({"name": "long", "expression": "50 mm"}));
+    assert!(exactly(axis(&s, "Axis 2").1, Vec3::ZERO - Vec3::Z), "{:?}", axis(&s, "Axis 2"));
+    let error = edit(&mut s, json!({"bodies": ["Block"], "which": "all"})).unwrap_err().to_string();
+    assert!(error.contains("a step is one axis"), "{error}");
+    assert_eq!(s.doc.features.len(), features);
+    let before = (*s.doc).clone();
+    for params in [
+        json!({"bodies": ["Block"]}),
+        json!({"bodies": ["Block"], "which": 0}),
+        json!({"bodies": ["Block"], "which": 4}),
+        json!({"bodies": ["Block"], "which": "long"}),
+        json!({"bodies": [], "which": 1}),
+        json!({"bodies": ["Nope"], "which": 1}),
+    ] {
+        assert!(s.execute(command, &params).is_err(), "{params}");
+        assert_eq!(*s.doc, before, "{params}");
+    }
+    // A number no command writes, from a damaged design, is a failed step with a reason.
+    let mut doc = (*s.doc).clone();
+    for f in &mut doc.features {
+        if let solidcraft_doc::FeatureKind::ConstructionAxis { def: solidcraft_doc::construct::AxisDef::Principal { number, .. }, .. } = &mut f.kind {
+            *number = 9;
+        }
+    }
+    let s = crate::session_new(doc);
+    assert!(step_notes(&s, "Axis 1").0.is_some_and(|e| e.contains("no principal axis 9")));
+}
+
+/// #36623: an axis follows the renames of a further placement's body in the design, and the body
+/// it was joined into, as the point at the center of mass does.
+#[test]
+fn a_principal_axis_keeps_a_renamed_and_joined_placement_when_reopened() {
+    let mut s = part_placed_twice();
+    run(&mut s, "construct.axis.principal", json!({"bodies": ["Peg (Part:2)"], "which": 1, "name": "Spin"}));
+    let check = |s: &Session, what: &str| {
+        let (o, d) = axis(s, "Spin");
+        assert!(parallel(d, Vec3::X) && on_line(o, d, Vec3::new(0.0, 210.0, 10.0)), "{what}: {o:?} {d:?}");
+    };
+    check(&s, "made");
+    run(&mut s, "body.rename", json!({"body": "Peg", "name": "Stud"}));
+    run(&mut s, "component.rename", json!({"component": "Part", "name": "Arm"}));
+    let back = reopened(&s);
+    assert_eq!(step_notes(&back, "Spin"), (None, None));
+    check(&back, "renamed, reopened");
+    run(&mut s, "timeline.rollback", json!({"position": 2}));
+    run(&mut s, "component.activate", json!({"component": "Arm"}));
+    run(&mut s, "solid.combine", json!({"target": "Block", "tools": ["Stud"], "operation": "join"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+    let (error, warning) = step_notes(&s, "Spin");
+    assert_eq!(error, None);
+    assert!(warning.as_ref().is_some_and(|w| w.contains("`Stud (Arm:2)` is part of `Block (Arm:2)` now")), "{warning:?}");
+    check(&s, "joined");
+}
+
+/// #36623: axes made in a turned component are those of the body in that component's frame and
+/// go with each placement: the free ones of a cylinder take the component's axes, not the world's.
+#[test]
+fn principal_axes_in_a_turned_component_take_its_axes() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 40, "axis": [0, 0, 1], "base": [0, 0, 0], "body_name": "Rod"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "origin": [0, 0, 0], "axis": [0, 0, 1], "angle": "30 deg"}));
+    run(&mut s, "construct.axis.principal", json!({"bodies": ["Rod"], "which": 2, "name": "Across"}));
+    let own = s.model.state().construct.iter().find(|c| c.name == "Across").map(|c| c.geom.clone()).unwrap();
+    assert!(matches!(own, solidcraft_doc::construct::ConstructGeom::Axis { dir, .. } if exactly(dir, Vec3::X)), "{own:?}");
+    assert!(exactly(axis(&s, "Across").1, turned(Vec3::X)), "{:?}", axis(&s, "Across"));
+    no_errors(&s);
 }
 
 #[test]

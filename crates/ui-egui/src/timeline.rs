@@ -587,6 +587,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
             AxisDef::TwoPlanes { .. } => "axis_two_planes",
             AxisDef::TwoPoints { .. } => "axis_two_points",
             AxisDef::Edge { .. } => "axis_edge",
+            AxisDef::Principal { .. } => "axis_principal",
         },
         FeatureKind::ConstructionPoint { def } => match def {
             PointDef::At { .. } => "point_vertex",
@@ -596,6 +597,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
             PointDef::EdgeAndPlane { .. } => "point_edge_plane",
             PointDef::AlongPath { .. } => "point_along_path",
             PointDef::Average { .. } => "c_midpoint",
+            PointDef::MassCenter { .. } => "center_of_mass",
         },
         FeatureKind::Hole { hardware: Some(_), .. } => "press_in_hardware",
         FeatureKind::Hole { .. } => "hole",
@@ -2679,6 +2681,7 @@ mod tests {
             ("two_planes", AxisDef::TwoPlanes { a: point(), b: point() }),
             ("two_points", AxisDef::TwoPoints { a: point(), b: point() }),
             ("edge", AxisDef::Edge { edge: point() }),
+            ("principal", AxisDef::Principal { bodies: vec!["Block".into()], number: 1 }),
         ] {
             cases.push((format!("construct.axis.{id}"), FeatureKind::ConstructionAxis { def, reverse: false }));
         }
@@ -2690,6 +2693,7 @@ mod tests {
             ("edge_plane", PointDef::EdgeAndPlane { edge: point(), plane: point(), other_side: false }),
             ("along_path", PointDef::AlongPath { path: point(), t: "0.5".into(), chain: false }),
             ("average", PointDef::Average { points: vec![point(), point()] }),
+            ("mass_center", PointDef::MassCenter { bodies: vec!["Block".into()] }),
         ] {
             cases.push((format!("construct.point.{id}"), FeatureKind::ConstructionPoint { def }));
         }

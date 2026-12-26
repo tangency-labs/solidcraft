@@ -348,6 +348,215 @@ fn edit_feature_changes_a_points_method_and_keeps_what_is_built_on_it() {
     assert!((at - origin).cross(dir).len() / dir.len() < 1e-6, "the axis through it follows: {origin:?} {dir:?}");
 }
 
+/// #36623: Point at Center of Mass is a method of the Point window's Type row. Its row takes whole
+/// bodies, which the other methods don't: what was picked for them stays with the tool, and comes
+/// back with them.
+#[test]
+fn the_point_window_changes_to_the_center_of_mass_and_takes_bodies() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    for (name, x) in [("A", 0), ("B", 80)] {
+        h.app.run("solid.box", json!({"corner":[x,0,0],"length":20,"width":20,"height":20,"body_name":name})).unwrap();
+    }
+    let corner = Sel::Vertex { body: "A".into(), point: Vec3::new(20.0, 20.0, 20.0) };
+    h.app.session.selection = vec![corner.clone()];
+    h.app.start("construct.point");
+    h.frames(2);
+    let mut d = h.app.dialog.take().expect("the Point window");
+    assert_eq!(d.command(), Some("construct.point.vertex"));
+    set_method(&h.app, &mut d, "construct.point.mass_center");
+    assert_eq!(d.command(), Some("construct.point.mass_center"));
+    assert!(d.items().is_empty(), "a corner is not a body: {:?}", d.items());
+    d.inputs[0].items = vec![Sel::Body { name: "A".into() }, Sel::Body { name: "B".into() }];
+    h.app.dialog = Some(d);
+    h.frames(3);
+    let mut d = h.app.dialog.take().expect("the window stays");
+    assert_eq!((d.command(), d.items().len()), (Some("construct.point.mass_center"), 2), "the row keeps its bodies: {:?}", d.items());
+    set_method(&h.app, &mut d, "construct.point.vertex");
+    assert_eq!(d.items(), [corner], "the corner is back");
+    set_method(&h.app, &mut d, "construct.point.mass_center");
+    assert_eq!(d.items().len(), 2, "and so are the bodies: {:?}", d.items());
+    h.app.dialog = Some(d);
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    h.settle();
+    h.frames(30);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    let points = solidcraft_engine::view::construction_points(&h.app.session);
+    assert!(points.len() == 1 && points[0].2.dist(Vec3::new(50.0, 10.0, 10.0)) < 1e-9, "{points:?}");
+}
+
+/// A box `A` and a box `B`, with the point `Balance` at their center of mass open in Edit Feature.
+fn balance_in_edit_feature() -> (crate::scenario::Harness, Dialog) {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    for (name, x) in [("A", 0), ("B", 80)] {
+        h.app.run("solid.box", json!({"corner":[x,0,0],"length":20,"width":20,"height":20,"body_name":name})).unwrap();
+    }
+    let made = h.app.run("construct.point.mass_center", json!({"bodies":["A","B"],"name":"Balance"})).unwrap();
+    h.app.edit_feature(made["feature"].as_u64().unwrap());
+    h.settle();
+    h.frames(30);
+    let d = h.app.dialog.take().expect("the point's editor opens");
+    (h, d)
+}
+
+fn body(name: &str) -> Sel {
+    Sel::Body { name: name.into() }
+}
+
+/// #36623: in Edit Feature too, the bodies stay with the tool while the window is a method that
+/// takes none, and so do the picks of that one while it is Center of Mass. What the window left
+/// did take is what its rows hold: a body taken out there does not come back.
+#[test]
+fn edit_feature_keeps_the_bodies_of_a_center_of_mass_through_another_method() {
+    let (h, mut d) = balance_in_edit_feature();
+    assert_eq!(d.items(), [body("A"), body("B")]);
+    set_method(&h.app, &mut d, "construct.point.vertex");
+    assert!(d.items().is_empty(), "a body is no corner: {:?}", d.items());
+    let corner = Sel::Vertex { body: "A".into(), point: Vec3::new(20.0, 20.0, 20.0) };
+    d.pick(&h.app.session, corner.clone());
+    sync(&h.app, &mut d);
+    assert_eq!(d.items(), std::slice::from_ref(&corner));
+    set_method(&h.app, &mut d, "construct.point.mass_center");
+    assert_eq!(d.items(), [body("A"), body("B")], "the bodies are back");
+    let cmds = apply_commands(&h.app, &d).expect("it builds");
+    assert_eq!(cmds.first().map(|c| (c.0.as_str(), &c.1["params"]["bodies"])), Some(("timeline.redefine", &json!(["A", "B"]))), "{cmds:?}");
+    d.inputs[0].items.remove(0);
+    set_method(&h.app, &mut d, "construct.point.vertex");
+    assert_eq!(d.items(), [corner], "and so is the corner");
+    // Automatic, and what its picks choose, take no body either.
+    set_automatic(&h.app, &mut d);
+    set_method(&h.app, &mut d, "construct.point.mass_center");
+    assert_eq!(d.items(), [body("B")], "A was taken out");
+}
+
+/// #36623: so do the bodies of a principal axis, which stays the axis it was.
+#[test]
+fn edit_feature_keeps_the_bodies_and_the_number_of_a_principal_axis_through_another_method() {
+    let (mut h, _) = balance_in_edit_feature();
+    let made = h.app.run("construct.axis.principal", json!({"bodies":["A","B"],"which":2,"name":"Spin"})).unwrap();
+    h.app.edit_feature(made["feature"].as_u64().unwrap_or_else(|| panic!("{made}")));
+    h.settle();
+    h.frames(30);
+    let mut d = h.app.dialog.take().expect("the axis's editor opens");
+    set_method(&h.app, &mut d, "construct.axis.two_planes");
+    let planes = ["XY", "XZ"].map(|name| Sel::Plane { name: name.into(), feature: None });
+    for plane in &planes {
+        d.pick(&h.app.session, plane.clone());
+    }
+    assert_eq!(d.items(), planes);
+    set_method(&h.app, &mut d, "construct.axis.principal");
+    assert_eq!(d.items(), [body("A"), body("B")], "the bodies are back");
+    assert!(matches!(&d.kind, Kind::Construct { which: Some(2), .. }), "{:?}", d.kind);
+    d.inputs[0].items.remove(0);
+    set_method(&h.app, &mut d, "construct.axis.two_planes");
+    assert_eq!(d.items(), planes, "and so are the planes");
+    set_method(&h.app, &mut d, "construct.axis.principal");
+    assert_eq!(d.items(), [body("B")], "A was taken out");
+}
+
+/// #36623: a method takes three references at most, however many bodies wait for Center of Mass: a
+/// fourth takes the place of the oldest, and no body goes for a reference, picked or taken out.
+#[test]
+fn references_picked_beside_waiting_bodies_leave_them() {
+    let (mut h, _) = balance_in_edit_feature();
+    for (name, x) in [("C", 160), ("D", 240)] {
+        h.app.run("solid.box", json!({"corner":[x,0,0],"length":20,"width":20,"height":20,"body_name":name})).unwrap();
+    }
+    h.app.session.selection.clear();
+    h.app.start("construct.point");
+    h.frames(2);
+    let mut d = h.app.dialog.take().expect("the Point window");
+    let bodies = ["A", "B", "C", "D"].map(body);
+    set_method(&h.app, &mut d, "construct.point.mass_center");
+    d.inputs[0].items = bodies.to_vec();
+    set_automatic(&h.app, &mut d);
+    assert_eq!(d.command(), Some("construct.point"), "the bodies choose no method");
+    assert_eq!((hint(d.auto.as_ref().unwrap()).as_str(), refusal(&d).as_str()), (tr!("ui.construct_auto.pick"), tr!("ui.construct_auto.select")));
+    set_method(&h.app, &mut d, "construct.point.average");
+    let corners = [0.0, 20.0, 80.0, 100.0].map(|x| Sel::Vertex { body: if x < 50.0 { "A" } else { "B" }.into(), point: Vec3::new(x, 0.0, 0.0) });
+    for corner in &corners {
+        d.pick(&h.app.session, corner.clone());
+        sync(&h.app, &mut d);
+    }
+    assert_eq!(d.items(), corners[1..], "the newest three");
+    set_method(&h.app, &mut d, "construct.point.mass_center");
+    assert_eq!(d.items(), bodies);
+    set_method(&h.app, &mut d, "construct.point.average");
+    d.inputs[0].items.remove(0);
+    sync(&h.app, &mut d);
+    assert_eq!(d.items(), corners[2..]);
+    set_method(&h.app, &mut d, "construct.point.mass_center");
+    assert_eq!(d.items(), bodies, "taken out of a row that holds no body");
+}
+
+/// #36623: the same in the Axis window, whose bodies wait for Principal Axis.
+#[test]
+fn references_picked_beside_the_bodies_of_a_principal_axis_leave_them() {
+    let (mut h, _) = balance_in_edit_feature();
+    for (name, x) in [("C", 160), ("D", 240)] {
+        h.app.run("solid.box", json!({"corner":[x,0,0],"length":20,"width":20,"height":20,"body_name":name})).unwrap();
+    }
+    h.app.session.selection.clear();
+    h.app.start("construct.axis");
+    h.frames(2);
+    let mut d = h.app.dialog.take().expect("the Axis window");
+    let bodies = ["A", "B", "C", "D"].map(body);
+    set_method(&h.app, &mut d, "construct.axis.principal");
+    d.inputs[0].items = bodies.to_vec();
+    set_method(&h.app, &mut d, "construct.axis.two_points");
+    let corner = Sel::Vertex { body: "A".into(), point: Vec3::new(20.0, 20.0, 20.0) };
+    d.pick(&h.app.session, corner.clone());
+    sync(&h.app, &mut d);
+    assert_eq!(d.items(), [corner]);
+    set_method(&h.app, &mut d, "construct.axis.principal");
+    assert_eq!(d.items(), bodies);
+}
+
+/// #36623: in a component its body is there once, so the body and its further placement can't be
+/// weighed together. The Point window keeps both in its row and says why, rather than taking one
+/// of them and making a point the user did not ask for.
+#[test]
+fn the_point_window_keeps_bodies_it_cannot_weigh_together_and_says_why() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap();
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":20,"body_name":"Block"})).unwrap();
+    h.app.run("component.activate", json!({"component":"root"})).unwrap();
+    h.app.run("occurrence.copy", json!({"component":"Part","translate":[200,0,0]})).unwrap();
+    h.app.run("component.activate", json!({"component":"Part"})).unwrap();
+    h.app.start("construct.point");
+    h.frames(2);
+    let mut d = h.app.dialog.take().expect("the Point window");
+    set_method(&h.app, &mut d, "construct.point.mass_center");
+    let both = [Sel::Body { name: "Block".into() }, Sel::Body { name: "Block (Part:2)".into() }];
+    d.inputs[0].items = both.to_vec();
+    h.app.dialog = Some(d);
+    h.frames(3);
+    let mut d = h.app.dialog.take().expect("the window stays");
+    // Chosen again with the picks, as it is when one is added.
+    set_method(&h.app, &mut d, "construct.point.vertex");
+    set_method(&h.app, &mut d, "construct.point.mass_center");
+    assert_eq!(d.command(), Some("construct.point.mass_center"));
+    assert_eq!(d.items(), both);
+    h.app.dialog = Some(d);
+    h.settle();
+    h.frames(30);
+    // The window shows what its preview says, and OK makes nothing.
+    let refused = |h: &crate::scenario::Harness| {
+        let shown = h.app.dialog.as_ref().and_then(|d| d.error.clone()).or_else(|| h.app.preview.error.clone());
+        assert!(shown.as_ref().is_some_and(|e| e.contains("`Block` is chosen at more than one placement")), "{shown:?}");
+    };
+    refused(&h);
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    h.settle();
+    h.frames(30);
+    refused(&h);
+    assert_eq!(h.app.dialog.as_ref().expect("the window stays").items(), both);
+    assert!(solidcraft_engine::view::construction_points(&h.app.session).is_empty());
+}
+
 /// #30164: a fixed point refers to nothing, so a point made at one and changed to another method
 /// in Edit Feature leaves it behind: Point at Average of Points starts empty and averages only
 /// what is picked for it.
