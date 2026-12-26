@@ -1088,7 +1088,7 @@ pub(crate) fn upgrade(v: &mut Value, version: u32, applied: Option<&[String]>) -
     Ok(Told::take(v))
 }
 
-/// The upgrade, the validator and the typed record alone: what a piece of a design must pass by
+/// The upgrade, the validator, the typed record and its point clouds alone: what a piece of a design must pass by
 /// itself ([`crate::newer_file`]), with nothing else in the file for it to refer to.
 pub(crate) fn check_piece(mut v: Value, version: u32, applied: Option<&[String]>) -> Result<()> {
     // Each drawing is a record of its own family, read by its own rules, numbers and all.
@@ -1096,7 +1096,14 @@ pub(crate) fn check_piece(mut v: Value, version: u32, applied: Option<&[String]>
     upgrade(&mut v, version, applied)?;
     validate_design_value(&v)?;
     let d: Document = serde_json::from_value(v).map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
-    check_typed_numbers(&d)
+    check_typed_numbers(&d)?;
+    check_point_clouds(&d)
+}
+
+/// Every point cloud is whole, but for the numbers a container's reader still has to read
+/// ([`crate::render_resources::ContainerParts::defer_point_cloud_complex`]).
+fn check_point_clouds(d: &Document) -> Result<()> {
+    crate::point_cloud::check_all_for_read(&d.point_clouds, !crate::render_resources::defer_point_cloud_complex())
 }
 
 /// A design's JSON, its format taken out, as the document it holds.
@@ -1154,7 +1161,7 @@ fn finish_decode(
     {
         return Err(DocError::Invalid("document too large".into()));
     }
-    crate::point_cloud::check_all_for_read(&d.point_clouds, !crate::render_resources::defer_point_cloud_complex())?;
+    check_point_clouds(&d)?;
     let feature_ids: std::collections::BTreeSet<_> = d.features.iter().map(|feature| feature.id).collect();
     let mut group_ids = std::collections::BTreeSet::new();
     let mut grouped_features = std::collections::BTreeSet::new();

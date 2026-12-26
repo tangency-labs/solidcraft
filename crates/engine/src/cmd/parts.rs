@@ -2697,8 +2697,8 @@ fn face_screw(s: &Session, body: &str, face: usize, wall: f64) -> Option<(thread
     let vals = s.doc.param_values().0;
     // Only while the wall is the one the feature cut there, as wide as it cut it: a bore face as
     // its bore (or a modelled thread's wall), a counterbore's or countersink's as that recess, the
-    // allowance included, and a face whose name doesn't say its part (a bridge layer's arc) as any
-    // of them. One resized later (a Scale) is sized by its wall, as any plain hole is.
+    // allowance included, and a face whose name doesn't say its part as any of them. One resized
+    // later (a Scale) is sized by its wall, as any plain hole is.
     let as_cut = |wall: f64| {
         let Some(drilled) = s.doc.hole_drilled_with(feature, &vals) else { return false };
         match hole_face_part(&raw, feature.id) {
@@ -5594,8 +5594,8 @@ mod tests {
         }
     }
 
-    /// #36051: every round face of a tapped M6 hole's 11 mm counterbore with a bridge layer finds its
-    /// screw, also the layer's arcs, which are as wide as the counterbore and named for the bridge.
+    /// #36051: the wall of a tapped M6 hole's 11 mm counterbore with a bridge layer finds its screw,
+    /// also at the layer's arcs, which are part of the counterbore's face.
     #[test]
     fn a_pick_on_a_bridged_counterbore_finds_the_holes_screw() {
         let mut s = Session::default();
@@ -5605,8 +5605,8 @@ mod tests {
             "solid.hole",
             json!({"position": [15, 15, 12], "thread": "M6", "type": "counterbore", "cb_diameter": "11 mm", "cb_depth": "4 mm", "bridge": "0.2 mm"}),
         );
-        // The counterbore's wall (z 8 to 12) and the two layers below it, 0.2 mm each: a point on each
-        // of their round faces.
+        // Points around the counterbore's wall (z 8 to 12) and at the heights of the two layers below
+        // it, 0.2 mm each: one on each round face found there.
         let mut points = std::collections::BTreeMap::new();
         {
             let st = s.model.state();

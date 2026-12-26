@@ -1088,7 +1088,9 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             enter |= render(host, fields)
         }
         Kind::Package(f) => crate::dialogs_package::rows(host, f),
-        Kind::ViewDxf { dashed, tolerance, zero_origin } => crate::dialogs_view_dxf::rows(app, host, dashed, tolerance, zero_origin),
+        Kind::ViewDxf { dashed, tolerance, zero_origin, omit_tangent } => {
+            crate::dialogs_view_dxf::rows(app, host, dashed, tolerance, zero_origin, omit_tangent)
+        }
         Kind::ViewNavigator(form) => crate::view_gizmo::rows(app, host, form, &d.inputs),
         Kind::InsertDrawing(p) => crate::dialogs_insert_drawing::rows(app, host, p),
         Kind::InsertAirfoil(a) => crate::dialogs_insert_airfoil::rows(host, a),
@@ -1113,19 +1115,9 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 render(host, [crate::tool_form::Field::hint("edge_on", &text)]);
             }
             if d.error.is_some() && matches!(d.inputs.first().and_then(|i| i.items.first()), Some(Sel::Face { .. })) {
-                render(
-                    host,
-                    [crate::tool_form::Field::hint(
-                        "attachment",
-                        tr("This face cannot provide a durable attachment. Choose another face or explicitly use a fixed plane."),
-                    )],
-                );
                 // What the button does, said plainly: the sketch is made on the face's plane as it is
                 // now, and does not follow later edits of the face (#16523).
-                render(host, [crate::tool_form::Field::hint("fixed_plane_explanation", tr!("ui.sketch_use_fixed_plane_explained"))]);
-                let mut use_fixed = false;
-                render(host, [Field::action("fixed_plane", solidcraft_ui_text::tr_label("Use fixed plane"), true, &mut use_fixed)]);
-                if use_fixed {
+                if fixed_plane_offer(host, tr!("ui.sketch_use_fixed_plane_explained")) {
                     d.extra.insert("fixed_plane".into(), json!(true));
                 }
             }
@@ -2111,6 +2103,13 @@ fn align_frame_rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) ->
 /// components that move besides the From pick's under Options; the snaps under Advanced.
 fn align_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
     picks_range(host, d, &app.session, 1..d.inputs.len().min(3), PickLayout::Inline);
+    if crate::dialogs_align::cumulative::rows(app, d, host) {
+        if d.align_matches.as_ref().is_some_and(|s| s.is_empty()) && host.expanded("align_options", "Options", false) {
+            align_object_type_row(d, host);
+            picks_range(host, d, &app.session, 0..1, PickLayout::Inline);
+        }
+        return false;
+    }
     let blocked = crate::dialogs_align::flip_blocked(app, d);
     let Kind::Align { flip, components, axes, angle } = &mut d.kind else { return false };
     let (mut on, components, mut xyz, mut turn) = (*flip, *components, *axes, angle.clone());
@@ -2455,13 +2454,21 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             extra_options(host, "feature_options", &mut d.extra, &[("Flip direction", "flip")]);
             pattern_skip_group(app, d, host);
         }
-        Kind::PartingDraft { angle, enlarge, split, pos_name, neg_name } => {
-            enter |= render(host, [Field::expr("pd_angle", "Angle", angle, "").with_help(tr!("ui.parting_draft.angle_tip"))]);
+        Kind::PartingDraft { angle, angle2, enlarge, split, pos_name, neg_name } => {
+            enter |= render(
+                host,
+                [
+                    Field::expr("pd_angle", "Angle", angle, "").with_help(tr!("ui.parting_draft.angle_tip")),
+                    Field::expr("pd_angle2", "ui.parting_draft.other_side", angle2, tr!("ui.parting_draft.same_angle"))
+                        .with_help(tr!("ui.parting_draft.other_side_tip")),
+                ],
+            );
+            let enlarge_tip = if angle2.trim().is_empty() { tr!("ui.parting_draft.enlarge_tip") } else { tr!("ui.parting_draft.enlarge_angles_tip") };
             let method_tip = format!(
                 "{}\n{}: {}\n{}: {}",
                 tr!("ui.parting_draft.method_tip"),
                 tr!("parting_draft.method_enlarge"),
-                tr!("ui.parting_draft.enlarge_tip"),
+                enlarge_tip,
                 tr!("parting_draft.method_shrink"),
                 tr!("ui.parting_draft.shrink_tip")
             );
@@ -2785,19 +2792,16 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 host.request_repaint();
             }
         }
-        Kind::Section { offset, flip, hatch, add, edit, rx, ry, slice, thickness } => {
+        Kind::Section { .. } => {
             if matches!(selection::items(&d.inputs, 0).first(), Some(Sel::Plane { name, .. }) if !matches!(name.as_str(), "XY" | "XZ" | "YZ")) {
                 render(host, [Field::hint("section_plane_copy", tr!("section.plane_copy_hint"))]);
             }
+            enter |= section::rows(app, d, host);
+            let Kind::Section { flip, hatch, add, edit, slice, thickness, .. } = &mut d.kind else { return enter };
             // A slice has its own thickness (0: the cut).
             let mut keep = if *slice { 2 } else { usize::from(*flip) };
             let mut planes = d.extra.get("planes_hidden").and_then(Value::as_bool) != Some(true);
-            let mut fields = vec![
-                Field::expr("distance", "Distance", offset, ""),
-                Field::expr("section_rx", "X Angle", rx, ""),
-                Field::expr("section_ry", "Y Angle", ry, ""),
-                Field::choice("section_keep", "Keep", &mut keep, &SECTION_KEEP),
-            ];
+            let mut fields = vec![Field::choice("section_keep", "Keep", &mut keep, &SECTION_KEEP)];
             if *slice {
                 fields.push(Field::expr("section_thickness", "Thickness", thickness, ""));
             }
@@ -2820,6 +2824,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 render(host, [crate::tool_form::Field::hint("section_add", tr!("section.add_hint"))]);
             }
             saved_section_rows(app, d, host);
+            enter |= section::pivot_rows(app, d, host);
         }
         Kind::Rename { name, .. } | Kind::RenameGroup { name, .. } => {
             enter |=
@@ -3006,6 +3011,60 @@ fn measure_spacing_rows(app: &SolveApp, host: &mut impl ToolBody, sp: &Value, du
     render(host, [Field::content("spacing_results", crate::tool_form::Content::Report(&rows))]);
 }
 
+/// A flat face's second moments of area, folded away at first: the three moments with their copy
+/// buttons, then the centroid and the two axes they are about.
+fn area_moment_rows(app: &SolveApp, host: &mut impl ToolBody, moments: &Value, dual: bool) {
+    if !moments.is_object() || !host.expanded("measure_area_moments", tr!("measure.area_moments"), false) {
+        return;
+    }
+    let rows = [("Ixx", "ixx_mm4"), ("Iyy", "iyy_mm4"), ("Ixy", "ixy_mm4")]
+        .into_iter()
+        .filter_map(|(name, key)| {
+            let value = moments[key].as_f64()?;
+            Some(solidcraft_ui_intent::form::Readout {
+                key: key.to_owned(),
+                name: name.to_owned(),
+                value: crate::prefs::show_mm(app, value, 4),
+                secondary: dual.then(|| crate::prefs::show_measure_secondary(app, value, 4)),
+                copy_text: crate::prefs::show_measure(app, value, 4, dual),
+                selected: None,
+                copy: true,
+                flagged: false,
+            })
+        })
+        .collect();
+    let (mut chosen, mut hovered) = (None, None);
+    render(
+        host,
+        [Field::accessory(
+            "measure_area_moment_values",
+            crate::tool_form::Accessory::Readouts {
+                namespace: "measure_moment",
+                secondary_label: dual.then(|| match crate::prefs::dual_measure_unit(app) {
+                    "mm" => tr!("unit.mm.short"),
+                    _ => tr!("unit.inch.short"),
+                }),
+                wrapped: false,
+                rows,
+                chosen: &mut chosen,
+                hovered: &mut hovered,
+            },
+        )],
+    );
+    let triple = |key: &str, show: &dyn Fn(f64) -> String| {
+        moments[key].as_array().into_iter().flatten().filter_map(Value::as_f64).map(show).collect::<Vec<_>>().join(", ")
+    };
+    // A direction's part that is only rounding reads as 0, never as -0.
+    let direction = |v: f64| format!("{:.4}", if v.abs() < 5e-5 { 0.0 } else { v });
+    let lines = [
+        ("centroid", tr!("measure.area_centroid"), triple("centroid", &|v| crate::prefs::show_mm(app, v, 1))),
+        ("x_axis", tr!("measure.area_x_axis"), triple("x_axis", &direction)),
+        ("y_axis", tr!("measure.area_y_axis"), triple("y_axis", &direction)),
+    ]
+    .map(|(key, name, value)| crate::tool_form::Report::line(&format!("measure_area_{key}"), format!("{name}  {value}")));
+    render(host, [Field::content("measure_area_axes", crate::tool_form::Content::Report(&lines))]);
+}
+
 /// The measurement in the dialog: each item's size, then the distance (a pair of round items
 /// offers centre to centre, closest and farthest), its ΔX/Y/Z and the angle between two items;
 /// for three or more round items, their spacing ([`measure_spacing_rows`]).
@@ -3065,6 +3124,7 @@ fn measure_rows(
         }
     }
     render(host, [Field::content("measured_items", crate::tool_form::Content::Report(&measurements))]);
+    area_moment_rows(app, host, &r["area_moments"], *dual);
     let distance = shown_distance(r, *show);
     let current = distance.as_ref().map(|(now, ..)| *now);
     if let Some((_, distance, a, b)) = distance {

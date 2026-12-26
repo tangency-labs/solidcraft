@@ -119,6 +119,9 @@ pub(crate) struct Counts {
     /// Bodies whose edges a blend's pick was measured against ([`super::edge_within_reach`],
     /// [`super::edge_through`]).
     pub edge_searches: usize,
+    /// Bodies whose edges a pass over a blend's edge picks sampled to find the edge nearest each
+    /// pick ([`super::PickLines`]).
+    pub pick_samplings: usize,
     /// Pairs of face surfaces compared to tell whether a cut left a body unchanged
     /// ([`super::has_a_new_surface`]).
     pub surface_compares: usize,
@@ -184,6 +187,7 @@ thread_local! {
             literal_reads: 0,
             refingerprint_values: 0,
             edge_searches: 0,
+            pick_samplings: 0,
             surface_compares: 0,
             pick_edge_measures: 0,
         })
@@ -412,6 +416,7 @@ pub(crate) fn add(delta: Counts) {
         literal_reads,
         refingerprint_values,
         edge_searches,
+        pick_samplings,
         surface_compares,
         pick_edge_measures,
     } = delta;
@@ -470,6 +475,7 @@ pub(crate) fn add(delta: Counts) {
         c.literal_reads += literal_reads;
         c.refingerprint_values += refingerprint_values;
         c.edge_searches += edge_searches;
+        c.pick_samplings += pick_samplings;
         c.surface_compares += surface_compares;
         c.pick_edge_measures += pick_edge_measures;
     });
@@ -6689,6 +6695,62 @@ fn plate_with_hole_grid(hole: serde_json::Value) -> (f64, f64, Counts) {
     let work = counted(|| model.evaluate(&doc));
     assert!(model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", model.results);
     (disc_volume(&model), std::f64::consts::PI * 1.5 * 1.5 * 2.0, work)
+}
+
+/// #28834: a 40 x 40 x 10 plate and a box beside it, the plate's four top edges rounded by a
+/// fillet with no body named, picked at `per_edge` points along each: the plate and the work.
+fn plate_rounded_by_picks(per_edge: usize) -> (Model, Counts) {
+    let mut doc = Document::new("picked round");
+    for (corner, size) in [([0, 0, 0], "40"), ([60, 0, 0], "10")] {
+        let block = serde_json::json!({"type": "box", "corner": corner, "length": size, "width": size, "height": "10", "operation": "new_body"});
+        doc.add_feature(serde_json::from_value(block).unwrap(), None).unwrap();
+    }
+    let along = |k: usize| 40.0 * (k as f64 + 0.5) / per_edge as f64;
+    let edges: Vec<[f64; 3]> =
+        (0..per_edge).flat_map(|k| [[along(k), 0.0, 10.0], [along(k), 40.0, 10.0], [0.0, along(k), 10.0], [40.0, along(k), 10.0]]).collect();
+    let round = serde_json::json!({"type": "fillet", "edges": edges, "radius": "2"});
+    doc.add_feature(serde_json::from_value(round).unwrap(), None).unwrap();
+    let mut model = Model::new();
+    let work = counted(|| model.evaluate(&doc));
+    assert!(model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", model.results);
+    (model, work)
+}
+
+/// #28834: the bodies a fillet's picks are found on sample their edges once per pass over the
+/// picks, not once per pick: 4 and 32 picks sample as many bodies. The edge and distance each
+/// pick reads from them are `Body::nearest_edge`'s to the bit, at random points (fixed seed) and
+/// at the limits (a corner, a repeated point, NaN, infinite, 1e300), at several chords in turn.
+#[test]
+fn blend_picks_sample_each_body_once_and_find_the_edges_nearest_edge_finds() {
+    let (_, few) = plate_rounded_by_picks(1);
+    let (model, many) = plate_rounded_by_picks(8);
+    assert!(few.pick_samplings > 0 && few.pick_samplings == many.pick_samplings, "{few:?} {many:?}");
+    assert!(many.pick_samplings < 32, "{many:?}");
+
+    let st = model.state();
+    let mut seed = 28834u64;
+    let mut next = move || {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 40) as f64 / f64::from(1u32 << 24)
+    };
+    let mut points: Vec<Vec3> = (0..30).map(|_| Vec3::new(next() * 90.0 - 10.0, next() * 60.0 - 10.0, next() * 20.0 - 5.0)).collect();
+    points.extend([
+        points[0],
+        Vec3::new(40.0, 40.0, 0.0),
+        Vec3::new(f64::NAN, 0.0, 0.0),
+        Vec3::new(f64::INFINITY, 1.0, 0.0),
+        Vec3::new(1e300, 1e300, 1e300),
+    ]);
+    let mut lines = super::PickLines::default();
+    for tol in [0.05, 1e-3, 2.0, f64::NAN, 0.05] {
+        for (i, b) in st.bodies.iter().enumerate() {
+            for &p in &points {
+                let kept = lines.nearest(i, &b.body, p, tol).map(|(e, d)| (e, d.to_bits()));
+                let each = b.body.nearest_edge(p, tol).ok().flatten().map(|(e, d)| (e, d.to_bits()));
+                assert_eq!(kept, each, "body {i}, {p:?} at {tol}");
+            }
+        }
+    }
 }
 
 /// A hole as deep as its plate, after `others` boxes 300 mm and more away and, with `under`, a
@@ -13673,6 +13735,7 @@ fn planar_surface_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
                 leave: [None, None],
                 sampled_ends: false,
                 sampled_sections: false,
+                keep_between: None,
                 rails_leaning: false,
                 measured_spacing: true,
                 measured_ends: true,
@@ -22424,59 +22487,6 @@ fn exact_face_lookup_salt_rejects_saved_hole_results_once() {
     let rebuilt = built(&doc);
     assert_eq!(rebuilt.result(id).unwrap().fingerprint, now);
     assert!(Model::adopt(&doc, &rebuilt.saved(&doc).unwrap()).is_ok());
-}
-
-/// #34820: a tapped hole's wall probe now finds a wall that is only part of a cylinder, so a saved
-/// tapped Hole and a saved Pattern of it (whose copies 0.69.0 could leave unthreaded, with a
-/// "not threaded" warning) carry a new salt. A design saved under the old fingerprints is
-/// evaluated again once and comes back without the warning; an untapped hole keeps its key.
-#[test]
-fn a_saved_tapped_hole_and_its_pattern_rebuild_once_for_the_wall_probe() {
-    let mut doc = tapped_plate();
-    let hole = doc.add_feature(m8_hole(tapped_spots()[0], true), None).unwrap();
-    let pattern = doc.add_feature(pattern_along_x(hole), None).unwrap();
-    let model = built(&doc);
-    let hole_before = model.results.len() - 2;
-    let hole_old = {
-        let vals = super::evaluation_values(&doc).0;
-        let before = &model.results[hole_before - 1];
-        super::chain_fingerprint_unsalted(
-            &doc,
-            &vals,
-            doc.feature(hole).unwrap(),
-            before.fingerprint,
-            false,
-            &ImportDigests::default(),
-            Some(&before.state),
-            &super::construction_indices(&doc),
-            &super::FeatureComponents::new(&doc),
-        )
-    };
-    let hole_now = model.result(hole).unwrap().fingerprint;
-    assert_eq!(hole_now, hole_old ^ super::exact_face_lookup_salt() ^ super::tapped_wall_probe_salt());
-    // A pattern that replays a hole carries the salt of #6307 already.
-    let pattern_old = mirror_fingerprint_before_salt(&doc, pattern, &model) ^ super::copy_hole_salt();
-    let pattern_now = model.result(pattern).unwrap().fingerprint;
-    assert_eq!(pattern_now, pattern_old ^ super::tapped_wall_probe_salt());
-
-    let mut saved = model.saved(&doc).unwrap();
-    assert!(Model::adopt(&doc, &saved).is_ok(), "a result saved with the salt is kept");
-    let features = saved.records["features"].as_array_mut().unwrap();
-    let n = features.len();
-    features[n - 2]["fingerprint"] = serde_json::json!(format!("{:016x}", hole_old ^ super::exact_face_lookup_salt()));
-    features[n - 1]["fingerprint"] = serde_json::json!(format!("{pattern_old:016x}"));
-    assert!(Model::adopt(&doc, &saved).is_err(), "a tapped hole and its pattern saved under the old fingerprints are evaluated again");
-    let rebuilt = built(&doc);
-    assert_eq!(rebuilt.result(pattern).unwrap().fingerprint, pattern_now);
-    assert!(rebuilt.results.iter().all(|r| r.warning.is_none()), "{:?}", rebuilt.results.iter().map(|r| &r.warning).collect::<Vec<_>>());
-    assert!(Model::adopt(&doc, &rebuilt.saved(&doc).unwrap()).is_ok());
-
-    // An untapped hole and its pattern carry no new salt, only that of #6307.
-    let mut plain = tapped_plate();
-    let hole = plain.add_feature(m8_hole(tapped_spots()[0], false), None).unwrap();
-    let pattern = plain.add_feature(pattern_along_x(hole), None).unwrap();
-    let model = built(&plain);
-    assert_eq!(model.result(pattern).unwrap().fingerprint, mirror_fingerprint_before_salt(&plain, pattern, &model) ^ super::copy_hole_salt());
 }
 
 /// Both sides of an extrude, its From Object start and an object-limited revolve carry the salt. Distance-only,

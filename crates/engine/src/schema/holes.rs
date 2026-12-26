@@ -86,6 +86,10 @@ pub struct Hole {
     /// The thread from a tapped hole or a modeled thread cut into its wall.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread: Option<HoleThread>,
+    /// How much of `depth` the thread covers, in mm: a counterbore above it and an unthreaded
+    /// length are not counted. Absent without a thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_depth: Option<f64>,
     /// The bolt a clearance hole's feature was made for (#36051), its standard as the hole keeps it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clearance: Option<HoleBolt>,
@@ -202,6 +206,9 @@ pub struct HoleGroup {
     /// The thread designation, when tapped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread: Option<String>,
+    /// How much of the depth the thread covers, in mm, when tapped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_depth: Option<f64>,
     /// The counterbore, when there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub counterbore: Option<Counterbore>,
