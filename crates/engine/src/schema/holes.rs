@@ -65,6 +65,12 @@ pub struct Holes {
     /// With `within`: how many holes lie outside the box, so are not in `holes`. Absent without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outside_within: Option<usize>,
+    /// The holes imported STEP files describe on the bodies, as the files state them, at every
+    /// place a part has in the design, in world coordinates. Read beside `holes` and never merged
+    /// with them; with `within`, only those whose centre lies in the box or is not known. Absent
+    /// when no file describes any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_holes: Option<FileHoles>,
 }
 
 /// One hole, read from the exact faces of the final body.
@@ -215,4 +221,201 @@ pub struct Unchecked {
     pub body: String,
     /// Why not.
     pub reason: String,
+}
+
+/// The holes an imported STEP file describes, as it states them: nothing here is recognised from
+/// the shape, and what the file leaves out is absent.
+#[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
+pub struct FileHoles {
+    /// The bodies the file describes holes for.
+    pub bodies: Vec<BodyFileHoles>,
+    /// What of the file's hole records is not among them, one sentence each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_read: Vec<String>,
+}
+
+impl FileHoles {
+    /// There is a hole, or something that was not read.
+    pub fn says_something(&self) -> bool {
+        !self.bodies.is_empty() || !self.not_read.is_empty()
+    }
+}
+
+/// The holes a file describes for one body.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct BodyFileHoles {
+    /// The body.
+    pub body: String,
+    /// Where the list comes from: always `file`.
+    pub source: String,
+    /// The holes, by their ids in the file.
+    pub holes: Vec<FileHole>,
+}
+
+/// One hole as a STEP file describes it. Lengths are in mm, whatever the file's unit.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct FileHole {
+    /// The entity id of the hole in the file.
+    pub id: u64,
+    /// Its name in the file; absent when it has none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// `simple`, `counterbore`, `countersink`, `counterdrill` or `spotface`.
+    pub kind: String,
+    /// The record that defines it, such as `BASIC_ROUND_HOLE`: the standard has two ways to
+    /// describe a hole, and this tells which the file uses.
+    pub record: String,
+    /// The point where it starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub center: Option<[f64; 3]>,
+    /// Its unit axis, as the file has it; the standard has it point into the material.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axis: Option<[f64; 3]>,
+    /// The diameter of the hole itself, below any wider part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diameter: Option<f64>,
+    /// The tolerance of `diameter`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diameter_tolerance: Option<StatedTolerance>,
+    /// Its depth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth: Option<f64>,
+    /// The tolerance of `depth`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth_tolerance: Option<StatedTolerance>,
+    /// Whether it goes through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through: Option<bool>,
+    /// Its bottom.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bottom: Option<StatedBottom>,
+    /// The wider parts at its entry (counterbores, a counterdrill's drill, a spotface), in the
+    /// file's order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<StatedStep>,
+    /// The cone of a countersink or counterdrill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cone: Option<StatedCone>,
+    /// How a simple hole narrows along its depth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taper: Option<StatedTaper>,
+    /// Its faces on the body, as the face indices the body has now.
+    pub faces: Vec<usize>,
+    /// What is wrong with the description, or with it on this body.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<StatedFinding>,
+}
+
+/// The tolerance a file gives a size: `lower` and `upper`, or `fit`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct StatedTolerance {
+    /// How far below its value the size may be, signed: mm, or degrees for an angle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lower: Option<f64>,
+    /// How far above its value the size may be, signed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upper: Option<f64>,
+    /// The class of fit, such as `H7`; its deviations are not worked out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fit: Option<String>,
+    /// The standard the file names for `fit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fit_source: Option<String>,
+}
+
+/// The bottom of a hole.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct StatedBottom {
+    /// `flat`, `flat_with_radius`, `flat_with_taper`, `spherical` or `conical`.
+    pub kind: String,
+    /// The radius of the round, or of the sphere, in mm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius: Option<f64>,
+    /// The diameter of the flat a cone ends in, in mm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_diameter: Option<f64>,
+    /// The angle of that cone, in degrees, as the file states it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taper_angle_deg: Option<f64>,
+    /// The angle of the drill's tip, in degrees, as the file states it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tip_angle_deg: Option<f64>,
+    /// The radius of the drill's tip, in mm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tip_radius: Option<f64>,
+}
+
+/// A wider part at the entry of a hole.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct StatedStep {
+    /// Its diameter, in mm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diameter: Option<f64>,
+    /// The tolerance of `diameter`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diameter_tolerance: Option<StatedTolerance>,
+    /// Its depth, in mm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth: Option<f64>,
+    /// The tolerance of `depth`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth_tolerance: Option<StatedTolerance>,
+    /// A spotface's radius, in mm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spotface_radius: Option<f64>,
+    /// The tolerance of `spotface_radius`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spotface_radius_tolerance: Option<StatedTolerance>,
+}
+
+/// The cone of a countersink or counterdrill.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct StatedCone {
+    /// Its diameter at the entry, in mm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diameter: Option<f64>,
+    /// The tolerance of `diameter`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diameter_tolerance: Option<StatedTolerance>,
+    /// Its angle, in degrees, as the file states it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angle_deg: Option<f64>,
+    /// The tolerance of `angle_deg`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angle_tolerance: Option<StatedTolerance>,
+    /// Its depth, in mm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth: Option<f64>,
+    /// The tolerance of `depth`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth_tolerance: Option<StatedTolerance>,
+    /// How it narrows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taper: Option<StatedTaper>,
+}
+
+/// How a hole or a cone narrows: by an angle, or by the diameter it ends in.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct StatedTaper {
+    /// The angle, in degrees, as the file states it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angle_deg: Option<f64>,
+    /// The diameter at the end, in mm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_diameter: Option<f64>,
+}
+
+/// One thing wrong with a hole's description.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct StatedFinding {
+    /// `no_face` (the file ties no face to it), `face_gone` (none of its faces is on the body: cut
+    /// away, or made anew by an edit), `shared_face` (a face is another hole's too), `no_unit` (a
+    /// size without a unit is left out), `diameter_differs` (its cylinder is not as wide as
+    /// stated), `contradiction` (two statements exclude each other), `no_position` (the file does
+    /// not say where it is), `position_differs` (none of its cylinders is on the stated axis, so
+    /// `center` and `axis` are left out), `not_read` (something its record names cannot be read)
+    /// or `scaled_part` (the file places the part scaled, and the sizes are those before that).
+    pub kind: String,
+    /// The same, in a sentence.
+    pub detail: String,
 }

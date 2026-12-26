@@ -2083,6 +2083,10 @@ pub struct OpenedFile {
     /// A STEP file opened with `pmi: true`: what of its semantic PMI came in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pmi: Option<super::insert_step::PmiRead>,
+    /// STEP only: the holes the file describes, as it states them, each body's once, in the
+    /// file's coordinates (see `file.insert_step`). Only when it describes any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_holes: Option<super::holes::FileHoles>,
     /// A FreeCAD file only: `"features"` when its sketches and features were rebuilt;
     /// `"sketches"` when its sketches came in beside its solids, or alone when it has none;
     /// absent when its solids came in alone as one Import feature.

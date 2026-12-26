@@ -36,8 +36,8 @@ use solidcraft_kernel::{Body, FaceSurface, Members, PointClass, affine};
 use super::CommandSpec;
 use crate::params::{bad, num, str_};
 use crate::schema::holes::{
-    Counterbore, Countersink, DEFAULT_ANGLE_TOLERANCE_DEG, Hole, HoleGroup, HoleStage, HoleThread, Holes, HolesParams, MAX_ANGLE_TOLERANCE_DEG,
-    SourceFeature, Unchecked,
+    Counterbore, Countersink, DEFAULT_ANGLE_TOLERANCE_DEG, FileHoles, Hole, HoleGroup, HoleStage, HoleThread, Holes, HolesParams,
+    MAX_ANGLE_TOLERANCE_DEG, SourceFeature, Unchecked,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -77,7 +77,10 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.holes", "Inspe
          stages?: [{kind: cylinder|cone, from, to (depths from the entry), diameter (at from), end_diameter? and angle_deg? (a cone's)}] (the whole profile, only when diameter, counterbore and countersink don't describe all of it), \
          source_feature?: {id, name} (the feature the hole's wall traces to), normal_deviation_deg? (axis against the inward normal of the planar face it starts on), off_normal}]; \
          groups: [{diameter, depth, through, thread?, thread_depth?, counterbore?, countersink?, stages?, quantity, holes: [indices into holes]}] (identical specifications and profiles, for a hole table); \
-         angle_tolerance_deg; unchecked: [{body, reason}] (mesh bodies). Read from the exact faces of the final bodies (after mirrors, patterns and moves), whatever made the holes; nothing is changed",
+         angle_tolerance_deg; unchecked: [{body, reason}] (mesh bodies). Read from the exact faces of the final bodies (after mirrors, patterns and moves), whatever made the holes; nothing is changed; \
+         file_holes?: {bodies: [{body, source: file, holes: [{id, name?, kind: simple|counterbore|countersink|counterdrill|spotface, record, center?, axis?, diameter?, diameter_tolerance?: {lower, upper} or {fit, fit_source?}, depth?, depth_tolerance?, through?, \
+         bottom?: {kind, radius?, final_diameter?, taper_angle_deg?, tip_angle_deg?, tip_radius?}, steps?: [{diameter?, depth?, spotface_radius?, their _tolerance}], cone?: {diameter?, angle_deg?, depth?, their tolerances, taper?}, taper?: {angle_deg?, final_diameter?}, \
+         faces: [indices on the body], findings?: [{kind, detail}]}]}], not_read?: [sentences]} (only when an imported STEP file describes holes: what the file states, tolerances included, never merged with `holes`)",
     )];
 
 /// One round bore of a body, as the kernel reads it: its entry, axis (oriented the kernel's way,
@@ -154,7 +157,7 @@ fn off_line(origin: Vec3, dir: Vec3, p: Vec3) -> f64 {
 }
 
 /// Millimetres to a nanometre, with no negative zero: readable output, far finer than any fit.
-fn round(x: f64) -> f64 {
+pub(super) fn round(x: f64) -> f64 {
     (x * 1e6).round() / 1e6 + 0.0
 }
 
@@ -255,7 +258,16 @@ fn holes(s: &mut Session, p: &Value) -> Result<Value> {
         }
         holes.push(f.hole);
     }
-    serde_json::to_value(Holes { holes, groups, angle_tolerance_deg: tolerance, unchecked, outside_within: within.map(|_| outside) })
+    let listed = st.bodies.iter().filter(|b| only.is_none_or(|n| b.name == n));
+    let mut file_holes = super::file_holes::file_holes(s, listed, |b| &b.name, None, only.is_none());
+    if let (Some(file), Some(bounds)) = (&mut file_holes, &within) {
+        for body in &mut file.bodies {
+            body.holes.retain(|h| h.center.is_none_or(|c| bounds.contains(Vec3::new(c[0], c[1], c[2]))));
+        }
+        file.bodies.retain(|body| !body.holes.is_empty());
+    }
+    let file_holes = file_holes.filter(FileHoles::says_something);
+    serde_json::to_value(Holes { holes, groups, angle_tolerance_deg: tolerance, unchecked, outside_within: within.map(|_| outside), file_holes })
         .map_err(|e| crate::EngineError::Other(e.to_string()))
 }
 
