@@ -286,6 +286,9 @@ impl SolveApp {
     }
 
     fn picker_unavailable(&mut self) {
+        // The copies have each part where a release still computing puts it.
+        crate::joint_drag::land(self);
+        crate::save_job::land_behind(self);
         let mut message = tr!(self, "file.picker_unavailable").to_string();
         if self.session.is_dirty() {
             if let Some(autosave) = self.autosave.as_mut() {

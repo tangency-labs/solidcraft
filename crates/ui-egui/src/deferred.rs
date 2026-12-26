@@ -667,6 +667,7 @@ impl SolveApp {
             }
         }
         let (id, params) = std::mem::take(&mut job.command);
+        let params = crate::joint_drag::params_now(self, serial, params);
         let evaluated = job.evaluated.take().flatten().filter(|_| job.revision == self.session.revision);
         let r = self.run_evaluated(&id, params, evaluated.as_ref(), job.kept.take());
         self.heavy_finished(serial, &r);
@@ -723,6 +724,7 @@ impl SolveApp {
                 let key = format!("history:{}", job.serial);
                 if changed {
                     // The design changed meanwhile: computed again for the design as it is now.
+                    let params = crate::joint_drag::params_now(self, job.serial, params);
                     let r = self.run_heavy_as(&id, params, job.serial);
                     if !self.heavy_waiting(job.serial) {
                         crate::joint_drag::hide_released(self);

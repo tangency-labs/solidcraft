@@ -3335,6 +3335,11 @@ fn answer_on_a_copy_for(
 ) -> Option<ControlRequest> {
     let Ok(scope) = crate::control::request_scope_for_control(&slot.session, &req) else { return Some(req) };
     let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
+    let writes_file = ANSWERED_ON_A_COPY.contains(&id);
+    // A file has the part where a release still computing puts it.
+    if writes_file && let Err(e) = crate::joint_drag::land_behind(slot) {
+        log::warn!("a dragged part went back: {e}");
+    }
     let mut copy = copy_session_for_read(&slot.session, id);
     if let Some(level) = level {
         copy.param_check = level;
@@ -3366,7 +3371,6 @@ fn answer_on_a_copy_for(
         Some(reply)
     });
     let Some(rx) = rx else { return Some(req) };
-    let writes_file = ANSWERED_ON_A_COPY.contains(&id);
     let job = ControlJob {
         label: label_for(&bg.preferences.language, id),
         req,

@@ -4051,17 +4051,22 @@ pub(crate) fn tab_index_and_name(app: &SolveApp, tab: u64) -> Option<(usize, Str
     Some((index, name))
 }
 
+/// Whether the design shown is marked unsaved: a part drag's release still computing is a change too.
+fn shown_unsaved(app: &SolveApp) -> bool {
+    app.released.is_some() || app.session.is_dirty()
+}
+
 /// Tab names (with an unsaved-changes flag), in order.
 pub fn tabs_info(app: &SolveApp) -> Vec<(String, bool)> {
     if app.docs.slots.is_empty() {
-        return vec![(tab_name(app, &app.session), app.released.is_some() || app.session.is_dirty())];
+        return vec![(tab_name(app, &app.session), shown_unsaved(app))];
     }
     app.docs
         .slots
         .iter()
         .map(|s| match s {
             Some(d) => (tab_name(app, &d.session), d.jobs.has_release() || d.session.is_dirty()),
-            None => (tab_name(app, &app.session), app.released.is_some() || app.session.is_dirty()),
+            None => (tab_name(app, &app.session), shown_unsaved(app)),
         })
         .collect()
 }
@@ -4124,7 +4129,7 @@ pub(crate) fn sync_window_title(app: &mut SolveApp, ctx: &egui::Context) {
     });
     let name = child_title.as_deref().or_else(|| (!no_design).then_some(app.session.doc.name.as_str()));
     let kernel = solidcraft_engine::kernel::held_kernel::first();
-    if let Some(title) = app.window_title.update(name, app.session.is_dirty(), &app.preferences.language, kernel.as_deref()) {
+    if let Some(title) = app.window_title.update(name, shown_unsaved(app), &app.preferences.language, kernel.as_deref()) {
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
     }
 }
@@ -4605,7 +4610,7 @@ pub fn tabs(app: &mut SolveApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32) {
         crate::app_bar::clear_view_popup(ui.ctx(), tab_strip_id(ui.ctx().viewport_id()));
     }
     let child = app.view_windows.is_child();
-    let info = if child { vec![(app.session.doc.name.clone(), app.session.is_dirty())] } else { tabs_info(app) };
+    let info = if child { vec![(app.session.doc.name.clone(), shown_unsaved(app))] } else { tabs_info(app) };
     let paths = if child { vec![app.session.path.clone()] } else { tab_paths(app) };
     let n = info.len();
     let locale = solidcraft_ui_text::Locale::for_language(&app.preferences.language);

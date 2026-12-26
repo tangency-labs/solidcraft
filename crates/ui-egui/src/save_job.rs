@@ -944,7 +944,7 @@ fn start_all_host(app: &mut SolveApp, targets: Vec<SaveAllTarget>, mut skipped: 
 }
 
 /// Land the releases still computing for designs behind the shown one, before all are saved.
-fn land_behind(app: &mut SolveApp) {
+pub(crate) fn land_behind(app: &mut SolveApp) {
     let refused: Vec<_> = app.docs.background_mut().filter_map(|slot| crate::joint_drag::land_behind(slot).err()).collect();
     if let Some(e) = refused.into_iter().next() {
         app.set_status(crate::friendly_error("joint.reach", &e), true);
