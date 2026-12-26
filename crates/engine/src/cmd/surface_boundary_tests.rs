@@ -924,18 +924,19 @@ fn a_network_of_drawn_3d_splines_states_its_distance_from_the_splines() {
     assert!(tolerances.iter().all(|t| *t < sag), "a side's tolerance is under one sag ({sag}): {tolerances:?}");
 }
 
-/// #34253 (#32443): two sections crossed by a short S-shaped guide spline whose fit points at
-/// the crossings are linked to the sections. The fit of the network's spline space fails inside
-/// the kernel, and that failure was reported only as "solidcore failed (status 1001)": no curve,
-/// no cause. The refusal keeps what failed and why.
+/// #32443: two sections crossed by a short S-shaped guide spline whose fit points at the
+/// crossings are linked to the sections. The fit points were read a rounding error beside the
+/// crossings, and the fit of the surface was refused. It builds, with the area the report gives
+/// for the same curves without the links (10.4 mm²).
 #[test]
-fn a_failed_spline_fit_keeps_its_cause() {
+fn a_guide_with_its_fit_points_on_the_sections_builds() {
     let script: Value = serde_json::from_str(include_str!("../../../../tests/fixtures/boundary-s-guide/script.json")).unwrap();
     let mut s = Session::default();
     s.run_script(&script).unwrap();
     let errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
-    assert!(!errors.is_empty(), "the fixture is refused");
-    assert!(errors.iter().all(|e| e.starts_with("boundary surface: the fit of") && !e.contains("status")), "{errors:?}");
+    assert!(errors.is_empty(), "{errors:?}");
+    let (face, total) = areas(&mut s, "Body5");
+    assert!((face - 10.4).abs() < 0.05 && (total - 10.4).abs() < 0.05, "{face} {total}");
 }
 
 /// tangency-labs/solidcraft#36482: the issue's triangle (0,0), (20,0), (10,15) crowned by 0.3

@@ -3288,7 +3288,6 @@ fn construct<'a>(
     // Fit the u-direction: the u-curves, then each condition's first and second derivatives.
     // The fields take no derivative at their ends: at a corner the surface's twist is not theirs.
     let mut base_u: Vec<f64> = vec![0.0, 1.0];
-    base_u.extend(ubar.iter().copied());
     if let Some(au) = &across_u {
         base_u.extend(au.knots());
     }
@@ -3296,8 +3295,7 @@ fn construct<'a>(
         base_u.extend(au.knots());
     }
     let u_joints = joint_breaks(us, &up, tol.cross);
-    base_u.extend(u_joints.iter().flatten());
-    let base_u = sorted_breaks(base_u);
+    let base_u = sorted_breaks(base_u, ubar.iter().chain(u_joints.iter().flatten()));
     let (u_space, u_ctrl) = {
         let us_cell = std::cell::RefCell::new(&mut us);
         let up_ref = &up;
@@ -3427,14 +3425,12 @@ fn construct<'a>(
 
     // Fit the v-direction: the v-curves, with the conditioned ends' derivatives.
     let mut base_v: Vec<f64> = vec![0.0, 1.0];
-    base_v.extend(vbar.iter().copied());
     base_v.extend(across_v.knots());
     if let Some(av) = &plain_v {
         base_v.extend(av.knots());
     }
     let v_joints = joint_breaks(vs, &vp, tol.cross);
-    base_v.extend(v_joints.iter().flatten());
-    let base_v = sorted_breaks(base_v);
+    let base_v = sorted_breaks(base_v, vbar.iter().chain(v_joints.iter().flatten()));
     let (v_space, v_ctrl) = {
         let vs_cell = std::cell::RefCell::new(&mut vs);
         let vp_ref = &vp;
@@ -5408,8 +5404,19 @@ fn joint_breaks(tracks: &[Track], places: &[Placement], cross: f64) -> Vec<Vec<f
         .collect()
 }
 
-fn sorted_breaks(mut b: Vec<f64>) -> Vec<f64> {
-    b.retain(|x| x.is_finite() && (0.0..=1.0).contains(x));
+/// The breaks of a fit, sorted: `exact` (the domain's ends and the knots of the interpolants
+/// across) and `more` (the crossings and the joints), those closer than [`BREAK_GAP`] as one.
+/// The fitting space must hold the interpolants' spaces bit for bit ([`embed`]), so an exact
+/// break stands for any beside it. A joint at a crossing is read a few 1e-15 to either side of
+/// it: where the smaller of the two was kept, a joint just before the last crossing ended the
+/// fitting space short of 1, and the network was refused for its knots (#32443).
+fn sorted_breaks<'a>(exact: Vec<f64>, more: impl Iterator<Item = &'a f64>) -> Vec<f64> {
+    let mut b: Vec<f64> = more
+        .copied()
+        .filter(|x| x.is_finite() && (0.0..=1.0).contains(x))
+        .filter(|x| exact.iter().all(|e| (e - x).abs() >= BREAK_GAP))
+        .collect();
+    b.extend(exact);
     b.sort_by(f64::total_cmp);
     b.dedup_by(|a, b| (*a - *b).abs() < BREAK_GAP);
     b
@@ -10202,5 +10209,228 @@ mod tests {
         );
         let r = compared_with(Err(Stop::Failed(bad("not the spline space"))), &first).err();
         assert!(matches!(r, Some(Stop::Failed(_))), "{r:?}");
+    }
+
+    /// The natural cubic spline through `points` with chord-length parameters, over `[0, 1]`, with
+    /// a joint at each inner point: a sketch's spline through fit points.
+    fn natural_spline(points: &[Vec3]) -> (impl Fn(f64) -> Vec3 + Clone, Vec<f64>) {
+        let p = points.to_vec();
+        let n = p.len();
+        let mut at = vec![0.0];
+        for w in p.windows(2) {
+            at.push(at[at.len() - 1] + w[0].distance(w[1]));
+        }
+        let total = at[n - 1];
+        for x in &mut at {
+            *x /= total;
+        }
+        // The second derivatives, 0 at both ends (Thomas' algorithm).
+        let h = |i: usize| at[i + 1] - at[i];
+        let (mut c, mut m) = (vec![0.0; n], vec![Vec3::ZERO; n]);
+        for i in 1..n - 1 {
+            let d = 2.0 * (h(i - 1) + h(i)) - h(i - 1) * c[i - 1];
+            c[i] = h(i) / d;
+            let jump = (p[i + 1] - p[i]) * (1.0 / h(i)) - (p[i] - p[i - 1]) * (1.0 / h(i - 1));
+            m[i] = (jump * 6.0 - m[i - 1] * h(i - 1)) * (1.0 / d);
+        }
+        for i in (1..n - 1).rev() {
+            m[i] = m[i] - m[i + 1] * c[i];
+        }
+        let joints = at[1..n - 1].to_vec();
+        let f = move |t: f64| {
+            let i = at[1..n - 1].partition_point(|x| *x <= t);
+            let h = at[i + 1] - at[i];
+            let (a, b) = ((at[i + 1] - t) / h, (t - at[i]) / h);
+            p[i] * a
+                + p[i + 1] * b
+                + (m[i] * (a * a * a - a) + m[i + 1] * (b * b * b - b)) * (h * h / 6.0)
+        };
+        (f, joints)
+    }
+
+    /// The four curves of tangency-labs/solidcraft#32443, each a sketch spline.
+    fn case_32443() -> [Vec<Vec3>; 4] {
+        let x0 = 349.33071485061396;
+        let section = |z: f64, p: &[(f64, f64)]| -> Vec<Vec3> {
+            p.iter().map(|(x, y)| v(x0 + x, *y, z)).collect()
+        };
+        [
+            section(
+                85.4000904848714,
+                &[
+                    (0.0, 16.000000002705814),
+                    (21.590677614410097, 13.41314096413523),
+                    (46.628088035678935, 3.467403606771998),
+                    (55.39820458984072, 1.2378973314444564),
+                    (59.672022725087714, 0.552440218489233),
+                    (60.2237754412385, 0.330645790896657),
+                    (60.40603473052778, 0.0),
+                ],
+            ),
+            section(
+                83.06201042220043,
+                &[
+                    (0.0, 15.99999999999989),
+                    (14.6, 14.2),
+                    (38.457004845336314, 5.684356886366148),
+                    (57.9371325666453, 1.8579818629877178),
+                    (60.69641152010827, 1.3863732559230812),
+                    (62.73838243190767, 0.5877531496734826),
+                    (63.04742849343302, 0.0),
+                ],
+            ),
+            [
+                (415.2206235589703, 99.79191711127822),
+                (410.4743181128717, 94.19542085121768),
+                (409.49846242638324, 85.74975980930114),
+                (413.6651687247728, 81.93282019885578),
+                (415.0877794482614, 79.21980123883027),
+                (414.56274493906056, 77.1231842065882),
+                (413.04639277674056, 76.33843286609705),
+                (407.53905274147263, 75.79191711126265),
+            ]
+            .map(|(x, z)| v(x, 0.0, z))
+            .to_vec(),
+            [
+                (3.0160673639055235, 0.0),
+                (1.8107810165200449, -2.6488075754807143),
+                (0.8045336312069367, -6.39182662639125),
+                (1.1616464990417747, -7.576543322919068),
+                (1.8163678810403177, -8.729906689062219),
+                (2.7488724111862584, -10.269928073727925),
+                (3.297060611414542, -12.70078508294769),
+                (2.8743186654383264, -14.582962236926079),
+                (2.079698652712468, -15.597758028832752),
+                (0.0, -16.0),
+            ]
+            .map(|(y, z)| v(407.53905274147263, y, 91.79191711126265 + z))
+            .to_vec(),
+        ]
+    }
+
+    /// The y of the spline through `points` where its x is `x` (x increasing there): bisection.
+    fn height_at(points: &[Vec3], x: f64) -> f64 {
+        let (f, _) = natural_spline(points);
+        let (mut lo, mut hi) = (0.0, 0.97);
+        for _ in 0..100 {
+            let mid = (lo + hi) / 2.0;
+            if f(mid).x < x {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        f(lo).y
+    }
+
+    /// The network of `curves` (two of each direction, each a sketch spline) at the app's
+    /// tolerances.
+    fn spline_network(curves: &[Vec<Vec3>; 4]) -> Result<Surface, String> {
+        let app = Tolerances {
+            cross: 0.01,
+            fit: 1e-4,
+        };
+        let mut n = curves.iter().map(|p| {
+            let (f, joints) = natural_spline(p);
+            NetworkCurve {
+                curve: Box::new(Jointed(f, joints)),
+                condition: None,
+            }
+        });
+        let u = n.by_ref().take(2).collect();
+        match network_surface(&Kernel::default(), u, n.collect(), app) {
+            Ok(Ok(s)) => Ok(s.nurb.as_ref().unwrap().clone()),
+            Ok(Err(e)) => Err(format!("refused {e:?}")),
+            Err(e) => Err(format!("failed {e:?}")),
+        }
+    }
+
+    /// tangency-labs/solidcraft#32443: two sections and two crossing curves, one with a fit point
+    /// on each section, so that it has a joint at each crossing. The second section is dragged
+    /// (its fifth and sixth points) through the 19 places of the report, and to two more
+    /// where this joint is read 4.0e-15 and 2.2e-15 before the last crossing. There the network
+    /// was refused for its knots, at others it was built. Every one builds.
+    #[test]
+    fn a_boundary_builds_wherever_its_section_is_dragged() {
+        let (from, to) = (
+            [
+                (60.69641152010827, 1.3863732559230812),
+                (62.73838243190767, 0.5877531496734826),
+            ],
+            [
+                (61.39315776918359, 1.0316492151513228),
+                (62.95291301690355, 0.3017297530341726),
+            ],
+        );
+        let x0 = 349.33071485061396;
+        let reported = [
+            0.0, 0.25, 0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95, 1.0, 1.05, 1.1, 1.15,
+            1.2, 1.25, 1.3,
+        ]
+        .map(|t| {
+            [0, 1].map(|i| {
+                let ((ax, ay), (bx, by)) = (from[i], to[i]);
+                (ax + (bx - ax) * t, ay + (by - ay) * t)
+            })
+        });
+        let raised = [5.0, 8.0].map(|k| from.map(|(x, y)| (x, y + 0.03 * k)));
+        let mut refused = Vec::new();
+        for at in reported.iter().chain(&raised) {
+            let mut c = case_32443();
+            for (p, (x, y)) in c[1][4..6].iter_mut().zip(at) {
+                (p.x, p.y) = (x0 + x, *y);
+            }
+            c[3][4].y = height_at(&c[1], c[3][4].x);
+            if let Err(e) = spline_network(&c) {
+                refused.push((*at, e));
+            }
+        }
+        assert!(refused.is_empty(), "{} refused: {refused:?}", refused.len());
+    }
+
+    /// #32443 on a plane: five lines each way that run past the network, one of them with a
+    /// joint 4e-13 of the network before or after a crossing (the first, the middle, where the
+    /// interpolant across has a knot, or the last). It is the crossing's break, in both
+    /// directions, and the network is the square of side 10.
+    #[test]
+    fn a_joint_a_hair_beside_a_crossing_is_the_crossings_break() {
+        let at = [0.0, 2.5, 5.0, 7.5, 10.0];
+        let lines = |along_x: bool, joint: Option<f64>| -> Vec<NetworkCurve> {
+            at.iter()
+                .map(|&c| {
+                    let f = move |t: f64| {
+                        let s = 14.0 * t - 2.0;
+                        if along_x {
+                            v(s, c, 0.0)
+                        } else {
+                            v(c, s, 0.0)
+                        }
+                    };
+                    let joints = joint.filter(|_| c == 2.5).into_iter().collect();
+                    NetworkCurve {
+                        curve: Box::new(Jointed(f, joints)),
+                        condition: None,
+                    }
+                })
+                .collect()
+        };
+        let mut refused = Vec::new();
+        for on_u in [true, false] {
+            for crossing in [0.0, 5.0, 10.0] {
+                for beside in [-4e-12, 4e-12] {
+                    let joint = Some((crossing + beside + 2.0) / 14.0);
+                    let (u, v) = (joint.filter(|_| on_u), joint.filter(|_| !on_u));
+                    match network_surface(&Kernel::default(), lines(true, u), lines(false, v), TOL)
+                    {
+                        Ok(Ok(s)) => {
+                            let area = area(s.nurb.as_ref().unwrap(), 16);
+                            assert!((area - 100.0).abs() < 1e-6);
+                        }
+                        r => refused.push((on_u, crossing, beside, r.is_err())),
+                    }
+                }
+            }
+        }
+        assert!(refused.is_empty(), "{refused:?}");
     }
 }
