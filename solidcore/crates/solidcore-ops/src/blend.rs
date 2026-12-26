@@ -135,6 +135,7 @@ mod carry_on;
 mod consume;
 mod exact_round;
 mod fill_past_flat;
+mod past_end_face;
 mod past_opening;
 mod past_voids;
 mod resize;
@@ -6493,6 +6494,48 @@ fn blend_routes(
                         e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
                     ) => return Err(e),
                     Ok(None) | Err(_) => crate::session::note_back(note),
+                }
+            }
+            // (tangency-labs/solidcraft#38845) a convex round whose end passes over the wall of a
+            // boss, or whose end there the kernel cannot build: the round on the part without the
+            // boss, cut off at the boss's wall ([`past_end_face::round_past_end_face`]). A refusal
+            // that gives no reason is asked too: a rim whose last straight piece is a few
+            // hundredths long has no room for the round, and nothing says why. The kernel plans
+            // the wall, or leaves the refusal
+            let past_end_face = in_turn == InTurn::No
+                && kind == Blend::Round
+                && corners == Corners::Filled
+                && edge_turns.is_empty()
+                && !any_swept(turn, edge_turns)
+                && matches!(
+                    refused,
+                    Error::NoRoom
+                        | Error::TooLarge {
+                            why: None | Some(RoomReason::EndPassesOverEndFace),
+                            ..
+                        }
+                        | Error::BlendFailed { .. }
+                );
+            if past_end_face {
+                // given up, the refusal is answered with its own note, code and words
+                let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+                match crate::attempts::run_opt("ops.blend.round_past_end_face", || {
+                    past_end_face::round_past_end_face(body, order, edges, &each, options, split)
+                }) {
+                    Ok(Some(made)) => {
+                        return Ok(Blended {
+                            dropped: vec![false; edges.len()],
+                            holes: Vec::new(),
+                            made,
+                        });
+                    }
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => return Err(e),
+                    Ok(None) | Err(_) => {
+                        crate::session::note_back(note);
+                        crate::session::failure_back(failed);
+                    }
                 }
             }
             // a polygon face its blends take whole exactly at its limit (a point or a segment

@@ -64,7 +64,7 @@ const MARGIN: f64 = 4.0;
 /// walls' edges to the floor's outline seen along the walls, in sizes of the part
 /// ([`PastOpening::tolerance`]): the booleans that build the fill rebuild the faces' trims, and
 /// the outline is read from the floor's edges' ends.
-const FIND: f64 = 1e-6;
+pub(super) const FIND: f64 = 1e-6;
 
 /// The material of one of the round's faces carried on across the opening, as a solid
 /// reaching past the column every way.
@@ -215,7 +215,7 @@ fn invalid(why: &'static str) -> SolidError {
 /// The material of the face `f` beside the edge use `u` at its parameter `t`, as a solid
 /// reaching past the box of corners `corners` (a cone's ending at its apex where the box
 /// reaches it); `None` for a face not on a plane, cylinder or cone.
-fn support(
+pub(super) fn support(
     k: &Kernel,
     b: &mut Brep,
     f: FaceId,
