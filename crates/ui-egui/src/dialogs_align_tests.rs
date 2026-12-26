@@ -791,6 +791,12 @@ fn align_frame_match_uses_a_named_frame_and_holds_the_preview_on_conflict() {
     h.settle();
     let initial = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!(initial[0].1["to_frame"], "Seat");
+    // Settling doesn't wait for the preview's worker, which a busy machine starts late (#39931).
+    let began = std::time::Instant::now();
+    while (h.app.preview.busy || !h.app.preview.active) && h.app.preview.error.is_none() && began.elapsed().as_secs() < 120 {
+        h.frames(2);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     assert!(h.app.preview.active, "{:?}", h.app.preview.error);
     h.app.dialog.as_mut().unwrap().extra.insert("match_axes".into(), json!([false, false, false, false, false, false]));
     h.frames(3);
