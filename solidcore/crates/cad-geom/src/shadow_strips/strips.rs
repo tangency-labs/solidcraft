@@ -124,7 +124,8 @@ pub(super) fn covered(
                         } else {
                             blocker.low
                         };
-                        if region.side * end - nearest(region, view, shared, strip) > tol.height {
+                        let nearest = nearest(region, piece, shared, view, tol, strip);
+                        if region.side * end - nearest > tol.height {
                             any.push((shared, blocker.face));
                         }
                         continue;
@@ -149,8 +150,8 @@ pub(super) fn covered(
                 under_known += area;
                 if out.widest.is_none_or(|(widest, _)| area > widest) {
                     let at = [strip.middle, joined.middle()];
-                    let lifted =
-                        view.x * at[0] + view.y * at[1] + view.up * region.height(view, at);
+                    let high = height(region, piece, view, tol, at);
+                    let lifted = view.x * at[0] + view.y * at[1] + view.up * high;
                     out.widest = Some((area, lifted));
                 }
             }
@@ -166,27 +167,48 @@ pub(super) fn covered(
     Ok(out)
 }
 
+/// Whether the heights of a face are better told by its outline than by its surface. A round
+/// face's outline lies a little beside its surface. On one that is steep the surface is far
+/// higher or lower there than the outline. Seen across its axis, one x is one of its straight
+/// lines, so it lies between the outline's own heights at the two ends of a piece.
+fn told_by_outline(seen: &Seen, view: &View, tol: &Tolerances) -> bool {
+    matches!(seen.shape, Shape::Cylinder { axis, .. }
+        if axis.dot(view.x).abs() <= SAME_LIMIT
+            && seen.error > tol.overlap * axis.cross(view.up).len())
+}
+
 /// How high a face lies at a point `at` of one of its pieces of a strip, in the strip's middle.
 fn height(seen: &Seen, piece: Piece, view: &View, tol: &Tolerances, at: [f64; 2]) -> f64 {
-    // A round face's outline lies a little beside its surface. On one that is steep the surface
-    // is far higher or lower there than the outline. Seen across its axis, one x is one of its
-    // straight lines, so the outline's own heights at the two ends of the piece tell better.
-    if let Shape::Cylinder { axis, .. } = seen.shape
-        && axis.dot(view.x).abs() <= SAME_LIMIT
-        && seen.error > tol.overlap * axis.cross(view.up).len()
-        && piece.width() > 0.0
-    {
+    if told_by_outline(seen, view, tol) && piece.width() > 0.0 {
         let t = ((at[1] - piece.low.middle) / piece.width()).clamp(0.0, 1.0);
         return piece.low.height + (piece.high.height - piece.low.height) * t;
     }
     seen.height(view, at)
 }
 
-/// No point of `region` within a piece of a strip lies nearer than this along its own side.
-fn nearest(region: &Seen, view: &View, piece: Piece, strip: Strip) -> f64 {
+/// No point of `region` within `shared`, a part of its own `piece` of a strip, lies nearer than
+/// this along its own side.
+fn nearest(
+    region: &Seen,
+    piece: Piece,
+    shared: Piece,
+    view: &View,
+    tol: &Tolerances,
+    strip: Strip,
+) -> f64 {
+    if told_by_outline(region, view, tol) {
+        // How far up the face the shared part begins can't be told: the line error may be more
+        // than all that is seen of it. So this is the least of the whole piece: it lies between
+        // two edges, and no point of an edge is further than the error from the straight line
+        // between its two ends.
+        let ends = [piece.low.ends, piece.high.ends];
+        let ends = ends.as_flattened().iter();
+        let least = ends.map(|h| region.side * h).fold(f64::INFINITY, f64::min);
+        return least - region.error;
+    }
     let ends = [
-        (strip.left, piece.low.left, piece.high.left),
-        (strip.right, piece.low.right, piece.high.right),
+        (strip.left, shared.low.left, shared.high.left),
+        (strip.right, shared.low.right, shared.high.right),
     ];
     let least = |points: &mut dyn Iterator<Item = [f64; 2]>| {
         points
@@ -320,6 +342,8 @@ struct Line {
     right: f64,
     /// How high it lies in the middle.
     height: f64,
+    /// How high the two ends of the edge lie, wherever they are.
+    ends: [f64; 2],
 }
 
 /// A four-sided piece of a strip: what an outline holds between two of its edges.
@@ -337,6 +361,7 @@ impl Piece {
             middle: y,
             right: y,
             height: 0.0,
+            ends: [0.0; 2],
         };
         Piece {
             low: line(low),
@@ -447,6 +472,7 @@ impl Sweep {
                     middle: y(strip.middle),
                     right: y(strip.right),
                     height: at_a + (at_b - at_a) * way,
+                    ends: [at_a, at_b],
                 }
             })
             .collect();
@@ -558,7 +584,7 @@ pub(super) mod tests {
 
     use super::super::seen::{Seen, Unusable, holds};
     use super::super::{Halt, Patch, Poll, Shape, Tolerances, View};
-    use super::{Covered, Line, Measure, Piece, Strip, covered};
+    use super::{Covered, Line, Measure, Piece, Strip, Sweep, covered};
     use crate::det;
     use crate::vec_geom::Vec3Geom as _;
 
@@ -748,6 +774,55 @@ pub(super) mod tests {
         let roof = rect(100.5, -50.0, 50.0, -50.0, 50.0, false);
         let got = under(&whole_cylinder(axis, 5.0, 100.0, 0.3), &[roof], &view, 1.0);
         near(got.blocked, 500.0 * PI, 0.1);
+        // The place it names is on the cylinder, whose axis is the Z axis but for 0.0005.
+        let (_, at) = got.widest.unwrap();
+        near(det::sqrt(at.x * at.x + at.y * at.y), 5.0, 0.002);
+        assert!((-0.001..=100.001).contains(&at.z), "{at:?}");
+    }
+
+    /// The outline of a steep round face can't tell how far up it a place of the picture lies:
+    /// 0.0005 of the picture is all of its height, and the outline is up to 0.001 off.
+    #[test]
+    fn a_box_over_part_of_a_steep_round_face_leaves_that_part_unsure() {
+        let axis = v(0.0, 5e-6, 1.0).normalized().unwrap();
+        let view = View::across(v(0.0, 0.0, 1.0), axis).unwrap();
+        let round = whole_cylinder(axis, 5.0, 100.0, 0.3);
+        let strip = Strip {
+            left: -0.001,
+            middle: 0.0,
+            right: 0.001,
+        };
+        for side in [1.0, -1.0] {
+            let (pieces, _) = Sweep::new(&seen(&round, &view, side)).pieces(strip);
+            let [piece] = pieces[..] else {
+                panic!("{} pieces", pieces.len())
+            };
+            // From half way up the face as seen, and in height to or from its middle.
+            let from = piece.middle();
+            let (low, high) = if side > 0.0 {
+                (40.0, 50.0)
+            } else {
+                (50.0, 60.0)
+            };
+            let at = |z: f64| {
+                let corners = [
+                    (-0.001, from),
+                    (0.001, from),
+                    (0.001, from + 1.0),
+                    (-0.001, from + 1.0),
+                ];
+                corners
+                    .map(|(x, y)| view.x * x + view.y * y + view.up * z)
+                    .to_vec()
+            };
+            let boxed = Patch {
+                shape: Shape::Box,
+                rings: vec![at(low), at(high)],
+                ..rect(0.0, 0.0, 1.0, 0.0, 1.0, false)
+            };
+            // 0.002 wide and half of 100 long.
+            near(under(&round, &[boxed], &view, side).unsure, 0.1, 0.01);
+        }
     }
 
     /// The box is over the low part of the piece and under its high part.
@@ -1459,6 +1534,7 @@ pub(super) mod tests {
             middle: 0.5 * (left + right),
             right,
             height: 0.0,
+            ends: [0.0; 2],
         };
         let round = Measure::Round {
             axis_x: 0.0,
