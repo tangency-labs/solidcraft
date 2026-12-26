@@ -20792,6 +20792,76 @@ fn a_part_with_a_dip_in_a_variable_round_shells() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// A pocket cut down through the very point where a dip's ball touches the top face: its walls hold
+/// that point too, and moved into the part they cross the ball's zone, which they do not touch.
+/// Where the shell is refused with them taken as only touching it, it is made again with them cut
+/// there (the first two); one that builds without the cut (the last, a deeper dip) is made so.
+///
+/// The volume is the part's less its cavity's, the two built apart: the cavity is the box inside
+/// the walls, its edge rounded by the same balls grown smaller by the wall, less the pocket grown
+/// by the wall.
+#[test]
+fn a_pocket_through_the_point_a_dips_ball_touches_is_cut_in_its_shell() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+    // the radius at both ends, in the middle, and where that is; the pocket's sides across y, its
+    // floor and its length; the wall
+    let cases = [
+        ([2.0, 1.99, 0.5], [0.0, 7.0, 15.0, 12.0], 0.3, 2300.81267),
+        ([2.0, 1.4, 0.62], [-0.2, 10.8, 15.0, 12.0], 0.55, 4230.43131),
+        (
+            [4.22, 4.02, 0.42655],
+            [-6.250_720_4, -1.810_363_8, 21.849_916_8, 7.0],
+            1.51,
+            10547.46390,
+        ),
+    ];
+    let mut failures = Vec::new();
+    let each = cases.iter().flat_map(|&case| [(case, false), (case, true)]);
+    for (([ends, middle, at], [y0, y1, floor, long], wall, want), read_back) in each {
+        let case = format!("{middle}, wall {wall}, read back {read_back}");
+        let b = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 25.0]).unwrap();
+        let e = edge_at(&b, [-30.0, 0.0, 25.0]);
+        let start = vertex_at(&b, [-30.0, -20.0, 25.0]);
+        let knots = [0.0, 0.0, at, 1.0, 1.0];
+        fillet_variable(&b, e, start, 1, &knots, &[ends, middle, ends]).unwrap();
+        let pocket = make_box([middle - 30.0, y0, floor], [long, y1 - y0, 15.0]).unwrap();
+        let b = boolean(b, pocket, BooleanOp::Subtract).unwrap().unwrap();
+        let b = if read_back {
+            Body::from_record(&b.to_record().unwrap().0, true)
+                .unwrap()
+                .0
+        } else {
+            b
+        };
+        let before = b.check(CheckLevel::All).unwrap();
+        if !before.is_valid() {
+            failures.push(format!("{case}, before the shell:\n{}", before.text));
+        }
+        let order = b.own_order();
+        let bottom = b
+            .face_boxes(&order)
+            .unwrap()
+            .iter()
+            .position(|[_, high]| high[2] < 0.1)
+            .unwrap();
+        let shelled = solidcore_ops::session::settling_node_ends(
+            || solidcore_ops::offset::shell(&b, &order, &[bottom], -wall),
+            Result::is_ok,
+        );
+        if let Err(e) = shelled {
+            failures.push(format!("{case}: {e}"));
+            continue;
+        }
+        let report = b.check(CheckLevel::All).unwrap();
+        let got = volume(&b);
+        if !report.is_valid() || !b.is_manifold_solid().unwrap() || (got - want).abs() > 2e-3 {
+            failures.push(format!("{case}: {got}, want {want}\n{}", report.text));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// A single round on a 20 mm cube's edge is taken off by `delete_fillet_chain` like a chain:
 /// the cube comes back. A plane of the cube is no fillet: `None`, no error.
 #[test]

@@ -760,6 +760,35 @@ impl ShortWalls {
     }
 }
 
+/// Not upstream (tangency-labs/solidcraft#35983): whether an inset cuts a ball's zone, at a dip in
+/// a round's radius, with every face through the zone's end that is not tangent to the ball, and
+/// whether it met any that it took for one that only touches. Only a shell asks for it: one that
+/// was refused with such a face left uncut is made again with it cut.
+#[derive(Debug, Default)]
+pub struct ZoneCrossings {
+    cut: Cell<bool>,
+    met: Cell<bool>,
+}
+
+impl ZoneCrossings {
+    /// Whether such faces are cut with the zone.
+    #[must_use]
+    pub fn cut(&self) -> bool {
+        self.cut.get()
+    }
+
+    /// Notes that one was left uncut.
+    pub fn note(&self) {
+        self.met.set(true);
+    }
+
+    /// Cuts them from here on, or not. Whether one was left uncut since this was last called.
+    pub fn set_cut(&self, cut: bool) -> bool {
+        self.cut.set(cut);
+        self.met.replace(false)
+    }
+}
+
 /// Counts of the work done by the steps of a boolean, a blend or a tight box whose cost once
 /// grew with the square of the body's size, so a test can check how that work grows: the same
 /// on every machine, where a ratio of times is not (the SolidCraft fork's `SmWorkCounters`,
@@ -3149,6 +3178,9 @@ pub struct Kernel {
     /// Not upstream (tangency-labs/solidcraft#37233): how a shell takes a short wall that closes
     /// up beside a corner of the void.
     pub short_walls: ShortWalls,
+    /// Not upstream (tangency-labs/solidcraft#35983): how a shell's inset takes the faces through
+    /// the end of a ball's zone that are not tangent to the ball.
+    pub zone_crossings: ZoneCrossings,
     /// Not upstream (tangency-labs/solidcore#2489): while `Some`, each fillet session that
     /// finishes filleting appends the faces it made in its target, each with what made it
     /// ([`crate::blend::definition_check`]), for the check that every blend face is a
@@ -3369,6 +3401,7 @@ impl Kernel {
             // (building cache trees insets no face)
             inset_crossings: InsetCrossings::default(),
             short_walls: ShortWalls::default(),
+            zone_crossings: ZoneCrossings::default(),
             // (building cache trees makes no blend faces)
             blend_face_log: None,
             // (building cache trees rolls no round)
@@ -3515,6 +3548,7 @@ impl Kernel {
             work_counters: WorkCounters::default(),
             inset_crossings: InsetCrossings::default(),
             short_walls: ShortWalls::default(),
+            zone_crossings: ZoneCrossings::default(),
             blend_face_log: None,
             rolled_creases: Vec::new(),
             coons_tangency_log: RefCell::new(None),

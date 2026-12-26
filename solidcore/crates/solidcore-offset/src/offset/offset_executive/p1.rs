@@ -3231,6 +3231,13 @@ impl OffsetExecutive {
     /// slight dip leaves the zone under a micron wide, and the merge would find the zone and the
     /// face beside it, or the two sides, to coincide along a part of it.
     ///
+    /// Another face through that point (a pocket's wall cut down there) can cross the zone once
+    /// moved: at an angle `a` to it the ball of radius `r` passes it by `r (1 - cos a)`. Most
+    /// shells build with it taken as only touching, all the same, so it is noted
+    /// ([`crate::kernel::ZoneCrossings`]), and a shell refused so is made again with only the faces
+    /// tangent to the ball, within the body's tolerance, taken so. Sides that share an edge
+    /// elsewhere meet there too and are treated alike.
+    ///
     /// # Errors
     ///
     /// Those of the topology's selection and of the tangency test.
@@ -3241,14 +3248,10 @@ impl OffsetExecutive {
         faceuse: FaceuseId,
     ) -> Result<Vec<[FaceuseId; 2]>> {
         let face = input_faceuse_face(original, faceuse)?;
-        let ball = original
-            .face(face)?
-            .surface
-            .as_ref()
-            .is_some_and(|s| matches!(s.kind(), SurfaceKind::BallPatch(_)));
-        if !ball {
-            return Ok(Vec::new());
-        }
+        let centre = match original.face(face)?.surface.as_ref().map(Surface::kind) {
+            Some(SurfaceKind::BallPatch(ball)) => ball.centre(),
+            _ => return Ok(Vec::new()),
+        };
         let &[first, second] = face_edges(original, face)?.as_slice() else {
             return Ok(Vec::new());
         };
@@ -3286,14 +3289,35 @@ impl OffsetExecutive {
         if a != b || a[0] == a[1] || before == after {
             return Ok(Vec::new());
         }
-        let mut pairs = vec![[before, after]];
+        // whether two faces that may cross once moved are left uncut
+        let left_uncut = || {
+            kernel.zone_crossings.note();
+            !kernel.zone_crossings.cut()
+        };
+        let mut pairs = Vec::new();
+        let edges_after = face_edges(original, input_faceuse_face(original, after)?)?;
+        let share_an_edge = face_edges(original, input_faceuse_face(original, before)?)?
+            .iter()
+            .any(|e| edges_after.contains(e));
+        if !share_an_edge || left_uncut() {
+            pairs.push([before, after]);
+        }
         for v in a.into_iter().flatten() {
+            let at = vertex::point(original, v)?;
+            let out = at - centre;
+            let reach = out.length();
             for other in self.faceuse_to_faces.all_firsts() {
                 if other == faceuse || other == before || other == after {
                     continue;
                 }
-                let at_v = face_vertices(original, input_faceuse_face(original, other)?)?;
-                if at_v.contains(&v) {
+                let other_face = input_faceuse_face(original, other)?;
+                if !face_vertices(original, other_face)?.contains(&v) {
+                    continue;
+                }
+                let normal = crate::query::pull_side::normal_at(kernel, original, other_face, at)?;
+                let tangent =
+                    normal.is_some_and(|n| reach - n.dot(out).abs() <= original.tolerance());
+                if tangent || left_uncut() {
                     pairs.push([faceuse, other]);
                 }
             }
