@@ -1237,6 +1237,33 @@ pub fn arrow(app: &SolveApp, d: &Dialog) -> Option<Vec3> {
     }
 }
 
+/// Where Fillet's radius and Chamfer's distance have their drag arrow (#38923): the first picked
+/// corner, pointing into it halfway between its two sides. `None` while the picks make no corner,
+/// or where the sides run straight on into each other.
+pub(crate) fn corner_handle(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
+    let Kind::SketchModify(Mod::Corner { chamfer, .. }) = &d.kind else { return None };
+    let state = crate::open_meshing::session_world(&app.session);
+    let solved = state.sketch(app.session.active_sketch?)?;
+    let sk = &solved.sketch;
+    let picked = match corner_ids(app, &d.inputs, 0).into_iter().next() {
+        Some(point) => PickedCorner::Point(point),
+        None => picked_corners(app, &curve_ids(&app.session, &d.inputs, 0), !*chamfer).ok()?.into_iter().next()?,
+    };
+    let (point, sides) = match picked {
+        PickedCorner::Point(id) => {
+            let point = sk.resolve_point(&id)?;
+            (point, crate::sketch_tools::corner_curves(sk, point, !*chamfer)?)
+        }
+        PickedCorner::Lines(a, b) => {
+            let sides = (sk.curve_index(&a)?, sk.curve_index(&b)?);
+            let ends = |ci: usize| sk.curves.get(ci).and_then(|c| c.kind.ends());
+            let ((a0, a1), (b0, b1)) = (ends(sides.0)?, ends(sides.1)?);
+            ([a0, a1].into_iter().find(|p| [b0, b1].contains(p))?, sides)
+        }
+    };
+    Some((solved.plane.to_world(sk.point(point)?), solved.plane.dir_to_world(sk.corner_bisector(point, sides)?)))
+}
+
 /// The rectangular pattern's first direction in the sketch: the picked one, or the sketch's x axis.
 fn pattern_dir(app: &SolveApp, d: &Dialog) -> Option<Vec2> {
     match d.inputs.get(1).and_then(|i| i.items.first()) {
