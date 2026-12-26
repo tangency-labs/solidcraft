@@ -8990,6 +8990,44 @@ fn a_cut_by_a_floor_leaning_a_hair_against_a_cylinder_s_axis_builds() {
     }
 }
 
+/// #32271: a ball tilted about (1, 1, 0) is cut out of a block that has a corner line parallel to
+/// z a hair beside the ball's centre. The circle each side of the block cuts from the ball starts
+/// a new arc at its highest point, which lies that hair from the corner: the arc's first piece is
+/// about 1e-8 of the ball's round, and where it starts at the rim of the ball's trimmed face it
+/// was laid along that rim, a kink the check refused. The block loses the part of the ball with
+/// x > h and y > k: pi r^3 / 3 - (h + k) pi r^2 / 2 + 2 r h k, less terms in h^3 and k^3 under
+/// 1e-10 mm^3.
+#[test]
+fn a_tilted_ball_is_cut_out_of_a_block_with_a_corner_beside_its_centre() {
+    for (r, h, k, tilt) in [(20.0_f64, 0.00006_f64, -0.0000015_f64, 45), (50.0, -0.00006, -0.0000025, 30), (100.0, 0.0003, -0.0000025, 45)] {
+        let case = format!("r = {r}, h = {h}, k = {k}, tilt {tilt}");
+        let mut s = crate::session();
+        for (command, params) in [
+            ("solid.sphere", json!({"center": [0, 0, 0], "radius": r, "operation": "new", "body_name": "Ball"})),
+            ("solid.move", json!({"bodies": ["Ball"], "origin": [0, 0, 0], "axis": [1, 1, 0], "angle": tilt})),
+            (
+                "solid.box",
+                json!({"corner": [h, k, -2.0 * r], "length": 2.0 * r, "width": 2.0 * r, "height": 4.0 * r, "operation": "new", "body_name": "Block"}),
+            ),
+            ("solid.combine", json!({"target": "Block", "tools": ["Ball"], "operation": "cut"})),
+        ] {
+            s.execute(command, &params).unwrap_or_else(|e| panic!("{case}: {command}: {e}"));
+        }
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "{case}");
+        let body = &state.bodies[0].body;
+        assert!(body.validity().is_empty(), "{case}: {:?}", body.validity());
+        // The block's six sides, and the ball's part in two pieces that meet at the ball's seam, as
+        // with a corner 3 mm from its centre.
+        assert_eq!(body.face_count(), 8, "{case}");
+        let pi = std::f64::consts::PI;
+        let r3 = r * r * r;
+        let want = 16.0 * r3 - (pi * r3 / 3.0 - (h + k) * pi * r * r / 2.0 + 2.0 * r * h * k);
+        let got = volume(&s, "Block");
+        assert!((got - want).abs() < 1e-9 * want, "{case}: {got} expected {want}");
+    }
+}
+
 /// #37283: two balls of radius 6 at the origin, A turned about Z, Y and Z again, each with the
 /// quarter a tall box takes beyond its corner on the Z axis cut away, then joined. A box turned
 /// `q` degrees takes the longitudes `q..q + 90`, so the join lacks only the longitudes both

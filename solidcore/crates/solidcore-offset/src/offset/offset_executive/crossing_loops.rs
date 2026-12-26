@@ -2365,6 +2365,11 @@ impl OffsetExecutive {
             if !(own_seam(b, e, &edgeuses)? && at(&cuts, gg)?.is_empty()) {
                 return Err(unresolved(LoopCrossing::SharesEdge));
             }
+            // (solidcraft#38155) Where the seam runs through a hole in the wall, the hole's rim
+            // is part of the seam's loop. That loop can cross itself (the rim's offset reaching
+            // past the wall's foot), which is not looked for in a face of several loops: the
+            // cavity then stays open there, so the shell is tried for a lost pocket.
+            self.rebuilt_beside_seam = true;
         }
 
         // Cut every edge use at its crossings into stretches, in the loop's direction.

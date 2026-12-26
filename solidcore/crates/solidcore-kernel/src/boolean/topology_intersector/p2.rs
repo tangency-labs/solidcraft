@@ -1774,7 +1774,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         let mut intersections = Vec::new();
         // Not upstream: each face's edge piece boxes and control net span boxes, made the
         // first time a pair asks (`chords_apart`, `spans_apart`).
-        let mut edge_pieces: std::collections::BTreeMap<O, Option<Vec<Extent3d>>> =
+        let mut edge_pieces: std::collections::BTreeMap<O, Option<EdgePieces>> =
             std::collections::BTreeMap::new();
         let mut span_boxes: std::collections::BTreeMap<O, Option<Vec<Extent3d>>> =
             std::collections::BTreeMap::new();
@@ -1881,7 +1881,8 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                                 if let std::collections::btree_map::Entry::Vacant(slot) =
                                     edge_pieces.entry(f)
                                 {
-                                    slot.insert(edge_piece_boxes(k, &*brep, f));
+                                    let pieces = edge_piece_boxes(k, &*brep, f);
+                                    slot.insert(pieces.map(EdgePieces::new));
                                 }
                             }
                             if let (Some(Some(e1)), Some(Some(e2))) =
@@ -4667,6 +4668,30 @@ fn edge_piece_boxes<O: ClassObject + SolutionObject + Ord>(
     (!out.is_empty()).then_some(out)
 }
 
+/// The boxes of [`edge_piece_boxes`] with a search over them, so that [`chords_apart`] clips
+/// those near the other face's plane alone. A face with a detailed outline is asked with
+/// every face of the other body near it, and each asked all of the outline's pieces.
+struct EdgePieces {
+    boxes: Vec<Extent3d>,
+    search: SpatialIndex,
+}
+
+impl EdgePieces {
+    fn new(boxes: Vec<Extent3d>) -> Self {
+        let search = SpatialIndex::new(boxes.iter().copied().map(Some));
+        Self { boxes, search }
+    }
+
+    /// The box around the parts of the pieces within `margin` of the plane `(origin, normal)`.
+    fn part_near(&self, plane: (Point3, Point3), margin: f64) -> Option<Extent3d> {
+        self.search
+            .near_plane(plane.0, plane.1, margin)
+            .into_iter()
+            .filter_map(|i| clip_to_slab(self.boxes.get(i)?, plane, margin))
+            .reduce(|a, b| a.union(&b))
+    }
+}
+
 /// Not upstream: whether two planar faces with the edge piece boxes `edges1` and `edges2`
 /// ([`edge_piece_boxes`]) on the crossing planes `plane1` and `plane2` cannot come within
 /// `tol` of each other. A point of the first face within `margin` of the second plane lies
@@ -4676,23 +4701,17 @@ fn edge_piece_boxes<O: ClassObject + SolutionObject + Ord>(
 /// one of those parts is empty, or the two boxes lie farther than `tol` apart, the faces
 /// do not meet.
 fn chords_apart(
-    edges1: &[Extent3d],
-    edges2: &[Extent3d],
+    edges1: &EdgePieces,
+    edges2: &EdgePieces,
     plane1: (Point3, Point3),
     plane2: (Point3, Point3),
     tol: f64,
     margin: f64,
 ) -> bool {
-    let near = |edges: &[Extent3d], plane| {
-        let mut out: Option<Extent3d> = None;
-        for b in edges {
-            if let Some(part) = clip_to_slab(b, plane, margin) {
-                out = Some(out.map_or(part, |o| o.union(&part)));
-            }
-        }
-        out
-    };
-    let (Some(near1), Some(near2)) = (near(edges1, plane2), near(edges2, plane1)) else {
+    let (Some(near1), Some(near2)) = (
+        edges1.part_near(plane2, margin),
+        edges2.part_near(plane1, margin),
+    ) else {
         return true;
     };
     near1.are_disjoint(&near2, tol)
