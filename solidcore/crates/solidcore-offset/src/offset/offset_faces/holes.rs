@@ -390,6 +390,7 @@ impl OffsetFacesExecutive {
         let moved = marked_moved(b)?;
         let mut blends = self.collect(k, b, &moved, tol)?;
         self.keep_and_mark(b, &mut blends)?;
+        let corners = Self::keep_corners(b, &blends)?;
         self.take_off(k, b, &mut blends)?;
 
         let mut drills: Vec<(Axis2Placement, f64, f64)> = Vec::new();
@@ -471,6 +472,7 @@ impl OffsetFacesExecutive {
         if !blends.is_empty() {
             self.reblend(k, b, &blends)?;
             Self::restore(b, &blends)?;
+            self.restore_corners(b, &blends, &corners)?;
         }
         FollowedBlendMark::remove_from_topology(b)?;
 

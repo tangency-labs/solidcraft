@@ -17525,6 +17525,135 @@ fn the_apps_frustum_with_a_hole_through_its_round_moves_its_top_up() {
     assert!(rel(got, want) < 1e-9, "volume {got:.13}, want {want:.13}");
 }
 
+/// solidcore#3516 on the way a move takes where a plain hole opens on the moved face's round
+/// (#24675): the 100 x 60 x 20 box on z = 0, every edge leaving the floor rounded r 5 (a ball at
+/// each top corner), a blind hole r 1.5 drilled 10 along x into the end wall's top round at
+/// z = 17.5, its mouth wholly on the round (z 16 to 19, clear of its contact lines z = 15 and
+/// x = 45). With the hole the rounds do not go back on, so the move is made again with the hole
+/// filled: the wall moves out and in 2 with its rounds and balls, the hole drilled again to its
+/// floor, and the balls and their edges keep their names. The volume changes by the distance
+/// times the box's section across x (60 x 20 less its two top corners, each rounded r 5:
+/// 25 (1 - pi / 4) each) less the hole's disc, which lies wholly inside it.
+#[test]
+#[allow(clippy::disallowed_methods)] // face and edge picks, not ops geometry
+fn a_drilled_wall_between_ball_corners_moves_and_keeps_its_rounds() {
+    use solidcore::geom::attribute::{Attribute, Behavior};
+    use solidcore::surface::surface::SurfaceKind;
+    use solidcore::topology::face::p2::surface;
+    use solidcore::topology::topology_traverser::face_edges;
+    use solidcore::EntityRef;
+
+    fn balls(b: &solidcore::Brep) -> Vec<solidcore::FaceId> {
+        b.face_list()
+            .iter()
+            .copied()
+            .filter(|&f| {
+                surface(b, f)
+                    .unwrap()
+                    .is_some_and(|s| matches!(s.kind(), SurfaceKind::BallPatch(_)))
+            })
+            .collect()
+    }
+    // the codes on the balls (20001) and on their edges (20002), sorted
+    fn names(body: &Body) -> (Vec<Option<i64>>, Vec<Option<i64>>) {
+        let b = body.lock();
+        let (mut faces, mut edges) = (Vec::new(), Vec::new());
+        for f in balls(&b) {
+            faces.push(
+                b.find_attribute(EntityRef::Face(f), 20001)
+                    .and_then(Attribute::long_value),
+            );
+            for e in face_edges(&b, f).unwrap() {
+                edges.push(
+                    b.find_attribute(EntityRef::Edge(e), 20002)
+                        .and_then(Attribute::long_value),
+                );
+            }
+        }
+        faces.sort_unstable();
+        edges.sort_unstable();
+        (faces, edges)
+    }
+
+    all_fixes();
+    let every: (Vec<Option<i64>>, Vec<Option<i64>>) =
+        ((1..=4).map(Some).collect(), (1..=12).map(Some).collect());
+    let section = 60.0 * 20.0 - 2.0 * 25.0 * (1.0 - PI / 4.0) - PI * 1.5 * 1.5;
+    for distance in [2.0, -2.0] {
+        let part = make_box([-50.0, -30.0, 0.0], [100.0, 60.0, 20.0]).unwrap();
+        let edges: Vec<usize> = [
+            [50.0, 30.0, 10.0],
+            [50.0, -30.0, 10.0],
+            [-50.0, 30.0, 10.0],
+            [-50.0, -30.0, 10.0],
+            [50.0, 0.0, 20.0],
+            [-50.0, 0.0, 20.0],
+            [0.0, 30.0, 20.0],
+            [0.0, -30.0, 20.0],
+        ]
+        .into_iter()
+        .map(|p| edge_at(&part, p))
+        .collect();
+        blend(&part, Blend::Round, &edges, &[5.0; 8], &[], Corners::Filled).unwrap();
+        let drill = crate::sweep::extrude(
+            &[crate::sweep::Curve::Arc {
+                center: [40.0, 0.0, 17.5],
+                axis: [1.0, 0.0, 0.0],
+                reference: [0.0, 1.0, 0.0],
+                radius: 1.5,
+                start: 0.0,
+                end: 2.0 * PI,
+            }],
+            [1.0, 0.0, 0.0],
+            11.0,
+            0.0,
+            crate::sweep::DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let body = crate::boolean::boolean(part, drill, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        {
+            let mut b = body.lock();
+            let mut edge_code = 0;
+            for (n, f) in balls(&b).into_iter().enumerate() {
+                let code = i64::try_from(n).unwrap() + 1;
+                b.add_attribute(
+                    EntityRef::Face(f),
+                    Attribute::long(20001, code, Behavior::Copy),
+                )
+                .unwrap();
+                for e in face_edges(&b, f).unwrap() {
+                    edge_code += 1;
+                    b.add_attribute(
+                        EntityRef::Edge(e),
+                        Attribute::long(20002, edge_code, Behavior::Copy),
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        assert_eq!(names(&body), every, "{distance}: before");
+        let before = volume(&body);
+        let o = order(&body);
+        let wall = face(&body, &o, |bx| {
+            (bx.min().x - 50.0).abs() < 1e-9 && (bx.max().x - 50.0).abs() < 1e-9
+        });
+        offset_faces(&body, &o, &[wall], distance)
+            .unwrap_or_else(|e| panic!("{distance}: the wall moves: {e}"));
+        let report = body.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{distance}: {}", report.text);
+        assert!(body.is_manifold_solid().unwrap(), "{distance}");
+        let (got, want) = (volume(&body), before + distance * section);
+        assert!(
+            rel(got, want) < 1e-9,
+            "{distance}: volume {got:.13}, want {want:.13}"
+        );
+        assert_eq!(names(&body), every, "{distance}");
+    }
+}
+
 /// #26774: the body the app hands the kernel for the issue's script
 /// (`data/issue_26774_plate_with_touching_bosses_from_the_app.smb`: a closed spline outline
 /// extruded 1, and two R0.24 x 0.48 bosses on its top whose sides come within 1e-5 of each
@@ -25693,4 +25822,54 @@ fn a_balls_hollow_stays_unless_a_face_moves_over_it() {
         );
         assert_eq!(b.counts().unwrap()[0], faces, "{what}");
     }
+}
+
+/// solidcore#3516: the same box with a slot through its end wall's top round (y -2 to 2, 6 deep),
+/// so that the wall's rounds are two groups. The wall moves out and in 2; the volume changes by the
+/// distance times the section, 60 x 20 less the slot's 4 x 6 and the two rounded corners.
+#[test]
+fn a_slotted_wall_between_ball_corners_moves_and_keeps_its_rounds() {
+    all_fixes();
+    let section = 60.0 * 20.0 - 24.0 - 2.0 * 25.0 * (1.0 - PI / 4.0);
+    let mut wrong = Vec::new();
+    for distance in [2.0, -2.0] {
+        let part = make_box([-50.0, -30.0, 0.0], [100.0, 60.0, 20.0]).unwrap();
+        let edges: Vec<usize> = [
+            [50.0, 30.0, 10.0],
+            [50.0, -30.0, 10.0],
+            [-50.0, 30.0, 10.0],
+            [-50.0, -30.0, 10.0],
+            [50.0, 0.0, 20.0],
+            [-50.0, 0.0, 20.0],
+            [0.0, 30.0, 20.0],
+            [0.0, -30.0, 20.0],
+        ]
+        .into_iter()
+        .map(|p| edge_at(&part, p))
+        .collect();
+        blend(&part, Blend::Round, &edges, &[5.0; 8], &[], Corners::Filled).unwrap();
+        let slot = make_box([-60.0, -2.0, 14.0], [120.0, 4.0, 10.0]).unwrap();
+        let body = crate::boolean::boolean(part, slot, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let (before, faces) = (volume(&body), order(&body).faces.len());
+        let o = order(&body);
+        let wall = face(&body, &o, |bx| {
+            (bx.min().x - 50.0).abs() < 1e-9 && (bx.max().x - 50.0).abs() < 1e-9
+        });
+        if let Err(e) = offset_faces(&body, &o, &[wall], distance) {
+            wrong.push(format!("{distance}: {e}"));
+            continue;
+        }
+        let (got, want) = (volume(&body), before + distance * section);
+        let report = body.check(crate::CheckLevel::All).unwrap();
+        if rel(got, want) > 1e-9 || !report.is_valid() || order(&body).faces.len() != faces {
+            wrong.push(format!(
+                "{distance}: {got} with {} faces, not {want} with {faces}; {}",
+                order(&body).faces.len(),
+                report.text
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
