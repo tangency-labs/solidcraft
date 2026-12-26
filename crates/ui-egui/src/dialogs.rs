@@ -1071,7 +1071,8 @@ pub struct Dialog {
     sheet_corners: bool,
     /// The saved edges of an edited Fillet or Chamfer that no longer exist, at the points they were
     /// picked at (#26245). They are not in `inputs[0]` and are never sent: the Edges list shows them
-    /// first, in red, each removable, and OK asks to drop them before it applies.
+    /// first, in red, each removable, and OK asks to drop them before it applies. The saved faces of
+    /// an edited Rebuild Surface that no longer exist are listed the same way ([`lists_missing`]).
     pub(crate) missing_edges: Vec<Vec3>,
     /// The bodies an edited pattern or Mirror copies that no longer exist (#37850). Held as an
     /// edited Fillet's missing edges are: not in `inputs[0]`, never sent, first in the Objects list.
@@ -1316,10 +1317,15 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
         let edited = (id == "timeline.redefine" && reply["rolled_back"] != json!(true))
             .then(|| crate::tools::result_note(&reply).map(str::to_string))
             .flatten();
+        let feature = reply.get("feature").and_then(Value::as_u64);
         app.command_completed(&id, Ok(reply))?;
+        // How far a rebuilt surface's faces can have moved, for a new feature and an edited one.
+        let rebuilt = feature
+            .filter(|_| matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::Rebuild { .. })))
+            .and_then(|id| crate::dialogs_surface::rebuild_status(app, id));
         if let Some(error) = failed {
             app.set_localized_status(tr!("ui.kept_failed_feature", error = &crate::i18n::tr_diagnostic(&error)), true);
-        } else if let Some(why) = stop.or(offset).or(edited) {
+        } else if let Some(why) = stop.or(offset).or(edited).or(rebuilt) {
             app.set_status(why, false);
         }
     }
@@ -4041,6 +4047,8 @@ impl Dialog {
         let chain = matches!(self.kind, Kind::Fillet { chain: true, .. });
         if is_fillet && !add {
             self.picked_edges.clear();
+        }
+        if self.active == 0 && !add && lists_missing(&self.kind) {
             self.missing_edges.clear();
         }
         if self.active == 0 && !add {
@@ -4268,10 +4276,10 @@ impl Dialog {
     }
 
     /// How many rows of missing saved picks come first in input `i`'s list: a Fillet's or
-    /// Chamfer's edges (#26245), a pattern's or Mirror's bodies (#37850).
+    /// Chamfer's edges (#26245), a Rebuild Surface's faces, a pattern's or Mirror's bodies (#37850).
     fn missing_rows(&self, i: usize) -> usize {
         match (i, &self.kind) {
-            (0, Kind::Fillet { .. }) => self.missing_edges.len(),
+            (0, kind) if lists_missing(kind) => self.missing_edges.len(),
             (0, kind) if is_pattern(kind) && self.inputs.first().is_some_and(|inp| inp.accept & BODIES != 0) => self.missing_bodies.len(),
             _ => 0,
         }
@@ -4281,7 +4289,7 @@ impl Dialog {
     /// with missing picks goes when the last of them does.
     pub(crate) fn remove_missing(&mut self, row: usize) {
         if row < self.missing_rows(0) {
-            if matches!(self.kind, Kind::Fillet { .. }) {
+            if lists_missing(&self.kind) {
                 self.missing_edges.remove(row);
             } else {
                 self.missing_bodies.remove(row);
@@ -6705,15 +6713,15 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
         let faces = if i == 0 && show_list { shell.as_deref() } else { None };
         let listing = (show_list && faces.is_none()).then(|| pick_list::Listing::get(d, s, i, inp));
         let gone = if show_list { missing } else { 0 };
-        let fillet = matches!(d.kind, Kind::Fillet { .. });
+        let at_points = lists_missing(&d.kind);
         let item_at = |index: usize| {
             let index = index.checked_sub(gone)?;
             faces.and_then(|rows| rows.get(index)).or_else(|| listing.as_ref()?.item(index, &inp.items))
         };
         let label_at = |index: usize| {
             if index < gone {
-                return if fillet {
-                    d.missing_edges.get(index).map(|point| missing_edge_label(s, *point)).unwrap_or_default()
+                return if at_points {
+                    d.missing_edges.get(index).map(|point| missing_label(s, &d.kind, *point)).unwrap_or_default()
                 } else {
                     d.missing_bodies.get(index).cloned().unwrap_or_default()
                 };
@@ -6727,7 +6735,7 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
             }
         };
         let detail_at = |index: usize| {
-            if index < gone && !fillet {
+            if index < gone && !at_points {
                 return Some(tr!("ui.object_gone").to_string());
             }
             item_at(index).and_then(|item| selection_row_parts(s, names, d, inp, item).1)
@@ -7192,13 +7200,33 @@ fn command_disabled(app: &SolveApp, d: &Dialog, error: &str) -> bool {
 /// and applies.
 pub(crate) const MISSING_EDGES: &str = "some saved edges no longer exist";
 
+/// Whether the window lists saved picks that no longer exist apart ([`Dialog::missing_edges`]):
+/// a Fillet's or Chamfer's edges, a Rebuild Surface's faces.
+fn lists_missing(kind: &Kind) -> bool {
+    lists_missing_faces(kind) || matches!(kind, Kind::Fillet { .. })
+}
+
+/// Whether those picks are faces.
+fn lists_missing_faces(kind: &Kind) -> bool {
+    matches!(kind, Kind::Surface(crate::dialogs_surface::Surf::Rebuild { .. }))
+}
+
+/// A missing saved pick's row: [`missing_edge_label`], or the same for a face.
+fn missing_label(s: &Session, kind: &Kind, p: Vec3) -> String {
+    if !lists_missing_faces(kind) {
+        return missing_edge_label(s, p);
+    }
+    let at = [p.x, p.y, p.z].map(|v| crate::length_input::shown(&s.doc, v)).join(", ");
+    tr!("ui.rebuild_missing_face", point = &at)
+}
+
 /// OK's refusal while an edited pattern or Mirror still lists bodies that no longer exist
 /// (#37850), shown and answered as [`MISSING_EDGES`] is.
 pub(crate) const MISSING_BODIES: &str = "some objects no longer exist";
 
 /// Why OK has to ask first: the dialog lists saved picks that no longer exist.
 fn missing_refusal(d: &Dialog) -> Option<&'static str> {
-    (d.missing_rows(0) > 0).then_some(if matches!(d.kind, Kind::Fillet { .. }) { MISSING_EDGES } else { MISSING_BODIES })
+    (d.missing_rows(0) > 0).then_some(if lists_missing(&d.kind) { MISSING_EDGES } else { MISSING_BODIES })
 }
 
 /// A missing saved edge's row in the Edges list: where it was picked, in the design's length unit.
@@ -7244,6 +7272,10 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
     // says which features may need a core.
     if let Some(note) = parting_draft_core_note(app, d) {
         render_region(ui, [Field::content("may_need_core", Content::Note(&note))]);
+    }
+    // A Rebuild Surface says how far its faces can have moved, before OK.
+    if let Some(note) = crate::dialogs_surface::rebuild_note(app, d) {
+        render_region(ui, [Field::status("rebuild_within", &note)]);
     }
     if let Some(error) = d.error.as_ref().or(app.preview.error.as_ref()).cloned() {
         // "Select the curves to offset first" is not a failure: nothing is picked yet. The header hint
@@ -7297,12 +7329,16 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
             let mut drop = false;
             let rect = if error == MISSING_EDGES {
                 let count = d.missing_edges.len().to_string();
-                let message = tr!("ui.fillet_missing_edges", count = &count);
+                let (message, drop_label) = if lists_missing_faces(&d.kind) {
+                    (tr!("ui.rebuild_missing_faces", count = &count), tr!("ui.rebuild_drop_missing_faces"))
+                } else {
+                    (tr!("ui.fillet_missing_edges", count = &count), tr!("ui.fillet_drop_missing_edges"))
+                };
                 render_region(
                     ui,
                     [
                         Field::hint("missing_edges", &message).target("dialog:missing_edges"),
-                        Field::action("drop_missing_edges", tr!("ui.fillet_drop_missing_edges"), true, &mut drop).target("dialog:drop_missing_edges"),
+                        Field::action("drop_missing_edges", drop_label, true, &mut drop).target("dialog:drop_missing_edges"),
                     ],
                 )
             } else {
@@ -14655,6 +14691,15 @@ pub(crate) fn named_refill_on_body(s: &Session, body: &str, name: &str, point: V
     named_refill_in(s, Some(body), name, point, false, true)
 }
 
+/// The face `name` on `body` for a window that sends its pick back: at the `saved` point while the
+/// engine still reads that as this face alone, else at a point that picks it where it is now.
+pub(crate) fn named_face_pick(s: &Session, body: &str, name: &str, saved: Vec3) -> Option<Sel> {
+    let st = s.model.state();
+    let source = st.body(body)?;
+    let (index, point) = solidcraft_engine::doc::naming::sole_face_pick_on_body(&st, body, name, saved)?;
+    world_sel(s, &st, source, index, point, false)
+}
+
 fn named_refill_in(s: &Session, body: Option<&str>, name: &str, point: Vec3, edge: bool, strict: bool) -> Option<Sel> {
     use solidcraft_engine::doc::naming;
 
@@ -17604,6 +17649,12 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 .or_else(|| crate::dialogs_surface::for_feature(app, other, &feature_frame(s, f.component), &f.face_names))?;
             let mut d = Dialog::new(kind, inputs);
             d.extra = extra;
+            // A saved face that is gone is listed apart, as a Fillet's edges are: OK never sends
+            // another face for it unasked.
+            d.missing_edges = crate::dialogs_surface::lost_rebuild_faces(s, other, &f.face_names);
+            if !d.missing_edges.is_empty() {
+                d.listed = Some(0);
+            }
             // A path along a body's edges shows the edges the feature's stored names find (#35212).
             if let FeatureKind::SurfaceSweep { path_body: Some(body), .. } = other
                 && let Some(inp) = d.inputs.get_mut(1)

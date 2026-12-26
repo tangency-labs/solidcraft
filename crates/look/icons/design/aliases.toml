@@ -11,6 +11,7 @@ surface_sweep = { master = "sweep", accent = "surface" }
 surface_loft = { master = "loft", accent = "surface" }
 surface_fillet = { master = "fillet", accent = "surface" }
 surface_patch = { master = "patch", accent = "surface" }
+surface_rebuild = { master = "rebuild_surface", accent = "surface" }
 surface_stitch = { master = "stitch", accent = "surface" }
 surface_unstitch = { master = "unstitch", accent = "surface" }
 surface_thicken = { master = "thicken", accent = "surface" }

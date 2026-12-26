@@ -1,6 +1,6 @@
 //! Dialogs for the surface tools and face splitting (#19): Surface Extrude, Revolve, Sweep and
 //! Loft, Offset and Ruled Surface, Blend and Boundary Surface, Patch, Stitch, Thicken, Extend, Trim, Untrim,
-//! Fair Surface, Match Surface and Split Face. Each has a live preview and Edit Feature.
+//! Fair Surface, Match Surface, Rebuild Surface and Split Face. Each has a live preview and Edit Feature.
 
 use crate::dialogs::put;
 use crate::dialogs::tool_body::{ToolBody, render};
@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::{
-    AxisRef, Direction, ExtendTo, FaceAt, FeatureKind, Mat, PlaneRef, Position, ProfileSel, RuledCorners, RuledMode, SurfaceFilletType,
+    AxisRef, Direction, ExtendTo, FaceAt, FeatureKind, Mat, NetContinuity, PlaneRef, Position, ProfileSel, RuledCorners, RuledMode, SurfaceFilletType,
 };
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::kernel::{Builds as _, Construction, Continuity};
@@ -86,6 +86,22 @@ crate::dialog_descriptor::dialog_descriptors! {
             FeatureKind::SurfaceMatch { order, .. }) {
             order: Continuity = Continuity::G2 => *order,
         } => json!({"order": order.as_str()});
+        // `continuity`: an index into [`REBUILD_CONTINUITY`]. The tolerance is the start of a new
+        // window in millimetres; [`start`] writes it in the design's unit.
+        Rebuild("surface.rebuild", "cmd.surface_rebuild", [("Faces", FACES, true)],
+            FeatureKind::SurfaceRebuild { degree, spans, tolerance, continuity, .. }) {
+            degree_u: u32 = 3 => degree.u,
+            degree_v: u32 = 3 => degree.v,
+            spans_u: u32 = 4 => spans.u,
+            spans_v: u32 = 4 => spans.v,
+            tolerance: String = format!("{REBUILD_TOLERANCE} mm") => tolerance.to_string(),
+            continuity: usize = 0 => usize::from(matches!(continuity, NetContinuity::G0)),
+        } => json!({
+            "degree": {"u": degree_u, "v": degree_v},
+            "spans": {"u": spans_u, "v": spans_v},
+            "tolerance": tolerance,
+            "continuity": REBUILD_CONTINUITY.get(*continuity).map_or("keep", |(_, word)| *word),
+        });
         Morph("surface.morph", "ui.morph_surface_title", [("Surface or faces", BODIES | FACES, true), ("ui.morph_base_surface", BODIES | FACES, false), ("ui.morph_target_surface", BODIES | FACES, false)],
             FeatureKind::SurfaceMorph { map_mode, scale, tolerance, flip_u, flip_v, swap_uv, keep_original, .. }) {
             map_mode: usize = 0 => usize::from(matches!(map_mode, solidcraft_engine::doc::MorphMapMode::Translate)),
@@ -695,9 +711,40 @@ fn inputs(k: &Surf) -> Vec<SelInput> {
     }
 }
 
+/// Rebuild Surface's Continuity: each choice's label and the command's word for it.
+const REBUILD_CONTINUITY: [(&str, &str); 2] = [("ui.rebuild_keep", "keep"), ("ui.continuity_position", "g0")];
+
+/// The tolerance a new Rebuild Surface window starts with (mm): the machining preset of
+/// `inspect.control_net_check`.
+const REBUILD_TOLERANCE: &str = "0.05";
+
+/// The degrees `surface.rebuild` takes.
+const REBUILD_DEGREES: std::ops::RangeInclusive<u32> = 1..=16;
+
+/// The numbers of spans `surface.rebuild` takes at degree 1. A higher degree takes that many
+/// fewer ([`rebuild_counts_fit`]): a number is never changed by another one.
+const REBUILD_SPANS: std::ops::RangeInclusive<u32> = 1..=4095;
+
+/// The most spans and degree `surface.rebuild` takes together, each way.
+pub(crate) const REBUILD_SPANS_AND_DEGREE: u32 = 4096;
+
+/// Why Rebuild Surface's spans and degrees, along U and along V, are more than the command takes
+/// together, said with the window's own labels before any preview runs.
+fn rebuild_counts_fit(app: &SolveApp, spans: [u32; 2], degree: [u32; 2]) -> Result<(), String> {
+    let labels =
+        [(tr!(app, "ui.rebuild_spans_u"), tr!(app, "ui.rebuild_degree_u")), (tr!(app, "ui.rebuild_spans_v"), tr!(app, "ui.rebuild_degree_v"))];
+    for ((spans, degree), (spans_label, degree_label)) in spans.into_iter().zip(degree).zip(labels) {
+        if spans.saturating_add(degree) > REBUILD_SPANS_AND_DEGREE {
+            let limit = REBUILD_SPANS_AND_DEGREE.to_string();
+            return Err(tr!(app, "ui.rebuild_too_many_spans", spans = spans_label, degree = degree_label, limit = &limit));
+        }
+    }
+    Ok(())
+}
+
 /// The dialog for a surface command.
 pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
-    let k = match id {
+    let mut k = match id {
         "surface.extrude" => Surf::Extrude {
             distance: crate::dialogs::length_default(&app.session, "10"),
             direction: 0,
@@ -729,6 +776,10 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         "solid.split_face" => Surf::SplitFace { direction: None, keep_direction: false },
         _ => Surf::simple_start(id)?.0,
     };
+    // 0.05 mm is a real size: an inch design starts with about as much (0.002 in), not 0.05 in.
+    if let Surf::Rebuild { tolerance, .. } = &mut k {
+        *tolerance = crate::length_input::default(&app.session.doc, REBUILD_TOLERANCE);
+    }
     let i = inputs(&k);
     Some((crate::length_input::defaults(&app.session.doc, Kind::Surface(k)), i))
 }
@@ -752,6 +803,23 @@ pub(crate) fn rows(
         }
         Surf::Match { order } => {
             continuity_row(host, "Continuity", "match_order", order, &Construction::Match.offered());
+        }
+        Surf::Rebuild { degree_u, degree_v, spans_u, spans_v, tolerance, continuity } => {
+            let degree = solidcraft_ui_text::tr_by_id("ui.rebuild_degree_tip");
+            let spans = solidcraft_ui_text::tr_by_id("ui.rebuild_spans_tip");
+            let labels = REBUILD_CONTINUITY.map(|(label, _)| label);
+            enter |= render(
+                host,
+                [
+                    Field::numeric("degree_u", Numeric::Unsigned("ui.rebuild_degree_u", degree_u, REBUILD_DEGREES, 1.0, "")).with_help(degree),
+                    Field::numeric("degree_v", Numeric::Unsigned("ui.rebuild_degree_v", degree_v, REBUILD_DEGREES, 1.0, "")).with_help(degree),
+                    Field::numeric("spans_u", Numeric::Unsigned("ui.rebuild_spans_u", spans_u, REBUILD_SPANS, 1.0, "")).with_help(spans),
+                    Field::numeric("spans_v", Numeric::Unsigned("ui.rebuild_spans_v", spans_v, REBUILD_SPANS, 1.0, "")).with_help(spans),
+                    Field::positive("tolerance", "Tolerance", tolerance, "").with_help(solidcraft_ui_text::tr_by_id("ui.rebuild_tolerance_tip")),
+                    Field::choice("rebuild_continuity", "Continuity", continuity, &labels)
+                        .with_help(solidcraft_ui_text::tr_by_id("ui.rebuild_continuity_tip")),
+                ],
+            );
         }
         Surf::Fillet { radius, trim, extend, ftype } => {
             let labels = SURFACE_FILLET_TYPES.map(|(label, _)| label);
@@ -1238,6 +1306,56 @@ fn body_and_faces(picks: &[Sel]) -> Result<(String, Vec<Value>), String> {
     }
     let faces = picks.face_points().into_iter().map(pt).collect();
     Ok((body, faces))
+}
+
+/// A face saved in a Rebuild Surface feature, on its own body: the face its saved name finds, at
+/// the saved point while that still picks it, so OK on an unchanged window sends what was saved.
+/// Only a face saved without a name is found by its point: where a named face is gone, the face
+/// at its point is another one ([`lost_rebuild_faces`]).
+fn rebuild_face(s: &solidcraft_engine::Session, body: &str, name: Option<&String>, saved: Vec3) -> Option<Sel> {
+    match name.filter(|n| !n.is_empty()) {
+        Some(name) => crate::dialogs::named_face_pick(s, body, name, saved),
+        None => crate::dialogs::face_sel_on(s, Some(body), saved),
+    }
+}
+
+/// The saved faces of an edited Rebuild Surface that no longer exist, at the points they were
+/// picked at. Empty for another feature.
+pub(crate) fn lost_rebuild_faces(s: &solidcraft_engine::Session, kind: &FeatureKind, face_names: &[String]) -> Vec<Vec3> {
+    let FeatureKind::SurfaceRebuild { body, faces, .. } = kind else { return Vec::new() };
+    let lost = |i: usize, saved: Vec3| rebuild_face(s, body.as_ref(), face_names.get(i), saved).is_none();
+    faces.iter().enumerate().filter(|(i, p)| lost(*i, p.0)).map(|(_, p)| p.0).collect()
+}
+
+/// What a Rebuild Surface window says of its preview, or `None` for another window and while the
+/// preview is refused or not built: how far the faces can have moved ([`rebuilt_within`]).
+/// The preview keeps its last report while the next one computes, and it is polled before the
+/// window draws, so `busy` is not set yet in the frame a value changes. The distance is said only
+/// when the preview ran exactly the commands the window gives now.
+pub(crate) fn rebuild_note(app: &SolveApp, d: &crate::dialogs::Dialog) -> Option<String> {
+    if !matches!(d.kind, Kind::Surface(Surf::Rebuild { .. })) || d.error.is_some() || app.preview.error.is_some() {
+        return None;
+    }
+    let mm = app.preview.report.as_ref()?.get(REBUILT_WITHIN)?.as_f64()?;
+    let cmds = crate::dialogs::preview_commands(app, d).ok()?;
+    app.preview.evaluated_for(&cmds, app.session.revision)?;
+    Some(solidcraft_ui_text::format("ui.rebuild_within", &[("distance", &crate::length_input::shown_at_most(&app.session.doc, mm))]))
+}
+
+/// The status line after OK in a new or edited Rebuild Surface `feature`: the same distance as
+/// the window's own line. `None` when the feature was not built (it is past the history marker).
+pub(crate) fn rebuild_status(app: &SolveApp, feature: u64) -> Option<String> {
+    let mm = rebuilt_within(&app.session.model.result(feature)?.state, feature)?;
+    Some(solidcraft_ui_text::format("ui.rebuild_done", &[("distance", &crate::length_input::shown_at_most(&app.session.doc, mm))]))
+}
+
+/// The preview report's key for [`rebuilt_within`].
+pub(crate) const REBUILT_WITHIN: &str = "rebuilt_within_mm";
+
+/// The largest distance (mm) the kernel certifies between a face Rebuild Surface `feature`
+/// rebuilt and the face it was: an upper bound, not a measured distance.
+pub(crate) fn rebuilt_within(state: &solidcraft_engine::doc::ModelState, feature: u64) -> Option<f64> {
+    state.net_edit_report(feature)?.faces.iter().map(|f| f.bound).reduce(f64::max)
 }
 
 /// The body of picked edges (all of one body) and a point on each edge.
@@ -1776,6 +1894,12 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 return Err("pick edges of the target body".into());
             }
             ("surface.match", json!({"body": body, "faces": faces, "target": target, "edges": edges}))
+        }
+        Surf::Rebuild { degree_u, degree_v, spans_u, spans_v, .. } => {
+            need(0, "the faces to rebuild")?;
+            rebuild_counts_fit(app, [*spans_u, *spans_v], [*degree_u, *degree_v])?;
+            let (body, faces) = body_and_faces(items(inputs, 0))?;
+            ("surface.rebuild", json!({"body": body, "faces": faces}))
         }
         Surf::Morph { scale, tolerance, .. } => {
             let (body, faces) = body_and_faces(items(inputs, 0))?;
@@ -2453,6 +2577,11 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 extra.insert("direction".into(), pt(solidcraft_engine::doc::apply_vector(frame, d.0)));
             }
             return Some((Kind::Surface(k), ins, extra));
+        }
+        FeatureKind::SurfaceRebuild { body, faces, .. } => {
+            // A face that is gone is listed as missing ([`lost_rebuild_faces`]), and OK asks first.
+            let faces = faces.iter().enumerate().filter_map(|(i, p)| rebuild_face(s, body.as_ref(), face_names.get(i), p.0)).collect();
+            (Surf::simple_restore(kind)?, vec![faces])
         }
         FeatureKind::SurfaceFair { body, faces, .. } | FeatureKind::SurfaceMatch { body, faces, .. } => {
             let source = if faces.is_empty() {

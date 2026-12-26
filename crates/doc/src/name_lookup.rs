@@ -2329,6 +2329,21 @@ impl FaceHit {
     pub fn exact_pick(&self, st: &ModelState, p: Vec3) -> Option<Vec3> {
         exact_pick_on(st.bodies.get(self.body)?, self.face, p)
     }
+
+    /// Where a pick `p` saved for the face found again picks that face and no other, as a command
+    /// that edits one face reads it ([`crate::appearance::one_face_at`]): `p` itself while it does.
+    /// Else [`exact_pick`](Self::exact_pick), which keeps a `p` on an edge the face shares with
+    /// another; there the face's point near `p` that is clear of its edges, or one inside it.
+    /// `None` when none of them picks the face alone, or the body is gone.
+    pub fn sole_pick(&self, st: &ModelState, p: Vec3) -> Option<Vec3> {
+        let b = st.bodies.get(self.body)?;
+        let alone = |q: &Vec3| crate::appearance::one_face_at(b, *q) == Ok(self.face);
+        Some(p)
+            .filter(alone)
+            .or_else(|| self.exact_pick(st, p).filter(alone))
+            .or_else(|| Some(self.pick_point(st, p)).filter(alone))
+            .or_else(|| b.body.point_inside_face(self.face).ok().filter(alone))
+    }
 }
 
 /// [`FaceHit::exact_pick`] for face `face` of body `b`.

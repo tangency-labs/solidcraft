@@ -3834,6 +3834,303 @@ fn match_surface_dialog_defaults_picks_and_edit_values() {
     assert_eq!(cmds[0].1, json!({"body":"Sheet", "faces":[], "target":"Target", "edges":[[5.0,0.0,0.0]], "order":"g3"}));
 }
 
+/// A sheet of one B-spline face for Rebuild Surface: the wave through (0, 0), (20, 10), (40, 0)
+/// and (60, 10), pulled up 40 mm, with a point on its first crest.
+fn wavy_sheet() -> (SolveApp, Vec3) {
+    let mut app = app_with(json!([
+        {"command": "sketch.create", "params": {"plane": "XY", "name": "Wave"}},
+        {"command": "sketch.spline.fit_point", "params": {"points": [[0, 0], [20, 10], [40, 0], [60, 10]]}},
+        {"command": "sketch.finish", "params": {}},
+    ]));
+    let curve = app.session.doc.sketch(app.session.doc.features[0].id).unwrap().curves[0].id.clone();
+    app.session.execute("surface.extrude", &json!({"sketch": "Wave", "curves": [curve], "distance": 40, "body_name": "Sheet"})).unwrap();
+    (app, Vec3::new(20.0, 10.0, 20.0))
+}
+
+/// The wavy sheet's one face, picked at its crest. The drawn facets pass a little beside that point.
+fn crest_face(crest: Vec3) -> Sel {
+    Sel::Face { body: "Sheet".into(), index: 0, point: crest }
+}
+
+/// Rebuild Surface sends what its window shows, every value every time: a new one's start values,
+/// each value changed on its own, and Continuity as the command's words. It takes faces only, of
+/// one body, and says what to pick when there are none.
+#[test]
+fn rebuild_surface_dialog_defaults_picks_and_values() {
+    use crate::dialogs_surface::Surf;
+    let (mut app, crest) = wavy_sheet();
+    let face = crest_face(crest);
+    let mut d = start(&mut app, vec![face.clone()], "surface.rebuild");
+    assert_eq!(d.inputs.len(), 1);
+    assert_eq!(d.inputs[0].accept, crate::selection::FACES);
+    assert_eq!(d.inputs[0].items, vec![face]);
+    let (id, sent) = apply_commands(&app, &d).unwrap().remove(0);
+    assert_eq!(id, "surface.rebuild");
+    let first = json!({"body": "Sheet", "faces": [[20.0, 10.0, 20.0]], "degree": {"u": 3, "v": 3}, "spans": {"u": 4, "v": 4},
+        "tolerance": "0.05 mm", "continuity": "keep"});
+    assert_eq!(sent, first);
+
+    type Set = fn(&mut Surf);
+    let changes: [(&str, serde_json::Value, Set); 6] = [
+        ("/degree/u", json!(5), |k| {
+            if let Surf::Rebuild { degree_u, .. } = k {
+                *degree_u = 5
+            }
+        }),
+        ("/degree/v", json!(2), |k| {
+            if let Surf::Rebuild { degree_v, .. } = k {
+                *degree_v = 2
+            }
+        }),
+        ("/spans/u", json!(12), |k| {
+            if let Surf::Rebuild { spans_u, .. } = k {
+                *spans_u = 12
+            }
+        }),
+        ("/spans/v", json!(1), |k| {
+            if let Surf::Rebuild { spans_v, .. } = k {
+                *spans_v = 1
+            }
+        }),
+        ("/tolerance", json!("0.2 mm"), |k| {
+            if let Surf::Rebuild { tolerance, .. } = k {
+                *tolerance = "0.2 mm".into()
+            }
+        }),
+        ("/continuity", json!("g0"), |k| {
+            if let Surf::Rebuild { continuity, .. } = k {
+                *continuity = 1
+            }
+        }),
+    ];
+    for (at, value, set) in changes {
+        let mut changed = d.clone();
+        let Kind::Surface(k) = &mut changed.kind else { panic!("expected the Rebuild Surface dialog") };
+        set(k);
+        let mut expected = first.clone();
+        *expected.pointer_mut(at).unwrap() = value;
+        assert_eq!(apply_commands(&app, &changed).unwrap()[0].1, expected, "{at}");
+    }
+
+    d.inputs[0].items.push(Sel::Face { body: "Other".into(), index: 0, point: Vec3::ZERO });
+    assert_eq!(apply_commands(&app, &d).unwrap_err(), "pick faces of one body");
+    d.inputs[0].items.clear();
+    assert_eq!(apply_commands(&app, &d).unwrap_err(), "select the faces to rebuild first");
+}
+
+/// The tolerance a new Rebuild Surface starts with is a real size, so an inch design starts with
+/// about as much (0.05 mm is 0.00197 in), not with 0.05 in; a bare number typed there is inches.
+#[test]
+fn rebuild_surface_tolerance_is_a_length_in_the_design_unit() {
+    let (mut app, crest) = wavy_sheet();
+    app.session.execute("document.units", &json!({"units": "in"})).unwrap();
+    let face = crest_face(crest);
+    let mut d = start(&mut app, vec![face], "surface.rebuild");
+    assert_eq!(apply_commands(&app, &d).unwrap()[0].1["tolerance"], json!("0.002 in"));
+    let Kind::Surface(crate::dialogs_surface::Surf::Rebuild { tolerance, .. }) = &mut d.kind else { panic!("expected the Rebuild Surface dialog") };
+    *tolerance = "0.1".into();
+    let sent = apply_commands(&app, &d).unwrap().remove(0).1;
+    let mm = app.session.doc.eval(sent["tolerance"].as_str().unwrap(), ValueKind::Length).unwrap();
+    assert!((mm - 2.54).abs() < 1e-9, "{sent}");
+}
+
+/// Edit Feature of a Rebuild Surface: OK on the unchanged window leaves the feature exactly as it
+/// was saved, whichever Continuity it has, and one value changed changes that value alone. The
+/// status after OK gives the distance the engine reports for the feature.
+#[test]
+fn rebuild_surface_reopens_with_its_saved_values() {
+    use crate::dialogs_surface::Surf;
+    use solidcraft_engine::doc::{FeatureKind, NetCounts};
+    for continuity in ["keep", "g0"] {
+        let (mut app, crest) = wavy_sheet();
+        let made = app
+            .session
+            .execute(
+                "surface.rebuild",
+                &json!({"body": "Sheet", "faces": [[crest.x, crest.y, crest.z]], "degree": {"u": 3, "v": 2}, "spans": {"u": 8, "v": 3},
+                    "tolerance": "0.5 mm", "continuity": continuity}),
+            )
+            .unwrap();
+        let id = made["feature"].as_u64().unwrap();
+        let saved = app.session.doc.feature(id).unwrap().kind.clone();
+
+        app.edit_feature(id);
+        let d = app.dialog.take().unwrap();
+        let (command, params) = apply_commands(&app, &d).unwrap().remove(0);
+        assert_eq!((command.as_str(), &params["command"]), ("timeline.redefine", &json!("surface.rebuild")), "{params}");
+        crate::dialogs::run_dialog(&mut app, &d).unwrap();
+        assert_eq!(app.session.doc.feature(id).unwrap().kind, saved, "{continuity}: an unchanged OK");
+
+        app.edit_feature(id);
+        let mut d = app.dialog.take().unwrap();
+        let Kind::Surface(Surf::Rebuild { spans_v, .. }) = &mut d.kind else { panic!("expected the Rebuild Surface dialog") };
+        *spans_v = 5;
+        crate::dialogs::run_dialog(&mut app, &d).unwrap();
+        let mut expected = saved;
+        let FeatureKind::SurfaceRebuild { spans, .. } = &mut expected else { panic!("a Rebuild Surface") };
+        *spans = NetCounts { u: 8, v: 5 };
+        assert_eq!(app.session.doc.feature(id).unwrap().kind, expected, "{continuity}: one value changed");
+
+        let bound = app.session.model.result(id).unwrap().state.net_edit_report(id).unwrap().faces[0].bound;
+        let said = crate::dialogs_surface::rebuild_status(&app, id).unwrap();
+        assert!(said.contains(&crate::length_input::shown_at_most(&app.session.doc, bound)), "{said}: {bound}");
+    }
+}
+
+/// A saved face whose name is gone never becomes the face that lies at its point now: Edit Feature
+/// lists it as missing, OK asks for a new pick and changes nothing, and a face picked instead
+/// (with the missing one removed) is what OK then sends.
+#[test]
+fn rebuild_surface_lists_a_saved_face_that_is_gone_and_asks_for_a_new_pick() {
+    use solidcraft_engine::doc::FeatureKind;
+    let mut h = crate::scenario::Harness::new();
+    let (mut app, crest) = wavy_sheet();
+    let made = app
+        .session
+        .execute(
+            "surface.rebuild",
+            &json!({"body": "Sheet", "faces": [[crest.x, crest.y, crest.z]], "degree": {"u": 3, "v": 2}, "spans": {"u": 8, "v": 3}, "tolerance": "0.5 mm"}),
+        )
+        .unwrap();
+    let id = made["feature"].as_u64().unwrap();
+    // As after an upstream edit that put another face where the picked one was.
+    let feature = app.session.doc_mut().feature_mut(id).unwrap();
+    assert_eq!(feature.face_names.len(), 1, "the feature names its face: {:?}", feature.face_names);
+    feature.face_names[0] = "F99:gone".into();
+    let saved = feature.kind.clone();
+    *h.app = app;
+
+    h.app.edit_feature(id);
+    h.frames(4);
+    let d = h.app.dialog.as_ref().expect("the window opens");
+    assert_eq!((d.inputs[0].items.len(), d.missing_edges.as_slice()), (0, [crest].as_slice()), "not the face at that point now");
+    assert_eq!(d.listed, Some(0), "the list opens to show it");
+    // With no face left OK waits for a pick: a click on it changes nothing.
+    h.step(&json!({"widget": "OK"})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_ref().expect("the window stays open");
+    assert_eq!((d.error.as_deref(), d.missing_edges.len()), (None, 1));
+    assert_eq!(h.app.session.doc.feature(id).unwrap().kind, saved, "nothing changed");
+
+    // With a new pick beside the missing one OK asks first.
+    let again = Vec3::new(crest.x, crest.y, 10.0);
+    h.app.dialog.as_mut().unwrap().inputs[0].items.push(Sel::Face { body: "Sheet".into(), index: 0, point: again });
+    for _ in 0..200 {
+        h.frames(1);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        if h.app.dialog.as_ref().is_none_or(|d| d.error.is_some()) {
+            break;
+        }
+    }
+    let d = h.app.dialog.as_mut().expect("the window stays open");
+    assert_eq!(d.error.as_deref(), Some(crate::dialogs::MISSING_EDGES));
+    d.remove_missing(0);
+    assert_eq!(d.error, None);
+    assert_eq!(h.app.session.doc.feature(id).unwrap().kind, saved, "still nothing changed");
+    let d = h.app.dialog.take().unwrap();
+    crate::dialogs::run_dialog(&mut h.app, &d).unwrap();
+    let after = h.app.session.doc.feature(id).unwrap();
+    let FeatureKind::SurfaceRebuild { faces, .. } = &after.kind else { panic!("a Rebuild Surface") };
+    assert_eq!(faces.len(), 1);
+    assert!(faces[0].0.dist(again) < 1e-9, "{faces:?}");
+    assert_ne!(after.face_names, ["F99:gone"], "the new pick has its own name");
+}
+
+/// A named face that moved less than the drawing tolerance off its saved point, onto which another
+/// face of the body moved: the window sends a point on the named face, not the saved one, which
+/// the engine would read as the other face.
+#[test]
+fn a_saved_point_that_picks_another_face_now_is_not_sent_for_the_named_face() {
+    use solidcraft_engine::doc::{appearance::one_face_at, naming};
+    let mut app = app_with(json!([]));
+    app.session.execute("solid.box", &json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 0.005, "body_name": "Leaf"})).unwrap();
+    let st = app.session.model.state();
+    let leaf = st.body("Leaf").unwrap();
+    let (top, bottom) = (Vec3::new(4.0, 5.0, 0.005), Vec3::new(4.0, 5.0, 0.0));
+    assert!(top.dist(bottom) < leaf.display_tol(), "both faces lie within the drawing tolerance");
+    let index = one_face_at(leaf, top).unwrap();
+    assert_ne!(one_face_at(leaf, bottom), Ok(index));
+    let name = naming::face_names(leaf)[index].clone();
+    let picked = |saved: Vec3| match crate::dialogs::named_face_pick(&app.session, "Leaf", &name, saved) {
+        Some(Sel::Face { index, point, .. }) => (index, point),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(picked(top), (index, top), "a saved point on its own face stays");
+    let (found, point) = picked(bottom);
+    assert_eq!((found, one_face_at(leaf, point)), (index, Ok(index)), "{point:?}");
+    // On an edge the named face shares now, the saved point picks neither face alone.
+    let edge = Vec3::new(4.0, 0.0, 0.005);
+    assert!(one_face_at(leaf, edge).is_err());
+    let (found, point) = picked(edge);
+    assert_eq!((found, one_face_at(leaf, point)), (index, Ok(index)), "{point:?}");
+}
+
+/// Spans and degree are at most 4096 together: the window says so itself, with its own labels,
+/// changes neither number, and takes the largest pair the command takes.
+#[test]
+fn rebuild_surface_says_when_spans_and_degree_are_too_many_together() {
+    use crate::dialogs_surface::{REBUILD_SPANS_AND_DEGREE, Surf};
+    let (mut app, crest) = wavy_sheet();
+    let mut d = start(&mut app, vec![crest_face(crest)], "surface.rebuild");
+    let mut sent = |spans: [u32; 2], degree: [u32; 2]| {
+        let Kind::Surface(Surf::Rebuild { degree_u, degree_v, spans_u, spans_v, .. }) = &mut d.kind else {
+            panic!("expected the Rebuild Surface dialog")
+        };
+        (*spans_u, *spans_v, *degree_u, *degree_v) = (spans[0], spans[1], degree[0], degree[1]);
+        apply_commands(&app, &d).map(|c| c[0].1["spans"].clone())
+    };
+    let most = REBUILD_SPANS_AND_DEGREE - 16;
+    assert_eq!(sent([most, 4], [16, 3]).unwrap(), json!({"u": most, "v": 4}));
+    assert_eq!(sent([4095, 4], [16, 3]).unwrap_err(), "Spans U plus Degree U can be at most 4096. Use fewer spans.");
+    assert_eq!(sent([4, most + 1], [3, 16]).unwrap_err(), "Spans V plus Degree V can be at most 4096. Use fewer spans.");
+
+    // The command draws the line at the same place (it reads its numbers before the body).
+    let mut refusal = |spans: u32| {
+        let params = json!({"body": "None", "faces": [[0, 0, 0]], "degree": {"u": 16, "v": 3}, "spans": {"u": spans, "v": 4}, "tolerance": "1 mm"});
+        app.session.execute("surface.rebuild", &params).unwrap_err().to_string()
+    };
+    assert!(refusal(most + 1).contains("4096"), "{}", refusal(most + 1));
+    assert!(!refusal(most).contains("4096"), "{}", refusal(most));
+}
+
+/// The distance a Rebuild Surface window shows is for the values it shows: a changed value takes
+/// it away at once, before the preview has even seen the change, and the new preview brings the
+/// new one. The preview's own report stays meanwhile, as other windows read it.
+#[test]
+fn rebuild_surface_hides_its_distance_until_the_preview_has_the_new_values() {
+    use crate::dialogs_surface::{Surf, rebuild_note};
+    fn set(h: &mut crate::scenario::Harness, spans: u32, within: &str) {
+        let Some(Kind::Surface(Surf::Rebuild { spans_u, tolerance, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else {
+            panic!("expected the Rebuild Surface dialog")
+        };
+        *spans_u = spans;
+        *tolerance = within.into();
+    }
+    let before = "The surface moves by at most 0.0533 mm";
+    let after = "The surface moves by at most 0.675 mm";
+    let mut h = crate::scenario::Harness::new();
+    let (app, crest) = wavy_sheet();
+    *h.app = app;
+    let face = crest_face(crest);
+    start(&mut h.app, vec![face], "surface.rebuild");
+    set(&mut h, 8, "0.5 mm");
+    wait_feature_preview(&mut h);
+    assert!(h.widget(before).is_some(), "the built preview's distance is shown");
+
+    // As in the frame a value is typed: the window has it, the preview was polled before.
+    set(&mut h, 4, "1 mm");
+    assert!(!h.app.preview.busy && h.app.preview.report.is_some());
+    assert_eq!(rebuild_note(&h.app, h.app.dialog.as_ref().unwrap()), None);
+    // The next frame starts the new preview, whose result can only come in a later one.
+    h.frame();
+    assert!(h.app.preview.busy && h.app.preview.report.is_some());
+    assert!(h.widget(before).is_none(), "the old distance is hidden while the preview is working");
+
+    wait_feature_preview(&mut h);
+    assert!(h.widget(after).is_some(), "the new preview's distance is shown");
+    assert!(h.widget(before).is_none());
+}
+
 /// A Fair tolerance is a length: a bare value follows the design unit on OK, like Stitch's.
 #[test]
 fn fair_surface_tolerance_is_a_length_in_the_design_unit() {
