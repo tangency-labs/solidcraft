@@ -1,6 +1,7 @@
 //! Exact Bernstein composition of a rational tensor with an oriented Duffy triangle.
 //! The collapsed side retains a bit-identical homogeneous pole column.
 use crate::{Result, SolidError};
+use solidcore_nurbs::basis::binomial;
 
 pub mod chart;
 
@@ -60,10 +61,6 @@ fn multiply(input: &[f64], degree: usize, factor: [f64; 4]) -> Result<Vec<f64>> 
         }
     }
     Ok(output)
-}
-
-fn binomial(n: usize, k: usize) -> f64 {
-    (0..k).fold(1., |value, i| value * (n - i) as f64 / (i + 1) as f64)
 }
 
 /// Native chart parameters of three corners numbered around [00,10,11,01].

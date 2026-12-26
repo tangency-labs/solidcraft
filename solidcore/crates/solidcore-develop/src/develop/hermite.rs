@@ -24,6 +24,7 @@
 
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing tests, kept as written
 
+use crate::eval::plan::basis::binomial;
 use crate::eval::query::bezier_spans;
 use crate::eval::vec::{v3, VecExt};
 use crate::eval::{Curve, Frame};
@@ -362,7 +363,7 @@ fn bezier_rates(ctrl: &[Hom], width: f64) -> Option<([f64; 4], f64, f64)> {
     for (k, ra) in (1..=4usize).zip(rate_a) {
         let mut sum = ra;
         for ((j, rw), dj) in (1..=k).zip(rate_w).zip(d.iter().rev()) {
-            sum += choose(k, j) * rw * dj;
+            sum += binomial(k, j) * rw * dj;
         }
         d.push(sum / light * (1.0 + ROUNDING));
     }
@@ -373,11 +374,6 @@ fn bezier_rates(ctrl: &[Hom], width: f64) -> Option<([f64; 4], f64, f64)> {
     out.iter()
         .all(|x| x.is_finite())
         .then_some((out, light, far))
-}
-
-/// The binomial coefficient `C(k, j)`, `j ≤ k`.
-fn choose(k: usize, j: usize) -> f64 {
-    (0..j).fold(1.0, |c, i| c * (k - i) as f64 / (i + 1) as f64)
 }
 
 /// A bound on the length of the fourth derivative of a map `g` of a curve `c`, `g(c(t))`, from

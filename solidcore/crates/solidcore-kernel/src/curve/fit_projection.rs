@@ -6,6 +6,7 @@
 //! certificate; ill-conditioned joins retain the defining Bézier spans. Extent subdivision has
 //! an explicit depth bound of 48 and a caller work budget; no input-dependent recursion.
 
+use crate::geom::certified::{next_down, next_up};
 use crate::math::det;
 use crate::math::Vec2;
 use crate::prism::read::PlanarSpline;
@@ -557,24 +558,6 @@ pub fn linear_image(
         origin + axis * (lo - accuracy),
         origin + axis * (hi + accuracy),
     ]))
-}
-
-// Adjacent binary64 values, including signed zero, subnormals and infinities.
-// These bit operations retain the kernel's Rust 1.85 minimum supported version.
-fn next_up(x: f64) -> f64 {
-    if x.is_nan() || x == f64::INFINITY {
-        x
-    } else if x == 0.0 {
-        f64::from_bits(1)
-    } else if x > 0.0 {
-        f64::from_bits(x.to_bits() + 1)
-    } else {
-        f64::from_bits(x.to_bits() - 1)
-    }
-}
-
-fn next_down(x: f64) -> f64 {
-    -next_up(-x)
 }
 
 /// Directed outer bounds for x/w on a positive-weight rational Bézier span. Each bound is

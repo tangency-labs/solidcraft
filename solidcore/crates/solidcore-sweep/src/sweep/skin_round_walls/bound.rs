@@ -32,6 +32,7 @@
 use crate::blend::fillet_section::certificate::NurbsCurve;
 use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::station::Nurbs;
+use crate::eval::plan::basis::binomial;
 use crate::math::{Point3, Vec3};
 
 /// The halvings one wall and its edges may take, over all their checks.
@@ -117,15 +118,6 @@ impl Grid {
         }
         (lo, hi)
     }
-}
-
-/// `C(n, i)`, exact for the degrees here.
-fn binomial(n: usize, i: usize) -> f64 {
-    let mut c = 1.0_f64;
-    for j in 1..=i {
-        c = c * (n + 1 - j) as f64 / j as f64;
-    }
-    c
 }
 
 /// The Bernstein coefficients of the product of two polynomials in Bernstein form [2].

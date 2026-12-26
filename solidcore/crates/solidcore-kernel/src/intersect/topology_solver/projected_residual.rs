@@ -17,6 +17,7 @@ use crate::error::Result;
 use crate::geom::extent2d::Extent2d;
 use crate::kernel::Kernel;
 use crate::math::Vec3;
+use solidcore_nurbs::basis::binomial;
 
 const OP: &str = "intersect::topology_solver::projected_residual";
 const MAX_DEGREE: usize = 8;
@@ -151,26 +152,6 @@ fn patch(net: &Nurbs, u: [f64; 2], v: [f64; 2], ku: usize, kv: usize) -> Option<
     Some(result)
 }
 
-// All n <= 16. Pascal additions are exact integers below 2^14, hence exact f64.
-fn choose(n: usize, k: usize) -> Option<f64> {
-    if n > 2 * MAX_DEGREE || k > n {
-        return None;
-    }
-    let mut row = vec![1.0];
-    for _ in 0..n {
-        let mut next = vec![1.0];
-        for pair in row.windows(2) {
-            let [a, b] = pair else {
-                return None;
-            };
-            next.push(a + b);
-        }
-        next.push(1.0);
-        row = next;
-    }
-    row.get(k).copied()
-}
-
 /// Product identity `B_i^p B_j^p = C(p,i) C(p,j)/C(2p,i+j) B_(i+j)^(2p)`.
 fn product(a: &[Ivl], b: &[Ivl], p: usize, q: usize) -> Option<Vec<Ivl>> {
     let mut result = Vec::new();
@@ -179,14 +160,14 @@ fn product(a: &[Ivl], b: &[Ivl], p: usize, q: usize) -> Option<Vec<Ivl>> {
             let mut sum = Ivl::from(0.0);
             for ai in i.saturating_sub(p)..=i.min(p) {
                 let bi = i.checked_sub(ai)?;
-                let wu = Ivl::from(choose(p, ai)?)
-                    .mul_ulp(Ivl::from(choose(p, bi)?))
-                    .div_ulp(Ivl::from(choose(2 * p, i)?));
+                let wu = Ivl::from(binomial(p, ai))
+                    .mul_ulp(Ivl::from(binomial(p, bi)))
+                    .div_ulp(Ivl::from(binomial(2 * p, i)));
                 for aj in j.saturating_sub(q)..=j.min(q) {
                     let bj = j.checked_sub(aj)?;
-                    let wv = Ivl::from(choose(q, aj)?)
-                        .mul_ulp(Ivl::from(choose(q, bj)?))
-                        .div_ulp(Ivl::from(choose(2 * q, j)?));
+                    let wv = Ivl::from(binomial(q, aj))
+                        .mul_ulp(Ivl::from(binomial(q, bj)))
+                        .div_ulp(Ivl::from(binomial(2 * q, j)));
                     let av = *a.get(ai.checked_mul(q.checked_add(1)?)?.checked_add(aj)?)?;
                     let bv = *b.get(bi.checked_mul(q.checked_add(1)?)?.checked_add(bj)?)?;
                     sum = sum.add_ulp(wu.mul_ulp(wv).mul_ulp(av.mul_ulp(bv)));

@@ -57,6 +57,7 @@ use crate::topology::face::p2 as face_p2;
 use crate::topology::loopuse;
 use crate::topology::{Brep, FaceId};
 use crate::{Result, SolidError};
+use solidcore_nurbs::basis::binomial;
 
 const OP: &str = "topology::brep::dome";
 
@@ -443,18 +444,6 @@ fn split_piece(pts: &[HPoint]) -> Option<(Vec<HPoint>, Vec<HPoint>)> {
     }
     right.reverse();
     Some((left, right))
-}
-
-/// The binomial coefficient `C(n, k)` as a float, for the small degrees a dome uses.
-fn binomial(n: usize, k: usize) -> f64 {
-    if k > n {
-        return 0.0;
-    }
-    let mut out = 1.0;
-    for i in 0..k {
-        out = out * (n - i) as f64 / (i + 1) as f64;
-    }
-    out
 }
 
 /// The outward unit normal of the planar face `f`, as the body's own sense gives it.
