@@ -8294,3 +8294,37 @@ fn a_tapped_hole_threads_a_bored_plate_in_line_with_it_but_none_in_the_same_plac
     run(&mut s, "solid.hole", tap(12.0, true));
     assert_eq!((thread_spans(&s, "Low").len(), thread_spans(&s, "Top").len()), (0, 1), "a thin plate in the same place");
 }
+
+/// #40892: a tapped hole that names no body threads the one it is drilled in. Another body that
+/// overlaps it, with a plain bore of the thread's size already where the hole goes, loses nothing to
+/// the hole and stays plain, whichever of the two was made first. The modelled volumes are 0.72.0's.
+#[test]
+fn a_tapped_hole_threads_the_body_it_is_drilled_in_not_a_bored_one_that_overlaps_it() {
+    for modeled in [true, false] {
+        // the size the hole itself is drilled at, for a modelled and a cosmetic thread
+        let drill = if modeled { 6.646835 } else { 6.8 };
+        for b_first in [true, false] {
+            let mut s = Session::default();
+            let a = json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 12, "operation": "new", "body_name": "A"});
+            let b = json!({"corner": [0, 0, -3], "length": 30, "width": 20, "height": 10, "operation": "new", "body_name": "B"});
+            let bore = json!({"position": [10, 10, 7], "direction": [0, 0, -1], "body": "B", "diameter": drill});
+            if !b_first {
+                run(&mut s, "solid.box", a.clone());
+            }
+            run(&mut s, "solid.box", b);
+            run(&mut s, "solid.hole", bore);
+            if b_first {
+                run(&mut s, "solid.box", a);
+            }
+            run(&mut s, "solid.hole", json!({"position": [10, 10, 12], "direction": [0, 0, -1], "thread": "M8x1.25", "modeled": modeled}));
+            let listed = run(&mut s, "model.threads", json!({}));
+            let on = |body: &str| listed["threads"].as_array().unwrap().iter().filter(|t| t["body"] == body).count();
+            assert_eq!((on("A"), on("B")), (1, 0), "modelled {modeled}, B first {b_first}: {listed}");
+            if modeled {
+                let volume = |body: &str| s.model.state().body(body).unwrap().body.volume_at(0.0).unwrap();
+                let made = (volume("A"), volume("B"));
+                assert!((made.0 - 4303.6841).abs() < 1e-3 && (made.1 - 5653.0078).abs() < 1e-3, "B first {b_first}: {made:?}");
+            }
+        }
+    }
+}

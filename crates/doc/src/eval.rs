@@ -22121,12 +22121,14 @@ struct TapBodies {
 }
 
 /// The bodies the thread of a hole goes on, as they are once the hole is cut: those its cut
-/// changed, by the bodies `before` it, then the others it may cut (`targets`, by name), then the
+/// took material from, by the bodies `before` it (one it only rebuilt, whose bore of the hole's size
+/// was there already, is not one of them), then the others it may cut (`targets`, by name), then the
 /// rest. A plate in line with the hole that already has a bore of its size is threaded with it,
 /// whichever body the hole names; a body in the same place as the hole's own is not: two parts
 /// built alike in two components have their bores at the same place, each in its own coordinates.
 fn tapped_bodies(st: &ModelState, before: &[Body], targets: &[String]) -> TapBodies {
-    let kept = |i: usize, b: &ModelBody| before.get(i).is_some_and(|old| old.same(&b.body)) || before.iter().any(|old| old.same(&b.body));
+    let kept =
+        |i: usize, b: &ModelBody| before.iter().any(|old| old.same(&b.body)) || before.get(i).is_some_and(|old| cut_left_body_unchanged(old, b));
     let (kept, mut order): (Vec<usize>, Vec<usize>) = (0..st.bodies.len()).partition(|&i| st.bodies.get(i).is_some_and(|b| kept(i, b)));
     let (named, rest): (Vec<usize>, Vec<usize>) = kept.into_iter().partition(|&i| st.bodies.get(i).is_some_and(|b| targets.contains(&b.name)));
     order.extend(named);
@@ -30260,9 +30262,12 @@ fn new_surface_faces(old: &Body, new: &Body, hints: &[Option<usize>]) -> Vec<boo
 /// volume (#9969, #18825). Measuring volumes takes far longer than the cut, so it runs only when
 /// a body was rebuilt without a new surface and with a tool-traced face.
 fn cut_left_bodies_unchanged(before: &[Body], st: &ModelState) -> bool {
-    if before.is_empty() || st.bodies.len() != before.len() {
-        return false;
-    }
+    !before.is_empty() && st.bodies.len() == before.len() && st.bodies.iter().zip(before).all(|(b, old)| cut_left_body_unchanged(old, b))
+}
+
+/// Whether a cut left body `b` with the same material as `old`, the body it was before
+/// ([`cut_left_bodies_unchanged`]).
+fn cut_left_body_unchanged(old: &Body, b: &ModelBody) -> bool {
     // Equal to rounding only: a body the cut rebuilt without removing anything has the same exact
     // volume (the faces it split add up to the faces they were), while a cut can remove very
     // little of a large body (a 0.005 mm wall between two pockets in a 1 m cube is 5e-10 of it).
@@ -30274,14 +30279,12 @@ fn cut_left_bodies_unchanged(before: &[Body], st: &ModelState) -> bool {
             _ => false,
         }
     };
-    st.bodies.iter().zip(before).all(|(b, old)| {
-        old.same(&b.body)
-            || (!b.body.is_mesh()
-                && !old.is_mesh()
-                && !has_a_new_surface(old, &b.body, &own_face_hints(b))
-                && ((old.shell_count() == 1 && b.body.shell_count() == 1 && b.body.face_count() >= old.face_count() && no_face_from_tools(b))
-                    || same_volume(old, &b.body)))
-    })
+    old.same(&b.body)
+        || (!b.body.is_mesh()
+            && !old.is_mesh()
+            && !has_a_new_surface(old, &b.body, &own_face_hints(b))
+            && ((old.shell_count() == 1 && b.body.shell_count() == 1 && b.body.face_count() >= old.face_count() && no_face_from_tools(b))
+                || same_volume(old, &b.body)))
 }
 
 /// What a blind hole says when its depth runs past the far side of the body it cuts: it is a
@@ -35607,7 +35610,7 @@ fn hole_threads(
             designation: Some(d),
             class: thread_class.as_deref(),
             tapped: true,
-            among: Some(&among.order),
+            among: among.order.get(..among.own),
             hand: *hand,
             face_as_drawn,
             ..Default::default()
