@@ -38281,6 +38281,15 @@ fn eval_feature_kind(
                 return Err(DocError::Invalid(tab_slot::offset_plate_text(p.body.as_ref())));
             }
             let frames = tab_slot::plate_frames(doc, st, tabs, slots)?;
+            // The joints are judged where the assembly shows the plates (#33756), and again in
+            // the parts' own frames, as before, when the plates are placed differently and the
+            // placed try is refused or skips a pair (a part moved aside after the joint was
+            // made): the unplaced try is kept when it cuts strictly more pairs than the placed
+            // one, or when the placed one was refused; otherwise the placed try is kept. Whole
+            // feature, not per pair: with equal counts the placed try is kept and its skipped
+            // pairs are named. A stop in either try is passed on; when both are refused, the
+            // placed error is the one the user sees. Neither try writes; only the kept one is
+            // committed.
             let unplaced = || tab_slot::apply(vals, eval_kind, f.plate_face_history, &BTreeMap::new(), st, warning);
             let made = match tab_slot::apply(vals, eval_kind, f.plate_face_history, &frames, st, warning) {
                 Ok(placed) if !frames.is_empty() && placed.pairs().1 > 0 => match unplaced() {

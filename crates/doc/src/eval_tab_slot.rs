@@ -38,19 +38,12 @@ pub(crate) fn joint_seed(seed: u64, (tab, slot): (u32, u32)) -> u64 {
     kernel_ts::stretch_seed(seed ^ (u64::from(tab) << 32 | u64::from(slot)), 0x5EED)
 }
 
-/// Deterministic high-bit plate key for a body dynamically expanded from upstream feature `fid`,
-/// avoiding collisions with static `PlatePick` keys (`1..`) and any already-used keys.
-fn feature_plate_key(fid: u64, name: &str, used: &mut std::collections::HashSet<u32>) -> u32 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in fid.to_le_bytes().iter().chain(name.as_bytes()) {
-        h ^= u64::from(*b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    let mut key = 0x8000_0000u32 | ((h as u32) & 0x7FFF_FFFF);
-    while key == 0 || !used.insert(key) {
-        key = 0x8000_0000u32 | (key.wrapping_add(1) & 0x7FFF_FFFF);
-    }
-    key
+/// Deterministic high-bit plate key for a body dynamically expanded from upstream feature list
+/// position `feature_idx` and body position `body_idx` within that feature's live bodies.
+/// Disjoint from static `PlatePick` keys (`1..`), collision-free across tab/slot sides, and
+/// invariant under body renames and feature copy/paste.
+fn feature_plate_key(is_slot: bool, feature_idx: usize, body_idx: usize) -> u32 {
+    0x8000_0000u32 | (u32::from(is_slot) << 30) | (((feature_idx as u32) & 0x3FFF) << 16) | ((body_idx as u32) & 0xFFFF)
 }
 
 /// Resolve static plate picks plus dynamic `*_plate_features` into concrete `PlatePick` lists.
@@ -65,14 +58,13 @@ pub(crate) fn resolve_plates(
     slot_plate_features: &[crate::FeatureId],
     warning: &mut Option<String>,
 ) -> Result<(Vec<PlatePick>, Vec<PlatePick>)> {
-    let mut used_keys: std::collections::HashSet<u32> = tab_plates.iter().chain(slot_plates).filter_map(|p| p.key).collect();
-    let mut expand = |explicit: &[PlatePick], features: &[crate::FeatureId], what: &str| -> Result<Vec<PlatePick>> {
+    let mut expand = |explicit: &[PlatePick], features: &[crate::FeatureId], is_slot: bool, what: &str| -> Result<Vec<PlatePick>> {
         if features.is_empty() {
             return Ok(explicit.to_vec());
         }
         let mut out: Vec<PlatePick> = explicit.to_vec();
         let in_doc = doc.features.iter().any(|g| g.id == f.id);
-        for id in features {
+        for (feature_idx, id) in features.iter().enumerate() {
             let Some(src) = doc.feature(id.0) else {
                 crate::eval::append_warning(warning, format!("feature `{id}` no longer exists and was skipped"));
                 continue;
@@ -86,9 +78,9 @@ pub(crate) fn resolve_plates(
                 continue;
             }
             let mut found = false;
-            for name in st.feature_body_names(src.id) {
+            for (body_idx, name) in st.feature_body_names(src.id).into_iter().enumerate() {
                 if !out.iter().any(|p| p.body.0 == name) {
-                    let key = feature_plate_key(src.id, name, &mut used_keys);
+                    let key = feature_plate_key(is_slot, feature_idx, body_idx);
                     out.push(PlatePick { key: Some(key), body: crate::BodyName(name.to_string()), near: None });
                 }
                 found = true;
@@ -106,8 +98,8 @@ pub(crate) fn resolve_plates(
         }
         Ok(out)
     };
-    let tabs = expand(tab_plates, tab_plate_features, "tab plates")?;
-    let slots = expand(slot_plates, slot_plate_features, "slot plates")?;
+    let tabs = expand(tab_plates, tab_plate_features, false, "tab plates")?;
+    let slots = expand(slot_plates, slot_plate_features, true, "slot plates")?;
     Ok((tabs, slots))
 }
 
