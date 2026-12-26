@@ -90,11 +90,13 @@ fn a_round_past_the_moved_edge_is_refused_where_it_is_named_a_fillet() {
         translate: [-d, 0.0, 0.0],
         ..still
     };
+    #[allow(clippy::disallowed_methods)] // (the turn the test asks for)
     let turned = Motion {
         axis: z,
         angle: det::atan2(4.0, 21.0),
         ..still
     };
+    #[allow(clippy::disallowed_methods)] // (the turn the test asks for)
     let leaned = Motion {
         origin: [40.3, 0.0, 20.0],
         axis: y,
