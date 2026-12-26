@@ -321,8 +321,8 @@ pub enum ProfileSel {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         sides: Vec<Vec<SidedCurve>>,
         /// For each loop, the curves of each hole the picked profile had; left out when no loop had
-        /// one, and in older designs. Used only when other curves cut the outline: the pieces
-        /// inside a hole stay out, while its curves still close a loop on their own (#40937).
+        /// one, and in older designs. A hint, used only with one entry per loop and when other curves
+        /// cut the outline: the pieces inside a hole stay out, while its curves are all drawn (#40937).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         holes: Vec<Vec<Vec<String>>>,
     },

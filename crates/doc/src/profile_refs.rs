@@ -841,9 +841,6 @@ fn selection_indices_in(
             DrawnPick::Material(material) => profiles_inside(ss, &material),
         },
         ProfileSel::Curves { loops, sides, holes } => {
-            if !holes.is_empty() && loops.len() != holes.len() {
-                return Err(DocError::Invalid("a curve selection needs one hole list per loop".into()));
-            }
             if !sides.is_empty() {
                 validate_sided_size(sides)?;
                 if loops.len() != sides.len() {
@@ -852,6 +849,10 @@ fn selection_indices_in(
             }
             let boundaries = reserved_boundaries(ss)?;
             let mut indices = Vec::with_capacity(loops.len());
+            // `holes` is a hint: a release before it keeps the list as it was beside other loops,
+            // so it is used only with one entry per loop. The loops as sets, made when one needs them.
+            let holes = if holes.len() == loops.len() { holes.as_slice() } else { &[] };
+            let mut picked = None;
             for (k, curves) in loops.iter().enumerate() {
                 if let Some(index) = projected_boundary(ss, curves) {
                     indices.push(index?);
@@ -937,8 +938,10 @@ fn selection_indices_in(
                                 }
                                 continue;
                             }
-                            // The holes of this profile, less those picked as profiles too.
-                            let holes = holes_not_picked(loops, holes.get(k));
+                            let holes = match holes.get(k).filter(|of| !of.is_empty()) {
+                                Some(of) => holes_of_loop(curves, of, picked.get_or_insert_with(|| curve_sets(loops))),
+                                None => Vec::new(),
+                            };
                             // A curve now cuts the region the saved sides name: its pieces, together.
                             let pieces = || {
                                 let want = saved?.iter().map(|sided| (sided.curve.as_str(), sided.side)).collect();
@@ -1352,6 +1355,9 @@ fn hole_lists<'a>(profiles: impl IntoIterator<Item = &'a solidcraft_sketch::Prof
             remaining = left;
             holes.push(curves);
         }
+        // Holes that overlap give one set of curves several times.
+        holes.sort();
+        holes.dedup();
         lists.push(holes);
     }
     if lists.iter().all(Vec::is_empty) { Vec::new() } else { lists }
@@ -1366,12 +1372,23 @@ pub fn picked_holes(ss: &SolvedSketch, picked: &[usize]) -> Vec<Vec<Vec<String>>
     hole_lists(profiles)
 }
 
-/// The `holes` of one loop of a pick that are not picked themselves, as one of its `loops`.
-fn holes_not_picked<'a>(loops: &[Vec<String>], holes: Option<&'a Vec<Vec<String>>>) -> Vec<&'a Vec<String>> {
-    let Some(holes) = holes.filter(|holes| !holes.is_empty()) else { return Vec::new() };
-    let set = |curves: &[String]| curves.iter().cloned().collect::<BTreeSet<_>>();
-    let picked: BTreeSet<BTreeSet<String>> = loops.iter().map(|curves| set(curves)).collect();
-    holes.iter().filter(|hole| !picked.contains(&set(hole))).collect()
+/// The curves of each loop of a pick, as sets.
+fn curve_sets(loops: &[Vec<String>]) -> BTreeSet<BTreeSet<&str>> {
+    loops.iter().map(|curves| curves.iter().map(String::as_str).collect()).collect()
+}
+
+/// Those saved `holes` of the loop `curves` that can be holes of it: not one with a curve of the
+/// loop's own outline (a list saved for other loops), and not one that is picked as a profile too
+/// (`picked`, [`curve_sets`] of the pick).
+fn holes_of_loop<'a>(curves: &[String], holes: &'a [Vec<String>], picked: &BTreeSet<BTreeSet<&str>>) -> Vec<&'a Vec<String>> {
+    let outline: BTreeSet<&str> = curves.iter().map(String::as_str).collect();
+    holes
+        .iter()
+        .filter(|hole| {
+            let set: BTreeSet<&str> = hole.iter().map(String::as_str).collect();
+            set.is_disjoint(&outline) && !picked.contains(&set)
+        })
+        .collect()
 }
 
 /// Sets the construction flag of the curves at `at`.
@@ -1384,8 +1401,8 @@ fn set_construction(sketch: &mut solidcraft_sketch::Sketch, at: &[usize], constr
 }
 
 /// `pieces` without those inside a hole the picked profile had (`holes`, the curves of each), and
-/// the holes that had a piece. A hole counts while its curves are all drawn and close a loop on
-/// their own. All the pieces are kept when the holes would leave none.
+/// the holes that had a piece. A hole counts while its curves are all drawn: it is every region
+/// they alone bound that has all of them on its outline (holes that overlap bound several). All the pieces are kept when the holes would leave none.
 fn without_holes<'a>(ss: &SolvedSketch, pieces: Vec<usize>, holes: &[&'a Vec<String>]) -> (Vec<usize>, Vec<&'a Vec<String>>) {
     use std::collections::BTreeMap;
     if holes.is_empty() {
@@ -1416,12 +1433,13 @@ fn without_holes<'a>(ss: &SolvedSketch, pieces: Vec<usize>, holes: &[&'a Vec<Str
         set_construction(&mut alone, &at, false);
         let loops = solidcraft_sketch::find_profiles(&alone);
         set_construction(&mut alone, &at, true);
-        let Ok(index) = solidcraft_sketch::profile_by_curves(&loops, hole) else { continue };
-        let Some(found) = loops.get(index) else { continue };
-        let ring = found.region.outer.polyline(1e-3);
-        let bounds = ring.bounds();
+        let want: BTreeSet<&str> = hole.iter().map(String::as_str).collect();
         let before = inside.len();
-        inside.extend(probes.iter().filter(|(_, probe)| bounds.contains(*probe) && ring.contains(*probe)).map(|(index, _)| *index));
+        for found in loops.iter().filter(|found| found.outer_curves.iter().map(String::as_str).collect::<BTreeSet<_>>() == want) {
+            let ring = found.region.outer.polyline(1e-3);
+            let bounds = ring.bounds();
+            inside.extend(probes.iter().filter(|(_, probe)| bounds.contains(*probe) && ring.contains(*probe)).map(|(index, _)| *index));
+        }
         if inside.len() > before {
             left_out.push(hole);
         }

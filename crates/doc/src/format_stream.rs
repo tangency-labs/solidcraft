@@ -2901,9 +2901,9 @@ fn validate_selection(s: &str, in_mixed: bool) -> Result<()> {
                     }
                 }
             }
-            // `picks` belongs to a mixed list alone, `holes` to a curve pick.
-            let other_key =
-                other_key || (picks.is_some() && kind.as_deref() != Some("mixed")) || (holes.is_some() && kind.as_deref() != Some("curves"));
+            // `picks` belongs to a mixed list alone. `holes` is read for a curve pick only and
+            // ignored on another kind: a release before it keeps it when the pick is made again.
+            let other_key = other_key || (picks.is_some() && kind.as_deref() != Some("mixed"));
             match kind.as_deref() {
                 Some("mixed") => {
                     if self.1 || other_key || profiles.is_some() || associations.is_some() || links.is_some() || loops.is_some() || sides.is_some() {
@@ -2950,13 +2950,10 @@ fn validate_selection(s: &str, in_mixed: bool) -> Result<()> {
                     }
                 }
                 Some("curves") => {
-                    if let Some(holes_raw) = holes {
-                        let Some(loops_raw) = loops else {
-                            return Err(fail(self.0, invalid_offset_ref()));
-                        };
-                        if let Err(err) = validate_curve_holes_str(loops_raw.get(), holes_raw.get()) {
-                            return Err(fail(self.0, err));
-                        }
+                    if let Some(holes_raw) = holes
+                        && let Err(err) = validate_curve_holes_str(holes_raw.get())
+                    {
+                        return Err(fail(self.0, err));
                     }
                     if let Some(sides_raw) = sides {
                         let Some(loops_raw) = loops else {
@@ -3148,13 +3145,10 @@ fn parse_raw_list(s: &str, max: usize) -> Result<Vec<&RawValue>> {
     de.deserialize_seq(RawListVisitor(max)).and_then(|v| de.end().map(|()| v)).map_err(|_| invalid_offset_ref())
 }
 
-/// A curve pick's `holes`: one list per loop, of the curves of each hole.
-fn validate_curve_holes_str(loops_s: &str, holes_s: &str) -> Result<()> {
-    let loops = parse_raw_list(loops_s, MAX_SIDED_PROFILES)?;
+/// The size of a curve pick's `holes`: lists of the curves of each hole, one list per loop. How
+/// many lists there are is not compared with the loops (evaluation does that).
+fn validate_curve_holes_str(holes_s: &str) -> Result<()> {
     let holes = parse_raw_list(holes_s, MAX_SIDED_PROFILES)?;
-    if holes.len() != loops.len() {
-        return Err(invalid_offset_ref());
-    }
     let mut remaining = MAX_SIDED_CURVES;
     for of_loop in holes {
         for hole in parse_raw_list(of_loop.get(), MAX_MODEL_WHOLE_HOLES)? {
