@@ -94,3 +94,38 @@ fn an_import_brought_back_from_suppressed_keeps_its_shape() {
     let got = volume(&mut s);
     assert!((got - 12000.0).abs() < 1e-6, "{got}: {:?}", s.model.results);
 }
+
+/// The holes a STEP file describes stay with the shape they are on where the file cannot be read
+/// again, or gives a body nothing can use; through a save too.
+#[test]
+fn an_import_that_keeps_its_shape_keeps_the_holes_of_its_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let step = dir.path().join("washer.step");
+    let washer = include_str!("../../../../tests/step-conformance/washer.step");
+    let end = washer.rfind("ENDSEC;").unwrap();
+    // Its 10 mm hole, and one that is not on a part.
+    let hole = "#200=BASIC_ROUND_HOLE('bore','',$,$,#210,$,$,.T.);\n#201=BASIC_ROUND_HOLE_OCCURRENCE('B1','',#13,.T.,#200);\n\
+                #210=LENGTH_MEASURE_WITH_UNIT(POSITIVE_LENGTH_MEASURE(10.),#1);\n#230=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#201,#100,#97);\n\
+                #240=BASIC_ROUND_HOLE_OCCURRENCE('adrift','',#999,.T.,#200);\n";
+    std::fs::write(&step, format!("{}{hole}{}", &washer[..end], &washer[end..])).unwrap();
+    for how in [SpoiledImports::File, SpoiledImports::LooseEdge] {
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": step}));
+        let listed = |s: &mut Session| run(s, "inspect.holes", json!({}))["file_holes"].clone();
+        let read = listed(&mut s);
+        assert_eq!((&read["bodies"][0]["holes"][0]["name"], read["not_read"].as_array().map(Vec::len)), (&json!("B1"), Some(1)), "{read}");
+        with_spoiled_imports(how, || {
+            for when in ["computed once", "computed twice"] {
+                run(&mut s, "timeline.compute_all", json!({}));
+                assert_eq!(listed(&mut s), read, "{how:?}, {when}");
+            }
+        });
+        let said: Vec<&str> = s.model.results.iter().filter_map(|r| r.warning.as_deref()).collect();
+        assert!(matches!(&said[..], [one] if one.contains("keeps the shape it had")), "{how:?}: {said:?}");
+        let path = dir.path().join("kept.sc");
+        run(&mut s, "file.save", json!({"path": path, "overwrite": true}));
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": path}));
+        assert_eq!(listed(&mut s), read, "{how:?}, reopened");
+    }
+}

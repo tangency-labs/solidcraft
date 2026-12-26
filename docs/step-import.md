@@ -163,7 +163,8 @@ a copy of it, and where a join moved it. A changed depth, angle or bottom is not
 
 The list is kept in the import's report, which a saved design holds with its model and which is
 made again from the file's text in the design, so it is there after reopening. A design whose
-model an earlier version saved has it once the import is evaluated again. Not read: pockets,
+model an earlier version saved has it once the import is evaluated again. An import that keeps its
+bodies because its file cannot be read any more keeps the list with them. Not read: pockets,
 slots and process plans, holes an assembly rather than a part has, and anything through the
 cadmpeg reader. A STEP export does not write the records.
 
