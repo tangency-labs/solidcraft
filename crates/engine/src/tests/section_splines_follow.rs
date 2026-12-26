@@ -258,3 +258,80 @@ fn a_section_gets_the_named_ids_back_when_the_step_that_names_them_is_undone() {
         assert_eq!(section_ids(&s), ["s3", "s4"], "undone, computed {compute}");
     }
 }
+
+/// A box with a row of leaning pins, `radii` their radii and `pitch` between them, the pin `hidden`
+/// suppressed; the region of the pin `picked` extruded by 2 from the box's section.
+fn row_of_pins(radii: &[f64], pitch: f64, hidden: Option<usize>, picked: usize) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-20, -20, -30], "length": 220, "width": 40, "height": 5, "body_name": "Rod"}));
+    for (pin, radius) in radii.iter().enumerate() {
+        let place = json!([pitch * pin as f64, 0, -28]);
+        let join = json!({"base": place, "radius": radius, "height": 60, "axis": axis(3.0), "operation": "join", "targets": ["Rod"]});
+        run(&mut s, "solid.cylinder", join);
+    }
+    if let Some(pin) = hidden {
+        run(&mut s, "timeline.suppress", json!({"feature": pin + 2, "suppressed": true}));
+    }
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.intersect", json!({"refs": [{"body": "Rod"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let at = [pitch * picked as f64 + 28.0 * 3f64.to_radians().det_sin() / 3f64.to_radians().det_cos(), 0.0];
+    run(&mut s, "solid.extrude", json!({"distance": 2, "body_name": "Plate", "profiles": [{"point": at}]}));
+    s
+}
+
+/// The volume of the plate on a pin of `radius`.
+fn pin_plate(radius: f64) -> f64 {
+    let (a, b) = axes(radius, 3.0);
+    2.0 * PI * a * b
+}
+
+/// A whole row moved by one place, or its pitch halved or doubled, puts pins where others stood:
+/// a region stays on its own pin.
+#[test]
+fn a_region_of_one_pin_stays_on_it_when_the_row_moves() {
+    let radii = [3.0, 3.2, 3.4, 3.6];
+    for to in [[16.0, 32.0, 48.0, 64.0], [0.0, 8.0, 16.0, 24.0], [0.0, 32.0, 64.0, 96.0]] {
+        for picked in 0..radii.len() {
+            let mut s = row_of_pins(&radii, 16.0, None, picked);
+            plate_is(&mut s, pin_plate(radii[picked]), "as made");
+            // The far pins go first where the row moves out, so none lands on another.
+            let mut moves: Vec<(usize, f64)> = to.into_iter().enumerate().collect();
+            if to[3] > 48.0 {
+                moves.reverse();
+            }
+            for (pin, x) in moves {
+                set(&mut s, pin as u64 + 2, json!({"base": [x, 0, -28]}));
+            }
+            plate_is(&mut s, pin_plate(radii[picked]), &format!("pin {picked}, the row at {to:?}"));
+        }
+    }
+}
+
+/// One pin comes back and the picked one goes: the region goes with its pin, and the step says so.
+/// A pin much wider or thinner than it was is still the same pin.
+///
+/// The radii give the exchanged pins sections with different numbers of points. Two with the same
+/// number are paired point by point, before the splines are looked at.
+#[test]
+fn a_region_does_not_go_to_a_pin_that_comes_back_for_its_own() {
+    let radii = [3.0, 3.2, 3.4, 3.6];
+    for (hidden, picked) in [(3, 2), (0, 1), (3, 0), (3, 1)] {
+        let mut s = row_of_pins(&radii, 16.0, Some(hidden), picked);
+        plate_is(&mut s, pin_plate(radii[picked]), "as made");
+        run(&mut s, "timeline.suppress", json!({"feature": hidden + 2, "suppressed": false}));
+        run(&mut s, "timeline.suppress", json!({"feature": picked + 2, "suppressed": true}));
+        assert!(s.model.results.iter().any(|r| r.error.is_some()), "pin {picked} is gone, pin {hidden} is there");
+    }
+    for (hidden, gone, picked) in [(3, 2, 0), (0, 1, 3), (3, 0, 1)] {
+        let mut s = row_of_pins(&radii, 16.0, Some(hidden), picked);
+        run(&mut s, "timeline.suppress", json!({"feature": hidden + 2, "suppressed": false}));
+        run(&mut s, "timeline.suppress", json!({"feature": gone + 2, "suppressed": true}));
+        plate_is(&mut s, pin_plate(radii[picked]), &format!("pin {picked}, pin {gone} gone and pin {hidden} there"));
+    }
+    for (picked, radius) in [(0, 5.0), (3, 6.0), (1, 1.75)] {
+        let mut s = row_of_pins(&radii, 16.0, None, picked);
+        set(&mut s, picked as u64 + 2, json!({"radius": radius}));
+        plate_is(&mut s, pin_plate(radius), &format!("pin {picked}, radius {radius}"));
+    }
+}
