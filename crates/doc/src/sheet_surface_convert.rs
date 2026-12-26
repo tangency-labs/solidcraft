@@ -3530,7 +3530,7 @@ fn onto_walls(shape: &Shape, uses: &[UseChart], seams: &[(usize, Vec3)]) -> Opti
     let tau = std::f64::consts::TAU;
     let turned = |&(e, out): &(usize, Vec3)| -> Option<(f64, f64)> {
         let chart = &uses.iter().find(|u| u.edge == e)?.chart;
-        let from = (chart.first()?.y + chart.last()?.y) / 2.0;
+        let from = chart.first()?.lerp(*chart.last()?, 0.5).y;
         let to = shape.params(origin + if inward { out } else { -out }).y;
         Some((from, to + ((from - to) / tau).round() * tau))
     };
