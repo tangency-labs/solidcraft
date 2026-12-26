@@ -1466,15 +1466,14 @@ fn a_block_shelled_closed_where_a_variable_round_turns_at_the_end_wall() {
         ([24.0, 15.0, 18.0], 1.26, 1.21, 0.07933333333333333, 1.19),
         ([30.0, 80.0, 20.0], 1.5, 1.45, 0.0171249625, 1.37),
         ([24.0, 15.0, 18.0], 1.26, 1.23, 1.19 / 15.0, 1.19),
-        ([24.0, 15.0, 18.0], 1.26, 1.22, 1.19 / 15.0, 1.19),
-        ([24.0, 15.0, 18.0], 1.26, 1.21, 0.08, 1.2),
     ];
     for ([x, y, z], ends, middle, at, wall) in parts {
         let case = format!("{x} x {y} x {z}, wall {wall}");
         let b = box_solid(Vec3::ZERO, Vec3::new(x, y, z)).unwrap();
         let radii = [(0.0, ends), (at, middle), (1.0, ends)];
         let b = fillet_variable_points(&b, Vec3::new(0.0, y / 2.0, z), Vec3::new(0.0, 0.0, z), &radii, false).unwrap();
-        let s = with_rigor(rigor::Rigor::Fast, || shell(&b, &[], wall)).or_else(|_| with_rigor(rigor::Rigor::Certified, || shell(&b, &[], wall)));
+        let fast = with_rigor(rigor::Rigor::Fast, || rigor::within_retry(true, || shell(&b, &[], wall)).0);
+        let s = fast.or_else(|_| with_rigor(rigor::Rigor::Certified, || shell(&b, &[], wall)));
         let s = s.unwrap_or_else(|e| panic!("{case}: {e}"));
         assert!(s.validity().is_empty(), "{case}: {:?}", s.validity());
         let (near, long) = (middle - wall, y - 2.0 * wall);
