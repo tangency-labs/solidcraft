@@ -1,0 +1,30 @@
+{
+  "eu": {
+    "cmd.inspect_terminals": "Bilatu terminalak",
+    "cmd.surface_inset": "Txikitu gainazala",
+    "forms.add_face.help": "Egin klik formaren 3 edo 4 punturen gainean, ordenan, aurpegi berriaren inguruan. Egin klik berriro hautatutako puntu batean kentzeko; Atzera-tekla azkena desegiten du. Aurpegiak alboko aurpegien norabidea jarraitzen du, eta simetria aktibatuta badago, haren kopiak ere gehitzen dira.",
+    "forms.add_face.picked": "Hautatutako puntuak: {count}",
+    "forms.add_face.take_back": "Desegin azken puntua",
+    "forms.cage.cage": "Kaiola",
+    "forms.cage.edit": "Editatu",
+    "forms.cage.none_on_fitted_faces": "Forma honek estalki bat, ertz kolapsatu bat edo gainazal doituaz egindako mozketa-horma estrusionatu bat du. Kontrol-punturik ez da horien euskarri, beraz editatu gainazalean.",
+    "forms.cage.none_on_surface_grid": "Forma-gainazal baten puntuak jadanik bere aurpegian daude, beraz ez dago kaiolarik haren ondoan.",
+    "forms.cage.surface": "Gainazala",
+    "forms.prototype.add_face": "Gehitu aurpegia",
+    "sdf_export.mesh_paths": "Sare-bideak",
+    "sdf_export.mesh_paths_both": "model:// eta file://",
+    "sdf_export.mesh_paths_file": "file:// (RViz)",
+    "sdf_export.mesh_paths_help": "model.sdf-k nola izendatzen dituen bere sareak eta irudiak. Gazebo-k model:// aurkitzen du bere baliabide-bidearen bidez. RViz-ek file:// irakurtzen du, hau da, ereduaren karpetaren bide osoa. Azken aukerak biak idazten ditu: model.sdf model:// erabilita eta model_file_uris.sdf file:// erabilita.",
+    "sdf_export.mesh_paths_model": "model:// (Gazebo)",
+    "sdf_export.mesh_paths_relative": "model.sdf-ren aldean erlatiboa",
+    "sdf_export.simple_collisions": "Talka-forma sinpleak",
+    "sdf_export.simple_collisions_help": "Desaktibatuta dago berez. Talka-forma «Automatikoa» duen gorputz bakoitza hari hobekien egokitzen zaion kutxa, zilindro edo esfera gisa talka egiten da. Simulagailu batek sare bat baino askoz azkarrago kalkulatzen ditu.",
+    "step_export.edition": "AP242 edizioa",
+    "step_export.edition_1": "1. edizioa (2014)",
+    "step_export.edition_3": "3. edizioa (2022)",
+    "step_export.edition_4": "4. edizioa (2025)",
+    "step_export.edition_help": "Fitxategiak aitortzen duen STEP AP242 estandarraren edizioa. Aukeratu 3 edo 4 hartzaileak eskatzen duenean. SolidCraft-en idazleak orduan eredu eta PMI berberak idazten ditu.",
+    "ui.agent_chat_replace_unsaved": "{command}: ordeztu diseinua eta baztertu gorde gabeko aldaketak",
+    "ui.minimum_radius_unmeasured": "Gutxieneko erradioa: ezin izan da aurpegi hau neurtu"
+  }
+}
