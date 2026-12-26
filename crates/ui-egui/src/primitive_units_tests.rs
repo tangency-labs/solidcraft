@@ -1988,3 +1988,79 @@ fn ok_keeps_the_values_a_saved_design_has_with_a_thousands_separator() {
         assert!((after - before).abs() <= 1e-9 * before, "{name}: {after} mm³, was {before} mm³");
     }
 }
+
+/// "Last used" keeps the size of a distance typed without a unit: 2 in an inch design is 2 in,
+/// not the preference's own 2 mm.
+#[test]
+fn last_used_extrude_distance_typed_without_a_unit_keeps_the_designs_unit() {
+    let mut h = design("in");
+    h.call("ui.prefs", json!({"extrude_start": "last_used"}));
+    h.app.run("sketch.create", json!({"plane":"XY", "name": "Base"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[2,1]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.start("solid.extrude");
+    h.frames(2);
+    let sketch = h.app.session.doc.find_feature("Base").unwrap().id;
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![solidcraft_engine::Sel::Profile { sketch, index: 0 }];
+    if let Kind::Extrude { distance, .. } = &mut d.kind {
+        *distance = "2".into();
+    }
+    h.frames(3);
+    ok(&mut h);
+    assert_eq!(h.app.preferences.extrude_last_distance, "50.8 mm");
+}
+
+/// The radius a new Fillet starts at, with no preference set, keeps its size in a design with
+/// another unit.
+#[test]
+fn the_last_fillet_radius_typed_without_a_unit_keeps_its_size_in_an_inch_design() {
+    let mut h = design("mm");
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    h.app.start("solid.fillet");
+    h.frames(2);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![solidcraft_engine::Sel::Edge { body: "Body1".into(), index: 0, point: cad_values::Vec3::new(20.0, 0.0, 20.0) }];
+    if let Kind::Fillet { radius, .. } = &mut d.kind {
+        *radius = "3".into();
+    }
+    h.frames(3);
+    ok(&mut h);
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    let next = crate::dialogs::Dialog::for_command(&h.app, "solid.fillet").unwrap();
+    let Kind::Fillet { radius, .. } = &next.kind else { panic!("a fillet dialog") };
+    assert_eq!(radius, "3 mm");
+}
+
+/// Remember command dialog values: a length typed without a unit comes back as the same length
+/// in the other design's unit, and as typed where the unit is the same.
+#[test]
+fn remembered_dialog_lengths_typed_without_a_unit_keep_their_size() {
+    use crate::dialogs::Dialog;
+    use solidcraft_engine::doc::expr::Kind as K;
+    let dialog = |h: &Harness, id| Dialog::for_command(&h.app, id).unwrap();
+    let mut h = design("mm");
+    h.app.preferences.remember_dialog_values = true;
+    let mut shell = dialog(&h, "solid.shell");
+    let Kind::Shell { thickness } = &mut shell.kind else { panic!("a shell dialog") };
+    *thickness = "2".into();
+    crate::dialogs::remember(&mut h.app, &shell);
+    let mut fillet = dialog(&h, "solid.fillet");
+    fillet.extra.insert("type".into(), json!("variable"));
+    fillet.extra.insert("radius2".into(), json!("4"));
+    fillet.extra.insert("mid".into(), json!([[0.5, "5"]]));
+    crate::dialogs::remember(&mut h.app, &fillet);
+    let next = dialog(&h, "solid.shell");
+    assert!(matches!(&next.kind, Kind::Shell { thickness } if thickness == "2"), "{:?}", next.kind);
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    let mm = |h: &Harness, text: &str| crate::length_input::eval(&h.app.session.doc, text, K::Length).unwrap();
+    let next = dialog(&h, "solid.shell");
+    let Kind::Shell { thickness } = &next.kind else { panic!("a shell dialog") };
+    assert!((mm(&h, thickness) - 2.0).abs() < 1e-6, "{thickness}");
+    let next = dialog(&h, "solid.fillet");
+    let end = next.extra["radius2"].as_str().unwrap();
+    assert!((mm(&h, end) - 4.0).abs() < 1e-6, "{end}");
+    let mid = &next.extra["mid"][0];
+    assert_eq!(mid[0], 0.5, "the position is not a length");
+    assert!((mm(&h, mid[1].as_str().unwrap()) - 5.0).abs() < 1e-6, "{mid}");
+}
