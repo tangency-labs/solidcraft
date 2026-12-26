@@ -9249,6 +9249,98 @@ fn assert_closed_solid(text: &str, faces: usize, volume: f64) {
     assert!(rel(m.volume, volume) < 1e-4, "volume {} vs {volume}: {:?}", m.volume, imp.warnings);
 }
 
+/// #40001: a barrel between two flats, its side a torus whose tube is wider than its ring, so that
+/// it crosses its own axis, away from the barrel. The torus's axis leans by 3e-8 to 1e-7 rad off the
+/// rims' and its seam starts as little beside the rims' start, as a writer's rounding leaves them.
+/// The seam joined to the rims takes the trims off their edges by no more than it moves their
+/// ends. That was undone as if it were beside the torus's pole, and the side was left out.
+///
+/// By hand, with ring radius a and tube radius b: the volume is pi times the integral of
+/// (a + sqrt(b^2 - z^2))^2, and its primitive is
+/// a^2 z + a (z sqrt(b^2 - z^2) + b^2 asin(z / b)) + b^2 z - z^3 / 3.
+#[test]
+fn a_barrel_whose_torus_leans_a_hair_and_starts_beside_its_rims_keeps_its_side() {
+    let barrels = [
+        (
+            24.14458805453951,
+            30.040158613935716,
+            [-12.14790373168323, 12.14790373168323],
+            [-1.587983725433854e-08, -6.817500105446074e-08],
+            8.942817426479754e-08,
+        ),
+        (
+            6.483011865658687,
+            12.521301141233128,
+            [-11.318279371481815, 11.318279371481815],
+            [-5.3494622851485835e-08, -8.916667112173318e-08],
+            -3.5619328882363443e-07,
+        ),
+        (
+            8.171155666596864,
+            24.6629336956812,
+            [-10.910646248500905, 4.138383068948729],
+            [-9.464514874659553e-09, 7.793345658929689e-08],
+            1.6035513745161454e-07,
+        ),
+        (
+            10.869509757471771,
+            17.385637642455347,
+            [-12.189920745581066, 12.189920745581066],
+            [-1.7989784648207446e-08, 3.461276065457433e-08],
+            -2.868887414618628e-07,
+        ),
+        (
+            18.494554006010503,
+            27.596825916774442,
+            [-14.402410396967007, 14.402410396967007],
+            [1.9579509892474256e-08, 2.866788189779322e-08],
+            -1.5448444665240044e-07,
+        ),
+        (
+            5.297360023772579,
+            8.310923127349735,
+            [-2.102801204418839, 3.6752482251703724],
+            [-2.3745869130849618e-08, 2.8702792858375895e-08],
+            -3.872075935119872e-07,
+        ),
+    ];
+    for (a, b, ends, lean, start) in barrels {
+        let (up, down, x) = ([0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+        let across = |z: f64| (b * b - z * z).sqrt();
+        let mut w = Entities::default();
+        let rims = ends.map(|z| {
+            let radius: f64 = a + across(z);
+            let v = w.vertex([radius, 0.0, z]);
+            let axis = w.axis([0.0, 0.0, z], up, x);
+            let circle = w.add(format!("CIRCLE('',#{axis},{radius:?})"));
+            w.add(format!("EDGE_CURVE('',#{v},#{v},#{circle},.T.)"))
+        });
+        let axis = w.axis([0.0; 3], [lean[0], lean[1], 1.0], [1.0, start, 0.0]);
+        let torus = w.add(format!("TOROIDAL_SURFACE('',#{axis},{a:?},{b:?})"));
+        let bounds = [(rims[0], "T"), (rims[1], "F")].map(|(e, way)| {
+            let used = w.add(format!("ORIENTED_EDGE('',*,*,#{e},.{way}.)"));
+            let l = w.add(format!("EDGE_LOOP('',(#{used}))"));
+            w.add(format!("FACE_BOUND('',#{l},.T.)"))
+        });
+        let mut faces = vec![w.add(format!("ADVANCED_FACE('',(#{},#{}),#{torus},.T.)", bounds[0], bounds[1]))];
+        for (z, normal, rim, way) in [(ends[0], down, rims[0], false), (ends[1], up, rims[1], true)] {
+            let axis = w.axis([0.0, 0.0, z], normal, x);
+            let plane = w.add(format!("PLANE('',#{axis})"));
+            faces.push(w.face(&[(rim, way)], plane));
+        }
+        let text = w.solid(&faces).replace("LENGTH_MEASURE(1.E-3)", "LENGTH_MEASURE(1.E-5)");
+        let below = |z: f64| a * a * z + a * (z * across(z) + b * b * (z / b).det_asin()) + b * b * z - z * z * z / 3.0;
+        let volume = std::f64::consts::PI * (below(ends[1]) - below(ends[0]));
+        let case = format!("ring {a}, tube {b}");
+        let imp = step_import(&text).unwrap_or_else(|e| panic!("{case}: {e}"));
+        assert_eq!(imp.bodies.len(), 1, "{case}: {:?}", imp.warnings);
+        let body = &imp.bodies[0];
+        assert!(body.closed && body.face_origin.len() == 3, "{case}: {:?}", imp.warnings);
+        let got = measure(&body.body).unwrap_or_else(|e| panic!("{case}: {e}")).volume;
+        assert!(rel(got, volume) < 1e-7, "{case}: volume {got}, by hand {volume}");
+    }
+}
+
 /// A ball end cut by a plane, its sphere split in two along a meridian plane through its pole,
 /// each half a loop from the rim down to the pole and back up the meridian half a turn round,
 /// with the meridian circles placed from the rim (as files write them): at the pole the
