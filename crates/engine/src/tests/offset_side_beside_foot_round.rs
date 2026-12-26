@@ -48,7 +48,8 @@ impl Plate<'_> {
         let mut v = ((self.l + d) * self.w - (4.0 - PI) * self.c * self.c) * self.t;
         for o in self.bosses {
             let (cx, cy) = (self.l / 2.0 + d - self.c, self.w / 2.0 - self.c);
-            let s = ((o.x - cx).powi(2) + (o.y.abs() - cy).powi(2)).sqrt();
+            let (dx, dy) = (o.x - cx, o.y.abs() - cy);
+            let s = (dx * dx + dy * dy).sqrt();
             v += PI * o.b * o.b * o.h;
             let n = 20_000;
             let step = PI / 2.0 / f64::from(n);
