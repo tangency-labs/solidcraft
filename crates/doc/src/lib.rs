@@ -377,6 +377,7 @@ pub use eval::through_all_kept_distance;
 pub use eval::through_all_side;
 pub use eval::to_end_is_flat;
 pub use eval::to_object_body;
+pub use eval::trusted_edge_name;
 pub use eval::turned_profile_frame;
 pub use eval::with_placed_copies;
 pub use eval::world_body_paths;
@@ -387,6 +388,7 @@ pub use eval::world_state_moved_reusing_keeping_forms;
 pub use eval::world_state_reusing;
 pub use eval::{BlendPick, blend_picks};
 pub use eval::{KeptEvaluation, STEP_EVALUATION_BYTES, StepEvaluationLedger, step_evaluation_bytes};
+pub use eval::{LooseLettersText, loose_letters_parts};
 #[doc(hidden)]
 pub use eval::{SpoiledImports, with_spoiled_imports};
 #[doc(hidden)]
