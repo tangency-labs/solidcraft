@@ -1724,11 +1724,7 @@ struct DrawnDimension {
 /// The dimension lines of each of `drawn` that is a dimension, by its id, as laid out in its view's
 /// paper millimetres: a datum feature on one puts its triangle on them ([`gdt::DimensionLines`]).
 fn dimension_lines<'a>(drawn: impl Iterator<Item = &'a DrawnDimension>) -> gdt::DimensionLines {
-    use crate::drawing_dimension_paper::LineRole;
-    drawn
-        .filter(|one| one.kind == ObjectKind::Dimension)
-        .map(|one| (one.dimension, one.layout.lines.iter().filter(|(role, _)| *role == LineRole::Dimension).map(|(_, line)| line.clone()).collect()))
-        .collect()
+    drawn.filter(|one| one.kind == ObjectKind::Dimension).map(|one| (one.dimension, one.layout.dimension_lines())).collect()
 }
 
 /// What a view's dimensions path reads: a dimension, a note that moves with the view (and the view),

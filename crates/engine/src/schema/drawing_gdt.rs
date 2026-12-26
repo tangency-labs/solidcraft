@@ -9,7 +9,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use solidcraft_geom::gdt::{Characteristic, MaterialModifier, Standard};
 
-use super::drawing_dimension::{DimensionIdParam, EdgeParam, FaceParam};
+use super::drawing_dimension::{ArrowResult, DimensionIdParam, EdgeParam, FaceParam};
 use super::drawing_view::ViewIdParam;
 
 /// A drawing object's id, of one kind, named by `what` in errors and the schema.
@@ -308,6 +308,24 @@ pub struct ChoicesResult {
     pub next_letter: Option<String>,
 }
 
+/// Where a frame's or datum feature's parts sit on its sheet, in paper millimetres from the sheet's
+/// lower-left corner (the frame of `drawing.scene`), as the sheet draws them.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct GdtLayoutResult {
+    /// Its box along the middle of its lines, its corners in the order of a note's: start and end along its foot, then
+    /// end and start along its top.
+    pub text_box: [[f64; 2]; 4],
+    /// Its leader, when it has one: from what it marks to its box, before the arrowhead or the
+    /// triangle takes its part of the line.
+    pub leaders: Vec<Vec<[f64; 2]>>,
+    /// The leader's arrowhead, for a frame.
+    pub arrows: Vec<ArrowResult>,
+    /// A datum feature's filled triangle, when it has one: one end of its base on what it marks, its
+    /// apex, the other end.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub triangle: Option<[[f64; 2]; 3]>,
+}
+
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct FrameResult {
     pub frame: String,
@@ -324,6 +342,12 @@ pub struct FrameResult {
     /// has, or a grammar its standard or pick refuses.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attention: Vec<String>,
+    /// Where it sits on its sheet now, the model read as it is now; none when it isn't drawn.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layout: Option<GdtLayoutResult>,
+    /// Why it has no layout.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layout_why: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dry_run: bool,
 }
@@ -340,6 +364,12 @@ pub struct DatumResult {
     /// The frames that name its letters.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub frames: Vec<String>,
+    /// Where it sits on its sheet now, the model read as it is now; none when it isn't drawn.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layout: Option<GdtLayoutResult>,
+    /// Why it has no layout, or no triangle on the dimension it is on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layout_why: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dry_run: bool,
 }
@@ -353,6 +383,12 @@ pub struct ChangeResult {
     /// the standard refuses their grammar.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub needs_attention: Vec<String>,
+    /// After an edit, where the frame or datum feature sits on its sheet, as inspecting it answers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layout: Option<GdtLayoutResult>,
+    /// Why it has no layout, or no triangle on the dimension it is on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layout_why: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dry_run: bool,
 }

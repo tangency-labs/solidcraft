@@ -16,7 +16,7 @@ use solidcraft_doc::drawing::balloon::balloons_by_row;
 use solidcraft_doc::drawing::length_format::{DEFAULT_DENOMINATOR, LengthFormat};
 use solidcraft_doc::drawing::table::Kind;
 use solidcraft_doc::drawing::view::{Diagonal, MAX_VIEW_DEPTH, View, ViewKind};
-use solidcraft_doc::drawing::{self, Drawing, SheetComponent, Source, template};
+use solidcraft_doc::drawing::{self, Drawing, OnSheet, SheetComponent, Source, template};
 use solidcraft_doc::drawing_view::ViewDirection;
 use solidcraft_doc::ids;
 use solidcraft_geom::cell::Warning;
@@ -102,7 +102,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "drawing: id or name (one only one drawing has) → deleted: its id; closed when it was open (one undo step of the model)",
     ),
     CommandSpec::new("drawing.inspect", "Inspect Drawing", inspect).in_drawing().icon("inspect").noundo().doc_only().params(
-        "→ {id, name, profile (the effective drafting profile, or null if unreadable), profile_differs_from_library: {saved_version, library_version} or null, profile_note: why the saved profile is unreadable, or null, units, projection, updates: automatic or deferred, language, font, line_group, tangent_edges: hide or show (what its views follow unless one chooses), length_format: \"decimal\" or {fractional_inch: {denominator}}, view_letters: {reuse, given} (whether a deleted view's letter is given again, and how many letters have been given), font_note: why its text is set in the built-in font instead (the font isn't on this computer, or can't be set on paper), or null, font_fallbacks: which font set each script of its title blocks' text that the drawing's font lacks, as lines such as \"Kana set in BIZ UDPGothic\", properties, sources: [{id, path?: another design's file, as this design's file keeps it; none for the design itself}], sheets: [{id, name, size_mm, orientation, margins: {left_mm, right_mm, top_mm, bottom_mm} and filing_margin (both null without a border), title_block (its definition, or null), title_block_cells: [{name, text, value?, notes?}] (each text cell as the sheet shows it, a cell that shows a logo, its `image` in `title_block`, left out: its fields' values, nothing for one with none, or the text typed over it with the value it hides as `value`; `notes` are what doesn't fit on paper, each {fit: chars (with count and max), height or width}, shown whole, or {refused: why} for a label or value the drawing's font can't set, left off the sheet), title_block_overrides, dpi, line_group (its own, or null for the drawing's), terminator (how its dimension lines and leaders end, or null for a filled arrow), documents, excluded, views: [{id, kind: base|projected|section, parent?, side?, label, dimensions: [ids], balloons: [ids], notes: [ids]}], base views by id, each followed by those projected or cut from it, notes: [ids] (on the sheet itself), tables, images, revision_tags: [ids], each list by id: what the sheet shows, as the Browser lists it}], symbols: [{id, name, prompts: [keys]}], placed_symbols: [each as saved: {id, symbol, anchor, at, scale, angle in radians, answers?}], revisions: {rows: [{row, revision, description, designer, checker, date, hidden}], the oldest first (the newest is the drawing's revision), next: the revision a new row gets}}. Read-only.",
+        "→ {id, name, profile (the effective drafting profile, or null if unreadable), profile_differs_from_library: {saved_version, library_version} or null, profile_note: why the saved profile is unreadable, or null, units, projection, updates: automatic or deferred, language, font, line_group, tangent_edges: hide or show (what its views follow unless one chooses), length_format: \"decimal\" or {fractional_inch: {denominator}}, view_letters: {reuse, given} (whether a deleted view's letter is given again, and how many letters have been given), font_note: why its text is set in the built-in font instead (the font isn't on this computer, or can't be set on paper), or null, font_fallbacks: which font set each script of its title blocks' text that the drawing's font lacks, as lines such as \"Kana set in BIZ UDPGothic\", properties, sources: [{id, path?: another design's file, as this design's file keeps it; none for the design itself}], sheets: [{id, name, size_mm, orientation, margins: {left_mm, right_mm, top_mm, bottom_mm} and filing_margin (both null without a border), title_block (its definition, or null), title_block_cells: [{name, text, value?, notes?}] (each text cell as the sheet shows it, a cell that shows a logo, its `image` in `title_block`, left out: its fields' values, nothing for one with none, or the text typed over it with the value it hides as `value`; `notes` are what doesn't fit on paper, each {fit: chars (with count and max), height or width}, shown whole, or {refused: why} for a label or value the drawing's font can't set, left off the sheet), title_block_overrides, dpi, line_group (its own, or null for the drawing's), terminator (how its dimension lines and leaders end, or null for a filled arrow), documents, excluded, views: [{id, kind: base|projected|section, parent?, side?, label, dimensions: [ids], balloons: [ids], notes: [ids]}], base views by id, each followed by those projected or cut from it, notes: [ids] (on the sheet itself), tables, images, revision_tags: [ids], each list by id, gdt: {frames: [{id, view, text?: as ⌖ | ⌀0.1Ⓜ | A | B, none while its standard or pick refuses it}], datums: [{id, view, letters}]}, the feature control frames and datum features in its views, by id (drawing.gdt.frame.inspect and drawing.gdt.datum.inspect say what each controls and where it sits): what the sheet shows, as the Browser lists it}], symbols: [{id, name, prompts: [keys]}], placed_symbols: [each as saved: {id, symbol, anchor, at, scale, angle in radians, answers?}], revisions: {rows: [{row, revision, description, designer, checker, date, hidden}], the oldest first (the newest is the drawing's revision), next: the revision a new row gets}}. Read-only.",
     ),
     CommandSpec::new("drawing.set", "Drawing Settings", crate::checked!("drawing.set", set))
         .in_drawing()
@@ -562,8 +562,9 @@ fn by_view(objects: &[u64], view_of: impl Fn(u64) -> Option<u64>) -> BTreeMap<u6
 
 /// What sheet `id` shows as `drawing.inspect` lists it, from the one rule the Browser and a sheet's delete
 /// read ([`Drawing::on_sheet`]): its views ([`sheet_views`]), each with the dimensions, balloons and notes in
-/// it, and the notes on the sheet itself, its tables, images and revision tags, each list by id.
-fn sheet_contents(d: &Drawing, id: u64) -> [(&'static str, Value); 5] {
+/// it, and the notes on the sheet itself, its tables, images and revision tags, each list by id, and the
+/// GD&T in its views ([`sheet_gdt`]).
+fn sheet_contents(d: &Drawing, id: u64) -> [(&'static str, Value); 6] {
     let on = d.on_sheet(id);
     let in_views = [
         by_view(&on.dimensions, |object| d.dimension(object).map(|dimension| dimension.view)),
@@ -578,7 +579,25 @@ fn sheet_contents(d: &Drawing, id: u64) -> [(&'static str, Value); 5] {
         ("tables", json!(encoded(&on.tables))),
         ("images", json!(encoded(&on.images))),
         ("revision_tags", json!(encoded(&on.tags))),
+        ("gdt", sheet_gdt(d, &on)),
     ]
+}
+
+/// The feature control frames and datum features `on` a sheet as `drawing.inspect` lists them, each
+/// with its view and what it says. Where one sits is its own inspect's to answer: that lays its view
+/// out, and this reply is also what making and opening a drawing give.
+fn sheet_gdt(d: &Drawing, on: &OnSheet) -> Value {
+    let standard = d.gdt_standard_in_use();
+    let frames = on.feature_frames.iter().filter_map(|id| d.feature_frame(*id)).map(|frame| {
+        let mut entry = json!({"id": ids::encode(frame.id), "view": ids::encode(frame.view)});
+        if let Ok(text) = frame.check(standard).and_then(|()| frame.frame(standard).text().map_err(|e| e.0.to_string())) {
+            entry["text"] = json!(text);
+        }
+        entry
+    });
+    let datums = on.datum_features.iter().filter_map(|id| d.datum_feature(*id));
+    let datums = datums.map(|datum| json!({"id": ids::encode(datum.id), "view": ids::encode(datum.view), "letters": datum.letters}));
+    json!({"frames": frames.collect::<Vec<_>>(), "datums": datums.collect::<Vec<_>>()})
 }
 
 /// A sheet's views `on` (by id, as [`Drawing::on_sheet`] lists them) as `drawing.inspect` lists them:

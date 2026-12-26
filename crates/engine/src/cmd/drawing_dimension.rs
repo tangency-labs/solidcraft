@@ -1913,7 +1913,22 @@ fn layout_on_sheet(s: &Session, d: &Drawing, dimension: &Dimension, r: &Resolved
     (Some(layout), paper.why)
 }
 
-/// `dimension` of `d`, read as `r`, laid out as the sheet draws it ([`paper_group`]): its group, its
+/// The dimension lines of dimension `id` of `d` as its sheet lays them out, from its view's centre:
+/// where a datum feature on it puts its triangle. Or why it has none, none when its status says.
+pub(super) fn dimension_lines(s: &Session, d: &Drawing, id: u64) -> std::result::Result<Vec<Vec<Vec2>>, Option<String>> {
+    let Some(dimension) = d.dimension(id) else { return Err(None) };
+    let read = crate::drawing_view::ViewSessions::new(s)
+        .read_on(d, &[(id, dimension.view)], solidcraft_doc::Document::resolve_dimensions)
+        .map_err(|e| Some(e.to_string()))?;
+    let Some(r) = read.first() else { return Err(None) };
+    let (paper, _) = laid_on_sheet(s, d, dimension, r)?;
+    if paper.pending {
+        return Err(Some(TEXT_WAITS.to_string()));
+    }
+    Ok(paper.layout.dimension_lines())
+}
+
+/// `dimension` of `d`, read as `r`, laid out as the sheet draws it ([`laid_on_sheet`]): its group, its
 /// view's centre on the sheet, and the dimension alone on its sheet, moved there, as a scene that
 /// passes the paper scene's checks. Or why not ([`layout_on_sheet`] says it), none when its status says.
 fn alone_on_sheet(
@@ -1922,11 +1937,23 @@ fn alone_on_sheet(
     dimension: &Dimension,
     r: &Resolved,
 ) -> std::result::Result<(crate::drawing_dimension_paper::OnPaper, Vec2, Scene), Option<String>> {
+    let (paper, on) = laid_on_sheet(s, d, dimension, r)?;
+    let alone = alone_scene(&paper, on.centre, on.size).map_err(Some)?;
+    Ok((paper, on.centre, alone))
+}
+
+/// `dimension` of `d`, read as `r`, laid out as the sheet draws it ([`paper_group`]), and where its
+/// view stands on the sheet. Or why not, none when its status says.
+fn laid_on_sheet(
+    s: &Session,
+    d: &Drawing,
+    dimension: &Dimension,
+    r: &Resolved,
+) -> std::result::Result<(crate::drawing_dimension_paper::OnPaper, crate::drawing_view::ViewOnSheet), Option<String>> {
     // The view draws from where the design places its parts, as the sheet does; a dimension reads the
     // same either way, as it reads the model, not the session's moves.
     let on = crate::drawing_view::view_on_sheet(s, d, dimension.view, dimension.kind.flat_body().is_none(), INSPECT)
         .map_err(|why| Some(why.to_string()))?;
-    let centre = on.centre;
     // Its view's lines and centre strokes, as on the sheet: read only for a dimension laid out from them.
     let drawn = if crate::drawing_dimension_paper::reads_view_lines(&dimension.kind) {
         crate::drawing_scene::view_shape_now(s, d, dimension.view)
@@ -1952,8 +1979,7 @@ fn alone_on_sheet(
     ) else {
         return Err((!r.points.is_empty()).then(|| NO_PLACE.to_string()));
     };
-    let alone = alone_scene(&paper, centre, on.size).map_err(Some)?;
-    Ok((paper, centre, alone))
+    Ok((paper, on))
 }
 
 /// `paper` (a dimension's or a note's) alone on a sheet `size` in paper mm, moved to `centre`, as the

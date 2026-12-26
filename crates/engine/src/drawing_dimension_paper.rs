@@ -305,6 +305,13 @@ pub struct Layout {
     pub text_boxes: Vec<[Vec2; 4]>,
 }
 
+impl Layout {
+    /// Its dimension lines alone: where a datum feature on the dimension puts its triangle.
+    pub(crate) fn dimension_lines(&self) -> Vec<Vec<Vec2>> {
+        self.lines.iter().filter(|(role, _)| *role == LineRole::Dimension).map(|(_, line)| line.clone()).collect()
+    }
+}
+
 /// A dimension's lines, arrowheads and texts as its layout gives them, before its lines are stroked,
 /// and where they sit ([`Layout`]): laid out on its view's own axes, kept turned with the view.
 #[derive(Default)]

@@ -17,16 +17,19 @@ use std::collections::BTreeMap;
 use solidcraft_doc::display_units::unit_scale;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::dimension::Status;
-use solidcraft_doc::drawing::gdt::Controls;
+use solidcraft_doc::drawing::gdt::{Controls, DatumFeature, FeatureFrame};
 use solidcraft_feature_drawing::gdt_leader::{datum_box_point, datum_triangle, foot_on_dimension, foot_on_line};
+use solidcraft_feature_drawing::leader::arrow_direction;
+use solidcraft_geom::Seg2Geom as _;
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::gdt::{self, DatumIdentifier, Style};
 use solidcraft_geom::paper::annotate::{ArrowShape, Leader, Terminator};
-use solidcraft_geom::paper::{Group, Item, ObjectKind};
+use solidcraft_geom::paper::{Group, Item, ObjectKind, Scene};
 use solidcraft_kernel::api::record::Vec2;
 
 use super::marks::Mark;
 use crate::Session;
+use crate::drawing_view::ViewOnSheet;
 
 /// The lettering height of frames and datum boxes, in millimetres of paper: the drawing's text height
 /// (D27), so a frame is 7 mm high.
@@ -118,55 +121,132 @@ fn nearest_side(min: Vec2, max: Vec2, to: Vec2) -> Vec2 {
     }
 }
 
+/// A frame or a datum feature laid out: what it draws, and where its parts sit, for a command's
+/// `layout`. The sheet draws `items`, so the two can't differ.
+pub(crate) struct Laid {
+    items: Vec<Item>,
+    /// Its box along its lines: lower left and lower right, then upper right and upper left.
+    pub corners: [Vec2; 4],
+    /// Its leader, from what it marks to its box: none when it has none.
+    pub leader: Option<[Vec2; 2]>,
+    /// A frame's arrowhead: its tip and the unit direction it points in.
+    pub arrow: Option<(Vec2, Vec2)>,
+    /// A datum feature's filled triangle: its apex between the two ends of its base.
+    pub triangle: Option<[Vec2; 3]>,
+}
+
+impl Laid {
+    /// A box `min`..`max` drawn by `items`, with no leader.
+    fn boxed(items: Vec<Item>, min: Vec2, max: Vec2) -> Laid {
+        Laid { items, corners: [min, Vec2::new(max.x, min.y), max, Vec2::new(min.x, max.y)], leader: None, arrow: None, triangle: None }
+    }
+}
+
+/// Frame `f` laid out on its view, whose centre is at `at`, or why it can't be drawn.
+fn lay_frame(s: &Session, drawing: &Drawing, f: &FeatureFrame, view: &ViewFrame, at: Vec2) -> std::result::Result<Laid, String> {
+    let standard = drawing.gdt_standard_in_use();
+    // The drawing's rules, an axis's included, before the frame's own.
+    f.check(standard)?;
+    let layout = frame_items_in(&f.frame(standard), s.doc.drawing_units(drawing)).map_err(|e| e.0.to_owned())?;
+    let corner = Vec2::new(f.at[0], f.at[1]) + at;
+    let mut laid = Laid::boxed(shifted(layout.items, corner), corner, corner + layout.size_mm);
+    if let Some(end) = leader_end(s, drawing, view, &f.controls, corner + layout.size_mm * 0.5 - at, None).map(|p| p + at) {
+        let start = nearest_side(corner, corner + layout.size_mm, end);
+        let terminator = Terminator::Arrow { shape: ArrowShape::Filled, length_mm: ARROW_MM, angle: ARROW_ANGLE };
+        // A frame on top of what it controls takes no leader: one shorter than its arrowhead is refused.
+        if let Ok(leader) = (Leader { points: vec![end, start], landing_mm: None, terminator, width_mm: LEADER_MM }).items() {
+            laid.items.extend(leader);
+            laid.leader = Some([end, start]);
+            laid.arrow = arrow_direction(end, start).map(|points| (end, points));
+        }
+    }
+    Ok(laid)
+}
+
+/// Datum feature `d` laid out on its view, whose centre is at `at`, or why it can't be drawn: `lines`
+/// are the dimension lines of the dimension it is on, when it is on one that is drawn.
+fn lay_datum(
+    s: &Session,
+    drawing: &Drawing,
+    d: &DatumFeature,
+    view: &ViewFrame,
+    at: Vec2,
+    lines: Option<&[Vec<Vec2>]>,
+) -> std::result::Result<Laid, String> {
+    let label = DatumIdentifier { standard: drawing.gdt_standard_in_use(), letters: d.letters.clone() };
+    let layout = label.layout(Style { text_height_mm: TEXT_HEIGHT_MM }).map_err(|e| e.0.to_owned())?;
+    // Its place is the middle of the box's lower side.
+    let foot = Vec2::new(d.at[0], d.at[1]) + at;
+    let corner = foot - Vec2::new(layout.size_mm.x / 2.0, 0.0);
+    let mut laid = Laid::boxed(shifted(layout.items, corner), corner, corner + layout.size_mm);
+    if let Some(end) = leader_end(s, drawing, view, &d.controls, corner + layout.size_mm * 0.5 - at, lines).map(|p| p + at) {
+        let start = datum_box_point(corner, corner + layout.size_mm, end, nearest_side(corner, corner + layout.size_mm, end), TRIANGLE_MM);
+        if let Some(items) = datum_triangle(end, start, TRIANGLE_MM, LEADER_MM) {
+            laid.leader = Some([end, start]);
+            laid.triangle = items.iter().find_map(|item| match item {
+                Item::Fill { region } => match region.outer.segs.as_slice() {
+                    [a, b, c] => Some([a.start(), b.start(), c.start()]),
+                    _ => None,
+                },
+                _ => None,
+            });
+            laid.items.extend(items);
+        }
+    }
+    Ok(laid)
+}
+
+/// Frame `f` of `drawing` as its sheet draws it, from the centre of its view, which stands on the
+/// sheet as `on` says: for a command's `layout`. Or why the sheet leaves it out.
+pub(crate) fn frame_on_sheet(s: &Session, drawing: &Drawing, f: &FeatureFrame, on: &ViewOnSheet) -> std::result::Result<Laid, String> {
+    fits(lay_frame(s, drawing, f, &on.frame, Vec2::ZERO)?, ObjectKind::FeatureFrame, on)
+}
+
+/// [`frame_on_sheet`] for datum feature `d`, on a dimension drawn with the dimension `lines`.
+pub(crate) fn datum_on_sheet(
+    s: &Session,
+    drawing: &Drawing,
+    d: &DatumFeature,
+    on: &ViewOnSheet,
+    lines: Option<&[Vec<Vec2>]>,
+) -> std::result::Result<Laid, String> {
+    fits(lay_datum(s, drawing, d, &on.frame, Vec2::ZERO, lines)?, ObjectKind::DatumFeature, on)
+}
+
+/// `laid` when it passes the paper scene's checks alone on its sheet, as a sheet takes it.
+fn fits(laid: Laid, kind: ObjectKind, on: &ViewOnSheet) -> std::result::Result<Laid, String> {
+    let group = super::moved(&Group { object: 0, kind, items: laid.items.clone() }, on.centre);
+    Scene::new(on.size, vec![group]).validate().map_err(|e| e.to_string())?;
+    Ok(laid)
+}
+
 /// Every frame and datum feature in the views of `frames`, by kind then id.
 pub(super) fn groups(s: &Session, drawing: &Drawing, frames: &BTreeMap<u64, (ViewFrame, Vec2)>, dimensions: &DimensionLines) -> Vec<Mark> {
-    let standard = drawing.gdt_standard_in_use();
-    let units = s.doc.drawing_units(drawing);
     let mut out = Vec::new();
-    for f in drawing.feature_frames.iter().filter(|f| frames.contains_key(&f.view)) {
+    for f in &drawing.feature_frames {
         let Some((view, at)) = frames.get(&f.view) else { continue };
-        let result = (|| -> std::result::Result<Vec<Item>, String> {
-            // The drawing's rules, an axis's included, before the frame's own.
-            f.check(standard)?;
-            let layout = frame_items_in(&f.frame(standard), units).map_err(|e| e.0.to_owned())?;
-            let corner = Vec2::new(f.at[0], f.at[1]) + *at;
-            let mut items = shifted(layout.items, corner);
-            if let Some(end) = leader_end(s, drawing, view, &f.controls, corner + layout.size_mm * 0.5 - *at, None).map(|p| p + *at) {
-                let start = nearest_side(corner, corner + layout.size_mm, end);
-                let terminator = Terminator::Arrow { shape: ArrowShape::Filled, length_mm: ARROW_MM, angle: ARROW_ANGLE };
-                // A frame on top of what it controls takes no leader: one shorter than its arrowhead is refused.
-                if let Ok(leader) = (Leader { points: vec![end, start], landing_mm: None, terminator, width_mm: LEADER_MM }).items() {
-                    items.extend(leader);
-                }
-            }
-            Ok(items)
-        })();
-        out.push(mark(f.id, f.view, ObjectKind::FeatureFrame, result));
+        out.push(mark(f.id, f.view, ObjectKind::FeatureFrame, lay_frame(s, drawing, f, view, *at)));
     }
-    for d in drawing.datum_features.iter().filter(|d| frames.contains_key(&d.view)) {
+    for d in &drawing.datum_features {
         let Some((view, at)) = frames.get(&d.view) else { continue };
-        let result = (|| -> std::result::Result<Vec<Item>, String> {
-            let label = DatumIdentifier { standard, letters: d.letters.clone() };
-            let layout = label.layout(Style { text_height_mm: TEXT_HEIGHT_MM }).map_err(|e| e.0.to_owned())?;
-            // `at` is the middle of the box's lower side.
-            let foot = Vec2::new(d.at[0], d.at[1]) + *at;
-            let corner = foot - Vec2::new(layout.size_mm.x / 2.0, 0.0);
-            let mut items = shifted(layout.items, corner);
-            let lines = d.controls.dimension().and_then(|id| dimensions.get(&id)).map(Vec::as_slice);
-            if let Some(end) = leader_end(s, drawing, view, &d.controls, corner + layout.size_mm * 0.5 - *at, lines).map(|p| p + *at) {
-                let start = datum_box_point(corner, corner + layout.size_mm, end, nearest_side(corner, corner + layout.size_mm, end), TRIANGLE_MM);
-                items.extend(datum_triangle(end, start, TRIANGLE_MM, LEADER_MM).into_iter().flatten());
-            }
-            Ok(items)
-        })();
-        out.push(mark(d.id, d.view, ObjectKind::DatumFeature, result));
+        let lines = d.controls.dimension().and_then(|id| dimensions.get(&id)).map(Vec::as_slice);
+        out.push(mark(d.id, d.view, ObjectKind::DatumFeature, lay_datum(s, drawing, d, view, *at, lines)));
     }
     out
 }
 
-fn mark(object: u64, view: u64, kind: ObjectKind, result: std::result::Result<Vec<Item>, String>) -> Mark {
+fn mark(object: u64, view: u64, kind: ObjectKind, result: std::result::Result<Laid, String>) -> Mark {
     match result {
-        Ok(items) => Mark { object, view, kind, group: Some(Group { object, kind, items }), why: None, fonts: Vec::new(), pending: false, rim: None },
+        Ok(laid) => Mark {
+            object,
+            view,
+            kind,
+            group: Some(Group { object, kind, items: laid.items }),
+            why: None,
+            fonts: Vec::new(),
+            pending: false,
+            rim: None,
+        },
         Err(why) => Mark { object, view, kind, group: None, why: Some(why), fonts: Vec::new(), pending: false, rim: None },
     }
 }
