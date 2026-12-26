@@ -1013,6 +1013,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             no_attachments(f) && own_sketch(doc, components, sketch.0, f.component)
         }
         FeatureKind::SheetFlange {
+            balance_returns: _,
             edges: _,
             height: _,
             angle: _,

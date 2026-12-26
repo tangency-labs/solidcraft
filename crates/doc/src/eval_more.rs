@@ -2734,6 +2734,7 @@ pub(super) fn sheet_eval(
             rebuild_surface_sheet(st, i)
         }
         FeatureKind::SheetFlange {
+            balance_returns,
             edges,
             height,
             angle,
@@ -3034,8 +3035,15 @@ pub(super) fn sheet_eval(
                 made.push(joints);
             }
             let mut open = Vec::new();
+            // Only the new bends can be paired. A gap edit still needs the
+            // original divider. Explicit overlaps keep their own construction.
+            let first = if *balance_returns && made.len() > 1 && corners.iter().all(|c| c.kind == crate::CornerJoinKind::Butt) {
+                made.iter().flatten().next().copied()
+            } else {
+                None
+            };
             for (k, joints) in made.iter().enumerate() {
-                open.extend(sk.close_flange_corners(joints).map_err(named(k))?);
+                open.extend(sk.close_return_corners(joints, first).map_err(named(k))?);
             }
             // A side laid on square no other bend met carries on the edge beside it again, now
             // that every corner of the feature is closed (#19833).

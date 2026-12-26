@@ -447,8 +447,19 @@ fn rip_plane(nx: Vec3, ny: Vec3, e: Vec3) -> Option<Vec3> {
 
 /// A rip as the corners see it: its joint, its edge's two ends, and at each the plane halfway
 /// between its faces there (normal toward its `a` face).
-/// The edge's way at each end, along the edge from its start to its end, comes last.
-type RipEnds = (usize, [Vec3; 2], [Option<Vec3>; 2], [Vec3; 2]);
+struct RipEnds {
+    joint: usize,
+    planes: [Option<Vec3>; 2],
+    edge: RipSide,
+    /// Nearly coplanar returns have distinct edges on the two panels.
+    other: Option<Box<RipSide>>,
+}
+
+struct RipSide {
+    ends: [Vec3; 2],
+    /// The edge's direction at each end, from its start to its end.
+    ways: [Vec3; 2],
+}
 
 /// An edge read exactly in a plane as segments, one per Bezier span: a free-form curve of several
 /// spans split at its knots (exact: knot insertion on its homogeneous points). None for a rational
@@ -919,12 +930,12 @@ fn tear(
     let (Some(bi), Some(bj)) = (bent.get(i), bent.get(j)) else { return Ok(None) };
     let (Some(wi), Some(wj)) = (bi.other(k.panel), bj.other(k.panel)) else { return Ok(None) };
     let walls = [wi.0.panel, wj.0.panel];
-    let rip = rips.iter().find_map(|(r, ends, planes, _)| {
-        let jr = joints.get(*r)?;
+    let rip = rips.iter().find_map(|r| {
+        let jr = joints.get(r.joint)?;
         let pair = [jr.a.panel, jr.b.panel];
         let [wa, wb] = walls;
-        let end = ends.iter().position(|p| near(*p, k.v))?;
-        (pair == [wa, wb] || pair == [wb, wa]).then_some((jr, end, planes.get(end).copied().flatten()?))
+        let end = r.edge.ends.iter().position(|p| near(*p, k.v))?;
+        (pair == [wa, wb] || pair == [wb, wa]).then_some((jr, end, r.planes.get(end).copied().flatten()?))
     });
     let Some((joint, end, m)) = rip else { return Ok(None) };
     let JointKind::Rip(rip) = &joint.kind else { return Ok(None) };
@@ -932,7 +943,7 @@ fn tear(
         if end == 0 { v.first().zip(v.get(1)).map(|(p, q)| (*p, *q - *p)) } else { v.last().zip(v.iter().rev().nth(1)).map(|(p, q)| (*p, *p - *q)) }
     };
     let turn = if end == 0 { rip.turns.first() } else { rip.turns.last() };
-    let cut = rip.lap.cuts(turn.copied().unwrap_or_default(), t);
+    let cut = rip.cuts(turn.copied().unwrap_or_default(), t);
     let mut out = [(0.0, 0.0, Relief::None); 2];
     for ((slot, (b, wall)), corner_at) in out.iter_mut().zip([(bi, wi), (bj, wj)]).zip(k.at) {
         // The wall's edge at the corner, cut back into its material (on the left of the rip's
@@ -2975,6 +2986,7 @@ fn read_surfaces(
                 edges: (pa, pb),
                 turns: turns.collect(),
                 lap: Lap::Miter { gap: rule.gap },
+                divider: None,
             })
         };
         rip_origins.push(source_edge(e));
@@ -3436,7 +3448,7 @@ fn close_body_corners(
 ) -> Result<ClosedCorners> {
     let t = model.thickness;
     let before = model.clone();
-    let (_, next) = crate::sheet_surface_features::close_corners_on(model, origins, places, gap, j, Some(body_joints), &|_, _| false)?;
+    let (_, next) = crate::sheet_surface_features::close_corners_on(model, origins, places, gap, j, Some(body_joints), &|_, _| false, None)?;
     let limits: Vec<(f64, f64, usize, Vec2)> = model
         .joints
         .iter()
@@ -3449,7 +3461,7 @@ fn close_body_corners(
     // A flange end moves by `slope` for each mm of gap.
     if gap != limit && (gap - limit).abs() * slope <= tol {
         *model = before;
-        let (_, next) = crate::sheet_surface_features::close_corners_on(model, origins, places, limit, j, Some(body_joints), &|_, _| false)?;
+        let (_, next) = crate::sheet_surface_features::close_corners_on(model, origins, places, limit, j, Some(body_joints), &|_, _| false, None)?;
         return Ok(ClosedCorners { origins: next, limit: Some(limit), cut: Vec::new() });
     }
     let cut = limits.iter().filter(|(l, s, ..)| gap > *l && (gap - *l) * *s > tol).map(|(_, _, panel, c)| (*panel, *c)).collect();
@@ -3707,13 +3719,23 @@ pub(crate) fn settle(
         let d = (b.ends[1] - b.ends[0]).normalized()?;
         let (v, into) = if e == 0 { (b.ends[0], d) } else { (b.ends[1], -d) };
         rips.iter()
-            .filter_map(|(r, ends, planes, ways)| {
-                let end = ends.iter().position(|p| near(*p, v))?;
-                if ways.get(end).is_some_and(|w| w.dot(into).abs() > ALONGSIDE) {
-                    return None;
+            .filter_map(|r| {
+                let end_on = |edge: &RipSide| {
+                    let end = edge.ends.iter().position(|p| near(*p, v))?;
+                    (edge.ways.get(end)?.dot(into).abs() <= ALONGSIDE).then_some(end)
+                };
+                if let Some(other) = &r.other {
+                    let rip = sheet.joints.get(r.joint)?;
+                    let JointKind::Rip(Rip { divider: Some(plane), lap: Lap::Miter { gap }, .. }) = &rip.kind else {
+                        return None;
+                    };
+                    let own = side(rip.a.panel, rip.b.panel)?;
+                    end_on(if own > 0.0 { &r.edge } else { other })?;
+                    return plane.bend_clearance(places.get(rip.a.panel)?, v, own, *gap);
                 }
-                let m = planes.get(end).copied().flatten()?;
-                let rip = sheet.joints.get(*r)?;
+                let end = end_on(&r.edge)?;
+                let m = r.planes.get(end).copied().flatten()?;
+                let rip = sheet.joints.get(r.joint)?;
                 let gap = match &rip.kind {
                     JointKind::Rip(Rip { lap: Lap::Miter { gap }, .. }) => *gap,
                     _ => 0.0,
@@ -4006,7 +4028,15 @@ fn in_space(sheet: &Sheet, places: &[Rigid3]) -> (Vec<BendEdge>, Vec<RipEnds>) {
                 let way = |end: usize| exact(&rip.curves.0, sa, pa, end).or_else(|| exact(&rip.curves.1, sb, pb, end)).or_else(|| run(end));
                 let (Some(first), Some(last)) = (way(0), way(1)) else { continue };
                 let plane = |s: Vec2, q: Vec2, x: Vec3| rip_plane(chart_out(sa, pa, s), chart_out(sb, pb, q), -x);
-                rips.push((j, [from, to], [plane(s0, q0, first), plane(s1, q1, last)], [first, last]));
+                let other = if rip.divider.is_some() && matches!(rip.lap, Lap::Miter { .. }) {
+                    exact(&rip.curves.1, sb, pb, 0)
+                        .zip(exact(&rip.curves.1, sb, pb, 1))
+                        .map(|(a, b)| Box::new(RipSide { ends: [chart_point(sb, pb, q0), chart_point(sb, pb, q1)], ways: [a, b] }))
+                } else {
+                    None
+                };
+                let edge = RipSide { ends: [from, to], ways: [first, last] };
+                rips.push(RipEnds { joint: j, edge, planes: [plane(s0, q0, first), plane(s1, q1, last)], other });
             }
             _ => {}
         }

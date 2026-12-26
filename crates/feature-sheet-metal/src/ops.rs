@@ -7,7 +7,7 @@
 //!
 //! A refusal is the typed [`Refusal`]: the panel or joint and the cause. An application words it.
 
-use crate::data::{Bead, BeadForm, BeadOutline, Bend, Lap, Rigid2, Rigid3};
+use crate::data::{Anchor, Bead, BeadForm, BeadOutline, Bend, Lap, MitrePlane, Rigid2, Rigid3};
 use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 
 pub use crate::flat::{
@@ -193,6 +193,65 @@ impl LapOps for Lap {
     }
 }
 
+/// The foot of a return in its folded position. Both distances are along
+/// the bend anchor on the return, from the same origin.
+#[derive(Clone, Copy)]
+pub struct ReturnEnd {
+    pub frame: Rigid3,
+    pub anchor: Anchor,
+    pub corner: f64,
+    pub end: f64,
+}
+
+/// A pair of square cuts, one in each panel, sharing a clearance plane.
+pub struct ReturnMitre {
+    pub directions: [Vec2; 2],
+    pub corners: [f64; 2],
+    pub line: Vec3,
+    pub divider: MitrePlane,
+}
+
+/// Near parallel, intersecting the two faces can send the cut almost along
+/// one bend. Bisect the directions away from the corner in space instead.
+/// Intersect that plane with each face to keep the cuts square to the stock.
+#[must_use]
+pub fn return_mitre(ends: [ReturnEnd; 2], gap: f64, thickness: f64, reach: f64) -> Option<ReturnMitre> {
+    use solidcraft_math::prelude::*;
+
+    let [a, b] = &ends;
+    let frames = [a.frame, b.frame];
+    let away = |e: &ReturnEnd| if e.end == 0.0 { e.anchor.dir } else { -e.anchor.dir };
+    // Only returns lying within 15 degrees of the same plane qualify.
+    // A conventional seam still handles intersecting walls and exact coplanarity.
+    let cut = cad_geom::rigid::bisect_rays(frames, [away(a), away(b)], [-a.anchor.dir.perp(), -b.anchor.dir.perp()], 15_f64.to_radians())?;
+    let lines = ends.map(|e| (e.anchor.origin, e.anchor.dir, e.corner));
+    let trims = Lap::Miter { gap }.cuts(cut.turn, thickness);
+    // After the ordinary lap trim, the nearest skin clears the divider by half the gap.
+    let (corners, middle, insets) = cut.offset_lines(frames, lines, thickness, gap * 0.5, trims)?;
+    if !corners.iter().zip(&ends).all(|(at, e)| (*at - e.end).abs() <= reach) {
+        return None;
+    }
+    let chart = a.frame.inverse();
+    Some(ReturnMitre {
+        directions: cut.directions,
+        corners,
+        line: cut.line,
+        divider: MitrePlane { normal: chart.vector(cut.normal), point: chart.point(middle), insets },
+    })
+}
+
+impl MitrePlane {
+    /// Bend clearance is measured from the same plane on both sides, even
+    /// though the two nominal bend endpoints no longer coincide.
+    #[must_use]
+    pub fn bend_clearance(&self, frame: &Rigid3, end: Vec3, side: f64, gap: f64) -> Option<(Vec3, f64)> {
+        use solidcraft_math::PlaneGeom;
+        let normal = frame.vector(self.normal) * side;
+        let plane = cad_values::Plane::from_normal(frame.point(self.point), normal)?;
+        Some((normal, gap - 2.0 * plane.height(end)))
+    }
+}
+
 /// Following a record curve carried into the flat by cubic pieces, each proved within a tolerance
 /// of it ([`crate::flat::hermite`]): the pieces of its parameter over which it is smooth,
 /// with bounds on its derivatives, the bound on a piece's distance from the curve, the nodes
@@ -205,7 +264,45 @@ pub mod hermite {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data::Anchor;
+
+    #[test]
+    fn each_skin_of_an_off_plane_return_clears_the_divider() {
+        use solidcraft_math::prelude::*;
+
+        // Two perpendicular bend roots. Tilt the second sheet around its
+        // root so its nearest face changes when the tilt changes sign.
+        let (gap, thickness) = (0.5, 2.5);
+        let anchor = |x| Anchor { panel: 0, origin: Vec2::new(x, 0.0), dir: Vec2::X };
+        let a = ReturnEnd { frame: Rigid3::IDENTITY, anchor: anchor(0.0), corner: 0.0, end: 0.0 };
+        let tilted = |degrees: f64| {
+            let (s, c) = degrees.to_radians().det_sin_cos();
+            let frame = Rigid3::frame(Vec3::ZERO, Vec3::Y, Vec3::new(-c, 0.0, s)).unwrap();
+            ReturnEnd { frame, anchor: anchor(-40.0), corner: 40.0, end: 40.0 }
+        };
+        for tilt in [-5.0, -0.01, 0.01, 5.0] {
+            let b = tilted(tilt);
+            let m = return_mitre([a, b], gap, thickness, 10.0).unwrap();
+            let n = m.divider.normal;
+            assert!((n.x - n.y).abs() < 1e-10 && n.z.abs() < 1e-10);
+            let way = if m.directions[0].perp().dot(Vec2::X) > 0.0 { m.line } else { -m.line };
+            let across = (-b.frame.z).cross(way);
+            let turn = across.dot(Vec3::Z).det_atan2(across.dot(way.cross(Vec3::Z)));
+            let (ca, cb) = Lap::Miter { gap }.cuts(turn, thickness);
+            for (i, e, normal, trim) in [(0, a, n, ca), (1, b, -n, cb)] {
+                let dir = e.frame.vector(m.directions[i].extend(0.0));
+                let foot = e.frame.point((e.anchor.origin + e.anchor.dir * m.corners[i]).extend(0.0));
+                let into = (normal - e.frame.z * normal.dot(e.frame.z)).normalized().unwrap();
+                for along in [0.0, 12.0] {
+                    let p = foot + dir * along + into * trim;
+                    let distances = [0.0, thickness].map(|z| normal.dot(p + e.frame.z * z));
+                    assert!((distances[0].min(distances[1]) - gap / 2.0).abs() < 1e-8, "{distances:?}");
+                }
+            }
+        }
+        for tilt in [0.0, 45.0, 180.0] {
+            assert!(return_mitre([a, tilted(tilt)], gap, thickness, 10.0).is_none());
+        }
+    }
 
     #[test]
     fn a_tear_slit_on_record_values_is_the_kernels() {

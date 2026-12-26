@@ -2650,6 +2650,7 @@ mod tests {
     #[test]
     fn version_twenty_three_designs_open_and_an_edge_flange_relief_is_saved_in_twenty_four() {
         let flange = |shape: Option<&str>, size: Option<&str>| crate::FeatureKind::SheetFlange {
+            balance_returns: false,
             edges: vec![crate::FlangeEdge::at(cad_values::Vec3::ZERO)],
             height: "10 mm".into(),
             angle: "90 deg".into(),

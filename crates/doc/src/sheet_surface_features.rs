@@ -695,8 +695,8 @@ impl SurfaceSheet {
             CornerJoinKind::FullOverlap => Lap::Overlap { covering_a, amount: None, gap },
         };
         let turn = rip.turns.first().copied().ok_or_else(|| DocError::Invalid("the corner has no turn".into()))?;
-        let (old_a, old_b) = rip.lap.cuts(turn, self.sheet.thickness);
-        let (new_a, new_b) = lap.cuts(turn, self.sheet.thickness);
+        let (old_a, old_b) = rip.cuts(turn, self.sheet.thickness);
+        let (new_a, new_b) = rip.cuts_for(lap, turn, self.sheet.thickness);
         let mut next_origins = self.panel_origin_seeds();
         let rips = self.rip_origin_seeds();
         let mut history_work = crate::sheet::FlatWork::new();
@@ -1350,7 +1350,7 @@ impl SurfaceSheet {
         flip: bool,
     ) -> Result<usize> {
         let (joint, square) = self.flange_on(edge, height, angle, radius, position, from, flip)?;
-        self.close_corners(joint)?;
+        self.close_corners(joint, None)?;
         self.slant_open_sides(&square)?;
         Ok(joint)
     }
@@ -1362,9 +1362,14 @@ impl SurfaceSheet {
     /// gives the sides laid on square for now their slant back
     /// ([`SurfaceSheet::slant_open_sides`]).
     pub fn close_flange_corners(&mut self, made: &[usize]) -> Result<Vec<Vec3>> {
+        self.close_return_corners(made, None)
+    }
+
+    /// `first` is the first joint of a feature that can balance returns.
+    pub(crate) fn close_return_corners(&mut self, made: &[usize], first: Option<usize>) -> Result<Vec<Vec3>> {
         let mut open = Vec::new();
         for &j in made {
-            open.extend(self.close_corners(j)?);
+            open.extend(self.close_corners(j, first)?);
         }
         Ok(open)
     }
@@ -1963,7 +1968,7 @@ impl SurfaceSheet {
     /// feature meets `j` when its own corners are closed. Two such flanges on the outside of the
     /// bend across, which part as they rise, are left open (see [`OUTSIDE_BEND_OPEN`]): the
     /// corners that are, in the sheet's space.
-    fn close_corners(&mut self, j: usize) -> Result<Vec<Vec3>> {
+    fn close_corners(&mut self, j: usize, first: Option<usize>) -> Result<Vec<Vec3>> {
         let dev = self.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
         let places = crate::sheet_surface_convert::fold_onto(&self.sheet, &dev, &self.places)?.places;
         let (junctions, kept) = (self.junctions.clone(), self.kept_ends.clone());
@@ -1971,7 +1976,7 @@ impl SurfaceSheet {
             move |joint: usize, at_end: bool| crate::sheet_surface_convert::butts(&junctions, joint, at_end) || kept.contains(&(joint, at_end));
         let sources = self.panel_origin_seeds();
         let rips = self.rip_origin_seeds();
-        let (open, sources) = close_corners_on(&mut self.sheet, &sources, &places, self.reliefs.gap, j, None, &butt)?;
+        let (open, sources) = close_corners_on(&mut self.sheet, &sources, &places, self.reliefs.gap, j, None, &butt, first)?;
         let mut sources = sources.into_iter();
         for i in 0..self.sheet.panels.len() {
             self.remember_panel_origins(i, sources.next().unwrap_or_default());
@@ -3394,6 +3399,10 @@ impl SurfaceSheet {
                         *c = c.iter().rev().flat_map(|s| seg(&s.reversed())).collect();
                     }
                     rip.turns.reverse();
+                    if let Some(divider) = &mut rip.divider {
+                        divider.point.x = -divider.point.x;
+                        divider.normal.x = -divider.normal.x;
+                    }
                 }
             }
         }
@@ -4391,7 +4400,7 @@ impl SurfaceSheet {
         let panel = self.add_panel("hem", &edge, a + d * inset.0, d, len, leg, bend);
         // Where it meets another hem at a corner of the panel, the two are each the sheet carried
         // on over its edge, and they close the corner where those meet, as flanges do.
-        self.close_corners(self.sheet.joints.len() - 1)?;
+        self.close_corners(self.sheet.joints.len() - 1, None)?;
         Ok(panel)
     }
 }
@@ -4410,6 +4419,7 @@ impl SurfaceSheet {
 /// the other over the bend: laid flat, the two growths cover the same material beside the bend
 /// zone. Such a corner is left open, each flange ending square at the bend's tangent line (see
 /// [`OUTSIDE_BEND_OPEN`]), and returned, where the anchors meet in space.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn close_corners_on(
     sheet: &mut Sheet,
     origins: &[RegionOrigins],
@@ -4418,6 +4428,7 @@ pub(crate) fn close_corners_on(
     j: usize,
     open_in: Option<&[Joint]>,
     butt: &dyn Fn(usize, bool) -> bool,
+    first_return: Option<usize>,
 ) -> Result<(Vec<Vec3>, Vec<RegionOrigins>)> {
     let mut history_work = crate::sheet::FlatWork::new();
     let mut origins: Vec<_> = if history_work.charge_history(sheet.panels.len().checked_mul(std::mem::size_of::<RegionOrigins>())) {
@@ -4556,7 +4567,23 @@ pub(crate) fn close_corners_on(
         let in_f = |l: Vec3| flat(pf.inverse().vector(l));
         let line = if in_f(line).dot(-on_f.dir.perp()) < 0.0 { -line } else { line };
         let side_w = -side_q;
-        let (mf, mw) = (in_f(line), flat(pw.inverse().vector(line)));
+        // Only two returns made together on the opposite sides of an
+        // existing rip qualify. Bends across a fold keep their reliefs.
+        let paired = if across && bridged.is_none() && side_q > 0.0 && first_return.is_some_and(|first| k >= first) {
+            use solidcraft_feature_sheet_metal::route::{ReturnEnd, return_mitre};
+            return_mitre(
+                [ReturnEnd { frame: *pf, anchor: on_f, corner: s1, end: e1 }, ReturnEnd { frame: *pw, anchor: on_w, corner: s2, end: e2 }],
+                gap,
+                t,
+                reach,
+            )
+        } else {
+            None
+        };
+        let ([mf, mw], [s1, s2], line, divider) = match paired {
+            Some(pair) => (pair.directions, pair.corners, pair.line, Some(Box::new(pair.divider))),
+            None => ([in_f(line), flat(pw.inverse().vector(line))], [s1, s2], line, None),
+        };
         if !(mw.dot(on_w.dir.perp() * side_w) > 1e-9) {
             continue;
         }
@@ -4764,6 +4791,7 @@ pub(crate) fn close_corners_on(
                 curves: (vec![Seg2::Line { a: f0, b: f1 }], vec![Seg2::Line { a: w0, b: w1 }]),
                 turns: vec![turn, turn],
                 lap: Lap::Miter { gap },
+                divider,
             }),
         });
     }
@@ -5133,7 +5161,7 @@ fn part_rip(
     let (e0, e1, o0, o1) = (*e0, *e1, *o0, *o1);
     let straight = |c: &[Seg2]| c.is_empty() || matches!(c, [Seg2::Line { .. }]);
     let cut = |turn: f64| {
-        let (a, b) = rip.lap.cuts(turn, t);
+        let (a, b) = rip.cuts(turn, t);
         if on_a { a } else { b }
     };
     let c = cut(*t0);
@@ -5167,7 +5195,7 @@ fn part_rip(
         }
         let edges = (ea.to_vec(), eb.to_vec());
         let curves = (line(ea, &rip.curves.0), line(eb, &rip.curves.1));
-        Joint { a, b, kind: JointKind::Rip(Rip { edges, curves, turns: rip.turns.clone(), lap: rip.lap }) }
+        Joint { a, b, kind: JointKind::Rip(Rip { edges, curves, turns: rip.turns.clone(), lap: rip.lap, divider: rip.divider.clone() }) }
     };
     // The panel's cut edge: its edge moved into its material, on the left of the rip's way on its
     // `a` panel and on the right on its `b` one.
@@ -5417,7 +5445,7 @@ pub(crate) fn lap_band(rip: &Rip, on_a: bool, t: f64) -> Option<LapBand> {
     let ([start, end], [t0, t1]) = (edge.as_slice(), rip.turns.as_slice()) else { return None };
     let straight = |c: &[Seg2]| c.is_empty() || matches!(c, [Seg2::Line { .. }]);
     let cut = |turn: f64| {
-        let (a, b) = rip.lap.cuts(turn, t);
+        let (a, b) = rip.cuts(turn, t);
         if on_a { a } else { b }
     };
     let c = cut(*t0);
@@ -6196,6 +6224,7 @@ mod tests {
                         curves: (vec![first_edge], vec![second_edge]),
                         turns: vec![std::f64::consts::FRAC_PI_2; 2],
                         lap: Lap::Miter { gap: 0.5 },
+                        divider: None,
                     }),
                 },
             ],
@@ -6445,6 +6474,7 @@ mod tests {
                 curves: (Vec::new(), Vec::new()),
                 turns: vec![0.0; 2],
                 lap: Lap::Cut(0.0, 0.0),
+                divider: None,
             }),
         };
         second.sheet.joints.push(extra);
@@ -7504,6 +7534,7 @@ mod tests {
         let names = crate::sheet::sheet_edge_names(&model.state(), picks);
         assert!(names.len() == picks.len() && names.iter().all(|name| name.contains('|')), "the model's names for the rims: {names:?}");
         let flange = FeatureKind::SheetFlange {
+            balance_returns: false,
             edges: picks.iter().map(|pick| FlangeEdge::at(*pick)).collect(),
             height: "20 mm".into(),
             angle: "90 deg".into(),

@@ -574,7 +574,7 @@ struct RipBand {
 /// every course the edge takes on it, is one computation. Where the cut is the same all along
 /// and the edge is known exactly as lines and arcs in a plane, it is moved exactly.
 fn rip_bands(sheet: &Sheet, maps: &[Flatten], j: usize, joint: &Joint, rip: &Rip) -> Result<[Option<RipBand>; 2], Refusal> {
-    let cuts: Vec<(f64, f64)> = rip.turns.iter().map(|turn| rip.lap.cuts(*turn, sheet.thickness)).collect();
+    let cuts: Vec<(f64, f64)> = rip.turns.iter().map(|turn| rip.cuts(*turn, sheet.thickness)).collect();
     let off = || Refusal::Joint { joint: j, why: JointRefusal::RipOffSurface };
     let mut out = [None, None];
     // The `a` panel's material lies on the left of the edge's way, the `b` panel's on the right.

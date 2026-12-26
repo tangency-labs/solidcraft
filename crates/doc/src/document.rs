@@ -3646,6 +3646,10 @@ pub enum FeatureKind {
     /// Edge flanges on sheet edges (points on the top or bottom edges). `height` and `angle`
     /// hold for every edge that doesn't carry its own (see [`FlangeEdge`]).
     SheetFlange {
+        /// New returns made together across a rip can share a dividing plane.
+        /// Older flanges keep their original corners on rebuild and edit.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        balance_returns: bool,
         #[walk(after = radius)]
         edges: Vec<FlangeEdge>,
         #[walk(length = "Height")]
