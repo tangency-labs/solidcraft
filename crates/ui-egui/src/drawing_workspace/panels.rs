@@ -297,12 +297,13 @@ pub(super) struct ViewEdit {
     style: VisualStyle,
     /// Whether it draws tangent edges, as the Tangent edges tick shows it (#26524).
     tangent: TangentEdges,
+    hatch_thin_faces: Option<bool>,
     /// The state of its assembly it sets itself; none: its parent's.
     exploded: Option<Exploded>,
-    /// The view's scale, visual style, tangent edges, assembly state and base orientation the
-    /// fields above were read from. When an Apply, an undo or another command changes them, the
+    /// The scale, style, tangent edges, assembly state, base orientation, name and thin-face
+    /// hatching the fields were read from. When an Apply, an undo or another command changes them, the
     /// fields are read again, so OK never writes back a value the view no longer has.
-    read: (ViewScale, VisualStyle, TangentEdges, Option<Exploded>, Option<ViewDirection>, String),
+    read: (ViewScale, VisualStyle, TangentEdges, Option<Exploded>, Option<ViewDirection>, String, Option<bool>),
     /// What the person named the view, as the Name field shows it; empty: the name the app gives it.
     name: String,
     /// The components and bodies the view's source places, each ticked when the view draws it
@@ -450,7 +451,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
                 hide_bodies: settings.hide_bodies.value,
                 shows: settings.shows.value,
             };
-            let display = (settings.visual_style.value, settings.tangent_edges.value);
+            let display = (settings.visual_style.value, settings.tangent_edges.value, drawing.hatch_thin_faces(view.id));
             let number = drawing.views.iter().filter(|other| other.sheet == view.sheet).position(|other| other.id == view.id).unwrap_or_default() + 1;
             let names = (view.name.clone(), super::browser::given_view_name(app, drawing, view, number));
             let scale = ViewScale {
@@ -462,7 +463,9 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         })
     });
     // A flat pattern view draws one body's flat, not the model's bodies: it has no list to choose from.
-    let Some((view, scale, (style, tangent), from, inherited, flat, has_parent, exploded, base_direction, (name, given_name))) = resolved else {
+    let Some((view, scale, (style, tangent, hatch_thin_faces), from, inherited, flat, has_parent, exploded, base_direction, (name, given_name))) =
+        resolved
+    else {
         return ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked();
     };
     // The press-in hardware holes a flat pattern view can have a callout of (#20112).
@@ -475,7 +478,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     let mut callout = None;
     let mut orient_apply = false;
     let mut current_direction = base_direction;
-    let read = (scale, style, tangent, exploded, base_direction, name.clone());
+    let read = (scale, style, tangent, exploded, base_direction, name.clone(), hatch_thin_faces);
     let mut edit = app.drawing_workspace.view_edit.take().filter(|edit| edit.view == view && edit.read == read).unwrap_or_else(|| {
         let (orientation, angle) = match base_direction.and_then(|direction| direction.named_and_angle()) {
             Some((named, degrees)) => (Some(named), super::placement::format_angle_deg(degrees)),
@@ -489,6 +492,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
             scale: scale.text(),
             style,
             tangent,
+            hatch_thin_faces,
             exploded,
             read,
             bodies: None,
@@ -536,6 +540,9 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
             let mut shown = edit.tangent == TangentEdges::Show;
             ui_kit::checkbox(ui, tr!("ui.drawing_panel.tangent"), &mut shown);
             edit.tangent = if shown { TangentEdges::Show } else { TangentEdges::Hide };
+        }
+        if let Some(hatch) = &mut edit.hatch_thin_faces {
+            ui_kit::checkbox(ui, tr!("ui.drawing_panel.hatch_thin_faces"), hatch);
         }
         // Only a design with exploded views (or a view that saves one) has a choice to make. A flat
         // pattern view draws one body, not the assembly.
@@ -656,6 +663,9 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     if edit.tangent != tangent {
         settings.insert("tangent_edges".into(), json!(edit.tangent));
     }
+    if edit.hatch_thin_faces != hatch_thin_faces {
+        settings.insert("hatch_thin_faces".into(), json!(edit.hatch_thin_faces));
+    }
     if edit.exploded != exploded {
         let value = match edit.exploded {
             None => Value::Null,
@@ -746,9 +756,8 @@ fn tolerance_fields(tolerance: Option<&DimensionTolerance>, angle: bool, units: 
 }
 
 /// A number typed in a tolerance field, with or without `suffix`, a minus or a hyphen for below 0.
-fn tolerance_number(typed: &str, suffix: &str) -> Option<f64> {
-    let typed = typed.trim().trim_end_matches(suffix).trim().replace('\u{2212}', "-");
-    typed.parse::<f64>().ok().filter(|value| value.is_finite())
+pub(super) fn tolerance_number(typed: &str, suffix: &str) -> Option<f64> {
+    ui_kit::parse_number(typed.trim().trim_end_matches(suffix))
 }
 
 /// The `tolerance` `drawing.dimension.edit` takes for `fields`, in the drawing's units or degrees
@@ -821,8 +830,8 @@ fn reading_choice(kind: &DimensionKind) -> Option<usize> {
 }
 
 /// A length typed in the Offset field: a number of millimetres, with or without its unit.
-fn offset_mm(typed: &str) -> Option<f64> {
-    typed.trim().trim_end_matches("mm").trim().parse::<f64>().ok().filter(|value| value.is_finite())
+pub(super) fn offset_mm(typed: &str) -> Option<f64> {
+    ui_kit::parse_number(typed.trim().trim_end_matches("mm"))
 }
 
 /// A placed dimension's options: how far its line sits from what it measures, whether it reads
@@ -1184,8 +1193,8 @@ pub(super) fn add_window(app: &mut SolveApp, ctx: &egui::Context, mut form: AddS
 pub(super) struct PaperChoice {
     size: Option<PaperSize>,
     orientation: usize,
-    short: String,
-    long: String,
+    pub(super) short: String,
+    pub(super) long: String,
 }
 
 impl PaperChoice {
@@ -1204,7 +1213,7 @@ impl PaperChoice {
         let size = if let Some(size) = self.size {
             SheetSize::Standard(size)
         } else {
-            SheetSize::Custom { sides_mm: [self.short.trim().parse().ok()?, self.long.trim().parse().ok()?] }
+            SheetSize::Custom { sides_mm: [ui_kit::parse_number(&self.short)?, ui_kit::parse_number(&self.long)?] }
         };
         let orientation = if self.orientation == 0 { Orientation::Landscape } else { Orientation::Portrait };
         let paper = Paper { size, orientation };
