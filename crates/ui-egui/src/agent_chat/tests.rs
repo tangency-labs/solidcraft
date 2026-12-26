@@ -548,6 +548,458 @@ fn files_ask_an_endpoint_but_not_an_agent_program() {
     }
 }
 
+/// A backend that sends its tool calls itself, as an endpoint's does; it is on this call.
+#[derive(Clone, Default)]
+struct OwnCalls {
+    call: Arc<std::sync::atomic::AtomicU64>,
+    left_behind: Arc<std::sync::Mutex<std::collections::BTreeSet<u64>>>,
+}
+
+impl OwnCalls {
+    fn on(call: u64) -> Self {
+        Self { call: Arc::new(call.into()), ..Self::default() }
+    }
+}
+
+impl ChatBackend for OwnCalls {
+    fn poll(&mut self) -> Vec<Event> {
+        Vec::new()
+    }
+    fn prompt(&mut self, _: &[PromptPart]) {}
+    fn cancel(&mut self) {}
+    fn new_session(&mut self) {}
+    fn answer_permission(&mut self, _: u64, _: Option<&str>) {}
+    fn authenticate(&mut self, _: &str) {}
+    fn tool_call(&self) -> Option<u64> {
+        Some(self.call.load(std::sync::atomic::Ordering::SeqCst))
+    }
+    fn call_left_behind(&self, call: u64) -> bool {
+        self.left_behind.lock().unwrap().contains(&call)
+    }
+    fn shutdown(&mut self, _: bool) {}
+}
+
+/// What one request of the chat's tools answers.
+fn answered(app: &mut SolveApp, tx: &Sender<ControlRequest>, command: Value) -> Value {
+    let reply = ask(tx, "engine.execute", command);
+    frame(app);
+    reply.try_recv().unwrap_or_else(|_| json!({"waiting": app.agent_chat.waiting()}))
+}
+
+fn restore(checkpoint: &Value) -> Value {
+    json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": checkpoint}})
+}
+
+/// A message whose endpoint runs a script that took its checkpoint and made `steps` boxes; the
+/// backend with the number of the call it is on, and that checkpoint.
+fn app_in_a_script(steps: usize) -> (SolveApp, Sender<ControlRequest>, OwnCalls, Value) {
+    let (mut app, tx) = app_in_a_turn();
+    let call = OwnCalls::on(1);
+    app.agent_chat.backend = Some(Box::new(call.clone()));
+    app.agent_chat.running_kind = Some(agents::Kind::Api);
+    app.preferences.ai_permissions = agents::Mode::All;
+    let taken = answered(&mut app, &tx, json!({"command": "edit.checkpoint", "params": {}}))["result"]["checkpoint"].clone();
+    assert!(taken.is_u64(), "{taken}");
+    for i in 0..steps {
+        assert_eq!(answered(&mut app, &tx, boxed(20.0 * i as f64))["ok"], true);
+    }
+    assert_eq!(app.session.doc.features.len(), steps);
+    (app, tx, call, taken)
+}
+
+fn notices(app: &SolveApp) -> Vec<&str> {
+    app.agent_chat.items.iter().filter_map(|i| if let Item::Notice { text, .. } = i { Some(text.as_str()) } else { None }).collect()
+}
+
+/// #39579: after Stop (or Send now) the script an endpoint's model was running undoes its steps,
+/// without a question in any mode, "ask for everything" too, and the chat says how many.
+#[test]
+fn a_stopped_script_goes_back_and_the_chat_says_so() {
+    for mode in [agents::Mode::Ask, agents::Mode::Edits, agents::Mode::All] {
+        for (steps, steering, said) in [(1, false, "Stopped, 1 step undone"), (3, true, "Stopped, 3 steps undone")] {
+            let (mut app, tx, _, taken) = app_in_a_script(steps);
+            app.preferences.ai_permissions = mode;
+            cancel(&mut app);
+            app.agent_chat.steering = steering;
+            app.agent_chat.stopped = !steering;
+            let back = answered(&mut app, &tx, restore(&taken));
+            assert_eq!(back["ok"], true, "{mode:?}: {back}");
+            assert_eq!(app.agent_chat.waiting(), 0, "{mode:?}: nothing asks after Stop");
+            assert!(app.session.doc.features.is_empty(), "{mode:?}: the steps are undone");
+            assert_eq!(notices(&app), [said], "{mode:?}");
+            end_turn(&mut app);
+            assert_eq!(notices(&app), [said], "{mode:?}: said once");
+        }
+    }
+}
+
+/// Between Stop and the end of the message nothing but the running call's own way back changes the
+/// design or asks: no command, no batch, no other checkpoint, and not that one for a later call.
+#[test]
+fn a_stopped_script_can_run_nothing_else() {
+    for mode in [agents::Mode::Ask, agents::Mode::Edits, agents::Mode::All] {
+        let (mut app, tx, call, taken) = app_in_a_script(1);
+        // One the script takes itself as it goes is not the one it began with.
+        let later = answered(&mut app, &tx, json!({"command": "edit.checkpoint", "params": {}}))["result"]["checkpoint"].clone();
+        assert_ne!(later, taken);
+        app.preferences.ai_permissions = mode;
+        cancel(&mut app);
+        let design = app.session.doc.clone();
+        let mut kept = restore(&taken);
+        kept["params"]["keep"] = json!(true);
+        for command in [
+            boxed(40.0),
+            json!({"command": "edit.undo"}),
+            json!({"command": "file.save_as", "params": {"path": "/home/u/Documents/part.sc"}}),
+            restore(&later),
+            restore(&json!(taken.as_u64().unwrap() + 1000)),
+            kept,
+        ] {
+            let refused = answered(&mut app, &tx, command.clone());
+            assert!(refused["error"].as_str().is_some_and(|e| e.starts_with(solidcraft_control::NOT_RUN)), "{mode:?} {command}: {refused}");
+        }
+        let batch = ask(&tx, "engine.batch", json!({"commands": [boxed(60.0), restore(&taken)]}));
+        frame(&mut app);
+        assert_eq!(batch.try_recv().unwrap()["ok"], false, "{mode:?}");
+        call.call.store(2, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(answered(&mut app, &tx, restore(&taken))["ok"], false, "{mode:?}: another call");
+        call.call.store(1, std::sync::atomic::Ordering::SeqCst);
+        assert!(Arc::ptr_eq(&app.session.doc, &design), "{mode:?}: the design is as it was");
+        assert_eq!(app.agent_chat.waiting(), 0, "{mode:?}: nothing asks after Stop");
+        assert_eq!(answered(&mut app, &tx, restore(&taken))["ok"], true, "{mode:?}: its own way back is still open");
+        // Once: the same request again is nobody's.
+        app.run("solid.box", boxed(80.0)["params"].clone()).unwrap();
+        assert_eq!(answered(&mut app, &tx, restore(&taken))["ok"], false, "{mode:?}: a second time");
+        assert_eq!(app.session.doc.features.len(), 1, "{mode:?}");
+    }
+}
+
+/// Each design numbers its own checkpoints: the script's number on another design, which has one
+/// of that number, takes nothing back there.
+#[test]
+fn a_stopped_script_cannot_go_back_in_another_design() {
+    let (mut app, tx, _, taken) = app_in_a_script(1);
+    cancel(&mut app);
+    let mut other = solidcraft_engine_app::session();
+    while other.checkpoint() < taken.as_u64().unwrap() {}
+    other.execute("solid.box", &boxed(0.0)["params"]).unwrap();
+    let own = std::mem::replace(&mut app.session, other);
+    let back = answered(&mut app, &tx, restore(&taken));
+    assert_eq!(back["ok"], false, "{back}");
+    assert_eq!(app.session.doc.features.len(), 1, "the other design keeps its box");
+    app.session = own;
+    assert_eq!(answered(&mut app, &tx, restore(&taken))["ok"], true, "its own design still goes back");
+    assert!(app.session.doc.features.is_empty());
+}
+
+/// A step that computed past the wait after Stop: the script asks to go back only once the next
+/// message runs, or was stopped too. It is refused in every mode; what was made since stays.
+#[test]
+fn a_script_left_behind_cannot_go_back_in_a_later_message() {
+    for mode in [agents::Mode::Ask, agents::Mode::Edits, agents::Mode::All] {
+        for stopped in [false, true] {
+            let (mut app, tx, call, taken) = app_in_a_script(1);
+            cancel(&mut app);
+            call.left_behind.lock().unwrap().insert(1);
+            end_turn(&mut app);
+            app.preferences.ai_permissions = mode;
+            app.agent_chat.stopped = false;
+            app.agent_chat.state = Some(State::Busy);
+            start_turn(&mut app, "another box".into(), false, None, Vec::new());
+            app.run("solid.box", boxed(100.0)["params"].clone()).unwrap();
+            if stopped {
+                cancel(&mut app);
+            }
+            let late = answered(&mut app, &tx, restore(&taken));
+            assert!(late["error"].as_str().is_some_and(|e| e.starts_with(solidcraft_control::NOT_RUN)), "{mode:?} {stopped}: {late}");
+            assert_eq!(app.session.doc.features.len(), 2, "{mode:?} {stopped}");
+            assert_eq!(app.agent_chat.waiting(), 0, "{mode:?} {stopped}: nothing asks");
+        }
+    }
+}
+
+/// A call whose time was over, in a message that goes on: it still goes back, unless the user
+/// changed the design meanwhile.
+#[test]
+fn a_script_past_its_time_goes_back_unless_the_user_changed_the_design() {
+    for changed in [false, true] {
+        let (mut app, tx, call, taken) = app_in_a_script(1);
+        call.left_behind.lock().unwrap().insert(1);
+        call.call.store(2, std::sync::atomic::Ordering::SeqCst);
+        if changed {
+            app.run("solid.box", boxed(100.0)["params"].clone()).unwrap();
+        }
+        assert_eq!(answered(&mut app, &tx, restore(&taken))["ok"], !changed);
+        assert_eq!(app.session.doc.features.len(), if changed { 2 } else { 0 });
+    }
+}
+
+/// A checkpoint of the user's own, taken before the script, is not the script's to go back to.
+#[test]
+fn a_stopped_script_cannot_go_back_to_the_users_checkpoint() {
+    let (mut app, tx) = app_in_a_turn();
+    let users = app.run("edit.checkpoint", json!({})).unwrap()["checkpoint"].clone();
+    app.agent_chat.backend = Some(Box::new(OwnCalls::on(1)));
+    app.agent_chat.running_kind = Some(agents::Kind::Api);
+    app.preferences.ai_permissions = agents::Mode::All;
+    assert_eq!(answered(&mut app, &tx, boxed(0.0))["ok"], true);
+    cancel(&mut app);
+    assert_eq!(answered(&mut app, &tx, restore(&users))["ok"], false);
+    assert_eq!(app.session.doc.features.len(), 1);
+}
+
+/// The user changed the design while the script ran, before its last step or after it: going back
+/// would take that change too, so the steps stay and the chat says why.
+#[test]
+fn a_stopped_script_leaves_its_steps_when_the_user_changed_the_design() {
+    for before_its_last_step in [true, false] {
+        let (mut app, tx, _, taken) = app_in_a_script(1);
+        app.run("solid.box", boxed(100.0)["params"].clone()).unwrap();
+        if before_its_last_step {
+            assert_eq!(answered(&mut app, &tx, boxed(40.0))["ok"], true);
+        }
+        let features = app.session.doc.features.len();
+        cancel(&mut app);
+        let back = answered(&mut app, &tx, restore(&taken));
+        assert_eq!(back["ok"], false, "{back}");
+        assert_eq!(app.session.doc.features.len(), features, "the user's box and the steps stay");
+        end_turn(&mut app);
+        assert_eq!(notices(&app), ["Stopped. You changed the design in the meantime, so the steps already done stay in it."]);
+    }
+    // Changed after the way back was let through and before it ran: the engine refuses it.
+    let (mut app, tx, _, taken) = app_in_a_script(1);
+    cancel(&mut app);
+    let back = ask(&tx, "engine.execute", restore(&taken));
+    pump_tools(&mut app);
+    app.run("solid.box", boxed(100.0)["params"].clone()).unwrap();
+    frame(&mut app);
+    let back = back.try_recv().unwrap();
+    assert!(back["ok"] == false && back["error"].as_str().is_some_and(|e| e.contains("changed in the meantime")), "{back}");
+    assert_eq!(app.session.doc.features.len(), 2);
+    end_turn(&mut app);
+    assert_eq!(notices(&app), ["Stopped. You changed the design in the meantime, so the steps already done stay in it."]);
+}
+
+/// The checkpoints `session` holds.
+fn held(session: &solidcraft_engine::Session) -> Vec<u64> {
+    session.checkpoints().collect()
+}
+
+/// Two tabs, each with a box and a checkpoint of the user's under the same number; the first is
+/// shown and an endpoint's model is on its first call. Also the second's `document_id`.
+fn app_with_two_tabs_in_a_call(shared: bool) -> (SolveApp, Sender<ControlRequest>, egui::Context, OwnCalls, String) {
+    let (mut app, _script, ctx) = app_with_script();
+    app.preferences.agent_shared_session = shared;
+    app.preferences.ai_permissions = agents::Mode::All;
+    let mut second = solidcraft_engine_app::session();
+    second.execute("solid.box", &boxed(0.0)["params"]).unwrap();
+    second.checkpoint();
+    let id = second.document_id.clone();
+    app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+    app.session.checkpoint();
+    crate::documents::open_tab(&mut app, second).unwrap();
+    crate::documents::switch(&mut app, 0);
+    assert_ne!(app.session.document_id, id);
+    let (tx, rx) = channel();
+    let call = OwnCalls::on(1);
+    app.agent_chat.tools_rx = Some(rx);
+    app.agent_chat.backend = Some(Box::new(call.clone()));
+    app.agent_chat.running_kind = Some(agents::Kind::Api);
+    app.agent_chat.state = Some(State::Busy);
+    start_turn(&mut app, "work in both".into(), false, None, Vec::new());
+    (app, tx, ctx, call, id)
+}
+
+/// One conversation for all tabs: a script that shows another tab, with or without a checkpoint of
+/// its own, is never tied to that design's checkpoints. After Stop they are neither gone back to
+/// nor forgotten, and its own way back is still open.
+#[test]
+fn a_script_that_shows_another_tab_cannot_go_back_there() {
+    for took_one in [true, false] {
+        let (mut app, tx, ctx, _, second) = app_with_two_tabs_in_a_call(true);
+        let first = app.session.document_id.clone();
+        let mut own = None;
+        if took_one {
+            let taken = chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "edit.checkpoint", "params": {}}));
+            own = taken["result"]["checkpoint"].as_u64();
+            assert!(own.is_some(), "{taken}");
+            assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", boxed(20.0))["ok"], true);
+        }
+        let shown = chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "document.activate", "params": {"document_id": second}}));
+        assert_eq!(shown["ok"], true, "{shown}");
+        assert_eq!(app.session.document_id, second);
+        // The other design has a checkpoint of the call's number too, which is the user's.
+        while held(&app.session).last() < own.as_ref() {
+            app.session.checkpoint();
+        }
+        let (design, checkpoints) = (app.session.doc.clone(), held(&app.session));
+        assert!(!checkpoints.is_empty());
+        cancel(&mut app);
+        for id in checkpoints.iter().rev() {
+            for forget in [false, true] {
+                let mut back = restore(&json!(id));
+                back["params"]["forget"] = json!(forget);
+                let refused = chat_tool(&mut app, &tx, &ctx, "engine.execute", back.clone());
+                assert!(refused["error"].as_str().is_some_and(|e| e.starts_with(solidcraft_control::NOT_RUN)), "{took_one} {back}: {refused}");
+            }
+        }
+        assert!(Arc::ptr_eq(&app.session.doc, &design), "{took_one}: the other design is as it was");
+        assert_eq!(held(&app.session), checkpoints, "{took_one}");
+        if let Some(own) = own {
+            let mut back = restore(&json!(own));
+            back["document"] = json!(first);
+            let back = chat_tool(&mut app, &tx, &ctx, "engine.execute", back);
+            assert_eq!(back["ok"], true, "its own design still goes back: {back}");
+            crate::documents::switch(&mut app, 0);
+            assert_eq!(app.session.doc.features.len(), 1);
+        }
+    }
+}
+
+/// Each tab with its own conversation: a stopped script that names another tab's design forgets
+/// and restores nothing there.
+#[test]
+fn a_stopped_script_cannot_forget_another_tabs_checkpoint() {
+    let (mut app, tx, ctx, _, second) = app_with_two_tabs_in_a_call(false);
+    let taken = chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "edit.checkpoint", "params": {}}))["result"]["checkpoint"].clone();
+    let other = |app: &mut SolveApp| held(&app.docs.slot_mut(1).unwrap().session);
+    let slot = app.docs.slot_mut(1).unwrap();
+    while slot.session.checkpoint() < taken.as_u64().unwrap() {}
+    let checkpoints = other(&mut app);
+    cancel(&mut app);
+    for forget in [true, false] {
+        let mut back = restore(&taken);
+        back["params"]["forget"] = json!(forget);
+        back["document"] = json!(second);
+        let refused = chat_tool(&mut app, &tx, &ctx, "engine.execute", back);
+        assert_eq!(refused["ok"], false, "{forget}: {refused}");
+        assert_eq!(other(&mut app), checkpoints, "{forget}");
+    }
+}
+
+/// A new design started by the script takes its checkpoint along: Stop goes back to the design
+/// before it.
+#[test]
+fn a_stopped_script_goes_back_over_a_new_design() {
+    let (mut app, tx, _, taken) = app_in_a_script(1);
+    let ctx = crate::fonts::test_context();
+    let new = chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "file.new", "params": {}}));
+    assert_eq!(new["ok"], true, "{new}");
+    assert!(app.session.doc.features.is_empty());
+    cancel(&mut app);
+    let back = chat_tool(&mut app, &tx, &ctx, "engine.execute", restore(&taken));
+    assert_eq!(back["ok"], true, "{back}");
+    assert!(app.session.doc.features.is_empty(), "as when the script began");
+    assert_eq!(notices(&app), ["Stopped, 2 steps undone"]);
+}
+
+/// A Form is no part of the design's revision, but going back puts it back too: one the user
+/// edited, started or closed since the script's last step keeps the steps.
+#[test]
+fn a_stopped_script_leaves_its_steps_when_the_user_edited_a_form() {
+    let create = json!({"primitive": "box", "size": 4});
+    for (open, edit) in [
+        (true, Some(("form.prototype.parameters", json!({"dimensions": [25, 25, 25]})))),
+        (true, Some(("form.prototype.close", json!({})))),
+        (false, Some(("form.prototype.create", create.clone()))),
+        (true, None),
+    ] {
+        for late_edit in [false, true] {
+            let (mut app, tx, call, _) = app_in_a_script(0);
+            if open {
+                app.session.execute("form.prototype.create", &create).unwrap();
+            }
+            call.call.store(2, std::sync::atomic::Ordering::SeqCst);
+            let taken = answered(&mut app, &tx, json!({"command": "edit.checkpoint", "params": {}}))["result"]["checkpoint"].clone();
+            cancel(&mut app);
+            let change = |app: &mut SolveApp| {
+                if let Some((command, params)) = &edit {
+                    app.session.execute(command, params).unwrap();
+                }
+                app.session.form_revision()
+            };
+            let mut after = if late_edit { None } else { change(&mut app) };
+            let back = ask(&tx, "engine.execute", restore(&taken));
+            pump_tools(&mut app);
+            if late_edit {
+                after = change(&mut app);
+            }
+            frame(&mut app);
+            let back = back.try_recv().unwrap();
+            assert_eq!(back["ok"], edit.is_none(), "{edit:?} {late_edit}: {back}");
+            assert_eq!(app.session.form_revision(), after, "{edit:?} {late_edit}: the Form is as the user left it");
+        }
+    }
+}
+
+/// Two calls given up on, one after the other: the first still can't take away what the user made
+/// since, in the same message or a later one. A checkpoint from a call that answered stays the
+/// model's to go back to.
+#[test]
+fn every_script_left_behind_is_known() {
+    for later in [false, true] {
+        let (mut app, tx, call, taken) = app_in_a_script(1);
+        call.left_behind.lock().unwrap().extend([1, 2]);
+        call.call.store(3, std::sync::atomic::Ordering::SeqCst);
+        app.run("solid.box", boxed(100.0)["params"].clone()).unwrap();
+        if later {
+            end_turn(&mut app);
+            app.agent_chat.state = Some(State::Busy);
+            start_turn(&mut app, "another box".into(), false, None, Vec::new());
+        }
+        assert_eq!(answered(&mut app, &tx, restore(&taken))["ok"], false, "{later}");
+        assert_eq!(app.session.doc.features.len(), 2, "{later}");
+    }
+    let (mut app, tx, call, taken) = app_in_a_script(1);
+    call.left_behind.lock().unwrap().insert(2);
+    call.call.store(3, std::sync::atomic::Ordering::SeqCst);
+    end_turn(&mut app);
+    app.agent_chat.state = Some(State::Busy);
+    start_turn(&mut app, "go back".into(), false, None, Vec::new());
+    assert_eq!(answered(&mut app, &tx, restore(&taken))["ok"], true, "call 1 answered");
+    assert!(app.session.doc.features.is_empty());
+}
+
+/// A new backend counts its calls from 1 again: what the one before left behind is not its own.
+#[test]
+fn a_new_backend_leaves_the_earlier_calls_behind() {
+    let (mut app, tx, call, taken) = app_in_a_script(1);
+    call.left_behind.lock().unwrap().insert(1);
+    end_turn(&mut app);
+    let next = OwnCalls::on(1);
+    next.left_behind.lock().unwrap().insert(1);
+    app.agent_chat.take_on(Box::new(next));
+    app.agent_chat.state = Some(State::Busy);
+    start_turn(&mut app, "go back".into(), false, None, Vec::new());
+    assert_eq!(answered(&mut app, &tx, restore(&taken))["ok"], true);
+    assert!(app.session.doc.features.is_empty());
+}
+
+/// A script that ended by itself says nothing when the message is stopped later, one that never
+/// went back says that its steps stay, and an agent program's requests are judged as ever.
+#[test]
+fn stop_speaks_only_of_the_script_that_was_running() {
+    let (mut app, tx, _, taken) = app_in_a_script(1);
+    let forget = json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": taken, "forget": true}});
+    assert_eq!(answered(&mut app, &tx, forget)["ok"], true);
+    cancel(&mut app);
+    end_turn(&mut app);
+    assert_eq!(notices(&app), Vec::<&str>::new());
+    assert_eq!(app.session.doc.features.len(), 1);
+
+    let (mut app, _tx, _, _) = app_in_a_script(1);
+    cancel(&mut app);
+    end_turn(&mut app);
+    assert_eq!(notices(&app), ["Stopped. The steps already done couldn't be undone and stay in the design."]);
+
+    let (mut app, tx) = app_in_a_turn();
+    app.agent_chat.running_kind = Some(agents::Kind::Acp);
+    app.preferences.ai_permissions = agents::Mode::Ask;
+    cancel(&mut app);
+    let asked = answered(&mut app, &tx, restore(&json!(1)));
+    assert_eq!(asked["waiting"], 1, "an agent program's own request still asks: {asked}");
+}
+
 /// Everything the agent changed in one message undoes as one step, and the conversation offers
 /// that undo while nothing else has happened since.
 #[test]
@@ -9036,6 +9488,7 @@ fn entries_that_read_the_same_light_their_own_things() {
         sels: vec![Sel::Body { name: name.into() }],
         names: Vec::new(),
         group: 1,
+        facing: None,
         attached: false,
     };
     let (first, second) = (entry("Body1"), entry("Body2"));
@@ -13863,6 +14316,242 @@ fn linked_assembly_hierarchy_reservation_protects_open_linked_tabs() {
         ask(&mcp_tx, "engine.execute", json!({"document": assy_doc_id, "command": mut_step["command"], "params": mut_step["params"]})),
     );
     assert_eq!(after["ok"], true, "{after}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn linked_hierarchy_reservation_allows_checkpoints_in_foreground_and_background() {
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-linked-checkpoint-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let plate_path = dir.join("plate.solidcraft");
+    let assy_path = dir.join("assembly.solidcraft");
+    save_box_design(&plate_path, 30.0);
+
+    let mut assy = solidcraft_engine_app::session();
+    assy.execute("component.insert_design", &json!({"path": plate_path})).unwrap();
+    assy.doc_mut().name = "MasterAssy".into();
+    assy.execute("file.save_as", &json!({"path": assy_path})).unwrap();
+    let assy_doc_id = assy.document_id.clone();
+
+    let (mut app, _script, ctx) = app_with_script();
+    let (mcp_tx, mcp_rx) = channel();
+    app.control_rx = Some(mcp_rx);
+    app.session = assy;
+
+    let mut plate = solidcraft_engine_app::session();
+    plate.execute("doc.open", &json!({"path": plate_path})).unwrap();
+    plate.doc_mut().name = "ChildPlate".into();
+    crate::documents::open_tab(&mut app, plate).unwrap();
+    assert_eq!((app.docs.count(), app.docs.active), (2, 1));
+
+    // User opens an interactive sketch in ChildPlate (tab 1), reserving linked MasterAssy (tab 0).
+    app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    assert!(app.session.active_sketch.is_some());
+
+    // Checkpoint commands remain classified as non-read-only (they mutate this tab's session).
+    let (ckpt_req, _) = ControlRequest::new("engine.execute", json!({"command": "edit.checkpoint", "params": {}}));
+    let (restore_req, _) = ControlRequest::new("engine.execute", json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": 0}}));
+    assert!(!crate::control_job::is_read_only_request(&ckpt_req));
+    assert!(!crate::control_job::is_read_only_request(&restore_req));
+
+    // A batch mixing edit.restore_checkpoint with a mutating command stays guarded.
+    let (batch_req, _) = ControlRequest::new(
+        "engine.batch",
+        json!({"commands": [{"command": "edit.checkpoint", "params": {}}, boxed(50.0), {"command": "edit.restore_checkpoint", "params": {"checkpoint": 0}}]}),
+    );
+    assert!(SolveApp::is_mutating_existing_tab(&batch_req));
+
+    let pump = |app: &mut SolveApp, rx: Receiver<Value>| -> Value {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            app.poll_control_jobs(&ctx);
+            app.drain_control(&ctx);
+            if let Ok(v) = rx.try_recv() {
+                return v;
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for control reply");
+            std::thread::yield_now();
+        }
+    };
+
+    let mut_step = boxed(50.0);
+    let initial_features = app.docs.slot(0).unwrap().session.doc.features.len();
+
+    // Seed a checkpoint and an extra edit in background MasterAssy before testing rollback.
+    let bg_ckpt = app.docs.slot_mut(0).unwrap().session.execute("edit.checkpoint", &json!({})).unwrap()["checkpoint"].as_u64().unwrap();
+    app.docs.slot_mut(0).unwrap().session.execute("solid.box", &mut_step["params"]).unwrap();
+    assert_eq!(app.docs.slot(0).unwrap().session.doc.features.len(), initial_features + 1);
+
+    // Background path: normal mutating command and batch remain refused while ChildPlate has an active sketch.
+    let refused_bg = pump(
+        &mut app,
+        ask(&mcp_tx, "engine.execute", json!({"document": assy_doc_id, "command": mut_step["command"], "params": mut_step["params"]})),
+    );
+    assert_eq!(refused_bg["ok"], false, "{refused_bg}");
+    assert!(refused_bg["error"].as_str().unwrap_or_default().contains("Linked design"), "{refused_bg}");
+    let refused_batch_bg = pump(
+        &mut app,
+        ask(
+            &mcp_tx,
+            "engine.batch",
+            json!({
+                "document": assy_doc_id,
+                "commands": [
+                    {"command": "edit.checkpoint", "params": {}},
+                    mut_step.clone(),
+                    {"command": "edit.restore_checkpoint", "params": {"checkpoint": bg_ckpt}},
+                ]
+            }),
+        ),
+    );
+    assert_eq!(refused_batch_bg["ok"], false, "{refused_batch_bg}");
+    assert!(refused_batch_bg["error"].as_str().unwrap_or_default().contains("Linked design"), "{refused_batch_bg}");
+
+    // Background path: edit.checkpoint (uppercase) succeeds while reserved.
+    let bg_ckpt_upper = pump(&mut app, ask(&mcp_tx, "engine.execute", json!({"document": assy_doc_id, "command": "EDIT.CHECKPOINT", "params": {}})));
+    assert_eq!(bg_ckpt_upper["ok"], true, "{bg_ckpt_upper}");
+    assert!(bg_ckpt_upper["result"]["checkpoint"].as_u64().is_some(), "{bg_ckpt_upper}");
+
+    // Background path: edit.restore_checkpoint (uppercase) succeeds and restores MasterAssy cleanly.
+    let bg_restored = pump(
+        &mut app,
+        ask(&mcp_tx, "engine.execute", json!({"document": assy_doc_id, "command": "EDIT.RESTORE_CHECKPOINT", "params": {"checkpoint": bg_ckpt}})),
+    );
+    assert_eq!(bg_restored["ok"], true, "{bg_restored}");
+    assert_eq!(bg_restored["result"]["restored"], true, "{bg_restored}");
+    assert_eq!(app.docs.slot(0).unwrap().session.doc.features.len(), initial_features);
+
+    // Background drain queue: a mutating command queued behind edit.restore_checkpoint in the same frame is still refused.
+    let queued_ckpt = app.docs.slot_mut(0).unwrap().session.execute("edit.checkpoint", &json!({})).unwrap()["checkpoint"].as_u64().unwrap();
+    app.docs.slot_mut(0).unwrap().session.execute("solid.box", &mut_step["params"]).unwrap();
+    assert_eq!(app.docs.slot(0).unwrap().session.doc.features.len(), initial_features + 1);
+    let (queued_restore, queued_restore_rx) =
+        ControlRequest::new("engine.execute", json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": queued_ckpt}}));
+    let (queued_box, queued_box_rx) = ControlRequest::new("engine.execute", json!({"command": mut_step["command"], "params": mut_step["params"]}));
+    {
+        let held = &mut app.docs.slot_mut(0).unwrap().jobs.chat_jobs.held;
+        held.push_back(queued_restore);
+        held.push_back(queued_box);
+    }
+    let queued_restore_reply = pump(&mut app, queued_restore_rx);
+    let queued_box_reply = pump(&mut app, queued_box_rx);
+    assert_eq!(queued_restore_reply["ok"], true, "{queued_restore_reply}");
+    assert_eq!(queued_restore_reply["result"]["restored"], true, "{queued_restore_reply}");
+    assert_eq!(queued_box_reply["ok"], false, "{queued_box_reply}");
+    assert!(queued_box_reply["error"].as_str().unwrap_or_default().contains("Linked design"), "{queued_box_reply}");
+    assert_eq!(app.docs.slot(0).unwrap().session.doc.features.len(), initial_features);
+
+    // Foreground path: switch to MasterAssy (tab 0) while linked background ChildPlate (tab 1) keeps its active sketch.
+    crate::documents::switch(&mut app, 0);
+    assert_eq!(app.docs.active, 0);
+    assert!(app.docs.slot(1).unwrap().session.active_sketch.is_some());
+
+    let fg_ckpt = app.session.execute("edit.checkpoint", &json!({})).unwrap()["checkpoint"].as_u64().unwrap();
+    app.session.execute("solid.box", &mut_step["params"]).unwrap();
+    assert_eq!(app.session.doc.features.len(), initial_features + 1);
+
+    // Foreground path: normal mutating command and batch remain refused while ChildPlate has an active sketch.
+    let refused_fg = pump(&mut app, ask(&mcp_tx, "engine.execute", mut_step.clone()));
+    assert_eq!(refused_fg["ok"], false, "{refused_fg}");
+    assert!(refused_fg["error"].as_str().unwrap_or_default().contains("Linked design"), "{refused_fg}");
+    let refused_batch_fg = pump(
+        &mut app,
+        ask(
+            &mcp_tx,
+            "engine.batch",
+            json!({
+                "commands": [
+                    {"command": "edit.checkpoint", "params": {}},
+                    mut_step,
+                    {"command": "edit.restore_checkpoint", "params": {"checkpoint": fg_ckpt}},
+                ]
+            }),
+        ),
+    );
+    assert_eq!(refused_batch_fg["ok"], false, "{refused_batch_fg}");
+    assert!(refused_batch_fg["error"].as_str().unwrap_or_default().contains("Linked design"), "{refused_batch_fg}");
+
+    // Foreground path: edit.checkpoint (uppercase) succeeds while reserved.
+    let fg_ckpt_upper = pump(&mut app, ask(&mcp_tx, "engine.execute", json!({"command": "EDIT.CHECKPOINT", "params": {}})));
+    assert_eq!(fg_ckpt_upper["ok"], true, "{fg_ckpt_upper}");
+    assert!(fg_ckpt_upper["result"]["checkpoint"].as_u64().is_some(), "{fg_ckpt_upper}");
+
+    // Foreground path: edit.restore_checkpoint (uppercase) succeeds and restores MasterAssy cleanly.
+    let fg_restored =
+        pump(&mut app, ask(&mcp_tx, "engine.execute", json!({"command": "EDIT.RESTORE_CHECKPOINT", "params": {"checkpoint": fg_ckpt}})));
+    assert_eq!(fg_restored["ok"], true, "{fg_restored}");
+    assert_eq!(fg_restored["result"]["restored"], true, "{fg_restored}");
+    assert_eq!(app.session.doc.features.len(), initial_features);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn background_restore_checkpoint_recomputes_linked_reservation_next_frame() {
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-linked-checkpoint-relink-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let plate_path = dir.join("plate.solidcraft");
+    let assy_path = dir.join("assembly.solidcraft");
+    save_box_design(&plate_path, 30.0);
+    let plate_path_str = plate_path.to_string_lossy().into_owned();
+
+    let mut assy = solidcraft_engine_app::session();
+    assy.execute("component.insert_design", &json!({"path": plate_path})).unwrap();
+    assy.doc_mut().name = "MasterAssy".into();
+    assy.execute("file.save_as", &json!({"path": assy_path})).unwrap();
+    let linked_features = assy.doc.features.len();
+    assert!(solidcraft_engine::session_uses_file(&assy, &plate_path_str));
+    // Take checkpoint C0 while linked to plate.solidcraft, then remove the link with undo.
+    let relink_ckpt = assy.execute("edit.checkpoint", &json!({})).unwrap()["checkpoint"].as_u64().unwrap();
+    assy.execute("edit.undo", &json!({})).unwrap();
+    assert!(!solidcraft_engine::session_uses_file(&assy, &plate_path_str));
+
+    let (mut app, _script, ctx) = app_with_script();
+    app.session = assy;
+
+    let mut plate = solidcraft_engine_app::session();
+    plate.execute("doc.open", &json!({"path": plate_path})).unwrap();
+    plate.doc_mut().name = "ChildPlate".into();
+    crate::documents::open_tab(&mut app, plate).unwrap();
+    assert_eq!((app.docs.count(), app.docs.active), (2, 1));
+
+    // User opens an interactive sketch in ChildPlate (active tab 1). MasterAssy (slot 0) is currently unlinked.
+    app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    assert!(app.session.active_sketch.is_some());
+    assert!(crate::documents::linked_hierarchy_reserved(&app, app.docs.slot(0).unwrap().tab, None).is_none());
+
+    let mut_step = boxed(50.0);
+    let (restore_req, restore_rx) =
+        ControlRequest::new("engine.execute", json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": relink_ckpt}}));
+    let (box_req, box_rx) = ControlRequest::new("engine.execute", json!({"command": mut_step["command"], "params": mut_step["params"]}));
+    {
+        let held = &mut app.docs.slot_mut(0).unwrap().jobs.chat_jobs.held;
+        held.push_back(restore_req);
+        held.push_back(box_req);
+    }
+
+    // Frame 1: restore runs and brings back the link, then stops draining so stale reservations are never reused.
+    app.drain_background_chat_jobs(&ctx);
+    let restored = restore_rx.try_recv().expect("restore_checkpoint replies on frame 1");
+    assert_eq!(restored["ok"], true, "{restored}");
+    assert_eq!(restored["result"]["restored"], true, "{restored}");
+    assert!(solidcraft_engine::session_uses_file(&app.docs.slot(0).unwrap().session, &plate_path_str));
+    assert_eq!(app.docs.slot(0).unwrap().session.doc.features.len(), linked_features);
+    assert!(matches!(box_rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)), "queued solid.box must not run on the same frame");
+    assert_eq!(app.docs.slot(0).unwrap().jobs.chat_jobs.held.len(), 1);
+
+    // Frame 2: reservations are recomputed against the restored link, so solid.box is refused.
+    app.drain_background_chat_jobs(&ctx);
+    let refused = box_rx.try_recv().expect("queued solid.box is answered on frame 2");
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert!(refused["error"].as_str().unwrap_or_default().contains("Linked design"), "{refused}");
+    assert!(app.docs.slot(0).unwrap().jobs.chat_jobs.held.is_empty());
+    assert_eq!(app.docs.slot(0).unwrap().session.doc.features.len(), linked_features);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
