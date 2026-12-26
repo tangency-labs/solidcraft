@@ -200,3 +200,29 @@ fn names_stored_or_asked_for_stay() {
     run(&mut s, "timeline.redefine", json!({"feature": "First", "command": "solid.move", "params": params}));
     assert_eq!(bodies(&s)["Peg (2)"], ([5.0, 35.0, 5.0], "Steel".to_string()));
 }
+
+/// With a feature suppressed, a command that changes no body searches no state for the bodies a feature
+/// made, and one that does searches each new state once, as without a suppressed feature.
+#[test]
+fn a_suppressed_feature_makes_no_command_search_the_bodies_again() {
+    let mut counts = Vec::new();
+    for suppressed in [false, true] {
+        let mut s = Session::default();
+        for k in 0..12 {
+            peg(&mut s, &format!("Peg {k}"), &format!("Peg {k}"), 10, 20 * k);
+        }
+        suppress(&mut s, &["Peg 11"], suppressed);
+        let reads = |s: &mut Session, command: &str, params: Value| {
+            made_bodies_read::take();
+            run(s, command, params);
+            made_bodies_read::take()
+        };
+        let idle = reads(&mut s, "parameters.add", json!({"name": "p", "expression": "10 mm"}));
+        assert_eq!(idle, 0, "suppressed: {suppressed}");
+        let new_body = reads(&mut s, "solid.move", json!({"bodies": ["Peg 0"], "translate": [0, 20, 0], "copy": true, "name": "Copy"}));
+        let edited = reads(&mut s, "timeline.edit", json!({"feature": "Peg 5", "set": {"length": 12}}));
+        assert_eq!(reads(&mut s, "parameters.change", json!({"name": "p", "expression": "11 mm"})), 0, "suppressed: {suppressed}");
+        counts.push((new_body, edited));
+    }
+    assert!(counts[1].0 <= counts[0].0 && counts[1].1 <= counts[0].1, "a new body, an edit: {counts:?}");
+}
