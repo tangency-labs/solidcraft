@@ -1806,6 +1806,33 @@ fn a_wall_narrower_than_the_side_it_meets_is_joined_over_its_width() {
     assert_joined_whole(&mut capped, "a cap on a web", json!({}), 90.0 * 24.0 + 70.0 * 2.0 + 70.0 * 20.0);
 }
 
+/// A wall 90 long and 44 high, 4 thick over half its length and 5 over the other, the step on its
+/// far side, with a plate 40 deep on each side of it at half its height. The near plate runs past
+/// both ends of the wall, or past one: its side is one edge there, along two walls whose halfway
+/// planes lie 2 and 2.5 behind it, and it goes 2 further over 45 and 2.5 over the other 45. The far
+/// plate's sheet, no longer than the wall, is 45 x (40 + 2) and 45 x (39 + 2.5). Whichever order the
+/// pairs are in.
+#[test]
+fn a_plate_past_a_wall_of_two_thicknesses_reaches_the_sheets_of_both() {
+    let part = |start: f64, plate: f64| {
+        let wall = [([start, 40.0, -20.0], [90.0, 4.0, 44.0]), ([start + 45.0, 44.0, -20.0], [45.0, 1.0, 44.0])];
+        let far = [([start, 44.0, 0.0], [45.0, 40.0, 4.0]), ([start + 45.0, 45.0, 0.0], [45.0, 39.0, 4.0])];
+        plate_with_walls([plate, 40.0], &[], &[wall[0], wall[1], far[0], far[1]])
+    };
+    let want = |plate: f64| plate * 40.0 + 45.0 * 2.0 + 45.0 * 2.5 + 45.0 * 42.0 + 45.0 * 41.5 + 90.0 * 44.0;
+    let limit = json!({"max_thickness": "6 mm"});
+    for (what, start, plate) in [("past both ends", 10.0, 110.0), ("past the thin end", 10.0, 100.0), ("past the thick end", 0.0, 100.0)] {
+        assert_joined_whole(&mut part(start, plate), what, limit.clone(), want(plate));
+    }
+    let analysis =
+        part(10.0, 110.0).execute("surface.midsurface_analyze", &json!({"body": "Part", "max_thickness": "6 mm"})).unwrap_or_else(|e| panic!("{e}"));
+    let mut pairs: Vec<Value> =
+        analysis.get("pairs").and_then(Value::as_array).into_iter().flatten().filter_map(|p| p.get("points").cloned()).collect();
+    assert!(pairs.len() >= 6, "{analysis}");
+    pairs.reverse();
+    assert_joined_whole(&mut part(10.0, 110.0), "the last pair first", json!({"max_thickness": "6 mm", "pairs": pairs}), want(110.0));
+}
+
 /// Two walls of different thickness go down from the plate's end x = 0, 4 thick from y = 60 on and
 /// 3 up to y = 20, with nothing under the plate between them. Up to y = 30 the plate's sheet is
 /// moved to the halfway plane of one of them, x = 2 or 1.5 (which one is the order of the pairs), and

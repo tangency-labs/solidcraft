@@ -4704,11 +4704,13 @@ impl Standing<'_> {
         Ok(())
     }
 
-    /// The straight edges flat pair `i`'s faces share with other flat walls: of the pairs holding
-    /// the face across, the first whose sheet has a side along the edge. A face can run on past its
-    /// pair's sheet (the top of a block that is thin over a pocket alone): where no sheet runs
-    /// along the edge there is none to be joined to, and the edge is no contact. Nor is one between
-    /// walls whose halfway planes meet in no line.
+    /// The straight edges flat pair `i`'s faces share with other flat walls, once for each pair
+    /// holding the face across whose sheet has a side along the edge: a wall that steps in
+    /// thickness on its far side is two pairs with one face, on two lines, and a sheet cut there
+    /// ([`split_at_steps`]) has a piece beside each ([`Standing::sheet`] takes each piece's own). A
+    /// face can run on past its pair's sheet (the top of a block that is thin over a pocket alone):
+    /// where no sheet runs along the edge there is none to be joined to, and the edge is no
+    /// contact. Nor is one between walls whose halfway planes meet in no line.
     fn contacts(&self, i: usize) -> Result<Vec<WallContact>> {
         let mut out = Vec::new();
         let Some(p) = self.pairs.get(i).filter(|p| p.round.is_none()) else { return Ok(out) };
@@ -4728,22 +4730,19 @@ impl Standing<'_> {
                     continue;
                 }
                 let Some(ends) = straight_ends(self.q, edge, self.matching) else { continue };
-                let mut met = None;
-                for (w, wall) in &holding {
-                    if self.runs_along(*w, wall, ends)? {
-                        met = Some((*w, *wall));
-                        break;
-                    }
-                }
-                let Some((wall, theirs)) = met else { continue };
                 let Some(seen) = seen_on(p, ends)? else { continue };
                 let Some(along) = direction_between(seen[0], seen[1]) else { continue };
-                let line = match planes_meeting(&p.mid, &theirs.mid) {
-                    Ok(Some(line)) => line,
-                    Err(e) if stops(&e) => return Err(ops_error(format_args!("joint of pairs {i} and {wall}"), e)),
-                    Ok(None) | Err(_) => continue,
-                };
-                out.push(WallContact { wall, line, edge, face, ends, seen, along });
+                for (wall, theirs) in holding {
+                    if !self.runs_along(wall, theirs, ends)? {
+                        continue;
+                    }
+                    let line = match planes_meeting(&p.mid, &theirs.mid) {
+                        Ok(Some(line)) => line,
+                        Err(e) if stops(&e) => return Err(ops_error(format_args!("joint of pairs {i} and {wall}"), e)),
+                        Ok(None) | Err(_) => continue,
+                    };
+                    out.push(WallContact { wall, line, edge, face, ends, seen, along });
+                }
             }
         }
         Ok(out)
@@ -4840,13 +4839,20 @@ impl Standing<'_> {
     }
 
     /// Sheet `n` of pair `i` (`sheet`, its corners `before` any joint): each side that lies on
-    /// other walls in part (`contacts`) moved in parts. A side that lies within one edge whole is
+    /// other walls in part (`contacts`) moved in parts. Of the walls along one edge the sheet goes
+    /// to the first that does not run beside another piece of it: a sheet left uncut, or whose
+    /// piece runs along two of them, has one line there. A side that lies within one edge whole is
     /// [`join_flat`]'s. One that cannot be moved in parts stays whole, in [`Standing::left`].
     fn sheet(&mut self, [i, n]: [usize; 2], contacts: &[WallContact], before: &mut Vec<[f64; 3]>, sheet: &mut Sheet) -> Result<()> {
         let Some(p) = self.pairs.get(i) else { return Ok(()) };
         // The parts of each side on another wall, each with its contact.
         let mut on_side: Vec<Vec<(Part, usize)>> = vec![Vec::new(); before.len()];
+        // An edge's contacts follow one another ([`Standing::contacts`]).
+        let mut taken = None;
         for (c, contact) in contacts.iter().enumerate().filter(|(_, c)| !self.split.apart.contains(&(n, c.wall))) {
+            if taken.replace(contact.edge) == Some(contact.edge) {
+                continue;
+            }
             let line = Line { point: contact.seen[0], direction: contact.along };
             let sides = match ms::sides_along(before, &Along::Line(line), self.matching) {
                 Ok(sides) => sides,
