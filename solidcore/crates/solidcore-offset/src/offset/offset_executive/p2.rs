@@ -902,7 +902,9 @@ fn face_fold(
 /// faces overlap across the gap, and a
 /// planar face shares an edge with each and has its interior strictly between their planes:
 /// the cap of the protrusion the two bound, both its edges with them convex (a floor between
-/// a recess and a cut below it has no such cap, and its shell builds). The
+/// a recess and a cut below it has no such cap, and its shell builds). A pair whose caps all run
+/// on past the two (the top of a block round a slot two walls from its side) is kept apart
+/// ([`MeetingInsets::beside`], solidcraft#37404). The
 /// cavity is a certified witness from `wall_room`, using the body resolution for a sealed
 /// shell and the regular offset margin for Solid Offset. Without a witness for both a pair
 /// and a cavity, the offset handles the inset.
@@ -926,6 +928,7 @@ fn meeting_planar_insets(
     use crate::query::api_queries::face_classify_uv;
     let none = MeetingInsets {
         pairs: Vec::new(),
+        beside: BTreeSet::new(),
         cavity: false,
     };
     if !(wall.is_finite() && wall > 0.0 && brep_is_manifold_solid(original)?) {
@@ -938,6 +941,7 @@ fn meeting_planar_insets(
     let index = MeetingIndex::new(&planar, tolerance, wall);
     // every pair of faces whose offsets meet, with its gap, in face order
     let mut pairs = Vec::new();
+    let mut beside = BTreeSet::new();
     for (i, wa) in planar.iter().enumerate() {
         kernel.check_cancelled(operation)?;
         if !wa.offset {
@@ -965,6 +969,9 @@ fn meeting_planar_insets(
                 }
             }
             if overlap {
+                if !index.protrudes(i, j, gap) {
+                    beside.insert((a, b));
+                }
                 pairs.push((a, b, gap));
             }
         }
@@ -978,13 +985,20 @@ fn meeting_planar_insets(
         shell_wall_room(kernel, original, open, wall)?
     };
     let cavity = matches!(room, WallRoom::Room { .. });
-    Ok(MeetingInsets { pairs, cavity })
+    Ok(MeetingInsets {
+        pairs,
+        beside,
+        cavity,
+    })
 }
 
 /// The planar faces whose insets meet on one plane, found by [`meeting_planar_insets`].
 struct MeetingInsets {
     /// Each pair `(a, b, gap)`, in face order.
     pairs: Vec<(FaceId, FaceId, f64)>,
+    /// (solidcraft#37404) Those of `pairs` that bound no protrusion: the material between them
+    /// goes on past them. A merged inset cancels the two walls where they lie on one another.
+    beside: BTreeSet<(FaceId, FaceId)>,
     /// Whether the body keeps a cavity elsewhere (the wall room's witness).
     cavity: bool,
 }
@@ -994,8 +1008,15 @@ impl MeetingInsets {
     /// pair and half its gap, the largest wall that fits, when the body keeps a cavity. A pair
     /// whose faces are both in `extinct`, the faces of branches whose offsets the exact
     /// empty-cell certificate removed (`extinct_branches`), is not refused: their offsets
-    /// meeting on one plane bound no volume, and the branch stays solid (#22783).
-    fn refuse(&self, extinct: &BTreeSet<FaceId>, wall: f64, operation: &'static str) -> Result<()> {
+    /// meeting on one plane bound no volume, and the branch stays solid (#22783). With `cancels`
+    /// a pair of `beside` is not either.
+    fn refuse(
+        &self,
+        extinct: &BTreeSet<FaceId>,
+        wall: f64,
+        cancels: bool,
+        operation: &'static str,
+    ) -> Result<()> {
         if !self.cavity {
             return Ok(());
         }
@@ -1003,6 +1024,7 @@ impl MeetingInsets {
             .pairs
             .iter()
             .filter(|(a, b, _)| !(extinct.contains(a) && extinct.contains(b)))
+            .filter(|(a, b, _)| !(cancels && self.beside.contains(&(*a, *b))))
             .min_by(|x, y| x.2.total_cmp(&y.2));
         match narrowest {
             Some(&(face, _, gap)) => Err(Failure::new(
@@ -1147,6 +1169,8 @@ pub(super) struct PlanarWall {
     pub(super) extent: crate::geom::extent3d::Extent3d,
     /// The face's edges.
     pub(super) edges: Vec<EdgeId>,
+    /// The face's corners.
+    pub(super) corners: Vec<crate::math::Point3>,
     /// Whether the face is offset (not open).
     pub(super) offset: bool,
 }
@@ -1198,12 +1222,17 @@ fn planar_walls(
         }
         let extent = face_bounding_box(kernel, original, f, false)?;
         let edges = crate::topology::face::p4::edges(original, f, None, false, None)?;
+        let mut corners = Vec::new();
+        for v in crate::topology::face::p4::vertices(original, f, None, false, None)? {
+            corners.push(original.vertex(v)?.point);
+        }
         planar.push(PlanarWall {
             face: f,
             at,
             inward: n * (inward / len),
             extent,
             edges,
+            corners,
             offset: !open.contains(&f),
         });
     }
@@ -2618,6 +2647,23 @@ impl OffsetExecutive {
         original: Option<&mut Brep>,
         notifications: &mut OffsetNotifications<'_>,
     ) -> Result<Brep> {
+        let mut beside = None;
+        match self.extended_offset(kernel, original, notifications, &mut beside) {
+            Err(e) if !e.is_cancelled() && !e.is_out_of_fuel() => Err(beside.unwrap_or(e)),
+            made => made,
+        }
+    }
+
+    /// [`Self::do_extended_offset`]. `beside` is given the refusal of walls exactly two walls
+    /// apart that the merge may still cancel ([`MeetingInsets::beside`]): it names the wall that
+    /// fits, so it stands where the offset fails after it.
+    fn extended_offset(
+        &mut self,
+        kernel: &mut Kernel,
+        original: Option<&mut Brep>,
+        notifications: &mut OffsetNotifications<'_>,
+        beside: &mut Option<SolidError>,
+    ) -> Result<Brep> {
         let original = given(original, OP_EXTENDED, SM_ERR_NULL_POINTER)?;
         self.check_resolvable(OP_EXTENDED, original)?;
         // (not upstream, solidcraft#18301) a local operation's moved face whose loops touch
@@ -2700,7 +2746,11 @@ impl OffsetExecutive {
 
         let extinct = self.remove_extinct_branches(kernel, original, notifications)?;
         if let Some((meeting, wall)) = &meeting {
-            meeting.refuse(&extinct, *wall, OP_EXTENDED)?;
+            // (solidcraft#37404) a merged inset's walls are cancelled where they lie on one
+            // another; where it is refused all the same, the pair is what the caller hears of
+            let cancels = self.merge_results() && self.operation() == OffsetOperation::SolidOffset;
+            meeting.refuse(&extinct, *wall, cancels, OP_EXTENDED)?;
+            *beside = meeting.refuse(&extinct, *wall, false, OP_EXTENDED).err();
         }
         let mapped = order_edgeuses_by_brep(original, &self.mapped_original_edgeuses())?;
         // (not upstream) a local operation's edges whose surfaces all stay are kept
@@ -3409,7 +3459,7 @@ impl OffsetExecutive {
                         || super::cavity::has_ball_zone(original)?);
             if manifold_ok
                 && self.operation() == OffsetOperation::SolidOffset
-                && (along_walls || !left_out.is_empty())
+                && (along_walls || self.region_between_walls || !left_out.is_empty())
                 && brep_is_manifold_solid(original)?
             {
                 let wall = self.offset_distance().abs();
@@ -3441,7 +3491,7 @@ impl OffsetExecutive {
                 }
                 // the cut can also leave a bit of the hollow too many, inside the wall
                 lost = lost
-                    || self.outer_loop_cut
+                    || (self.outer_loop_cut || self.region_between_walls)
                         && !crate::offset::wall_room::wall_kept(
                             kernel, original, &result, open, wall,
                         )?;
@@ -4821,6 +4871,27 @@ impl OffsetExecutive {
                 return Ok(());
             }
         }
+        // Not upstream (solidcraft#37404): nor does a short wall of a body that grows past it
+        if extended
+            && !self.inset()
+            && self.extend_convex_edges()
+            && self.local_faces.is_empty()
+            && self.operation() == OffsetOperation::SolidOffset
+            && self.merge_results()
+        {
+            if let Some(rails) = super::eliminated_strip::rails_outward(
+                kernel,
+                original,
+                id,
+                self.offset_distance(),
+                self.tangency_tol_degrees(),
+                self.shell_faces(),
+            )? {
+                self.collapsed_faces.push(id);
+                self.eliminated_strips.insert(id, rails);
+                return Ok(());
+            }
+        }
         let (mut surface, ssi) = if self.local_faces.is_empty() {
             let creator = crate::offset::offset_geometry_creation::OffsetGeometryCreation::new(
                 self.offset_distance(),
@@ -6073,6 +6144,12 @@ pub struct SimpleShell {
 /// thinner than asked
 /// ([`crate::offset::wall_room::wall_kept`]), which is what taking the short wall out is for.
 ///
+/// (not upstream, solidcraft#37404) An inward shell refused after its inset met a region between
+/// walls on the two sides of a face, as where a corner of a slot goes through a side of another
+/// one, is made again with those regions traced (`Kernel::walls_apart`). That shell, too, is kept
+/// only where it lost no hollow and its wall is nowhere thinner than asked; the first refusal
+/// stands otherwise.
+///
 /// # Errors
 ///
 /// Those of [`api_shell_brep_full`]; a cancellation, or an unported step, of a seam's turn.
@@ -6082,10 +6159,30 @@ pub fn shell_brep_simple_reporting(
     options: ShellOptions,
     faces: &[FaceId],
 ) -> Result<SimpleShell> {
-    use crate::offset::wall_room;
     if options.offset.distance >= 0.0 {
         return shell_trying_splits(kernel, original, options, faces);
     }
+    kernel.walls_apart.trace(false);
+    let first = shell_trying_short_walls(kernel, original, options, faces);
+    let met = kernel.walls_apart.trace(false);
+    let refused = match first {
+        Err(e) if met && !e.is_cancelled() => e,
+        r => return r,
+    };
+    kernel.walls_apart.trace(true);
+    let again = shell_trying_short_walls(kernel, original, options, faces);
+    kernel.walls_apart.trace(false);
+    kept_where_whole(kernel, original, options, faces, again, refused)
+}
+
+/// [`shell_brep_simple_reporting`]'s inward shell, with the regions between walls of its inset
+/// taken as the kernel says: with its short walls taken out, then left to the merge.
+fn shell_trying_short_walls(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> Result<SimpleShell> {
     kernel.short_walls.leave_alone(false);
     let first = shell_cutting_again(kernel, original, options, faces);
     let met = kernel.short_walls.leave_alone(false);
@@ -6096,11 +6193,28 @@ pub fn shell_brep_simple_reporting(
     kernel.short_walls.leave_alone(true);
     let again = shell_trying_splits(kernel, original, options, faces);
     kernel.short_walls.leave_alone(false);
+    kept_where_whole(kernel, original, options, faces, again, refused)
+}
+
+/// The inward shell made `again` after one was `refused`, where it lost no hollow behind an open
+/// face ([`crate::offset::wall_room::opening_lost`]), nor one of several pockets behind it
+/// ([`super::cavity::solid_in_shell`]), and its wall is nowhere thinner than asked
+/// ([`crate::offset::wall_room::wall_kept`]); the first refusal otherwise.
+fn kept_where_whole(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+    again: Result<SimpleShell>,
+    refused: SolidError,
+) -> Result<SimpleShell> {
+    use crate::offset::wall_room;
     let wall = -options.offset.distance;
     let kept = again.and_then(|made| {
         let shell = &made.shell;
         let whole = !wall_room::opening_lost(kernel, original, shell, faces, wall)?
-            && wall_room::wall_kept(kernel, original, shell, faces, wall)?;
+            && wall_room::wall_kept(kernel, original, shell, faces, wall)?
+            && super::cavity::solid_in_shell(kernel, original, faces, wall, shell)?.is_none();
         Ok(whole.then_some(made))
     });
     match kept {

@@ -1017,6 +1017,32 @@ fn square_rims(k: &Kernel, b: &mut Brep, open: &[FaceId]) -> Result<Vec<(FaceId,
     Ok(found)
 }
 
+/// (not upstream, solidcraft#37404) Whether `p` lies `wall` or more from every face of the solid
+/// `b` that is not `open`. `false` where a face cannot be measured.
+///
+/// # Errors
+/// Those of the closest-point solves and the cancel token.
+pub(crate) fn clear_of_walls(
+    k: &mut Kernel,
+    b: &Brep,
+    open: &[FaceId],
+    p: Point3,
+    wall: f64,
+) -> Result<bool> {
+    let mut walls = FaceSet::new();
+    for f in brep_p1::faces(b, None)? {
+        if !open.contains(&f) && !walls.add(k, b, f)? {
+            return Ok(false);
+        }
+    }
+    let mut read = b.clone_standing_for_self_keeping_definitions()?;
+    let query = BrepQuery::of_brep(&read);
+    let identity = query.effective_identity();
+    let objects = LiveBrepObjects::new(&mut read, &identity, None)?;
+    let on = RESOLUTION * b.tolerance();
+    walls.clear_of(k, &objects, p, wall - on, usize::MAX)
+}
+
 /// The ends, the middle and the quarters of every edge of face `f` that has a curve.
 fn edge_points(k: &Kernel, b: &Brep, f: FaceId) -> Result<Vec<Point3>> {
     let mut points = Vec::new();

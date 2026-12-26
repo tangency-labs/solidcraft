@@ -367,6 +367,11 @@ pub struct OffsetExecutive {
     /// before, so the merged inset is checked for lost pockets under its openings too
     /// (`cavity::points_under_openings`).
     pub(super) outer_loop_cut: bool,
+    /// Not upstream (solidcraft#37404): `resolve_crossing_loops` met a region between walls that
+    /// stand on the two sides of its face, and kept it or carried the walls on past it. The
+    /// merged inset is then checked for a hollow that comes nearer to a wall than the offset
+    /// (`wall_room::wall_kept`).
+    pub(super) region_between_walls: bool,
     /// Genuine endpoints beyond a periodic chart seam, resolved before gap closure.
     pub(super) periodic_boundary_ends: Vec<super::periodic_boundary::BoundaryEnd>,
     /// Not in the fork (solidcore#3329): each wall carried on past a region of a face its
@@ -507,6 +512,7 @@ impl OffsetExecutive {
             inverted_faces: BTreeSet::new(),
             rebuilt_with_seam: false,
             outer_loop_cut: false,
+            region_between_walls: false,
             periodic_boundary_ends: Vec::new(),
             wall_extensions: Vec::new(),
             walls_cut_through: Vec::new(),

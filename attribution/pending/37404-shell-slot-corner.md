@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/shell-slot-corner-0.70.0.sc` | SolidCraft | a block with two turned slots, shelled, made for issue #37404 and saved with the SolidCraft 0.70.0 release CLI | MIT OR Apache-2.0 |

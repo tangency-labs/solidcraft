@@ -251,6 +251,44 @@ pub(super) fn solid_where_hollow(
     cavity: &Brep,
     tried: Option<Vec<Point3>>,
 ) -> Result<Option<Point3>> {
+    not_hollowed(kernel, body, open, wall, fit, (cavity, false), tried)
+}
+
+/// (not upstream, solidcraft#40070) A point that `shell`, the shell of `body` with the faces `open`
+/// left open, has material at though every correct shell of that `wall` hollows it: the points of
+/// [`solid_where_hollow`] and those of [`points_under_openings`], asked of the finished shell.
+///
+/// # Errors
+///
+/// Those of [`solid_where_hollow`].
+pub(super) fn solid_in_shell(
+    kernel: &mut Kernel,
+    body: &Brep,
+    open: &[FaceId],
+    wall: f64,
+    shell: &Brep,
+) -> Result<Option<Point3>> {
+    let under = points_under_openings(kernel, body, open, wall)?;
+    for tried in [None, Some(under)] {
+        let found = not_hollowed(kernel, body, open, wall, 0.0, (shell, true), tried)?;
+        if found.is_some() {
+            return Ok(found);
+        }
+    }
+    Ok(None)
+}
+
+/// [`solid_where_hollow`] of a cavity, or, where the flag beside it says so, of a finished shell:
+/// its material is what a cavity leaves out.
+fn not_hollowed(
+    kernel: &mut Kernel,
+    body: &Brep,
+    open: &[FaceId],
+    wall: f64,
+    fit: f64,
+    (cavity, is_shell): (&Brep, bool),
+    tried: Option<Vec<Point3>>,
+) -> Result<Option<Point3>> {
     let mut body = body.clone_standing_for_self()?;
     let walls: Vec<FaceId> = bp1::faces(&body, None)?
         .into_iter()
@@ -287,15 +325,17 @@ pub(super) fn solid_where_hollow(
     let cavity_zone = brep_zone_tol_3d(kernel, cavity, SmallTopoType::NormalSize);
     for p in points {
         kernel.check_cancelled(OP_SOLID)?;
-        if material_at(kernel, &mut in_cavity, cavity_zone, p)? == Some(false)
+        if material_at(kernel, &mut in_cavity, cavity_zone, p)? == Some(is_shell)
             && material_at(kernel, &mut in_body, body_zone, p)? == Some(true)
         {
             let copy = match apart_from_cavity.as_mut() {
                 Some(copy) => copy,
                 None => apart_from_cavity.insert(cavity.clone_standing_for_self()?),
             };
-            let explained = beside_nearest(kernel, copy, p, margin)? == Some(true)
-                || in_sharp_corner(kernel, &mut asked, &walls, &rims, &pairs, p, wall, margin)?;
+            let explained = beside_nearest(kernel, copy, p, margin)? == Some(!is_shell)
+                || in_sharp_corner(
+                    kernel, &mut asked, &walls, &rims, &pairs, p, wall, margin, is_shell,
+                )?;
             if !explained {
                 return Ok(Some(p));
             }
@@ -469,6 +509,11 @@ fn past_edge(
 /// wall bends away from that plane, so there what the depth lacks of the distance must fit in
 /// once more. A wall whose normal cannot be read counts as one `p` is not deep behind, and where a
 /// nearest point cannot be solved, nothing is said against the shell.
+///
+/// `strict` (solidcraft#40070) ends the first kind of place where one of its two walls ends. If both
+/// that wall and the next one round the corner are planes, and `p` lies a full wall behind the next,
+/// then the wall's offset is cut off there and does not reach `p`. So a pocket beside a short slot is
+/// not taken for the corner between the slot's end and its far side or its roof.
 #[allow(clippy::too_many_arguments)]
 fn in_sharp_corner(
     kernel: &mut Kernel,
@@ -479,11 +524,15 @@ fn in_sharp_corner(
     p: Point3,
     wall: f64,
     margin: f64,
+    strict: bool,
 ) -> Result<bool> {
     let clear = wall + margin;
+    // of each corner `p` may lie in, its flat walls `p` is behind with their nearest points; and
+    // the planes `p` is a full wall behind
+    let (mut corners, mut behind) = (Vec::new(), Vec::new());
     // the walls `p` is not a full wall behind, their nearest points, and whether `p` lies in
     // front of their plane
-    let mut shallow: Vec<(FaceId, Point3, bool)> = Vec::new();
+    let mut shallow: Vec<(FaceId, Point3, bool, bool)> = Vec::new();
     for &f in walls {
         kernel.check_cancelled(OP_SOLID)?;
         let Some((distance, foot)) = nearest(kernel, body, f, p)? else {
@@ -499,6 +548,9 @@ fn in_sharp_corner(
             depth >= clear && (flat.is_some() || 2.0 * depth >= clear + distance)
         });
         if deep {
+            if strict && flat.is_some() {
+                behind.push(f);
+            }
             continue;
         }
         let in_front = flat.is_some() && depth.is_some_and(|depth| depth <= 0.0);
@@ -509,17 +561,33 @@ fn in_sharp_corner(
                 }
             }
         }
-        for &(g, other, before) in &shallow {
+        for &(g, other, before, level) in &shallow {
             if !pairs.contains(&(f, g)) || in_front && before {
                 continue;
             }
             for (on, point) in [(g, foot), (f, other)] {
                 if nearest(kernel, body, on, point)?.is_some_and(|(gap, _)| gap <= margin) {
-                    return Ok(true);
+                    let of = [
+                        (f, foot, in_front, flat.is_some()),
+                        (g, other, before, level),
+                    ];
+                    corners.push(of.into_iter().filter(|w| !w.2 && w.3).collect::<Vec<_>>());
+                    break;
                 }
             }
         }
-        shallow.push((f, foot, in_front));
+        shallow.push((f, foot, in_front, flat.is_some()));
+    }
+    for corner in corners {
+        let mut ends = false;
+        for (f, foot, ..) in corner {
+            for &next in behind.iter().filter(|&&next| pairs.contains(&(f, next))) {
+                ends |= nearest(kernel, body, next, foot)?.is_some_and(|(gap, _)| gap <= margin);
+            }
+        }
+        if !ends {
+            return Ok(true);
+        }
     }
     Ok(false)
 }

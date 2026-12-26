@@ -112,11 +112,12 @@ fn prism(corners: [[f64; 2]; 4], [from, to]: [f64; 2]) -> Body {
     extrude(&sides, up, to - from, 0.0, DraftCorner::Curvature, true).unwrap()
 }
 
-/// Two blocks whose turned slots part the hollow, one piece of which does not close and is
+/// Three blocks whose turned slots part the hollow, one piece of which does not close and is
 /// dropped while another still opens the same face. They came out as sound solids with that
 /// piece left solid and no word: 16750.876 where 12271.377 is right, and 8504.458 for 4001.159. The
-/// right volumes are the block's less the hollow's, layer by layer from the outlines grown by the
-/// wall. Refused is fine too; a body with any other volume is not.
+/// third left a pocket of 8 mm2 beside its open bottom solid: 7829.6, where 7728 to 7732 is right,
+/// by whether slots that overlap are grown one by one or together. The right volumes are the
+/// block's less the hollow's, layer by layer from the outlines grown by the wall. Refused is fine too; a body with any other volume is not.
 #[test]
 fn a_piece_of_the_hollow_lost_behind_far_corners_is_not_left_solid() {
     let through = [-1.0, 23.0];
@@ -132,25 +133,37 @@ fn a_piece_of_the_hollow_lost_behind_far_corners_is_not_left_solid() {
         (slot([17.0, 8.0], [15.0, 6.0], 60.0), through),
         (slot([9.0, 16.0], [25.0, 3.0], 0.0), through),
     ];
+    let third = [
+        (slot([13.3, 17.9], [11.9, 2.5], 45.6), [-1.0, 8.7]),
+        (slot([20.2, 10.9], [20.7, 3.1], 289.3), [-1.0, 16.6]),
+        (slot([11.5, 10.4], [14.6, 9.6], 79.7), [7.5, 13.2]),
+    ];
     let blocks = [
         (
             [56.9914, 21.9373, 21.0925],
-            first,
+            &first[..],
             [3.846, 18.902, 0.0],
             2.4218,
             12_271.4,
         ),
         (
             [30.0, 24.0, 20.0],
-            second,
+            &second[..],
             [18.013, 2.449, 20.0],
             1.0,
             4_001.2,
         ),
+        (
+            [26.0, 27.0, 15.6],
+            &third[..],
+            [6.790_527, 6.789_551, 0.0],
+            3.0,
+            7_730.0,
+        ),
     ];
     for (size, slots, open, wall, want) in blocks {
         let mut b = make_box([0.0; 3], size).unwrap();
-        for (corners, height) in slots {
+        for &(corners, height) in slots {
             let tool = prism(corners, height);
             b = boolean(b, tool, BooleanOp::Subtract).unwrap().unwrap();
         }

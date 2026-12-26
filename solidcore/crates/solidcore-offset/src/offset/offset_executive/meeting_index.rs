@@ -284,6 +284,22 @@ impl<'a> MeetingIndex<'a> {
     /// A planar face sharing an edge with both `a` and `b` whose interior lies strictly between
     /// their planes (the cap of the protrusion they bound: its edges with both are convex).
     fn capped(&self, a: usize, b: usize, pa: Point3, ma: Vec3, gap: f64) -> bool {
+        self.any_cap(a, b, pa, ma, gap, false)
+    }
+
+    /// (solidcraft#37404) Whether offset faces `a` and `b`, a pair of [`Self::pairs_with`] with
+    /// the gap `gap`, bound a protrusion: one of their caps has no corner further out than they. A
+    /// face with a corner past either plane runs on beyond the two, as the top of a block does
+    /// round a slot two walls from its side: its interior point tells nothing.
+    pub(super) fn protrudes(&self, a: usize, b: usize, gap: f64) -> bool {
+        self.walls
+            .get(a)
+            .is_some_and(|wa| self.any_cap(a, b, wa.at, wa.inward, gap, true))
+    }
+
+    /// Whether a face caps `a` and `b` ([`Self::capped`]); of one that is `whole`, its corners
+    /// lie between their planes too.
+    fn any_cap(&self, a: usize, b: usize, pa: Point3, ma: Vec3, gap: f64, whole: bool) -> bool {
         let (Some(wa), Some(wb)) = (self.walls.get(a), self.walls.get(b)) else {
             return false;
         };
@@ -302,6 +318,11 @@ impl<'a> MeetingIndex<'a> {
                 let depth = (wc.at - pa).dot(ma);
                 if depth > tolerance
                     && depth < gap - tolerance
+                    && (!whole
+                        || wc.corners.iter().all(|&corner| {
+                            let depth = (corner - pa).dot(ma);
+                            depth >= -tolerance && depth <= gap + tolerance
+                        }))
                     && wc.edges.iter().any(|e| wb.edges.contains(e))
                 {
                     return true;

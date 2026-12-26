@@ -13,6 +13,7 @@
 //! - in the overhang: `[7.5 + t, 22.5 − t] × [17.5 − t, 17.5 + o − t] × [35 + t, 42.5 − t]`
 //!
 //! The shell's volume is the solid's volume less those three boxes.
+use cad_geom::det::DetMath;
 use serde_json::json;
 use solidcraft_engine::Session;
 
@@ -781,6 +782,9 @@ fn shell_keeps_a_closed_cavity_of_the_body_empty() {
 ///   drawn in by 0.5, is 99² · 29 − 95² · 27 + 24.5² · 25.5 − 22.5² · 26.5 = 42444.75:
 ///   46752 mm³ of wall. The open ring parts the pillar's lining from the rest, so it is two
 ///   bodies: the lining is 22.5² · 26.5 − 20.5² · 25.5 = 2699.25, the rest 44052.75.
+/// - Inside and 1 mm leaves the pillar's wall solid and closes the mouth's ring, as 1.02 mm does
+///   (#37404): of the body's 300000 − 94² · 27 + 25.5² · 25 − 21.5² · 26 = 65665.75, the hollow
+///   98² · 28 − 96² · 27 − 23.5² · 1 = 19527.75 goes, which leaves 46138.
 /// - Before its own shell the pillar takes the 2 mm: grown by 1 the body is
 ///   102² · 32 − 92² · 27 + 27.5² · 24 = 122550, and the hollow is
 ///   98² · 28 − 96² · 27 + 23.5² · 26 = 34438.5: 88111.5 mm³ of wall.
@@ -811,10 +815,17 @@ fn a_second_shell_both_ways_builds_or_names_the_wall_that_fits() {
         assert_eq!(s.doc.to_json(), before, "a refused shell must preserve the design");
     }
     let error = s.execute("solid.shell", &shell(ring, 2.0, "both")).unwrap_err().to_string();
-    // 1 mm is exactly half the pillar's 2 mm wall, which the kernel names as such.
-    assert!(error.contains("exactly half the width between two opposite faces") && error.contains("than 1 mm"), "{error}");
-    assert!(error.contains("for Both, enter twice as much, and go thinner, not thicker"), "{error}");
+    // 1 mm is exactly half the pillar's 2 mm wall: moved in, its two sides lie on one another.
+    assert!(error.contains("do not move in by 1 mm") && error.contains("they do by 0.99 mm"), "{error}");
+    assert!(error.contains("direction Both") && error.contains("enter less than 2 mm"), "{error}");
     assert_eq!(s.doc.to_json(), before, "a refused shell must preserve the design");
+
+    let mut s = part(true);
+    run(&mut s, "solid.shell", shell(ring, 1.0, "inside"));
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "inside 1: {errors:?}");
+    let got = volume(&s);
+    assert!((got - 46138.0).abs() < 1e-6, "inside 1: {got}");
 
     for (shelled, at, thickness, want) in [(true, ring, 1.0, vec![2699.25, 44052.75]), (false, mouth, 2.0, vec![88111.5])] {
         let mut s = part(shelled);
@@ -937,5 +948,120 @@ fn right_shells_beside_slots_at_small_angles_are_not_refused() {
         assert!(errors.is_empty(), "{part}: {errors:?}");
         let got = volume(&s);
         assert!((got - want).abs() < 1e-3, "{part}: {got}, not {want}");
+    }
+}
+
+/// #37404: a slot through a block, crossed by a turned blind one, shelled 1 with the top open. As
+/// the wall grows, a corner of the one slot goes through a side of the other: the faces round it
+/// are there above and below the turned slot, and between its floor and its ceiling they are
+/// not. Both shells were refused.
+///
+/// The block is 30 x 24 x 20 and the turned slots stand at 3-4-5 angles, so the volumes are exact:
+/// the block less its slots, less the 28 x 22 x 19 hollow without the slots grown by 1.
+/// - The corner goes in: 14400 - 1200 - 432 + 6.25 = 12774.25 of solid, and a hollow of
+///   11704 - 1824 - 785 = 9095.
+/// - The corner comes out, by 0.1, where the block itself has no corner any more: 13358.9375 of
+///   solid, and a hollow of 9962.8333 with the grown slots whole. The sides of the wall meet
+///   before that corner, which leaves a triangle of 1/96 over the 8 between the floors to the
+///   hollow, 1/12 more.
+#[test]
+fn a_shell_whose_slot_corner_goes_through_another_slot_is_built() {
+    // length, width, angle and centre of a slot, its floor and its height
+    type Slot = ([f64; 2], f64, [f64; 2], f64, f64);
+    let part = |slots: [Slot; 2], open: [f64; 3]| {
+        let mut commands =
+            vec![("solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 24, "height": 20, "operation": "new", "body_name": "A"}))];
+        for ([l, w], angle, [x, y], z, h) in slots {
+            commands.push((
+                "solid.box",
+                json!({"corner": [-l / 2.0, -w / 2.0, z], "length": l, "width": w, "height": h, "operation": "new", "body_name": "T"}),
+            ));
+            commands.push(("solid.move", json!({"bodies": ["T"], "origin": [0, 0, 0], "axis": [0, 0, 1], "angle": angle, "translate": [x, y, 0]})));
+            commands.push(("solid.combine", json!({"target": "A", "tools": ["T"], "operation": "cut"})));
+        }
+        commands.push(("solid.shell", json!({"body": "A", "faces": [open], "thickness": 1.0})));
+        commands
+    };
+    let flat = -3.0f64.det_atan2(4.0).to_degrees();
+    let steep = 4.0f64.det_atan2(3.0).to_degrees();
+    let goes_in = part([([10.0, 6.0], 0.0, [20.0, 9.0], -1.0, 22.0), ([9.0, 8.0], flat, [10.0, 8.0], 7.0, 6.0)], [2.0, 22.0, 20.0]);
+    let comes_out = part([([9.0, 5.0], 0.0, [16.0, 8.0], -1.0, 22.0), ([9.0, 4.0], steep, [21.0, 9.0], 6.0, 6.0)], [2.0, 22.0, 20.0]);
+    for (part, commands, want) in [("goes in", goes_in, 3679.25), ("comes out", comes_out, 40752.25 / 12.0)] {
+        let mut s = crate::session();
+        for (command, params) in commands {
+            run(&mut s, command, params);
+        }
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "{part}: {errors:?}");
+        let got = volume(&s);
+        assert!((got - want).abs() < 1e-6, "{part}: {got}, not {want}");
+    }
+}
+
+/// #37404: blocks with slots whose shells were refused though a hollow is left on every side.
+///
+/// All volumes are exact: the slots stand square or at 3-4-5 angles. The first three have walls
+/// that meet back to back over a gap of exactly two walls, which stays solid. The block is
+/// 30 x 24 x 20, shelled 1.
+/// - One slot, 8 x 12, two walls from the side: 14400 - 1920 of solid, less a hollow of
+///   (616 - 140) x 19 = 9044.
+/// - The same slot 6 deep from below: 14400 - 576, less 11704 - 140 x 6 = 10864.
+/// - Two slots, 6 x 10 and 6 x 14, two walls from one another and from the front, so that three
+///   outlines meet at a point: 14400 - 2880, less (616 - 96 - 128) x 19 = 7448.
+/// - Two blind slots 12 deep that cross, with a side between them that stays though it would
+///   close if the short side beside it did not close first: 14400 - 2708.875 (the slots cover
+///   225.7396), less 11704 - 12 x 299.125 = 8114.5.
+/// - A block 42 x 32 x 19 shelled 2 round a closed hollow of two tunnels that cross: a box of
+///   25536 - 18088 = 7448, and in it the tunnels' own wall, 381.5 x 7 - 212.8333 x 3 = 2032.
+#[test]
+fn shells_round_slots_that_leave_a_hollow_are_built() {
+    // length, width, angle and centre of a slot, its floor and its height
+    type Slot = ([f64; 2], f64, [f64; 2], f64, f64);
+    let shallow = 3.0f64.det_atan2(4.0).to_degrees();
+    let steep = 4.0f64.det_atan2(3.0).to_degrees();
+    let block = [30.0, 24.0, 20.0];
+    let top = [2.0, 22.0, 20.0];
+    let parts: [(&str, [f64; 3], &[Slot], [f64; 3], f64, f64); 5] = [
+        ("beside a side", block, &[([8.0, 12.0], 0.0, [6.0, 12.0], -1.0, 22.0)], top, 1.0, 3436.0),
+        ("from below", block, &[([8.0, 12.0], 0.0, [6.0, 12.0], -1.0, 7.0)], top, 1.0, 2960.0),
+        ("three at a point", block, &[([6.0, 10.0], 0.0, [5.0, 7.0], -1.0, 22.0), ([6.0, 14.0], 0.0, [13.0, 9.0], -1.0, 22.0)], top, 1.0, 4072.0),
+        (
+            "a side that stays",
+            block,
+            &[([15.0, 9.0], 90.0, [10.0, 14.0], 8.0, 13.0), ([20.0, 6.0], shallow, [14.0, 9.0], 8.0, 13.0)],
+            [29.0, 23.0, 0.0],
+            1.0,
+            3576.625,
+        ),
+        (
+            "tunnels",
+            [42.0, 32.0, 19.0],
+            &[([12.0, 7.0], 90.0, [29.0, 18.0], 10.0, 3.0), ([19.0, 7.0], steep, [19.0, 16.0], 10.0, 3.0)],
+            [38.0, 30.0, 0.0],
+            2.0,
+            9480.0,
+        ),
+    ];
+    for (part, [length, width, height], slots, open, wall, want) in parts {
+        let mut s = crate::session();
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [0, 0, 0], "length": length, "width": width, "height": height, "operation": "new", "body_name": "A"}),
+        );
+        for &([l, w], angle, [x, y], z, h) in slots {
+            run(
+                &mut s,
+                "solid.box",
+                json!({"corner": [-l / 2.0, -w / 2.0, z], "length": l, "width": w, "height": h, "operation": "new", "body_name": "T"}),
+            );
+            run(&mut s, "solid.move", json!({"bodies": ["T"], "origin": [0, 0, 0], "axis": [0, 0, 1], "angle": angle, "translate": [x, y, 0]}));
+            run(&mut s, "solid.combine", json!({"target": "A", "tools": ["T"], "operation": "cut"}));
+        }
+        run(&mut s, "solid.shell", json!({"body": "A", "faces": [open], "thickness": wall}));
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "{part}: {errors:?}");
+        let got = volume(&s);
+        assert!((got - want).abs() < 1e-6, "{part}: {got}, not {want}");
     }
 }

@@ -711,7 +711,8 @@ pub(super) fn rails(
             continue;
         }
         // (solidcraft#37004) one of its corners is reentrant
-        if !k.short_walls.left_alone() && super::short_wall::closes(k, b, p, [ua, ub], d, parallel)?
+        if !k.short_walls.left_alone()
+            && super::short_wall::closes(k, b, p, [ua, ub], d, parallel, unmoved)?
         {
             k.short_walls.note();
             return Ok(Some(Eliminated::Mated([e1, e2])));
@@ -745,6 +746,61 @@ pub(super) fn rails(
             && !eu2::is_tangent_sector(k, b, ub, tan_tol_deg, false, true)?
         {
             return Ok(Some(Eliminated::Mated([e1, e2])));
+        }
+    }
+    Ok(None)
+}
+
+/// The two rails of original face `p` where it has no place in the body grown by `d`: a short
+/// wall between a corner of the void and one of the material ([`super::short_wall`]), such as
+/// between two slots that meet inside a block, whose cavity grows into the wall round it
+/// (solidcraft#37404). `None` for any other face, and beside one of `unmoved`, which the offset
+/// leaves in place.
+///
+/// # Errors
+///
+/// Those of the topology queries and the surface evaluations.
+pub(super) fn rails_outward(
+    k: &Kernel,
+    b: &Brep,
+    p: FaceId,
+    d: f64,
+    tan_tol_deg: f64,
+    unmoved: &[FaceId],
+) -> Result<Option<[EdgeId; 2]>> {
+    if k.short_walls.left_alone() {
+        return Ok(None);
+    }
+    let Some(fu) = face2::outer_faceuse(b, p)? else {
+        return Ok(None);
+    };
+    let outside = match (b.faceuse(fu)?.shell, b.infinite_region()) {
+        (Some(shell), Some(infinite)) => b.shell(shell)?.region == Some(infinite),
+        _ => false,
+    };
+    let [lu] = b.faceuse(fu)?.loopuses.as_slice() else {
+        return Ok(None);
+    };
+    let uses = eu::loopuse_edgeuses(b, *lu)?;
+    let ([u0, u1, u2, u3], true) = (uses.as_slice(), outside) else {
+        return Ok(None);
+    };
+    for &u in &uses {
+        if neighbour(b, p, u)?.is_none() {
+            return Ok(None);
+        }
+    }
+    let parallel = det::sin(tan_tol_deg.to_radians());
+    for (ua, ub) in [(*u0, *u2), (*u1, *u3)] {
+        let (Some((e1, f1)), Some((e2, f2))) = (neighbour(b, p, ua)?, neighbour(b, p, ub)?) else {
+            continue;
+        };
+        if e1 == e2 || f1 == f2 || unmoved.contains(&f1) || unmoved.contains(&f2) {
+            continue;
+        }
+        if super::short_wall::closes(k, b, p, [ua, ub], -d, parallel, unmoved)? {
+            k.short_walls.note();
+            return Ok(Some([e1, e2]));
         }
     }
     Ok(None)
