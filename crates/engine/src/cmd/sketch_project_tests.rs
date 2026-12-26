@@ -9692,6 +9692,41 @@ fn intersect_freeform_hull_by_face_and_body_reaches_its_source_profiles() {
     }
 }
 
+/// A projected edge is made again from the model at every solve: a fillet or a chamfer of two
+/// projected edges reported success, the edges came back whole and the new arc or line lay across
+/// their corner. Their link is broken first, so the corner stays.
+#[test]
+fn a_fillet_or_chamfer_of_projected_edges_breaks_their_link_and_stays() {
+    // The volume of a 5 mm pad on the top face less the two corners cut off it.
+    for (cmd, key, size, cut) in
+        [("sketch.fillet", "radius", 3, 9.0 * (1.0 - std::f64::consts::FRAC_PI_4)), ("sketch.chamfer.equal_distance", "distance", 3, 4.5)]
+    {
+        let mut s = Session::default();
+        let (sid, bottom, right) = top_face_sketch(&mut s);
+        let si = inspect(&mut s);
+        let others: Vec<String> =
+            linked_curves(&si).iter().filter_map(|c| c["id"].as_str().map(str::to_string)).filter(|id| *id != bottom && *id != right).collect();
+        let first = run(&mut s, cmd, json!({"a": bottom, "b": right, key: size}));
+        let warning = first["warning"].as_str().unwrap();
+        assert!(warning.contains(&format!("`{bottom}`")) && warning.contains("no longer follow"), "{cmd}: {warning}");
+        let second = run(&mut s, cmd, json!({"a": others[0], "b": others[1], key: size}));
+        assert!(second.get("warning").is_none(), "{cmd}: {second}");
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "solid.extrude",
+            json!({"sketch": sid, "profiles": [{"point": [20, 15]}], "distance": 5, "operation": "new_body", "body_name": "Pad"}),
+        );
+        for width in ["40 mm", "60 mm"] {
+            run(&mut s, "parameters.change", json!({"name": "width", "expression": width}));
+            let measured = run(&mut s, "inspect.measure", json!({}));
+            let pad = measured["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "Pad").unwrap()["volume_mm3"].as_f64().unwrap();
+            let want = 6000.0 - 2.0 * 5.0 * cut;
+            assert!((pad - want).abs() < 1e-6 * want, "{cmd}, block {width}: {pad} mm³, not {want}");
+        }
+    }
+}
+
 /// The volumes of `Lid` and `Plug` in a design of `src/tests/fixtures`, computed again.
 fn lid_and_plug(file: &str) -> [f64; 2] {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
