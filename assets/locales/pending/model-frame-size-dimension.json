@@ -1,0 +1,31 @@
+{
+  "en": {
+    "ui.model_gdt.other_plane": "Pick a dimension on the plane this frame or datum is on."
+  },
+  "ar": {
+    "ui.model_gdt.other_plane": "اختر بُعدًا على المستوى الذي يقع عليه هذا الإطار أو المرجع."
+  },
+  "de": {
+    "ui.model_gdt.other_plane": "Wählen Sie ein Maß auf der Ebene, auf der dieser Rahmen oder Bezug liegt."
+  },
+  "he": {
+    "ui.model_gdt.other_plane": "בחרו מידה על המישור שבו נמצאים המסגרת או הייחוס האלה."
+  },
+  "ja": {
+    "ui.model_gdt.other_plane": "この枠またはデータムがある平面上の寸法を選択してください。"
+  },
+  "ko": {
+    "ui.model_gdt.feature_datum_tip": "데이텀 형체가 되는 면, 모서리 또는 크기 치수입니다.",
+    "ui.model_gdt.feature_frame_tip": "틀이 규제하는 면, 모서리 또는 크기 치수입니다. 위치도, 동심도, 대칭도에는 크기 치수가 필요합니다.",
+    "ui.model_gdt.pick_datum": "데이텀이 놓일 면, 모서리 또는 크기 치수를 선택하세요.",
+    "ui.model_gdt.pick_first": "먼저 면, 모서리 또는 크기 치수를 선택하세요.",
+    "ui.model_gdt.pick_frame": "틀이 규제할 면, 모서리 또는 크기 치수를 선택하세요.",
+    "ui.model_gdt.other_plane": "이 틀 또는 데이텀이 있는 평면의 치수를 선택하세요."
+  },
+  "vi": {
+    "ui.model_gdt.other_plane": "Chọn một kích thước trên mặt phẳng chứa khung hoặc chuẩn này."
+  },
+  "zh": {
+    "ui.model_gdt.other_plane": "请选择此框格或基准所在平面上的尺寸。"
+  }
+}

@@ -71,7 +71,7 @@ pub struct Draft {
     view: Option<u64>,
     picked: Option<Picked>,
     /// What the pick is to the grammar, a rim or wall as the surface it shows: the record's when editing.
-    feature: Feature,
+    pub(crate) feature: Feature,
     /// Whether the pick is a rim or the wall of a whole round hole or boss, whose axis a frame of
     /// position or concentricity controls ([`Draft::feature_for`]): the record's when editing.
     pub(crate) round: bool,
@@ -87,6 +87,8 @@ pub struct Draft {
     repick: bool,
     moving: bool,
     pub(crate) characteristic: Characteristic,
+    /// Whether the user chose it in Type, so a pick leaves it.
+    pub(crate) type_chosen: bool,
     tolerance: String,
     diameter: bool,
     material: Option<MaterialModifier>,
@@ -114,6 +116,7 @@ impl Draft {
             repick: false,
             moving: false,
             characteristic: Characteristic::Flatness,
+            type_chosen: false,
             tolerance: "0.1".into(),
             diameter: false,
             material: None,
@@ -465,7 +468,8 @@ pub(crate) fn on_sheet(
                         draft.surface_for = None;
                         draft.axis_lost = false;
                         draft.view = Some(picked.view);
-                        if fresh && draft.kind == Kind::Frame {
+                        // A type the user chose before the pick stays (#41117).
+                        if fresh && draft.kind == Kind::Frame && !draft.type_chosen {
                             draft.characteristic =
                                 if picked.feature == Feature::Surface { Characteristic::Flatness } else { Characteristic::Position };
                         }
@@ -737,6 +741,7 @@ fn frame_fields(ui: &mut egui::Ui, draft: &mut Draft, given: &Given<'_>) {
         && let Some(c) = Characteristic::ALL.iter().find(|c| word(**c) == value)
     {
         draft.characteristic = *c;
+        draft.type_chosen = true;
         let now = choices(standard, draft.feature_for(*c), *c);
         // What the new type refuses is cleared, so the frame stays one the rules take.
         if now.diameter.is_some() {
@@ -1101,6 +1106,68 @@ mod tests {
         draft.feature = Feature::DiameterOfSize;
         assert_eq!(draft.frame(standard).unwrap().text().unwrap(), "⌰ | 0.05 | A");
         assert!(draft.controls_surface());
+    }
+
+    /// #41117: a type chosen before the first pick stays, on an edge and on a size dimension; one the
+    /// pick doesn't take stays too, and the panel says why. With none chosen a new frame starts as
+    /// flatness on an edge and as position on a size.
+    #[test]
+    fn a_type_chosen_before_the_first_pick_stays() {
+        use crate::scenario::Harness;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1400, "height": 900}));
+        h.app.run("solid.box", json!({"length": 100, "width": 80, "height": 20, "body_name": "Plate"})).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        // The front view at 1:2 stands from 115 to 165 and from 175 to 185 on paper.
+        let front = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [140, 180]})).unwrap()["view"].clone();
+        let size = h.app.run("drawing.dimension.add", json!({"view": front, "kind": {"length": {"edge": [50, 0, 20]}}})).unwrap();
+        let corners: Vec<[f64; 2]> = serde_json::from_value(size["layout"]["text_boxes"][0].clone()).unwrap();
+        let on_size = corners.iter().fold([0.0, 0.0], |sum, p| [sum[0] + p[0] / 4.0, sum[1] + p[1] / 4.0]);
+        let on_edge = [150.0, 175.0];
+        crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+        for _ in 0..5_000 {
+            h.frame();
+            if h.call("ui.inspect", json!({}))["result"]["sheet_page"]["working"] == false {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        h.frames(2);
+        let press = |h: &mut Harness, name: &str| {
+            let at = crate::scenario::rect_of(name).unwrap_or_else(|| panic!("missing {name}")).center();
+            h.step(&json!({"click": [at.x, at.y]})).unwrap();
+            h.frames(4);
+        };
+        let cases = [
+            (Some(Characteristic::Parallelism), on_edge, Characteristic::Parallelism, Feature::Surface),
+            (Some(Characteristic::Perpendicularity), on_size, Characteristic::Perpendicularity, Feature::DerivedFeatureOfSize),
+            (Some(Characteristic::Roundness), on_size, Characteristic::Roundness, Feature::DerivedFeatureOfSize),
+            (None, on_edge, Characteristic::Flatness, Feature::Surface),
+            (None, on_size, Characteristic::Position, Feature::DerivedFeatureOfSize),
+        ];
+        for (chosen, at, characteristic, feature) in cases {
+            // Started again, the tool has forgotten the type chosen before.
+            assert!(crate::drawing_workspace::start(&mut h.app, "drawing.gdt"));
+            h.frames(4);
+            if let Some(chosen) = chosen {
+                press(&mut h, "drawing:gdt:type");
+                h.step(&json!({"text": word(chosen)})).unwrap();
+                h.frames(4);
+                press(&mut h, &format!("drawing:gdt:type:{}", word(chosen)));
+            }
+            let paper = crate::scenario::rect_of("sheet:paper").unwrap();
+            let click = [paper.left() + paper.width() * at[0] as f32 / 420.0, paper.bottom() - paper.height() * at[1] as f32 / 297.0];
+            h.step(&json!({"click": click})).unwrap();
+            h.frames(2);
+            let draft = h.app.drawing_workspace.gdt.as_ref().expect("the tool stays open");
+            assert!(draft.picked.is_some(), "{chosen:?}: picked at {at:?}");
+            assert_eq!((draft.characteristic, draft.feature), (characteristic, feature), "{chosen:?} chosen");
+            if chosen == Some(Characteristic::Roundness) {
+                let why = draft.problem(Standard::Iso1101_2017Iso5459_2024).expect("roundness is no size's");
+                assert_eq!(why, tr!("ui.drawing_gdt.why_needs_surface"));
+            }
+        }
     }
 
     /// #35507: a hole's rim or wall is its axis for position and concentricity, and the surface it

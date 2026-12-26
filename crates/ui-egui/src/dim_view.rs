@@ -1115,6 +1115,9 @@ thread_local! {
     /// Value texts of finished sketches' shown dimensions (Show Dimensions), as the model view
     /// drew them last frame: sketch, constraint id, parameter (None: driven), text box.
     static MODEL: RefCell<Vec<ModelDim>> = const { RefCell::new(Vec::new()) };
+    /// The same by view (its window and its tile), as `DRAWN_IN` keeps the edited sketch's: a view
+    /// reads its pointer before it paints, when `MODEL` holds what the view painted last drew.
+    static MODEL_IN: RefCell<Vec<(egui::ViewportId, Option<u64>, Vec<ModelDim>)>> = const { RefCell::new(Vec::new()) };
     /// The value box of the dimension being placed or typed, as drawn this frame.
     static DRAFT_TEXT: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) };
     /// The same box when Automatic placement chose it (the Dimension tool's draft, the option
@@ -1310,6 +1313,23 @@ pub(crate) fn set_model_drawn(dims: Vec<ModelDim>) {
     MODEL.with(|m| *m.borrow_mut() = dims);
 }
 
+/// Remember the finished sketches' dimensions that window `window`, painted as `tile` of it (`None`
+/// untiled), drew this frame.
+pub(crate) fn set_model_drawn_in(window: egui::ViewportId, tile: Option<u64>, dims: Vec<ModelDim>) {
+    MODEL_IN.with(|m| {
+        let mut m = m.borrow_mut();
+        m.retain(|(w, t, _)| *w != window || *t != tile);
+        // A handful of views at most; one no longer shown drops out first.
+        if m.len() >= 8 {
+            m.remove(0);
+        }
+        if !dims.is_empty() {
+            m.push((window, tile, dims.clone()));
+        }
+    });
+    set_model_drawn(dims);
+}
+
 /// The finished sketch's shown dimension whose value text is under a screen position.
 fn model_hit(pos: Pos2) -> Option<ModelDim> {
     MODEL.with(|m| m.borrow().iter().rev().find(|x| x.text.expand(2.0).contains(pos)).cloned())
@@ -1318,6 +1338,25 @@ fn model_hit(pos: Pos2) -> Option<ModelDim> {
 /// The annotation plane's dimension whose value text is under a screen position: (plane, id).
 pub(crate) fn plane_dimension_at(pos: Pos2) -> Option<(u64, String)> {
     model_hit(pos).filter(|d| d.on_plane.is_some()).map(|d| (d.sketch, d.id))
+}
+
+/// The annotation plane's dimension whose value text is under a position of window `window`, painted
+/// as `tile` of it: (plane, id), and where the text was drawn.
+pub(crate) fn plane_dimension_in(window: egui::ViewportId, tile: Option<u64>, pos: Pos2) -> Option<(u64, String, Rect)> {
+    MODEL_IN.with(|m| {
+        let m = m.borrow();
+        let (_, _, dims) = m.iter().find(|(w, t, _)| *w == window && *t == tile)?;
+        let d = dims.iter().rev().find(|d| d.text.expand(2.0).contains(pos)).filter(|d| d.on_plane.is_some())?;
+        Some((d.sketch, d.id.clone(), d.text))
+    })
+}
+
+/// Where each Model tile shown drew the value of dimension `id` of finished sketch or annotation
+/// plane `sketch` last (the tile, the screen centre), for tests in a tiled window.
+#[cfg(test)]
+pub(crate) fn model_text_in_tiles(sketch: u64, id: &str) -> Vec<(u64, Pos2)> {
+    let at = |dims: &[ModelDim]| dims.iter().find(|d| d.sketch == sketch && d.id == id).map(|d| d.text.center());
+    MODEL_IN.with(|m| m.borrow().iter().filter_map(|(_, tile, dims)| Some(((*tile)?, at(dims)?))).collect())
 }
 
 /// Is a finished sketch's shown dimension value under a screen position?
