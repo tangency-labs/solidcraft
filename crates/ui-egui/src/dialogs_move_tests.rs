@@ -4623,6 +4623,245 @@ fn snapped_move_drags_follow_length_decimals_and_free_drag_keeps_precision() {
     assert_eq!(z.as_str(), crate::length_input::model(&app.session.doc, delta.z));
 }
 
+/// A Move/Copy opened from the viewport's right-click menu starts with its pivot on the point
+/// under the cursor.
+fn menu_move(over: Option<(&str, [f64; 3])>) -> SolveApp {
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20})).unwrap();
+    s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20, "corner": [100, 0, 0]})).unwrap();
+    let mut app = SolveApp::new(s, Services::default());
+    app.run("select.set", json!({"items": [{"type": "body", "name": "Body1"}]})).unwrap();
+    app.menu.target = crate::context_menu::Target::Viewport;
+    (app.menu.note_body, app.menu.note_at) = match over {
+        Some((body, at)) => (Some(body.to_string()), Some(at)),
+        None => (None, None),
+    };
+    app.start("solid.move");
+    start_at_menu_point(&mut app);
+    app
+}
+
+#[test]
+fn a_right_click_start_puts_the_triad_on_the_clicked_point() {
+    let at = [3.0, 5.0, 20.0];
+    let app = menu_move(Some(("Body1", at)));
+    let d = app.dialog.as_ref().unwrap();
+    let triad = triad(&app, d).expect("a triad for the picked body");
+    assert!((triad.center - Vec3::new(at[0], at[1], at[2])).len() < 1e-9, "the triad sits where the right-click was");
+    // OK turns about it and saves it as the move's origin.
+    let mut d = d.clone();
+    let Kind::Move { rz, .. } = &mut d.kind else { panic!("not a move") };
+    *rz = "90 deg".into();
+    let p = params(&app, &d).unwrap();
+    let origin: Vec<f64> = p["origin"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().trim_end_matches(" mm").parse().unwrap()).collect();
+    assert!(origin.iter().zip(at).all(|(a, b)| (a - b).abs() < 1e-6), "origin {origin:?}");
+}
+
+#[test]
+fn without_a_clicked_point_the_triad_stays_on_the_body() {
+    let app = menu_move(None);
+    let d = app.dialog.as_ref().unwrap();
+    assert!(items(d, 1).is_empty());
+    let centre = bodies_center(&app, d).unwrap();
+    assert!((triad(&app, d).unwrap().center - centre).len() < 1e-9);
+}
+
+#[test]
+fn a_click_on_another_body_does_not_start_the_pivot() {
+    let app = menu_move(Some(("Body2", [105.0, 5.0, 20.0])));
+    assert!(items(app.dialog.as_ref().unwrap(), 1).is_empty(), "the point is not on a picked body");
+}
+
+/// The viewport menu's Move/Copy on a face of Body1, at `at`.
+fn menu_move_on_face(at: [f64; 3]) -> SolveApp {
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20})).unwrap();
+    let mut app = SolveApp::new(s, Services::default());
+    pick_face_and_open(&mut app, at);
+    app
+}
+
+fn pick_face_and_open(app: &mut SolveApp, at: [f64; 3]) {
+    let index = {
+        let world = crate::open_meshing::session_world(&app.session);
+        world.body("Body1").unwrap().body.face_at_point(Vec3::from(at)).unwrap().unwrap()
+    };
+    app.menu.target = crate::context_menu::Target::Viewport;
+    app.menu.face = Some(Sel::Face { body: "Body1".into(), index, point: Vec3::from(at) });
+    (app.menu.note_body, app.menu.note_at) = (Some("Body1".into()), Some(at));
+    app.start("solid.move");
+    assert!(start_on_face(app), "the face is taken");
+}
+
+/// A right-click at `at` on Body1 with `selected` picked before, then Move/Copy from the list or
+/// from the ring round it, as the viewport's menu runs them.
+fn right_click_move(selected: &[Sel], at: [f64; 3], ring: bool) -> SolveApp {
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20})).unwrap();
+    let mut app = SolveApp::new(s, Services::default());
+    app.run("select.set", json!({ "items": selected })).unwrap();
+    let point = Vec3::from(at);
+    let index = crate::open_meshing::session_world(&app.session).body("Body1").unwrap().body.face_at_point(point).unwrap().unwrap();
+    app.viewport.hover = Some(crate::viewport::Hit::Face { body: "Body1".into(), index, point });
+    crate::context_menu::open(&mut app, egui::pos2(400.0, 300.0), Default::default());
+    assert!(app.menu.face.is_some(), "the menu knows the face under the pointer");
+    let rows = if ring { crate::context_menu::radial_items(&app) } else { crate::context_menu::items(&app, &crate::context_menu::Target::Viewport) };
+    let row = rows.iter().find(|i| i.label == "Move/Copy").expect("Move/Copy is offered");
+    crate::context_menu::run_item(&mut app, row, egui::pos2(400.0, 300.0));
+    app
+}
+
+/// Move/Copy from the right-click menu moves what is selected, with the gizmo where the click was:
+/// a selected body as a body, from the list and from the ring. With nothing selected the list's row
+/// moves the face under the pointer, and the ring moves its body (#34360 review).
+#[test]
+fn a_right_click_moves_what_is_selected_about_the_clicked_point() {
+    let at = [3.0, 5.0, 20.0];
+    let body = Sel::Body { name: "Body1".into() };
+    for (selected, ring, moves_body) in
+        [(vec![body.clone()], false, true), (vec![body.clone()], true, true), (Vec::new(), true, true), (Vec::new(), false, false)]
+    {
+        let app = right_click_move(&selected, at, ring);
+        let d = app.dialog.as_ref().expect("Move/Copy opens");
+        let case = format!("{} selected, from the {}", selected.len(), if ring { "ring" } else { "list" });
+        let triad = if moves_body {
+            assert!(matches!(d.kind, Kind::Move { mode: FREE, .. }), "{case}: moves the body");
+            assert_eq!(bodies_of(&app, d), ["Body1"], "{case}");
+            triad(&app, d)
+        } else {
+            assert!(moving_faces(d), "{case}: moves the face");
+            assert!(matches!(d.inputs[0].items.as_slice(), [Sel::Face { .. }]), "{case}");
+            crate::dialogs::transform_face::triad(&app, d)
+        };
+        let centre = triad.expect("a gizmo").center;
+        assert!((centre - Vec3::from(at)).len() < 1e-9, "{case}: the gizmo is at the clicked point, not {centre:?}");
+    }
+}
+
+#[test]
+fn a_right_click_on_a_face_moves_that_face_about_the_clicked_point() {
+    let at = [3.0, 5.0, 20.0];
+    let app = menu_move_on_face(at);
+    let d = app.dialog.as_ref().unwrap();
+    assert!(moving_faces(d), "Object is Faces");
+    assert!(matches!(d.inputs[0].items.as_slice(), [Sel::Face { .. }]));
+    let triad = crate::dialogs::transform_face::triad(&app, d).expect("a triad for the face");
+    assert!((triad.center - Vec3::from(at)).len() < 1e-9, "the triad sits where the right-click was");
+}
+
+#[test]
+fn a_snapped_pivot_shows_without_rounding_noise() {
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20})).unwrap();
+    let mut app = SolveApp::new(s, Services::default());
+    app.menu.move_point = Some([10.000_000_000_000_002, -0.000_000_000_1, 20.000_000_000_000_004]);
+    pick_face_and_open(&mut app, [3.0, 5.0, 20.0]);
+    let Some(Kind::TransformFace { origin, .. }) = app.dialog.as_ref().map(|d| &d.kind) else { panic!("not Faces") };
+    assert_eq!(origin, &["10 mm", "0 mm", "20 mm"]);
+}
+
+#[test]
+fn a_new_face_picked_at_its_own_point_drops_the_last_faces_custom_pivot() {
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20})).unwrap();
+    let mut app = SolveApp::new(s, Services::default());
+    app.menu.move_point = Some([10.0, 0.0, 20.0]);
+    pick_face_and_open(&mut app, [3.0, 5.0, 20.0]);
+    let Some(d) = app.dialog.as_mut() else { panic!("no dialog") };
+    assert!(matches!(d.kind, Kind::TransformFace { explicit_pivot: true, .. }), "a snapped corner is a custom pivot");
+    let side = Vec3::new(0.0, 7.0, 9.0);
+    if let Some(input) = d.inputs.first_mut() {
+        input.items = vec![Sel::Face { body: "Body1".into(), index: 0, point: side }];
+    }
+    set_face_pivot(d, side);
+    assert!(matches!(d.kind, Kind::TransformFace { explicit_pivot: false, .. }), "the new face turns about its own picked point");
+}
+
+#[test]
+fn ok_on_faces_moves_the_face() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20})).unwrap();
+    pick_face_and_open(&mut h.app, [3.0, 5.0, 20.0]);
+    let Some(Kind::TransformFace { translate, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("not Faces") };
+    translate[2] = "5 mm".into();
+    press_ok(&mut h);
+    assert!(h.app.dialog.is_none(), "OK closes the dialog: {:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    let world = crate::open_meshing::session_world(&h.app.session);
+    let top = world.body("Body1").unwrap().body.face_at_point(Vec3::new(3.0, 5.0, 25.0)).unwrap();
+    assert!(top.is_some(), "the top face moved up by 5 mm");
+}
+
+/// A click on the model at `at` on `body`, as the viewport feeds it to the open dialog.
+fn click_body(app: &mut SolveApp, body: &str, at: [f64; 3]) {
+    let point = Vec3::from(at);
+    let index = crate::open_meshing::session_world(&app.session).body(body).unwrap().body.face_at_point(point).unwrap().unwrap();
+    let hit = crate::viewport::Hit::Face { body: body.to_string(), index, point };
+    let before = before_model_pick(app);
+    crate::viewport::dialog_pick(app, &hit, Sel::Body { name: body.to_string() });
+    after_model_pick(app, Some(point), before);
+}
+
+fn two_box_move() -> SolveApp {
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20})).unwrap();
+    s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20, "corner": [100, 0, 0]})).unwrap();
+    let mut app = SolveApp::new(s, Services::default());
+    app.start("solid.move");
+    app
+}
+
+fn pivot_of(app: &SolveApp) -> Option<Vec3> {
+    let d = app.dialog.as_ref().unwrap();
+    sel_point(app, d, items(d, 1).first())
+}
+
+#[test]
+fn the_first_click_sets_the_pivot_and_later_clicks_leave_it() {
+    let mut app = two_box_move();
+    let (a, b) = ([3.0, 5.0, 20.0], [105.0, 5.0, 20.0]);
+    click_body(&mut app, "Body1", a);
+    assert!((pivot_of(&app).unwrap() - Vec3::from(a)).len() < 1e-9);
+    click_body(&mut app, "Body2", b);
+    assert_eq!(items(app.dialog.as_ref().unwrap(), 0).len(), 2);
+    assert!((pivot_of(&app).unwrap() - Vec3::from(a)).len() < 1e-9, "the pivot stays on the first click");
+    // Taking out the body that set the pivot leaves it where it is.
+    click_body(&mut app, "Body1", a);
+    assert_eq!(items(app.dialog.as_ref().unwrap(), 0), [Sel::Body { name: "Body2".into() }]);
+    assert!((pivot_of(&app).unwrap() - Vec3::from(a)).len() < 1e-9);
+    // With nothing picked the pivot goes, and the next click sets it anew.
+    click_body(&mut app, "Body2", b);
+    assert!(items(app.dialog.as_ref().unwrap(), 0).is_empty());
+    assert!(pivot_of(&app).is_none());
+    click_body(&mut app, "Body2", b);
+    assert!((pivot_of(&app).unwrap() - Vec3::from(b)).len() < 1e-9);
+}
+
+#[test]
+fn a_second_click_on_the_picked_face_takes_it_out() {
+    let mut app = menu_move_on_face([3.0, 5.0, 20.0]);
+    let face = app.dialog.as_ref().unwrap().inputs[0].items[0].clone();
+    let hit = crate::viewport::Hit::Face { body: "Body1".into(), index: 0, point: Vec3::new(3.0, 5.0, 20.0) };
+    let before = before_model_pick(&app);
+    crate::viewport::dialog_pick(&mut app, &hit, face);
+    after_model_pick(&mut app, Some(Vec3::new(3.0, 5.0, 20.0)), before);
+    assert!(app.dialog.as_ref().unwrap().inputs[0].items.is_empty());
+}
+
+/// A point near a corner, an edge's middle or the face's centre snaps to it; elsewhere it stays.
+#[test]
+fn the_pivot_snaps_to_corners_middles_and_the_centre() {
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0]})).unwrap();
+    let app = SolveApp::new(s, Services::default());
+    let at = Vec3::new(7.0, 3.0, 20.0);
+    let index = crate::open_meshing::session_world(&app.session).body("Body1").unwrap().body.face_at_point(at).unwrap().unwrap();
+    let hit = crate::viewport::Hit::Face { body: "Body1".into(), index, point: at };
+    let found = snap_candidates(&app, &hit);
+    for (rank, p) in [(0, Vec3::new(0.0, 0.0, 20.0)), (1, Vec3::new(10.0, 0.0, 20.0)), (2, Vec3::new(10.0, 10.0, 20.0))] {
+        assert!(found.iter().any(|(r, q)| *r == rank && (*q - p).len() < 1e-6), "rank {rank} at {p:?}: {found:?}");
+    }
+}
+
 /// #35635: a Free Move of 45 deg about X and 45 deg about Y saves one turn whose angle is the
 /// composed one in full, not rounded to four decimals, so the body turns by exactly the turns
 /// entered. A whole angle that round-off leaves a hair off still saves as itself.

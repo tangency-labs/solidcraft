@@ -138,6 +138,28 @@ pub fn plane_section_regions(body: &Body, plane: &Plane, tolerance: f64) -> Resu
     })
 }
 
+/// `body`'s section by `plane`, each region's area, perimeter and centroid measured on its exact
+/// boundary. solidcore's ([`solidcore_ops::prism::section_measure`]).
+pub fn section_measure(body: &Body, plane: &Plane, tolerance: f64) -> Result<Vec<solidcraft_kernel_api::SectionRegion>> {
+    let form = body.ops_body_result("section measure", || KernelError::Invalid("measuring a section needs an exact body".into()))?;
+    let (ops, _) = &*form;
+    crate::guard("section measure", || {
+        let regions = solidcore_ops::prism::section_measure(ops, plane, tolerance).map_err(|e| plane_read_error("section measure", e))?;
+        Ok(regions
+            .into_iter()
+            .map(|r| solidcraft_kernel_api::SectionRegion {
+                area: r.area,
+                area_bound: r.area_bound,
+                perimeter: r.perimeter,
+                perimeter_bound: r.perimeter_bound,
+                centroid: r.centroid,
+                centroid_bound: r.centroid_bound,
+                holes: r.holes,
+            })
+            .collect())
+    })
+}
+
 /// Whether `a` and `b` share area, by `eps`; `None` where that is not decided. solidcore's
 /// ([`solidcore_ops::prism::regions_overlap`]).
 #[must_use]
