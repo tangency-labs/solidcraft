@@ -20901,7 +20901,8 @@ pub enum BetweenFaces {
     /// This face, one straight chamfer, separates the two flat faces.
     Chamfer(usize),
     /// Two parallel flat faces that look away from each other, as the opposite walls of a box do:
-    /// no ball touches both from outside.
+    /// no ball touches both from outside. Faces that lean, however little, are [`Self::Apart`]
+    /// unless their planes cross out of any design's reach.
     BackToBack,
     /// They share no edge: a round between them fills the gap, where there is one.
     Apart,

@@ -490,6 +490,27 @@ fn between_faces_asks_the_kernel_only_for_a_round_across_a_gap() {
     });
 }
 
+/// Two walls that lean a little are not the two sides of a plate: whether a round fits is the
+/// kernel's to say, whichever wall is given first.
+#[test]
+fn between_faces_apart_leaves_walls_that_lean_to_the_kernel() {
+    let why = "no ball of 2 mm reaches both walls";
+    let kernel = std::sync::Arc::new(WebKernel { refuses: Some(why), ..WebKernel::default() });
+    on_kernel(&kernel, || {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane":"XY"}));
+        // The wall at x = 40 leans by 0.002 over 20: a ten-thousandth of a radian.
+        run(&mut s, "sketch.line", json!({"points":[[0,0],[40,0],[40.002,20],[0,20],[0,0]],"infer":false}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance":10,"body_name":"Block"}));
+        for faces in [json!([[0, 10, 5], [40.001, 10, 5]]), json!([[40.001, 10, 5], [0, 10, 5]])] {
+            let err = s.execute("solid.fillet", &json!({"between_faces":faces,"radius":2})).unwrap_err().to_string();
+            assert!(err.contains(why), "{faces}: {err}");
+        }
+        assert_eq!(kernel.asked.lock().unwrap().len(), 2);
+    });
+}
+
 /// A saved fillet between faces that share no edge repeats nothing: a pattern of it is refused.
 #[test]
 fn between_faces_apart_is_not_patterned() {

@@ -80,15 +80,31 @@ pub fn opposed(a: Vec3, b: Vec3) -> bool {
     a.dot(b) < 0.0
 }
 
-/// Whether two planes, each a point and its outward normal, are parallel and face straight away
-/// from each other, as the two sides of a plate do: `b` lies behind `a`. No ball lies in front of
-/// both and touches both.
+/// How far (mm) from the origin a design may place anything.
+const FARTHEST: f64 = 1e9;
+
+/// Whether two planes, each a point and its outward normal, surely face straight away from each
+/// other, as the two sides of a plate do: each lies behind the other as far out as a design goes,
+/// so no ball in front of both touches both.
+///
+/// Planes that lean towards each other cross somewhere, and past that line each lies in front of
+/// the other. So this is `true` only where the crossing is out of any design's reach, and `false`
+/// where the numbers leave it open. The answer is the same whichever plane comes first and
+/// whichever of its points stands for it.
 #[must_use]
 pub fn back_to_back(a: (Vec3, Vec3), b: (Vec3, Vec3)) -> bool {
-    let xyz = |v: Vec3| [v.x, v.y, v.z];
-    let parallel =
-        crate::affine::directions_parallel(xyz(a.1), xyz(b.1), crate::affine::PARALLEL_ANGLE);
-    parallel && opposed(a.1, b.1) && (b.0 - a.0).dot(a.1) <= 0.0
+    let (Some(normal_a), Some(normal_b)) = (UnitVec3::new(a.1), UnitVec3::new(b.1)) else {
+        return false;
+    };
+    let (normal_a, normal_b) = (normal_a.vec(), normal_b.vec());
+    let size = a.0.len() + b.0.len();
+    // How far a point of one plane can come forward of where that plane's own point lies, seen
+    // from the other, and the rounding of the two depths.
+    let lean = normal_a.cross(normal_b).len() * (FARTHEST + size);
+    let open = lean + 8.0 * f64::EPSILON * size;
+    let depth_of_b = (a.0 - b.0).dot(normal_a);
+    let depth_of_a = (b.0 - a.0).dot(normal_b);
+    opposed(normal_a, normal_b) && depth_of_a > open && depth_of_b > open
 }
 
 #[cfg(test)]
@@ -118,11 +134,74 @@ mod tests {
         // Facing the same way, and at an angle.
         assert!(!back_to_back((at(0.0), right), (at(40.0), right)));
         assert!(!back_to_back((at(0.0), left), (at(40.0), v(0.6, 0.8, 0.0))));
-        // Numbers that are not finite are parallel to nothing.
-        assert!(!back_to_back(
-            (at(0.0), v(f64::NAN, 0.0, 0.0)),
-            (at(40.0), right)
-        ));
+        // Two walls in one plane leave no depth to tell by.
+        assert!(!back_to_back((at(40.0), left), (at(40.0), right)));
+        // Numbers that are not finite, and a normal of no length, settle nothing.
+        for bad in [
+            v(f64::NAN, 0.0, 0.0),
+            v(f64::INFINITY, 0.0, 0.0),
+            v(0.0, 0.0, 0.0),
+        ] {
+            assert!(!back_to_back((at(0.0), bad), (at(40.0), right)));
+            assert!(!back_to_back((at(40.0), right), (at(0.0), bad)));
+        }
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(!back_to_back((at(bad), left), (at(40.0), right)));
+            assert!(!back_to_back((at(0.0), left), (at(bad), right)));
+        }
+    }
+
+    /// `back_to_back` both ways round, and with either plane given by other points of it.
+    fn every_way(a: (Vec3, Vec3), b: (Vec3, Vec3)) -> Vec<bool> {
+        let shifted = |(at, normal): (Vec3, Vec3)| {
+            let u = normal.any_perp();
+            let w = normal.cross(u);
+            [
+                v(0.0, 0.0, 0.0),
+                u * 500.0,
+                u * -500.0,
+                w * 2000.0,
+                w * -2000.0,
+            ]
+            .map(|along| (at + along, normal))
+        };
+        let pairs = shifted(a)
+            .into_iter()
+            .flat_map(|a| shifted(b).map(|b| [back_to_back(a, b), back_to_back(b, a)]));
+        pairs.flatten().collect()
+    }
+
+    /// Two walls that lean a hundredth of a degree or less: far enough along, either lies in front
+    /// of the other, so nothing is settled, whichever is given first and by whichever point.
+    #[test]
+    fn walls_that_lean_are_never_back_to_back() {
+        let right = v(1.0, 0.0, 0.0);
+        for lean in [1e-4, 1e-6_f64] {
+            let (sin, cos) = (crate::det::sin(lean), crate::det::cos(lean));
+            for (x, y) in [(0.001, 20.0), (-0.001, 20.0), (-40.0, 0.0), (40.0, 0.0)] {
+                let leaning = (v(x, y, 0.0), v(-cos, sin, 0.0));
+                let answers = every_way((v(0.0, 0.0, 0.0), right), leaning);
+                assert!(!answers.contains(&true), "{lean} {x} {y}: {answers:?}");
+            }
+        }
+    }
+
+    /// A plate stays back to back however it is turned and whichever points its sides are given
+    /// by; the gap as wide as the plate never is.
+    #[test]
+    fn a_turned_plate_is_back_to_back_from_every_point_of_its_sides() {
+        for angle in [0.0, 0.3, 1.0, 2.5_f64] {
+            let (sin, cos) = (crate::det::sin(angle), crate::det::cos(angle));
+            let normal = v(cos * 0.6, sin * 0.6, 0.8);
+            let (near, far) = (v(12.3, -45.6, 78.9), v(12.3, -45.6, 78.9) + normal * 3.0);
+            // The other side's normal is worked out from its own plane: opposite up to rounding.
+            let u = normal.any_perp();
+            let back = normal.cross(u).cross(u).normalized().unwrap();
+            let plate = every_way((far, normal), (near, back));
+            assert!(!plate.contains(&false), "{angle}: {plate:?}");
+            let gap = every_way((near, normal), (far, back));
+            assert!(!gap.contains(&true), "{angle}: {gap:?}");
+        }
     }
 
     #[test]
