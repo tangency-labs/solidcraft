@@ -2437,6 +2437,14 @@ pub fn plane_section_regions(_body: &Body, _plane: &Plane, _tolerance: f64) -> R
     refused("plane section")
 }
 
+/// The regions where `plane` cuts `body`, kept to what every one of `half_spaces` keeps.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn plane_section_regions_within(_body: &Body, _plane: &Plane, _half_spaces: &[(Vec3, Vec3)], _tolerance: f64) -> Result<Vec<Region2>> {
+    refused("plane section")
+}
+
 /// The regions where `plane` cuts `body`, measured.
 ///
 /// # Errors
