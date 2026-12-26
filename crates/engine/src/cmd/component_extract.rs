@@ -29,6 +29,7 @@ use super::{
     absolute, component_key, file_sha256, inherit_properties, link_mesh_feature, link_refused, link_target, reply, resolve, same_file,
     same_link_target, session_bodies, stored,
 };
+use crate::cmd::markups;
 use crate::cmd::measured_body::Timeline;
 use crate::cmd::measurements;
 use crate::params::{bad, str_};
@@ -570,7 +571,14 @@ fn rename_measured_bodies(
             let near = solidcraft_doc::apply_point(&was.frame, was.at.unwrap_or(Vec3::ZERO));
             let mut alone = ModelState::default();
             alone.bodies.push(was.shown.clone());
-            let named = |i: usize| renamed_with(&alone, &[now.get(i)?.0], &was.name, near, true).map(|name| (i, Some((name, near))));
+            let named = |i: usize| {
+                let b = now.get(i)?.0;
+                let name = match was.edge {
+                    Some(edge) => same_edge(&was.shown, edge, b),
+                    None => renamed_with(&alone, &[b], &was.name, near, true),
+                };
+                name.map(|name| (i, Some((name, near))))
+            };
             whole.into_iter().chain(here.into_iter().filter(|i| Some(*i) != whole)).find_map(named)
         };
         let Some(((_, maker, name, component, path, frame), picked)) = found.and_then(|(i, picked)| Some((now.get(i)?, picked))) else {
@@ -585,6 +593,26 @@ fn rename_measured_bodies(
             item.at = own.and_then(|at| timeline.made_at(&item.body, item.maker, at)).map(|at| [at.x, at.y, at.z]);
         }
     });
+}
+
+/// What `b` calls the edge `edge` of `a`, which is there on it: the one edge of `b` that goes through
+/// the middle of that one, and that one through its middle, by their exact curves. The display
+/// lines can't tell: beside a chord of one circle runs the next circle.
+fn same_edge(a: &ModelBody, edge: usize, b: &ModelBody) -> Option<String> {
+    let middle = |b: &ModelBody, e: usize| solidcraft_kernel::edge_middle(&b.body, e).ok().flatten();
+    let off = |b: &ModelBody, e: usize, p: Vec3| {
+        let d = solidcraft_kernel::edge_closest_point(&b.body, e, p).ok().flatten().map(|q| q.dist(p));
+        d.filter(|d| *d <= at_point_tolerance(b))
+    };
+    let was = middle(a, edge)?;
+    let both = |e: usize| Some((off(b, e, was)?.max(off(a, edge, middle(b, e)?)?), e));
+    let mut there: Vec<(f64, usize)> = (0..b.body.topology().edge_count()).filter_map(both).collect();
+    there.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (d, e) = *there.first()?;
+    if !markups::told_apart(d, there.get(1).map(|n| n.0)) {
+        return None;
+    }
+    markups::edge_face_names(b).get(e).filter(|n| !n.is_empty()).cloned()
 }
 
 /// Whether two bodies are the same solid where the design shows them.
@@ -5135,6 +5163,42 @@ mod tests {
         assert_eq!(kept_numbers(&mut s), [None, Some(100.0), Some(400.0), Some(40.0)]);
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(kept_numbers(&mut s), all);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An edge that goes into a file is found there by its exact curve, wherever it was picked: a
+    /// boss 0.02 mm smaller in radius than its disc, whose display line comes nearer to the disc's
+    /// rim than to its own, and each edge of a box picked in its corners.
+    #[test]
+    fn a_kept_edge_is_found_in_the_file_by_its_curve_and_not_by_the_nearest_line() {
+        let dir = folder("kept-edges");
+        let mut s = Session::default();
+        let comp = run(&mut s, "component.create", json!({"name": "Part"}))["component"].clone();
+        run(&mut s, "solid.cylinder", json!({"diameter": 100, "height": 10, "body_name": "Disc"}));
+        run(&mut s, "solid.cylinder", json!({"diameter": 99.96, "height": 10, "base": [0, 0, 10], "operation": "join", "targets": ["Disc"]}));
+        run(&mut s, "solid.box", json!({"corner": [80, 0, 0], "length": 10, "width": 20, "height": 30, "operation": "new_body", "body_name": "Box"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        for i in 0..12 {
+            let (sin, cos) = cad_geom::det::sin_cos((3.0 + 31.0 * f64::from(i)).to_radians());
+            let rim = json!({"type": "edge", "body": "Disc", "at": [49.98 * cos, 49.98 * sin, 10.0]});
+            run(&mut s, "measurement.add", json!({"value": "diameter", "items": [rim]}));
+        }
+        let corners = [[80, 0, 0], [90, 0, 0], [80, 20, 0], [90, 20, 0], [80, 0, 30], [90, 0, 30], [80, 20, 30], [90, 20, 30]];
+        for (index, at) in (0..12).flat_map(|i| corners.map(|at| (i, at))) {
+            let edge = json!({"type": "edge", "body": "Box", "index": index, "at": at});
+            // Refused where the edge does not end in this corner.
+            let _ = s.execute("measurement.add", &json!({"value": "length", "items": [edge]}));
+        }
+        let before = kept_numbers(&mut s);
+        assert_eq!(before.len(), 12 + 24, "each edge of the box has two corners");
+        assert!(before[..12].iter().all(|n| *n == Some(99.96)), "{before:?}");
+        let mut lengths: Vec<_> = before[12..].iter().map(|n| n.unwrap()).collect();
+        lengths.sort_by(f64::total_cmp);
+        assert_eq!(lengths, [[10.0; 8], [20.0; 8], [30.0; 8]].concat());
+        run(&mut s, "component.extract", json!({"component": comp, "path": dir.join("part.sc")}));
+        assert_eq!(kept_numbers(&mut s), before);
+        run(&mut s, "component.break_link", json!({"component": comp}));
+        assert_eq!(kept_numbers(&mut s), before);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

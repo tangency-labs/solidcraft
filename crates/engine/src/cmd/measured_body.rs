@@ -20,6 +20,8 @@ type Named<'a> = (&'a str, u64);
 /// A step of the timeline that moves bodies in place or converts one, with the model just before
 /// it and just after.
 struct Step {
+    /// Its place among the features.
+    at: usize,
     feature: u64,
     /// The body Convert to Sheet Metal takes (`None`: the step moves bodies).
     converts: Option<String>,
@@ -27,9 +29,10 @@ struct Step {
     after: Arc<ModelState>,
 }
 
-/// The model after each feature, and the steps that move bodies or convert one.
+/// The model after each feature with its place among them, and the steps that move bodies or
+/// convert one.
 pub(super) struct Timeline {
-    made: HashMap<u64, Arc<ModelState>>,
+    made: HashMap<u64, (usize, Arc<ModelState>)>,
     steps: Vec<Step>,
 }
 
@@ -51,16 +54,16 @@ impl Timeline {
     pub(super) fn of(s: &Session) -> Timeline {
         let (mut made, mut steps) = (HashMap::new(), Vec::new());
         let mut before: Option<&Arc<ModelState>> = None;
-        for r in s.model.results.iter().filter(|r| !r.skipped) {
+        for (at, r) in s.model.results.iter().filter(|r| !r.skipped).enumerate() {
             let converts = match s.doc.feature(r.id).map(|f| &f.kind) {
                 Some(FeatureKind::BodyTransfer { .. } | FeatureKind::Move { copy: false, .. }) => Some(None),
                 Some(FeatureKind::SheetConvert { body, .. } | FeatureKind::SheetSurfaceConvert { body, .. }) => Some(Some(body.to_string())),
                 _ => None,
             };
             if let (Some(converts), Some(before)) = (converts, before) {
-                steps.push(Step { feature: r.id, converts, before: before.clone(), after: r.state.clone() });
+                steps.push(Step { at, feature: r.id, converts, before: before.clone(), after: r.state.clone() });
             }
-            made.insert(r.id, r.state.clone());
+            made.insert(r.id, (at, r.state.clone()));
             before = Some(&r.state);
         }
         Timeline { made, steps }
@@ -71,14 +74,28 @@ impl Timeline {
         self.follow((name, maker), moved)
     }
 
-    /// From where `maker` put its body `name` to where that is on `other`, which has a part of it
-    /// now: the two were joined, or `other` was split off. `there`: the body itself is in the model
-    /// too, so a step after the split moves `other` on its own.
-    pub(super) fn onto(&self, name: &str, maker: u64, other: &ModelBody, there: bool) -> Mat {
+    /// From where `maker` put its body `name` to where that is on `other`, which has the part of it
+    /// measured now (`has`): the two were joined, or `other` was split off. Each step moves that part
+    /// with the body it is on just then: the body itself, `other` once it has the part, or another
+    /// one between them.
+    pub(super) fn onto(&self, name: &str, maker: u64, other: &ModelBody, has: &dyn Fn(&ModelBody) -> bool) -> Mat {
         let other = (other.name.as_str(), other.feature);
+        let on = |st: &ModelState, body: Named| find(st, body).is_some_and(has);
+        // What the body was copied from has the same names from the start: they tell nothing then.
+        let copied = |b: Named| self.made.get(&maker).is_some_and(|(_, st)| on(st, b));
         let motion = |step: &Step, body: Named| {
-            let (first, second) = if there { (other, body) } else { (body, other) };
-            moved(step, first).or_else(|| moved(step, second))
+            let own = on(&step.before, body);
+            if on(&step.before, other) && !(own && copied(other)) {
+                return moved(step, other);
+            }
+            if !own {
+                let named = step.before.bodies.iter().filter(|b| has(b)).map(|b| (b.name.as_str(), b.feature));
+                let mut between = named.filter(|b| !copied(*b));
+                if let (Some(b), None) = (between.next(), between.next()) {
+                    return moved(step, b);
+                }
+            }
+            moved(step, body).or_else(|| moved(step, other))
         };
         self.follow((name, maker), motion).frame
     }
@@ -88,10 +105,12 @@ impl Timeline {
         solidcraft_doc::mat_inverse(&self.now(name, maker).frame).map(|back| solidcraft_doc::apply_point(&back, at))
     }
 
+    /// `body` through the steps after the one that made it: what moved before is no motion of it.
     fn follow(&self, body: Named, motion: impl Fn(&Step, Named) -> Option<Mat>) -> BodyNow {
-        let frame = self.made.get(&body.1).and_then(|st| find(st, body)).map_or(IDENTITY, ModelBody::support_frame);
+        let made = self.made.get(&body.1);
+        let frame = made.and_then(|(_, st)| find(st, body)).map_or(IDENTITY, ModelBody::support_frame);
         let mut now = BodyNow { name: body.0.to_string(), maker: body.1, frame };
-        for step in &self.steps {
+        for step in self.steps.iter().filter(|step| made.is_none_or(|(at, _)| step.at > *at)) {
             let body = (now.name.as_str(), now.maker);
             let Some(source) = &step.converts else {
                 if let Some(motion) = motion(step, body) {
