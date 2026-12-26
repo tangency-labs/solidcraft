@@ -908,6 +908,50 @@ fn two_chamfers_made_after_a_round_at_their_corner_mitre_on_it() {
     assert_eq!(b.counts().unwrap()[0], 9);
 }
 
+/// The 40 x 30 x 10 plate with its top edge over x = 0 and its bottom edge at y = 30 rounded at
+/// `r`, and the upright edge (0, 30) between them, which runs on smoothly into both rounds,
+/// chamfered `d`, at least `r`. The chamfer's face runs past the plate at both ends, so both its
+/// rails are cut twice, and each rail was then followed on one piece only: on this plate that was
+/// a piece past its end for both, and the chamfer took nothing off and was reported as made; on
+/// its mirror image it was cut. Both now take off the corner's prism, `10 d^2 / 2`, less what
+/// the two rounds had already taken from it. Each is `g(x) = r - sqrt(2 r x - x^2)` deep at `x`
+/// from its wall, so it took the integral of `(d - x) g(x)` from 0 to `r`,
+/// `d r^2 (1 - pi / 4) - r^3 (5 / 6 - pi / 4)`.
+#[test]
+fn an_upright_edge_between_two_smaller_rounds_is_chamfered() {
+    all_fixes();
+    let r = 1.25;
+    let quarter = std::f64::consts::FRAC_PI_4;
+    let mirror = [
+        [-1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    for mirrored in [false, true] {
+        for d in [1.26, 1.5, 1.75, 3.0, 5.0] {
+            let b = make_box([0.0; 3], [40.0, 30.0, 10.0]).unwrap();
+            let rounded = [[0.0, 15.0, 10.0], [20.0, 30.0, 0.0]].map(|p| edge_at(&b, p));
+            blend(&b, Blend::Round, &rounded, &[r; 2], &[], Corners::Filled).unwrap();
+            if mirrored {
+                b.transform(&mirror).unwrap();
+            }
+            let before = b.volume(1e-12).unwrap();
+            let upright = edge_at(&b, [0.0, 30.0, 5.0]);
+            blend(&b, Blend::Chamfer, &[upright], &[d], &[], Corners::Filled).unwrap();
+            assert!(b.check(CheckLevel::All).unwrap().is_valid());
+            let taken = d * r * r * (1.0 - quarter) - r * r * r * (5.0 / 6.0 - quarter);
+            let want = 5.0 * d * d - 2.0 * taken;
+            let got = before - b.volume(1e-12).unwrap();
+            assert!(
+                (got - want).abs() <= 1e-8 * want,
+                "{d}, mirrored {mirrored}: {got} vs {want}"
+            );
+            assert_eq!(b.counts().unwrap()[0], 9, "{d}, mirrored {mirrored}");
+        }
+    }
+}
+
 /// The chamfer of distance 2 on the box's edge along x, then the chamfers of distance 2 on the
 /// edges along y and z together. Expected: the mitre of three equal chamfers, `174`, nine faces.
 #[test]
@@ -3327,7 +3371,7 @@ fn a_distance_and_angle_chamfer_into_a_leaning_end_keeps_its_size() {
 /// leaves the angle little room.
 #[test]
 fn a_distance_and_angle_chamfer_round_a_slanted_pocket_s_mouth_keeps_its_size_on_every_wall() {
-    use solidcore_ops::BooleanOp;
+    use solidcore_ops::{fuel, BooleanOp};
     all_fixes();
     let (half_x, half_y, r) = (7.0, 6.0, 2.5);
     let right = std::f64::consts::FRAC_PI_2;
@@ -3395,6 +3439,20 @@ fn a_distance_and_angle_chamfer_round_a_slanted_pocket_s_mouth_keeps_its_size_on
             chamfer_sides_facing(&after, &chain.members, d, second, facing)
                 .unwrap_or_else(|e| panic!("{what}: {e:?}"));
             assert!(after.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+            // a size only tried is sampled, not proved: the same volume to what it is sampled to,
+            // for less work
+            let made = || {
+                let body = before.copy().unwrap();
+                chamfer_sides_facing(&body, &chain.members, d, second, facing).unwrap();
+                body.volume(1e-12).unwrap()
+            };
+            let (tried, sampling) = fuel::counting(|| session::trying_sizes(made));
+            let apart = tried - after.volume(1e-12).unwrap();
+            assert!(apart.abs() < 1e-5, "{what}: tried, {apart} off");
+            if q > 0.7 {
+                let (_, proving) = fuel::counting(made);
+                assert!(sampling < proving, "{what}: {sampling} vs {proving}");
+            }
             let taken = |corner: [f64; 3], size: [f64; 3]| {
                 let within = |b: &Body| {
                     let slab = make_box(corner, size).unwrap();
@@ -3631,5 +3689,105 @@ fn a_stop_while_a_stepped_block_s_corner_is_filled_leaves_the_block_unchanged() 
     // and over the whole call, the chamfers included
     for i in 0..30 {
         ended_before(1 + at * i / 30);
+    }
+}
+
+/// A plate 2 thick on the outline `at`.
+fn plate(at: &[[f64; 2]]) -> Body {
+    let corner = |i: usize| [at[i % at.len()][0], at[i % at.len()][1], 0.0];
+    let outline: Vec<Curve> = (0..at.len())
+        .map(|i| Curve::Line {
+            start: corner(i),
+            end: corner(i + 1),
+        })
+        .collect();
+    let draft = DraftCorner::default();
+    extrude(&outline, [0.0, 0.0, 1.0], 2.0, 0.0, draft, true).unwrap()
+}
+
+/// `plate(at)` with its top edges `tops` and uprights `ups` (each by its outline corner, a top
+/// edge by its first) chamfered `d`, checked: the volume taken off and the counts.
+fn plate_chamfered(at: &[[f64; 2]], tops: &[usize], ups: &[usize], d: f64) -> (f64, [usize; 3]) {
+    let b = plate(at);
+    let before = b.volume(1e-12).unwrap();
+    let mut picked: Vec<usize> = Vec::new();
+    for &i in tops {
+        let (p, q) = (at[i], at[(i + 1) % at.len()]);
+        let middle = [0.5 * (p[0] + q[0]), 0.5 * (p[1] + q[1]), 2.0];
+        picked.push(edge_at(&b, middle));
+    }
+    for &i in ups {
+        picked.push(edge_at(&b, [at[i][0], at[i][1], 1.0]));
+    }
+    let made = blend(&b, Blend::Chamfer, &picked, &[d], &[], Corners::Filled)
+        .unwrap_or_else(|e| panic!("{tops:?} {ups:?} at {d}: {e:?}"));
+    assert_eq!(made.made.len(), picked.len(), "{tops:?} {ups:?} at {d}");
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{tops:?} {ups:?} at {d}: {report}");
+    (before - b.volume(1e-12).unwrap(), b.counts().unwrap())
+}
+
+/// A plate's top edges and uprights chamfered together by exactly the plate's thickness: the top
+/// edges' chamfers end on the bottom's edges and take the side faces whole at the corner, where
+/// the upright's chamfer has no rail left on them. The plate 20 x 20 x 2 at 2, each chamfer taking
+/// `d^2 / 2` a unit of its edge, each two that meet `d^3 / 3` of it twice and each three `d^3 / 4`
+/// three times over: one top edge and an upright take `40 + 4 - 8/3`, a corner's three edges
+/// `84 - 8 + 2 = 78`, and all eight `176 - 32 + 8 = 152`. On other corners the volume runs on from
+/// just under the thickness.
+#[test]
+fn a_plate_s_corner_chamfered_by_its_thickness_is_mitred() {
+    all_fixes();
+    let square = [[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]];
+    for (tops, ups, want, counts) in [
+        (&[0][..], &[0][..], 44.0 - 8.0 / 3.0, [7, 14, 9]),
+        (&[0, 3], &[0], 78.0, [7, 15, 10]),
+        (&[0, 1, 2, 3], &[0, 1, 2, 3], 152.0, [10, 24, 16]),
+    ] {
+        let (taken, got) = plate_chamfered(&square, tops, ups, 2.0);
+        assert!((taken - want).abs() < 1e-9 * want, "{taken} vs {want}");
+        assert_eq!(got, counts, "{tops:?} {ups:?}");
+    }
+    let skew = [[0.0, 0.0], [20.0, 0.0], [27.0, 18.0], [7.0, 18.0]];
+    let ell = [
+        [0.0, 0.0],
+        [30.0, 0.0],
+        [30.0, 12.0],
+        [12.0, 12.0],
+        [12.0, 30.0],
+        [0.0, 30.0],
+    ];
+    for at in [&skew[..], &ell[..]] {
+        let (at_it, _) = plate_chamfered(at, &[0, at.len() - 1], &[0], 2.0);
+        let (under, _) = plate_chamfered(at, &[0, at.len() - 1], &[0], 1.9999);
+        // the chamfers' faces are less than 200 in all
+        assert!(
+            at_it > under && at_it - under < 200.0 * 1e-4,
+            "{at_it} after {under}"
+        );
+    }
+}
+
+/// The corner of [`a_plate_s_corner_chamfered_by_its_thickness_is_mitred`] asked for with the
+/// Facet, or by more than the thickness, is not cut as the mitre: it is refused, the plate as it
+/// was.
+#[test]
+fn a_plate_s_corner_past_its_thickness_or_with_a_facet_is_not_cut_as_a_mitre() {
+    all_fixes();
+    let square = [[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]];
+    for (d, chamfer_corner) in [(2.0, ChamferCorner::Facet), (2.001, ChamferCorner::Mitre)] {
+        let b = plate(&square);
+        let picked = [[10.0, 0.0, 2.0], [0.0, 10.0, 2.0], [0.0, 0.0, 1.0]].map(|p| edge_at(&b, p));
+        let (before, _) = b.to_record().unwrap();
+        let options = BlendOptions {
+            chamfer_corner,
+            ..BlendOptions::default()
+        };
+        let kind = Blend::Chamfer;
+        let made = blend_with(&b, kind, &picked, &[d], &[], Corners::Filled, options);
+        assert!(made.is_err(), "{chamfer_corner:?} at {d}: {made:?}");
+        assert!(
+            b.to_record().unwrap().0 == before,
+            "{chamfer_corner:?} at {d}: changed"
+        );
     }
 }

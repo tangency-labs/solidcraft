@@ -245,6 +245,106 @@ impl Parts {
         Ok(shells)
     }
 
+    /// The parts opened along `opened` (edges here, each used two or more times): every use of
+    /// such an edge after its first gets an edge of its own, a copy of it (the use keeps its
+    /// pcurve); then each end vertex of an opened edge gets a vertex of its own for each fan of
+    /// corners the opening leaves apart. Corners still joined round the vertex through an edge,
+    /// and corners that were apart before (a vertex the faces only touched at), keep it. For each
+    /// edge here after it: the edge it is, or was copied from.
+    fn open(&mut self, opened: &[usize]) -> Result<Vec<usize>> {
+        let mut source: Vec<usize> = (0..self.edges.len()).collect();
+        let mut met = vec![false; self.edges.len()];
+        let mut cut = vec![false; self.edges.len()];
+        for &e in opened {
+            if let Some(c) = cut.get_mut(e) {
+                *c = true;
+            }
+        }
+        let Parts { faces, edges, vertices, .. } = self;
+        for (f, _) in faces.iter_mut() {
+            for l in &mut f.loops {
+                let b::Loop::Edges { edges: uses } = l else { continue };
+                for u in uses {
+                    let e = u.edge as usize;
+                    if !cut.get(e).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    let first = met.get_mut(e).ok_or_else(|| invalid("an edge reference"))?;
+                    if !*first {
+                        *first = true;
+                        continue;
+                    }
+                    let copy = edges.get(e).cloned().ok_or_else(|| invalid("an edge reference"))?;
+                    u.edge = index(edges.len())?;
+                    edges.push(copy);
+                    source.push(e);
+                }
+            }
+        }
+        // Each end of each edge is a node (2 e + k: end k of edge e, at its `vertices[k]`). A corner
+        // joins the end of a use to the start of the next use round its loop. `apart` joins the
+        // corners alone, `before` also each copy's ends to its source's: the fans as they were.
+        let mut apart: Vec<usize> = (0..2 * edges.len()).collect();
+        let mut before = apart.clone();
+        for (e, &s) in source.iter().enumerate().filter(|(e, s)| e != *s) {
+            join(&mut before, 2 * e, 2 * s);
+            join(&mut before, 2 * e + 1, 2 * s + 1);
+        }
+        let mut used = vec![false; edges.len()];
+        for (f, _) in faces.iter() {
+            for l in &f.loops {
+                let b::Loop::Edges { edges: uses } = l else { continue };
+                for (u, next) in uses.iter().zip(uses.iter().cycle().skip(1)) {
+                    // A use runs from end 0 to end 1 of its edge forward, from end 1 to end 0 back.
+                    let head = 2 * u.edge as usize + usize::from(u.forward);
+                    let tail = 2 * next.edge as usize + usize::from(!next.forward);
+                    join(&mut apart, head, tail);
+                    join(&mut before, head, tail);
+                    if let Some(x) = used.get_mut(u.edge as usize) {
+                        *x = true;
+                    }
+                }
+            }
+        }
+        let mut ends: Vec<u32> = opened.iter().filter_map(|&e| edges.get(e)).flat_map(|e| e.vertices).collect();
+        ends.sort_unstable();
+        ends.dedup();
+        for v in ends {
+            // The nodes at `v`, each fan (by `apart`) in the order of its first node.
+            let mut fans: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+            for (e, edge) in edges.iter().enumerate().filter(|(e, _)| used.get(*e).copied().unwrap_or(false)) {
+                for (k, w) in edge.vertices.iter().enumerate() {
+                    if *w != v {
+                        continue;
+                    }
+                    let node = 2 * e + k;
+                    let fan = root(&mut apart, node);
+                    match fans.iter_mut().find(|(r, ..)| *r == fan) {
+                        Some((.., nodes)) => nodes.push(node),
+                        None => fans.push((fan, root(&mut before, node), vec![node])),
+                    }
+                }
+            }
+            // The first fan of each fan as it was keeps the vertex; the others take a copy each.
+            let mut kept: Vec<usize> = Vec::new();
+            for (_, was, nodes) in fans {
+                if !kept.contains(&was) {
+                    kept.push(was);
+                    continue;
+                }
+                let copy = vertices.get(v as usize).cloned().ok_or_else(|| invalid("a vertex reference"))?;
+                let w = index(vertices.len())?;
+                vertices.push(copy);
+                for node in nodes {
+                    if let Some(end) = edges.get_mut(node / 2).and_then(|e| e.vertices.get_mut(node % 2)) {
+                        *end = w;
+                    }
+                }
+            }
+        }
+        Ok(source)
+    }
+
     /// The parts as one record in canonical order (docs/native-brep.md, "Canonical order"): shells
     /// as [`Parts::shells`] groups them, a closed shell enclosing a region of its own; edges in
     /// first appearance walking faces, loops and uses (backwards on a face used against its
@@ -433,9 +533,19 @@ pub(crate) fn all_new(body: Body, operands: &[&Body]) -> Result<Body> {
 /// body, each the body's face (Kept), every edge the body's. A face the body holds unproved
 /// ([`Body::unchecked_faces`]) is unproved in the copy too.
 pub(crate) fn taken(body: &Body, r: &Brep, picked: &[(usize, bool)]) -> Result<Body> {
-    let c = Parts::of_body(body, r, picked)?.canonical()?;
-    let faces = c.faces.iter().map(|p| picked.get(*p).map_or(0, |(f, _)| *f)).map(|f| record::from_face(0, f, Change::Kept)).collect();
-    let h = record_history(&c.brep, 1, faces, |e, _, _| c.edges.get(e).map(|&edge| EdgeOrigin::Edge { operand: 0, edge }).into_iter().collect());
+    let faces: Vec<usize> = picked.iter().map(|(f, _)| *f).collect();
+    kept_body(body, &Parts::of_body(body, r, picked)?, &faces, Some)
+}
+
+/// `parts` as one body made from `body`: part face i is `body`'s face `faces[i]` (Kept), and each
+/// part edge the edge of `body` that `edge` gives (none: an edge with no origin). Its unproved
+/// faces ([`Parts::unchecked`]) are unproved in the body too.
+fn kept_body(body: &Body, parts: &Parts, faces: &[usize], edge: impl Fn(usize) -> Option<usize>) -> Result<Body> {
+    let c = parts.canonical()?;
+    let kept = c.faces.iter().map(|p| faces.get(*p).copied().unwrap_or(0)).map(|f| record::from_face(0, f, Change::Kept)).collect();
+    let h = record_history(&c.brep, 1, kept, |e, _, _| {
+        c.edges.get(e).and_then(|&p| edge(p)).map(|edge| EdgeOrigin::Edge { operand: 0, edge }).into_iter().collect()
+    });
     c.body()?.with_history_counts(h, &record::counts(&[body]))
 }
 
@@ -565,23 +675,46 @@ fn sketch_loop(parts: &mut Parts, plane: &Plane, segs: &[Seg2]) -> Result<b::Loo
     Ok(b::Loop::Edges { edges })
 }
 
-/// The edge of a body nearest a point (by samples along each edge), within 5% of the body's size:
+/// The edge of a body nearest a point, within 5% of the body's size ([`nearest_record_edge`]):
 /// its index in the body's edge order.
 pub(crate) fn edge_near(body: &Body, p: Vec3) -> Option<usize> {
-    let r = body.record();
-    let mut best: Option<(f64, usize)> = None;
-    for (i, e) in r.edges.iter().enumerate() {
-        let Ok(c) = ExactCurve::read(e.parameters()) else { continue };
-        let [t0, t1] = e.interval;
-        for k in 0..=32 {
-            let Some(q) = c.point(t0 + (t1 - t0) * k as f64 / 32.0) else { continue };
-            let d = q.dist(p);
-            if best.is_none_or(|(bd, _)| d < bd) {
-                best = Some((d, i));
-            }
+    nearest_record_edge(body.record(), p, body.size() * 0.05 + 1e-6).map(|(_, e)| e)
+}
+
+/// How far the edge of `record` nearest `p` is, within `reach` (a twentieth of the body's size),
+/// and its index. The distance is to each edge's own curve over its interval, ends included. A
+/// point on several edges, as a corner they share is, takes the first of them. Of edges as near a
+/// point off them, one whose nearest point lies inside it comes before one whose nearest point is
+/// an end; else the first.
+pub(crate) fn nearest_record_edge(record: &Brep, p: Vec3, reach: f64) -> Option<(f64, usize)> {
+    // As near: within a billionth of the body's size.
+    let on = reach * 2e-8 + 1e-9;
+    let mut best: Option<(f64, bool, usize)> = None;
+    for (i, e) in record.edges.iter().enumerate() {
+        let Some((d, inside)) = edge_from_point(e, p, on) else { continue };
+        if best.is_none_or(|(bd, was, _)| d < bd - on || (d > on && d <= bd + on && inside && !was)) {
+            best = Some((d, inside, i));
         }
     }
-    best.filter(|(d, _)| *d <= body.size() * 0.05 + 1e-6).map(|(_, e)| e)
+    best.filter(|(d, ..)| *d <= reach).map(|(d, _, i)| (d, i))
+}
+
+/// The distance from `p` to edge `e`, and whether the nearest point lies inside the edge, not at
+/// an end (an edge that closes on itself has none): the kernel's closest point, and
+/// for a curve it does not take (a traced intersection) the search of each half of the curve, with the ends.
+fn edge_from_point(e: &b::Edge, p: Vec3, on: f64) -> Option<(f64, bool)> {
+    let [t0, t1] = e.interval;
+    let margin = 1e-9 * (t1 - t0).abs();
+    let closed = e.vertices[0] == e.vertices[1];
+    let inside = |t: f64| closed || (t > t0.min(t1) + margin && t < t0.max(t1) - margin);
+    if let Ok(Some(c)) = solidcore_ops::curve::closest_point_over(e.parameters(), e.interval, p.into(), on) {
+        return Some((c.distance, inside(c.parameter)));
+    }
+    let curve = ExactCurve::read(e.parameters()).ok()?;
+    let middle = 0.5 * (t0 + t1);
+    let ends = [t0, middle, t1].into_iter().filter_map(|t| Some((curve.point(t)?.dist(p), t)));
+    let halves = [[t0, middle], [middle, t1]].into_iter().filter_map(|half| nearest_parameter(&curve, half, p).map(|(t, d)| (d, t)));
+    ends.chain(halves).filter(|(d, _)| d.is_finite()).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(d, t)| (d, inside(t)))
 }
 
 /// A chain of a body's edges: each edge (its index in the body's edge order) and whether the
@@ -689,10 +822,13 @@ fn chained(body: &Body, edges: Vec<usize>) -> Result<(Chain, bool)> {
 /// on a long face beside its edge lies nearer the corners of the narrow face across that edge. A
 /// body solidcore can't measure is picked by [`nearest_face`].
 pub(crate) fn picked_face(body: &Body, p: Vec3) -> Result<usize> {
-    match crate::surface_trim::exact_nearest_face(body, p)? {
-        Some(face) => Ok(face),
-        None => nearest_face(body, p),
-    }
+    picked_face_each(body, &[p])?.first().copied().ok_or_else(|| invalid("no face there"))
+}
+
+/// [`picked_face`] of each of `at`, the kernel asked for all of them together.
+fn picked_face_each(body: &Body, at: &[Vec3]) -> Result<Vec<usize>> {
+    let exact = crate::surface_trim::exact_nearest_faces(body, at)?;
+    at.iter().zip(exact).map(|(p, face)| face.map_or_else(|| nearest_face(body, *p), Ok)).collect()
 }
 
 /// Index of the face nearest a point: by the exact distance to the trimmed faces, else (a mesh
@@ -847,8 +983,8 @@ pub fn patch_edges_on_face(body: &Body, at: &[Vec3], support: &Body, face: usize
 }
 
 /// The faces picked by points on them (each once, in the order picked); every face when no point
-/// is given. `face_at` reads one point.
-fn picked_faces(body: &Body, at: &[Vec3], face_at: fn(&Body, Vec3) -> Result<usize>) -> Result<Vec<usize>> {
+/// is given. `faces_at` reads the points, a face for each.
+fn picked_faces(body: &Body, at: &[Vec3], faces_at: impl Fn(&Body, &[Vec3]) -> Result<Vec<usize>>) -> Result<Vec<usize>> {
     if at.len() > 10_000 {
         return Err(invalid("too many faces picked"));
     }
@@ -856,8 +992,7 @@ fn picked_faces(body: &Body, at: &[Vec3], face_at: fn(&Body, Vec3) -> Result<usi
         return Ok((0..body.face_count()).collect());
     }
     let mut chosen = Vec::new();
-    for p in at {
-        let i = face_at(body, *p)?;
+    for i in faces_at(body, at)? {
         if !chosen.contains(&i) {
             chosen.push(i);
         }
@@ -874,7 +1009,7 @@ fn picked_faces(body: &Body, at: &[Vec3], face_at: fn(&Body, Vec3) -> Result<usi
 pub fn copy_faces(body: &Body, at: &[Vec3]) -> Result<Body> {
     body.require_brep("copy faces")?;
     crate::checks::copy_faces(at)?;
-    let chosen = picked_faces(body, at, nearest_face)?;
+    let chosen = picked_faces(body, at, |body, at| at.iter().map(|p| nearest_face(body, *p)).collect())?;
     let r = body.record();
     taken(body, r, &chosen.into_iter().map(|f| (f, false)).collect::<Vec<_>>())
 }
@@ -1513,11 +1648,83 @@ pub fn unstitch(body: &Body, at: &[Vec3]) -> Result<(Vec<Body>, Option<Body>)> {
     if r.faces.len() < 2 {
         return Err(invalid("the body has one face: nothing to unstitch"));
     }
-    let chosen = picked_faces(body, at, picked_face)?;
+    let chosen = picked_faces(body, at, picked_face_each)?;
     let pieces = chosen.iter().map(|f| taken(body, r, &[(*f, false)])).collect::<Result<Vec<_>>>()?;
     let rest: Vec<(usize, bool)> = (0..r.faces.len()).filter(|f| !chosen.contains(f)).map(|f| (f, false)).collect();
     let rest = if rest.is_empty() { None } else { Some(taken(body, r, &rest)?) };
     Ok((pieces, rest))
+}
+
+/// A body opened along the picked edges (by points on them, picked as blends pick edges): each
+/// picked edge, shared by two or more faces, becomes an open edge of each face, and its ends come
+/// apart where the faces round them no longer join ([`Parts::open`]). Nothing else changes: the
+/// faces, their surfaces and every curve are the body's own. A solid opened is a surface body. The
+/// faces stay one body unless the cuts separate a set of joined faces: each set cut off it (all
+/// but the one holding its first face) is a surface body of its own, in the order of its first
+/// face, and the faces left are one body. Histories are over `[body]`: each face is the body's,
+/// each edge the body's edge it is or was opened from.
+///
+/// # Errors
+/// No point, a point near no edge, an edge that bounds one face only (open already), a solid with
+/// a cavity (whose closed inner shell would read as a solid of its own), a mesh body.
+pub fn unstitch_edges(body: &Body, at: &[Vec3]) -> Result<(Vec<Body>, Option<Body>)> {
+    body.require_brep("unstitch")?;
+    if at.is_empty() {
+        return Err(invalid("pick the edges to open"));
+    }
+    if at.len() > 10_000 {
+        return Err(invalid("too many edges picked"));
+    }
+    let r = body.kernel_record();
+    if r.regions.iter().skip(1).any(|g| g.shells.len() > 1) {
+        return Err(invalid("the body is a solid with a cavity: unstitch its faces first"));
+    }
+    let (edges, _) = crate::blend_smlib::picked_edges(body, at)?;
+    let all: Vec<(usize, bool)> = (0..r.faces.len()).map(|f| (f, false)).collect();
+    let mut parts = Parts::of_body(body, r, &all)?;
+    let mut uses = vec![0usize; parts.edges.len()];
+    for u in parts.faces.iter().flat_map(|(f, _)| Parts::uses_of(f)) {
+        if let Some(n) = uses.get_mut(u as usize) {
+            *n += 1;
+        }
+    }
+    let mut picked = vec![false; parts.edges.len()];
+    let mut opened: Vec<usize> = Vec::new();
+    for (&e, p) in edges.iter().zip(at) {
+        if uses.get(e).copied().unwrap_or(0) < 2 {
+            return Err(invalid(format!("the edge at ({:.3}, {:.3}, {:.3}) bounds one face only: it is open already", p.x, p.y, p.z)));
+        }
+        if let Some(seen) = picked.get_mut(e).filter(|seen| !**seen) {
+            *seen = true;
+            opened.push(e);
+        }
+    }
+    let was = parts.shells()?;
+    let source = parts.open(&opened)?;
+    // The faces left: each set of joined faces holding the first face of a set joined before.
+    let firsts: Vec<usize> = was.iter().filter_map(|s| s.first().copied()).collect();
+    let (mut left, mut cut_off) = (Vec::new(), Vec::new());
+    for set in parts.shells()? {
+        if set.iter().any(|f| firsts.contains(f)) {
+            left.extend(set);
+        } else {
+            cut_off.push(set);
+        }
+    }
+    left.sort_unstable();
+    let edge = |e: usize| source.get(e).copied();
+    let piece = |faces: &[usize]| -> Result<Body> {
+        let set = Parts {
+            tolerance: parts.tolerance,
+            vertices: parts.vertices.clone(),
+            edges: parts.edges.clone(),
+            faces: faces.iter().map(|f| parts.faces.get(*f).cloned().ok_or_else(|| invalid("a face reference"))).collect::<Result<_>>()?,
+            unchecked: faces.iter().enumerate().filter(|(_, f)| parts.unchecked.contains(f)).map(|(part, _)| part).collect(),
+        };
+        kept_body(body, &set, faces, edge)
+    };
+    let pieces = cut_off.iter().map(|set| piece(set)).collect::<Result<Vec<_>>>()?;
+    Ok((pieces, Some(piece(&left)?)))
 }
 
 /// A surface body with the picked faces (by points on them; every face when none are given) turned
@@ -1526,7 +1733,7 @@ pub fn unstitch(body: &Body, at: &[Vec3]) -> Result<(Vec<Body>, Option<Body>)> {
 pub fn reverse_faces(body: &Body, at: &[Vec3]) -> Result<Body> {
     body.require_brep("reverse normal")?;
     crate::checks::reverse_faces(body.is_surface())?;
-    let chosen = picked_faces(body, at, picked_face)?;
+    let chosen = picked_faces(body, at, picked_face_each)?;
     let r = body.record();
     taken(body, r, &(0..r.faces.len()).map(|f| (f, chosen.contains(&f))).collect::<Vec<_>>())
 }
@@ -1733,12 +1940,53 @@ pub(crate) fn nearest_parameter_in(c: &ExactCurve, [a, b]: [f64; 2], p: Vec3, sa
 /// neighbours agree (outward on a solid). The result's history is over `bodies`: each face the one
 /// it was sewn from, each edge the edges sewn into it.
 pub fn stitch(bodies: &[&Body], tol: f64) -> Result<Body> {
-    stitch_using(bodies, tol, false, false)
+    stitch_using(bodies, tol, Sew::Plain, false, None)
 }
 
 /// Sew for the explicit Sew command, using its requested gap limit in both sewing passes.
 pub fn stitch_at_requested_tolerance(bodies: &[&Body], tol: f64) -> Result<Body> {
-    stitch_using(bodies, tol, true, false)
+    stitch_using(bodies, tol, Sew::Requested, false, None)
+}
+
+/// [`stitch`] of the faces a file's import read one by one: in a part with very long edges, the long
+/// ones are sewn by the sampled distance of their trims, which a proof takes minutes for each. The result is checked as any
+/// stitch's.
+pub(crate) fn stitch_imported(bodies: &[&Body], tol: f64) -> Result<Body> {
+    stitch_using(bodies, tol, Sew::Imported, false, None)
+}
+
+/// Which of SMLib's stitches sews.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sew {
+    /// At the tolerance given, widened by the items' own.
+    Plain,
+    /// Explicit Sew: at the gap limit given.
+    Requested,
+    /// [`Sew::Plain`] for the faces a file's import read.
+    Imported,
+}
+
+/// [`stitch`], the result's faces numbered by the `rank` of the body each came from (one rank a
+/// body, lowest first), as far as the record's order allows: a shell's faces stay together. The
+/// sewing numbers them by how the bodies met, which a caller that has to keep an earlier
+/// numbering cannot rely on.
+pub fn stitch_ranked(bodies: &[&Body], tol: f64, rank: &[usize]) -> Result<Body> {
+    stitch_using(bodies, tol, Sew::Plain, false, Some(rank))
+}
+
+/// The body each face of `bodies` sewn as [`stitch`] sews them comes from, in the sewn body's
+/// face order, whether or not the check would take that body; `None` where the sewing keeps no
+/// history. For numbering another body's faces like it ([`stitch_ranked`]).
+pub fn stitch_order(bodies: &[&Body], tol: f64) -> Result<Option<Vec<usize>>> {
+    let (c, offsets, tol) = joined_for_stitch(bodies, tol)?;
+    let (_, h) = imp::stitched_unchecked(&c, tol)?;
+    let body_of = |f: &FaceProv| {
+        f.origins.iter().find_map(|o| match o {
+            FaceOrigin::Face { face, .. } => c.faces.get(*face).and_then(|p| owner(&offsets, *p, 0)).map(|(k, _)| k),
+            _ => None,
+        })
+    };
+    Ok(h.and_then(|h| h.faces.iter().map(body_of).collect()))
 }
 
 /// [`stitch`] (with `requested`, [`stitch_at_requested_tolerance`]) for a result that stays a
@@ -1746,7 +1994,7 @@ pub fn stitch_at_requested_tolerance(bodies: &[&Body], tol: f64) -> Result<Body>
 /// [`Body::is_surface`] says a surface and its volume is 0. A later stitch of it makes the solid.
 /// Its faces, edges and history are the stitch's.
 pub fn stitch_as_surface(bodies: &[&Body], tol: f64, requested: bool) -> Result<Body> {
-    stitch_using(bodies, tol, requested, true)
+    stitch_using(bodies, tol, if requested { Sew::Requested } else { Sew::Plain }, true, None)
 }
 
 /// A stitch's result `body` with nothing inside ([`emptied`]), in the same order. The stitch's
@@ -1761,7 +2009,9 @@ fn kept_a_surface(body: Body) -> Result<Body> {
     Ok(out)
 }
 
-fn stitch_using(bodies: &[&Body], tol: f64, requested: bool, stays_surface: bool) -> Result<Body> {
+/// The faces of `bodies` as one record to sew, and the tolerance to sew it at (`tol`, or the
+/// bodies' working tolerance when not positive).
+fn joined_for_stitch(bodies: &[&Body], tol: f64) -> Result<(Canonical, Offsets, f64)> {
     crate::checks::stitch(bodies.len())?;
     for b in bodies {
         b.require_brep("stitch")?;
@@ -1772,6 +2022,16 @@ fn stitch_using(bodies: &[&Body], tol: f64, requested: bool, stays_surface: bool
     let (parts, offsets) = Parts::joined(&records)?;
     let parts = parts.with_unchecked(&offsets, &bodies.iter().map(|b| b.unchecked_faces()).collect::<Vec<_>>());
     let c = without_t_junctions(parts.canonical()?, &offsets, tol)?;
+    Ok((c, offsets, tol))
+}
+
+fn stitch_using(bodies: &[&Body], tol: f64, sew: Sew, stays_surface: bool, rank: Option<&[usize]>) -> Result<Body> {
+    let (c, offsets, tol) = joined_for_stitch(bodies, tol)?;
+    // Each face of the joined record by its body's rank.
+    let rank: Option<Vec<usize>> = rank.map(|rank| {
+        let of = |part: &usize| owner(&offsets, *part, 0).and_then(|(k, _)| rank.get(k).copied()).unwrap_or(usize::MAX);
+        c.faces.iter().map(of).collect()
+    });
     // Before the check left to the feature's end is kept with it: that check is of the body kept.
     let kept = |body: Body| if stays_surface { kept_a_surface(body) } else { Ok(body) };
     // Under an evaluation that checks each kept body at its feature's end, the stitch leaves its
@@ -1780,11 +2040,11 @@ fn stitch_using(bodies: &[&Body], tol: f64, requested: bool, stays_surface: bool
     let (body, h) = if crate::validation::step() == crate::validation::Step::Defer {
         // A result the stitch's check passes as made is kept checked; only one it refuses is left
         // to the feature's end, where the carried-fault verdict judges it with its operands.
-        let (body, h, valid) = imp::stitched_deferred(&c, tol, requested)?;
+        let (body, h, valid) = imp::stitched_deferred(&c, tol, sew, rank.as_deref())?;
         let body = kept(body)?;
         (if valid { body } else { body.left_unchecked("SMLib stitch", bodies) }, h)
     } else {
-        let (body, h) = imp::stitched(&c.brep, &c.unchecked, tol, requested)?;
+        let (body, h) = imp::stitched(&c.brep, &c.unchecked, tol, sew, rank.as_deref())?;
         (kept(body)?, h)
     };
     let h = h.and_then(|h| carried(&h, &c, &offsets, bodies.len(), |operand, face| FaceOrigin::Face { operand, face }));
@@ -1852,7 +2112,129 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
             return thicken_sheet_by_sheet(body, &meetings, first.at, thickness, symmetric);
         }
     }
-    imp::thicken(body, thickness, symmetric)
+    imp::thicken(body, thickness, symmetric).or_else(|refused| {
+        // SMLib may still build with the proofs what it refused without them (a symmetric wall
+        // of 0.005 mm): the certified run that follows tries that first, and only what it refuses
+        // too is built face by face. Its answer isn't this refusal, so this one isn't final.
+        if crate::rigor::certified_retry_follows() {
+            crate::rigor::worded_by_rigor();
+            return Err(refused);
+        }
+        flat_walls(body, thickness, symmetric).ok_or(refused)
+    })
+}
+
+/// [`thicken`] of a sheet of flat faces SMLib refuses, built face by face as
+/// [`cad_geom::sheet_walls::thickened_sheet`] works it out (#38581: where a crease leans against
+/// the rims, SMLib leaves the two rim walls open there). `None` for any other sheet, and where the
+/// faces don't sew into one solid. Its history is over `[body]`, as [`wall_history`] has it.
+fn flat_walls(body: &Body, thickness: f64, symmetric: bool) -> Option<Body> {
+    use cad_geom::sheet_walls::{SheetFace, runs_along_segment, thickened_sheet};
+    use solidcraft_kernel_api::profiles::{ProfileCurve, Profiles as _};
+
+    if !body.is_surface() {
+        return None;
+    }
+    let sheet = body.kernel_record();
+    // A straight edge by where its curve goes: a loft's edges are B-splines even between two
+    // corners, which [`Body::edge_line`] takes for no line.
+    let straight = |e: &b::Edge| {
+        let [start, end] = e.vertices.map(|v| sheet.vertices.get(v as usize).map(|v| v.point));
+        start.zip(end).is_some_and(|(start, end)| {
+            crate::point_path::curve_path(e.parameters(), e.interval).is_ok_and(|spans| runs_along_segment(&spans, [start, end]))
+        })
+    };
+    if !sheet.edges.iter().all(straight) {
+        return None;
+    }
+    let mut faces = Vec::new();
+    for (index, face) in sheet.faces.iter().enumerate() {
+        let [b::Loop::Edges { edges }] = face.loops.as_slice() else { return None };
+        let normal = body.planar_face(index)?.normal();
+        let corners = edges
+            .iter()
+            .map(|u| {
+                let [start, end] = sheet.edges.get(u.edge as usize)?.vertices;
+                Some(if u.forward { start } else { end } as usize)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        faces.push(SheetFace { corners, normal: [normal.x, normal.y, normal.z] });
+    }
+    let points: Vec<[f64; 3]> = sheet.vertices.iter().map(|v| v.point).collect();
+    let mut sides = Vec::new();
+    let walls = thickened_sheet(&points, &faces, thickness, symmetric)?;
+    for wall in &walls {
+        let loops: Vec<ProfileCurve> = wall
+            .corners
+            .iter()
+            .zip(wall.corners.iter().cycle().skip(1))
+            .map(|(start, end)| ProfileCurve::Line { start: *start, end: *end })
+            .collect();
+        sides.push(crate::backend::Solidcore.planar_faces(&loops).ok()?);
+    }
+    let made = stitch(&sides.iter().collect::<Vec<_>>(), 0.0).ok()?;
+    let solid = !made.is_surface() && made.shell_count() == 1 && made.material_region_count() == 1;
+    if !solid {
+        return None;
+    }
+    let history = wall_history(sheet, &made, &walls, symmetric);
+    Some(made.with_checked_history(history, &record::counts(&[body])))
+}
+
+/// The history over the sheet of `made`, sewn by [`stitch`] from `walls` one body each: each skin
+/// its face (on the sheet: kept, or moved half way where the wall is symmetric) or that face's
+/// offset, each rim wall made from its rim edge, and a closing triangle new, from nothing. On one
+/// side only, the skin on the sheet keeps the sheet's edges. `None` where the sewing does not say
+/// which wall each face is.
+fn wall_history(sheet: &Brep, made: &Body, walls: &[cad_geom::sheet_walls::SheetWall], symmetric: bool) -> Option<History> {
+    use cad_geom::sheet_walls::{WallFrom, same_ends};
+
+    // The sheet's edge between two of its points.
+    let edge_between = |face: usize, [a, b]: [usize; 2]| -> Option<usize> {
+        let [b::Loop::Edges { edges }] = sheet.faces.get(face)?.loops.as_slice() else { return None };
+        edges.iter().map(|u| u.edge as usize).find(|&e| {
+            sheet.edges.get(e).is_some_and(|edge| {
+                let [x, y] = edge.vertices.map(|v| v as usize);
+                [x, y] == [a, b] || [x, y] == [b, a]
+            })
+        })
+    };
+    let sewn = made.history()?;
+    if sewn.faces.len() != walls.len() {
+        return None;
+    }
+    let mut seen = BTreeSet::new();
+    let faces = sewn
+        .faces
+        .iter()
+        .map(|f| {
+            let [FaceOrigin::Face { operand, .. }] = f.origins[..] else { return None };
+            if !seen.insert(operand) {
+                return None;
+            }
+            Some(match walls.get(operand)?.from {
+                WallFrom::Skin { face, far: true } => record::generated(vec![FaceOrigin::Offset { operand: 0, face }]),
+                WallFrom::Skin { face, far: false } => record::from_face(0, face, if symmetric { Change::Modified } else { Change::Kept }),
+                WallFrom::Rim { face, ends } => record::generated(vec![FaceOrigin::Edge { operand: 0, edge: edge_between(face, ends)? }]),
+                WallFrom::Closing => record::generated(Vec::new()),
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let ends = |r: &Brep, e: &b::Edge| -> Option<[[f64; 3]; 2]> {
+        let [a, z] = e.vertices;
+        Some([r.vertices.get(a as usize)?.point, r.vertices.get(z as usize)?.point])
+    };
+    let result = made.kernel_record();
+    let edges: Vec<Vec<EdgeOrigin>> = result
+        .edges
+        .iter()
+        .map(|e| {
+            let on = (!symmetric).then(|| ends(result, e)).flatten();
+            let kept = on.and_then(|on| sheet.edges.iter().position(|s| ends(sheet, s).is_some_and(|s| same_ends(s, on))));
+            kept.map(|edge| EdgeOrigin::Edge { operand: 0, edge }).into_iter().collect()
+        })
+        .collect();
+    Some(record::of_faces(result, 1, faces, &edges))
 }
 
 /// A place where more than two sheets of a surface body meet.
@@ -1861,14 +2243,17 @@ struct Meeting {
     at: Vec3,
     /// A face the edge bounds.
     face: usize,
-    /// The other faces the edge bounds or lies on.
+    /// The other faces the edge bounds or lies on; none where two sheets' shared edges lie along
+    /// each other, which are two sheets by construction.
     others: Vec<usize>,
 }
 
 /// Where more than two sheets of `body` meet: an edge three or more faces share, or a free edge
 /// lying along an edge two other faces share or across the inside of another face. Stitch leaves
 /// the third sheet of such a meeting unsewn, and the web of a T unsewn to the face under it
-/// (#37023). Two free edges lying along each other are two sheets, and are not listed.
+/// (#37023). Of four sheets on an edge it may sew two pairs: an edge two faces share lying along
+/// an edge two faces of another sheet ([`sheets_of`]) share is listed too. Two free edges lying
+/// along each other are two sheets, and are not listed.
 fn meetings(body: &Body) -> Result<Vec<Meeting>> {
     let r = body.record();
     let tol = r.edges.iter().map(|e| e.tolerance).fold(r.tolerance.max(1e-6), f64::max);
@@ -1892,6 +2277,37 @@ fn meetings(body: &Body) -> Result<Vec<Meeting>> {
         })
     };
     let mut found = Vec::new();
+    // Sheets sewn in pairs on one edge leave no edge free and none with three faces. An edge of
+    // one sheet that comes back along its own is not listed: a fold that touches itself.
+    let sheet = sheets_of(r);
+    if sheet.iter().any(|s| Some(s) != sheet.first()) {
+        let shared: Vec<(usize, usize)> = r
+            .edges
+            .iter()
+            .enumerate()
+            .filter_map(|(e, edge)| if let [u, _] = edge.uses.as_slice() { Some((e, u.face as usize)) } else { None })
+            .collect();
+        for &(e, face) in &shared {
+            let Some(edge) = r.edges.get(e) else { continue };
+            let points = crate::heal::curve_points(edge.parameters(), edge.interval);
+            let (Some(&start), Some(&at)) = (points.first(), points.get(2)) else { continue };
+            if points.iter().all(|p| p.dist(start) <= tol) {
+                continue;
+            }
+            let mut lies = 0;
+            for &p in points.iter().skip(1).take(3) {
+                let along: Vec<usize> =
+                    shared.iter().filter(|&&(_, o)| sheet.get(o) != sheet.get(face) && near(o, p)).map(|&(other, _)| other).collect();
+                if !along.is_empty() && body.closest_to_point(&[], &along, a3(p))?.is_some_and(|c| c.distance <= tol) {
+                    lies += 1;
+                }
+            }
+            // (two of the three points, as below; every face found there is another sheet's)
+            if lies >= 2 {
+                found.push(Meeting { at, face, others: Vec::new() });
+            }
+        }
+    }
     // Three points inside each free edge, each paired with every other face near it.
     let mut pairs: Vec<(usize, [f64; 3])> = Vec::new();
     let mut asked: Vec<(usize, usize, usize)> = Vec::new();
@@ -1944,6 +2360,18 @@ fn meetings(body: &Body) -> Result<Vec<Meeting>> {
     Ok(found)
 }
 
+/// The sheet each face of `r` belongs to, as the least face of it: faces joined across edges that
+/// two faces share are one sheet.
+fn sheets_of(r: &Brep) -> Vec<usize> {
+    let mut parent: Vec<usize> = (0..r.faces.len()).collect();
+    for edge in &r.edges {
+        if let [x, y] = edge.uses.as_slice() {
+            join(&mut parent, x.face as usize, y.face as usize);
+        }
+    }
+    (0..r.faces.len()).map(|f| root(&mut parent, f)).collect()
+}
+
 /// The refusal of [`thicken`] where more than two sheets meet, at the edge through `at`.
 fn refused_where_sheets_meet(at: Vec3, why: &str) -> KernelError {
     let mm = crate::blend::trimmed_mm;
@@ -1956,26 +2384,18 @@ fn refused_where_sheets_meet(at: Vec3, why: &str) -> KernelError {
 }
 
 /// [`thicken`] of a body with [`meetings`]: SMLib's thicken of the whole body can leave a wall out
-/// there, or turn one inside out, and say nothing (#37023), so each sheet (the faces joined across
-/// edges two faces share) is thickened on its own and the walls are united. Refused, naming the
-/// edge, where a sheet itself comes back to meet it.
+/// there, or turn one inside out, and say nothing (#37023), so each sheet ([`sheets_of`]) is
+/// thickened on its own and the walls are united. Refused, naming the edge, where a sheet itself
+/// comes back to meet it.
 fn thicken_sheet_by_sheet(body: &Body, meetings: &[Meeting], at: Vec3, thickness: f64, symmetric: bool) -> Result<Body> {
     let r = body.record();
-    let mut parent: Vec<usize> = (0..r.faces.len()).collect();
-    for edge in &r.edges {
-        if let [x, y] = edge.uses.as_slice() {
-            let (a, z) = (root(&mut parent, x.face as usize), root(&mut parent, y.face as usize));
-            if let Some(slot) = parent.get_mut(a) {
-                *slot = z;
-            }
-        }
-    }
-    if let Some(m) = meetings.iter().find(|m| m.others.iter().any(|&o| root(&mut parent, o) == root(&mut parent, m.face))) {
+    let sheet = sheets_of(r);
+    if let Some(m) = meetings.iter().find(|m| m.others.iter().any(|&o| sheet.get(o) == sheet.get(m.face))) {
         return Err(refused_where_sheets_meet(m.at, "a sheet that comes back to the place"));
     }
     let mut sheets: std::collections::BTreeMap<usize, Vec<(usize, bool)>> = std::collections::BTreeMap::new();
-    for f in 0..r.faces.len() {
-        sheets.entry(root(&mut parent, f)).or_default().push((f, false));
+    for (f, &of) in sheet.iter().enumerate() {
+        sheets.entry(of).or_default().push((f, false));
     }
     let mut made: Option<Body> = None;
     for picked in sheets.values() {
@@ -2628,9 +3048,10 @@ fn pieces_joined(pieces: &[(Brep, Vec<FaceProv>)], unchecked: &[Vec<usize>]) -> 
 }
 
 /// The joined record `r` sewn where its faces share edges, each sewn face with the history of
-/// the face of `r` it was (from `faces`; `None` where that can't be told).
+/// the face of `r` it was (from `faces`; `None` where that can't be told). The gap solidcore keeps
+/// between a tube's edges round a turn (`trim_extend::turn`) is worked out from this distance.
 fn stitch_joined(r: &Brep, faces: Option<Vec<FaceProv>>) -> Result<(Body, Option<Vec<FaceProv>>)> {
-    let (body, h) = imp::stitched(r, &[], r.tolerance * 10.0, false)?;
+    let (body, h) = imp::stitched(r, &[], r.tolerance * 10.0, Sew::Plain, None)?;
     // A stitched face keeps the tag of the joined record's face it was.
     let sewn = h.zip(faces).and_then(|(h, faces)| {
         h.faces
@@ -3227,11 +3648,69 @@ pub fn loft_sheet_square_ends(
     }
     let shape = LoftShape::default();
     let (all_closed, matched, reversed) = sheet_matched(sections, Some(joins), &[], &shape)?;
-    let lofted = sheet_rows(&matched, all_closed, &[], crate::RailFit::default())?;
+    let lofted = sheet_rows(&matched, all_closed, reversed, &[], crate::RailFit::default())?;
     // The rows run as the sections were matched: last section first when `reversed`.
     let [a, b] = ends;
     let (r, sources) = imp::lofted_with_ends(&lofted, if reversed { [b, a] } else { [a, b] }, homogeneous_spacing)?;
     named_sheet(r, sources, &matched, all_closed, faced)
+}
+
+/// The lofted sheet `body` kept between two of the sections it runs through: `sections` are all of
+/// them as the loft was given them, in its order (which tells them apart where the loft passes
+/// one place twice), `keep` the indices of the two, and each wall's surface is
+/// cut back, exactly, to the lines of it those sections lie along (solidcore's
+/// `loft_relimit::relimit_between_sections`). Each wall stays the face it was (its history over
+/// `[body]` modified, carried back to what `body` was made from), so it keeps its name; the
+/// walls are sewn again where they met.
+///
+/// # Errors
+/// A wall that is neither one untrimmed spline face nor a flat one of three or four edges (a
+/// blended or a trimmed loft), a section that does not run across a wall along one line of its surface, both on one line, or sections whose
+/// order does not tell which of several lines is theirs: all refused as invalid input, naming the
+/// reason. Stopped work is [`KernelError::Stopped`].
+pub fn loft_sheet_relimited(body: &Body, sections: &[SpaceLoftSection], keep: [usize; 2]) -> Result<Body> {
+    let curves = sections.iter().map(section_curves).collect::<Result<Vec<_>>>()?;
+    // A section's curves by `steps` steps along each.
+    let sample = |section: usize, steps: usize| {
+        curves
+            .get(section)
+            .into_iter()
+            .flatten()
+            .flat_map(|c| (0..=steps).filter_map(move |k| crate::loft_rails::point_at(c, k as f64 / steps.max(1) as f64)))
+            .map(|p| [p.x, p.y, p.z])
+            .collect()
+    };
+    let walls = solidcore_ops::loft_relimit::relimit_between_sections(body.record(), sections.len(), keep, &sample).map_err(relimit_failure)?;
+    // One wall has nothing to be sewn to: sewn all the same, a part that ends where it starts (the
+    // loft runs out and back through one place) would be sewn to itself there, which is refused.
+    let sew = walls.len() > 1;
+    let pieces = walls.into_iter().enumerate().map(|(i, wall)| (wall, vec![record::from_face(0, i, Change::Modified)])).collect();
+    let step = sheet_of(pieces, sew, &[body])?;
+    // A loft through sketch sections is made from no operand bodies: its history names profile
+    // segments, which the composed history keeps.
+    Ok(record::after(step, body, &[]))
+}
+
+/// solidcore's error at [`loft_sheet_relimited`]: a loft that cannot stop at the sections is
+/// invalid input, in solidcore's words; the rest as [`crate::body::ops_failure`], so stopped work
+/// stays a stop.
+fn relimit_failure(e: solidcore_ops::Error) -> KernelError {
+    match e {
+        solidcore_ops::Error::Unsupported(why) => KernelError::Invalid(format!("the loft cannot stop at those sections: {why}")),
+        solidcore_ops::Error::Argument => KernelError::Invalid(format!("the loft cannot stop at those sections: {e}")),
+        e => crate::body::ops_failure("stopping the loft at its sections", e),
+    }
+}
+
+/// A loft section's pieces as exact curves.
+fn section_curves(sec: &SpaceLoftSection) -> Result<Vec<solidcraft_geom::bspline::CurveN<4>>> {
+    match sec {
+        SpaceLoftSection::Planar { plane, segs } => {
+            checked_planar_space_section(plane, segs)?;
+            segs.iter().map(|s| crate::loft_rails::nurbs(&crate::freeform::segment(plane, s)?.0)).collect()
+        }
+        SpaceLoftSection::Space(path) => crate::point_path::path_segs(path)?.iter().map(crate::loft_rails::path_seg_nurbs).collect(),
+    }
 }
 
 pub use solidcraft_kernel_api::op_values::{SpaceLoftPoint, SpaceLoftSection};
@@ -3367,10 +3846,11 @@ fn sheet_matched(
 fn sheet_rows(
     matched: &[crate::loft_rails::Section],
     all_closed: bool,
+    reversed: bool,
     rails: &[Vec<Vec3>],
     fit: crate::RailFit,
 ) -> Result<Vec<Vec<solidcraft_geom::bspline::CurveN<4>>>> {
-    let lofted = crate::loft_rails::railed(matched, all_closed, rails, fit)?;
+    let lofted = crate::loft_rails::railed(matched, all_closed, reversed, rails, fit)?;
     let curves: usize = lofted.iter().map(Vec::len).sum();
     if curves > solidcore_ops::sweep::MAX_CURVES {
         return Err(invalid(format!(
@@ -3394,7 +3874,7 @@ pub fn loft_sheet_end_frames(
     if rails.len() > 2 {
         return Err(invalid("a surface loft along three or more guide rails has no end frames"));
     }
-    let lofted = sheet_rows(&matched, all_closed, rails, fit)?;
+    let lofted = sheet_rows(&matched, all_closed, reversed, rails, fit)?;
     Ok(loft_shape::frames_given(imp::lofted_end_frames(&lofted, shape.homogeneous_spacing)?, reversed))
 }
 
@@ -3415,7 +3895,7 @@ fn lofted_sheet(
         let skin = crate::smlib_sweeps::skin_sections(&matched)?;
         return all_new(Body::from_record(crate::smlib_sweeps::railed_skin(&skin, rails, fit, false, shape.homogeneous_spacing)?)?, &[]);
     }
-    let lofted = sheet_rows(&matched, all_closed, rails, fit)?;
+    let lofted = sheet_rows(&matched, all_closed, reversed, rails, fit)?;
     // The rows run as the sections were matched: last section first when `reversed`.
     let (r, sources) = imp::lofted(&lofted, loft_shape::leaves(shape, reversed)?, reversed, shape.homogeneous_spacing)?;
     named_sheet(r, sources, &matched, all_closed, faced)
@@ -3486,7 +3966,7 @@ fn lofted_sheet_space(
         let skin = crate::smlib_sweeps::skin_sections(&matched)?;
         return all_new(Body::from_record(crate::smlib_sweeps::railed_skin(&skin, rails, fit, false, homogeneous_spacing)?)?, &[]);
     }
-    let lofted = crate::loft_rails::railed(&matched, all_closed, rails, fit)?;
+    let lofted = crate::loft_rails::railed(&matched, all_closed, reversed, rails, fit)?;
     let curves: usize = lofted.iter().map(Vec::len).sum();
     if curves > solidcore_ops::sweep::MAX_CURVES {
         return Err(KernelError::TooLarge(format!(
@@ -4646,7 +5126,7 @@ pub fn loft_sheet_space_connected(
             crate::loft_rails::Section { plane: None, curves, numbers, segs: Vec::new(), pieces }
         })
         .collect();
-    let lofted = crate::loft_rails::railed(&lofted_sections, false, &[], crate::RailFit::default())?;
+    let lofted = crate::loft_rails::railed(&lofted_sections, false, false, &[], crate::RailFit::default())?;
     let curves: usize = lofted.iter().map(Vec::len).sum();
     if curves > solidcore_ops::sweep::MAX_CURVES {
         return Err(KernelError::TooLarge(format!(
@@ -4738,9 +5218,9 @@ mod imp {
     /// stitch keeps at the feature's end, with the stitch's operands
     /// ([`crate::validation::check_kept`], the carried-fault verdict): the second value says it
     /// passed.
-    pub(super) fn stitched_deferred(c: &Canonical, tol: f64, requested: bool) -> Result<(Body, Option<History>, bool)> {
+    pub(super) fn stitched_deferred(c: &Canonical, tol: f64, sew: Sew, rank: Option<&[usize]>) -> Result<(Body, Option<History>, bool)> {
         let mut passed = None;
-        let (body, h) = stitched_with(&c.brep, &c.unchecked, tol, true, requested, |_, made, _| {
+        let (body, h) = stitched_with(&c.brep, &c.unchecked, tol, true, sew, rank, |_, made, _| {
             let check = made.check_stitched(CheckLevel::All).map_err(sm("stitch"))?;
             passed = check.is_valid().then_some(check);
             Ok(())
@@ -4753,9 +5233,9 @@ mod imp {
     /// and edges by their index in `r`); none where SMLib's import of `r` does not number it as
     /// `r` does. A result its check passes as the stitch made it is kept as checked
     /// ([`kept_as_checked`]). `unchecked`: the faces of `r` that are unproved, as in [`stitched_with`].
-    pub(super) fn stitched(r: &Brep, unchecked: &[usize], tol: f64, requested: bool) -> Result<(Body, Option<History>)> {
+    pub(super) fn stitched(r: &Brep, unchecked: &[usize], tol: f64, sew: Sew, rank: Option<&[usize]>) -> Result<(Body, Option<History>)> {
         let mut passed = None;
-        let (body, h) = stitched_with(r, unchecked, tol, true, requested, |input, sewn, h| {
+        let (body, h) = stitched_with(r, unchecked, tol, true, sew, rank, |input, sewn, h| {
             let check = sewn.check_stitched(CheckLevel::All).map_err(sm("stitch"))?;
             if check.is_valid() {
                 passed = Some(check);
@@ -4781,14 +5261,15 @@ mod imp {
         body
     }
 
+    /// [`stitched`], the result not checked.
+    pub(super) fn stitched_unchecked(c: &Canonical, tol: f64) -> Result<(Body, Option<History>)> {
+        stitched_with(&c.brep, &c.unchecked, tol, true, Sew::Plain, None, |_, _, _| Ok(()))
+    }
+
     /// [`stitched`] for Surface Offset's faces, not checked when the evaluation's validation mode
     /// is off (`crate::validation`). Under the other modes the stitch is checked here, as before.
     pub(super) fn stitched_offsets(c: &Canonical, tol: f64) -> Result<(Body, Option<History>)> {
-        if crate::validation::skipped() {
-            stitched_with(&c.brep, &c.unchecked, tol, true, false, |_, _, _| Ok(()))
-        } else {
-            stitched(&c.brep, &c.unchecked, tol, false)
-        }
+        if crate::validation::skipped() { stitched_unchecked(c, tol) } else { stitched(&c.brep, &c.unchecked, tol, Sew::Plain, None) }
     }
 
     /// [`stitched`], taking a result whose check fails no more tests outside `exempt` than the
@@ -4802,7 +5283,7 @@ mod imp {
         exempt: &[u32],
     ) -> Result<(Body, Option<History>, Option<crate::GapRepair>)> {
         let mut checks = None;
-        let (body, h) = stitched_with(&c.brep, &c.unchecked, tol, false, false, |before, after, _| {
+        let (body, h) = stitched_with(&c.brep, &c.unchecked, tol, false, Sew::Plain, None, |before, after, _| {
             let before_check = before.check(CheckLevel::All).map_err(sm("stitch"))?;
             let before_failure = crate::validation::check_failure_of(&before_check);
             let was = crate::tolerance_heal::non_exempt_failures(before_failure.as_ref(), exempt);
@@ -4876,13 +5357,15 @@ mod imp {
     /// The record `r` sewn at `tol`, the result taken when `accept` (given SMLib's input and
     /// result, and the record-level history over `r`) does; sewn with the body's tolerance raised
     /// over its widest item when `cover`. The faces `unchecked` of `r` are taken with their stated
-    /// bounds, and stay unproved in the result.
+    /// bounds, and stay unproved in the result. With a `rank` of each face of `r`, the result's
+    /// faces are numbered by it ([`ranked`]).
     fn stitched_with(
         r: &Brep,
         unchecked: &[usize],
         tol: f64,
         cover: bool,
-        requested: bool,
+        sew: Sew,
+        rank: Option<&[usize]>,
         mut accept: impl FnMut(&SmBrep, &SmBrep, Option<&crate::history::History>) -> Result<()>,
     ) -> Result<(Body, Option<History>)> {
         // Import can rotate a loop's start, reverse a support's orientation, or
@@ -4890,12 +5373,11 @@ mod imp {
         // Use the same verified record/native correspondence as booleans.
         let (brep, order) = crate::native::smlib_record_ordered_unchecked(r, unchecked)?;
         let tagged = brep.tagged(0).map_err(sm("stitch"))?;
-        let (sewn, _closed) = if requested {
-            tagged.stitch_at_requested_tolerance(tol)
-        } else if cover {
-            tagged.stitch(tol)
-        } else {
-            tagged.stitch_uncovered(tol)
+        let (sewn, _closed) = match sew {
+            Sew::Requested => tagged.stitch_at_requested_tolerance(tol),
+            Sew::Imported => tagged.stitch_imported(tol),
+            Sew::Plain if cover => tagged.stitch(tol),
+            Sew::Plain => tagged.stitch_uncovered(tol),
         }
         .map_err(sm("stitch"))?;
         // The record-level history the carried-fault verdict judges per curve is proven before the
@@ -4908,7 +5390,62 @@ mod imp {
         let unchecked = unproved(&sewn, &kept, unchecked, "stitch")?;
         let h = order.and_then(|order| sewn.history().ok().and_then(|raw| raw.history(&[order], &kept).ok()));
         accept(&brep, &made, h.as_ref())?;
+        let (record, unchecked, h) = match (rank, h) {
+            (Some(rank), Some(h)) => {
+                let (record, unchecked, h) = ranked(record, &unchecked, h, rank)?;
+                (record, unchecked, Some(h))
+            }
+            (_, h) => (record, unchecked, h),
+        };
         Ok((Body::from_smlib_record_unchecked(record, unchecked)?, h))
+    }
+
+    /// The sewn `record` in canonical order again after its shells' faces, then the infinite
+    /// region's shells, are put in the order of the ranks of the faces they came from (`rank`,
+    /// over the record `h` is a history over; faces of one rank as they were), with its unproved
+    /// faces and its history numbered the same way.
+    fn ranked(mut record: Brep, unchecked: &[usize], h: History, rank: &[usize]) -> Result<(Brep, Vec<usize>, History)> {
+        let of_face: Vec<usize> = h
+            .faces
+            .iter()
+            .map(|f| {
+                let ranks = f.origins.iter().filter_map(|o| match o {
+                    FaceOrigin::Face { face, .. } => rank.get(*face).copied(),
+                    _ => None,
+                });
+                ranks.min().unwrap_or(usize::MAX)
+            })
+            .collect();
+        let face_rank = |face: u32| of_face.get(face as usize).copied().unwrap_or(usize::MAX);
+        for shell in &mut record.shells {
+            if let b::Shell::Faces { faces, .. } = shell {
+                faces.sort_by_key(|f| face_rank(f.face));
+            }
+        }
+        let of_shell: Vec<usize> = record
+            .shells
+            .iter()
+            .map(|s| match s {
+                b::Shell::Faces { faces, .. } => faces.first().map_or(usize::MAX, |f| face_rank(f.face)),
+                _ => usize::MAX,
+            })
+            .collect();
+        if let Some(infinite) = record.regions.first_mut() {
+            infinite.shells.sort_by_key(|s| of_shell.get(*s as usize).copied().unwrap_or(usize::MAX));
+        }
+        let part = record.canonical().map_err(|e| failed(format!("the sewn faces in order: {e}")))?;
+        let lost = || failed("the sewn faces in order: a face or an edge without its history");
+        let faces: Vec<usize> = part.faces.iter().map(|f| *f as usize).collect();
+        let edges = part
+            .edges
+            .iter()
+            .zip(&part.brep.edges)
+            .map(|(old, e)| Some(EdgeProv { faces: crate::history::faces_of(e), origins: h.edges.get(*old as usize)?.origins.clone() }))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(lost)?;
+        let kept = faces.iter().map(|f| h.faces.get(*f).cloned()).collect::<Option<Vec<_>>>().ok_or_else(lost)?;
+        let unchecked = unchecked_among(&faces, unchecked);
+        Ok((part.brep, unchecked, History { operands: h.operands, faces: kept, edges }))
     }
 
     pub(super) fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
@@ -5751,6 +6288,15 @@ mod tests {
     use solidcore_ops::eval_surface::ExactSurface;
     use solidcore_record::Loop2;
 
+    /// A cancel, or work that ran out of its allowance, while a loft is cut at its sections is a
+    /// stop, passed on by the caller, not a refusal of the loft; what the cut refuses is invalid.
+    #[test]
+    fn a_cancelled_cut_at_a_lofts_sections_is_a_stop() {
+        assert!(matches!(relimit_failure(solidcore_ops::Error::Cancelled), KernelError::Stopped(_)));
+        assert!(matches!(relimit_failure(solidcore_ops::Error::Unsupported("why")), KernelError::Invalid(_)));
+        assert!(matches!(relimit_failure(solidcore_ops::Error::Argument), KernelError::Invalid(_)));
+    }
+
     /// A curve drawn 0.0009 mm past the end of the one before it is lofted from that end. A point on
     /// it is still named by its place on the curve as drawn: at the fraction given for it, the drawn
     /// curve is at the point shown. Both ways: the middle of the drawn curve is (15.00045, 0, 0).
@@ -5998,7 +6544,7 @@ mod tests {
         // Renumber the complete record before passing it to the native import.
         let record = record.canonical().unwrap().brep;
         Body::from_record(record.clone()).expect("rotated loops form a valid canonical source");
-        let (sewn, history) = imp::stitched(&record, &[], 1e-6, false).unwrap();
+        let (sewn, history) = imp::stitched(&record, &[], 1e-6, Sew::Plain, None).unwrap();
         let history = history.expect("cyclic loop starts preserve verified topology correspondence");
         history.check_counts((sewn.face_count(), sewn.edge_count()), &[(record.faces.len(), record.edges.len())]).unwrap();
         assert_eq!(sewn.face_count(), record.faces.len());
@@ -6978,6 +7524,209 @@ mod tests {
         assert!(unstitch(&two[0], &[]).is_err());
     }
 
+    /// The four walls of a 20 mm square tube (#34051): one sheet of 4 faces, 12 edges (4 between
+    /// the walls, 8 round the rims, all 8 open) and 8 vertices.
+    fn square_tube() -> Body {
+        use solidcore_record::{Seg2, Vec2};
+        let corners = [Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(20.0, 20.0), Vec2::new(0.0, 20.0)];
+        let segs: Vec<Seg2> = (0..4).map(|i| Seg2::Line { a: corners[i], b: corners[(i + 1) % 4] }).collect();
+        extrude_sheet(&Plane::XY, &[segs], 0.0, 20.0).unwrap()
+    }
+
+    /// Faces, edges, vertices and open edges of a body.
+    fn counts(b: &Body) -> (usize, usize, usize, usize) {
+        let r = b.record();
+        (r.faces.len(), r.edges.len(), r.vertices.len(), b.open_edge_count().unwrap())
+    }
+
+    /// The tube opened along its edge at (0, 0) (#34051): that edge becomes one open edge on each
+    /// of its two walls (12 + 1 = 13 edges, 8 + 2 = 10 open), both from (0, 0, 0) to (0, 0, 20),
+    /// so 20 long; each of its ends, where only the cut joined the two walls, becomes two vertices
+    /// (8 + 2 = 10). The walls stay one body, 4 × 20 × 20 = 1600 mm², each face the tube's own.
+    /// Opened along the opposite edge at (20, 20) too, it falls into two Ls of two walls, each
+    /// 2 × 400 = 800 mm² with 1 shared edge, 2 cut edges and 4 rim edges (7, 6 of them open) and
+    /// 6 vertices; the L holding the tube's first face keeps the tube's place.
+    #[test]
+    fn a_tube_opened_along_an_edge_stays_one_body() {
+        let tube = square_tube();
+        assert_eq!(counts(&tube), (4, 12, 8, 8));
+        let (pieces, rest) = unstitch_edges(&tube, &[Vec3::new(0.0, 0.0, 10.0)]).unwrap();
+        let open = rest.unwrap();
+        assert!(pieces.is_empty());
+        assert_eq!(counts(&open), (4, 13, 10, 10));
+        assert!(open.is_surface() && rel(measure(&open).unwrap().area, 1600.0) < 1e-9);
+        let r = open.record();
+        let at = |v: u32| v3(r.vertices[v as usize].point);
+        let cut: Vec<f64> = r
+            .edges
+            .iter()
+            .filter(|e| e.uses.len() == 1 && e.vertices.iter().all(|&v| at(v).x.abs() < 1e-9 && at(v).y.abs() < 1e-9))
+            .map(|e| at(e.vertices[0]).dist(at(e.vertices[1])))
+            .collect();
+        assert_eq!(cut.len(), 2);
+        assert!(cut.iter().all(|l| (l - 20.0).abs() < 1e-9), "{cut:?}");
+        // Both cut edges come from the one edge of the tube at (0, 0), the others from their own.
+        let kept = open.history().unwrap();
+        assert!(kept.faces.iter().all(|f| f.change == Change::Kept));
+        let t = tube.record();
+        let on_axis = |r: &Brep, e: &b::Edge| {
+            e.vertices.iter().all(|&v| v3(r.vertices[v as usize].point).x.abs() < 1e-9 && v3(r.vertices[v as usize].point).y.abs() < 1e-9)
+        };
+        let axis = t.edges.iter().position(|e| on_axis(t, e)).unwrap();
+        let from: Vec<&[EdgeOrigin]> = (0..r.edges.len()).filter(|&i| on_axis(r, &r.edges[i])).map(|i| kept.edges[i].origins.as_slice()).collect();
+        assert_eq!(from, vec![[EdgeOrigin::Edge { operand: 0, edge: axis }].as_slice(); 2]);
+
+        let (pieces, rest) = unstitch_edges(&tube, &[Vec3::new(0.0, 0.0, 10.0), Vec3::new(20.0, 20.0, 10.0)]).unwrap();
+        let rest = rest.unwrap();
+        assert_eq!(pieces.len(), 1);
+        for l in [&rest, &pieces[0]] {
+            assert_eq!(counts(l), (2, 7, 6, 6));
+            assert!(rel(measure(l).unwrap().area, 800.0) < 1e-9);
+        }
+    }
+
+    /// An edge picked that bounds one face only is open already: refused, naming the point. The
+    /// same edge picked twice opens once. A pick near no edge is refused.
+    #[test]
+    fn an_open_edge_is_not_opened_again() {
+        let tube = square_tube();
+        let rim = unstitch_edges(&tube, &[Vec3::new(10.0, 0.0, 0.0)]).unwrap_err();
+        assert!(rim.to_string().contains("the edge at (10.000, 0.000, 0.000) bounds one face only"), "{rim}");
+        let (_, once) = unstitch_edges(&tube, &[Vec3::new(0.0, 0.0, 5.0), Vec3::new(0.0, 0.0, 15.0)]).unwrap();
+        assert_eq!(counts(&once.unwrap()), (4, 13, 10, 10));
+        let (_, open) = unstitch_edges(&tube, &[Vec3::new(0.0, 0.0, 10.0)]).unwrap();
+        assert!(unstitch_edges(&open.unwrap(), &[Vec3::new(0.0, 0.0, 10.0)]).is_err());
+        assert!(unstitch_edges(&tube, &[Vec3::new(500.0, 500.0, 500.0)]).is_err());
+        assert!(unstitch_edges(&tube, &[]).is_err());
+    }
+
+    /// A 20 mm box opened along one edge: a surface body of its 6 faces, 6 × 400 = 2400 mm², the
+    /// cut edge open on each of its two faces (12 + 1 = 13 edges, 2 open). Its ends keep their
+    /// vertices (8): the third face at each corner still joins the two walls round it.
+    #[test]
+    fn a_box_opened_along_an_edge_is_one_surface_body() {
+        let b = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 20.0)).unwrap();
+        let (pieces, rest) = unstitch_edges(&b, &[Vec3::new(0.0, 0.0, 10.0)]).unwrap();
+        let open = rest.unwrap();
+        assert!(pieces.is_empty() && open.is_surface());
+        assert_eq!(counts(&open), (6, 13, 8, 2));
+        assert!(rel(measure(&open).unwrap().area, 2400.0) < 1e-9);
+    }
+
+    /// An L of two walls (#34051), 50 and 80 long and 40 high, opened along the edge they share:
+    /// two bodies of one wall each, 50 × 40 = 2000 and 80 × 40 = 3200 mm², as Unstitch taking
+    /// either face out leaves them.
+    #[test]
+    fn an_l_opened_along_its_corner_is_two_bodies_as_unstitched_faces() {
+        use solidcore_record::{Seg2, Vec2};
+        let l = vec![Seg2::Line { a: Vec2::new(0.0, 50.0), b: Vec2::new(0.0, 0.0) }, Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(80.0, 0.0) }];
+        let l = extrude_sheet(&Plane::XY, &[l], 0.0, 40.0).unwrap();
+        let areas = |bodies: Vec<Body>| {
+            let mut a: Vec<f64> = bodies.iter().map(|b| measure(b).unwrap().area).collect();
+            a.sort_by(f64::total_cmp);
+            a
+        };
+        let (pieces, rest) = unstitch_edges(&l, &[Vec3::new(0.0, 0.0, 20.0)]).unwrap();
+        let opened = areas(pieces.into_iter().chain(rest).collect());
+        let (pieces, rest) = unstitch(&l, &[Vec3::new(40.0, 0.0, 20.0)]).unwrap();
+        let taken = areas(pieces.into_iter().chain(rest).collect());
+        assert_eq!((opened.len(), taken.len()), (2, 2));
+        for (k, want) in [2000.0, 3200.0].into_iter().enumerate() {
+            assert!(rel(opened[k], want) < 1e-9 && rel(taken[k], want) < 1e-9, "{opened:?} {taken:?}");
+        }
+    }
+
+    /// A whole turn of a 10 mm circle extruded 20 (#34051): one face whose seam at (10, 0) it uses
+    /// twice, its two rims closed edges each from one vertex on the seam (3 edges, 2 vertices, the
+    /// 2 rims open). Opened along the seam: the seam an edge for each use (4 edges, 2 more open),
+    /// and each rim's ends, joined only through the seam, apart (2 + 2 = 4 vertices). The area
+    /// stays 2π × 10 × 20.
+    #[test]
+    fn a_whole_turn_opened_along_its_seam_stays_one_sheet() {
+        use solidcore_record::{Seg2, Vec2};
+        let circle = vec![Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: 0.0, sweep: std::f64::consts::TAU }];
+        let tube = extrude_sheet(&Plane::XY, &[circle], 0.0, 20.0).unwrap();
+        assert_eq!(counts(&tube), (1, 3, 2, 2));
+        assert!(tube.record().edges.iter().any(|e| e.uses.len() == 2 && e.uses[0].face == e.uses[1].face));
+        let (pieces, rest) = unstitch_edges(&tube, &[Vec3::new(10.0, 0.0, 10.0)]).unwrap();
+        let slit = rest.unwrap();
+        assert!(pieces.is_empty());
+        assert_eq!(counts(&slit), (1, 4, 4, 4));
+        assert!(rel(measure(&slit).unwrap().area, std::f64::consts::TAU * 200.0) < 1e-6);
+    }
+
+    /// A solid cylinder of radius 10 and height 20 (3 faces; 3 edges: two rims and the side's
+    /// seam; 2 vertices) opened along its bottom rim (#34051), a closed edge and the bottom cap's
+    /// only edge: the cap comes off as a surface body of its own, a disc of area π·10² with its
+    /// rim (1 face, 1 edge, 1 vertex, 1 open), and the side and top stay one surface body, area
+    /// 2π·10·20 + π·10², with a rim of their own (2 faces; the copy of the rim, the top rim and the
+    /// seam; 2 vertices; 1 open edge).
+    #[test]
+    fn a_cylinder_opened_along_a_rim_lets_its_cap_go() {
+        use std::f64::consts::PI;
+        let c = cylinder(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 10.0, 20.0).unwrap();
+        assert_eq!(counts(&c), (3, 3, 2, 0));
+        let (pieces, rest) = unstitch_edges(&c, &[Vec3::new(0.0, 10.0, 0.0)]).unwrap();
+        let mut bodies: Vec<Body> = pieces.into_iter().chain(rest).collect();
+        bodies.sort_by_key(Body::face_count);
+        let [cap, wall] = bodies.as_slice() else { panic!("two bodies: {}", bodies.len()) };
+        assert!(cap.is_surface() && wall.is_surface());
+        assert_eq!((counts(cap), counts(wall)), ((1, 1, 1, 1), (2, 3, 2, 1)));
+        assert!(rel(measure(cap).unwrap().area, PI * 100.0) < 1e-6);
+        assert!(rel(measure(wall).unwrap().area, PI * 400.0 + PI * 100.0) < 1e-6);
+    }
+
+    /// Three walls 10 wide and 5 high on one edge along (0, 0, z) (#34051): each wall extruded on
+    /// its own, their records joined, and the later walls' edge on the axis and their vertices
+    /// there put on the first wall's (each use turned where that edge runs the other way).
+    fn three_walls() -> Body {
+        use solidcore_record::{Seg2, Vec2};
+        let arm = |x: f64, y: f64| extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::new(x, y) }]], 0.0, 5.0).unwrap();
+        let walls = [arm(10.0, 0.0), arm(-10.0, 0.0), arm(0.0, 10.0)];
+        let records: Vec<&Brep> = walls.iter().map(|w| w.record()).collect();
+        let (mut parts, _) = Parts::joined(&records).unwrap();
+        let points: Vec<Vec3> = parts.vertices.iter().map(|v| v3(v.point)).collect();
+        let on_axis = |v: u32| points[v as usize].x.abs() < 1e-9 && points[v as usize].y.abs() < 1e-9;
+        let same: Vec<u32> = (0..points.len() as u32)
+            .map(|v| if on_axis(v) { (0..points.len() as u32).find(|&w| points[w as usize].dist(points[v as usize]) < 1e-9).unwrap() } else { v })
+            .collect();
+        for e in &mut parts.edges {
+            for v in &mut e.vertices {
+                *v = same[*v as usize];
+            }
+        }
+        let spines: Vec<usize> = (0..parts.edges.len()).filter(|&e| parts.edges[e].vertices.iter().all(|&v| on_axis(v))).collect();
+        assert_eq!(spines.len(), 3);
+        let first = spines[0];
+        let ends = parts.edges[first].vertices;
+        for (f, _) in &mut parts.faces {
+            for l in &mut f.loops {
+                let b::Loop::Edges { edges } = l else { continue };
+                for u in edges.iter_mut().filter(|u| u.edge as usize != first && spines.contains(&(u.edge as usize))) {
+                    u.forward ^= parts.edges[u.edge as usize].vertices != ends;
+                    u.edge = first as u32;
+                }
+            }
+        }
+        record_body(&parts.canonical().unwrap().brep).unwrap().0
+    }
+
+    /// The three walls opened along the edge they share (#34051): the edge is one for each of its
+    /// three uses, and its ends one vertex for each wall: three bodies of one wall (4 edges, 4
+    /// vertices, all 4 edges open), 10 × 5 = 50 mm² each.
+    #[test]
+    fn an_edge_of_three_faces_opens_into_three() {
+        let t = three_walls();
+        assert!(t.record().edges.iter().any(|e| e.uses.len() == 3), "the three walls share their edge");
+        assert_eq!(counts(&t), (3, 10, 8, 9));
+        let (pieces, rest) = unstitch_edges(&t, &[Vec3::new(0.0, 0.0, 2.5)]).unwrap();
+        assert_eq!(pieces.len(), 2);
+        for wall in pieces.iter().chain(rest.as_ref()) {
+            assert_eq!(counts(wall), (1, 4, 4, 4));
+            assert!(rel(measure(wall).unwrap().area, 50.0) < 1e-9);
+        }
+    }
+
     /// A patch thickened along its normal grows up; turned over, the same thickness grows down.
     /// A solid's faces are not turned over.
     #[test]
@@ -7192,6 +7941,114 @@ mod tests {
         let want = (p1 - p0) * (big * (rr * rr - r * r) / 2.0 * (t1 - t0) + (rr.det_powi(3) - r.det_powi(3)) / 3.0 * (t1.det_sin() - t0.det_sin()));
         let v = measure(&thicken(&face, 1.0, false).unwrap()).unwrap().volume;
         assert!(rel(v, want) < 3e-3, "{v} vs {want}"); // (measured on meshes)
+    }
+
+    /// The walls built face by face say what each came from (#38581): the two walls of a tapered
+    /// loft, y = 0 and x = 40 + 0.8 z, thickened 0.6 one way give each face kept and offset
+    /// once, a wall on each of the six rim edges, and a new triangle at each end of the crease.
+    #[test]
+    fn walls_built_face_by_face_keep_their_history() {
+        use solidcraft_kernel_api::profiles::{ProfileCurve, Profiles as _};
+
+        let face = |corners: [[f64; 3]; 4]| {
+            let sides: Vec<ProfileCurve> =
+                corners.iter().zip(corners.iter().cycle().skip(1)).map(|(start, end)| ProfileCurve::Line { start: *start, end: *end }).collect();
+            crate::backend::Solidcore.planar_faces(&sides).unwrap()
+        };
+        let a = face([[0.0, 0.0, 0.0], [40.0, 0.0, 0.0], [56.0, 0.0, 20.0], [0.0, 0.0, 20.0]]);
+        let b = face([[40.0, 0.0, 0.0], [40.0, 30.0, 0.0], [56.0, 42.0, 20.0], [56.0, 0.0, 20.0]]);
+        let sheet = stitch(&[&a, &b], 0.0).unwrap();
+        let wall = flat_walls(&sheet, 0.6, false).unwrap();
+        let history = wall.history().unwrap();
+        let count = |wanted: fn(&[FaceOrigin]) -> bool| history.faces.iter().filter(|f| wanted(&f.origins)).count();
+        assert_eq!(history.faces.len(), 12);
+        assert_eq!(count(|o| matches!(o, [FaceOrigin::Face { operand: 0, .. }])), 2);
+        assert_eq!(count(|o| matches!(o, [FaceOrigin::Offset { operand: 0, .. }])), 2);
+        assert_eq!(count(|o| matches!(o, [FaceOrigin::Edge { operand: 0, .. }])), 6);
+        assert_eq!(count(<[FaceOrigin]>::is_empty), 2);
+        let kept = history.edges.iter().filter(|e| matches!(e.origins.as_slice(), [EdgeOrigin::Edge { operand: 0, .. }])).count();
+        assert_eq!(kept, sheet.edge_count());
+    }
+
+    /// The wall is built face by face only once SMLib has refused it for good: in a fast run whose
+    /// failure is run again with the proofs, [`thicken`] passes SMLib's refusal on and says that it
+    /// isn't final; the certified run, and a fast run nothing follows, build the wall.
+    /// The sheet has an outside and an inside corner, and is thickened half each way.
+    #[test]
+    fn walls_are_built_face_by_face_only_after_the_certified_run() {
+        use crate::rigor::{CertifiedRetry, Rigor};
+        use solidcraft_kernel_api::profiles::{ProfileCurve, Profiles as _};
+
+        let face = |corners: [[f64; 3]; 4]| {
+            let sides: Vec<ProfileCurve> =
+                corners.iter().zip(corners.iter().cycle().skip(1)).map(|(start, end)| ProfileCurve::Line { start: *start, end: *end }).collect();
+            crate::backend::Solidcore.planar_faces(&sides).unwrap()
+        };
+        let a = face([[0.0, 0.0, 0.0], [40.0, 0.0, 0.0], [48.0, 0.0, 20.0], [0.0, 0.0, 20.0]]);
+        let b = face([[40.0, 0.0, 0.0], [40.0, 30.0, 0.0], [48.0, 30.0, 20.0], [48.0, 0.0, 20.0]]);
+        let c = face([[40.0, 30.0, 0.0], [70.0, 30.0, 0.0], [70.0, 30.0, 20.0], [48.0, 30.0, 20.0]]);
+        let sheet = stitch(&[&a, &b, &c], 0.0).unwrap();
+        let run = |rigor, retried| {
+            let scope = CertifiedRetry::follows(retried);
+            let built = crate::with_rigor(rigor, || thicken(&sheet, 0.6, true)).is_ok();
+            (built, scope.worded_by_rigor())
+        };
+        assert_eq!(run(Rigor::Fast, true), (false, true));
+        assert_eq!(run(Rigor::Certified, true), (true, false));
+        assert_eq!(run(Rigor::Fast, false), (true, false));
+    }
+
+    /// The sheets a loft makes thicken face by face (#38581): (0,0)-(40,0)-(40,30) at z = 0 to
+    /// (0,0)-(56,0)-(56,42) at z = 20, through 3D paths, through sketch segments, and through a
+    /// third section half way, (0,0)-(48,0)-(48,36) at z = 10, which lies on the same two planes
+    /// and makes the edges up the loft splines of degree 2. No edge of them is held as a line.
+    /// The volume is the thickness times the two walls' areas half way through it: 960 and 36 L,
+    /// L = sqrt(16² + 20²), each longer by o L at offset o out from the corner. Which side a
+    /// loft's sheet faces is the loft's to say, so the outward sign is read from the wall y = 0.
+    /// One way, [`thicken`] gives the same; half each way SMLib thickens some of these itself,
+    /// with a corner of its own, so only the construction is held to the closed form there.
+    #[test]
+    fn a_lofts_own_sheet_thickens_face_by_face() {
+        use crate::{PointPath, PointPiece};
+
+        let space = |x: f64, y: f64, z: f64| {
+            let (start, corner, end) = (Vec3::new(0.0, 0.0, z), Vec3::new(x, 0.0, z), Vec3::new(x, y, z));
+            SpaceLoftSection::Space(PointPath { pieces: vec![PointPiece::Polyline(vec![start, corner]), PointPiece::Polyline(vec![corner, end])] })
+        };
+        let flat = |x: f64, y: f64, z: f64| {
+            let (start, corner, end) = (Vec2::ZERO, Vec2::new(x, 0.0), Vec2::new(x, y));
+            (Plane::XY.offset(z), vec![Seg2::Line { a: start, b: corner }, Seg2::Line { a: corner, b: end }])
+        };
+        let (low, middle, high) = ((40.0, 30.0, 0.0), (48.0, 36.0, 10.0), (56.0, 42.0, 20.0));
+        let at = |(x, y, z): (f64, f64, f64)| flat(x, y, z);
+        let sheets = [
+            (
+                "3D paths",
+                loft_sheet_space_with_rails(&[space(low.0, low.1, low.2), space(high.0, high.1, high.2)], &[], crate::RailFit::default()).unwrap(),
+            ),
+            ("two sketches", loft_sheet(&[at(low), at(high)]).unwrap()),
+            ("three sketches", loft_sheet(&[at(low), at(middle), at(high)]).unwrap()),
+        ];
+        let l = cad_geom::det::sqrt(656.0);
+        for (what, sheet) in &sheets {
+            assert_eq!((sheet.face_count(), sheet.edge_count()), (2, 7), "{what}");
+            assert!((0..7).all(|e| sheet.edge_line(e).is_none()), "{what}: a loft's edges are splines");
+            let normals = [0, 1].map(|f| sheet.planar_face(f).unwrap().normal());
+            let out = if normals.iter().any(|n| n.y < -0.5) { 0.6 } else { -0.6 };
+            for (thickness, symmetric, half_way, faces) in [(out, false, 36.6, 12), (-out, false, 35.4, 12), (0.6, true, 36.0, 14)] {
+                let volume = 0.6 * (960.0 + half_way * l);
+                let mut walls = vec![flat_walls(sheet, thickness, symmetric).unwrap()];
+                if !symmetric {
+                    walls.push(thicken(sheet, thickness, symmetric).unwrap());
+                }
+                for wall in &walls {
+                    let got = measure(wall).unwrap().volume;
+                    assert!(!wall.is_surface(), "{what} {thickness} {symmetric}");
+                    assert!(rel(got, volume) < 1e-9, "{what} {thickness} {symmetric}: {got} vs {volume}");
+                    assert_eq!(wall.face_count(), faces, "{what} {thickness} {symmetric}");
+                }
+            }
+        }
     }
 
     /// Three faces of a box meeting at a corner (sharp edges), thickened out by 1: each face's
@@ -7595,6 +8452,40 @@ mod tests {
             let v = measure(&t).unwrap().volume;
             assert!(!t.is_surface() && rel(v, 2500.0) < 1e-9, "{up}: {v}");
         }
+    }
+
+    /// Sheets 41.3, 23.6, 34.9 and 17.2 long and 50 tall on the Z axis along +X, +Y, −X and −Y
+    /// (#37023). Stitch sews the first two and the last two, each pair on its own edge along the
+    /// axis, so no edge is free and none has three faces. Each pair is a mitred angle of 90°: to
+    /// one side by 1 its section is the two lengths less the square corner counted twice (inside
+    /// the angle) or plus the corner left open (outside). Inside both angles the walls only touch
+    /// along the axis: (41.3 + 23.6 − 1 + 34.9 + 17.2 − 1) · 50 = 115 · 50 = 5750. Outside both,
+    /// the pairs' sections are 65.9 and 53.1, and each runs 1 past the axis across a wall of the
+    /// other: the walls along +X and −Y share a unit square, those along +Y and −X another, so
+    /// (65.9 + 53.1 − 2) · 50 = 5850. Half each way the sections are 64.9 and 52.1, sharing the
+    /// unit square on the axis: 116 · 50 = 5800.
+    #[test]
+    fn thicken_four_sheets_sewn_in_pairs_on_one_edge_keeps_every_wall() {
+        let sheet = |x: Vec3, length: f64| {
+            let r = Region2 {
+                outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(length, 0.0), Vec2::new(length, 50.0), Vec2::new(0.0, 50.0)]),
+                holes: vec![],
+            };
+            patch_region(&Plane { origin: Vec3::ZERO, x, y: Vec3::Z }, &r).unwrap()
+        };
+        let (a, b) = (sheet(Vec3::X, 41.3), sheet(Vec3::Y, 23.6));
+        let (c, d) = (sheet(-Vec3::X, 34.9), sheet(-Vec3::Y, 17.2));
+        let s = stitch(&[&a, &b, &c, &d], 1e-3).unwrap();
+        let t = thicken(&s, 1.0, true).unwrap();
+        let v = measure(&t).unwrap().volume;
+        assert!(!t.is_surface() && rel(v, 5800.0) < 1e-9 && t.validity().is_empty(), "{v}");
+        let mut sides = [1.0, -1.0].map(|one_side| {
+            let t = thicken(&s, one_side, false).unwrap();
+            assert!(!t.is_surface());
+            measure(&t).unwrap().volume
+        });
+        sides.sort_by(f64::total_cmp);
+        assert!(sides.iter().zip([5750.0, 5850.0]).all(|(&v, w)| rel(v, w) < 1e-9), "{sides:?}");
     }
 
     /// A 100 × 80 floor and a 100 × 50 web standing on its middle, thickened by 3 half each way
@@ -8134,10 +9025,44 @@ mod tests {
         let seam = vec![vec![Vec3::new(10.0, 5.0, 10.0), Vec3::new(10.0, 0.0, 5.0)]];
         for (along, want) in [(Vec3::new(1.0, 0.0, 0.0), None), (Vec3::new(1.0, 1.0, 2.0), Some(0)), (Vec3::new(1.0, -2.0, 2.0), None)] {
             for flip in [false, true] {
-                let first = solidcraft_kernel_api::FirstFace { along: Some(along), flip };
+                let first = solidcraft_kernel_api::FirstFace { along: Some(along), flip, sewn_from: None };
                 assert_eq!(crate::sewn_seam_changing_chamfer_side(&sewn, &seam, first).unwrap(), want, "{first:?}");
             }
         }
+    }
+
+    /// A chamfer's first distance along the surface it names (#32436): the box's top and front, one
+    /// surface, sewn to its right face, 2 and 1. Along the first surface the top and the front end 2
+    /// short of the right edge, their crease at (8, 0, 10), and the right face, square at the corner,
+    /// 1 in from its two edges at (10, 1, 9); along the second (9, 0, 10) and (10, 2, 8). `flip`
+    /// gives the other, and a direction beside it changes nothing: along (1, 1, 2) the seam would
+    /// change sides. Without the stitch's history it is refused, not chosen by up.
+    #[test]
+    fn a_chamfers_first_distance_is_along_the_surface_it_names() {
+        use solidcraft_kernel_api::FirstFace;
+        let b = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let (top, front, right) = (Vec3::new(5.0, 5.0, 10.0), Vec3::new(5.0, 0.0, 5.0), Vec3::new(10.0, 5.0, 5.0));
+        let sewn = stitch(&[&sewn_box_faces(&b, &[top, front]), &sewn_box_faces(&b, &[right])], 0.0).unwrap();
+        let seam = [Vec3::new(10.0, 5.0, 10.0), Vec3::new(10.0, 0.0, 5.0)];
+        let two = crate::ChamferSide::Distance(1.0);
+        for along in [None, Some(Vec3::new(1.0, 0.0, 0.0)), Some(Vec3::new(1.0, 1.0, 2.0)), Some(Vec3::new(1.0, -2.0, 2.0))] {
+            for (surface, flip) in [(0, false), (0, true), (1, false), (1, true)] {
+                let first = FirstFace { along, flip, sewn_from: Some(surface) };
+                let made = crate::chamfer_sides_carrying_face(&sewn, &seam, 2.0, two, first).unwrap_or_else(|e| panic!("{first:?}: {e}"));
+                let want = if (surface == 0) != flip {
+                    [Vec3::new(8.0, 0.0, 10.0), Vec3::new(10.0, 1.0, 9.0)]
+                } else {
+                    [Vec3::new(9.0, 0.0, 10.0), Vec3::new(10.0, 2.0, 8.0)]
+                };
+                for p in want {
+                    let there = made.record().vertices.iter().any(|v| Vec3::new(v.point[0], v.point[1], v.point[2]).dist(p) < 1e-6);
+                    assert!(there, "{first:?}: no corner at {p:?}");
+                }
+            }
+        }
+        let first = FirstFace { sewn_from: Some(0), ..FirstFace::default() };
+        let err = crate::chamfer_sides_carrying_face(&sewn.without_history(), &seam, 2.0, two, first).unwrap_err().to_string();
+        assert!(err.contains("which surface the chamfer's first distance is along"), "{err}");
     }
 
     /// The parts of a body rounded between two surfaces of any number of faces (#32028): the box's
@@ -8168,6 +9093,32 @@ mod tests {
         // A point on a round: refused.
         let err = check_round_picks(&rounded, Vec3::new(9.8, 5.0, 9.8), Vec3::new(10.0, 5.0, 3.0)).unwrap_err().to_string();
         assert!(err.contains("farther from the seam"), "{err}");
+    }
+
+    /// The top, the front and the right face of a box, and a square apart from them, sewn with a
+    /// rank each (#39192): the faces come in the order of the ranks, except that the three faces
+    /// that meet stay together. The history says which body each face and edge came from, and
+    /// each edge's faces, as the renumbered body has them.
+    #[test]
+    fn stitch_ranked_numbers_the_faces_by_their_bodies_ranks() {
+        let b = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let mut bodies: Vec<Body> = [Vec3::new(5.0, 5.0, 10.0), Vec3::new(5.0, 0.0, 5.0), Vec3::new(10.0, 5.0, 5.0)]
+            .map(|at| sewn_box_faces(&b, &[at]).without_history())
+            .into();
+        let far = box_solid(Vec3::new(50.0, 0.0, 0.0), Vec3::new(60.0, 10.0, 10.0)).unwrap();
+        bodies.push(sewn_box_faces(&far, &[Vec3::new(55.0, 5.0, 10.0)]).without_history());
+        let refs: Vec<&Body> = bodies.iter().collect();
+        for (rank, want) in [([0, 1, 2, 3], [0, 1, 2, 3]), ([3, 2, 1, 0], [3, 2, 1, 0]), ([2, 0, 3, 1], [1, 0, 2, 3]), ([1, 3, 2, 0], [3, 0, 2, 1])] {
+            let sewn = stitch_ranked(&refs, 0.0, &rank).unwrap();
+            crate::history::BodyHistory::check(sewn.history().unwrap(), &sewn, &refs).unwrap();
+            for (f, k) in want.into_iter().enumerate() {
+                assert_eq!(sewn.history().unwrap().faces[f].origins, [FaceOrigin::Face { operand: k, face: 0 }], "{rank:?}: face {f}");
+                let (_, at) = sewn.face_centroid(f).unwrap().unwrap();
+                let (_, was) = bodies[k].face_centroid(0).unwrap().unwrap();
+                assert!(at.dist(was) < 1e-9, "{rank:?}: face {f} at {at:?}, body {k} at {was:?}");
+            }
+            assert_eq!((sewn.face_count(), sewn.edge_count()), (4, 9 + 4), "three seams, six edges round them, the square's four");
+        }
     }
 
     #[test]
