@@ -2337,7 +2337,7 @@ fn a_section_box_goes_around_the_parts_picked() {
     let mut h = box_window(&["Body2"]);
     assert_eq!(box_corners(&mut h), [[95.0, 110.0], [-5.0, 10.0], [-5.0, 10.0]]);
     type_into(&mut h, "Z to", "4 mm");
-    type_into(&mut h, "Space", "2 mm");
+    type_into(&mut h, "section.box_space", "2 mm");
     assert_eq!(box_corners(&mut h), [[98.0, 107.0], [-2.0, 7.0], [-2.0, 1.0]], "every side moves in by 3 mm");
     // By a plane and back: the box is as it was, and the plane takes no body.
     h.step(&json!({"widget":"Plane"})).unwrap();
@@ -2362,6 +2362,10 @@ fn a_section_box_side_is_dragged_and_stops_before_the_opposite_one() {
     let after = box_corners(&mut h);
     assert!(after[0][1] < before[0][1] - 5.0 && after[0][1] > before[0][0], "the side follows the pointer: {after:?}");
     assert_eq!((after[0][0], after[1], after[2]), (before[0][0], before[1], before[2]), "the other sides stay");
+    // The drag leaves the keyboard where it was: a number typed next is not the space.
+    h.step(&json!({"text":"9"})).unwrap();
+    h.frames(2);
+    assert_eq!(box_corners(&mut h), after);
     to(&mut h, -300.0);
     let stopped = box_corners(&mut h);
     assert_eq!(stopped[0], [-5.0, -4.99], "it stops before the opposite side");
@@ -2392,7 +2396,7 @@ fn a_section_box_says_what_is_wrong_with_it() {
     assert_eq!(box_corners(&mut h), [[-5.0, 110.0], [-5.0, 45.0], [-5.0, 35.0]]);
     type_into(&mut h, "X from", "200 mm");
     assert!(said(&mut h, "Each side must stay at least 0.01 mm before the opposite one."));
-    type_into(&mut h, "Space", "-1 mm");
+    type_into(&mut h, "section.box_space", "-1 mm");
     assert!(said(&mut h, "Space must be a length of 0 or more."));
     crate::dialogs::cancel(&mut h.app);
 
