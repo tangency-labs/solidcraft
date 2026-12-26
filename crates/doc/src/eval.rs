@@ -42462,18 +42462,33 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
             _ => vec![String::new(); pts.len()],
         };
         let own = ModelState { bodies: st.bodies.iter().filter(|b| doc.model_body_component(b) == comp).cloned().collect(), ..ModelState::default() };
-        let mut names: Vec<String> = on_named
-            .into_iter()
-            .zip(&pts)
-            .enumerate()
-            .map(|(slot, (name, p))| {
-                if !name.is_empty() {
-                    return name;
+        let mut names = on_named;
+        // A point left unnamed is named on its own component's bodies, then on every body: each
+        // in one call for all such points (#28832), as each point is named on its own.
+        for scope in [&own, st] {
+            let open: Vec<(usize, Vec3)> = names
+                .iter()
+                .zip(&pts)
+                .enumerate()
+                .filter(|(slot, (name, _))| name.is_empty() && !kind.thread_face_slot(*slot))
+                .map(|(slot, (_, p))| (slot, *p))
+                .collect();
+            if open.is_empty() {
+                continue;
+            }
+            let at: Vec<Vec3> = open.iter().map(|(_, p)| *p).collect();
+            for ((slot, _), name) in open.into_iter().zip(crate::naming::face_names_at(scope, &at)) {
+                if let Some(slot) = names.get_mut(slot) {
+                    *slot = name;
                 }
-                let name = slot_face_name(kind, slot, &own, *p);
-                if name.is_empty() { slot_face_name(kind, slot, st, *p) } else { name }
-            })
-            .collect();
+            }
+        }
+        for (slot, (name, p)) in names.iter_mut().zip(&pts).enumerate() {
+            if name.is_empty() && kind.thread_face_slot(slot) {
+                let own_name = slot_face_name(kind, slot, &own, *p);
+                *name = if own_name.is_empty() { slot_face_name(kind, slot, st, *p) } else { own_name };
+            }
+        }
         // Offset Faces on every piece of a split face names the face itself, so the list follows
         // it when an edit changes its pieces (#29170).
         if matches!(kind, FeatureKind::OffsetFace { .. }) {
