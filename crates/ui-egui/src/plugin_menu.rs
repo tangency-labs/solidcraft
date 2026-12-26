@@ -1104,13 +1104,17 @@ fn individually_pinned(app: &SolveApp, plugin: &Listed, entry: &solidcraft_engin
 /// Explicit menus replace only their own entries. Without declarations, the menu's original
 /// order, labels and individual buttons are preserved. Empty on the web build.
 pub(crate) fn ribbon_buttons(app: &SolveApp) -> Vec<RibbonButton> {
+    ribbon_buttons_for_tab(app, "MODEL")
+}
+
+pub(crate) fn ribbon_buttons_for_tab(app: &SolveApp, tab: &str) -> Vec<RibbonButton> {
     if cfg!(target_arch = "wasm32") {
         return Vec::new();
     }
     let mut buttons = Vec::new();
     for plugin in app.plugin_menu.listed.iter().filter(|p| shown(app, p)) {
         // A live-screen plugin's button opens its screen's menu (on Face, Stop).
-        if let Some(spec) = &plugin.screen {
+        if let Some(spec) = plugin.screen.as_ref().filter(|_| tab == "MODEL") {
             buttons.push(RibbonButton {
                 id: format!("{RIBBON_GROUP_PREFIX}{}:{SCREEN_GROUP}", plugin.id),
                 label: spec.title.clone(),
@@ -1120,6 +1124,9 @@ pub(crate) fn ribbon_buttons(app: &SolveApp) -> Vec<RibbonButton> {
             });
         }
         for (index, group) in plugin.ribbon_groups.iter().enumerate() {
+            if !group.tab.as_deref().unwrap_or("MODEL").eq_ignore_ascii_case(tab) {
+                continue;
+            }
             let icon = group.icon.as_ref().and_then(|path| plugin.images.get(path)).map_or(crate::plugin_images::GENERIC, String::as_str);
             buttons.push(RibbonButton {
                 id: format!("{RIBBON_GROUP_PREFIX}{}:{index}", plugin.id),
@@ -1129,9 +1136,17 @@ pub(crate) fn ribbon_buttons(app: &SolveApp) -> Vec<RibbonButton> {
                 description: None,
             });
         }
+        if tab != "MODEL" {
+            continue;
+        }
         for entry in &plugin.entries {
             let grouped = plugin.ribbon_groups.iter().any(|group| group.entries.contains(&entry.name));
-            if entry.host_ui == Some(false) {
+            if entry.host_ui == Some(false)
+                || plugin
+                    .ribbon_groups
+                    .iter()
+                    .any(|group| group.tab.as_deref().is_some_and(|tab| tab.eq_ignore_ascii_case("MODEL")) && group.entries.contains(&entry.name))
+            {
                 continue;
             }
             if (grouped || !entry_shows_in_model_group(entry) || !listed_in_menus(plugin, entry)) && !individually_pinned(app, plugin, entry) {

@@ -7001,6 +7001,74 @@ fn every_plugin_dialog_message_has_text() {
     assert!(missing.is_empty(), "no text for {missing:?}");
 }
 
+#[test]
+fn ribbon_group_in_assemble_is_one_dropdown_without_individual_buttons() {
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    let mut plugin = grouped_gears();
+    plugin.ribbon_groups = serde_json::from_value(json!([
+        {"label":"Gears","tab":"Assemble","entries":["bevel","spur","inspect"]}
+    ]))
+    .unwrap();
+    app.plugin_menu.listed = vec![plugin];
+    let buttons = ribbon_buttons_for_tab(&app, "ASSEMBLE");
+    assert_eq!(buttons.len(), 1);
+    assert_eq!(buttons[0].id, "plugin_group:gears:0");
+    assert_eq!(buttons[0].label, "Gears");
+    let rows = ribbon_group_rows(&app, &buttons[0].id);
+    let entries: Vec<_> = rows.iter().filter(|row| !row.is_sep() && row.children.is_empty()).map(|row| row.id.as_str()).collect();
+    assert_eq!(entries, ["entry:0:1", "entry:0:0", "entry:0:2"]);
+    assert!(ribbon_buttons(&app).is_empty());
+    app.plugin_menu.listed[0].ribbon_groups[0].tab = None;
+    assert_eq!(ribbon_buttons(&app).len(), 1);
+    assert!(ribbon_buttons_for_tab(&app, "ASSEMBLE").is_empty());
+}
+
+#[test]
+fn ribbon_group_tab_suppresses_entry_slot_buttons_after_discovery() {
+    let mut h = crate::scenario::Harness::new();
+    let root = h.dir.join("group-tab");
+    let package = root.join("gears");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(package.join("entry.wasm"), []).unwrap();
+    std::fs::write(
+        package.join("plugin.json"),
+        json!({
+            "id":"gears", "name":"Gears", "version":"1", "capabilities":["commands@0.1"],
+            "runtime": {"module":"entry.wasm", "commands":[],
+                "entries":[
+                    {"name":"spur", "slots":[{"kind":"ribbon","name":"Assemble"}, {"kind":"ribbon","name":"Inspect"}]},
+                    {"name":"bevel", "slots":[{"kind":"ribbon","name":"Assemble"}]},
+                    {"name":"rack", "slots":[{"kind":"ribbon","name":"Assemble"}]}
+                ],
+                "ribbon_groups":[{"label":"Gears", "tab":"Assemble", "entries":["spur","bevel","rack"]}]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    h.app.session.plugin_state.plugins_dir = Some(root);
+    crate::plugin_slots::invalidate(&mut h.app);
+    crate::plugin_slots::refresh(&mut h.app);
+    crate::plugin_slots::wait_for_discovery(&mut h.app);
+    crate::plugin_menu::ensure_listed(&mut h.app);
+    assert_eq!(ribbon_buttons_for_tab(&h.app, "ASSEMBLE").len(), 1);
+    assert!(ribbon_buttons(&h.app).is_empty());
+    crate::test_support::frame(&h.ctx, egui::RawInput::default(), |ui| {
+        assert!(crate::plugin_slots::ribbon_groups(&h.app, ui, "ASSEMBLE").is_empty());
+        let inspect = crate::plugin_slots::ribbon_groups(&h.app, ui, "INSPECT");
+        assert_eq!(inspect.len(), 1);
+        assert_eq!(inspect[0].entries.len(), 1);
+        assert_eq!(inspect[0].entries[0].command, "gears.spur");
+    });
+}
+
+#[test]
+fn ribbon_group_tab_names_match_the_host_design_tabs() {
+    let host: Vec<_> = crate::workspace::choosable_tabs().chain(["SKETCH"]).map(str::to_ascii_uppercase).collect();
+    let manifest: Vec<_> = craft_plugin::DESIGN_RIBBON_TABS.iter().map(|tab| tab.to_ascii_uppercase()).collect();
+    assert_eq!(manifest, host);
+}
+
 /// A plugin preview waits for its inputs to stand still on the clock the frames are drawn on, not
 /// the wall clock (#34316): a scripted run settles in the same frames however loaded the machine
 /// is, and an open plugin dialog at rest stops redrawing. On the wall clock the wait outlived the

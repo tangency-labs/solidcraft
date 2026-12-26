@@ -558,8 +558,8 @@ by adding `ribbon_groups` to its `runtime`:
 This gives one **Gears** ribbon button with a drop-down listing `spur`, `bevel` and `worm` in
 that order, and an individual button for `inspect`. Clicking either the button or its arrow opens
 the menu; choosing an entry opens its usual input dialog. Opening the menu runs no plugin code.
-Menu rows use each entry's usual title and icon. Entries that a user pinned individually to the
-ribbon keep their own button as well as their place in the group menu.
+Menu rows use each entry's usual title and icon. Without `tab`, entries that a user pinned
+individually to the ribbon keep their own button as well as their place in the group menu.
 
 The Plugins menu (the one the ribbon's **Plugins** group label opens) follows the same groups:
 in the plugin's submenu, each group is a nested submenu with the group's label and its entries in
@@ -568,9 +568,9 @@ declaration order, and entries in no group stay listed flat after them. There is
 setting: `ribbon_groups` is the one way to declare groups.
 
 `ribbon_groups` is optional; omitting it or declaring `[]` preserves the existing ribbon and
-menu behaviour. It affects only the Model tab's Plugins buttons and the grouping inside each
-plugin's Plugins submenu: every entry stays in the Plugins menu, and declared File/Help items,
-other ribbon-tab slots and programmatic command ids remain available as before.
+menu behaviour. Without `tab`, a group keeps the Model tab behaviour shown above.
+Every entry stays in the Plugins menu, and declared File/Help items and programmatic command ids
+remain available as before.
 Several groups are allowed and appear in declaration order, followed by individual entries.
 Each group has:
 
@@ -579,12 +579,24 @@ Each group has:
 - `icon` (optional): a package-relative `.svg` path, following the same path rules, size limit,
   SVG subset and theme palette as [entry icons](#icons-and-pictures). A missing or
   invalid SVG falls back to the generic plugin icon; an unsafe or malformed path is refused.
+- `tab` (optional): the Design ribbon tab id or label, for example `"Assemble"`,
+  `"Weldments"` or `"Sheet Metal"`. The named tab gets one drop-down button for the group;
+  the grouped entries have no separate buttons in that tab, even if their slots name it.
+  An unknown tab refuses the plugin with the group label, tab and valid tab names.
 - `entries`: 1 to 32 names from this plugin's `runtime.entries`, in menu order. Use the local
   entry name (`spur`), without the plugin id. A `"-"` between two names draws a separator line
   between their rows, as in `["spur", "bevel", "-", "worm"]`. It is drawn in the group's ribbon
   menu and in its Plugins submenu, and it does not count towards the 32. When an entry beside a
   separator is left out of a menu, the line is left out too, so a menu never starts or ends with
   one or shows two together.
+
+For example, this group places three entries behind **Gears** on **Assemble**:
+
+```json
+"ribbon_groups": [
+  {"label": "Gears", "tab": "Assemble", "entries": ["spur", "bevel", "worm"]}
+]
+```
 
 At most 32 groups are accepted. Unknown entry names, empty groups, duplicate labels, repeated
 entry names within a group, entries included in more than one group and a separator that is

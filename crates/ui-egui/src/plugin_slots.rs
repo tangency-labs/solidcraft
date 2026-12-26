@@ -123,16 +123,22 @@ fn declared(plugin: &plugins::Plugin) -> Vec<Item> {
     let mut items = Vec::new();
     for entry in &plugin.entries {
         for slot in &entry.slots {
-            let (slot, slot_label) = match slot {
-                UiSlot::Menu { name, label } => {
-                    let Some(name) = menu_name(name) else { continue };
-                    (Slot::Menu(name), label.as_deref())
-                }
-                UiSlot::Ribbon { name, label, .. } => {
-                    let Some(name) = ribbon_name(name) else { continue };
-                    (Slot::Ribbon(name), label.as_deref())
-                }
-            };
+            let (slot, slot_label) =
+                match slot {
+                    UiSlot::Menu { name, label } => {
+                        let Some(name) = menu_name(name) else { continue };
+                        (Slot::Menu(name), label.as_deref())
+                    }
+                    UiSlot::Ribbon { name, label, .. } => {
+                        let Some(name) = ribbon_name(name) else { continue };
+                        if plugin.ribbon_groups.iter().any(|group| {
+                            group.tab.as_deref().is_some_and(|tab| tab.eq_ignore_ascii_case(name)) && group.entries.contains(&entry.name)
+                        }) {
+                            continue;
+                        }
+                        (Slot::Ribbon(name), label.as_deref())
+                    }
+                };
             let command = format!("{}.{}", plugin.id, entry.name);
             if solidcraft_engine::find_command(&command).is_some() {
                 continue;

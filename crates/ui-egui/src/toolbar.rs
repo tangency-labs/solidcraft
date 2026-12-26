@@ -2136,7 +2136,7 @@ impl<'n> RibbonPanels<'n> {
         let exit = panels
             .last()
             .is_some_and(|p| children(p.section).iter().any(|s| matches!(s.kind, NodeKind::ActionSet { purpose: ActionSetPurpose::Exit, .. })));
-        let all = if tab == "MODEL" { crate::plugin_menu::ribbon_buttons(app) } else { Vec::new() };
+        let all = crate::plugin_menu::ribbon_buttons_for_tab(app, tab);
         // Declared plugin group buttons remain as upstream; only individual commands
         // use the personal unpinned list.
         let buttons: Vec<_> =
