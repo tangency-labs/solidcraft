@@ -115,6 +115,9 @@ enum Part {
 /// What a body's cut faces in one plane of the section are found from.
 #[derive(Clone, Debug)]
 struct Cut {
+    /// The body's name: two placements of a part in one place share their shape, and each has cut
+    /// faces of its own.
+    name: String,
     body: Body,
     feature: u64,
     /// The plane they lie in.
@@ -125,7 +128,11 @@ struct Cut {
 
 impl Cut {
     fn same(&self, other: &Cut) -> bool {
-        self.at == other.at && self.others == other.others && self.feature == other.feature && self.body.same_shape(&other.body)
+        self.name == other.name
+            && self.at == other.at
+            && self.others == other.others
+            && self.feature == other.feature
+            && self.body.same_shape(&other.body)
     }
 
     /// Every cut face, or why the body has none that can be found exactly.
@@ -176,7 +183,6 @@ impl Cache {
 #[derive(Clone, Debug)]
 pub struct CutFaceWork {
     cut: Cut,
-    body: String,
     point: Vec3,
     part: Part,
     cache: Cache,
@@ -191,7 +197,7 @@ impl CutFaceWork {
             Some(slot) => slot.get_or_init(|| self.cut.faces()).clone(),
             None => self.cut.faces(),
         };
-        let faces = faces.map_err(|e| format!("the cut face of `{}` can't be found: {e}", self.body))?;
+        let faces = faces.map_err(|e| format!("the cut face of `{}` can't be found: {e}", self.cut.name))?;
         let face = self.pick(&faces).ok_or_else(|| self.nothing_there())?;
         face.sheet()?;
         Ok(face)
@@ -210,7 +216,7 @@ impl CutFaceWork {
     }
 
     fn nothing_there(&self) -> String {
-        let Self { body, .. } = self;
+        let body = &self.cut.name;
         match self.part {
             Part::Face => format!("the section doesn't cut `{body}` at the picked point"),
             Part::Edge => format!("no cut face of `{body}` has an edge at the picked point"),
@@ -290,8 +296,8 @@ impl Session {
         if b.body.is_surface() {
             return Err(format!("`{body}` is an open body: its cut encloses no area"));
         }
-        let cut = Cut { body: b.body.clone(), feature: b.feature, at, others };
-        Ok(CutFaceWork { cut, body: body.to_string(), point, part, cache: self.cut_faces.clone() })
+        let cut = Cut { name: body.to_string(), body: b.body.clone(), feature: b.feature, at, others };
+        Ok(CutFaceWork { cut, point, part, cache: self.cut_faces.clone() })
     }
 
     /// A picked cut face, cutting its body when that isn't done yet.

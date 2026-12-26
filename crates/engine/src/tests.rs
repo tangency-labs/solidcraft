@@ -6035,6 +6035,24 @@ fn a_thin_rings_cut_edges_are_not_mixed_up() {
     assert!(mixed_up > 0, "the display lines tell the rims apart here: a poor test");
 }
 
+/// Two placements of a part in the very same place have a cut face each (#40181): both are picked,
+/// and measured as two faces that touch, not as one.
+#[test]
+fn the_cut_faces_of_two_placements_in_one_place_are_two() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 40, "height": 25, "corner": [0, 0, 0], "body_name": "Block"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Part"}));
+    run(&mut s, "inspect.section", json!({"plane": "XZ", "at": 20}));
+    let names: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    let [one, two] = &names[..] else { panic!("two placements: {names:?}") };
+    let cut = |body: &str, x: f64| json!({"type": "cut_face", "body": body, "plane": 1, "point": [x, 20.0, 5.0]});
+    run(&mut s, "select.set", json!({"items": [cut(one, 5.0), cut(two, 5.0), cut(two, 15.0)]}));
+    assert_eq!(json!(s.selection), json!([cut(one, 5.0), cut(two, 5.0)]));
+    let r = s.measure_items(&s.selection);
+    assert_eq!((r["items"].as_array().map(Vec::len), r["distance_mm"].as_f64()), (Some(2), Some(0.0)), "{r}");
+}
+
 /// A cancelled request that asks for a cut face, an agent's say, leaves no error in its place
 /// (#6620): the next one to ask gets the face.
 #[test]
