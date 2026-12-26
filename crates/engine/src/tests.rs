@@ -2797,6 +2797,7 @@ mod graze_corner_intersect_saved;
 mod graze_side_saved;
 mod groove_a_hair_beside_a_disc;
 mod grown_dome_flat_cap_saved;
+mod held_body_names;
 mod hole_across_two_breaks_saved;
 mod hollow_ball_trimmed_block_saved;
 mod import_component;
@@ -2852,7 +2853,6 @@ mod offset_side_beside_foot_round;
 mod offset_two_bosses_saved;
 mod one_edge_spline_cuts;
 #[cfg(not(target_arch = "wasm32"))]
-mod held_body_names;
 mod openusd;
 mod patch_half_discs_saved;
 mod patch_plate_plug_saved;
