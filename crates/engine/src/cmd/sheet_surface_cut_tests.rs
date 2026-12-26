@@ -660,6 +660,23 @@ fn a_box_beside_another_along_a_bend_takes_its_share_of_the_bend() {
     assert!((exact_volume(&old) - 12558.7954).abs() < 1e-3, "rebuilt: {}", exact_volume(&old));
 }
 
+/// The second of two boxes along a bend can leave a strip of the flange beside the first, loose at
+/// the sheet's side. It stays, also where it is narrower than the sheet is thick, as a bore's band
+/// past a panel's face is. 2 mm sheet, inside radius 3, the flange's flat from z 5 to 30.
+#[test]
+fn a_narrow_strip_of_the_flange_beside_two_cuts_stays() {
+    let each_mm = PI / 4.0 * (5.0_f64.powi(2) - 3.0_f64.powi(2));
+    for (strip, low) in [(0.3, 5.0), (0.3, 10.0), (2.0, 5.0), (2.0, 10.0), (5.0, 5.0)] {
+        let mut s = bend_of(2.0, 0.44, 3.0);
+        let whole = exact_volume(&s);
+        for [from, to, top] in [[0.0, strip + 18.0, low], [strip, strip + 30.0, 30.0]] {
+            run(&mut s, "solid.box", json!({"corner": [from, -5, -10], "length": to - from, "width": 10, "height": top + 10.0, "operation": "cut"}));
+        }
+        let want = whole - (strip + 30.0) * each_mm - 30.0 * 25.0 * 2.0 - strip * (low - 5.0) * 2.0;
+        assert!((exact_volume(&s) - want).abs() < 1e-3, "{strip} wide from {low}: {} vs {want}", exact_volume(&s));
+    }
+}
+
 /// Two box cuts side by side along a bend and then a hole through it that ends at their edge,
 /// saved by 0.72.0 (`sheet-hole-after-two-boxes-*.sc`). They open as saved and every step builds.
 /// The first is built again as it was saved; it has a wall parted from the plate by its cuts, two

@@ -2535,8 +2535,10 @@ fn shadow_step<T, E: std::fmt::Display>(r: std::result::Result<T, E>) -> std::re
 /// face merges with it, so the shadow includes that panel even though the panel is still there
 /// (#34075). Where both faces still show a piece of the shadow, and that piece is the whole of
 /// what they show, it is the panel, however narrow, and it goes. A bore along the panel is only
-/// a thin band past either face, no wider than the sheet is thick, and that band stays. A bend
-/// the shadow squared through is not a panel face, and stays. A panel the shadow only shares an
+/// a thin band past either face, no wider than the sheet is thick, and that band stays. A loose
+/// piece of the panel (a strip of a flange beside an older cut) can be as thin: it goes where
+/// its metal stands through the thickness, which a bore's band never does. A bend the shadow
+/// squared through is not a panel face, and stays. A panel the shadow only shares an
 /// edge with is left alone: cutting it out would rewrite the shadow's loops. A region step that
 /// cannot be worked out leaves the shadow as it was; a cancel still fails the cut.
 #[allow(clippy::too_many_arguments)]
@@ -2583,6 +2585,14 @@ fn without_surviving_panels(
             // twice the area over the perimeter is that width.
             let whole = area(&seen) - area(&overlap) <= slack;
             if !whole && 2.0 * area(&overlap) <= t * perimeter(&overlap).max(1.0) {
+                for (piece, laid) in seen.iter().zip(flat) {
+                    let beside = shadow_step(planar_regions_boolean(std::slice::from_ref(&laid), through, BoolOp::Cut, tol))?;
+                    if area(&beside) <= tol * 10.0 * perimeter(std::slice::from_ref(piece)).max(1.0)
+                        && stands(now, piece, frame, t).map_err(ShadowStep::Cancel)?
+                    {
+                        keep.push(laid);
+                    }
+                }
                 continue;
             }
             keep.extend(flat);
@@ -2601,6 +2611,9 @@ fn without_surviving_panels(
 
 /// How deep a fiber of a bend is looked at, in thicknesses: just within both faces, and between.
 const DEPTHS: [f64; 9] = [0.5, 0.001, 0.999, 0.125, 0.25, 0.375, 0.625, 0.75, 0.875];
+
+/// The grid of fibers over a stretch: along the longer way of its box and across it.
+const STRETCH_GRID: (u32, u32) = (64, 7);
 
 /// A fiber of a bend: its place in the flat, and its points in the body before the cut, at
 /// [`DEPTHS`].
@@ -2633,11 +2646,18 @@ impl Stretch {
     }
 }
 
+/// Whether the metal of `region` of the flat panel in `frame` stands whole through its thickness
+/// in `body`, by the fibers of a grid over it. A cancel fails.
+fn stands(body: &Body, region: &Region2, frame: &Rigid3, t: f64) -> std::result::Result<bool, String> {
+    let b = loop_box(&region.outer);
+    let grid = cad_geom::sketch::points_over(b.min, b.max, STRETCH_GRID).into_iter().filter(|p| region_holds(region, *p));
+    let fibers: Vec<Fiber> = grid.map(|p| (p, DEPTHS.map(|d| frame.point(Vec3::new(p.x, p.y, d * t))))).collect();
+    Ok(!fibers.is_empty() && Stretch::standing(fibers.iter(), body)?.is_some_and(|whole| whole.len() == fibers.len()))
+}
+
 /// The stretches of bends among the flat's `pieces` that the regions `across` of the flat reach,
 /// by their boxes.
 fn stretches(sk: &SurfaceSheet, dev: &Development, fold: Option<&Fold>, pieces: &[(Piece, Region2)], across: &[Region2], t: f64) -> Vec<Stretch> {
-    // Along the longer way of a stretch's box and across it.
-    const GRID: (u32, u32) = (64, 7);
     let boxes: Vec<_> = across.iter().map(|r| loop_box(&r.outer)).collect();
     let mut out = Vec::new();
     for (k, (piece, region)) in pieces.iter().enumerate() {
@@ -2654,7 +2674,7 @@ fn stretches(sk: &SurfaceSheet, dev: &Development, fold: Option<&Fold>, pieces: 
             None => None,
         };
         let at = |p: Vec2, w: f64| bent.map_or_else(|| sk.flat.point(Vec3::new(p.x, p.y, w)), |b| b.point(p, w));
-        let grid = cad_geom::sketch::points_over(b.min, b.max, GRID).into_iter().filter(|p| region_holds(region, *p));
+        let grid = cad_geom::sketch::points_over(b.min, b.max, STRETCH_GRID).into_iter().filter(|p| region_holds(region, *p));
         out.push(Stretch { bend: names(sk, pieces, &BTreeSet::from([k])), fibers: grid.map(|p| (p, DEPTHS.map(|d| at(p, d * t)))).collect() });
     }
     out
