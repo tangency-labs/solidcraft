@@ -26,7 +26,7 @@ use solidcraft_geom::{Aabb2, EPS};
 use super::CommandSpec;
 use crate::drawing_dimension_paper::{path_over, shares_area};
 use crate::drawing_scene::{SheetObject, SheetScene, Status as ViewStatus, TableState, ViewState};
-use crate::drawing_view::Room;
+use crate::drawing_view::{Room, turned_into};
 use crate::params::bad;
 use crate::schema::drawing_check::{
     CheckParams, CheckResult, CheckedKind, CheckedObject, Coverage, CoverageState, Finding, FindingKind, KindCount, SheetRecords, StateCount,
@@ -199,13 +199,6 @@ fn on_sheet(d: &Drawing, sheet: u64, shown: SheetScene) -> Result<Vec<Finding>> 
         }
     }
     Ok(out)
-}
-
-/// Whether one of views `a` and `b` is a section turned into the other: it is drawn over its parent
-/// on purpose.
-fn turned_into(d: &Drawing, a: u64, b: u64) -> bool {
-    let within = |view: u64, parent: u64| d.is_revolved(view) && d.view(view).and_then(|v| v.kind.parent()) == Some(parent);
-    within(a, b) || within(b, a)
 }
 
 /// Whether `item` of a dimension lies over `area`: a straight piece of its lines passes inside it, or

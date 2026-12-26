@@ -955,6 +955,13 @@ pub fn not_cut_yet(view: &ResolvedView) -> Option<&'static str> {
     (view.visual_style.value.is_shaded() || view.reference_style.value.is_shaded()).then_some("not supported yet: a shaded section view")
 }
 
+/// Whether one of views `a` and `b` is a section turned into the other: it is drawn over its parent
+/// on purpose.
+pub(crate) fn turned_into(d: &Drawing, a: u64, b: u64) -> bool {
+    let within = |view: u64, parent: u64| d.is_revolved(view) && d.view(view).and_then(|v| v.kind.parent()) == Some(parent);
+    within(a, b) || within(b, a)
+}
+
 /// Why section view `id` of `drawing` cuts nothing, if it doesn't (#19405): its cutting line, carried
 /// on past its ends, crosses none of the parts its parent shows, so the exact cut ([`measured`])
 /// hatches nothing and keeps each part whole or takes it all away. A section is refused for it as

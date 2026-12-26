@@ -7091,7 +7091,8 @@ fn a_cut_only_section_marks_the_holes_in_its_cut_faces() {
 
 /// A section of its cut faces alone marks the circle the cut leaves of a round wall, whose radius need not
 /// be a rim's: a countersink narrowing from radius 6 to 3 over 3 mm has 4.5 halfway down, and the point of
-/// its hole, 2 mm deep, has 1.5 halfway though its cone has only one rim.
+/// its hole, 2 mm deep, has 1.5 halfway though its cone has only one rim. Center Mark names a model edge, so it
+/// is offered only the circle of a wall whose rims are the same circle.
 #[test]
 fn a_cut_only_section_marks_a_cone_with_its_radius_at_the_cut() {
     let mut s = block();
@@ -7116,7 +7117,47 @@ fn a_cut_only_section_marks_a_cone_with_its_radius_at_the_cut() {
         for ((center, r), wanted) in found.iter().zip(radius) {
             assert!((center.y - 20.0).abs() < 1e-9 && (center.z - 10.0).abs() < 1e-9 && (r - wanted).abs() < 1e-9, "at {x}: {found:?}");
         }
+        // A click takes the bore's circle, whose rims are as wide, and never a cone's, whose rims are not.
+        let d = s.drawing(CMD).unwrap().clone();
+        let on = crate::drawing_view::view_on_sheet(&s, &d, id, true, CMD).unwrap();
+        let on_circle = on.centre + on.frame.to_paper(Vec3::new(x, 20.0, 10.0)) + Vec2::new(0.0, radius.unwrap_or(3.0));
+        let picked = crate::drawing_scene::lines_at(&mut s, d.sheets[0].id, on_circle, 0.2, true).unwrap();
+        let sources: Vec<_> = picked.iter().map(|line| (line.view, line.source)).collect();
+        if x == 10.0 {
+            assert!(matches!(sources[..], [(view, solidcraft_kernel::hlr::Source::Silhouette { .. })] if view == id), "at {x}: {sources:?}");
+        } else {
+            assert!(sources.is_empty(), "at {x}: {sources:?}");
+        }
+        // The next section lies over this one's place: take it back, with its marks.
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.drawing(CMD).unwrap().views.len(), 1);
     }
+}
+
+/// A revolved section and the view it lies on are picked through each other: the block's 50 x 20 section lies
+/// over the step at x = 60 in the front view, whose edge is picked where the section has no line, and the
+/// section's own side is picked as before. Two views that only happen to overlap stay as they are.
+#[test]
+fn a_revolved_section_leaves_the_lines_under_it_to_pick() {
+    let mut s = block();
+    let step = json!({"length": 40, "width": 50, "height": 10, "corner": [60, 0, 10], "operation": "cut", "targets": ["Block"]});
+    run(&mut s, "solid.box", step);
+    run(&mut s, "drawing.create", json!({}));
+    let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [100, 150]}));
+    let p = json!({"parent": ids::encode(front), "line": cutting("full", json!([[50, -10], [50, 30]]), "right"), "cut_only": "revolved"});
+    let (_, section) = create(&mut s, SECTION, p);
+    let sheet = s.drawing(CMD).unwrap().sheets[0].id;
+    // Paper is at x + 50 and z + 140: the step's upright edge at (110, 155), the section's side at (75, 145).
+    for (at, view) in [(Vec2::new(110.0, 155.0), front), (Vec2::new(75.0, 145.0), section)] {
+        let picked = crate::drawing_scene::line_at(&mut s, sheet, at, 0.2).unwrap();
+        assert!(picked.as_ref().is_some_and(|line| line.view == view), "{at:?}: {picked:?}");
+        assert_eq!(crate::drawing_scene::line_shown_at(&mut s, sheet, at, 0.2).unwrap(), picked, "{at:?}");
+    }
+    run(&mut s, "edit.undo", json!({}));
+    create(&mut s, BASE, json!({"sheet": "Sheet 1", "view": "right", "scale": "1:1", "position_mm": [100, 150]}));
+    assert!(s.drawing(CMD).unwrap().views.iter().all(|v| v.id != section));
+    assert_eq!(crate::drawing_scene::line_at(&mut s, sheet, Vec2::new(110.0, 155.0), 0.2).unwrap(), None);
 }
 
 /// A cutting line as `drawing.view.section` and `drawing.view.edit` take it.

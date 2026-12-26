@@ -702,6 +702,16 @@ enum LineFor {
     Cut,
 }
 
+/// Where and how [`lines_in`] picks.
+#[derive(Clone, Copy)]
+struct LinePick {
+    point_mm: Vec2,
+    band_mm: f64,
+    draw: bool,
+    pick: LineFor,
+    only_first: bool,
+}
+
 /// [`line_at`], drawing the sheet's views out of date first when `draw`, else leaving them out.
 fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool, pick: LineFor) -> Result<Option<LineHit>> {
     Ok(lines_in(s, sheet, point_mm, band_mm, draw, pick, true)?.into_iter().next())
@@ -715,7 +725,8 @@ pub fn lines_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw:
 }
 
 /// Picked for a [`LineFor::Dimension`], the first is the hidden line there, when there is one.
-/// `only_first` leaves out the others.
+/// `only_first` leaves out the others. A revolved section lies over its parent on purpose, so where the
+/// view [`hit`] there has no line in reach, the other of the two is picked through it.
 fn lines_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool, pick: LineFor, only_first: bool) -> Result<Vec<LineHit>> {
     let d = s.drawing(CMD)?.clone();
     let answer = if draw {
@@ -726,16 +737,31 @@ fn lines_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: boo
         extract(s, sheet)?
     };
     let read = |o: &SheetObject| pick != LineFor::Cut || d.cut_only(o.object).is_none();
-    let views: Vec<SheetObject> = answer.objects.iter().filter(|o| o.kind == ObjectKind::View && read(o)).copied().collect();
+    let mut views: Vec<SheetObject> = answer.objects.iter().filter(|o| o.kind == ObjectKind::View && read(o)).copied().collect();
     let Some(view) = hit(&views, point_mm, band_mm).map(|h| h.object) else { return Ok(Vec::new()) };
+    let how = LinePick { point_mm, band_mm, draw, pick, only_first };
+    let lines = lines_on(s, &d, &answer, sheet, view, how)?;
+    if !lines.is_empty() {
+        return Ok(lines);
+    }
+    views.retain(|o| crate::drawing_view::turned_into(&d, view, o.object));
+    match hit(&views, point_mm, band_mm) {
+        Some(through) => lines_on(s, &d, &answer, sheet, through.object, how),
+        None => Ok(lines),
+    }
+}
+
+/// [`lines_in`] on view `view` of sheet `sheet`, as `answer` holds it.
+fn lines_on(s: &Session, d: &Drawing, answer: &SheetView, sheet: u64, view: u64, how: LinePick) -> Result<Vec<LineHit>> {
+    let LinePick { point_mm, band_mm, draw, pick, only_first } = how;
     // Following the pointer, a view out of date has no lines until it is drawn beside the window.
     // A drawing held until it is updated draws nothing meanwhile: there, as for a click, the lines
     // picked are those the view shows, of the model as it was.
-    let drawing_soon = !draw && !held(s, &d) && answer.stale.contains(&view);
+    let drawing_soon = !draw && !held(s, d) && answer.stale.contains(&view);
     if drawing_soon || !answer.views.iter().any(|v| v.view == view && v.status == Status::Drawn) {
         return Ok(Vec::new());
     }
-    let centre = views_on(s, &d, sheet)?.into_iter().find(|(id, ..)| *id == view).map(|(.., centre)| centre);
+    let centre = views_on(s, d, sheet)?.into_iter().find(|(id, ..)| *id == view).map(|(.., centre)| centre);
     let (Some(centre), Some(entry)) = (centre, s.drawing_scenes.views.get(&view)) else { return Ok(Vec::new()) };
     let Drawn { group: Some(group), owners: Some(owners), .. } = &entry.drawn else { return Ok(Vec::new()) };
     // The group is centred on the view, as it was drawn.
