@@ -1,0 +1,1 @@
+split: a split whose Boolean merge touches an edge at its end meets it at one vertex there, without the edge under a hundredth of a millimetre long that some sizes had beside it (#40889)
