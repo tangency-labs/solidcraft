@@ -1223,10 +1223,21 @@ impl Surface {
     /// `InvalidInput` for geometry nested deeper than `MAX_GEOMETRY_NESTING`.
     pub(crate) fn snapshot_copy(&self) -> Result<Self> {
         self.check_evaluation_copy_depth(0)?;
+        Ok(self.snapshot_copy_checked())
+    }
+
+    /// [`Surface::snapshot_copy`] of a surface whose nesting the caller has checked
+    /// ([`Surface::check_evaluation_copy_depth`]).
+    pub(crate) fn snapshot_copy_checked(&self) -> Self {
         let mut copy = self.clone_exact_bounded();
-        copy.cache_slot = CacheSlot::default();
+        copy.start_cache_again();
         copy.notify_identity = self.notify_identity.duplicate_for_snapshot();
-        Ok(copy)
+        copy
+    }
+
+    /// Gives this surface an empty cache slot, as a snapshot's surfaces have.
+    pub(crate) fn start_cache_again(&mut self) {
+        self.cache_slot = CacheSlot::default();
     }
 
     /// Exact recursive copy after the caller has validated the complete geometry graph.

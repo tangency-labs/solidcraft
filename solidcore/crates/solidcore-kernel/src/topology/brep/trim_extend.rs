@@ -17,13 +17,16 @@
 //! A face on a curved surface grows its trim the same way, the plane's straight lines the
 //! surface's geodesics, the surface continued past its box where the new trim needs it
 //! ([`curved`]). Faces of one sheet whose picked edges meet at a corner each move as far as it
-//! takes for both to end on one point of the side they share ([`corner`]).
+//! takes for both to end on one point of the side they share ([`corner`]). How far an edge has round
+//! a closed cylinder before its sheet meets itself again is read off the sheet's boundary
+//! ([`turn`]).
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
 pub mod corner;
 pub mod curved;
 mod ends;
+pub mod turn;
 
 use std::collections::BTreeMap;
 
