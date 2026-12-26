@@ -845,6 +845,12 @@ impl Context {
         Self::with_lent_notifications(k, k.context.metadata_copy(), action)
     }
 
+    /// Whether a crate edit has the callbacks and identity domain on loan
+    /// ([`Context::lend_notify`]): another lend is refused until it ends.
+    pub(crate) const fn notify_is_lent(&self) -> bool {
+        self.identities.lent
+    }
+
     /// Lend the callbacks to the given stand-in, returning them on unwind as well.
     pub(crate) fn with_lent_notifications<T>(
         k: &mut Kernel,
@@ -1039,6 +1045,17 @@ impl Context {
     /// in debug builds when one is already set).
     pub fn set_sys_notify_callback(&mut self, callback: Option<Box<dyn NotifyCallback>>) {
         self.sys_notify_callback = callback;
+    }
+
+    /// Whether any notify observer (`user_notify_callback`, `sys_notify_callback`,
+    /// `metadata_relay`, or a pending candidate notification buffer) would observe a call
+    /// to [`Context::notify_observers`].
+    #[must_use]
+    pub(crate) const fn has_notify_observers(&self) -> bool {
+        self.user_notify_callback.is_some()
+            || self.sys_notify_callback.is_some()
+            || self.metadata_relay.is_some()
+            || self.pending_notifications.is_some()
     }
 
     pub(super) fn notify_observers(&mut self, event: CallbackEvent) {

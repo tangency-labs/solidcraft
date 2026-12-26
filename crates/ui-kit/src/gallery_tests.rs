@@ -2198,6 +2198,10 @@ pub const ELEMENTS: &[Element] = &[
         let (rect, _) = ui.allocate_exact_size(vec2(row_height(), row_height()), egui::Sense::hover());
         icon_button_at(ui, rect, "close", "Close");
     }),
+    element!("icon_toggle_at", |ui, _| {
+        let (rect, _) = ui.allocate_exact_size(vec2(row_height(), row_height()), egui::Sense::hover());
+        icon_toggle_at(ui, rect, "eye", "Show the Browser", true);
+    }),
     element!("mirrored_icon_button_at", |ui, _| {
         let (rect, _) = ui.allocate_exact_size(vec2(row_height(), row_height()), egui::Sense::hover());
         mirrored_icon_button_at(ui, rect, "chevron_right", "Move left");

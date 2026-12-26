@@ -615,6 +615,58 @@ fn a_linked_assembly_counts_only_the_parts_its_configuration_leaves_on() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #33720: suppressing a linked subassembly takes it and every part in it out of each list and the
+/// weight, by hand or by a configuration row; a part this design put into it still counts.
+#[test]
+fn a_suppressed_linked_subassembly_leaves_the_bill_of_materials_with_its_parts() {
+    let dir = scratch("suppressed-link");
+    let (unit, part, parent) = (dir.join("unit.sc"), dir.join("part.sc"), dir.join("parent.sc"));
+    run(&mut assembly(), "file.save", json!({"path": unit}));
+    let mut single = Session::default();
+    run(&mut single, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut single, "file.save", json!({"path": part}));
+
+    let mut host = Session::default();
+    let sub = run(&mut host, "component.insert_design", json!({"path": unit, "structure": true, "name": "SUB"}));
+    run(&mut host, "component.insert_design", json!({"path": part, "name": "PB", "translate": [300, 0, 0]}));
+    let list = |s: &mut Session, levels: &str, show: bool| summary(&run(s, "assembly.bom", json!({"levels": levels, "show_suppressed_parts": show})));
+    let every = ["top", "flat", "all"];
+    let before = every.map(|levels| list(&mut host, levels, false));
+    let pb = vec![(String::new(), "PB".to_string(), 1)];
+    assert_eq!(before[0], [pb[0].clone(), (String::new(), "SUB".into(), 1)]);
+    assert_eq!(before[1], [("PL-100".into(), "Plate".into(), 3), ("PN-040".into(), "Pin".into(), 2), pb[0].clone()]);
+
+    run(&mut host, "timeline.suppress", json!({"features": ["SUB"], "suppressed": true}));
+    assert_eq!(every.map(|levels| list(&mut host, levels, false)), [pb.clone(), pb.clone(), pb.clone()]);
+    assert_eq!(every.map(|levels| list(&mut host, levels, true)), before, "shown as placed");
+    let weighed = run(&mut host, "assembly.bom", json!({"levels": "top", "mass": true}));
+    assert_eq!(weighed["rows"][0]["mass_g"], weighed["total_mass_g"], "{weighed}");
+
+    // Saved and opened again, and switched back on.
+    run(&mut host, "file.save", json!({"path": parent}));
+    let mut back = Session::default();
+    run(&mut back, "doc.open", json!({"path": parent}));
+    assert_eq!(list(&mut back, "flat", false), pb);
+    run(&mut back, "timeline.suppress", json!({"features": ["SUB"], "suppressed": false}));
+    assert_eq!(every.map(|levels| list(&mut back, levels, false)), before);
+
+    // A configuration row that suppresses both inserts leaves nothing.
+    run(&mut back, "config.configure", json!({"features": ["SUB", "PB"]}));
+    run(&mut back, "config.row", json!({"name": "Bare", "values": {"suppress:SUB": true, "suppress:PB": true}}));
+    run(&mut back, "config.activate", json!({"row": "Bare"}));
+    assert_eq!(every.map(|levels| list(&mut back, levels, false)), [vec![], vec![], vec![]]);
+    run(&mut back, "config.activate", json!({"row": "Default"}));
+    assert_eq!(every.map(|levels| list(&mut back, levels, false)), before);
+
+    // A part of this design's own inside the suppressed subassembly is still there.
+    run(&mut host, "component.create", json!({"name": "Extra", "parent": sub["component"]}));
+    run(&mut host, "solid.box", json!({"length": 5, "width": 5, "height": 5, "component": "Extra"}));
+    let extra = (String::new(), "Extra".to_string(), 1);
+    assert_eq!(list(&mut host, "flat", false), [extra.clone(), pb[0].clone()]);
+    assert_eq!(list(&mut host, "top", false), [pb[0].clone(), (String::new(), "SUB".into(), 1)]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #32620: a parent saved before links recorded suppressions has the placements but cannot
 /// tell which parts the source switched off until Update Links reads it, even with no file change.
 #[test]
@@ -1988,6 +2040,65 @@ fn a_body_that_measures_inside_out_has_no_mass() {
     let row = r["rows"].as_array().unwrap().iter().find(|r| r["part_number"] == "FL-1").cloned().unwrap();
     assert_eq!((row["components"].as_array().map(Vec::len), &row["mass_g"]), (Some(2), &Value::Null), "{r}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An open mesh encloses nothing: its facets add up to a figure that changes with where it lies
+/// (here 667, -2,667 and 4,000 mm³), so it has no mass anywhere, as Measure and the mass
+/// properties say. The closed one beside it still weighs its 1,000 mm³.
+#[test]
+fn an_open_mesh_has_no_mass_wherever_it_lies() {
+    let dir = scratch("open-mesh");
+    // A 10 mm cube from (o, o, o), its facets wound outward; the last two are its top.
+    let cube = |name: &str, o: f64, facets: usize| {
+        let c = [[0., 0., 0.], [10., 0., 0.], [10., 10., 0.], [0., 10., 0.], [0., 0., 10.], [10., 0., 10.], [10., 10., 10.], [0., 10., 10.]];
+        let t: [[usize; 3]; 12] =
+            [[0, 2, 1], [0, 3, 2], [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7], [4, 5, 6], [4, 6, 7]];
+        let body: String = t
+            .iter()
+            .take(facets)
+            .map(|t| {
+                let v: String = t.iter().map(|&i| format!("vertex {} {} {}\n", c[i][0] + o, c[i][1] + o, c[i][2] + o)).collect();
+                format!("facet normal 0 0 0\nouter loop\n{v}endloop\nendfacet\n")
+            })
+            .collect();
+        let path = dir.join(format!("{name}.stl"));
+        std::fs::write(&path, format!("solid cube\n{body}endsolid cube\n")).unwrap();
+        path
+    };
+    for o in [0.0, 100.0, -100.0] {
+        let mut s = Session::default();
+        run(&mut s, "file.insert_mesh", json!({"path": cube("Open", o, 10)}));
+        run(&mut s, "file.insert_mesh", json!({"path": cube("Closed", o, 12)}));
+        let r = run(&mut s, "assembly.bom", json!({"mass": true}));
+        assert_eq!(weights(&r), [weight("Closed", "Default", Some(1.29)), weight("Open", "Default", None)], "at {o}: {r}");
+        assert_eq!(r["total_mass_g"], Value::Null, "at {o}: {r}");
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(m["total"]["open_bodies_skipped"], 1, "at {o}: {m}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A full turn of Surface Revolve is a closed surface body, no solid until it is stitched: it
+/// adds no mass, as Measure and the mass properties say. Stitched, it weighs its 21,991 mm³.
+#[test]
+fn a_closed_surface_body_weighs_nothing_until_stitched() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Ring"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [30, 0], "p1": [40, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.revolve", json!({"sketch": "Ring", "axis": "y", "body_name": "Skin"}));
+    assert!(s.model.state().body("Skin").is_some_and(|b| b.is_closed_sheet()));
+    let total = |s: &mut Session| run(s, "assembly.bom", json!({"mass": true}))["total_mass_g"].as_f64().unwrap();
+    // The block alone: 1,000 mm³ at 1.29 g/cm³.
+    let surface = total(&mut s);
+    assert!((surface - 1.29).abs() < 1e-6, "{surface}");
+    let p = run(&mut s, "component.properties", json!({}));
+    assert!((p["total"]["mass_g"].as_f64().unwrap() - surface).abs() < 1e-6, "{p}");
+    run(&mut s, "surface.stitch", json!({"bodies": ["Skin"]}));
+    let stitched = total(&mut s);
+    // And the ring: pi (40² - 30²) 10 mm³.
+    assert!((stitched - 29.658581).abs() < 1e-3, "{stitched}");
 }
 
 /// The bill of materials `request` lists for the design `s` holds, as typed rows.

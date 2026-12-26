@@ -603,7 +603,7 @@ pub(super) fn restore_fixed_profile_handles(app: &mut SolveApp) {
             mesh.normals = normals;
         }
         surface.index = solidcraft_engine::geom::MeshIndex::new(mesh);
-        app.forms_prototype.uploaded = 0;
+        app.forms_prototype.scene_serial = app.forms_prototype.scene_serial.wrapping_add(1);
     }
 }
 pub(super) fn occlusion(app: &SolveApp) -> Option<(&Mesh, &solidcraft_engine::geom::MeshIndex)> {
@@ -700,7 +700,7 @@ fn accept(app: &mut SolveApp, tolerance: f64, mut source: solidcraft_engine::doc
         }
     }
     restore_fixed_profile_handles(app);
-    app.forms_prototype.uploaded = 0;
+    app.forms_prototype.scene_serial = app.forms_prototype.scene_serial.wrapping_add(1);
 }
 pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     #[cfg(not(target_arch = "wasm32"))]
@@ -767,7 +767,7 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         live.accepted_identity = identity.clone();
         live.requested = Some(requested);
         live.placement_reuses = live.placement_reuses.saturating_add(1);
-        app.forms_prototype.uploaded = 0;
+        app.forms_prototype.scene_serial = app.forms_prototype.scene_serial.wrapping_add(1);
     }
     if live.requested != Some(requested) {
         live.error = None;

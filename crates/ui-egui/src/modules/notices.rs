@@ -148,15 +148,21 @@ impl Notices {
         {
             let lifetime = if app.status_sticky_at == Some(*at) { Persistent } else { Lifetime::Timed { ms: crate::notice_host::STATUS_MS } };
             let key = format!("status:{}:{}:{}", app.session.uid, frame.status_revision, at.to_bits());
-            add(&key, Text::User(text.clone()), lifetime, &|n| {
+            let import = crate::prefs::import_limit_notice(app);
+            let offer_settings = import.is_some();
+            add(&key, Text::User(import.unwrap_or_else(|| text.clone())), lifetime, &|n| {
                 if *error {
                     n.severity = Severity::Error;
                 }
-                if app.status_undo {
+                if app.offers_undo() {
                     n.action("undo", message("Undo"), ActionRef::Command { id: "edit.undo".into(), params: Some(serde_json::json!({})) }, None, None);
                 } else {
-                    if app.status_save_sc {
+                    if app.offers_rebuilt() {
+                        n.respond("use_rebuilt", message("cmd.timeline.use_rebuilt"), primary, Some(message("kept_body.use_rebuilt_tip")));
+                    } else if app.offers_save_sc() {
                         n.respond("save", message("document.save_as_sc"), primary, None);
+                    } else if offer_settings {
+                        n.respond("import_settings", message("prefs.open_import_settings"), primary, None);
                     } else if *error && crate::issue_report::toast_offers_report(app) {
                         n.respond("report", message("report.report_action"), None, None);
                     }
@@ -165,7 +171,7 @@ impl Notices {
                 n.dismiss();
             });
         }
-        if let Some(since) = app.computing_since().filter(|_| !(app.preferences.operations_panel && app.operations.rect.is_some())) {
+        if let Some(since) = app.computing_shown_since().filter(|_| !(app.preferences.operations_panel && app.operations.rect.is_some())) {
             let seconds = ((frame.now_ms - since) / 1000.0).floor().max(0.0);
             let text = Text::Msg { id: MessageId("dialog.computing".into()), args: [("seconds".into(), Arg::Text(format!("{seconds:.0}")))].into() };
             add(&format!("computing:{}:{}", app.session.uid, since.to_bits()), text, Persistent, &|n| {
@@ -301,6 +307,7 @@ fn respond(app: &mut SolveApp, id: &NodeId, button: &str) -> Outcome {
         ("wheel_hint", "zoom") => crate::wheel_hint::act(app, crate::wheel_hint::Action::Zoom),
         ("wheel_hint", "never" | "dismiss") => crate::wheel_hint::act(app, crate::wheel_hint::Action::Dismiss),
         ("status", "messages") => app.messages.open = true,
+        ("status", "import_settings") => crate::prefs::open_import_limit(app),
         ("status", "undo") => {
             app.status = None;
             app.status_undo = false;
@@ -309,10 +316,23 @@ fn respond(app: &mut SolveApp, id: &NodeId, button: &str) -> Outcome {
             }
         }
         ("status", "save") => {
+            let offered = app.offers_save_sc();
             app.status = None;
             app.status_save_sc = false;
-            let name = app.session.save_as_name();
-            crate::toolbar::save_as_named(app, &name, solidcraft_engine::io::DESIGN_EXT);
+            if offered {
+                let name = app.session.save_as_name();
+                crate::toolbar::save_as_named(app, &name, solidcraft_engine::io::DESIGN_EXT);
+            }
+        }
+        ("status", "use_rebuilt") => {
+            let offered = app.offers_rebuilt();
+            app.status = None;
+            app.status_use_rebuilt = false;
+            let bodies = std::mem::take(&mut app.status_rebuilt_bodies);
+            let params = if bodies.is_empty() { serde_json::json!({}) } else { serde_json::json!({ "bodies": bodies }) };
+            if offered && app.run_heavy("timeline.use_rebuilt", params).is_ok() {
+                undo = UndoClass::Document;
+            }
         }
         ("status", "report") => {
             crate::notice_host::report_status(app);
@@ -321,6 +341,7 @@ fn respond(app: &mut SolveApp, id: &NodeId, button: &str) -> Outcome {
             app.status = None;
             app.status_undo = false;
             app.status_save_sc = false;
+            app.status_use_rebuilt = false;
             app.status_sticky_at = None;
         }
         ("placement", "dismiss") => app.notice_frame.dismissed_placement = Some(id.clone()),
