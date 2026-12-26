@@ -368,6 +368,7 @@ pub(super) fn body_mass(s: &mut Session, p: &Value) -> Result<Value> {
             doc.massless_bodies.insert(b.clone());
         }
     }
+    crate::cmd::component_link::keep_mass_set_here(s, &bodies);
     Ok(json!({"bodies": bodies, "include": include}))
 }
 

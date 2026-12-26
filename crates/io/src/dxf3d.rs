@@ -78,6 +78,12 @@ pub fn read_dxf_3d_counting(text: &str) -> Result<(Vec<Entity3>, Vec<(String, us
         }
         let layer = body.iter().find(|g| g.0 == 8).map_or_else(|| "0".to_string(), |g| g.1.clone());
         let on = |geom: Geom3| Entity3 { layer: layer.clone(), geom };
+        // Paper space (group 67 of 1: a layout's border and title block) is not the model, as in a
+        // flat import. A paper-space polyline's vertices are passed over below.
+        if num(body, 67) == 1.0 {
+            at = end;
+            continue;
+        }
         match name.as_str() {
             "LINE" => {
                 let a = Vec3::new(num(body, 10), num(body, 20), num(body, 30));
@@ -427,6 +433,18 @@ mod tests {
         let (read, skipped) = read_dxf_3d_counting(&dxf(e)).unwrap();
         assert_eq!(read.len(), 1);
         assert_eq!(skipped, vec![("INSERT".to_string(), 1), ("SPLINE".to_string(), 1), ("TEXT".to_string(), 2)]);
+    }
+
+    /// An entity whose group 67 is 1 is in paper space (a title block, a border), not in the model:
+    /// it is neither drawn nor counted, and a paper-space polyline takes its vertices with it.
+    #[test]
+    fn paper_space_is_no_part_of_the_model() {
+        let border = "0\nLINE\n67\n1\n10\n0\n20\n0\n11\n420\n21\n297\n0\nTEXT\n67\n1\n10\n0\n20\n0\n1\nTITLE\n";
+        let frame = "0\nPOLYLINE\n67\n1\n66\n1\n70\n1\n0\nVERTEX\n67\n1\n10\n0\n20\n0\n0\nVERTEX\n67\n1\n10\n420\n20\n0\n0\nSEQEND\n67\n1\n";
+        let model = "0\nLINE\n67\n0\n10\n0\n20\n0\n30\n0\n11\n1\n21\n0\n31\n5\n";
+        let (read, skipped) = read_dxf_3d_counting(&dxf(&format!("{border}{frame}{model}"))).unwrap();
+        assert_eq!(read.iter().map(|e| points_of(&e.geom)).collect::<Vec<_>>(), [vec![(0.0, 0.0, 0.0), (1.0, 0.0, 5.0)]]);
+        assert!(skipped.is_empty(), "{skipped:?}");
     }
 
     #[test]

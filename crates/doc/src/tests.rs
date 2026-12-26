@@ -4442,15 +4442,27 @@ fn self_referencing_construction_planes_are_errors() {
 
     // Directly its own first side.
     let mut doc = Document::new("selfplane");
-    doc.add_feature(FeatureKind::ConstructionPlane { plane: PlaneRef::Midplane { a: selfref(1), b: xz(), old_frame: false } }, Some("P1")).unwrap();
+    doc.add_feature(
+        FeatureKind::ConstructionPlane { plane: PlaneRef::Midplane { a: selfref(1), b: xz(), old_frame: false, other_bisector: false } },
+        Some("P1"),
+    )
+    .unwrap();
     let mut m = Model::new();
     m.evaluate(&doc);
     assert!(m.results.iter().any(|r| r.error.is_some()), "a plane that is its own side must report an error: {:?}", m.results);
 
     // Two planes that are each other's side.
     let mut doc = Document::new("twoplanes");
-    doc.add_feature(FeatureKind::ConstructionPlane { plane: PlaneRef::Midplane { a: selfref(2), b: xz(), old_frame: false } }, Some("P1")).unwrap();
-    doc.add_feature(FeatureKind::ConstructionPlane { plane: PlaneRef::Midplane { a: selfref(1), b: xz(), old_frame: false } }, Some("P2")).unwrap();
+    doc.add_feature(
+        FeatureKind::ConstructionPlane { plane: PlaneRef::Midplane { a: selfref(2), b: xz(), old_frame: false, other_bisector: false } },
+        Some("P1"),
+    )
+    .unwrap();
+    doc.add_feature(
+        FeatureKind::ConstructionPlane { plane: PlaneRef::Midplane { a: selfref(1), b: xz(), old_frame: false, other_bisector: false } },
+        Some("P2"),
+    )
+    .unwrap();
     let mut m = Model::new();
     m.evaluate(&doc);
     assert!(m.results.iter().any(|r| r.error.is_some()), "a two-plane cycle must report an error: {:?}", m.results);
@@ -4495,6 +4507,7 @@ fn a_midplane_parallel_to_a_world_plane_takes_that_world_planes_frame() {
                     a: Box::new(crate::construct::GeoRef::Face { at: face_at(20.), name: None, body: None }),
                     b: Box::new(crate::construct::GeoRef::Face { at: face_at(0.), name: None, body: None }),
                     old_frame: false,
+                    other_bisector: false,
                 },
             },
             Some("Mid"),
@@ -4529,6 +4542,7 @@ fn a_midplane_between_slightly_tilted_parallel_planes_keeps_its_tilt_and_origin(
                         a: Box::new(crate::construct::GeoRef::Plane { plane: PlaneRef::Construction { feature: a.into(), placement: None } }),
                         b: Box::new(crate::construct::GeoRef::Plane { plane: PlaneRef::Construction { feature: b.into(), placement: None } }),
                         old_frame: false,
+                        other_bisector: false,
                     },
                 },
                 Some("M"),
@@ -4560,6 +4574,7 @@ fn a_midplane_between_slightly_tilted_parallel_planes_keeps_its_tilt_and_origin(
                     a: Box::new(crate::construct::GeoRef::Plane { plane: PlaneRef::Construction { feature: a.into(), placement: None } }),
                     b: Box::new(crate::construct::GeoRef::Plane { plane: PlaneRef::Construction { feature: b.into(), placement: None } }),
                     old_frame: false,
+                    other_bisector: false,
                 },
             },
             Some("M"),
@@ -4584,6 +4599,7 @@ fn a_design_saved_before_the_midplane_frame_change_keeps_its_old_frame() {
         a: Box::new(crate::construct::GeoRef::Plane { plane: PlaneRef::Custom { plane: side } }),
         b: Box::new(crate::construct::GeoRef::Plane { plane: PlaneRef::Custom { plane: other } }),
         old_frame,
+        other_bisector: false,
     };
     let mut doc = Document::new("midplane");
     let mid = doc.add_feature(FeatureKind::ConstructionPlane { plane: midplane(false) }, Some("Mid")).unwrap();
@@ -6476,6 +6492,23 @@ fn a_surface_chamfer_saves_its_up_only_once_it_is_not_z() {
     new["up"] = serde_json::json!([0.0, -1.0, 0.0]);
     let kind: FeatureKind = serde_json::from_value(new.clone()).unwrap();
     assert_eq!(serde_json::to_value(&kind).unwrap()["up"], new["up"]);
+}
+
+/// A Surface Chamfer saves its `reference` only when it names a surface (#32436): a design saved
+/// before reads as upward and writes none.
+#[test]
+fn a_surface_chamfer_saves_its_reference_only_when_it_names_a_surface() {
+    let mut saved = serde_json::json!({"type": "surface_chamfer", "a": {"body": "A", "point": [0, 5, 0]}, "b": {"body": "B", "point": [0, 0, 5]},
+        "distance": "2 mm", "distance2": "1 mm"});
+    let old: FeatureKind = serde_json::from_value(saved.clone()).unwrap();
+    assert!(matches!(old, FeatureKind::SurfaceChamfer { reference: ChamferReference::Upward, .. }) && old.chamfers_by_up());
+    assert!(serde_json::to_value(&old).unwrap().get("reference").is_none());
+    for (word, reference) in [("first", ChamferReference::First), ("second", ChamferReference::Second)] {
+        saved["reference"] = serde_json::json!(word);
+        let kind: FeatureKind = serde_json::from_value(saved.clone()).unwrap();
+        assert!(matches!(kind, FeatureKind::SurfaceChamfer { reference: r, .. } if r == reference) && !kind.chamfers_by_up());
+        assert_eq!(serde_json::to_value(&kind).unwrap()["reference"], saved["reference"]);
+    }
 }
 
 #[test]
@@ -10795,6 +10828,112 @@ fn a_knife_chamfer_saved_before_rebuilds_by_the_ball() {
         } else {
             assert!(m.results[2].error.is_some(), "d {d}: along the faces built past the wall's end");
         }
+    }
+}
+
+/// Point At Center on a flat face (#36683): a face whose whole outer edge is one circle gives the
+/// circle's centre, with a hole off its middle, with the circle drawn as two arcs and with the rim
+/// split into several edges as well. A square face with a round hole, a half-disc and a cylinder's
+/// side have none, and the flat ones say what to pick. An axis through points takes no flat face
+/// as a point.
+#[test]
+fn a_flat_round_face_gives_its_circles_centre() {
+    let mut doc = Document::new("round faces");
+    let solid = |doc: &mut Document, name: &str, kind: serde_json::Value| {
+        add_in(doc, 0, name, kind);
+        doc.features.last_mut().unwrap().body_names = vec![name.into()];
+    };
+    let rod = |x: &str, radius: &str, operation: &str| {
+        let base = [x, "0", "0"];
+        serde_json::json!({"type": "cylinder", "base": base, "axis": [0.0, 0.0, 1.0], "radius": radius, "height": "19", "operation": operation})
+    };
+    solid(&mut doc, "Rod", rod("0", "5", "new_body"));
+    solid(&mut doc, "Drilled", rod("20", "5", "new_body"));
+    add_in(&mut doc, 0, "Hole", rod("22", "1", "cut"));
+    solid(
+        &mut doc,
+        "Block",
+        serde_json::json!({"type": "box", "corner": ["35", "-5", "0"], "length": "10", "width": "10", "height": "19", "operation": "new_body"}),
+    );
+    add_in(&mut doc, 0, "Block hole", rod("40", "2", "cut"));
+    solid(&mut doc, "Split", rod("100", "5", "new_body"));
+    // The side cut in two along XZ, so the rim round each end is several edges.
+    add_in(
+        &mut doc,
+        0,
+        "Split side",
+        serde_json::json!({"type": "split_face", "faces": [[100.0, 5.0, 9.0]], "body": "Split", "plane": {"type": "origin", "name": "XZ"}}),
+    );
+    // Two arcs make one circle about (60, 0); an arc and a line make a half-disc at (80, 0).
+    let mut sketch = Sketch::new();
+    let half = |sketch: &mut Sketch, x: f64| {
+        let ends = [Vec2::new(x + 5.0, 0.0), Vec2::new(x - 5.0, 0.0)];
+        let [a, b] = ends.map(|p| sketch.add_point(p, None).unwrap());
+        sketch.add_arc(Vec2::new(x, 0.0), ends[0], ends[1], [None, Some(a), Some(b)], None).unwrap();
+        (ends, a, b)
+    };
+    let (ends, a, b) = half(&mut sketch, 60.0);
+    sketch.add_arc(Vec2::new(60.0, 0.0), ends[1], ends[0], [None, Some(b), Some(a)], None).unwrap();
+    let (_, a, b) = half(&mut sketch, 80.0);
+    sketch.add_line_pts(b, a, None).unwrap();
+    let drawn = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
+    add_in(
+        &mut doc,
+        0,
+        "Drawn",
+        serde_json::json!({"type": "extrude", "sketch": drawn, "profiles": {"type": "all"}, "extent": {"distance": "19"}, "operation": "new_body"}),
+    );
+
+    // Each point's name and pick, how many loops the face picked has, and where the point stands or
+    // what its refusal says.
+    let pick_edge = "a flat face gives no centre here: pick the round edge instead";
+    let picks = [
+        ("Rod end", [1.0, 1.0, 19.0], 1, Ok([0.0, 0.0, 19.0])),
+        ("Drilled end", [17.0, 0.0, 19.0], 2, Ok([20.0, 0.0, 19.0])),
+        ("Two arcs", [61.0, 1.0, 19.0], 1, Ok([60.0, 0.0, 19.0])),
+        ("Split rim", [101.0, 1.0, 19.0], 1, Ok([100.0, 0.0, 19.0])),
+        ("Square with a hole", [36.0, -4.0, 19.0], 2, Err(pick_edge)),
+        ("Half-disc", [80.0, 2.0, 19.0], 1, Err(pick_edge)),
+        ("Rod side", [5.0, 0.0, 9.0], 1, Err("the face is not a sphere or torus")),
+    ];
+    for (name, at, ..) in &picks {
+        let face = serde_json::json!({"type": "face", "at": at});
+        add_in(&mut doc, 0, name, serde_json::json!({"type": "construction_point", "def": {"type": "center", "of": face}}));
+        add_in(&mut doc, 0, &format!("{name} (vertex)"), serde_json::json!({"type": "construction_point", "def": {"type": "at", "point": face}}));
+    }
+    add_in(
+        &mut doc,
+        0,
+        "Axis",
+        serde_json::json!({"type": "construction_axis", "def": {
+            "type": "two_points", "a": {"type": "face", "at": [1.0, 1.0, 19.0]}, "b": {"type": "point", "p": [9, 9, 0]}}}),
+    );
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    let error = |name: &str| m.results.iter().find(|r| r.name == name).unwrap_or_else(|| panic!("no feature {name}")).error.clone();
+    let st = m.state();
+    for (name, at, count, want) in picks {
+        let at = Vec3::from(at);
+        let face = st.bodies.iter().find_map(|b| Some((b, crate::appearance::face_index_at(b, at)?)));
+        let loops = face.and_then(|(b, face)| b.body.topology().face_edge_loops(face)).unwrap_or_default();
+        assert_eq!(loops.len(), count, "{name}: {loops:?}");
+        assert!(name != "Split rim" || loops.iter().all(|edges| edges.len() > 1), "the rim is in pieces: {loops:?}");
+        for name in [name.to_owned(), format!("{name} (vertex)")] {
+            match want {
+                Ok(centre) => {
+                    assert_eq!(error(&name), None, "{name}");
+                    let feature = doc.find_feature(&name).unwrap().id;
+                    let made = st.construct.iter().find(|c| c.feature == feature).map(|c| &c.geom);
+                    let Some(crate::construct::ConstructGeom::Point(p)) = made else { panic!("{name}: {made:?}") };
+                    assert!(p.dist(Vec3::from(centre)) < 1e-9, "{name}: {p:?}, not {centre:?}");
+                }
+                Err(why) => assert!(error(&name).is_some_and(|e| e.contains(why)), "{name}: {:?}, not {why}", error(&name)),
+            }
+        }
+    }
+    assert!(error("Axis").is_some_and(|e| e.contains(pick_edge)), "{:?}", error("Axis"));
+    for name in ["Rod", "Drilled", "Hole", "Block", "Block hole", "Split", "Split side", "Drawn"] {
+        assert_eq!(error(name), None, "{name}");
     }
 }
 
