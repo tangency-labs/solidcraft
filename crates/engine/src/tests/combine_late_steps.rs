@@ -34,6 +34,28 @@ fn a_plate_that_dips_a_hair_into_its_box_joins_again() {
     assert!(volume.as_ref().is_ok_and(|v| (v - 274.0).abs() < 1e-5), "{volume:?}");
 }
 
+/// A plate whose side runs almost flush with the top of the box cut from it (#41007): 0.032 below it at
+/// the deepest, and above it by 0.000024 at the most from x = 6 on. What is left is the plate above the
+/// box, 0.5 times 33 less the integral of the spline where it is above 0, 0.0000379.
+#[test]
+fn a_plate_almost_flush_with_the_box_cut_from_it_is_cut() {
+    let volume = solidcraft_kernel::rigor::following_designs(|| {
+        volume_of(&[
+            ("sketch.create", json!({"plane": "XY", "name": "S"})),
+            (
+                "sketch.spline.control_knots",
+                json!({"points": [[0.0, -0.002434008802151851], [1.0, -0.002434008802151851], [2.0, 0.0], [3.0, 0.0002977455126412511], [4.0, -0.04853778145930643], [5.0, 0.0], [6.0, 0.0], [7.0, 0.0], [8.0, 3.628486467719941e-05], [9.0, 0.0], [10.0, 0.0], [11.0, 0.0]], "degree": 3, "knots": [0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 9.0, 9.0, 9.0]}),
+            ),
+            ("sketch.line", json!({"points": [[0.0, -0.002434008802151851], [0, 3], [11.0, 3], [11.0, 0.0]]})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "S", "distance": 0.5, "operation": "new", "body_name": "Plate"})),
+            ("solid.box", json!({"corner": [-1, -5, -1], "length": 13, "width": 5, "height": 2.5, "operation": "new", "body_name": "Box"})),
+            ("solid.combine", json!({"target": "Plate", "tools": ["Box"], "operation": "cut"})),
+        ])
+    });
+    assert!(volume.as_ref().is_ok_and(|v| (v - 16.499_981).abs() < 5e-5), "{volume:?}");
+}
+
 /// Beads swept along a helix on a cylinder, one cut and one joined: 0.72.0 built both, and #35339 made
 /// them fail. The volumes are the cylinder's and what the profile sweeps on one side of its wall,
 /// `turns * integral of ((R + x) cos a + (pitch / 2 pi) sin a) dA`, `a` the helix's rise. The path
