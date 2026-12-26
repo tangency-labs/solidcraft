@@ -246,17 +246,19 @@ pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bo
             return false;
         }
     }
-    let r = {
+    crate::documents::sync_close_changes(app);
+    let result = {
         let _language = solidcraft_ui_text::scope(&app.preferences.language);
         app.run(command, params)
     };
     if let Some(path) = &save_as
-        && let Some(folder) = save_as_ended(app, path, r.as_ref().err().map(String::as_str))
-        && let Err(e) = &r
+        && let Some(folder) = save_as_ended(app, path, result.as_ref().err().map(String::as_str))
+        && let Err(e) = &result
     {
         say_try_folder(app, &crate::friendly_error(command, e), &folder);
     }
-    offer_container(app, &r);
+    offer_container(app, &result);
+    crate::documents::close_save_result(app, result.map(|_| ()));
     false
 }
 
@@ -617,6 +619,7 @@ fn take_up_saves(app: &mut SolveApp, wait: bool) {
             return;
         }
     };
+    crate::documents::sync_close_changes(app);
     match finished {
         SaveFinished::Single(outcome) => {
             let mut active_outcome = true;
@@ -669,7 +672,7 @@ fn take_up_saves(app: &mut SolveApp, wait: bool) {
                 report_off_screen(app, command, &r, background_saved_path.as_deref());
             }
             if active_outcome {
-                crate::documents::saved_for_close(app);
+                crate::documents::close_save_result(app, r.map(|_| ()));
             }
         }
         SaveFinished::All { outcomes, skipped } => match outcomes {
