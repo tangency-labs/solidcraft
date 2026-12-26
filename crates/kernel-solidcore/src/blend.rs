@@ -992,18 +992,22 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
             // it is.
             Err(_) => solidcore_ops::Raised::default(),
         };
+        // the face itself and the pieces of it a split left, by their indices, for one sheet
+        let picked: Vec<(usize, bool)> =
+            if raised.faces.is_empty() { vec![(c.face, false)] } else { raised.faces.iter().map(|&f| (f, false)).collect() };
         if raised.rims.is_empty() {
-            // the face itself, by its index, for its sheet
-            return Ok((crate::surfaces::taken(self.body, &rec.rec, &[(c.face, false)])?, raised));
+            return Ok((crate::surfaces::taken(self.body, &rec.rec, &picked)?, raised));
         }
         let mut whole = Brep::clone(&rec.rec);
-        if let Some(f) = whole.faces.get_mut(c.face) {
-            f.loops.retain(|l| match l {
-                solidcore_record::brep::Loop::Edges { edges } => !edges.iter().any(|u| raised.rims.contains(&(u.edge as usize))),
-                solidcore_record::brep::Loop::Vertex { .. } => true,
-            });
+        for &(face, _) in &picked {
+            if let Some(f) = whole.faces.get_mut(face) {
+                f.loops.retain(|l| match l {
+                    solidcore_record::brep::Loop::Edges { edges } => !edges.iter().any(|u| raised.rims.contains(&(u.edge as usize))),
+                    solidcore_record::brep::Loop::Vertex { .. } => true,
+                });
+            }
         }
-        Ok((crate::surfaces::taken(self.body, &whole, &[(c.face, false)])?, raised))
+        Ok((crate::surfaces::taken(self.body, &whole, &picked)?, raised))
     }
 
     fn pieces(&self, b: &Body) -> Result<Vec<Body>> {
@@ -3637,6 +3641,43 @@ mod tests {
         let added = m.volume - crate::measure(&body).unwrap().volume;
         assert!(m.shells == 1 && added > 0.0 && added < 2.0 * length * d * d / 2.0, "added {added}");
         assert!(m.bbox.max.x <= big + 1e-9, "{:?}", m.bbox);
+    }
+
+    /// #40403: a wall split into flat pieces, as a cut across a bend line leaves it on an unfolded
+    /// sheet, is one wall: a chamfer or round of 3 in the inside corner `d` before the split keeps
+    /// all it adds, 3 x 3 / 2 a mm of the corner's height, or (1 - pi / 4) x 3 x 3. It stopped at the
+    /// split (d = 1: 5 of 9 mm³ on a plate 2 thick). Where the split is past the blend it is
+    /// SMLib's own.
+    #[test]
+    fn a_concave_blend_runs_on_past_a_split_of_its_wall() {
+        let corner = [[-20.0, -20.0], [30.0, -20.0], [30.0, 0.0], [0.0, 0.0], [0.0, 20.0], [-20.0, 20.0]];
+        let corner = corner.map(|[x, y]| Vec2::new(x, y));
+        let region = Region2 { outer: Loop2::polygon(&corner), holes: vec![] };
+        let floor = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Y };
+        for h in [2.0, 12.0] {
+            let whole = crate::build::extrude(&floor, std::slice::from_ref(&region), 0.0, h).unwrap().remove(0);
+            let before = crate::measure(&whole).unwrap().volume;
+            let pick = Vec3::new(0.0, 0.0, h / 2.0);
+            for d in [4.0, 2.0, 1.0, 0.5] {
+                let across = Plane { origin: Vec3::new(0.0, d, 0.0), x: Vec3::Z, y: Vec3::X };
+                let across = crate::splitface::SplitTool::Plane(across);
+                let crossed: Vec<usize> = (0..whole.face_count()).filter(|&f| crate::splitface::split_faces(&whole, &[f], &across).is_ok()).collect();
+                let body = crate::splitface::split_faces(&whole, &crossed, &across).unwrap();
+                assert_eq!(body.face_count(), whole.face_count() + 4, "h {h}, d {d}");
+                let blends = [
+                    ("chamfer", chamfer_carrying_face(&body, &[pick], 3.0), 4.5),
+                    ("round", fillet_carrying(&body, &[pick], 3.0, FilletTurn::Mitre).map(|(b, _)| b), (1.0 - std::f64::consts::FRAC_PI_4) * 9.0),
+                ];
+                for (what, out, section) in blends {
+                    let out = out.unwrap_or_else(|e| panic!("{what}, h {h}, d {d}: {e}"));
+                    assert!(out.validity().is_empty(), "{what}, h {h}, d {d}: {:?}", out.validity());
+                    let added = crate::measure(&out).unwrap().volume - before;
+                    assert!((added - section * h).abs() < 1e-6 * h, "{what}, h {h}, d {d}: {added}");
+                    // (the wall behind stays in its two pieces)
+                    assert!(out.face_count() > whole.face_count() + 1, "{what}, h {h}, d {d}: {} faces", out.face_count());
+                }
+            }
+        }
     }
 
     /// The carried-on sequence checks each step as it is built, whatever the evaluation around it

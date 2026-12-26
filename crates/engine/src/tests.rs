@@ -2640,6 +2640,7 @@ mod barrel_join;
 mod bent_rod_saved;
 mod bent_tube_loop_reversed_saved;
 mod blend_fit;
+mod blend_past_a_split_wall_saved;
 mod blend_surface_seam_saved;
 mod boss_on_cut_corner_saved;
 mod boundary_crown_saved;
