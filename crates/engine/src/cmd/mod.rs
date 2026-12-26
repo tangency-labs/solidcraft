@@ -70,6 +70,7 @@ mod bom;
 pub(crate) mod browser;
 pub use browser::camera_of as named_view_camera;
 mod cell_grid;
+mod check_step;
 pub(crate) mod clearance;
 mod clipboard;
 mod clipboard_foreign;
@@ -1148,6 +1149,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(drawing_model_dimensions::COMMANDS.iter());
     v.extend(drawing_export::COMMANDS.iter());
     v.extend(drawing_file::COMMANDS.iter());
+    v.extend(check_step::COMMANDS.iter());
     v.extend(export_stamp::COMMANDS.iter());
     v.extend(drawing_fill::COMMANDS.iter());
     v.extend(drawing_revision::COMMANDS.iter());

@@ -289,7 +289,8 @@ pub use solidcraft_kernel_api::{Checked, NotChecked};
 pub use solidcraft_kernel_api::{DomeRefusal, DomeShape};
 /// What a file import brought in and its warnings, as values (kernel-api's), in every build.
 pub use solidcraft_kernel_api::{
-    FileMaterial, ImportCheckProgress, ImportCheckStage, ImportCheckWait, ImportIssue, IssueKind, LeftOut, StepMetadata, StepNode,
+    FileMaterial, ImportCheckProgress, ImportCheckStage, ImportCheckWait, ImportIssue, IssueKind, LeftOut, StatedCheck, StatedChecks, StatedParts,
+    StatedQuantity, StatedReason, StatedScope, StatedStatus, StatedValue, StepMetadata, StepNode,
 };
 /// An import kept as records, its bodies and the cache of its digest, as values, in every build.
 pub use solidcraft_kernel_api::{ImportRecords, RecordBody, RecordMesh, RecordsDigest, SharedRecords};

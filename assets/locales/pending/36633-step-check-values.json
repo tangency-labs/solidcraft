@@ -1,0 +1,50 @@
+{
+  "en": {
+    "import_report.stated_differs_one": "1 check value in the file differs from the imported parts.",
+    "import_report.stated_differs_other": "{count} check values in the file differ from the imported parts.",
+    "import_report.stated_not_checked_one": "1 check value in the file wasn't checked.",
+    "import_report.stated_not_checked_other": "{count} check values in the file weren't checked."
+  },
+  "ar": {
+    "import_report.stated_differs_one": "تختلف قيمة تحقق واحدة في الملف عن الأجزاء المستوردة.",
+    "import_report.stated_differs_other": "تختلف {count} من قيم التحقق في الملف عن الأجزاء المستوردة.",
+    "import_report.stated_not_checked_one": "لم يُتحقق من قيمة تحقق واحدة في الملف.",
+    "import_report.stated_not_checked_other": "لم يُتحقق من {count} من قيم التحقق في الملف."
+  },
+  "de": {
+    "import_report.stated_differs_one": "1 Prüfwert der Datei weicht von den importierten Teilen ab.",
+    "import_report.stated_differs_other": "{count} Prüfwerte der Datei weichen von den importierten Teilen ab.",
+    "import_report.stated_not_checked_one": "1 Prüfwert der Datei wurde nicht geprüft.",
+    "import_report.stated_not_checked_other": "{count} Prüfwerte der Datei wurden nicht geprüft."
+  },
+  "he": {
+    "import_report.stated_differs_one": "ערך בדיקה אחד בקובץ שונה מהחלקים שיובאו.",
+    "import_report.stated_differs_other": "{count} ערכי בדיקה בקובץ שונים מהחלקים שיובאו.",
+    "import_report.stated_not_checked_one": "ערך בדיקה אחד בקובץ לא נבדק.",
+    "import_report.stated_not_checked_other": "{count} ערכי בדיקה בקובץ לא נבדקו."
+  },
+  "ja": {
+    "import_report.stated_differs_one": "ファイルの検証値 1 件が、読み込んだパーツと一致しません。",
+    "import_report.stated_differs_other": "ファイルの検証値 {count} 件が、読み込んだパーツと一致しません。",
+    "import_report.stated_not_checked_one": "ファイルの検証値 1 件は確認されていません。",
+    "import_report.stated_not_checked_other": "ファイルの検証値 {count} 件は確認されていません。"
+  },
+  "ko": {
+    "import_report.stated_differs_one": "파일의 검증 값 1개가 가져온 부품과 다릅니다.",
+    "import_report.stated_differs_other": "파일의 검증 값 {count}개가 가져온 부품과 다릅니다.",
+    "import_report.stated_not_checked_one": "파일의 검증 값 1개를 확인하지 않았습니다.",
+    "import_report.stated_not_checked_other": "파일의 검증 값 {count}개를 확인하지 않았습니다."
+  },
+  "vi": {
+    "import_report.stated_differs_one": "1 giá trị kiểm tra trong tệp khác với các chi tiết đã nhập.",
+    "import_report.stated_differs_other": "{count} giá trị kiểm tra trong tệp khác với các chi tiết đã nhập.",
+    "import_report.stated_not_checked_one": "1 giá trị kiểm tra trong tệp chưa được kiểm tra.",
+    "import_report.stated_not_checked_other": "{count} giá trị kiểm tra trong tệp chưa được kiểm tra."
+  },
+  "zh": {
+    "import_report.stated_differs_one": "文件中有 1 个校验值与导入的零件不一致。",
+    "import_report.stated_differs_other": "文件中有 {count} 个校验值与导入的零件不一致。",
+    "import_report.stated_not_checked_one": "文件中有 1 个校验值未检查。",
+    "import_report.stated_not_checked_other": "文件中有 {count} 个校验值未检查。"
+  }
+}

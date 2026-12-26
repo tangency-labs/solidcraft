@@ -120,18 +120,28 @@ fn flag(p: Option<&Param>, what: &str) -> R<bool> {
     p.and_then(Param::as_bool).ok_or_else(|| format!("{what}: expected a boolean"))
 }
 
+/// The attributes (name, items, context) of a representation entity (plain or complex).
+fn representation_params(e: &Entity) -> Option<&[Param]> {
+    if e.is_complex() {
+        e.record("REPRESENTATION")
+            .or_else(|| e.records.iter().find(|r| r.name.ends_with("REPRESENTATION") && r.params.len() >= 3).map(|r| r.params.as_slice()))
+    } else {
+        e.name().ends_with("REPRESENTATION").then(|| e.params())
+    }
+}
+
 /// Items and context of a representation entity (plain or complex).
 pub(crate) fn representation(e: &Entity) -> Option<(Vec<u64>, Option<u64>)> {
-    let p = if e.is_complex() {
-        e.record("REPRESENTATION")
-            .or_else(|| e.records.iter().find(|r| r.name.ends_with("REPRESENTATION") && r.params.len() >= 3).map(|r| r.params.as_slice()))?
-    } else if e.name().ends_with("REPRESENTATION") {
-        e.params()
-    } else {
-        return None;
-    };
+    let p = representation_params(e)?;
     let items = p.get(1)?.as_list()?.iter().filter_map(Param::as_ref_id).collect();
     Some((items, p.get(2).and_then(Param::as_ref_id)))
+}
+
+/// How many entries of a representation's list of items name no item though something is there: a
+/// number, say, where a reference belongs. An entry that is left out (`$`, `*`) is none.
+pub fn unread_entries(e: &Entity) -> usize {
+    let items = representation_params(e).and_then(|p| p.get(1)).and_then(Param::as_list).unwrap_or(&[]);
+    items.iter().filter(|p| !matches!(p, Param::Ref(_) | Param::Null | Param::Derived)).count()
 }
 
 const SOLID_ITEMS: [&str; 4] = ["MANIFOLD_SOLID_BREP", "BREP_WITH_VOIDS", "SHELL_BASED_SURFACE_MODEL", "FACETED_BREP"];
@@ -139,6 +149,30 @@ const SOLID_ITEMS: [&str; 4] = ["MANIFOLD_SOLID_BREP", "BREP_WITH_VOIDS", "SHELL
 const SHELL_ITEMS: [&str; 4] = ["CLOSED_SHELL", "OPEN_SHELL", "ORIENTED_CLOSED_SHELL", "ORIENTED_OPEN_SHELL"];
 /// The faces a file may hold outside any shell.
 const FACE_ITEMS: [&str; 4] = ["ADVANCED_FACE", "FACE_SURFACE", "FACE", "ORIENTED_FACE"];
+
+/// The solids and surface models of ISO 10303-42 that are not read: solids given by how they are
+/// made, a copy of another solid, and a surface model of faces without a shell.
+const UNREAD_ITEMS: [&str; 13] = [
+    "CSG_SOLID",
+    "EXTRUDED_AREA_SOLID",
+    "EXTRUDED_FACE_SOLID",
+    "FACE_BASED_SURFACE_MODEL",
+    "REVOLVED_AREA_SOLID",
+    "REVOLVED_FACE_SOLID",
+    "RULED_SURFACE_SWEPT_AREA_SOLID",
+    "SOLID_REPLICA",
+    "SURFACE_CURVE_SWEPT_AREA_SOLID",
+    "SURFACE_CURVE_SWEPT_FACE_SOLID",
+    "SWEPT_AREA_SOLID",
+    "SWEPT_DISK_SOLID",
+    "SWEPT_FACE_SOLID",
+];
+
+/// The kind of solid or surface model an item is, when it is one that is not read; any of its
+/// partial records counts.
+pub fn unread_item(e: &Entity) -> Option<&'static str> {
+    UNREAD_ITEMS.into_iter().find(|kind| e.has(kind))
+}
 
 /// Whether an item is a solid or a surface model, read as a body wherever a representation lists
 /// it.

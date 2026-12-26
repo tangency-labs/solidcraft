@@ -377,7 +377,7 @@ pub fn read(bytes: &[u8]) -> Option<(StampedKind, Option<ExportStamp>)> {
         let packet = find(bytes, b"<?xpacket begin").and_then(|start| find(&bytes[start..], b"<?xpacket end").map(|end| &bytes[start..start + end]));
         return Some((StampedKind::Pdf, packet.and_then(|packet| from_elements(&String::from_utf8_lossy(packet)))));
     }
-    if bytes.starts_with(b"ISO-10303-21;") {
+    if crate::is_step(bytes) {
         let header = &bytes[..bytes.len().min(STEP_HEADER_BYTES)];
         let text = String::from_utf8_lossy(header);
         let found =
@@ -511,6 +511,10 @@ mod tests {
         assert!(stamped.is_ascii());
         assert_eq!(read(stamped.as_bytes()), Some((StampedKind::Step, Some(s))));
         assert_eq!(read(step.as_bytes()), Some((StampedKind::Step, None)));
+        // By the start the reader takes: with a comment before the first keyword, or a blank after it.
+        for start in ["/* checked in */ ISO-10303-21;", "ISO-10303-21 ;"] {
+            assert_eq!(read(step.replacen("ISO-10303-21;", start, 1).as_bytes()), Some((StampedKind::Step, None)), "{start}");
+        }
     }
 
     /// A STEP file to check is anyone's file: an escape holding characters of several bytes where

@@ -75,6 +75,10 @@ the STEP, mesh or point cloud reader reports any warning, even a minor repair.
 A STEP part that the check of the imported parts repaired, or finds needs repair,
 is a warning too. That check ends after the read, and the command waits for it
 with or without this option.
+So is a check value the file states (such as a part's volume) that differs from
+what came in or was not checked; `checks` in the reply of `file.insert_step`
+lists them, values that could not be read together with their `count`
+([STEP import](step-import.md)).
 The warning still appears on stderr. The command stops before it runs a script
 or writes `--save`, `--out` or `--json-out`, even with `--allow-errors`.
 This applies to a positional input file or `--in`. Imports inside scripts keep
