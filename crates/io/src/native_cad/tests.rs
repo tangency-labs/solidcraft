@@ -38,6 +38,10 @@ const KNOB_FCSTD: &[u8] = include_bytes!("fixtures/knob.FCStd");
 /// FreeCAD 26.3).
 const PLATE_FCSTD: &[u8] = include_bytes!("fixtures/plate.FCStd");
 
+/// A PartDesign body whose history ends in a Thickness, which is not rebuilt, with its three
+/// sketches (fixtures/make_shelled_fcstd.py).
+const SHELLED_FCSTD: &[u8] = include_bytes!("fixtures/shelled.FCStd");
+
 /// Two PartDesign bodies that each start from a BaseFeature, a copy of a Part box, saved from
 /// FreeCAD's window: "Bracket" copies the hidden 40 × 20 × 10 mm box "Blank", with a 10 × 10 mm
 /// square padded 25 mm through the base and a 6 mm circle pocketed 4 mm into its top; "Stock"
@@ -1855,6 +1859,28 @@ fn a_file_with_no_face_gives_its_sketches_alone() {
     assert!(e.contains("no sketch"), "{e}");
     assert!(native_cad_shapeless_sketches(BLOCK_FCSTD, "block.FCStd").is_none());
     assert!(native_cad_shapeless_sketches(BLOCK_3DM, "block.3dm").is_none());
+}
+
+/// A FreeCAD file's design is read once: what was read for the rebuild gives the sketches too,
+/// the same as a reading of their own gives, whether the rebuild came out or not. A second rebuild
+/// from one reading is refused: the first let go of the shapes it needs.
+#[test]
+fn a_freecad_history_read_once_gives_the_rebuild_and_the_sketches() {
+    let named = |d: Result<NativeDesign, String>| d.map(|d| (d.doc.features.iter().map(|f| f.name.clone()).collect::<Vec<_>>(), d.warnings));
+    for (bytes, file, rebuilds, alone) in [
+        (BRACKET_FCSTD, "bracket.FCStd", true, false),
+        (SHELLED_FCSTD, "shelled.FCStd", false, false),
+        (SKETCH_ONLY_FCSTD, "sketch_only.FCStd", false, true),
+        (BLOCK_3DM, "block.3dm", false, false),
+    ] {
+        let mut history = native_cad_history(bytes, file);
+        assert_eq!(history.design(bytes, file).is_ok(), rebuilds, "{file}");
+        assert!(history.design(bytes, file).is_err(), "{file}");
+        let sketches = history.into_sketches();
+        assert_eq!(sketches.alone, alone, "{file}");
+        assert_eq!(sketches.read.is_ok(), file != "block.3dm", "{file}");
+        assert_eq!(named(sketches.read), named(native_cad_sketches(bytes, file)), "{file}");
+    }
 }
 
 /// A polar pattern's pitch becomes our angle only where it means the same: four copies 90° apart

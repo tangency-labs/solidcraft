@@ -141,7 +141,7 @@ Preferences › General › Import with cadmpeg (`cadmpeg_import`, off by defaul
 
 ### FreeCAD feature history
 
-A FreeCAD file's design history is rebuilt as features by default (`history: features` on `doc.open` and `file.insert_step`; Preferences › General › FreeCAD files). cadmpeg decodes the file at full depth and `crates/io/src/native_cad/design.rs` writes one feature per FreeCAD feature, in history order, into the file's component:
+A FreeCAD file's design history is rebuilt as features by default (`history: features` on `doc.open` and `file.insert_step`; Preferences › General › FreeCAD files). cadmpeg decodes the file at full depth and `crates/io/src/native_cad/design.rs` writes one feature per FreeCAD feature, in history order, into the file's component. That decode is the slowest part of a file with many PartDesign bodies, so it runs once (`NativeHistory`): when the history is not rebuilt, the sketches that come in beside the solids are taken from the same reading. The features:
 
 | FreeCAD | SolidCraft |
 |---|---|

@@ -640,49 +640,95 @@ pub fn cadmpeg_iges_records(bytes: &[u8], file: &str) -> Result<RecordsRead, Str
         .map_err(crate::limits::import_error)
 }
 
-/// A FreeCAD file's design history rebuilt as features (sketches, Pad and Pocket, Revolution and
-/// Groove, Fillet and Chamfer), checked against the file's own solids: each rebuilt body has the
-/// volume and extent of one of them. The error says why the history was not rebuilt; the file's
-/// solids then import as before ([`native_cad_to_step`], or [`native_cad_records`] with the
-/// cadmpeg reader). Rhino files carry no such history.
-pub fn native_cad_design(bytes: &[u8], file: &str) -> Result<NativeDesign, String> {
-    let name = std::path::Path::new(file).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| file.to_string());
-    let design = solidcraft_kernel::guard("cadmpeg design", || convert::design(&name, bytes).map_err(solidcraft_kernel::KernelError::Invalid))
-        .map_err(|e| match e {
-            solidcraft_kernel::KernelError::Invalid(m) => m,
-            e => e.to_string(),
-        })?;
-    let rebuilt = design::evaluate(&design.doc)?;
-    let file_solids = crate::step_import_feature(bytes, file).map_err(|e| e.to_string())?;
-    let skip = match &file_solids.kind {
-        solidcraft_doc::FeatureKind::Import { skip, .. } => skip.clone(),
-        _ => Vec::new(),
-    };
-    let theirs: Vec<_> = file_solids.import.bodies.iter().zip(0u64..).filter(|(_, i)| !skip.contains(i)).map(|(b, _)| b.body.clone()).collect();
-    design::check_against(&rebuilt, &theirs)?;
-    Ok(design)
+/// A FreeCAD file's design history, read from the file once for all that is made of it: the rebuild
+/// as features and, where that fails, the sketches alone. Reading it takes a large part of the time
+/// a large file's import does.
+pub struct NativeHistory {
+    /// The history; an error when the design cannot be read, and for a Rhino file, which has none.
+    read: Result<solidcraft_cadmpeg::DesignHistory, String>,
+    /// [`NativeHistory::design`] has run, and let go of shapes that it would need again.
+    rebuilt: bool,
 }
 
-/// A FreeCAD file's sketches alone, as [`native_cad_design`] makes them, for a file whose history
-/// is not rebuilt: its solids come in as an Import feature and these sketches beside them. A
-/// sketch that cannot be read is left out with a warning; an error when none can be.
-pub fn native_cad_sketches(bytes: &[u8], file: &str) -> Result<NativeDesign, String> {
-    let name = std::path::Path::new(file).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| file.to_string());
-    solidcraft_kernel::guard("cadmpeg sketches", || convert::sketches(&name, bytes).map_err(solidcraft_kernel::KernelError::Invalid)).map_err(|e| {
-        match e {
-            solidcraft_kernel::KernelError::Invalid(m) => m,
-            e => e.to_string(),
-        }
+/// A FreeCAD file's sketches alone ([`NativeHistory::into_sketches`]).
+pub struct NativeSketches {
+    /// The sketches, as the rebuild makes them. A sketch that cannot be read is left out with a
+    /// warning; an error when none can be.
+    pub read: Result<NativeDesign, String>,
+    /// The design was read and holds no solid or surface, only sketches or other edges (#26882): a
+    /// solids import finds nothing to build, and the sketches are what there is.
+    pub alone: bool,
+}
+
+/// What `f` makes of a FreeCAD file's design, a panic inside cadmpeg an error.
+fn guarded<T>(what: &'static str, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    solidcraft_kernel::guard(what, || f().map_err(solidcraft_kernel::KernelError::Invalid)).map_err(|e| match e {
+        solidcraft_kernel::KernelError::Invalid(m) => m,
+        e => e.to_string(),
     })
 }
 
-/// The sketches of a FreeCAD file that holds no solid or surface, only sketches or other edges
-/// (#26882), as [`native_cad_sketches`] makes them, for a file whose solids import finds nothing
-/// to build: `None` when the file holds a face, or when its design cannot be read (the import's
-/// own error then stands); else the sketches, or why none can be read.
+/// Read the design history of the FreeCAD file `file`.
+pub fn native_cad_history(bytes: &[u8], file: &str) -> NativeHistory {
+    let _span = solidcraft_profile::span("import", "native_cad_history");
+    let name = file_name(file);
+    NativeHistory { read: guarded("cadmpeg design", || convert::history(&name, bytes)), rebuilt: false }
+}
+
+impl NativeHistory {
+    /// The history of `file` (`bytes`) rebuilt as features (sketches, Pad and Pocket, Revolution
+    /// and Groove, Fillet and Chamfer), checked against the file's own solids: each rebuilt body
+    /// has the volume and extent of one of them. The error says why the history was not rebuilt;
+    /// the file's solids then import as before ([`native_cad_to_step`], or [`native_cad_records`]
+    /// with the cadmpeg reader). Rhino files carry no such history. The shapes the file stores for
+    /// the states of its design are let go of here, before its solids are read, so this runs once: a
+    /// second call is an error.
+    pub fn design(&mut self, bytes: &[u8], file: &str) -> Result<NativeDesign, String> {
+        let history = self.read.as_mut().map_err(|e| e.clone())?;
+        if std::mem::replace(&mut self.rebuilt, true) {
+            return Err("the design history was already rebuilt from this reading".into());
+        }
+        let design = guarded("cadmpeg design", || design::rebuild(history, &file_name(file)));
+        history.stored = Default::default();
+        let mut design = design?;
+        // The file's drawings do not come in, whether its history is rebuilt or not.
+        design.warnings.extend(history.drawings_note.clone());
+        let rebuilt = design::evaluate(&design.doc)?;
+        let file_solids = crate::step_import_feature(bytes, file).map_err(|e| e.to_string())?;
+        let skip = match &file_solids.kind {
+            solidcraft_doc::FeatureKind::Import { skip, .. } => skip.clone(),
+            _ => Vec::new(),
+        };
+        let theirs: Vec<_> = file_solids.import.bodies.iter().zip(0u64..).filter(|(_, i)| !skip.contains(i)).map(|(b, _)| b.body.clone()).collect();
+        design::check_against(&rebuilt, &theirs)?;
+        Ok(design)
+    }
+
+    /// The file's sketches, for a file whose history is not rebuilt: its solids come in as an
+    /// Import feature and these sketches beside them, or alone.
+    pub fn into_sketches(self) -> NativeSketches {
+        let alone = self.read.as_ref().is_ok_and(|h| h.faces == 0);
+        NativeSketches { read: self.read.and_then(|h| guarded("cadmpeg sketches", || design::sketches(&h))), alone }
+    }
+}
+
+/// A FreeCAD file's history rebuilt as features ([`NativeHistory::design`]).
+pub fn native_cad_design(bytes: &[u8], file: &str) -> Result<NativeDesign, String> {
+    native_cad_history(bytes, file).design(bytes, file)
+}
+
+/// A FreeCAD file's sketches alone ([`NativeHistory::into_sketches`]).
+pub fn native_cad_sketches(bytes: &[u8], file: &str) -> Result<NativeDesign, String> {
+    native_cad_history(bytes, file).into_sketches().read
+}
+
+/// The sketches of a FreeCAD file that holds no solid or surface ([`NativeSketches::alone`]), for a
+/// file whose solids import finds nothing to build: `None` when the file holds a face, or when its
+/// design cannot be read (the import's own error then stands); else the sketches, or why none can
+/// be read.
 pub fn native_cad_shapeless_sketches(bytes: &[u8], file: &str) -> Option<Result<NativeDesign, String>> {
-    let name = std::path::Path::new(file).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| file.to_string());
-    solidcraft_kernel::guard("cadmpeg sketches", || Ok(convert::shapeless_sketches(&name, bytes))).ok().flatten()
+    let sketches = native_cad_history(bytes, file).into_sketches();
+    sketches.alone.then_some(sketches.read)
 }
 
 mod design;
@@ -829,26 +875,6 @@ mod convert {
         let options = solidcraft_cadmpeg::ImportOptions { bodies: false, history: true, ..super::cadmpeg_options(name) };
         let imported = solidcraft_cadmpeg::import(bytes, format, &options).map_err(crate::limits::import_error)?;
         imported.history.unwrap_or_else(|| Err(format!("{} files carry no feature history to rebuild", imported.format.info().name.to_lowercase())))
-    }
-
-    /// The design history of a FreeCAD file (`name`), rebuilt, with the note about its drawings.
-    pub(super) fn design(name: &str, bytes: &[u8]) -> Result<super::NativeDesign, String> {
-        let history = history(name, bytes)?;
-        let mut design = super::design::rebuild(&history, name)?;
-        design.warnings.extend(history.drawings_note);
-        Ok(design)
-    }
-
-    /// The sketches of a FreeCAD file (`name`) alone.
-    pub(super) fn sketches(name: &str, bytes: &[u8]) -> Result<super::NativeDesign, String> {
-        super::design::sketches(&history(name, bytes)?)
-    }
-
-    /// The sketches of a FreeCAD file (`name`) that holds no face; `None` when it holds one, or
-    /// when its design cannot be read.
-    pub(super) fn shapeless_sketches(name: &str, bytes: &[u8]) -> Option<Result<super::NativeDesign, String>> {
-        let arenas = history(name, bytes).ok()?;
-        (arenas.faces == 0).then(|| super::design::sketches(&arenas))
     }
 }
 
