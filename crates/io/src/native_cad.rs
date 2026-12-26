@@ -76,8 +76,9 @@ pub fn dialog_extensions(ext: &str) -> Vec<String> {
 
 /// [`dialog_patterns`] for a dialog that goes by a name's last extension alone (macOS's): the
 /// extension, and for a Creo one its first 99 versions, which is all such a dialog sees of
-/// `part.prt.12`, as `gz` is all it sees of `part.step.gz`. It lists other files with such an
-/// ending too; opening one says what it is not.
+/// `part.prt.12`, as `gz` is all it sees of `part.step.gz`. It matches other files ending in such
+/// a number too, and macOS's panel matches folders, so the app gives that panel no list holding
+/// them.
 pub fn dialog_last_extensions(ext: &str) -> Vec<String> {
     let ext = ext.rsplit('.').next().unwrap_or(ext);
     let versions = 1..=if CREO_EXTS.contains(&ext) { 99 } else { 0 };

@@ -1953,7 +1953,7 @@ mod tests {
         assert!(h.widget("Set by your organization").is_some(), "the dialog says who set the tolerance");
         // Another tolerance reaching the export is replaced by the organization's and not saved.
         h.app.services.pick_save = Some(Box::new(|_, _| Box::pin(std::future::ready(None))));
-        crate::dialogs_view_dxf::run(&mut h.app, false, 0.5, false).unwrap();
+        crate::dialogs_view_dxf::run(&mut h.app, false, 0.5, false, false).unwrap();
         h.frame();
         assert_eq!(h.app.preferences.view_dxf_tolerance, 0.005);
         assert_eq!(saved(&h.app)["view_dxf_tolerance"], json!(0.1));

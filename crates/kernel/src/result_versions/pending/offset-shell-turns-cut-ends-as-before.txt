@@ -1,1 +1,0 @@
-offset: a shell turns the end of an offset face's intersection as 0.72.0 did, and the newer way only where that is refused (#40041)
