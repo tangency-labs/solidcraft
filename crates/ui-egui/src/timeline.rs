@@ -646,7 +646,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         // A law extension (a strip at an angle to the surface) has its own drawing.
         FeatureKind::SurfaceExtend { mode: solidcraft_engine::doc::ExtendMode::Law, .. } => "surface_extend_law",
         FeatureKind::SurfaceExtend { .. } => "surface_extend",
-        FeatureKind::SurfaceTrim { .. } => "surface_trim",
+        FeatureKind::SurfaceTrim { .. } | FeatureKind::SurfaceInset { .. } => "surface_trim",
         FeatureKind::SurfaceFillet { .. } | FeatureKind::SurfaceChamfer { .. } => "surface_fillet",
         other => crate::workspace::feature_icon(other).unwrap_or("feature"),
     }
@@ -920,6 +920,7 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let targets = menu_targets(app, id);
     let parent = crate::timeline_folders::group_parent(&doc.timeline_groups, &targets);
     v.push(rule.one(Item::action("ui.rename", "Rename", "rename").with(json!({ "feature": id, "dialog": true }))));
+    v.extend(crate::context_menu::feature_color_item(app, feature, &rule));
     // A new folder of the selected features, or of this one when it isn't selected.
     v.push(
         Item::action("ui.groupFeatures", "Group Features", "feature_group")
@@ -941,7 +942,7 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     if !rule.many {
         v.extend(convert_blend_items(&feature.kind, id));
         v.extend(transfer_items(&feature.kind, id));
-        v.extend(kept_items(doc, id));
+        v.extend(kept_items(&app.session, id));
     }
     v.extend([
         Item::sep(),
@@ -1189,6 +1190,17 @@ pub(crate) fn import_status(app: &SolveApp, reply: &Value) -> Option<String> {
     result.import_report.as_deref().map(import_summary)
 }
 
+/// Keep every warning of an open's or an import's `reply` in Messages. The status line has room
+/// for the first one only.
+pub(crate) fn keep_warnings(app: &mut SolveApp, reply: &Value) {
+    use crate::i18n::LocaleNames as _;
+
+    let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
+    for warning in reply.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+        app.messages.push(&language.diagnostic(warning), false, crate::now_ms());
+    }
+}
+
 /// The status line after an open or an import that warns: the import's summary
 /// ([`import_status`]), else how many warnings the reply has and the first of them. `None` without
 /// warnings. The desktop's open, the web's open and an insert all say it the same way.
@@ -1315,7 +1327,8 @@ fn rebuilt_to_use(app: &SolveApp) -> bool {
 /// rebuilt one.
 pub(crate) fn offer_rebuilt(app: &mut SolveApp, reply: &Value) {
     let says = |w: &Value| w.as_str().is_some_and(|w| w.contains("The body as it was saved is kept"));
-    if reply.get("warnings").and_then(Value::as_array).and_then(|w| w.first()).is_some_and(says) {
+    let one = |w: &Value| w.as_str().is_some_and(|w| w.contains(solidcraft_engine::cmd::KEPT_AS_ONE));
+    if reply.get("warnings").and_then(Value::as_array).is_some_and(|w| w.first().is_some_and(says) || w.iter().any(one)) {
         app.status_use_rebuilt = rebuilt_to_use(app);
         app.notice_frame.status_history = app.undo_history();
     }
@@ -1366,13 +1379,18 @@ pub(crate) fn kept_tip(doc: &Document, id: u64) -> Option<String> {
     Some(if k.base == id { tr!("kept_body.saved_tip", body = &body) } else { tr!("kept_body.remove_tip", body = &body) })
 }
 
-/// Use Rebuilt Body, in the menus of the two features that keep a body as it was saved.
-pub(crate) fn kept_items(doc: &Document, id: u64) -> Vec<Item> {
+/// Use Rebuilt Body, in the menus of the two features that keep a body as it was saved, and of a
+/// join that keeps one body of pieces that only touch because it was saved so.
+pub(crate) fn kept_items(session: &solidcraft_engine::Session, id: u64) -> Vec<Item> {
     use solidcraft_engine::cmd::kept_body::{kept_as_saved, shown_name};
-    let kept = kept_as_saved(doc);
+    let kept = kept_as_saved(&session.doc);
+    let one = session.one_body_as_saved(id);
+    let one =
+        (!one.is_empty()).then(|| Item::action("timeline.use_rebuilt", tr!("cmd.timeline.use_rebuilt"), "compute").with(json!({ "bodies": one })));
     kept.iter()
         .filter(|k| k.remove.is_some() && (k.base == id || k.remove == Some(id)))
         .map(|k| Item::action("timeline.use_rebuilt", tr!("cmd.timeline.use_rebuilt"), "compute").with(json!({ "bodies": [shown_name(&kept, k)] })))
+        .chain(one)
         .collect()
 }
 
@@ -1465,11 +1483,19 @@ fn select_range(app: &mut SolveApp, order: &[u64], id: u64, add: bool) {
     let anchor = app.tree.timeline_anchor.clone().or_else(|| selected_feature_ids(app).last().map(|f| anchor_key(*f)));
     let from = anchor.and_then(|key| order.iter().position(|f| anchor_key(*f) == key));
     let (Some(from), Some(to)) = (from, order.iter().position(|f| *f == id)) else {
-        select_one(app, id);
+        // With no row to range from, the click takes the feature itself, added when Ctrl is held.
+        if add && !selected_feature_ids(app).contains(&id) {
+            toggle_feature(app, id);
+        } else if !add {
+            select_one(app, id);
+        }
         return;
     };
     let range = order.get(from.min(to)..=from.max(to)).unwrap_or_default();
     let items: Vec<_> = range.iter().map(|f| json!({"type": "feature", "id": f})).collect();
+    if !add {
+        crate::browser::let_go_of_picks(app);
+    }
     let _ = app.run("select.set", json!({ "items": items, "add": add }));
 }
 
@@ -1537,7 +1563,7 @@ pub(crate) fn pick_feature_into_dialog(app: &mut SolveApp, id: u64, modifiers: e
 
 /// A plain click on a feature: select it alone.
 fn select_one(app: &mut SolveApp, id: u64) {
-    app.tree.picked_joints.clear();
+    crate::browser::let_go_of_picks(app);
     app.tree.picked_timeline_groups.clear();
     app.tree.timeline_anchor = Some(anchor_key(id));
     let _ = app.run("select.set", json!({"items": [{"type": "feature", "id": id}]}));
@@ -2668,7 +2694,7 @@ mod tests {
             cases.push((format!("construct.point.{id}"), FeatureKind::ConstructionPoint { def }));
         }
         for (id, plane) in [
-            ("midplane", PlaneRef::Midplane { a: reference(), b: reference(), old_frame: false }),
+            ("midplane", PlaneRef::Midplane { a: reference(), b: reference(), old_frame: false, other_bisector: false }),
             ("axis_point", PlaneRef::AxisPoint { axis: reference(), point: reference() }),
             ("two_edges", PlaneRef::TwoEdges { a: reference(), b: reference() }),
             ("three_points", PlaneRef::ThreePoints { a: reference(), b: reference(), c: reference() }),
@@ -2746,6 +2772,7 @@ mod tests {
                 start: None,
                 start_fraction: None,
                 follow_frame: true,
+                even_spacing: false,
                 from_seed: true,
                 skip: Vec::new(),
                 skip_members: Vec::new(),

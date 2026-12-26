@@ -49,6 +49,7 @@ use crate::blend::fillet_executive::p3::{
     StitchSettings,
 };
 use crate::blend::fillet_geom::p1::FilletErrorType;
+use crate::blend::law_corners::corners_after_the_trim;
 use crate::error::blend::BlendFailure;
 use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::attribute::{ids, Attribute, Behavior, TagData};
@@ -57,7 +58,7 @@ use crate::geom::tol::approx_tol3d;
 use crate::kernel::Kernel;
 use crate::surface::procedural_blend::NetScope;
 use crate::topology::brep::{p1, p3};
-use crate::topology::{Brep, BrepId, EdgeId};
+use crate::topology::{Brep, BrepId, EdgeId, VertexId};
 use std::collections::BTreeSet;
 
 /// (#29989) the session's lists of bands that cross past their ends, meet at free ends and
@@ -191,7 +192,7 @@ pub(crate) struct OpenInput {
     kept: Option<SolidError>,
 }
 
-type InputEdge = (Vec<Option<crate::topology::VertexId>>, usize);
+type InputEdge = (Vec<Option<VertexId>>, usize);
 
 /// A lamina edge's curve, the interval between its vertices and its tolerance.
 type BoundaryPiece = (
@@ -783,6 +784,7 @@ impl FilletFinishAccess<FilletObject> for FinishAccess<'_, '_> {
         }
         let before = p1::edges(self.0.target, None)?;
         let vertices_before = std::mem::take(&mut self.0.vertices_before);
+        let past_a_foot = self.0.corners.iter().any(|c| !c.foot_ends.is_empty());
         // The cleanup's face and edge merges notify through the session's store, so the
         // survivors keep the attributes of the objects merged into them.
         let result = self.with_target_env(k, |k, target, env| {
@@ -802,7 +804,26 @@ impl FilletFinishAccess<FilletObject> for FinishAccess<'_, '_> {
                 .into_iter()
                 .filter(|v| !vertices_before.contains(v))
                 .collect();
-            crate::boolean::merge::p1::place_vertices_on_face_corners(k, target, &vertices, env)
+            crate::boolean::merge::p1::place_vertices_on_face_corners(k, target, &vertices, env)?;
+            // (#33644) and, once they stand where they stay, they and the vertices their edges
+            // lead to cover their own distances from their edges' ends and their faces: an edge
+            // joined there was measured where its own curve ends
+            let mut joined: BTreeSet<VertexId> = BTreeSet::new();
+            for &v in &vertices {
+                joined.insert(v);
+                for e in crate::topology::vertex::edges(target, v, None)? {
+                    joined.extend(crate::topology::edge::other_vertex(target, e, Some(v))?);
+                }
+            }
+            // (#36057) but only at an end past a foot round, and where the round is refused
+            // without: grown, a corner moves the edges of the rounds and shells made after it
+            let grow = past_a_foot || k.trace_ends_closed();
+            for v in joined {
+                if crate::topology::vertex::cover_ends_and_faces(k, target, v, grow)? && !grow {
+                    k.note_left_short();
+                }
+            }
+            Ok(())
         });
         let cleared = self.clear_deleted_edges(&before);
         result.and(cleared)
@@ -1517,7 +1538,17 @@ impl FilletSession<'_> {
             // with the sheet's boundary)
             let sectioned = session.executive.open_ends.iter().any(|end| end.section);
             if open_setback || sectioned || session.executive.cliff_overflow {
-                let result = session.trim_at_creases(k);
+                // (not the fork's, tangency-labs/solidcraft#29652) an overflow's creases may
+                // cross its radius law's corners, so the exact round is built there first: the
+                // joined surface is off it there, and a corner the trim cut could not be built
+                // (after it on the second try of a refused blend, `with_corners_after_the_trim`)
+                let before_the_trim = session.executive.cliff_overflow && !corners_after_the_trim();
+                let result = if before_the_trim {
+                    session.build_law_corners_in_sheet(k)
+                } else {
+                    Ok(())
+                }
+                .and_then(|()| session.trim_at_creases(k));
                 // not the fork's (#27668): an overflow into the material at an end of mixed
                 // convexity that does not trim names the size that stays on its face
                 let result = session.refuse_end_overflow_not_trimmed(k, result);
