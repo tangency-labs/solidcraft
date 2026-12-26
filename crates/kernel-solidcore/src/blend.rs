@@ -734,13 +734,59 @@ enum Beside {
 fn concave_overflow_round(body: &Body, pick: Vec3, reach: f64, beside: Beside, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
     // Each step checked as it is built: one whose result the check refuses fails that step, so
     // the caller never gets a body the feature's check refuses later.
-    crate::validation::validating(crate::Validation::EachStep, || carried_on_round(body, pick, reach, (false, beside), blend)).0
+    crate::validation::validating(crate::Validation::EachStep, || carried_on_round(body, pick, reach, (RollsOn::Unknown, beside), blend)).0
 }
 
 /// [`concave_overflow_round`] of a round of `radius`, which rolls on over the end of a face lower than
 /// it ([`solidcore_ops::blend_over_holes`]).
 fn concave_rolling_round(body: &Body, pick: Vec3, radius: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
-    crate::validation::validating(crate::Validation::EachStep, || carried_on_round(body, pick, radius, (true, Beside::Read), blend)).0
+    crate::validation::validating(crate::Validation::EachStep, || carried_on_round(body, pick, radius, (RollsOn::Round, Beside::Read), blend)).0
+}
+
+/// [`concave_overflow_round`] of the chamfer `sides`, which runs on past the end of a face shorter than
+/// it, as [`concave_rolling_round`] does (solidcraft#39580).
+fn concave_rolling_chamfer(body: &Body, pick: Vec3, reach: f64, sides: Sides, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
+    crate::validation::validating(crate::Validation::EachStep, || {
+        carried_on_round(body, pick, reach, (RollsOn::Chamfer(sides), Beside::Unread), blend)
+    })
+    .0
+}
+
+/// How far a chamfer goes along the two faces of its edge.
+#[derive(Clone, Copy, PartialEq)]
+enum Sides {
+    /// One distance along both.
+    Equal(f64),
+    /// A distance along the face whose outward unit normal is `first`, and the second side.
+    Unequal { first: Vec3, distance: f64, side: ChamferSide },
+}
+
+impl Sides {
+    /// `c` as the carried face of this chamfer; `None` where the chamfer never meets the edge's
+    /// second face.
+    fn on(self, c: &solidcore_ops::CarriedFace) -> Option<solidcore_ops::CarriedFace> {
+        let (first, distance, side) = match self {
+            Sides::Equal(d) => return Some(c.for_chamfer(d)),
+            Sides::Unequal { first, distance, side } => (first, distance, side),
+        };
+        let second = match side {
+            ChamferSide::Distance(d) => solidcore_ops::ChamferSecond::Distance(d),
+            ChamferSide::Angle(a) => solidcore_ops::ChamferSecond::Angle(a),
+        };
+        c.for_chamfer_sides([first.x, first.y, first.z], distance, second)
+    }
+}
+
+/// Which blend [`carried_on_round`] is asked for, where its contact line is known from its size: it is
+/// then built as it is without the holes in its faces, less the holes ([`solidcore_ops::blend_over_holes`]).
+#[derive(Clone, Copy, PartialEq)]
+enum RollsOn {
+    /// A round of one radius.
+    Round,
+    /// A chamfer.
+    Chamfer(Sides),
+    /// Any other.
+    Unknown,
 }
 
 /// A step of [`carried_on_round`] that failed, why, and the failed call of the solidcore wrapper
@@ -819,13 +865,13 @@ fn rolled_off_other_face(body: &Body, rec: &Faces, e: usize, c_face: usize, carr
 /// [`concave_overflow_round`]'s steps: where it applies, the kernel's recipe
 /// ([`solidcore_ops::carry_on`]) on this body's operations. Where no face builds and the blend with
 /// one carried on was refused for a pin or hole it would remove, that refusal: it names what is in
-/// the way, which the blend's own first failure may not. `rolls`: whether the blend is a round of
-/// radius `reach` ([`concave_rolling_round`]).
+/// the way, which the blend's own first failure may not. `rolls`: which blend it is, of radius or
+/// distance `reach` ([`concave_rolling_round`], [`concave_rolling_chamfer`]).
 fn carried_on_round(
     body: &Body,
     pick: Vec3,
     reach: f64,
-    (rolls, beside): (bool, Beside),
+    (rolls, beside): (RollsOn, Beside),
     blend: impl Fn(&Body) -> Result<Body>,
 ) -> Result<Option<Body>> {
     // Where it applies: one edge picked, a body the kernel holds, and a face to carry on.
@@ -839,15 +885,26 @@ fn carried_on_round(
         return Ok(None);
     }
     let rec = Faces::of(body)?;
-    // A face that ends before the round does, with a hole in it or beside it: the round as it is
-    // without the hole, less the hole (solidcraft#39498).
-    if rolls {
+    // A face that ends before the blend does, with a hole in it or beside it: the blend as it is
+    // without the hole, less the hole (solidcraft#39498, #39580).
+    let rolled = match rolls {
+        RollsOn::Round => Some(found.clone()),
+        RollsOn::Chamfer(sides) => found.iter().map(|c| sides.on(c)).collect(),
+        RollsOn::Unknown => None,
+    };
+    if let Some(rolled) = rolled {
         let lost = std::cell::Cell::new(None);
         let bosses = (beside != Beside::Unread).then_some(BossesBeside { edge: e, reach, lost: &lost });
         let steps = CarryOn { body, faces: Some((&rec, e)), beside: bosses };
-        match solidcore_ops::blend_over_holes(&steps, body, &found, body.size(), &blend) {
+        match solidcore_ops::blend_over_holes(&steps, body, &rolled, body.size(), &blend) {
             Ok(solidcore_ops::OverHoles::Built(c)) => {
                 return Ok(Some(if c.history { over_body_alone(c.body, body, e) } else { c.body.without_history() }));
+            }
+            // Final for a chamfer: filled past its walls' rims next ([`filled_past_rim`]), it would
+            // have the hole filled too.
+            Ok(solidcore_ops::OverHoles::Refused) if matches!(rolls, RollsOn::Chamfer(_)) => {
+                let why = "the chamfer reaches past the end of a face with a hole that can't be cut out of it again; make the chamfer first and the hole after it";
+                return Err(KernelError::Failed(why.into()));
             }
             Ok(solidcore_ops::OverHoles::Refused) => return lost.take().map_or(Ok(None), |lost| Err(feature_lost(lost))),
             Ok(solidcore_ops::OverHoles::No) => {}
@@ -2315,7 +2372,7 @@ fn chamfer_carrying_face_tried(body: &Body, edges: &[Vec3], distance: f64) -> Re
         Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) => or_refused(e, || {
             if let [pick] = edges
                 && let Some(b) = attempts::run_opt("app.chamfer.concave_overflow_round", || {
-                    concave_overflow_round(body, *pick, distance, Beside::Unread, |carried| chamfer(carried, &[*pick], distance))
+                    concave_rolling_chamfer(body, *pick, distance, Sides::Equal(distance), |carried| chamfer(carried, &[*pick], distance))
                 })?
             {
                 return Ok(Some(b));
@@ -2401,7 +2458,7 @@ fn chamfer_sides_carrying_face_tried(body: &Body, edges: &[Vec3], d1: f64, side:
                     // Deliberate: where the first face cannot be told, SMLib's refusal stands.
                     let Some(normal) = first_face_normal(body, *pick, first) else { return Ok(None) };
                     if let Some(b) = attempts::run_opt("app.chamfer_sides.concave_overflow_round", || {
-                        concave_overflow_round(body, *pick, reach, Beside::Unread, |carried| {
+                        concave_rolling_chamfer(body, *pick, reach, Sides::Unequal { first: normal, distance: d1, side }, |carried| {
                             crate::blend_smlib::chamfer_sides_along(carried, &[*pick], d1, side, normal)
                         })
                     })? {
