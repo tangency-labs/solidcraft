@@ -9488,7 +9488,7 @@ fn entries_that_read_the_same_light_their_own_things() {
         sels: vec![Sel::Body { name: name.into() }],
         names: Vec::new(),
         group: 1,
-        facing: None,
+        cut: None,
         attached: false,
     };
     let (first, second) = (entry("Body1"), entry("Body2"));

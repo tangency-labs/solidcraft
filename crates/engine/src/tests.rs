@@ -6331,7 +6331,8 @@ fn a_picked_cut_face_goes_with_its_section() {
 }
 
 /// A cut face described for the chat stands for the cut of that plane alone (#6620): it is gone
-/// once another plane, through the same point, has the plane's place, and while it is hidden.
+/// once another plane, through the same point or a hair beside it, has the plane's place, and while
+/// it is hidden.
 #[test]
 fn a_described_cut_face_stands_for_its_own_plane() {
     use crate::selection_context::{NameCache, describe, is_gone};
@@ -6345,6 +6346,10 @@ fn a_described_cut_face_stands_for_its_own_plane() {
     assert!(gone(&s), "hidden");
     run(&mut s, "inspect.section", json!({"show": 1}));
     assert!(!gone(&s), "shown again");
+    run(&mut s, "inspect.section", json!({"plane": "XZ", "at": 20.004, "replace": 1}));
+    assert!(gone(&s) && s.cut_face(&sel).is_ok(), "moved by less than a pick may be off its plane");
+    run(&mut s, "inspect.section", json!({"plane": "XZ", "at": 20, "replace": 1}));
+    assert!(!gone(&s), "moved back");
     run(&mut s, "inspect.section", json!({"plane": "YZ", "at": 55, "replace": 1}));
     assert!(gone(&s) && s.cut_face(&sel).is_ok(), "another plane's cut is at the point");
 }
