@@ -124,6 +124,8 @@ pub struct Form {
     pub placement: crate::doc::forms::Placement,
     local_vertices: Arc<[Vec3]>,
     pub(crate) tool_original: Option<std::sync::Arc<Form>>,
+    /// The Weld or Unweld previewed on this Form turned symmetry off. Apply replies it and clears it.
+    pub symmetry_off: bool,
     pub cage: Cage,
     pub logical: Cage,
     pub hierarchy: Option<solidcraft_feature_forms::hierarchy::Hierarchy>,
@@ -471,6 +473,7 @@ impl Form {
             placement,
             local_vertices,
             tool_original: None,
+            symmetry_off: false,
             cage,
             logical,
             hierarchy,
@@ -671,19 +674,25 @@ impl Form {
         self.adopt_candidate(candidate, true)
     }
     pub(crate) fn insert_points(&mut self, records: &[([usize; 2], f64)], state: Option<&crate::doc::ModelState>, tolerance: f64) -> Result<()> {
-        if self.symmetry.is_some() {
+        // Circular symmetry has one chain per sector, which Insert Point does not insert.
+        if self.symmetry.as_ref().is_some_and(|symmetry| symmetry.circular.is_some()) {
             return Err(error(
-                "Insert Point needs a Form without symmetry: turn it off first, in the Form's card under More, Symmetry and pivot (form.prototype.symmetry with axis null)",
+                "Insert Point supports mirror symmetry only: turn circular symmetry off first, in the Form's card under More, Symmetry and pivot (form.prototype.symmetry with axis null)",
             ));
         }
         if !(2..=32).contains(&records.len()) {
             return Err(error(format!("Insert Point needs 2..32 edge positions, not {}", records.len())));
         }
-        self.insert_source_points(records, state, tolerance, false)
+        let Some(symmetry) = &self.symmetry else { return self.insert_source_points(records, state, tolerance, false) };
+        // Settling a mirror pair averages its fractions, so a position on an edge's end is refused before that.
+        inside_edges(records)?;
+        // A chain that is its own mirror image names every face twice, which gives one seam.
+        let [chain, mirrored] = topology::mirrored_chain(records, symmetry)?;
+        self.insert_source_chains(&[&chain, &mirrored], state, tolerance, false)
     }
 
     // Independent mirror chains share one topology and Match transaction. The
-    // public point tool retains its separate 32-record, symmetry-off contract.
+    // public point tool retains its separate 32-record contract.
     fn insert_source_points(
         &mut self,
         records: &[InsertRecord],
@@ -721,9 +730,7 @@ impl Form {
         if self.cage.faces.iter().any(|face| face.len() != 4) {
             return Err(error("Insert Point requires a quad source cage"));
         }
-        if records.iter().any(|(_, fraction)| !fraction.is_finite() || !(1e-6..=1.0 - 1e-6).contains(fraction)) {
-            return Err(error("insert positions must be inside their edges"));
-        }
+        inside_edges(&records)?;
         let mut source = self.definition();
         let mut candidate = self.clone();
         if let Some(matching) = &source.matching {
@@ -799,7 +806,7 @@ impl Form {
                 let mut edges = [canonical(pair[0].0), canonical(pair[1].0)];
                 edges.sort_unstable();
                 if union.insert(face, (axis, edges)).is_some_and(|previous| previous != (axis, edges)) {
-                    return Err(error("mirrored Insert Loop strips overlap with different parent seams"));
+                    return Err(error("the mirrored strips overlap with different parent seams"));
                 }
                 plan.push((face, axis));
             }
@@ -1763,6 +1770,12 @@ fn solve_full(matrix: &[Vec<f64>], mut rhs: Vec<Vec3>) -> Result<Vec<Vec3>> {
 }
 fn error(e: impl std::fmt::Display) -> EngineError {
     EngineError::Other(e.to_string())
+}
+fn inside_edges(records: &[InsertRecord]) -> Result<()> {
+    if records.iter().any(|(_, fraction)| !fraction.is_finite() || !(1e-6..=1.0 - 1e-6).contains(fraction)) {
+        return Err(error("insert positions must be inside their edges"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
