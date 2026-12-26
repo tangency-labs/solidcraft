@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/step-ring-flat-off-its-edge-0.70.0.sc` | SolidCraft | made for the test, not from anyone's model: `tests/step-regressions/torus_ring_flat_one_loop.step` with its flat moved from x = 23 to 22.99999, inserted and saved with SolidCraft 0.70.0 | MIT OR Apache-2.0 |
