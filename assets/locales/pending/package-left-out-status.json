@@ -1,0 +1,26 @@
+{
+  "en": {
+    "package.done_left_out": "Packaged {path}; left out ({count}): {first}"
+  },
+  "ar": {
+    "package.done_left_out": "تم الحزم في {path}؛ لم يُضمَّن ({count}): {first}"
+  },
+  "de": {
+    "package.done_left_out": "Paketiert: {path}; nicht enthalten ({count}): {first}"
+  },
+  "he": {
+    "package.done_left_out": "נארז אל {path}; לא נכללו ({count}): {first}"
+  },
+  "ja": {
+    "package.done_left_out": "{path} にパッケージしました。含まれなかった項目（{count}）: {first}"
+  },
+  "ko": {
+    "package.done_left_out": "{path}(으)로 패키지했습니다. 제외된 항목({count}): {first}"
+  },
+  "vi": {
+    "package.done_left_out": "Đã đóng gói {path}; không đưa vào ({count}): {first}"
+  },
+  "zh": {
+    "package.done_left_out": "已打包到 {path}；未包含（{count}）：{first}"
+  }
+}
