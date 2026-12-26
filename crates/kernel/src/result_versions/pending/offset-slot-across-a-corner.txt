@@ -1,0 +1,1 @@
+offset: a shell of a block with a slot across its corner no longer carries its walls on past the corner where they already meet, so it builds whatever the last digit of a coordinate is (#38859)

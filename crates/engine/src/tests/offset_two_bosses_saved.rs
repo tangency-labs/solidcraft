@@ -1,7 +1,7 @@
 //! Offset Face on a plate where two bosses stand close together, rounded at their feet (#36575),
 //! the offset of a short side between a corner and a hole (#37004), and of a hole that comes back
 //! out past the next side (#37123), and the shell of a block with a slot turned a few degrees
-//! (#38217).
+//! (#38217, #38859).
 
 use super::*;
 use cad_geom::det::DetMath;
@@ -219,4 +219,49 @@ fn a_shell_saved_by_0_69_0_with_a_thin_wall_past_a_hole_is_kept_and_then_refused
     run(&mut s, "edit.undo", json!({}));
     assert!(s.model.results.iter().any(|r| r.error.is_some()), "{:?}", s.model.results);
     assert!(rel(volume(&mut s), plate) < 1e-9, "unshelled: {} against {plate}", volume(&mut s));
+}
+
+/// #38859: the block of #38217 with a slot whose fourth side leaves it through x = 0, so that a post
+/// that thins to nothing is left at the corner x = y = 0. Moved in by the wall, the slot's outline
+/// runs out past the inside of the front wall and of the left one at one corner. The first of the two
+/// walls to be rebuilt there left its edge in two pieces, under and over the slot, and the
+/// second, asking both pieces whether they pass the corner, was carried on past it by strips that lie
+/// on one another. Whether the merge got through those was a matter of the last digit of a
+/// coordinate: 0.72.0 refuses each outline here, drawn as a sketch or made as a box, and builds the
+/// first with 1.3275957 in it.
+#[test]
+fn a_block_with_a_slot_across_its_corner_shells_to_its_closed_form() {
+    let outlines = [
+        [
+            [0.905_693_899_999_999_9, -1.0182164],
+            [0.7652798, 1.327_595_700_000_000_5],
+            [-0.023_298_900_000_000_01, 1.1128643],
+            [0.1071233, -1.0660167],
+        ],
+        // turned 8 and 12 degrees
+        [[0.99, -1.0], [0.66, 1.3], [-0.11, 1.09], [0.18, -1.0]],
+        [[0.985, -1.0], [0.662, 1.301], [-0.11, 1.089], [0.184, -1.0]],
+        [[1.057, -1.0], [0.573, 1.277], [-0.184, 1.068], [0.256, -1.0]],
+    ];
+    for outline in outlines {
+        let right = block_with_a_turned_slot_shelled(outline);
+        for drawn in [true, false] {
+            let mut s = Session::default();
+            if drawn {
+                run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "B"}));
+                run(&mut s, "sketch.line", json!({"points": [[0, 0], [3, 0], [3, 2.4], [0, 2.4]], "closed": true}));
+                run(&mut s, "solid.extrude", json!({"sketch": "B", "distance": 2, "operation": "new", "body_name": "P"}));
+            } else {
+                run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 3, "width": 2.4, "height": 2, "body_name": "P"}));
+            }
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0.8], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "K"}));
+            run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+            run(&mut s, "solid.extrude", json!({"sketch": "K", "distance": 0.2, "operation": "cut", "targets": ["P"]}));
+            run(&mut s, "solid.shell", json!({"body": "P", "faces": [[1.5, 1.2, 0]], "thickness": 0.2}));
+            let m = run(&mut s, "inspect.measure", json!({}));
+            let body = &m["bodies"][0];
+            assert_eq!((&m["body_count"], &body["faces"], &body["closed"]), (&json!(1), &json!(20), &json!(true)), "{outline:?}, drawn {drawn}: {m}");
+            assert!(rel(volume(&mut s), right) < 1e-9, "{outline:?}, drawn {drawn}: {} against {right}", volume(&mut s));
+        }
+    }
 }

@@ -3781,6 +3781,12 @@ impl OffsetExecutive {
     /// within `tol_3d`, runs along the face, or leaves it on the other side than another wall
     /// across the same edge use.
     ///
+    /// (solidcraft#38859) In a merged offset the wall may have been rebuilt already, its edge cut
+    /// at this crossing and, past the region, at the next one: the pieces that pass the crossing
+    /// tell, and `None` only where none does. The rebuilt wall's corner at the crossing lies
+    /// between that piece and its meeting with the other wall, so the piece leaves `f` as the
+    /// whole wall did. Asked of every piece, the answer hung on which face was rebuilt first.
+    ///
     /// # Errors
     ///
     /// Those of the closest points, binormals and normals.
@@ -3802,18 +3808,23 @@ impl OffsetExecutive {
         let mut sides = [0.0_f64; 2];
         for (side, &edgeuse) in sides.iter_mut().zip(&crossing.edgeuses) {
             let walls = self.walls_across(original, b, f, edgeuse)?;
-            if walls.is_empty() {
-                return Ok(None);
-            }
+            let mut passes = false;
             for wall in walls {
                 let Some(into) = wall_rise(kernel, b, wall, crossing.point, normal, tol_3d)? else {
+                    if self.merge_results() {
+                        continue;
+                    }
                     return Ok(None);
                 };
+                passes = true;
                 // every wall across one edge use leaves the face the same way
                 if !(into.is_finite() && into != 0.0 && *side * into >= 0.0) {
                     return Ok(None);
                 }
                 *side = into;
+            }
+            if !passes {
+                return Ok(None);
             }
         }
         Ok(Some(sides))
