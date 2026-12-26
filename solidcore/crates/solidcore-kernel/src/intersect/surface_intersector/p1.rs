@@ -654,6 +654,9 @@ pub struct SurfaceIntersector<'s> {
     pub(super) trace_knot_lines: [Option<KnotLines>; 2],
     /// The departing side of a knot crossing, kept until the tracer accepts the arriving point.
     pub(super) knot_departure: Option<(TsectId, TsectPnt)>,
+    /// Where the step tried now runs over a `C0` knot line within the tolerance of the trace's
+    /// start ([`SurfaceIntersector::start_as_past_the_line`]).
+    pub(super) start_past_line: Option<[Point2; 2]>,
     /// The start points put on a `C0` knot line
     /// ([`SurfaceIntersector::put_starts_on_knot_lines`]), of those not traced yet.
     pub(super) knot_line_starts: Vec<TsectId>,
@@ -960,6 +963,7 @@ impl<'s> SurfaceIntersector<'s> {
             surfaces: [surface1, surface2],
             trace_knot_lines,
             knot_departure: None,
+            start_past_line: None,
             knot_line_starts: Vec::new(),
             uv_domains: [surf1_uv_domain, surf2_uv_domain],
             closed_u: [closed_u0, closed_u1],

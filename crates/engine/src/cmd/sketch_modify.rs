@@ -919,6 +919,33 @@ fn connector_watch(sk: &Sketch, doc: &solidcraft_doc::Document, sketch: Option<u
     Some((sketch, sk.clone()))
 }
 
+/// The ids of the sketch's curves that are not construction: what a corner can use up.
+fn drawn_ids(sk: &Sketch) -> Vec<String> {
+    sk.curves.iter().filter(|c| !c.construction).map(|c| c.id.clone()).collect()
+}
+
+/// A Fillet or Chamfer drew `joins` across corners: the features that list both sides of a corner
+/// list its curve too ([`solidcraft_doc::Document::follow_joined_curve`]), so a path, a wall or a
+/// sheet along the corner keeps its whole run. `drawn` is [`drawn_ids`] from before the edit.
+fn follow_corners(doc: &mut solidcraft_doc::Document, sketch: Option<u64>, drawn: &[String], sk: &Sketch, joins: &[String]) {
+    let Some(sketch) = sketch else { return };
+    let gone: Vec<String> =
+        drawn.iter().filter(|id| sk.curve_index(id).and_then(|i| sk.curves.get(i)).is_none_or(|c| c.construction)).cloned().collect();
+    let ends = |ci: usize| sk.curves.get(ci).and_then(|c| c.kind.ends()).and_then(|(a, b)| Some([sk.point(a)?, sk.point(b)?]));
+    for new in joins {
+        let Some(ci) = sk.curve_index(new) else { continue };
+        let Some(at) = ends(ci) else { continue };
+        let sides = at.map(|p| {
+            (0..sk.curves.len())
+                .filter(|&i| i != ci && ends(i).is_some_and(|e| e.iter().any(|q| q.dist(p) <= ENDPOINT_JOIN)))
+                .filter_map(|i| sk.curves.get(i).filter(|c| !c.construction).map(|c| c.id.clone()))
+                .collect::<Vec<_>>()
+        });
+        let [a, b] = &sides;
+        doc.follow_joined_curve(sketch, [a, b], &gone, new);
+    }
+}
+
 fn follow_cut(doc: &mut solidcraft_doc::Document, watch: Option<(u64, Sketch)>, after: &Sketch) {
     if let Some((sketch, before)) = watch {
         doc.follow_loft_connectors(sketch, &before, after);
@@ -4314,12 +4341,14 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         if !(r > 1e-9 && r < 1e8) {
             return Err(bad(cmd, "radius must be positive"));
         }
+        let drawn = drawn_ids(sk);
         // Two parallel lines are joined by a half circle, whose radius their spacing fixes (#16238).
         if let [q] = &corners[..]
             && let Some((la, lb)) = parallel_pair(sk, q, cmd)?
         {
             let (arc, cons) = fillet_semicircle(sk, la, lb, far_end, cmd)?;
             let arc_id = sk.curves.get(arc).map(|c| c.id.clone()).unwrap_or_default();
+            follow_corners(doc, design_sketch, &drawn, sk, std::slice::from_ref(&arc_id));
             return Ok((vec![arc_id], cons, String::new(), kept_json(Vec::new()), Vec::new(), UsedUp::default()));
         }
         // A corner symmetric to another is rounded with it (#18075).
@@ -4341,6 +4370,8 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
                 _ => far_end,
             };
             check_corner_curves(sk, q, cmd)?;
+            // What this corner uses up, apart from what the other corners do.
+            let drawn = drawn_ids(sk);
             let (arc, mut c, k) = fillet_corner(doc, sk, q, r, entry_far_end, cmd)?;
             kept.push(k);
             // One radius for them all: the first carries the dimension, the rest are equal to it.
@@ -4349,7 +4380,9 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
                 Some(first) => c.push(add_c(sk, ConstraintKind::Equal { a: first, b: arc })?),
             }
             cons.extend(c);
-            arcs.push(sk.curves.get(arc).map(|c| c.id.clone()).unwrap_or_default());
+            let arc_id = sk.curves.get(arc).map(|c| c.id.clone()).unwrap_or_default();
+            follow_corners(doc, design_sketch, &drawn, sk, std::slice::from_ref(&arc_id));
+            arcs.push(arc_id);
         }
         release_holds_that_block(doc, live_driven.as_ref(), &stored, sk, &mut kept);
         // A later corner that uses up a line takes the tangency an earlier one put on it.
@@ -5072,6 +5105,8 @@ fn chamfer(s: &mut Session, p: &Value, cmd: &str, distance: f64, second: Chamfer
         let mut params: Option<[String; 2]> = None;
         let (mut lines, mut kept) = (Vec::new(), Vec::new());
         for q in &corners {
+            // What this corner uses up, apart from what the other corners do.
+            let drawn = drawn_ids(sk);
             // A corner with an arc, a conic or a spline as a side: both sides cut back exactly
             // and joined by a line. The corner goes, so no dimension measures from it.
             if corner(sk, q, cmd).is_err() && super::sketch_corner_freeform::curved_corner(sk, q) {
@@ -5083,6 +5118,7 @@ fn chamfer(s: &mut Session, p: &Value, cmd: &str, distance: f64, second: Chamfer
                     }
                 };
                 if let Some(line) = super::sketch_corner_freeform::chamfer_freeform_corner(sk, q, distance, db, cmd)? {
+                    follow_corners(doc, design_sketch, &drawn, sk, &ids_of(sk, &[line]));
                     lines.push(line);
                     kept.push(CornerKept::default());
                     continue;
@@ -5101,6 +5137,7 @@ fn chamfer(s: &mut Session, p: &Value, cmd: &str, distance: f64, second: Chamfer
                 }
             };
             let (l, k) = chamfer_corner(sk, q, cmd, distance, second, &params)?;
+            follow_corners(doc, design_sketch, &drawn, sk, &ids_of(sk, &[l]));
             lines.push(l);
             kept.push(k);
         }
@@ -6162,6 +6199,16 @@ fn tangent_matched_distance(
     if negate == Some(true) { -d0 } else { d0 }
 }
 
+/// Why a circle or an arc has no offset toward its centre, and the way out (#37046): with one side
+/// the other direction always has room.
+fn too_small_inward(one_side: bool) -> &'static str {
+    if one_side {
+        ": its radius is no larger than the distance. Change Flip (or `side`) to offset it outward, or use a smaller distance"
+    } else {
+        ": its radius is no larger than the distance inward. Use a smaller distance, or offset it outward only"
+    }
+}
+
 /// Build every side of one connected source group. The pool is frozen before any output
 /// is created, so later groups cannot accidentally walk a newly created offset. The stray picks
 /// a closed chain leaves alone (see [`chain`]) come back with the sides.
@@ -6230,9 +6277,10 @@ fn offset_group(
             _ if grow => vec![r + d0.abs()],
             _ => vec![r - d0.abs()],
         };
+        let one_side = radii.len() == 1;
         for nr in radii {
             if nr <= 1e-9 {
-                return Err(bad(cmd, "the offset circle would have no size"));
+                return Err(bad(cmd, format!("the offset circle would have no size{}", too_small_inward(one_side))));
             }
             let ci = sk.add_circle(cc, nr, Some(c), None)?;
             let outputs = ids_of(sk, &[ci]);
@@ -6328,6 +6376,12 @@ fn offset_group(
         })
         .collect::<Result<Vec<_>>>()?;
     let convex = closed && sk.convex_offset_supported(&sources)?;
+    if let ([(arc, forward)], [d]) = (order.as_slice(), runs.as_slice())
+        && sk.curves.get(*arc).is_some_and(|c| matches!(c.kind, CurveKind::Arc { .. }))
+        && offset_piece(sk, *arc, *forward, *d).is_none()
+    {
+        return Err(bad(cmd, format!("the offset collapses an arc{}", too_small_inward(true))));
+    }
     for dd in runs {
         sides.push(offset_side(sk, cmd, &order, &sources, closed, convex, dd)?);
     }

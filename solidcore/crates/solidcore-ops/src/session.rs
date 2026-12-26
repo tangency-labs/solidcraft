@@ -50,7 +50,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
     AddedCrossings, CancelToken, ContactReading, ContactReadings, Dip, HookTurns, Kernel,
-    KernelOptions, NodeEnds, UpstreamFixes,
+    KernelOptions, NodeEnds, PoleReading, PoleReadings, UpstreamFixes,
 };
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
@@ -212,6 +212,36 @@ pub fn certifying<R>(on: bool, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Runs `f` with this thread's calls only trying whether a size builds (solidcore's
+/// `Kernel::trying_size`), for a search of sizes that throws away what it builds: a chamfer by
+/// distance and angle that is proved otherwise is sampled. The caller builds the size it settles
+/// on again, outside this.
+pub fn trying_sizes<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TRYING_SIZES.with(|t| t.set(self.0));
+        }
+    }
+    let _restore = Restore(TRYING_SIZES.with(|t| t.replace(true)));
+    f()
+}
+
+/// Whether this thread's calls only try sizes ([`trying_sizes`]).
+#[must_use]
+pub fn tries_sizes() -> bool {
+    TRYING_SIZES.with(Cell::get)
+}
+
+/// How many chamfers this thread has held station by station so far
+/// (`solidcore::blend::fillet_executive::session::open_chains_held_stationwise`): the only ones
+/// [`trying_sizes`] builds otherwise. Compared before and after a call, it says whether that call
+/// was one.
+#[must_use]
+pub fn chamfers_held_stationwise() -> u64 {
+    solidcore::blend::fillet_executive::session::open_chains_held_stationwise()
+}
+
 /// Runs `f` with this thread's offsets mating the tangent edges whose offset copies part
 /// (solidcore's `Kernel::mate_parted_tangent_edges`, #34749), restoring the thread's own
 /// setting afterwards, also when `f` panics. Off outside it: upstream's construction.
@@ -254,9 +284,23 @@ pub fn second_try() -> bool {
     SECOND_TRY.with(Cell::get)
 }
 
-/// Runs `f` with this thread's calls reading contacts by `readings` ([`ContactReadings`]),
-/// putting back the thread's own after it, also when `f` panics.
+/// Runs `f` with this thread's calls reading contacts by `readings` ([`ContactReadings`]), and
+/// points near poles as before, putting back the thread's own after it, also when `f` panics.
 fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
+    let poles = CONTACTS.with(|c| c.borrow().poles().clone());
+    with_readings(readings.with_poles(poles), f)
+}
+
+/// Runs `f` with this thread's calls reading points near a surface's poles by `poles`, and
+/// contacts as before, putting back the thread's own after it, also when `f` panics.
+fn reading_poles<R>(poles: PoleReadings, f: impl FnOnce() -> R) -> R {
+    let readings = CONTACTS.with(|c| c.borrow().clone());
+    with_readings(readings.with_poles(poles), f)
+}
+
+/// Runs `f` with this thread's calls on `readings`, putting back the thread's own after it, also
+/// when `f` panics.
+fn with_readings<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
     struct Restore(ContactReadings);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -473,6 +517,23 @@ pub fn settling_crossings<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T
     reading_contacts(without, &mut attempt)
 }
 
+/// `attempt`, an operation whose booleans may drop a curve that ends beside a pole of a surface
+/// ([`solidcore::kernel::PoleReading`], tangency-labs/solidcraft#29854). Where the first answer
+/// does not stand (`stands`) and a drop took a point near a pole as off it, the operation runs
+/// again with every such point taken as on the pole, as before that change, and that answer is
+/// the operation's, with its failure's words: what built then still builds, and what was refused
+/// then is not replaced by an answer that does not stand.
+pub fn settling_poles<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    let poles = PoleReadings::default();
+    let first = reading_poles(poles.clone(), &mut attempt);
+    if poles.beside() == 0 || stands(&first) {
+        return first;
+    }
+    drop(first);
+    let _ = (take_failure_detail(), take_failure_code());
+    reading_poles(PoleReadings::by(PoleReading::ByDerivatives), attempt)
+}
+
 /// How this thread's booleans read the spheres of their operands ([`settling_latitudes`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BallReading {
@@ -579,7 +640,12 @@ pub(crate) fn ball_reading() -> BallReading {
 /// parts the body either way, with its failure's words and code for [`take_failure_detail`] and
 /// [`take_failure_code`].
 ///
-/// `stands` and `whole` are asked only where a contact was in doubt or an edge was split so.
+/// An answer that does not stand is also tried with the vertices beside a seam left on their edges
+/// where one was moved off an edge whose tolerance covers the seam
+/// ([`ContactReadings::on_loose_edges`]): an edge read from a file can lie 0.04 beside its face.
+///
+/// `stands` and `whole` are asked only where a contact was in doubt, an edge was split so or a
+/// vertex was moved so.
 /// Both are to be `true` for stopped work, which is then passed on and not tried again.
 pub fn settling_splits<T>(
     attempt: impl FnMut() -> T,
@@ -599,6 +665,7 @@ pub fn settling_splits_held<T>(
     refuted: impl Fn(&T, &[[f64; 3]]) -> Option<T>,
 ) -> T {
     let split = Cell::new(false);
+    let left_edge = Cell::new(false);
     // whether the last attempt's answer stands, where that was asked
     let asked = Cell::new(None);
     let ask = |answer: &T| {
@@ -616,33 +683,48 @@ pub fn settling_splits_held<T>(
         || {
             asked.set(None);
             let answer = attempt();
-            if CONTACTS.with(|c| c.borrow().split_at_tolerance()) {
-                split.set(true);
-            }
+            CONTACTS.with(|c| {
+                let readings = c.borrow();
+                split.set(split.get() || readings.split_at_tolerance());
+                left_edge.set(left_edge.get() || readings.left_a_loose_edge());
+            });
             answer
         },
         ask,
         refute,
     );
-    if !split.get() {
+    if !split.get() && !left_edge.get() {
         return first;
     }
     let stood = asked.get().unwrap_or_else(|| stands(&first));
-    if stood && whole(&first) {
+    if stood && (!split.get() || whole(&first)) {
         return first;
     }
     let (words, code) = (take_failure_detail(), take_failure_code());
-    let unsplit = settling_contacts_held(
-        || {
-            asked.set(None);
-            let strict = CONTACTS.with(|c| c.borrow().strict());
-            reading_contacts(strict, &mut attempt)
-        },
-        ask,
-        refute,
-    );
-    if asked.get().unwrap_or_else(|| stands(&unsplit)) && (!stood || whole(&unsplit)) {
-        return unsplit;
+    let mut again = |readings: fn(&ContactReadings) -> ContactReadings| {
+        let answer = settling_contacts_held(
+            || {
+                asked.set(None);
+                let readings = CONTACTS.with(|c| readings(&c.borrow()));
+                reading_contacts(readings, &mut attempt)
+            },
+            ask,
+            refute,
+        );
+        let stands = asked.get().unwrap_or_else(|| stands(&answer));
+        (answer, stands)
+    };
+    if split.get() {
+        let (unsplit, stands) = again(ContactReadings::strict);
+        if stands && (!stood || whole(&unsplit)) {
+            return unsplit;
+        }
+    }
+    if left_edge.get() && !stood {
+        let (on_edge, stands) = again(ContactReadings::on_loose_edges);
+        if stands {
+            return on_edge;
+        }
     }
     DETAIL.with(|d| d.replace(words));
     CODE.with(|c| c.set(code));
@@ -930,6 +1012,7 @@ where
         let cancel = k.cancel.clone();
         let memoize = k.memoize_curve_caches;
         let certify = k.certify_geometry;
+        let trying = k.trying_size;
         let mate_parted = k.mate_parted_tangent_edges;
         let at_vertex = k.trims_meet_at_vertex();
         let contacts = k.contact_readings().clone();
@@ -980,6 +1063,7 @@ where
                     wk.cancel.clone_from(&cancel);
                     wk.memoize_curve_caches = memoize;
                     wk.certify_geometry = certify;
+                    wk.trying_size = trying;
                     wk.mate_parted_tangent_edges = mate_parted;
                     wk.set_trims_meet_at_vertex(at_vertex);
                     wk.set_contact_readings(contacts);
@@ -1065,6 +1149,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     /// This thread's own fixes, when it named some ([`set_thread_fixes`]).
     static THREAD_FIXES: Cell<Option<UpstreamFixes>> = const { Cell::new(None) };
+    /// Whether this thread's calls only try sizes ([`trying_sizes`]).
+    static TRYING_SIZES: Cell<bool> = const { Cell::new(false) };
     /// This thread's "Certify geometry" ([`certifying`]).
     static CERTIFY: Cell<bool> = const { Cell::new(true) };
     /// Whether this thread's calls try work the body check refused again ([`second_try`]).
@@ -1533,6 +1619,7 @@ fn run_work(
     start_clean(&mut k);
     k.fixes = current_fixes();
     k.certify_geometry = certifies();
+    k.trying_size = TRYING_SIZES.with(Cell::get);
     k.mate_parted_tangent_edges = MATE_PARTED.with(Cell::get);
     k.set_trims_meet_at_vertex(crate::blend::in_looser_try());
     k.set_contact_readings(CONTACTS.with(|c| c.borrow().clone()));

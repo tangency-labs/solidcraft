@@ -1,0 +1,58 @@
+{
+  "en": {
+    "prefs.import_memory_limit": "SolidCraft reached the import memory limit. Increasing the STEP and import limit may help.",
+    "prefs.legacy_max_file_size": "Largest file to open",
+    "prefs.legacy_max_file_size_design": "Largest file to open: Design",
+    "prefs.legacy_max_file_size_step": "Largest file to open: STEP and import",
+    "prefs.open_import_settings": "Open import settings"
+  },
+  "de": {
+    "prefs.import_memory_limit": "Das Speicherlimit für den Import ist erreicht. Ein höherer Wert für „STEP und Import“ kann helfen.",
+    "prefs.legacy_max_file_size": "Maximale Dateigröße zum Öffnen",
+    "prefs.legacy_max_file_size_design": "Größte zu öffnende Datei: Entwurf",
+    "prefs.legacy_max_file_size_step": "Größte zu öffnende Datei: STEP und Import",
+    "prefs.open_import_settings": "Importeinstellungen öffnen"
+  },
+  "ar": {
+    "prefs.import_memory_limit": "بلغ SolidCraft حد الذاكرة المخصّصة للاستيراد. قد تساعد زيادة حد STEP والاستيراد.",
+    "prefs.legacy_max_file_size": "أكبر ملف يمكن فتحه",
+    "prefs.legacy_max_file_size_design": "أكبر ملف للفتح: التصميم",
+    "prefs.legacy_max_file_size_step": "أكبر ملف للفتح: STEP والاستيراد",
+    "prefs.open_import_settings": "فتح إعدادات الاستيراد"
+  },
+  "he": {
+    "prefs.import_memory_limit": "SolidCraft הגיע למגבלת הזיכרון לייבוא. ייתכן שהגדלת המגבלה של STEP וייבוא תעזור.",
+    "prefs.legacy_max_file_size": "גודל קובץ מרבי לפתיחה",
+    "prefs.legacy_max_file_size_design": "הקובץ הגדול ביותר לפתיחה: תכנון",
+    "prefs.legacy_max_file_size_step": "הקובץ הגדול ביותר לפתיחה: STEP וייבוא",
+    "prefs.open_import_settings": "פתיחת הגדרות הייבוא"
+  },
+  "ja": {
+    "prefs.import_memory_limit": "インポート時のメモリ上限に達しました。「STEP とインポート」の上限を上げると解決する場合があります。",
+    "prefs.legacy_max_file_size": "開けるファイルの最大サイズ",
+    "prefs.legacy_max_file_size_design": "開くファイルの上限: デザイン",
+    "prefs.legacy_max_file_size_step": "開くファイルの上限: STEP・インポート",
+    "prefs.open_import_settings": "インポート設定を開く"
+  },
+  "ko": {
+    "prefs.import_memory_limit": "가져오기 메모리 한도에 도달했습니다. STEP 및 가져오기 한도를 높이면 도움이 될 수 있습니다.",
+    "prefs.legacy_max_file_size": "열 수 있는 최대 파일 크기",
+    "prefs.legacy_max_file_size_design": "열 파일의 최대 크기: 디자인",
+    "prefs.legacy_max_file_size_step": "열 파일의 최대 크기: STEP 및 가져오기",
+    "prefs.open_import_settings": "가져오기 설정 열기"
+  },
+  "vi": {
+    "prefs.import_memory_limit": "SolidCraft đã đạt giới hạn bộ nhớ khi nhập. Tăng giới hạn cho STEP và nhập tệp có thể giúp ích.",
+    "prefs.legacy_max_file_size": "Kích thước tệp tối đa để mở",
+    "prefs.legacy_max_file_size_design": "Tệp lớn nhất có thể mở: Thiết kế",
+    "prefs.legacy_max_file_size_step": "Tệp lớn nhất có thể mở: STEP và nhập",
+    "prefs.open_import_settings": "Mở cài đặt nhập tệp"
+  },
+  "zh": {
+    "prefs.import_memory_limit": "导入时已达到内存上限。提高“STEP 和导入”的限制可能会有帮助。",
+    "prefs.legacy_max_file_size": "可打开的最大文件",
+    "prefs.legacy_max_file_size_design": "可打开的最大文件：设计",
+    "prefs.legacy_max_file_size_step": "可打开的最大文件：STEP 和导入",
+    "prefs.open_import_settings": "打开导入设置"
+  }
+}
