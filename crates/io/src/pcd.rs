@@ -450,6 +450,8 @@ fn read_pcd_cloud_limited(bytes: &[u8], thin: impl Into<Thin>, limit: u64) -> Re
         values.try_reserve_exact(retained).map_err(allocation_failed)?;
     }
     let (mut t, mut picker) = (tokens(), thin.picker(eligible)?);
+    // With a spacing the arrays grow as the points come, doubling, but never past the budget.
+    let most = usize::try_from(max_retained.min(eligible)).unwrap_or(usize::MAX);
     for r in 0..h.points as usize {
         source.load(&mut t, h.values)?;
         let Some(p) = position(&source, r)? else {
@@ -466,6 +468,17 @@ fn read_pcd_cloud_limited(bytes: &[u8], thin: impl Into<Thin>, limit: u64) -> Re
         }
         if out.positions.len() as u64 >= max_retained {
             return Err(too_large());
+        }
+        let n = out.positions.len();
+        if by_spacing && n == out.positions.capacity() {
+            let more = n.max(1024).min(most.saturating_sub(n)).max(1);
+            out.positions.try_reserve_exact(more).map_err(allocation_failed)?;
+            if let Some(colors) = &mut out.colors {
+                colors.try_reserve_exact(more).map_err(allocation_failed)?;
+            }
+            for values in &mut columns {
+                values.try_reserve_exact(more).map_err(allocation_failed)?;
+            }
         }
         out.positions.push(p);
         if let (Some(colors), Some(f)) = (out.colors.as_mut(), rgb) {
