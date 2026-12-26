@@ -151,6 +151,22 @@ offset moves the bend in.
 - **Elsewhere:** offset (of a flange position).
 - **For translators:** not an offset plane, not the Combine offset, and not a sketch offset.
 
+### Bevel edge
+
+A Form edit that lays a band two faces wide along selected cage edges, so that the surface turns
+there in a tight round whose size the band's width sets.
+
+Every point keeps its place. Along a straight chain the new points stand beside the edge, on the edges that cross it; where selected edges meet in a corner, a new point can also lie inside a face.
+Compare a crease, which makes the edge sharp, and Chamfer and Fillet, which cut the edge of an
+exact solid.
+
+- **In SolidCraft:** `form.prototype.topology` with `tool: "bevel_edges"`, `edges` and the width
+  in mm as `distance`; **Bevel edge** in the topology section of the Forms panel.
+- **Don't use:** chamfer, fillet (those shape the edge of a solid); edge weight.
+- **Elsewhere:** bevel, edge bevel, support loops, holding edges.
+- **For translators:** not Chamfer and not Fillet; the edge is one of a Form's cage, and the
+  result is a round on the surface, not a flat slope.
+
 ### bill of materials
 
 The list of the components placed in a design or in one component, with the quantity of each.

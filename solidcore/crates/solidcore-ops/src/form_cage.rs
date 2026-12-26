@@ -6,6 +6,9 @@ use solidcore_record::Vec3;
 
 pub mod pull;
 
+pub use kernel::bevel::{
+    Placed as BevelPlaced, Refusal as BevelRefusal, MIN_WIDTH as MIN_BEVEL_WIDTH,
+};
 pub use kernel::bridge::MAX_SEGMENTS as MAX_BRIDGE_SEGMENTS;
 pub use kernel::extrusion::{Selection as ExtrusionSelection, Wall as ExtrusionWall};
 pub use kernel::projection::Projection;
@@ -49,6 +52,32 @@ pub fn extrude(
         cap: result.cap,
         walls: result.walls,
     })
+}
+
+/// A beveled cage and the identity of its new controls.
+pub struct CageBevel {
+    /// Source controls and faces under their indices, then the new ones.
+    pub cage: CageGeometry,
+    /// The appended controls in index order.
+    pub placed: Vec<BevelPlaced>,
+}
+
+/// Bevel Edge: lay a band two faces wide along `edges`, with a new edge at `width` on each side
+/// of every beveled edge. Source controls keep index and position. The inner result tells why a
+/// well-formed selection cannot be beveled.
+pub fn bevel_edges(
+    points: &[Vec3],
+    faces: &[Vec<usize>],
+    edges: &[[usize; 2]],
+    width: f64,
+) -> solidcore::Result<Result<CageBevel, BevelRefusal>> {
+    let points = checked_controls(points)?;
+    Ok(
+        kernel::bevel::bevel_edges(&points, faces, edges, width)?.map(|bevel| CageBevel {
+            cage: record_cage(bevel.cage),
+            placed: bevel.placed,
+        }),
+    )
 }
 
 /// Translate one control without exceeding the editable coordinate budget.

@@ -331,6 +331,26 @@ fn insert_edge_adds_points_beside_the_frozen_ones() {
 }
 
 #[test]
+fn bevel_edge_adds_points_beside_the_frozen_ones() {
+    let (mut s, middle, [left, right]) = grid();
+    s.execute("form.prototype.freeze", &json!({"vertices":[left, middle]})).unwrap();
+    let before = form(&s).cage.points.clone();
+    let held = frozen(&s);
+    // The row y = 0 from rim to rim, with a band of 1 mm: a new point 1 mm to each side of its
+    // three points, and no point of the row moves.
+    s.execute("form.prototype.topology", &json!({"tool":"bevel_edges","edges":[[left, middle],[middle, right]],"distance":1})).unwrap();
+    let points = &form(&s).cage.points;
+    assert_eq!(points.len(), 15);
+    assert_eq!(points[..9], before);
+    for x in [-5.0, 0.0, 5.0] {
+        for y in [-1.0, 1.0] {
+            assert!(points[9..].iter().any(|p| p.dist(Vec3::new(x, y, 0.0)) < 1e-12), "no point at ({x}, {y})");
+        }
+    }
+    assert_eq!(frozen(&s), held);
+}
+
+#[test]
 fn weld_refuses_a_frozen_point_and_renumbers_the_others() {
     let (mut s, ..) = grid();
     let points = form(&s).cage.points.clone();

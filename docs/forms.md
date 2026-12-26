@@ -140,7 +140,7 @@ and segments, or **CAD diagnostics** to run a CAD check.
    to discard the editing session. Edit the saved timeline feature to reopen it.
 
 The topology section includes Fill Hole, Erase and Fill, Bridge, Collapse,
-Weld, Unweld, Thicken, creases and uniform subdivision. Fill Hole offers
+Weld, Unweld, Thicken, Bevel edge, creases and uniform subdivision. Fill Hole offers
 Automatic, Single quad, Minimal quads and Reduced star on base cages. Single
 quad requires a four-edge opening. On a refined Form, select a rim edge or
 point and use Automatic to restore a deleted region and its sculpted detail.
@@ -245,6 +245,56 @@ The first refined Collapse supports one triangular trim per Form. Both
 endpoints must be exclusive to the same quad and its opposite edge must
 retain one uncut neighbor. Subsequent edits must preserve the exact planar
 trim. The original endpoint handles and ordinal face aliases are retired.
+
+**Bevel edge** lays a narrow band of faces along the selected edges, so that
+the surface turns there in a tight round of a size you set, where a crease
+would leave a sharp kink. Select the edges (a double click selects a loop),
+choose **Bevel edge** in the topology section and set the **Width**. The band
+is two faces wide: a new edge runs beside each selected edge on either side,
+at the width from it, measured square to the edge along the cage, and the
+selected edge stays as the middle of the band. Every point of the Form keeps
+its place and its number. The new points stand on the edges that cross the
+selected ones, and on the open boundary where a chain ends there. Where a new
+point lies between two selected edges that it does not leave at the same
+angle, the width holds for their mean. Apply is one Undo step; scripts use
+`form.prototype.topology` with `tool: "bevel_edges"`, `edges` and the width in
+mm as `distance`.
+
+A narrower band gives a tighter round. Along a square edge whose neighbouring
+rows of points are 10 mm away, the surface passes the cage edge 1.67 mm inside
+it on each side, a sixth of those 10 mm. With a band of 3 mm it passes 0.5 mm
+inside, a sixth of the width, and each side is flat again 3.67 mm from the
+edge: (4 x width + the distance to the next row) / 6. The panel starts with a
+fiftieth of the Form's size.
+
+A chain that reaches the open boundary ends square on it, and a closed loop
+has no ends. A chain that ends inside the Form closes in a point: its last
+edge becomes one four-sided face between the end point and the band, which
+leaves a point with five edges at the end and one with three edges beside it.
+Such a chain needs at least three edges, or it ends on the open boundary or
+meets other selected edges at its other end. Where selected edges meet in a
+corner or branch, each fan of faces between two of them gets one new point; in
+a single face between two selected edges it lies inside that face. Where three
+or more selected edges meet inside the Form, as at the corner of a box, each
+of them also gets a new point on it, beside the point where they meet, and one
+small face for each fan closes the corner. The corner is then as tight as the
+edges: with every edge of a box selected, the result is the box with a row of
+points beside every face, and the surface passes each corner a quarter of the
+width inside it. Every new face has four sides.
+
+A crease on a beveled edge is removed, because the band takes its place. A
+crease on another edge that meets the band stays and still reaches the beveled
+point; where three or more beveled edges meet, it ends at the band. Sharp
+points stay sharp. Frozen points stay where they are and stay
+frozen, and the new points are not frozen. With symmetry on, the mirrored or
+turned copies of the selected edges get the same band. Bevel edge works on a
+Form without local refinement or dissolved seams. It says why and changes
+nothing when a selected edge lies on the open boundary, when a chain is too
+short to end inside the Form, or when the band does not fit between the
+neighbouring edges; that message names the largest width that fits. The check
+is that every edge of the faces beside the band, and every line across such a
+face from one corner to another, keeps its direction; on faces that are far
+from flat or square the band can still fold, which the preview shows.
 
 In the Form editor, **Thicken** duplicates an open base cage and joins the two
 skins at their rims. **Thickness** sets how far each copied control point moves
@@ -586,12 +636,12 @@ A tool that would move or remove a frozen point, such as Delete of its face, a
 Weld that merges it, Make symmetric or Make circular where it has to move it or
 a dimension change, is refused and names the point. Tools that leave it in place
 keep it frozen, also when they renumber the points: Delete of another face,
-Extrude, Insert Edge, Bridge and Add face. Thicken cannot move a frozen point,
-because it leaves the points of the sheet where they are and builds the second
-skin from new ones. Make symmetric also freezes the mirror partners of the
-frozen points, and Make circular all their turned copies. Unweld keeps each
-frozen point in the part it lands in, and a point on the cut stays frozen on
-both sides. Weld
+Extrude, Insert Edge, Bevel edge, Bridge and Add face. Thicken cannot move a
+frozen point, because it leaves the points of the sheet where they are and
+builds the second skin from new ones. Make symmetric also freezes the mirror
+partners of the frozen points, and Make circular all their turned copies. Unweld
+keeps each frozen point in the part it lands in, and a point on the cut stays
+frozen on both sides. Weld
 refuses another Form that has frozen points; unfreeze them there first. Refine
 adds a finer level; the frozen points keep their place on the coarser level, and
 the surface does not change.

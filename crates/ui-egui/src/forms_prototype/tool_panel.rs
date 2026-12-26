@@ -18,6 +18,7 @@ const SURFACE_LEVELS: crate::ui_kit::continuity::Levels = crate::ui_kit::continu
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Mode {
     AddFace,
+    Bevel,
     Bridge,
     Collapse,
     EraseFill,
@@ -41,6 +42,7 @@ impl Mode {
     fn title(self) -> &'static str {
         match self {
             Self::AddFace => "forms.prototype.add_face",
+            Self::Bevel => "forms.bevel.bevel",
             Self::Bridge => "forms.prototype.bridge",
             Self::Collapse => "forms.prototype.collapse",
             Self::EraseFill => "forms.prototype.erase_and_fill",
@@ -171,6 +173,7 @@ pub(super) fn inspect(app: &SolveApp) -> serde_json::Value {
 pub(super) fn topology_mode(tool: &str) -> Option<Mode> {
     match tool {
         "add_face" => Some(Mode::AddFace),
+        "bevel_edges" => Some(Mode::Bevel),
         "thicken" => Some(Mode::Thicken),
         "match" => Some(Mode::Match),
         "fill_hole" => Some(Mode::Fill),
@@ -220,7 +223,7 @@ fn form_state_unavailable(form: &solidcraft_engine::forms_prototype::Form, mode:
             return Some("forms.collapse.source_unavailable");
         }
     }
-    if form.hierarchy.is_some() && matches!(mode, Some(Mode::AddFace | Mode::Thicken | Mode::Weld)) {
+    if form.hierarchy.is_some() && matches!(mode, Some(Mode::AddFace | Mode::Bevel | Mode::Thicken | Mode::Weld)) {
         return Some("forms.prototype.base_tool_required");
     }
     if mode == Some(Mode::AddFace) && form.matching.is_some() {
@@ -288,6 +291,9 @@ pub(super) fn unavailable(app: &SolveApp, mode: Mode) -> Option<&'static str> {
         && !app.forms_prototype.elements.iter().any(|element| matches!(element, Element::Edge(_) | Element::Vertex(_)))
     {
         return Some("forms.fill.select_rim");
+    }
+    if mode == Mode::Bevel && !app.forms_prototype.elements.iter().any(|element| matches!(element, Element::Edge(_))) {
+        return Some("forms.prototype.select_edges_for_tool");
     }
     if mode == Mode::Thicken && controls::source_closed(app) == Some(true) {
         return Some("forms.prototype.open_surface_required");
@@ -381,7 +387,9 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
     let Some(form) = &app.session.forms_prototype else { return };
     let bounds: solidcraft_engine::geom::Aabb3 = form.cage.points.iter().copied().collect();
     let size = bounds.size();
-    let distance = (size.x.max(size.y).max(size.z) * 0.1).max(0.1).to_string();
+    let largest = size.x.max(size.y).max(size.z);
+    // A band starts narrow: a fiftieth of the Form's size, where a thickness starts at a tenth.
+    let distance = if mode == Mode::Bevel { (largest / 50.0).max(0.1) } else { (largest * 0.1).max(0.1) }.to_string();
     let local_bridge = mode == Mode::Bridge && form.hierarchy.is_some();
     let mut vertices: Vec<usize> = if mode == Mode::Fill && form.hierarchy.is_some() {
         app.forms_prototype.elements.iter().filter_map(|element| if let Element::Vertex(id) = element { Some(*id) } else { None }).collect()
@@ -678,6 +686,14 @@ fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
             "points":if state.controls{"control"}else{"surface"},"direction":direction.map(|d|[d.x,d.y,d.z]),
             "origin":state.pivot.map(|p|[p.x,p.y,p.z]),
         }}));
+    }
+    if state.mode == Mode::Bevel {
+        let width = controls::number(app, &state.distance, solidcraft_engine::doc::expr::Kind::Length)
+            .ok_or_else(|| tr!(app, "forms.prototype.invalid_number").to_owned())?;
+        if !width.is_finite() || width < solidcraft_feature_forms::bevel::MIN_WIDTH {
+            return Err(tr!(app, "forms.bevel.width_range").to_owned());
+        }
+        return Ok(json!({"topology":{"tool":"bevel_edges","edges":state.edges,"distance":width}}));
     }
     if state.mode == Mode::EraseFill && matches!(state.fill_choices, FillChoices::Refined { .. }) {
         let tolerance = controls::tolerance(app).ok_or_else(|| tr!(app, "forms.prototype.invalid_tolerance").to_owned())?;
@@ -981,6 +997,10 @@ fn show_body(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
             _ => None,
         });
         ui.add(egui::Label::new(tr!(app, "forms.prototype.weld_help")).wrap());
+    }
+    if state.mode == Mode::Bevel {
+        crate::ui_kit::expr_row_as(ui, tr!(app, "forms.bevel.width"), "forms_bevel_width", &mut state.distance);
+        ui.add(egui::Label::new(tr!(app, "forms.bevel.help")).wrap());
     }
     if state.mode == Mode::Thicken {
         let label = tr!(app, "forms.prototype.thickness").to_owned();
@@ -1461,6 +1481,72 @@ mod tests {
         update_request(state, Ok(b), 2.0);
         assert_eq!(state.error.as_deref(), Some(failure.as_str()));
         assert!(!can_apply(state));
+    }
+    /// The button, the picked loop and Undo on screen are in the scenario `forms_bevel_edge`.
+    #[test]
+    fn bevel_panel_requests_the_picked_edges_and_width_and_applies_one_edit() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.run("form.prototype.create", json!({"primitive":"box","dimensions":[40,20,20],"segments":[4,1,1],"levels":0})).unwrap();
+        let undo = app.session.forms_prototype.as_ref().unwrap().inspect()["undo"].as_u64().unwrap();
+        // No edge picked: the button says so, and the tool does not start.
+        assert_eq!(topology_unavailable(&app, "bevel_edges"), Some("forms.prototype.select_edges_for_tool"));
+        start(&mut app, Mode::Bevel);
+        assert!(!active(&app));
+        // The loop of four edges at x = 0.
+        let cage = app.session.forms_prototype.as_ref().unwrap().cage.clone();
+        let mut seam: Vec<_> = cage.edges().unwrap().into_iter().filter(|e| e.iter().all(|&v| cage.points[v].x == 0.0)).collect();
+        seam.sort_unstable();
+        assert_eq!(seam.len(), 4);
+        app.forms_prototype.elements.extend(seam.iter().map(|&edge| Element::Edge(edge)));
+        selection::sync(&mut app);
+        assert_eq!(topology_unavailable(&app, "bevel_edges"), None);
+        start(&mut app, Mode::Bevel);
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        state.edges.sort_unstable();
+        // The width starts at a fiftieth of the Form's 40 mm.
+        assert_eq!(params(&app, &state).unwrap(), json!({"topology":{"tool":"bevel_edges","edges":seam,"distance":0.8}}));
+        for (width, refusal) in [
+            ("0", "forms.bevel.width_range"),
+            ("-1", "forms.bevel.width_range"),
+            ("0.0005", "forms.bevel.width_range"),
+            ("wide", "forms.prototype.invalid_number"),
+        ] {
+            state.distance = width.into();
+            assert_eq!(params(&app, &state).unwrap_err(), app.tr_by_id(refusal));
+        }
+        // The x of the points the band adds to the box's 20, in order.
+        let added = |app: &SolveApp| {
+            let mut xs: Vec<f64> = app.session.forms_prototype.as_ref().unwrap().cage.points[20..].iter().map(|p| p.x).collect();
+            xs.sort_by(f64::total_cmp);
+            xs
+        };
+        // 2 mm: four points 2 mm to each side of the loop.
+        let band = [-2.0, -2.0, -2.0, -2.0, 2.0, 2.0, 2.0, 2.0];
+        state.distance = "2 mm".into();
+        let given = params(&app, &state).unwrap();
+        update_request(&mut state, Ok(given.clone()), 0.0);
+        compute_sync(&mut app, &mut state, given.clone());
+        assert!(can_apply(&state));
+        assert_eq!(added(&app), band);
+        // The box's sections are 10 mm apart: a band of 10 mm is refused with the width that
+        // fits, cannot be applied, and leaves the last preview.
+        state.distance = "10 mm".into();
+        let wide = params(&app, &state).unwrap();
+        update_request(&mut state, Ok(wide.clone()), 1.0);
+        compute_sync(&mut app, &mut state, wide);
+        assert!(state.error.as_deref().is_some_and(|error| error.ends_with("the largest width that fits is 9.999 mm")), "{:?}", state.error);
+        assert!(!can_apply(&state));
+        assert_eq!(added(&app), band);
+        update_request(&mut state, Ok(given), 2.0);
+        assert!(can_apply(&state));
+        app.forms_prototype.tool_panel = Some(state);
+        assert!(run(&mut app, "form.prototype.tool.apply", json!({})));
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().inspect()["undo"], undo + 1);
+        assert_eq!(added(&app), band);
+        // A refined Form has no base cage to bevel.
+        app.run("form.prototype.refine", json!({"faces":[0],"counts":[2,2]})).unwrap();
+        assert_eq!(unavailable(&app, Mode::Bevel), Some("forms.prototype.base_tool_required"));
+        assert_eq!(topology_unavailable(&app, "bevel_edges"), Some("forms.prototype.base_tool_required"));
     }
     #[test]
     fn tool_entry_rechecks_refinement_and_undo_without_mutating_a_refused_edit() {

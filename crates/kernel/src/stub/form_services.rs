@@ -132,6 +132,56 @@ pub mod form_cage {
         pub walls: Vec<ExtrusionWall>,
     }
 
+    /// The smallest Bevel Edge width in millimetres (solidcore's bound).
+    pub const MIN_BEVEL_WIDTH: f64 = 0.001;
+
+    /// One control that a bevel appends.
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct BevelPlaced {
+        /// Index of the new control in the result.
+        pub point: usize,
+        /// The control of a beveled edge that it stands beside.
+        pub origin: usize,
+        /// Far ends of the source edges at `origin` that end at `point` in the result.
+        pub toward: Vec<usize>,
+    }
+
+    /// A beveled cage and the identity of its new controls.
+    pub struct CageBevel {
+        /// The cage.
+        pub cage: CageGeometry,
+        /// The appended controls in index order.
+        pub placed: Vec<BevelPlaced>,
+    }
+
+    /// Why a well-formed selection cannot be beveled.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum BevelRefusal {
+        /// The edge has a face on one side only.
+        OpenEdge([usize; 2]),
+        /// The edge is a whole chain and both its ends lie inside the cage.
+        Lone([usize; 2]),
+        /// Both edges at this inner control end a chain.
+        Stranded(usize),
+        /// The edges at this control leave no direction to place a control in.
+        NoDirection(usize),
+        /// The band does not fit between the neighbouring edges.
+        TooWide {
+            /// The largest width that fits, rounded down to a micrometre.
+            limit: f64,
+        },
+    }
+
+    /// Refused: no kernel bevels a cage.
+    pub fn bevel_edges(
+        points: &[Vec3],
+        faces: &[Vec<usize>],
+        edges: &[[usize; 2]],
+        width: f64,
+    ) -> Result<std::result::Result<CageBevel, BevelRefusal>> {
+        refused("Form bevel")
+    }
+
     /// Refused: no kernel extrudes a cage.
     pub fn extrude(points: &[Vec3], faces: &[Vec<usize>], selection: ExtrusionSelection<'_>, delta: Vec3, influence: bool) -> Result<CageExtrusion> {
         refused("Form cage extrusion")

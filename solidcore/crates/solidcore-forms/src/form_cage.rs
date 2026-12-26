@@ -7,6 +7,7 @@ use solidcore_kernel::{Result, SolidError, Vec3};
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 
+pub mod bevel;
 pub mod bridge;
 pub mod extrusion;
 pub mod interpolate;
@@ -468,9 +469,25 @@ fn pipe(
     Ok(cage)
 }
 
+/// Twice a face's vector area, taken about its first corner so that it keeps its digits far from
+/// the origin. `corner` gives a control's position. `None` for a face of fewer than three corners.
+fn vector_area(face: &[usize], corner: impl Fn(usize) -> Result<Vec3>) -> Result<Option<Vec3>> {
+    let &[first, second, _, ..] = face else {
+        return Ok(None);
+    };
+    let origin = corner(first)?;
+    let mut last = corner(second)? - origin;
+    let mut area = Vec3::ZERO;
+    for &index in face.iter().skip(2) {
+        let next = corner(index)? - origin;
+        area += last.cross(next);
+        last = next;
+    }
+    Ok(Some(area))
+}
+
 /// The normal at each control, as long as twice the area of the faces around it: the sum of their
-/// vector areas, each taken about the face's first corner so that it keeps its digits far from the
-/// origin. Zero for a control no face uses.
+/// vector areas ([`vector_area`]). Zero for a control no face uses.
 fn control_normals(points: &[Vec3], faces: &[Vec<usize>]) -> Result<Vec<Vec3>> {
     if points.len() > MAX_POINTS || faces.len() > MAX_FACES {
         return Err(bad("control normal budget exceeded"));
@@ -484,17 +501,8 @@ fn control_normals(points: &[Vec3], faces: &[Vec<usize>]) -> Result<Vec<Vec3>> {
             .ok_or_else(|| bad("invalid normal control"))
     };
     for face in faces {
-        let &[first, second, _, ..] = face.as_slice() else {
-            return Err(bad("control normals need at least three corners"));
-        };
-        let origin = point(first)?;
-        let mut last = point(second)? - origin;
-        let mut normal = Vec3::ZERO;
-        for &index in face.iter().skip(2) {
-            let next = point(index)? - origin;
-            normal += last.cross(next);
-            last = next;
-        }
+        let normal = vector_area(face, point)?
+            .ok_or_else(|| bad("control normals need at least three corners"))?;
         for &index in face {
             *normals
                 .get_mut(index)
