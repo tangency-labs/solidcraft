@@ -4797,6 +4797,10 @@ pub struct HoleRecord {
     /// A drilled circle's wall has a point-based role in place of a sketch curve.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) drill_role: Option<String>,
+    /// A cut across a bend, whose walls builds before this record named from geometry: those
+    /// names stay theirs as former names (see `lineage::Operand::Grown`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) unnamed_before: bool,
 }
 
 /// The sketch frame of a cap of panel `i` of a sheet developed as `dev`, whose chart `frame` puts
@@ -5017,6 +5021,16 @@ pub(crate) fn free_form_contour(id: &str) -> DocError {
     DocError::Invalid(format!(
         "not supported yet: a contour flange along `{id}`, neither a line nor a circular arc: a free-form panel's flat has no closed form (#15743)"
     ))
+}
+
+/// What a sheet says of a countersink that reaches a bend: it is a panel's, and a bend has no
+/// place for its cone.
+pub(crate) const COUNTERSINK_IN_BEND: &str = "a countersink reaches into a bend zone: not supported yet";
+
+/// Whether the opening `circle` of a countersink, in the flat, reaches a bend's zone or a tab of
+/// one, of the flat's `pieces`.
+pub(crate) fn reaches_bend(circle: &Loop2, pieces: &[(Piece, Region2)]) -> bool {
+    pieces.iter().any(|(piece, region)| matches!(piece, Piece::Zone(_) | Piece::Tab(..)) && !crate::sheet_surface::loop_clear_of(circle, region))
 }
 
 impl SurfaceSheet {
@@ -5615,12 +5629,25 @@ impl SurfaceSheet {
     /// `regions` of a plane parallel to a flat panel, seen through it along the plane's normal,
     /// in the flat: through the panel nearest the plane of those that hold the first region's
     /// inner point (of two as near, the one with more material, then the first by name: never by
-    /// the panels' order). None where no panel does.
+    /// the panels' order). None where no panel does. Laid flat, the plane is read straight onto
+    /// the flat, whatever the regions lie on: a panel, a bend or a roll.
     pub fn flat_of(&self, plane: &Plane, regions: &[Region2]) -> Option<Vec<Region2>> {
+        let normal = plane.normal();
+        let parallel = |z: Vec3| z.cross(normal).len() <= 1e-6;
+        if self.unfolded {
+            if !parallel(self.flat.z) {
+                return None;
+            }
+            let inv = self.flat.inverse();
+            let map = |p: Vec2| {
+                let q = inv.point(plane.to_world(p));
+                Vec2::new(q.x, q.y)
+            };
+            return Some(regions.iter().map(|r| rigid_region(r, map)).collect());
+        }
         let dev = self.develop().ok()?;
         let frames = crate::sheet_surface_cuts::frames(self, &dev).ok()?;
         let first = regions.first()?.interior_point();
-        let normal = plane.normal();
         let chart = |frame: &Rigid3, p: Vec2| {
             let q = frame.inverse().point(plane.to_world(p));
             Vec2::new(q.x, q.y)
@@ -5629,7 +5656,7 @@ impl SurfaceSheet {
         let mut best: Option<(f64, &Panel, Rigid2, Rigid3)> = None;
         for (i, (panel, frame)) in self.sheet.panels.iter().zip(&frames).enumerate() {
             let (Surface::Plane, Some(frame), Some(Some(at))) = (&panel.surface, frame, dev.placements.get(i)) else { continue };
-            if frame.z.cross(normal).len() > 1e-6 || !crate::sheet_surface_cuts::holds(&panel.region.outer, chart(frame, first)) {
+            if !parallel(frame.z) || !crate::sheet_surface_cuts::holds(&panel.region.outer, chart(frame, first)) {
                 continue;
             }
             let d = (frame.shift - plane.origin).dot(normal).abs();
@@ -5857,14 +5884,12 @@ impl SurfaceSheet {
         for cs in &self.countersinks {
             let Some(place) = dev.placements.get(cs.panel).copied().flatten() else { continue };
             let circle = Loop2::circle(place.point(cs.center), cs.outer_radius);
-            for (piece, region) in pieces {
-                if matches!(piece, Piece::Zone(_) | Piece::Tab(..)) && !crate::sheet_surface::loop_clear_of(&circle, region) {
-                    return Err(DocError::Invalid("a countersink reaches into a bend zone: not supported yet".into()));
-                }
+            if reaches_bend(&circle, pieces) {
+                return Err(DocError::Invalid(COUNTERSINK_IN_BEND.into()));
             }
             for tr in dev.trims.iter().filter(|tr| tr.panel == cs.panel) {
                 if !crate::sheet_surface::loop_clear_of(&circle, &tr.region) {
-                    return Err(DocError::Invalid("a countersink reaches into a bend zone: not supported yet".into()));
+                    return Err(DocError::Invalid(COUNTERSINK_IN_BEND.into()));
                 }
             }
         }
