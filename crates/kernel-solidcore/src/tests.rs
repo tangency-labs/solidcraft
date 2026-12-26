@@ -2016,6 +2016,35 @@ fn a_box_side_a_hair_beside_a_balls_axis_builds() {
     }
 }
 
+/// Two more of these, whose corners are to be taken for one: the same distance apart but for the last
+/// digits, they are refused as two. The boolean's second try adds the rounding.
+#[test]
+fn corners_a_rounding_past_the_tolerance_apart_are_one_in_the_second_try() {
+    let off = 2e-5;
+    // A quarter of a ball, and the slab from its flat side to the box's, half a disc wide.
+    let r = 100.0_f64;
+    let ball = sphere(Vec3::ZERO, r).unwrap();
+    let tool = box_solid(Vec3::new(off - 250.0, 0.0, -250.0), Vec3::new(off, 250.0, 250.0)).unwrap();
+    let want = PI * r * r * r / 3.0 + off * PI * r * r / 2.0;
+    // Half a ball without half of what the test above takes from a whole one.
+    let (s, a) = (60.0_f64, 12.0_f64);
+    let whole = sphere(Vec3::ZERO, s).unwrap();
+    let lower = box_solid(Vec3::new(-150.0, -150.0, -150.0), Vec3::new(150.0, 150.0, 0.0)).unwrap();
+    let half = boolean(&whole, &lower, BoolOp::Cut).unwrap().unwrap();
+    let corner = box_solid(Vec3::new(a, -off, -150.0), Vec3::new(a + 150.0, 150.0 - off, 150.0)).unwrap();
+    let cap = PI * (s - a) * (s - a) * (2.0 * s + a) / 3.0;
+    let section = s * s * (a / s).det_acos() - a * (s * s - a * a).sqrt();
+    let left = 2.0 / 3.0 * PI * s * s * s - (cap / 2.0 + off * section) / 2.0;
+    for (body, tool, op, want) in [(&ball, &tool, BoolOp::Intersect, want), (&half, &corner, BoolOp::Cut, left)] {
+        let made = validating(Validation::EachFeature, || {
+            let made = boolean(body, tool, op)?.unwrap();
+            check_kept(&made).map(|()| made)
+        });
+        let got = made.0.unwrap().volume_at(1e-7).unwrap();
+        assert!(rel(got, want) < 1e-10, "{op:?}: {got} against {want}");
+    }
+}
+
 #[test]
 fn similar_spheres_meet() {
     // bherbruck/solidcraft#232: the contact test compared every pair of nearby triangles of the

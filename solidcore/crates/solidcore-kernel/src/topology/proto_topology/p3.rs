@@ -2355,6 +2355,20 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 }
             }
 
+            // What is added to the tolerance `xs` for two vertices at `p` and `q`: nothing, as two
+            // corners a ball's cut leaves just more than that apart are not one (#41206). A
+            // boolean refused so is done once more with an allowance for rounding.
+            let slack = |k: &Kernel, p: Point3, q: Point3, xs: f64| {
+                let rounding = EFF_ZERO * (1.0 + p.length().max(q.length()));
+                let dist = p.distance(q);
+                if dist > xs && dist <= xs + rounding {
+                    k.contact_readings().note_closed_edge();
+                }
+                match k.contact_readings().closed_edges() {
+                    ClosedEdges::Deleted => rounding,
+                    ClosedEdges::Kept => 0.0,
+                }
+            };
             // Not upstream (tangency-labs/solidcraft#37090): compute the connected component
             // of `vd1` under the pre-glue `dist <= xs` relation in each B-rep (capped at
             // `2 * xs` from `vd1`), and visit `vd1`'s closer hops first. Moving `vd1` during
@@ -2404,9 +2418,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                                 continue;
                             };
                             let pair_xs = xsect_tol(brep, vc, vn)?;
-                            // (nothing is added to the tolerance: two corners a ball's cut
-                            // leaves just that far apart are not one, #41206)
-                            if pc.distance(pn) <= pair_xs {
+                            if pc.distance(pn) <= pair_xs + slack(k, pc, pn, pair_xs) {
                                 let span_from_0 = p0.distance(pn);
                                 let root_xs = xsect_tol(brep, v0, vn)?;
                                 let root_slack = EFF_ZERO * (1.0 + p0.length().max(pn.length()));
@@ -2491,7 +2503,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                         .and_then(|row| row.get(jj))
                         .copied()
                         .flatten();
-                    if chained_span.is_none() && dist > xs {
+                    if chained_span.is_none() && dist > xs + slack(k, p1, p2, xs) {
                         continue;
                     }
                     let edges = brep.vertex_common_edges(v1, v2)?;

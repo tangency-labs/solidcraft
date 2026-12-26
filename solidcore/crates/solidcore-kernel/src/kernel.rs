@@ -869,7 +869,8 @@ pub enum ClosedEdges {
     /// (tangency-labs/solidcraft#37090).
     #[default]
     Kept,
-    /// It is deleted, which makes the two faces one, as upstream does.
+    /// It is deleted, which makes the two faces one, as upstream does. And vertices farther apart
+    /// than their tolerance by no more than rounding are made one too, which leaves such edges.
     Deleted,
 }
 
@@ -891,7 +892,8 @@ impl ContactReadings {
         self.closed_edges
     }
 
-    /// Notes that a short closed edge was left that the two [`ClosedEdges`] treat differently.
+    /// Notes that a short closed edge, or a pair of vertices, was left that the two [`ClosedEdges`]
+    /// treat differently.
     pub(crate) fn note_closed_edge(&self) {
         Note::ClosedEdgeLeft.keep_in(&self.doubts);
     }
