@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/shell-crossing-slots-0.72.0.sc` | SolidCraft | made for the test, not from anyone's model: a block with two crossed slots, its bottom split, shelled with the larger part of the bottom open, saved with SolidCraft 0.72.0 | MIT OR Apache-2.0 |

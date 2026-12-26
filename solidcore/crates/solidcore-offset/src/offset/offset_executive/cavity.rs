@@ -930,6 +930,37 @@ fn clear_of_walls(
     Ok(tried.into_iter().map(|(p, _)| p).collect())
 }
 
+/// (not upstream, solidcraft#40070) Whether `p` is farther than `wall` from every face of `body`
+/// not in `open`, by [`CLEAR`] times the body's largest tolerance: a ball of the wall's radius
+/// there reaches no wall. The nearest points are solved on the exact trimmed faces, of a copy of
+/// `body`, so the trims the queries make stay off the input. A solve that fails is no.
+///
+/// # Errors
+///
+/// Those of the copy, the topology queries and the cancel token.
+pub(super) fn beyond_every_wall(
+    kernel: &mut Kernel,
+    body: &Brep,
+    open: &[FaceId],
+    wall: f64,
+    p: Point3,
+) -> Result<bool> {
+    let mut body = body.clone_standing_for_self()?;
+    let mut walls = bp1::faces(&body, None)?;
+    walls.retain(|f| !open.contains(f));
+    let margin = CLEAR * largest_tolerance(&body)?;
+    let kept = clear_of_walls(
+        kernel,
+        &mut body,
+        &walls,
+        &[],
+        vec![p],
+        wall + margin,
+        margin,
+    )?;
+    Ok(!kept.is_empty())
+}
+
 /// Whether `p` lies in a material region of the classifier's body: `None` on its boundary, in a
 /// region the kernel is unsure of, or where the classification fails.
 fn material_at(

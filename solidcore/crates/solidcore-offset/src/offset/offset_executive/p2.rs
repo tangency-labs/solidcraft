@@ -6144,11 +6144,19 @@ pub struct SimpleShell {
 /// thinner than asked
 /// ([`crate::offset::wall_room::wall_kept`]), which is what taking the short wall out is for.
 ///
+/// (not upstream, solidcraft#40070) An inward shell refused after a region of its inset turned
+/// inside out was dropped as lying within a wall is made again with those kept that no wall holds:
+/// they are faces of the hollow, and without them it does not close. That shell, too, is kept only
+/// where it lost no hollow and its wall is nowhere thinner than asked.
+///
 /// (not upstream, solidcraft#37404) An inward shell refused after its inset met a region between
 /// walls on the two sides of a face, as where a corner of a slot goes through a side of another
 /// one, is made again with those regions traced (`Kernel::walls_apart`). That shell, too, is kept
 /// only where it lost no hollow and its wall is nowhere thinner than asked; the first refusal
 /// stands otherwise.
+///
+/// Where a shell met both kinds of region, the first of these two ways is tried first, then the
+/// other; the first refusal stands where neither gives such a shell.
 ///
 /// # Errors
 ///
@@ -6162,21 +6170,33 @@ pub fn shell_brep_simple_reporting(
     if options.offset.distance >= 0.0 {
         return shell_trying_splits(kernel, original, options, faces);
     }
+    kernel.inside_out_regions.keep(false);
     kernel.walls_apart.trace(false);
     let first = shell_trying_short_walls(kernel, original, options, faces);
+    let dropped = kernel.inside_out_regions.keep(false);
     let met = kernel.walls_apart.trace(false);
-    let refused = match first {
-        Err(e) if met && !e.is_cancelled() => e,
+    let mut refused = match first {
+        Err(e) if (dropped || met) && !e.is_cancelled() => e,
         r => return r,
     };
+    if dropped {
+        kernel.inside_out_regions.keep(true);
+        let again = shell_trying_short_walls(kernel, original, options, faces);
+        kernel.inside_out_regions.keep(false);
+        match kept_where_whole(kernel, original, options, faces, again, refused) {
+            Err(e) if met && !e.is_cancelled() => refused = e,
+            r => return r,
+        }
+    }
     kernel.walls_apart.trace(true);
     let again = shell_trying_short_walls(kernel, original, options, faces);
     kernel.walls_apart.trace(false);
     kept_where_whole(kernel, original, options, faces, again, refused)
 }
 
-/// [`shell_brep_simple_reporting`]'s inward shell, with the regions between walls of its inset
-/// taken as the kernel says: with its short walls taken out, then left to the merge.
+/// [`shell_brep_simple_reporting`]'s inward shell, with the regions of its inset turned inside out
+/// and those between walls taken as the kernel says: with its short walls taken out, then with them
+/// left to the merge.
 fn shell_trying_short_walls(
     kernel: &mut Kernel,
     original: &Brep,

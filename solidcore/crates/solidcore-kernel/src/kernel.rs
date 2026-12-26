@@ -675,6 +675,35 @@ impl WallsApart {
     }
 }
 
+/// Not upstream (tangency-labs/solidcraft#40070): whether the inset of a shell with a face open
+/// keeps the regions of its faces turned inside out that no wall holds, and whether it dropped any
+/// without asking. Only a shell asks for it: one that dropped some and is refused is made again
+/// with those kept.
+#[derive(Debug, Default)]
+pub struct InsideOutRegions {
+    kept: Cell<bool>,
+    met: Cell<bool>,
+}
+
+impl InsideOutRegions {
+    /// Whether such regions are kept.
+    #[must_use]
+    pub fn kept(&self) -> bool {
+        self.kept.get()
+    }
+
+    /// Notes that a region was dropped that may be one of them.
+    pub fn note(&self) {
+        self.met.set(true);
+    }
+
+    /// Keeps them from here on, or not. Whether one was dropped since this was last called.
+    pub fn keep(&self, keep: bool) -> bool {
+        self.kept.set(keep);
+        self.met.replace(false)
+    }
+}
+
 /// Counts of the work done by the steps of a boolean, a blend or a tight box whose cost once
 /// grew with the square of the body's size, so a test can check how that work grows: the same
 /// on every machine, where a ratio of times is not (the SolidCraft fork's `SmWorkCounters`,
@@ -3067,6 +3096,8 @@ pub struct Kernel {
     /// (not upstream, solidcraft#37404) How an inset closes a region between walls on the two
     /// sides of its face.
     pub walls_apart: WallsApart,
+    /// Whether a shell's inset keeps the regions turned inside out that no wall holds.
+    pub inside_out_regions: InsideOutRegions,
     /// Not upstream (tangency-labs/solidcore#2489): while `Some`, each fillet session that
     /// finishes filleting appends the faces it made in its target, each with what made it
     /// ([`crate::blend::definition_check`]), for the check that every blend face is a
@@ -3286,6 +3317,7 @@ impl Kernel {
             inset_crossings: InsetCrossings::default(),
             short_walls: ShortWalls::default(),
             walls_apart: WallsApart::default(),
+            inside_out_regions: InsideOutRegions::default(),
             // (building cache trees makes no blend faces)
             blend_face_log: None,
             // (building cache trees rolls no round)
@@ -3433,6 +3465,7 @@ impl Kernel {
             inset_crossings: InsetCrossings::default(),
             short_walls: ShortWalls::default(),
             walls_apart: WallsApart::default(),
+            inside_out_regions: InsideOutRegions::default(),
             blend_face_log: None,
             rolled_creases: Vec::new(),
             coons_tangency_log: RefCell::new(None),
