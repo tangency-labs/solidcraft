@@ -18,6 +18,7 @@ use solidcraft_doc::expr::Kind;
 use solidcraft_doc::{ParamRow, ParamUser};
 
 use super::check::{located, whole};
+use super::types::IdOrName;
 
 /// A parameter's name, as `cmd/parameters.rs`'s `param_name` reads `name`: text that isn't blank,
 /// with its message for anything else. Spaces at either end are dropped.
@@ -126,6 +127,26 @@ pub struct ParamNameDrivenParams {
     #[serde(deserialize_with = "param_name")]
     #[schemars(length(min = 1))]
     pub name: String,
+}
+
+/// Name a value of a joint as a read-only parameter, or clear its name (`null`). Expressions,
+/// features, sketch dimensions and other joints then read the joint's current value under that
+/// name: a length in mm for a slider's distance, an angle for a revolute's. Driving the joint
+/// rebuilds what reads it. The name cannot be set by `parameters.change`; clearing it is refused
+/// while something uses it. One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ParamNameJointValueParams {
+    /// The joint, by id or name.
+    pub joint: IdOrName,
+    /// Which of the joint's values, by name (`distance`, `angle`) or index. Default: the first.
+    #[serde(default)]
+    pub value: Option<IdOrName>,
+    /// The name to give it, as for a new parameter (letters, digits and `_`, no dots), or `null`
+    /// to clear the name the value has.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(required)]
+    pub name: Option<String>,
 }
 
 /// Delete a user parameter. It's refused while an expression, a feature input or a dimension
@@ -296,6 +317,24 @@ pub struct ParamDrivenNamed {
     pub constraint: String,
     /// The name it now has.
     pub name: String,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// What `parameters.name_joint_value` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ParamJointValueNamed {
+    /// The joint's id.
+    pub joint: u64,
+    /// The value's index on the joint.
+    pub index: usize,
+    /// The name the value has now, or `null` when it was cleared.
+    pub name: Option<String>,
+    /// `mm` for a distance, `deg` for an angle.
+    pub unit: String,
+    /// The value now, in mm or degrees.
+    pub value: f64,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -774,12 +813,12 @@ pub struct ParameterRow {
     /// Why it can't be worked out, when it can't.
     pub error: Option<String>,
     pub comment: String,
-    /// `user`, `sketch` (a dimension), `driven` (a read-only driven sketch dimension) or `feature` (a feature's named input).
+    /// `user`, `sketch` (a dimension), `driven` (a read-only driven sketch dimension), `joint` (a read-only joint value) or `feature` (a feature's named input).
     pub source: String,
-    /// For a feature input or driven dimension: the feature or sketch name.
+    /// For a feature input or driven dimension: the feature or sketch name; for a joint value, the joint's name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub feature: Option<String>,
-    /// For a feature input or driven dimension: the input's label.
+    /// For a feature input or driven dimension: the input's label; for a joint value, its name on the joint (`distance`, `angle`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input: Option<String>,
     pub favorite: bool,

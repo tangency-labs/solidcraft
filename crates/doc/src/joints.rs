@@ -1017,9 +1017,19 @@ pub struct Joint {
     /// Per value: what a simulator reads (`JointDynamics`). The joint solver does not use them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dynamics: Vec<Option<JointDynamics>>,
+    /// Per value: the name of the read-only parameter that carries the value's current number
+    /// (`Document::joint_value_params`), so expressions and features can read it. The number is
+    /// the joint's own value, which the file already holds: only the name is saved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub value_params: Vec<Option<String>>,
 }
 
 impl Joint {
+    /// The name of the parameter value `i` is exposed as, if it has one.
+    pub fn value_param(&self, i: usize) -> Option<&str> {
+        self.value_params.get(i).and_then(Option::as_deref)
+    }
+
     /// The placement whose assembly holds this joint: the deepest occurrence both its sides are
     /// inside, or 0 for the design itself. A joint between two parts inside a subassembly is the
     /// subassembly's; one from the design to a part inside it is the design's.
@@ -6486,6 +6496,7 @@ mod tests {
                 constraint: None,
                 center_faces: false,
                 dynamics: Vec::new(),
+                value_params: Vec::new(),
             })
             .collect();
         let links = (1..n)

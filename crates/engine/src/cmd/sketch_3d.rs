@@ -1386,6 +1386,7 @@ pub(super) fn dimension_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opti
                 if doc.param(n).is_some()
                     || doc.text_param(n).is_some()
                     || doc.is_driven_param(n)
+                    || doc.is_joint_value_param(n)
                     || doc.features.iter().any(|f| f.param_names.iter().any(|x| x == n))
                 {
                     return Err(bad(cmd, format!("name: there is already a parameter `{n}`")));
@@ -1544,6 +1545,7 @@ pub(super) fn toggle_driven_3d(
                 if doc.param(dname).is_some()
                     || doc.text_param(dname).is_some()
                     || doc.is_driven_param(dname)
+                    || doc.is_joint_value_param(dname)
                     || doc.features.iter().any(|f| f.param_names.iter().any(|x| x == dname))
                 {
                     return Err(bad(cmd, format!("name: there is already a parameter `{dname}`")));
@@ -1572,6 +1574,7 @@ pub(super) fn toggle_driven_3d(
                     && (doc.param(dname).is_some()
                         || doc.text_param(dname).is_some()
                         || doc.is_driven_param(dname)
+                        || doc.is_joint_value_param(dname)
                         || doc.features.iter().any(|f| f.param_names.iter().any(|x| x == dname)))
                 {
                     return Err(bad(cmd, format!("name: there is already a parameter `{dname}`")));

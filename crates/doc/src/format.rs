@@ -3298,6 +3298,7 @@ mod tests {
             constraint: None,
             center_faces: false,
             dynamics: Vec::new(),
+            value_params: Vec::new(),
         });
         d.configs.columns = vec![Column::SuppressJoint(joint_id)];
         d.configs.rows = vec![

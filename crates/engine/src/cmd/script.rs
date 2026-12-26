@@ -50,8 +50,8 @@ pub static COMMANDS: &[CommandSpec] = &[
          the export cannot express; a motion link on a joint the design does not keep; a gear, rack-and-pinion, screw or cam \
          coupling; a standard part whose builder output was changed or cannot be rebuilt from its library entry, or whose rebuilt \
          features would not keep their ids; a linked design whose import feature is suppressed, missing or changed, or would not keep its id; a reference to an item the \
-         design does not have. Also listed in omitted, having no step: drawings, notes, design notes, model annotations, welds, \
-         weld standard and symbol appearance, bodies excluded from mass, component mass overrides, joint dynamics, \
+         design does not have; something that reads a joint's value by its name. Also listed in omitted, having no step: drawings, notes, design notes, model annotations, welds, \
+         weld standard and symbol appearance, bodies excluded from mass, component mass overrides, joint dynamics, names of joint values, \
          BOM types of placed parts, saved BOM item numbers, intended contacts, links from mirrored parts to their sources, \
          named selections, spur gear settings, collision shapes, edge display of bodies, construction plane sizes, \
          the design's Front and Top, plugin data, render settings, bend notes, plugin screens, the materials imported files gave their bodies",
@@ -606,6 +606,12 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own:
     {
         return Err(not_supported("bodies moved between components"));
     }
+    // No step names a joint's value, and joints come after features: a replay would stop at what
+    // reads the name. One that nothing reads is listed as left out.
+    if let Some((name, users)) = doc.assembly.joints.iter().find_map(|j| doc.joint_value_users(j.id, 0).into_iter().next()) {
+        let list: Vec<String> = users.iter().map(solidcraft_doc::ParamUser::describe).collect();
+        return Err(not_supported(&format!("something that reads a joint's value by its name (`{name}`, used by {})", list.join(", "))));
+    }
     let mut required_ns: BTreeSet<u64> = BTreeSet::new();
     let numbers = doc.params.iter().filter(|p| !p.model).map(|p| &p.name);
     for name in numbers.chain(doc.text_params.iter().map(|p| &p.name)) {
@@ -684,7 +690,7 @@ script_fields! {
 script_fields! {
     solidcraft_doc::joints::Joint,
     handled: [id, name, kind, a, b, values, limits, flip, offset, offset_xy, angle, suppressed, exprs, constraint],
-    reported: [captured, dynamics],
+    reported: [captured, dynamics, value_params],
     other: [base_values, base_exprs, starts_at, center_faces],
 }
 
@@ -723,6 +729,7 @@ fn timeline_steps(
         (doc.massless_bodies.is_empty(), "bodies excluded from mass (body.mass)"),
         (doc.components.iter().all(|c| c.physical_override.is_none()), "component mass overrides (component.physical_override)"),
         (doc.assembly.joints.iter().all(|j| j.dynamics.iter().all(Option::is_none)), "joint dynamics (joint.dynamics)"),
+        (!doc.has_joint_value_params(), "names of joint values (parameters.name_joint_value)"),
         (doc.occurrences.iter().all(|o| o.bom_type.is_none()), "BOM types of placed parts (occurrence.bom_type)"),
         (doc.assembly.item_numbers.is_empty(), "saved BOM item numbers (assembly.bom.item.set)"),
         (doc.assembly.intended_contacts.is_empty(), "intended contacts (assembly.intended_contact.add)"),

@@ -6374,6 +6374,7 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
                 if doc.param(n).is_some()
                     || doc.text_param(n).is_some()
                     || doc.is_driven_param(n)
+                    || doc.is_joint_value_param(n)
                     || doc.features.iter().any(|f| f.param_names.iter().any(|x| x == n))
                 {
                     return Err(bad(cmd, format!("name: there is already a parameter `{n}`")));

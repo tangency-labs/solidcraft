@@ -538,6 +538,7 @@ fn what_no_step_makes_is_listed_as_left_out_for_parts_and_joints() {
         ("body.mass", json!({"body": "Block", "include": false}), "bodies excluded from mass"),
         ("component.physical_override", json!({"component": "Arm", "mass": 2.5}), "component mass overrides"),
         ("joint.dynamics", json!({"joint": "Pivot", "index": 1, "damping": 0.5}), "joint dynamics"),
+        ("parameters.name_joint_value", json!({"joint": "Pivot", "name": "lift"}), "names of joint values"),
         ("occurrence.bom_type", json!({"occurrence": "Arm:1", "bom_type": "reference"}), "BOM types of placed parts"),
         ("assembly.bom.item.set", json!({"row": 1, "item": 7, "locked": true}), "saved BOM item numbers"),
         ("assembly.intended_contact.add", json!({"a": "Base:1", "b": "Arm:1", "reason": "bearing"}), "intended contacts"),
@@ -556,6 +557,39 @@ fn what_no_step_makes_is_listed_as_left_out_for_parts_and_joints() {
     let r = run(&mut s, "timeline.export_script", json!({}));
     assert!(commands(&r["script"]).contains(&"occurrence.copy"));
     assert_eq!(r["omitted"], json!([]));
+}
+
+/// The script can't name a joint's value, so a design where something reads such a name is refused,
+/// naming it: a replay would stop at what reads it. A name nothing reads is only left out.
+#[test]
+fn a_design_that_reads_a_joint_value_by_its_name_is_refused_by_that_name() {
+    let mut s = Session::default();
+    for (name, x) in [("Base", 0), ("Arm", 30)] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "slider", "name": "Rail",
+            "a": {"occurrence": "Base:1", "frame": {"origin": [0, 0, 0], "z": [0, 0, 1]}},
+            "b": {"occurrence": "Arm:1", "frame": {"origin": [0, 0, 0], "z": [0, 0, 1]}}}),
+    );
+    run(&mut s, "parameters.name_joint_value", json!({"joint": "Rail", "name": "lift"}));
+    let listed = json!(["names of joint values (parameters.name_joint_value)"]);
+    assert_eq!(run(&mut s, "timeline.export_script", json!({}))["omitted"], listed);
+    for (command, params) in [
+        ("solid.box", json!({"length": 5, "width": 5, "height": "lift + 5 mm", "corner": [100, 0, 0]})),
+        ("parameters.add", json!({"name": "twice", "expression": "2 * lift"})),
+    ] {
+        run(&mut s, command, params);
+        let e = s.execute("timeline.export_script", &json!({})).unwrap_err().to_string();
+        assert!(e.contains("not supported yet") && e.contains("a joint's value by its name (`lift`, used by "), "{command}: {e}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(run(&mut s, "timeline.export_script", json!({}))["omitted"], listed, "{command}, undone");
+    }
 }
 
 /// The export leaves the whole table out and says why, and the rest of the script replays

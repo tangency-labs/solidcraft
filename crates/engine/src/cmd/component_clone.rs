@@ -1271,7 +1271,8 @@ fn build_to(
         }
     }
     // Constraint dimensions own independent generated parameters; public user parameters stay shared.
-    let mut used_driven: BTreeSet<String> = scratch.doc.driven_params().into_iter().map(|d| d.name).collect();
+    let mut used_driven: BTreeSet<String> =
+        scratch.doc.driven_params().into_iter().map(|d| d.name).chain(scratch.doc.joint_value_params().into_iter().map(|p| p.name)).collect();
     for f in &feats {
         if let FeatureKind::Sketch { sketch, .. } = &f.kind {
             for name in sketch.dimension_params() {

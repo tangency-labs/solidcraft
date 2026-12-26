@@ -15,7 +15,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::expr::{self, Expr, Kind, ParamDef, Value};
 use crate::sheet::rule_references;
 use crate::walk::Walk;
-use crate::{DocError, Document, FeatureKind, MAX_PARAMS, Result};
+use crate::{DocError, Document, FeatureKind, JointValueParam, MAX_PARAMS, Result};
 
 /// Most rows a refused import names one by one.
 const MOST_ROWS_NAMED: usize = 10;
@@ -502,6 +502,7 @@ impl Document {
             || self.text_param(n).is_some()
             || self.features.iter().any(|f| f.param_names.iter().any(|x| x == n))
             || self.is_driven_param(n)
+            || self.is_joint_value_param(n)
     }
 
     pub(crate) fn name_taken(&self, n: &str) -> bool {
@@ -535,7 +536,7 @@ impl Document {
     pub fn free_param_name(&self, base: &str) -> String {
         // One candidate more than there are names, so one of them is free.
         let names = self.params.len() + self.text_params.len() + self.features.iter().map(|f| f.param_names.len()).sum::<usize>();
-        (1..=names + self.driven_params().len() + self.user_parameter_groups.groups.len() + 1)
+        (1..=names + self.driven_params().len() + self.joint_value_names().count() + self.user_parameter_groups.groups.len() + 1)
             .map(|n| if n == 1 { base.to_string() } else { format!("{base}{n}") })
             .find(|name| !self.name_taken(name))
             .unwrap_or_else(|| base.to_string())
@@ -564,6 +565,12 @@ impl Document {
             })
             .flatten()
             .map(String::as_str)
+            .chain(self.joint_value_names())
+    }
+
+    /// The names joints give their values as read-only parameters.
+    pub(crate) fn joint_value_names(&self) -> impl Iterator<Item = &str> {
+        self.assembly.joints.iter().flat_map(|j| j.value_params.iter().flatten().map(String::as_str))
     }
 
     /// Give a feature's inputs parameter names (keeping existing names in place).
@@ -772,6 +779,9 @@ impl Document {
         if self.is_driven_param(name) {
             return Err(DocError::Invalid(format!("`{name}` is a read-only driven dimension parameter and cannot be edited")));
         }
+        if let Some(why) = self.joint_value_edit_refusal(name) {
+            return Err(DocError::Invalid(why));
+        }
         let hit = self.features.iter().enumerate().find_map(|(i, f)| f.param_names.iter().position(|n| n == name).map(|k| (i, k)));
         let Some((i, k)) = hit else { return self.set_param(name, expr_s, unit, comment) };
         if expr_s.len() > 4096 {
@@ -816,6 +826,9 @@ impl Document {
             }
             if next.is_driven_param(name) {
                 return Err(DocError::Invalid(format!("`{name}` is a read-only driven dimension parameter and cannot be edited")));
+            }
+            if let Some(why) = next.joint_value_edit_refusal(name) {
+                return Err(DocError::Invalid(why));
             }
             if let Some(p) = next.text_params.iter_mut().find(|p| p.name == *name) {
                 let built = self.builds_text(expression);
@@ -1001,6 +1014,26 @@ impl Document {
                 favorite: self.favorites.contains(&d.name),
                 uses: Vec::new(),
                 used_by: used_by(&d.name),
+                text: None,
+                read_only: true,
+            });
+        }
+        for p in self.joint_value_params() {
+            let unit = if p.is_angle { "deg".to_string() } else { expr::length_unit_or_mm(&self.units).to_string() };
+            rows.push(ParamRow {
+                name: p.name.clone(),
+                expression: "(joint value)".into(),
+                unit: unit.clone(),
+                value: unified(&p.name),
+                display_value: vals.get(&p.name).map(|v| expr::round_reported(expr::value_in_unit(*v, &unit))),
+                error: errs.get(&p.name).cloned(),
+                comment: self.param_comments.get(&p.name).cloned().unwrap_or_default(),
+                source: "joint",
+                feature: Some(p.joint_name),
+                input: Some(p.dof),
+                favorite: self.favorites.contains(&p.name),
+                uses: Vec::new(),
+                used_by: used_by(&p.name),
                 text: None,
                 read_only: true,
             });
@@ -1281,6 +1314,9 @@ impl Document {
         }
         if self.is_driven_param(name) {
             return Err(DocError::Invalid(format!("`{name}` is a read-only driven dimension parameter and cannot be edited")));
+        }
+        if let Some(why) = self.joint_value_edit_refusal(name) {
+            return Err(DocError::Invalid(why));
         }
         let hit = self.features.iter().enumerate().find_map(|(i, f)| f.param_names.iter().position(|n| n == name).map(|k| (i, k)));
         if let Some((i, k)) = hit {
@@ -2262,7 +2298,8 @@ impl Document {
             defs.push(def);
         }
         let driven = self.has_driven_params();
-        let (driven_vals, unavailable) = if driven { self.driven_param_tables(None) } else { (BTreeMap::new(), BTreeMap::new()) };
+        let (mut driven_vals, unavailable) = if driven { self.driven_param_tables(None) } else { (BTreeMap::new(), BTreeMap::new()) };
+        driven_vals.extend(self.joint_value_table());
         let (mut vals, _) = expr::eval_params_uncached_with(&defs, driven_vals, unavailable, doc_len(&self.units));
         vals.retain(|name, _| names.contains(&name.as_str()));
         if driven {
@@ -2283,9 +2320,15 @@ impl Document {
     /// active driven dimensions read the measured values stored on the sketch constraints.
     pub fn param_values_with(&self, live_driven: Option<&BTreeMap<String, Value>>) -> (BTreeMap<String, Value>, BTreeMap<String, String>) {
         if !self.has_driven_params() && live_driven.is_none_or(BTreeMap::is_empty) {
-            return expr::eval_params(&self.param_defs(), doc_len(&self.units));
+            // Joint values are read from the design, whatever the model's evaluation says: the
+            // table is part of the cache's key.
+            return match self.has_joint_value_params() {
+                false => expr::eval_params(&self.param_defs(), doc_len(&self.units)),
+                true => expr::eval_params_with_values(&self.param_defs(), &self.joint_value_table(), doc_len(&self.units)),
+            };
         }
-        let (driven, unavailable) = self.driven_param_tables(live_driven);
+        let (mut driven, unavailable) = self.driven_param_tables(live_driven);
+        driven.extend(self.joint_value_table());
         let (mut vals, mut errs) = expr::eval_params_with_driven(&self.param_defs(), &driven, &unavailable, doc_len(&self.units));
         let (timeline_errs, _) = self.driven_timeline_violations();
         for (name, err) in timeline_errs {
@@ -2345,15 +2388,15 @@ impl Document {
         let v = vals.get(name)?;
         let unit = match self.param(name) {
             Some(p) => p.unit.clone(),
-            None => match self.driven_param(name) {
-                Some(d) => {
-                    if d.is_angle {
+            None => match (self.driven_param(name), self.joint_value_param(name)) {
+                (Some(DrivenParam { is_angle, .. }), _) | (None, Some(JointValueParam { is_angle, .. })) => {
+                    if is_angle {
                         "deg".to_string()
                     } else {
                         expr::length_unit_or_mm(&self.units).to_string()
                     }
                 }
-                None => v.kind().map(|k| k.default_unit().to_string()).unwrap_or_default(),
+                (None, None) => v.kind().map(|k| k.default_unit().to_string()).unwrap_or_default(),
             },
         };
         Some(expr::value_in_unit(*v, &unit))
@@ -2572,6 +2615,10 @@ impl Document {
         if self.param(name).is_none() {
             if self.is_driven_param(name) {
                 return Err(DocError::Invalid(format!("`{name}` is a driven dimension parameter: delete or edit the sketch dimension instead")));
+            }
+            // Deleting a joint value's parameter clears the joint's name for it.
+            if let Some((joint, index)) = self.joint_value_owner(name).map(|(j, i)| (j.id, i)) {
+                return self.set_joint_value_param(joint, index, None);
             }
             if self.features.iter().any(|f| f.param_names.iter().any(|n| n == name)) {
                 return Err(DocError::Invalid(format!("`{name}` is a feature's input: delete or edit the feature instead")));
@@ -2820,6 +2867,11 @@ impl Document {
             }
         }
         next.favorites = std::mem::take(&mut next.favorites).into_iter().map(|key| lookup(&key).map_or(key, str::to_owned)).collect();
+        for slot in next.assembly.joints.iter_mut().flat_map(|j| j.value_params.iter_mut()).flatten() {
+            if let Some(to) = lookup(slot) {
+                *slot = to.to_owned();
+            }
+        }
         for c in &mut next.configs.columns {
             if let crate::config::Column::Param(key) = c
                 && let Some(to) = lookup(key)
@@ -3019,6 +3071,13 @@ impl Document {
             }
             names.extend(Self::feature_reads(f, &rules));
             out.extend(names.into_iter().map(|n| (format!("Feature:{}", f.name), n)));
+        }
+        // A joint value reads what its joint's expressions and links read.
+        for p in self.joint_value_params() {
+            if let Some(j) = self.assembly.joints.iter().find(|j| j.id == p.joint) {
+                let reads: BTreeSet<String> = self.joint_value_reads(j, p.index).into_iter().collect();
+                out.extend(reads.into_iter().map(|r| (p.name.clone(), r)));
+            }
         }
         out
     }
@@ -3244,9 +3303,6 @@ fn name_words(name: &str) -> Vec<Vec<char>> {
 
 /// Parameters whose definitions depend on each other in a loop.
 pub fn cycles(list: &[(String, String, Kind)]) -> BTreeSet<String> {
-    // The loops are the groups of parameters that reach each other, found in one pass over the
-    // references (Tarjan's algorithm, without recursion): a walk from every parameter took
-    // minutes on a long chain of them (#23823).
     let ids: BTreeMap<&str, usize> = list.iter().enumerate().map(|(i, (n, _, _))| (n.as_str(), i)).collect();
     let reads: Vec<Vec<usize>> = list
         .iter()
@@ -3259,6 +3315,16 @@ pub fn cycles(list: &[(String, String, Kind)]) -> BTreeSet<String> {
             }
         })
         .collect();
+    cycles_among(list.iter().map(|(n, _, _)| n.as_str()), &ids, reads)
+}
+
+/// [`cycles`] for names with the places `reads` give them: `reads[i]` lists the places of what
+/// the name at place `i` reads, and `ids` maps each name to its place.
+pub(crate) fn cycles_among<'a>(names: impl Iterator<Item = &'a str>, ids: &BTreeMap<&str, usize>, reads: Vec<Vec<usize>>) -> BTreeSet<String> {
+    // The loops are the groups of parameters that reach each other, found in one pass over the
+    // references (Tarjan's algorithm, without recursion): a walk from every parameter took
+    // minutes on a long chain of them (#23823).
+    let list: Vec<&str> = names.collect();
     const UNSEEN: usize = usize::MAX;
     let mut order = vec![UNSEEN; list.len()];
     let mut low = vec![0usize; list.len()];
@@ -3303,8 +3369,8 @@ pub fn cycles(list: &[(String, String, Kind)]) -> BTreeSet<String> {
             let looped = group.len() - from > 1 || reads[node].contains(&node);
             for member in group.drain(from..) {
                 open[member] = false;
-                if looped && let Some((name, _, _)) = list.get(member) {
-                    bad.insert(name.clone());
+                if looped && let Some(name) = list.get(member) {
+                    bad.insert((*name).to_string());
                 }
             }
         }

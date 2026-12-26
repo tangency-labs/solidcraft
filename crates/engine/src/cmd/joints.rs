@@ -119,14 +119,14 @@ pub static COMMANDS: &[CommandSpec] = &[
          held: [{name, requested, value, unit, why}] for each driven value that ended up elsewhere (a motion link sets it, as a screw's \
          travel follows its turn; a limit; contact; a closed loop); followed?: [{joint, joint_name, name, from, to, unit}] (the other joints' values that a closed loop changed, at most 100; followed_omitted counts the rest); warnings?: [string] (one for each value asked for beyond its limits, which holds it at the limit); moved: whether any occurrence moved; \
          reason: why the joint can move nothing (suppressed: nothing is stored; its origins lost; its chain joined to nothing grounded (nothing is stored) → unconnected: \
-         the occurrence named; or, when nothing moved, the first held value's why); index?: zero-based coordinate to drive with value (the other coordinates follow); continuous?: bool (drag frame, suppress UI echo); stop_at_budget?: bool (default false: a contact check past its sample or work budget fails the drive; true: the drive stops at the last placement checked clear → stopped_by_budget {budget: samples|work|intersections, fraction})",
+         the occurrence named; or, when nothing moved, the first held value's why); index?: zero-based coordinate to drive with value (the other coordinates follow); continuous?: bool (drag frame, suppress UI echo); frame?: bool (a frame of a drag on the design: while frames come, the features that read a named joint value (`parameters.name_joint_value`) are not rebuilt; the next command without `frame`, the release included, builds them once for where the drag ended); stop_at_budget?: bool (default false: a contact check past its sample or work budget fails the drive; true: the drive stops at the last placement checked clear → stopped_by_budget {budget: samples|work|intersections, fraction})",
     ),
     CommandSpec::new("joint.reach", "Reach Point", crate::checked!("joint.reach", reach))
         .icon("reach")
         .contract(&REACH_CONTRACT)
         .output(output_schema_for::<ReachResult>)
         .params(
-        "occurrence: id|name; path?: [occurrence ids from the top of the assembly down to occurrence] (which copy of it, when it is inside a sub-assembly placed more than once: each occurrence of a linked subassembly has its own copy of what is inside it); point: [x,y,z] (where its point goes, world); at?: [x,y,z] (its point, in the world where it is now; default: the centre of its bodies' box); z?: [x,y,z] (the way its axis then points); axis?: [x,y,z] (that axis, in the world now; default: its own z); joints?: [ids or names] (only these move toward the point; the other joints of a closed loop they are in follow); scope?: chain|subassembly|joint (default chain: every joint on its chain; subassembly: only those with both ends inside the subassembly that places it; joint: only its own, the nearest one up its chain that moves; with joints, only those given of these); quiet?: bool; continuous?: bool (a frame of a drag: the answer says continuous, and the app's command line doesn't echo it); frame_checks?: int >= 1 (with contact sets on, a frame of a drag: the most positions the step's contact drives sample along the way, all together, once a drive has one clear past its start; the check where each drive starts and closing in on a contact found come on top; it stops at the last one checked clear where they would sample more, stopped_by_budget {budget: frame}). Moves the values of the joints on its chain from where they are to the nearest pose, within their limits, through motion links, keeping closed loops closed as joint.drive does; with contact sets on, they stop where two parts of a set would pass into each other, and the joints of the chain that leave both of those parts where they are go on toward the point (not with z); from?: [{joint, values}] (the values those joints start from instead of the design's, as joint.list gives them: the pose a drag's last frame showed; with contact sets on, refused unless every value is already the design's) → reached; error_mm (and error_deg with z): how close it got; point: where its point is; values: [{joint, name, values}] of the joints that moved, as joint.list gives them; moved; stopped_by_limit: [{joint, value, limit: min|max}]: the limits it rests on short of the point; stopped_by_loop: {joint}: the closed loop that stopped it (its chain alone gets closer); stopped_by_contact: the pair of a contact set that stopped it, as joint.drive says; stopped_by_budget: {budget: samples|work|intersections|frame, fraction}: with contact sets on, a step whose checks need more than one drive may make, or more than frame_checks, goes as far as they allow (reach again to go on); reason: why nothing can move",
+        "occurrence: id|name; path?: [occurrence ids from the top of the assembly down to occurrence] (which copy of it, when it is inside a sub-assembly placed more than once: each occurrence of a linked subassembly has its own copy of what is inside it); point: [x,y,z] (where its point goes, world); at?: [x,y,z] (its point, in the world where it is now; default: the centre of its bodies' box); z?: [x,y,z] (the way its axis then points); axis?: [x,y,z] (that axis, in the world now; default: its own z); joints?: [ids or names] (only these move toward the point; the other joints of a closed loop they are in follow); scope?: chain|subassembly|joint (default chain: every joint on its chain; subassembly: only those with both ends inside the subassembly that places it; joint: only its own, the nearest one up its chain that moves; with joints, only those given of these); quiet?: bool; continuous?: bool (a frame of a drag: the answer says continuous, and the app's command line doesn't echo it); frame?: bool (as for joint.drive: a frame of a drag on the design, which leaves the readers of named joint values as they were until a command without `frame`); frame_checks?: int >= 1 (with contact sets on, a frame of a drag: the most positions the step's contact drives sample along the way, all together, once a drive has one clear past its start; the check where each drive starts and closing in on a contact found come on top; it stops at the last one checked clear where they would sample more, stopped_by_budget {budget: frame}). Moves the values of the joints on its chain from where they are to the nearest pose, within their limits, through motion links, keeping closed loops closed as joint.drive does; with contact sets on, they stop where two parts of a set would pass into each other, and the joints of the chain that leave both of those parts where they are go on toward the point (not with z); from?: [{joint, values}] (the values those joints start from instead of the design's, as joint.list gives them: the pose a drag's last frame showed; with contact sets on, refused unless every value is already the design's) → reached; error_mm (and error_deg with z): how close it got; point: where its point is; values: [{joint, name, values}] of the joints that moved, as joint.list gives them; moved; stopped_by_limit: [{joint, value, limit: min|max}]: the limits it rests on short of the point; stopped_by_loop: {joint}: the closed loop that stopped it (its chain alone gets closer); stopped_by_contact: the pair of a contact set that stopped it, as joint.drive says; stopped_by_budget: {budget: samples|work|intersections|frame, fraction}: with contact sets on, a step whose checks need more than one drive may make, or more than frame_checks, goes as far as they allow (reach again to go on); reason: why nothing can move",
     ),
     CommandSpec::new("joint.motion_link", "Motion Link", crate::checked!("joint.motion_link", motion_link)).begins_edit()
         .at("SOLID", "ASSEMBLE")
@@ -215,7 +215,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "quiet?, filters (a joint is kept when it passes every one given): kinds?: [types], exclude_rigid?, exclude_rigid_groups? (the rigid \
          joints holding a component's contents together, as an imported assembly's placements), moving_only? (no rigid, suppressed or inactive joints), \
          occurrences?: [id|name] (an end at one of them or inside one; dof narrowed to them too); dof_free_only? (dof lists only occurrences \
-         that can still move); summary? → joints (type, occurrences, values, limits, offset_xy: [x,y] in mm, angle: the fixed turn in deg that `values` start from, offset_axis_world: [x,y,z] (the world direction a positive offset is measured along); inactive?: true (it places nothing now, though suppressed is false: a part it joins is not placed, as when the active configuration suppresses it); expressions: {offset_x?, offset_y?, offset?, angle?, values?} when they were \
+         that can still move); summary? → joints (type, occurrences, values, params: [name|null] (the parameter name each value has, left out when none is named), limits, offset_xy: [x,y] in mm, angle: the fixed turn in deg that `values` start from, offset_axis_world: [x,y,z] (the world direction a positive offset is measured along); inactive?: true (it places nothing now, though suppressed is false: a part it joins is not placed, as when the active configuration suppresses it); expressions: {offset_x?, offset_y?, offset?, angle?, values?} when they were \
          typed as expressions), origins, links, degrees of freedom, conflicts, floating: [{occurrences, joints}] (joint chains joined to \
          nothing grounded: the solver holds one of each where the design has it, so driving them moves nothing), omitted?: {joints, by_type, floating, dof} (what \
          the filters left out), summary?: {joints, by_type, suppressed, rigid_groups: [{component, name, joints, members}] (the 20 largest), more_rigid_groups?: {groups, joints}}",
@@ -253,17 +253,93 @@ pub static COMMANDS: &[CommandSpec] = &[
 /// Re-solve the joints and move the occurrences they place (after any edit). Gears, racks and
 /// screws first take their ratios from the radii and pitches they are defined by.
 pub fn resolve(s: &mut Session) -> joints::Solution {
-    reexpress(s);
-    recouple(s);
-    resolve_holding(s, &BTreeMap::new())
+    settle_solve(s, |s| resolve_holding(s, &BTreeMap::new()))
 }
 
 /// Update placements after an edit without computing a DOF report that the caller discards.
 /// Expressions and geometry-dependent couplings are refreshed just as in [`resolve`].
 pub fn place(s: &mut Session) -> joints::Solution {
-    reexpress(s);
-    recouple(s);
-    place_holding(s, &BTreeMap::new())
+    settle_solve(s, |s| place_holding(s, &BTreeMap::new()))
+}
+
+/// `reexpress` and `recouple`, then `solve`. With named joint values, that is repeated until no
+/// joint value changes: an expression that reads another joint's named value reads the one the
+/// last pass left, so a chain (`J2 = 2 * J1_angle`, `J3 = J2_angle + 10`) takes a pass for each
+/// link, and a loop solve moves the values a later expression reads. A circular chain of
+/// expressions is refused when it is made (`Document::joint_value_problem`), so the passes end;
+/// they are also capped, at the number of expressed joints and links and two.
+fn settle_solve(s: &mut Session, mut solve: impl FnMut(&mut Session) -> joints::Solution) -> joints::Solution {
+    if !s.doc.has_joint_value_params() {
+        reexpress(s);
+        recouple(s);
+        return solve(s);
+    }
+    let cap = settle_cap(&s.doc);
+    let mut before = joints::joint_values(&s.doc.assembly);
+    let mut passes = 0;
+    loop {
+        reexpress(s);
+        recouple(s);
+        let sol = solve(s);
+        let after = joints::joint_values(&s.doc.assembly);
+        passes += 1;
+        if passes > cap || values_settled(&s.doc, &before, &after) {
+            return sol;
+        }
+        before = after;
+    }
+}
+
+/// The most passes a settle loop makes beyond the first: one for each joint with an expression
+/// and each motion link with a coupling or an offset expression, and one more to see that nothing
+/// changes.
+fn settle_cap(doc: &Document) -> usize {
+    doc.assembly.joints.iter().filter(|j| !j.exprs.is_empty()).count()
+        + doc.assembly.links.iter().filter(|l| l.coupling.is_some() || l.offset_expr.is_some()).count()
+        + 2
+}
+
+/// Whether no joint value differs between `before` and `after` by more than a solve's own
+/// rounding.
+fn values_settled(doc: &Document, before: &BTreeMap<u64, Vec<f64>>, after: &BTreeMap<u64, Vec<f64>>) -> bool {
+    doc.assembly.joints.iter().all(|j| {
+        let (a, b) = (before.get(&j.id), after.get(&j.id));
+        a.zip(b).is_none_or(|(a, b)| {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .enumerate()
+                    .all(|(i, (x, y))| (x - y).abs() <= if j.kind.is_angle(i) { joints::SOLVED_PLACEMENT_RAD } else { joints::SOLVED_PLACEMENT_MM })
+        })
+    })
+}
+
+/// [`reexpress`] and [`recouple`] on `doc`, a drag's own copy of the design.
+fn reexpress_doc(doc: &mut Document, st: &ModelState) {
+    let changed = reexpressed(doc, st);
+    set_reexpressed(doc, changed);
+    let changed = recoupled(doc, st);
+    set_recoupled(doc, changed);
+    let offsets = relinked_offsets(doc);
+    set_relinked_offsets(doc, offsets);
+}
+
+/// [`settle_solve`] for a drag's frame: `doc` is the drag's own copy of the design, `solve` places
+/// it. Followers (expressions and links reading named joint values) are in step in each frame.
+fn settle_doc(doc: &mut Document, st: &ModelState, mut solve: impl FnMut(&mut Document) -> joints::Solution) -> joints::Solution {
+    let cap = settle_cap(doc);
+    let mut before = joints::joint_values(&doc.assembly);
+    let mut passes = 0;
+    loop {
+        reexpress_doc(doc, st);
+        let sol = solve(doc);
+        let after = joints::joint_values(&doc.assembly);
+        passes += 1;
+        if passes > cap || values_settled(doc, &before, &after) {
+            return sol;
+        }
+        before = after;
+    }
 }
 
 /// After a Move/Copy moved bodies inside `components` (#26624): the joints with a side on one of
@@ -530,9 +606,7 @@ fn same_as_a_solve_of_its_own(s: &Session, held: &joints::Held, sol: &joints::So
 
 /// Re-solve after an uncaptured reach or revert without shifting captured occurrence baselines.
 fn resolve_uncaptured(s: &mut Session, analysis: joints::Analysis) -> joints::Solution {
-    reexpress(s);
-    recouple(s);
-    resolve_with_analysis(s, &BTreeMap::new(), analysis, false)
+    settle_solve(s, |s| resolve_with_analysis(s, &BTreeMap::new(), analysis, false))
 }
 
 fn solution(s: &Session, held: &joints::Held, analysis: joints::Analysis) -> joints::Solution {
@@ -3144,6 +3218,7 @@ fn new_joint(s: &mut Session, p: &Value, kind: JointKind, a: JointOrigin, b: Joi
         constraint: None,
         center_faces: false,
         dynamics: Vec::new(),
+        value_params: Vec::new(),
     };
     // No angle given: B keeps its turn about the joint's axis where a half turn would otherwise
     // come only from how its origin's x was chosen. (An angle relation's angle is its tilt.)
@@ -3219,6 +3294,7 @@ fn as_built(s: &mut Session, p: &Value) -> Result<Value> {
         constraint: None,
         center_faces: false,
         dynamics: Vec::new(),
+        value_params: Vec::new(),
     };
     add_joint(s, j, p, picked, cmd)
 }
@@ -3357,6 +3433,7 @@ fn rigid_group(s: &mut Session, p: &Value) -> Result<Value> {
                 constraint: None,
                 center_faces: false,
                 dynamics: Vec::new(),
+                value_params: Vec::new(),
             });
         }
     }
@@ -3365,14 +3442,13 @@ fn rigid_group(s: &mut Session, p: &Value) -> Result<Value> {
         s.visibility.hidden_joints.retain(|h| !made_set.contains(h));
     }
 
-    reexpress(s);
-    recouple(s);
     let rev = s.revision;
-    let mut sol = resolve_with_analysis(s, &BTreeMap::new(), joints::Analysis::Placement, true);
+    let solve = |s: &mut Session| resolve_with_analysis(s, &BTreeMap::new(), joints::Analysis::Placement, true);
+    let mut sol = settle_solve(s, solve);
     if !sol.conflicts.is_empty() {
         for &id in &made {
             if sol.conflicts.iter().any(|(c, ..)| *c == id) && close_by_half_turn(s, id, &sol) {
-                sol = resolve_with_analysis(s, &BTreeMap::new(), joints::Analysis::Placement, true);
+                sol = settle_solve(s, solve);
             }
         }
     }
@@ -3476,6 +3552,13 @@ fn solve_drive(s: &mut Session, p: &Value) -> Result<Value> {
         };
         // That solve placed every occurrence for this model: the refresh after the command keeps it.
         s.joints_placed();
+        // Unless an expression or a link reads a named joint value: the value just changed, so
+        // the refresh places the followers again (`place` settles them).
+        // (Not in the frames of a drag, which leave the readers as they were: its last command
+        // places them.)
+        if s.doc.has_joint_value_params() && s.joint_value_hold.is_none() {
+            s.joints_settled = None;
+        }
         (r, Some(sol))
     };
     if !hold {
@@ -3503,7 +3586,7 @@ fn solve_drive(s: &mut Session, p: &Value) -> Result<Value> {
     // (and no expression or coupling changed), the refresh after the command can skip re-solving.
     if !hold && !s.doc.has_capture_position_timeline() {
         let st = s.model.state();
-        if reexpressed(&s.doc, &st).is_empty() && recoupled(&s.doc, &st).is_empty() {
+        if reexpressed(&s.doc, &st).is_empty() && recoupled(&s.doc, &st).is_empty() && relinked_offsets(&s.doc).is_empty() {
             let mut probe = (*s.doc).clone();
             if !probe.apply_joint_solution(&sol) || (probe.occurrences == s.doc.occurrences && probe.assembly.joints == s.doc.assembly.joints) {
                 s.joints_placed();
@@ -4140,13 +4223,18 @@ pub fn reach_preview(
         }
     }
     // As `place` does after it.
-    let changed = reexpressed(doc, st);
-    set_reexpressed(doc, changed);
-    let changed = recoupled(doc, st);
-    set_recoupled(doc, changed);
-    let sol = joints::solve_holding_with_analysis(doc, st, &joints::Held::new(), joints::Analysis::Placement);
-    if !sol.world.is_empty() {
-        doc.apply_joint_solution(&sol);
+    let solve = |doc: &mut Document| {
+        let sol = joints::solve_holding_with_analysis(doc, st, &joints::Held::new(), joints::Analysis::Placement);
+        if !sol.world.is_empty() {
+            doc.apply_joint_solution(&sol);
+        }
+        sol
+    };
+    if doc.has_joint_value_params() {
+        settle_doc(doc, st, solve);
+    } else {
+        reexpress_doc(doc, st);
+        solve(doc);
     }
     follow_mirrors_in_pose(doc, st);
     reached
@@ -4207,10 +4295,16 @@ pub fn drive_preview(doc: &mut Document, st: &ModelState, id: u64, index: usize,
         }
         // As the drive itself: a joined group nothing fixed reaches stays where the design has it
         // (#26373).
-        let sol = joints::solve_holding_with_analysis(&trial, st, &held, joints::Analysis::Placement).grounded_placements();
-        if !sol.world.is_empty() {
-            trial.apply_joint_solution(&sol);
-        }
+        let solve = |doc: &mut Document| {
+            let sol = joints::solve_holding_with_analysis(doc, st, &held, joints::Analysis::Placement).grounded_placements();
+            if !sol.world.is_empty() {
+                doc.apply_joint_solution(&sol);
+            }
+            sol
+        };
+        // With named joint values the followers (expressions and links that read them) settle
+        // in each frame, as the command's own solve settles them.
+        let sol = if trial.has_joint_value_params() { settle_doc(&mut trial, st, solve) } else { solve(&mut trial) };
         (trial, sol, val)
     };
     let (best_doc, sol, best_val) = try_at(1.0);
@@ -4996,6 +5090,17 @@ fn apply_joint_kind_change(j: &mut Joint, k: JointKind, plain: bool) {
             *limit = None;
         }
     }
+    j.value_params.truncate(k.dofs().len());
+    // A named value that changes unit with the type loses its name (a type change that would
+    // leave a reader without it is refused before: `kind_change_keeps_value_params`).
+    for (i, name) in j.value_params.iter_mut().enumerate() {
+        if was.is_angle(i) != k.is_angle(i) {
+            *name = None;
+        }
+    }
+    while j.value_params.last().is_some_and(Option::is_none) {
+        j.value_params.pop();
+    }
     j.dynamics.truncate(k.dofs().len());
     // A value's effort, velocity, damping and friction go with its unit too: they are kept in N or
     // N m, m/s or rad/s, and a turn's 2 rad/s was kept as a slide's 2 m/s.
@@ -5089,6 +5194,35 @@ fn kind_change_keeps_links(s: &Session, id: u64, k: JointKind, cmd: &str) -> Res
     Ok(())
 }
 
+/// A change of type that removes a named value, or changes its unit, is refused while something
+/// reads the name (the error lists the readers); an unread name is dropped by the change.
+fn kind_change_keeps_value_params(s: &Session, id: u64, k: JointKind, cmd: &str) -> Result<()> {
+    let Some(was) = s.doc.assembly.joints.iter().find(|j| j.id == id) else { return Ok(()) };
+    if was.kind == k || !was.value_params.iter().any(Option::is_some) {
+        return Ok(());
+    }
+    for (i, name) in was.value_params.iter().enumerate() {
+        let Some(name) = name else { continue };
+        if i < k.dofs().len() && was.kind.is_angle(i) == k.is_angle(i) {
+            continue;
+        }
+        let users = s.doc.param_users(name);
+        if !users.is_empty() {
+            let list: Vec<String> = users.iter().map(solidcraft_doc::ParamUser::describe).collect();
+            return Err(bad(
+                cmd,
+                format!(
+                    "{} cannot become {}: its value `{name}` is used by {}. Change what reads it first",
+                    was.name,
+                    filter::kind_name(k),
+                    list.join(", ")
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// joint.edit's change, also run by `assembly.constraint.edit`. `plain`: a change of kind makes a
 /// constraint a plain joint (joint.edit); the constraint command keeps the rule it has just set.
 pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Value> {
@@ -5112,6 +5246,7 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
     };
     if let Some(k) = kind {
         kind_change_keeps_links(s, id, k, cmd)?;
+        kind_change_keeps_value_params(s, id, k, cmd)?;
     }
     let offset = match p.get("offset") {
         Some(v) => Some(value(s, v, false, cmd)?),
@@ -5240,10 +5375,7 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
         if let Some(k) = kind {
             clear_incompatible_study_keys(&mut trial, id, was_kind, k);
         }
-        let changed = reexpressed(&trial, &st);
-        set_reexpressed(&mut trial, changed);
-        let changed = recoupled(&trial, &st);
-        set_recoupled(&mut trial, changed);
+        reexpress_doc(&mut trial, &st);
         let trial_sol = joints::solve_holding_with_analysis(&trial, &st, &BTreeMap::new(), joints::Analysis::Placement);
         if let Some((_, _, why)) = trial_sol.errors.iter().find(|(jid, ..)| *jid == id) {
             return Err(bad(cmd, why.clone()));
@@ -5539,6 +5671,14 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(why) = super::component_link::linked_joint_refusal(s, id, super::component_link::LinkedJointAsk::Delete) {
         return Err(bad(cmd, why));
     }
+    if let Some((name, users)) = s.doc.joint_value_users(id, 0).into_iter().next() {
+        let list: Vec<String> = users.iter().map(solidcraft_doc::ParamUser::describe).collect();
+        let joint = s.doc.assembly.joints.iter().find(|j| j.id == id).map_or_else(|| id.to_string(), |j| j.name.clone());
+        return Err(bad(
+            cmd,
+            format!("joint `{joint}` cannot be deleted: its value `{name}` is used by {}. Change what reads it first", list.join(", ")),
+        ));
+    }
     delete_joints(s.doc_mut(), &[id]);
     s.visibility.hidden_joints.retain(|hidden| *hidden != id);
     let sol = resolve(s);
@@ -5592,6 +5732,11 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
                 a_inside: j.a.inside.clone(),
                 b_inside: j.b.inside.clone(),
                 values: named_value_list(j, vals.get(&j.id).map(Vec::as_slice).unwrap_or(&j.values)),
+                params: if j.value_params.iter().any(Option::is_some) {
+                    (0..j.kind.dofs().len()).map(|i| j.value_param(i).map(str::to_string)).collect()
+                } else {
+                    Vec::new()
+                },
                 flip: j.flip,
                 offset: j.offset,
                 offset_xy: j.offset_xy,

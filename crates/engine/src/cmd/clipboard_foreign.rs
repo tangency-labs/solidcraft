@@ -53,6 +53,7 @@ pub(super) fn copy_parameter_names(doc: &Document) -> BTreeSet<String> {
         .map(|p| p.name)
         .chain(doc.text_params.iter().map(|p| p.name.clone()))
         .chain(doc.driven_params().into_iter().map(|p| p.name))
+        .chain(doc.joint_value_params().into_iter().map(|p| p.name))
         .chain(doc.user_parameter_groups.groups().iter().filter(|g| g.namespace && g.parent.is_none()).map(|g| g.name.clone()))
         .collect()
 }

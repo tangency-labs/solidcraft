@@ -16,9 +16,9 @@ use crate::schema::parameters::{
     ExprEvaluatedBody, FailedFeature, ParamAddParams, ParamAdded, ParamChangeParams, ParamChanged, ParamChangedBody, ParamChangedOne,
     ParamCommentParams, ParamCommented, ParamDeleted, ParamDrivenNamed, ParamExportParams, ParamExportResult, ParamFavoriteParams, ParamFavorited,
     ParamGraphParams, ParamGraphResult, ParamGroupAssign, ParamGroupAssigned, ParamGroupCreate, ParamGroupDelete, ParamGroupDeleted,
-    ParamGroupRename, ParamGroupSaved, ParamImportParams, ParamImportResult, ParamListParams, ParamListResult, ParamMoveParams, ParamMoved,
-    ParamNameDrivenParams, ParamNameParams, ParamRename, ParamRenameParams, ParamRenamed, ParamUsersParams, ParamUsersResult, ParameterGroup,
-    ParameterRow, ParameterUser, SwitchedFeature, WarnedFeature,
+    ParamGroupRename, ParamGroupSaved, ParamImportParams, ParamImportResult, ParamJointValueNamed, ParamListParams, ParamListResult, ParamMoveParams,
+    ParamMoved, ParamNameDrivenParams, ParamNameJointValueParams, ParamNameParams, ParamRename, ParamRenameParams, ParamRenamed, ParamUsersParams,
+    ParamUsersResult, ParameterGroup, ParameterRow, ParameterUser, SwitchedFeature, WarnedFeature,
 };
 use crate::schema::sketch_modify::LostWithCopy;
 use crate::schema::{TypedContract, output_schema_for};
@@ -29,6 +29,7 @@ const RENAME_CONTRACT: TypedContract<ParamRenameParams> = TypedContract::new();
 const NAME_CONTRACT: TypedContract<ParamNameParams> = TypedContract::new();
 const COMMENT_CONTRACT: TypedContract<ParamCommentParams> = TypedContract::new();
 const NAME_DRIVEN_CONTRACT: TypedContract<ParamNameDrivenParams> = TypedContract::new();
+const NAME_JOINT_VALUE_CONTRACT: TypedContract<ParamNameJointValueParams> = TypedContract::new();
 const FAVORITE_CONTRACT: TypedContract<ParamFavoriteParams> = TypedContract::new();
 const MOVE_CONTRACT: TypedContract<ParamMoveParams> = TypedContract::new();
 const CHANGE_CONTRACT: TypedContract<ParamChangeParams> = TypedContract::new();
@@ -133,6 +134,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&NAME_DRIVEN_CONTRACT)
         .output(output_schema_for::<ParamDrivenNamed>)
         .params("sketch: the sketch feature's id, constraint: a driven dimension's id that has no name, name: the parameter name to give it. The dimension then shows in Parameters, read-only, and other dimensions of its sketch can use it; use parameters.rename to change a name later"),
+    CommandSpec::new("parameters.name_joint_value", "Name Joint Value", crate::checked!("parameters.name_joint_value", name_joint_value))
+        .icon("joint")
+        .contract(&NAME_JOINT_VALUE_CONTRACT)
+        .output(output_schema_for::<ParamJointValueNamed>)
+        .params("joint: id or name, value?: the value's name on the joint (distance, angle) or its index (default: the first), name: the parameter name to give it, or null to clear it (refused while something uses it) → joint, index, name, unit, value (mm or deg), param_warnings. The value then shows in Parameters, read-only, and expressions, features, sketch dimensions and other joints' expressions can use it; driving the joint rebuilds what reads it. A name that would make a joint's value depend on itself, or that a Component Pattern would read, is refused; use parameters.rename to change a name later. joint.motion_link is better for a plain ratio between two joints"),
     CommandSpec::new("parameters.users", "Parameter Users", crate::checked!("parameters.users", users))
         .icon("graph")
         .noundo()
@@ -202,6 +208,7 @@ pub(super) fn known(s: &Session, name: &str) -> bool {
     s.doc.param(name).is_some()
         || s.doc.text_param(name).is_some()
         || s.doc.is_driven_param(name)
+        || s.doc.is_joint_value_param(name)
         || s.doc.features.iter().any(|f| f.param_names.iter().any(|n| n == name))
 }
 
@@ -359,6 +366,11 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     let has_expr = p.get("expression").is_some() || p.get("value").is_some();
     if (has_expr || str_(p, "unit").is_some()) && s.doc.is_driven_param(&name) {
         return Err(bad(cmd, format!("`{name}` is a read-only driven dimension parameter and cannot be edited")));
+    }
+    if (has_expr || str_(p, "unit").is_some())
+        && let Some(why) = s.doc.joint_value_edit_refusal(&name)
+    {
+        return Err(bad(cmd, why));
     }
     let mut e = if has_expr {
         Some(expr_arg(p, "expression").or_else(|| expr_arg(p, "value")).ok_or_else(|| bad(cmd, "`expression` must be a number or text"))?)
@@ -787,7 +799,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
         .into_iter()
         .filter(|r| match filter.as_str() {
             "favorites" | "favourites" | "favorite" => r.favorite,
-            "user" | "sketch" | "driven" | "feature" => r.source == filter,
+            "user" | "sketch" | "driven" | "joint" | "feature" => r.source == filter,
             "model" => r.source != "user",
             _ => true,
         })
@@ -957,6 +969,51 @@ fn name_driven(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, ParamDrivenNamed { sketch, constraint, name, param_warnings: Vec::new() })
 }
 
+fn name_joint_value(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "parameters.name_joint_value";
+    let id = super::joints::joint_id(s, p.get("joint"), cmd)?;
+    let j = s.doc.assembly.joints.iter().find(|j| j.id == id).ok_or_else(|| bad(cmd, "joint"))?;
+    let dofs = j.kind.dofs();
+    let index = match p.get("value") {
+        None | Some(Value::Null) => 0,
+        Some(Value::Number(n)) => {
+            n.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| bad(cmd, "`value` must be a name or a whole number, 0 or more"))?
+        }
+        Some(Value::String(t)) => dofs
+            .iter()
+            .position(|d| d.eq_ignore_ascii_case(t.trim()))
+            .or_else(|| t.trim().parse().ok())
+            .ok_or_else(|| bad(cmd, format!("joint `{}` has no value `{t}`; its values are {}", j.name, dofs.join(", "))))?,
+        Some(_) => return Err(bad(cmd, "`value` must be a name or a whole number, 0 or more")),
+    };
+    if dofs.get(index).is_none() {
+        return Err(bad(cmd, format!("joint `{}` has no value {index}; its values are {}", j.name, dofs.join(", "))));
+    }
+    let name = match p.get("name") {
+        None => return Err(bad(cmd, "`name` is required: the parameter name, or null to clear it")),
+        Some(Value::Null) => None,
+        Some(Value::String(t)) if !t.trim().is_empty() => Some(t.trim().to_string()),
+        Some(_) => return Err(bad(cmd, "`name` must be text, or null to clear it")),
+    };
+    if let (Some(new), Some(existing)) = (&name, j.value_param(index))
+        && new != existing
+    {
+        return Err(bad(cmd, format!("value {index} of joint `{}` is already named `{existing}`; use parameters.rename to change it", j.name)));
+    }
+    let is_angle = j.kind.is_angle(index);
+    s.doc_mut().set_joint_value_param(id, index, name.as_deref())?;
+    // In the unit its Parameters row shows: degrees, or the design's length unit.
+    let unit = if is_angle { "deg".to_string() } else { expr::length_unit_or_mm(&s.doc.units).to_string() };
+    let value = solidcraft_doc::joints::joint_values(&s.doc.assembly)
+        .get(&id)
+        .and_then(|q| q.get(index))
+        .copied()
+        .map(|v| expr::value_in_unit(if is_angle { expr::Value::angle(v) } else { expr::Value::length(v) }, &unit))
+        .map(expr::round_reported)
+        .unwrap_or_default();
+    reply(cmd, ParamJointValueNamed { joint: id, index, name, unit, value, param_warnings: Vec::new() })
+}
+
 fn users(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parameters.users";
     let name = param_name(cmd, p)?;
@@ -983,6 +1040,7 @@ fn graph(s: &mut Session, _p: &Value) -> Result<Value> {
     let (_, errs) = s.doc.param_values_with(Some(&live_driven));
     let mut nodes: Vec<String> = s.doc.param_defs().into_iter().map(|d| d.name).collect();
     nodes.extend(s.doc.driven_params().into_iter().map(|d| d.name));
+    nodes.extend(s.doc.joint_value_params().into_iter().map(|p| p.name));
     let edges: Vec<[String; 2]> = s.doc.param_graph().into_iter().map(|(a, b)| [a, b]).collect();
     let cycles = solidcraft_doc::cycles(&s.doc.all_param_exprs());
     reply(cmd, ParamGraphResult { nodes, edges, cycles: cycles.into_iter().collect(), errors: errs, param_warnings: Vec::new() })

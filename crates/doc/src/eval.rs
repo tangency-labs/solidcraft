@@ -6899,6 +6899,8 @@ fn driven_tables(doc: &Document, feature_index: usize, st: &ModelState, driven_m
             );
         }
     }
+    // A joint's value is the design's, the same for every feature.
+    available.extend(doc.joint_value_table());
     (available, unavailable)
 }
 
@@ -12517,6 +12519,14 @@ impl Model {
         self.results.iter().find(|r| r.id == id)
     }
 
+    /// Give the features `ids` the error `why`, as a feature that failed to build has one: for
+    /// the readers of a joint value that never settles (`Document::joint_values_moved_since`).
+    pub fn mark_failed(&mut self, ids: &[u64], why: &str) {
+        for r in self.results.iter_mut().filter(|r| ids.contains(&r.id)) {
+            r.error = Some(why.to_string());
+        }
+    }
+
     /// Where Combine `id`'s placement puts its tool, and how free the tool is left (#23542): solved
     /// again on the bodies as they are just before the Combine. `None` when `id` is not a Combine
     /// with a placement, or its target is not in the model.
@@ -15088,7 +15098,7 @@ impl Model {
     /// solve: the solved copies the states keep of it take the new name as the design's sketch
     /// did ([`crate::params::rename_param_in_sketch`]), and their cache keys follow.
     pub fn rename_param(&mut self, previous: &Document, doc: &Document, old: &str, new: &str) -> bool {
-        if previous.has_driven_params() || doc.has_driven_params() {
+        if previous.has_driven_params() || doc.has_driven_params() || previous.has_joint_value_params() || doc.has_joint_value_params() {
             return false;
         }
         if self.results.len() != doc.features.len() || self.results.iter().zip(&doc.features).any(|(r, f)| r.id != f.id || r.stale) {
@@ -41939,6 +41949,7 @@ pub fn combine_tool_placement(
             constraint: Some(c.rule),
             center_faces: false,
             dynamics: Vec::new(),
+            value_params: Vec::new(),
         };
         rules.push(PlacementJoint { joint, a: fa, b: fb });
     }

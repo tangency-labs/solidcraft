@@ -1630,6 +1630,7 @@ mod tests {
             constraint: None,
             center_faces: false,
             dynamics: Vec::new(),
+            value_params: Vec::new(),
         });
         s.refresh();
         let group = run(&mut s, "timeline.group", json!({"name":"Conflict","joints":[conflict]}))["group"].clone();
@@ -4150,6 +4151,7 @@ mod tests {
             constraint: None,
             center_faces: false,
             dynamics: Vec::new(),
+            value_params: Vec::new(),
         };
 
         let mut s = Session::default();

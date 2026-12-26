@@ -2064,6 +2064,17 @@ fn units_recipes_name_listed_fields() {
     assert!(covered.len() > 400, "only {} fields have a recipe", covered.len());
 }
 
+#[test]
+fn joint_drive_and_reach_contracts_accept_frame() {
+    use super::joints::{DriveJointParams, ReachParams};
+    let drive = TypedContract::<DriveJointParams>::new().check(&json!({"joint": "Rail", "value": 3, "continuous": true, "frame": true}));
+    assert!(drive.is_empty(), "{:?}", messages(&drive));
+    let reach = TypedContract::<ReachParams>::new().check(&json!({"occurrence": "Arm", "point": [1, 2, 3], "continuous": true, "frame": true}));
+    assert!(reach.is_empty(), "{:?}", messages(&reach));
+    let bad = TypedContract::<DriveJointParams>::new().check(&json!({"joint": "Rail", "value": 3, "frames": true}));
+    assert_eq!(messages(&bad), vec!["unknown key `frames`; did you mean `frame`?"]);
+}
+
 /// A handler's raw serde refusal is put in the contract's words about the key it names: the
 /// missing key the handler stops at, though the contract lists a stray key first; and from a key
 /// name cut at 64 bytes (two keys can share the cut text) no value is read.

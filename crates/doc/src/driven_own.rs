@@ -226,6 +226,7 @@ impl Document {
                 }
             }
         }
+        driven.extend(self.joint_value_table());
         let doc_len = expr::unit_info(self.units.trim()).filter(|(k, _)| *k == expr::Kind::Length).map_or(1.0, |(_, s)| s);
         let (mut out, errors) = expr::eval_params_with_driven(&self.param_defs(), &driven, &unavailable, doc_len);
         let failed = errors

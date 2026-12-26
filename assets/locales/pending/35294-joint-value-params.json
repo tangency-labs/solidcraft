@@ -1,0 +1,10 @@
+{
+  "ar": { "cmd.parameters.name_joint_value": "تسمية قيمة المفصل" },
+  "de": { "cmd.parameters.name_joint_value": "Gelenkwert benennen" },
+  "en": { "cmd.parameters.name_joint_value": "Name Joint Value" },
+  "he": { "cmd.parameters.name_joint_value": "מתן שם לערך מפרק" },
+  "ja": { "cmd.parameters.name_joint_value": "ジョイント値に名前を付ける" },
+  "ko": { "cmd.parameters.name_joint_value": "조인트 값 이름 지정" },
+  "vi": { "cmd.parameters.name_joint_value": "Đặt tên giá trị khớp" },
+  "zh": { "cmd.parameters.name_joint_value": "为关节值命名" }
+}

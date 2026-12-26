@@ -1838,6 +1838,55 @@ pub fn eval_params_with_driven(
     eval_params_uncached_with(params, driven.clone(), unavailable.clone(), doc_len)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times [`eval_params_with_values`] worked its parameters out on this thread.
+    pub(crate) static WORKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`eval_params`] with read-only `values` known beforehand (a design's joint values): like
+/// [`eval_params_with_driven`], but the last few results are kept (per thread) for the same
+/// definitions and values, compared to the bit, so a design with named joint values evaluates
+/// its parameters no more often than one without.
+pub fn eval_params_with_values(
+    params: &[ParamDef],
+    values: &BTreeMap<String, Value>,
+    doc_len: f64,
+) -> (BTreeMap<String, Value>, BTreeMap<String, String>) {
+    if values.is_empty() {
+        return eval_params(params, doc_len);
+    }
+    type Evaluated = (BTreeMap<String, Value>, BTreeMap<String, String>);
+    type Known = Vec<(String, [u64; 1], [i8; 3])>;
+    thread_local! {
+        static LAST: std::cell::RefCell<Vec<(Vec<ParamDef>, Known, u64, Evaluated)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let known: Known = values.iter().map(|(n, v)| (n.clone(), [v.v.to_bits()], [v.len, v.ang, v.mass])).collect();
+    let key = doc_len.to_bits();
+    let hit = LAST.with(|last| {
+        let mut last = last.borrow_mut();
+        let at = last.iter().position(|(defs, k, len, _)| *len == key && *k == known && defs.as_slice() == params)?;
+        let entry = last.remove(at);
+        let out = entry.3.clone();
+        last.push(entry);
+        Some(out)
+    });
+    if let Some(out) = hit {
+        return out;
+    }
+    #[cfg(test)]
+    WORKED.with(|n| n.set(n.get() + 1));
+    let out = eval_params_uncached_with(params, values.clone(), BTreeMap::new(), doc_len);
+    LAST.with(|last| {
+        let mut last = last.borrow_mut();
+        if last.len() >= 4 {
+            last.remove(0);
+        }
+        last.push((params.to_vec(), known, key, out.clone()));
+    });
+    out
+}
+
 /// [`eval_params`], worked out.
 fn eval_params_uncached(params: &[ParamDef], doc_len: f64) -> (BTreeMap<String, Value>, BTreeMap<String, String>) {
     eval_params_uncached_with(params, BTreeMap::new(), BTreeMap::new(), doc_len)

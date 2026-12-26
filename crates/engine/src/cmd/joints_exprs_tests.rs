@@ -1,5 +1,8 @@
 //! Joints whose offset, angle or values are typed as expressions follow the parameters they name.
 
+use std::sync::Arc;
+
+use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::Vec3;
@@ -337,4 +340,378 @@ fn an_empty_offset_or_angle_is_read_as_left_out() {
     let mut s = cubes();
     let e = s.execute("joint.create", &json!({"type": "rigid", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "offset": "5 +"}));
     assert!(e.is_err(), "{e:?}");
+}
+
+fn failure(s: &mut Session, id: &str, p: serde_json::Value) -> String {
+    match s.execute(id, &p) {
+        Ok(v) => panic!("{id} {p} should fail, gave {v}"),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// The volume of every body in the design, in mm3.
+fn total_volume(s: &mut Session) -> f64 {
+    run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap_or(f64::NAN)
+}
+
+/// A slider along +X between occurrences `a` and `b` at the origin, starting at `values`.
+fn slider(s: &mut Session, name: &str, a: &str, b: &str, values: serde_json::Value) {
+    let at = |o: &str| json!({"occurrence": o, "point": [0, 0, 0], "z": [1, 0, 0]});
+    run(s, "joint.create", json!({"type": "slider", "a": at(a), "b": at(b), "flip": true, "name": name, "values": values}));
+}
+
+/// A grounded part, a part on a slider, and a reader: a 4 x 4 box in its own component, as tall
+/// as `reads`.
+fn slider_and_reader(reads: &str) -> Session {
+    let mut s = Session::default();
+    super::tests::part(&mut s, "Base", [-1.0, -1.0, -1.0]);
+    super::tests::part(&mut s, "Carriage", [30.0, -1.0, -1.0]);
+    let base = occ(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    slider(&mut s, "Rail", "Base", "Carriage", json!([3]));
+    run(&mut s, "parameters.name_joint_value", json!({"joint": "Rail", "name": "slide"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Reader"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": reads, "corner": [100, 0, 0]}));
+    s
+}
+
+fn joint_value_of(s: &mut Session, joint: &str) -> f64 {
+    let l = run(s, "joint.list", json!({"quiet": true}));
+    l["joints"]
+        .as_array()
+        .and_then(|js| js.iter().find(|j| j["name"] == joint))
+        .map_or(f64::NAN, |j| j["values"][0]["value"].as_f64().unwrap_or(f64::NAN))
+}
+
+#[test]
+fn joint_value_extrude_follows_the_drive_and_undo_restores_it() {
+    let mut s = slider_and_reader("slide + 2 mm");
+    let base = total_volume(&mut s);
+    assert!(base > 0.0, "{base}");
+    let at = |s: &mut Session, v: f64| {
+        run(s, "joint.drive", json!({"joint": "Rail", "value": v}));
+        total_volume(s)
+    };
+    let (three, nine) = (base, at(&mut s, 9.0));
+    assert!((nine - three - 16.0 * 6.0).abs() < 1e-6, "{three} -> {nine}");
+    run(&mut s, "edit.undo", json!({}));
+    assert!((total_volume(&mut s) - three).abs() < 1e-6);
+    assert!((joint_value_of(&mut s, "Rail") - 3.0).abs() < 1e-9);
+    // The list shows the name.
+    let l = run(&mut s, "joint.list", json!({}));
+    assert_eq!(l["joints"][0]["params"], json!(["slide"]), "{l}");
+    let p = run(&mut s, "parameters.list", json!({}));
+    let row = p["parameters"].as_array().and_then(|a| a.iter().find(|r| r["name"] == "slide")).cloned().unwrap_or_default();
+    assert_eq!(
+        (&row["source"], &row["read_only"], &row["feature"], &row["input"]),
+        (&json!("joint"), &json!(true), &json!("Rail"), &json!("distance")),
+        "{row}"
+    );
+}
+
+#[test]
+fn joint_value_param_follower_expression_and_a_three_joint_chain_settle_in_one_command() {
+    let mut s = Session::default();
+    for (n, x) in [("P0", -1.0), ("P1", 30.0), ("P2", 60.0), ("P3", 90.0)] {
+        super::tests::part(&mut s, n, [x, -1.0, -1.0]);
+    }
+    let base = occ(&s, "P0");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    slider(&mut s, "J1", "P0", "P1", json!([1]));
+    run(&mut s, "parameters.name_joint_value", json!({"joint": "J1", "name": "j1_p"}));
+    slider(&mut s, "J2", "P1", "P2", json!(["2 * j1_p"]));
+    run(&mut s, "parameters.name_joint_value", json!({"joint": "J2", "name": "j2_p"}));
+    slider(&mut s, "J3", "P2", "P3", json!(["j2_p + 1 mm"]));
+    run(&mut s, "parameters.name_joint_value", json!({"joint": "J3", "name": "j3_p"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Reader"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": "j3_p", "corner": [200, 0, 0]}));
+    assert!((joint_value_of(&mut s, "J3") - 3.0).abs() < 1e-6);
+    let v0 = total_volume(&mut s);
+    run(&mut s, "joint.drive", json!({"joint": "J1", "value": 4}));
+    let (j2, j3) = (joint_value_of(&mut s, "J2"), joint_value_of(&mut s, "J3"));
+    assert!((j2 - 8.0).abs() < 1e-6 && (j3 - 9.0).abs() < 1e-6, "{j2} {j3}");
+    // The reader is as tall as the end of the chain: 9, not 3.
+    assert!((total_volume(&mut s) - v0 - 16.0 * 6.0).abs() < 1e-6);
+}
+
+#[test]
+fn joint_value_own_value_in_own_expression_is_refused() {
+    let mut s = Session::default();
+    super::tests::part(&mut s, "Base", [-1.0, -1.0, -1.0]);
+    super::tests::part(&mut s, "Carriage", [30.0, -1.0, -1.0]);
+    let base = occ(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "2 mm"}));
+    // The joint's value comes from `gap`; the joint's value is then named.
+    slider(&mut s, "Rail", "Base", "Carriage", json!(["gap"]));
+    run(&mut s, "parameters.name_joint_value", json!({"joint": "Rail", "name": "own"}));
+    let before = serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default();
+    // `gap` reading the joint's own value would close the circle.
+    let e = failure(&mut s, "parameters.change", json!({"name": "gap", "expression": "own + 1 mm"}));
+    assert!(e.contains("circular") && e.contains("own"), "{e}");
+    assert_eq!(serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default(), before);
+    assert_eq!(s.doc.params.iter().find(|p| p.name == "gap").map(|p| p.expr.as_str()), Some("2 mm"));
+}
+
+#[test]
+fn joint_value_four_bar_follower_updates_a_part() {
+    let (mut s, _, _) = super::tests::four_bar();
+    run(&mut s, "parameters.name_joint_value", json!({"joint": "Rocker", "name": "rk"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Reader"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": "10 mm * (2 + cos(rk))", "corner": [200, 0, 0]}));
+    let height = |s: &mut Session| 10.0 * (2.0 + joint_value_of(s, "Rocker").to_radians().det_cos());
+    let v0 = total_volume(&mut s);
+    run(&mut s, "joint.drive", json!({"joint": "Crank", "value": 60}));
+    let v1 = total_volume(&mut s);
+    assert!((v1 - v0).abs() > 1e-3, "the reader changed with the rocker: {v0} {v1}");
+    let h = height(&mut s);
+    let reader_volume = 16.0 * h;
+    assert!(reader_volume > 0.0 && v1 > reader_volume, "{v1} {reader_volume}");
+}
+
+/// A loop whose origin sits on the face of a feature that reads a joint's value: the feature
+/// moves the origin, which moves the value it reads. A joint value may change the model once and
+/// the model may not change it again, so the command is refused, naming the parameter, the
+/// feature and the joints, and the design is as it was.
+#[test]
+fn joint_value_loop_origin_on_the_readers_moved_face_is_refused() {
+    let (mut s, _, _) = super::tests::four_bar();
+    run(&mut s, "parameters.name_joint_value", json!({"joint": "Rocker", "name": "rk"}));
+    run(&mut s, "component.activate", json!({"component": "Ground"}));
+    run(&mut s, "solid.box", json!({"length": "20 mm + 12 mm * cos(rk)", "width": 10, "height": 5, "corner": [35, -5, -5], "body_name": "Pier"}));
+    let before = serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default();
+    let features = s.doc.features.len();
+    let e = failure(&mut s, "joint.edit", json!({"joint": "Rocker", "a": {"occurrence": "Ground", "face": [40, 0, 0]}}));
+    assert!(e.contains("`rk` is circular") && e.contains("Rocker") && e.contains("uses it"), "{e}");
+    assert_eq!(serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default(), before, "the design is as it was");
+    assert_eq!(s.doc.features.len(), features);
+    // And it still rebuilds: the rocker's value reads as before.
+    assert!(joint_value_of(&mut s, "Rocker").is_finite());
+}
+
+/// A four-bar whose pivot sits on the face of a pier that reads the rocker's value (the loop
+/// of `joint_value_loop_origin_on_the_readers_moved_face_is_refused`), before the pivot moves.
+fn pier_on_the_rocker() -> Session {
+    let (mut s, _, _) = super::tests::four_bar();
+    run(&mut s, "parameters.name_joint_value", json!({"joint": "Rocker", "name": "rk"}));
+    run(&mut s, "component.activate", json!({"component": "Ground"}));
+    run(&mut s, "solid.box", json!({"length": "20 mm + 12 mm * cos(rk)", "width": 10, "height": 5, "corner": [35, -5, -5], "body_name": "Pier"}));
+    s
+}
+
+/// A refused loop leaves the undo and redo steps as they were.
+#[test]
+fn joint_value_refused_loop_keeps_the_undo_and_redo_steps() {
+    let mut s = pier_on_the_rocker();
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [300, 0, 0]}));
+    run(&mut s, "edit.undo", json!({}));
+    let steps = (s.undo.len(), s.redo.len());
+    assert_eq!(steps.1, 1, "something to redo");
+    failure(&mut s, "joint.edit", json!({"joint": "Rocker", "a": {"occurrence": "Ground", "face": [40, 0, 0]}}));
+    assert_eq!((s.undo.len(), s.redo.len()), steps);
+}
+
+/// At the undo cap a refused loop keeps the design, the oldest step and the newest.
+#[test]
+fn joint_value_refused_loop_at_the_undo_cap_keeps_the_design_and_history() {
+    let mut s = pier_on_the_rocker();
+    while s.undo.len() < crate::MAX_UNDO {
+        let step = crate::Snapshot::of(&s, "filler");
+        s.undo.push(step);
+    }
+    s.trim_undo_history();
+    assert_eq!(s.undo.len(), crate::MAX_UNDO);
+    let (oldest, newest) = (s.undo.first().map(|x| x.doc.clone()), s.undo.last().map(|x| x.doc.clone()));
+    let joints = serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default();
+    failure(&mut s, "joint.edit", json!({"joint": "Rocker", "a": {"occurrence": "Ground", "face": [40, 0, 0]}}));
+    assert_eq!(serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default(), joints, "the design is as it was");
+    assert_eq!(s.undo.len(), crate::MAX_UNDO);
+    assert!(s.undo.first().map(|x| &x.doc).zip(oldest.as_ref()).is_some_and(|(a, b)| Arc::ptr_eq(a, b)), "the oldest step is kept");
+    assert!(s.undo.last().map(|x| &x.doc).zip(newest.as_ref()).is_some_and(|(a, b)| Arc::ptr_eq(a, b)), "and no step of the refused command");
+}
+
+/// Deleting the component being worked in goes to the root. When the delete is refused for a loop,
+/// the session is still in that component, so what is drawn next goes where it would have gone.
+#[test]
+fn joint_value_refused_delete_of_the_active_component_stays_in_it() {
+    let mut s = pier_on_the_rocker();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Extra"}));
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [300, 0, 0]}));
+    // The pivot goes onto the pier's face as in a design opened so; the next command is judged
+    // as in a settled one, so its refresh finds the loop and refuses it.
+    s.joint_unsettled_now = true;
+    run(&mut s, "joint.edit", json!({"joint": "Rocker", "a": {"occurrence": "Ground", "face": [40, 0, 0]}}));
+    s.joint_unsettled_now = false;
+    let working_in = (s.active_component, s.active_occurrence_path.clone());
+    assert_eq!(Some(working_in.0), s.doc.find_component("Extra"));
+    let e = failure(&mut s, "component.delete", json!({"component": "Extra"}));
+    assert!(e.contains("`rk` is circular"), "{e}");
+    assert!(s.doc.find_component("Extra").is_some(), "the component is back");
+    assert_eq!((s.active_component, s.active_occurrence_path.clone()), working_in);
+}
+
+/// A design that is unsettled already (opened so) edits: unrelated edits succeed, the joint
+/// values stay as the model read them, and the reader shows the reason as its error.
+#[test]
+fn joint_value_unsettled_design_still_edits_and_the_reader_shows_the_reason() {
+    let mut s = pier_on_the_rocker();
+    // As if the design were opened with the pivot on the pier's face.
+    s.joint_unsettled_now = true;
+    run(&mut s, "joint.edit", json!({"joint": "Rocker", "a": {"occurrence": "Ground", "face": [40, 0, 0]}}));
+    assert!(s.joint_unsettled_now, "the design is unsettled");
+    let circular = |s: &Session| {
+        s.doc.features.iter().filter_map(|f| s.model.result(f.id)).any(|r| r.error.as_deref().is_some_and(|e| e.contains("`rk` is circular")))
+    };
+    assert!(circular(&s), "the reader fails with the reason");
+    let values = joint_value_of(&mut s, "Rocker");
+    for (n, x) in [("Extra", 300), ("Extra 2", 320)] {
+        run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [x, 0, 0], "body_name": n}));
+        assert!(s.doc.features.iter().any(|f| f.body_names.iter().any(|b| b == n)), "the unrelated edit went through");
+        assert!((joint_value_of(&mut s, "Rocker") - values).abs() < 1e-9, "the values do not creep with each refresh");
+        assert!(circular(&s), "the reader still shows the reason");
+    }
+}
+
+/// A count that changes in an unsettled design leaves the Component Pattern and its copies in
+/// step: the way back to the placements of before keeps the copies the Pattern now lists.
+#[test]
+fn joint_value_unsettled_design_keeps_component_pattern_copies_in_step() {
+    let mut s = pier_on_the_rocker();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "parameters.add", json!({"name": "n", "expression": "5", "unit": ""}));
+    let seed = run(&mut s, "component.create", json!({"name": "Peg"}))["occurrence"].as_u64().expect("the seed's id");
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [300, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"components": ["Peg"], "dir1": [0, 0, 1], "count1": "n", "spacing1": 20}));
+    s.joint_unsettled_now = true;
+    run(&mut s, "joint.edit", json!({"joint": "Rocker", "a": {"occurrence": "Ground", "face": [40, 0, 0]}}));
+    for n in [3, 5, 2] {
+        run(&mut s, "parameters.change", json!({"name": "n", "expression": n.to_string()}));
+        assert!(s.joint_unsettled_now, "the design is still unsettled");
+        let peg = s.doc.components.iter().find(|c| c.name == "Peg").map(|c| c.id).expect("the Peg component");
+        let mut placed: Vec<u64> = s.doc.occurrences.iter().filter(|o| o.component == peg && o.id != seed).map(|o| o.id).collect();
+        let mut listed: Vec<u64> = s
+            .doc
+            .features
+            .iter()
+            .filter_map(|f| match &f.kind {
+                solidcraft_doc::FeatureKind::Pattern { occurrences, .. } => Some(occurrences.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        placed.sort_unstable();
+        listed.sort_unstable();
+        assert_eq!(placed.len(), n - 1, "count {n}: the seed and its copies");
+        assert_eq!(placed, listed, "count {n}: every copy is one the Pattern lists");
+    }
+}
+
+/// A release that finds the design unsettled fails, and the history, the ids and the design go
+/// back to where the drag started.
+#[test]
+fn joint_value_release_that_finds_a_cycle_restores_the_history() {
+    let mut s = pier_on_the_rocker();
+    s.joint_unsettled_now = true;
+    run(&mut s, "joint.edit", json!({"joint": "Rocker", "a": {"occurrence": "Ground", "face": [40, 0, 0]}}));
+    // The drag starts from a design not known to be unsettled.
+    s.joint_unsettled_now = false;
+    let (undo, revision) = (s.undo.len(), s.design_revision.clone());
+    let joints = serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default();
+    run(&mut s, "joint.drive", json!({"joint": "Crank", "value": 10, "continuous": true, "frame": true, "quiet": true}));
+    let e = failure(&mut s, "joint.drive", json!({"joint": "Crank", "value": 10, "continuous": true, "quiet": true}));
+    assert!(e.contains("`rk` is circular"), "{e}");
+    assert_eq!((s.undo.len(), &s.design_revision), (undo, &revision), "the history is as the drag found it");
+    assert_eq!(serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default(), joints, "and the design");
+}
+
+/// A failed release puts back the redo steps the drag's first frame superseded.
+#[test]
+fn joint_value_failed_release_keeps_the_redo_steps() {
+    let mut s = pier_on_the_rocker();
+    s.joint_unsettled_now = true;
+    run(&mut s, "joint.edit", json!({"joint": "Rocker", "a": {"occurrence": "Ground", "face": [40, 0, 0]}}));
+    // An unrelated edit and its undo, on a design known to be unsettled, leave a step to redo.
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [300, 0, 0], "body_name": "Extra"}));
+    run(&mut s, "edit.undo", json!({}));
+    // The drag starts from a design not known to be unsettled.
+    s.joint_unsettled_now = false;
+    let steps = (s.undo.len(), s.redo.len());
+    assert_eq!(steps.1, 1, "something to redo");
+    let joints = serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default();
+    for v in [10, 20] {
+        run(&mut s, "joint.drive", json!({"joint": "Crank", "value": v, "continuous": true, "frame": true, "quiet": true}));
+    }
+    failure(&mut s, "joint.drive", json!({"joint": "Crank", "value": 20, "continuous": true, "quiet": true}));
+    assert_eq!((s.undo.len(), s.redo.len()), steps, "the history is as the drag found it");
+    assert_eq!(serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default(), joints, "and the design");
+    s.joint_unsettled_now = true;
+    run(&mut s, "edit.redo", json!({}));
+    assert!(s.doc.features.iter().any(|f| f.body_names.iter().any(|b| b == "Extra")), "redo brings the edit back");
+}
+
+/// At the undo cap the frames of a drag do not evict the oldest steps, and a failed release
+/// leaves the history as the drag found it.
+#[test]
+fn joint_value_failed_release_at_the_undo_cap_keeps_the_history() {
+    let mut s = pier_on_the_rocker();
+    s.joint_unsettled_now = true;
+    run(&mut s, "joint.edit", json!({"joint": "Rocker", "a": {"occurrence": "Ground", "face": [40, 0, 0]}}));
+    s.joint_unsettled_now = false;
+    while s.undo.len() < crate::MAX_UNDO {
+        let step = crate::Snapshot::of(&s, "filler");
+        s.undo.push(step);
+    }
+    s.trim_undo_history();
+    let (oldest, newest) = (s.undo.first().map(|x| x.doc.clone()), s.undo.last().map(|x| x.doc.clone()));
+    for v in [10, 20] {
+        run(&mut s, "joint.drive", json!({"joint": "Crank", "value": v, "continuous": true, "frame": true, "quiet": true}));
+    }
+    failure(&mut s, "joint.drive", json!({"joint": "Crank", "value": 20, "continuous": true, "quiet": true}));
+    assert_eq!(s.undo.len(), crate::MAX_UNDO);
+    assert!(s.undo.first().map(|x| &x.doc).zip(oldest.as_ref()).is_some_and(|(a, b)| Arc::ptr_eq(a, b)), "the oldest step is kept");
+    assert!(s.undo.last().map(|x| &x.doc).zip(newest.as_ref()).is_some_and(|(a, b)| Arc::ptr_eq(a, b)), "and no step of the drag");
+}
+
+/// The frames of one drag are one undo step: the design the drag began with.
+#[test]
+fn joint_value_frames_of_one_drag_are_one_undo_step() {
+    let mut s = pier_on_the_rocker();
+    let undo = s.undo.len();
+    let joints = serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default();
+    let volume_before = total_volume(&mut s);
+    for i in 0..50 {
+        run(&mut s, "joint.drive", json!({"joint": "Crank", "value": 5 + i, "continuous": true, "frame": true, "quiet": true}));
+    }
+    assert_eq!(s.undo.len(), undo + 1, "one step for the whole drag");
+    // Any command without `frame` is the release.
+    let volume_after = total_volume(&mut s);
+    assert!(s.joint_value_hold.is_none(), "the release ended the hold");
+    assert!((volume_after - volume_before).abs() > 1e-6, "the reader rebuilt to the dragged value: {volume_before} -> {volume_after}");
+    assert_eq!(s.undo.len(), undo + 1, "the release adds no step");
+    assert_ne!(serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default(), joints, "the drag moved the joint");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default(), joints, "one undo is the design before the drag");
+    assert_eq!(s.undo.len(), undo);
+}
+
+/// A refused circular command evaluates for its own refresh and for the restore, and not again
+/// for the design it built before it was refused.
+#[test]
+fn joint_value_refused_loop_evaluates_once_for_the_restore() {
+    let mut s = pier_on_the_rocker();
+    let before = s.evaluations;
+    failure(&mut s, "joint.edit", json!({"joint": "Rocker", "a": {"occurrence": "Ground", "face": [40, 0, 0]}}));
+    // The command's refresh evaluates twice (the build, and the settle round that finds the
+    // cycle) and the restore once; the start design is not evaluated a second time by the
+    // failing refresh as well (that would make four).
+    assert_eq!(
+        s.evaluations,
+        before + 3,
+        "the command's refresh and the restore, no more: this guards the skip in `fail_unsettled_readers` when `joint_cycle_refused && depth > 0` (without it the count would be 4)"
+    );
 }
