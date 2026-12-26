@@ -28,10 +28,10 @@ impl Touch {
 /// material, and bends there by `bends`: the two principal curvatures, positive where the wall is
 /// round, each with its unit direction. A curvature within `flat` of 0 counts as none.
 ///
-/// The touching point is found on the wall as it bends at `at`: a direction `out` leans from the
-/// planes' normal by the angle t in is the arc from `at` to it, r (1 - cos t) high for the radius
-/// r. That is exact on a cylinder and a ball, and to second order in t elsewhere. A wall that leans
-/// where it does not bend cuts every plane, which reads as a large [`Touch::past`].
+/// The touching point is found on the wall as it bends at `at`: along an arc of radius r, where
+/// `out` leans from the planes' normal by the angle t, it lies r (1 - cos t) higher than `at`. That
+/// is exact on a cylinder and a ball, and to second order in t elsewhere. A wall that leans in a
+/// direction it does not bend in cuts every plane, which reads as a large [`Touch::past`].
 ///
 /// `None` for a wall that is flat or a saddle at `at`, or stands square to the plane there.
 #[must_use]
