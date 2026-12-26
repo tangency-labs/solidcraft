@@ -1206,7 +1206,7 @@ fn edge_picks_at_a_corner_are_refused() {
     }
 }
 
-mod web_cut_from_arch_saved;
+mod curves_that_nearly_cross;
 
 /// Edge picks on bodies apart: one pick keeps its body on the feature (the model has two), and
 /// picks on both keep none, each found where it lies.
@@ -2495,19 +2495,24 @@ fn join_of_a_lobed_disc_pattern_is_not_refused() {
 
 mod turned_ball_parts_saved;
 
+mod rings_ends_apart_saved;
+
 mod arc_and_rim_chamfer_saved;
 mod ball_corner_delete_saved;
 mod ball_post_rim_round_saved;
+mod balls_off_their_seam_saved;
 mod barrel_join;
 mod bent_rod_saved;
 mod bent_tube_loop_reversed_saved;
 mod blend_fit;
 mod blend_surface_seam_saved;
+mod boss_on_cut_corner_saved;
 mod boundary_crown_saved;
 mod boundary_crown_thicken;
 mod chamfer_beside_a_seam_saved;
 mod chamfer_foot_v_top_saved;
 mod chamfer_open_rim_saved;
+mod chamfer_round_rim_saved;
 mod chamfer_seam_slid_saved;
 mod chamfer_slanted_rim_width_saved;
 mod chamfer_two_distance_saved;
@@ -2524,8 +2529,8 @@ mod curved_seam_round;
 mod cut_round_press_pull_saved;
 mod delete_face_cone_saved;
 mod dogbone_corner_off_square_saved;
-mod draft_hair_hole_saved;
 mod drafted_off_xy_saved;
+mod drafted_round_shell_saved;
 mod ellipse_rim_chamfer_saved;
 mod elliptic_shell_far_out_saved;
 mod extended_split_thicken_saved;
@@ -2551,6 +2556,7 @@ mod hollow_ball_trimmed_block_saved;
 mod import_component;
 mod import_kept;
 mod import_loose_edge_saved;
+mod imported_ball_pocket_saved;
 mod imported_band_rims_wind_alike_saved;
 mod imported_face_with_branched_slit_saved;
 mod imported_strips_on_two_rounds_saved;
@@ -2584,7 +2590,6 @@ mod nudge_slivers;
 mod offset_after_curvature_corner_saved;
 mod offset_behind_bend_saved;
 mod offset_blunt_rounds_saved;
-mod offset_crease_at_a_corner_saved;
 mod offset_face_keeps_bends_saved;
 mod offset_face_ring_saved;
 mod offset_face_round_past_corner;
@@ -2596,7 +2601,6 @@ mod offset_part_turn_twice;
 mod offset_two_bosses_saved;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;
-mod patch_crown_saved;
 mod patch_half_discs_saved;
 mod patch_plate_plug_saved;
 mod patch_round_holes;
@@ -2609,7 +2613,6 @@ mod pointed_pin_saved;
 mod primitive_points;
 mod reduced_rim_round_saved;
 mod repair_flat_face_with_a_hole_saved;
-mod rib_round_at_boss_seam_saved;
 mod rim_blend_past_the_side_saved;
 mod rim_cut;
 mod ring_sliver_saved;
@@ -2622,6 +2625,7 @@ mod round_under_taller_wall_saved;
 mod rounded_boxes_join;
 mod rounded_loft_face;
 mod rounds_in_turns_left_sharp_saved;
+mod seam_end_closed_saved;
 mod seam_point_follows_height_saved;
 mod shell_a_duct_whose_quick_try_gaps;
 mod shell_beside_a_slight_turn;
@@ -2630,6 +2634,8 @@ mod shell_both_hollow_touching_saved;
 mod shell_corner_slid_saved;
 mod shell_hollow_touching_pocket_saved;
 mod shell_lost_pocket_saved;
+mod shell_lost_top_saved;
+mod shell_post_with_a_side_boss;
 mod shell_thin_rounds_saved;
 mod shelled_ball_saved;
 mod shelled_rim_sweep_saved;
@@ -2664,6 +2670,7 @@ mod tspline_sheets_saved;
 mod tube_under_a_fillet;
 mod turned_pocket_wall_lost_saved;
 mod varying_round_curved_side_saved;
+mod weaving_blend_saved;
 mod window_round_saved;
 mod xz_plane;
 
@@ -6363,6 +6370,33 @@ fn section_analysis_refuses_hostile_params() {
         assert!(s.execute("inspect.section", &p).is_err(), "{p}");
         assert_eq!(s.section, before, "{p}");
     }
+}
+
+/// A cut position, offset or slice thickness no parameter can take is refused with the limit, not
+/// read as left out: the section would be made at the origin, and the reply would not say so.
+#[test]
+fn section_analysis_refuses_a_distance_outside_the_limit_instead_of_cutting_at_the_origin() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut s, "inspect.section", json!({"plane": "XZ", "offset": 5}));
+    let before = s.section.clone();
+    for (key, value) in [("offset", json!(1e12)), ("at", json!(-1e300)), ("slice", json!(1e300)), ("offset", json!(2e9))] {
+        let mut p = json!({"plane": "XZ"});
+        p[key] = value;
+        let e = s.execute("inspect.section", &p).unwrap_err().to_string();
+        assert!(e.contains(&format!("`{key}`")) && e.contains("-1e9 and 1e9"), "{p}: {e}");
+        assert_eq!(s.section, before, "{p}");
+    }
+    for (key, value) in [("offset", json!(true)), ("at", json!([1])), ("slice", json!({}))] {
+        let mut p = json!({"plane": "XZ"});
+        p[key] = value;
+        let e = s.execute("inspect.section", &p).unwrap_err().to_string();
+        assert!(e.contains(&format!("`{key}`")) && e.contains("number or an expression"), "{p}: {e}");
+        assert_eq!(s.section, before, "{p}");
+    }
+    // Left out or null, it is still the plane through the origin.
+    let r = run(&mut s, "inspect.section", json!({"plane": "XZ", "offset": null}));
+    assert_eq!(r["section"]["origin"], json!([0.0, 0.0, 0.0]));
 }
 
 /// A section index finds the same cut segments, in the same order and to the bit, as cutting
