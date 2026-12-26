@@ -9312,6 +9312,34 @@ fn an_imported_part_combines_the_same_measured_or_not_and_as_saved_by_0_69_0() {
     }
 }
 
+/// #29854: `half-ball-0.70.0.sc` is a ball of radius 250 cut in half 0.00005 mm past its axis,
+/// saved by the 0.70.0 release's code: half the ball and a slab of that thickness. 0.70.0 put the
+/// cut's ends on the poles and saved 0.4047 mm³ too much. The app shows the body as it was saved,
+/// and the volume worked out by hand once it is rebuilt beside the window, with nothing said. A
+/// session that rebuilds a design as it opens it has that volume at once. `reuse_import` is off so
+/// that no model this build kept from an earlier open stands in for the saved one.
+#[test]
+fn half_a_ball_cut_beside_its_poles_by_0_70_0_rebuilds_to_the_right_volume() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/half-ball-0.70.0.sc");
+    let (r, h) = (250.0_f64, 5e-5_f64);
+    let right = std::f64::consts::PI * (2.0 / 3.0 * r * r * r + r * r * h - h * h * h / 3.0);
+    let volume = |s: &mut Session| s.execute("inspect.measure", &json!({})).unwrap()["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    for shown_first in [false, true] {
+        let mut opened = crate::session();
+        if shown_first {
+            opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+        }
+        opened.execute("doc.open", &json!({"path": path.to_string_lossy(), "reuse_import": false})).unwrap();
+        let shown = volume(&mut opened);
+        let too_much = if shown_first { 0.4047 } else { 0.0 };
+        assert!((shown - right - too_much).abs() < 1e-3, "opened, shown first {shown_first}: {shown} against {right}");
+        let said = opened.settle_recheck(true);
+        let rebuilt = volume(&mut opened);
+        assert!((rebuilt - right).abs() < 1e-3, "rebuilt: {rebuilt} against {right}, {said:?}");
+        assert!(said.is_empty(), "{said:?}");
+    }
+}
+
 /// #39099: Blend Surface, stitched, from one solid slot's rim to that of another above it, turned a
 /// quarter. `blend-ending-on-a-slot-0.71.0.sc` was saved by the 0.71.0 release CLI. The check
 /// refused the sewn body: two of its edges were left narrower than the next step made them. The
@@ -9421,4 +9449,50 @@ fn a_tool_flush_with_a_turned_blocks_far_side_across_a_slot_builds() {
         assert!(got.len() == expected.len(), "{what}: {got:?} for {expected:?}");
         assert!(got.iter().zip(&expected).all(|(g, e)| (g - e).abs() < 1e-3 * e), "{what}: {got:?} for {expected:?}");
     }
+}
+
+/// A Draft that 0.72.0 builds and that #39690 refused until #40736 took it out. Two L-shaped floors,
+/// the upper one over all but the quarter x, y > 0 and the lower one over all but the quarter
+/// x, y < 0, have a stepped channel along y between them. The channel's floor z = 0 over x < 0,
+/// y > 0 ends at (0, 0, 0) in a corner of two inside and two outside edges. Drafted 2 degrees about
+/// x = 0 it rises by `-x tan(2)`, which adds the integral of -x over its 6.4 x 10.
+#[test]
+fn a_channels_floor_beside_a_stepped_corner_is_drafted() {
+    let mut s = crate::session();
+    let mut run = |name: &str, params: Value| {
+        s.execute(name, &params).unwrap_or_else(|e| panic!("{name} {params}: {e}"));
+    };
+    let upright = json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+    for (name, plane, points, extrude) in [
+        (
+            "Upper",
+            json!("XY"),
+            json!([[0, 0], [10, 0], [10, -10], [-10, -10], [-10, 10], [0, 10]]),
+            json!({"sketch": "Upper", "distance": 10, "operation": "new", "body_name": "B"}),
+        ),
+        (
+            "Lower",
+            json!("XY"),
+            json!([[0, 0], [-10, 0], [-10, 10], [10, 10], [10, -10], [0, -10]]),
+            json!({"sketch": "Lower", "distance": -10, "operation": "join", "targets": ["B"]}),
+        ),
+        (
+            "Channel",
+            upright,
+            json!([[0, -2.6], [7.4, -2.6], [7.4, 2.6], [-6.4, 2.6], [-6.4, 0], [0, 0]]),
+            json!({"sketch": "Channel", "distance": 40, "direction": "symmetric", "operation": "cut", "targets": ["B"]}),
+        ),
+    ] {
+        run("sketch.create", json!({"plane": plane, "name": name}));
+        run("sketch.line", json!({"points": points, "closed": true}));
+        run("sketch.finish", json!({}));
+        run("solid.extrude", extrude);
+    }
+    run("solid.draft", json!({"angle": "2 deg", "faces": [[-3, 5, 0]], "neutral": {"normal": [1, 0, 0], "origin": [0, 5, -1]}}));
+    // the channel's section over x < 0 is 6.4 x 2.6, over x > 0 7.4 x 5.2; on y > 0 its 7.4 x 2.6
+    // above z = 0 is empty already
+    let channel = 10.0 * 2.6 * (6.4 + 7.4) + 10.0 * 2.6 * (6.4 + 2.0 * 7.4);
+    let want = 6000.0 - channel + 2.0_f64.to_radians().det_tan() * 10.0 * 6.4 * 6.4 / 2.0;
+    let got = volume(&s, "B");
+    assert!((got - want).abs() < 1e-6 * want, "{got}, not {want}");
 }
