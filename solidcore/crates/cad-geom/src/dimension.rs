@@ -19,6 +19,10 @@ pub fn outward(inner: [f64; 3], outer: [f64; 3], normal: [f64; 3]) -> Option<[f6
 /// a value is not finite.
 #[must_use]
 pub fn outline_side(axis: [f64; 3], sight: [f64; 3], toward: [f64; 3]) -> Option<[f64; 3]> {
+    let given = axis.iter().chain(&sight).chain(&toward);
+    if !given.copied().all(f64::is_finite) {
+        return None;
+    }
     let across = cross(axis, sight);
     // Within a thousandth of a radian of the axis the side would spin with every small turn.
     let side = if dot(across, across) > 1e-6 {
@@ -129,7 +133,12 @@ mod tests {
             None,
             "asked along the axis it is seen along"
         );
-        assert_eq!(outline_side(z, [f64::NAN, 0.0, 1.0], z), None);
+        // A value that is not finite gives no side, though the way asked for would.
+        for bad in [f64::NAN, f64::INFINITY] {
+            assert_eq!(outline_side(z, [bad, 0.0, 1.0], right), None);
+            assert_eq!(outline_side(z, z, [1.0, bad, 0.0]), None);
+            assert_eq!(outline_side([bad, 0.0, 1.0], z, right), None);
+        }
     }
 
     #[test]

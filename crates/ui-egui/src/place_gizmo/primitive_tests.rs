@@ -1017,8 +1017,22 @@ fn escape_during_a_pull_puts_the_size_back_and_keeps_the_window() {
     assert!((measured(&mut h).0 - 36_000.0).abs() < 1e-3);
     h.app.run("edit.undo", json!({})).unwrap();
     assert!(h.app.session.doc.features.is_empty(), "the window is one step");
-    // Without a pull Esc closes the window, as ever.
+    // What is typed while the arrow is held does not cost the size its way back.
     start(&mut h, "solid.box");
+    set_size(&mut h, "height", "20");
+    h.settle();
+    look(&mut h);
+    let (from, to) = pull_points(&mut h, "height", [20.0, 15.0, 20.0], [20.0, 15.0, 30.0]);
+    pointer(&mut h, from, None);
+    pointer(&mut h, from, Some(true));
+    pointer(&mut h, to, None);
+    h.frame_with(vec![egui::Event::Text("7".into())]);
+    pointer(&mut h, to, None);
+    escape(&mut h);
+    assert_eq!(h.app.dialog.as_ref().map(|_| size_text(&h, "height")).as_deref(), Some("20"));
+    pointer(&mut h, to, Some(false));
+    h.settle();
+    // Without a pull Esc closes the window, as ever.
     escape(&mut h);
     assert!(h.app.dialog.is_none());
 }
@@ -1131,7 +1145,7 @@ fn the_arrows_of_a_tilted_cylinder_and_a_turned_box_follow_the_shape() {
     h.step(&json!({"call": "ui.editFeature", "params": {"feature": name}})).unwrap();
     h.settle();
     let dialog = h.app.dialog.as_ref().expect("Edit Feature");
-    let sizes = super::sizes(&h.app, dialog, &|_, _| Some(Vec3::X));
+    let sizes = super::sizes::sizes(&h.app, dialog, &|_, _| Some(Vec3::X));
     // Each wall is a side of the box where it stands in the world.
     for s in &sizes {
         let wall = s.base + s.dir * (s.mm.expect("a number") * s.share);
@@ -1148,6 +1162,31 @@ fn the_arrows_of_a_tilted_cylinder_and_a_turned_box_follow_the_shape() {
     let f = h.app.session.doc.find_feature(&name).expect("the box");
     let FeatureKind::Box { corner, length, turn, .. } = &f.kind else { panic!("a Box: {:?}", f.kind) };
     assert_eq!((point(&h, corner), *turn, value(&h, length)), (saved.0, saved.1, 50.0));
+}
+
+/// Edit Feature finds a cylinder on its face in a component that is placed elsewhere: its arrows
+/// stand at the cylinder in the world, not at the numbers its component saved.
+#[test]
+fn the_arrows_of_a_cylinder_on_a_face_of_a_moved_component_stand_at_the_cylinder() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("component.create", json!({"name": "A", "grounded": false, "activate": true})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": "A:1", "to_matrix": [1, 0, 0, 100, 0, 1, 0, 50, 0, 0, 1, 7]})).unwrap();
+    h.app.run("solid.box", json!({"length": 60, "width": 60, "height": 5, "corner": [70, 20, 7]})).unwrap();
+    let made = h.app.run("solid.cylinder", json!({"diameter": 20, "height": 30, "base": [100, 50, 12], "operation": "new"})).unwrap();
+    let name = made["name"].as_str().unwrap().to_string();
+    let f = h.app.session.doc.find_feature(&name).expect("the cylinder");
+    let FeatureKind::Cylinder { base, .. } = &f.kind else { panic!("a Cylinder: {:?}", f.kind) };
+    assert!(near(point(&h, base), [0.0, 0.0, 5.0], 1e-9), "saved in the component: {base:?}");
+    h.settle();
+    look(&mut h);
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": name}})).unwrap();
+    h.settle();
+    let dialog = h.app.dialog.as_ref().expect("Edit Feature");
+    assert!(!dialog.inputs[0].items.is_empty(), "on its face");
+    let sizes = super::sizes::sizes(&h.app, dialog, &|_, _| Some(Vec3::X));
+    let height = sizes.iter().find(|s| s.key == "height").expect("the height");
+    assert!(near(height.base, [100.0, 50.0, 12.0], 1e-6), "{:?}", height.base);
 }
 
 /// On a window of 1280 × 720 and of 960 × 600 the arrows and the value stay off the command's

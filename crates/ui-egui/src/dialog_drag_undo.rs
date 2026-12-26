@@ -193,7 +193,14 @@ pub(crate) fn track(app: &mut SolveApp, ctx: &egui::Context, pressed: bool, down
         })
     });
     if typed && !keeps_matches(d) {
-        d.drag_undo.forget();
+        let track = &mut d.drag_undo;
+        let (pressed, pull) = (track.pressed.take(), track.pull);
+        track.forget();
+        // A size arrow still held goes back to where it was pressed, whatever is typed meanwhile
+        // (#41195).
+        if pull != Pull::None {
+            (track.pressed, track.pull) = (pressed, pull);
+        }
     }
     settle(d);
     if pressed {
