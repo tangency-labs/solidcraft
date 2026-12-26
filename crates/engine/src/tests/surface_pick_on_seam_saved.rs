@@ -109,3 +109,44 @@ fn a_drops_sharp_edge_picked_at_its_end_is_that_edge() {
         has(&mut s, "new", name, 12.0 * 1.5);
     }
 }
+
+/// Where several edges of a body meet, a path picked for a pipe is the edge 0.73.0 takes, not one the
+/// rims' rule above prefers. A pipe of 0.4 across holds `pi 0.2^2` times its path's length. The coil's long
+/// edge, a seam that goes round 3 times at radius 22 and rises 8 a turn, is taken at both ends; at
+/// (18, 0, 0) the end circle of radius 2 is. A box's corners and a loft's have edges of these lengths.
+#[test]
+fn a_path_picked_where_edges_meet_is_the_edge_0_73_0_takes() {
+    let of = |length: f64| PI * 0.04 * length;
+    let round = 2.0 * PI * 22.0;
+    let along = 3.0 * (round * round + 64.0).sqrt();
+    let coil = json!({"diameter": 40, "section_size": 4, "revolutions": 3, "pitch": 8, "body_name": "Body"});
+    let mut spring = Session::default();
+    run(&mut spring, "solid.coil", coil);
+    let mut block = Session::default();
+    run(&mut block, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 30, "height": 40, "operation": "new", "body_name": "Body"}));
+    let mut loft = Session::default();
+    for (name, z, x, y) in [("S1", 0, 10, 15), ("S2", 25, 6, 8)] {
+        run(&mut loft, "sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": name}));
+        run(&mut loft, "sketch.line", json!({"points": [[-x, -y], [x, -y], [x, y], [-x, y]], "closed": true}));
+        run(&mut loft, "sketch.finish", json!({}));
+    }
+    run(&mut loft, "solid.loft", json!({"sections": [{"sketch": "S1"}, {"sketch": "S2"}], "operation": "new", "body_name": "Body"}));
+    let cases = [
+        (&spring, json!([22, 0, 0]), along),
+        (&spring, json!([22, 0, 24]), along),
+        (&spring, json!([18, 0, 0]), 4.0 * PI),
+        (&block, json!([0, 0, 0]), 30.0),
+        (&block, json!([20, 30, 0]), 40.0),
+        (&block, json!([20, 0, 40]), 20.0),
+        (&loft, json!([10, 15, 0]), 20.0),
+        (&loft, json!([10, -15, 0]), 30.0),
+        (&loft, json!([6, 8, 25]), 12.0),
+    ];
+    for (on, pick, length) in cases {
+        let mut s = Session::opened((*on.doc).clone(), None);
+        let pipe = json!({"path_body": "Body", "path_edges": [pick], "diameter": 0.4, "operation": "new_body", "body_name": "Pipe"});
+        run(&mut s, "solid.pipe", pipe);
+        let got = solidcraft_kernel::measure(&s.model.state().body("Pipe").unwrap().body).unwrap().volume;
+        assert!(rel(got, of(length)) < 1e-4, "{pick}: {got}, not {}", of(length));
+    }
+}
