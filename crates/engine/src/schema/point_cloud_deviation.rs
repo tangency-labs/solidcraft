@@ -53,7 +53,8 @@ pub struct PointCloudDeviationKeys {
     #[serde(default, deserialize_with = "worst")]
     #[schemars(schema_with = "worst_schema")]
     pub worst: Option<f64>,
-    /// `true` adds `distances`: one entry per sampled point in order, null for a failure. Default: false.
+    /// `true` adds `distances` and `closest`: one entry each per sampled point in order, null for a
+    /// failure. Default: false.
     #[serde(default)]
     pub per_point: Option<bool>,
 }

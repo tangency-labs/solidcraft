@@ -471,9 +471,11 @@ mod tests {
         assert!(close(f(&r, "max_abs_mm"), 0.25));
         assert!(close(f(&r, "mean_abs_mm"), 0.5 / 3.0));
         assert!(close(f(&r, "rms_mm"), (0.125_f64 / 3.0).sqrt()));
+        assert_eq!(r["closest"].as_array().unwrap().len(), 3);
         for row in r["worst"].as_array().unwrap() {
             let index = row["index"].as_u64().unwrap() as usize;
             assert_eq!(row["distance_mm"], distances[index]);
+            assert_eq!(row["closest"], r["closest"][index]);
             assert!(close(row["closest"][2].as_f64().unwrap(), 5.0));
         }
 
