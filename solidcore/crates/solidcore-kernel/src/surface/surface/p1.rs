@@ -72,9 +72,9 @@
 //!   from the seam to the middle of the domain to exceed the scaled allowance at some
 //!   sample, so a surface nowhere wider than the gap it allows far from the origin is
 //!   not closed (every periodic answer here is one upstream gives too, and every surface
-//!   whose gap is within `SM_EFF_ZERO` keeps upstream's answer). A wide surface far
-//!   out with a seam gap under upstream's allowance is still called periodic, as
-//!   upstream. Upstream refused, or mis-seamed, faces far from the origin (a box 1e-3
+//!   whose gap is within `SM_EFF_ZERO` keeps upstream's answer). Sides farther apart than
+//!   the intersection tolerance of the surface's face and the rounding of their
+//!   coordinates are no seam either (#32255). Upstream refused, or mis-seamed, faces far from the origin (a box 1e-3
 //!   wide at 1e6, 2e-4 wide at 1e5).
 //! - **Nesting.** `StepSurface::new` returns `InvalidInput` when the base surface would nest
 //!   deeper than [`MAX_GEOMETRY_NESTING`](crate::surface::surface::p2::MAX_GEOMETRY_NESTING)
@@ -177,8 +177,8 @@ use crate::geom::polar_box::PolarBox;
 use crate::geom::pseudo_box::PseudoBox;
 use crate::geom::solution_array::{ObjectKind, SolutionObject};
 use crate::geom::tol::{
-    is_zero_to_tol, scaled_zero2, tol3d, zone_tol_3d as kernel_zone_tol_3d, ScaledZero,
-    SmallTopoType, ANG_TOL_RAD,
+    is_zero_to_tol, scaled_zero2, tol3d, xsect_tol_3d, xsect_tol_3d_from_zones,
+    zone_tol_3d as kernel_zone_tol_3d, ScaledZero, SmallTopoType, ANG_TOL_RAD,
 };
 use crate::geom::tree::{AuxDataType, NodeClass, NodeData, Tree, TreeNode, TreeOwner};
 use crate::geom::vector2d::{Point2, Vec2};
@@ -3233,7 +3233,9 @@ impl Surface {
     /// directions (to the angle tolerance, checked again unitised). A surface whose
     /// squared gap exceeds `SM_EFF_ZERO` (the allowance at the origin) must also reach
     /// farther than the scaled zero from the seam somewhere (its squared chord to the
-    /// middle of the domain across it exceeds it at some sample, #18634).
+    /// middle of the domain across it exceeds it at some sample, #18634), and its two sides
+    /// must lie within the tolerance at which two curves are one
+    /// ([`Surface::sides_are_one_curve`], #32255).
     ///
     /// Upstream ignores the evaluation statuses and goes on with what a failed
     /// evaluation left; here, as the fork (WR-663, tangency-labs/smlib 21dcf69), a
@@ -3288,7 +3290,7 @@ impl Surface {
 
             // Check position difference.
             let gap = (p_min[0][0] - p_max[0][0]).length_squared();
-            if gap > scaled_zero {
+            if gap > scaled_zero || !self.sides_are_one_curve(k, gap, scaled_zero) {
                 return Ok(false);
             }
             gap_square = gap_square.max(gap);
@@ -3332,6 +3334,26 @@ impl Surface {
         // periodic and its face reported a crossed or missing seam). A surface whose gap
         // is within `SM_EFF_ZERO` keeps upstream's answer wherever it lies.
         Ok(wide || gap_square <= EFF_ZERO) // passed all tests
+    }
+
+    /// Whether two sides of the surface whose squared distance is `gap_square` can be one seam:
+    /// their distance is within the intersection tolerance of two edges of the surface's face
+    /// (twice its zone tolerance), or within the rounding of their coordinates, for which
+    /// `scaled_zero`, `SM_EFF_ZERO * (1 + max |P|)`, stands as a length. Farther apart the
+    /// sides are two curves with a slit between them.
+    ///
+    /// Not upstream: [`Surface::is_periodic`] compares the squared gap with `scaled_zero`,
+    /// which admits gaps of `1e-6 sqrt(1 + max |P|)`: 4.5e-4 at 2e5 from the origin. A tube
+    /// turned 359.999 degrees there, its start and end 1.7e-4 apart at radius 10, was taken for
+    /// a closed one, and its face reported a crossed and a missing seam (#32255). At the default
+    /// tolerance this changes no answer within 399 of the origin.
+    fn sides_are_one_curve(&self, k: &Kernel, gap_square: f64, scaled_zero: f64) -> bool {
+        let within = |tol: f64| gap_square <= tol * tol;
+        if within(scaled_zero) || within(xsect_tol_3d(k, SmallTopoType::NormalSize)) {
+            return true;
+        }
+        // (a face whose tolerance is not known proves no slit)
+        zone_tol_3d(k, self).map_or(true, |zone| within(xsect_tol_3d_from_zones(k, zone, zone)))
     }
 
     /// Whether the surface over `uv_domain` (default the natural domain) degenerates
