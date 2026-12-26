@@ -122,10 +122,15 @@ pub(super) fn show(
         return;
     }
     let primary_width = rows.iter().map(|entry| ui_kit::ContentWidth::label(ui, &entry.value)).fold(ui_kit::row_height(), f32::max);
-    let mut columns = vec![
-        ui_kit::Column::new(solidcraft_ui_text::tr_label("Name"), 1.0).flex(),
-        ui_kit::Column::new(solidcraft_ui_text::tr_label("Value"), 2.0).flex().min_content_width(primary_width),
-    ];
+    let value_label = solidcraft_ui_text::tr_label("Value");
+    // With a button on its rows, the value takes no more room than it needs and leaves the rest to
+    // the name, which tells the rows apart.
+    let value_column = if secondary_label.is_none() && rows.iter().any(|entry| entry.action.is_some()) {
+        ui_kit::Column::new(value_label, 0.0).min_content_width(primary_width.max(ui_kit::ContentWidth::label(ui, value_label)))
+    } else {
+        ui_kit::Column::new(value_label, 2.0).flex().min_content_width(primary_width)
+    };
+    let mut columns = vec![ui_kit::Column::new(solidcraft_ui_text::tr_label("Name"), 1.0).flex(), value_column];
     if let Some(label) = secondary_label {
         let secondary_width = rows
             .iter()

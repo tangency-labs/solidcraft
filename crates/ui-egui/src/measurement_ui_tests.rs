@@ -1123,15 +1123,15 @@ fn kept_measurements_are_read_where_the_parts_show() {
     h.app.run("measurement.add", json!({"value": "distance", "items": [face("Base", 10.0), face("Cube", 20.0)]})).unwrap();
     h.app.start("inspect.measure");
     crate::kept_measurements::settle(&mut h);
-    assert_painted(&mut h, &["Distance 1", "10.0 mm"], &[]);
+    assert_painted(&mut h, &["Distance 1", "10.00 mm"], &[]);
     let (id, mut pose) = h.app.session.doc.occurrences.first().map(|o| (o.id, o.transform)).unwrap();
     pose[3][0] += 5.0;
     h.app.session.drag_preview = Some(solidcraft_engine::DragPreview { design: h.app.session.doc.clone(), moves: [(id, pose)].into() });
     crate::kept_measurements::settle(&mut h);
-    assert_painted(&mut h, &["15.0 mm"], &["10.0 mm"]);
+    assert_painted(&mut h, &["15.00 mm"], &["10.00 mm"]);
     h.app.session.drag_preview = None;
     crate::kept_measurements::settle(&mut h);
-    assert_painted(&mut h, &["10.0 mm"], &["15.0 mm"]);
+    assert_painted(&mut h, &["10.00 mm"], &["15.00 mm"]);
 }
 
 /// Nothing is measured while nobody looks: not with the list folded, and not once Measure is closed.

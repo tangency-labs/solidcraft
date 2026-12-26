@@ -1041,6 +1041,7 @@ fn the_items_of_a_kept_measurement_can_be_given_back() {
     run(&mut s, "measurement.add", json!({"value": "volume", "items": [{"type": "body", "body": "Pin"}]}));
     run(&mut s, "component.from_bodies", json!({"bodies": ["Stop"]}));
     let stop = s.doc.occurrences[0].id;
+    run(&mut s, "occurrence.ground", json!({"occurrence": stop, "grounded": false}));
     run(&mut s, "occurrence.move", json!({"occurrence": stop, "translate": [5, 0, 0], "capture": true}));
     let rows = kept(&mut s);
     assert_eq!(rows.len(), 5);

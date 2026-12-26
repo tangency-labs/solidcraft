@@ -445,7 +445,7 @@ fn chosen_rows(
         if let Some(why) = refused {
             host.show([Field::content("measure_kept_refused", Content::Note(why))]);
         }
-        host.show([Field::control(
+        host.note([Field::control(
             "measure_kept_picking",
             Control::Actions {
                 buttons: vec![
@@ -470,7 +470,11 @@ fn chosen_rows(
         let (mut rename, mut again) = (false, false);
         let enter =
             host.show([Field::text("measure_kept_name", solidcraft_ui_text::tr_label("Name"), &mut chosen.name, "").target("measure:kept_name")]);
-        host.show([Field::control(
+        if body {
+            host.show([Field::content("measure_kept_body", Content::Note(tr!("measure.kept_whole_body")))]);
+        }
+        // They come up under the list, which a short window ends with: brought into view.
+        host.note([Field::control(
             "measure_kept_actions",
             Control::Actions {
                 buttons: vec![
@@ -479,9 +483,6 @@ fn chosen_rows(
                 ],
             },
         )]);
-        if body {
-            host.show([Field::content("measure_kept_body", Content::Note(tr!("measure.kept_whole_body")))]);
-        }
         if rename || (enter && renames) {
             act = Some(json!({"measurement": kept.id, "name": chosen.name.trim()}));
         }
