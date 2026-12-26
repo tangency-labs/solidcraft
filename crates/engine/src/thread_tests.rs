@@ -7856,3 +7856,562 @@ fn a_modelled_thread_that_breaks_into_a_counterbore_or_countersink_keeps_every_t
     assert!((volume - other_order).abs() < 2e-3, "{volume} with the countersink first, {other_order} with the thread first");
     assert_eq!(faces, 30);
 }
+
+/// #40892: a through hole between two counterbores, one from the top on one side of it and one from
+/// the bottom on the other, has a wall whose faces overlap along the hole without one holding the
+/// other. Its thread, modelled or cosmetic, runs along the whole wall whichever way the
+/// counterbores lie, and so does a pattern's copy.
+#[test]
+fn a_thread_between_two_counterbores_runs_along_the_whole_wall() {
+    for turn in 0..6 {
+        let angle = 0.2 + f64::from(turn) * PI / 3.0;
+        let away = [4.6 * angle.det_cos(), 4.6 * angle.det_sin()];
+        let bore = |side: f64, z: f64, down: f64| {
+            json!({"position": [20.0 + side * away[0], 20.0 + side * away[1], z], "direction": [0, 0, down], "diameter": 3,
+                "depth": 3, "type": "counterbore", "cb_diameter": 9, "cb_depth": 2})
+        };
+        let (top, bottom) = (bore(1.0, 8.0, -1.0), bore(-1.0, 0.0, 1.0));
+        let thread = |modeled: bool| json!({"position": [20, 20, 8], "direction": [0, 0, -1], "thread": "M5x0.8", "modeled": modeled, "name": "Tap"});
+        let block = [70.0, 40.0, 8.0];
+        let (volume, _) = block_cut(block, &[&top, &bottom, &thread(true)]);
+        let (other_order, _) = block_cut(block, &[&thread(true), &top, &bottom]);
+        assert!((volume - other_order).abs() < 2e-3, "turn {turn}: {volume} with the counterbores first, {other_order} with the thread first");
+
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 70, "width": 40, "height": 8, "corner": [0, 0, 0], "body_name": "A"}));
+        run(&mut s, "solid.hole", top);
+        run(&mut s, "solid.hole", bottom);
+        run(&mut s, "solid.hole", thread(false));
+        run(&mut s, "solid.pattern.rectangular", json!({"features": ["Tap"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30}));
+        let state = s.model.state();
+        assert_eq!(state.threads.len(), 2, "turn {turn}: the hole's thread and its copy's");
+        for t in &state.threads {
+            assert!((t.end - t.start - 8.0).abs() < 1e-6, "turn {turn}: {} to {}", t.start, t.end);
+        }
+    }
+}
+
+/// #40892: a pattern of modelled tapped holes, cut together, keeps every turn of each where its
+/// copies break into counterbores made before them.
+#[test]
+fn a_pattern_of_modelled_threads_that_break_into_counterbores_keeps_every_turn() {
+    let counterbores = [21.3, 51.3].map(|x| json!({"position": [x, 22.8, 8], "diameter": 5, "type": "counterbore", "cb_diameter": 9, "cb_depth": 2}));
+    let thread = json!({"position": [18.9, 19, 8], "direction": [0, 0, -1], "thread": "M5x0.8", "modeled": true, "depth": 6, "name": "Tap"});
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 8, "corner": [0, 0, 0], "body_name": "A"}));
+    for cut in counterbores {
+        run(&mut s, "solid.hole", cut);
+    }
+    run(&mut s, "solid.hole", thread);
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Tap"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30}));
+    // The block less what each of the two alike pairs takes from it (the test above): 14400 - 14075.042.
+    let (volume, _) = exact_size(&mut s);
+    assert!((volume - (14400.0 - 2.0 * (14400.0 - 14075.042))).abs() < 0.04, "{volume}");
+}
+
+/// #40893: two modelled threads that cross: the second hole's wall is in pieces where the first
+/// one's grooves open into it, and its thread has every turn, whichever is made first.
+#[test]
+fn two_modelled_threads_that_cross_come_out_alike_in_either_order() {
+    let block = [60.0, 30.0, 12.0];
+    let m5 = json!({"position": [27.9, 14.78, 12], "direction": [0, 0, -1], "thread": "M5x0.8", "modeled": true, "depth": 5});
+    let m6 = json!({"position": [24.562, 15.154, 12], "direction": [0, 0, -1], "thread": "M6x1", "modeled": true, "depth": 6});
+    let ((first, _), (second, _)) = (block_cut(block, &[&m5, &m6]), block_cut(block, &[&m6, &m5]));
+    assert!((first - second).abs() < 2e-3, "{first} with the M5 first, {second} with the M6 first");
+}
+
+/// #40892: recesses from both ends that just reach past each other leave a tapped hole no wall
+/// over a short stretch (0.5 mm in the first part, 0.33 mm in the second, by their depths), less
+/// than the 1.5 pitches within which the wall going on closes a thread's end. The thread runs on
+/// across it, as when it is made first.
+#[test]
+fn a_modelled_thread_runs_on_across_a_short_gap_in_its_wall() {
+    let bore = |at: [f64; 3], down: f64, diameter: f64, wide: f64, deep: f64| json!({"position": at, "direction": [0, 0, down], "diameter": diameter, "type": "counterbore", "cb_diameter": wide, "cb_depth": deep});
+    let mut top = bore([31.4907, 25.6973, 15.139], -1.0, 4.525, 18.099, 8.7);
+    top["depth"] = json!(9.442);
+    let two = [top, bore([18.2435, 21.6217, 0.0], 1.0, 4.782, 19.1275, 6.938)];
+    let three = [
+        bore([29.5809, 22.8936, 0.0], 1.0, 4.37, 17.4785, 6.794),
+        bore([17.1505, 28.9023, 12.409], -1.0, 3.93, 15.719, 5.943),
+        bore([29.9685, 33.0173, 0.0], 1.0, 3.609, 14.4355, 1.437),
+    ];
+    for (height, recesses, thread_depth) in [(15.139, &two[..], None), (12.409, &three[..], Some(10.46))] {
+        let mut thread = json!({"position": [25, 25, height], "direction": [0, 0, -1], "thread": "M10x1.5", "modeled": true});
+        if let Some(depth) = thread_depth {
+            thread["thread_depth"] = json!(depth);
+        }
+        let block = [50.0, 50.0, height];
+        let last: Vec<&Value> = recesses.iter().chain([&thread]).collect();
+        let first: Vec<&Value> = [&thread].into_iter().chain(recesses).collect();
+        let ((volume, _), (other_order, _)) = (block_cut(block, &last), block_cut(block, &first));
+        assert!((volume - other_order).abs() < 2e-3, "{volume} with the recesses first, {other_order} with the thread first");
+    }
+}
+
+/// The lengths along z of the threads listed on `body`, from the top.
+fn thread_spans(s: &Session, body: &str) -> Vec<(f64, f64)> {
+    let state = s.model.state();
+    let along = |t: &solidcraft_doc::ThreadInfo, at: f64| (t.axis_point + t.axis * at).z;
+    let mut spans: Vec<(f64, f64)> =
+        state.threads.iter().filter(|t| t.body == body).map(|t| (along(t, t.start), along(t, t.end))).map(|(a, b)| (a.min(b), a.max(b))).collect();
+    spans.sort_by(|a, b| b.1.total_cmp(&a.1));
+    spans
+}
+
+/// #40892: a tapped hole across a slot narrower than 1.5 pitches (1.2 mm for M5x0.8) has one
+/// thread from end to end, across a wider one a thread each side. At 1.1 mm 0.72.0 left 1.84 mm³
+/// beside the slot uncut; the volumes are its own with the thread made before the slot.
+#[test]
+fn a_thread_runs_across_a_slot_under_one_and_a_half_pitches_only() {
+    for (wide, volume, spans) in [(1.1, 4294.739426800569, vec![(0.0, 12.0)]), (1.3, 4237.955217134504, vec![(7.3, 12.0), (0.0, 6.0)])] {
+        for modeled in [true, false] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 12, "body_name": "Part"}));
+            let slot = json!({"corner": [-1, -1, 6], "length": 22, "width": 16, "height": wide, "operation": "cut", "targets": ["Part"]});
+            run(&mut s, "solid.box", slot);
+            run(&mut s, "solid.hole", json!({"position": [10, 10, 12], "direction": [0, 0, -1], "thread": "M5x0.8", "modeled": modeled}));
+            if modeled {
+                let (made, _) = exact_size(&mut s);
+                assert!((made - volume).abs() < 2e-3, "{wide} mm: {made}");
+                continue;
+            }
+            let got = thread_spans(&s, "Part");
+            assert_eq!(got.len(), spans.len(), "{wide} mm: {got:?}");
+            for (g, w) in got.iter().zip(&spans) {
+                assert!((g.0 - w.0).abs() < 1e-6 && (g.1 - w.1).abs() < 1e-6, "{wide} mm: {got:?}");
+            }
+        }
+    }
+}
+
+/// #40892: across a gap the thread does not run over, the threads on its two sides lie on one
+/// helix, as a tap makes them. Two recesses from opposite ends of the hole, a gap apart, each leave
+/// one side of its wall, so a thread out of step there has another volume: the hole made last and
+/// the hole made first must come out alike. Out of step, the first part had 1.45 mm³ too much.
+#[test]
+fn threads_on_both_sides_of_a_gap_are_in_step() {
+    let (m5, m6, m8) = (("M5x0.8", 0.8, 1.25), ("M6x1", 1.0, 1.5), ("M8x1.25", 1.25, 2.0));
+    for ((thread, pitch, off), gap, how) in [
+        (m8, 1.65, json!({})),
+        (m8, 2.25, json!({"hand": "left"})),
+        (m8, 4.0, json!({"depth": 17})),
+        (m5, 1.53, json!({})),
+        (m5, 2.25, json!({"thread_depth": 13.3})),
+        (m5, 3.3, json!({"hand": "left", "depth": 17})),
+        (m6, 1.53, json!({"thread_depth": 13.3})),
+        (m6, 1.575, json!({})),
+        (m6, 2.6, json!({"hand": "left"})),
+    ] {
+        let make = |hole_first: bool| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 20, "corner": [0, 0, 0], "body_name": "A"}));
+            let mut hole = json!({"position": [20.0 + off, 20, 20], "direction": [0, 0, -1], "thread": thread, "modeled": true});
+            hole.as_object_mut().unwrap().extend(how.as_object().unwrap().clone());
+            if hole_first {
+                run(&mut s, "solid.hole", hole.clone());
+            }
+            let upper = json!({"length": 21, "width": 12, "height": 10, "corner": [-1, 14, 11.227], "operation": "cut", "targets": ["A"]});
+            let lower =
+                json!({"length": 21, "width": 12, "height": 12.227 + gap * pitch, "corner": [20, 14, -1], "operation": "cut", "targets": ["A"]});
+            run(&mut s, "solid.box", upper);
+            run(&mut s, "solid.box", lower);
+            if !hole_first {
+                run(&mut s, "solid.hole", hole);
+            }
+            exact_size(&mut s).0
+        };
+        let (last, first) = (make(false), make(true));
+        assert!((last - first).abs() < 2e-3, "{thread}, {gap} pitches, {how}: {last} against {first}");
+    }
+}
+
+/// #40892: a slot whose edge lies halfway down the hole, where the walls of the plate in it and of
+/// the slotted body share an edge. Each body still gets its own thread, whichever was made first:
+/// the slotted one is the part with the thread made before the slot, and the plate loses as much of
+/// its bore as it does alone. With the plate made first the M8 hole was refused, the M5 one left the
+/// slotted body uncut, and a cosmetic thread was listed on the plate for both.
+#[test]
+fn a_plate_whose_edge_is_halfway_down_the_hole_leaves_the_slotted_body_its_thread() {
+    for (thread, wide) in [("M8x1.25", 1.7188), ("M5x0.8", 1.1)] {
+        for hand in ["right", "left"] {
+            let make = |steps: &[&str], modeled: bool| {
+                let mut s = Session::default();
+                let top = if steps.contains(&"part") { 12.0 } else { 6.0 + wide };
+                for step in steps {
+                    let (command, params) = match *step {
+                        "plate" => (
+                            "solid.box",
+                            json!({"corner": [-1, 1, 6], "length": 62, "width": 14, "height": wide, "operation": "new", "body_name": "Plate"}),
+                        ),
+                        "part" => (
+                            "solid.box",
+                            json!({"corner": [0, 0, 0], "length": 60, "width": 20, "height": 12, "operation": "new", "body_name": "Part"}),
+                        ),
+                        "slot" => (
+                            "solid.box",
+                            json!({"corner": [-1, -1, 6], "length": 62, "width": 16, "height": wide, "operation": "cut", "targets": ["Part"]}),
+                        ),
+                        _ => (
+                            "solid.hole",
+                            json!({"position": [10, 10, top], "direction": [0, 0, -1], "thread": thread, "hand": hand, "modeled": modeled}),
+                        ),
+                    };
+                    let made = run(&mut s, command, params);
+                    assert!(made["warning"].is_null(), "{thread} {hand}, {steps:?}: {made}");
+                }
+                s
+            };
+            let size = |s: &Session, body: &str| solidcraft_kernel::measure(&s.model.state().body(body).unwrap().body).unwrap().volume;
+            let part = size(&make(&["part", "hole", "slot"], true), "Part");
+            let plate = size(&make(&["plate", "hole"], true), "Plate");
+            for order in [["plate", "part", "slot", "hole"], ["part", "slot", "plate", "hole"]] {
+                let s = make(&order, true);
+                let got = (size(&s, "Part"), size(&s, "Plate"));
+                assert!((got.0 - part).abs() < 2e-3 && (got.1 - plate).abs() < 2e-3, "{thread} {hand}, {order:?}: {got:?} against {part}, {plate}");
+                let listed = make(&order, false);
+                for (body, want) in [("Part", (0.0, 12.0)), ("Plate", (6.0, 6.0 + wide))] {
+                    let got = thread_spans(&listed, body);
+                    assert!(
+                        got.len() == 1 && (got[0].0 - want.0).abs() < 1e-6 && (got[0].1 - want.1).abs() < 1e-6,
+                        "{thread} {hand}, {order:?}, {body}: {got:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// #40892: another body in that slot has a wall of its own there and gets its own thread, whichever
+/// body was made first, and the slotted body's thread is the same as without it. A thread depth
+/// stops each of them, though the inner one ends before the one round it.
+#[test]
+fn a_plate_in_a_slot_the_thread_runs_across_is_threaded_too() {
+    let make = |order: &[&str], thread: Value| {
+        let mut s = Session::default();
+        for body in order {
+            if *body == "Plate" {
+                run(
+                    &mut s,
+                    "solid.box",
+                    json!({"corner": [0, 0, 6], "length": 20, "width": 14, "height": 1.5, "operation": "new", "body_name": "Plate"}),
+                );
+            } else {
+                run(
+                    &mut s,
+                    "solid.box",
+                    json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 14, "operation": "new", "body_name": "Part"}),
+                );
+                let slot = json!({"corner": [-1, -1, 6], "length": 22, "width": 15, "height": 1.5, "operation": "cut", "targets": ["Part"]});
+                run(&mut s, "solid.box", slot);
+            }
+        }
+        let mut hole = json!({"position": [10, 7, 14], "direction": [0, 0, -1], "thread": "M8x1.25"});
+        hole.as_object_mut().unwrap().extend(thread.as_object().unwrap().clone());
+        let made = run(&mut s, "solid.hole", hole);
+        assert!(made["warning"].is_null(), "{order:?}: {made}");
+        s
+    };
+    let size = |s: &Session, body: &str| solidcraft_kernel::measure(&s.model.state().body(body).unwrap().body).unwrap().volume;
+    let alone = size(&make(&["Part"], json!({"modeled": true})), "Part");
+    let mut plates = Vec::new();
+    for order in [["Part", "Plate"], ["Plate", "Part"]] {
+        let modelled = make(&order, json!({"modeled": true}));
+        assert!((size(&modelled, "Part") - alone).abs() < 2e-3, "{order:?}: {} against {alone}", size(&modelled, "Part"));
+        plates.push(size(&modelled, "Plate"));
+        // The plate's own bore at the thread's minor diameter, 6.75 mm at most, leaves this much.
+        let bored = 1.5 * (20.0 * 14.0 - PI * 3.375 * 3.375);
+        assert!(plates.iter().all(|plate| *plate < bored - 1.0), "{order:?}: {plates:?} against {bored}");
+        for (depth, part, plate) in [(None, (0.0, 14.0), (6.0, 7.5)), (Some(10.0), (4.0, 14.0), (6.0, 7.5)), (Some(7.0), (7.0, 14.0), (7.0, 7.5))] {
+            let listed = make(&order, depth.map_or(json!({}), |d| json!({"thread_depth": d})));
+            for (body, want) in [("Part", part), ("Plate", plate)] {
+                let got = thread_spans(&listed, body);
+                assert!(
+                    got.len() == 1 && (got[0].0 - want.0).abs() < 1e-6 && (got[0].1 - want.1).abs() < 1e-6,
+                    "{order:?}, {body}, depth {depth:?}: {got:?}"
+                );
+            }
+        }
+    }
+    assert!((plates[0] - plates[1]).abs() < 1e-6, "{plates:?}");
+}
+
+/// The same with a plate in each of two such slots: each body has its own thread, and the block's
+/// runs on across both slots.
+#[test]
+fn a_plate_in_each_of_two_slots_is_threaded_too() {
+    let slots = [("Low", 5.0), ("High", 11.0)];
+    let make = |plates: bool, modeled: bool| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 18, "operation": "new", "body_name": "Part"}));
+        for (name, z) in slots {
+            let slot = json!({"corner": [-1, -1, z], "length": 22, "width": 15, "height": 1.5, "operation": "cut", "targets": ["Part"]});
+            run(&mut s, "solid.box", slot);
+            if plates {
+                run(
+                    &mut s,
+                    "solid.box",
+                    json!({"corner": [0, 0, z], "length": 20, "width": 14, "height": 1.5, "operation": "new", "body_name": name}),
+                );
+            }
+        }
+        run(&mut s, "solid.hole", json!({"position": [10, 7, 18], "direction": [0, 0, -1], "thread": "M8x1.25", "modeled": modeled}));
+        s
+    };
+    let size = |s: &Session, body: &str| solidcraft_kernel::measure(&s.model.state().body(body).unwrap().body).unwrap().volume;
+    let (alone, both, listed) = (make(false, true), make(true, true), make(true, false));
+    assert!((size(&alone, "Part") - size(&both, "Part")).abs() < 2e-3, "{} and {}", size(&alone, "Part"), size(&both, "Part"));
+    assert!((size(&both, "Low") - size(&both, "High")).abs() < 0.5, "{} and {}", size(&both, "Low"), size(&both, "High"));
+    assert!(slots.iter().all(|(name, _)| size(&both, name) < 1.5 * (20.0 * 14.0 - PI * 3.375 * 3.375) - 1.0));
+    for (body, lo, hi) in [("Part", 0.0, 18.0), ("Low", 5.0, 6.5), ("High", 11.0, 12.5)] {
+        let got = thread_spans(&listed, body);
+        assert!(got.len() == 1 && (got[0].0 - lo).abs() < 1e-6 && (got[0].1 - hi).abs() < 1e-6, "{body}: {got:?}");
+    }
+}
+
+/// Tapped holes saved by 0.72.0 rebuild once when they are opened. Across a slot of 1.1 mm the
+/// design opens as it was saved, says that it came out differently, and Undo shows the thread that
+/// runs across the slot. So does one of 1.3 mm, where the threads on its two sides were out of
+/// step. Rebuilt, both lie on one helix. With no slot, and with a pattern, it comes out as saved
+/// and nothing is said.
+#[test]
+fn tapped_holes_saved_by_0_72_0_open_as_saved() {
+    for (file, saved, now) in [
+        ("tapped-slot-1.1-0.72.0.sc", 4296.578859842009, Some((1.1, 4294.739426800569))),
+        ("tapped-slot-1.3-0.72.0.sc", 4237.955217134503, Some((1.3, 4237.955217134503))),
+        ("tapped-plain-0.72.0.sc", 14049.972947284434, None),
+        ("tapped-pattern-0.72.0.sc", 13821.157739891774, None),
+    ] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        // As the window opens it: shown as saved, and rebuilt beside it.
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        let said = s.settle_recheck(true).join(" ");
+        let (volume, _) = exact_size(&mut s);
+        assert!((volume - saved).abs() < 1e-6, "{file}: {volume}");
+        let Some((wide, now)) = now else {
+            assert!(said.is_empty() && !s.is_dirty(), "{file}: {said}");
+            continue;
+        };
+        assert!(said.contains("came out differently") && said.contains("Undo"), "{file}: {said}");
+        run(&mut s, "edit.undo", json!({}));
+        let (volume, _) = exact_size(&mut s);
+        assert!((volume - now).abs() < 2e-3, "{file}: {volume}");
+        // One helix up both sides of the slot: the groove's middle, rising 0.8 mm a turn from
+        // the hole's y side at a pitch below its lower end, is open, and half a pitch on is tooth.
+        let state = s.model.state();
+        let body = &state.bodies.first().unwrap().body;
+        for z in [1.1, 3.0, 5.3, 6.3 + wide, 9.6, 11.2] {
+            let turned = (z + 0.8) / 0.8 * std::f64::consts::TAU;
+            let at = |angle: f64| Vec3::new(10.0 - 2.35 * angle.det_sin(), 10.0 + 2.35 * angle.det_cos(), z);
+            assert!(!body.contains(at(turned)), "{file}: the groove at {z} mm");
+            assert!(body.contains(at(turned + PI)), "{file}: the tooth at {z} mm");
+        }
+    }
+}
+
+/// #40892: the thread of a tapped hole goes on the body the hole is drilled in. Two parts built alike
+/// in two components have their holes at the same place, each in its own coordinates: the second
+/// one's thread, and its pattern copy's, is its own part's, which comes out like the first.
+#[test]
+fn a_tapped_hole_in_the_second_of_two_like_components_threads_its_own_part() {
+    for thread in ["M5x0.8", "M6x1", "M8x1.25"] {
+        for modeled in [true, false] {
+            let mut s = Session::default();
+            for (component, body) in [("One", "A"), ("Two", "B")] {
+                run(&mut s, "component.create", json!({"name": component}));
+                run(
+                    &mut s,
+                    "solid.box",
+                    json!({"corner": [0, 0, 0], "length": 50, "width": 20, "height": 12, "operation": "new", "body_name": body}),
+                );
+                let name = format!("Tap {body}");
+                run(
+                    &mut s,
+                    "solid.hole",
+                    json!({"position": [10, 10, 12], "direction": [0, 0, -1], "thread": thread, "modeled": modeled, "name": name}),
+                );
+                run(&mut s, "solid.pattern.rectangular", json!({"features": [name], "dir1": [1, 0, 0], "count1": 2, "spacing1": 25}));
+            }
+            let volume = |body: &str| s.model.state().body(body).unwrap().body.volume_at(0.0).unwrap();
+            assert!((volume("A") - volume("B")).abs() < 1e-6, "{thread}, modelled {modeled}: {} and {}", volume("A"), volume("B"));
+            let listed = run(&mut s, "model.threads", json!({}));
+            let on = |body: &str| listed["threads"].as_array().unwrap().iter().filter(|t| t["body"] == body).count();
+            assert_eq!((on("A"), on("B")), (2, 2), "{thread}, modelled {modeled}: {listed}");
+        }
+    }
+}
+
+/// #40892: a tapped hole that names its body threads that one, not another body in the same place
+/// that has a plain hole of the drill's size there.
+#[test]
+fn a_tapped_hole_that_names_its_body_leaves_a_plain_hole_in_the_same_place_plain() {
+    for (thread, drill) in [("M4x0.7", 3.3), ("M5x0.8", 4.2), ("M6x1", 5.0), ("M8x1.25", 6.8), ("M10x1.5", 8.5)] {
+        let mut s = Session::default();
+        for (body, length, hole) in [("A", 20, json!({"diameter": drill})), ("B", 30, json!({"thread": thread}))] {
+            run(
+                &mut s,
+                "solid.box",
+                json!({"corner": [0, 0, 0], "length": length, "width": 20, "height": 12, "operation": "new", "body_name": body}),
+            );
+            let mut asked = json!({"position": [10, 10, 12], "direction": [0, 0, -1], "body": body});
+            asked.as_object_mut().unwrap().extend(hole.as_object().unwrap().clone());
+            run(&mut s, "solid.hole", asked);
+        }
+        assert_eq!((thread_spans(&s, "A").len(), thread_spans(&s, "B").len()), (0, 1), "{thread}");
+    }
+}
+
+/// #40892: a tapped hole through two plates in line, the lower with a bore of the thread's size
+/// already, threads both, as in 0.72.0: whether it names the upper one, no body, or the lower one is
+/// in another component. A thin named plate in the same place as a thicker one with such a bore leaves
+/// that one plain.
+#[test]
+fn a_tapped_hole_threads_a_bored_plate_in_line_with_it_but_none_in_the_same_place() {
+    let plate = |z: f64, height: f64, name: &str| json!({"corner": [0, 0, z], "length": 20, "width": 20, "height": height, "operation": "new", "body_name": name});
+    let bore = json!({"position": [10, 10, 12], "direction": [0, 0, -1], "diameter": 6.8});
+    let tap = |z: f64, named: bool| {
+        let mut hole = json!({"position": [10, 10, z], "direction": [0, 0, -1], "thread": "M8x1.25"});
+        if named {
+            hole["body"] = json!("Top");
+        }
+        hole
+    };
+    for (named, apart) in [(true, false), (false, false), (false, true)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", plate(0.0, 12.0, "Low"));
+        run(&mut s, "solid.hole", bore.clone());
+        if apart {
+            run(&mut s, "component.create", json!({"name": "Two"}));
+        }
+        run(&mut s, "solid.box", plate(12.0, 10.0, "Top"));
+        run(&mut s, "solid.hole", tap(22.0, named));
+        assert_eq!((thread_spans(&s, "Low").len(), thread_spans(&s, "Top").len()), (1, 1), "named {named}, apart {apart}");
+    }
+    let mut s = Session::default();
+    run(&mut s, "solid.box", plate(0.0, 12.0, "Low"));
+    run(&mut s, "solid.hole", bore);
+    run(&mut s, "solid.box", plate(8.0, 4.0, "Top"));
+    run(&mut s, "solid.hole", tap(12.0, true));
+    assert_eq!((thread_spans(&s, "Low").len(), thread_spans(&s, "Top").len()), (0, 1), "a thin plate in the same place");
+}
+
+/// #40892: a block with a slot under one and a half pitches and a plate in the slot, either or both
+/// bored to the thread's size before the tapped hole: both are threaded as when neither was, whether
+/// the plate lies halfway down the hole or not. The slot in the block's bore is no part of its wall,
+/// so it does not stand in the way of the plate's thread, nor the plate's in the way of the block's.
+#[test]
+fn a_bored_block_and_the_bored_plate_in_its_slot_are_both_threaded() {
+    // the block's wall is 12 deep: its middle is the slot's lower lip, its upper one, and clear of it
+    for z in [6.0, 5.265, 3.0] {
+        for block_first in [true, false] {
+            let make = |bored: [bool; 2], modeled: bool| {
+                let mut s = Session::default();
+                let bore = |top: f64, body: &str| json!({"position": [10, 10, top], "direction": [0, 0, -1], "diameter": 3.242228, "body": body});
+                for block in [block_first, !block_first] {
+                    if block {
+                        run(
+                            &mut s,
+                            "solid.box",
+                            json!({"corner": [0, 0, 0], "length": 30, "width": 20, "height": 12, "operation": "new", "body_name": "Block"}),
+                        );
+                        if bored[0] {
+                            run(&mut s, "solid.hole", bore(12.0, "Block"));
+                        }
+                        run(
+                            &mut s,
+                            "solid.box",
+                            json!({"corner": [-1, -1, z], "length": 21, "width": 22, "height": 0.735, "operation": "cut", "targets": ["Block"]}),
+                        );
+                    } else {
+                        run(
+                            &mut s,
+                            "solid.box",
+                            json!({"corner": [-1, 1, z], "length": 20, "width": 14, "height": 0.735, "operation": "new", "body_name": "Plate"}),
+                        );
+                        if bored[1] {
+                            run(&mut s, "solid.hole", bore(z + 0.735, "Plate"));
+                        }
+                    }
+                }
+                run(&mut s, "solid.hole", json!({"position": [10, 10, 12], "direction": [0, 0, -1], "thread": "M4x0.7", "modeled": modeled}));
+                s
+            };
+            let size = |s: &Session, body: &str| s.model.state().body(body).unwrap().body.volume_at(0.0).unwrap();
+            let plain = make([false, false], true);
+            for bored in [[true, true], [true, false], [false, true]] {
+                let what = format!("slot at {z}, block first {block_first}, bored {bored:?}");
+                let listed = make(bored, false);
+                for (body, lo, hi) in [("Block", 0.0, 12.0), ("Plate", z, z + 0.735)] {
+                    let got = thread_spans(&listed, body);
+                    assert!(got.len() == 1 && (got[0].0 - lo).abs() < 1e-6 && (got[0].1 - hi).abs() < 1e-6, "{what}, {body}: {got:?}");
+                }
+                let modelled = make(bored, true);
+                for body in ["Block", "Plate"] {
+                    let (got, want) = (size(&modelled, body), size(&plain, body));
+                    assert!((got - want).abs() < 2e-3, "{what}, {body}: {got} against {want}");
+                }
+            }
+        }
+    }
+}
+
+/// #40892: a tapped hole that names no body threads the one it is drilled in. Another body that
+/// overlaps it, with a plain bore of the thread's size already where the hole goes, loses nothing to
+/// the hole and stays plain, whichever of the two was made first. The modelled volumes are 0.72.0's.
+#[test]
+fn a_tapped_hole_threads_the_body_it_is_drilled_in_not_a_bored_one_that_overlaps_it() {
+    for modeled in [true, false] {
+        // the size the hole itself is drilled at, for a modelled and a cosmetic thread
+        let drill = if modeled { 6.646835 } else { 6.8 };
+        for b_first in [true, false] {
+            let mut s = Session::default();
+            let a = json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 12, "operation": "new", "body_name": "A"});
+            let b = json!({"corner": [0, 0, -3], "length": 30, "width": 20, "height": 10, "operation": "new", "body_name": "B"});
+            let bore = json!({"position": [10, 10, 7], "direction": [0, 0, -1], "body": "B", "diameter": drill});
+            if !b_first {
+                run(&mut s, "solid.box", a.clone());
+            }
+            run(&mut s, "solid.box", b);
+            run(&mut s, "solid.hole", bore);
+            if b_first {
+                run(&mut s, "solid.box", a);
+            }
+            run(&mut s, "solid.hole", json!({"position": [10, 10, 12], "direction": [0, 0, -1], "thread": "M8x1.25", "modeled": modeled}));
+            let listed = run(&mut s, "model.threads", json!({}));
+            let on = |body: &str| listed["threads"].as_array().unwrap().iter().filter(|t| t["body"] == body).count();
+            assert_eq!((on("A"), on("B")), (1, 0), "modelled {modeled}, B first {b_first}: {listed}");
+            if modeled {
+                let volume = |body: &str| s.model.state().body(body).unwrap().body.volume_at(0.0).unwrap();
+                let made = (volume("A"), volume("B"));
+                assert!((made.0 - 4303.6841).abs() < 1e-3 && (made.1 - 5653.0078).abs() < 1e-3, "B first {b_first}: {made:?}");
+            }
+        }
+    }
+}
+
+/// #40892: the same where the other body's bore already has a modelled thread, which 0.72.0 refused:
+/// the hole threads its own body and leaves that thread as it is, or, where most of that bore runs on
+/// past the drilled body, goes along it once more in the same turns. Either way both come out as when
+/// each is tapped alone.
+#[test]
+fn a_tapped_hole_beside_a_body_threaded_already_leaves_that_thread_as_it_was() {
+    let block = |z: f64, length: f64, height: f64, name: &str| json!({"corner": [0, 0, z], "length": length, "width": 20, "height": height, "operation": "new", "body_name": name});
+    let tap = |z: f64| json!({"position": [10, 10, z], "direction": [0, 0, -1], "thread": "M8x1.25", "modeled": true});
+    let volume = |s: &Session, body: &str| s.model.state().body(body).unwrap().body.volume_at(0.0).unwrap();
+    for low in [-3.0, -6.0] {
+        let alone = |z: f64, length: f64, height: f64| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", block(z, length, height, "One"));
+            run(&mut s, "solid.hole", tap(z + height));
+            volume(&s, "One")
+        };
+        let want = (alone(0.0, 20.0, 12.0), alone(low, 30.0, 10.0));
+        let mut s = Session::default();
+        run(&mut s, "solid.box", block(low, 30.0, 10.0, "B"));
+        run(&mut s, "solid.hole", tap(low + 10.0));
+        run(&mut s, "solid.box", block(0.0, 20.0, 12.0, "A"));
+        run(&mut s, "solid.hole", tap(12.0));
+        let made = (volume(&s, "A"), volume(&s, "B"));
+        assert!((made.0 - want.0).abs() < 1e-3 && (made.1 - want.1).abs() < 1e-3, "{low}: {made:?} against {want:?}");
+    }
+}

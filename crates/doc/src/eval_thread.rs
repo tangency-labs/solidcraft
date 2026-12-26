@@ -169,6 +169,13 @@ pub(super) struct ThreadAsk<'a> {
     /// A tapped hole's thread: `designation` names a thread with an internal side
     /// ([`forms::tapped_thread`]).
     pub tapped: bool,
+    /// A tapped hole's wall: the number of its body, and its ends on the hole's axis. A wall in
+    /// several faces can reach past the one at the point asked, and the thread runs along all of
+    /// it. Another body, such as a plate in a slot across the hole, can have a wall at that point
+    /// too (#40892).
+    pub wall: Option<(usize, Vec3, Vec3)>,
+    /// The numbers of the bodies the thread may go on; `None` for any.
+    pub among: Option<&'a [usize]>,
     /// A design saved before holes were sized by their nominal diameter: with no designation, a
     /// hole is matched by its drill alone ([`forms::fit`] with `FitRule::DrillOnly`), so it keeps
     /// its size.
@@ -248,6 +255,17 @@ pub(super) struct ThreadOn {
     /// ([`ThreadAsk::start_on_face`]); None: on the world axes, from the lower end of its axis, as
     /// older designs' threads do.
     start: Option<kernel::CylinderStart>,
+    /// The helix a modelled groove runs on, where it is another piece's of the same hole's wall
+    /// ([`on_one_helix`]); None: its own, from where it starts.
+    helix: Option<Helix>,
+}
+
+/// A helix about a thread's axis: a point of the axis, and the way from there to the groove's
+/// middle.
+#[derive(Clone, Copy, Debug)]
+struct Helix {
+    at: Vec3,
+    across: Vec3,
 }
 
 /// The size a modelled thread sets its face to ([`ThreadOn::size`]): the point the face was picked
@@ -374,6 +392,7 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
         st.bodies
             .iter()
             .enumerate()
+            .filter(|(i, _)| ask.among.is_none_or(|among| among.contains(i)))
             .filter(|(_, b)| own(b) == want_own && !super::more::beyond_cylinder_reach(b, p))
             .filter_map(|(i, b)| {
                 #[cfg(test)]
@@ -382,10 +401,14 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
             })
             .collect()
     };
-    let mut found = search(true);
-    if found.is_empty() {
-        found = search(false);
-    }
+    let found: Vec<(usize, kernel::CylinderFace)> = if let Some((i, ..)) = ask.wall {
+        #[cfg(test)]
+        super::cost_tests::count(|c| c.cylinder_search += 1);
+        st.bodies.get(i).and_then(|b| kernel::cylinder_face_at(&b.body, p)).map(|c| (i, c)).into_iter().collect()
+    } else {
+        let own = search(true);
+        if own.is_empty() { search(false) } else { own }
+    };
     let (bi, cyl) = found
         .into_iter()
         .min_by(|a, b| {
@@ -414,7 +437,7 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
     // A bore that a cut across it split (a cross hole) is one cylinder in pieces: a Thread runs
     // along all of them, as it does when it was made before the cut (#23507), and a pick on any
     // piece is the same thread. A tapped hole lists its wall's pieces itself (#13505).
-    let joined = if ask.tapped { None } else { pieces_span(&mb.body, &cyl) };
+    let joined = if ask.tapped { ask.wall.and_then(|(_, from, to)| wall_span(&cyl, (from, to))) } else { pieces_span(&mb.body, &cyl) };
     let cyl = match joined {
         Some((start, end)) => kernel::CylinderFace { start, end, ..cyl },
         None => cyl,
@@ -840,7 +863,50 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
         shift,
         shoulder_unchecked: unchecked,
         start,
+        helix: None,
     })
+}
+
+/// Puts the modelled grooves of one hole, one on each piece of its wall, on one helix: the one the
+/// piece at the start of the axis has, as a thread cut before the wall was cut into pieces runs.
+/// Each piece's groove starts at its own end, so left to itself it would be out of step with the
+/// next one's, and a screw could not go through both (#40892).
+pub(super) fn on_one_helix(ons: &mut [ThreadOn]) -> Result<()> {
+    if ons.len() < 2 {
+        return Ok(());
+    }
+    let along = |on: &ThreadOn, axis: Vec3| {
+        let start = on.info.axis_point + on.info.axis * on.info.start;
+        kernel::affine::distance_along([0.0; 3], axis.into(), start.into())
+    };
+    let Some(axis) = ons.first().map(|on| *on.info.axis) else { return Ok(()) };
+    let Some((lead, _)) = ons.iter().enumerate().min_by(|a, b| along(a.1, axis).total_cmp(&along(b.1, axis))) else { return Ok(()) };
+    let Some(on) = ons.get(lead) else { return Ok(()) };
+    let radius = on.size.filter(|size| size_move(&on.cyl, *size).is_some()).map_or(on.cyl.radius, |size| size.radius);
+    let taper = on.taper.map(|d0| (d0, on.from));
+    let drill = on.thread.tap_drill().ok();
+    let face = (on.cyl.start, on.cyl.end);
+    let grooves = thread_grooves(&on.info, &modelled_groove(on)?, drill, radius, face, on.ends, on.steep, on.ease, taper, on.start, None)?;
+    let helix = grooves.first().map(|g| Helix { at: g.base, across: g.plane.x });
+    for (i, on) in ons.iter_mut().enumerate() {
+        if i != lead {
+            on.helix = helix;
+        }
+    }
+    Ok(())
+}
+
+/// The extent along `cyl`'s axis of the wall it is a face of, whose `ends` lie on that axis, when
+/// the wall reaches past the face; `None` where the face is as long, or the ends are not finite.
+fn wall_span(cyl: &kernel::CylinderFace, ends: (Vec3, Vec3)) -> Option<(f64, f64)> {
+    let along = |q: Vec3| kernel::affine::distance_along(cyl.axis_point.into(), (*cyl.axis).into(), q.into());
+    let (a, b) = (along(ends.0), along(ends.1));
+    let (lo, hi) = (a.min(b), a.max(b));
+    let tol = (cyl.radius * 1e-6).max(1e-6);
+    if !(lo.is_finite() && hi.is_finite()) || (lo >= cyl.start - tol && hi <= cyl.end + tol) {
+        return None;
+    }
+    Some((lo.min(cyl.start), hi.max(cyl.end)))
 }
 
 /// The axial extent, in `cyl`'s coordinates, of every face of `body` on `cyl`'s cylinder and side
@@ -1085,7 +1151,7 @@ struct GrooveShape {
 /// two ends meet it. A taper thread's
 /// `taper` is (its major diameter where it starts, the end of the axis it starts from): its
 /// diameters grow by the groove's taper (1 in 16) from there into an external thread's material
-/// and shrink into an internal one's.
+/// and shrink into an internal one's. With a `helix` the grooves lie on it, wherever they start.
 fn thread_grooves(
     t: &ThreadInfo,
     groove: &ThreadGroove,
@@ -1097,6 +1163,7 @@ fn thread_grooves(
     ease: [f64; 2],
     taper: Option<(f64, usize)>,
     start: Option<kernel::CylinderStart>,
+    helix: Option<Helix>,
 ) -> Result<Vec<GrooveShape>> {
     // The groove starts at the end of the face its cylinder's frame starts at: with the frame's
     // axis against `t.axis` (a part turned end over end, #16875), it is built along the reversed
@@ -1110,7 +1177,19 @@ fn thread_grooves(
         };
         let taper = taper.map(|(d0, from)| (d0, 1 - from.min(1)));
         let start = kernel::CylinderStart { reversed: false, ..start };
-        return thread_grooves(&back, groove, drill, radius, (-face.1, -face.0), [ends[1], ends[0]], steep, [ease[1], ease[0]], taper, Some(start));
+        return thread_grooves(
+            &back,
+            groove,
+            drill,
+            radius,
+            (-face.1, -face.0),
+            [ends[1], ends[0]],
+            steep,
+            [ease[1], ease[0]],
+            taper,
+            Some(start),
+            helix,
+        );
     }
     let (p, base) = (t.pitch, 2.0 * kernel::threads::groove_major_r(groove));
     let lead = p * f64::from(t.starts.max(1));
@@ -1279,9 +1358,14 @@ fn thread_grooves(
     // Where the groove starts round the axis: on the y axis of the frame the face's cylinder was
     // built on, which turns with the part (#16875); an older design's thread, saved without
     // `start_on_face`, keeps the axis crossed with world X (world Y for an axis near X).
-    let u = start.map(|s| s.across).unwrap_or_else(|| k.cross(if k.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) }));
+    let u = helix
+        .map(|h| h.across)
+        .or(start.map(|s| s.across))
+        .unwrap_or_else(|| k.cross(if k.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) }));
     let u = u.normalized().ok_or_else(|| DocError::Invalid("thread axis".into()))?;
     let base = t.axis_point + k * s0;
+    // How far round (turns) a helix it lies on has come by the groove's start.
+    let round = helix.map_or(0.0, |h| (kernel::affine::distance_along(h.at.into(), k.into(), base.into()) / lead).fract());
     let hands: &[f64] = match t.hand {
         ThreadHand::Right => &[1.0],
         ThreadHand::Left => &[-1.0],
@@ -1293,7 +1377,7 @@ fn thread_grooves(
         for j in 0..n {
             // Start j is the first turned a j-th of a turn on: the same helix a j-th of the
             // lead along.
-            let a = std::f64::consts::TAU * f64::from(j) / f64::from(n);
+            let a = std::f64::consts::TAU * (f64::from(j) / f64::from(n) + h * round);
             let x = u * a.det_cos() + k.cross(u) * a.det_sin();
             // A left-handed groove: turning the same way about the reversed axis while rising
             // along it (the screw motion about −k rising −lead per turn).
@@ -1508,6 +1592,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         to_bottom: *to_bottom,
         clearance,
         tapped: false,
+        wall: None,
+        among: None,
         old_auto_size: *old_auto_size,
         face_as_drawn: *face_as_drawn,
         start_on_face: *start_on_face,
@@ -1623,9 +1709,10 @@ fn groove_tool(
     taper: Option<(f64, usize)>,
     continuous_flanks: bool,
     start: Option<kernel::CylinderStart>,
+    helix: Option<Helix>,
 ) -> Result<Body> {
     let mut grooves = Vec::new();
-    for g in thread_grooves(t, groove, drill, radius, (cyl.start, cyl.end), ends, steep, ease, taper, start)? {
+    for g in thread_grooves(t, groove, drill, radius, (cyl.start, cyl.end), ends, steep, ease, taper, start, helix)? {
         let section = Region2 { outer: cad_values::Loop2::polygon(&g.section), holes: Vec::new() };
         grooves.push(kernel::sweep_helix_radial(&g.plane, &section, g.base, g.axis, g.pitch, g.turns, &g.law, continuous_flanks)?);
     }
@@ -1664,7 +1751,20 @@ fn cut_grouped(st: &ModelState, selected: &[ThreadOn], continuous_flanks: bool) 
             .iter()
             .zip(&radii)
             .map(|(on, r)| {
-                groove_tool(&on.info, &modelled_groove(on)?, None, on.cyl, on.ends, on.steep, on.ease, *r, None, continuous_flanks, on.start)
+                groove_tool(
+                    &on.info,
+                    &modelled_groove(on)?,
+                    None,
+                    on.cyl,
+                    on.ends,
+                    on.steep,
+                    on.ease,
+                    *r,
+                    None,
+                    continuous_flanks,
+                    on.start,
+                    on.helix,
+                )
             })
             .collect::<Result<Vec<_>>>()?;
         let tool = match tools.as_slice() {
@@ -1762,7 +1862,20 @@ pub(super) fn cut_apart_taps(st: &ModelState, ons: &[ThreadOn], continuous_flank
         for (on, radius) in group.iter().zip(radii) {
             // The service's drill, which a refusal of the groove advises, as `cut` gives it.
             let drill = on.thread.tap_drill().ok();
-            match groove_tool(&on.info, &modelled_groove(on)?, drill, on.cyl, on.ends, on.steep, on.ease, radius, None, continuous_flanks, on.start) {
+            match groove_tool(
+                &on.info,
+                &modelled_groove(on)?,
+                drill,
+                on.cyl,
+                on.ends,
+                on.steep,
+                on.ease,
+                radius,
+                None,
+                continuous_flanks,
+                on.start,
+                on.helix,
+            ) {
                 Ok(tool) => tools.push(tool),
                 Err(DocError::Kernel(_)) => return Ok(None),
                 Err(error) => return Err(error),
@@ -2007,6 +2120,7 @@ pub(super) fn cut_with_flanks(
         shift,
         shoulder_unchecked,
         start,
+        helix,
     } = on;
     // The service's drill, which a refusal of an internal thread advises.
     let drill = if t.internal { thread.tap_drill().ok() } else { None };
@@ -2045,7 +2159,7 @@ pub(super) fn cut_with_flanks(
             if cone_tip { chamfer_ends(input, &t, radius, true, &tips, &mut kept)? } else { legacy_chamfer_ends(input, &t, &groove, radius, &tips)? };
     }
     let cut_grooves = |ends: [End; 2]| -> Result<(Option<Body>, Body, Option<Body>)> {
-        let tool = groove_tool(&t, &groove, drill, cyl, ends, steep, ease, radius, taper, continuous_flanks, start)?;
+        let tool = groove_tool(&t, &groove, drill, cyl, ends, steep, ease, radius, taper, continuous_flanks, start, helix)?;
         #[cfg(test)]
         super::cost_tests::count(|c| c.thread_cuts += 1);
         let cut = kernel::boolean(&input.body, &tool, BoolOp::Cut)?;
@@ -2530,6 +2644,8 @@ mod tests {
             to_bottom: false,
             clearance: 0.0,
             tapped: false,
+            wall: None,
+            among: None,
             old_auto_size: false,
             face_as_drawn: false,
             start_on_face: false,
