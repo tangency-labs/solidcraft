@@ -25413,7 +25413,7 @@ fn a_flat_moved_out_past_a_hole_that_took_a_whole_side_of_its_outline_keeps_that
     let slotted = |height: f64| {
         let b = make_box([0.0; 3], [40.0, 20.0, height]).unwrap();
         let b = cut(b, make_box([10.0, -1.0, -1.0], [4.0, 3.0, 80.0]).unwrap());
-        let half = 0.5_f64.sqrt();
+        let half = std::f64::consts::FRAC_1_SQRT_2;
         let slot = make_box([-12.0 * half, -1.0, -60.0], [10.0 * half, 11.0, 120.0]).unwrap();
         let lean = crate::affine::rotation([0.0; 3], [0.0, 1.0, 0.0], 0.25 * PI).unwrap();
         slot.transform(&lean).unwrap();
