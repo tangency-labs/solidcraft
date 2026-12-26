@@ -13445,7 +13445,7 @@ fn held_or_one_offset<T>(
     let before = open_chains_held_stationwise();
     let again = || {
         noting_narrow_rims(|| {
-            crate::body::expecting_unchanged(body, edits, || with_open_chains_one_offset(&attempt))
+            crate::body::expecting_unchanged(body, edits, || with_open_chains_one_offset(attempt))
         })
     };
     let rim_chamfers = rim_chamfers();
@@ -13460,7 +13460,7 @@ fn held_or_one_offset<T>(
         Err(e) if open_chains_held_stationwise() == before => return Err(e),
         Err(e) => e,
     };
-    match crate::body::expecting_unchanged(body, edits, || with_seams_cleared(&attempt)) {
+    match crate::body::expecting_unchanged(body, edits, || with_seams_cleared(attempt)) {
         Ok(built) => return Ok(built),
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
             return Err(e);
