@@ -79,7 +79,7 @@ use solidcraft_ui_intent::continuity;
 
 use crate::{
     SolveApp,
-    cage_edit::{self, Cage, CageEditor, POINT_REACH, Part, Picks},
+    cage_edit::{self, Cage, CageEditor, Grab, Kinds, POINT_REACH, Part, Picks},
     dialogs::{Dialog, Kind},
     selection::{SelInput, SelectionExt as _},
     tspline_rim::{self, Marker, RimDrag},
@@ -813,6 +813,10 @@ impl CageEditor for Tspline {
             points: &net.points,
             shown: &|k| !net.hidden.get(k).copied().unwrap_or(true),
             locked: &|k| net.locked(k),
+            pick_locked: false,
+            behind: &|_, _| false,
+            pickable: Kinds::ALL,
+            closed: false,
             lines: &net.lines,
             squares: &squares,
             preview: e.dragging.unwrap_or(Vec3::ZERO),
@@ -844,31 +848,31 @@ impl CageEditor for Tspline {
     }
 
     /// Its opening's own ([`Edit::opening`]).
-    fn triad_id(app: &SolveApp) -> egui::Id {
+    fn triad_id(app: &SolveApp, _ui: &egui::Ui) -> egui::Id {
         egui::Id::unique("sc_tspline_triad").with(app.dialog.as_ref().and_then(edit).map_or(0, |e| e.opening))
     }
 
-    fn moved(app: &mut SolveApp, points: &BTreeSet<usize>, drag: crate::gizmo::Drag) {
+    fn moved(app: &mut SolveApp, grab: Grab) {
         let Some(e) = edit_mut(app) else { return };
-        if let crate::gizmo::Change::Translate(by) = drag.change {
+        if let crate::gizmo::Change::Translate(by) = grab.drag.change {
             e.dragging = Some(by);
         }
-        if !drag.done {
+        if !grab.drag.done {
             return;
         }
         let by = e.dragging.take().unwrap_or(Vec3::ZERO);
         if by == Vec3::ZERO {
             return;
         }
-        let points: Vec<[f64; 3]> = points.iter().filter_map(|k| e.net.points.get(*k)).map(|p| [p.x, p.y, p.z]).collect();
+        let points: Vec<[f64; 3]> = grab.points.iter().filter_map(|k| e.net.points.get(*k)).map(|p| [p.x, p.y, p.z]).collect();
         let params = json!({"feature": e.feature, "points": points, "by": [by.x, by.y, by.z]});
         beside(app, |app| {
             run(app, "surface.tspline.move_points", params);
         });
     }
 
-    fn menu() -> crate::context_menu::Target {
-        crate::context_menu::Target::TsplineCage
+    fn menu() -> Option<crate::context_menu::Target> {
+        Some(crate::context_menu::Target::TsplineCage)
     }
 }
 
@@ -919,8 +923,8 @@ pub(crate) fn hit(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<usize> {
 }
 
 /// The view handles of the cage points a box takes.
-pub(crate) fn boxed(app: &SolveApp, proj: &Proj, takes: impl Fn(Pos2) -> bool) -> Vec<usize> {
-    cage_edit::boxed::<Tspline>(app, proj, takes).into_iter().map(|part| Pick::Part(part).handle()).collect()
+pub(crate) fn boxed(app: &SolveApp, proj: &Proj, region: &crate::selection::BoxSel) -> Vec<usize> {
+    cage_edit::boxed::<Tspline>(app, proj, region).into_iter().map(|part| Pick::Part(part).handle()).collect()
 }
 
 /// Pick the cage handles `handles`: replace the picks, add them, or toggle each one. A flip
@@ -968,7 +972,7 @@ pub(crate) fn canvas(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Pain
     app.dialog = Some(d);
     cage_edit::drag::<Tspline>(app, ui, painter, proj);
     if let Some(params) = marked {
-        beside(app, |app| run_mark(app, params));
+        run_mark(app, params);
     }
 }
 
@@ -2115,6 +2119,121 @@ mod tests {
         assert_eq!(Side::parse("u0"), None);
     }
 
+    /// Four plain clicks round a picked rim mark it four times, whether the preview has shown the
+    /// turns its layout chose by then or not: a click on a turn did nothing, so the marks made
+    /// depended on how fast the preview was (four with a slow one, one with a fast one). A click on
+    /// the mark a turn became adds none.
+    #[test]
+    fn a_click_on_a_turn_of_the_fill_marks_the_rim_there() {
+        let marks = |h: &crate::scenario::Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+            Some(Kind::Tspline(k)) => k.marks.clone(),
+            _ => Vec::new(),
+        };
+        // Which clicks wait for the preview: none, each one alone, all.
+        for waits in [0b0000u32, 0b0001, 0b0010, 0b0100, 0b1000, 0b1111] {
+            let mut h = crate::scenario::Harness::new();
+            for (id, p) in [
+                ("sketch.create", json!({"plane": "XY", "name": "Round"})),
+                ("sketch.circle.center", json!({"center": [0, 0], "radius": 10})),
+                ("sketch.finish", json!({})),
+                ("surface.extrude", json!({"sketch": "Round", "distance": "10 mm", "name": "Pipe", "body_name": "Pipe"})),
+            ] {
+                h.app.run(id, p).unwrap();
+            }
+            h.call("ui.view", json!({"view": "home"}));
+            h.app.start("surface.tspline");
+            h.settle();
+            h.step(&json!({"click": {"handle": "dialog:ui.tspline.start"}})).unwrap();
+            h.step(&json!({"click": {"handle": "dialog:ui.tspline.start:ui.tspline.start_opening"}})).unwrap();
+            h.step(&json!({"click": {"world": [10, 0, 10]}})).unwrap();
+            let r = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+            let at = [(r, r), (-r, r), (-r, -r), (r, -r)];
+            for (k, (x, y)) in at.into_iter().enumerate() {
+                if waits & (1 << k) != 0 {
+                    h.frames_after_preview(12);
+                    assert!(h.app.preview.answer().is_some_and(|a| a.is_ok()), "the preview answered: {:?}", h.app.preview.answer());
+                }
+                if waits == 0b1111 && k > 0 {
+                    // Marked at one point, the layout turns at the other three.
+                    h.step(&json!({"expect": {"shown_handles": ["tspline_fill:turn:0"], "errors": 0}})).unwrap();
+                }
+                h.step(&json!({"click": {"world": [x, y, 10]}})).unwrap();
+                h.frames(2);
+                let m = marks(&h);
+                assert_eq!(m.len(), k + 1, "waits {waits:04b}, click {k}: {m:?}, {:?}", h.app.status);
+                let (p, corner) = m[k];
+                assert!(corner && (p.x - x).abs() < 1e-3 && (p.y - y).abs() < 1e-3, "marked where clicked: {m:?}");
+            }
+            h.frames_after_preview(12);
+            assert_eq!(marks(&h).len(), 4, "the preview keeps the four marks: {:?}", h.app.status);
+            h.step(&json!({"click": {"world": [r, r, 10]}})).unwrap();
+            h.frames_after_preview(4);
+            assert_eq!(marks(&h).len(), 4, "a click on a mark adds none");
+        }
+    }
+
+    /// While a fill is being made, a right-click on a marker of its rim opens the marker's menu, as
+    /// in the fill's cage editor: the marker's drag took the click, and nothing opened. On a round
+    /// rim, Remove takes a mark away and Corner pins a turn the layout chose; on a square one,
+    /// Straight and Corner change a corner of the rim to and fro. A right-click off the markers
+    /// opens no marker menu.
+    #[test]
+    fn a_right_click_on_a_marker_of_the_opening_opens_its_menu() {
+        let marks = |h: &crate::scenario::Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+            Some(Kind::Tspline(k)) => k.marks.iter().map(|m| m.1).collect::<Vec<bool>>(),
+            _ => Vec::new(),
+        };
+        let row = |h: &mut crate::scenario::Harness, marker: &str, row: &str| {
+            h.step(&json!({"move": {"handle": marker}})).unwrap();
+            h.step(&json!({"click": {"handle": marker}, "button": "right"})).unwrap();
+            h.frames(4);
+            h.step(&json!({"click": {"handle": format!("menu:ui.tsplineRim{row}")}})).unwrap_or_else(|e| panic!("{marker}, {row}: {e}"));
+            h.frames_after_preview(12);
+        };
+        let opening = |sketch: (&str, serde_json::Value), rim: [f64; 3]| {
+            let mut h = crate::scenario::Harness::new();
+            for (id, p) in [
+                ("sketch.create", json!({"plane": "XY", "name": "Rim"})),
+                sketch,
+                ("sketch.finish", json!({})),
+                ("surface.extrude", json!({"sketch": "Rim", "distance": "10 mm", "name": "Tube", "body_name": "Tube"})),
+            ] {
+                h.app.run(id, p).unwrap();
+            }
+            h.call("ui.view", json!({"view": "home"}));
+            h.app.start("surface.tspline");
+            h.settle();
+            h.step(&json!({"click": {"handle": "dialog:ui.tspline.start"}})).unwrap();
+            h.step(&json!({"click": {"handle": "dialog:ui.tspline.start:ui.tspline.start_opening"}})).unwrap();
+            h.step(&json!({"click": {"handle": "dialog:ui.tspline.fill_smoothness"}})).unwrap();
+            h.step(&json!({"click": {"handle": "dialog:ui.tspline.fill_smoothness:Position (G0)"}})).unwrap();
+            h.step(&json!({"click": {"world": rim}})).unwrap();
+            h.frames_after_preview(12);
+            assert!(h.app.preview.answer().is_some_and(|a| a.is_ok()), "the fill previews: {:?}", h.app.preview.answer());
+            h
+        };
+
+        let mut h = opening(("sketch.circle.center", json!({"center": [0, 0], "radius": 10})), [10.0, 0.0, 10.0]);
+        let r = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+        h.step(&json!({"click": {"world": [r, r, 10]}})).unwrap();
+        h.frames_after_preview(12);
+        assert_eq!(marks(&h), [true]);
+        row(&mut h, "tspline_fill:turn:0", "Corner");
+        assert_eq!(marks(&h), [true, true], "Corner pins a turn");
+        row(&mut h, "tspline_fill:mark:0", "Remove");
+        assert_eq!(marks(&h), [true], "Remove takes one mark away");
+        h.step(&json!({"click": {"world": [0, 0, 10]}, "button": "right"})).unwrap();
+        h.frames(4);
+        assert!(h.at(&json!({"handle": "menu:ui.tsplineRimRemove"})).is_err(), "no marker menu off the markers");
+
+        let square = json!({"p0": [-10, -10], "p1": [10, 10]});
+        let mut h = opening(("sketch.rectangle.two_point", square), [10.0, 0.0, 10.0]);
+        row(&mut h, "tspline_fill:corner:0", "Straight");
+        assert_eq!(marks(&h), [false], "Straight marks a corner of the rim straight");
+        row(&mut h, "tspline_fill:mark:0", "Corner");
+        assert_eq!(marks(&h), [true], "and Corner makes the mark a corner again");
+    }
+
     /// A fill's rim markers, as a person uses them (marks once went only to a few fixed points, and
     /// could not be moved). In the Opening tool, a round tube's top rim is picked
     /// with one click; a plain click on it again marks the rim where clicked, the edge staying
@@ -2162,6 +2281,16 @@ mod tests {
         let m = marks(&h);
         assert!(m.len() == 1 && near(m[0].0, -r, r), "the mark dragged along the rim: {m:?}, {:?}", h.app.status);
         assert_eq!(picked(&h), 1, "a drag picks nothing");
+        // The rim cleared takes its marks with it: picked again, it has none.
+        crate::dialogs::clear_input(h.app.dialog.as_mut().unwrap(), 0);
+        h.settle();
+        assert!(picked(&h) == 0 && marks(&h).is_empty(), "no rim, no marks: {:?}", marks(&h));
+        h.step(&json!({"click": {"world": [10, 0, 10]}})).unwrap();
+        h.settle();
+        assert!(picked(&h) == 1 && marks(&h).is_empty(), "the rim picked again starts unmarked: {:?}", marks(&h));
+        h.step(&json!({"click": {"world": [-r, r, 10]}})).unwrap();
+        h.settle();
+        assert_eq!(marks(&h).len(), 1, "and can be marked again");
         h.step(&json!({"key": "Enter"})).unwrap();
         h.settle();
         assert!(h.app.dialog.is_none(), "the fill is made: {:?}", h.app.status);
@@ -2194,12 +2323,21 @@ mod tests {
         let m = saved(&h);
         assert_eq!(h.app.session.undo.len(), steps + 1, "one Undo step: {:?}", h.app.status);
         assert!(m.len() == 2 && m.iter().any(|q| near(Vec3::new(q.at[0], q.at[1], q.at[2]), 8.0, -6.0)), "a mark where clicked: {m:?}");
-        // The first mark dragged along the rim: moved, one Undo step.
+        // The first mark dragged along the rim, a free point moved again: the mark is moved, one Undo
+        // step, and it tells of the point put back.
+        let e = edit(h.app.dialog.as_ref().unwrap()).unwrap();
+        let free = (0..e.net.points.len()).find(|k| !e.net.locked(*k) && !e.net.hidden[*k]).unwrap();
+        let p = e.net.points[free];
+        h.app.run("surface.tspline.move_points", json!({"feature": id, "points": [[p.x, p.y, p.z]], "by": [0, 0, 1]})).unwrap();
+        h.settle();
+        let steps = h.app.session.undo.len();
+        h.app.status = None;
         let first = m.iter().position(|q| near(Vec3::new(q.at[0], q.at[1], q.at[2]), -r, r)).unwrap();
         h.step(&json!({"drag": [{"handle": format!("tspline:fill_mark:{first}")}, {"world": [-r, -r, 10]}], "steps": 8})).unwrap();
         h.settle();
         let m = saved(&h);
-        assert_eq!(h.app.session.undo.len(), steps + 2, "one Undo step: {:?}", h.app.status);
+        assert_eq!(h.app.session.undo.len(), steps + 1, "one Undo step: {:?}", h.app.status);
+        assert!(h.app.status.as_ref().is_some_and(|s| format!("{s:?}").contains(&reset)), "says the point is back: {:?}", h.app.status);
         let at = |q: &solidcraft_engine::schema::surface_tspline::TsplineFillMark| Vec3::new(q.at[0], q.at[1], q.at[2]);
         assert!(m.len() == 2 && m.iter().any(|q| near(at(q), -r, -r)) && !m.iter().any(|q| near(at(q), -r, r)), "moved: {m:?}");
         assert!(h.app.dialog.as_ref().is_some_and(|d| matches!(d.kind, Kind::TsplineEdit(_))), "the editor stays open");

@@ -84,6 +84,74 @@ threads against 3:36 at 8, and the measurements at 8 and 16 threads are identica
 Every file imports the same bodies and triangles, and the measurements of the saved designs are
 identical, each read by the build that saved it.
 
+## STEP import: a repair edit is undone without a copy of the body (2026-12-25)
+
+A body's tolerance repair works edit by edit: it squeezes one short edge, collapses one sliver face
+or folds one doubled edge, checks the faces around it, and puts the body back when the check
+refuses the edit. To be able to put it back, each of these edits first copied the whole body with
+all its geometry, its table of notification records and its geometry owners. So the repair's time
+was its number of edits times the size of the body, however small the place it repaired (#36256).
+
+Now such an edit runs under an undo log (`Brep::with_undo_log`, `NotifyRecords::undo_point`): the
+first write to a record keeps a copy of that record, new records are cut off again, and a refused
+edit puts the kept ones back. It takes edits of any kind, also those that add, remove or
+rewire topology. `WorkCounters::heal_undo_records` counts the copies:
+`the_records_a_heal_copies_to_undo_its_edits_do_not_grow_with_edits_times_body` holds them on a body
+with five times the faces. Removing a face now also writes only the face-use links that change.
+
+A block on many ridges with hair steps across its top, whose risers are slivers of 0.3 µm in a body
+with a tolerance of 1 µm: two squeezes and one collapse for each step, and the faces around a step
+stay small whatever the number of ridges. Medians of three alternating runs of
+`solidcore_ops::heal::heal_tolerance_defects`, which the STEP import calls, on Linux, a shared
+4-core machine, `ci` build:
+
+| Faces | Repair edits | Before | After |
+|---:|---:|---:|---:|
+| 221 | 24 | 0.30 s (0.27-0.31) | 0.24 s (0.24-0.29) |
+| 821 | 24 | 1.24 s (1.24-1.67) | 0.86 s (0.84-0.88) |
+| 3,221 | 24 | 7.88 s (6.58-8.47) | 4.52 s (4.38-5.28) |
+| 869 | 96 | 3.43 s (3.10-3.62) | 1.35 s (1.23-1.68) |
+| 3,269 | 96 | 14.61 s (14.52-15.02) | 5.76 s (4.92-5.97) |
+| 1,061 | 384 | 14.57 s (11.45-15.76) | 6.17 s (6.17-6.18) |
+
+The 24 edits themselves cost 521 million instructions on 221 faces and 1,214 on 821 before, 307 and
+414 after (callgrind). The healed records, volumes, reports and face, edge and vertex counts are
+identical before and after.
+
+What still grows with the body: a fixed number of whole checks and copies for each repair, two
+copies and a pointer check for each partly doubled edge that is folded, and the full copy for each
+loose edge or vertex whose tolerance is tightened.
+
+## STEP import: the repair refuses a thin face wider than its tolerance on one point (2026-12-23)
+
+A body's tolerance repair tries to collapse every face bounded by two edges, such as the sliver
+between an arc and its chord (`plan_two_edge_face_collapse`). It may do so only where the two edges
+lie within the tolerance of each other. The certified bound that decides this
+(`heal::stitch::bounds::curves`) also finds how far apart two edges are when they do not, over up to
+4,096 cells for the pair and again for each piece of it. No caller reads that distance: they only
+ask whether it is within the tolerance. So a body with many such faces paid for each of them,
+sound or not, however few of its edges needed the repair (#36322).
+
+Now `proved_apart` asks first whether one point of an edge lies farther than the tolerance from
+every point of the other. Its distances are certified lower bounds, so where it says yes the bound
+could only have been over the tolerance, and the face is refused as before. Where it does not, the
+bound decides as it did.
+
+Imports of a bar with a closed hollow (the shape of #36322, made again from its description), whose
+outer shell has one sliver per arc and nothing to repair, and whose hollow has 24 loose edges.
+Medians of three alternating runs of the whole import with its check and repair, on Linux, a
+shared 4-core machine, `ci` build:
+
+| Arcs of the outer shell | Before | After |
+|---:|---:|---:|
+| 45 | 8.5 s (8.3-12.2) | 1.5 s (1.4-1.9) |
+| 180 | 26.6 s (25.1-33.7) | 2.6 s (2.3-3.4) |
+| 360 | 48.0 s (42.0-57.0) | 5.8 s (5.1-6.2) |
+
+The healed records, exported STEP text, volumes, areas and import remarks are identical before and
+after, for these and for the 91 STEP files in the repository. What is left of the repair is the
+certification of each loose edge and vertex it tightens.
+
 ## STEP import: the trim-curve check stops halving at rounding (2026-12-15)
 
 After the change below, the Sherpa Mini extruder STEP still spent 3 minutes in one solid's
