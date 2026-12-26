@@ -1165,6 +1165,9 @@ pub struct WorkCounters {
     heal_undo_records: Cell<u64>,
     heal_candidate_checks: Cell<u64>,
     inner_shell_ray_solves: Cell<u64>,
+    cap_enclosure_collapsed: Cell<u64>,
+    cap_enclosure_proved_crossing: Cell<u64>,
+    cap_enclosure_undecided: Cell<u64>,
 }
 
 impl WorkCounters {
@@ -1988,6 +1991,28 @@ impl WorkCounters {
         self.inner_shell_ray_solves.get()
     }
 
+    /// Crossing curves collapsed to a touch by the proved `#2412` cap enclosure
+    /// (`topology::face::cap_enclosure`).
+    #[must_use]
+    pub fn cap_enclosure_collapsed(&self) -> u64 {
+        self.cap_enclosure_collapsed.get()
+    }
+
+    /// Crossing curves proved to remain crossings (or cut by a trim boundary) by the `#2412`
+    /// cap enclosure (`topology::face::cap_enclosure`).
+    #[must_use]
+    pub fn cap_enclosure_proved_crossing(&self) -> u64 {
+        self.cap_enclosure_proved_crossing.get()
+    }
+
+    /// Supported-pair crossing curves where the `#2412` cap enclosure could neither prove
+    /// collapse nor prove crossing (budget exhausted, straddling tolerance band, or failed
+    /// geometric query; kept as crossings).
+    #[must_use]
+    pub fn cap_enclosure_undecided(&self) -> u64 {
+        self.cap_enclosure_undecided.get()
+    }
+
     /// Zeroes every count (`SmWorkCounters::Reset`).
     pub fn reset(&self) {
         self.face_pairs.set(0);
@@ -2090,6 +2115,9 @@ impl WorkCounters {
         self.heal_undo_records.set(0);
         self.heal_candidate_checks.set(0);
         self.inner_shell_ray_solves.set(0);
+        self.cap_enclosure_collapsed.set(0);
+        self.cap_enclosure_proved_crossing.set(0);
+        self.cap_enclosure_undecided.set(0);
     }
 
     /// Counts one solve of an edge curve's tight box.
@@ -2127,6 +2155,24 @@ impl WorkCounters {
     pub fn add_ball_section(&self) {
         self.ball_sections
             .set(self.ball_sections.get().saturating_add(1));
+    }
+
+    /// Counts one cap collapsed to a touch by `topology::face::cap_enclosure`.
+    pub(crate) fn add_cap_enclosure_collapsed(&self) {
+        self.cap_enclosure_collapsed
+            .set(self.cap_enclosure_collapsed.get().saturating_add(1));
+    }
+
+    /// Counts one cap proved to stay a crossing by `topology::face::cap_enclosure`.
+    pub(crate) fn add_cap_enclosure_proved_crossing(&self) {
+        self.cap_enclosure_proved_crossing
+            .set(self.cap_enclosure_proved_crossing.get().saturating_add(1));
+    }
+
+    /// Counts one supported-pair cap that `topology::face::cap_enclosure` could not decide.
+    pub(crate) fn add_cap_enclosure_undecided(&self) {
+        self.cap_enclosure_undecided
+            .set(self.cap_enclosure_undecided.get().saturating_add(1));
     }
 
     /// Counts one uncached edge/face gap calculation inside `fit_tolerance`.
@@ -2626,6 +2672,9 @@ impl WorkCounters {
             heal_undo_records,
             heal_candidate_checks,
             inner_shell_ray_solves,
+            cap_enclosure_collapsed,
+            cap_enclosure_proved_crossing,
+            cap_enclosure_undecided,
         } = self;
         [
             face_pairs,
@@ -2728,6 +2777,9 @@ impl WorkCounters {
             heal_undo_records,
             heal_candidate_checks,
             inner_shell_ray_solves,
+            cap_enclosure_collapsed,
+            cap_enclosure_proved_crossing,
+            cap_enclosure_undecided,
         ]
     }
 
