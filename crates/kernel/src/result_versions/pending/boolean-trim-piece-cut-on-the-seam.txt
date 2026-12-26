@@ -1,1 +1,0 @@
-boolean: a trim curve cut on a seam keeps its piece past the seam in the face's own period (#36240)
