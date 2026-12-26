@@ -7272,7 +7272,8 @@ mod tests {
     fn a_trim_names_a_round_wall_past_the_base_and_one_beside_a_slanted_side() {
         let named = |s: &Session, reply: &Value, want: (usize, f64), at: [f64; 2], mm2: f64| {
             let said = reply["warning"].as_str().unwrap_or_else(|| panic!("{reply}"));
-            let [(count, body, past, [x, y, z])] = &sides_past(said)[..] else { panic!("{said}") };
+            let found = sides_past(said);
+            let [(count, body, past, [x, y, z])] = &found[..] else { panic!("{said}") };
             assert_eq!((*count, body.as_str(), past.as_str()), (want.0, "Wall", "Base"), "{said}");
             assert!((x.abs() - want.1).abs() < 1e-3 && [*y, *z] == at, "{said}");
             assert!((total_area(s) - mm2).abs() < 1e-3, "{} for {mm2}", total_area(s));
