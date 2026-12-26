@@ -1523,6 +1523,84 @@ fn left_out(file: &DxfFile<DxfShape>) -> Vec<(String, usize)> {
     left_out.into_iter().collect()
 }
 
+/// Entity kinds with their counts, as words: `2 HATCH and 1 SOLID`.
+pub fn entity_list(kinds: &[(String, usize)]) -> String {
+    let parts: Vec<String> = kinds.iter().map(|(name, n)| format!("{n} {name}")).collect();
+    match parts.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => parts.join(""),
+    }
+}
+
+/// Why Insert DXF found nothing to read in `text`, in words for the person inserting it (#39041):
+/// what the file holds, by DXF type name with how many of each, and where it lies when that is why
+/// (paper space, a block never inserted). `three_d` for [`crate::read_dxf_3d`], which reads paper
+/// space but no inserted block.
+pub fn dxf_nothing_to_import(text: &str, three_d: bool) -> String {
+    /// The most kinds named.
+    const KINDS: usize = 12;
+    /// The most letters of a kind's name, which the file can make up.
+    const LETTERS: usize = 40;
+    let pairs = parse_pairs(text).pairs;
+    let start = |name: &str| pairs.windows(2).position(|two| matches!(two, [(0, s), (2, n)] if s == "SECTION" && n == name)).map(|at| at + 1);
+    type Kinds = std::collections::BTreeMap<String, usize>;
+    let (mut model, mut paper) = (Kinds::new(), Kinds::new());
+    if let Some(at) = start("ENTITIES") {
+        for (kind, fields) in RecordSlices::new(&pairs, at, "ENDSEC") {
+            // Parts of the entity before them, and the window every paper sheet has.
+            if matches!(kind, "VERTEX" | "SEQEND" | "ATTRIB" | "VIEWPORT") {
+                continue;
+            }
+            let on_paper = !three_d && fields.iter().any(|(code, value)| *code == 67 && value == "1");
+            let kinds = if on_paper { &mut paper } else { &mut model };
+            *kinds.entry(kind.chars().take(LETTERS).collect()).or_insert(0) += 1;
+        }
+    }
+    let named = |kinds: &Kinds| {
+        let mut list: Vec<(String, usize)> = kinds.iter().take(KINDS).map(|(kind, n)| (kind.clone(), *n)).collect();
+        let more: usize = kinds.values().skip(KINDS).sum();
+        if more > 0 {
+            list.push(("of other kinds".into(), more));
+        }
+        entity_list(&list)
+    };
+    if model.is_empty() && paper.is_empty() {
+        // Blocks with something in them; the ones named `*...` are the layouts and the program's own.
+        let (mut blocks, mut own, mut filled) = (0usize, false, false);
+        for (kind, fields) in start("BLOCKS").into_iter().flat_map(|at| RecordSlices::new(&pairs, at, "ENDSEC")) {
+            match kind {
+                "BLOCK" => (own, filled) = (fields.iter().any(|(code, name)| *code == 2 && name.starts_with('*')), false),
+                "ENDBLK" => blocks += usize::from(filled && !own),
+                _ => filled = true,
+            }
+        }
+        return match blocks {
+            0 => "the DXF is empty: it has no entities".into(),
+            1 => "the DXF draws nothing: it only defines a block, which is never inserted".into(),
+            n => format!("the DXF draws nothing: it only defines {n} blocks, which are never inserted"),
+        };
+    }
+    if model.is_empty() {
+        return format!("the DXF's drawing is in paper space only ({}), which Insert DXF doesn't read: move it to model space", named(&paper));
+    }
+    let what = if three_d { "nothing Insert DXF can read in 3D" } else { "nothing Insert DXF can read" };
+    let mut why = format!("the DXF has {what}: it holds {}", named(&model));
+    if !paper.is_empty() {
+        why.push_str(&format!(", and in paper space {}", named(&paper)));
+    }
+    if model.contains_key("INSERT") {
+        why.push_str(if three_d {
+            ". What lies in inserted blocks (INSERT) is read only without `three_d` (Keep Z)"
+        } else {
+            ". The blocks it inserts (INSERT) hold nothing that can be read either"
+        });
+    }
+    if ["3DSOLID", "BODY", "3DFACE", "SURFACE", "MESH"].iter().any(|solid| model.contains_key(*solid)) {
+        why.push_str(". For a 3D part, use STEP");
+    }
+    why
+}
+
 /// The DXF file's bytes as text for [`read_dxf`] and [`read_dxf_file`]: a binary DXF read into
 /// its ASCII groups, any other file as text.
 pub use binary::dxf_text_from_bytes;

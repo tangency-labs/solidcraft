@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use cad_values::{Seg2, Vec2};
 use serde_json::{Value, json};
+use solidcraft_io::entity_list;
 use solidcraft_io::{AirfoilFormat, DxfEntity, DxfLayer, Geom2, MAX_AIRFOIL_BYTES, MAX_DRAWING_BYTES, SvgShape};
 use solidcraft_sketch::{Analysis, ConstraintKind, CurveKind, GroupScale, LinkKind, LinkSource, Profile, Sketch};
 
@@ -411,15 +412,6 @@ fn dpi_of(p: &Value, cmd: &str, svg: bool) -> Result<f64> {
     v.as_f64().filter(|d| (1.0..=10000.0).contains(d)).ok_or_else(|| bad(cmd, "`dpi` must be a number from 1 to 10000 (dots per inch)"))
 }
 
-/// Entity kinds with their counts, as words: `2 HATCH and 1 SOLID`.
-fn entity_list(kinds: &[(String, usize)]) -> String {
-    let parts: Vec<String> = kinds.iter().map(|(name, n)| format!("{n} {name}")).collect();
-    match parts.split_last() {
-        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
-        _ => parts.join(""),
-    }
-}
-
 fn read_drawing(p: &Value, cmd: &str, svg: bool) -> Result<Drawing> {
     let text = source_text(p, cmd, svg)?;
     let dpi = dpi_of(p, cmd, svg)?;
@@ -442,7 +434,7 @@ fn read_drawing(p: &Value, cmd: &str, svg: bool) -> Result<Drawing> {
     }
     .map_err(|e| drawing_error(p, svg, e.to_string()))?;
     let Some(bounds) = bounds_of(&geom) else {
-        let why = if svg { solidcraft_io::svg_nothing_to_import(&text) } else { "the DXF has no entities SolidCraft reads".to_string() };
+        let why = if svg { solidcraft_io::svg_nothing_to_import(&text) } else { solidcraft_io::dxf_nothing_to_import(&text, false) };
         return Err(drawing_error(p, svg, why));
     };
     Ok((geom, bounds, text, warnings))
@@ -670,7 +662,7 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
             geom3.retain(|g| keep.contains(&g.layer));
         }
         let Some((lo, hi)) = solidcraft_io::bounds_3d(&geom3) else {
-            return Err(drawing_error(p, false, "the DXF has no lines, polylines or points to read in 3D".into()));
+            return Err(drawing_error(p, false, solidcraft_io::dxf_nothing_to_import(&text, true)));
         };
         // A size in millimetres wins over a factor, as in 2D; the aspect ratio is kept.
         let sized_by = |key: &str, from: f64, to: f64| -> Result<Option<f64>> {
@@ -1786,10 +1778,43 @@ mod tests {
         let r = insert(&file("9\n$INSUNITS\n", LINE)).unwrap();
         assert_eq!(r["curves"], 1, "{r}");
         assert!(r.get("warnings").is_none(), "{r}");
-        // A file of nothing the import reads, and an empty one, are refused as before.
-        for text in [file("9\n$INSUNITS\n70\n99\n", "0\nHATCH\n"), file("", "")] {
+        // A file of nothing the import reads, and an empty one, are refused, saying what they hold.
+        for (text, holds) in [(file("9\n$INSUNITS\n70\n99\n", "0\nHATCH\n"), "it holds 1 HATCH"), (file("", ""), "the DXF is empty")] {
             let err = insert(&text).unwrap_err().to_string();
-            assert!(err.contains("no entities SolidCraft reads"), "{err}");
+            assert!(err.contains(holds), "{err}");
+        }
+    }
+
+    /// #39041: a DXF with nothing to read is refused saying what it holds: the kinds with their
+    /// counts, lines in paper space only, blocks never inserted, or nothing at all.
+    #[test]
+    fn a_dxf_with_nothing_to_read_says_what_it_holds() {
+        let line = "0\nLINE\n8\n0\n10\n0\n20\n0\n11\n5\n21\n5\n";
+        let paper = "0\nLINE\n8\n0\n67\n1\n10\n0\n20\n0\n11\n5\n21\n5\n";
+        let block = format!("0\nBLOCK\n8\n0\n2\nPART\n70\n0\n10\n0\n20\n0\n{line}0\nENDBLK\n");
+        let layout = format!("0\nBLOCK\n8\n0\n2\n*Paper_Space\n70\n0\n10\n0\n20\n0\n{line}0\nENDBLK\n");
+        let of = |kind: &str| format!("0\n{kind}\n8\n0\n");
+        let dxf = |blocks: &str, entities: &str| {
+            format!("0\nSECTION\n2\nBLOCKS\n{blocks}0\nENDSEC\n0\nSECTION\n2\nENTITIES\n{entities}0\nENDSEC\n0\nEOF\n")
+        };
+        let insert = "0\nINSERT\n8\n0\n2\nPART\n10\n0\n20\n0\n";
+        let solids = format!("{}{}{}", of("3DSOLID"), of("3DSOLID"), of("BODY"));
+        for (text, three_d, want) in [
+            (dxf("", &solids), false, "the DXF has nothing Insert DXF can read: it holds 2 3DSOLID and 1 BODY. For a 3D part, use STEP"),
+            (dxf("", &solids), true, "the DXF has nothing Insert DXF can read in 3D: it holds 2 3DSOLID and 1 BODY. For a 3D part, use STEP"),
+            (dxf("", &of("DIMENSION")), false, "it holds 1 DIMENSION"),
+            (dxf("", &format!("{paper}{paper}")), false, "the DXF's drawing is in paper space only (2 LINE)"),
+            (dxf(&block, insert), true, "it holds 1 INSERT. What lies in inserted blocks (INSERT) is read only without `three_d` (Keep Z)"),
+            (dxf(&block, ""), false, "it only defines a block, which is never inserted"),
+            (dxf(&layout, ""), false, "the DXF is empty: it has no entities"),
+            (dxf("", ""), true, "the DXF is empty: it has no entities"),
+        ] {
+            let e = Session::default().execute("sketch.insert_dxf", &json!({"text": text, "three_d": three_d})).unwrap_err().to_string();
+            assert!(e.contains(want), "three_d {three_d}: {e}\nwanted {want}");
+        }
+        // The same lines are read where they are drawn.
+        for text in [dxf("", line), dxf(&block, insert)] {
+            assert_eq!(Session::default().execute("sketch.insert_dxf", &json!({"text": text})).unwrap()["curves"], 1);
         }
     }
 
